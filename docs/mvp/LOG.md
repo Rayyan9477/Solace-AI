@@ -11,6 +11,23 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-25 (23:20 UTC): owner changes the order: audit fixes and follow-ups, then testing and bug rounds, then W4
+- At 23:14 UTC (tracker): 276 of 334 done (W0 65, W1 70, W2 77, W3 64 complete at `f34d8ec`); 30 held in review; 7 in progress; 21 not started. 191 files in `exec-state/pending/`.
+- Owner order (23:20 UTC): the audit fixes (WS-13.F6) and the follow-ups of W1 to W3 first; then a testing round and a bug-finding round on W1 to W3; then W4. No merge to `main` now; clinical sign-off later. No new W4 or W5 lane starts until then; the running lanes may finish.
+- WS-04.F4 is done (found by the drill of WS-05.17): Alertmanager did not start again after a container restart, so no alert mail after a crash or reboot. Fixed test first in the main checkout; goes out with the 23:38 UTC save; also in `w4b`.
+- Follow-up tree `w3fu` (`d9b1df7` plus WS-04.F4 and WS-12.F4): WS-06.F3 (`wf_03feef29-ee9`), WS-15.F2 (formerly WS-15.F1; `wf_af658ec0-cfc`), WS-13.F4 (`wf_7aa17ae0-374`), WS-12.F5 word list v1.1 (`wf_b2ec8f42-c50`), WS-12.F4 (faster start, with them); WS-13.F6 in review (`wf_476c1473-0ed`). All land on the branch.
+- Bug-finding round `wf_23990543-f52` (read only, on `w3fu`). After it: fixes, then the testing round (full regression, all of `tests/e2e` in strict, a restart of every container).
+- WS-05.17 (restore drill, W4) reviewed clean; hold check later. Still running: WS-04.13, WS-03.12, WS-03.11, WS-03.17, WS-13.17, WS-16.20.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
+## 2026-12-25 (22:40 UTC): WS-03.10 and WS-15.19 with WS-15.21 held and joined into `w4b`; eight lanes running
+- At 22:37 UTC (tracker): 276 of 334 done (W0 65, W1 70, W2 77, W3 64 complete at `f34d8ec`); 30 held in review; 7 in progress; 21 not started. 190 files in `exec-state/pending/`.
+- Last save on GitHub: `d9b1df7` (22:36 UTC); next 23:38 UTC.
+- Held and joined into `w4b`: WS-03.10 (escrow of the encryption keys, W4; its strict drill is open; the owner must name two custodians, X-07) and WS-15.19 with WS-15.21 (therapy session records and request bounds, W5). Follow-up in `ledger/handoffs.md`: seal `skills_practiced` before the launch.
+- Running: WS-04.13, WS-03.12, WS-05.17, WS-13.F6 (in review; lands on the branch), WS-03.11, WS-03.17, WS-13.17, WS-16.20.
+- W4 not started: WS-01.10, WS-01.13, WS-04.14, WS-05.18. Then one more strict live pass of `w4b`, then the W4 landing.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-25 (21:45 UTC): W3 complete (f34d8ec); second route sweep done; WS-13.F6 running
 - At 21:43 UTC (tracker): 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 27 held in review; 6 in progress; 25 not started. 188 files in `exec-state/pending/`.
 - The W3 audit landing is on GitHub as `f34d8ec` (21:34 UTC), identical to the tested tree. Next save 22:36 UTC.

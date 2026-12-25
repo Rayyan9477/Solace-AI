@@ -1,0 +1,82 @@
+diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
+index 4317e9c..ba81af3 100644
+--- a/docker-compose.observability.yml
++++ b/docker-compose.observability.yml
+@@ -29,7 +29,8 @@ services:
+       - alertmanager_data:/alertmanager
+     # the rendered config and the SMTP password never reach a disk
+     tmpfs:
+-      - /run/alertmanager
++      # owned by the uid of the image: a plain tmpfs is root's at the second start, and the config cannot be written
++      - /run/alertmanager:uid=65534,gid=65534,mode=0700
+     networks:
+       - monitoring
+     # `docker compose ps alertmanager` shows a hung process as unhealthy
+diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
+index dd7ccc2..8220314 100644
+--- a/tests/bootstrap/test_mvp_036_alert_rules.py
++++ b/tests/bootstrap/test_mvp_036_alert_rules.py
+@@ -3,7 +3,8 @@
+ fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
+ 
+ Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
+-import math, re, subprocess
++import math, re, subprocess, time, uuid
++from functools import partial
+ from pathlib import Path
+ import pytest, yaml
+ 
+@@ -209,7 +210,7 @@ def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage
+     assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
+     assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
+     assert "alertmanager_data" in frag["volumes"]
+-    assert am["tmpfs"] == ["/run/alertmanager"]
++    assert am["tmpfs"] == ["/run/alertmanager:uid=65534,gid=65534,mode=0700"]
+     assert am["restart"] == "unless-stopped"
+     assert am["environment"]["ALERTMANAGER_SMTP_REQUIRE_TLS"] == "${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}"
+ 
+@@ -244,9 +245,14 @@ VALID_ENV = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_EMAIL_FR
+ RENDER = "/bin/sh /etc/alertmanager-src/render-config.sh"
+ CONFIG = "/run/alertmanager/alertmanager.yml"
+ 
++def _tmpfs():
++    # the image runs as nobody and has no /run, so the config directory is a tmpfs: the one of the fragment
++    frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
++    (tmpfs,) = frag["services"]["alertmanager"]["tmpfs"]
++    return ["--tmpfs", tmpfs]
++
+ def _alertmanager(env, script):
+-    # the image runs as nobody and has no /run, so the config directory is a tmpfs, as in the fragment
+-    args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
++    args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
+     for name, value in env.items():
+         args += ["-e", f"{name}={value}"]
+     return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
+@@ -258,6 +264,27 @@ def test_rendered_alertmanager_config_is_valid():
+     out = _alertmanager(VALID_ENV, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG}")
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_alertmanager_starts_again_after_a_restart_of_its_container():
++    """A plain tmpfs is root's own at the second start: the config could not be written, and no alert was mailed after a
++    crash or a reboot (found by the restore drill of WS-05.17)."""
++    env = [arg for name, value in VALID_ENV.items() for arg in ("-e", f"{name}={value}")]
++    name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
++    docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
++    docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
++            "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "/etc/alertmanager-src/render-config.sh"], check=True)
++    try:
++        for start in ("first", "second", "third"):
++            if start != "first":
++                docker(["docker", "restart", "-t", "5", name], check=True)
++            deadline = time.monotonic() + 30
++            while (ready := docker(["docker", "exec", name, *HEALTHCHECK[1:]])).returncode and time.monotonic() < deadline:
++                time.sleep(0.5)
++            assert ready.returncode == 0, f"{start} start: {docker(['docker', 'logs', '--tail', '5', name]).stderr}"
++    finally:
++        docker(["docker", "rm", "-f", "-v", name])
++
+ @pytest.mark.integration
+ @pytest.mark.realinfra
+ def test_rendered_config_mails_every_alert_and_repeats_crisis_alerts_hourly():

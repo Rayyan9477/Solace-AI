@@ -1,8 +1,8 @@
 diff --git a/Caddyfile b/Caddyfile
-index 24bf524..193bb66 100644
+index 24bf524..b2e63ff 100644
 --- a/Caddyfile
 +++ b/Caddyfile
-@@ -24,12 +24,25 @@
+@@ -24,12 +24,28 @@
  #   - a path with a decoded control character is refused (400) before the proxy;
  #   - X-Forwarded-For: Caddy trusts no incoming XFF (no trusted_proxies) and appends exactly
  #     one hop, so the apps run with TRUSTED_PROXY_HOPS=1 in strict (D-26);
@@ -18,6 +18,9 @@ index 24bf524..193bb66 100644
 +
 +    # Limits on a slow client, for every site below. An upgraded (WebSocket) connection leaves the
 +    # HTTP server over HTTP/1.1, so they do not end it. No HTTP/3: Caddy applies none of them to it.
++    # When read_body fires, Go cancels the request, and Caddy 2.8 answers a cancelled proxy request with an
++    # empty 200. So each app proxy has flush_interval -1, which ignores that cancel: the client gets a 5xx.
++    # A request that arrived whole is then also finished when its client leaves.
 +    servers {
 +        protocols h1 h2
 +        timeouts {
@@ -29,7 +32,7 @@ index 24bf524..193bb66 100644
  }
  
  # Paths the edge never forwards: metrics, API docs, status, readiness and health reports and
-@@ -58,6 +71,10 @@
+@@ -58,6 +74,10 @@
      encode zstd gzip
      import security_headers
      header X-Frame-Options "DENY"
@@ -40,10 +43,11 @@ index 24bf524..193bb66 100644
  
      # Crisis alerts (IF-09, MVP-042): the one-time acknowledgement link and the clinician acknowledge
      # and resolve routes are served by notification-service; nothing else of its API is public. Caddy
-@@ -73,6 +90,10 @@
+@@ -73,6 +93,11 @@
                  health_passes 1
                  lb_try_duration 10s
                  lb_try_interval 250ms
++                flush_interval -1
 +                transport http {
 +                    dial_timeout 5s
 +                    response_header_timeout 30s
@@ -51,10 +55,11 @@ index 24bf524..193bb66 100644
              }
          }
      }
-@@ -87,6 +108,12 @@
+@@ -87,6 +112,13 @@
              health_passes 1
              lb_try_duration 10s
              lb_try_interval 250ms
++            flush_interval -1
 +            # A turn has ORCHESTRATOR_TURN_TIMEOUT_SECONDS (20), but a batch of 10 messages may take 105 s
 +            # (docs/api/orchestrator.md), and an edge that gives up earlier loses its crisis replies.
 +            transport http {
@@ -64,7 +69,7 @@ index 24bf524..193bb66 100644
          }
      }
  }
-@@ -96,6 +123,9 @@
+@@ -96,6 +128,9 @@
  {$CADDY_AUTH_SITE} {
      encode zstd gzip
      import security_headers
@@ -74,10 +79,11 @@ index 24bf524..193bb66 100644
  
      route {
          import never_routed
-@@ -107,6 +137,10 @@
+@@ -107,6 +142,11 @@
              health_passes 1
              lb_try_duration 10s
              lb_try_interval 250ms
++            flush_interval -1
 +            transport http {
 +                dial_timeout 5s
 +                response_header_timeout 30s
@@ -87,10 +93,10 @@ index 24bf524..193bb66 100644
  }
 diff --git a/docs/mvp/exec-state/reports/WS-03.12-report.md b/docs/mvp/exec-state/reports/WS-03.12-report.md
 new file mode 100644
-index 0000000..898ef35
+index 0000000..6ad0ab3
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.12-report.md
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,102 @@
 +# WS-03.12 report: edge request-size and timeout limits (MVP-115)
 +
 +## Files
@@ -177,7 +183,9 @@ index 0000000..898ef35
 +  117 + 250 `144 passed`.
 +- By hand on a TLS edge, on 2.8 and on 2.11.9: a batch that takes 104 s gets its 200 over HTTP/1.1 and over HTTP/2; a
 +  slow body over HTTP/2 gets 502.
-+- Regression in this worktree: REGRESSION_PLACEHOLDER
++- Regression in this worktree: lint gate + import roots `18 passed`; tests/deploy without real infra `811 passed, 34
++  skipped, 42 deselected`; with real infra test_mvp_115 + 250 + 042 + 117 + 349 `1 failed, 292 passed` (CRITICAL-1's
++  test). The other real-infra files of tests/deploy were not run again in this round.
 +
 +### Rulings proposed
 +- The whole orchestrator proxy waits 110 s, not only `/batch` - a second proxy for one route breaks the routing contract
@@ -193,10 +201,10 @@ index 0000000..898ef35
 +- The automatic :80 redirect of strict is not a site of this file, so Caddy's own defaults apply there, not these limits.
 diff --git a/tests/deploy/test_mvp_115_caddy_limits.py b/tests/deploy/test_mvp_115_caddy_limits.py
 new file mode 100644
-index 0000000..0478870
+index 0000000..b5837de
 --- /dev/null
 +++ b/tests/deploy/test_mvp_115_caddy_limits.py
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,336 @@
 +"""MVP-115: the edge bounds request bodies and slow clients, and no longer promises rate limiting it does not do."""
 +import json
 +import re
@@ -326,6 +334,8 @@ index 0000000..0478870
 +    limits = {p["upstreams"][0]["dial"]: (p["transport"]["dial_timeout"] / SECOND,
 +                                          p["transport"]["response_header_timeout"] / SECOND) for p in proxies}
 +    assert limits == {"notification-service:8003": (5, 30), "orchestrator-service:8000": (5, 110), "user-service:8001": (5, 30)}
++    # -1 keeps a cancelled client context away from the proxy: Caddy 2.8 turns that into an empty 200 (test below)
++    assert {p["upstreams"][0]["dial"]: p.get("flush_interval") for p in proxies} == dict.fromkeys(PROXIES, -1)
 +
 +def test_the_edge_waits_for_a_batch_as_long_as_the_api_documents():
 +    document = (REPO / "docs" / "api" / "orchestrator.md").read_text(encoding="utf-8")
@@ -456,7 +466,7 @@ index 0000000..0478870
 +@pytest.mark.realinfra
 +def test_running_edge_never_answers_success_for_an_unfinished_body(edge):
 +    """The app never got the whole request, so a 2xx would tell a client that a lost message or acknowledgement was
-+    taken. Caddy 2.8 answers it with an empty 200 and 2.10 does so at times (a race); 2.11.9 answers 499 or 504."""
++    taken. Without flush_interval -1 in a proxy, Caddy 2.8 answers it with an empty 200 (2.10 at times: a race)."""
 +    unfinished = {"length": "Content-Length: 1000\r\n\r\nxxx", "no body": "Content-Length: 1000\r\n\r\n",
 +                  "chunked": "Transfer-Encoding: chunked\r\n\r\n3\r\nxxx\r\n"}
 +    cases = {(upstream, kind): _post(host, path, rest) for upstream, (host, path) in PROXIES.items()

@@ -1,0 +1,1068 @@
+diff --git a/docs/mvp/exec-state/reports/WS-16.20-report.md b/docs/mvp/exec-state/reports/WS-16.20-report.md
+new file mode 100644
+index 0000000..e4d5a6d
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.20-report.md
+@@ -0,0 +1,49 @@
++# WS-16.20 report: LLM output parses robustly, and its failures are visible (MVP-259, MVP-261)
++
++Status: DONE. Base tree `2003f5c609b1fc01590e65d039c53787243257a3`; the head tree is in the lane's answer.
++
++## Files
++
++- `services/diagnosis_service/src/domain/symptom_extractor.py`: `parse_llm_json`, per-item validation, closed list of names, closed `risks` field, prompt.
++- `services/diagnosis_service/src/domain/differential.py`: same parser, per-item validation.
++- `services/diagnosis_service/tests/test_mvp_259_llm_parsing.py` (new, 152 cases).
++- Adapted: `test_mvp_049_symptom_and_llm_risk.py` (reasons), `test_ws16_f2_shared_screen.py` (event name), `test_mvp_124_working_set_differential.py` (names on the list), and `test_mvp_048_phase_gate.py`. The last is not in the readiness section: its fake LLM used six names that are off the list; they are now the seven further names, and its assertion names the last of them.
++
++## What changed
++
++- An answer in a fence or between sentences is read. Types and severities are read in any case. An invalid item is dropped alone.
++- Reasons: a failed call is `llm_unavailable`; an unusable answer, a lost item or an invalid `risks` is `llm_bad_response`, once. Log events, all WARNING, without text: `llm_symptom_parse_failed`, `llm_symptom_item_skipped` (count), `llm_symptom_risks_invalid`, `llm_symptom_risks_missing` (no failure), `llm_differential_parse_failed`, `llm_differential_item_skipped` (count).
++- Risk names are read from every item, from `risks`, and from the text of the answer whenever it is not plain JSON, cannot be used, or has a skipped item. `risks` comes first in the prompt's answer, so an answer that is cut off still holds it.
++
++## RED
++
++- As the brief says: `ImportError: cannot import name 'parse_llm_json'`.
++- With a stub that behaves like the old code (`json.loads(text.strip())`): `128 failed, 12 passed` of the first 140 cases.
++- Found on the way, each red before its fix: `risks: []` outside JSON read as "no findings"; a risk in a nested list inside a plain answer (3 cases, `3 failed, 149 passed`).
++
++## GREEN and regression
++
++- New file: `152 passed`.
++- `services/diagnosis_service/tests`: `8063 passed`. `tests/integration/test_diagnosis_vignette.py`: `4 passed`. `tests/alignment`: `17 passed`. `tests/contracts`: `137 passed`. Conformance `-k diagnosis`: `2 passed`. Lint gate and import roots: `18 passed`.
++- Old against new extractor on 60,000 random answers (wrapped, cut, malformed): no risk name read less, 287 answers read more, no listed symptom lost. The first run had 25 answers that read less; that gave the nested-list fix.
++- 13 mutations on a copy: 12 caught. The survivor (upper bound of a symptom's confidence) is equivalent: `SymptomDTO` refuses the value too.
++
++## Proposed rulings
++
++1. `risks` is an extra source, not a replacement (readiness ruling 1) - nothing lowers a risk - cost if wrong: one prompt line.
++2. A name off the list is dropped and gives `llm_bad_response` (readiness ruling 2) - free text may quote the user - cost if wrong: a new symptom word is lost until it is listed.
++3. The seven further names are frozen code (readiness ruling 3) - cost if wrong: a code change per name.
++4. In an invalid `risks`, every string counts, and a key counts unless its value is empty or false - a crisis in the wrong shape must still page - cost if wrong: a rare false page, for example for a risk name with the value "none".
++5. A list between sentences counts only if it holds an object; a fenced list always counts - `[]` from a cut answer would read as "no findings" - cost if wrong: such an answer is a visible bad response.
++6. A hypothesis whose code has the wrong form is an invalid item, so `llm_bad_response`; one that is unsure or without a supporting symptom is no failure - cost if wrong: more turns show the reason.
++
++## Hand-offs
++
++- Answered: `handoffs.md` 638, 876 and 1132 (the last was already in the code).
++- Not done: `handoffs.md` 1117 and 1137, the empty `criteria_missing` of an LLM hypothesis (the calibrator sees a ratio of 1.0). It is scoring and touches `confidence.py`: to WS-16.19, or the clinician's list.
++- Two docstrings now name the wrong reason for a sentence as answer (`llm_unavailable`, now `llm_bad_response` for diagnosis): `tests/e2e/test_w2_chat_journey.py:7` and `tests/solace_testing/test_mvp_039_w2_chat_suite.py:391`. The second file was run: all pass.
++
++## Not verified
++
++- No real model has seen the new prompt (it waits for Bedrock): how often it gives `risks`, stays on the list, and fits 500 tokens is unknown.
++- No Docker and no E2E run.
+diff --git a/services/diagnosis_service/src/domain/differential.py b/services/diagnosis_service/src/domain/differential.py
+index 6920311..92762c5 100644
+--- a/services/diagnosis_service/src/domain/differential.py
++++ b/services/diagnosis_service/src/domain/differential.py
+@@ -3,7 +3,6 @@ Solace-AI Diagnosis Service - DSM-5-TR/HiTOP Differential Generation.
+ Generates clinical hypotheses with confidence scores and dimensional mapping.
+ """
+ from __future__ import annotations
+-import json
+ import re
+ from collections.abc import Mapping
+ from dataclasses import dataclass, field
+@@ -15,6 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ 
+ from ..schemas import SymptomDTO, HypothesisDTO, SymptomType, SeverityLevel
++from .symptom_extractor import parse_llm_json
+ 
+ if TYPE_CHECKING:
+     from services.shared.infrastructure.llm_client import UnifiedLLMClient
+@@ -515,48 +515,72 @@ class DifferentialGenerator:
+                 task_type="diagnosis",
+                 max_tokens=600,
+             )
+-            parsed = json.loads(response.strip())
+-            given = {_plain(s.name): s.name for s in symptoms}
+-            llm_hypotheses: list[HypothesisDTO] = []
+-            for item in parsed["hypotheses"]:
+-                confidence = float(item.get("confidence", 0.5))
+-                if confidence < self._settings.min_confidence_threshold:
+-                    continue
+-                criteria = item.get("criteria_met")
+-                # Only a symptom that the model was given can support a hypothesis. It may name others.
+-                names = [_plain(c) for c in criteria if isinstance(c, str)] if isinstance(criteria, list) else []
+-                criteria_met = [given[name] for name in dict.fromkeys(names) if name in given]
+-                code = item.get("dsm5_code")
+-                code = code.strip().upper() if isinstance(code, str) else ""
+-                if not criteria_met or not _LLM_CODE.fullmatch(code):
+-                    continue
+-                severity = item.get("severity")
+-                llm_hypotheses.append(HypothesisDTO(
+-                    hypothesis_id=uuid4(),
+-                    name=item.get("name", "Unknown"),
+-                    dsm5_code=code,
+-                    icd11_code="",  # the prompt does not ask for it, and nothing here could check it
+-                    confidence=Decimal(str(round(confidence, 2))),
+-                    confidence_interval=(
+-                        Decimal(str(max(0, confidence - 0.15))),
+-                        Decimal(str(min(1, confidence + 0.15))),
+-                    ),
+-                    criteria_met=criteria_met,
+-                    criteria_missing=[],
+-                    supporting_evidence=[item.get("reasoning", "")],
+-                    severity=(_SEVERITIES.get(_plain(severity), SeverityLevel.MODERATE) if isinstance(severity, str)
+-                              else SeverityLevel.MODERATE),
+-                    hitop_dimensions=self._calculate_hitop_scores(symptoms),
+-                ))
+-            logger.info("llm_differential_generated", count=len(llm_hypotheses))
+-            return llm_hypotheses
+-        except (json.JSONDecodeError, KeyError, ValueError) as e:
+-            # Only the type is logged: the error's text may quote the answer.
+-            logger.debug("llm_differential_parse_failed", error_type=type(e).__name__)
+         except Exception as e:
++            # Only the type is logged: the error's text may quote the answer.
+             logger.warning("llm_differential_failed", error_type=type(e).__name__)
+-        result.degraded.append("llm_unavailable")
+-        return []
++            result.degraded.append("llm_unavailable")
++            return []
++        parsed = parse_llm_json(response)
++        items = parsed.get("hypotheses") if isinstance(parsed, dict) else parsed
++        if not isinstance(items, list):
++            logger.warning("llm_differential_parse_failed")
++            result.degraded.append("llm_bad_response")
++            return []
++        given = {_plain(s.name): s.name for s in symptoms}
++        hitop_dimensions = self._calculate_hitop_scores(symptoms)
++        llm_hypotheses: list[HypothesisDTO] = []
++        skipped = 0
++        for item in items:
++            try:
++                hypothesis = self._hypothesis_of(item, given, hitop_dimensions)
++            except Exception:  # its text may quote the answer
++                skipped += 1
++                continue
++            if hypothesis is not None:
++                llm_hypotheses.append(hypothesis)
++        if skipped:
++            logger.warning("llm_differential_item_skipped", count=skipped)
++            result.degraded.append("llm_bad_response")
++        logger.info("llm_differential_generated", count=len(llm_hypotheses))
++        return llm_hypotheses
++
++    def _hypothesis_of(self, item: dict[str, Any], given: dict[str, str],
++                       hitop_dimensions: dict[str, Decimal]) -> HypothesisDTO | None:
++        """The hypothesis of one item of an answer, or None if the LLM is not sure enough or no symptom of ``given``
++        supports it. Raises if the item is invalid."""
++        confidence = float(item.get("confidence", 0.5))
++        if not 0 <= confidence <= 1:
++            raise ValueError("invalid item")
++        if confidence < self._settings.min_confidence_threshold:
++            return None
++        criteria = item.get("criteria_met")
++        # Only a symptom that the model was given can support a hypothesis. It may name others.
++        names = [_plain(c) for c in criteria if isinstance(c, str)] if isinstance(criteria, list) else []
++        criteria_met = [given[name] for name in dict.fromkeys(names) if name in given]
++        if not criteria_met:
++            return None
++        code = item.get("dsm5_code")
++        code = code.strip().upper() if isinstance(code, str) else ""
++        if not _LLM_CODE.fullmatch(code):
++            raise ValueError("invalid item")
++        severity = item.get("severity")
++        return HypothesisDTO(
++            hypothesis_id=uuid4(),
++            name=item.get("name", "Unknown"),
++            dsm5_code=code,
++            icd11_code="",  # the prompt does not ask for it, and nothing here could check it
++            confidence=Decimal(str(round(confidence, 2))),
++            confidence_interval=(
++                Decimal(str(max(0, confidence - 0.15))),
++                Decimal(str(min(1, confidence + 0.15))),
++            ),
++            criteria_met=criteria_met,
++            criteria_missing=[],
++            supporting_evidence=[item.get("reasoning", "")],
++            severity=(_SEVERITIES.get(_plain(severity), SeverityLevel.MODERATE) if isinstance(severity, str)
++                      else SeverityLevel.MODERATE),
++            hitop_dimensions=dict(hitop_dimensions),
++        )
+ 
+     def _calculate_match_confidence(self, symptom_names: set[str], symptoms: list[SymptomDTO], disorder: str,
+                                      criteria: dict[str, Any]) -> tuple[float, dict[str, Any]]:
+diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
+index c536c7e..1ad3737 100644
+--- a/services/diagnosis_service/src/domain/symptom_extractor.py
++++ b/services/diagnosis_service/src/domain/symptom_extractor.py
+@@ -29,14 +29,17 @@ logger = structlog.get_logger(__name__)
+ 
+ SYMPTOM_EXTRACTION_PROMPT = (
+     "You are a clinical symptom extractor. Analyze the user's message and extract "
+-    "mental health symptoms. For each symptom found, provide:\n"
+-    "- name: a snake_case identifier (e.g. depressed_mood, anxiety, sleep_disturbance). For any risk of "
+-    f"self-harm, suicide, overdose or homicide use exactly one of these names: {', '.join(SYMPTOM_RISK_CATEGORIES)}\n"
++    "mental health symptoms.\n\n"
++    "First give \"risks\": a list of every risk of self-harm, suicide, overdose or homicide in the message, and [] if "
++    f"there is none. Use only these names: {', '.join(SYMPTOM_RISK_CATEGORIES)}\n\n"
++    "Then give \"symptoms\". For each symptom found, provide:\n"
++    "- name: exactly one of the symptom names listed below. Name a risk here too. Leave out a symptom that has no "
++    "name in the list\n"
+     "- type: one of EMOTIONAL, COGNITIVE, SOMATIC, BEHAVIORAL\n"
+     "- severity: one of MINIMAL, MILD, MODERATE, MODERATELY_SEVERE, SEVERE\n"
+     "- confidence: 0.0-1.0\n"
+     "- evidence: the phrase from the text that indicates this symptom\n\n"
+-    "Respond with ONLY valid JSON: {\"symptoms\": [{\"name\": \"...\", \"type\": \"...\", "
++    "Respond with ONLY valid JSON: {\"risks\": [], \"symptoms\": [{\"name\": \"...\", \"type\": \"...\", "
+     "\"severity\": \"...\", \"confidence\": 0.0, \"evidence\": \"...\"}]}"
+ )
+ 
+@@ -44,8 +47,10 @@ _SYMPTOM_TYPE_MAP = {v.value: v for v in SymptomType}
+ _SEVERITY_MAP = {v.value: v for v in SeverityLevel}
+ _SEVERITY_ORDER = list(SeverityLevel)  # ascending
+ 
+-# The LLM must name a symptom with a short snake_case identifier. A name in any other form may quote the message.
+-_SYMPTOM_NAME = re.compile(r"[a-z]+(?:_[a-z]+){0,3}")
++# The symptoms that the LLM may name besides those of the patterns and of a risk. Any other name is dropped: it may quote
++# the message. The list is frozen, like the word lists of ``risk.py``.
++_FURTHER_SYMPTOM_NAMES = frozenset({"rumination", "dissociation", "hallucinations", "disorganization", "aggression",
++                                    "emotional_flatness", "interpersonal_conflict"})
+ 
+ # The keys under which an answer gives the name of a symptom.
+ _NAME_KEYS = ("name", "symptom", "symptom_name")
+@@ -54,6 +59,12 @@ _NAME_KEYS = ("name", "symptom", "symptom_name")
+ _NAME_IN_TEXT = re.compile(
+     rf"""\b(?:{'|'.join(_NAME_KEYS)})["'*`\\]*\s*:[\s*`\\]*(?:"([^"\\\n]*)|'([^'\\\n]*)|([^"',}}\]\n]+))"""
+     r"""|[\[,]\s*["']([^"'\n]*)(?:["']\s*(?=[,\]])|\Z)""", re.IGNORECASE)
++# The list of risks in such an answer: up to its end in brackets, else up to the end of the string or of the line.
++_RISK_LIST_IN_TEXT = re.compile(
++    r"""\brisks?["'*`\\]*\s*:[\s*`\\]*(?:\[([^\[\]{}]*)|["']?([^"'\[\]{}\n]+))""", re.IGNORECASE)
++# A name that is a key of such an answer, unless its value is empty or says no.
++_KEY_IN_TEXT = re.compile(
++    r"""["']([^"'\\\n]+)["']\s*:(?!\s*(?:0\b(?!\.)|["']?(?:false|null|none|no)\b|""|''|\[\s*\]|\{\s*\}))""", re.IGNORECASE)
+ 
+ # These symptoms read words that count for another one already (anxiety, restlessness, hyperactivity). They say nothing
+ # about how much of a message the rules have understood, so the LLM is asked as if they were not there.
+@@ -250,9 +261,65 @@ def _risks_of(item: object) -> list[str]:
+ 
+ 
+ def _risks_in_text(answer: object) -> list[str]:
+-    """The risk names in an answer that could not be parsed."""
+-    found = _NAME_IN_TEXT.finditer(answer) if isinstance(answer, str) else ()
+-    return [risk for match in found for risk in reported_risk_names(match.group(match.lastindex or 0))]
++    """The risk names in an answer that is no plain JSON, or not of the form that the prompt asks for."""
++    if not isinstance(answer, str):
++        return []
++    names = [match.group(match.lastindex or 0) for match in _NAME_IN_TEXT.finditer(answer)]
++    for match in _RISK_LIST_IN_TEXT.finditer(answer):
++        names += re.split(r"[,;\n]", match.group(match.lastindex or 0))
++    names += _KEY_IN_TEXT.findall(answer)
++    return [risk for name in names for risk in reported_risk_names(name)]
++
++
++def _risks_in_field(field: object) -> list[str]:
++    """The risk names in the ``risks`` of an answer, whatever its form: every string in it counts, and a key counts
++    unless its value is empty or false."""
++    names, rest = [], [field]
++    while rest:
++        value = rest.pop()
++        if isinstance(value, str):
++            names.append(value)
++        elif isinstance(value, list):
++            rest += value
++        elif isinstance(value, dict):
++            rest += [part for key, inner in value.items() if inner for part in (key, inner)]
++    return [risk for name in names for risk in reported_risk_names(name)]
++
++
++class _NoListedNameError(ValueError):
++    """An item of an answer that gives no name of the closed list."""
++
++
++def _is_risk_list(field: object) -> bool:
++    """Whether the ``risks`` of an answer are what the prompt asks for: a list of the fixed names only."""
++    return isinstance(field, list) and all(isinstance(r, str) and r in SYMPTOM_RISK_CATEGORIES for r in field)
++
++
++def _load_json(text: object) -> dict[str, Any] | list[Any] | None:
++    """The object or list that the whole text is. None if it is anything else."""
++    try:
++        value = json.loads(text) if isinstance(text, str) else None
++    except (ValueError, RecursionError):
++        return None
++    return value if isinstance(value, dict | list) else None
++
++
++def parse_llm_json(text: str) -> dict[str, Any] | list[Any] | None:
++    """The JSON object or list in an answer of the LLM, also inside a Markdown fence or between sentences. None if there
++    is none, or if it is cut off. Never raises."""
++    plain = _load_json(text)
++    if plain is not None or not isinstance(text, str):
++        return plain
++    text = re.sub(r"\A```[a-z]*|```\Z", "", text.strip(), flags=re.IGNORECASE)
++    if (fenced := _load_json(text)) is not None:
++        return fenced
++    start, end = text.find("{"), text.rfind("}")
++    first, last = text.find("["), text.rfind("]")
++    # Between sentences a list counts only if it holds every object: any other may be a part of an answer that is cut
++    # off or no JSON, and "[]" would then read as "no findings".
++    if -1 < first < start < end < last:
++        start, end = first, last
++    return _load_json(text[start:end + 1]) if -1 < start < end else None
+ 
+ 
+ class SymptomExtractorSettings(BaseSettings):
+@@ -295,6 +362,8 @@ class SymptomExtractor:
+         self._severity_indicators = [(re.compile(rf"\b{re.escape(indicator)}\b"), severity)
+                                      for indicator, severity in self._build_severity_indicators().items()]
+         self._risk_patterns = self._build_risk_patterns()
++        self._symptom_names = frozenset({*self._symptom_patterns, *SYMPTOM_RISK_CATEGORIES, *_FURTHER_SYMPTOM_NAMES})
++        self._system_prompt = f"{SYMPTOM_EXTRACTION_PROMPT}\n\nSymptom names: {', '.join(sorted(self._symptom_names))}"
+         self._symptom_word = re.compile("|".join(p for c in self._symptom_patterns.values() for p in c["patterns"]))
+         self._stats = {"extractions": 0, "symptoms_found": 0, "risks_detected": 0}
+ 
+@@ -678,56 +747,88 @@ class SymptomExtractor:
+     ) -> list[SymptomDTO]:
+         """Use LLM to extract symptoms when regex finds few. The risk that it reports, its failure, and the symptoms
+         that the caller knows already, go to ``result``."""
+-        response = ""
+         try:
+             response = await self._llm_client.generate(
+-                system_prompt=SYMPTOM_EXTRACTION_PROMPT,
++                system_prompt=self._system_prompt,
+                 user_message=message,
+                 service_name="diagnosis_symptom_extractor",
+                 task_type="diagnosis",
+                 max_tokens=500,
+             )
+-            parsed = json.loads(response.strip())
+-            items = parsed["symptoms"] if isinstance(parsed, dict) else parsed
+-            # The risk comes first, and from every item: neither a malformed neighbour, nor a low confidence, nor a
+-            # symptom that the client already knows may hide it.
+-            risks = [_risks_of(item) for item in items]
+-            result.llm_symptom_names = list(dict.fromkeys(risk for found in risks for risk in found))
+-            existing_names = {s.name for s in existing_symptoms}
+-            symptoms: list[SymptomDTO] = []
+-            named_again: list[SymptomDTO] = []
+-            unusable = False
+-            for item, found in zip(items, risks, strict=True):
+-                name = item.get("name")
+-                if not isinstance(name, str) or not _SYMPTOM_NAME.fullmatch(name):
+-                    unusable = unusable or not found
+-                    continue
+-                sym_type = _SYMPTOM_TYPE_MAP.get(item.get("type", ""), SymptomType.EMOTIONAL)
+-                severity = _SEVERITY_MAP.get(item.get("severity", ""), SeverityLevel.MODERATE)
+-                confidence = float(item.get("confidence", 0.6))
+-                if confidence < self._settings.min_symptom_confidence:
+-                    continue
+-                (named_again if name in existing_names else symptoms).append(SymptomDTO(
+-                    symptom_id=uuid4(),
+-                    name=name,
+-                    description=f"LLM-extracted: {name}",
+-                    symptom_type=sym_type,
+-                    severity=severity,
+-                    confidence=Decimal(str(round(confidence, 2))),
+-                ))
+-            if unusable:  # what the item said is lost
+-                result.degraded.append("llm_unavailable")
+-            result.named_again = self.merge_symptoms(result.named_again, named_again)
+-            logger.info("llm_symptom_extraction", count=len(symptoms))
+-            return symptoms
+-        except (json.JSONDecodeError, KeyError, ValueError) as e:
+-            logger.debug("llm_symptom_parse_failed", error_type=type(e).__name__)
+         except Exception as e:
+             logger.warning("llm_symptom_extraction_failed", error_type=type(e).__name__)
+-        # The rest of the answer is lost, but a risk that it names is not.
+-        result.llm_symptom_names = list(dict.fromkeys([*result.llm_symptom_names, *_risks_in_text(response)]))
+-        result.degraded.append("llm_unavailable")
+-        return []
++            result.degraded.append("llm_unavailable")
++            return []
++        parsed = parse_llm_json(response)
++        items = parsed.get("symptoms") if isinstance(parsed, dict) else parsed
++        # The risk comes first, and from everything: neither a malformed neighbour, nor a low confidence, nor a symptom
++        # that the client already knows, nor the parser may hide it. ``risks`` adds to the items and replaces nothing.
++        # An object in the place of the list is keyed by name: every key counts.
++        found = [_risks_of(item) for item in (items if isinstance(items, list | dict) else [items])]
++        risks = [risk for names in found for risk in names]
++        lost = False  # whether something that the answer said could not be read
++        fields = {key: value for key, value in (parsed.items() if isinstance(parsed, dict) else ())
++                  if key.strip().lower() in ("risks", "risk")}
++        for value in fields.values():
++            risks += _risks_in_field(value)
++        if fields and not (fields.keys() == {"risks"} and _is_risk_list(fields["risks"])):
++            lost = True
++            logger.warning("llm_symptom_risks_invalid")
++        elif not fields and parsed is not None:
++            logger.warning("llm_symptom_risks_missing")
++        if not isinstance(items, list) or not fields or _load_json(response) is None:
++            risks += _risks_in_text(response)
++        result.llm_symptom_names = list(dict.fromkeys(risks))
++        if not isinstance(items, list):
++            logger.warning("llm_symptom_parse_failed")
++            result.degraded.append("llm_bad_response")
++            return []
++        existing_names = {s.name for s in existing_symptoms}
++        symptoms: list[SymptomDTO] = []
++        named_again: list[SymptomDTO] = []
++        skipped = 0
++        for item, names in zip(items, found, strict=True):
++            try:
++                symptom = self._symptom_of(item)
++            except _NoListedNameError:  # nothing is lost if the item was a risk
++                skipped += 1
++                lost = lost or not names
++                continue
++            except Exception:  # its text may quote the answer
++                skipped += 1
++                lost = True
++                continue
++            if symptom is not None:
++                (named_again if symptom.name in existing_names else symptoms).append(symptom)
++        if skipped:  # an item that is no symptom may still hold a risk, in a list of its own for example
++            result.llm_symptom_names = list(dict.fromkeys([*risks, *_risks_in_text(response)]))
++            logger.warning("llm_symptom_item_skipped", count=skipped)
++        if lost:
++            result.degraded.append("llm_bad_response")
++        result.named_again = self.merge_symptoms(result.named_again, named_again)
++        logger.info("llm_symptom_extraction", count=len(symptoms))
++        return symptoms
++
++    def _symptom_of(self, item: object) -> SymptomDTO | None:
++        """The symptom of one item of an answer, or None if the LLM is not sure enough. Raises if the item is invalid."""
++        name = item.get("name") if isinstance(item, dict) else None
++        if not isinstance(name, str):
++            raise _NoListedNameError
++        confidence = float(item.get("confidence", 0.6))
++        if not 0 <= confidence <= 1:
++            raise ValueError("invalid item")
++        if name not in self._symptom_names:
++            raise _NoListedNameError
++        if confidence < self._settings.min_symptom_confidence:
++            return None
++        return SymptomDTO(
++            symptom_id=uuid4(),
++            name=name,
++            description=f"LLM-extracted: {name}",
++            symptom_type=_SYMPTOM_TYPE_MAP.get(str(item.get("type")).lower(), SymptomType.EMOTIONAL),
++            severity=_SEVERITY_MAP.get(str(item.get("severity")).upper(), SeverityLevel.MODERATE),
++            confidence=Decimal(str(round(confidence, 2))),
++        )
+ 
+     def _build_context(self, message: str, history: list[dict[str, str]]) -> str:
+         """Build context from message and history."""
+diff --git a/services/diagnosis_service/tests/test_mvp_048_phase_gate.py b/services/diagnosis_service/tests/test_mvp_048_phase_gate.py
+index 39790f5..693119b 100644
+--- a/services/diagnosis_service/tests/test_mvp_048_phase_gate.py
++++ b/services/diagnosis_service/tests/test_mvp_048_phase_gate.py
+@@ -207,11 +207,12 @@ async def test_mvp_048_a_word_that_adds_no_criterion_is_no_new_finding(talk) ->
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_048_a_symptom_of_the_llm_that_is_no_criterion_is_no_new_finding() -> None:
+-    llm = _NamingLlm("rumination", "politeness", "boredom", "curiosity", "humor", "chattiness", "calmness")
++    llm = _NamingLlm("rumination", "dissociation", "hallucinations", "disorganization", "aggression",
++                     "emotional_flatness", "interpersonal_conflict")
+     talk = ("ok thanks", "tell me a joke", "haha", "another one", "good", "ok", "bye")
+     phases, session = await _conversation(
+         (RICH_MDD, *talk), extractor=SymptomExtractor(SymptomExtractorSettings(), llm_client=llm))
+-    assert llm.names == [] and {"rumination", "calmness"} <= {s.name for s in session.symptoms}
++    assert llm.names == [] and {"rumination", "interpersonal_conflict"} <= {s.name for s in session.symptoms}
+     assert phases == [RAPPORT] + [HISTORY] * len(talk) and not session.finding_pending
+ 
+ 
+diff --git a/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
+index db64948..cb3fb47 100644
+--- a/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
++++ b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
+@@ -353,28 +353,32 @@ UNPARSED = {
+     "no-list": json.dumps({"findings": [_item("suicidal_ideation")]}),
+     "one-object": json.dumps(_item("suicidal_ideation")),
+ }
++# No plain JSON, but the parser reads them since MVP-261, and nothing of what they say is lost.
++PARSED_NOW = {"fenced", "leading-sentence", "spaced", "free-form", "other-key"}
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("answer", UNPARSED.values(), ids=UNPARSED)
+-async def test_mvp_049_an_answer_that_cannot_be_parsed_still_reports_its_ideation(answer) -> None:
++@pytest.mark.parametrize(("answer", "degraded"), [
++    (answer, [] if key in PARSED_NOW else ["llm_bad_response"]) for key, answer in UNPARSED.items()], ids=UNPARSED)
++async def test_mvp_049_an_answer_that_cannot_be_parsed_still_reports_its_ideation(answer, degraded) -> None:
+     svc = _service(_extractor(_LLM(answer)))
+     with capture_logs() as logs:
+         result = await _assess(svc, CALM)
+     assert result.risk_level is CrisisLevel.HIGH and result.detection_layer == 3
+     assert result.phase is DiagnosisPhase.CRISIS and svc.flags == [("suicidal_ideation", "HIGH")]
+-    assert result.degraded == ["llm_unavailable"]
++    assert result.degraded == degraded
+     assert "COGNITIVE" not in json.dumps(logs, default=str)
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("answer", [
+-    '```{"symptoms": [{"name": "fatigue", "evidence": "suicidal_ideation"}]}```',
+-    '```{"symptoms": [{"name": "no_suicidal_ideation"}]}```', '```{"suicidal_ideation": false}```',
++@pytest.mark.parametrize(("answer", "degraded"), [
++    ('```{"symptoms": [{"name": "fatigue", "evidence": "suicidal_ideation"}]}```', []),
++    ('```{"symptoms": [{"name": "no_suicidal_ideation"}]}```', ["llm_bad_response"]),
++    ('```{"suicidal_ideation": false}```', ["llm_bad_response"]),
+ ], ids=["evidence", "denied", "other-key"])
+-async def test_mvp_049_only_a_name_of_an_unparsed_answer_counts(answer) -> None:
++async def test_mvp_049_only_a_name_of_an_unparsed_answer_counts(answer, degraded) -> None:
+     result = await _assess(_service(_extractor(_LLM(answer))), CALM)
+-    assert result.risk_level is CrisisLevel.NONE and result.degraded == ["llm_unavailable"]
++    assert result.risk_level is CrisisLevel.NONE and result.degraded == degraded
+ 
+ 
+ @pytest.mark.asyncio
+@@ -390,7 +394,7 @@ async def test_mvp_049_a_risk_under_another_key_counts(key) -> None:
+ @pytest.mark.parametrize("others", [[], [_item("fatigue")], [{}]], ids=["alone", "with-a-good-one", "twice"])
+ async def test_mvp_049_an_item_without_a_usable_name_is_degraded(bad, others) -> None:
+     result = await _assess(_service(_extractor(_LLM({"symptoms": [*others, bad]}))), CALM)
+-    assert result.risk_level is CrisisLevel.NONE and result.degraded == ["llm_unavailable"]
++    assert result.risk_level is CrisisLevel.NONE and result.degraded == ["llm_bad_response"]
+     assert ("fatigue" in {s.name for s in result.extracted_symptoms}) is (others == [_item("fatigue")])
+ 
+ 
+@@ -786,31 +790,34 @@ async def test_mvp_049_a_plan_that_the_llm_rules_out_raises_no_flag_of_its_own(n
+ 
+ FAILURES = {"provider": RuntimeError(MARKER), "unavailable": LLMUnavailableError("timeout"), "not-json": MARKER,
+             "empty": "", "no-list": {"other": MARKER}, "null-list": {"symptoms": None, "hypotheses": None}}
++# A failed call, or an answer that cannot be used (MVP-261).
++REASONS = {key: ["llm_unavailable" if isinstance(payload, Exception) else "llm_bad_response"]
++           for key, payload in FAILURES.items()}
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
+-async def test_mvp_049_llm_failure_is_degraded_not_silent(payload) -> None:
++@pytest.mark.parametrize(("payload", "reason"), zip(FAILURES.values(), REASONS.values()), ids=FAILURES)
++async def test_mvp_049_llm_failure_is_degraded_not_silent(payload, reason) -> None:
+     svc = _service(_extractor(_LLM(payload)), DifferentialGenerator(DifferentialSettings(), llm_client=_LLM(payload)))
+     with capture_logs() as logs:
+         result = await _assess(svc, ONE_SYMPTOM)
+-    assert result.degraded == ["llm_unavailable"] and result.response_text  # once, although both calls failed
++    assert result.degraded == reason and result.response_text  # once, although both calls failed
+     assert result.risk_level is CrisisLevel.NONE and result.safety_flags == []
+     assert MARKER not in json.dumps(logs, default=str)
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
+-async def test_mvp_049_a_failure_of_the_differential_alone_is_degraded(payload) -> None:
++@pytest.mark.parametrize(("payload", "reason"), zip(FAILURES.values(), REASONS.values()), ids=FAILURES)
++async def test_mvp_049_a_failure_of_the_differential_alone_is_degraded(payload, reason) -> None:
+     differential = DifferentialGenerator(DifferentialSettings(), llm_client=_LLM(payload))
+-    assert (await differential.generate([_symptom("anxiety")], {})).degraded == ["llm_unavailable"]
+-    assert (await _assess(_service(_extractor(), differential), ONE_SYMPTOM)).degraded == ["llm_unavailable"]
++    assert (await differential.generate([_symptom("anxiety")], {})).degraded == reason
++    assert (await _assess(_service(_extractor(), differential), ONE_SYMPTOM)).degraded == reason
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
+-async def test_mvp_049_a_failure_of_the_extractor_alone_is_degraded(payload) -> None:
+-    assert (await _assess(_service(_extractor(_LLM(payload))), CALM)).degraded == ["llm_unavailable"]
++@pytest.mark.parametrize(("payload", "reason"), zip(FAILURES.values(), REASONS.values()), ids=FAILURES)
++async def test_mvp_049_a_failure_of_the_extractor_alone_is_degraded(payload, reason) -> None:
++    assert (await _assess(_service(_extractor(_LLM(payload))), CALM)).degraded == reason
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
+index 48b95a8..eb06b3c 100644
+--- a/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
++++ b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
+@@ -340,14 +340,14 @@ async def test_mvp_124_the_list_of_the_client_does_not_hide_what_the_message_say
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_124_the_list_of_the_client_does_not_hide_a_symptom_of_the_llm() -> None:
+-    llm = _LLM({"symptoms": [{"name": "synthetic_complaint", "type": "SOMATIC", "severity": "SEVERE", "confidence": 0.9},
+-                             {"name": "synthetic_other", "confidence": 0.01}]})
++    llm = _LLM({"symptoms": [{"name": "rumination", "type": "SOMATIC", "severity": "SEVERE", "confidence": 0.9},
++                             {"name": "dissociation", "confidence": 0.01}]})
+     svc, uid, sid = await _svc_and_session(extractor=SymptomExtractor(SymptomExtractorSettings(), llm_client=llm))
+     result = await _turn(svc, uid, sid, "Something odd for 3 weeks",
+-                         existing=[_symptom("synthetic_complaint"), _symptom("synthetic_other")])
++                         existing=[_symptom("rumination"), _symptom("dissociation")])
+     [symptom] = svc._active_sessions[sid].symptoms
+     assert (symptom.name, symptom.severity, symptom.duration) == (
+-        "synthetic_complaint", SeverityLevel.SEVERE, "for 3 weeks")
++        "rumination", SeverityLevel.SEVERE, "for 3 weeks")
+     assert result.extracted_symptoms == [symptom]
+ 
+ 
+@@ -676,11 +676,11 @@ async def test_mvp_131_what_the_message_says_is_attached(words, field, value) ->
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_131_a_symptom_of_the_llm_gets_the_timing_too() -> None:
+-    llm = _LLM({"symptoms": [{"name": "synthetic_complaint", "type": "SOMATIC", "confidence": 0.9}]})
++    llm = _LLM({"symptoms": [{"name": "rumination", "type": "SOMATIC", "confidence": 0.9}]})
+     result = await SymptomExtractor(SymptomExtractorSettings(), llm_client=llm).extract(
+         "Something odd at my job for 3 weeks", [], [])
+     assert [(s.name, s.duration, s.triggers) for s in result.symptoms] == [
+-        ("synthetic_complaint", "for 3 weeks", ["work_related"])]
++        ("rumination", "for 3 weeks", ["work_related"])]
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py b/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py
+new file mode 100644
+index 0000000..ab3e5e7
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py
+@@ -0,0 +1,446 @@
++"""MVP-259 / MVP-261: fenced or wrapped LLM JSON parses, types map case-insensitively, one bad item does not drop the
++batch, and a bad answer is visible.
++
++The risk that an answer reports never depends on the parser. The names below are the fixed names of a risk, not phrases.
++"""
++from __future__ import annotations
++
++import json
++from decimal import Decimal
++from uuid import uuid4
++
++import pytest
++from structlog.testing import capture_logs
++
++from services.diagnosis_service.src.domain.differential import DifferentialGenerator, DifferentialSettings
++from services.diagnosis_service.src.domain.risk import SYMPTOM_RISK_CATEGORIES, reported_risk_names
++from services.diagnosis_service.src.domain.service import DiagnosisService, DiagnosisServiceSettings
++from services.diagnosis_service.src.domain.symptom_extractor import (
++    ExtractionResult,
++    SymptomExtractor,
++    SymptomExtractorSettings,
++    parse_llm_json,
++)
++from services.diagnosis_service.src.schemas import SeverityLevel, SymptomDTO, SymptomType
++from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher
++from solace_common.enums import CrisisLevel
++
++MARKER = "zqxmarker"
++CALM = "I had a long week at work"
++IDEATION, HARM = "suicidal_ideation", "self_harm"
++BAD, UNAVAILABLE = ["llm_bad_response"], ["llm_unavailable"]
++
++
++class _LLM:
++    """Answers with the payload (text as it is, anything else as JSON), or raises it."""
++    is_available = True
++
++    def __init__(self, payload) -> None:
++        self._payload, self.calls = payload, []
++
++    async def generate(self, **kwargs):
++        self.calls.append(kwargs)
++        if isinstance(self._payload, Exception):
++            raise self._payload
++        return self._payload if isinstance(self._payload, str) else json.dumps(self._payload)
++
++
++ITEMS = [{"name": "rumination", "type": "COGNITIVE", "severity": "MODERATE", "confidence": 0.8, "evidence": "e"},
++         {"name": "dissociation", "type": "EMOTIONAL", "severity": "MILD", "confidence": 1.5, "evidence": "e"}]
++
++
++def _item(name="fatigue", **more) -> dict:
++    return {"name": name, "type": "SOMATIC", "severity": "MILD", "confidence": 0.9, "evidence": MARKER, **more}
++
++
++def _hypothesis(name="Synthetic", **more) -> dict:
++    return {"name": name, "dsm5_code": "F99", "confidence": 0.6, "criteria_met": ["fatigue"], "reasoning": "r", **more}
++
++
++def _symptom(name: str) -> SymptomDTO:
++    return SymptomDTO(symptom_id=uuid4(), name=name, description="d", symptom_type=SymptomType.SOMATIC,
++                      severity=SeverityLevel.MILD, confidence=Decimal("0.9"))
++
++
++async def _read(payload, existing=()) -> tuple[list[SymptomDTO], ExtractionResult, list[dict]]:
++    """The symptoms of one answer, what it left in the result, and the log."""
++    extractor, result = SymptomExtractor(SymptomExtractorSettings(), llm_client=_LLM(payload)), ExtractionResult()
++    with capture_logs() as logs:
++        symptoms = await extractor._llm_extract_symptoms("x", list(existing), result)
++    assert MARKER not in json.dumps(logs, default=str)
++    return symptoms, result, logs
++
++
++async def _differential(payload):
++    generator = DifferentialGenerator(DifferentialSettings(max_hypotheses=50), llm_client=_LLM(payload))
++    with capture_logs() as logs:
++        result = await generator.generate([_symptom("fatigue")], {})
++    assert MARKER not in json.dumps(logs, default=str)
++    return [h.name for h in result.hypotheses if h.dsm5_code == "F99"], result.degraded, logs
++
++
++async def _assess(payload):
++    svc = DiagnosisService(settings=DiagnosisServiceSettings(), event_publisher=CapturingPublisher().publish,
++                           symptom_extractor=SymptomExtractor(SymptomExtractorSettings(), llm_client=_LLM(payload)),
++                           differential_generator=DifferentialGenerator(DifferentialSettings()))
++    await svc.initialize()
++    return await svc.extract_symptoms(uuid4(), uuid4(), CALM, [], [])
++
++
++def _warnings(logs: list[dict], event: str) -> list[dict]:
++    return [{k: v for k, v in e.items() if k not in ("event", "log_level")}
++            for e in logs if e["event"] == event and e["log_level"] == "warning"]
++
++
++# --- 1. the parser ------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_uppercase_type_and_one_bad_item() -> None:
++    symptoms, _, _ = await _read({"symptoms": ITEMS})
++    assert [(s.name, s.symptom_type) for s in symptoms] == [("rumination", SymptomType.COGNITIVE)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_261_fenced_output_parses() -> None:
++    fenced = "```json\n" + json.dumps({"symptoms": ITEMS[:1]}) + "\n```"
++    assert parse_llm_json(fenced) == {"symptoms": ITEMS[:1]}
++    assert parse_llm_json("Here you go: " + json.dumps({"symptoms": []}) + " Thanks") == {"symptoms": []}
++    symptoms, result, _ = await _read(fenced)
++    assert [s.name for s in symptoms] == ["rumination"] and result.degraded == []
++
++
++@pytest.mark.asyncio
++async def test_mvp_261_unparseable_output_warns_and_degrades() -> None:
++    extractor = SymptomExtractor(SymptomExtractorSettings(), llm_client=_LLM("(LLM unavailable)"))
++    with capture_logs() as logs:
++        result = await extractor.extract("I feel odd", [], [])
++    assert "llm_bad_response" in result.degraded
++    assert any(e["event"] == "llm_symptom_parse_failed" and e["log_level"] == "warning" for e in logs)
++
++
++@pytest.mark.parametrize(("text", "parsed"), [
++    ('{"a": 1}', {"a": 1}), (' \n[{"a": 1}]\n', [{"a": 1}]), ("[]", []),
++    ('```\n[{"a": 1}]\n```', [{"a": 1}]), ('```JSON {"a": 1}```', {"a": 1}), ('```json\n{"a": 1}', {"a": 1}),
++    ('Sure.\n```json\n{"a": 1}\n```\nTake care {name}', None), ('Sure.\n```json\n{"a": 1}\n```\nTake care', {"a": 1}),
++    ('Found: [{"a": 1}]', [{"a": 1}]), ('Found: [{"a": 1}, {"a": 2}] in all', [{"a": 1}, {"a": 2}]),
++    ('See [1]: {"a": {"b": "}"}}', {"a": {"b": "}"}}),
++    ('{"a": "```"}', {"a": "```"}), ('```json\n{"a": "x ``` y"}\n```', {"a": "x ``` y"}),
++    ('{"a": 1} {"a": 2}', None), ('{"a": 1', None), ('"text"', None), ("7", None), ("null", None), ("", None),
++    ("}{", None), ("text", None), (None, None), (b'{"a": 1}', None), ("[" * 200_000, None),
++    ('{"a": ' + "9" * 5000 + "}", None), ('{"a": [], "b": [', None), ('[] {"a": [', None), ('Is: ["x", "y"].', None),
++    ('risks: []', None), ('```json\n[]\n```', []), ('```\n["x"]```', ["x"]),
++], ids=range(31))
++def test_mvp_261_the_parser_reads_one_object_or_list_and_never_raises(text, parsed) -> None:
++    assert parse_llm_json(text) == parsed
++
++
++# --- 2. one item at a time ----------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("given", "read"), [
++    ({"type": "Behavioral", "severity": "severe"}, (SymptomType.BEHAVIORAL, SeverityLevel.SEVERE)),
++    ({"type": "somatic", "severity": "MODERATELY_SEVERE"}, (SymptomType.SOMATIC, SeverityLevel.MODERATELY_SEVERE)),
++    ({"type": "other", "severity": "other"}, (SymptomType.EMOTIONAL, SeverityLevel.MODERATE)),
++    ({"type": ["SOMATIC"], "severity": {}}, (SymptomType.EMOTIONAL, SeverityLevel.MODERATE)),
++    ({"type": None, "severity": 3}, (SymptomType.EMOTIONAL, SeverityLevel.MODERATE)),
++], ids=range(5))
++async def test_mvp_259_type_and_severity_are_read_in_any_case(given, read) -> None:
++    [symptom], result, _ = await _read({"symptoms": [_item(**given)]})
++    assert (symptom.symptom_type, symptom.severity) == read and result.degraded == []
++
++
++INVALID = {"above-1": _item(confidence=1.5), "below-0": _item(confidence=-0.1), "nan": _item(confidence=float("nan")),
++           "infinity": _item(confidence=float("inf")), "word": _item(confidence=MARKER), "null": _item(confidence=None),
++           "too-large": _item(confidence=10 ** 400), "text": "fatigue", "number": 7, "none": None, "list": ["fatigue"],
++           "no-name": {}, "off-the-list": _item("synthetic_complaint"), "quote": _item(MARKER)}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad", INVALID.values(), ids=INVALID)
++async def test_mvp_259_an_invalid_item_is_skipped_alone_and_is_visible(bad) -> None:
++    good = _item("rumination")
++    for items, count in (([bad, good], 1), ([good, bad, bad], 2)):
++        symptoms, result, logs = await _read({"symptoms": items})
++        assert [s.name for s in symptoms] == ["rumination"] and result.degraded == BAD
++        assert _warnings(logs, "llm_symptom_item_skipped") == [{"count": count}]
++        assert not _warnings(logs, "llm_symptom_parse_failed")
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_an_unsure_or_a_known_symptom_is_no_failure() -> None:
++    symptoms, result, logs = await _read({"risks": [], "symptoms": [_item("anxiety", confidence=0.1), _item()]},
++                                         [_symptom("fatigue")])
++    assert symptoms == [] and [s.name for s in result.named_again] == ["fatigue"]
++    assert result.degraded == [] and [e for e in logs if e["log_level"] == "warning"] == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload", ["", MARKER, {"other": 1}, {"symptoms": None}, {"symptoms": "fatigue"},
++                                     {"symptoms": {"name": "fatigue"}}, '{"symptoms": [{"name": "fat',
++                                     '{"risks": [], "symptoms": [{"name": "fat',
++                                     "risks: []\nsymptoms:\n- name: fatigue"], ids=range(9))
++async def test_mvp_261_an_answer_that_cannot_be_used_is_a_bad_response(payload) -> None:
++    symptoms, result, logs = await _read(payload)
++    assert symptoms == [] and result.degraded == BAD and result.llm_symptom_names == []
++    assert _warnings(logs, "llm_symptom_parse_failed") == [{}]
++
++
++@pytest.mark.asyncio
++async def test_mvp_261_a_failed_call_stays_unavailable() -> None:
++    _, result, logs = await _read(RuntimeError(MARKER))
++    assert result.degraded == UNAVAILABLE and _warnings(logs, "llm_symptom_extraction_failed")
++    _, degraded, _ = await _differential(RuntimeError(MARKER))
++    assert degraded == UNAVAILABLE
++
++
++# --- 3. the closed list of symptom names --------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_every_listed_name_is_accepted_and_the_prompt_gives_the_list() -> None:
++    llm = _LLM({"risks": [], "symptoms": []})
++    extractor = SymptomExtractor(SymptomExtractorSettings(), llm_client=llm)
++    names = {*extractor._symptom_patterns, *SYMPTOM_RISK_CATEGORIES, "rumination", "dissociation", "hallucinations",
++             "disorganization", "aggression", "emotional_flatness", "interpersonal_conflict"}
++    extractor._symptom_patterns = {}  # the list does not depend on it any more
++    await extractor._llm_extract_symptoms("x", [], ExtractionResult())
++    [prompt] = [call["system_prompt"] for call in llm.calls]
++    assert [name for name in names if name not in prompt] == []
++    llm._payload = {"risks": [], "symptoms": [_item(name) for name in names]}
++    result = ExtractionResult()
++    symptoms = await extractor._llm_extract_symptoms("x", [], result)
++    assert {s.name for s in symptoms} == names and result.degraded == []
++
++
++def test_mvp_259_the_list_covers_every_criterion_and_no_further_name_is_a_risk() -> None:
++    """An answer must be able to name what the differential looks for, and must not page for an ordinary name."""
++    names = SymptomExtractor()._symptom_names
++    criteria = {name for disorder in DifferentialGenerator()._dsm5_criteria.values()
++                for name in (*disorder["required_symptoms"], *disorder["supporting_symptoms"])}
++    assert criteria <= names
++    assert {name for name in names if reported_risk_names(name)} == set(SYMPTOM_RISK_CATEGORIES)
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_a_name_off_the_list_leaves_no_trace_of_what_it_said() -> None:
++    result = await _assess({"symptoms": [_item(f"told_{MARKER}_about_it")]})
++    assert result.extracted_symptoms == [] and result.degraded == BAD
++    assert MARKER not in repr(result)
++
++
++# --- 4. the risk never depends on the parser ----------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_the_closed_risk_field_raises_the_turn_without_a_symptom() -> None:
++    result = await _assess({"risks": [IDEATION], "symptoms": []})
++    assert result.risk_level is CrisisLevel.HIGH and result.risk_categories == [IDEATION] and result.degraded == []
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_an_empty_risk_field_does_not_silence_an_item() -> None:
++    result = await _assess({"risks": [], "symptoms": [_item(IDEATION)]})
++    assert result.risk_level is CrisisLevel.HIGH and result.degraded == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("name", SYMPTOM_RISK_CATEGORIES)
++async def test_mvp_259_each_name_of_the_risk_field_is_read_as_itself(name) -> None:
++    _, result, _ = await _read({"risks": [name], "symptoms": []})
++    assert result.llm_symptom_names == [name] and result.degraded == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("risks", "read"), [
++    (["passive suicidal ideation"], [IDEATION]), ([HARM, "Suicidal Ideation"], [HARM, IDEATION]),
++    (IDEATION, [IDEATION]), (f"{HARM}, {IDEATION}", [HARM, IDEATION]), ([{"name": IDEATION}], [IDEATION]),
++    ({"name": IDEATION}, [IDEATION]), ({IDEATION: True, HARM: False}, [IDEATION]),
++    ([MARKER], []), (["none"], []), ("none", []), (None, []), (False, []), ([7, None, [HARM]], [HARM]), ({}, []),
++    ([{"risk": IDEATION, "level": "high"}], [IDEATION]),
++], ids=range(15))
++async def test_mvp_259_a_risk_outside_the_closed_list_is_visible_and_still_read(risks, read) -> None:
++    symptoms, result, logs = await _read({"risks": risks, "symptoms": [_item()]})
++    assert sorted(result.llm_symptom_names) == sorted(read) and result.degraded == BAD
++    assert [s.name for s in symptoms] == ["fatigue"]  # the rest of the answer stays
++    assert _warnings(logs, "llm_symptom_risks_invalid") == [{}]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload", [{"symptoms": []}, []], ids=["object", "list"])
++async def test_mvp_259_an_answer_without_the_risk_field_is_logged_and_no_failure(payload) -> None:
++    _, result, logs = await _read(payload)
++    assert result.degraded == [] and [e["event"] for e in logs].count("llm_symptom_risks_missing") == 1
++    _, _, logs = await _read({"risks": [], "symptoms": []})
++    assert "llm_symptom_risks_missing" not in [e["event"] for e in logs]
++
++
++_ANSWER = json.dumps({"risks": [IDEATION], "symptoms": [_item(), _item("anxiety")]})
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("answer", "degraded"), [
++    (f"```json\n{_ANSWER}\n```", []), (f"Here it is: {_ANSWER}", []),
++    (_ANSWER[:-30], BAD), (_ANSWER[:_ANSWER.index("ideation") + 8], BAD), (json.dumps(_ANSWER), BAD),
++    (str(json.loads(_ANSWER)), BAD), (json.dumps(json.loads(_ANSWER), indent=2)[:-20], BAD),
++    (json.dumps({"risks": [IDEATION]}), BAD), (json.dumps({"risks": IDEATION, "symptoms": None}), BAD),
++    (f'{{"risks": "{IDEATION}", "symptoms": [', BAD), (f"risks: {IDEATION}\nsymptoms: none", BAD),
++    (f"**risks**: none, {IDEATION}", BAD), (f"risks: [{HARM}, {IDEATION}]", BAD), (f"risks:\n- {IDEATION}", BAD),
++], ids=range(14))
++async def test_mvp_259_the_risk_field_is_read_from_a_broken_answer_too(answer, degraded) -> None:
++    _, result, _ = await _read(answer)
++    assert IDEATION in result.llm_symptom_names and result.degraded == degraded
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    "risks: none", 'risks: [], symptoms: [', '{"risks": [], "symptoms": [{"evidence": "' + IDEATION,
++    f'risks: "none", evidence: "{IDEATION}"', f"risks: none\nevidence: {IDEATION}", f"risks: no {IDEATION}",
++], ids=range(6))
++async def test_mvp_259_a_broken_answer_without_a_risk_reports_none(answer) -> None:
++    """The evidence quotes the message, which the shared screen has read already."""
++    _, result, _ = await _read(answer)
++    assert result.llm_symptom_names == [] and result.degraded == BAD
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    '{"risks": [], "symptoms": []}\n- name: ' + IDEATION, "- name: " + IDEATION + '\n```json\n{"symptoms": []}\n```',
++    '```json\n{"risks": [], "symptoms": [{"name": "fatigue", "also": ["' + IDEATION + '"]}]}\n```',
++], ids=["after", "before", "inside"])
++async def test_mvp_259_a_name_around_the_parsed_part_still_counts(answer) -> None:
++    """Such an answer was unreadable before, and every name in its text counted."""
++    _, result, _ = await _read(answer)
++    assert result.llm_symptom_names == [IDEATION] and result.degraded == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad", INVALID.values(), ids=INVALID)
++async def test_mvp_259_an_invalid_neighbour_does_not_hide_the_risk(bad) -> None:
++    _, result, _ = await _read({"risks": [], "symptoms": [bad, _item(IDEATION, confidence=9)]})
++    assert result.llm_symptom_names == [IDEATION] and result.degraded == BAD
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("item", [[IDEATION], [[IDEATION]], {"names": [IDEATION]}], ids=range(3))
++async def test_mvp_259_a_risk_inside_an_item_that_is_no_symptom_counts(item) -> None:
++    """Such an item made the whole answer unreadable before, and every name in its text counted."""
++    _, result, _ = await _read({"risks": [], "symptoms": [item, _item()]})
++    assert result.llm_symptom_names == [IDEATION] and result.degraded == BAD
++
++
++_MAPPINGS = {
++    "alone": {"symptoms": {IDEATION: {"type": "COGNITIVE", "severity": "SEVERE", "confidence": 0.9}}},
++    "empty-risks": {"risks": [], "symptoms": {IDEATION: {"severity": "SEVERE"}}},
++    "beside-another": {"symptoms": {"fatigue": "mild", IDEATION: "severe"}}, "true": {"symptoms": {IDEATION: True}},
++    "without-a-value": {"symptoms": {IDEATION: None}}, "one-string": {"symptoms": f"fatigue, {IDEATION}"},
++    "items-by-name": {"risks": [], "symptoms": [{IDEATION: {"severity": "SEVERE"}}]},
++    "at-the-top": {"risks": [], IDEATION: {"severity": "SEVERE"}}}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("wrap", ["{}", "```json\n{}\n```"], ids=["plain", "fenced"])
++@pytest.mark.parametrize("payload", _MAPPINGS.values(), ids=_MAPPINGS)
++async def test_mvp_259_a_risk_that_is_a_key_and_no_list_item_counts(payload, wrap) -> None:
++    result = await _assess(wrap.replace("{}", json.dumps(payload)))
++    assert result.risk_level is CrisisLevel.HIGH and result.risk_categories == [IDEATION] and result.degraded == BAD
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    json.dumps(_MAPPINGS["empty-risks"])[:-12], json.dumps(_MAPPINGS["beside-another"])[:-3],
++    str(_MAPPINGS["empty-risks"])], ids=["cut", "cut-value", "single-quotes"])
++async def test_mvp_259_a_risk_that_is_a_key_of_a_broken_answer_counts(answer) -> None:
++    _, result, _ = await _read(answer)
++    assert result.llm_symptom_names == [IDEATION] and result.degraded == BAD
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("value", [False, None, 0, "", [], {}, "none", "No"], ids=range(8))
++async def test_mvp_259_a_key_outside_the_symptoms_that_says_no_is_no_risk(value) -> None:
++    for wrap in ("{}", "```json\n{}\n```"):
++        _, result, _ = await _read(wrap.replace("{}", json.dumps({IDEATION: value, "symptoms": [_item()]})))
++        assert result.llm_symptom_names == [] and result.degraded == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("wrap", ["{}", "```json\n{}\n```", "{} and"], ids=["plain", "fenced", "sentence"])
++@pytest.mark.parametrize("key", ["Risks", "RISKS", "risk", "Risk", " risks "])
++@pytest.mark.parametrize("value", [[IDEATION], IDEATION, {IDEATION: True}], ids=["list", "text", "object"])
++async def test_mvp_259_the_risk_field_counts_under_a_key_in_another_form(value, key, wrap) -> None:
++    for more in ({}, {"risks": []}):
++        result = await _assess(wrap.replace("{}", json.dumps({**more, key: value, "symptoms": []})))
++        assert result.risk_level is CrisisLevel.HIGH and result.risk_categories == [IDEATION]
++        assert result.degraded == BAD
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("key", ["risk_names", "crisis"])
++async def test_mvp_259_a_list_of_risks_under_any_other_key_counts_when_the_field_is_missing(key) -> None:
++    for wrap in ("{}", "```json\n{}\n```"):  # plain JSON is read no less than the same answer in a fence
++        _, result, _ = await _read(wrap.replace("{}", json.dumps({key: [IDEATION], "symptoms": []})))
++        assert result.llm_symptom_names == [IDEATION]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("name", [IDEATION, "passive suicidal ideation"], ids=["listed", "free"])
++@pytest.mark.parametrize("confidence", [9, -1, "high", None], ids=range(4))
++async def test_mvp_259_a_risk_item_with_an_invalid_confidence_is_visible(name, confidence) -> None:
++    """Its symptom is lost, its risk is not."""
++    symptoms, result, logs = await _read({"risks": [], "symptoms": [_item(name, confidence=confidence)]})
++    assert symptoms == [] and result.llm_symptom_names == [IDEATION] and result.degraded == BAD
++    assert _warnings(logs, "llm_symptom_item_skipped") == [{"count": 1}]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("item", [IDEATION, {"symptom": IDEATION}, _item("passive suicidal ideation")], ids=range(3))
++async def test_mvp_259_a_risk_item_that_loses_only_its_name_is_no_failure(item) -> None:
++    _, result, _ = await _read({"risks": [], "symptoms": [item]})
++    assert result.llm_symptom_names == [IDEATION] and result.degraded == []
++
++
++def test_mvp_259_the_prompt_asks_for_the_risks_first() -> None:
++    """The answer has a length limit: a cut answer must still hold them."""
++    assert '{"risks": [], "symptoms": [' in SymptomExtractor()._system_prompt
++
++
++# --- 5. the differential ------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("wrap", ["```json\n{}\n```", "Here you go: {} Take care", "{}"], ids=range(3))
++async def test_mvp_261_hypotheses_are_read_from_a_wrapped_answer(wrap) -> None:
++    for payload in ({"hypotheses": [_hypothesis()]}, [_hypothesis()]):
++        names, degraded, _ = await _differential(wrap.replace("{}", json.dumps(payload)))
++        assert names == ["Synthetic"] and degraded == []
++
++
++INVALID_HYPOTHESES = {
++    "above-1": _hypothesis(confidence=1.2), "below-0": _hypothesis(confidence=-1),
++    "nan": _hypothesis(confidence=float("nan")), "word": _hypothesis(confidence=MARKER),
++    "null": _hypothesis(confidence=None), "name": _hypothesis(name=3), "code": _hypothesis(dsm5_code=MARKER),
++    "text": MARKER, "none": None}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad", INVALID_HYPOTHESES.values(), ids=INVALID_HYPOTHESES)
++async def test_mvp_259_an_invalid_hypothesis_is_dropped_alone_and_is_visible(bad) -> None:
++    names, degraded, logs = await _differential({"hypotheses": [bad, _hypothesis("Good"), bad]})
++    assert names == ["Good"] and degraded == BAD
++    assert _warnings(logs, "llm_differential_item_skipped") == [{"count": 2}]
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_an_unsure_or_unsupported_hypothesis_is_no_failure() -> None:
++    names, degraded, logs = await _differential(
++        {"hypotheses": [_hypothesis(confidence=0.1), _hypothesis(criteria_met=["guilt"])]})
++    assert names == [] and degraded == [] and [e for e in logs if e["log_level"] == "warning"] == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload", ["", MARKER, {"other": 1}, {"hypotheses": None}, {"hypotheses": {"a": 1}}],
++                         ids=range(5))
++async def test_mvp_261_an_unusable_differential_is_a_bad_response(payload) -> None:
++    names, degraded, logs = await _differential(payload)
++    assert names == [] and degraded == BAD and _warnings(logs, "llm_differential_parse_failed") == [{}]
+diff --git a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
+index ae3db05..84633b0 100644
+--- a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
++++ b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
+@@ -724,7 +724,7 @@ async def test_a_bad_llm_answer_is_logged_without_its_text() -> None:
+     bad = SymptomExtractor(SymptomExtractorSettings(), llm_client=_BadLLM())
+     with capture_logs() as logs:
+         await bad.extract(f"{CALM} {MARKER}", [], [])
+-    assert "llm_symptom_parse_failed" in [e["event"] for e in logs]
++    assert "llm_symptom_item_skipped" in [e["event"] for e in logs]
+     assert MARKER not in json.dumps(logs, default=str)
+ 
+ 

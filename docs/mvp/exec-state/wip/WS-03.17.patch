@@ -144,6 +144,103 @@ index 444cf84..00d6ad9 100644
      profiles: ["dev"]
      environment:
        KAFKA_CLUSTERS_0_NAME: solace-local
+diff --git a/docs/mvp/exec-state/reports/WS-03.17-report.md b/docs/mvp/exec-state/reports/WS-03.17-report.md
+new file mode 100644
+index 0000000..d1ed33c
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-03.17-report.md
+@@ -0,0 +1,91 @@
++# WS-03.17 report: third-party images pinned by digest (parts A and B)
++
++Status: DONE_WITH_CONCERNS. Base tree `c775535112d763fd27b61651164f4885a15cda42`, head tree `2a60db0c0387314efc0f18792352f51e0aaf0c4e`.
++
++## Pins (registry digest, `docker buildx imagetools inspect`; equal to local RepoDigests where the image was present)
++
++| name:tag | digest |
++|---|---|
++| postgres:16-alpine (= `POSTGRES_IMAGE`) | sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229 |
++| redis:7-alpine | sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe |
++| confluentinc/cp-zookeeper:7.5.0 | sha256:02f6c042bb9a7844382fc4cedc513a44585d8a5acae873fb9e510e3ca9dcabc6 |
++| confluentinc/cp-kafka:7.5.0 | sha256:fbbb6fa11b258a88b83f54d4f0bddfcffbf2279f99d66a843486e3da7bdfbf41 |
++| semitechnologies/weaviate:1.27.27 (was 1.26.1) | sha256:a790724759d7f52bc4c390a952035e657b318ecafcb0ad68b9187006799d8a25 |
++| jaegertracing/all-in-one:1.51 | sha256:cb0749c3f455fc19f490ada07b5de5c3611dca62280d86f321cdc4eb09b0ed57 |
++| prom/prometheus:v2.47.0 | sha256:c5dd3503828713c4949ae1bccd1d8d69f382c33d441954674a6b78ebe69c3331 |
++| grafana/grafana:10.1.0 | sha256:047c1c5aa6fef257b6c2516f95c8fcd9f28707c201c6413dd78328b6cbedff6f |
++| caddy:2.8-alpine | sha256:af32e97399febea808609119bb21544d0265c58a02836576e32a2d082c262c17 |
++| mailhog/mailhog:v1.0.1 (single amd64 manifest, no index) | sha256:8d76a3d4ffa32a3661311944007a415332c4bb855657f4f6c57996405c009bea |
++| provectuslabs/kafka-ui:v0.7.2 | sha256:8f2ff02d64b0a7a2b71b6b3b3148b85f66d00ec20ad40c30bdcd415d46d31818 |
++| prom/alertmanager:v0.27.0 | sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5 |
++| prom/node-exporter:v1.8.2 | sha256:4032c6d5bfd752342c3e631c2f1de93ba6b86c41db6b167b9a35372c139e7706 |
++
++For WS-04.13, not in this worktree's compose files:
++
++- willfarrell/autoheal:1.2.0 `sha256:31f580ef0279eaced5b38d631b08c474d70d8403c1c2fdd6ddcf2e879d5f3f7c`
++- tecnativa/docker-socket-proxy:0.3.0 `sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2`
++
++`docker-compose.prod.yml` has no third-party `image:` line, so it is unchanged.
++
++## Files
++
++- `docker-compose.yml` (image lines, and the Weaviate version comment), `docker-compose.observability.yml` (image lines)
++- `deploy/backup/Dockerfile` (`ARG POSTGRES_IMAGE`, `FROM ${POSTGRES_IMAGE}`); `docker-compose.backup.yml` needed no change
++- `docs/mvp/exec-state/tools/cloud/images/source-policy.json` (selector with the digest), `backup-base/Dockerfile` (same Postgres as the real base)
++- New: `tests/deploy/test_mvp_355_image_pins.py`
++- Followed the new behaviour, assertions kept: `tests/deploy/conftest.py` (`CADDY_IMAGE`), `tests/bootstrap/test_mvp_036_alert_rules.py`, `test_mvp_036_prometheus_scrape.py`, `test_mvp_044_host_backup_alerts.py` (same references as compose), `tests/deploy/test_mvp_037_backup_restore.py` (resolves the `ARG` before comparing `FROM`)
++- `snapshots.log` changed by the checkpoint tool
++
++## RED (before any pin)
++
++`6 failed, 1 skipped`: unpinned images (13 offenders), `'postgres:16-alpine' == 'postgres:16-alpine@sha256:16bc...'`, no source-policy selector for the pinned base, `semitechnologies/weaviate:1.26.1` below 1.27.0, floating images in the dev and strict renders.
++
++After GREEN the render first used only three profiles, so mailhog and kafka-ui were neither checked nor pulled. It now renders every profile and asserts that they are present.
++
++## GREEN and regression
++
++With `SOLACE_REQUIRE_REALINFRA=1`, one file at a time:
++
++- test_mvp_355: 7 passed (15 references pulled)
++- test_mvp_036_alert_rules 62, prometheus_scrape 3, test_mvp_044 38
++- test_mvp_250_caddy_edge 28, test_mvp_003_data_plane 14, test_mvp_039_component_fixtures 23
++- test_mvp_037_backup_restore 19 (real backup and restore on the pinned base, through the stand-in)
++
++Suites:
++
++- tests/deploy 939 passed, 74 skipped; tests/bootstrap 698 passed, 37 skipped; tests/scripts 294 passed, 27 skipped
++- build (032, 038 lint gate and CI workflow, import_roots) 90; tests/solace_testing 1173
++- security/test_config_secrets_hardening 65; tests/alignment 17; tests/config_service 231
++- The brief's `test_mvp_113_supply_chain.py` does not exist; the compose case is in the new test.
++
++`tests/e2e/test_mvp_039_stack_selftest.py`: 1 passed, 12 errors. I ran it last, in a shell without `activate.sh`, so the stack build failed at `uv pip sync`. Nothing was created (no Docker events for its project). It is not counted as evidence.
++
++Weaviate, one container of the real compose service (project `ws0317wv`), client 4.19.2 from the lock:
++
++- A 1.26.1 volume with one object upgraded to 1.27.27, healthy, and the object was still there.
++- memory-service's `WeaviateRepository`: initialize, store, batch, similar, keyword, hybrid, count, delete-user-data and health all worked.
++- The only error log line was Weaviate's telemetry call failing (no DNS on the internal network).
++
++## Rulings
++
++1. Weaviate 1.26.1 to 1.27.27, the last 1.27 patch - the locked client needs 1.27.0 or newer (handoffs:877, accepted in the readiness note) - a later client bump needs a later server; existing volumes cannot be assumed to downgrade.
++2. Services that share one build (pg-restore with pg-backup) share its tag; pg-restore keeps `build` - removing it would change what `run pg-restore` does - a stale tag rule, one test line.
++3. The test overlay may pin by digest without a tag (mailpit) and build without `image` - test only, already immutable - none for production.
++4. Postgres stays at `POSTGRES_IMAGE` (16.14), older than today's `16-alpine` tag (sha256:e7642ac3...) - no ruling moves it - later 16.x fixes are missed until a bump.
++
++## Not verified / controller must do
++
++- No full-stack boot. From this worktree (or the joined tree):
++  `. docs/mvp/exec-state/tools/cloud/images/activate.sh`, then `SOLACE_REQUIRE_REALINFRA=1 SOLACE_E2E_PROFILE=dev .venv/bin/python -m pytest tests/e2e/test_w0_boot_smoke.py`, then the same with `SOLACE_E2E_PROFILE=strict SOLACE_E2E_ENVIRONMENT=production`.
++- Strict memory-service with `WEAVIATE_ENABLED=true` and `--profile vector` was not booted (the overlay forces it off).
++- The real `apk add gnupg aws-cli` on the pinned Alpine base (dl-cdn.alpinelinux.org is refused here; stand-in used).
++- arm64 pulls; mailhog has no arm64 manifest.
++
++## Concerns and hand-offs
++
++- WS-03.17 follow-up: bump `POSTGRES_IMAGE` to the current 16.x digest (needs a ruling), with `ARG`, source policy and the two compose lines.
++- WS-04.13, WS-04.14: any new compose image must be `name:tag@sha256:`, or the new test fails at the barrier. Loki and Alloy are not resolved yet.
++- Weaviate sends telemetry by default; `DISABLE_TELEMETRY=true` is worth adding (not an image line, so not done).
++- Some tests still start helpers from the floating `postgres:16-alpine` tag (`tests/deploy/conftest.py`, test_mvp_037, test_mvp_349); `infrastructure/test/fake-llm` has an unpinned `FROM`.
++- Updating a pinned image now means editing the compose file and the matching test constant.
++- The shared local image `solace-local/backup-base:16-alpine` was rebuilt during this task and then restored to the old recipe; other lanes' `activate.sh` rebuilds it from their own tree.
 diff --git a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile b/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile
 index f72d073..a510e64 100644
 --- a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile
@@ -276,10 +373,27 @@ index 4e369c5..e33683e 100644
      assert out.returncode == 0, out.stdout + out.stderr
  
 diff --git a/tests/deploy/conftest.py b/tests/deploy/conftest.py
-index 476e16c..be23aec 100644
+index 476e16c..5c9e7a4 100644
 --- a/tests/deploy/conftest.py
 +++ b/tests/deploy/conftest.py
-@@ -423,7 +423,7 @@ def generated_project(tmp_path):
+@@ -12,6 +12,7 @@ from deploy.env.registry import derive_secrets, load_registry, secret_values_for
+ from deploy.env.compose_render import (PASSTHROUGH_ENV, container_environment, format_env_file, render_compose_config,
+                                        secret_mounts)
+ from deploy.key_ids import KEY_IDS_FILE, key_ids, key_ids_text, write_key_ids
++from scripts.db.images import POSTGRES_IMAGE
+ 
+ REPO = Path(__file__).resolve().parents[2]
+ PROFILES = {"dev": ["docker-compose.yml"], "strict": ["docker-compose.yml", "docker-compose.prod.yml"]}
+@@ -336,7 +337,7 @@ class ComposeProject:
+         """One file of the ``solace_textfile_metrics`` volume, read by a throwaway container as nobody (node-exporter)."""
+         return self._docker_run(f"reading {name}", [
+             "run", "--rm", "--network", "none", "--user", "65534", "--entrypoint", "cat", "-v",
+-            f"{self.name}_solace_textfile_metrics:/textfile:ro", "postgres:16-alpine", f"/textfile/{name}"]).stdout
++            f"{self.name}_solace_textfile_metrics:/textfile:ro", POSTGRES_IMAGE, f"/textfile/{name}"]).stdout
+ 
+     def _labelled(self, listing, *filters) -> list:
+         """IDs from a docker listing (``["ps", "-a"]``, ``["volume", "ls"]``, ...) of this project's objects."""
+@@ -423,7 +424,7 @@ def generated_project(tmp_path):
  
  # --- caddy_adapt: the Caddyfile adapted to JSON by the pinned Caddy image (real infra, WS-03.5) -----
  
@@ -289,10 +403,10 @@ index 476e16c..be23aec 100644
  @pytest.fixture
  def caddy_adapt():
 diff --git a/tests/deploy/test_mvp_037_backup_restore.py b/tests/deploy/test_mvp_037_backup_restore.py
-index 8156495..e110bfb 100644
+index 8156495..477ab91 100644
 --- a/tests/deploy/test_mvp_037_backup_restore.py
 +++ b/tests/deploy/test_mvp_037_backup_restore.py
-@@ -5,6 +5,7 @@ import re
+@@ -5,11 +5,13 @@ import re
  import secrets
  import threading
  import time
@@ -300,7 +414,13 @@ index 8156495..e110bfb 100644
  
  import pytest
  import yaml
-@@ -91,7 +92,9 @@ def test_a_missing_target_directory_is_never_created(render):
+ 
+ from deploy.env.compose_render import ComposeRenderError
++from scripts.db.images import POSTGRES_IMAGE
+ from tests.deploy.conftest import PROFILES, REPO, ComposeProject, strict_env_file
+ 
+ BACKUP = "docker-compose.backup.yml"
+@@ -91,7 +93,9 @@ def test_a_missing_target_directory_is_never_created(render):
  
  def test_the_image_is_the_base_services_postgres(render):
      dockerfile = (REPO / "deploy/backup/Dockerfile").read_text(encoding="utf-8")
@@ -311,16 +431,26 @@ index 8156495..e110bfb 100644
      r = render("strict", fragments=[BACKUP], profiles=["restore", "ops"])
      assert {r.services[n]["image"] for n in ("pg-backup", "pg-restore", "backup")} == {"solace/pg-backup:dev"}
  
+@@ -160,7 +164,7 @@ def test_restore_drill_recovers_every_archived_row(backed_up):
+     assert p.textfile("solace_backup.prom").count("solace_backup_last_success_timestamp_seconds") == 2
+     # neither the restore nor the agent leaves plaintext in its working volume
+     left = p._docker_run("listing", ["run", "--rm", "--network", "none", "--entrypoint", "ls", "-v", f"{p.name}_pg_wal_restore:/r",
+-                                     "-v", f"{p.name}_pg_backup_work:/w", "postgres:16-alpine", "-A", "/r", "/w"]).stdout
++                                     "-v", f"{p.name}_pg_backup_work:/w", POSTGRES_IMAGE, "-A", "/r", "/w"]).stdout
+     assert left.split() == ["/r:", "/w:"]
+ 
+ 
 diff --git a/tests/deploy/test_mvp_355_image_pins.py b/tests/deploy/test_mvp_355_image_pins.py
 new file mode 100644
-index 0000000..8eae021
+index 0000000..e096a32
 --- /dev/null
 +++ b/tests/deploy/test_mvp_355_image_pins.py
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,138 @@
 +"""MVP-355 (compose half, WS-03.17): every third-party image is pinned by digest, built images are tagged
 +solace/<service>:${SOLACE_IMAGE_TAG}, and postgres everywhere is the WS-02 POSTGRES_IMAGE."""
 +from __future__ import annotations
 +
++import ast
 +import json
 +import re
 +import subprocess
@@ -381,6 +511,41 @@ index 0000000..8eae021
 +    policy = REPO / "docs/mvp/exec-state/tools/cloud/images/source-policy.json"
 +    selectors = {r["selector"]["identifier"] for r in json.loads(policy.read_text(encoding="utf-8"))["rules"]}
 +    assert f"docker-image://docker.io/library/{POSTGRES_IMAGE}" in selectors
++    stand_in = (policy.parent / "backup-base/Dockerfile").read_text(encoding="utf-8")
++    assert re.findall(r"^FROM (\S+)", stand_in, re.M)[-1] == POSTGRES_IMAGE
++
++
++# inline compose text that these files parse; nothing is started from it
++COMPOSE_TEXT = {"tests/realinfra/realinfra-harness-e2e/test_mvp_039_component_fixtures.py",
++                "tests/solace_testing/test_mvp_039_e2e_helpers.py"}
++# not a file of WS-03.17: its one floating postgres tag waits for the controller; take the entry out with it
++HANDED_OFF = {"tests/deploy/test_mvp_349_dev_secrets.py"}
++
++
++def test_the_tests_run_the_images_that_compose_runs():
++    """A reference copied into a test follows a bump: no old digest and no floating tag of an image of compose."""
++    deployed = {}
++    for f in FILES:
++        for spec in _services(f).values():
++            image = (spec or {}).get("image") or ""
++            if PINNED.match(image):
++                deployed.setdefault(image.partition("@")[0].rpartition(":")[0], set()).add(image)
++    assert {"postgres", "prom/prometheus", "prom/alertmanager", "prom/node-exporter", "caddy"} <= set(deployed)
++    copies, offenders = set(), []
++    for path in sorted((REPO / "tests").rglob("*.py")):
++        name = path.relative_to(REPO).as_posix()
++        text = path.read_text(encoding="utf-8")
++        if name in COMPOSE_TEXT | HANDED_OFF or not any(f"{image}:" in text or f"{image}@" in text for image in deployed):
++            continue
++        for node in ast.walk(ast.parse(text)):
++            ref = node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
++            found = re.fullmatch(r"([a-z0-9./_-]+?)(?::[A-Za-z0-9._-]+)?(?:@sha256:[0-9a-f]{64})?", ref)
++            if not found or found[1] == ref or found[1] not in deployed:
++                continue
++            copies.add(found[1])
++            if ref not in deployed[found[1]]:
++                offenders.append(f"{name}:{node.lineno}={ref}")
++    assert offenders == [] and {"prom/prometheus", "caddy"} <= copies
 +
 +
 +def test_weaviate_is_new_enough_for_the_locked_client():
@@ -416,5 +581,6 @@ index 0000000..8eae021
 +                   if PINNED.match(d.get("image", ""))})
 +    assert refs
 +    for ref in refs:
-+        out = subprocess.run(["docker", "pull", "-q", ref], capture_output=True, text=True, timeout=900)
++        # S603/S607: a docker argv list (no shell) over references read from the compose files
++        out = subprocess.run(["docker", "pull", "-q", ref], capture_output=True, text=True, timeout=900)  # noqa: S603, S607
 +        assert out.returncode == 0, (ref, out.stderr[-500:])

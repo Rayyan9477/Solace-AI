@@ -29,7 +29,8 @@ services:
       - alertmanager_data:/alertmanager
     # the rendered config and the SMTP password never reach a disk
     tmpfs:
-      - /run/alertmanager
+      # owned by the uid of the image: a plain tmpfs is root's at the second start, and the config cannot be written
+      - /run/alertmanager:uid=65534,gid=65534,mode=0700
     networks:
       - monitoring
     # `docker compose ps alertmanager` shows a hung process as unhealthy

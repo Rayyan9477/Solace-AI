@@ -1,13 +1,1856 @@
 diff --git a/CLAUDE.md b/CLAUDE.md
-index 580397a..705a78f 100644
+index 32ed435..705a78f 100644
 --- a/CLAUDE.md
 +++ b/CLAUDE.md
 @@ -54,7 +54,7 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
    - `snapshots/snapshots.log`: checkpoint tree ids.
    - `plan/` holds the schedule DAG.
  - **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`.
--  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure. The audit rows that were missing at the barrier (14 routes or cases; WS-13.F5, WS-11.F4) are landed and passed the strict live run; the second route sweep `wf_a1abbe5a-560` has to be read before the W3 exit criterion counts as met.
+-  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure. The audit rows that were missing at the barrier (14 routes or cases; WS-13.F5, WS-11.F4) are landed (`f34d8ec`), and a second sweep of 143 routes found no important gap; WS-13.F6 closes the last minor ones.
 +  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure. One W3 exit criterion is still open: 13 routes or cases write no audit row; WS-13.F5 and WS-11.F4 close them, before other new work.
    - W4 and W5 tasks that are built wait as patches in `docs/mvp/exec-state/pending/` until the W4 barrier; the tracker shows them as `review`. Unfinished lanes are in `exec-state/wip/`.
    - Next: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
    - WS-12.13 deletes unused files and waits for the owner's word. WS-12.F5 (word list v1.1) comes before the launch.
+diff --git a/docs/mvp/exec-state/reviews/phi-audit-resweep-2026-12-25.json b/docs/mvp/exec-state/reviews/phi-audit-resweep-2026-12-25.json
+deleted file mode 100644
+index 257e9ef..0000000
+--- a/docs/mvp/exec-state/reviews/phi-audit-resweep-2026-12-25.json
++++ /dev/null
+@@ -1,1836 +0,0 @@
+-{
+- "summary": "Read-only second sweep: does every access to patient data leave an audit row in the landed W3 code",
+- "agentCount": 20,
+- "logs": [],
+- "result": {
+-  "missing_groups": [],
+-  "counts": [
+-   [
+-    "notification",
+-    38
+-   ],
+-   [
+-    "user",
+-    38
+-   ],
+-   [
+-    "safety-orch",
+-    21
+-   ],
+-   [
+-    "clinical",
+-    46
+-   ]
+-  ],
+-  "critic_ran": true,
+-  "stands": [
+-   {
+-    "id": "notification-1",
+-    "severity": "minor",
+-    "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e/services/notification-service/src/api.py: acknowledge_crisis_alert, resolve_crisis_alert (from line 756) and acknowledge_by_link",
+-    "problem": "If the database commits an acknowledgement or a resolve but the answer to the COMMIT is lost, the handler raises before its audit call. The alert is changed and no row names who did it. The retry sees ALREADY_ACKNOWLEDGED or ALREADY_RESOLVED, which writes no row by ruling, so the change never reaches the trail. progress.md:1414 says that a change that was made gets a row; progress.md:1023 covers only the 503 page of the link. user-service already leaves an ERROR row in this case (WS-13.F5 and the ruling at progress.md:2738).",
+-    "fix": "In the two clinician routes, catch an exception from alerts.acknowledge and alerts.resolve, write a bounded audit row and raise again: PHI_WRITE, AuditOutcome.ERROR (the outcome that user-service uses), the clinician as actor, the alert id as resource, and the patient when the lookup answers within its 0.5 s. In acknowledge_by_link do the same around acknowledge_with_token only, with actor ack_link and episode.user_id, before the 503 page. Use PHI_WRITE so that the count of real acknowledgements stays right. Test: a repository that commits and then raises gives exactly one ERROR row on each of the three routes, and the answers stay 500, 500 and 503.",
+-    "evidence": "Probe on main.app with signed tokens, the in-memory store and a recorder in place of AuditWriter._append. The store method ran and then raised ConnectionError. acknowledge: 500, stored status acknowledged, repeat 200, 0 rows for both calls. resolve: 500, stored resolved, repeat 200, 0 rows. Link: 503, stored acknowledged, repeat 200, 0 rows. In PostgresCrisisAlertRepository the methods return from inside conn.transaction(), so an error at COMMIT leaves the method the same way; this was read, not run on Postgres.",
+-    "votes": [
+-     {
+-      "id": "notification-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Reproduced with a copy of the probe on main.app (signed tokens, in-memory store, AuditWriter._append replaced by a recorder), where the store changes the alert and then raises ConnectionError. Results: acknowledge gave 500, stored 'acknowledged', repeat 200, 0 rows. Resolve gave 500, stored 'resolved', repeat 200, 0 rows. The link gave 503, stored 'acknowledged', repeat 200, 0 rows. In the code, both clinician routes call the audit only after the await returns, _audit_refusal writes a row only for a 403, and acknowledge_by_link returns _link_unavailable before its audit call. In PostgresCrisisAlertRepository the methods return from inside conn.transaction(), so an error at COMMIT leaves the same way (read, not run on Postgres). No accepted ruling covers it: progress.md:1414 gives a row to a change that was made, :1023 covers only the text of the 503 page, and :2738 rules an ERROR row for the same case in user-service. Minor because it needs a connection lost exactly at COMMIT, the 500 or 503 is logged, and crisis_alerts itself keeps acknowledged_by or resolved_by and the time for the two clinician routes."
+-     },
+-     {
+-      "id": "notification-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Not refuted. In acknowledge_crisis_alert, resolve_crisis_alert and acknowledge_by_link (services/notification-service/src/api.py) the audit call runs only after the store method returns normally. If the commit worked but its answer was lost, the change stands with no row, and the retry sees ALREADY_ACKNOWLEDGED or ALREADY_RESOLVED, which also writes none. No ruling covers it. progress.md:1414 (WS-13.15) says a change that was made gets a row and exempts only repeats, refused links, 404 and 409. progress.md:1023 (WS-13.9) accepts only the wrong text of the 503 page. progress.md:2692, 2695 and 2738 treat the same lost-answer class in user-service as needing an ERROR or PARTIAL row. The 'Not covered' note in the WS-13.F5 report is about a cancelled request in user-service. I found no planned task or pending patch that adds it: WS-13.F5.patch adds only acknowledge_repeat, for repeats, and WS-13.16.patch adds no error row. It stays minor: it needs a connection loss exactly at COMMIT, and for the two clinician routes crisis_alerts still holds acknowledged_by or resolved_by."
+-     },
+-     {
+-      "id": "notification-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Confirmed. I called both clinician handlers with a store that changes the alert and then raises ConnectionError: the alert ended acknowledged / resolved and audit was called 0 times. The Postgres methods return from inside conn.transaction(), so an error at COMMIT leaves them the same way (read, not run on Postgres). _audit_refusal catches only a 403 HTTPException. acknowledge_by_link goes to the 503 page before its audit call (read). A retry gets ALREADY_ACKNOWLEDGED or ALREADY_RESOLVED, which writes no row in W3. The ruling at progress.md:1023 covers only the text of the 503 page, and :1414 says that a change that was made gets a row. The rulings at :2692 and :2738 give the same case an ERROR row in user-service. The WS-13.F5 report lists an uncovered case only for a cancelled request in user-service, not this one. It is minor because it needs the connection to fail in the short COMMIT window. For the two clinician routes crisis_alerts still holds acknowledged_by / resolved_by and the time, so who did it can be recovered there. The page and the re-pages are not affected."
+-     }
+-    ],
+-    "stands": true
+-   },
+-   {
+-    "id": "notification-2",
+-    "severity": "minor",
+-    "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e/docs/runbooks/crisis-escalation.md:56 and :87",
+-    "problem": "The runbook tells an operator to read patient data with psql as the superuser postgres. Line 56 lists alert_id, user_id and max_level of every open crisis alert. Line 87 lists user_id and event type of crisis events in event_dead_letter. The operator then gives the user id to a clinician by phone. Neither read leaves a row in audit_events, so nobody can later see who read which patient's crisis data. The same list through GET /crisis-alerts now writes a row for each patient. I found no ruling in progress.md that accepts this.",
+-    "fix": "Smallest step: let the runbook use the audited list route from inside the Docker network with a clinician or admin login, and keep psql for when the service is down. For the dead letters and for that emergency, add a small command, in the style of provision_clinician, that takes an operator name, prints the same columns and writes one PHI_READ row per patient through audit(). If the pilot should keep psql, record that as a ruling with its cost and have the operator note name, time and alert ids in the incident record.",
+-    "evidence": "Read in the runbook, not run. Both commands are docker compose exec postgres psql -U postgres -d solace -c \"SELECT ...\". audit_events rows are written only by AuditWriter in the services, and a search of the compose files, infrastructure and scripts/db found no pgaudit and no statement logging (01-roles.sh sets log_statement to none for its own session). A search of progress.md for psql, operator reads and superuser found nothing about these reads. Severity is minor because it needs root on the host and is an emergency procedure.",
+-    "votes": [
+-     {
+-      "id": "notification-2",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "The facts hold. docs/runbooks/crisis-escalation.md:56 and :87 tell an operator to run psql as postgres and list user_id with crisis level or event type. Line 56 is the normal procedure, not only an emergency one, because the runbook says that the audited list route is not reachable through Caddy. Nothing in that path writes to audit_events: only the services' AuditWriter does, and I found no pgaudit or statement logging in the compose files, scripts or infrastructure (01-roles.sh only sets log_statement to none). WS-13.10-report.md:52 names the database read as a stopgap and hands it on, but I found no ruling in progress.md that accepts it without a trail. The best counter-argument is scope: a superuser on the host can bypass any application audit, and the plan's W3 criterion speaks of PHI access 'in the journeys'. That makes it weak as a blocker, but it is still a documented admin command that reads patient data without a row. A ruling with its cost and a note in the incident record, or a pointer to the audited list route inside the Docker network, is enough. It should not hold the push."
+-     },
+-     {
+-      "id": "notification-2",
+-      "refuted": true,
+-      "severity": "minor",
+-      "reason": "Refuted on scope. The W3 exit criterion in the plan (2026-10-18-mvp-remediation.md:424) reads 'every auth event and PHI access in the journeys has a row'. The sweep defines a gap as a route, socket path, admin command or service-to-service read. A psql session as the postgres superuser on the host is none of these. It is infrastructure access that never passes through the application, and an operator with that access can read any table or change the trail itself, so an AuditWriter row could not control it. The finding's smallest fix is also largely in place: the runbook table already lists GET /crisis-alerts?status=open with a clinician or admin login inside the Docker network, and offers psql only 'Without the list'. The rest of the fix, a new audited operator command and dead-letter reader, is a new feature and not a missing row of W3. No ruling accepts these reads, so a one-line ruling or a runbook note to record operator, time and alert ids in the incident record would be sensible, but that is not a W3 audit gap."
+-     },
+-     {
+-      "id": "notification-2",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "The runbook does tell operators to run both queries as the postgres superuser. They show user_id with the crisis level, or with the dead-lettered event of the crisis consumer, which is patient data. Nothing writes an audit row for them. The audited list route is documented as not reachable through Caddy, so psql is the documented way and not only an emergency one. I found no ruling, decision or open item that accepts this. The best counter-argument is that raw superuser access is outside any application trail and is not a route or a product command. But the exit criterion says every access, and a shipped procedure that a person must follow is close to an admin command; a recorded ruling with a manual incident note would close it. It is minor: it needs access to the Docker host, it returns ids and levels and no patient text, and no code path or answer of a service is wrong. It should not hold the push."
+-     }
+-    ],
+-    "stands": true
+-   },
+-   {
+-    "id": "user-1",
+-    "severity": "minor",
+-    "where": "services/user-service/src/oauth.py:488-548 (callback; a row only when 'error' is in the answer), 551-630 (_finish_callback) and _create_google_user / _mark_email_verified near the end of the file",
+-    "problem": "A first Google sign-in creates an account, marks its address as verified and makes it ACTIVE inside GET /callback. No row records that. If the app does not exchange the code within its 60 seconds, the trail holds nothing about the new account. If the code store fails after the account was stored, the only row is anonymous (oauth_failed). Even a complete sign-in is a plain AUTH_OAUTH_LOGIN that does not say the account is new. Registration by password and a verified address both have such rows since WS-13.F5 ('a new account and a verified address are SECURITY_EVENT rows', progress.md, 2026-12-25T17:37:13). The WS-08.14 ruling on callbacks (progress.md:2215) covers callbacks without a code and Cancel, not the creation of an account. No health data is involved.",
+-    "fix": "When resolve_google_user has created an account, write a SECURITY_EVENT SUCCESS row with reason_code account_created, action GET /api/v1/auth/oauth/google/callback and the new user_id. Write it through bounded() right after the account is stored, before code_store.put, so that a later failure cannot lose it. Tests: a callback without an exchange gives one row that names the account, and a failing code store gives that row plus the anonymous refusal. The other choice is a recorded ruling that AUTH_OAUTH_LOGIN stands for the creation; that still leaves the case without an exchange open.",
+-    "evidence": "Probe on the real routes with a synthetic identity and a recorder in place of audit(). New account, callback 302, no exchange: 0 rows, and the account was stored as ('active', True). New account with a code store that raises: 302, one row auth_login_failed / denied / actor anonymous / subject None / oauth_failed, and the account was stored as ('active', True).",
+-    "votes": [
+-     {
+-      "id": "user-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Reproduced on the real routes. A new Google identity with a callback and no exchange gives 302 and 0 rows, and the account is stored as active with a verified address. With a code store that raises there is only an anonymous oauth_failed row, and the account is stored all the same. The code agrees: google_oauth_callback writes a row only when 'error' is in the answer, and _create_google_user and _mark_email_verified write none. The WS-08.14 rulings cover callbacks that end without a code, not the creation of an account. The WS-13.F5 ruling (progress.md:2690) says that a new account and a verified address are SECURITY_EVENT rows, and password registration does write account_created. A completed sign-in names the account but does not say that it is new. No health data is involved, so minor."
+-     },
+-     {
+-      "id": "user-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "No ruling or planned task covers it. The WS-13.F5 ruling (progress.md, 2026-12-25T17:37:13) says without limiting it to a route that a new account and a verified address are SECURITY_EVENT rows, and the W3 exit criterion asks for a row for every auth event. In oauth.py the callback writes a row only when the answer holds 'error'; _create_google_user and _mark_email_verified have no audit call, and neither does create_user in domain/service.py. progress.md:2215 covers only a callback that ends without a code, on the ground that no /exchange follows. A callback that does give a code but is never exchanged is not covered. The held patches contain account_created only for POST /auth/register. The coverage test counts the callback as audited because it reaches audit_login_refused. Minor: no health data, and a completed sign-in still names the user."
+-     },
+-     {
+-      "id": "user-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Reproduced on the real routes. A first Google callback without an exchange gave 302 and 0 rows, and the account was stored as ('active', True). With a failing code store the only row was anonymous (oauth_failed, subject None), although the account existed. Even a complete sign-in writes a plain auth_oauth_login without a word that the account is new. google_oauth_callback writes a row only when 'error' is in the answer, and 'account_created' exists only in api_auth.py (registration). The accepted WS-13.F5 ruling says that a new account and a verified address are SECURITY_EVENT rows. The WS-08.14 ruling covers only callbacks that end without a code. An app closed before the exchange is an ordinary case. Minor: no health data, nobody else gains access, and later sign-ins are audited."
+-     }
+-    ],
+-    "stands": true
+-   },
+-   {
+-    "id": "user-2",
+-    "severity": "minor",
+-    "where": "services/user-service/src/api.py, create_assignment (POST /admin/assignments): assign_patient is awaited with no handling of an exception, and _audit_refusal records only a 403. scripts/provision_clinician.py, provision(): the except branch around assign_patient logs and raises without a row",
+-    "problem": "An assignment gives a clinician lasting access to a patient's data. If the insert commits but its answer is lost (connection drop or timeout), the route answers 500 and the command says 'the patient was not assigned'. The clinician has access all the same, and no row names the admin, the clinician or the patient. In the command, a Ctrl-C during the insert ends in the same branch (by reading). Rulings already demand an ERROR row for this situation at registration, verify-email, password change and account setup (progress.md:2738: 'leave an ERROR row when the store does not confirm the change'). The older note 'audited only on success' (W3-readiness.md:1171) dates from before that rule. It is minor because it needs a store failure, an admin will usually repeat the call, and the clinician's later reads are audited.",
+-    "fix": "In create_assignment, catch an exception of assign_patient, write ADMIN_ASSIGNMENT_CHANGED with outcome ERROR (actor admin, clinician as resource_id, patient as subject, reason_code such as assignment_unconfirmed) through bounded(), then raise again. Do the same in the except branch of provision(), whose _audit helper needs an outcome parameter, and let the message say that the assignment may exist. Tests: a repository that stores and then raises gives exactly one ERROR row on the route and in the command.",
+-    "evidence": "Probe with a repository that runs the real in-memory assignment and then raises ConnectionError. Route: the error left the handler, 0 rows, is_patient_assigned_to_clinician was True. Command provision() with --assign: exit code 1 with the text 'the account was created, but the patient was not assigned', only the admin_clinician_provisioned row, no assignment row, and is_patient_assigned_to_clinician was True.",
+-    "votes": [
+-     {
+-      "id": "user-2",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Reproduced on the route and in the command. With a repository that stores the assignment and then raises, the route lets the error through with 0 rows, and is_patient_assigned_to_clinician is True. provision() with --assign exits 1 with 'the patient was not assigned', only the provisioning row exists, and the clinician has access. create_assignment has no except branch, and _audit_refusal handles only an HTTPException with 403. The Postgres INSERT commits by itself, so a lost answer is possible. I found no ruling in progress.md that accepts it. The 'only on success' line is in W3-readiness.md and is older than the ruling at progress.md:2738, which wants an ERROR row for an unconfirmed change. It needs a store failure at one moment, so minor."
+-     },
+-     {
+-      "id": "user-2",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "The best counter-argument is W3-readiness (WS-14.18), which says that assign_patient is audited only on success. That line was never entered in progress.md as an accepted ruling, and its purpose is that a refusal is not recorded as a change. The later accepted rulings (WS-13.F5 of 17:37:13 for registration and verify-email, and 18:33:10 for password change and account setup) require an ERROR row when the store does not confirm a change, but they do not name this route. By the code, an exception of assign_patient in create_assignment leaves without a row, because _audit_refusal acts only on a 403. In provision() the except branch only logs. progress.md:1958 covers a Ctrl-C before the assignment, not a lost answer to the insert. A stored assignment without a row is a changed patient record without a row. Minor: it needs a store failure at commit, and later reads of the clinician are audited."
+-     },
+-     {
+-      "id": "user-2",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Reproduced on the route and the command. When the insert is stored and the store then raises, the error leaves the handler with 0 rows and the clinician is assigned. The command exits 1, says that the patient was not assigned, and has only the row of the account. No ruling in progress.md accepts this. 'Audited only on success' is in the readiness brief, and the later rulings for registration, verify-email, password and account setup ask for an ERROR row when the store does not confirm. A lost reply to a commit can occur on Postgres, but it is rare. Minor: a repeat by the admin is idempotent (ON CONFLICT DO NOTHING) and writes the success row, and the clinician's reads are audited."
+-     }
+-    ],
+-    "stands": true
+-   },
+-   {
+-    "id": "user-3",
+-    "severity": "minor",
+-    "where": "services/user-service/src/api.py, record_consent (the branch 'if not result.success or not result.consent' raises 400 without a row); services/user-service/src/domain/service.py, record_consent ('except Exception' returns RECORD_FAILED)",
+-    "problem": "A consent decision can be stored while the answer of the store is lost. The user then gets 400 RECORD_FAILED and the trail has no CONSENT_CHANGED row, although the new decision counts from then on. For a revoked crisis_contact consent, the pager no longer gets the patient's contact details; for a required consent, the sessions are also not ended. This is the same class that the password ruling of 2026-12-25T18:33 (progress.md:2738) closed with an ERROR row. The note 'the consent route is audited only on success' (W3-readiness.md:1171) is older than that ruling.",
+-    "fix": "When result.error_code is RECORD_FAILED, write CONSENT_CHANGED with outcome ERROR through bounded() before the HTTPException: the user as actor and subject, with consent_type, granted and reason_code consent_unconfirmed. Leave out the version, because the caller's text was not checked for a revocation. Keep 'no row' for CONSENT_VERSION_MISMATCH and an invalid type, which change nothing. Test: a repository that stores and then raises gives one ERROR row.",
+-    "evidence": "Probe with a consent repository whose save stores the record and then raises: POST /users/me/consent with crisis_contact granted=false gave 400 and 0 rows, and the store then held [('crisis_contact', True), ('crisis_contact', False)]. The same request with a healthy store wrote one correct consent_changed row.",
+-    "votes": [
+-     {
+-      "id": "user-3",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Reproduced. With a save that stores and then raises, POST /users/me/consent with crisis_contact granted=false gives 400 and 0 rows, and the store holds the new revocation. By reading, 'except Exception' in the service returns RECORD_FAILED and the route raises 400 before _audit_change. The stored consent record is a trace of its own, but it is not an audit row and the trail stays silent. No ruling in progress.md accepts this, and the ruling at progress.md:2738 closed the same class for passwords. It needs a rare store failure and the actor is the patient, so minor."
+-     },
+-     {
+-      "id": "user-3",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Same position as user-2. The 'consent route is audited only on success' line is in the readiness brief, not in the ledger. The accepted rulings of 17:37:13 and 18:33:10 set the opposite rule for the same class of failure, without naming consent. The WS-13.F5 report lists as not covered only a request cancelled between commit and return, not a store error. In service.py, record_consent turns any exception of save into RECORD_FAILED, and api.py raises the 400 before _audit_change, so a stored decision can have no row. Minor: it needs a lost answer of the store, and the immutable consent record itself keeps the user, type, version, time and IP address."
+-     },
+-     {
+-      "id": "user-3",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Reproduced. With a save that stores and then raises, POST /users/me/consent (crisis_contact, granted=false) gave 400 and 0 rows, while the store held the new revoked record, which counts from then on. A healthy store wrote the correct consent_changed row. It is the same class as the password ruling of 2026-12-25T18:33, and no ruling in progress.md exempts consent. Minor: it needs a lost commit reply, the actor is the patient, and the immutable consent record itself holds the user, the type, the decision and the time."
+-     }
+-    ],
+-    "stands": true
+-   },
+-   {
+-    "id": "user-4",
+-    "severity": "minor",
+-    "where": "services/user-service/src/internal_api.py:28-31 (require_service_permission at router level runs first) and get_care_team near line 80 (the row is queued only after user_service.get_care_team returned)",
+-    "problem": "The path names a patient. A service with a valid token but without service:read:oncall gets 403, and no row says that it asked for this patient. When the read of the clinicians fails after the patient's record was read, the call ends as a 5xx without a row too. The first sweep reported this as U4, and its verifier refuted it because no data is given. By the definition for this sweep, a refusal of a known caller for a named patient without a row is a gap, and rule 3 of the WS-13.F5 brief says the same. I found no ruling in progress.md that accepts it. The coverage test of WS-13.F5 lists the route as audited because the handler contains an audit call, so it does not see these cases.",
+-    "fix": "Put a small generator dependency before the permission check. On an exception it writes a PHI_READ row through bounded(): service name as actor, the path id as subject, DENIED for a 403 and ERROR for a failed read. Keep the background task for 200 and 404 as it is, so that a page never waits and no answer gets two rows. An error answer would then wait one second at most, within the pager's 3 s limit. The other choice is a recorded ruling that these two cases need no row.",
+-    "evidence": "Probe with real service tokens and a recorder in place of audit(). notification-service: 200 and one phi_read success row with the service as actor and the patient as subject. notification-service for an unknown user: 404 and one denied row. memory-service: 403 and 0 rows. notification-service with a list_care_team that raises: the error left the handler and 0 rows.",
+-    "votes": [
+-     {
+-      "id": "user-4",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Reproduced with real service tokens. memory-service gets 403 for a named patient with 0 rows. notification-service with a list_care_team that raises, after the user record was read, also leaves 0 rows. 200 and 404 each write one correct row. The permission check is at router level and the row is queued only after the read. The first sweep refuted this because no data is given, but the definition now names a refusal of a known caller for a named patient. WS-14.18-report.md line 52 lists both cases as a limit; I found no ruling in progress.md that accepts them. WS-18.8 (progress.md:2153) even keeps a row for a call without the permission. Nothing is disclosed and the refusal is logged with the service name, so minor."
+-     },
+-     {
+-      "id": "user-4",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "The first sweep's verifier refuted U4 because no data is given, but the ledger only counts it among '2 refuted' and records no ruling that accepts the missing row. The WS-14.18 report lists it as a limit, not as a decision. This sweep's definition names a refusal of a known caller for a named patient, and rule 3 of the WS-13.F5 brief wants a DENIED row for a 403. The ruling WS-16.14 (progress.md:2432) also says that a refused request needs a row. By the code, the router-level permission check raises before the handler, and add_task runs only after get_care_team has returned, so a 403 and a 5xx give 0 rows. The readiness ruling on the background row covers only 200 and 404. Minor: no patient data is given, and the refusal is logged as service_authorization_failed with the service name, though without the patient."
+-     },
+-     {
+-      "id": "user-4",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Reproduced. A valid memory-service token gave 403 and 0 rows for a named patient, and a failing list_care_team raised with 0 rows after the patient's record was read. The permission check is a router dependency that runs before the handler, and the only audit call is the background task after a successful read. The first sweep refuted this because no data is given, but the definition here counts a refusal of a known caller for a named patient, rule 3 of the WS-13.F5 brief asks for a DENIED row, and no ruling in progress.md accepts the case. Minor: nobody receives patient data, only a misconfigured or compromised internal service gets the 403, and the refusal is in the logs. A fix must keep the pager's 200 and 404 free of any wait."
+-     }
+-    ],
+-    "stands": true
+-   },
+-   {
+-    "id": "safety-orch-1",
+-    "severity": "minor",
+-    "where": "src/solace_infrastructure/gdpr/consumer.py:92-100 (handle_user_deleted), registered by services/safety_service/src/main.py (_register_erasure) and services/orchestrator_service/src/main.py:229",
+-    "problem": "When the user.deleted consumer erases some stores of a patient and another store fails, it raises RetryableEventError before audit() is called, so the deletions of that attempt leave no row. The next attempt counts only its own run, so its success row gives a count that is too low and the first deletions are recorded nowhere. If all 5 attempts fail on one store, the event ends as a dead letter, and the trail never says that safety-service deleted assessments, plans and events, or that orchestrator-service deleted the checkpoints. The same case in user-service was finding U3 of the first sweep and now writes PARTIAL or ERROR. The WS-14.13 ruling, repeated in WS-13.F5, says that each erased attempt writes its own row; I found no ruling that exempts a failed one.",
+-    "fix": "In handle_user_deleted, in the `if failed:` branch and before the raise, call audit() with ACCOUNT_ERASED_IN_SERVICE, the same actor and subject, outcome PARTIAL when stores were emptied and ERROR when none were, and details service, stores, count, erasure_request_id and a fixed reason_code such as erasure_incomplete. audit() never raises and ends within 5 s, so the attempt stays under the consumer's 30 s (20 s for the erasure plus 5 s). Test one failing store out of two: a PARTIAL row with the first store and its count, then a SUCCESS row on the retry. The file is shared, so all services with this consumer get the row.",
+-    "evidence": "Probe p2.py in /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/safety-orch, with the real handle_user_deleted, UserDataErasure and AuditWriter (only _append replaced), and two synthetic stores with 7 and 3 rows. Attempt 1, second store down: RetryableEventError, first store went from 7 to 0, audit rows []. Attempt 2: done, one row account_erased_in_service success with count 3 and stores escalations,event_tables,safety_assessments. The 7 deleted rows appear in no audit row.",
+-    "votes": [
+-     {
+-      "id": "safety-orch-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Reproduced with my own probe (lanes/resweep/skeptic-so-repro/p.py, real handle_user_deleted and UserDataErasure, spy on audit). With one store failing once, attempt 1 empties the first store (7 to 0), raises RetryableEventError and makes no audit call; attempt 2 writes one SUCCESS row with count 3 only. With the store always down, five attempts end with the first store emptied and zero audit calls. In consumer.py the `if failed:` branch raises before audit(), and UserDataErasure calls audit_emit only on full success and the consumer passes none, so no other row covers it. The log line and the dead letter name only the failed parts, not what was deleted. The WS-14.13 ruling accepts a count that covers only one run, but it also says that each erased attempt writes its own row. The WS-13.F5 rulings on PARTIAL and ERROR rows cover user-service deletion, and none exempts this consumer. The severity is minor: it needs a store failure, and the retry normally names all stores."
+-     },
+-     {
+-      "id": "safety-orch-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "I could not refute this from the criterion, a ruling or a planned task. In src/solace_infrastructure/gdpr/consumer.py, handle_user_deleted raises RetryableEventError in the `if failed:` branch before audit_runtime.audit(). The stores that this attempt emptied therefore leave only a log line and the dead-letter text, which names the failed parts and not the erased ones. The next SUCCESS row counts only its own run, so the first deletions appear in no row. If a store never recovers, there is no row at all. The WS-14.13 ruling (ledger 1670; W3-readiness: 'Each erased attempt writes its own audit row ... more rows, never a missing one') accepts lower counts on a retry because every attempt has a row. It does not accept a missing row, and here one is missing. The WS-13.F5 brief (U3) cites that ruling as already covering the other services, so U3 closed the same defect in user-service only, with PARTIAL/ERROR rows. The ACCOUNT_DELETED row in user-service does not hold the counts or stores of safety-service or orchestrator-service. The existing test test_mvp_029_incomplete_erasure_is_retryable_and_reports_nothing asserts audits == [] for one failing store with nothing erased. It is a pin without a ruling and will need a change if an ERROR row is added. I found no W4/W5 item for this. It stays minor: it needs a store failure, the patient asked for the erasure, and nothing is disclosed."
+-     },
+-     {
+-      "id": "safety-orch-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Real; confirmed by reading the code, probe not rerun. In handle_user_deleted, _erase_all returns the emptied stores and the failed ones, and `if failed:` raises RetryableEventError before audit(). Only a warning with the failed store names is logged, and the counts of the emptied stores are dropped. test_mvp_029_erasure_consumer.py pins `audits == []` for failing and hanging parts, so this is the running behaviour. One store that is down for a moment is enough, and the consumer is built for that case (5 attempts, dead letter). The retry reports only its own run (WS-14.13 ruling), so the first deletions are in no row. After a dead letter, no row says that this service deleted anything. No ruling accepts it: the readiness text says 'each erased attempt writes its own audit row ... more rows, never a missing one', and the first sweep's twin U3 was confirmed and fixed with PARTIAL/ERROR rows. A Kafka consumer is not a route, but it changes patient data. Minor, because the deletion was requested and is already in the trail through user-service, the erasure request stays open until every service reports, the dead letter names the failed parts, and a successful retry still writes a row with actor and patient. No disclosure and no effect on care. The existing test must change with the fix."
+-     }
+-    ],
+-    "stands": true
+-   },
+-   {
+-    "id": "clinical-1",
+-    "severity": "minor",
+-    "where": "services/memory_service/src/api.py: _foreign_session_as_404 (used by POST /api/v1/memory/session/end, /session/message and /consolidate), with _authorize, which sets _requested_subject, and _AUDITED, which has no resource_id. Owner check: _require_session_owner in services/memory_service/src/domain/service.py.",
+-    "problem": "An attempt to end, write to or consolidate another person's active memory session is refused with 404, but its DENIED row names the wrong patient. The subject is the user_id of the body (the caller, or for a clinician their own assigned patient), and the row names neither the session nor its owner. For an on-behalf-of call, on_behalf_of is left out too, because the subject equals the acting user. The trail therefore reads as a person refused access to their own memory, and nobody can find which patient or session was targeted. Nothing of the owner is read or changed. This is MEM-1 of the first sweep. It was refuted there because no data is accessed, but that verdict confirmed the facts about the row. The definition for this sweep includes a refused request of a known caller for a named resource and a row with the wrong patient. I found no ruling that accepts it for memory. Rulings WS-15.15 and WS-16.14 decide the opposite for the same case in therapy and diagnosis: name the session, leave the subject empty.",
+-    "fix": "Follow the therapy and diagnosis rule. When SessionOwnershipError is raised, clear the noted subject and put the session id in resource_id. That needs an optional resource_id callable on audit_phi_access (or a local dependency like the one in therapy), and a 'known to be nobody' value in _audited_subject. The HTTP answer stays the same 404. First change test_supports_mvp_091_another_users_session_is_a_denied_row in services/memory_service/tests/test_mvp_091_memory_phi_audit.py, which pins the present row (RED), and add the on-behalf-of case and the case of a clinician who sends another patient's session. If the present row is wanted, record a Ruling instead.",
+-    "evidence": "Probe with the real memory app under uvicorn, real tokens and the real AuditWriter on a stand-in pool (/tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/clinical/probe.py). OWNER started a session, then others used its id. User OTHER on /session/end, /session/message and /consolidate: 404 each time, row actor=OTHER, subject=OTHER, outcome=denied, resource_id=None. orchestrator-service acting for OTHER on the same three routes: 404, row actor=orchestrator-service, subject=OTHER, resource_id=None, details with via_service and without on_behalf_of. A clinician assigned to OTHER who sent OWNER's session to /session/end: 404, row actor=CLINICIAN, subject=OTHER, denied. The existing test asserts the same row and that neither the session id nor the owner is in it (file run: 116 passed). Limit: the check sees only sessions that are active in this process. For any other session id the call works on the caller's own records, and the row is then right.",
+-    "votes": [
+-     {
+-      "id": "clinical-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "I could not refute it; it reproduces. I ran a cut-down copy of the finder's probe (real memory app under uvicorn, real tokens, real audit writer on a stand-in pool) from my own folder, /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/skeptic-repro-c1/probe.py. OWNER starts a session and others then send its id.\n\nResults:\n- User OTHER on /session/end, /session/message and /consolidate: 404 each time. Row: actor=OTHER, subject=OTHER, outcome=denied, resource_id=None.\n- orchestrator-service acting for OTHER on the same three routes: 404. Row: actor=orchestrator-service, subject=OTHER, resource_id=None; the details hold via_service but no on_behalf_of.\n- A clinician assigned to OTHER who sends OWNER's session to /session/end: 404. Row: actor=CLINICIAN, subject=OTHER, denied.\nNo row holds the session id or the owner.\n\nCause in the code: _authorize sets _requested_subject to the body user_id. _foreign_session_as_404 raises the 404 without correcting that value. _AUDITED passes no resource_id. The test at lines 199-206 of test_mvp_091_memory_phi_audit.py pins this row.\n\nThis matches the gap definition for this sweep: a refusal of a known caller for a named resource, with the wrong patient in the row.\n\nPossible refutations I checked:\n1. An accepted ruling. I found none. WS-17.12 (ledger 1832) sets only the 404. WS-17.14 (1975-1980) says where the subject comes from and does not mention a foreign session. For the same case, WS-15.15 (2349, 2351, 2355) and WS-16.14 rule the opposite: leave the subject empty, because naming the caller 'would record access to their own data', and WS-15.15 also says the row must name the session.\n2. The first sweep refuted it as MEM-1. That used a narrower definition (data actually seen or changed), and the verdict confirmed the facts about the row.\n\nWhy it is only minor: _require_session_owner is the first statement of end_session, so nothing of the owner is read or changed there, and the first sweep reported the same for the other two routes. A DENIED row with the true actor does exist. According to the first sweep, a 404 on these routes comes only from this case, so the attempt is detectable, but its target is not. It affects only sessions active in this process; my control with an unknown session id gave 200 and a correct row."
+-     },
+-     {
+-      "id": "clinical-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "I could not refute it on the spec. Code reading confirms the facts. _authorize notes the user_id of the body as the subject, and that check passes. _require_session_owner then raises SessionOwnershipError, which _foreign_session_as_404 turns into a 404. _audited_subject still returns the id from the body, and _AUDITED passes no resource_id. The DENIED row therefore names the caller (or the clinician's own patient) as the subject and leaves out the session. test_supports_mvp_091_another_users_session_is_a_denied_row pins exactly this row. I did not rerun the finding's probe.\n\nThe definition for this sweep includes a refusal of a known caller for a named resource and a row with the wrong patient, so this case is in scope.\n\nNo accepted Ruling covers it. The WS-17.14 rulings (ledger 1975-1980) say nothing about a foreign session, and the WS-17.12 ruling (ledger 1832) sets only the 404. The accepted rulings for the same case go the other way: WS-15.15 (ledger 2349, 2351), WS-16.14 (ledger 2435) and WS-11.F4 (ledger 2725) leave the subject empty and name the session or thread, because 'naming the caller would record access to their own data'.\n\nA text search of the pending patches of WS-07.11, WS-17 and WS-09.13 to 09.17, the hand-offs, the open items and the W4/W5 plan found no task that would change it.\n\nThe first sweep refuted MEM-1 under a narrower definition (data seen or changed with no row). That verdict called alignment a reasonable minor follow-up and is not a Ruling.\n\nIt stays minor: nothing of the owner is read or changed, a DENIED row exists with the true actor, and in this API a 404 on these three routes always means a foreign session. The fix is small; a recorded Ruling would also close it."
+-     },
+-     {
+-      "id": "clinical-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Not refuted. In the W3 tree, _authorize notes the user_id of the body as the subject. _foreign_session_as_404 (api.py:165-170) then raises the 404 without changing that subject, and _AUDITED has no resource_id (audit_phi_access takes none). So a refused /session/end, /session/message or /consolidate on another person's active session writes a DENIED row about the caller, or about the clinician's own assigned patient, and names neither the session nor its owner. I ran test_supports_mvp_091_another_users_session_is_a_denied_row: 3 passed, and it pins exactly this row. I did not rerun the finder's probe; the on-behalf-of and clinician variants follow from the same code, because on_behalf_of is left out when the subject equals the acting user.\n\nThe condition can occur: any signed-in user can send their own user_id with the id of a session that is active in this process, although they must know its UUID.\n\nThis sweep's gap definition covers it: a refusal of a known caller for a named resource, and a row with the wrong patient. The first sweep refuted it only under a narrower definition (data seen or changed). I found no accepting ruling: WS-17.12 sets only the 404, and WS-17.14 (one subject function, a 422 without a subject) does not mention this case. WS-15.15, WS-16.14 and WS-11.F4 ('A DENIED row names the thread that the caller asked for, with an empty subject') decide the opposite for the same case.\n\nMinor, because _require_session_owner runs before any read or write, so nothing of the owner is disclosed or changed. The row exists with the right actor and outcome. A DENIED 404 on these three routes comes only from this check, so the attempt can still be recognised. 'Nobody can find which session' is somewhat overstated: the request log line before the call holds session_id and the authenticated user, but that is a log and not the audit trail."
+-     }
+-    ],
+-    "stands": true
+-   },
+-   {
+-    "id": "critic-1",
+-    "severity": "minor",
+-    "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e/src/solace_infrastructure/gdpr/consumer.py, handle_user_deleted (the `if failed:` branch raises before the audit call). Registered in memory, therapy, diagnosis, personality, notification, safety and orchestrator.",
+-    "problem": "An erasure attempt that deletes some stores and fails at another leaves no audit row. The safety-orch sweep reported this for its two services; the clinical and notification sweeps called the same shared consumer audited. The gap holds for all seven services. If the store never comes back, the trail never says that the patient's other data was deleted. If it does come back, the one success row counts only what the last attempt deleted. Ruling WS-14.13 says that each erased attempt writes its own row, and WS-13.F5 already fixed the same case for the repeat in user-service, but not here.",
+-    "fix": "Fix it once in the shared consumer, together with the safety-orch finding: before it raises RetryableEventError, write ACCOUNT_ERASED_IN_SERVICE with the stores that were emptied and their counts, PARTIAL when at least one succeeded and ERROR when none did, as _audit_repeat in user-service does. _erase_all must then also return the counts of ErasureIncomplete.report.deleted, which it drops today. test_mvp_029_incomplete_erasure_is_retryable_and_reports_nothing asserts `audits == []` and must change.",
+-    "evidence": "Probe on the real handle_user_deleted and UserDataErasure with two stand-in stores, `plans` (3 rows) and `checks` (down), and a recorder in place of audit(). Attempts 1 to 5: RetryableEventError, plans went from 3 to 0, 0 audit rows. After the store came back: one success row with stores `checks,event_tables,plans` and count 2, so the 3 deleted plans are counted nowhere. The store names and counts are also in log lines (erasure_store_deleted, erasure_incomplete), but not in the trail. Script: /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/critic/p_erase.py",
+-    "votes": [
+-     {
+-      "id": "critic-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Reproduced. In src/solace_infrastructure/gdpr/consumer.py, handle_user_deleted raises RetryableEventError in the `if failed:` branch before the only audit() call. _erase_all also drops ErasureIncomplete.report.deleted. I re-ran the probe on the real handler: attempts 1 to 5 left plans at 0 with 0 audit rows. After the store came back there was one success row with count 2, so the 3 deleted plans are in no row. register_user_erasure_consumer is called in the main.py of memory, therapy, diagnosis, personality, notification, safety and orchestrator, so all seven have the gap. No ruling accepts it. The WS-14.13 ruling ('each erased attempt writes its own audit row') and the WS-13.F5 rulings on PARTIAL rows point the other way. The test test_mvp_029_incomplete_erasure_is_retryable_and_reports_nothing pins `audits == []`, but that is a test and not a ruling. Minor: log lines name the emptied stores and their counts, and a completed retry writes a row that names all the stores. Only the earlier counts are lost, or the whole trace in this service if the store never recovers."
+-     },
+-     {
+-      "id": "critic-1",
+-      "refuted": true,
+-      "severity": "minor",
+-      "reason": "The behaviour is real: in src/solace_infrastructure/gdpr/consumer.py the `if failed:` branch raises before audit(). No ruling accepts it, and WS-14.13 ('each erased attempt writes its own audit row') points the other way. But a planned task that has already started covers it in full. WS-13.F6 (/home/user/Solace-AI/docs/mvp/exec-state/briefs/WS-13.F6-brief.md; started 21:40:02, ledger line 2796) contains safety-orch-1. It names the same function and branch and the same fix: ACCOUNT_ERASED_IN_SERVICE with PARTIAL or ERROR, stores, count and reason_code before the raise. consumer.py is a declared file, and the brief says 'The file is shared, so all services with this consumer get the row'. The seven-service scope is therefore already in the plan, and this is a duplicate, not a new gap. Two details are worth passing to that lane: _erase_all drops ErasureIncomplete.report.deleted, and test_mvp_029_incomplete_erasure_is_retryable_and_reports_nothing pins `audits == []`."
+-     },
+-     {
+-      "id": "critic-1",
+-      "refuted": false,
+-      "severity": "minor",
+-      "reason": "Real, and it reproduced. I re-ran the probe on the real handle_user_deleted and UserDataErasure with one of two stores down. Attempts 1 to 5 raised RetryableEventError, plans went from 3 to 0, and no audit row was written. After the store came back there was one success row with count 2, so the 3 deleted plans are counted nowhere. In code, `if failed:` raises before audit(), and _erase_all keeps only exc.failed and drops exc.report.deleted. A store that is down or hangs is an ordinary condition; the retries and the dead letter exist for it. The WS-14.13 ruling lets a retry count only its own run because 'each erased attempt writes its own audit row', and that second half is not met for a partial attempt. WS-13.F5 fixed the same case in user-service. All seven services named register this consumer. It stays minor: it needs a store failure, no data is exposed, the store names and counts are in the logs, and a later success still leaves a row that names the patient. It has the same cause as safety-orch-1, which is already in the WS-13.F6 brief with consumer.py as a declared file. So it should be one fix with that finding, not a new item. What it adds is the wider scope and the existing test that must change (test_mvp_029_incomplete_erasure_is_retryable_and_reports_nothing asserts audits == [])."
+-     }
+-    ],
+-    "stands": true
+-   }
+-  ],
+-  "refuted": [
+-   [
+-    "safety-orch-2",
+-    "A history request that the rate limiter refuses leaves no audit row, although the caller has a valid token and the query names a thread. A signed-in user who tries thread ids of other people leaves a denied row for each try until the limit, and nothing for the tries after it. No patient data is given and nobody looks up the thread, so it is a gap in the record of attempts and not a disclosure. The accepted WS-11.F4 rulings on 429 speak of messages only; the lane's report lists 200, 404, 503 and 422 for the history and does not mention 429."
+-   ],
+-   [
+-    "critic-2",
+-    "In user-service a request that the rate limiter refuses leaves no audit row, although the limiter has verified the caller's token and the path names a patient: GET /users/{user_id}, GET /admin/erasure-requests/{request_id} and the care-team read. The log line rate_limit_exceeded holds only the kind of caller (`user` or `ip`), not who it was. The weight is low: no data is given, and the caller reaches the limit only after 1000 requests in a minute, each of which has its own row. What is lost is which further patients were tried."
+-   ]
+-  ],
+-  "groups": [
+-   {
+-    "group": "notification",
+-    "routes_checked": [
+-     {
+-      "route": "notification: GET /api/v1/notifications/crisis-alerts",
+-      "result": "audited",
+-      "why": "Probe on the running main.app with real signed tokens. A clinician's 200 leaves one phi_read row for the request (no subject) and one row per alert shown, with the clinician, the alert id and the right patient. Role user: 403 with a denied row. 422: a failure row. With a hanging audit store the 200 goes out in 0.01 s and the 403 after 1.0 s. The rows hold ids only. The 30 s limit for a long list, with lost rows counted, is accepted in progress.md:2688."
+-     },
+-     {
+-      "route": "notification: POST /api/v1/notifications/crisis-alerts/{alert_id}/acknowledge",
+-      "result": "gap",
+-      "why": "A normal first acknowledgement gives one row with the clinician, alert and patient; a 403 gives a denied phi_write row. A repeat, 404 and 409 give none and the answer names no patient (accepted, progress.md:1414 and 2689). Gap: when the commit succeeds but its answer is lost, the change is stored and no row is ever written. See notification-1."
+-     },
+-     {
+-      "route": "notification: POST /api/v1/notifications/crisis-alerts/{alert_id}/resolve",
+-      "result": "gap",
+-      "why": "A resolve gives one row (action resolve) with the actor, alert and patient; a 403 gives a denied row. The lost-commit case is the same as for acknowledge. See notification-1."
+-     },
+-     {
+-      "route": "notification: POST /api/v1/notifications/crisis-alerts/ack/{token}",
+-      "result": "gap",
+-      "why": "A link acknowledgement gives one row: system/ack_link, alert and patient, never the token. Refused, unknown, expired or repeated links give none (accepted, progress.md:1414). The lost-commit case has the 503 page but no row. See notification-1."
+-     },
+-     {
+-      "route": "notification: GET /api/v1/notifications/crisis-alerts/ack/{token}",
+-      "result": "not_phi",
+-      "why": "Shows the level and the first 8 characters of the alert id. The probe confirmed that the patient id is not in the page. It changes nothing, and the caller is not known."
+-     },
+-     {
+-      "route": "notification: POST /api/v1/notifications/send",
+-      "result": "not_phi",
+-      "why": "Service token with service:write:notification, granted to user-service only. I found no caller. The answer holds counts only. The route accepts every template type and a user_id, so a future caller that sends health content would need its own row."
+-     },
+-     {
+-      "route": "notification: POST /api/v1/notifications/email",
+-      "result": "not_phi",
+-      "why": "Same guard. Per the first sweep, only user-service calls it, for account mail. The answer holds counts only."
+-     },
+-     {
+-      "route": "notification: POST /api/v1/notifications/sms",
+-      "result": "not_phi",
+-      "why": "Same guard. The first sweep found no caller. The answer holds counts only."
+-     },
+-     {
+-      "route": "notification: POST /api/v1/notifications/push",
+-      "result": "not_phi",
+-      "why": "Same guard. The first sweep found no caller. The answer holds counts only."
+-     },
+-     {
+-      "route": "notification: GET /api/v1/notifications/templates and /templates/{template_type}",
+-      "result": "not_phi",
+-      "why": "Fixed template metadata."
+-     },
+-     {
+-      "route": "notification: GET /api/v1/notifications/channels",
+-      "result": "not_phi",
+-      "why": "Channel types and states, admin only."
+-     },
+-     {
+-      "route": "notification: GET /api/v1/notifications/health",
+-      "result": "not_phi",
+-      "why": "Channel flags."
+-     },
+-     {
+-      "route": "notification consumer: safety events (solace-group-notifications) and the sweeps crisis_page_retry and crisis_repager, crisis PAGE mails",
+-      "result": "audited",
+-      "why": "Each attempt leaves one crisis_alert_sent or crisis_alert_failed row (_send, in a finally), with alert, patient, level, recipient role and page number. No address and no text. All waits for the audit share 1 s in every 15 s. The recipient is named by role only, not by clinician id, as the WS-13.15 plan specifies; the delivery record holds the hash of the address."
+-     },
+-     {
+-      "route": "notification consumer: safety events and the sweep crisis_page_retry, crisis UPDATE mails (after an acknowledgement)",
+-      "result": "ruled",
+-      "why": "No row: _send audits only when page_seq is set, and test_an_update_is_not_a_page_and_has_no_row pins it. Accepted: W3-readiness.md, WS-13.15 ruling 3, taken as a ruling by progress.md:2043. Please reconfirm it against the exit criterion. In the probe the update mail gave a clinician the level, categories and, with consent, the patient's name, e-mail and phone, and 0 rows were written; only the delivery record in the database shows it. The ruling's reason is that an update is not a page; it does not mention that the mail can identify the patient."
+-     },
+-     {
+-      "route": "notification sweep: risk_digest (RISK_ALERT mail)",
+-      "result": "ruled",
+-      "why": "Same ruling: the monitoring digest gets no row. In the probe the mail held the patient's user id, the level and category codes, and 0 rows were written; only the delivery record shows it. Reconfirm together with the update mails."
+-     },
+-     {
+-      "route": "notification consumer: user.deleted (solace-group-erasure-notification-service)",
+-      "result": "audited",
+-      "why": "Read, not run: handle_user_deleted writes account_erased_in_service with the service, the user, store names and counts, before the completion event. A failed attempt has no row, is logged and retried."
+-     },
+-     {
+-      "route": "notification to user-service: GET /api/v1/internal/users/{user_id}/care-team",
+-      "result": "audited",
+-      "why": "Read, not run: user-service writes a row for this read after its answer (internal_api.py:79-85). The other roster read, /clinicians/on-call, returns clinicians only."
+-     },
+-     {
+-      "route": "notification: outbox bridge of delivery events",
+-      "result": "not_phi",
+-      "why": "Publishes delivery events to Kafka. It shows nothing to a person."
+-     },
+-     {
+-      "route": "notification: documented operator commands (docs/runbooks/crisis-escalation.md, psql on crisis_alerts and event_dead_letter)",
+-      "result": "gap",
+-      "why": "They show patient ids with crisis data to an operator and leave no row. See notification-2."
+-     },
+-     {
+-      "route": "notification, analytics and config: command line tools",
+-      "result": "not_phi",
+-      "why": "None of the three has a command except python -m src.main, which starts the server. No script re-drives or prints dead letters. provision_clinician and audit_runtime verify belong to other groups."
+-     },
+-     {
+-      "route": "analytics: GET /api/v1/analytics/dashboard",
+-      "result": "not_phi",
+-      "why": "Counters over all users."
+-     },
+-     {
+-      "route": "analytics: POST /api/v1/analytics/metrics/query",
+-      "result": "not_phi",
+-      "why": "Aggregates labelled by event type, level, modality, technique, severity or model. No label holds an id."
+-     },
+-     {
+-      "route": "analytics: GET /api/v1/analytics/metrics/names",
+-      "result": "not_phi",
+-      "why": "Metric names."
+-     },
+-     {
+-      "route": "analytics: GET /api/v1/analytics/reports/types",
+-      "result": "not_phi",
+-      "why": "Fixed list."
+-     },
+-     {
+-      "route": "analytics: POST /api/v1/analytics/reports/generate",
+-      "result": "not_phi",
+-      "why": "Built from the same aggregates."
+-     },
+-     {
+-      "route": "analytics: GET /api/v1/analytics/reports/{report_type}",
+-      "result": "not_phi",
+-      "why": "Built from the same aggregates."
+-     },
+-     {
+-      "route": "analytics: GET /api/v1/analytics/consumer/stats",
+-      "result": "not_phi",
+-      "why": "Configuration and event counts."
+-     },
+-     {
+-      "route": "analytics: GET /api/v1/analytics/stats",
+-      "result": "not_phi",
+-      "why": "Bucket, report and consumer counts."
+-     },
+-     {
+-      "route": "analytics: POST /api/v1/analytics/events/ingest",
+-      "result": "not_phi",
+-      "why": "Takes a user_id but keeps only counters and answers with a new event id. Per the first sweep, no service has service:write:analytics, so every caller is refused today. The service has audited=False, so a later grant needs the audit wiring first."
+-     },
+-     {
+-      "route": "analytics consumer: event plane (ANALYTICS_SUBSCRIPTIONS)",
+-      "result": "not_phi",
+-      "why": "Turns events into counters without ids and shows nothing to a person. The ClickHouse repository and its erasure are not wired in main.py."
+-     },
+-     {
+-      "route": "config: GET /api/v1/health, GET /, GET /ready, GET /live",
+-      "result": "not_phi",
+-      "why": "Service status. config-service is frozen and not deployed in the MVP (D-19)."
+-     },
+-     {
+-      "route": "config: GET /api/v1/config/sections/{section}, GET /api/v1/config/{key:path}, POST /api/v1/config/reload",
+-      "result": "not_phi",
+-      "why": "System configuration."
+-     },
+-     {
+-      "route": "config: GET /api/v1/secrets, and GET, PUT, DELETE /api/v1/secrets/{name:path}",
+-      "result": "not_phi",
+-      "why": "System secrets, metadata only in the answers. Not about a patient."
+-     },
+-     {
+-      "route": "config: GET and POST /api/v1/flags, and GET, PUT, DELETE /api/v1/flags/{key}",
+-      "result": "not_phi",
+-      "why": "Flag definitions. Allow and block lists can hold user ids but no health fact, and the answers leave them out."
+-     },
+-     {
+-      "route": "config: POST /api/v1/flags/{key}/evaluate, POST /api/v1/flags/evaluate/bulk, GET /api/v1/flags/{key}/enabled",
+-      "result": "not_phi",
+-      "why": "A flag result for an id that the caller gave."
+-     },
+-     {
+-      "route": "notification and analytics: GET /live, /ready, /health, /metrics",
+-      "result": "not_phi",
+-      "why": "Shared runtime. States and series without ids."
+-     },
+-     {
+-      "route": "all three: GET and HEAD /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-      "result": "not_phi",
+-      "why": "API description."
+-     },
+-     {
+-      "route": "all three: mounted apps and WebSocket routes",
+-      "result": "not_phi",
+-      "why": "None: the walk of app.routes found only Route and APIRoute objects."
+-     }
+-    ],
+-    "findings": [
+-     {
+-      "id": "notification-1",
+-      "severity": "minor",
+-      "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e/services/notification-service/src/api.py: acknowledge_crisis_alert, resolve_crisis_alert (from line 756) and acknowledge_by_link",
+-      "problem": "If the database commits an acknowledgement or a resolve but the answer to the COMMIT is lost, the handler raises before its audit call. The alert is changed and no row names who did it. The retry sees ALREADY_ACKNOWLEDGED or ALREADY_RESOLVED, which writes no row by ruling, so the change never reaches the trail. progress.md:1414 says that a change that was made gets a row; progress.md:1023 covers only the 503 page of the link. user-service already leaves an ERROR row in this case (WS-13.F5 and the ruling at progress.md:2738).",
+-      "fix": "In the two clinician routes, catch an exception from alerts.acknowledge and alerts.resolve, write a bounded audit row and raise again: PHI_WRITE, AuditOutcome.ERROR (the outcome that user-service uses), the clinician as actor, the alert id as resource, and the patient when the lookup answers within its 0.5 s. In acknowledge_by_link do the same around acknowledge_with_token only, with actor ack_link and episode.user_id, before the 503 page. Use PHI_WRITE so that the count of real acknowledgements stays right. Test: a repository that commits and then raises gives exactly one ERROR row on each of the three routes, and the answers stay 500, 500 and 503.",
+-      "evidence": "Probe on main.app with signed tokens, the in-memory store and a recorder in place of AuditWriter._append. The store method ran and then raised ConnectionError. acknowledge: 500, stored status acknowledged, repeat 200, 0 rows for both calls. resolve: 500, stored resolved, repeat 200, 0 rows. Link: 503, stored acknowledged, repeat 200, 0 rows. In PostgresCrisisAlertRepository the methods return from inside conn.transaction(), so an error at COMMIT leaves the method the same way; this was read, not run on Postgres.",
+-      "votes": [
+-       {
+-        "id": "notification-1",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Reproduced with a copy of the probe on main.app (signed tokens, in-memory store, AuditWriter._append replaced by a recorder), where the store changes the alert and then raises ConnectionError. Results: acknowledge gave 500, stored 'acknowledged', repeat 200, 0 rows. Resolve gave 500, stored 'resolved', repeat 200, 0 rows. The link gave 503, stored 'acknowledged', repeat 200, 0 rows. In the code, both clinician routes call the audit only after the await returns, _audit_refusal writes a row only for a 403, and acknowledge_by_link returns _link_unavailable before its audit call. In PostgresCrisisAlertRepository the methods return from inside conn.transaction(), so an error at COMMIT leaves the same way (read, not run on Postgres). No accepted ruling covers it: progress.md:1414 gives a row to a change that was made, :1023 covers only the text of the 503 page, and :2738 rules an ERROR row for the same case in user-service. Minor because it needs a connection lost exactly at COMMIT, the 500 or 503 is logged, and crisis_alerts itself keeps acknowledged_by or resolved_by and the time for the two clinician routes."
+-       },
+-       {
+-        "id": "notification-1",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Not refuted. In acknowledge_crisis_alert, resolve_crisis_alert and acknowledge_by_link (services/notification-service/src/api.py) the audit call runs only after the store method returns normally. If the commit worked but its answer was lost, the change stands with no row, and the retry sees ALREADY_ACKNOWLEDGED or ALREADY_RESOLVED, which also writes none. No ruling covers it. progress.md:1414 (WS-13.15) says a change that was made gets a row and exempts only repeats, refused links, 404 and 409. progress.md:1023 (WS-13.9) accepts only the wrong text of the 503 page. progress.md:2692, 2695 and 2738 treat the same lost-answer class in user-service as needing an ERROR or PARTIAL row. The 'Not covered' note in the WS-13.F5 report is about a cancelled request in user-service. I found no planned task or pending patch that adds it: WS-13.F5.patch adds only acknowledge_repeat, for repeats, and WS-13.16.patch adds no error row. It stays minor: it needs a connection loss exactly at COMMIT, and for the two clinician routes crisis_alerts still holds acknowledged_by or resolved_by."
+-       },
+-       {
+-        "id": "notification-1",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Confirmed. I called both clinician handlers with a store that changes the alert and then raises ConnectionError: the alert ended acknowledged / resolved and audit was called 0 times. The Postgres methods return from inside conn.transaction(), so an error at COMMIT leaves them the same way (read, not run on Postgres). _audit_refusal catches only a 403 HTTPException. acknowledge_by_link goes to the 503 page before its audit call (read). A retry gets ALREADY_ACKNOWLEDGED or ALREADY_RESOLVED, which writes no row in W3. The ruling at progress.md:1023 covers only the text of the 503 page, and :1414 says that a change that was made gets a row. The rulings at :2692 and :2738 give the same case an ERROR row in user-service. The WS-13.F5 report lists an uncovered case only for a cancelled request in user-service, not this one. It is minor because it needs the connection to fail in the short COMMIT window. For the two clinician routes crisis_alerts still holds acknowledged_by / resolved_by and the time, so who did it can be recovered there. The page and the re-pages are not affected."
+-       }
+-      ],
+-      "stands": true
+-     },
+-     {
+-      "id": "notification-2",
+-      "severity": "minor",
+-      "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e/docs/runbooks/crisis-escalation.md:56 and :87",
+-      "problem": "The runbook tells an operator to read patient data with psql as the superuser postgres. Line 56 lists alert_id, user_id and max_level of every open crisis alert. Line 87 lists user_id and event type of crisis events in event_dead_letter. The operator then gives the user id to a clinician by phone. Neither read leaves a row in audit_events, so nobody can later see who read which patient's crisis data. The same list through GET /crisis-alerts now writes a row for each patient. I found no ruling in progress.md that accepts this.",
+-      "fix": "Smallest step: let the runbook use the audited list route from inside the Docker network with a clinician or admin login, and keep psql for when the service is down. For the dead letters and for that emergency, add a small command, in the style of provision_clinician, that takes an operator name, prints the same columns and writes one PHI_READ row per patient through audit(). If the pilot should keep psql, record that as a ruling with its cost and have the operator note name, time and alert ids in the incident record.",
+-      "evidence": "Read in the runbook, not run. Both commands are docker compose exec postgres psql -U postgres -d solace -c \"SELECT ...\". audit_events rows are written only by AuditWriter in the services, and a search of the compose files, infrastructure and scripts/db found no pgaudit and no statement logging (01-roles.sh sets log_statement to none for its own session). A search of progress.md for psql, operator reads and superuser found nothing about these reads. Severity is minor because it needs root on the host and is an emergency procedure.",
+-      "votes": [
+-       {
+-        "id": "notification-2",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "The facts hold. docs/runbooks/crisis-escalation.md:56 and :87 tell an operator to run psql as postgres and list user_id with crisis level or event type. Line 56 is the normal procedure, not only an emergency one, because the runbook says that the audited list route is not reachable through Caddy. Nothing in that path writes to audit_events: only the services' AuditWriter does, and I found no pgaudit or statement logging in the compose files, scripts or infrastructure (01-roles.sh only sets log_statement to none). WS-13.10-report.md:52 names the database read as a stopgap and hands it on, but I found no ruling in progress.md that accepts it without a trail. The best counter-argument is scope: a superuser on the host can bypass any application audit, and the plan's W3 criterion speaks of PHI access 'in the journeys'. That makes it weak as a blocker, but it is still a documented admin command that reads patient data without a row. A ruling with its cost and a note in the incident record, or a pointer to the audited list route inside the Docker network, is enough. It should not hold the push."
+-       },
+-       {
+-        "id": "notification-2",
+-        "refuted": true,
+-        "severity": "minor",
+-        "reason": "Refuted on scope. The W3 exit criterion in the plan (2026-10-18-mvp-remediation.md:424) reads 'every auth event and PHI access in the journeys has a row'. The sweep defines a gap as a route, socket path, admin command or service-to-service read. A psql session as the postgres superuser on the host is none of these. It is infrastructure access that never passes through the application, and an operator with that access can read any table or change the trail itself, so an AuditWriter row could not control it. The finding's smallest fix is also largely in place: the runbook table already lists GET /crisis-alerts?status=open with a clinician or admin login inside the Docker network, and offers psql only 'Without the list'. The rest of the fix, a new audited operator command and dead-letter reader, is a new feature and not a missing row of W3. No ruling accepts these reads, so a one-line ruling or a runbook note to record operator, time and alert ids in the incident record would be sensible, but that is not a W3 audit gap."
+-       },
+-       {
+-        "id": "notification-2",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "The runbook does tell operators to run both queries as the postgres superuser. They show user_id with the crisis level, or with the dead-lettered event of the crisis consumer, which is patient data. Nothing writes an audit row for them. The audited list route is documented as not reachable through Caddy, so psql is the documented way and not only an emergency one. I found no ruling, decision or open item that accepts this. The best counter-argument is that raw superuser access is outside any application trail and is not a route or a product command. But the exit criterion says every access, and a shipped procedure that a person must follow is close to an admin command; a recorded ruling with a manual incident note would close it. It is minor: it needs access to the Docker host, it returns ids and levels and no patient text, and no code path or answer of a service is wrong. It should not hold the push."
+-       }
+-      ],
+-      "stands": true
+-     }
+-    ]
+-   },
+-   {
+-    "group": "user",
+-    "routes_checked": [
+-     {
+-      "route": "GET (and HEAD) /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-      "result": "not_phi",
+-      "why": "API description only. The list comes from src.main.app.routes: 38 HTTP routes, no WebSocket route and no mounted app."
+-     },
+-     {
+-      "route": "GET /live, /ready, /health, /metrics",
+-      "result": "not_phi",
+-      "why": "Shared runtime probes and metrics; no user data by reading. I did not scrape a live page."
+-     },
+-     {
+-      "route": "GET /.well-known/jwks.json",
+-      "result": "not_phi",
+-      "why": "Public signing keys only."
+-     },
+-     {
+-      "route": "POST /api/v1/auth/register",
+-      "result": "audited",
+-      "why": "By reading: new account, known address (anonymous, DENIED) and store failure (ERROR) each leave one SECURITY_EVENT row. The row is written in background work, and by _account_row_is_written when the answer cannot be sent. No address in the row (rulings WS-13.F5)."
+-     },
+-     {
+-      "route": "POST /api/v1/auth/login",
+-      "result": "audited",
+-      "why": "Every decided outcome has a row (success, unknown_account with a keyed hash, account_unavailable, bad_password, AUTH_LOCKOUT, email_not_verified, session_unavailable, displaced sessions). Probe: success row correct. With a hanging trail the wrong-password answer came after 4.5 s and stayed 401. The delay is stated in the WS-08.14 report, line 65."
+-     },
+-     {
+-      "route": "POST /api/v1/auth/refresh",
+-      "result": "audited",
+-      "why": "By reading: success, reuse and account_unavailable write a row. Expired, malformed or already ended tokens get 401 without a row; no patient data is given or changed."
+-     },
+-     {
+-      "route": "POST /api/v1/auth/reauth",
+-      "result": "audited",
+-      "why": "By reading: wrong password, an old Google sign-in and an ended session have rows. A successful reauth has none by ruling WS-08.14 proposed 12 (progress.md:2225)."
+-     },
+-     {
+-      "route": "POST /api/v1/auth/logout",
+-      "result": "audited",
+-      "why": "By reading: AUTH_LOGOUT is written in a finally block, with outcome ERROR when the revocation failed."
+-     },
+-     {
+-      "route": "POST /api/v1/auth/revoke-token",
+-      "result": "audited",
+-      "why": "By reading: AUTH_TOKEN_REVOKED on success and on a store failure. An invalid token gets 401 without a row."
+-     },
+-     {
+-      "route": "POST /api/v1/users/me/password",
+-      "result": "audited",
+-      "why": "By reading: change, repeat, wrong password and an unconfirmed store write (ERROR, ruling progress.md:2738) each have a row. The sessions end before the wait for the row."
+-     },
+-     {
+-      "route": "DELETE /api/v1/users/me",
+-      "result": "audited",
+-      "why": "By reading: refused reauth tokens, success (two rows by ruling), store_failed, last_step_failed, account_gone and cancelled all leave a row with the names of the emptied stores. A deletion that never began has none by ruling WS-13.F5."
+-     },
+-     {
+-      "route": "POST /api/v1/auth/verify-email",
+-      "result": "audited",
+-      "why": "By reading: success names the account that the link belongs to; a refused link is an anonymous DENIED row; a store failure is ERROR."
+-     },
+-     {
+-      "route": "POST /api/v1/auth/resend-verification",
+-      "result": "not_phi",
+-      "why": "Always 204; it names nobody, and the mailed link has its own row when it is used."
+-     },
+-     {
+-      "route": "GET /api/v1/auth/oauth/google/start",
+-      "result": "audited",
+-      "why": "Shows no person. A refused redirect_uri is an anonymous row (ruling progress.md:2216)."
+-     },
+-     {
+-      "route": "GET /api/v1/auth/oauth/google/callback",
+-      "result": "gap",
+-      "why": "Callbacks that end in an error have a row, and Cancel has none by ruling. A callback that creates and activates a new account leaves no row for that. See user-1."
+-     },
+-     {
+-      "route": "POST /api/v1/auth/oauth/google/exchange",
+-      "result": "audited",
+-      "why": "Success, refused code, unavailable account and outage each have a row. Probe: the success row names the account and the session."
+-     },
+-     {
+-      "route": "POST /api/v1/auth/oauth/google/link",
+-      "result": "audited",
+-      "why": "By reading: success, wrong password, lockout, subject linked elsewhere and a stored link without a session (PARTIAL) each have a row."
+-     },
+-     {
+-      "route": "POST /api/v1/users/account-setup",
+-      "result": "audited",
+-      "why": "By reading: success names the account, a refused link is anonymous, a store failure is ERROR; all through bounded(). A weak password is refused before the token is read, without a row; staff accounts only."
+-     },
+-     {
+-      "route": "GET /api/v1/users/me",
+-      "result": "audited",
+-      "why": "audit_phi_access('user_profile') is the first dependency; the caller is actor and subject."
+-     },
+-     {
+-      "route": "PUT /api/v1/users/me",
+-      "result": "audited",
+-      "why": "Closed since the first sweep. Probe with an empty body: one PHI_WRITE row with the right actor and subject. With a hanging trail the answer was still 200."
+-     },
+-     {
+-      "route": "GET /api/v1/users/me/preferences",
+-      "result": "audited",
+-      "why": "audit_phi_access('user_preferences'); own data only."
+-     },
+-     {
+-      "route": "PUT /api/v1/users/me/preferences",
+-      "result": "audited",
+-      "why": "Closed since the first sweep. Probe: one PHI_WRITE row."
+-     },
+-     {
+-      "route": "GET /api/v1/users/me/consent",
+-      "result": "audited",
+-      "why": "audit_phi_access('consent_record'); own records only."
+-     },
+-     {
+-      "route": "POST /api/v1/users/me/consent",
+-      "result": "gap",
+-      "why": "A confirmed decision has a correct CONSENT_CHANGED row, written before the sessions end. A decision whose store write was not confirmed has none, although it can be stored. See user-3."
+-     },
+-     {
+-      "route": "GET /api/v1/users/{user_id}",
+-      "result": "audited",
+-      "why": "The subject comes from the path. Probe: an unassigned clinician and an admin each got 403 and one DENIED row with the caller as actor and the patient as subject. The assignment checker was a stub."
+-     },
+-     {
+-      "route": "GET /api/v1/users/on-call-clinicians",
+-      "result": "not_phi",
+-      "why": "Contact data of clinicians only, for admins."
+-     },
+-     {
+-      "route": "PUT /api/v1/users/{user_id}/on-call",
+-      "result": "audited",
+-      "why": "Changes a clinician, not a patient. Success is ADMIN_ONCALL_CHANGED and a 403 is a DENIED row (_audit_refusal). A 404, 400 or 500 has no row, but no patient is concerned."
+-     },
+-     {
+-      "route": "PUT /api/v1/admin/clinicians/{user_id}/on-call",
+-      "result": "audited",
+-      "why": "As the route above."
+-     },
+-     {
+-      "route": "POST /api/v1/admin/assignments",
+-      "result": "gap",
+-      "why": "Success has the right row (admin, patient, clinician as resource). A 403 is DENIED without the patient by ruling WS-13.F5 (progress.md:2698). A 404 has none (W3-readiness.md:1171). A 500 after the assignment was stored leaves none. See user-2."
+-     },
+-     {
+-      "route": "GET /api/v1/admin/erasure-requests/{request_id}",
+-      "result": "audited",
+-      "why": "Closed since the first sweep. By reading: audit_phi_access runs first, the handler gives it the erased patient's id, and a 403 or 404 is a DENIED row without a patient."
+-     },
+-     {
+-      "route": "GET /api/v1/internal/clinicians/on-call",
+-      "result": "not_phi",
+-      "why": "Service token with service:read:oncall; clinicians only."
+-     },
+-     {
+-      "route": "GET /api/v1/internal/users/{user_id}/care-team",
+-      "result": "gap",
+-      "why": "200 and 404 have a correct row, written after the answer. A 403 for a known service and a failed read leave none. See user-4."
+-     },
+-     {
+-      "route": "Consumer user.erasure.completed (UserService.handle_erasure_completed)",
+-      "result": "not_phi",
+-      "why": "Stores another service's names and counts of erased stores for a request that is already audited; the erasing service writes the row. It shows nothing to a person."
+-     },
+-     {
+-      "route": "Background task erasure_repeats (repeat_due_erasures)",
+-      "result": "audited",
+-      "why": "Closed since the first sweep. By reading: ACCOUNT_ERASED_IN_SERVICE for success, store failure and cancellation, written before the event is published."
+-     },
+-     {
+-      "route": "Mails sent by user-service (verification link, account-exists notice)",
+-      "result": "not_phi",
+-      "why": "They go to the address owner only and hold a link or a notice. The use of the link is audited, and a registration with a known address has its row."
+-     },
+-     {
+-      "route": "Command python -m scripts.provision_clinician (with --assign USER_ID)",
+-      "result": "gap",
+-      "why": "Provisioning and a confirmed assignment have rows; strict refuses to run without an audit key. An assignment that was stored but not confirmed has none. See user-2."
+-     },
+-     {
+-      "route": "Command python -m solace_security.audit_runtime verify",
+-      "result": "not_phi",
+-      "why": "By its help text and result type it checks the chain and reports sequence numbers, a hash and a reason code, no row content."
+-     },
+-     {
+-      "route": "Commands scripts.seed_demo_data, scripts.generate_jwt_keys, scripts/db/*",
+-      "result": "not_phi",
+-      "why": "Not read in full: judged from names and function lists as synthetic data, keys, certificates and schema migrations. None shows or changes one named patient's data."
+-     }
+-    ],
+-    "findings": [
+-     {
+-      "id": "user-1",
+-      "severity": "minor",
+-      "where": "services/user-service/src/oauth.py:488-548 (callback; a row only when 'error' is in the answer), 551-630 (_finish_callback) and _create_google_user / _mark_email_verified near the end of the file",
+-      "problem": "A first Google sign-in creates an account, marks its address as verified and makes it ACTIVE inside GET /callback. No row records that. If the app does not exchange the code within its 60 seconds, the trail holds nothing about the new account. If the code store fails after the account was stored, the only row is anonymous (oauth_failed). Even a complete sign-in is a plain AUTH_OAUTH_LOGIN that does not say the account is new. Registration by password and a verified address both have such rows since WS-13.F5 ('a new account and a verified address are SECURITY_EVENT rows', progress.md, 2026-12-25T17:37:13). The WS-08.14 ruling on callbacks (progress.md:2215) covers callbacks without a code and Cancel, not the creation of an account. No health data is involved.",
+-      "fix": "When resolve_google_user has created an account, write a SECURITY_EVENT SUCCESS row with reason_code account_created, action GET /api/v1/auth/oauth/google/callback and the new user_id. Write it through bounded() right after the account is stored, before code_store.put, so that a later failure cannot lose it. Tests: a callback without an exchange gives one row that names the account, and a failing code store gives that row plus the anonymous refusal. The other choice is a recorded ruling that AUTH_OAUTH_LOGIN stands for the creation; that still leaves the case without an exchange open.",
+-      "evidence": "Probe on the real routes with a synthetic identity and a recorder in place of audit(). New account, callback 302, no exchange: 0 rows, and the account was stored as ('active', True). New account with a code store that raises: 302, one row auth_login_failed / denied / actor anonymous / subject None / oauth_failed, and the account was stored as ('active', True).",
+-      "votes": [
+-       {
+-        "id": "user-1",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Reproduced on the real routes. A new Google identity with a callback and no exchange gives 302 and 0 rows, and the account is stored as active with a verified address. With a code store that raises there is only an anonymous oauth_failed row, and the account is stored all the same. The code agrees: google_oauth_callback writes a row only when 'error' is in the answer, and _create_google_user and _mark_email_verified write none. The WS-08.14 rulings cover callbacks that end without a code, not the creation of an account. The WS-13.F5 ruling (progress.md:2690) says that a new account and a verified address are SECURITY_EVENT rows, and password registration does write account_created. A completed sign-in names the account but does not say that it is new. No health data is involved, so minor."
+-       },
+-       {
+-        "id": "user-1",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "No ruling or planned task covers it. The WS-13.F5 ruling (progress.md, 2026-12-25T17:37:13) says without limiting it to a route that a new account and a verified address are SECURITY_EVENT rows, and the W3 exit criterion asks for a row for every auth event. In oauth.py the callback writes a row only when the answer holds 'error'; _create_google_user and _mark_email_verified have no audit call, and neither does create_user in domain/service.py. progress.md:2215 covers only a callback that ends without a code, on the ground that no /exchange follows. A callback that does give a code but is never exchanged is not covered. The held patches contain account_created only for POST /auth/register. The coverage test counts the callback as audited because it reaches audit_login_refused. Minor: no health data, and a completed sign-in still names the user."
+-       },
+-       {
+-        "id": "user-1",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Reproduced on the real routes. A first Google callback without an exchange gave 302 and 0 rows, and the account was stored as ('active', True). With a failing code store the only row was anonymous (oauth_failed, subject None), although the account existed. Even a complete sign-in writes a plain auth_oauth_login without a word that the account is new. google_oauth_callback writes a row only when 'error' is in the answer, and 'account_created' exists only in api_auth.py (registration). The accepted WS-13.F5 ruling says that a new account and a verified address are SECURITY_EVENT rows. The WS-08.14 ruling covers only callbacks that end without a code. An app closed before the exchange is an ordinary case. Minor: no health data, nobody else gains access, and later sign-ins are audited."
+-       }
+-      ],
+-      "stands": true
+-     },
+-     {
+-      "id": "user-2",
+-      "severity": "minor",
+-      "where": "services/user-service/src/api.py, create_assignment (POST /admin/assignments): assign_patient is awaited with no handling of an exception, and _audit_refusal records only a 403. scripts/provision_clinician.py, provision(): the except branch around assign_patient logs and raises without a row",
+-      "problem": "An assignment gives a clinician lasting access to a patient's data. If the insert commits but its answer is lost (connection drop or timeout), the route answers 500 and the command says 'the patient was not assigned'. The clinician has access all the same, and no row names the admin, the clinician or the patient. In the command, a Ctrl-C during the insert ends in the same branch (by reading). Rulings already demand an ERROR row for this situation at registration, verify-email, password change and account setup (progress.md:2738: 'leave an ERROR row when the store does not confirm the change'). The older note 'audited only on success' (W3-readiness.md:1171) dates from before that rule. It is minor because it needs a store failure, an admin will usually repeat the call, and the clinician's later reads are audited.",
+-      "fix": "In create_assignment, catch an exception of assign_patient, write ADMIN_ASSIGNMENT_CHANGED with outcome ERROR (actor admin, clinician as resource_id, patient as subject, reason_code such as assignment_unconfirmed) through bounded(), then raise again. Do the same in the except branch of provision(), whose _audit helper needs an outcome parameter, and let the message say that the assignment may exist. Tests: a repository that stores and then raises gives exactly one ERROR row on the route and in the command.",
+-      "evidence": "Probe with a repository that runs the real in-memory assignment and then raises ConnectionError. Route: the error left the handler, 0 rows, is_patient_assigned_to_clinician was True. Command provision() with --assign: exit code 1 with the text 'the account was created, but the patient was not assigned', only the admin_clinician_provisioned row, no assignment row, and is_patient_assigned_to_clinician was True.",
+-      "votes": [
+-       {
+-        "id": "user-2",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Reproduced on the route and in the command. With a repository that stores the assignment and then raises, the route lets the error through with 0 rows, and is_patient_assigned_to_clinician is True. provision() with --assign exits 1 with 'the patient was not assigned', only the provisioning row exists, and the clinician has access. create_assignment has no except branch, and _audit_refusal handles only an HTTPException with 403. The Postgres INSERT commits by itself, so a lost answer is possible. I found no ruling in progress.md that accepts it. The 'only on success' line is in W3-readiness.md and is older than the ruling at progress.md:2738, which wants an ERROR row for an unconfirmed change. It needs a store failure at one moment, so minor."
+-       },
+-       {
+-        "id": "user-2",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "The best counter-argument is W3-readiness (WS-14.18), which says that assign_patient is audited only on success. That line was never entered in progress.md as an accepted ruling, and its purpose is that a refusal is not recorded as a change. The later accepted rulings (WS-13.F5 of 17:37:13 for registration and verify-email, and 18:33:10 for password change and account setup) require an ERROR row when the store does not confirm a change, but they do not name this route. By the code, an exception of assign_patient in create_assignment leaves without a row, because _audit_refusal acts only on a 403. In provision() the except branch only logs. progress.md:1958 covers a Ctrl-C before the assignment, not a lost answer to the insert. A stored assignment without a row is a changed patient record without a row. Minor: it needs a store failure at commit, and later reads of the clinician are audited."
+-       },
+-       {
+-        "id": "user-2",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Reproduced on the route and the command. When the insert is stored and the store then raises, the error leaves the handler with 0 rows and the clinician is assigned. The command exits 1, says that the patient was not assigned, and has only the row of the account. No ruling in progress.md accepts this. 'Audited only on success' is in the readiness brief, and the later rulings for registration, verify-email, password and account setup ask for an ERROR row when the store does not confirm. A lost reply to a commit can occur on Postgres, but it is rare. Minor: a repeat by the admin is idempotent (ON CONFLICT DO NOTHING) and writes the success row, and the clinician's reads are audited."
+-       }
+-      ],
+-      "stands": true
+-     },
+-     {
+-      "id": "user-3",
+-      "severity": "minor",
+-      "where": "services/user-service/src/api.py, record_consent (the branch 'if not result.success or not result.consent' raises 400 without a row); services/user-service/src/domain/service.py, record_consent ('except Exception' returns RECORD_FAILED)",
+-      "problem": "A consent decision can be stored while the answer of the store is lost. The user then gets 400 RECORD_FAILED and the trail has no CONSENT_CHANGED row, although the new decision counts from then on. For a revoked crisis_contact consent, the pager no longer gets the patient's contact details; for a required consent, the sessions are also not ended. This is the same class that the password ruling of 2026-12-25T18:33 (progress.md:2738) closed with an ERROR row. The note 'the consent route is audited only on success' (W3-readiness.md:1171) is older than that ruling.",
+-      "fix": "When result.error_code is RECORD_FAILED, write CONSENT_CHANGED with outcome ERROR through bounded() before the HTTPException: the user as actor and subject, with consent_type, granted and reason_code consent_unconfirmed. Leave out the version, because the caller's text was not checked for a revocation. Keep 'no row' for CONSENT_VERSION_MISMATCH and an invalid type, which change nothing. Test: a repository that stores and then raises gives one ERROR row.",
+-      "evidence": "Probe with a consent repository whose save stores the record and then raises: POST /users/me/consent with crisis_contact granted=false gave 400 and 0 rows, and the store then held [('crisis_contact', True), ('crisis_contact', False)]. The same request with a healthy store wrote one correct consent_changed row.",
+-      "votes": [
+-       {
+-        "id": "user-3",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Reproduced. With a save that stores and then raises, POST /users/me/consent with crisis_contact granted=false gives 400 and 0 rows, and the store holds the new revocation. By reading, 'except Exception' in the service returns RECORD_FAILED and the route raises 400 before _audit_change. The stored consent record is a trace of its own, but it is not an audit row and the trail stays silent. No ruling in progress.md accepts this, and the ruling at progress.md:2738 closed the same class for passwords. It needs a rare store failure and the actor is the patient, so minor."
+-       },
+-       {
+-        "id": "user-3",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Same position as user-2. The 'consent route is audited only on success' line is in the readiness brief, not in the ledger. The accepted rulings of 17:37:13 and 18:33:10 set the opposite rule for the same class of failure, without naming consent. The WS-13.F5 report lists as not covered only a request cancelled between commit and return, not a store error. In service.py, record_consent turns any exception of save into RECORD_FAILED, and api.py raises the 400 before _audit_change, so a stored decision can have no row. Minor: it needs a lost answer of the store, and the immutable consent record itself keeps the user, type, version, time and IP address."
+-       },
+-       {
+-        "id": "user-3",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Reproduced. With a save that stores and then raises, POST /users/me/consent (crisis_contact, granted=false) gave 400 and 0 rows, while the store held the new revoked record, which counts from then on. A healthy store wrote the correct consent_changed row. It is the same class as the password ruling of 2026-12-25T18:33, and no ruling in progress.md exempts consent. Minor: it needs a lost commit reply, the actor is the patient, and the immutable consent record itself holds the user, the type, the decision and the time."
+-       }
+-      ],
+-      "stands": true
+-     },
+-     {
+-      "id": "user-4",
+-      "severity": "minor",
+-      "where": "services/user-service/src/internal_api.py:28-31 (require_service_permission at router level runs first) and get_care_team near line 80 (the row is queued only after user_service.get_care_team returned)",
+-      "problem": "The path names a patient. A service with a valid token but without service:read:oncall gets 403, and no row says that it asked for this patient. When the read of the clinicians fails after the patient's record was read, the call ends as a 5xx without a row too. The first sweep reported this as U4, and its verifier refuted it because no data is given. By the definition for this sweep, a refusal of a known caller for a named patient without a row is a gap, and rule 3 of the WS-13.F5 brief says the same. I found no ruling in progress.md that accepts it. The coverage test of WS-13.F5 lists the route as audited because the handler contains an audit call, so it does not see these cases.",
+-      "fix": "Put a small generator dependency before the permission check. On an exception it writes a PHI_READ row through bounded(): service name as actor, the path id as subject, DENIED for a 403 and ERROR for a failed read. Keep the background task for 200 and 404 as it is, so that a page never waits and no answer gets two rows. An error answer would then wait one second at most, within the pager's 3 s limit. The other choice is a recorded ruling that these two cases need no row.",
+-      "evidence": "Probe with real service tokens and a recorder in place of audit(). notification-service: 200 and one phi_read success row with the service as actor and the patient as subject. notification-service for an unknown user: 404 and one denied row. memory-service: 403 and 0 rows. notification-service with a list_care_team that raises: the error left the handler and 0 rows.",
+-      "votes": [
+-       {
+-        "id": "user-4",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Reproduced with real service tokens. memory-service gets 403 for a named patient with 0 rows. notification-service with a list_care_team that raises, after the user record was read, also leaves 0 rows. 200 and 404 each write one correct row. The permission check is at router level and the row is queued only after the read. The first sweep refuted this because no data is given, but the definition now names a refusal of a known caller for a named patient. WS-14.18-report.md line 52 lists both cases as a limit; I found no ruling in progress.md that accepts them. WS-18.8 (progress.md:2153) even keeps a row for a call without the permission. Nothing is disclosed and the refusal is logged with the service name, so minor."
+-       },
+-       {
+-        "id": "user-4",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "The first sweep's verifier refuted U4 because no data is given, but the ledger only counts it among '2 refuted' and records no ruling that accepts the missing row. The WS-14.18 report lists it as a limit, not as a decision. This sweep's definition names a refusal of a known caller for a named patient, and rule 3 of the WS-13.F5 brief wants a DENIED row for a 403. The ruling WS-16.14 (progress.md:2432) also says that a refused request needs a row. By the code, the router-level permission check raises before the handler, and add_task runs only after get_care_team has returned, so a 403 and a 5xx give 0 rows. The readiness ruling on the background row covers only 200 and 404. Minor: no patient data is given, and the refusal is logged as service_authorization_failed with the service name, though without the patient."
+-       },
+-       {
+-        "id": "user-4",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Reproduced. A valid memory-service token gave 403 and 0 rows for a named patient, and a failing list_care_team raised with 0 rows after the patient's record was read. The permission check is a router dependency that runs before the handler, and the only audit call is the background task after a successful read. The first sweep refuted this because no data is given, but the definition here counts a refusal of a known caller for a named patient, rule 3 of the WS-13.F5 brief asks for a DENIED row, and no ruling in progress.md accepts the case. Minor: nobody receives patient data, only a misconfigured or compromised internal service gets the 403, and the refusal is in the logs. A fix must keep the pager's 200 and 404 free of any wait."
+-       }
+-      ],
+-      "stands": true
+-     }
+-    ]
+-   },
+-   {
+-    "group": "safety-orch",
+-    "routes_checked": [
+-     {
+-      "route": "orchestrator GET /api/v1/orchestrator/sessions/{session_id}/history",
+-      "result": "gap",
+-      "why": "Inside the router every request has one phi_read row, seen on the real create_application() with real tokens: 200 (actor and patient the caller, thread, count), foreign thread 404 (denied, no patient, thread named), 422 (failure). The code and the lane's tests cover 503 too. A hanging or failing store changed neither the answer nor its time. Only the 429 of the rate limiter leaves no row, see safety-orch-2. A 401 has no row by the accepted rule (no valid caller)."
+-     },
+-     {
+-      "route": "orchestrator POST /api/v1/orchestrator/chat",
+-      "result": "audited",
+-      "why": "One phi_write row per turn, with the real thread; probed 200 and foreign 404. By code and tests: 403 without consent is denied with the caller as patient, a failed or timed-out turn is a failure, a client that leaves gives a failure. A 422 or 429 that shows a crisis object has a denied row. A calm 422 or 429 has none, also when it names a foreign thread: accepted (WS-11.F4 ruling of 18:08 and the controller ruling of 18:14 on 2026-12-25). A 413 is refused before the caller is authenticated and shows nothing."
+-     },
+-     {
+-      "route": "orchestrator POST /api/v1/orchestrator/batch",
+-      "result": "audited",
+-      "why": "From code and tests: rows are made before the turns start, one for each message, with the count of the batch. A foreign thread inside the 200 is denied and names no patient, auth_expired is denied, turn_timeout is a failure (ruled). 403, 422 and 429 are as for /chat."
+-     },
+-     {
+-      "route": "orchestrator WEBSOCKET /api/v1/orchestrator/ws/{session_id}: turns and refusals",
+-      "result": "audited",
+-      "why": "Probed on the real app: a turn gives a phi_write success, a frame for a foreign thread gives 4403 and a denied row without a patient. By code and tests: missing consent at connect or after a new token is denied, and every refused, late or left-behind message that shows a crisis object has exactly one row. Calm refusals (4401, 4429, invalid frame) have none, which is ruled. Rows are background tasks, so no frame waits for them."
+-     },
+-     {
+-      "route": "orchestrator WEBSOCKET: replay after a reconnect (last_seq or Last-Event-ID)",
+-      "result": "audited",
+-      "why": "One phi_read chat_history row with the number of frames. It is a success with a patient only after the thread check and after the frames are sent. The queue is dropped when the thread is refused. The buffer is off by default and refused in staging and production."
+-     },
+-     {
+-      "route": "orchestrator POST /api/v1/orchestrator/sessions",
+-      "result": "ruled",
+-      "why": "Makes new ids for the caller and stores no text: initial_context becomes a boolean and metadata is echoed. No row, by a WS-11.F4 ruling."
+-     },
+-     {
+-      "route": "orchestrator GET /api/v1/orchestrator/agents",
+-      "result": "not_phi",
+-      "why": "Static list."
+-     },
+-     {
+-      "route": "orchestrator rate-limit hook for refused /chat and /batch (main._screen_rate_limited_message)",
+-      "result": "audited",
+-      "why": "By code: a 429 with a crisis object leaves one denied phi_write row for the caller and does not wait for it. The route in the row is one of two fixed paths. Nothing else is shown except the fixed resources."
+-     },
+-     {
+-      "route": "orchestrator GET /live, /ready, /health, /metrics, /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-      "result": "not_phi",
+-      "why": "Component states, counters and schema pages. No mounted sub-application exists: the walk of app.routes found only these and the routes above."
+-     },
+-     {
+-      "route": "orchestrator consumer of user.deleted (erases checkpoints and threads)",
+-      "result": "gap",
+-      "why": "A complete erasure writes ACCOUNT_ERASED_IN_SERVICE with the patient and the store names. An attempt that deletes some stores and fails at another writes no row, see safety-orch-1."
+-     },
+-     {
+-      "route": "orchestrator refused-message pages, event bridge, memory writes, end of provider sessions",
+-      "result": "audited",
+-      "why": "None shows data to a person here. Pages go through the outbox to notification-service, which audits each page. Memory writes and provider session ends are calls to services that audit their own routes. I did not re-check those services, which are outside this group."
+-     },
+-     {
+-      "route": "safety POST /api/v1/safety/check",
+-      "result": "audited",
+-      "why": "Probed on the real create_application() with real service tokens and a stand-in for the domain service: 200 gives phi_write success, actor orchestrator-service, patient from the body, request id set. 422 gives a failure row without a person. 403 is denied without a person, as the WS-18.8 ruling accepts. The row is written after the answer is sent, and an error answer waits 1 s at most (ruled). A user token gets 401 and no row, by the accepted rule."
+-     },
+-     {
+-      "route": "safety POST /api/v1/safety/detect-crisis",
+-      "result": "audited",
+-      "why": "Probed 200: phi_read success with the patient from the body. It has the same dependency as /check, so refusals and errors behave the same."
+-     },
+-     {
+-      "route": "safety POST /api/v1/safety/assess",
+-      "result": "audited",
+-      "why": "Probed 200: phi_read success with the patient from the body. It has the same dependency as /check."
+-     },
+-     {
+-      "route": "safety POST /api/v1/safety/escalate",
+-      "result": "audited",
+-      "why": "Probed 201 (phi_write success, patient named) and 403 for orchestrator-service (denied, no person). The 503 for an escalation that may not be stored is a failure row that names the patient, by code and test."
+-     },
+-     {
+-      "route": "safety POST /api/v1/safety/filter-output",
+-      "result": "ruled",
+-      "why": "Gives back the caller's own text plus fixed resources and reads nothing about the person. No row, by a WS-13.F5 ruling."
+-     },
+-     {
+-      "route": "safety GET /api/v1/safety/resources and GET /api/v1/safety/status",
+-      "result": "not_phi",
+-      "why": "Fixed resources, and process counters without ids (service.get_status)."
+-     },
+-     {
+-      "route": "safety GET /live, /ready, /health, /metrics, /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-      "result": "not_phi",
+-      "why": "Component states, counters and schema pages. No mount and no WebSocket in the route walk."
+-     },
+-     {
+-      "route": "safety consumer of user.deleted (erases assessments, plans, events, contraindication checks; pseudonymizes escalations)",
+-      "result": "gap",
+-      "why": "Same shared consumer as in the orchestrator: a partial attempt leaves no row, see safety-orch-1."
+-     },
+-     {
+-      "route": "safety background work: retry of crisis records, notification bridge",
+-      "result": "not_phi",
+-      "why": "Shows nothing to a person. It stores the record of a /check that already has its row, and the page is audited in notification-service."
+-     },
+-     {
+-      "route": "commands of both services (run_server)",
+-      "result": "not_phi",
+-      "why": "The only __main__ entry of each service starts the server. A search found no admin command of these services that reads or changes patient data. The audit verify command prints chain numbers and hashes only."
+-     }
+-    ],
+-    "findings": [
+-     {
+-      "id": "safety-orch-1",
+-      "severity": "minor",
+-      "where": "src/solace_infrastructure/gdpr/consumer.py:92-100 (handle_user_deleted), registered by services/safety_service/src/main.py (_register_erasure) and services/orchestrator_service/src/main.py:229",
+-      "problem": "When the user.deleted consumer erases some stores of a patient and another store fails, it raises RetryableEventError before audit() is called, so the deletions of that attempt leave no row. The next attempt counts only its own run, so its success row gives a count that is too low and the first deletions are recorded nowhere. If all 5 attempts fail on one store, the event ends as a dead letter, and the trail never says that safety-service deleted assessments, plans and events, or that orchestrator-service deleted the checkpoints. The same case in user-service was finding U3 of the first sweep and now writes PARTIAL or ERROR. The WS-14.13 ruling, repeated in WS-13.F5, says that each erased attempt writes its own row; I found no ruling that exempts a failed one.",
+-      "fix": "In handle_user_deleted, in the `if failed:` branch and before the raise, call audit() with ACCOUNT_ERASED_IN_SERVICE, the same actor and subject, outcome PARTIAL when stores were emptied and ERROR when none were, and details service, stores, count, erasure_request_id and a fixed reason_code such as erasure_incomplete. audit() never raises and ends within 5 s, so the attempt stays under the consumer's 30 s (20 s for the erasure plus 5 s). Test one failing store out of two: a PARTIAL row with the first store and its count, then a SUCCESS row on the retry. The file is shared, so all services with this consumer get the row.",
+-      "evidence": "Probe p2.py in /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/safety-orch, with the real handle_user_deleted, UserDataErasure and AuditWriter (only _append replaced), and two synthetic stores with 7 and 3 rows. Attempt 1, second store down: RetryableEventError, first store went from 7 to 0, audit rows []. Attempt 2: done, one row account_erased_in_service success with count 3 and stores escalations,event_tables,safety_assessments. The 7 deleted rows appear in no audit row.",
+-      "votes": [
+-       {
+-        "id": "safety-orch-1",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Reproduced with my own probe (lanes/resweep/skeptic-so-repro/p.py, real handle_user_deleted and UserDataErasure, spy on audit). With one store failing once, attempt 1 empties the first store (7 to 0), raises RetryableEventError and makes no audit call; attempt 2 writes one SUCCESS row with count 3 only. With the store always down, five attempts end with the first store emptied and zero audit calls. In consumer.py the `if failed:` branch raises before audit(), and UserDataErasure calls audit_emit only on full success and the consumer passes none, so no other row covers it. The log line and the dead letter name only the failed parts, not what was deleted. The WS-14.13 ruling accepts a count that covers only one run, but it also says that each erased attempt writes its own row. The WS-13.F5 rulings on PARTIAL and ERROR rows cover user-service deletion, and none exempts this consumer. The severity is minor: it needs a store failure, and the retry normally names all stores."
+-       },
+-       {
+-        "id": "safety-orch-1",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "I could not refute this from the criterion, a ruling or a planned task. In src/solace_infrastructure/gdpr/consumer.py, handle_user_deleted raises RetryableEventError in the `if failed:` branch before audit_runtime.audit(). The stores that this attempt emptied therefore leave only a log line and the dead-letter text, which names the failed parts and not the erased ones. The next SUCCESS row counts only its own run, so the first deletions appear in no row. If a store never recovers, there is no row at all. The WS-14.13 ruling (ledger 1670; W3-readiness: 'Each erased attempt writes its own audit row ... more rows, never a missing one') accepts lower counts on a retry because every attempt has a row. It does not accept a missing row, and here one is missing. The WS-13.F5 brief (U3) cites that ruling as already covering the other services, so U3 closed the same defect in user-service only, with PARTIAL/ERROR rows. The ACCOUNT_DELETED row in user-service does not hold the counts or stores of safety-service or orchestrator-service. The existing test test_mvp_029_incomplete_erasure_is_retryable_and_reports_nothing asserts audits == [] for one failing store with nothing erased. It is a pin without a ruling and will need a change if an ERROR row is added. I found no W4/W5 item for this. It stays minor: it needs a store failure, the patient asked for the erasure, and nothing is disclosed."
+-       },
+-       {
+-        "id": "safety-orch-1",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Real; confirmed by reading the code, probe not rerun. In handle_user_deleted, _erase_all returns the emptied stores and the failed ones, and `if failed:` raises RetryableEventError before audit(). Only a warning with the failed store names is logged, and the counts of the emptied stores are dropped. test_mvp_029_erasure_consumer.py pins `audits == []` for failing and hanging parts, so this is the running behaviour. One store that is down for a moment is enough, and the consumer is built for that case (5 attempts, dead letter). The retry reports only its own run (WS-14.13 ruling), so the first deletions are in no row. After a dead letter, no row says that this service deleted anything. No ruling accepts it: the readiness text says 'each erased attempt writes its own audit row ... more rows, never a missing one', and the first sweep's twin U3 was confirmed and fixed with PARTIAL/ERROR rows. A Kafka consumer is not a route, but it changes patient data. Minor, because the deletion was requested and is already in the trail through user-service, the erasure request stays open until every service reports, the dead letter names the failed parts, and a successful retry still writes a row with actor and patient. No disclosure and no effect on care. The existing test must change with the fix."
+-       }
+-      ],
+-      "stands": true
+-     },
+-     {
+-      "id": "safety-orch-2",
+-      "severity": "minor",
+-      "where": "src/solace_security/rate_limit.py (RateLimitMiddleware._refuse; the hook runs only for POST on the two message paths) with services/orchestrator_service/src/api.py:1220 (get_conversation_history)",
+-      "problem": "A history request that the rate limiter refuses leaves no audit row, although the caller has a valid token and the query names a thread. A signed-in user who tries thread ids of other people leaves a denied row for each try until the limit, and nothing for the tries after it. No patient data is given and nobody looks up the thread, so it is a gap in the record of attempts and not a disclosure. The accepted WS-11.F4 rulings on 429 speak of messages only; the lane's report lists 200, 404, 503 and 422 for the history and does not mention 429.",
+-      "fix": "The lighter option is to record a ruling: a 429 of a request without a message has no row, because the limiter refuses it before the route, nothing is read, and no limit holds for these requests, so rows for them could push out those of others. If a row is wanted, write one denied phi_read row for each user and window (not for each request) through the _RefusedRows queue, without the thread.",
+-      "evidence": "Same probe, real create_application() of the orchestrator with install_rate_limiting(force=True) and a real access token: requests for a foreign thread gave 404 with a denied row each until the limit (51 rows), then GET history answered 429 with rows []. A search of ledger/progress.md for 429 found rulings for chat messages only.",
+-      "votes": [
+-       {
+-        "id": "safety-orch-2",
+-        "refuted": true,
+-        "severity": "minor",
+-        "reason": "The behaviour is real: RateLimitMiddleware.dispatch returns the 429 before the route, _refuse calls the hook only for POST on message paths, and the finder's probe output shows no row for a history GET over the limit. It is not a gap under the criterion. No patient data is read or changed, the thread is never looked up, and the limiter refuses on the caller's request count, not on the patient or resource. The caller's attempts before the limit already left denied rows (51 in the probe), so the probing is in the trail. The accepted WS-11.F4 ruling gives 429s without a crisis object no row because no limit holds for those requests and rows would let one client push out those of others. Its text names messages, but the same reason applies fully to a GET. The finder's own preferred fix is only to record a ruling. One ledger line that extends the ruling to requests without a message would be useful, but no code change is needed."
+-       },
+-       {
+-        "id": "safety-orch-2",
+-        "refuted": true,
+-        "severity": "minor",
+-        "reason": "The facts are right, but this is not a gap under the W3 criterion, which asks for a row for every access to patient data. The limiter refuses this request before the route. No thread is looked up, nothing is read or changed, and no decision about the named thread is made. The refusal is about the caller's request volume, not about a patient or resource. The caller's attempts up to the limit each leave a denied row with the actor and the thread (51 in the probe), so the probing is already in the trail, and the limiter logs rate_limit_exceeded. The accepted WS-11.F4 rulings (ledger 2724, 2731, 2732, 2734) give the principle for 429s: a row is written only when the caller is shown a crisis object, because no limit holds for requests over the limit and rows for them could push out those of other users. Those rulings speak of messages, but the reason holds more strongly for a history GET, which carries no text and shows no crisis object. The finding's own preferred fix is to record a ruling, not to change code. One ledger line that extends the 429 ruling to requests without a message is useful, but it does not block W3."
+-       },
+-       {
+-        "id": "safety-orch-2",
+-        "refuted": true,
+-        "severity": "minor",
+-        "reason": "The behaviour is as described, but it is not a gap in access to patient data. The limiter refuses in the middleware, before the route, authorization and thread lookup. Nothing is read or changed, the 429 is the same for any thread id, and nobody has decided whether the caller may see that thread. The accepted WS-11.F4 ruling gives the same reason for messages: no limit holds for requests over the limit, so rows for them would let one client push out those of others. That holds more strongly for a GET without a message, where not even patient text is received; the later ruling adds a row only when a crisis object is shown, which a history 429 never does. The attempt pattern is in the trail anyway: every try up to the limit in each window leaves a DENIED row with actor and thread (51 in the finder's probe), and the limiter logs rate_limit_exceeded. The finder's own preferred fix is only to record a ruling. One ledger line that extends the 429 ruling to requests without a message is useful, but no code is missing."
+-       }
+-      ],
+-      "stands": false
+-     }
+-    ]
+-   },
+-   {
+-    "group": "clinical",
+-    "routes_checked": [
+-     {
+-      "route": "All four: GET /live, /ready, /health, /metrics",
+-      "result": "not_phi",
+-      "why": "Shared runtime routers. They return service name, named checks and Prometheus series, with no user id. Listed from app.routes of the real apps. There is no mounted sub-app and no WebSocket route in any of the four."
+-     },
+-     {
+-      "route": "All four: GET,HEAD /openapi.json, /docs, /docs/oauth2-redirect, /redoc; therapy and diagnosis: GET /",
+-      "result": "not_phi",
+-      "why": "Schema pages and constant service information."
+-     },
+-     {
+-      "route": "All four: any PHI route called with a token of the wrong kind (401)",
+-      "result": "ruled",
+-      "why": "Probed over uvicorn: a valid plain service token on memory GET /profile/{id} and DELETE /user/{id}, therapy GET /users/{id}/progress and diagnosis DELETE /user/{id}, and a user token on personality POST /style. Each gave 401 and no row. Accepted for the shared dependency: W3-readiness.md:564 ('A 401 from get_current_user is not audited: there is no actor') and the docstring of audit_phi_access. Nothing is read."
+-     },
+-     {
+-      "route": "All four: a failing or hanging audit store",
+-      "result": "audited",
+-      "why": "Probed memory and personality over real uvicorn with the real writer on a stand-in pool. Failing store: same statuses and bodies, no delay. Hanging store: 200 answers in 0.01 s, 403 answers unchanged but after 1.01 s (the accepted one-second bound). 40 requests at once all gave 200. For therapy and diagnosis the existing hanging-trail tests passed."
+-     },
+-     {
+-      "route": "memory POST /api/v1/memory/store",
+-      "result": "audited",
+-      "why": "_AUDITED is the first dependency. The subject is the body user_id, set before the access check, so a 403 names the patient. A clinician is the actor and the patient the subject. A 422 row has no subject (Ruling WS-17.14)."
+-     },
+-     {
+-      "route": "memory POST /api/v1/memory/retrieve",
+-      "result": "audited",
+-      "why": "PHI_READ through _AUDITED_READ, same subject rule."
+-     },
+-     {
+-      "route": "memory POST /api/v1/memory/context (also called by the orchestrator and by therapy)",
+-      "result": "audited",
+-      "why": "PHI_READ. An on-behalf-of call has the calling service as actor, the patient as subject and via_service in the details. A refused call for another person also has on_behalf_of. Probed 200 and 403."
+-     },
+-     {
+-      "route": "memory POST /api/v1/memory/session/start",
+-      "result": "audited",
+-      "why": "PHI_WRITE. Probed: 201 with the owner as subject. The answer can hold previous_session_summary of the same user only."
+-     },
+-     {
+-      "route": "memory POST /api/v1/memory/session/end",
+-      "result": "gap",
+-      "why": "Success and 403 rows are right. The 404 for another person's active session writes a DENIED row whose subject is the caller, and it names neither the session nor the owner. See clinical-1."
+-     },
+-     {
+-      "route": "memory POST /api/v1/memory/session/message",
+-      "result": "gap",
+-      "why": "Same foreign-session row as /session/end. See clinical-1. The other outcomes are right."
+-     },
+-     {
+-      "route": "memory POST /api/v1/memory/consolidate",
+-      "result": "gap",
+-      "why": "Same foreign-session row as /session/end. See clinical-1. The other outcomes are right."
+-     },
+-     {
+-      "route": "memory GET /api/v1/memory/profile/{user_id}",
+-      "result": "audited",
+-      "why": "PHI_READ. The subject is the checked id, else the path id read as the route reads it, so refusals and failures name the patient."
+-     },
+-     {
+-      "route": "memory DELETE /api/v1/memory/user/{user_id}",
+-      "result": "audited",
+-      "why": "PHI_DELETE. The subject is the path user, and an admin is the actor. An incomplete erasure is a 503 and a FAILURE row."
+-     },
+-     {
+-      "route": "memory GET /api/v1/memory/status",
+-      "result": "not_phi",
+-      "why": "Needs a service permission. Returns counts per tier, active_sessions and users_tracked, with no ids."
+-     },
+-     {
+-      "route": "therapy POST /api/v1/therapy/sessions/start",
+-      "result": "audited",
+-      "why": "PHI_WRITE. The subject is the body user, set before the ownership check. The new session is in resource_id. A treatment_plan_id that is taken by somebody else gives the caller a new plan, so nobody else's data is loaded."
+-     },
+-     {
+-      "route": "therapy POST /api/v1/therapy/sessions/{session_id}/message",
+-      "result": "audited",
+-      "why": "PHI_WRITE with the session. The subject stays empty while the owner is unknown (Rulings WS-15.15). The memory context can come from a cache in the process for 60 s without a new memory row, but this route's own row covers the access."
+-     },
+-     {
+-      "route": "therapy POST /api/v1/therapy/sessions/{session_id}/end",
+-      "result": "audited",
+-      "why": "Same dependency and ruling. A foreign session is a DENIED row with the session and no subject."
+-     },
+-     {
+-      "route": "therapy GET /api/v1/therapy/sessions/{session_id}/state",
+-      "result": "audited",
+-      "why": "PHI_READ. The subject is the session owner, set before the 403, so a refusal names the real patient."
+-     },
+-     {
+-      "route": "therapy GET /api/v1/therapy/sessions/{session_id}/treatment-plan",
+-      "result": "audited",
+-      "why": "PHI_READ. The subject is plan.user_id, set before the 403. A 404 names the session only."
+-     },
+-     {
+-      "route": "therapy POST /api/v1/therapy/sessions/{session_id}/homework",
+-      "result": "audited",
+-      "why": "PHI_WRITE. The subject is set only for the owner. A foreign session is a 404 DENIED row with the session (Ruling WS-15.15)."
+-     },
+-     {
+-      "route": "therapy DELETE /api/v1/therapy/sessions/{session_id}",
+-      "result": "audited",
+-      "why": "PHI_DELETE. The subject is the owner, set before the 403."
+-     },
+-     {
+-      "route": "therapy DELETE /api/v1/therapy/users/{user_id}",
+-      "result": "audited",
+-      "why": "PHI_DELETE on therapy_records with the path user as subject. 403, 409 (partial) and 503 also leave a row."
+-     },
+-     {
+-      "route": "therapy GET /api/v1/therapy/users/{user_id}/progress",
+-      "result": "audited",
+-      "why": "PHI_READ. The subject comes from the path. Probed with a foreign caller on a service that was not ready: 503, FAILURE row naming the patient."
+-     },
+-     {
+-      "route": "therapy GET /api/v1/therapy/techniques",
+-      "result": "not_phi",
+-      "why": "Static technique catalogue, no patient."
+-     },
+-     {
+-      "route": "therapy GET /api/v1/therapy/status",
+-      "result": "not_phi",
+-      "why": "Service token only. Counters, no ids."
+-     },
+-     {
+-      "route": "diagnosis POST /api/v1/diagnosis/assess",
+-      "result": "audited",
+-      "why": "PHI_WRITE. The subject is the body user, set before authorization. The session is named only when checked. A foreign or unknown session names the session and no subject (Rulings WS-16.14)."
+-     },
+-     {
+-      "route": "diagnosis POST /api/v1/diagnosis/extract-symptoms",
+-      "result": "audited",
+-      "why": "PHI_WRITE with the body user. The session is left out because nothing checks it (Ruling WS-16.14)."
+-     },
+-     {
+-      "route": "diagnosis POST /api/v1/diagnosis/differential",
+-      "result": "audited",
+-      "why": "PHI_WRITE with the body user, same ruling on the session."
+-     },
+-     {
+-      "route": "diagnosis POST /api/v1/diagnosis/session/start",
+-      "result": "audited",
+-      "why": "PHI_WRITE with the patient and the new session. previous_session_id is only tested for None, so no other person's session is read."
+-     },
+-     {
+-      "route": "diagnosis POST /api/v1/diagnosis/session/end",
+-      "result": "audited",
+-      "why": "PHI_WRITE. A foreign or unknown session is a DENIED row with the session and no subject (Ruling WS-16.14)."
+-     },
+-     {
+-      "route": "diagnosis POST /api/v1/diagnosis/history",
+-      "result": "audited",
+-      "why": "PHI_READ with the body user as subject, also for a clinician and for a refusal. Probed on a service that was not ready: 503, FAILURE row without a subject, because the handler did not run and nothing was read."
+-     },
+-     {
+-      "route": "diagnosis GET /api/v1/diagnosis/session/{session_id}/state",
+-      "result": "audited",
+-      "why": "PHI_READ. The subject is the owner found by the lookup, set before authorization. It is empty only when the owner or the caller was erased, and then nothing is shown (WS-16.13)."
+-     },
+-     {
+-      "route": "diagnosis POST /api/v1/diagnosis/challenge/{session_id}",
+-      "result": "audited",
+-      "why": "PHI_WRITE. Same owner lookup as /state."
+-     },
+-     {
+-      "route": "diagnosis DELETE /api/v1/diagnosis/user/{user_id}",
+-      "result": "audited",
+-      "why": "PHI_DELETE with the path user as subject, also when another caller, an admin included, is refused."
+-     },
+-     {
+-      "route": "diagnosis GET /api/v1/diagnosis/status",
+-      "result": "not_phi",
+-      "why": "Needs service:read:diagnosis. Counters only."
+-     },
+-     {
+-      "route": "personality POST /api/v1/personality/detect",
+-      "result": "audited",
+-      "why": "audit_phi_service_access. The actor is the service and the subject the body user, set before the acting-user check. A service without the permission leaves a DENIED row without a person (Ruling WS-18.8)."
+-     },
+-     {
+-      "route": "personality POST /api/v1/personality/style",
+-      "result": "audited",
+-      "why": "Same dependency. Probed: a plain therapy-service token got 200 and a row with the patient; notification-service without the permission got 403 and a DENIED row. Recorded as PHI_WRITE (Rulings WS-18.F1 and WS-09.F4)."
+-     },
+-     {
+-      "route": "personality POST /api/v1/personality/adapt",
+-      "result": "audited",
+-      "why": "Same dependency and rulings as /style."
+-     },
+-     {
+-      "route": "personality POST /api/v1/personality/profile/update",
+-      "result": "audited",
+-      "why": "PHI_WRITE, same service dependency and subject rule."
+-     },
+-     {
+-      "route": "personality GET /api/v1/personality/profile/{user_id}",
+-      "result": "audited",
+-      "why": "PHI_READ with the path person. Probed: a foreign caller got 403 and a DENIED row that names the patient."
+-     },
+-     {
+-      "route": "personality DELETE /api/v1/personality/user/{user_id}",
+-      "result": "audited",
+-      "why": "PHI_DELETE with the path person. An admin is the actor. An incomplete erasure (500) leaves a FAILURE row."
+-     },
+-     {
+-      "route": "personality GET /api/v1/personality/status",
+-      "result": "not_phi",
+-      "why": "Needs a service permission. Request and profile counts only."
+-     },
+-     {
+-      "route": "personality GET /api/v1/personality/traits and GET /api/v1/personality/styles",
+-      "result": "not_phi",
+-      "why": "Constant text."
+-     },
+-     {
+-      "route": "Reads between services: therapy to memory /context; orchestrator to memory (/context, /store, /session/message), therapy (/sessions/start, /message, /techniques), diagnosis (/session/start, /assess, /session/end, /extract-symptoms) and personality (/detect, /style)",
+-      "result": "audited",
+-      "why": "Found by a search for the paths and for HTTP clients. Every PHI target writes its own row, as listed above. Therapy sends nothing to memory without an Authorization header, so a direct user token causes no refused call. Memory, diagnosis and personality have no HTTP client to another service. A clinician's assignment is looked up in Postgres inside a request that has its row."
+-     },
+-     {
+-      "route": "Consumer user.deleted (memory, therapy, diagnosis, personality)",
+-      "result": "audited",
+-      "why": "The only consumer the four services start, from code. It shows and sends nothing to a person. handle_user_deleted writes ACCOUNT_ERASED_IN_SERVICE with the service, the user, the stores and the count before it reports. An attempt that fails part way writes no row of its own, only the log line user_erasure_incomplete; it is retried, and the row of the attempt that completes counts only its own rows (Ruling WS-14.13)."
+-     },
+-     {
+-      "route": "Commands: python -m of each service's main.py; python -m solace_security.audit_runtime verify",
+-      "result": "not_phi",
+-      "why": "The first only starts uvicorn. The second reads the audit chain and prints counts and hashes. No other command of the four services was found."
+-     }
+-    ],
+-    "findings": [
+-     {
+-      "id": "clinical-1",
+-      "severity": "minor",
+-      "where": "services/memory_service/src/api.py: _foreign_session_as_404 (used by POST /api/v1/memory/session/end, /session/message and /consolidate), with _authorize, which sets _requested_subject, and _AUDITED, which has no resource_id. Owner check: _require_session_owner in services/memory_service/src/domain/service.py.",
+-      "problem": "An attempt to end, write to or consolidate another person's active memory session is refused with 404, but its DENIED row names the wrong patient. The subject is the user_id of the body (the caller, or for a clinician their own assigned patient), and the row names neither the session nor its owner. For an on-behalf-of call, on_behalf_of is left out too, because the subject equals the acting user. The trail therefore reads as a person refused access to their own memory, and nobody can find which patient or session was targeted. Nothing of the owner is read or changed. This is MEM-1 of the first sweep. It was refuted there because no data is accessed, but that verdict confirmed the facts about the row. The definition for this sweep includes a refused request of a known caller for a named resource and a row with the wrong patient. I found no ruling that accepts it for memory. Rulings WS-15.15 and WS-16.14 decide the opposite for the same case in therapy and diagnosis: name the session, leave the subject empty.",
+-      "fix": "Follow the therapy and diagnosis rule. When SessionOwnershipError is raised, clear the noted subject and put the session id in resource_id. That needs an optional resource_id callable on audit_phi_access (or a local dependency like the one in therapy), and a 'known to be nobody' value in _audited_subject. The HTTP answer stays the same 404. First change test_supports_mvp_091_another_users_session_is_a_denied_row in services/memory_service/tests/test_mvp_091_memory_phi_audit.py, which pins the present row (RED), and add the on-behalf-of case and the case of a clinician who sends another patient's session. If the present row is wanted, record a Ruling instead.",
+-      "evidence": "Probe with the real memory app under uvicorn, real tokens and the real AuditWriter on a stand-in pool (/tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/clinical/probe.py). OWNER started a session, then others used its id. User OTHER on /session/end, /session/message and /consolidate: 404 each time, row actor=OTHER, subject=OTHER, outcome=denied, resource_id=None. orchestrator-service acting for OTHER on the same three routes: 404, row actor=orchestrator-service, subject=OTHER, resource_id=None, details with via_service and without on_behalf_of. A clinician assigned to OTHER who sent OWNER's session to /session/end: 404, row actor=CLINICIAN, subject=OTHER, denied. The existing test asserts the same row and that neither the session id nor the owner is in it (file run: 116 passed). Limit: the check sees only sessions that are active in this process. For any other session id the call works on the caller's own records, and the row is then right.",
+-      "votes": [
+-       {
+-        "id": "clinical-1",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "I could not refute it; it reproduces. I ran a cut-down copy of the finder's probe (real memory app under uvicorn, real tokens, real audit writer on a stand-in pool) from my own folder, /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/skeptic-repro-c1/probe.py. OWNER starts a session and others then send its id.\n\nResults:\n- User OTHER on /session/end, /session/message and /consolidate: 404 each time. Row: actor=OTHER, subject=OTHER, outcome=denied, resource_id=None.\n- orchestrator-service acting for OTHER on the same three routes: 404. Row: actor=orchestrator-service, subject=OTHER, resource_id=None; the details hold via_service but no on_behalf_of.\n- A clinician assigned to OTHER who sends OWNER's session to /session/end: 404. Row: actor=CLINICIAN, subject=OTHER, denied.\nNo row holds the session id or the owner.\n\nCause in the code: _authorize sets _requested_subject to the body user_id. _foreign_session_as_404 raises the 404 without correcting that value. _AUDITED passes no resource_id. The test at lines 199-206 of test_mvp_091_memory_phi_audit.py pins this row.\n\nThis matches the gap definition for this sweep: a refusal of a known caller for a named resource, with the wrong patient in the row.\n\nPossible refutations I checked:\n1. An accepted ruling. I found none. WS-17.12 (ledger 1832) sets only the 404. WS-17.14 (1975-1980) says where the subject comes from and does not mention a foreign session. For the same case, WS-15.15 (2349, 2351, 2355) and WS-16.14 rule the opposite: leave the subject empty, because naming the caller 'would record access to their own data', and WS-15.15 also says the row must name the session.\n2. The first sweep refuted it as MEM-1. That used a narrower definition (data actually seen or changed), and the verdict confirmed the facts about the row.\n\nWhy it is only minor: _require_session_owner is the first statement of end_session, so nothing of the owner is read or changed there, and the first sweep reported the same for the other two routes. A DENIED row with the true actor does exist. According to the first sweep, a 404 on these routes comes only from this case, so the attempt is detectable, but its target is not. It affects only sessions active in this process; my control with an unknown session id gave 200 and a correct row."
+-       },
+-       {
+-        "id": "clinical-1",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "I could not refute it on the spec. Code reading confirms the facts. _authorize notes the user_id of the body as the subject, and that check passes. _require_session_owner then raises SessionOwnershipError, which _foreign_session_as_404 turns into a 404. _audited_subject still returns the id from the body, and _AUDITED passes no resource_id. The DENIED row therefore names the caller (or the clinician's own patient) as the subject and leaves out the session. test_supports_mvp_091_another_users_session_is_a_denied_row pins exactly this row. I did not rerun the finding's probe.\n\nThe definition for this sweep includes a refusal of a known caller for a named resource and a row with the wrong patient, so this case is in scope.\n\nNo accepted Ruling covers it. The WS-17.14 rulings (ledger 1975-1980) say nothing about a foreign session, and the WS-17.12 ruling (ledger 1832) sets only the 404. The accepted rulings for the same case go the other way: WS-15.15 (ledger 2349, 2351), WS-16.14 (ledger 2435) and WS-11.F4 (ledger 2725) leave the subject empty and name the session or thread, because 'naming the caller would record access to their own data'.\n\nA text search of the pending patches of WS-07.11, WS-17 and WS-09.13 to 09.17, the hand-offs, the open items and the W4/W5 plan found no task that would change it.\n\nThe first sweep refuted MEM-1 under a narrower definition (data seen or changed with no row). That verdict called alignment a reasonable minor follow-up and is not a Ruling.\n\nIt stays minor: nothing of the owner is read or changed, a DENIED row exists with the true actor, and in this API a 404 on these three routes always means a foreign session. The fix is small; a recorded Ruling would also close it."
+-       },
+-       {
+-        "id": "clinical-1",
+-        "refuted": false,
+-        "severity": "minor",
+-        "reason": "Not refuted. In the W3 tree, _authorize notes the user_id of the body as the subject. _foreign_session_as_404 (api.py:165-170) then raises the 404 without changing that subject, and _AUDITED has no resource_id (audit_phi_access takes none). So a refused /session/end, /session/message or /consolidate on another person's active session writes a DENIED row about the caller, or about the clinician's own assigned patient, and names neither the session nor its owner. I ran test_supports_mvp_091_another_users_session_is_a_denied_row: 3 passed, and it pins exactly this row. I did not rerun the finder's probe; the on-behalf-of and clinician variants follow from the same code, because on_behalf_of is left out when the subject equals the acting user.\n\nThe condition can occur: any signed-in user can send their own user_id with the id of a session that is active in this process, although they must know its UUID.\n\nThis sweep's gap definition covers it: a refusal of a known caller for a named resource, and a row with the wrong patient. The first sweep refuted it only under a narrower definition (data seen or changed). I found no accepting ruling: WS-17.12 sets only the 404, and WS-17.14 (one subject function, a 422 without a subject) does not mention this case. WS-15.15, WS-16.14 and WS-11.F4 ('A DENIED row names the thread that the caller asked for, with an empty subject') decide the opposite for the same case.\n\nMinor, because _require_session_owner runs before any read or write, so nothing of the owner is disclosed or changed. The row exists with the right actor and outcome. A DENIED 404 on these three routes comes only from this check, so the attempt can still be recognised. 'Nobody can find which session' is somewhat overstated: the request log line before the call holds session_id and the authenticated user, but that is a log and not the audit trail."
+-       }
+-      ],
+-      "stands": true
+-     }
+-    ]
+-   }
+-  ],
+-  "critic": {
+-   "routes_checked": [
+-    {
+-     "route": "all ten apps: list of app.routes, compared with the four sweeps",
+-     "result": "audited",
+-     "why": "I loaded the ten main.py modules and walked app.routes. Every HTTP route and the one WebSocket route is in one of the four lists, and there is no mounted app. Every PHI route that a sweep called audited has an audit dependency or writes the row in its handler. The two exceptions below are not routes that somebody forgot."
+-    },
+-    {
+-     "route": "user-service: every PHI route when the rate limiter answers 429",
+-     "result": "gap",
+-     "why": "Not checked by the user sweep. user-service is the only other rate-limited app besides the orchestrator, and the limiter runs before the audit dependency. See critic-2."
+-    },
+-    {
+-     "route": "memory, therapy, diagnosis, personality and notification: consumer of user.deleted, attempt that fails half way",
+-     "result": "gap",
+-     "why": "Two sweeps called it audited, and safety-orch called the same shared code a gap for its two services. The gap holds for all seven services. See critic-1."
+-    },
+-    {
+-     "route": "user-service GET /api/v1/internal/users/{user_id}/care-team when the pager gives up before the answer",
+-     "result": "audited",
+-     "why": "The row is background work, which is lost when an answer cannot be sent. Probed over real uvicorn with the request-context and rate-limit middleware in front: the client left after 0.3 s, the handler took 1 s, and the correct success row was still written."
+-    },
+-    {
+-     "route": "notification: RISK_ALERT digest mail and crisis update mail",
+-     "result": "ruled",
+-     "why": "I read the source of the ruling: W3-readiness.md, WS-13.15, ruling 3 names both the updates and the monitoring digest. Each mail also leaves a delivery record with the patient and the hash of the recipient."
+-    },
+-    {
+-     "route": "orchestrator background task checkpoint_janitor",
+-     "result": "not_phi",
+-     "why": "Not in any sweep. It deletes idle chat threads and old checkpoints under the retention rule D-24, decrypts nothing, shows nothing to a person and logs counts only. It does change patient data without a row, but it is not a route, socket, command or read between services, so it is outside the definition of a gap here."
+-    },
+-    {
+-     "route": "event plane of all services: outbox publisher, dead-letter reaper and retention purger",
+-     "result": "not_phi",
+-     "why": "Not in any sweep as such. They move or delete event rows and show nothing to a person. No command re-drives or prints dead letters. The documented psql read of event_dead_letter is notification-2."
+-    },
+-    {
+-     "route": "command python -m scripts.db.migrate (upgrade, downgrade)",
+-     "result": "not_phi",
+-     "why": "The user sweep judged it from names. I searched all 21 migrations for statements that change rows: only the downgrade of 015 deletes notification rows without a user, title or body, and other downgrades drop whole tables. None shows or changes a named patient's data."
+-    },
+-    {
+-     "route": "psql commands in infrastructure/aws-staging/DEPLOY.md and docs/runbooks/secrets.md",
+-     "result": "not_phi",
+-     "why": "Not in any sweep. DEPLOY.md groups the outbox by status and topic and shows counts and times. secrets.md changes role passwords. Neither shows a patient."
+-    },
+-    {
+-     "route": "Jaeger, Grafana, Prometheus and Alertmanager (operator pages)",
+-     "result": "not_phi",
+-     "why": "Not in any sweep. No service sets up tracing: the telemetry module of safety-service is exported but never used, so Jaeger gets no spans. Grafana has only the Prometheus data source. I found no user or patient label in the alert rules or metrics."
+-    },
+-    {
+-     "route": "kafka-ui and mailhog (compose profile dev)",
+-     "result": "not_phi",
+-     "why": "Not in any sweep. They run only in the dev profile, with synthetic data, and the production overlay publishes no port for them."
+-    },
+-    {
+-     "route": "HTTP clients in all services (reads between services)",
+-     "result": "audited",
+-     "why": "I searched for every HTTP client. Besides the calls that the sweeps list there are only the orchestrator's old safety client, whose target /safety/check and /safety/escalate are audited, and the account mails of user-service. No service reads another service's PHI by HTTP without a row at the target."
+-    },
+-    {
+-     "route": "SQL in the services",
+-     "result": "audited",
+-     "why": "By a text search for table names, which finds no dynamically built names: each service's literal SQL names its own tables only, and I saw no read of another service's patient tables."
+-    }
+-   ],
+-   "findings": [
+-    {
+-     "id": "critic-1",
+-     "severity": "minor",
+-     "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e/src/solace_infrastructure/gdpr/consumer.py, handle_user_deleted (the `if failed:` branch raises before the audit call). Registered in memory, therapy, diagnosis, personality, notification, safety and orchestrator.",
+-     "problem": "An erasure attempt that deletes some stores and fails at another leaves no audit row. The safety-orch sweep reported this for its two services; the clinical and notification sweeps called the same shared consumer audited. The gap holds for all seven services. If the store never comes back, the trail never says that the patient's other data was deleted. If it does come back, the one success row counts only what the last attempt deleted. Ruling WS-14.13 says that each erased attempt writes its own row, and WS-13.F5 already fixed the same case for the repeat in user-service, but not here.",
+-     "fix": "Fix it once in the shared consumer, together with the safety-orch finding: before it raises RetryableEventError, write ACCOUNT_ERASED_IN_SERVICE with the stores that were emptied and their counts, PARTIAL when at least one succeeded and ERROR when none did, as _audit_repeat in user-service does. _erase_all must then also return the counts of ErasureIncomplete.report.deleted, which it drops today. test_mvp_029_incomplete_erasure_is_retryable_and_reports_nothing asserts `audits == []` and must change.",
+-     "evidence": "Probe on the real handle_user_deleted and UserDataErasure with two stand-in stores, `plans` (3 rows) and `checks` (down), and a recorder in place of audit(). Attempts 1 to 5: RetryableEventError, plans went from 3 to 0, 0 audit rows. After the store came back: one success row with stores `checks,event_tables,plans` and count 2, so the 3 deleted plans are counted nowhere. The store names and counts are also in log lines (erasure_store_deleted, erasure_incomplete), but not in the trail. Script: /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/critic/p_erase.py"
+-    },
+-    {
+-     "id": "critic-2",
+-     "severity": "minor",
+-     "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e/src/solace_security/rate_limit.py, RateLimitMiddleware.dispatch (429 before the router), used by user-service (services/user-service/src/main.py:76, rate_limited=True)",
+-     "problem": "In user-service a request that the rate limiter refuses leaves no audit row, although the limiter has verified the caller's token and the path names a patient: GET /users/{user_id}, GET /admin/erasure-requests/{request_id} and the care-team read. The log line rate_limit_exceeded holds only the kind of caller (`user` or `ip`), not who it was. The weight is low: no data is given, and the caller reaches the limit only after 1000 requests in a minute, each of which has its own row. What is lost is which further patients were tried.",
+-     "fix": "Preferably a recorded ruling that a 429 without a crisis object has no row, for both rate-limited services. The reason of the WS-11.F4 ruling fits here too: no limit holds for these requests, so a row for each would let one caller push out the rows of others. That ruling covers chat messages only, so it does not settle this case. If a trace is wanted, one bounded row per caller and minute is enough.",
+-     "evidence": "Probe on the real user-service routers with install_rate_limiting(app, main.SPEC, force=True), signed tokens and an audit recorder. An unassigned clinician on GET /users/{patient}: 1000 times 403 with 1000 denied rows, then 5 times 429 with 0 rows. An admin on the erasure state: 1000 times 404 with 1000 rows, then 5 times 429 with 0 rows. notification-service on the care team: 1000 times 200 with 1000 rows, then 5 times 429 with 0 rows. The limiter is not mounted when the environment is `test`, so no suite sees this without force. Script: /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/critic/p_429.py"
+-    }
+-   ]
+-  }
+- },
+- "workflowProgress": [
+-  {
+-   "type": "workflow_phase",
+-   "index": 1,
+-   "title": "Sweep"
+-  },
+-  {
+-   "type": "workflow_phase",
+-   "index": 2,
+-   "title": "Verify"
+-  },
+-  {
+-   "type": "workflow_phase",
+-   "index": 3,
+-   "title": "Critic"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 1,
+-   "label": "sweep:notification",
+-   "phaseIndex": 1,
+-   "phaseTitle": "Sweep",
+-   "agentId": "a7ea1391dffa67d06",
+-   "agentType": "agent-skills:security-auditor",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234087619,
+-   "queuedAt": 1798234087590,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234346994,
+-   "tokens": 305277,
+-   "toolCalls": 35,
+-   "durationMs": 259373,
+-   "resultPreview": "{\"routes_checked\":[{\"route\":\"notification: GET /api/v1/notifications/crisis-alerts\",\"result\":\"audited\",\"why\":\"Probe on the running main.app with real signed tokens. A clinician's 200 leaves one phi_read row for the request (no subject) and one row per alert shown, with the clinician, the alert id and the right patient. Role user: 403 with a denied row. 422: a failure row. With a hanging audit stor\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 2,
+-   "label": "sweep:user",
+-   "phaseIndex": 1,
+-   "phaseTitle": "Sweep",
+-   "agentId": "a7df02e74d63d4e52",
+-   "agentType": "agent-skills:security-auditor",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234087620,
+-   "queuedAt": 1798234087590,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234361114,
+-   "tokens": 303171,
+-   "toolCalls": 39,
+-   "durationMs": 271700,
+-   "resultPreview": "{\"routes_checked\":[{\"route\":\"GET (and HEAD) /openapi.json, /docs, /docs/oauth2-redirect, /redoc\",\"result\":\"not_phi\",\"why\":\"API description only. The list comes from src.main.app.routes: 38 HTTP routes, no WebSocket route and no mounted app.\"},{\"route\":\"GET /live, /ready, /health, /metrics\",\"result\":\"not_phi\",\"why\":\"Shared runtime probes and metrics; no user data by reading. I did not scrape a live\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 3,
+-   "label": "sweep:safety-orch",
+-   "phaseIndex": 1,
+-   "phaseTitle": "Sweep",
+-   "agentId": "a20de116ffc07baf7",
+-   "agentType": "agent-skills:security-auditor",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234087620,
+-   "queuedAt": 1798234087591,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234418847,
+-   "tokens": 328183,
+-   "toolCalls": 35,
+-   "durationMs": 329432,
+-   "resultPreview": "{\"routes_checked\":[{\"route\":\"orchestrator GET /api/v1/orchestrator/sessions/{session_id}/history\",\"result\":\"gap\",\"why\":\"Inside the router every request has one phi_read row, seen on the real create_application() with real tokens: 200 (actor and patient the caller, thread, count), foreign thread 404 (denied, no patient, thread named), 422 (failure). The code and the lane's tests cover 503 too. A ha\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 4,
+-   "label": "sweep:clinical",
+-   "phaseIndex": 1,
+-   "phaseTitle": "Sweep",
+-   "agentId": "a371b51b2c10c300f",
+-   "agentType": "agent-skills:security-auditor",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234087621,
+-   "queuedAt": 1798234087591,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234570998,
+-   "tokens": 294308,
+-   "toolCalls": 39,
+-   "durationMs": 481583,
+-   "resultPreview": "{\"routes_checked\":[{\"route\":\"All four: GET /live, /ready, /health, /metrics\",\"result\":\"not_phi\",\"why\":\"Shared runtime routers. They return service name, named checks and Prometheus series, with no user id. Listed from app.routes of the real apps. There is no mounted sub-app and no WebSocket route in any of the four.\"},{\"route\":\"All four: GET,HEAD /openapi.json, /docs, /docs/oauth2-redirect, /redoc\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 5,
+-   "label": "verify:notification:0",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "ac30bf653dffc126c",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234347035,
+-   "queuedAt": 1798234347008,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234410849,
+-   "tokens": 135314,
+-   "toolCalls": 10,
+-   "durationMs": 63809,
+-   "resultPreview": "{\"votes\":[{\"id\":\"notification-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"Reproduced with a copy of the probe on main.app (signed tokens, in-memory store, AuditWriter._append replaced by a recorder), where the store changes the alert and then raises ConnectionError. Results: acknowledge gave 500, stored 'acknowledged', repeat 200, 0 rows. Resolve gave 500, stored 'resolved', repeat 200, 0 rows\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 6,
+-   "label": "verify:notification:1",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "a2cd29cc5096a61e6",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234347036,
+-   "queuedAt": 1798234347008,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234410773,
+-   "tokens": 146552,
+-   "toolCalls": 11,
+-   "durationMs": 62936,
+-   "resultPreview": "{\"votes\":[{\"id\":\"notification-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"Not refuted. In acknowledge_crisis_alert, resolve_crisis_alert and acknowledge_by_link (services/notification-service/src/api.py) the audit call runs only after the store method returns normally. If the commit worked but its answer was lost, the change stands with no row, and the retry sees ALREADY_ACKNOWLEDGED or ALREAD\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 7,
+-   "label": "verify:notification:2",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "a56d8239704c1dd90",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234347037,
+-   "queuedAt": 1798234347009,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234404486,
+-   "tokens": 137681,
+-   "toolCalls": 10,
+-   "durationMs": 56646,
+-   "resultPreview": "{\"votes\":[{\"id\":\"notification-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"Confirmed. I called both clinician handlers with a store that changes the alert and then raises ConnectionError: the alert ended acknowledged / resolved and audit was called 0 times. The Postgres methods return from inside conn.transaction(), so an error at COMMIT leaves them the same way (read, not run on Postgres). _au\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 8,
+-   "label": "verify:user:0",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "ab9b4b86ea714a71c",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234361196,
+-   "queuedAt": 1798234361148,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234423451,
+-   "tokens": 144709,
+-   "toolCalls": 9,
+-   "durationMs": 62252,
+-   "resultPreview": "{\"votes\":[{\"id\":\"user-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"Reproduced on the real routes. A new Google identity with a callback and no exchange gives 302 and 0 rows, and the account is stored as active with a verified address. With a code store that raises there is only an anonymous oauth_failed row, and the account is stored all the same. The code agrees: google_oauth_callback writes a\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 9,
+-   "label": "verify:user:1",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "ac4a56d9e3594e0db",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234361198,
+-   "queuedAt": 1798234361148,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234431788,
+-   "tokens": 171343,
+-   "toolCalls": 15,
+-   "durationMs": 70583,
+-   "resultPreview": "{\"votes\":[{\"id\":\"user-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"No ruling or planned task covers it. The WS-13.F5 ruling (progress.md, 2026-12-25T17:37:13) says without limiting it to a route that a new account and a verified address are SECURITY_EVENT rows, and the W3 exit criterion asks for a row for every auth event. In oauth.py the callback writes a row only when the answer holds 'error'\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 10,
+-   "label": "verify:user:2",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "a50e13012e09d583b",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234361199,
+-   "queuedAt": 1798234361149,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234445366,
+-   "tokens": 144679,
+-   "toolCalls": 12,
+-   "durationMs": 84131,
+-   "resultPreview": "{\"votes\":[{\"id\":\"user-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"Reproduced on the real routes. A first Google callback without an exchange gave 302 and 0 rows, and the account was stored as ('active', True). With a failing code store the only row was anonymous (oauth_failed, subject None), although the account existed. Even a complete sign-in writes a plain auth_oauth_login without a word th\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 11,
+-   "label": "verify:safety-orch:0",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "a299593e56ed1ad0c",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234418931,
+-   "queuedAt": 1798234418868,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234463080,
+-   "tokens": 130337,
+-   "toolCalls": 6,
+-   "durationMs": 44132,
+-   "resultPreview": "{\"votes\":[{\"id\":\"safety-orch-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"Reproduced with my own probe (lanes/resweep/skeptic-so-repro/p.py, real handle_user_deleted and UserDataErasure, spy on audit). With one store failing once, attempt 1 empties the first store (7 to 0), raises RetryableEventError and makes no audit call; attempt 2 writes one SUCCESS row with count 3 only. With the store alw\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 12,
+-   "label": "verify:safety-orch:1",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "a952c87a433bdd44d",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234418936,
+-   "queuedAt": 1798234418868,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234474932,
+-   "tokens": 149004,
+-   "toolCalls": 9,
+-   "durationMs": 55875,
+-   "resultPreview": "{\"votes\":[{\"id\":\"safety-orch-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"I could not refute this from the criterion, a ruling or a planned task. In src/solace_infrastructure/gdpr/consumer.py, handle_user_deleted raises RetryableEventError in the `if failed:` branch before audit_runtime.audit(). The stores that this attempt emptied therefore leave only a log line and the dead-letter text, which\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 13,
+-   "label": "verify:safety-orch:2",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "a5b80af96d3732da5",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234418948,
+-   "queuedAt": 1798234418868,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234464595,
+-   "tokens": 150304,
+-   "toolCalls": 9,
+-   "durationMs": 45511,
+-   "resultPreview": "{\"votes\":[{\"id\":\"safety-orch-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"Real; confirmed by reading the code, probe not rerun. In handle_user_deleted, _erase_all returns the emptied stores and the failed ones, and `if failed:` raises RetryableEventError before audit(). Only a warning with the failed store names is logged, and the counts of the emptied stores are dropped. test_mvp_029_erasure_c\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 14,
+-   "label": "verify:clinical:0",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "a8357d36885795a23",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234571030,
+-   "queuedAt": 1798234571006,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234602526,
+-   "tokens": 123408,
+-   "toolCalls": 6,
+-   "durationMs": 31487,
+-   "resultPreview": "{\"votes\":[{\"id\":\"clinical-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"I could not refute it; it reproduces. I ran a cut-down copy of the finder's probe (real memory app under uvicorn, real tokens, real audit writer on a stand-in pool) from my own folder, /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/skeptic-repro-c1/probe.py. OWNER starts a session and others then send its id.\\n\\nResul\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 15,
+-   "label": "verify:clinical:1",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "a4b45f59ef23a1bf1",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234571031,
+-   "queuedAt": 1798234571006,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234596783,
+-   "tokens": 134578,
+-   "toolCalls": 8,
+-   "durationMs": 25740,
+-   "resultPreview": "{\"votes\":[{\"id\":\"clinical-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"I could not refute it on the spec. Code reading confirms the facts. _authorize notes the user_id of the body as the subject, and that check passes. _require_session_owner then raises SessionOwnershipError, which _foreign_session_as_404 turns into a 404. _audited_subject still returns the id from the body, and _AUDITED passes\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 16,
+-   "label": "verify:clinical:2",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "a8e3a21cc1675e398",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234571039,
+-   "queuedAt": 1798234571007,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234595414,
+-   "tokens": 116034,
+-   "toolCalls": 6,
+-   "durationMs": 24369,
+-   "resultPreview": "{\"votes\":[{\"id\":\"clinical-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"Not refuted. In the W3 tree, _authorize notes the user_id of the body as the subject. _foreign_session_as_404 (api.py:165-170) then raises the 404 without changing that subject, and _AUDITED has no resource_id (audit_phi_access takes none). So a refused /session/end, /session/message or /consolidate on another person's activ\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 17,
+-   "label": "critic",
+-   "phaseIndex": 3,
+-   "phaseTitle": "Critic",
+-   "agentId": "a01e89541e0b0ccc3",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234602547,
+-   "queuedAt": 1798234602536,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234896198,
+-   "tokens": 307534,
+-   "toolCalls": 46,
+-   "durationMs": 293650,
+-   "resultPreview": "{\"routes_checked\":[{\"route\":\"all ten apps: list of app.routes, compared with the four sweeps\",\"result\":\"audited\",\"why\":\"I loaded the ten main.py modules and walked app.routes. Every HTTP route and the one WebSocket route is in one of the four lists, and there is no mounted app. Every PHI route that a sweep called audited has an audit dependency or writes the row in its handler. The two exceptions \u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 18,
+-   "label": "verify:critic:0",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "ae1c86f0066e7cd37",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234896225,
+-   "queuedAt": 1798234896203,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234940131,
+-   "tokens": 128676,
+-   "toolCalls": 7,
+-   "durationMs": 43905,
+-   "resultPreview": "{\"votes\":[{\"id\":\"critic-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"Reproduced. In src/solace_infrastructure/gdpr/consumer.py, handle_user_deleted raises RetryableEventError in the `if failed:` branch before the only audit() call. _erase_all also drops ErasureIncomplete.report.deleted. I re-ran the probe on the real handler: attempts 1 to 5 left plans at 0 with 0 audit rows. After the store ca\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 19,
+-   "label": "verify:critic:1",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "a93469fc4c3e63b7c",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234896226,
+-   "queuedAt": 1798234896203,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234950947,
+-   "tokens": 153585,
+-   "toolCalls": 13,
+-   "durationMs": 53612,
+-   "resultPreview": "{\"votes\":[{\"id\":\"critic-1\",\"refuted\":true,\"severity\":\"minor\",\"reason\":\"The behaviour is real: in src/solace_infrastructure/gdpr/consumer.py the `if failed:` branch raises before audit(). No ruling accepts it, and WS-14.13 ('each erased attempt writes its own audit row') points the other way. But a planned task that has already started covers it in full. WS-13.F6 (/home/user/Solace-AI/docs/mvp/exec\u2026"
+-  },
+-  {
+-   "type": "workflow_agent",
+-   "index": 20,
+-   "label": "verify:critic:2",
+-   "phaseIndex": 2,
+-   "phaseTitle": "Verify",
+-   "agentId": "a150bdd97a0173d6f",
+-   "model": "claude-opus-5-6",
+-   "state": "done",
+-   "startedAt": 1798234896226,
+-   "queuedAt": 1798234896203,
+-   "attempt": 1,
+-   "lastToolName": "StructuredOutput",
+-   "promptPreview": "Read-only work in the git worktree /tmp/claude-0/s/817651089420/scratchpad/wt/w3e2e (Solace-AI, the W3 code that is about to be pushed). Edit nothing in it or in /home/user/Solace-AI, make no git writes, start no containers and no full suites. You may run short probes with synthetic data from your own new folder under /tmp/claude-0/s/817651089420/scratchpad/lanes/resweep/<your label>, with PYTHONP\u2026",
+-   "promptFramed": true,
+-   "lastProgressAt": 1798234946410,
+-   "tokens": 142679,
+-   "toolCalls": 8,
+-   "durationMs": 49050,
+-   "resultPreview": "{\"votes\":[{\"id\":\"critic-1\",\"refuted\":false,\"severity\":\"minor\",\"reason\":\"Real, and it reproduced. I re-ran the probe on the real handle_user_deleted and UserDataErasure with one of two stores down. Attempts 1 to 5 raised RetryableEventError, plans went from 3 to 0, and no audit row was written. After the store came back there was one success row with count 2, so the 3 deleted plans are counted nowh\u2026"
+-  }
+- ],
+- "totalTokens": 3647356,
+- "totalToolCalls": 333
+-}
+\ No newline at end of file

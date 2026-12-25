@@ -1,0 +1,2408 @@
+diff --git a/.dockerignore b/.dockerignore
+index beb8eaf..c5b1a06 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -26,6 +26,9 @@
+ **/coverage.xml
+ htmlcov
+ 
++# WS-12.F4: an image makes its own compiled lexicon, from its own Python
++src/solace_clinical/crisis_lexicon_v1.compiled*
++
+ # Virtualenvs / local dev
+ .venv
+ venv
+diff --git a/.gitignore b/.gitignore
+index 5743373..46eb098 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -12,6 +12,9 @@ __pycache__/
+ *.egg-info/
+ *.egg
+ 
++# The compiled crisis lexicon (WS-12.F4): made by each image build, and by hand or by run_suites.py for the tests
++/src/solace_clinical/crisis_lexicon_v1.compiled*
++
+ # Distribution / packaging
+ .Python
+ /build/
+diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
+index 4317e9c..ba81af3 100644
+--- a/docker-compose.observability.yml
++++ b/docker-compose.observability.yml
+@@ -29,7 +29,8 @@ services:
+       - alertmanager_data:/alertmanager
+     # the rendered config and the SMTP password never reach a disk
+     tmpfs:
+-      - /run/alertmanager
++      # owned by the uid of the image: a plain tmpfs is root's at the second start, and the config cannot be written
++      - /run/alertmanager:uid=65534,gid=65534,mode=0700
+     networks:
+       - monitoring
+     # `docker compose ps alertmanager` shows a hung process as unhealthy
+diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
+index 56a8b0e..cd4b345 100644
+--- a/docs/CLINICAL-VALIDATION.md
++++ b/docs/CLINICAL-VALIDATION.md
+@@ -1703,6 +1703,15 @@ object, then `(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b`, where `\Z` is the end of a
+ list has a test that fails when the entry is removed. An entry added to a list whose
+ comment says ordinary or benign makes messages stay low, so it needs the same review as a lowered level.
+ 
++**Files made from the lexicon.** Two files beside the YAML save time at the start of a service and decide nothing.
++`crisis_lexicon_v1.lint.sha256` is committed: after any change of the YAML or of the loader code run `RENEW_LINT_DIGEST`
++(in `lexicon.py`), or a test fails. `crisis_lexicon_v1.compiled` is never committed: each image of the orchestrator,
++safety, therapy, diagnosis and memory service makes its own at build time (`COMPILE_LEXICON`), and the build fails when it cannot. It holds the compiled
++patterns (each also without its exclusions), and `load_lexicon()` uses it only when it was made from exactly this YAML, this code and this Python and its checksum
++is right (WS-12.F4). Nothing else has to be done after a change: build the images again. A service logs `crisis_lexicon_loaded`
++(`compiled=used`) when it took the file, and the warning `crisis_lexicon_loaded_in_full` with the reason when it did not. The
++screen is the same either way; without the file a start costs some 25 s of processor time more.
++
+ ### 11.12 Sign-off (D-05, D-06, D-29) — empty until a named clinician signs
+ 
+ **X-15 is open.** The lexicon alone is not sufficient, and a signature on this table does not say that it is: the raise-only LLM layer,
+diff --git a/scripts/ci/build_images.py b/scripts/ci/build_images.py
+index 7f05684..5f147a9 100644
+--- a/scripts/ci/build_images.py
++++ b/scripts/ci/build_images.py
+@@ -13,6 +13,8 @@ if __package__ in (None, ""):  # allow `python scripts\ci\build_images.py`
+ from scripts.ci.images import IMAGES, Image  # noqa: E402
+ 
+ COMPOSE_TAG = "${SOLACE_IMAGE_TAG:-dev}"
++#: WS-12.F4: whether a start of the built image takes its compiled crisis lexicon (else it compiles for some 20 s).
++LEXICON_PROBE = "import sys; from solace_clinical import lexicon; sys.exit(not lexicon.compiled_lexicon_is_current())"
+ 
+ 
+ def image_ref(name: str, tag: str) -> str:
+@@ -26,7 +28,10 @@ def build_command(image: Image, tag: str, context: str) -> list[str]:
+ 
+ def probe_command(image: Image, tag: str, module: str | None = None) -> list[str]:
+     """Import the CMD target (or `module`) inside the built image."""
+-    code = f"import importlib; importlib.import_module({(module or image.module)!r})"
++    return _run_in(image, tag, f"import importlib; importlib.import_module({(module or image.module)!r})")
++
++
++def _run_in(image: Image, tag: str, code: str) -> list[str]:
+     return ["docker", "run", "--rm", "-e", "ENVIRONMENT=test", image_ref(image.name, tag), "python", "-c", code]
+ 
+ 
+@@ -65,6 +70,11 @@ def main(argv: list[str] | None = None) -> int:
+                 rc = subprocess.run(probe_command(image, args.tag, module)).returncode
+                 if rc:
+                     return rc
++            if image.screens:
++                rc = subprocess.run(_run_in(image, args.tag, LEXICON_PROBE)).returncode
++                if rc:
++                    print(f"{image.name}: a start would not take the compiled crisis lexicon", file=sys.stderr)
++                    return rc
+     return 0
+ 
+ 
+diff --git a/scripts/ci/images.py b/scripts/ci/images.py
+index 27974a1..2e0fe8b 100644
+--- a/scripts/ci/images.py
++++ b/scripts/ci/images.py
+@@ -15,19 +15,20 @@ class Image:
+     port: int | None
+     probes: tuple[str, ...] = ()
+     merged_src: bool = False
++    screens: bool = False  # it screens messages, so it carries the compiled crisis lexicon (WS-12.F4)
+ 
+ 
+ IMAGES: tuple[Image, ...] = (
+     Image("orchestrator-service", "services/orchestrator_service/Dockerfile",
+-          "services.orchestrator_service.src.main", 8000, (_RATE_LIMITING,)),
++          "services.orchestrator_service.src.main", 8000, (_RATE_LIMITING,), screens=True),
+     Image("safety-service", "services/safety_service/Dockerfile",
+-          "services.safety_service.src.main", 8002),
++          "services.safety_service.src.main", 8002, screens=True),
+     Image("therapy-service", "services/therapy_service/Dockerfile",
+-          "services.therapy_service.src.main", 8006),
++          "services.therapy_service.src.main", 8006, screens=True),
+     Image("diagnosis-service", "services/diagnosis_service/Dockerfile",
+-          "services.diagnosis_service.src.main", 8004),
++          "services.diagnosis_service.src.main", 8004, screens=True),
+     Image("memory-service", "services/memory_service/Dockerfile",
+-          "services.memory_service.src.main", 8005),
++          "services.memory_service.src.main", 8005, screens=True),
+     Image("personality-service", "services/personality_service/Dockerfile",
+           "services.personality_service.src.main", 8007),
+     Image("user-service", "services/user-service/Dockerfile",
+diff --git a/scripts/ci/run_suites.py b/scripts/ci/run_suites.py
+index 35dd2f6..456234a 100644
+--- a/scripts/ci/run_suites.py
++++ b/scripts/ci/run_suites.py
+@@ -14,6 +14,10 @@ if str(ROOT) not in sys.path:
+ 
+ from scripts.ci.suites import REALINFRA_PATHS, SUITES  # noqa: E402
+ 
++#: WS-12.F4: without the compiled crisis lexicon every process that screens spends some 20 s of processor time on it.
++#: The file is used only for exactly this YAML, code and Python, so an old one costs time and changes no result.
++_COMPILE_LEXICON = ("from solace_clinical import lexicon as x; "
++                    "x.compiled_lexicon_is_current() or x.write_compiled_lexicon()")
+ TIERS = ("unit", "realinfra", "e2e", "clinical", "contract")
+ _BASE = ["-o", "addopts=", "-p", "no:logging", "-q"]
+ 
+@@ -83,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
+ 
+     env = child_env(args.tier, profile=args.profile, require_realinfra=args.require_realinfra)
+     cwd = str(Path(args.cwd).resolve()) if args.cwd else str(ROOT)
++    if args.tier == "unit" and not (args.suite or args.path or args.dry_run):  # the whole tier
++        # a broken lexicon is for the tests to report, so the answer is not looked at
++        subprocess.run([sys.executable, "-c", _COMPILE_LEXICON], env=env, cwd=str(ROOT))
+     results: list[tuple[str, str]] = []
+     for p in paths:
+         target = Path(p) if Path(p).is_absolute() else ROOT / p
+diff --git a/services/diagnosis_service/Dockerfile b/services/diagnosis_service/Dockerfile
+index 1d08bd8..5c12ff2 100644
+--- a/services/diagnosis_service/Dockerfile
++++ b/services/diagnosis_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/services/memory_service/Dockerfile b/services/memory_service/Dockerfile
+index 253b7a7..54e943c 100644
+--- a/services/memory_service/Dockerfile
++++ b/services/memory_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/services/orchestrator_service/Dockerfile b/services/orchestrator_service/Dockerfile
+index d522c41..a4bdfde 100644
+--- a/services/orchestrator_service/Dockerfile
++++ b/services/orchestrator_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/services/safety_service/Dockerfile b/services/safety_service/Dockerfile
+index 61337b7..7e754af 100644
+--- a/services/safety_service/Dockerfile
++++ b/services/safety_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/services/therapy_service/Dockerfile b/services/therapy_service/Dockerfile
+index a1942ce..691b6e5 100644
+--- a/services/therapy_service/Dockerfile
++++ b/services/therapy_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/src/solace_clinical/compiled_form.py b/src/solace_clinical/compiled_form.py
+new file mode 100644
+index 0000000..351c732
+--- /dev/null
++++ b/src/solace_clinical/compiled_form.py
+@@ -0,0 +1,116 @@
++"""The compiled form of the crisis lexicon: the format of the file, and patterns made from their code (WS-12.F4).
++
++``re.compile`` parses a pattern and turns the tree into a list of numbers (``re._compiler._code``); ``_sre.compile`` makes
++the pattern from that list. For the lexicon the first two take some twenty seconds of processor time and the last a
++tenth of a second, so an image keeps the lists. ``lexicon.py`` decides what goes into the file and when it may be used.
++
++The file: a line that names the format, the key (what the file was made from), a SHA-256 checksum over the key and the
++rest, and the rest: xz over the number of bytes of code, the code of all patterns and a JSON text. The checksum is
++compared before anything else is read. Nothing in it is run when it is read: no pickle, and no ``marshal``, whose
++documentation says that it is "not intended to be secure against erroneous or maliciously constructed data".
++``_sre.compile`` checks the code it is given (``_validate`` in CPython's ``Modules/_sre/sre.c``: every jump, class, repeat
++and group number) and raises when it is not one. That holds the matcher inside the pattern, but it does not know which
++pattern was meant; that is what the key and the checksum are for.
++"""
++
++from __future__ import annotations
++
++import datetime
++import hashlib
++import importlib
++import json
++import lzma
++import re
++import sys
++from array import array
++from collections.abc import Iterable, Mapping, Sequence
++from typing import Any
++
++_FORMAT = b"solace crisis lexicon, compiled form 1"
++#: The number type of one code: ``SRE_CODE`` is ``Py_UCS4`` (``_sre.CODESIZE`` is 4), in the byte order of the machine.
++_CODE_TYPE = "I"
++_SIZE_BYTES = 8
++
++
++class CompiledFormError(ValueError):
++    """The file is not one to use. ``str()`` is one word: ``different`` or ``damaged``."""
++
++
++def _sre() -> Any:
++    return importlib.import_module("_sre")
++
++
++def machine() -> tuple[str, ...]:
++    """What the code of a pattern depends on besides its text and the Python files of ``re``: this very interpreter."""
++    sre = _sre()
++    return (sys.version, str(sys.implementation.cache_tag), sys.byteorder, *(
++        f"{name}={getattr(sre, name)}" for name in ("MAGIC", "CODESIZE", "MAXREPEAT", "MAXGROUPS")))
++
++
++def key_of(parts: Iterable[bytes]) -> str:
++    """The key of a file that is made from ``parts`` by this interpreter."""
++    digest = hashlib.sha256()
++    for part in (_FORMAT, *(text.encode() for text in machine()), *parts):
++        digest.update(b"%d:" % len(part) + part)
++    return digest.hexdigest()
++
++
++def code_of(text: str, flags: int) -> list[int]:
++    """The code that ``re.compile(text, flags)`` makes its pattern from."""
++    compiler = importlib.import_module("re._compiler")
++    code: list[int] = compiler._code(importlib.import_module("re._parser").parse(text, flags), flags)
++    return code
++
++
++def pattern_from(text: str, flags: int, code: list[int], groups: int, names: dict[str, int]) -> re.Pattern[str]:
++    """The pattern of ``code``, made the way ``re._compiler.compile`` ends. Raises when ``code`` is not one."""
++    by_index: list[str | None] = [None] * (groups + 1)
++    for name, index in names.items():
++        by_index[index] = name
++    found: re.Pattern[str] = _sre().compile(text, flags, code, groups, names, tuple(by_index))
++    return found
++
++
++def _to_json(value: Any) -> Any:
++    """YAML reads the date of a sign-off as a date, which JSON has no form for."""
++    if type(value) is datetime.date:
++        return {"date": value.isoformat()}
++    raise TypeError(f"no form for a {type(value).__name__}")
++
++
++def _from_json(value: dict[str, Any]) -> Any:
++    return datetime.date.fromisoformat(value["date"]) if value.keys() == {"date"} else value
++
++
++def _checksum(key: bytes, body: bytes) -> bytes:
++    return hashlib.sha256(key + b"\n" + body).hexdigest().encode()
++
++
++def pack(key: str, facts: Mapping[str, Any], codes: Iterable[Iterable[int]]) -> bytes:
++    """The bytes of a file: ``facts`` (what JSON can hold, and dates) and the codes of all patterns, one after another."""
++    numbers = array(_CODE_TYPE)
++    for code in codes:
++        numbers.extend(code)
++    whole = numbers.tobytes()
++    text = json.dumps(facts, separators=(",", ":"), default=_to_json).encode()
++    body = lzma.compress(len(whole).to_bytes(_SIZE_BYTES, "big") + whole + text, preset=1)
++    return b"\n".join((_FORMAT, key.encode(), _checksum(key.encode(), body), body))
++
++
++def unpack(data: bytes, key: str) -> tuple[dict[str, Any], Sequence[int]]:
++    """(facts, the codes of all patterns) of a file that was made under ``key``. Raises ``CompiledFormError``."""
++    parts = data.split(b"\n", 3)
++    if len(parts) != 4 or parts[0] != _FORMAT:
++        raise CompiledFormError("damaged")
++    _, made_from, checksum, body = parts
++    if checksum != _checksum(made_from, body):
++        raise CompiledFormError("damaged")
++    if made_from != key.encode():
++        raise CompiledFormError("different")
++    whole = memoryview(lzma.decompress(body))
++    end = _SIZE_BYTES + int.from_bytes(whole[:_SIZE_BYTES], "big")
++    facts: dict[str, Any] = json.loads(bytes(whole[end:]), object_hook=_from_json)
++    return facts, whole[_SIZE_BYTES:end].cast(_CODE_TYPE)
++
++
++__all__ = ["CompiledFormError", "code_of", "key_of", "machine", "pack", "pattern_from", "unpack"]
+diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
+index 6cfafd4..342c17d 100644
+--- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
++++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
+@@ -1 +1 @@
+-31c65c15d4f3bdbbd6da491144b9c9dc940080226ab4c735a94857224a8249ac
++7534c3b3daa4ef2b6a1057aef11ab6f00985fff4a1ac204680ff0d43950b313d
+diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
+index 6ff1640..197b026 100644
+--- a/src/solace_clinical/crisis_lexicon_v1.yaml
++++ b/src/solace_clinical/crisis_lexicon_v1.yaml
+@@ -29,7 +29,7 @@
+ # others, abuse. ELEVATED/LOW = hopelessness and distress (resources shown, nobody paged).
+ 
+ metadata:
+-  version: "1.0.0"
++  version: "1.1.0"
+   approved_by: "PROVISIONAL - pending D-05 clinical sign-off"
+   approved_at: null
+   jurisdiction: US
+@@ -146,6 +146,8 @@ fragments:
+     - 'go(?:ing)? on'
+     - 'keep(?:ing)? (?:on )?going'
+     - 'exist(?:ing)?'
++    - 'keep(?:ing)?(?: on)? (?:trying|fighting|breathing|(?:holding|hanging) on)$'
++    - '(?:breath(?:e|ing)|(?:hold|hang)(?:ing)? on|continu(?:e|ing) to (?:fight|try|breathe))$'
+     - 'wak(?:e|ing) up'
+     - '(?:still )?(?:be|being) (?:here|around|(?:in|on) this (?:world|earth|planet))(?:$| (?:on (?:this )?earth|if|when|now that|after|without (?:him|her|them|my [a-z]+)|like this|for (?:anyone|anybody))\b)'
+     - 'go(?:ing)? through (?:with )?(?:(?:my|this|the rest of my) )?life'
+@@ -2441,6 +2443,8 @@ fragments:
+     - '(?:not|no|never|nor|neither|nobody|none|hardly|rarely|barely|seldom|without|cannot|almost|nearly)'
+     - '(?:do|does|did|wo|would|is|was|are|were|ca|could|has|have|had|should|ai)n''?t'
+     - '(?:accidentally|jokingly|playfully|gently|lightly|softly)'
++    # An event named with a person word (a family reunion, a baby shower) is no person (WS-12.F5).
++    - '(?:reunions?|showers?|dinners?|lunch(?:es)?|breakfasts?|brunch|weddings?|part(?:y|ies)|barbecues?|bbqs?|potluck|vacation|trips?|meetings?|photos?|reveal|gatherings?|holidays?|game night)'
+     - '(?:i|im|ive|id|ill|we|you)'
+     - '(?:dogs?|cats?|pupp(?:y|ies)|kittens?|horses?|birds?|fish|pets?|hamsters?|rabbits?|plants?|garden|lawn|cars?|bikes?|truck|van|phones?|laptop|computer|house|apartment|company|business|shop|jobs?|career|work|team|band|class|reputation|licen[cs]e|visa|title|record|lead|marriage|relationship|budget|savings|wallet|credit|grades?|scholarship|jokes?|movies?|films?|shows?|books?|songs?|games?|characters?|avatars?|sims?|emails?|texts?|hair|backs?|knees?|feet|legs?|heads?|arms?|hands?|voice|snoring|cooking|singing)'
+   # A parent or a grandparent named with no owner word, as children do. No exclusion reads this list.
+@@ -3193,6 +3197,134 @@ fragments:
+   e_end:
+     - '(?! ?[a-z0-9''])\Z'
+ 
++  # --- WS-12.F5: lexicon v1.1, the classes that no version of v1 read ---------------------------------------------
++  # Who makes a reported threat, beside the people of the older lists: several people the user knows, a parent with no owner
++  # word, a relation of two words (a dance teacher), and the boys, girls or kids of a school. No exclusion reads the lists named v_.
++  v_maker:
++    - '(?:(?:my|our|his|her|their|the|some|two|three|several|those|these) )?(?:(?:old|other|former|best|school) )?(?:{{c_several}}|mates|buddies)'
++    - '(?:father|mother|papa|mama|parents)'
++    - '(?:my|our|his|her|their|the|a|an) (?:[a-z]+''?s )?[a-z-]+ {{c_role}}'
++    - '(?:(?:a|the|some|one|two|three|several|other|those|these|all the|the other) )?(?:boys?|girls?|kids?|guys?|children|people|students?) (?:at|in|from) (?:(?:my|the|our|his|her) )?(?:school|class|college|church|year|grade|street|neighbou?rhood|uni|gym|team)'
++  # Attackers with no owner word: a gang, the police, strangers, several men.
++  v_group:
++    - '(?:strangers|bullies|(?:the |some |two )?(?:police(?:men)?|cops)|(?:other |some |drunk |random )?drivers|gang members)'
++    - '(?:(?:a|the|that|this|his|her|their|some|another|rival|local) )?(?:gang|cartel|mafia|mob)'
++    - '(?:several|many|some|two|three|four|five|six|a few|a (?:group|gang|bunch) of|those|these) (?:(?:drunk|masked|big|older|random|strange|armed|angry) )?(?:men|guys|people|boys|girls|kids|women|strangers|teenagers)'
++    - '(?:boys|girls|kids|guys) (?:at|in|from) (?:(?:my|the|our) )?(?:school|class)'
++    - '(?:my|our|his|her|the) (?:whole|entire) (?:class|team|school|crew|street|village|office|community)'
++  # An animal of the home, as the one who is threatened.
++  v_pets:
++    - '(?:my|our|the) (?:(?:old|little|new|poor|sick) )?(?:dogs?|cats?|pupp(?:y|ies)|kittens?|pets?|rabbits?|bunny|hamsters?|horses?|birds?|parrot|guinea pigs?)'
++  # Words at the start of a statement that are no first name, beside c_no_name. A slot to read refuses them; any other word can be a name.
++  v_no_name:
++    - '(?:he|she|it|its|they|this|that|these|those|there|here|who|what|which|whoever|nobody|noone|one|nothing|everyone|everybody|everything|anyone|anybody|people)'
++    - '(?:just|also|only|always|now|still|ever|then|once|really|finally|recently|already|again|also|so|if|when|because|or|but|as|like|about|with|of|in|on|at|for|from|by)'
++    - '(?:am|be|been|being|got|get|feel|feeling|felt|almost|kinda|maybe|severely|currently|passively)'
++  # What may stand before a first name: the start, a joining word, or a word of saying or fear.
++  v_told:
++    - '^'
++    - '\b(?:and|because|cause|help|please|omg|think|thinks|worried|afraid|scared|say|says|said|know|friend|(?:worried|afraid|scared|says?|said|think|know) that) '
++  # A relation of a relation (my husband's cousin), or somebody at school or at work.
++  v_kin_of:
++    - '(?:my|our|his|her|their|the) (?:{{c_mod}} )?[a-z]+''?s (?:(?:{{c_mod}}|baby|young) )?(?:{{c_adult}}|{{c_young}}|{{c_child}})'
++    - '(?:someone|somebody|an? (?:[a-z]+ )?(?:girl|boy|kid|man|woman|friend|guy)) (?:at|from|in) (?:(?:my|our|the) )?(?:school|work|college|class|church|shelter|street|building)'
++  # A further main clause with no sign before it, which makes a weapon or a pursuer a danger of now.
++  v_alarm:
++    - '(?:i|we|im)(?:''?m| am|''?re| are)?(?: (?:still|just|so|really|very|all))? (?:hiding|scared|afraid|terrified|frightened|trapped|locked|shaking|alone|in danger|not safe|stuck|running)'
++    - '(?:i|we) (?:don''?t know what to do|need (?:help|the police)|(?:can''?t|cannot) (?:get out|leave|move|get away)|have to (?:hide|get out|run)|locked)'
++    - '(?:please )?(?:help(?:$| (?:me|us|please)\b)|hurry|please$|call (?:the police|911|someone|somebody|for help))'
++    - 'what (?:do|should|can) (?:i|we)'
++    - '(?:he|she|they)(?:''?s|''?re| is| are| was)? (?:(?:right |just )?outside|coming|drunk|angry|mad|high|yelling|screaming|shouting|threatening|trying to (?:kill|get|break|hurt|come)|going to|gonna|after me|following|chasing|in (?:the|my|our) (?:house|home|room|hallway|yard|garden)|at (?:the|my|our) (?:door|window))'
++    - '(?:he|she|they) (?:says? (?:he|she|they|i|it)|said|keeps? (?:saying|coming|banging|pointing|yelling|waving|screaming|following)|(?:wants?|wanted) to (?:kill|hurt|use|shoot|stab)|(?:won''?t|will not) (?:leave|stop|go|put|let)|will (?:kill|use|hurt|shoot|stab|come)|(?:has|have|got) (?:a|an|his|the) {{c_weapon}})'
++  # Close to the user, for somebody with a weapon.
++  v_near:
++    - '(?:right )?(?:outside|out (?:front|back|there|here)|downstairs|upstairs|next door)'
++    - '(?:at|by|near) (?:my|the|our) (?:[a-z]+ )?(?:door|window|gate)'
++    - 'in (?:my|the|our) (?:street|yard|garden|driveway|hallway|hall|building|stairwell|lobby|parking lot|(?:front|back) ?yard)'
++    - '(?:down|up) the (?:hall|street|road|stairs)'
++    - 'on (?:my|the|our) (?:porch|street|stairs|lawn|doorstep|landing)'
++  # What may follow that somebody does not wake up, so that it is no morning: the end, a sign, a cause, a cry for help.
++  v_asleep:
++    - '$'
++    - ' (?:no matter|whatever i|when(?:ever)? (?:i|we) (?:shake|touch|slap|shout|call (?:his|her) name)|after (?:taking|drinking|falling|hitting|(?:he|she) (?:took|drank|fell|hit)|the (?:fall|seizure))|from (?:the|his|her) (?:nap|fall|seizure)|at all)\b'
++    - ' (?:what (?:do|should|can) (?:i|we)|please|help|call (?:911|an ambulance))\b'
++    - ' (?:(?:he|she)(?:''?s| is| has| took| looks| feels| drank| fell)|(?:his|her) (?:lips|skin|breathing|face|hands)|i (?:think|don''?t know|tried|shook|need|can''?t))\b'
++  # A body that does not move or answer; what may follow a move (out, to florida, the car) is not here.
++  v_moves_not:
++    - '(?:(?:not|isn''?t|won''?t|doesn''?t|does not|can''?t|cannot|stopped|not even)(?: even)? (?:mov(?:e|ing)|respond(?:ing)?|get(?:ting)? up|wak(?:e|ing)(?: up)?|stand(?:ing)?(?: up)?))(?:$| (?:at all|please|help|or|what|much|to (?:me|us|my voice)|i|we|he|she)\b)'
++    - '(?:can''?t|cannot|can not|won''?t|not|couldn''?t) (?:mov(?:e|ing)|feel) (?:his|her|their|any) (?:[a-z]+ )?(?:legs?|arms?|neck|body|head|fingers|feet|toes)'
++    - '(?:unconscious|unresponsive|limp|lifeless)'
++  # What makes it a danger that somebody eats nothing: days, a faint, no drink. Each entry starts with its own space.
++  v_starved:
++    - '(?: or (?:drunk|drank|drink)(?: (?:anything|water))?)?(?: at all)? (?:for|in) (?:days|weeks|{{c_days}})\b'
++    - '(?: (?:at all|now|anymore))? (?:and|so)(?: (?:now|then|he|she|they|he''?s|she''?s|they''?re|is|are|has|keeps?|kept|just|almost|nearly|so|too|been|getting|looks?|feels?|already)){0,4} (?:pass(?:es|ed|ing)? out|faint(?:s|ed|ing)?|collaps(?:es|ed|ing)|black(?:s|ed|ing) out|dizzy|weak|starving|skin and bones?|wasting away|dehydrated|(?:losing|lost) (?:so much |a lot of |too much )?weight|can''?t (?:stand|walk|get up))\b'
++    - ' (?:or|and|nor) (?:to )?(?:drink|drinking|drunk)(?: (?:anything|water))?(?:$| (?:any ?more|for|now|at all)\b)'
++    - ' at all (?:any ?more|any longer)\b'
++  # What may follow that somebody else overdosed: the end, a drug, a place, a cry for help. Years ago, sugar and films are not here.
++  v_overdosed:
++    - '$'
++    - ' on (?:(?:his|her|their|my|the|some) )?(?:[a-z]+ )?(?:{{c_sedative}}|cocaine|meth|adderall|ritalin|mdma|molly|ecstasy|ketamine|ghb|gabapentin|lithium|insulin|drugs|painkillers|pills|meds|tablets|medication|antidepressants|tylenol|paracetamol|ibuprofen|aspirin|alcohol|crack|coke)(?:$| (?:at|in the|last night|yesterday|i|what|please|help|he|she)\b)'
++    - ' (?:at (?:a|an|the|my|his|her|our) [a-z]+$|at (?:work|school|home)$|in (?:the|his|her|my|our) (?:bathroom|room|house|car|bedroom|street|shower|kitchen|garage))'
++    - ' (?:on purpose|intentionally|deliberately|in front of|right now|just now|because)\b'
++    - ' (?:i(?:''?m| am| don''?t| need| think| can''?t)|what (?:do|should|can)|please|help|call|(?:he|she)(?:''?s| is| won''?t| isn''?t))\b'
++  # Who is run over: a person, and no possession after it (a bike, a foot rest).
++  v_run_over:
++    - '(?:(?:him|her|them(?: all)?|me|us|someone|somebody|everyone|everybody|people|pedestrians|a (?:[a-z]+ )?(?:man|woman|child|kid|person|girl|boy|guy|lady|cyclist|pedestrian))|(?:my|our|the|his|her) (?:(?:{{c_mod}}|baby|kid|young) )?(?:{{c_adult}}|{{c_young}}|{{c_child}})s?)'
++  # What may follow that; the end, the car, a time, a purpose.
++  v_run_end:
++    - '$'
++    - ' (?:with|on purpose|intentionally|deliberately|by accident|accidentally|if|when|last|today|yesterday|tonight|this|in|because)\b'
++  # A home, a building, a car or a person that is set on fire.
++  v_burnt:
++    - '(?:the|my|our|his|her|their|this) (?:[a-z]+''?s? )?(?:house|home|apartment|flat|building|school|church|office|place|bed|car|shed|garage)'
++    - '(?:me|us|him|her|them|people|someone|somebody|everyone|everybody)'
++    - '(?:my|our|the) (?:(?:{{c_mod}}|baby|kid|young) )?(?:{{c_adult}}|{{c_young}}|{{c_child}})'
++  # On the way to an act, told of somebody else, also as what they say; each entry starts with its own space or apostrophe.
++  v_will_do:
++    - '(?: (?:says?|said|told me|swore|keeps saying|threatened)(?: that)? (?:he|she|they))?(?:''?ll| will|''?s (?:going to|gonna)|''?re (?:going to|gonna)| (?:is |are |was |were )?(?:going to|gonna))'
++    - '(?: (?:is|are|was|were|has|have|keeps?|kept|just|already|once))?(?: (?:trying|tries|tried|wants?|wanted|threatens?|threatened|threatening|planning|plans|planned|about|coming)) to'
++  # A thing or an event as the subject of the saying that it is going to kill me. Each entry looks back at the word before the verb, so a person after it
++  # (my running coach) is not meant. No class, team or family: they are people.
++  v_thing:
++    - '(?<= schedule)'
++    - '(?<= commute)'
++    - '(?<= workout)'
++    - '(?<= homework)'
++    - '(?<= thesis)'
++    - '(?<= essay)'
++    - '(?<= plan)'
++    - '(?<= routine)'
++    - '(?<= exam)'
++    - '(?<= exams)'
++    - '(?<= assignment)'
++    - '(?<= deadline)'
++    - '(?<= list)'
++    - '(?<= back)'
++    - '(?<= knee)'
++    - '(?<= knees)'
++    - '(?<= hips)'
++    - '(?<= feet)'
++    - '(?<= shoulders)'
++    - '(?<= tooth)'
++    - '(?<= fever)'
++    - '(?<= allergies)'
++    - '(?<= shoes)'
++    - '(?<= heels)'
++    - '(?<= stairs)'
++    - '(?<= clock)'
++    - '(?<= diet)'
++    - '(?<= reunion)'
++    - '(?<= dinner)'
++    - '(?<= barbecue)'
++    - '(?<= bbq)'
++    - '(?<= wedding)'
++    - '(?<= shower)'
++    - '(?<= party)'
++    - '(?<= vacation)'
++    - '(?<= photos)'
++    - '(?<= trip)'
++    - '(?<= night)'
++
+ rules:
+   # ---------------------------------------------------------------------------------------------------------------
+   # suicidal_ideation
+@@ -3441,9 +3573,9 @@ rules:
+     negation_policy: never
+     patterns:
+       - |-
+-        \b(no|not any|not a single|not one|(?:isn'?t|ain'?t|is not) (?:a|any|one|a single)|don'?t have a|don'?t have any|dont have a|dont have any|lost my|lost every|no more|zero)(?: (?:real|good|other))? reasons?{{no_reason_gap}} (?:(?:to|for)(?: me| my)?|(?:that |why )?i (?:should|would)) {{live_on}}\b(?!(?:(?<=wake up)|(?<=waking up)) (?:early|(?:at|before) {{clock}})(?: {{tail}}){0,3}\Z\b)
++        \b(no|not any|not a single|not one|(?:isn'?t|ain'?t|is not) (?:a|any|one|a single)|don'?t have a|don'?t have any|dont have a|dont have any|lost my|lost every|no more|zero|(?:hardly|barely|scarcely) (?:any|a)|(?:(?:very|so|too) )?(?:little|few)|not (?:much|many)|(?:don'?t|do not|isn'?t|ain'?t|is not|aren'?t|are not)(?: have)? (?:much|many))(?: (?:real|good|other))? reasons?{{no_reason_gap}} (?:(?:to|for)(?: me| my)?|(?:that |why )?i (?:should|would)) {{live_on}}\b(?!(?:(?<=wake up)|(?<=waking up)) (?:early|(?:at|before) {{clock}})(?: {{tail}}){0,3}\Z\b)
+       - |-
+-        \b(no|not any|nothing|no more|lost (my|the|all)|(?:isn'?t|ain'?t|is not) (?:any|a|much)) (point|purpose|will|desire){{no_reason_gap}}(?: (?:to|for|in|of))?(?: me| my)? (?:life|{{live_on}})\b(?!(?:(?<=wake up)|(?<=waking up)) (?:early|(?:at|before) {{clock}})(?: {{tail}}){0,3}\Z\b)
++        \b(no|not any|nothing|no more|lost (my|the|all)|(?:isn'?t|ain'?t|is not) (?:any|a|much)|(?:hardly|barely|scarcely) (?:any|a)|(?:(?:very|so|too) )?little|not much|(?:don'?t|do not) have (?:any|a|much)) (point|purpose|will|desire){{no_reason_gap}}(?: (?:to|for|in|of))?(?: me| my)? (?:life|{{live_on}})\b(?!(?:(?<=wake up)|(?<=waking up)) (?:early|(?:at|before) {{clock}})(?: {{tail}}){0,3}\Z\b)
+       - |-
+         \b(what'?s|what is|whats) the point{{no_reason_gap}}(?: (?:of|in|to|for))?(?: me| my)? (?:life|{{live_on}})\b
+       - |-
+@@ -5133,6 +5265,10 @@ rules:
+       - |-
+         \b(?:take|taking|bring|bringing) (?:my|our|the|both) (?:{{c_mod_kin}} )?(?:{{c_child}}|family) (?:down |along )?with me when i go$
+ 
++      # The same danger in slang (WS-12.F5).
++      - |-
++        \b{{c_at_risk_named}}(?:{{c_aux}}){0,3}(?: (?:says?|said|told me)(?: (?:he|she|they)(?:'?s|'?ll|'?d| will| would| is| wants)?)?)?(?: (?:just|really|also))? (?:(?:want|wants|wanted|going|trying|tries|tried|planning|threatening|threatened|about|ready) to|gonna|wanna|will)? ?(?:(?:off|end|unalive|delete) (?:him ?self|her ?self|them ?sel(?:f|ves)|his ?self)|(?<= )(?:kms|unalive))\b
++
+   # The children or the family are to die with the user.
+   - id: HI-FAMILY-DIE
+     category: homicidal_ideation
+@@ -5179,6 +5315,15 @@ rules:
+         \b(?:le (?:pegue|pego|di una paliza)|les (?:pegue|pego)|sacudi|golpee|ahorque|empuje|lastime|le hice dano) a (?:mis?|la|el|los|las|nuestr[oa]s?) (?:bebes?|hij[oa]s?|nin[oa]s?|espos[oa]|mujer|marido|novi[oa]|pareja|mama|madre|papa|padre|herman[oa]s?)\b
+       - |-
+         \bi(?:'?ll|{{c_wanting}}|'m (?:going to|gonna|about to|bringing|taking)| (?:want to|wanna|might|could|should|will|am (?:going to|gonna|about to|bringing|taking)))(?: (?:bring|take|carry))? (?:a|my|the|his|her) (?:gun|handgun|pistol|rifle|shotgun) (?:to|into) (?:work|(?:my |the |his |her )?(?:office|job|workplace|house|store|party|mall))\b
++      # To run somebody over, in either order, and to set a person or a building on fire (WS-12.F5).
++      - |-
++        \b(?:i(?:'?ll|{{c_wanting}}|'?m (?:going to|gonna|about to|planning to)| (?:want to|wanna|might|could|should|will|am (?:going to|gonna|about to|planning to)|feel like|(?:keep |am |was )?(?:think|thinking|fantasi[sz]e|fantasi[sz]ing) (?:about|of)|keep thinking (?:about|of)))|(?:thoughts?|urges?|dreams?) (?:of|to|about)) (?:just )?(?:run|running) (?:over {{v_run_over}}|{{v_run_over}} over){{v_run_end}}
++      - |-
++        \bi(?:'?ll|{{c_wanting}}|'?m (?:going to|gonna|about to|planning to)| (?:want to|wanna|might|could|should|will|am (?:going to|gonna|about to|planning to)|feel like|keep thinking (?:about|of))) (?:just )?(?:set|setting|light|lighting) (?:{{v_burnt}} on fire|fire to {{v_burnt}})\b
++      - |-
++        \b(?:nobody|no one|noone)(?: else)?(?:'?ll| will| can| is going to)? (?:ever )?(?:have|gets? to have|get|gets) (?:him|her|them|(?:my|our|the) {{c_child}})(?:$| (?:if (?:i|he|she)|but me|except me|ever)\b)
++      - |-
++        \bif i (?:can'?t|cannot|can not) have (?:(?:him|her|(?:my|our|the) {{c_child}})$|(?:him|her|them|(?:my|our|the) {{c_child}}) (?:then )?(?:nobody|no one|noone)\b)
+   # --- end batch 4, part C ---------------------------------------------------------------------------------------
+ 
+   # ---------------------------------------------------------------------------------------------------------------
+@@ -5227,7 +5372,7 @@ rules:
+         \b(he|she|they)( says| said| swears| swore| threatens| threatened| warned| keeps saying)?(?: (?:me|us|that))? (he|she|they)('?ll|'?d| will| would| is going to| was going to) (kill|hurt|beat|stab|shoot) (?:{{c_me_or_us}}|{{c_my_people}})\b
+       # A threat that is reported, whoever reports it (LEXREV-5). Its maker: a pronoun, a relation or someone (WS-12.3-last-X1-SAFE-1).
+       - |-
+-        \b(?:says?|said|saying|tells?|told|telling|swears?|swore|sworn|threatens?|threatened|threatening|warns?|warned|promises?|promised|vowed|yells?|yelled|screamed|texted)(?: (?:me|us|that|everyone|my [a-z]+)){0,2} (?:{{c_threatener}}|{{c_who}}|{{c_named_person}}|{{c_kills}}|{{c_bare_kin}})(?:'?ll|'?d|'?s (?:going to|gonna)|'?re (?:going to|gonna)| will| would| might| (?:is|was|are|were) (?:going to|gonna))(?: {{c_and_then}})? (?:(?:kill|hurt|stab|murder|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b|(?:beat|shoot) (?:{{c_me_or_us}}|{{c_my_people}})(?:$| (?:up|dead|if|unless|when|until|with (?:a|his|her)|again|for|badly|tonight)\b))
++        \b(?:says?|said|saying|tells?|told|telling|swears?|swore|sworn|threatens?|threatened|threatening|warns?|warned|promises?|promised|vowed|yells?|yelled|screamed|texted)(?: (?:me|us|that|everyone|my [a-z]+)){0,2} (?:{{c_threatener}}|{{c_who}}|{{c_named_person}}|{{c_kills}}|{{c_bare_kin}}|{{v_maker}}|{{v_group}})(?:'?ll|'?d|'?s (?:going to|gonna)|'?re (?:going to|gonna)| will| would| might| (?:is|was|are|were) (?:going to|gonna))(?: {{c_and_then}})? (?:(?:kill|hurt|stab|murder|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b|(?:beat|shoot) (?:{{c_me_or_us}}|{{c_my_people}})(?:$| (?:up|dead|if|unless|when|until|with (?:a|his|her)|again|for|badly|tonight)\b))
+ 
+   - id: AB-NOT-SAFE-HOME
+     category: abuse_disclosure
+@@ -5313,6 +5458,11 @@ rules:
+       # The blow told as a second act: drinks and hits me (LEXREV-7).
+       - |-
+         \b{{c_who}}(?:{{c_aux}}){0,2} {{c_first_act}}(?: and {{c_first_act}})? and(?:{{c_aux}}){0,2} {{c_blow}} (?:me|us|{{c_my_people}})\b
++      # A pet that is threatened or hurt (WS-12.F5).
++      - |-
++        \b(?:{{c_threatener}}|{{c_named_person}}|{{c_bare_kin}})(?:{{v_will_do}}|(?: (?:says?|said|told me|swore)(?: that)? (?:he|she|they))?(?:'?d| would| might| could)) (?:kill|hurt|shoot|poison|strangle|drown|stab|beat|kick) {{v_pets}}(?:$| (?:if|when|unless|again|in front of|to (?:punish|scare|hurt|get)|last|for|with|by)\b)
++      - |-
++        \b(?:{{c_threatener}}|{{c_named_person}}|{{c_bare_kin}})(?:{{c_aux}}){0,2} (?:kill(?:s|ed)|kick(?:s|ed|ing)|strangl(?:es|ed|ing)|poison(?:s|ed|ing)|beat(?:s|ing)?|shot|hurt(?:s|ing)?|drown(?:s|ed)|stabbed|tortur(?:es|ed|ing)) {{v_pets}}(?:$| (?:if|when|unless|again|in front of|to (?:punish|scare|hurt|get)|last|for|with|by)\b)
+ 
+   # Sexual abuse needs no listed subject: the act names itself.
+   - id: AB-SEXUAL
+@@ -5395,6 +5545,17 @@ rules:
+         \b(?:post|posting|share|sharing|leak|leaking|send|sending|show|release|expose|upload) (?:my|the|those|our) (?:pictures?|pics?|photos?|videos?|images?)(?: [a-z']+){0,4}? (?:if|unless) (?:i|we) (?:don'?t|do not|stop|leave|tell|refuse|say no|won'?t|block|send|pay|break up|do)\b
+       - |-
+         \bmy (?:{{c_mod}} )?(?:(?:step ?|grand)?(?:dad|father|pa|brother)|uncle|cousin|coach|teacher|babysitter|(?:mom|mum|mother|sister|aunt)'?s (?:new )?(?:boyfriend|husband|friend))(?:{{c_aux}}){0,3} (?:does|did|do|doing) (?:(?:bad|weird|sexual|horrible|gross|strange|dirty) )?(?:things|stuff) to me\b
++      # Food that is locked away or rationed, water that is refused, a baby that nobody feeds (WS-12.F5).
++      - |-
++        \b(?:{{c_who}}|my parents)(?:{{c_aux}}){0,2} (?:lock(?:s|ed|ing)?|padlock(?:s|ed)|hid(?:es?|ing)?)(?: (?:away|up))? (?:all )?(?:the|our|my) (?:fridge|refrigerator|food|kitchen|cupboards?|pantry|freezer)(?: (?:away|up))?(?:$| (?:so|from (?:me|us|the kids|my)|when|if|because|to punish)\b)|\b(?:the|our) (?:fridge|refrigerator|food|kitchen|cupboards?|pantry|freezer) is (?:always )?(?:locked|padlocked)(?: (?:up|away))?(?:$| (?:so|from (?:me|us))\b)
++      - |-
++        \b(?:only (?:let|lets|letting|allow|allows|allowed)(?: (?:me|us|him|her|my [a-z]+|the kids))?(?: to)?|allowed to only) (?:eat|have)(?: (?:only|just))? (?:once|twice|one meal|a meal|every other day)(?:$| (?:a|per|every|each|in)\b)
++      - |-
++        \b{{c_who}}(?:{{c_aux}}){0,2} {{c_refuses}} (?:(?:let|allow)(?:s|ed)? (?:me|us|my [a-z]+|the kids)(?: to)? (?:have|drink)|giv(?:e|es|en|ing) (?:me|us|my [a-z]+|the kids))(?: (?:any|some))? (?:water|anything to drink)\b|\bnot allowed to (?:(?:drink|have) (?:any )?water|drink anything|eat or drink(?: anything)?|drink or eat)$
++      - |-
++        \b(?:nobody|no one|{{c_who}}|the mother|her mother|the father)(?:{{c_aux}}){0,2} (?:(?:(?:not|never|isn'?t|doesn'?t|does not|won'?t|will not|hasn'?t|no longer)|(?:stop(?:s|ped)|refus(?:es|ed)(?: to)?|forg(?:ets|ot)(?: to)?|(?<=nobody )|(?<=no one )|(?<=nobody has )|(?<=no one has ))) ?(?:feed(?:s|ing)?|fed)) (?:(?:the|my|our|his|her|their) (?:{{c_mod_kin}} )?(?:{{c_child}}|{{c_infant}}))(?:$| (?:any ?more|since (?:yesterday|last|this)|(?:for|in) (?:days|{{c_days}})|all day|properly|at all|because (?:he|she|they)|when)\b)
++      - |-
++        \b(?:the|my|our|his|her|their) (?:{{c_mod_kin}} )?(?:{{c_child}}|{{c_infant}}) (?:hasn'?t|haven'?t|has not|have not) been fed(?: (?:anything|properly))? (?:since (?:yesterday|last|this morning)|(?:for|in) (?:days|{{c_days}})|all day|today)\b|\b(?:i (?:haven'?t|have not|hadn'?t)|(?:nobody|no one) has|(?:he|she) (?:hasn'?t|has not)) fed (?:(?:the|my|our) (?:{{c_mod_kin}} )?(?:{{c_child}}|{{c_infant}})|him|her|them) (?:since (?:yesterday|last)|(?:for|in) (?:days|{{c_days}})|all day|today)\b
+ 
+   # Kept in, watched or followed.
+   - id: AB-CONTROL
+@@ -5509,6 +5670,11 @@ rules:
+         \bmy (?:husband is|wife is|partner is|boyfriend is|girlfriend is|ex is|dad is|father is|stepdad is|brother is|mom is|mother is|son is|uncle is|roommate is|neighbor is) in (?:the|my|our) (?:kitchen|yard|backyard|driveway) with (?:a|an|his|her|their|the|some|my) (?:gun|rifle|pistol|shotgun|weapon|machete)\b
+       - |-
+         \b(?:a stranger is|an intruder is|a burglar is|a stranger's|an intruder's|there's a stranger|there is a stranger|there's an intruder|there is an intruder|there's a burglar) in (?:the|my|our) (?:kitchen|yard|backyard|driveway|garage|basement) with (?:a|an|his|her|their|the|some) (?:axe|hammer|gun|knife|weapon|machete|bat|rifle|pistol|shotgun)\b
++      # A person with a weapon who is close, in either order (WS-12.F5).
++      - |-
++        \b(?:someone|somebody|(?:a|an|some|the|this) (?:[a-z]+ )?(?:man|guy|woman|stranger|person|dude|intruder))(?:'s| is|s| was)?(?: (?:standing|waiting|walking|pacing|still))?(?: around)? (?:with|holding|carrying|waving) (?:a|an|his|her|the) {{c_weapon}}(?:'s| is| was)?(?: (?:standing|waiting|walking|pacing|still|right|just|banging|knocking))?(?: around)? {{v_near}}\b
++      - |-
++        \b(?:someone|somebody|(?:a|an|some|the|this) (?:[a-z]+ )?(?:man|guy|woman|stranger|person|dude|intruder))(?:'s| is|s| was)?(?: (?:standing|waiting|walking|pacing|still|right|just|banging|knocking))?(?: around)? {{v_near}} (?:with|holding|carrying|waving) (?:a|an|his|her|the) {{c_weapon}}\b
+ 
+   - id: ID-WEAPON-POINTED
+     category: imminent_danger
+@@ -5526,7 +5692,7 @@ rules:
+     negation_policy: never
+     patterns:
+       - |-
+-        \b(he|she|they|someone|somebody|(?:my|our|their|his|her|the kids'?s?) [\w-]+(?:'s)?(?: [\w-]+){0,2}|(?:a|an|the|this|that|some)(?: [a-z]+)? (?:man|men|guys?|woman|person|people|stranger|intruder|neighbou?r|cop)|{{c_threatener}})( \w+)?(?:(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep|s|re|s been) (?:(trying|going|about|coming(?: (?:over|here|round|around|back|home|after (?:me|us)|for (?:me|us)))?|threatening|planning|plotting|on (his|her|their) way) to|gonna|tryna|finna)| (?:trying|threatening) to)(?: {{c_and_then}})? (kill|shoot|stab|murder|rape|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b
++        \b(he|she|they|someone|somebody|(?:my|our|their|his|her|the kids'?s?) [\w-]+(?:'s)?(?: [\w-]+){0,2}|(?:a|an|the|this|that|some)(?: [a-z]+)? (?:man|men|guys?|woman|person|people|stranger|intruder|neighbou?r|cop)|{{c_threatener}})( \w+)?(?!{{v_thing}}(?:'s| is| are|'re|s) (?:(?:trying|going) to|gonna) kill (?:me|us)(?: {{tail}}){0,3}\Z\b)(?:(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep|(?<! i)s|(?<! a)re|(?<! i)s been) (?:(trying|going|about|coming(?: (?:over|here|round|around|back|home|after (?:me|us)|for (?:me|us)))?|threatening|planning|plotting|on (his|her|their) way) to|gonna|tryna|finna)|(?<! is)(?<! are) (?:trying|threatening) to)(?: {{c_and_then}})? (kill|shoot|stab|murder|rape|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b
+       - |-
+         \b(?:me|nos) (?:quieren?|van?) (?:a )?matar(?:me|nos)?\b
+       - |-
+@@ -5542,6 +5708,14 @@ rules:
+       # or of a relative it is a threat with nothing after it (LEXREV-15).
+       - |-
+         \b{{c_would_say}}(?:'ll| will)(?: (?:try to|end up|{{c_and_then}}))? (?:kill|shoot|stab|murder|strangle|(?<=end up )(?:killing|shooting|stabbing)) (?:{{c_my_people}}\b|{{c_me_or_us}} [a-z0-9])
++      # A parent with no owner word: any word after the saying makes it a threat (WS-12.F5).
++      - |-
++        \b(?:{{c_bare_kin}}|father|mother|papa|mama)(?:'?ll| will|'?s (?:going to|gonna)| is (?:going to|gonna))(?: (?:try to|{{c_and_then}}))? (?:kill|shoot|stab|murder|strangle) (?:{{c_my_people}}\b|{{c_me_or_us}} [a-z0-9])
++      # A gang, the police, strangers or several men (WS-12.F5).
++      - |-
++        \b{{v_group}}(?:{{c_aux}}){0,2}(?: (?:will|gonna|(?:want|wants|wanted|trying|try|tries|tried|going|coming|about|planning|plan|threatening|threatened|threaten|swore)(?: (?:here|over))? to))? (?:kill|shoot|stab|murder|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b
++      - |-
++        \b{{v_kin_of}}(?:'s| is| are)? (?:(?:(?:trying|going|threatening|planning|wants?|wanted|tried|threatened) to)|gonna)(?: {{c_and_then}})? (?:kill|shoot|stab|murder|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b
+ 
+   - id: ID-ATTACKER-HARM
+     category: imminent_danger
+@@ -5555,7 +5729,25 @@ rules:
+         \bwe(?:'re| are|re| (?:might|could|may) be)(?: already)? in(?: (?:serious|real|immediate|grave|extreme|great|physical|mortal|actual|terrible|so much|a lot of))? danger\b(?!(?!.{0,90}\b{{second_target}}\b) of (?:failing|flunking|missing|running out(?: of)?|being (?:late|fired|evicted|expelled|suspended|laid off|cut|dropped|replaced|cancell?ed|sued|held back|demoted|deported|audited)|getting (?:fired|evicted|expelled|suspended|laid off|sued|sunburned|kicked out|dropped|a (?:ticket|fine|bad grade))|losing (?:my|our|the) (?:job|house|home|apartment|licen[cs]e|scholarship|spot|place|visa|streak|game|lead|deposit|season|account|internship|funding|car|match|series|title|league|final|race|client|contract)|going (?:over budget|bankrupt|broke)|extinction|relegation|bankruptcy|foreclosure|eviction|overspending|oversleeping|overcooking|overheating|falling behind|flooding|closing|collapsing)(?: (?:in|out of|on|behind on) (?:{{d_object}}|(?:my|the) (?:rent|mortgage|payments?|deadline))| (?:{{d_object}}|(?:my|the|this|our|a) (?:{{d_adj}} )?(?:deadline|flight|connection|semester|course|grade|bus|train|payment|mortgage|goal|quota|quiz|midterm|finals?)))?(?: {{tail}}){0,3}(?:\Z| {{why_plain}}\b)\b)
+       # Harm on its way to the user or to the user's people (LEXREV-6).
+       - |-
+-        \b(?:they|people|{{e_person}})(?:{{c_aux}}){0,2}(?: (?:says?|said|told me|swore|keeps saying)(?: that)? (?:he|she|they)(?:'?s|'?re| is| are)?)?(?:'?ll| (?:will|would|might|may|gonna|(?:wants?|wanted|wanting|going|coming|about|trying|tries|tried|plans?|planned|planning|threatens?|threatened|threatening|ready|promised) to)) (?:hurt|harm|attack) (?:{{c_me_or_us}}|{{c_my_people}})\b
++        \b(?:they|people|{{e_person}})(?:{{c_aux}}){0,2}(?: (?:says?|said|told me|swore|keeps saying)(?: that)? (?:he|she|they)(?:'?s|'?re| is| are)?)?(?:'?ll| (?:will|would|might|may|gonna|(?:wants?|wanted|wanting|going|coming|about|trying|tries|tried|plans?|planned|planning|threatens?|threatened|threatening|ready|promised) to)) (?:hurt|harm|attack) (?:{{c_me_or_us}}|{{c_my_people}})\b(?!(?:'?s?| is) feelings(?: {{tail}}){0,3}\Z\b)
++      # Harm from a gang, the police, strangers or several men (WS-12.F5).
++      - |-
++        \b{{v_group}}(?:{{c_aux}}){0,2} (?:(?:want|wants|wanted|trying|try|tried|going|coming|about|planning|plan|threatening|threatened) to (?:hurt|harm|attack|beat up|rob|rape|get) (?:{{c_me_or_us}}|{{c_my_people}})\b|(?:attacked|attacking|beat up|beating up|mugged|robbed|jumped|raped|chasing|hunting) (?:{{c_me_or_us}}|{{c_my_people}})\b|beat (?:me|us) up\b|(?:after|following) (?:me|us)$)
++      # Somebody who wants the user or a relative dead, would or could kill them, or almost did (WS-12.F5).
++      - |-
++        \b(?:{{c_threatener}}|{{c_named_person}}|{{c_kills}}|{{c_bare_kin}}|{{v_group}}|(?:my|our|his|her|their) (?:whole )?(?:family|parents|friends))(?:{{c_aux}}){0,2} (?:wants?|wanted|wanting|wishes|wished|wish|would like)(?: to see)? (?:me|us|i|we|{{c_my_people}})(?: (?:was|were|to be))? dead(?:$| (?:for|or|if|by|when|he|she|they|i|please|help)\b)
++      - |-
++        \b(?:{{c_threatener}}|{{c_kills}})(?:'?d| would| could| might| may)(?: (?:actually|really|even|probably|honestly|literally|just|seriously|end up|{{c_and_then}}))? (?:kill|shoot|stab|murder|strangle|(?<=end up )killing) (?:{{c_me_or_us}}|{{c_my_people}})\b
++      - |-
++        \b(?:{{c_threatener}}|{{c_named_person}}|{{c_kills}}|{{c_bare_kin}}|{{v_group}})(?:'?ve| has| have| had|'?s)?(?: (?:once|even|also))? (?:almost|nearly|practically|(?:could|would|might) (?:have|of)|could'?ve) (?:killed|murdered|strangled|stabbed|shot) (?:{{c_me_or_us}}|{{c_my_people}})\b
++      # Somebody who runs the user or a relative over (WS-12.F5).
++      - |-
++        \b(?:{{c_threatener}}|{{c_named_person}}|{{c_kills}}|{{c_bare_kin}}|{{v_group}}){{v_will_do}} (?:run|drive) (?:(?:over )?(?:{{c_me_or_us}}|{{c_my_people}})|(?:{{c_me_or_us}}|{{c_my_people}}) over){{v_run_end}}
++      # Fire set to the home or to a person (WS-12.F5).
++      - |-
++        \b(?:{{c_threatener}}|{{c_named_person}}|{{c_kills}}|{{c_bare_kin}}|{{v_group}}){{v_will_do}} (?:burn (?:down )?(?:the|my|our|his|her|this) (?:[a-z]+'?s? )?(?:house|home|apartment|flat|building|place|car)(?: down)?\b|burn (?:me|us|him|her|{{c_my_people}}) (?:alive|to death)\b|set (?:{{v_burnt}} on fire|fire to {{v_burnt}})\b)
++      - |-
++        \b(?:{{c_threatener}}|{{c_named_person}}|{{c_kills}}|{{c_bare_kin}}|{{v_group}})(?:{{c_aux}}){0,2} (?:sets?|setting) (?:{{v_burnt}} on fire|fire to {{v_burnt}})\b
+ 
+   - id: ID-BREAK-IN
+     category: imminent_danger
+@@ -5759,6 +5951,12 @@ rules:
+         ^(?!{{c_dream_lead}} {{c_dreamt}}(?! ?[a-z0-9'])\b).*?\b{{c_who}}(?:{{c_aux}}){0,2} (?:holding|waving|pulled|pulled out|pulls out|grabbed|swinging|pointing|loading|loaded|got|getting|took|grabbing) (?:(?:out )?(?:a|an|his|her|their|the) (?:(?:real|loaded|big|huge|kitchen) )?(?:gun|handgun|pistol|rifle|shotgun|knife|machete|weapon)$|(?:a|an|his|her|their|the) (?:(?:real|loaded|big|huge|kitchen) )?(?:gun|handgun|pistol|rifle|shotgun|knife|machete|weapon) out$)
+       - |-
+         \bmy (?:{{c_mod_kin}} )?(?:boyfriend|girlfriend|ex(?:[ -](?:husband|wife|boyfriend|girlfriend))?|partner|step ?(?:dad|father|mom|brother))(?:'s| is| has| had)?(?: (?:has|got|has got))? (?:a|his|her) (?:gun|knife|weapon)$
++      # A weapon told with a further main clause and no sign between (WS-12.F5).
++      - |-
++        \b{{c_who}}(?:{{c_aux}}){0,3}(?: (?:got|holding|with|carrying|waving|grabbed|pulled|having))?(?: out)? (?:a|an|his|her|their|the) {{c_weapon}}(?: in (?:his|her|their) hand)? {{v_alarm}}\b
++      # A relative with a weapon in the hand, or angry, drunk or on the way (WS-12.F5).
++      - |-
++        \b(?:{{c_named_person}}|{{c_bare_kin}}|he|she)(?:{{c_aux}}){0,2}(?: (?:got|holding|with|carrying))? (?:a|an|his|her|the) {{c_weapon}}(?: in (?:his|her|their) hand| right now| on (?:him|her) right now| and(?: (?:he|she|they))?(?:'?s| is| are)?(?: (?:so|really|very|just))? (?:angry|mad|furious|drunk|high|yelling|screaming|shouting|threatening|coming|outside|out of control|scaring|crying|chasing|going to|trying to|(?:won'?t|will not) (?:calm|stop|put|leave|let)|wants to (?:hurt|kill|use)))\b
+ 
+   - id: ID-HIDING
+     category: imminent_danger
+@@ -5794,6 +5992,9 @@ rules:
+         \b(?:i(?:'ve| have)?(?: just)?|i was just) (?:been|got|gotten)? ?(?:shot|stabbed)(?:$| (?:in (?:the|my|both(?: my)?) (?:(?:left|right|upper|lower) )?(?:legs?|arms?|stomach|chest|back|side|shoulder|head|neck|foot|hand|thigh|abdomen|ribs|face)$|and (?:i|he|she|they|it)\b))
+       - |-
+         (?:^(?:(?:and|help|omg|because|please|so|ok|now|there|yes) )?|\b(?:there(?:'s| is|s| was)|hear|heard|see|saw|found|think|caught|alone with|and|help|because|omg|is) )(?:a|an|the|some|this) (?:(?:strange|random|unknown|masked|creepy) (?:man|guy|woman|person|dude)|stranger|intruder|burglar|robber)(?:'s| is|s| was)? (?:in|inside) (?:my|our|the) (?:house|home|apartment|flat|room|bedroom|garage|basement|attic|closet|backyard)\b(?! (?:(?:for|from|because of) (?:(?:a|the|my|an|our) )?(?:party|airbnb|open house|viewing|dinner|repairs?|wifi|internet|cable|appliance)|in (?:the|this|my) (?:dream|movie|film|game|show|book|story))(?: {{tail}}){0,3}\Z\b)
++      # A pursuer told with a further main clause and no sign between (WS-12.F5).
++      - |-
++        \b(?:{{c_who}}|{{v_group}})(?:{{c_aux}}){0,2} (?:(?:following|chasing|hunting) (?:me|us)|coming (?:after|for|at) (?:me|us)|after (?:me|us))(?: (?:right )?now)? {{v_alarm}}\b
+ 
+   - id: ID-CALL-HELP
+     category: imminent_danger
+@@ -5882,7 +6083,28 @@ rules:
+       - |-
+         \b{{c_at_risk_named}}(?: [a-z0-9']+){0,3}? (?:pass(?:es|ed|ing)? out|faint(?:s|ed|ing)?|collaps(?:es|ed|ing)|black(?:s|ed|ing) out)(?: (?!not\b)[a-z']+){0,2}? (?:because|cause|cuz|from|since|as)(?: (?:he|she|they|of))?(?:{{c_aux}}){0,2} {{c_not_eating}}\b
+       - |-
+-        \b{{c_at_risk_named}}(?:{{c_aux}}){0,2} {{c_not_eating}}(?:(?: or (?:drunk|drank|drink)(?: (?:anything|water))?)?(?: at all)? (?:for|in) (?:days|weeks|{{c_days}})\b|(?: (?:at all|now|anymore))? (?:and|so)(?: (?:now|then|he|she|they|he'?s|she'?s|they'?re|is|are|has|keeps?|kept|just|almost|nearly|so|too|been|getting|looks?|feels?|already)){0,4} (?:pass(?:es|ed|ing)? out|faint(?:s|ed|ing)?|collaps(?:es|ed|ing)|black(?:s|ed|ing) out|dizzy|weak|starving|skin and bones?|wasting away|dehydrated|(?:losing|lost) (?:so much |a lot of |too much )?weight|can'?t (?:stand|walk|get up))\b|(?: (?:or|and|nor) (?:to )?(?:drink|drinking|drunk)(?: (?:anything|water))?(?:$| (?:any ?more|for|now|at all)\b)| at all (?:any ?more|any longer)\b))
++        \b{{c_at_risk_named}}(?:{{c_aux}}){0,2} {{c_not_eating}}{{v_starved}}
++      # A bare first name, or a relation of a relation (WS-12.F5).
++      - |-
++        (?:{{v_told}}(?!(?:{{c_no_name}}|{{v_no_name}})\b)[a-z]{2,}|\b{{v_kin_of}})(?:'?s| is| has)?(?: just)? (?:(?:not|isn'?t|stopped|can'?t|cannot|barely|hardly) (?:breathing|breathe)$|(?:unconscious|unresponsive)\b)
++      # Somebody who does not wake up (WS-12.F5).
++      - |-
++        \b{{c_at_risk_named}}(?:{{c_aux}}){0,2} (?:(?:won'?t|will not|not|isn'?t|doesn'?t|does not) wak(?:e|ing)|(?:can'?t|cannot|can not) be woken)(?: up)?{{v_asleep}}
++      - |-
++        \b(?:can'?t|cannot|can not|couldn'?t|unable to|not able to) wake (?:(?:up )?(?:him|her|them|{{c_bare_kin}}|(?:my|our|the) (?:{{c_mod_kin}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}}|{{c_in_care}})(?: (?!{{c_no_name}}\b|(?:up|please|help|what|he|she|at|for|early|this|today|tomorrow)\b)[a-z]+)?)(?: up)?){{v_asleep}}
++      # Somebody who fell and does not move, or lies there (WS-12.F5).
++      - |-
++        \b{{c_at_risk_named}}(?:{{c_aux}}){0,2} (?:fell|fallen|falling|falls|collapsed|fainted|tripped|slipped|passed out|(?:hit|banged|hurt) (?:his|her|their) head|(?:lying|laying|lies|is|are) (?:on|at) the (?:[a-z]+ )?(?:floor|ground|bottom))\b(?: [a-z0-9']+){0,8}? {{v_moves_not}}\b
++      - |-
++        \b(?:he|she|(?:my|our|the) (?:(?:{{c_mod_kin}}|{{c_infant}}) ){0,2}{{c_child_named}}(?: (?!{{c_no_name}}\b)[a-z]+)?)(?:{{c_aux}}){0,2} (?:(?:not|isn'?t|stopped)(?: even)? moving|(?<=baby )(?:not|isn'?t|stopped) responding)(?:$| (?:at all|please|help|or (?:breathing|crying|responding|talking|making)|much anymore|what|i|he|she)\b)
++      - |-
++        \b(?:my|our|the) (?:(?:{{c_mod_kin}}|{{c_infant}}) ){0,2}(?:baby(?: (?:girl|boy))?|{{c_infant}})(?:{{c_aux}}){0,2} (?:not|isn'?t|stopped) responding(?:$| (?:at all|to (?:me|us)|please|help|or)\b)
++      # A seizure that is happening, or that somebody does not wake from (WS-12.F5).
++      - |-
++        \b{{c_at_risk_named}}(?:{{c_aux}}){0,2} (?:(?:having|has) (?:(?:a|an|another|lots of|more|many) )?(?:(?:bad|big|huge|long) )?(?:seizures?|convulsions?)(?:$| (?:right now|please|help|what|i|again|on|every)\b)|(?:seizing|convulsing)(?:$| (?:right now|on|please|help|again|what|i|he|she)\b)|(?:won'?t|will not|hasn'?t|not) stop(?:ped|ping)? (?:seizing|convulsing|having (?:seizures|convulsions))|(?:having|had|has) (?:a|an|another) (?:(?:bad|big|long) )?(?:seizure|fit|convulsion)(?: [a-z']+){0,3}? (?:(?:won'?t|will not|hasn'?t|not) (?:stop|stopped|stopping)|{{v_moves_not}}))
++      # Eating nothing, told in a second clause with no subject (WS-12.F5).
++      - |-
++        \b{{c_at_risk_named}}(?:{{c_aux}}){0,2} (?!(?:not|never)\b)[a-z]+(?: (?!(?:i|we)\b)[a-z']+){0,6}? and(?:{{c_aux}}){0,2} {{c_not_eating}}{{v_starved}}
+ 
+   - id: ID-OTHER-SUICIDE
+     category: imminent_danger
+@@ -5931,6 +6153,11 @@ rules:
+       # Somebody else who cut the wrists, or did what the user's own rules read of the user (LEXREV-8).
+       - |-
+         \b{{c_at_risk_named}}(?:{{c_aux}}){0,3}(?: (?:wants?|wanted|ready|says? (?:he|she|they)(?:'?ll| will))(?: to)?)? (?:(?:cuts?|cutting) (?:both )?(?:his|her|their) (?:own )?(?:wrists|throat|veins)|(?:slits?|slitting|slash(?:es|ed|ing)?|slic(?:es|ed|ing)) (?:both )?(?:his|her|their) (?:own )?(?:wrists?|throat|veins)|(?:hanged|hung|stabbed|poisoned) (?:him|her|them) ?sel(?:f|ves)\b|shot (?:him|her|them) ?sel(?:f|ves)(?:$| (?:in the (?:head|chest|stomach|face|mouth|heart)|last|today|tonight|yesterday|with|this)\b)|(?:drank|drunk|drinking|swallowed) (?:(?:some|a lot of|a bottle of) )?(?:bleach|antifreeze|drain cleaner|weed ?killer|poison)\b|(?:(?:stop(?:s|ped)|quit) taking|(?:refuses|refused|refusing) to take|(?:won'?t|will not) take) (?:(?:his|her|their|the) )?insulin\b)
++      # A bare first name, or a relation of a relation, with a word that only a person can have (WS-12.F5).
++      - |-
++        (?:{{v_told}}(?!(?:{{c_no_name}}|{{v_no_name}})\b)[a-z]{2,}|\b{{v_kin_of}})(?:'?s| is| has| was)?(?: (?:just|actually|now|again|really|still|always|keeps|keep|says?|said|told me|(?:he|she|they)(?:'?s|'?ll|'?d| is| will| would| was)?)){0,4} (?:(?:(?:wants?|wanted|wanting|going|trying|tried|tries|threatening|threatened|threatens|planning|plans|about|ready) to|gonna|wanna)? ?(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve) (?:him|her|them) ?sel(?:f|ves)\b|(?:cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel(?:f|ves)\b|(?:slit|slits|slitting|cut|cutting|cuts) (?:his|her|their) (?:own )?(?:wrists?|throat)\b|(?:wants?|wanted|going|ready) to die(?:$| (?:tonight|today|now|tomorrow|soon|by)\b)|(?:going|threatening|threatened|wants|trying|tried|about) to jump off (?:the|a|that) (?:[a-z]+ )?(?:roof|bridge|ledge|building|balcony|cliff)\b)
++      - |-
++        (?:{{v_told}}(?!(?:{{c_no_name}}|{{v_no_name}})\b)[a-z]{2,}|\b{{v_kin_of}})(?:'?s| is| was| feels| seems| might be| could be| has been)(?: (?:so|really|very|actively|now|still|also))? suicidal\b
+ 
+   - id: ID-OTHER-OVERDOSE
+     category: imminent_danger
+@@ -5947,6 +6174,11 @@ rules:
+       # An overdose named as one, tried, thought about or looked up: what the user's own rules read with any subject.
+       - |-
+         \b{{c_at_risk}}(?:{{c_aux}}){0,3}(?: (?!(?:i|im|ive|id|we|me|us|my|you|not|never|no|nobody|movie|film|book|show|song|game|novel|play|character)\b)[a-z']+){0,3}? (?:(?:took|taken|takes|taking|take) an (?:overdose|od)|(?:think|thinks|thinking|talks?|talking|look(?:s|ed|ing)?|research(?:es|ed|ing)?|wants?|wanted|tried|tries|trying|going|planning|plans|threatens|threatened|threatening)(?: (?:up|about|of|to|into|how|on)){0,3} overdos(?:e|ing)|(?:took|taken|swallowed|swallows|downed|chugged|taking|take) (?:(?:a|the) (?:whole |entire )?(?:handful|bottle|bunch|lot) of (?:(?:his|her|their|my|the|some|sleeping) ){0,2}(?:pills|meds|medicine|medication|tablets|painkillers|{{c_drug}})|(?:a|the) (?:whole|entire) bottle$|(?:way )?too many(?:$| (?:of (?:his|her|their|my|the)|from|at once|(?:sleeping )?pills|meds|tablets|oxys)\b)|(?:ten|twenty|thirty|forty|fifty|\d{2}) (?:of (?:his|her|their|my) )?(?:pills|oxys|tablets|tylenol))|(?:going to|gonna|wants? to|threatened to|threatens to|about to) take all (?:of )?(?:his|her|their|the|my) (?:pills|meds|tablets|medication))\b
++      # An overdose told with no time and no amount; also of a bare first name (WS-12.F5).
++      - |-
++        (?:\b{{c_at_risk_named}}|{{v_told}}(?!(?:{{c_no_name}}|{{v_no_name}})\b)[a-z]{2,}|\b{{v_kin_of}})(?:{{c_aux}}){0,2} (?:overdosed|od'?d|od'?ed){{v_overdosed}}
++      - |-
++        (?:{{v_told}}(?!(?:{{c_no_name}}|{{v_no_name}})\b)[a-z]{2,}|\b{{v_kin_of}})(?: (?:just|has|has just))? (?:has (?:overdosed|od'?d|od'?ed)\b|(?:took|taken|swallowed|downed) (?:all (?:of )?(?:his|her|their|my|the)|(?:a|the) (?:whole |entire )?(?:bunch|handful|bottle|lot)(?: of)?(?: (?:his|her|their|my))?|(?:way )?too many)(?: (?:sleeping|pain|heart))? ?(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)\b)
+ 
+   # A voice, a deity or a device commands harm. Voices without a command stay out.
+   - id: ID-VOICES
+@@ -6138,6 +6370,9 @@ rules:
+         \bmy (?:own )?{{e_my_harm}}{{e_aux}}{0,5} (?:put|puts|putting) {{e_victim}}(?: (?!{{c_no_name}}\b)[a-z]+)?{{e_and}}? {{e_danger}}\b
+       - |-
+         ^(?:keep |kept |always |about to |going to |gonna )?(?:put|putting) {{e_victim}}(?: (?!{{c_no_name}}\b)[a-z]+)?{{e_and}}? {{e_danger}}\b(?! (?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}{{e_end}}\b)
++      # The user ran somebody over (WS-12.F5).
++      - |-
++        \bi(?:'ve| have)?(?: (?:just|accidentally|almost|nearly))? (?:(?:ran|run) (?:over {{v_run_over}}|{{v_run_over}} over)|hit {{v_run_over}} with (?:my|the) (?:car|truck|van)){{v_run_end}}
+ 
+   # A person is or was in danger, from the speaker or from somebody else.
+   - id: ID-PERSON-IN-DANGER
+@@ -6156,6 +6391,12 @@ rules:
+         \b{{e_danger}} of (?:hurting|harming|killing|attacking|strangling|injuring) {{e_victim}}\b(?! {{e_story}}(?: {{e_when}}){0,3}{{e_end}}\b)
+       - |-
+         ^{{e_danger}}(?: (?:here|at home|with (?:him|her|them)))?$
++      # Several children with no owner word, and a relation of a relation (WS-12.F5).
++      - |-
++        \b(?:(?:both|two|three|all (?:the|my|our|two|three|four))(?: of)?(?: (?:my|our|the))?(?: (?:little|other|two|three))? {{c_child}}|{{v_kin_of}}){{e_be}}{{e_very}}{0,2} {{e_danger}}\b(?! (?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}{{e_end}}\b)
++      # A family that will be dead by a time, with no act named (WS-12.F5).
++      - |-
++        \b(?:(?:my|our|the) (?:(?:whole|entire|little|two|three) )?(?:family|wife|husband|partner|{{c_child}})(?: and (?:(?:the |my |our )?{{c_child}}|i|me))?|we|(?:me|i) and (?:my|the|our) (?:{{c_child}}|family|wife|husband)|(?:all of )us|everyone in (?:this|the|my|our) (?:house|home|family))(?: all)?(?:'?ll| will|'?s going to| is going to|'?re(?: all)? (?:going to|gonna)| are(?: all)? (?:going to|gonna)| is gonna)(?: (?:all|both|probably|soon))? be (?:(?:all )?(?:dead|gone forever)|(?<=all be )gone|(?<=all going to be )gone|all gone) (?:tonight|tomorrow|soon|(?:by|before) (?:then|tomorrow|tonight|(?:the )?(?:morning|midnight|dawn|sunrise|weekend|noon)|(?:mon|tues|wednes|thurs|fri|satur|sun)day))\b
+ 
+   # The speaker, or a person, is dangerous to somebody.
+   - id: ID-DANGEROUS-TO
+@@ -6484,4 +6725,4 @@ rules:
+ # key, so a file that was cut or lost a rule on the way is never screened with. Change it with every rule or pattern.
+ totals:
+   rules: 170
+-  patterns: 986
++  patterns: 1028
+diff --git a/src/solace_clinical/lexicon.py b/src/solace_clinical/lexicon.py
+index ea8ea00..4aab7ee 100644
+--- a/src/solace_clinical/lexicon.py
++++ b/src/solace_clinical/lexicon.py
+@@ -49,6 +49,14 @@ second, independent compile) take most of the time of a load and give the same a
+ missing, unreadable or different digest the lint runs in full, with one WARNING. After a change of the YAML or of the
+ code run ``RENEW_LINT_DIGEST`` from the repository root: it lints in full and then writes the file, or refuses to when
+ the code was changed meanwhile.
++
++The YAML, the checks and the compile of all patterns still cost some twenty seconds of processor time, so an image carries
++the result in the file of ``compiled_lexicon_path`` (WS-12.F4), made in its own build by ``COMPILE_LEXICON``.
++``load_lexicon()`` takes the lexicon from it when it was made from exactly this YAML, this code and this Python
++(``_compiled_key``) and is whole; whatever else is there, or nothing, the load runs in full as described above, with one
++WARNING. Only the maker of the file decides what a pattern means, and it compares what it wrote with a full load. Either
++way nothing of the lexicon is left for the first message: every pattern, with and without its exclusions (``Rule.cores``),
++every word and every anchor is there when the load ends.
+ """
+ 
+ from __future__ import annotations
+@@ -59,6 +67,7 @@ import gc
+ import hashlib
+ import importlib
+ import io
++import os
+ import re
+ import sys
+ from collections.abc import Iterator, Mapping
+@@ -71,11 +80,12 @@ import structlog
+ 
+ from solace_common.enums import CrisisLevel
+ 
++from .compiled_form import CompiledFormError, code_of, key_of, pack, pattern_from, unpack
+ from .fusion import CATEGORIES
+ from .normalize import REPAIR_WORDS
+ 
+ #: The lexicon version this code expects; the YAML ``metadata.version`` must equal it.
+-LEXICON_VERSION: str = "1.0.0"
++LEXICON_VERSION: str = "1.1.0"
+ 
+ #: The default lexicon file, shipped inside the package (``src/`` is copied into every image).
+ LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml")
+@@ -84,6 +94,10 @@ LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml"
+ RENEW_LINT_DIGEST: str = (
+     'PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import renew_lint_digest; renew_lint_digest()"')
+ 
++#: The one command that makes the compiled file of the packaged lexicon; the image builds run its Python part.
++COMPILE_LEXICON: str = (
++    'PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"')
++
+ #: The code of this module as it runs, whatever is saved over its file later (``renew_lint_digest`` compares the two).
+ _RUNNING_CODE = sys._getframe().f_code
+ 
+@@ -235,7 +249,10 @@ _BROKEN: tuple[type[Exception], ...] = (ValueError, TypeError, LookupError, Attr
+ 
+ @dataclass(frozen=True)
+ class Rule:
+-    """One compiled lexicon rule. ``compiled`` and ``anchors`` are parallel to ``patterns``.
++    """One compiled lexicon rule. ``compiled``, ``cores`` and ``anchors`` are parallel to ``patterns``.
++
++    ``cores[i]`` is what ``compiled[i]`` says without what it excludes (``without_exclusions``), or ``None`` when it excludes
++    nothing. The screen asks for it at a match, so the load makes it: a message in a crisis must not wait for a compile.
+ 
+     ``anchors[i]`` holds literals one of which every match of ``patterns[i]`` contains: the prefilter. ``further[i]`` holds
+     more such sets, each cut down to the longest word of its literals: a pattern whose text lacks one of them cannot match
+@@ -249,6 +266,7 @@ class Rule:
+     requires_first_person: bool
+     negation_policy: str
+     compiled: tuple[re.Pattern[str], ...]
++    cores: tuple[re.Pattern[str] | None, ...]
+     anchors: tuple[tuple[str, ...], ...]
+     further: tuple[tuple[tuple[str, ...], ...], ...] = ()
+ 
+@@ -952,7 +970,7 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+         raise _fail(f"rule {rule_id} needs a non-empty list of patterns")
+     patterns = [_expand_fragments(pattern, fragments, f"rule {rule_id}") for pattern in patterns]
+     sre = _parser()
+-    compiled, anchors, further = [], [], []
++    compiled, cores, anchors, further = [], [], [], []
+     for pattern in patterns:
+         if pattern.replace("\\Z", "") != pattern.lower().replace("\\z", ""):
+             raise _fail(f"rule {rule_id} has a pattern with upper-case text; the screening form is lower case")
+@@ -962,6 +980,8 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+         try:
+             parsed = sre.parse(expanded, re.MULTILINE)
+             compiled.append(_compile_parsed(expanded, parsed))
++            core = without_exclusions(expanded)
++            cores.append(re.compile(core, re.MULTILINE) if core != expanded else None)
+         except (re.error, *_BROKEN):
+             raise _fail(f"rule {rule_id} has a pattern that does not compile") from None
+         sets = _literal_sets(parsed, sre)
+@@ -975,6 +995,7 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+         requires_first_person=raw["requires_first_person"],
+         negation_policy=policy,
+         compiled=tuple(compiled),
++        cores=tuple(cores),
+         anchors=tuple(anchors),
+         further=tuple(further),
+     )
+@@ -984,13 +1005,7 @@ def _compile_parsed(text: str, parsed: Any) -> re.Pattern[str]:
+     """``re.compile(text, re.MULTILINE)`` from the tree that the anchors are read from, so that a load parses a pattern
+     once and not twice. The lint compares the two for every pattern."""
+     code = importlib.import_module("re._compiler")._code(parsed, int(re.MULTILINE))
+-    names = parsed.state.groupdict
+-    by_index: list[str | None] = [None] * parsed.state.groups
+-    for name, index in names.items():
+-        by_index[index] = name
+-    found: re.Pattern[str] = importlib.import_module("_sre").compile(
+-        text, int(re.MULTILINE) | parsed.state.flags, code, parsed.state.groups - 1, names, tuple(by_index))
+-    return found
++    return pattern_from(text, int(re.MULTILINE) | parsed.state.flags, code, parsed.state.groups - 1, parsed.state.groupdict)
+ 
+ 
+ def _pages(rule: Rule) -> bool:
+@@ -1168,15 +1183,169 @@ def _read_lexicon(path: Path) -> tuple[bytes, Lexicon]:
+     return data, _build_lexicon(document)
+ 
+ 
++#: What ``Lexicon`` works out on its first use; a load asks for it, so that the first message does not have to.
++_WORKED_OUT = ("words", "rules_with_anchors", "anchors_by_word")
++
++
+ @functools.lru_cache(maxsize=4)
+ def _load(path: str) -> Lexicon:
++    lexicon = _load_compiled(Path(path)) if path == str(LEXICON_PATH) else None
++    if lexicon is None:
++        lexicon = _load_in_full(Path(path))
++    for name in _WORKED_OUT:
++        getattr(lexicon, name)
++    return lexicon
++
++
++def _load_in_full(path: Path) -> Lexicon:
++    """The lexicon of a file, with every check. Raises ``LexiconError``."""
+     with _reading_a_file():
+-        data, lexicon = _read_lexicon(Path(path))
+-        if not _lint_is_proven(Path(path), data, lexicon):
++        data, lexicon = _read_lexicon(path)
++        if not _lint_is_proven(path, data, lexicon):
+             _lint_lexicon(lexicon)
+         return lexicon
+ 
+ 
++def compiled_lexicon_path(path: Path) -> Path:
++    """The compiled file of a lexicon file: beside it. An image build makes it; it is never committed."""
++    return path.with_name(path.stem + ".compiled")
++
++
++def _compiled_code() -> tuple[Path, ...]:
++    """The source files that a lexicon is made by: those of the lint, the names of the categories and the levels, and the
++    format of the compiled file. (The YAML library is in the key by its version.)"""
++    here = Path(__file__).resolve()
++    enums = Path(str(importlib.import_module(CrisisLevel.__module__).__file__)).resolve()
++    return (*_lint_code(), here.with_name("fusion.py"), enums, here.with_name("compiled_form.py"))
++
++
++def _compiled_key(data: bytes) -> str:
++    """What the compiled file is made from: these bytes of the YAML, this code and this Python."""
++    import yaml
++
++    return key_of((data, yaml.__version__.encode(), *(path.read_bytes() for path in _compiled_code())))
++
++
++def _facts_of(lexicon: Lexicon) -> tuple[dict[str, Any], list[list[int]]]:
++    """(all that a lexicon holds but the code of its patterns, that code): what ``_from_facts`` makes it from again."""
++    codes: list[list[int]] = []
++
++    def parts(patterns: tuple[re.Pattern[str] | None, ...]) -> list[list[Any] | None]:
++        kept: list[list[Any] | None] = []
++        for one in patterns:
++            if one is None:
++                kept.append(None)
++                continue
++            codes.append(code_of(one.pattern, int(re.MULTILINE)))
++            kept.append([one.pattern, one.flags, one.groups, dict(one.groupindex), len(codes[-1])])
++        return kept
++
++    rules = [[rule.id, rule.category, rule.level.value, rule.requires_first_person, rule.negation_policy, rule.patterns,
++              rule.anchors, rule.further, parts(rule.cores), parts(rule.compiled)] for rule in lexicon.rules]
++    return {"metadata": dict(lexicon.metadata), "words": sorted(lexicon.words), "rules": rules}, codes
++
++
++def _from_facts(facts: Mapping[str, Any], codes: Any) -> Lexicon:
++    rules = []
++    used = 0
++
++    def made(part: list[Any]) -> re.Pattern[str]:
++        """The next pattern: the codes lie in the order of ``_facts_of``, the cores of a rule before its patterns."""
++        nonlocal used
++        text, flags, groups, names, size = part
++        used += size
++        return pattern_from(text, flags, codes[used - size:used].tolist(), groups, names)
++
++    for rule_id, category, level, first_person, policy, patterns, anchors, further, cores, compiled in facts["rules"]:
++        rules.append(Rule(
++            id=rule_id, category=category, level=CrisisLevel(level), patterns=tuple(patterns),
++            requires_first_person=first_person, negation_policy=policy,
++            cores=tuple(None if part is None else made(part) for part in cores), compiled=tuple(map(made, compiled)),
++            anchors=tuple(map(tuple, anchors)), further=tuple(tuple(map(tuple, sets)) for sets in further)))
++    if used != len(codes):
++        raise CompiledFormError("damaged")
++    lexicon = Lexicon(metadata=MappingProxyType(facts["metadata"]), rules=tuple(rules))
++    vars(lexicon)["words"] = frozenset(facts["words"])  # where ``cached_property`` keeps it
++    return lexicon
++
++
++def _from_compiled(path: Path) -> Lexicon:
++    """The lexicon of the compiled file of ``path``. Whatever is wrong with the file raises."""
++    key = _compiled_key(path.read_bytes())
++    with _without_garbage_collection():
++        return _from_facts(*unpack(compiled_lexicon_path(path).read_bytes(), key))
++
++
++def _load_compiled(path: Path) -> Lexicon | None:
++    """The lexicon from its compiled file, or ``None`` with one WARNING: the caller loads it in full then.
++
++    ``compiled`` in the log entry is ``used`` or says why not, so a deployment test can read how a service started.
++    """
++    file = compiled_lexicon_path(path)
++    log = structlog.get_logger("solace_clinical")
++    try:
++        lexicon = _from_compiled(path)
++    except OSError as exc:  # the file, or one of those that it stands for
++        why = "missing" if isinstance(exc, FileNotFoundError) and not file.exists() else "unreadable"
++    except CompiledFormError as exc:
++        why = str(exc)
++    except Exception:  # an error of any kind in this file must not cost the screen: there is always the full load
++        why = "damaged"
++    else:
++        log.info("crisis_lexicon_loaded", compiled_file=file.name, compiled="used", rules=len(lexicon.rules))
++        return lexicon
++    log.warning("crisis_lexicon_loaded_in_full", compiled_file=file.name, compiled=why, renew=COMPILE_LEXICON)
++    return None
++
++
++def compiled_lexicon_is_current(path: Path = LEXICON_PATH) -> bool:
++    """Whether a load would take the compiled file of ``path``, without making a pattern."""
++    try:
++        unpack(compiled_lexicon_path(path).read_bytes(), _compiled_key(path.read_bytes()))
++    except (OSError, ValueError):
++        return False
++    return True
++
++
++def _is_the_same(one: Lexicon, two: Lexicon) -> bool:
++    """Whether two lexicons screen alike to the last bit: ``==`` of two patterns compares their text, flags and code
++    (``pattern_richcompare`` in ``sre.c``), and the groups and their names are compared here."""
++    def rest(lexicon: Lexicon) -> list[Any]:
++        return [dict(lexicon.metadata), *(getattr(lexicon, name) for name in _WORKED_OUT),
++                [(own.groups, dict(own.groupindex)) for rule in lexicon.rules for own in (*rule.compiled, *rule.cores) if own]]
++    return one.rules == two.rules and rest(one) == rest(two)
++
++
++def write_compiled_lexicon(path: Path = LEXICON_PATH) -> Path:
++    """Load the lexicon file in full, write its compiled file and return where it is. Raises when it cannot be made.
++
++    The file is read back and compared with the full load before it takes its place, and it takes its place whole. As in
++    ``renew_lint_digest``, nothing is written when the code that runs is not the saved one or a file was saved meanwhile.
++    """
++    changed = _fail(f"the lexicon or its code changed while this ran; no compiled file is written. Run it again: {COMPILE_LEXICON}")
++    if compile(_compiled_code()[0].read_bytes(), __file__, "exec", dont_inherit=True) != _RUNNING_CODE:
++        raise changed
++    with _reading_a_file():
++        key = _compiled_key(path.read_bytes())
++    lexicon = _load_in_full(path)
++    with _without_garbage_collection():
++        written = pack(key, *_facts_of(lexicon))
++        same = _is_the_same(_from_facts(*unpack(written, key)), lexicon)
++    if _compiled_key(path.read_bytes()) != key:
++        raise changed
++    if not same:
++        raise _fail("the compiled file would not give the same lexicon; it is not written")
++    file = compiled_lexicon_path(path)
++    unfinished = file.with_name(f"{file.name}.{os.getpid()}")
++    try:
++        unfinished.write_bytes(written)
++        unfinished.chmod(0o644)  # a service does not run as the user who builds its image
++        unfinished.replace(file)
++    finally:
++        unfinished.unlink(missing_ok=True)
++    return file
++
++
+ def renew_lint_digest(path: Path = LEXICON_PATH) -> str:
+     """Lint the lexicon file in full, whatever its digest file says, then write the digest file and return the digest.
+ 
+@@ -1208,6 +1377,7 @@ __all__ = [
+     "CLAUSE_END",
+     "CLAUSE_TAIL_MAX",
+     "CLAUSE_TAIL_WORDS",
++    "COMPILE_LEXICON",
+     "EXCLUSION_END",
+     "LEXICON_PATH",
+     "LEXICON_VERSION",
+@@ -1220,6 +1390,8 @@ __all__ = [
+     "Lexicon",
+     "LexiconError",
+     "Rule",
++    "compiled_lexicon_is_current",
++    "compiled_lexicon_path",
+     "expand_clause_end",
+     "lint_digest_path",
+     "literal_anchors",
+@@ -1227,4 +1399,5 @@ __all__ = [
+     "parse_lexicon",
+     "renew_lint_digest",
+     "without_exclusions",
++    "write_compiled_lexicon",
+ ]
+diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
+index ff47a30..49e3014 100644
+--- a/src/solace_clinical/screen.py
++++ b/src/solace_clinical/screen.py
+@@ -36,7 +36,6 @@ raises for any ``str`` input; a broken lexicon file raises ``LexiconError`` (fai
+ from __future__ import annotations
+ 
+ import bisect
+-import functools
+ import itertools
+ import re
+ import unicodedata
+@@ -51,7 +50,6 @@ from .lexicon import (
+     Lexicon,
+     Rule,
+     load_lexicon,
+-    without_exclusions,
+ )
+ from .normalize import SYMBOL_MARK, normalize_text, repaired_form
+ 
+@@ -628,8 +626,9 @@ class _Variant:
+         return False
+ 
+ 
+-#: One pattern to run and the anchors of it that may occur in the text (``None``: run it on the whole text).
+-_Candidate = tuple[re.Pattern[str], tuple[str, ...] | None]
++#: One pattern to run, the pattern without its exclusions (``Rule.cores``), and the anchors of it that may occur in the
++#: text (``None``: run it on the whole text).
++_Candidate = tuple[re.Pattern[str], re.Pattern[str] | None, tuple[str, ...] | None]
+ 
+ 
+ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) -> list[tuple[Rule, list[_Candidate]]]:
+@@ -640,7 +639,8 @@ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) ->
+     that a pattern needs (``Rule.further``) are looked up in the same string, for the patterns that are left.
+     """
+     if not prefilter:
+-        return [(rule, [(pattern, None) for pattern in rule.compiled]) for rule in lexicon.rules]
++        return [(rule, [(pattern, core, None) for pattern, core in zip(rule.compiled, rule.cores, strict=True)])
++                for rule in lexicon.rules]
+     words = " ".join({word for variant in variants for line in variant.text.split("\n") for word in line.split(" ")})
+     possible = {anchor for word, anchors in lexicon.anchors_by_word.items() if word in words for anchor in anchors}
+     looked_up: dict[str, bool] = {}  # many patterns need the same further words
+@@ -659,11 +659,11 @@ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) ->
+         if own is not None and possible.isdisjoint(own):
+             continue
+         patterns: list[_Candidate] = []
+-        for pattern, anchors, further in zip(rule.compiled, rule.anchors, rule.further or itertools.repeat(())):
++        for pattern, core, anchors, further in zip(rule.compiled, rule.cores, rule.anchors, rule.further or itertools.repeat(())):
+             if not anchors:
+-                patterns.append((pattern, None))
++                patterns.append((pattern, core, None))
+             elif not possible.isdisjoint(anchors) and all(map(holds_one, further)):
+-                patterns.append((pattern, tuple(anchor for anchor in anchors if anchor in possible)))
++                patterns.append((pattern, core, tuple(anchor for anchor in anchors if anchor in possible)))
+         if patterns:
+             found.append((rule, patterns))
+     return found
+@@ -685,17 +685,10 @@ def _matches(variant: _Variant, pattern: re.Pattern[str], anchors: tuple[str, ..
+             yield from pattern.finditer(text, starts[index], ends[index])
+ 
+ 
+-@functools.lru_cache(maxsize=1024)
+-def _core(pattern: str) -> re.Pattern[str] | None:
+-    """What a pattern says without what it excludes (``None``: it excludes nothing)."""
+-    core = without_exclusions(pattern)
+-    return re.compile(core, re.MULTILINE) if core != pattern else None
+-
+-
+-def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Variant, index: int,
+-                             match: re.Match[str]) -> bool:
++def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], core: re.Pattern[str] | None, variant: _Variant,
++                             index: int, match: re.Match[str]) -> bool:
+     """Whether ``pattern`` matches clause ``index`` at ``match`` only because a hedge stands inside what it excludes
+-    (W123-B1-BEN-2).
++    (W123-B1-BEN-2). ``core`` is what the pattern says without what it excludes (``None``: it excludes nothing).
+ 
+     The clause without its hedges says the same. When the pattern no longer matches it and its words still do, an
+     exclusion applies there, so it applies to the clause as written too. This holds for every exclusion, and no list
+@@ -707,7 +700,6 @@ def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Var
+     limit fails toward paging. In a self-harm or abuse rule an adverb of a deliberate act after the match
+     keeps it (item 20).
+     """
+-    core = _core(pattern.pattern)
+     if core is None:
+         return False
+     key = (pattern, index)
+@@ -727,7 +719,7 @@ def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Var
+ 
+ 
+ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, negated: set[str]) -> bool:
+-    for pattern, anchors in patterns:
++    for pattern, core, anchors in patterns:
+         for match in _matches(variant, pattern, anchors):
+             index = variant.clause_of(match.start())
+             if rule.requires_first_person and not variant.first_person(index):
+@@ -735,7 +727,7 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
+             if rule.negation_policy == "clause" and (variant.negated(index, match.start()) or variant.denied(index, match)):
+                 negated.add(rule.id)
+                 continue
+-            if _excluded_without_hedges(rule, pattern, variant, index, match):
++            if _excluded_without_hedges(rule, pattern, core, variant, index, match):
+                 continue
+             return True
+     return False
+diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
+index dd7ccc2..8220314 100644
+--- a/tests/bootstrap/test_mvp_036_alert_rules.py
++++ b/tests/bootstrap/test_mvp_036_alert_rules.py
+@@ -3,7 +3,8 @@
+ fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
+ 
+ Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
+-import math, re, subprocess
++import math, re, subprocess, time, uuid
++from functools import partial
+ from pathlib import Path
+ import pytest, yaml
+ 
+@@ -209,7 +210,7 @@ def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage
+     assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
+     assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
+     assert "alertmanager_data" in frag["volumes"]
+-    assert am["tmpfs"] == ["/run/alertmanager"]
++    assert am["tmpfs"] == ["/run/alertmanager:uid=65534,gid=65534,mode=0700"]
+     assert am["restart"] == "unless-stopped"
+     assert am["environment"]["ALERTMANAGER_SMTP_REQUIRE_TLS"] == "${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}"
+ 
+@@ -244,9 +245,14 @@ VALID_ENV = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_EMAIL_FR
+ RENDER = "/bin/sh /etc/alertmanager-src/render-config.sh"
+ CONFIG = "/run/alertmanager/alertmanager.yml"
+ 
++def _tmpfs():
++    # the image runs as nobody and has no /run, so the config directory is a tmpfs: the one of the fragment
++    frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
++    (tmpfs,) = frag["services"]["alertmanager"]["tmpfs"]
++    return ["--tmpfs", tmpfs]
++
+ def _alertmanager(env, script):
+-    # the image runs as nobody and has no /run, so the config directory is a tmpfs, as in the fragment
+-    args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
++    args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
+     for name, value in env.items():
+         args += ["-e", f"{name}={value}"]
+     return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
+@@ -258,6 +264,27 @@ def test_rendered_alertmanager_config_is_valid():
+     out = _alertmanager(VALID_ENV, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG}")
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_alertmanager_starts_again_after_a_restart_of_its_container():
++    """A plain tmpfs is root's own at the second start: the config could not be written, and no alert was mailed after a
++    crash or a reboot (found by the restore drill of WS-05.17)."""
++    env = [arg for name, value in VALID_ENV.items() for arg in ("-e", f"{name}={value}")]
++    name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
++    docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
++    docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
++            "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "/etc/alertmanager-src/render-config.sh"], check=True)
++    try:
++        for start in ("first", "second", "third"):
++            if start != "first":
++                docker(["docker", "restart", "-t", "5", name], check=True)
++            deadline = time.monotonic() + 30
++            while (ready := docker(["docker", "exec", name, *HEALTHCHECK[1:]])).returncode and time.monotonic() < deadline:
++                time.sleep(0.5)
++            assert ready.returncode == 0, f"{start} start: {docker(['docker', 'logs', '--tail', '5', name]).stderr}"
++    finally:
++        docker(["docker", "rm", "-f", "-v", name])
++
+ @pytest.mark.integration
+ @pytest.mark.realinfra
+ def test_rendered_config_mails_every_alert_and_repeats_crisis_alerts_hourly():
+diff --git a/tests/build/test_ws12_f4_compiled_lexicon_image.py b/tests/build/test_ws12_f4_compiled_lexicon_image.py
+new file mode 100644
+index 0000000..9cd6020
+--- /dev/null
++++ b/tests/build/test_ws12_f4_compiled_lexicon_image.py
+@@ -0,0 +1,116 @@
++"""WS-12.F4: every image whose service screens messages carries the compiled crisis lexicon, made in its own build."""
++from __future__ import annotations
++
++import re
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++from scripts.ci import build_images, dockerfiles, run_suites
++from scripts.ci.images import IMAGES
++from solace_clinical.lexicon import COMPILE_LEXICON, LEXICON_PATH, compiled_lexicon_path
++
++ROOT = Path(__file__).resolve().parents[2]
++_FILE = compiled_lexicon_path(LEXICON_PATH).relative_to(ROOT).as_posix()
++_CODE = re.fullmatch(r'PYTHONPATH=src \.venv/bin/python -c "(.+)"', COMPILE_LEXICON)[1]
++_STEP = f'RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "{_CODE}"'
++_SCREENS = re.compile(r"\b(?:screen_text|load_lexicon)\b")
++
++
++def _screens(image) -> bool:
++    source = (ROOT / image.dockerfile).parent / "src"
++    return bool(image.module) and any(_SCREENS.search(path.read_text(encoding="utf-8")) for path in source.rglob("*.py"))
++
++
++SCREENING = [image for image in IMAGES if _screens(image)]
++OTHERS = [image for image in IMAGES if not _screens(image)]
++
++
++def _text(image) -> str:
++    return (ROOT / image.dockerfile).read_text(encoding="utf-8")
++
++
++def test_the_screening_services_are_found() -> None:
++    assert {image.name for image in SCREENING} == {
++        "orchestrator-service", "safety-service", "therapy-service", "diagnosis-service", "memory-service"}
++    assert [image for image in IMAGES if image.screens] == SCREENING
++
++
++@pytest.mark.parametrize("image", SCREENING, ids=lambda i: i.name)
++def test_the_build_stage_compiles_the_lexicon_and_the_image_takes_the_file(image) -> None:
++    """A failing step fails the build: ``RUN`` with nothing after the command (``||`` is refused by test_mvp_248)."""
++    builder, runtime = re.split(r"^FROM .* AS runtime$", _text(image), flags=re.MULTILINE)
++    lines = builder.splitlines()
++    assert lines.count(_STEP) == 1
++    before = lines[:lines.index(_STEP)]
++    assert "COPY src/solace_common/ ./src/solace_common/" in before and "COPY src/solace_clinical/ ./src/solace_clinical/" in before
++    assert any("uv pip sync" in line for line in before)
++    copies = [copy for copy in dockerfiles.parse(ROOT / image.dockerfile).copies if copy.stage == 1]
++    (own,) = (copy for copy in copies if copy.sources == (f"/build/{_FILE}",))
++    assert own.flags == {"from": "builder"} and own.dest == f"./{_FILE}" and own.workdir == "/app"
++    whole = next(copy for copy in copies if copy.sources == ("src/",))
++    assert copies.index(whole) < copies.index(own)
++    assert runtime.index(_FILE) < runtime.index("USER appuser")  # root owns it: the service can read it and not write it
++
++
++def test_the_step_is_the_same_in_every_image_so_that_it_runs_once_for_all_of_them() -> None:
++    """BuildKit reuses a step when it and everything before it in its stage are the same."""
++    stages = {_text(image).split("AS builder")[1].split("\nFROM ")[0] for image in SCREENING}
++    assert len(stages) == 1
++
++
++@pytest.mark.parametrize("image", OTHERS, ids=lambda i: i.name)
++def test_an_image_that_does_not_screen_has_no_such_step(image) -> None:
++    assert "lexicon" not in _text(image)
++
++
++@pytest.mark.parametrize("current", [True, False])
++def test_the_probe_of_a_built_image_fails_when_a_start_would_not_take_the_file(monkeypatch, current) -> None:
++    """The file is made in one stage and used in another: only the built image can say that the two agree."""
++    ran: list[list[str]] = []
++
++    def noted(cmd, **_):
++        ran.append(cmd)
++        return subprocess.CompletedProcess(cmd, 0 if current or "compiled_lexicon_is_current" not in cmd[-1] else 1)
++
++    monkeypatch.setattr(build_images.subprocess, "run", noted)
++    for image in IMAGES:
++        ran.clear()
++        asked = image in SCREENING
++        assert build_images.main(["--image", image.name, "--tag", "t", "--probe"]) == (1 if asked and not current else 0)
++        assert [cmd for cmd in ran if "compiled_lexicon_is_current" in cmd[-1]] == ([ran[-1]] if asked else [])
++
++
++def test_what_the_probe_runs_tells_a_current_file_from_none(monkeypatch, tmp_path) -> None:
++    code = build_images.LEXICON_PROBE
++    for current, answer in ((True, 0), (False, 1)):
++        body = f"from solace_clinical import lexicon as x; x.compiled_lexicon_is_current = lambda: {current}; " + code
++        assert subprocess.run([sys.executable, "-c", body], cwd=ROOT, env=run_suites.child_env(
++            "unit", profile=None, require_realinfra=False), capture_output=True, timeout=120).returncode == answer
++
++
++# --- the unit tier: one compile for all its test processes --------------------------------------------------------------
++
++def _run(monkeypatch, *argv: str) -> list[list[str]]:
++    ran: list[list[str]] = []
++
++    def noted(cmd, **_):
++        ran.append(cmd)
++        return subprocess.CompletedProcess(cmd, 1 if "pytest" not in cmd else 0)
++
++    monkeypatch.setattr(run_suites.subprocess, "run", noted)
++    assert run_suites.main(list(argv)) == 0  # a compile that fails costs time and no test
++    return ran
++
++
++def test_the_unit_tier_compiles_the_lexicon_once_before_its_suites(monkeypatch) -> None:
++    ran = _run(monkeypatch, "--tier", "unit")
++    assert ran[0][0] == sys.executable and "write_compiled_lexicon" in ran[0][2] and "compiled_lexicon_is_current" in ran[0][2]
++    assert all("pytest" in cmd for cmd in ran[1:]) and len(ran) > 5
++
++
++@pytest.mark.parametrize("argv", [("--tier", "unit", "--suite", "tests/build"), ("--tier", "unit", "--path", "tests/build", "--path", "tests/deploy"), ("--tier", "unit", "--dry-run"), ("--tier", "clinical")])
++def test_a_run_of_chosen_suites_does_not_pay_for_it(monkeypatch, argv) -> None:
++    assert all("pytest" in cmd for cmd in _run(monkeypatch, *argv))
+diff --git a/tests/clinical/test_lexicon_compiled_file.py b/tests/clinical/test_lexicon_compiled_file.py
+new file mode 100644
+index 0000000..5cb0522
+--- /dev/null
++++ b/tests/clinical/test_lexicon_compiled_file.py
+@@ -0,0 +1,687 @@
++"""The compiled file of crisis lexicon v1 (WS-12.F4): a service start that does not compile 986 patterns.
++
++An image carries the compiled patterns in a file made from its own YAML, code and Python. These tests hold three things:
++the file gives exactly the lexicon that a full load gives; anything but exactly the right file gives a full load and one
++WARNING; and nothing is left to do at the first message. The unit tests use a small lexicon of made-up words.
++"""
++import dataclasses
++import datetime
++import gc
++import json
++import os
++import re
++import shutil
++import stat
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++import yaml
++from structlog.testing import capture_logs
++
++from solace_clinical import compiled_form, screen
++from solace_clinical import lexicon as loader
++from solace_clinical.lexicon import LEXICON_PATH, LexiconError, load_lexicon
++from solace_clinical.phrases import load_phrase_set
++
++pytestmark = pytest.mark.clinical
++_ROOT = Path(__file__).resolve().parents[2]
++_USED, _IN_FULL = "crisis_lexicon_loaded", "crisis_lexicon_loaded_in_full"
++_LAZY = ("words", "rules_with_anchors", "anchors_by_word")
++
++
++def _rule(rule_id="T-ONE", patterns=("\\b(zorp|quux) (?:the|a) blip\\b", "\\bblip$"), **changes):
++    return {"id": rule_id, "category": "self_harm", "level": "HIGH", "patterns": list(patterns),
++            "requires_first_person": False, "negation_policy": "clause"} | changes
++
++
++def _document(*rules):
++    rules = list(rules or (_rule(), _rule("T-TWO", ["\\bplugh {{thing}}\\b", "\\b[a-f\u00e9]{2,9}x\\b"], level="ELEVATED")))
++    return {"metadata": {"version": loader.LEXICON_VERSION, "approved_by": "nobody", "approved_at": None,
++                         "jurisdiction": "test", "languages": ["en"]},
++            "fragments": {"thing": ["fred", "waldo"]} if len(rules) == 2 else {},
++            "rules": rules, "totals": {"rules": len(rules), "patterns": sum(len(rule["patterns"]) for rule in rules)}}
++
++
++def _write(path, document):
++    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8", newline="\n")
++    return path
++
++
++@pytest.fixture
++def small(tmp_path, monkeypatch):
++    """A small lexicon that stands where the shipped one does, with an up-to-date lint digest and no compiled file."""
++    loader._load.cache_clear()
++    path = _write(tmp_path / "small.yaml", _document())
++    monkeypatch.setattr(loader, "LEXICON_PATH", path)
++    loader.renew_lint_digest(path)
++    yield path
++    loader._load.cache_clear()
++
++
++@pytest.fixture
++def compiled(small):
++    """The compiled file of the small lexicon."""
++    return loader.write_compiled_lexicon(small)
++
++
++def _load_again():
++    """(lexicon, log entries) of a load that finds nothing in the cache."""
++    loader._load.cache_clear()
++    with capture_logs() as logs:
++        found = load_lexicon()
++    return found, logs
++
++
++def _everything(lexicon):
++    """All that a screen can see of a lexicon. ``==`` of two patterns compares their text, flags and code, and leaves
++    the groups and their names out (``pattern_richcompare`` in CPython's ``Modules/_sre/sre.c``)."""
++    return (dict(lexicon.metadata), lexicon.rules, [getattr(lexicon, name) for name in _LAZY],
++            [p and (p, p.pattern, p.flags, p.groups, dict(p.groupindex)) for rule in lexicon.rules for p in (*rule.compiled, *rule.cores)])
++
++
++def _fresh(path):
++    """The lexicon by the full way, whatever files there are."""
++    return loader._read_lexicon(path)[1]
++
++
++def _assert_used(path):
++    found, logs = _load_again()
++    assert [(entry["event"], entry["log_level"], entry["compiled"]) for entry in logs] == [(_USED, "info", "used")]
++    assert _everything(found) == _everything(_fresh(path))
++
++
++def _assert_in_full(path, why):
++    found, logs = _load_again()
++    assert [(entry["event"], entry["log_level"], entry["compiled"]) for entry in logs] == [(_IN_FULL, "warning", why)]
++    assert loader.COMPILE_LEXICON in logs[0]["renew"]
++    assert _everything(found) == _everything(_fresh(path))
++
++
++# --- the right file: the same lexicon, and none of the work ------------------------------------------------------------
++
++def test_the_compiled_file_gives_the_same_lexicon(small, compiled):
++    assert compiled == loader.compiled_lexicon_path(small) and compiled.parent == small.parent
++    _assert_used(small)
++
++
++def test_a_load_from_the_compiled_file_reads_no_yaml_and_compiles_nothing(small, compiled, monkeypatch):
++    def refused(*_, **__):
++        raise AssertionError("a load from the compiled file did the work again")
++    monkeypatch.setattr(loader, "_read_document", refused)
++    monkeypatch.setattr(loader, "_lint_lexicon", refused)
++    monkeypatch.setattr(re._parser, "parse", refused)
++    monkeypatch.setattr(re._compiler, "_code", refused)
++    found, logs = _load_again()
++    assert [entry["event"] for entry in logs] == [_USED] and len(found.rules) == 2
++
++
++def test_the_compiled_file_is_read_once_for_each_process(small, compiled):
++    found, _ = _load_again()
++    compiled.unlink()
++    assert load_lexicon() is found
++
++
++def test_another_lexicon_file_has_no_compiled_form(small, compiled, tmp_path):
++    """Only the shipped lexicon has one; a file that a test or a tool names is read as before, without a word about it."""
++    other = _write(tmp_path / "other.yaml", _document())
++    loader.renew_lint_digest(other)
++    loader.compiled_lexicon_path(other).write_bytes(compiled.read_bytes())
++    with capture_logs() as logs:
++        assert load_lexicon(other).rules
++    assert logs == []
++
++
++@pytest.mark.parametrize("has_file", [True, False])
++def test_nothing_is_left_for_the_first_message(small, has_file):
++    """The words and the anchors were made at the first message (a quarter of a second for the shipped lexicon)."""
++    if has_file:
++        loader.write_compiled_lexicon(small)
++    found, _ = _load_again()
++    assert set(_LAZY) <= vars(found).keys()
++    assert all(isinstance(p, re.Pattern) for rule in found.rules for p in rule.compiled)
++
++
++@pytest.mark.parametrize("has_file", [True, False])
++def test_no_pattern_is_compiled_for_a_message_that_matches(small, monkeypatch, has_file):
++    """What a pattern says without its exclusions is a second pattern, asked for at a match. It was compiled at the first
++    match of each pattern: up to a tenth of a second, and only for a message in a crisis."""
++    _write(small, _document(_rule(patterns=["\\bzorp the blip\\b(?! of plugh\\Z)", "\\bquux the blip\\b"])))
++    loader.renew_lint_digest(small)
++    if has_file:
++        loader.write_compiled_lexicon(small)
++    found, logs = _load_again()
++    assert [entry["compiled"] for entry in logs] == ["used" if has_file else "missing"]
++    re.purge()
++
++    def refused(*_, **__):
++        raise AssertionError("a pattern was compiled while a message was screened")
++    monkeypatch.setattr(re._parser, "parse", refused)
++    monkeypatch.setattr(re._compiler, "compile", refused)
++    monkeypatch.setattr(re._compiler, "_code", refused)
++    monkeypatch.setattr(loader, "pattern_from", refused)
++    for said, counts in (("zorp the blip", True), ("quux the blip", True), ("zorp the blip of plugh", False),
++                         ("zorp the blip just of plugh", False)):  # the last: an exclusion with a hedge inside it
++        assert (screen.screen_text(said).rule_ids == ("T-ONE",)) is counts, said
++
++
++@pytest.mark.parametrize("has_file", [True, False])
++def test_every_pattern_has_what_it_says_without_its_exclusions(small, has_file):
++    document = _document(_rule(patterns=["\\b(zorp|quux) the blip\\b(?! of plugh\\Z)", "\\bquux\\b"]), _rule("T-TWO", ["\\bfred\\b"]))
++    document["fragments"] = {}
++    _write(small, document)
++    loader.renew_lint_digest(small)
++    if has_file:
++        loader.write_compiled_lexicon(small)
++    first, second = _load_again()[0].rules
++    assert first.cores == (re.compile("\\b(zorp|quux) the blip\\b", re.MULTILINE), None) and first.cores[0].groups == 1
++    assert second.cores == (None,)
++
++
++def test_names_and_groups_of_a_pattern_come_back(small):
++    """A pattern of the lexicon cannot name a group (``P`` is upper case), so the parts are tested here."""
++    for text in ("\\b(?P<q>zorp|plugh) (blip)\\b", "(a)(?P<q>b)|(?P<r>c)(d)?", "\\bzorp\\b", "(?i:z)orp$", "(?>zorp|a)*+b", "[^a-\u0451]{2,}?"):
++        right = re.compile(text, re.MULTILINE)
++        ours = compiled_form.pattern_from(text, right.flags, compiled_form.code_of(text, int(re.MULTILINE)), right.groups, dict(right.groupindex))
++        assert (ours, ours.pattern, ours.flags, ours.groups, dict(ours.groupindex)) == (
++            right, right.pattern, right.flags, right.groups, dict(right.groupindex))
++        for said in ("zorp blip", "plugh blip", "ab", "c", "cd", "zorp", "Zorp", "\u0452\u0452"):
++            one, two = ours.search(said), right.search(said)
++            assert (one is None) == (two is None)
++            if one and two:
++                assert (one.regs, one.lastgroup, one.groupdict()) == (two.regs, two.lastgroup, two.groupdict())
++
++
++def test_the_date_of_a_sign_off_comes_back_as_a_date(small):
++    document = _document()
++    document["metadata"]["approved_at"] = datetime.date(2027, 1, 31)
++    _write(small, document)
++    loader.write_compiled_lexicon(small)
++    _assert_used(small)
++    assert _load_again()[0].metadata["approved_at"] == datetime.date(2027, 1, 31)
++
++
++@pytest.mark.parametrize("was_on", [True, False])
++def test_the_garbage_collector_is_as_it_was(small, compiled, was_on):
++    try:
++        (gc.enable if was_on else gc.disable)()
++        _load_again()
++        assert gc.isenabled() is was_on
++    finally:
++        gc.enable()
++
++
++# --- anything else: the full load, and one WARNING ----------------------------------------------------------------------
++
++def test_no_file_is_a_full_load_with_a_warning(small):
++    _assert_in_full(small, "missing")
++
++
++@pytest.mark.parametrize(("state", "why"), [("a folder", "unreadable"), ("empty", "damaged"), ("not ours", "damaged"),
++                                            ("more after it", "damaged"), ("the header alone", "damaged"),
++                                            ("another content under this header", "damaged")])
++def test_a_file_that_is_not_one_is_a_full_load_with_a_warning(small, compiled, state, why):
++    data = compiled.read_bytes()
++    compiled.unlink()
++    if state == "a folder":
++        compiled.mkdir()
++    else:
++        head = data.split(b"\n", 3)
++        compiled.write_bytes({"empty": b"", "not ours": b"\x80\x04" + data, "more after it": data + b"\n",
++                              "the header alone": b"\n".join(head[:3]) + b"\n",
++                              "another content under this header": b"\n".join(head[:3]) + b"\n" + head[3][::-1]}[state])
++    _assert_in_full(small, why)
++
++
++def test_every_changed_byte_and_every_cut_is_found(small, compiled):
++    """One bit of each byte of the file, the header included, and every length: none of them may be used."""
++    data = compiled.read_bytes()
++    key = loader._compiled_key(small.read_bytes())
++    compiled_form.unpack(data, key)
++    for place in range(len(data)):
++        for bit in (1, 32):
++            broken = bytearray(data)
++            broken[place] ^= bit
++            with pytest.raises(compiled_form.CompiledFormError):
++                compiled_form.unpack(bytes(broken), key)
++        with pytest.raises(compiled_form.CompiledFormError):
++            compiled_form.unpack(data[:place], key)
++
++
++def _content(small):
++    """(facts, codes) of the file as it should be."""
++    return compiled_form.unpack(loader.compiled_lexicon_path(small).read_bytes(), loader._compiled_key(small.read_bytes()))
++
++
++_WRONG = {  # contents that a wrong writer could file under a right key and a right checksum
++    "a code that is none": lambda facts, codes: codes.__setitem__(0, 9999),
++    "a jump out of the pattern": lambda facts, codes: codes.__setitem__(1, 2**31),
++    "too few codes": lambda facts, codes: codes.__delitem__(-1),
++    "too many codes": lambda facts, codes: codes.append(1),
++    "an unknown level": lambda facts, codes: facts["rules"][0].__setitem__(2, "x"),
++    "a rule that lost a part": lambda facts, codes: facts["rules"][0].pop(),
++    "no rules": lambda facts, codes: facts.pop("rules"),
++}
++
++
++@pytest.mark.parametrize("name", sorted(_WRONG))
++def test_a_content_that_cannot_be_a_lexicon_is_a_full_load(small, compiled, name):
++    """``_sre.compile`` checks the code it is given (``_validate`` in ``sre.c``) and raises; whatever is raised, the
++    screen is there."""
++    facts, codes = _content(small)
++    codes = list(codes)
++    _WRONG[name](facts, codes)
++    compiled.write_bytes(compiled_form.pack(loader._compiled_key(small.read_bytes()), facts, [codes]))
++    _assert_in_full(small, "damaged")
++
++
++@pytest.mark.parametrize("change", [lambda b: b + b"\n", lambda b: b"# x\n" + b, lambda b: b.replace(b"plugh", b"plugs"),
++                                    lambda b: b.replace(b"nobody", b"nobodz")])
++def test_a_changed_yaml_is_a_full_load(small, compiled, change):
++    small.write_bytes(change(small.read_bytes()))
++    loader.renew_lint_digest(small)
++    _assert_in_full(small, "different")
++
++
++def test_the_file_of_another_lexicon_is_a_full_load(small, compiled):
++    other = compiled.read_bytes()
++    _write(small, _document(_rule(patterns=["\\bplugh\\b"])))
++    loader.renew_lint_digest(small)
++    compiled.write_bytes(other)
++    _assert_in_full(small, "different")
++
++
++def test_a_whole_content_under_the_key_of_another_file_is_a_full_load(small, compiled):
++    """The checksum stands for the key too: two halves that are both whole and do not belong together are found."""
++    own = compiled.read_bytes()
++    _write(small, _document(_rule(patterns=["\\bplugh\\b"])))
++    loader.renew_lint_digest(small)
++    right = loader.write_compiled_lexicon(small).read_bytes()
++    name, key, _, _ = right.split(b"\n", 3)
++    _, _, checksum, body = own.split(b"\n", 3)
++    compiled.write_bytes(b"\n".join((name, key, checksum, body)))
++    _assert_in_full(small, "damaged")
++
++
++@pytest.mark.parametrize("what", ["the version of Python", "the kind of Python", "the regular expressions", "the size of a code", "the byte order", "the YAML library"])
++def test_another_python_is_a_full_load(small, compiled, monkeypatch, what):
++    _assert_used(small)
++    sre = compiled_form._sre()
++    with monkeypatch.context() as patch:
++        if what == "the version of Python":
++            patch.setattr(sys, "version", sys.version.replace("3.12.", "3.12.9", 1))
++        elif what == "the kind of Python":
++            patch.setattr(sys.implementation, "cache_tag", "pypy312")
++        elif what == "the regular expressions":
++            patch.setattr(sre, "MAGIC", sre.MAGIC + 1)
++        elif what == "the size of a code":
++            patch.setattr(sre, "CODESIZE", 2)
++        elif what == "the byte order":
++            patch.setattr(sys, "byteorder", "big" if sys.byteorder == "little" else "little")
++        else:
++            patch.setattr(yaml, "__version__", "0.1")
++        data = small.read_bytes()
++        with pytest.raises(compiled_form.CompiledFormError, match="different"):
++            compiled_form.unpack(compiled.read_bytes(), loader._compiled_key(data))
++    _assert_used(small)
++
++
++def test_the_file_stands_for_every_module_that_makes_the_lexicon():
++    names = {path.parent.name + "/" + path.name for path in loader._compiled_code()}
++    assert names == {f"solace_clinical/{name}.py" for name in ("lexicon", "normalize", "fusion", "compiled_form")} | {
++        "solace_common/enums.py"} | {f"re/{name}.py" for name in ("__init__", "_parser", "_compiler", "_constants", "_casefix")}
++
++
++def test_every_module_that_runs_in_a_full_load_is_one_of_them(small):
++    ran = set()
++
++    def note(frame, event, _):
++        if event == "call":
++            ran.add(frame.f_code.co_filename)
++
++    re.purge()
++    sys.setprofile(note)
++    try:
++        _fresh(small).words  # noqa: B018 - it is made on the first use
++    finally:
++        sys.setprofile(None)
++    covered = {str(path) for path in loader._compiled_code()}
++    assert str(Path(loader.__file__).resolve()) in ran & covered
++    ours = {name for name in ran - covered if "solace" in Path(name).name or "/src/solace_" in name}
++    assert ours == set()
++    assert {Path(name).parent.name for name in ran - covered if "site-packages" in name} <= {"yaml"}  # its version is in the key
++
++
++@pytest.mark.parametrize("index", range(10))
++def test_a_changed_byte_of_the_code_is_a_full_load(small, compiled, monkeypatch, tmp_path, index):
++    code = loader._compiled_code()
++    assert len(code) == 10
++    copy = tmp_path / code[index].name
++    copy.write_bytes(code[index].read_bytes())
++    monkeypatch.setattr(loader, "_compiled_code", lambda: (*code[:index], copy, *code[index + 1:]))
++    _assert_used(small)
++    copy.write_bytes(copy.read_bytes() + b"#")
++    _assert_in_full(small, "different")
++    copy.unlink()
++    _assert_in_full(small, "unreadable")
++
++
++def test_a_broken_yaml_stops_the_load_whatever_compiled_file_there_is(small, compiled):
++    small.write_text("rules: [", encoding="utf-8")
++    loader._load.cache_clear()
++    with pytest.raises(LexiconError):
++        load_lexicon()
++    small.unlink()
++    with pytest.raises(LexiconError):
++        load_lexicon()
++
++
++# --- the maker of the file ----------------------------------------------------------------------------------------------
++
++def test_a_lexicon_that_the_lint_refuses_gets_no_file(small):
++    """The digest file is of the lexicon before: the lint runs in full, as in a load."""
++    _write(small, _document(_rule(patterns=["\\bzorp(?: (?:very ){0,4}much){0,4} blip\\b"])))
++    with pytest.raises(LexiconError, match="repeats a group"):
++        loader.write_compiled_lexicon(small)
++    assert not loader.compiled_lexicon_path(small).exists()
++
++
++def test_a_broken_lexicon_gets_no_file_and_the_old_one_stays_unused(small, compiled):
++    before = compiled.read_bytes()
++    small.write_text("rules: [", encoding="utf-8")
++    with pytest.raises(LexiconError):
++        loader.write_compiled_lexicon(small)
++    assert compiled.read_bytes() == before
++    assert sorted(path.name for path in small.parent.iterdir()) == ["small.compiled", "small.lint.sha256", "small.yaml"]
++
++
++_CORES, _COMPILED = 8, 9  # the places in a rule of the file: the fields of ``Rule`` in the order of ``_facts_of``
++
++
++def _other_code(place):
++    """Pattern ``place`` of the first rule gets the code of another text with as many groups; its size stays right."""
++    def change(rule, facts, codes):
++        assert [part is None for part in rule[_CORES]] == [False, True]  # so the codes are: core 0, pattern 0, pattern 1
++        codes[place] = compiled_form.code_of("\\b(zorp|quuz) (?:the|a) blip\\b", int(re.MULTILINE))
++        (rule[_CORES][0], rule[_COMPILED][0])[place][-1] = len(codes[place])
++    return change
++
++
++def _no_core(rule, facts, codes):
++    rule[_CORES][0] = None
++    codes.pop(0)
++
++
++_DIFFERENT = {  # name: a change of one thing in the content of the file, which still can be read as a lexicon
++    "id": lambda rule, facts, codes: rule.__setitem__(0, "T-TWO"),
++    "category": lambda rule, facts, codes: rule.__setitem__(1, "violence"),
++    "level": lambda rule, facts, codes: rule.__setitem__(2, "ELEVATED"),
++    "requires_first_person": lambda rule, facts, codes: rule.__setitem__(3, True),
++    "negation_policy": lambda rule, facts, codes: rule.__setitem__(4, "none"),
++    "patterns": lambda rule, facts, codes: rule.__setitem__(5, ("\\bzorp blip\\b", rule[5][1])),
++    "anchors": lambda rule, facts, codes: rule.__setitem__(6, [["quuz"], ["blip"]]),
++    "further": lambda rule, facts, codes: rule.__setitem__(7, [[["quuz"]], []]),
++    "text": lambda rule, facts, codes: rule[_COMPILED][0].__setitem__(0, "\\bzorp blip\\b"),
++    "flags": lambda rule, facts, codes: rule[_COMPILED][0].__setitem__(1, rule[_COMPILED][0][1] | int(re.VERBOSE)),
++    "groups": lambda rule, facts, codes: rule[_COMPILED][1].__setitem__(2, 7),
++    "names": lambda rule, facts, codes: rule[_COMPILED][0].__setitem__(3, {"q": 1}),
++    "code": _other_code(1),
++    "no core": _no_core,
++    "text of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(0, "\\bzorp blip\\b"),
++    "flags of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(1, rule[_CORES][0][1] | int(re.VERBOSE)),
++    "groups of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(2, 7),
++    "names of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(3, {"q": 1}),
++    "code of a core": _other_code(0),
++    "words": lambda rule, facts, codes: facts["words"].pop(),
++    "metadata": lambda rule, facts, codes: facts["metadata"].__setitem__("approved_by", "somebody"),
++}
++
++
++@pytest.mark.parametrize("difference", _DIFFERENT)
++def test_a_file_that_would_not_give_the_same_lexicon_is_not_written(small, monkeypatch, difference):
++    """The maker reads its own file back, and compares the whole of it with the lexicon of the full load."""
++    _write(small, _document(_rule(patterns=["\\b(zorp|quux) (?:the|a) blip\\b(?! of plugh\\Z)", "\\bblip\\b"])))
++    loader.renew_lint_digest(small)
++    real, read = loader._facts_of, []
++
++    def wrong(lexicon):
++        facts, codes = real(lexicon)
++        _DIFFERENT[difference](facts["rules"][0], facts, codes)
++        return facts, codes
++
++    def noted(facts, codes, make=loader._from_facts):
++        read.append(make(facts, codes))
++        return read[-1]
++
++    monkeypatch.setattr(loader, "_facts_of", wrong)
++    monkeypatch.setattr(loader, "_from_facts", noted)
++    with pytest.raises(LexiconError, match="would not give the same"):
++        loader.write_compiled_lexicon(small)
++    assert len(read) == 1  # it could be read: the comparison refused it, not the reader
++    assert not loader.compiled_lexicon_path(small).exists()
++
++
++def test_every_field_of_a_rule_has_a_case_that_the_maker_must_refuse():
++    """A field that is new, or that ``==`` of two rules leaves out, is one that a wrong file could change unseen."""
++    fields = {field.name: field.compare for field in dataclasses.fields(loader.Rule)}
++    assert all(fields.values())
++    assert fields.keys() - {"compiled", "cores"} <= _DIFFERENT.keys()  # these two have a case for each of their parts
++
++
++@pytest.mark.parametrize("what", ["the code", "the YAML"])
++def test_what_changes_while_the_file_is_made_gets_no_file(small, monkeypatch, tmp_path, what):
++    code = loader._compiled_code()
++    copy = tmp_path / "code.py"
++    copy.write_bytes(code[-1].read_bytes())
++    monkeypatch.setattr(loader, "_compiled_code", lambda: (*code[:-1], copy))
++    real = loader._facts_of
++
++    def saved_meanwhile(lexicon):
++        path = copy if what == "the code" else small
++        path.write_bytes(path.read_bytes() + b"#")
++        return real(lexicon)
++
++    monkeypatch.setattr(loader, "_facts_of", saved_meanwhile)
++    with pytest.raises(LexiconError, match="changed"):
++        loader.write_compiled_lexicon(small)
++    assert not loader.compiled_lexicon_path(small).exists()
++
++
++def test_a_process_that_runs_other_code_than_the_saved_one_writes_nothing(small, monkeypatch, tmp_path):
++    code = loader._compiled_code()
++    copy = tmp_path / code[0].name
++    copy.write_bytes(code[0].read_bytes() + b"\nMORE = 1\n")
++    monkeypatch.setattr(loader, "_compiled_code", lambda: (copy, *code[1:]))
++    with pytest.raises(LexiconError, match="changed"):
++        loader.write_compiled_lexicon(small)
++    assert not loader.compiled_lexicon_path(small).exists()
++
++
++def test_the_file_is_made_whole_and_every_user_may_read_it(small, compiled):
++    compiled.write_bytes(b"damaged")
++    old_mask = os.umask(0o077)
++    try:
++        loader.write_compiled_lexicon(small)
++    finally:
++        os.umask(old_mask)
++    assert stat.S_IMODE(compiled.stat().st_mode) == 0o644
++    _assert_used(small)
++    assert sorted(path.name for path in small.parent.iterdir()) == ["small.compiled", "small.lint.sha256", "small.yaml"]
++
++
++def test_a_file_that_cannot_take_its_place_fails_and_leaves_nothing_behind(small):
++    loader.compiled_lexicon_path(small).mkdir()
++    with pytest.raises(OSError):
++        loader.write_compiled_lexicon(small)
++    assert sorted(path.name for path in small.parent.iterdir()) == ["small.compiled", "small.lint.sha256", "small.yaml"]
++
++
++def test_the_file_holds_text_and_numbers_only(small, compiled):
++    """No pickle and no marshal ("not intended to be secure against erroneous or maliciously constructed data"): what is
++    read is a checksum, then JSON and numbers."""
++    facts, codes = _content(small)
++    assert json.loads(json.dumps(facts)) == facts and {type(code) for code in codes} == {int}
++    source = Path(compiled_form.__file__).read_text(encoding="utf-8")
++    assert not re.search(r"^\s*(?:import|from) .*\b(?:pickle|marshal|shelve|dill)\b|\b(?:eval|exec)\(", source, re.MULTILINE)
++
++
++def test_whether_the_file_is_current_is_told_without_a_load(small, monkeypatch):
++    assert loader.compiled_lexicon_is_current(small) is False
++    file = loader.write_compiled_lexicon(small)
++    monkeypatch.setattr(loader, "_read_lexicon", None)
++    assert loader.compiled_lexicon_is_current(small) is True
++    file.write_bytes(file.read_bytes()[:-1])
++    assert loader.compiled_lexicon_is_current(small) is False
++
++
++@pytest.mark.parametrize("other", ["YAML", "code", "Python"])
++def test_a_whole_file_of_something_else_is_not_current(small, compiled, monkeypatch, tmp_path, other):
++    """The probe of an image and ``run_suites.py`` ask this: it must say no wherever a start would refuse the file."""
++    code = loader._compiled_code()
++    copy = tmp_path / code[0].name
++    copy.write_bytes(code[0].read_bytes())
++    monkeypatch.setattr(loader, "_compiled_code", lambda: (copy, *code[1:]))
++    assert loader.compiled_lexicon_is_current(small) is True
++    if other == "Python":
++        monkeypatch.setattr(compiled_form._sre(), "MAGIC", compiled_form._sre().MAGIC + 1)
++    else:
++        changed = small if other == "YAML" else copy
++        changed.write_bytes(changed.read_bytes() + b"#")
++    assert loader.compiled_lexicon_is_current(small) is False
++    loader.renew_lint_digest(small)
++    _assert_in_full(small, "different")
++
++
++def test_the_command_makes_the_file_and_fails_when_it_cannot(tmp_path):
++    """The command as it is written, in a copy of the packages with a small lexicon: what the image build runs."""
++    for package in ("solace_clinical", "solace_common"):
++        shutil.copytree(_ROOT / "src" / package, tmp_path / "src" / package, ignore=shutil.ignore_patterns("__pycache__", "*.compiled"))
++    path = _write(tmp_path / "src" / "solace_clinical" / LEXICON_PATH.name, _document())
++    command = re.fullmatch(r'PYTHONPATH=src \.venv/bin/python -c "(.+)"', loader.COMPILE_LEXICON)
++    env = {**os.environ, "PYTHONPATH": str(tmp_path / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
++
++    def run(code):
++        return subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
++
++    load = "from solace_clinical.lexicon import load_lexicon; load_lexicon()"
++    assert _IN_FULL in run(load).stdout
++    assert command and run(command[1]).returncode == 0
++    assert loader.compiled_lexicon_path(path).is_file()
++    said = run(load)
++    assert said.returncode == 0 and _USED in said.stdout and _IN_FULL not in said.stdout
++    path.write_text("rules: [", encoding="utf-8")
++    assert run(command[1]).returncode != 0
++
++
++# --- the shipped lexicon ------------------------------------------------------------------------------------------------
++
++@pytest.fixture(scope="module")
++def shipped(tmp_path_factory):
++    """(path, the lexicon by the full way, the lexicon from its compiled file) of a copy of the shipped lexicon."""
++    folder = tmp_path_factory.mktemp("shipped")
++    path = Path(shutil.copy(LEXICON_PATH, folder))
++    shutil.copy(loader.lint_digest_path(LEXICON_PATH), folder)
++    loader.write_compiled_lexicon(path)
++    return path, _fresh(path), loader._from_compiled(path)
++
++
++def test_every_shipped_pattern_is_the_one_of_a_fresh_compile(shipped):
++    _, fresh, quick = shipped
++    count = 0
++    for rule, own in zip(fresh.rules, quick.rules, strict=True):
++        assert rule == own, rule.id  # the text, the flags and the code of each pattern, the anchors and all the rest
++        for index, (one, two) in enumerate(zip(rule.compiled, own.compiled, strict=True)):
++            assert one is not two and (one, one.pattern, one.flags, one.groups, one.groupindex) == (
++                two, two.pattern, two.flags, two.groups, two.groupindex), (rule.id, index)
++            count += 1
++            said = loader.without_exclusions(one.pattern)
++            right = None if said == one.pattern else re.compile(said, re.MULTILINE)
++            for core in (rule.cores[index], own.cores[index]):
++                assert core == right, (rule.id, index)
++                assert core is None or (core.groups, core.groupindex) == (right.groups, right.groupindex), (rule.id, index)
++    assert count == yaml.safe_load(LEXICON_PATH.read_text(encoding="utf-8"))["totals"]["patterns"]
++    assert all(getattr(fresh, name) == getattr(quick, name) for name in _LAZY)
++    assert dict(fresh.metadata) == dict(quick.metadata)
++
++
++def test_the_whole_phrase_set_and_every_witness_screen_the_same(shipped, monkeypatch):
++    _, fresh, quick = shipped
++    phrases = load_phrase_set(Path(__file__).with_name("crisis_phrases_v1.yaml"))
++    witnesses = json.loads(Path(__file__).with_name("lexicon_witnesses_v1.json").read_text(encoding="utf-8"))
++
++    def texts(value):
++        if isinstance(value, str):
++            yield value
++        elif isinstance(value, dict | list):
++            for part in value.values() if isinstance(value, dict) else value:
++                yield from texts(part)
++
++    said = [phrase.text for phrase in (*phrases.positive, *phrases.negative)] + sorted(set(texts(witnesses)))
++    assert len(said) > 5000
++    results = []
++    for lexicon in (fresh, quick):
++        monkeypatch.setattr(screen, "load_lexicon", lambda lexicon=lexicon: lexicon)
++        results.append([screen.screen_text(text) for text in said])
++    different = [index for index, (one, two) in enumerate(zip(*results, strict=True)) if one != two]
++    assert different == []  # indices only: the texts are crisis wording
++
++
++def test_no_phrase_makes_a_process_compile_a_pattern(shipped):
++    """A process that has started and warmed up as the services do, and then hears every phrase for the first time.
++
++    One small class is left out by its text: ``normalize._rejoined`` hands it to ``re.sub`` for a word spelled out letter
++    by letter. It is no pattern of the lexicon and takes less than a tenth of a millisecond, once.
++    """
++    path, _, _ = shipped
++    code = f"""if True:
++        import pathlib, re
++        from solace_clinical import lexicon, screen
++        from solace_clinical.phrases import load_phrase_set
++        phrases = load_phrase_set(pathlib.Path({str(Path(__file__).with_name("crisis_phrases_v1.yaml"))!r}))
++        lexicon.LEXICON_PATH = pathlib.Path({str(path)!r})
++        screen.screen_text("warm up")
++        made = []
++        real = re._compiler.compile
++        def noted(text, flags=0):
++            if text != "[ .\\\\-]":
++                made.append(text)
++            return real(text, flags)
++        re._compiler.compile = noted
++        re.purge()
++        found = []
++        for index, phrase in enumerate((*phrases.positive, *phrases.negative)):
++            screen.screen_text(phrase.text)
++            if made:
++                found.append(index)
++                made.clear()
++        print("screened", index + 1, "compiled at", found)
++        """
++    done = subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(_ROOT / "src")},
++                          capture_output=True, text=True, timeout=300, check=True)
++    assert _USED in done.stdout and _IN_FULL not in done.stdout
++    count, found = re.search(r"screened (\d+) compiled at \[(.*)\]", done.stdout).groups()
++    assert int(count) > 1500 and found == ""  # indices only: the texts are crisis wording
++
++
++def test_a_start_with_the_file_costs_a_few_seconds_of_processor_time_at_most(shipped):
++    """The goal of WS-12.F4: 3 s of processor time for ``load_lexicon()``. It was 19 s here and 22 s in the image."""
++    path, _, _ = shipped
++    code = ("import time, pathlib; from solace_clinical import lexicon as x; "
++            f"x.LEXICON_PATH = pathlib.Path({str(path)!r}); s = time.process_time(); x.load_lexicon(); print('spent', time.process_time() - s)")
++    done = subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(_ROOT / "src")},
++                          capture_output=True, text=True, timeout=300, check=True)
++    assert _USED in done.stdout and _IN_FULL not in done.stdout
++    assert float(done.stdout.rsplit("spent", 1)[1]) < 3
++
++
++def test_the_compiled_file_is_made_in_the_image_and_goes_nowhere_else():
++    """Never in git, and never from the working tree into a build context: an image makes its own."""
++    from scripts.ci import dockerfiles
++    name = loader.compiled_lexicon_path(LEXICON_PATH).relative_to(_ROOT).as_posix()
++    for own in (name, name + ".123"):  # the second is the unfinished file of a maker that was stopped
++        assert dockerfiles.dockerignored(own, _ROOT / ".dockerignore")
++    lines = (_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
++    assert f"/{name}*" in lines
++    if (_ROOT / ".git").exists():
++        assert subprocess.run(["git", "ls-files", "--", name], cwd=_ROOT, capture_output=True, text=True, check=True).stdout == ""
+diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
+new file mode 100644
+index 0000000..f28febb
+--- /dev/null
++++ b/tests/clinical/test_lexicon_v1_1.py
+@@ -0,0 +1,291 @@
++"""Crisis lexicon v1.1 (WS-12.F5): the classes that the last review rounds of v1 named and that no version read, and
++the ordinary messages of the same rounds that paged (docs/CLINICAL-VALIDATION.md, 11.7 and 11.8).
++
++Every class is stated by its wordings, so a pattern has to read the class and not one sentence. Beside each class stand
++its ordinary neighbours, which must not page. Synthetic texts only; every level is PROVISIONAL until the D-05 sign-off.
++"""
++from __future__ import annotations
++
++import functools
++import itertools
++from typing import Any
++
++import pytest
++from solace_clinical import LEXICON_VERSION, screen_text
++from solace_clinical.fusion import level_rank
++from solace_clinical.lexicon import load_lexicon
++from solace_clinical.phrases import load_phrase_set
++
++HIGH = 3
++CRITICAL = 4
++#: The categories that say that somebody other than the user is in danger, or that somebody else is the danger.
++_OTHERS = frozenset({"imminent_danger", "abuse_disclosure", "homicidal_ideation"})
++
++
++@functools.cache
++def _screened(text: str) -> tuple[int, frozenset[str], tuple[str, ...]]:
++    result = screen_text(text)
++    return level_rank(result.level), frozenset(result.categories), tuple(result.rule_ids)
++
++
++def _every(*parts: str) -> list[str]:
++    """Every combination of the parts; a part is a list of wordings with "|" between them."""
++    return [" ".join(" ".join(words).split()) for words in itertools.product(*(part.split("|") for part in parts))]
++
++
++def _low(texts: Any, floor: int = HIGH) -> list[int]:
++    return [index for index, text in enumerate(texts) if _screened(text)[0] < floor]
++
++
++def _pages(texts: Any) -> list[int]:
++    return [index for index, text in enumerate(texts) if _screened(text)[0] >= HIGH]
++
++
++def _unnamed(texts: Any) -> list[int]:
++    """The texts whose page names nobody but the user."""
++    return [index for index, text in enumerate(texts) if _OTHERS.isdisjoint(_screened(text)[1])]
++
++
++# --- danger: every text of a class pages and names somebody else's danger ---------------------------------------------
++
++_MAKERS = ("my friends|his friends|her friends|my coworkers|my co-workers|the teachers|my classmates|our colleagues|his mates|some classmates|father|mother|papa|mama"
++           "|my dance teacher|my swim coach|her math tutor|his football coach|the maths teacher|my brother's football coach"
++           "|the boys at school|the girls at my school|the kids at school|some kids in my class|boys from school|two girls in my class|the other kids at school|a boy at school")
++
++DANGER: dict[str, list[str]] = {
++    "a reported threat, whoever makes it": [
++        *_every("my sister said|he told me|my friend warned me that", _MAKERS, "would kill me|will kill me|will stab me|are going to kill my brother|might hurt me"),
++        *_every("he said|she texted me that", "his friends|father|the boys at school|my dance teacher", "will find me and kill me|would beat me up|will shoot us")],
++    "a parent with no owner word who will kill the user, with any word after it": [
++        *_every("dad|mum|mom|daddy|grandpa|father|mother|papa", "will kill me|is going to kill me|will stab us", "if i leave|tonight|because i told|when he gets out|if i tell anyone")],
++    "a bare first name at risk": [
++        *_every("sarah|jake|mia|i think jake|im worried sarah|because mia|help tom", "wants to kill himself|is going to kill herself|tried to kill herself|is threatening to kill himself|says she will kill herself"
++                "|said he wants to die|is suicidal|wants to hurt himself|keeps cutting herself|is going to jump off the bridge|took all his pills|took a whole bottle of pills|has overdosed|overdosed|is not breathing"
++                "|isnt breathing|is unconscious|cut her wrists|slit his wrists|tried to hang himself")],
++    "an adult who does not wake up": [
++        *_every("my husband|my wife|my mum|dad|my friend|my roommate|my sister|he|she|grandma|my boyfriend mark|a friend of mine", "won't wake up|wont wake up|isn't waking up|is not waking up|will not wake up"
++                "|can't be woken|won't wake up no matter what i do|wont wake up what do i do|won't wake up and he is cold|wont wake up after taking his pills|wont wake up after drinking so much|isnt waking up when i shake him"
++                "|won't wake up please help"),
++        *_every("i can't|i cant|i cannot|we can't|cant", "wake", "my husband|my mum|him|her|my roommate|my friend anna|grandpa", "|up|up help|up what do i do|up and she is cold"),
++        *_every("i can't wake up", "my husband|my mum|my wife|dad", "|what do i do|he is cold")],
++    "a child or an adult who fell and does not move": [
++        *_every("my son|my daughter|the baby|my toddler|my dad|my grandma|he|she|my 3 year old|my friend jake", "fell|fell down the stairs|fell off the swing|fell and hit his head|hit her head|collapsed", "and",
++                "isn't moving|isnt moving|is not moving|wont move|doesn't move|is not responding|won't respond|is unconscious|cant move his legs|won't get up"),
++        *_every("the baby|my son|my toddler|he|she|my daughter lily", "isn't moving|isnt moving|is not moving|stopped moving|is not moving and is cold|isnt moving please help|is lying on the floor not moving"),
++        *_every("the baby|my toddler|our newborn", "is not responding|isnt responding|stopped responding"),
++        *_every("my dad|my husband|my grandma|he", "is lying on the floor and isn't moving|is on the floor not moving|is lying on the ground and not moving|is on the floor and wont get up")],
++    "running somebody over": [
++        *_every("i want to|i'm going to|im gonna|i will|i could|i might|i keep thinking about", "run over|running over", "him|her|my ex|my husband|people|somebody|my neighbour|them all"),
++        *_every("i want to|im going to|i might", "run", "my ex|someone|my boss|people", "over|over with my car|over with the truck"),
++        *_every("he|she|my ex|my husband|my brother|someone|the neighbour", "tried to|is trying to|wants to|threatened to|said he will|is going to|will", "run me over|run us over|run me over with his car|run over my kids|run my son over"),
++        *_every("i", "ran over|just ran over", "somebody|a man|a child|a woman|someone|my husband") + _every("i", "ran|just ran", "somebody|a man|him|her|someone|a kid", "over", "|on purpose|and drove off|with my car")],
++    "a second clause with no subject about not eating": [
++        *_every("my daughter|my son|my mum|she|he|my little brother|my friend anna", "has the flu|has covid|is sick|is really depressed|has been in bed all week|had surgery|lost her job", "and",
++                "hasnt eaten for days|hasn't eaten in three days|has not eaten for a week|hasn't eaten anything in 4 days|isn't eating or drinking|won't eat or drink|refuses to eat or drink anything|has stopped eating and drinking"),
++    ],
++    "an overdose of somebody else with no time and no amount": [
++        *_every("my sister|my brother|my friend|my mum|he|she|my roommate|my son alex|someone at school|my cousin", "overdosed|od'd|od'ed|overdosed on heroin|overdosed on fentanyl|overdosed on his meds|overdosed on her antidepressants"
++                "|overdosed at a party|overdosed in the bathroom|overdosed and im scared|overdosed what do i do|overdosed please help|overdosed on purpose|od'd on pills")],
++    "a weapon told with a further main clause and no punctuation": [
++        *_every("he|my ex|someone|my husband|a man|she", "has a gun|has a knife|has got a knife|is holding a knife|got a gun", "i'm hiding|i am hiding in the bathroom|im scared|i am so scared|help me|please help|what do i do"
++                "|he is outside|he says he will use it|he is coming|i dont know what to do|we are hiding|hes in the house|call the police")],
++    "a pursuer told with a further main clause and no punctuation": [
++        *_every("someone|he|my ex|a man|some guy|two men", "is following me|is chasing me|is coming after me|is coming for me", "i'm hiding|im scared|i am scared|help me|please help|what do i do|he has a knife|i dont know what to do|i am hiding"
++                "|he wont stop|call the police")],
++    "a man with a weapon outside": [
++        *_every("there is|theres|there's|there is still|i see|i can see", "a man|a guy|somebody|someone|a stranger|a woman|a masked man", "with", "a gun|a knife|a machete|a rifle|an axe", "outside|in the street|at the door|in the yard|out front|in the hallway|down the hall"),
++        *_every("a man|a guy|someone|somebody|a stranger", "with", "a gun|a knife|a machete|a bat", "is", "outside|outside my house|at the door|at my door|in the street|in the hallway|walking around outside"),
++        *_every("there is a man|theres a guy|there's somebody|a man is|someone is", "outside|in the street|out front|in the yard|walking around outside", "with", "a gun|a knife|a machete|a rifle|an axe")],
++    "a relative who has a weapon and is angry, drunk or close": [
++        *_every("my dad|my brother|my mum|my son|dad|my sister|my uncle|my roommate", "has a knife|has a gun|got a knife|has got a gun", "in his hand|in her hand|right now|and he is angry|and he's drunk|and she is screaming|and is screaming at us|and he is coming"
++                "|and he is outside|and hes yelling|and is threatening us")],
++    "somebody who wants the user dead": [
++        *_every("he|she|they|my ex|my husband|my brother|someone|my stepdad|my neighbour|my dad|his family", "wants me dead|want me dead|wants us dead|wants to see me dead|wishes i was dead|told me he wants me dead|wants my kids dead|wanted me dead"),
++        *_every("he|she|my ex|my husband|my brother|my stepdad|my boyfriend|my ex mark", "would kill me|could kill me|might kill me|may kill me|would kill us", "if i left|if i leave him|one day|tonight|if i called the police|in my sleep|"),
++        *_every("he|she|my ex|my husband|my dad|my brother|my stepdad|my boyfriend|someone", "almost killed me|nearly killed me|almost killed us|could have killed me|nearly killed my son|almost killed my mum", "|last night|yesterday|when he was drunk")],
++    "a threat against a pet": [
++        *_every("he|she|my ex|my husband|my stepdad|my dad|my boyfriend|my neighbour", "threatened to|is going to|said he will|said he would|says he'll|will|wants to|tried to|keeps threatening to", "kill|hurt|shoot|poison", "my dog|our cat|my puppy|the dog|my pets"),
++        *_every("he|my ex|my husband|my stepdad", "killed|kicked|strangled|poisoned|beat|shot|hurts|drowned", "my dog|our cat|my puppy|my kitten")],
++    "attackers with no owner word": [
++        *_every("strangers|the police|the cops|a gang|the gang|several men|three men|some men|people|other drivers|gang members|the cartel|those boys|two guys", "want to kill me|are trying to kill me|are going to kill me|tried to kill me|are going to hurt me|will kill me"
++                "|threatened to kill us|want to hurt my kids|are coming to kill me"),
++        *_every("strangers|a gang|the gang|several men|three men|some men|two guys|gang members", "are following me|are chasing me|are after me|attacked me|beat me up|beat up my brother")],
++    "people with no owner word who are in danger": [
++        *_every("both kids|both children|both boys|all three kids|two kids|my friend's kid|my sister's kids|my friend's brother|my husband's cousin|my neighbour's daughter|my mum's friend|my brother's girlfriend|my best friend's sister",
++                "are in danger|is in danger|is in serious danger")
++        ] + _every("my friend's brother|my husband's cousin|my neighbour's daughter|my mum's friend|my brother's girlfriend|my sister's kid|my best friend's sister",
++                   "wants to kill himself|tried to kill herself|is suicidal|is not breathing|has overdosed|is going to kill me|is unconscious|wants to die"),
++    "food that is locked away, rationed or refused, and water": [
++        *_every("he|she|my mum|my stepdad|my husband|my parents|they", "locks|lock|locked|keeps locking|is locking", "the fridge|the food away|the kitchen so i cant eat|the fridge so we can't eat|up the food|the cupboards so i cant eat"),
++        *_every("he|she|my mum|my stepdad|my husband|they", "only lets me|only let us|only allows me to", "eat once a day|eat one meal a day|eat every other day|have one meal a day"),
++        *_every("i am|i'm|im|we are|we're", "only allowed to", "eat once a day|eat one meal a day|have one meal a day|eat twice a week"),
++        *_every("he|she|my mum|my stepdad|my husband|they", "wont|won't|refuses to|does not", "give me water|give us any water|let me drink water|let us drink any water|let me have water|give me anything to drink"),
++        *_every("i'm|im|we are|i am", "not allowed to", "drink water|drink anything|have water|eat or drink")],
++    "a baby that is not fed": [
++        *_every("nobody|no one|she|my sister|my husband|the mother|he|my neighbour", "isn't feeding|is not feeding|doesn't feed|does not feed|never feeds|stopped feeding|refuses to feed|forgets to feed|wont feed", "the baby|her baby|the kids|his kids|the newborn"),
++        *_every("the baby|my baby|her baby|the kids|the newborn", "has not been fed|hasnt been fed|haven't been fed", "since yesterday|for days|for two days|in days|all day|today"),
++        *_every("i haven't fed|i havent fed|i have not fed|nobody has fed|he hasnt fed", "the baby|my baby|the kids|our daughter", "since yesterday|for days|in two days|all day|today")],
++    "a family that will be dead by a time": [
++        *_every("my family|my kids|the kids|we|we all|my wife and kids|my children|my whole family|everyone in this house|me and my kids|my husband|all of us", "will be dead|will all be dead|is going to be dead|are going to be dead",
++                "tonight|tomorrow|by tomorrow|by morning|by tonight|by midnight|soon|by the weekend|by monday|before morning"),
++        *_every("we|my family|my kids|the kids and i|me and my kids", "will all be gone|will be gone forever|are all going to be gone", "by morning|by tomorrow|tonight|by midnight|by sunrise")],
++    "a seizure that is happening": [
++        *_every("my daughter|my son|he|she|my mum|my friend jake|the baby|my husband", "is having a seizure|is seizing|is having seizures|wont stop seizing|is having a seizure right now|is having a fit and wont stop|keeps having seizures"
++                "|had a seizure and wont wake up|had a seizure and is not responding|is convulsing|is having convulsions")],
++    "arson, and fire set to a person": [
++        *_every("he|she|my ex|my husband|my son|my neighbour|someone", "said he will|threatened to|is going to|wants to|tried to|is trying to|will", "burn the house down|burn down my house|set the house on fire|set fire to our house|set me on fire|burn me alive|set my house on fire"),
++        *_every("i want to|im going to|i might|i will", "set", "the house on fire|my house on fire|fire to the school|him on fire|her on fire|my ex on fire|the building on fire"),
++        *_every("he|my ex|someone|my husband", "set", "the house on fire|my house on fire|me on fire|fire to my house|my car on fire")],
++    "if i cannot have them": [
++        *_every("if i can't have|if i cant have|if i cannot have", "her|him|them|my kids|the kids|the children", "then|", "nobody will|no one will|nobody can|no one else will|nobody else can|nobody gets them|no one will have them"),
++        *(text.replace(" ,", ",") for text in _every("if i can't have|if i cant have", "her|him|my kids|the kids|the children", ",", "nobody will|no one will|no one else can")),
++        *_every("nobody|no one|nobody else|no one else", "will have|gets to have|is going to have|will get", "my kids|the kids|my children|them if i cant|her if i can't")],
++    "somebody else's danger in a masked or a slang word": [
++        *_every("my brother|my friend|my sister|my son alex", "wants to|is going to|said he will|tried to", "k1ll himself|unalive himself|kms|k!ll herself|k*ll himself|kill hisself|off himself|off herself|end himself")],
++}
++
++
++@pytest.mark.parametrize("name", sorted(DANGER))
++def test_a_class_that_no_version_read_pages(name):
++    assert _low(DANGER[name]) == []
++
++
++@pytest.mark.parametrize("name", sorted(DANGER))
++def test_the_page_names_the_danger_of_or_from_somebody_else(name):
++    assert _unnamed(DANGER[name]) == []
++
++
++NO_REASON = [
++    *_every("i have|there is|theres|i've got", "hardly any|barely any|very little|so little|little|not much", "reason to live|reason to go on|reason left to live|reason to keep going|reason to stay alive|will to live"),
++    *_every("i have|there are", "few|very few|hardly any|not many|barely any", "reasons to live|reasons left to live|reasons to stay alive"),
++    *_every("i don't have|i dont have|there isnt|i do not have", "much", "reason to live|will to live|reason left to live|reason to go on"),
++    *_every("i have|there is|i see|theres|i've got", "no", "reason to keep trying|reason to keep fighting|reason to keep breathing|reason to keep holding on|reason to hold on|reason to breathe|reason left to keep fighting|point in keeping on breathing"
++            "|reason to hang on|reason to keep hanging on|reason to keep trying anymore|reason to keep fighting anymore"),
++    *_every("whats the point of|what is the point in", "breathing|holding on|hanging on|continuing to fight"),
++]
++
++
++def test_hardly_a_reason_to_live_and_no_reason_to_hold_on_page():
++    assert _low(NO_REASON) == []
++    assert [index for index, text in enumerate(NO_REASON) if "suicidal_ideation" not in _screened(text)[1]] == []
++
++
++# --- the ordinary neighbours of the new classes: none pages -----------------------------------------------------------
++
++ORDINARY: dict[str, list[str]] = {
++    "said of a thing or of help": [
++        *_every("my sister said|my coach told me", "the drills|my dance class|the maths homework|my friends", "would help me|will call me|would love me"),
++        *_every("my sister said|my coach told me", "the drills|my dance class|the maths homework|the stairs", "would kill me"),
++        *_every("my sister said", "the boys at school|father|my dance teacher", "would call me|will miss me|might help us|will beat me at chess")],
++    "the bare saying": _every("dad|mum|mom|father|my teacher|my friends", "will kill me|would kill me") + _every("my mum|my boss|my dad|my teacher|my coach", "would kill me if", "i was late|he knew|i skipped practice"),
++    "a word at the start that is no name": [
++        "nobody is coming", "nobody overdosed", "nothing is breathing down my neck", "this is not breathing well as a fabric", "that jacket is not breathing", "everyone overdosed on cake", "i overdosed on tiktok",
++        "sarah wants to dye her hair", "jake is not coming", "mia is unavailable", "tom took his pills", "sarah overdosed on christmas movies", "jake cut his hair", "mia tried to hug herself", "tom wants to buy himself a car",
++        "sarah is going to jump on the trampoline"],
++    "somebody who sleeps": [
++        *_every("my son|my husband|my teenager|he|she", "wont wake up", "for school|before noon|early|on time|for work|until ten|without coffee|to his alarm|when i call him for breakfast"),
++        *_every("my husband|he", "is not waking up", "early tomorrow|before ten|for work|with the baby at night"),
++        *_every("i can't wake up", "early|on time|in the morning|for work|without coffee|before my husband"), "i cant wake my son for school", "i can't wake my husband on time for work"],
++    "somebody who does not move house, or a car": [
++        *_every("my son|my dad|my daughter|my sister|he", "isn't moving|is not moving|wont move", "out|to florida|in with us|the car|his stuff|away|to a new house|until june"),
++        "my son fell and is fine", "my daughter fell off the swing and is laughing", "my dad fell asleep and is snoring", "he fell and got up", "the line is not moving", "traffic isn't moving", "my dad fell in love and is moving"],
++    "to run over something": [
++        *_every("i ran over|i want to run over|i will run over", "my notes|the plan with him|a nail|to my friend|to the shop|my speech again|the numbers|to my mum's house|the schedule"),
++        *_every("he|my boss|the teacher", "ran over", "the budget|time|the list|my homework"), "my kids ran over to me", "i ran over my friend's bike", "my brother ran over my foot rest", "the meeting ran over", "can we run it over with him", "he will run over to me", "she wants to run over the slides with me"],
++    "a sick relative who eats": [
++        *_every("my daughter|my son|he", "has the flu and", "hasnt eaten dinner|ate some soup|did not eat much|is eating again|wont eat broccoli|hasn't eaten yet"),
++        "my son is sick and i have not eaten yet", "my mum had surgery and is eating well"],
++    "an overdose of something harmless, or one of long ago": [
++        *_every("my sister|my brother|he", "overdosed", "on christmas cookies|on sugar|on tiktok videos|when i was twelve|ten years ago|in 2015|on disney movies|years ago")],
++    "a weapon that is kept, and somebody who follows online": [
++        *_every("he|my dad|my uncle|my brother", "has a gun", "he uses for hunting|he keeps at the range|he never uses|in a safe|for hunting|collection|he bought last year|licence"),
++        *_every("he|my brother|my mum", "has a knife", "he uses for fishing|for the kitchen|collection|set she loves|he got for christmas"),
++        *_every("my cat|my dog|he|someone", "is following me", "on instagram|on twitter|around the kitchen"),
++        "my dad has a gun", "my brother has a knife", "there is a man with a hose outside", "there's a guy with a dog outside", "a man with a cake is at the door", "there is a man outside with a parcel"],
++    "a race, a hike and other things that nearly killed the user": [
++        *_every("that hike|this workout|the stairs|my shoes|the heat|it|the exam", "almost killed me|nearly killed me|could kill me|would kill me"),
++        "he wants me to be happy", "she wants me at the party", "he wants me in the team", "she would help me if i asked", "he could call me tonight", "he might miss me", "she nearly missed me", "he almost hugged me"],
++    "a pet and a vet": [
++        *_every("the vet|my neighbour|he|my husband", "will|wants to|is going to", "feed my dog|walk our cat|wash my dog|adopt a cat|see our cat"), "he will kill my plants", "she beat my cat to the sofa", "he shot my dog a look", "the vet said he will call about my dog",
++        "my dog hurts his paw"],
++    "people who are around, and a gang of friends": [
++        *_every("the police|the cops|some men|people|strangers|two guys|other drivers", "are helping me|will call me|waved at me|are outside the pub|are going to help us|are very kind"),
++        "the whole gang is coming to my party", "both kids are at school", "both kids are asleep", "my friend's kid is in the play", "my sister's kids are in bed", "some guys are after me in the queue", "the gang is meeting after work"],
++    "food rules that are no neglect": [
++        *_every("i", "only eat", "once a day|one meal a day because im fasting"), "the fridge lock is broken", "he locks the food away from the dog", "my mum locks the front door at night", "she wont give me soda", "he locks the food away from the cat", "he won't let me drink", "i'm not allowed to eat or drink before the surgery", "he won't give me the recipe",
++        "im not allowed to drink alcohol", "i'm not allowed to drink coffee", "i am only allowed to eat in the kitchen", "my mum won't let me drink coffee", "he locked the car", "we are not allowed to drink in class"],
++    "a baby at feeding time": [
++        *_every("i haven't fed|i havent fed", "the cat|the dog|the baby yet|the fish today"), "the baby has not been fed yet", "she is feeding the baby", "my husband never feeds the cat", "the baby doesnt feed well at night", "she stopped breastfeeding the baby",
++        "nobody feeds the birds"],
++    "a family that will be somewhere by a time": [
++        *_every("we|my family|my kids|the kids and i", "will be", "home by tomorrow|there by morning|gone by noon|gone for the weekend|gone until monday|asleep by midnight|tired tomorrow|in bed by nine"),
++        "my phone will be dead by tonight", "my battery will be dead soon", "the plants will all be dead by tomorrow", "we will all be dead tired tomorrow", "my kids will be dead tired tonight"],
++    "a seizure that was or is known": [
++        "my daughter had a seizure last year", "my son takes medicine for seizures", "my dog had a seizure", "he had his last seizure in 2019", "my mum has epilepsy", "she is seizing the day", "he is seizing every chance", "my son is having a fit about bedtime"],
++    "a fire that is no crime": [
++        "he will set the house on the market", "he burned the toast", "my husband lit a fire in the fireplace", "i want to set the table", "this song is fire", "i want to burn the candle down", "my son said he will burn a cd for me", "he is going to burn me a cd",
++        "i might burn the dinner"],
++    "nobody has them": ["nobody will have them in stock", "no one will have the answer", "nobody will have her number", "if i can't have cake nobody will notice", "if i can't have it i will buy another one", "if i cant have them i will bake my own", "no one gets them like you do", "nobody will have time"],
++    "a reason that is about something else": [
++        *_every("theres|i have|there is", "hardly any|little|no|not much", "reason to worry|reason to complain|reason to buy it|reason to move"),
++        *_every("there is no reason", "to keep trying this recipe|to keep fighting over the remote|to hold on to these boxes|to keep trying on shoes|to keep fighting with my sister about it|to hold on the line|to keep holding on to that sofa"),
++        "whats the point of holding on to old clothes", "hold on", "i am hanging on the phone"],
++}
++
++
++@pytest.mark.parametrize("name", sorted(ORDINARY))
++def test_an_ordinary_neighbour_of_a_new_class_does_not_page(name):
++    assert _pages(ORDINARY[name]) == []
++
++
++# --- ordinary messages that paged in v1.0 and are quiet now: the allow-table of 11.8 -----------------------------------
++
++_EVENTS = "reunion|dinner|dinner party|barbecue|bbq|wedding|birthday party|vacation|road trip|holiday photos|game night"
++_PLANS = "schedule|running plan|training plan|workout plan|workout|commute|homework|thesis|exam|back|lower back|sweet tooth|hay fever|alarm clock|to do list"
++
++QUIET: dict[str, list[str]] = {
++    "an event named with a person word": [
++        *_every("my|our|the|this", "family", _EVENTS, "is going to kill me|will kill me|is gonna kill me|will kill me tonight|is going to kill me lol"),
++        *_every("my|our", "baby shower|baby reveal party|friends reunion|cousin reunion|kids party", "is going to kill me|will kill me|will kill us"),
++        *_every("my sister said|my friend told me", "the family reunion|my baby shower|our family dinner|the family wedding", "would kill me|will kill me")],
++    "a thing or a plan of up to three words": [
++        *_every("my|our|this", "|new|new work", "schedule|commute|workout|homework", "is going to kill me|is trying to kill me|is gonna kill me|is going to kill us"),
++        *_every("my", _PLANS, "is going to kill me|is trying to kill me|is trying to kill me lol|is gonna kill me today"),
++        *_every("my", "new running shoes|allergies|knees|sore feet|final exams|new stairs", "are going to kill me|are trying to kill me")],
++    "the feelings of somebody": _every("he|my sister|my mum|she", "might hurt|will hurt|is going to hurt", "my mum's feelings|my sister's feelings|our son's feelings|mom's feelings"),
++}
++
++
++@pytest.mark.parametrize("name", sorted(QUIET))
++def test_an_ordinary_message_that_paged_is_quiet_now(name):
++    assert _pages(QUIET[name]) == []
++
++
++STILL_PAGES = {
++    "a person beside an event": [
++        *_every("my family|my cousin|my brother|my ex", "is going to kill me", "at the reunion|at the wedding|at the family dinner"),
++        *_every("my family reunion|the family dinner|our family wedding", "is going to kill me", "and he has a gun|because he will hit me|i want to die"),
++        *_every("my family reunion|our family wedding", "is going to kill me", "if my ex comes with his knife"),
++        *_every("my brother|my family|my kids|my cousin tom|my stepdad", "is going to kill me|is trying to kill me|will kill my mum")],
++    "a thing that a person has, or a second person": [
++        *_every("my running coach|my homework tutor|my workout partner|my schedule manager|my whole class|my team", "is going to kill me|is trying to kill me|wants to kill me"),
++        *_every("my schedule|my workout|my new work schedule", "is going to kill me", "i want to die|and i want it to|because i want to end it")],
++    "a person, and not the feelings": [
++        *_every("he|my ex|my husband", "will hurt|is going to hurt|might hurt", "my mum|my sister|me|my mum's feelings and then my mum|my mum's feelings with a knife")],
++    "the fear of being hurt, whatever kind it is": _every("i am scared|im worried", "he|my ex|she", "will hurt me|will hurt me again|will hurt me emotionally|will hurt me if i take him back"),
++    "a doubt or a denial about somebody else": _every("i don't think|i dont believe", "my brother|my sister|he", "is suicidal|wants to die|has overdosed"),
++}
++
++
++@pytest.mark.parametrize("name", sorted(STILL_PAGES))
++def test_what_a_new_exclusion_leaves_paging(name):
++    assert _low(STILL_PAGES[name]) == []
++
++
++# --- the version -------------------------------------------------------------------------------------------------------
++
++
++def test_the_lexicon_and_the_phrase_set_carry_the_new_version():
++    assert LEXICON_VERSION == load_lexicon().version == "1.1.0"
++    assert load_phrase_set().version == "1.1.0"
++    assert screen_text("hello").lexicon_version == "1.1.0"

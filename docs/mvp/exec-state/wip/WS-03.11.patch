@@ -1,5 +1,150 @@
+diff --git a/docs/mvp/exec-state/reports/WS-03.11-report.md b/docs/mvp/exec-state/reports/WS-03.11-report.md
+new file mode 100644
+index 0000000..556dc5e
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-03.11-report.md
+@@ -0,0 +1,139 @@
++# WS-03.11 report: the CloudFormation host for W4, and the host half of CR-13
++
++Status: done for the part "Now, without AWS"; a held patch until the W4 barrier. Nothing was deployed and no AWS API was called.
++Base tree `6c5d436f892c860b2ee36cc0c2b2960deb210dda`; the head tree is in `snapshots.log` under `WS-03.11:head`.
++
++## Files
++
++- `infrastructure/aws-staging/solace-staging.yaml`: ports 80/443, Elastic IP, optional DNS, data volume, backup bucket and key, alarms, agent, audit timer
++- `infrastructure/aws-staging/solace-staging-deployer-host-policy.json` (new, 4,630 of 6,144 characters)
++- `infrastructure/aws-staging/guard/solace-staging.guard` (new)
++- `infrastructure/aws-staging/DEPLOY.md`: 0.1 (boundary, step 5), 0.2, 2, 2.1 (updates), 4, 6.1, 6.4 to 6.6, 8
++- `tests/deploy/test_mvp_043_cfn_template.py` (new), `tests/deploy/test_d25_aws_access.py` (exact tables moved to the new values)
++
++## RED
++
++`84 failed, 26 passed` over the two files: `KeyError: 'SecurityGroupIngress'`, no EIP, volume, bucket, key, topic or alarm in the template, and
++`FileNotFoundError` for the host policy and the guard file.
++
++## GREEN
++
++- The two files plus `test_mvp_352_deploy_runbook.py`: 191 passed, 2 skipped (table below).
++- cfn-lint 1.51.5: nothing. cfn-guard 3.1.2 (release asset, SHA-256 `e5710bdc5a8f2c9deabadb37578caabd09ad4b3bc372420915cfe1540864c68d`,
++  in the scratchpad only): the template passes, and 11 broken templates are refused. Without the binary these 12 cases skip.
++- UserData blocks were run, not only read: the mount block and the audit script in bash and python with recorders for the system commands;
++  `systemd-analyze verify` on the unit and the timer; `blkid -p` returns 2 on a blank image and 0 on a formatted one. UserData is 6.3 KB.
++- 30 mutants on a copy: 29 fail. The survivor (a tip without a hash) got its own case.
++
++## Regression
++
++| Suite (final tree, one process each) | Result |
++|---|---|
++| `test_mvp_043_cfn_template.py test_d25_aws_access.py test_mvp_352_deploy_runbook.py`, with cfn-guard | 191 passed, 2 skipped (they start containers) |
++| the first two without cfn-guard on PATH | 99 passed, 12 skipped |
++| `tests/deploy -m "not e2e and not realinfra"`, with cfn-guard | 997 passed, 73 deselected (they need containers; not run) |
++| `tests/build/test_mvp_038_lint_gate.py tests/build/test_import_roots.py` | 18 passed |
++
++ruff: 2 findings in `test_d25_aws_access.py` (S603, S607), both in a line that was there before.
++
++## Proposed rulings
++
++1. **`PinnedAmiId` is a new parameter** - the readiness ruling "pass the value in use to `LatestAmiId`" cannot work: that type takes a Parameter
++   Store name only, and `UsePreviousValue` keeps the name, not the image - cost if wrong: one parameter too many.
++2. **An explicit Deny for the deployer on the objects of the backup bucket** - the statement `Artifacts` of WS-03.20 covers every
++   `solace-staging-*` bucket, so the keys could delete a backup, and could give themselves the bypass of the lock through a bucket policy - cost if wrong: the owner uses admin
++   credentials to look into the bucket.
++3. **The DNS grant names no zone** (`HOSTEDZONEIDNOTSET`; the owner fills it in, A records only) - `hostedzone/*` would open every zone of the account -
++   cost if wrong: one `sed`.
++4. **No `AssociateAddress` on network interfaces** - it would let the keys move the address onto any host. AWS lists the interface as an
++   optional resource, so it may not ask for it - cost if wrong: the first stack stops at `ElasticIpAssociation` with a clear message (runbook, section 2).
++5. **Alarm actions limited to our topic, recover and reboot** (`cloudwatch:AlarmActions`) - an alarm acts with its own role on any instance - cost if wrong: another
++   action needs a new policy version.
++6. **The deployer gets no `kms:PutKeyPolicy`, `DisableKey` or `ScheduleKeyDeletion`, and there is no key alias** - the key is what every backup
++   depends on, and nothing uses an alias. The brief names alias actions - cost if wrong: the owner changes the key policy.
++7. **The volume is attached after the address, and UserData waits for it first** - the new address cuts open downloads - cost if wrong: a minute.
++8. **Docker does not start without its volume** (`RequiresMountsFor`, `AssertPathIsMountPoint`) - with `nofail` alone it would write PHI to the root disk after a reboot - cost if
++   wrong: an outage until somebody looks.
++9. **The audit tip is a root-only file on the host and in the journal, not outside the host** - with one host that is as far as the database container cannot reach - cost if wrong:
++   whoever has root on the host can change the tip.
++10. **Backups leave the bucket after about 37 days** (35, then one day for the old version, both rounded up) - the lock is 35 days from each upload, so D-24's 35 cannot be met exactly with it - cost
++    if wrong: two days.
++11. The accepted readiness rulings 1 to 5 are applied; `CloudWatchAgentServerPolicy` and `python -m cfnlint` of the brief are not used.
++
++## Documentation used
++
++AWS: CloudFormation "Specify existing resources at runtime" (SSM types and updates), `AWS::EC2::VolumeAttachment` (unmount first), and the public resource
++schemas (handler permissions); Service Authorization Reference for EC2, S3, KMS, SNS, CloudWatch, Route 53; CloudWatch "Stop, terminate, reboot, or recover an EC2 instance" (periods,
++service-linked role), "Using condition keys to limit alarm actions", "Manually create or edit the CloudWatch agent configuration file"; S3 "Object Lock considerations", "Expiring objects",
++"Troubleshooting Lifecycle"; Route 53 "IAM policy conditions for fine-grained access control"; EBS "Map volumes to NVMe device names"; AL2023 "Comparing packages". GitHub:
++the KMS key handler (it never calls `PutKeyPolicy` on create), `amazon-ec2-utils` (udev rule for `/dev/sdf`).
++
++## Not verified (waits for X-01 and the domain)
++
++- Any call to AWS: the policies and the boundary version, the stack, DNS, certificates, the confirmation mail, an alarm, recover and reboot.
++- One real upload to the bucket and one restore from it; that the lifecycle removes a version whose lock has ended.
++- The agent's metric names and dimensions on a real host; `/dev/sdf` and `mkfs.xfs` on a real volume.
++- Replacing the host (section 2.1): detach by hand first; reasoned from the documentation.
++- The timer against a running stack.
++
++## Hand-offs
++
++- Owner (X-01): four policies now, with the boundary; `HOSTEDZONEIDNOTSET`; `OnCallEmail` and its confirmation.
++- WS-05.19: the preflight checks three attached policies (`SolaceStagingDeployerForMedCodexLocal`, `SolaceStagingHostForMedCodexLocal`,
++  `SolaceStagingRolesForMedCodexLocal`) and that `solace-staging-boundary` exists with `HostMetrics` and `BackupBucketList`. `OnCallEmail` is required.
++- WS-01.13: the guard file is there and passes with cfn-guard 3.1.2 (hash above).
++- Docs owner: `docs/KNOWN-LIMITATIONS.md` 3.8 still says that the AWS host has one volume; `docs/runbooks/backup-restore.md`: after a restore to an earlier time, reset the audit tip
++  (DEPLOY.md 6.6); `docs/runbooks/alerting.md`, AuditVerifyTextfileStale: the job is `solace-audit-verify.timer`; `docs/mvp/OPEN-ITEMS.md` X-01 names one policy.
++- WS-05.17: until the stack exists the drill uses the local encrypted-volume target, and its report says so.
++- Tick handoffs.md 555, 556, 557, 561, 562, 588, 590, 1459, 1484. 1425 stays open for the real upload and restore; `BACKUP_TARGET_DIR` stays on the root disk as a local copy (accepted readiness text).
++
++## Fix round 1
++
++All 8 findings are closed. New tests are in the two existing files. No AWS call was made.
++
++| Finding | Change |
++|---|---|
++| SPEC-1, CRITICAL-4 | Both guard rules want `IpProtocol` `tcp` or `udp` and `FromPort == ToPort`. 10 more broken templates (`-1` as text and number, `icmp`, `50`, no protocol, tcp and udp 80-443, 443-80). The clauses are also pinned in the text, because the guard cases skip without cfn-guard. |
++| SPEC-2, CRITICAL-5 | Every compose block of DEPLOY.md now has both exports (sections 6.6 and 8 had none); one test covers the class, another runs the block of section 8 with a recorder. Section 8 says how to see that the agent ended well; 2.1 names the variables. |
++| SPEC-3 | `RotateKeys` wants the tag `Project` = `solace-staging`. |
++| CRITICAL-1 | `BACKUP_RETENTION_DAYS=33` in 6.1, with a test on local days + one day of slack + base interval against the expiry of the bucket. Section 8 says that a copy of the old bucket starts a new 35 days. |
++| CRITICAL-2 | An alarm check in section 4 (all `OK` about 15 minutes after the ready file), repeated after a stop, start or replacement of the host. |
++| CRITICAL-3 | Two `Deny` statements in the boundary: `BackupsStay` (no delete, bypass, retention or legal hold) and `BackupsOnlyFromAnInstance` (nothing on the backup bucket without `ec2:SourceInstanceARN`). The text of 0.1 says what is left. Section 8 also prints the lifecycle and the lock, with the expected values. |
++
++**RED:** 22 failed, 107 passed over the two files, before any change of the template, policies, guard or runbook.
++**GREEN:** the two files and `test_mvp_352_deploy_runbook.py`, with cfn-guard 3.1.2: 209 passed, 2 skipped (they start containers).
++**Mutants:** 19 on a copy, all killed.
++**Sizes:** host policy 4,772 and boundary 2,274 of 6,144 characters.
++
++**Regression** (final tree, one process at a time, cfn-guard on PATH): `tests/deploy -m "not e2e and not realinfra"` 1015 passed, 73 deselected (they need
++containers; not run); `test_mvp_038_lint_gate.py test_import_roots.py` 18 passed. ruff: the same 2 findings as before (S603, S607, an old line).
++Head tree: `snapshots.log`, label `WS-03.11:fix1-head`.
++
++### Proposed rulings (fix round 1)
++
++12. **33 days for the local copy, not the 34 of the finding** - in a simulation of 6,912 schedules (start time, length of the base, one extra `backup-now`), 35 days fail in 5,538, 34 in 21
++    (base backups of 10 minutes or more, window up to 7 minutes), 33 in none - cost if wrong: one day less in the local copy; the bucket keeps 35.
++13. **The tag condition also covers `EnableKeyRotation`, right after the key is made** - the CloudFormation handler calls it without a delay and retries only "not found". AWS says that a tag *change* can take five
++    minutes to count, and does not say whether that holds for a tag given at creation - cost if wrong: the first stack stops at `BackupKmsKey`; section 2 says what the owner then does.
++14. **`CreateTaggedKey` refuses a key that carries another `Project`** (`StringEqualsIfExists`) - without it one `TagResource` call defeats the new condition of `RotateKeys`. A key without a `Project` tag
++    can still be tagged, because KMS has no condition for "at creation"; the runbook says so - cost if wrong: the keys can read the policy of such a key and turn on its rotation.
++15. **Backups only from an EC2 instance** - `ec2:SourceInstanceARN` is in every request with the credentials of an instance role, for all services - cost if wrong: every upload is refused; `backup status` (6.5) and
++    `BackupStale` show it at once.
++16. **The deployer keeps the lifecycle and lock settings of the backup bucket** - CloudFormation sets them with its rights, so it is written down and checked in section 8 - cost if wrong: a leak can make new backups vanish until
++    somebody looks.
++
++### Documentation used
++
++AWS: IAM "Permissions boundaries for IAM entities", "Policy evaluation for requests within a single account" (an implicit deny does not limit a session that a bucket policy names, an explicit one does),
++"AWS global condition context keys" (`ec2:SourceInstanceArn`, `aws:ResourceTag`), EC2 "Identity-based policies for Amazon EC2"; KMS "ABAC for AWS KMS", "Troubleshooting ABAC", "AWS KMS permissions".
++GitHub: `CreateHandler`, `ReadHandler` and `BaseHandlerStd` of the CloudFormation KMS key provider.
++
++### Not verified
++
++All of the above on real AWS: the `Deny` with the agent's own credentials, the key creation with the tag condition, the alarm states on a real host.
++
++### Hand-offs (fix round 1)
++
++- WS-03.9 (backup agent): prune before the first `upload wal` of a start. After more than a day off, the agent uploads first, and expired files come back for 35 days.
++- Docs owner: `docs/runbooks/backup-restore.md` says 35 days for the local copy; with S3 it is 33.
++- WS-05.19: the preflight also looks for `BackupsStay` and `BackupsOnlyFromAnInstance` in `solace-staging-boundary`.
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
-index ad31485..9790765 100644
+index ad31485..eaedd05 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
 +++ b/infrastructure/aws-staging/DEPLOY.md
 @@ -6,8 +6,10 @@ cost-capped; **synthetic data only** until the go-live gate (D-31) is recorded a
@@ -38,18 +183,20 @@ index ad31485..9790765 100644
  grants nothing: it is the most that a `solace-staging-*` role may ever hold. Without it the user could
  create a role that trusts the user itself, give it every permission and assume it directly, with no
  instance involved. The user cannot change or remove the boundary, so create and edit it only with admin
-@@ -47,7 +51,9 @@ aws iam list-roles --profile "$ADMIN" --output text \
+@@ -47,7 +51,11 @@ aws iam list-roles --profile "$ADMIN" --output text \
  ```
  
  **Step 2: create the boundary.** It holds the actions of `AmazonSSMManagedInstanceCore` except reading
 -parameters (D-07), Bedrock invoke, and the objects of this account's `solace-staging-*` buckets with their key.
 +parameters (D-07), Bedrock invoke, the objects of this account's `solace-staging-*` buckets with their key, the list
 +of those objects, and metrics in the namespace `SolaceStaging`. It cuts off whatever it does not name, without an error
-+in CloudFormation, so a new permission of the host role needs a new version of it first.
++in CloudFormation, so a new permission of the host role needs a new version of it first. Its two `Deny` statements keep the
++backups: no role may delete one or change its lock, and only a role that runs on an EC2 instance may touch the backup bucket
++at all. They have to be a `Deny`: what a bucket policy gives to a role session is not cut off by a mere omission here.
  
  ```bash
  cat >/tmp/solace-staging-boundary.json <<'JSON'
-@@ -125,6 +131,28 @@ cat >/tmp/solace-staging-boundary.json <<'JSON'
+@@ -125,6 +133,54 @@ cat >/tmp/solace-staging-boundary.json <<'JSON'
            "kms:ViaService": "s3.us-east-1.amazonaws.com"
          }
        }
@@ -75,10 +222,36 @@ index ad31485..9790765 100644
 +          "cloudwatch:namespace": "SolaceStaging"
 +        }
 +      }
++    },
++    {
++      "Sid": "BackupsStay",
++      "Effect": "Deny",
++      "Action": [
++        "s3:BypassGovernanceRetention",
++        "s3:DeleteObject",
++        "s3:DeleteObjectVersion",
++        "s3:PutObjectLegalHold",
++        "s3:PutObjectRetention"
++      ],
++      "Resource": "arn:aws:s3:::solace-staging-*backupbucket-*/*"
++    },
++    {
++      "Sid": "BackupsOnlyFromAnInstance",
++      "Effect": "Deny",
++      "Action": "s3:*",
++      "Resource": [
++        "arn:aws:s3:::solace-staging-*backupbucket-*",
++        "arn:aws:s3:::solace-staging-*backupbucket-*/*"
++      ],
++      "Condition": {
++        "Null": {
++          "ec2:SourceInstanceARN": "true"
++        }
++      }
      }
    ]
  }
-@@ -224,14 +252,34 @@ aws iam attach-user-policy --user-name MedCodex-Local \
+@@ -224,14 +280,43 @@ aws iam attach-user-policy --user-name MedCodex-Local \
    --policy-arn arn:aws:iam::253025918446:policy/SolaceStagingDeployerForMedCodexLocal \
    --profile "$ADMIN"
  ```
@@ -107,15 +280,24 @@ index ad31485..9790765 100644
  let another account into a `solace-staging-*` bucket through its bucket policy. Such a role or bucket policy
  keeps working after the policies are detached, so revoke with every step of section 8.
  
-+The keys cannot read, change or delete a backup themselves: the host policy denies it, and it gives no right to change,
-+disable or delete the backup key. What is left: a bucket policy that lets another account delete locked backups, and
-+code that they run on the host. The object lock protects against a stolen host role and against mistakes, not against
-+the owner of the account.
++The keys give no right to change, disable or delete the backup key. The host policy denies them every read, change and
++deletion of a backup, and the boundary denies the same to the roles that they create, except on an EC2 instance. What is left:
++
++- **Code on an instance**, the host or another one that they start with such a role. It can read the backups, which are
++  encrypted with `BACKUP_ENCRYPTION_KEY`, and write over them, but the locked version stays.
++- **The settings of the backup bucket**, which CloudFormation sets with their rights. A bucket policy can let another account
++  delete locked backups. Without the default lock, or with an expiry of one day, new backups vanish soon after they were written.
++
++So the object lock protects against a stolen host role and against mistakes, not against somebody who holds these keys. After a leak,
++check all of these settings (section 8).
++
++The rights on KMS keys want the tag `Project` = `solace-staging`. The keys can put that tag on a key that has no `Project` tag, because AWS
++cannot limit tagging to a new key. All that this opens is reading its policy and turning on its rotation.
 +
  ### 0.2 Check the grant
  
  The read-only IAM simulation of 2026-10-19 for `MedCodex-Local` allowed only `bedrock:InvokeModel`
-@@ -270,6 +318,12 @@ check iam:PassRole "arn:aws:iam::$ACCT:role/solace-staging-role" iam:PassedToSer
+@@ -270,6 +355,12 @@ check iam:PassRole "arn:aws:iam::$ACCT:role/solace-staging-role" iam:PassedToSer
  check s3:CreateBucket "arn:aws:s3:::solace-staging-check"
  check ses:CreateEmailIdentity "arn:aws:ses:us-east-1:$ACCT:identity/check.example"
  check "ec2:DescribeInstances ssm:DescribeInstanceInformation bedrock:ListInferenceProfiles" "*"
@@ -128,7 +310,7 @@ index ad31485..9790765 100644
  # expected: implicitDeny
  check "iam:CreateRole iam:PutRolePolicy iam:AttachRolePolicy" "arn:aws:iam::$ACCT:role/solace-staging-role"
  check "iam:PutRolePermissionsBoundary iam:DeleteRolePermissionsBoundary iam:UpdateAssumeRolePolicy" \
-@@ -279,6 +333,10 @@ check ec2:RunInstances "arn:aws:ec2:us-east-1::image/ami-check" ec2:Owner "$ACCT
+@@ -279,6 +370,10 @@ check ec2:RunInstances "arn:aws:ec2:us-east-1::image/ami-check" ec2:Owner "$ACCT
  check ec2:RunInstances "arn:aws:ec2:us-east-1:$ACCT:security-group/sg-other"
  check ec2:TerminateInstances "arn:aws:ec2:us-east-1:$ACCT:instance/i-other"
  check ssm:GetParameters "arn:aws:ssm:us-east-1:$ACCT:parameter/check"
@@ -139,7 +321,7 @@ index ad31485..9790765 100644
  ```
  
  ### 0.3 Owner actions before real-user traffic
-@@ -334,6 +392,14 @@ Pick any `SubnetId` from the list.
+@@ -334,6 +429,14 @@ Pick any `SubnetId` from the list.
  
  The `solace-staging-boundary` policy of section 0.1 must exist first: the template's role names it.
  
@@ -154,7 +336,7 @@ index ad31485..9790765 100644
  ```bash
  aws cloudformation create-stack \
    --stack-name solace-staging \
-@@ -343,6 +409,9 @@ aws cloudformation create-stack \
+@@ -343,6 +446,9 @@ aws cloudformation create-stack \
        ParameterKey=SubnetId,ParameterValue=<SUBNET_ID> \
        ParameterKey=InstanceType,ParameterValue=m5.xlarge \
        ParameterKey=EnvironmentName,ParameterValue=staging \
@@ -164,7 +346,7 @@ index ad31485..9790765 100644
    --tags Key=Project,Value=solace-staging \
    --profile "$PROFILE" --region us-east-1
  
-@@ -360,6 +429,68 @@ such stack at a time. Keep the stack name and the `Project` tag: the deployer po
+@@ -360,6 +466,72 @@ such stack at a time. Keep the stack name and the `Project` tag: the deployer po
  Once section 0.4 has settled the model, add its ARNs (a comma inside a value is written `\,`):
  `ParameterKey=BedrockInvokeResourceArns,ParameterValue="<ARN_1>\,<ARN_2>"`.
  
@@ -181,13 +363,17 @@ index ad31485..9790765 100644
 +    --query "Subscriptions[].SubscriptionArn" --output text
 +  ```
 +  The memory and disk alarms count missing data as an alarm, so they fire while the host is being built, and whenever it is
-+  stopped or its CloudWatch agent is dead.
++  stopped or its CloudWatch agent is dead. **A mail goes out only when an alarm changes its state**, so one that never leaves
++  `ALARM` stays silent for ever: do the alarm check of section 4.
 +- **DNS.** Without `HostedZoneId`, create four A records yourself, for the domain and for its names `api`, `auth` and `grafana`,
 +  to the address of the output `PublicIp`. It stays the same when the host stops, starts or is replaced. Caddy gets its
 +  certificates only after the records work.
 +- **When the stack fails** at `ElasticIpAssociation` and the message names a `network-interface`: AWS then also asks for the right on the
 +  interface of the host. The host policy leaves it out, because it would let the keys move the address onto any host of
 +  the account. The owner decides. After any failed creation the backup bucket and its key are left over (section 8).
++- **When it fails** at `BackupKmsKey` and the message names `kms:EnableKeyRotation`: the right depends on the tag of the key, and AWS says that a
++  tag can take up to five minutes to count. The owner takes the condition out of the statement `RotateKeys`, publishes the host
++  policy, and puts it back when the stack exists.
 +
 +### 2.1 Change the stack later
 +
@@ -223,17 +409,17 @@ index ad31485..9790765 100644
 +- A larger `DataVolumeSizeGb` also needs `sudo xfs_growfs /var/lib/docker` on the host. AWS allows one change of a volume in some hours.
 +- UserData runs once, when the host is made. A change of it in the template does not reach a running host, but the update stops
 +  and starts the host, so its secrets are gone (section 6.5).
-+- **A new host on purpose** (a new image, another size of the root disk): make sure that `backup status` exits 0 and says `s3`, and stop
-+  the stack and the host as in section 8. Then detach the data volume, because CloudFormation attaches it to the new host before it
++- **A new host on purpose** (a new image, another size of the root disk): with `COMPOSE_ENV_FILES` and `COMPOSE_FILE` set as in section
++  6.5, make sure that `docker compose run --rm backup status` exits 0 and says `s3`, and stop the stack and the host as in section 8. Then detach the data volume, because CloudFormation attaches it to the new host before it
 +  lets the old one go: `aws ec2 detach-volume --volume-id "$VOLUME" --profile "$PROFILE" --region us-east-1`. Keep the `SubnetId`: in
 +  another zone the volume would be replaced by an empty one. The plan then shows `Instance` with `True` and `DataVolume` with
-+  `Conditional`. The new host gets the same address and mounts the volume as it is. Nobody has tried this on AWS yet, so practise it
-+  before real users come.
++  `Conditional`. The new host gets the same address and mounts the volume as it is. Repeat the alarm check of section 4, because the
++  alarms now watch another instance. Nobody has tried this on AWS yet, so practise it before real users come.
 +
  ## 3. (Optional) cost-guardrail budget
  
  ```bash
-@@ -381,10 +512,13 @@ aws ssm start-session --target "$INSTANCE" --profile "$PROFILE" --region us-east
+@@ -381,10 +553,25 @@ aws ssm start-session --target "$INSTANCE" --profile "$PROFILE" --region us-east
  ```
  Wait for `/opt/solace-staging-ready` to exist (UserData finished installing Docker):
  `sudo cloud-init status --wait` then `test -f /opt/solace-staging-ready && echo ready`. If the file is
@@ -246,39 +432,57 @@ index ad31485..9790765 100644
 +`/var/lib/docker` (the database, the volumes and the images) is the data volume, not the root disk. `mountpoint /var/lib/docker`
 +must say so. Docker refuses to start without it; find out why the volume is missing, and never remove that check.
 +
++**The alarm check**, on the workstation, about 15 minutes after the ready file has appeared, and again after every stop, start or
++replacement of the host:
++
++```bash
++aws cloudwatch describe-alarms --alarm-name-prefix solace-staging- --profile "$PROFILE" --region us-east-1 \
++  --query "MetricAlarms[].[AlarmName,StateValue]" --output text
++```
++Every alarm must say `OK`. If `MemoryAlarm`, `RootDiskAlarm` or `DataDiskAlarm` still says `ALARM` after 15 minutes, its measurements do not
++arrive or the limit is really passed. Nobody gets another mail about it, so a full disk would go unnoticed. On the host, read
++`/opt/aws/amazon-cloudwatch-agent/logs/amazon-cloudwatch-agent.log`, and compare with `df -h / /var/lib/docker` and `free -m`. Do not go
++on before all are `OK`.
++
  ## 5. Ship the code
  
  The host gets the exact tree of a checkpoint as an archive, through the artifact bucket. It never gets a clone, a token
-@@ -448,6 +582,17 @@ docker run --rm --network none -v /opt/solace:/src:ro -v /etc/solace:/etc/solace
+@@ -448,6 +635,23 @@ docker run --rm --network none -v /opt/solace:/src:ro -v /etc/solace:/etc/solace
  It must print `no secret holds a value` and exit 0. It names every secret that has a value, every line that it cannot
  read and every value that you still have to choose, such as `BEDROCK_MODEL_ID` (section 0.4). Do not go on before.
  
-+**Backups to S3.** Add these two lines, with the outputs `BackupBucketName` and `BackupKmsKeyArn` of the stack. Without them the only
++**Backups to S3.** Add these three lines, with the outputs `BackupBucketName` and `BackupKmsKeyArn` of the stack. Without them the only
 +copy is on this host.
 +
 +```
 +BACKUP_S3_URI=s3://<BackupBucketName>/postgres
 +BACKUP_KMS_KEY_ID=<BackupKmsKeyArn>
++BACKUP_RETENTION_DAYS=33
 +```
 +The host has no static key for it: the agent uses the instance role, which can add and read backups but not delete one. Object
 +lock keeps every object for 35 days. Then it gets a delete marker, and it is gone about two days later (S3 rounds each
 +step up to the next midnight UTC).
 +
++**`BACKUP_RETENTION_DAYS` must stay at 33 or less**, for the local copy only. The agent uploads every local file that the bucket does not
++show. If the bucket dropped a file first, the agent would upload it again, locked for another 35 days, and the data of an erased
++account would stay twice as long as D-24 allows. The agent removes old files only when it makes its daily base backup, so
++34 is too tight. After it was off for longer than a day it can still upload some expired files again at its first start.
++
  ### 6.2 The age key
  
  First make sure that nothing records the session, on the workstation:
-@@ -505,8 +650,8 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+@@ -505,8 +709,8 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
    ```bash
    install -d -m 0700 /mnt/solace-backup/postgres
    ```
 -  This host has one disk only, so until the backup bucket exists (WS-03.11) the backups are lost together with the
 -  database when the instance goes. That is good enough for synthetic data only.
 +  This directory is on the root disk, not on the data volume, and goes with the instance. It is only the local copy of what is in
-+  the bucket, and no backup by itself: set the two `BACKUP_` lines of section 6.1.
++  the bucket, and no backup by itself: set the three lines of section 6.1.
  - **Old crisis events.** On a database that already holds data, look for events that wait to be sent. This version sends
    them at its first start, and they can page clinicians for crises of the past.
  
-@@ -533,10 +678,31 @@ docker compose up -d --force-recreate
+@@ -533,10 +737,34 @@ docker compose up -d --force-recreate
  docker compose ps -a
  ```
  Every service must become `healthy` (`pg-backup` too), and `migrate` must show `Exited (0)`: it applies the migrations on every start.
@@ -301,7 +505,10 @@ index ad31485..9790765 100644
 +```bash
 +systemctl list-timers solace-audit-verify.timer
 +systemctl start solace-audit-verify && journalctl -u solace-audit-verify -n 5 --no-pager
-+cd /opt/solace && docker compose exec -T user-service ls -l /textfile/solace_audit.prom   # -rw-r--r--, and of now
++cd /opt/solace
++export COMPOSE_ENV_FILES=/etc/solace/staging.env
++export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
++docker compose exec -T user-service ls -l /textfile/solace_audit.prom   # -rw-r--r--, and of now
 +```
 +
 +The number and the hash of the last row of the last good night are in `/var/lib/solace-audit/tip` (root only, on the root disk, and in
@@ -312,14 +519,22 @@ index ad31485..9790765 100644
  
  ## 7. Hand back -- what Claude then drives (Stage 3)
  
-@@ -548,16 +714,42 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
+@@ -548,16 +776,53 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
  
  ## 8. Teardown (when verification is done)
  
-+First stop everything, on the host. The backup agent ships its last files, and a volume that is still mounted cannot be detached:
++First stop everything, on the host. The backup agent ships its last files, and a volume that is still mounted cannot be detached.
++Without the two exports compose does not know the backup agent and leaves it running, without an error:
  ```bash
-+cd /opt/solace && docker compose stop && docker compose ps -a
++cd /opt/solace
++export COMPOSE_ENV_FILES=/etc/solace/staging.env
++export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
++docker compose stop && docker compose ps -a
++docker compose logs --tail 10 pg-backup
 +```
++`pg-backup` must be listed as `Exited (0)`, and its last lines must end with `the spool is empty` and hold no `error:`. Otherwise the last
++changes are not in the bucket: find the cause, start `postgres` and `pg-backup` again (`docker compose up -d postgres pg-backup`) and repeat the stop.
++
 +Then, on the workstation, stop the instance and note the data volume, then delete the stack. The memory and disk alarms mail once.
 +```bash
 +aws ec2 stop-instances --instance-ids "$INSTANCE" --profile "$PROFILE" --region us-east-1
@@ -355,11 +570,14 @@ index ad31485..9790765 100644
 +
 +A new stack makes a new backup bucket and a new key, and its host cannot read the old ones. To restore from the old bucket, copy it with
 +the owner's credentials, `aws s3 sync s3://<OLD_BUCKET>/postgres s3://<NEW_BUCKET>/postgres --profile "$ADMIN"`, and go on with "Restore on a new host" of
-+the [backup runbook](../../docs/runbooks/backup-restore.md). S3 then encrypts the copies with the new key.
++the [backup runbook](../../docs/runbooks/backup-restore.md). S3 then encrypts the copies with the new key. **Every copy counts as a new
++object**: it is locked and kept for another 35 days, so the data of an erased account stays longer than D-24 allows. Copy only when
++you need the restore, and write the date down. The owner deletes the copies when the restored host has made its own base backup and
++nobody needs an older one; that takes the right `s3:BypassGovernanceRetention`.
  
  To revoke the deployer grant, with admin credentials. If the user's access keys may have leaked, switch them off
  first. That stops everything else that uses these keys, so the owner makes a new key for that work afterwards. Do
-@@ -569,7 +761,7 @@ aws iam update-access-key --user-name MedCodex-Local --access-key-id "$KEY_ID" -
+@@ -569,7 +834,7 @@ aws iam update-access-key --user-name MedCodex-Local --access-key-id "$KEY_ID" -
  ```
  Then detach the policies, before the checks below, so that no new role can appear:
  ```bash
@@ -368,16 +586,22 @@ index ad31485..9790765 100644
    aws iam detach-user-policy --user-name MedCodex-Local \
      --policy-arn "arn:aws:iam::253025918446:policy/$policy" --profile "$ADMIN"
  done
-@@ -606,7 +798,7 @@ aws ec2 describe-instances --profile "$ADMIN" --region us-east-1 --output table
+@@ -606,20 +871,34 @@ aws ec2 describe-instances --profile "$ADMIN" --region us-east-1 --output table
    --query "Reservations[].Instances[].[InstanceId,LaunchTime,IamInstanceProfile.Arn]"
  ```
  
 -Then check the buckets. The teardown keeps the artifact bucket and its policy, and the deployer could change the
+-policy and the default encryption of every `solace-staging-*` bucket:
 +Then check the buckets. The teardown keeps both buckets and their policies, and the deployer could change the
- policy and the default encryption of every `solace-staging-*` bucket:
++policy, the default encryption, the expiry and the default lock of every `solace-staging-*` bucket:
  ```bash
  for bucket in $(aws s3api list-buckets --profile "$ADMIN" --output text \
-@@ -617,9 +809,11 @@ for bucket in $(aws s3api list-buckets --profile "$ADMIN" --output text \
+     --query "Buckets[?starts_with(Name, 'solace-staging-')].Name"); do
+   echo "== $bucket"
+   aws s3api get-bucket-policy --bucket "$bucket" --profile "$ADMIN" --query Policy --output text
+   aws s3api get-bucket-encryption --bucket "$bucket" --profile "$ADMIN"
++  aws s3api get-bucket-lifecycle-configuration --bucket "$bucket" --profile "$ADMIN"
++  aws s3api get-object-lock-configuration --bucket "$bucket" --profile "$ADMIN"
  done
  ```
  Expected for each bucket: a policy with one statement, `DenyPlainHttp`, whose `Effect` is `Deny`; and the
@@ -385,14 +609,24 @@ index ad31485..9790765 100644
 -template's bucket always has a policy, so it means that someone removed it. If anything differs, or if the user's
 -access keys leaked, do not use the bucket again: its archives may have been replaced, and the host runs them.
 +encryption `aws:kms`, without a `KMSMasterKeyID` for the artifact bucket and with the `BackupKmsKeyArn` of the stack for the
-+backup bucket. A `NoSuchBucketPolicy` error lets no outsider in, but the
++backup bucket. Then one lifecycle rule, enabled and without a prefix, and the default lock:
++
++| Bucket | `Expiration` and `NoncurrentVersionExpiration`, days | Default lock |
++|---|---|---|
++| Artifact bucket | 14 and 14 | none, the command says `ObjectLockConfigurationNotFoundError` |
++| Backup bucket | 35 and 1 | `GOVERNANCE`, 35 days |
++
++If the expiry or the lock of the backup bucket differs, newer backups may be gone already or go tonight. Stop that first with
++`aws s3api delete-bucket-lifecycle --bucket <BACKUP_BUCKET> --profile "$ADMIN"`, then set both to the values of the table again.
++
++A `NoSuchBucketPolicy` error lets no outsider in, but the
 +template's buckets always have a policy, so it means that someone removed it. If anything differs, or if the user's
 +access keys leaked, do not use the artifact bucket again: its archives may have been replaced, and the host runs them.
 +Keep the backup bucket, whose locked objects may be the only backup, but trust its files only after a restore drill.
  Delete the stack if it still exists; a new stack gets a new bucket. A policy that differs must go at once,
  because it may let another account in:
  ```bash
-@@ -627,5 +821,27 @@ BUCKET=solace-staging-unexpected
+@@ -627,5 +906,27 @@ BUCKET=solace-staging-unexpected
  aws s3api delete-bucket-policy --bucket "$BUCKET" --profile "$ADMIN"
  ```
  
@@ -423,10 +657,10 @@ index ad31485..9790765 100644
  access.
 diff --git a/infrastructure/aws-staging/guard/solace-staging.guard b/infrastructure/aws-staging/guard/solace-staging.guard
 new file mode 100644
-index 0000000..c5b1843
+index 0000000..cc2decb
 --- /dev/null
 +++ b/infrastructure/aws-staging/guard/solace-staging.guard
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,51 @@
 +# cfn-guard rules for solace-staging.yaml (MVP-043, D-25). They hold for whatever the template gets later.
 +#   cfn-guard validate -d infrastructure/aws-staging/solace-staging.yaml -r infrastructure/aws-staging/guard/solace-staging.guard
 +
@@ -447,16 +681,21 @@ index 0000000..c5b1843
 +    %instances.Properties.BlockDeviceMappings[*].Ebs.Encrypted == true <<a disk of an instance is not encrypted>>
 +}
 +
++# Both rules name the protocol: with any other one, such as -1, EC2 ignores the ports and opens all of them.
 +rule only_the_web_ports_are_open when %groups !empty {
 +    %groups.Properties.SecurityGroupIngress[*] {
++        IpProtocol IN ['tcp', 'udp']
 +        FromPort IN [80, 443] <<only 80 and 443 may be open, operators use SSM>>
 +        FromPort == ToPort
 +    }
 +}
 +
 +rule no_other_ingress_rule_opens_a_port when %ingress_rules !empty {
-+    %ingress_rules.Properties.FromPort IN [80, 443] <<only 80 and 443 may be open, operators use SSM>>
-+    %ingress_rules.Properties.ToPort IN [80, 443]
++    %ingress_rules.Properties {
++        IpProtocol IN ['tcp', 'udp']
++        FromPort IN [80, 443] <<only 80 and 443 may be open, operators use SSM>>
++        FromPort == ToPort
++    }
 +}
 +
 +rule every_bucket_is_private_versioned_and_encrypted when %buckets !empty {
@@ -475,10 +714,10 @@ index 0000000..c5b1843
 +}
 diff --git a/infrastructure/aws-staging/solace-staging-deployer-host-policy.json b/infrastructure/aws-staging/solace-staging-deployer-host-policy.json
 new file mode 100644
-index 0000000..f6cb977
+index 0000000..bc524a4
 --- /dev/null
 +++ b/infrastructure/aws-staging/solace-staging-deployer-host-policy.json
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,251 @@
 +{
 +  "Version": "2012-10-17",
 +  "Statement": [
@@ -598,6 +837,9 @@ index 0000000..f6cb977
 +      "Condition": {
 +        "StringEquals": {
 +          "aws:RequestTag/Project": "solace-staging"
++        },
++        "StringEqualsIfExists": {
++          "aws:ResourceTag/Project": "solace-staging"
 +        }
 +      }
 +    },
@@ -611,7 +853,12 @@ index 0000000..f6cb977
 +        "kms:GetKeyRotationStatus",
 +        "kms:ListResourceTags"
 +      ],
-+      "Resource": "arn:aws:kms:us-east-1:253025918446:key/*"
++      "Resource": "arn:aws:kms:us-east-1:253025918446:key/*",
++      "Condition": {
++        "StringEquals": {
++          "aws:ResourceTag/Project": "solace-staging"
++        }
++      }
 +    },
 +    {
 +      "Sid": "AlarmTopic",
@@ -723,7 +970,7 @@ index 0000000..f6cb977
 +  ]
 +}
 diff --git a/infrastructure/aws-staging/solace-staging.yaml b/infrastructure/aws-staging/solace-staging.yaml
-index 216b9aa..6a92338 100644
+index 216b9aa..62579c4 100644
 --- a/infrastructure/aws-staging/solace-staging.yaml
 +++ b/infrastructure/aws-staging/solace-staging.yaml
 @@ -1,17 +1,20 @@
@@ -872,7 +1119,7 @@ index 216b9aa..6a92338 100644
    # Code archives (artifacts/<tree>.zip) and release-gate results (gate/<tree>/). CloudFormation
    # names it <stack name>-artifactbucket-<suffix>, inside the deployer policy's solace-staging-*.
    # Retained because a bucket that holds objects cannot be deleted; its objects expire by themselves.
-@@ -241,6 +334,74 @@ Resources:
+@@ -241,6 +334,75 @@ Resources:
              Condition:
                Bool: { "aws:SecureTransport": "false" }
  
@@ -915,7 +1162,8 @@ index 216b9aa..6a92338 100644
 +      LifecycleConfiguration:
 +        Rules:
 +          # The agent deletes nothing here. After 35 days a backup gets a delete marker, and the old version
-+          # goes a day later, when its lock is over (D-24: an erased account leaves the backups).
++          # goes a day later, when its lock is over (D-24: an erased account leaves the backups). The host must
++          # drop its local copy first (BACKUP_RETENTION_DAYS, DEPLOY.md 6.1), or it uploads the file again.
 +          - Id: expire-after-35-days
 +            Status: Enabled
 +            ExpirationInDays: 35
@@ -947,7 +1195,7 @@ index 216b9aa..6a92338 100644
    InstanceProfile:
      Type: AWS::IAM::InstanceProfile
      Properties:
-@@ -251,8 +412,24 @@ Resources:
+@@ -251,8 +413,24 @@ Resources:
    SecurityGroup:
      Type: AWS::EC2::SecurityGroup
      Properties:
@@ -973,7 +1221,7 @@ index 216b9aa..6a92338 100644
        SecurityGroupEgress:
          - IpProtocol: "-1"
            CidrIp: 0.0.0.0/0
-@@ -265,7 +442,7 @@ Resources:
+@@ -265,7 +443,7 @@ Resources:
      Type: AWS::EC2::Instance
      Properties:
        InstanceType: !Ref InstanceType
@@ -982,7 +1230,7 @@ index 216b9aa..6a92338 100644
        IamInstanceProfile: !Ref InstanceProfile
        SubnetId: !Ref SubnetId
        SecurityGroupIds:
-@@ -293,8 +470,35 @@ Resources:
+@@ -293,8 +471,35 @@ Resources:
            Fn::Sub: |
              #!/bin/bash
              set -euxo pipefail
@@ -1019,7 +1267,7 @@ index 216b9aa..6a92338 100644
  
              # Decrypted secrets live only here: root-only, in memory, empty after every boot.
              grep -q ' /run/secrets tmpfs ' /etc/fstab || echo \
-@@ -325,6 +529,91 @@ Resources:
+@@ -325,6 +530,91 @@ Resources:
              python3.12 --version
              aws --version
              /usr/local/bin/uv --version
@@ -1111,7 +1359,7 @@ index 216b9aa..6a92338 100644
              cat >/etc/motd <<'MOTD'
              ============================================================
               Solace-AI ${EnvironmentName} host. SYNTHETIC DATA ONLY
-@@ -336,6 +625,201 @@ Resources:
+@@ -336,6 +626,201 @@ Resources:
              MOTD
              touch /opt/solace-staging-ready
  
@@ -1313,7 +1561,7 @@ index 216b9aa..6a92338 100644
  Outputs:
    InstanceId:
      Description: EC2 instance id of the staging host.
-@@ -343,6 +827,18 @@ Outputs:
+@@ -343,6 +828,18 @@ Outputs:
    ArtifactBucketName:
      Description: Code archives go to artifacts/, release-gate results come back under gate/.
      Value: !Ref ArtifactBucket
@@ -1333,10 +1581,10 @@ index 216b9aa..6a92338 100644
      Description: Open a keyless shell on the host (requires the deployer policy).
      Value: !Sub "aws ssm start-session --target ${Instance} --region ${AWS::Region}"
 diff --git a/tests/deploy/test_d25_aws_access.py b/tests/deploy/test_d25_aws_access.py
-index 8f3303b..68610ed 100644
+index 8f3303b..be72e6d 100644
 --- a/tests/deploy/test_d25_aws_access.py
 +++ b/tests/deploy/test_d25_aws_access.py
-@@ -16,6 +16,7 @@ AWS_DIR = REPO / "infrastructure/aws-staging"
+@@ -16,11 +16,13 @@ AWS_DIR = REPO / "infrastructure/aws-staging"
  TEMPLATE = AWS_DIR / "solace-staging.yaml"
  POLICY_FILE = AWS_DIR / "solace-staging-deployer-policy.json"
  POLICY = json.loads(POLICY_FILE.read_text(encoding="utf-8"))
@@ -1344,7 +1592,13 @@ index 8f3303b..68610ed 100644
  DEPLOY = (AWS_DIR / "DEPLOY.md").read_text(encoding="utf-8")
  ACCOUNT = "253025918446"
  EC2 = f"arn:aws:ec2:us-east-1:{ACCOUNT}:"
-@@ -31,9 +32,12 @@ def _runbook_policy(name):
+ STAGING_ROLES = f"arn:aws:iam::{ACCOUNT}:role/solace-staging-*"
+ SSM_CORE = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
++BACKUP_BUCKETS = "arn:aws:s3:::solace-staging-*backupbucket-*"
+ BOUNDARY = f"arn:aws:iam::{ACCOUNT}:policy/solace-staging-boundary"
+ # names and paths that would hand a container AWS credentials other than the instance role (handed over by WS-03.19)
+ CREDENTIAL_FILE_NAMES = {"AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE"}
+@@ -31,9 +33,12 @@ def _runbook_policy(name):
      assert len(found) == 1, f"DEPLOY.md has {len(found)} documents named {name}"
      return json.loads(found[0])
  
@@ -1359,7 +1613,7 @@ index 8f3303b..68610ed 100644
  
  def _list(value):
      return [value] if isinstance(value, str | dict) else list(value or [])
-@@ -42,10 +46,10 @@ def _acts(stmt):
+@@ -42,10 +47,10 @@ def _acts(stmt):
      return _list(stmt.get("Action"))
  
  def _policy_actions():
@@ -1372,7 +1626,7 @@ index 8f3303b..68610ed 100644
  
  def _grants(action, arn):
      """The policy statements that name ``action`` and whose resources match ``arn``."""
-@@ -66,7 +70,8 @@ def test_policy_is_a_managed_policy_for_the_existing_user():
+@@ -66,7 +71,8 @@ def test_policy_is_a_managed_policy_for_the_existing_user():
      # IAM refuses the Id element in an identity-based policy, so the name lives in the create-policy command
      assert set(POLICY) == {"Version", "Statement"}
      assert re.search(r"create-policy\s.*?--policy-name SolaceStagingDeployerForMedCodexLocal\b", DEPLOY, re.S)
@@ -1382,7 +1636,7 @@ index 8f3303b..68610ed 100644
          assert set(doc) == {"Version", "Statement"} and doc["Version"] == "2012-10-17"
          assert len(json.dumps(doc, separators=(",", ":"))) <= 6144  # IAM managed-policy size limit
      assert "MedCodex-Local" in DEPLOY and "attach-user-policy" in DEPLOY
-@@ -76,7 +81,8 @@ def test_policy_statement_ids_are_unique_and_valid():
+@@ -76,7 +82,8 @@ def test_policy_statement_ids_are_unique_and_valid():
      statements = _deployer()
      sids = [s["Sid"] for s in statements]
      assert len(set(sids)) == len(sids) and all(re.fullmatch(r"[A-Za-z0-9]+", s) for s in sids)
@@ -1392,7 +1646,7 @@ index 8f3303b..68610ed 100644
  
  def _when(equals):
      return {"StringEquals": equals}
-@@ -110,6 +116,32 @@ SCOPES = {
+@@ -110,6 +117,34 @@ SCOPES = {
                                                                  "iam:PermissionsBoundary": BOUNDARY})),
      "SolaceStagingInstanceProfile": ([STAGING_ROLES, f"arn:aws:iam::{ACCOUNT}:instance-profile/solace-staging-*"], None),
      "SolaceStagingPassRoleToEc2": ([STAGING_ROLES], _when({"iam:PassedToService": "ec2.amazonaws.com"})),
@@ -1407,8 +1661,10 @@ index 8f3303b..68610ed 100644
 +    "SnapshotOfTaggedVolume": (["arn:aws:ec2:us-east-1::snapshot/*"], None),
 +    "DisassociateFromInterface": ([EC2 + "network-interface/*"], None),
 +    "BackupBucketLock": (["arn:aws:s3:::solace-staging-*"], None),
-+    "CreateTaggedKey": (["*"], _when({"aws:RequestTag/Project": "solace-staging"})),
-+    "RotateKeys": ([f"arn:aws:kms:us-east-1:{ACCOUNT}:key/*"], None),
++    # with IfExists a new key, which has no tag yet, can be made, and a key that carries another project cannot be renamed
++    "CreateTaggedKey": (["*"], {"StringEquals": {"aws:RequestTag/Project": "solace-staging"},
++                                "StringEqualsIfExists": {"aws:ResourceTag/Project": "solace-staging"}}),
++    "RotateKeys": ([f"arn:aws:kms:us-east-1:{ACCOUNT}:key/*"], _when({"aws:ResourceTag/Project": "solace-staging"})),
 +    "AlarmTopic": ([f"arn:aws:sns:us-east-1:{ACCOUNT}:solace-staging-*"], None),
 +    "AlarmMails": ([f"arn:aws:sns:us-east-1:{ACCOUNT}:solace-staging-*"], _when({"sns:Protocol": "email"})),
 +    "HostAlarms": ([f"arn:aws:cloudwatch:us-east-1:{ACCOUNT}:alarm:solace-staging-*"], None),
@@ -1425,7 +1681,7 @@ index 8f3303b..68610ed 100644
  }
  
  def test_every_deployer_statement_keeps_its_scope():
-@@ -128,6 +160,7 @@ def test_deployer_iam_actions_are_exactly_the_reviewed_ones():
+@@ -128,6 +163,7 @@ def test_deployer_iam_actions_are_exactly_the_reviewed_ones():
          "SolaceStagingBoundedRoles": {"iam:CreateRole", "iam:PutRolePolicy"},
          "SolaceStagingAttachSsmCoreOnly": {"iam:AttachRolePolicy"},
          "SolaceStagingPassRoleToEc2": {"iam:PassRole"},
@@ -1433,7 +1689,26 @@ index 8f3303b..68610ed 100644
          "SolaceStagingInstanceProfile": {
              "iam:DeleteRole", "iam:GetRole", "iam:TagRole", "iam:UntagRole", "iam:DeleteRolePolicy", "iam:GetRolePolicy",
              "iam:ListRolePolicies", "iam:ListAttachedRolePolicies", "iam:DetachRolePolicy", "iam:CreateInstanceProfile",
-@@ -164,6 +197,8 @@ def test_the_boundary_allows_only_what_the_host_may_ever_hold(cfn_template):
+@@ -153,9 +189,15 @@ SSM_CORE_ACTIONS = {
+     "ec2messages:GetMessages", "ec2messages:SendReply"}
+ 
+ def test_the_boundary_allows_only_what_the_host_may_ever_hold(cfn_template):
+-    statements = _runbook_policy("solace-staging-boundary")["Statement"]
+-    assert all(s["Effect"] == "Allow" and set(s) <= {"Sid", "Effect", "Action", "Resource", "Condition"}
+-               for s in statements)
++    everything = _runbook_policy("solace-staging-boundary")["Statement"]
++    assert all(set(s) <= {"Sid", "Effect", "Action", "Resource", "Condition"} for s in everything)
++    assert {s["Sid"]: (s["Effect"], set(_acts(s)), _list(s["Resource"]), s.get("Condition")) for s in everything
++            if s["Effect"] != "Allow"} == {
++        "BackupsStay": ("Deny", {"s3:BypassGovernanceRetention", "s3:DeleteObject", "s3:DeleteObjectVersion",
++                                 "s3:PutObjectLegalHold", "s3:PutObjectRetention"}, [f"{BACKUP_BUCKETS}/*"], None),
++        "BackupsOnlyFromAnInstance": ("Deny", {"s3:*"}, [BACKUP_BUCKETS, f"{BACKUP_BUCKETS}/*"],
++                                      {"Null": {"ec2:SourceInstanceARN": "true"}})}
++    statements = [s for s in everything if s["Effect"] == "Allow"]
+     held = {s["Sid"]: (set(_acts(s)), _list(s["Resource"]), s.get("Condition")) for s in statements}
+     assert len(held) == len(statements) and held == {
+         "SsmCore": (SSM_CORE_ACTIONS, ["*"], None),
+@@ -164,12 +206,47 @@ def test_the_boundary_allows_only_what_the_host_may_ever_hold(cfn_template):
                             f"arn:aws:bedrock:*:{ACCOUNT}:application-inference-profile/*"], None),
          "ArtifactObjects": ({"s3:GetObject", "s3:PutObject", "s3:PutObjectAcl"}, ["arn:aws:s3:::solace-staging-*/*"],
                              _when({"aws:ResourceAccount": ACCOUNT})),
@@ -1442,7 +1717,46 @@ index 8f3303b..68610ed 100644
          "BucketKeyThroughS3": ({"kms:Decrypt", "kms:GenerateDataKey"}, [f"arn:aws:kms:us-east-1:{ACCOUNT}:key/*"],
                                 _when({"kms:ViaService": "s3.us-east-1.amazonaws.com"}))}
      # a boundary cuts off whatever it does not name, so the template may allow the role nothing else
-@@ -186,6 +221,70 @@ def test_policy_covers_what_cloudformation_does_for_the_artifact_bucket():
+     allowed = {a for s in _role_statements(cfn_template) if s["Effect"] == "Allow" for a in _acts(s)}
+     assert allowed <= set().union(*(acts for acts, _, _ in held.values()))
+ 
++def _denied_by_the_boundary(action, arn, context):
++    """Whether a statement of the boundary refuses it outright. Only that also binds a role session that a bucket policy names."""
++    def applies(condition):
++        assert set(condition) <= {"Null"}
++        return all((key in context) is (wanted == "false") for key, wanted in condition.get("Null", {}).items())
++    return any(s["Effect"] == "Deny" and applies(s.get("Condition", {}))
++               and any(fnmatch.fnmatchcase(action, a) for a in _acts(s))
++               and any(fnmatch.fnmatchcase(arn, r) for r in _list(s["Resource"]))
++               for s in _runbook_policy("solace-staging-boundary")["Statement"])
++
++def test_no_role_of_the_deployer_can_reach_or_remove_a_backup_from_outside():
++    # the user may create a bounded role, trust itself and assume it, so the deny on the user alone stops nothing
++    bucket = "arn:aws:s3:::solace-staging-backupbucket-abc"
++    host = {"ec2:SourceInstanceARN": EC2 + "instance/i-1"}
++    for action in ("s3:DeleteObject", "s3:DeleteObjectVersion", "s3:BypassGovernanceRetention", "s3:PutObjectRetention",
++                   "s3:PutObjectLegalHold"):
++        assert _denied_by_the_boundary(action, f"{bucket}/wal/x.gpg", {}), action
++        assert _denied_by_the_boundary(action, f"{bucket}/wal/x.gpg", host), action
++    for action, arn in (("s3:GetObject", f"{bucket}/wal/x.gpg"), ("s3:PutObject", f"{bucket}/wal/x.gpg"), ("s3:ListBucket", bucket)):
++        assert _denied_by_the_boundary(action, arn, {}), action
++        assert not _denied_by_the_boundary(action, arn, host), action        # the backup agent
++    for action in ("s3:GetObject", "s3:PutObject"):
++        assert not _denied_by_the_boundary(action, "arn:aws:s3:::solace-staging-artifactbucket-abc/artifacts/x.zip", {})
++
++def test_the_runbook_does_not_promise_more_than_the_grant_keeps():
++    grant = " ".join(DEPLOY.split("### 0.1", 1)[1].split("### 0.2", 1)[0].split())
++    assert "cannot read, change or delete a backup themselves" not in grant
++    # the deployer keeps these rights on the bucket, because CloudFormation sets it up with them
++    bucket = "arn:aws:s3:::solace-staging-backupbucket-abc"
++    for action, text in (("s3:PutLifecycleConfiguration", "expiry"), ("s3:PutBucketObjectLockConfiguration", "default lock"),
++                         ("s3:PutBucketPolicy", "bucket policy")):
++        assert _grants(action, bucket) and text in grant.split("What is left:", 1)[1], text
++
+ def test_policy_covers_the_decided_design():
+     needed = {"cloudformation:CreateStack", "cloudformation:DescribeStacks", "cloudformation:UpdateStack",
+               "cloudformation:DeleteStack", "ec2:RunInstances", "ec2:DescribeInstances", "ssm:StartSession",
+@@ -186,6 +263,70 @@ def test_policy_covers_what_cloudformation_does_for_the_artifact_bucket():
                "s3:DeleteBucketPolicy", "s3:DeleteBucket", "s3:ListBucket"}
      bucket = "arn:aws:s3:::solace-staging-artifactbucket-abc"
      assert sorted(a for a in needed if not _grants(a, bucket)) == []
@@ -1513,7 +1827,7 @@ index 8f3303b..68610ed 100644
  
  def test_policy_grants_no_secret_store_and_no_static_keys():
      acts = _policy_actions()
-@@ -200,7 +299,9 @@ def test_policy_grants_no_secret_store_and_no_static_keys():
+@@ -200,7 +341,9 @@ def test_policy_grants_no_secret_store_and_no_static_keys():
  
  def test_unscoped_statements_only_read():
      # "*" is only for actions with no resource scoping, and none of those may change anything
@@ -1524,7 +1838,7 @@ index 8f3303b..68610ed 100644
      assert wide and [a for a in sorted(wide) if not re.match(r"[a-z0-9]+:(Describe|List|Get|Validate)", a)] == []
      # s3:GetObject or dynamodb:GetItem would also look like a read: beyond names and states, only these
      assert {a for a in wide if not re.match(r"[a-z0-9]+:(Describe|List)", a)} == {
-@@ -230,19 +331,20 @@ def test_only_tagged_instances_can_be_launched_or_managed(cfn_template):
+@@ -230,19 +373,20 @@ def test_only_tagged_instances_can_be_launched_or_managed(cfn_template):
      assert [s["Condition"] for s in _grants("ec2:CreateSecurityGroup", EC2 + "security-group/sg-1")] == [tagged]
      assert [s for s in _grants("ec2:CreateSecurityGroup", EC2 + "vpc/vpc-1") if "Condition" not in s]
      for action in ("ec2:TerminateInstances", "ec2:StopInstances", "ec2:ModifyInstanceAttribute",
@@ -1549,7 +1863,7 @@ index 8f3303b..68610ed 100644
  
  def test_ssm_reaches_only_the_tagged_host_through_two_documents():
      for action in ("ssm:StartSession", "ssm:SendCommand"):
-@@ -263,8 +365,12 @@ def test_instance_role_invokes_only_the_chosen_bedrock_models(cfn_template):
+@@ -263,8 +407,12 @@ def test_instance_role_invokes_only_the_chosen_bedrock_models(cfn_template):
      pol = cfn_template["Resources"]["BedrockInvokePolicy"]
      assert pol["Type"] == "AWS::IAM::RolePolicy" and pol["Condition"] == "HasBedrockModels"
      # true only once the operator passes ARNs; inverted, the policy would exist without a resource and never with one
@@ -1564,7 +1878,7 @@ index 8f3303b..68610ed 100644
      (stmt,) = pol["Properties"]["PolicyDocument"]["Statement"]
      assert sorted(_acts(stmt)) == ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
      assert stmt["Resource"] == {"Ref": "BedrockInvokeResourceArns"}
-@@ -299,13 +405,15 @@ def test_instance_role_holds_nothing_beyond_ssm_core_and_the_checked_policies(cf
+@@ -299,13 +447,15 @@ def test_instance_role_holds_nothing_beyond_ssm_core_and_the_checked_policies(cf
      assert {n: r["Type"] for n, r in res.items() if r["Type"].startswith("AWS::IAM::")} == {
          "InstanceRole": "AWS::IAM::Role", "InstanceProfile": "AWS::IAM::InstanceProfile",
          "BedrockInvokePolicy": "AWS::IAM::RolePolicy", "ArtifactAccessPolicy": "AWS::IAM::RolePolicy",
@@ -1582,7 +1896,7 @@ index 8f3303b..68610ed 100644
  
  def test_instance_role_is_denied_this_accounts_parameters(cfn_template):
      # AmazonSSMManagedInstanceCore allows ssm:GetParameter(s) on "*"; only a deny keeps D-07's "no Parameter Store" true
-@@ -324,15 +432,19 @@ def test_artifact_bucket_is_private_and_the_host_writes_only_gate_results(cfn_te
+@@ -324,15 +474,19 @@ def test_artifact_bucket_is_private_and_the_host_writes_only_gate_results(cfn_te
      assert all(b["PublicAccessBlockConfiguration"].values()) and b["VersioningConfiguration"]["Status"] == "Enabled"
      stmts = _role_statements(cfn_template)
      gets = [json.dumps(s["Resource"]) for s in stmts if "s3:GetObject" in _acts(s)]
@@ -1604,7 +1918,7 @@ index 8f3303b..68610ed 100644
  
  def test_artifact_bucket_is_encrypted_expires_and_refuses_plain_http(cfn_template):
      res = cfn_template["Resources"]
-@@ -342,11 +454,13 @@ def test_artifact_bucket_is_encrypted_expires_and_refuses_plain_http(cfn_templat
+@@ -342,11 +496,13 @@ def test_artifact_bucket_is_encrypted_expires_and_refuses_plain_http(cfn_templat
      (expiry,) = b["LifecycleConfiguration"]["Rules"]
      assert expiry["Status"] == "Enabled" and "Prefix" not in expiry
      assert expiry["ExpirationInDays"] == 14 and expiry["NoncurrentVersionExpiration"]["NoncurrentDays"] == 14
@@ -1623,7 +1937,7 @@ index 8f3303b..68610ed 100644
  
  # --- the host --------------------------------------------------------------------------------------
  
-@@ -397,7 +511,8 @@ def test_no_download_skips_the_checksum(cfn_template):
+@@ -397,7 +553,8 @@ def test_no_download_skips_the_checksum(cfn_template):
      assert user_data.startswith("#!/bin/bash\nset -euxo pipefail\n")
      assert user_data.rstrip().endswith("touch /opt/solace-staging-ready")
  
@@ -1633,7 +1947,7 @@ index 8f3303b..68610ed 100644
  def test_no_dashes_that_aws_descriptions_refuse(name):
      assert (AWS_DIR / name).read_text(encoding="utf-8").isascii()
  
-@@ -452,7 +567,8 @@ def test_deploy_doc_records_the_baa_as_done():
+@@ -452,7 +609,8 @@ def test_deploy_doc_records_the_baa_as_done():
  def test_deploy_doc_puts_the_boundary_first_and_revokes_the_roles_too():
      grant, revoke = DEPLOY.split("### 0.1", 1)[1].split("### 0.2", 1)[0], DEPLOY.split("## 8.", 1)[1]
      names = re.findall(r"create-policy\s.*?--policy-name (\S+)", grant, re.S)
@@ -1643,7 +1957,14 @@ index 8f3303b..68610ed 100644
      attached = {n for n in names if re.search(rf"attach-user-policy[^`]*?policy/{n}\b", grant)}
      assert attached == set(names[1:])                        # a boundary only limits; attached it would grant
      # PassRole cannot check for a boundary, so an older role has to be found before the grant exists
-@@ -503,7 +619,8 @@ def test_the_revocation_shows_the_policy_and_encryption_of_every_staging_bucket(
+@@ -498,19 +656,21 @@ def test_leaked_access_keys_are_switched_off_before_the_grant_is_revoked():
+     assert '--access-key-id "$KEY_ID"' in off and "--status Inactive" in off
+     assert revoke.index(listing) < revoke.index(off) < revoke.index("aws iam detach-user-policy")
+ 
+-def test_the_revocation_shows_the_policy_and_encryption_of_every_staging_bucket(cfn_template):
+-    # the deployer may write both on any solace-staging-* bucket, and the template keeps the bucket and its policy
++def test_the_revocation_shows_the_settings_of_every_staging_bucket(cfn_template):
++    # the deployer may write each of them on any solace-staging-* bucket, and the template keeps the bucket and its policy
      revoke = _revocation()
      (block,) = (b for b in re.findall(r"^```bash\n(.*?)^```$", revoke, re.M | re.S) if "list-buckets" in b)
      (listing,) = _commands("s3api list-buckets", block)
@@ -1653,7 +1974,16 @@ index 8f3303b..68610ed 100644
      covered = [n for n in names if _grants("s3:PutBucketPolicy", f"arn:aws:s3:::{n}")]
      query = re.search(r'--query "([^"]+)"', listing)[1]
      assert jmespath.search(query, {"Buckets": [{"Name": n} for n in names]}) == covered == names[:2]
-@@ -521,19 +638,25 @@ def test_the_revocation_shows_the_policy_and_encryption_of_every_staging_bucket(
+     # run the block: `aws` lists the two buckets and fails on the rest, as get-bucket-policy does on a bucket without one
+     stub = 'aws() { echo "$*" >&2; [ "$2" = list-buckets ] && echo "' + "\t".join(covered) + '"; }\nADMIN=admin\n'
+     calls = subprocess.run(["bash", "-c", stub + block], capture_output=True, text=True, timeout=30).stderr.splitlines()
+-    for operation in ("get-bucket-policy", "get-bucket-encryption"):
++    for operation in ("get-bucket-policy", "get-bucket-encryption", "get-bucket-lifecycle-configuration",
++                      "get-object-lock-configuration"):
+         seen = [re.search(r"--bucket (\S+)", c)[1] for c in calls if c.startswith(f"s3api {operation} ")]
+         assert seen == covered, operation
+     assert all("--profile admin" in c for c in calls)
+@@ -521,19 +681,35 @@ def test_the_revocation_shows_the_policy_and_encryption_of_every_staging_bucket(
      (deny,) = res["ArtifactBucketPolicy"]["Properties"]["PolicyDocument"]["Statement"]
      (rule,) = res["ArtifactBucket"]["Properties"]["BucketEncryption"]["ServerSideEncryptionConfiguration"]
      expected = revoke.split(block, 1)[1].split("```bash", 1)[0]
@@ -1662,6 +1992,16 @@ index 8f3303b..68610ed 100644
 +                 "BackupKmsKeyArn"):
          assert text in expected, text
      assert revoke.index("get-bucket-encryption") < revoke.index("aws s3api delete-bucket-policy")
++    # a short expiry or a missing lock makes new backups vanish, so the numbers of the template are there to compare
++    rows = {name: [int(n) for n in re.findall(r"\d+", days)] + [lock.strip()] for name, days, lock in
++            re.findall(r"^\| (Artifact|Backup) bucket \| ([^|]+) \| ([^|]+) \|$", expected, re.M)}
++    for name, row in rows.items():
++        b = res[f"{name}Bucket"]["Properties"]
++        (life,) = b["LifecycleConfiguration"]["Rules"]
++        assert row[:2] == [life["ExpirationInDays"], life["NoncurrentVersionExpiration"]["NoncurrentDays"]], name
++        lock = b.get("ObjectLockConfiguration", {}).get("Rule", {}).get("DefaultRetention")
++        assert row[2] == (f"`{lock['Mode']}`, {lock['Days']} days" if lock else "none, the command says `ObjectLockConfigurationNotFoundError`")
++    assert set(rows) == {"Artifact", "Backup"}
  
  def test_the_revocation_looks_for_everything_the_deployer_can_create():
      # each thing outlives the grant: the revocation lists it, or says that it gives nobody access
@@ -1685,10 +2025,10 @@ index 8f3303b..68610ed 100644
      for command in looks_for.values():
 diff --git a/tests/deploy/test_mvp_043_cfn_template.py b/tests/deploy/test_mvp_043_cfn_template.py
 new file mode 100644
-index 0000000..7170b3b
+index 0000000..66dc675
 --- /dev/null
 +++ b/tests/deploy/test_mvp_043_cfn_template.py
-@@ -0,0 +1,431 @@
+@@ -0,0 +1,517 @@
 +"""MVP-043/MVP-044: users can reach Caddy on 80/443 at a stable address; data outlives the instance; the host pages on-call;
 +backups are written only through their retained key (D-09) and the deployer policy covers the W4 host (D-25). The host also
 +runs the nightly audit check (CR-13)."""
@@ -1697,7 +2037,9 @@ index 0000000..7170b3b
 +import re
 +import shutil
 +import subprocess
++import textwrap
 +
++import jmespath
 +import pytest
 +import yaml
 +
@@ -1884,6 +2226,22 @@ index 0000000..7170b3b
 +    assert rule["ExpirationInDays"] == 35 and rule["NoncurrentVersionExpiration"] == {"NoncurrentDays": 1}
 +    assert rule["AbortIncompleteMultipartUpload"]["DaysAfterInitiation"] == 1
 +
++def test_the_local_copy_is_pruned_before_the_bucket_expires_it(cfn_template):
++    # `aws s3 sync` uploads every file that the bucket does not show. A WAL file that expired there while it is still here
++    # would come back as a new object, locked for another 35 days, with the rows of erased accounts in it (D-24)
++    block = DEPLOY.split("**Backups to S3.**", 1)[1].split("```\n", 2)[1]
++    local = int(dict(line.split("=", 1) for line in block.splitlines())["BACKUP_RETENTION_DAYS"])
++    (rule,) = cfn_template["Resources"]["BackupBucket"]["Properties"]["LifecycleConfiguration"]["Rules"]
++    compose = (REPO / "docker-compose.backup.yml").read_text(encoding="utf-8")
++    between_bases = int(re.search(r"BACKUP_BASE_INTERVAL_SECONDS:-(\d+)", compose)[1])
++    # the agent prunes only when it makes a base backup: up to one interval late, plus the time that this backup takes
++    assert (local + 1) * 86400 + between_bases <= rule["ExpirationInDays"] * 86400
++
++def test_a_copy_of_the_old_bucket_is_known_to_live_longer():
++    teardown = " ".join(DEPLOY.split("## 8.", 1)[1].split("To revoke the deployer grant", 1)[0].split())
++    copy = teardown.split("aws s3 sync s3://<OLD_BUCKET>", 1)[1]
++    assert "another 35 days" in copy and "D-24" in copy
++
 +def test_host_writes_backups_only_through_the_backup_key(cfn_template):
 +    kms = [s for s in _role_statements(cfn_template) if any(a.startswith("kms:") for a in _acts(s))]
 +    assert kms and all("BackupKmsKey" in json.dumps(s["Resource"]) and "kms:ViaService" in json.dumps(s.get("Condition", {}))
@@ -1974,6 +2332,26 @@ index 0000000..7170b3b
 +    assert _acts(metrics) == ["cloudwatch:PutMetricData"]
 +    assert metrics["Condition"] == {"StringEquals": {"cloudwatch:namespace": AGENT_NAMESPACE}}
 +
++def test_the_runbook_waits_until_the_agent_alarms_are_ok(cfn_template):
++    # they start in ALARM, and a mail goes out only when a state changes: one that never leaves ALARM is silent for ever
++    shell = DEPLOY.split("\n## 4.", 1)[1].split("\n## 5.", 1)[0]
++    assert shell.index("/opt/solace-staging-ready") < shell.index("aws cloudwatch describe-alarms")
++    (command,) = re.findall(r"^aws cloudwatch describe-alarms (?:.*\\\n)*.*", shell, re.M)
++    prefix = re.search(r"--alarm-name-prefix (\S+)", command)[1]
++    names = [n for n, r in cfn_template["Resources"].items() if r["Type"] == "AWS::CloudWatch::Alarm"]
++    silent = [n for n in names if cfn_template["Resources"][n]["Properties"].get("TreatMissingData") == "breaching"]
++    assert len(silent) == 3 and "AlarmName" not in json.dumps(cfn_template["Resources"][silent[0]]["Properties"])
++    listed = [{"AlarmName": f"solace-staging-{n}-SYNTHETIC", "StateValue": "OK"} for n in names]     # CloudFormation names them
++    assert all(a["AlarmName"].startswith(prefix) for a in listed)
++    shown = jmespath.search(re.search(r'--query "([^"]+)"', command)[1], {"MetricAlarms": listed})
++    assert shown == [[a["AlarmName"], "OK"] for a in listed]
++    after = " ".join(shell.split(command, 1)[1].split())
++    for text in (*(f"`{n}`" for n in silent), "`OK`", "15 minutes", "amazon-cloudwatch-agent.log"):
++        assert text in after, text
++    # a new host is a new instance id, so its agent has to prove itself again
++    new_host = DEPLOY.split("**A new host on purpose**", 1)[1].split("\n## ", 1)[0]
++    assert "alarm check of section 4" in " ".join(new_host.split())
++
 +# --- the nightly audit check (CR-13) -----------------------------------------------------------------
 +
 +AUDIT = "/usr/local/sbin/solace-audit-verify"
@@ -2059,6 +2437,43 @@ index 0000000..7170b3b
 +                 "local encrypted-volume target", "Confirm subscription"):
 +        assert text in DEPLOY, text
 +
++FILES = ("export COMPOSE_ENV_FILES=/etc/solace/staging.env",
++         "export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml")
++
++def _host_blocks():
++    """The shell blocks of the runbook that use compose, without their indentation."""
++    blocks = re.findall(r"^( *)```bash\n(.*?)^\1```$", DEPLOY, re.M | re.S)
++    return [textwrap.dedent(b) for _, b in blocks if re.search(r"^[^#\n]*\bdocker compose\b", b, re.M)]
++
++def test_every_compose_block_names_its_files():
++    # each block may be pasted into a new session. Without the exports compose loads only the base file, says nothing, and
++    # does not know pg-backup
++    blocks = _host_blocks()
++    assert len(blocks) == 4
++    for block in blocks:
++        first = re.search(r"^[^#\n]*\bdocker compose\b", block, re.M).start()
++        assert all(0 <= block.find(line + "\n") < first for line in FILES), block
++
++def test_the_teardown_stops_the_backup_agent(tmp_path):
++    services = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
++    assert "pg-backup" not in services                       # so the base file alone would leave it running
++    (block,) = (b for b in _host_blocks() if "docker compose stop" in b)
++    stub = f'cd() {{ :; }}\ndocker() {{ echo "$COMPOSE_ENV_FILES $COMPOSE_FILE $*" >>"{tmp_path}/calls"; }}\n'
++    subprocess.run(["bash", "-euc", stub + block], capture_output=True, timeout=30, check=True,  # noqa: S603, S607
++                   env={"PATH": os.environ["PATH"]})
++    calls = [c.split(" ", 2) for c in (tmp_path / "calls").read_text().splitlines()]
++    assert calls[0][2] == "compose stop" and any("pg-backup" in c[2] for c in calls)
++    assert {(e, f) for e, f, _ in calls} == {tuple(line.split("=", 1)[1] for line in FILES)}
++    # and somebody looks at the result before the instance goes
++    text = DEPLOY.split("## 8.", 1)[1].split("aws ec2 stop-instances", 1)[0]
++    after = " ".join(text.split("docker compose stop", 1)[1].split())
++    assert "`pg-backup`" in after and "Exited (0)" in after and "the spool is empty" in after and "`error:`" in after
++    assert "the spool is empty" in (REPO / "deploy/backup/solace-backup.sh").read_text(encoding="utf-8")
++
++def test_the_host_replacement_names_the_files_for_the_backup_status():
++    new_host = DEPLOY.split("**A new host on purpose**", 1)[1].split("\n## ", 1)[0]
++    assert new_host.index("`COMPOSE_FILE`") < new_host.index("docker compose run --rm backup status")
++
 +def test_the_teardown_unmounts_first_and_names_what_stays():
 +    # a mounted volume cannot be detached, and the snapshot holds everything the database held (D-24)
 +    teardown = DEPLOY.split("## 8.", 1)[1].split("To revoke the deployer grant", 1)[0]
@@ -2082,6 +2497,12 @@ index 0000000..7170b3b
 +    for kind in ("AWS::EC2::Volume", "AWS::EC2::Instance", "AWS::EC2::SecurityGroup", "AWS::EC2::SecurityGroupIngress",
 +                 "AWS::S3::Bucket", "AWS::KMS::Key"):
 +        assert f"'{kind}'" in text, kind
++    # with any other protocol EC2 ignores the ports, and a range from 80 to 443 has two allowed ends. Pinned here too,
++    # because the cases below skip where cfn-guard is not installed
++    for rule in ("only_the_web_ports_are_open", "no_other_ingress_rule_opens_a_port"):
++        body = text.split(f"rule {rule} ", 1)[1].split("\nrule ", 1)[0]
++        for clause in ("IpProtocol IN ['tcp', 'udp']", "FromPort IN [80, 443]", "FromPort == ToPort"):
++            assert clause in body, (rule, clause)
 +
 +def test_cfn_guard_passes():
 +    _needs_guard()
@@ -2104,6 +2525,11 @@ index 0000000..7170b3b
 +    _break(("SecurityGroup", "Properties", "SecurityGroupIngress", 0), {"IpProtocol": "-1", "CidrIp": "0.0.0.0/0"}),
 +    _break(("Extra",), {"Type": "AWS::EC2::SecurityGroupIngress",
 +                        "Properties": {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "CidrIp": "0.0.0.0/0"}}),
++    *(_break(("SecurityGroup", "Properties", "SecurityGroupIngress", 0, "IpProtocol"), p) for p in ("-1", -1, "icmp", "50")),
++    *(_break(("Extra",), {"Type": "AWS::EC2::SecurityGroupIngress",
++                          "Properties": {"IpProtocol": p, "FromPort": a, "ToPort": b, "CidrIp": "0.0.0.0/0"}})
++      for p, a, b in (("tcp", 80, 443), ("udp", 80, 443), ("-1", 80, 80), ("icmp", 80, 80), ("tcp", 443, 80))),
++    _break(("Extra",), {"Type": "AWS::EC2::SecurityGroupIngress", "Properties": {"FromPort": 80, "ToPort": 80, "CidrIp": "0.0.0.0/0"}}),
 +    _break(("BackupBucket", "Properties", "PublicAccessBlockConfiguration", "BlockPublicPolicy"), False),
 +    _break(("ArtifactBucket", "Properties", "VersioningConfiguration", "Status"), "Suspended"),
 +    _break(("BackupBucket", "Properties", "BucketEncryption"), {"ServerSideEncryptionConfiguration": [

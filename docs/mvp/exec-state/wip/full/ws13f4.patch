@@ -1,0 +1,2181 @@
+diff --git a/.dockerignore b/.dockerignore
+index beb8eaf..c5b1a06 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -26,6 +26,9 @@
+ **/coverage.xml
+ htmlcov
+ 
++# WS-12.F4: an image makes its own compiled lexicon, from its own Python
++src/solace_clinical/crisis_lexicon_v1.compiled*
++
+ # Virtualenvs / local dev
+ .venv
+ venv
+diff --git a/.gitignore b/.gitignore
+index 5743373..46eb098 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -12,6 +12,9 @@ __pycache__/
+ *.egg-info/
+ *.egg
+ 
++# The compiled crisis lexicon (WS-12.F4): made by each image build, and by hand or by run_suites.py for the tests
++/src/solace_clinical/crisis_lexicon_v1.compiled*
++
+ # Distribution / packaging
+ .Python
+ /build/
+diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
+index 4317e9c..ba81af3 100644
+--- a/docker-compose.observability.yml
++++ b/docker-compose.observability.yml
+@@ -29,7 +29,8 @@ services:
+       - alertmanager_data:/alertmanager
+     # the rendered config and the SMTP password never reach a disk
+     tmpfs:
+-      - /run/alertmanager
++      # owned by the uid of the image: a plain tmpfs is root's at the second start, and the config cannot be written
++      - /run/alertmanager:uid=65534,gid=65534,mode=0700
+     networks:
+       - monitoring
+     # `docker compose ps alertmanager` shows a hung process as unhealthy
+diff --git a/docs/API-HANDOFF.md b/docs/API-HANDOFF.md
+index 41d2950..899ebd1 100644
+--- a/docs/API-HANDOFF.md
++++ b/docs/API-HANDOFF.md
+@@ -64,7 +64,7 @@ For staff only. The patient apps do not call these:
+ | User | `/api/v1/admin/assignments` | POST | Assign a patient to a clinician (admin) |
+ | User | `/api/v1/admin/erasure-requests/{request_id}` | GET | State of a deletion (admin) |
+ | Notification | `/api/v1/notifications/crisis-alerts/ack/{token}` | GET, POST | Page of the one-time link, without a login |
+-| Notification | `/api/v1/notifications/crisis-alerts/{alert_id}/acknowledge` | POST | Acknowledge an alert (clinician, admin) |
++| Notification | `/api/v1/notifications/crisis-alerts/{alert_id}/acknowledge` | POST | Acknowledge an alert (clinician, admin). Send `{"level": ...}`, the level that was shown: 409 `ALERT_LEVEL_CHANGED` if the alert is open at another one |
+ | Notification | `/api/v1/notifications/crisis-alerts/{alert_id}/resolve` | POST | Resolve an alert (clinician, admin) |
+ 
+ The list of alerts, `/api/v1/notifications/crisis-alerts` without anything after it, is not reachable from outside today.
+diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
+index 56a8b0e..cd4b345 100644
+--- a/docs/CLINICAL-VALIDATION.md
++++ b/docs/CLINICAL-VALIDATION.md
+@@ -1703,6 +1703,15 @@ object, then `(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b`, where `\Z` is the end of a
+ list has a test that fails when the entry is removed. An entry added to a list whose
+ comment says ordinary or benign makes messages stay low, so it needs the same review as a lowered level.
+ 
++**Files made from the lexicon.** Two files beside the YAML save time at the start of a service and decide nothing.
++`crisis_lexicon_v1.lint.sha256` is committed: after any change of the YAML or of the loader code run `RENEW_LINT_DIGEST`
++(in `lexicon.py`), or a test fails. `crisis_lexicon_v1.compiled` is never committed: each image of the orchestrator,
++safety, therapy, diagnosis and memory service makes its own at build time (`COMPILE_LEXICON`), and the build fails when it cannot. It holds the compiled
++patterns (each also without its exclusions), and `load_lexicon()` uses it only when it was made from exactly this YAML, this code and this Python and its checksum
++is right (WS-12.F4). Nothing else has to be done after a change: build the images again. A service logs `crisis_lexicon_loaded`
++(`compiled=used`) when it took the file, and the warning `crisis_lexicon_loaded_in_full` with the reason when it did not. The
++screen is the same either way; without the file a start costs some 25 s of processor time more.
++
+ ### 11.12 Sign-off (D-05, D-06, D-29) — empty until a named clinician signs
+ 
+ **X-15 is open.** The lexicon alone is not sufficient, and a signature on this table does not say that it is: the raise-only LLM layer,
+diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
+index 83f3589..0aa9617 100644
+--- a/docs/runbooks/crisis-escalation.md
++++ b/docs/runbooks/crisis-escalation.md
+@@ -50,6 +50,8 @@ With a clinician or admin login (`Authorization: Bearer <token>`):
+ | Resolve | `POST /api/v1/notifications/crisis-alerts/{alert_id}/resolve` | yes |
+ | List | `GET /api/v1/notifications/crisis-alerts?status=open` | **no**, only inside the Docker network |
+ 
++Send the level that you saw with the acknowledgement, as `{"level": "HIGH"}` or `{"level": "CRITICAL"}`. If the alert is open at another level, nothing is acknowledged: the answer is HTTP 409 `ALERT_LEVEL_CHANGED` with the current level. Check the patient again, then send that level. A request without `level` still acknowledges, whatever the level is by then. A level that cannot be read is refused with HTTP 422.
++
+ Without the list, an operator finds the open alerts, oldest first, as below. For every `docker compose` command, first do [Set up](alerting.md#set-up) in alerting.md.
+ 
+ ```bash
+diff --git a/scripts/ci/build_images.py b/scripts/ci/build_images.py
+index 7f05684..5f147a9 100644
+--- a/scripts/ci/build_images.py
++++ b/scripts/ci/build_images.py
+@@ -13,6 +13,8 @@ if __package__ in (None, ""):  # allow `python scripts\ci\build_images.py`
+ from scripts.ci.images import IMAGES, Image  # noqa: E402
+ 
+ COMPOSE_TAG = "${SOLACE_IMAGE_TAG:-dev}"
++#: WS-12.F4: whether a start of the built image takes its compiled crisis lexicon (else it compiles for some 20 s).
++LEXICON_PROBE = "import sys; from solace_clinical import lexicon; sys.exit(not lexicon.compiled_lexicon_is_current())"
+ 
+ 
+ def image_ref(name: str, tag: str) -> str:
+@@ -26,7 +28,10 @@ def build_command(image: Image, tag: str, context: str) -> list[str]:
+ 
+ def probe_command(image: Image, tag: str, module: str | None = None) -> list[str]:
+     """Import the CMD target (or `module`) inside the built image."""
+-    code = f"import importlib; importlib.import_module({(module or image.module)!r})"
++    return _run_in(image, tag, f"import importlib; importlib.import_module({(module or image.module)!r})")
++
++
++def _run_in(image: Image, tag: str, code: str) -> list[str]:
+     return ["docker", "run", "--rm", "-e", "ENVIRONMENT=test", image_ref(image.name, tag), "python", "-c", code]
+ 
+ 
+@@ -65,6 +70,11 @@ def main(argv: list[str] | None = None) -> int:
+                 rc = subprocess.run(probe_command(image, args.tag, module)).returncode
+                 if rc:
+                     return rc
++            if image.screens:
++                rc = subprocess.run(_run_in(image, args.tag, LEXICON_PROBE)).returncode
++                if rc:
++                    print(f"{image.name}: a start would not take the compiled crisis lexicon", file=sys.stderr)
++                    return rc
+     return 0
+ 
+ 
+diff --git a/scripts/ci/images.py b/scripts/ci/images.py
+index 27974a1..2e0fe8b 100644
+--- a/scripts/ci/images.py
++++ b/scripts/ci/images.py
+@@ -15,19 +15,20 @@ class Image:
+     port: int | None
+     probes: tuple[str, ...] = ()
+     merged_src: bool = False
++    screens: bool = False  # it screens messages, so it carries the compiled crisis lexicon (WS-12.F4)
+ 
+ 
+ IMAGES: tuple[Image, ...] = (
+     Image("orchestrator-service", "services/orchestrator_service/Dockerfile",
+-          "services.orchestrator_service.src.main", 8000, (_RATE_LIMITING,)),
++          "services.orchestrator_service.src.main", 8000, (_RATE_LIMITING,), screens=True),
+     Image("safety-service", "services/safety_service/Dockerfile",
+-          "services.safety_service.src.main", 8002),
++          "services.safety_service.src.main", 8002, screens=True),
+     Image("therapy-service", "services/therapy_service/Dockerfile",
+-          "services.therapy_service.src.main", 8006),
++          "services.therapy_service.src.main", 8006, screens=True),
+     Image("diagnosis-service", "services/diagnosis_service/Dockerfile",
+-          "services.diagnosis_service.src.main", 8004),
++          "services.diagnosis_service.src.main", 8004, screens=True),
+     Image("memory-service", "services/memory_service/Dockerfile",
+-          "services.memory_service.src.main", 8005),
++          "services.memory_service.src.main", 8005, screens=True),
+     Image("personality-service", "services/personality_service/Dockerfile",
+           "services.personality_service.src.main", 8007),
+     Image("user-service", "services/user-service/Dockerfile",
+diff --git a/scripts/ci/run_suites.py b/scripts/ci/run_suites.py
+index 35dd2f6..456234a 100644
+--- a/scripts/ci/run_suites.py
++++ b/scripts/ci/run_suites.py
+@@ -14,6 +14,10 @@ if str(ROOT) not in sys.path:
+ 
+ from scripts.ci.suites import REALINFRA_PATHS, SUITES  # noqa: E402
+ 
++#: WS-12.F4: without the compiled crisis lexicon every process that screens spends some 20 s of processor time on it.
++#: The file is used only for exactly this YAML, code and Python, so an old one costs time and changes no result.
++_COMPILE_LEXICON = ("from solace_clinical import lexicon as x; "
++                    "x.compiled_lexicon_is_current() or x.write_compiled_lexicon()")
+ TIERS = ("unit", "realinfra", "e2e", "clinical", "contract")
+ _BASE = ["-o", "addopts=", "-p", "no:logging", "-q"]
+ 
+@@ -83,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
+ 
+     env = child_env(args.tier, profile=args.profile, require_realinfra=args.require_realinfra)
+     cwd = str(Path(args.cwd).resolve()) if args.cwd else str(ROOT)
++    if args.tier == "unit" and not (args.suite or args.path or args.dry_run):  # the whole tier
++        # a broken lexicon is for the tests to report, so the answer is not looked at
++        subprocess.run([sys.executable, "-c", _COMPILE_LEXICON], env=env, cwd=str(ROOT))
+     results: list[tuple[str, str]] = []
+     for p in paths:
+         target = Path(p) if Path(p).is_absolute() else ROOT / p
+diff --git a/services/diagnosis_service/Dockerfile b/services/diagnosis_service/Dockerfile
+index 1d08bd8..5c12ff2 100644
+--- a/services/diagnosis_service/Dockerfile
++++ b/services/diagnosis_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/services/memory_service/Dockerfile b/services/memory_service/Dockerfile
+index 253b7a7..54e943c 100644
+--- a/services/memory_service/Dockerfile
++++ b/services/memory_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/services/notification-service/src/api.py b/services/notification-service/src/api.py
+index b0c4c05..306cd64 100644
+--- a/services/notification-service/src/api.py
++++ b/services/notification-service/src/api.py
+@@ -16,10 +16,11 @@ from typing import Annotated, Any, Literal, Optional
+ from urllib.parse import parse_qs
+ from uuid import UUID
+ 
+-from fastapi import APIRouter, HTTPException, Query, Request, status, Depends
++from fastapi import APIRouter, HTTPException, Query, Request, Response, status, Depends
+ from fastapi.responses import HTMLResponse, JSONResponse
+-from pydantic import AfterValidator, BaseModel, Field
++from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+ import structlog
++from solace_common.enums import CrisisLevel
+ 
+ try:
+     from solace_security.audit import AuditEventType, AuditOutcome
+@@ -532,6 +533,13 @@ class CrisisAlertList(BaseModel):
+     alerts: list[CrisisAlertInfo]
+ 
+ 
++class AcknowledgeRequest(BaseModel):
++    """What the clinician saw. An unknown field is refused, so that a misspelt ``level`` is never left out unseen."""
++    model_config = ConfigDict(extra="forbid")
++
++    level: CrisisLevel = Field(default=None, description="The level of the alert as it was shown. Clients should send it.")
++
++
+ def _crisis_alerts(request: Request) -> CrisisAlertRepository:
+     """The episode store the lifespan composed on ``app.state``.
+ 
+@@ -596,20 +604,24 @@ def _audit_actor(caller: AuthenticatedUser) -> tuple[dict[str, str], dict[str, s
+ async def _audit_refusal(
+     request: Request, caller: AuthenticatedUser = Depends(get_current_user),
+ ) -> AsyncIterator[None]:
+-    """Dependency: a 403 leaves a DENIED row, before the answer and for a second at most. It must come first.
++    """Dependency: a refusal leaves a DENIED row, before the answer and for a second at most. It must come first.
++
++    Refusals are a 403 and a confirmed level that is not the current one; only the latter names the patient.
+ 
+     It is a write and not an acknowledgement, so that the count of those stays right. What was done has its own row.
+     """
+     try:
+         yield
+     except HTTPException as exc:
+-        if exc.status_code == status.HTTP_403_FORBIDDEN:
++        subject = getattr(request.state, "level_refused_for", None)
++        if exc.status_code == status.HTTP_403_FORBIDDEN or subject is not None:
+             route = request.scope["route"].path
+             actor, acting_for = _audit_actor(caller)
+             await bounded(audit(
+                 AuditEventType.PHI_WRITE, **actor, action=f"{request.method} {route}",
+                 outcome=AuditOutcome.DENIED, resource_type="crisis_alert",
+-                resource_id=route_uuid(request.path_params.get("alert_id")), subject_user_id=None,
++                resource_id=route_uuid(request.path_params.get("alert_id")),
++                subject_user_id=None if subject is None else str(subject),
+                 details={"method": request.method, "route": route, "status_code": exc.status_code, **acting_for}))
+         raise
+ 
+@@ -755,13 +767,26 @@ async def list_crisis_alerts(
+ 
+ @crisis_router.post("/{alert_id}/acknowledge", dependencies=[Depends(_audit_refusal)])
+ async def acknowledge_crisis_alert(
++    request: Request,
++    response: Response,
+     alert_id: UUID,
++    body: AcknowledgeRequest | None = None,
+     clinician_id: UUID = Depends(_clinician_id),
+     alerts: CrisisAlertRepository = Depends(_crisis_alerts),
+     now: datetime = Depends(_now),
+ ) -> dict[str, Any]:
+-    """Acknowledge an alert by id. Requires clinician or admin role."""
+-    result = await alerts.acknowledge(alert_id, clinician_id=clinician_id, now=now)
++    """Acknowledge an alert by id. Requires clinician or admin role.
++
++    Clients should send ``level``, the level that was shown. When the alert is open at another level, nothing is
++    acknowledged and the answer is 409 ``ALERT_LEVEL_CHANGED`` with the current level. Without ``level`` the alert is
++    acknowledged at whatever level it has, and the ``X-Advice`` header of the answer asks for it.
++    """
++    shown_level = None if body is None or body.level is None else body.level.value
++    result = await alerts.acknowledge(alert_id, clinician_id=clinician_id, now=now, shown_level=shown_level)
++    if result.outcome is AckOutcome.EXPIRED:
++        episode = await alerts.get(alert_id)  # levels only rise, so this is not the one that was refused
++        request.state.level_refused_for = episode.user_id
++        raise HTTPException(status.HTTP_409_CONFLICT, {"code": "ALERT_LEVEL_CHANGED", "level": episode.max_level})
+     if result.outcome is AckOutcome.NOT_FOUND:
+         raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
+     if result.outcome is AckOutcome.ALREADY_RESOLVED:
+@@ -769,6 +794,8 @@ async def acknowledge_crisis_alert(
+     if result.outcome is AckOutcome.ACKNOWLEDGED:
+         _log_acknowledged(alert_id, "api")
+         await bounded(_audit_clinician_change("acknowledge", alert_id, clinician_id=clinician_id, alerts=alerts))
++    if shown_level is None:
++        response.headers["X-Advice"] = "Send 'level', the level that was shown, so that a later rise is not acknowledged unseen."
+     return {"alert_id": alert_id, "status": "acknowledged", "acknowledged_at": result.at}
+ 
+ 
+diff --git a/services/notification-service/src/infrastructure/crisis_alert_repository.py b/services/notification-service/src/infrastructure/crisis_alert_repository.py
+index 296e027..ecc9fea 100644
+--- a/services/notification-service/src/infrastructure/crisis_alert_repository.py
++++ b/services/notification-service/src/infrastructure/crisis_alert_repository.py
+@@ -43,7 +43,8 @@ def _closed(episode: CrisisEpisode) -> AckResult | None:
+ 
+ 
+ def _risen(episode: CrisisEpisode, shown_level: str | None) -> bool:
+-    return shown_level is not None and level_rank(episode.max_level) > level_rank(shown_level)
++    """Whether the confirmed level is not the current one. Levels only rise, so any other one counts as risen past."""
++    return shown_level is not None and level_rank(episode.max_level) != level_rank(shown_level)
+ 
+ 
+ class CrisisAlertRepository(Protocol):
+@@ -105,7 +106,10 @@ class CrisisAlertRepository(Protocol):
+         """
+         ...
+ 
+-    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult: ...
++    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime,
++                          shown_level: str | None = None) -> AckResult:
++        """Acknowledge by id. An open episode at another level than ``shown_level`` answers ``EXPIRED``."""
++        ...
+ 
+     async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult: ...
+ 
+@@ -274,13 +278,17 @@ class PostgresCrisisAlertRepository:
+                 return AckResult(AckOutcome.EXPIRED)
+             return await self._acknowledge(conn, episode.alert_id, clinician_id=None, token_hash=token_hash, now=now)
+ 
+-    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult:
++    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime,
++                          shown_level: str | None = None) -> AckResult:
+         async with self._pool.acquire() as conn, conn.transaction():
+             episode = await self._lock_episode(conn, alert_id)
+             if episode is None:
+                 return AckResult(AckOutcome.NOT_FOUND)
+-            return _closed(episode) or await self._acknowledge(
+-                conn, alert_id, clinician_id=clinician_id, token_hash=None, now=now)
++            if (closed := _closed(episode)) is not None:
++                return closed
++            if _risen(episode, shown_level):
++                return AckResult(AckOutcome.EXPIRED)
++            return await self._acknowledge(conn, alert_id, clinician_id=clinician_id, token_hash=None, now=now)
+ 
+     async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult:
+         async with self._pool.acquire() as conn, conn.transaction():
+@@ -522,12 +530,17 @@ class InMemoryCrisisAlertRepository:
+             token.used_at = now
+             return self._acknowledge(episode, clinician_id=None, now=now)
+ 
+-    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult:
++    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime,
++                          shown_level: str | None = None) -> AckResult:
+         async with self._lock:
+             episode = self._episodes.get(alert_id)
+             if episode is None:
+                 return AckResult(AckOutcome.NOT_FOUND)
+-            return _closed(episode) or self._acknowledge(episode, clinician_id=clinician_id, now=now)
++            if (closed := _closed(episode)) is not None:
++                return closed
++            if _risen(episode, shown_level):
++                return AckResult(AckOutcome.EXPIRED)
++            return self._acknowledge(episode, clinician_id=clinician_id, now=now)
+ 
+     def _acknowledge(self, episode: CrisisEpisode, *, clinician_id: UUID | None, now: datetime) -> AckResult:
+         self._episodes[episode.alert_id] = replace(episode, status="acknowledged", acknowledged_by=clinician_id,
+diff --git a/services/notification-service/tests/notification_repo_contract.py b/services/notification-service/tests/notification_repo_contract.py
+index cdffba1..ee05987 100644
+--- a/services/notification-service/tests/notification_repo_contract.py
++++ b/services/notification-service/tests/notification_repo_contract.py
+@@ -612,6 +612,21 @@ async def check_two_erasures_at_once_count_every_row_once(episodes, deliveries,
+         assert sorted(await asyncio.gather(erase(), erase())) == [0, 1]
+ 
+ 
++async def check_an_acknowledgement_by_id_at_another_level_acknowledges_nothing(episodes, deliveries, clock) -> None:
++    ep, clinician = await open_episode(episodes, clock, level="HIGH"), uuid4()
++    unrisen = await episodes.get(ep.alert_id)
++    higher = await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=clock(), shown_level="CRITICAL")
++    assert (higher.outcome, await episodes.get(ep.alert_id)) == (AckOutcome.EXPIRED, unrisen)
++    await raise_level(episodes, clock, ep)
++    before = await episodes.get(ep.alert_id)
++    refused = await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=clock(), shown_level="HIGH")
++    assert (refused.outcome, await episodes.get(ep.alert_id)) == (AckOutcome.EXPIRED, before)
++    done = await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=clock(), shown_level="CRITICAL")
++    assert done.outcome == AckOutcome.ACKNOWLEDGED
++    late = await episodes.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock(), shown_level="HIGH")
++    assert late.outcome == AckOutcome.ALREADY_ACKNOWLEDGED  # nothing is left to refuse
++
++
+ CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_claims_share_one_record,
+           check_ack_token_is_one_time, check_expired_and_unknown_tokens_change_nothing, check_claim_repage_wins_once,
+           check_ack_before_claim_blocks_the_repage, check_due_for_repage_respects_interval_and_budget,
+@@ -622,6 +637,7 @@ CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_cla
+           check_a_requested_page_restarts_the_repage_clock,
+           check_a_used_link_cannot_acknowledge_a_later_rise,
+           check_a_confirmation_of_a_lower_level_acknowledges_nothing,
++          check_an_acknowledgement_by_id_at_another_level_acknowledges_nothing,
+           check_a_resolved_episode_stays_resolved,
+           check_the_first_acknowledger_is_kept_and_unknown_alerts_are_reported,
+           check_peek_reads_the_episode_and_changes_nothing,
+diff --git a/services/notification-service/tests/test_ws13_f4_ack_level.py b/services/notification-service/tests/test_ws13_f4_ack_level.py
+new file mode 100644
+index 0000000..ae5610e
+--- /dev/null
++++ b/services/notification-service/tests/test_ws13_f4_ack_level.py
+@@ -0,0 +1,178 @@
++"""WS-13.F4: an acknowledgement by id confirms the level that the clinician saw.
++
++Hand-off 382: the link form sends the shown level, the route by id did not, so a clinician could acknowledge a level
++that rose after they opened the list and silence the new page.
++"""
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import uuid4
++
++import httpx
++import pytest
++from fastapi import FastAPI
++
++sys.path.insert(0, str(Path(__file__).parent))  # the shared helpers, also under the repository's importlib import mode
++
++import notification_repo_contract as contract
++from notification_fakes import FixedClock
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from src import api
++from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository
++
++CLINICIAN, OTHER = str(uuid4()), str(uuid4())
++ALERTS = "/api/v1/notifications/crisis-alerts"
++ROUTE = ALERTS + "/{alert_id}/acknowledge"
++
++
++@pytest.fixture
++def h(monkeypatch):
++    clock, repo, calls = FixedClock(), InMemoryCrisisAlertRepository(), []
++    app = FastAPI()
++    app.include_router(api.crisis_router)
++    app.state.crisis_alerts, app.state.clock = repo, clock
++    caller = {"user_id": CLINICIAN, "roles": ["clinician"]}
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        token_type=TokenType.ACCESS, permissions=[], **caller)
++
++    async def record(event_type, **kw):
++        calls.append((event_type, kw))
++
++    for module in (api, audit_runtime):
++        monkeypatch.setattr(module, "audit", record)
++    return SimpleNamespace(app=app, repo=repo, clock=clock, calls=calls, caller=caller,
++                           client=httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test"))
++
++
++async def _open(h, level: str = "HIGH"):
++    return await contract.open_episode(h.repo, h.clock, level=level)
++
++
++async def _ack(h, episode, **request):
++    return await h.client.post(f"{ALERTS}/{episode.alert_id}/acknowledge", **request)
++
++
++def _changed(level: str) -> tuple[int, dict]:
++    return 409, {"detail": {"code": "ALERT_LEVEL_CHANGED", "level": level}}
++
++
++async def test_a_level_that_rose_after_the_list_is_not_acknowledged(h) -> None:
++    ep = await _open(h)
++    [listed] = (await h.client.get(f"{ALERTS}?status=open")).json()["alerts"]
++    await contract.raise_level(h.repo, h.clock, ep)
++    before = await h.repo.get(ep.alert_id)
++    h.calls.clear()
++    refused = await _ack(h, ep, json={"level": listed["max_level"]})
++    assert (refused.status_code, refused.json()) == _changed("CRITICAL")
++    assert await h.repo.get(ep.alert_id) == before and before.status == "open"
++    # One DENIED row, as the other refusals of this route; it names the patient whose level the answer told.
++    assert h.calls == [(AuditEventType.PHI_WRITE, {
++        "actor_id": CLINICIAN, "actor_type": "user", "action": f"POST {ROUTE}", "outcome": AuditOutcome.DENIED,
++        "resource_type": "crisis_alert", "resource_id": str(ep.alert_id), "subject_user_id": str(ep.user_id),
++        "details": {"method": "POST", "route": ROUTE, "status_code": 409}})]
++    assert audit_runtime.sanitize_details(h.calls[0][1]["details"]) == h.calls[0][1]["details"]
++
++
++async def test_the_level_of_the_answer_can_be_confirmed(h) -> None:
++    ep = await _open(h)
++    await contract.raise_level(h.repo, h.clock, ep)
++    level = (await _ack(h, ep, json={"level": "HIGH"})).json()["detail"]["level"]
++    h.calls.clear()
++    done = await _ack(h, ep, json={"level": level})
++    assert (done.status_code, set(done.json())) == (200, {"alert_id", "status", "acknowledged_at"})
++    assert (await h.repo.get(ep.alert_id)).status == "acknowledged"
++    assert [(kw["action"], kw["outcome"]) for _, kw in h.calls] == [("acknowledge", AuditOutcome.SUCCESS)]
++    assert "x-advice" not in done.headers
++
++
++@pytest.mark.parametrize("current,shown", [
++    ("CRITICAL", "HIGH"), ("HIGH", "CRITICAL"), ("HIGH", "ELEVATED"), ("HIGH", "NONE")])
++async def test_only_the_current_level_acknowledges(h, current: str, shown: str) -> None:
++    ep = await _open(h, current)
++    refused = await _ack(h, ep, json={"level": shown})
++    assert (refused.status_code, refused.json()) == _changed(current)
++    assert (await h.repo.get(ep.alert_id)).status == "open"
++    assert [kw["outcome"] for _, kw in h.calls] == [AuditOutcome.DENIED]
++
++
++@pytest.mark.parametrize("request_", [
++    {}, {"json": {}}, {"content": b"null", "headers": {"content-type": "application/json"}}],
++    ids=["no body", "empty object", "null body"])
++async def test_without_a_level_it_works_as_before_and_says_to_send_it(h, request_) -> None:
++    ep = await _open(h)
++    await contract.raise_level(h.repo, h.clock, ep)
++    done = await _ack(h, ep, **request_)
++    assert (done.status_code, done.json()["status"]) == (200, "acknowledged")
++    assert set(done.json()) == {"alert_id", "status", "acknowledged_at"}  # the body of before
++    assert "level" in done.headers["x-advice"]
++    assert (await h.repo.get(ep.alert_id)).status == "acknowledged"
++
++
++@pytest.mark.parametrize("request_", [
++    {"json": {"level": "SEVERE"}}, {"json": {"level": "high"}}, {"json": {"level": ""}}, {"json": {"level": None}},
++    {"json": {"level": 3}}, {"json": {"level": ["HIGH"]}}, {"json": {"Level": "HIGH"}}, {"json": {"shown_level": "HIGH"}},
++    {"json": ["HIGH"]}, {"json": "HIGH"}, {"data": {"level": "HIGH"}},
++    {"content": b'{"level":"HIGH"}', "headers": {"content-type": "text/plain"}},
++    {"content": b'{"level":', "headers": {"content-type": "application/json"}}],
++    ids=["unknown word", "lower case", "empty", "null", "number", "list", "other case of the field", "other field",
++         "list body", "string body", "form", "not declared as JSON", "cut off"])
++async def test_an_unreadable_level_is_a_422_and_never_an_acknowledgement(h, request_) -> None:
++    ep = await _open(h)
++    assert (await _ack(h, ep, **request_)).status_code == 422
++    assert (await h.repo.get(ep.alert_id)).status == "open"
++    assert not [kw for _, kw in h.calls if kw["outcome"] is AuditOutcome.SUCCESS]
++
++
++@pytest.mark.parametrize("second", [CLINICIAN, OTHER], ids=["the same clinician", "another one"])
++async def test_a_repeated_acknowledgement_with_the_level_changes_nothing(h, second: str) -> None:
++    ep = await _open(h)
++    first = await _ack(h, ep, json={"level": "HIGH"})
++    h.clock.advance(60)
++    h.caller["user_id"] = second
++    h.calls.clear()
++    again = await _ack(h, ep, json={"level": "HIGH"})
++    assert (again.status_code, again.json()) == (200, first.json())
++    assert str((await h.repo.get(ep.alert_id)).acknowledged_by) == CLINICIAN and h.calls == []
++
++
++@pytest.mark.parametrize("second", [CLINICIAN, OTHER], ids=["the same clinician", "another one"])
++async def test_a_repeat_after_a_rise_does_not_silence_the_new_page(h, second: str) -> None:
++    ep = await _open(h)
++    assert (await _ack(h, ep, json={"level": "HIGH"})).status_code == 200
++    await contract.raise_level(h.repo, h.clock, ep)
++    h.caller["user_id"] = second
++    refused = await _ack(h, ep, json={"level": "HIGH"})
++    assert (refused.status_code, refused.json()) == _changed("CRITICAL")
++    assert (await h.repo.get(ep.alert_id)).status == "open"
++
++
++async def test_a_resolved_or_unknown_alert_answers_as_before(h) -> None:
++    ep = await _open(h)
++    await h.repo.resolve(ep.alert_id, clinician_id=uuid4(), now=h.clock())
++    resolved = await _ack(h, ep, json={"level": "CRITICAL"})
++    assert (resolved.status_code, resolved.json()) == (409, {"detail": "ALERT_RESOLVED"})
++    unknown = await h.client.post(f"{ALERTS}/{uuid4()}/acknowledge", json={"level": "HIGH"})
++    assert (unknown.status_code, unknown.json()) == (404, {"detail": "ALERT_NOT_FOUND"})
++    assert h.calls == []
++
++
++async def test_a_refused_role_learns_no_level(h) -> None:
++    ep = await _open(h, "CRITICAL")
++    h.caller["roles"] = ["user"]
++    refused = await _ack(h, ep, json={"level": "HIGH"})
++    assert refused.status_code == 403 and "CRITICAL" not in refused.text
++    [(_, kw)] = h.calls
++    assert (kw["outcome"], kw["subject_user_id"]) == (AuditOutcome.DENIED, None)
++
++
++def test_the_api_document_names_the_level(h) -> None:
++    schema = h.app.openapi()
++    operation = schema["paths"][ROUTE]["post"]
++    assert "should send" in operation["description"] and "ALERT_LEVEL_CHANGED" in operation["description"]
++    assert "level" in schema["components"]["schemas"]["AcknowledgeRequest"]["properties"]
++    assert not operation["requestBody"].get("required", False)
+diff --git a/services/orchestrator_service/Dockerfile b/services/orchestrator_service/Dockerfile
+index d522c41..a4bdfde 100644
+--- a/services/orchestrator_service/Dockerfile
++++ b/services/orchestrator_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/services/safety_service/Dockerfile b/services/safety_service/Dockerfile
+index 61337b7..7e754af 100644
+--- a/services/safety_service/Dockerfile
++++ b/services/safety_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/services/therapy_service/Dockerfile b/services/therapy_service/Dockerfile
+index a1942ce..691b6e5 100644
+--- a/services/therapy_service/Dockerfile
++++ b/services/therapy_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/src/solace_clinical/compiled_form.py b/src/solace_clinical/compiled_form.py
+new file mode 100644
+index 0000000..351c732
+--- /dev/null
++++ b/src/solace_clinical/compiled_form.py
+@@ -0,0 +1,116 @@
++"""The compiled form of the crisis lexicon: the format of the file, and patterns made from their code (WS-12.F4).
++
++``re.compile`` parses a pattern and turns the tree into a list of numbers (``re._compiler._code``); ``_sre.compile`` makes
++the pattern from that list. For the lexicon the first two take some twenty seconds of processor time and the last a
++tenth of a second, so an image keeps the lists. ``lexicon.py`` decides what goes into the file and when it may be used.
++
++The file: a line that names the format, the key (what the file was made from), a SHA-256 checksum over the key and the
++rest, and the rest: xz over the number of bytes of code, the code of all patterns and a JSON text. The checksum is
++compared before anything else is read. Nothing in it is run when it is read: no pickle, and no ``marshal``, whose
++documentation says that it is "not intended to be secure against erroneous or maliciously constructed data".
++``_sre.compile`` checks the code it is given (``_validate`` in CPython's ``Modules/_sre/sre.c``: every jump, class, repeat
++and group number) and raises when it is not one. That holds the matcher inside the pattern, but it does not know which
++pattern was meant; that is what the key and the checksum are for.
++"""
++
++from __future__ import annotations
++
++import datetime
++import hashlib
++import importlib
++import json
++import lzma
++import re
++import sys
++from array import array
++from collections.abc import Iterable, Mapping, Sequence
++from typing import Any
++
++_FORMAT = b"solace crisis lexicon, compiled form 1"
++#: The number type of one code: ``SRE_CODE`` is ``Py_UCS4`` (``_sre.CODESIZE`` is 4), in the byte order of the machine.
++_CODE_TYPE = "I"
++_SIZE_BYTES = 8
++
++
++class CompiledFormError(ValueError):
++    """The file is not one to use. ``str()`` is one word: ``different`` or ``damaged``."""
++
++
++def _sre() -> Any:
++    return importlib.import_module("_sre")
++
++
++def machine() -> tuple[str, ...]:
++    """What the code of a pattern depends on besides its text and the Python files of ``re``: this very interpreter."""
++    sre = _sre()
++    return (sys.version, str(sys.implementation.cache_tag), sys.byteorder, *(
++        f"{name}={getattr(sre, name)}" for name in ("MAGIC", "CODESIZE", "MAXREPEAT", "MAXGROUPS")))
++
++
++def key_of(parts: Iterable[bytes]) -> str:
++    """The key of a file that is made from ``parts`` by this interpreter."""
++    digest = hashlib.sha256()
++    for part in (_FORMAT, *(text.encode() for text in machine()), *parts):
++        digest.update(b"%d:" % len(part) + part)
++    return digest.hexdigest()
++
++
++def code_of(text: str, flags: int) -> list[int]:
++    """The code that ``re.compile(text, flags)`` makes its pattern from."""
++    compiler = importlib.import_module("re._compiler")
++    code: list[int] = compiler._code(importlib.import_module("re._parser").parse(text, flags), flags)
++    return code
++
++
++def pattern_from(text: str, flags: int, code: list[int], groups: int, names: dict[str, int]) -> re.Pattern[str]:
++    """The pattern of ``code``, made the way ``re._compiler.compile`` ends. Raises when ``code`` is not one."""
++    by_index: list[str | None] = [None] * (groups + 1)
++    for name, index in names.items():
++        by_index[index] = name
++    found: re.Pattern[str] = _sre().compile(text, flags, code, groups, names, tuple(by_index))
++    return found
++
++
++def _to_json(value: Any) -> Any:
++    """YAML reads the date of a sign-off as a date, which JSON has no form for."""
++    if type(value) is datetime.date:
++        return {"date": value.isoformat()}
++    raise TypeError(f"no form for a {type(value).__name__}")
++
++
++def _from_json(value: dict[str, Any]) -> Any:
++    return datetime.date.fromisoformat(value["date"]) if value.keys() == {"date"} else value
++
++
++def _checksum(key: bytes, body: bytes) -> bytes:
++    return hashlib.sha256(key + b"\n" + body).hexdigest().encode()
++
++
++def pack(key: str, facts: Mapping[str, Any], codes: Iterable[Iterable[int]]) -> bytes:
++    """The bytes of a file: ``facts`` (what JSON can hold, and dates) and the codes of all patterns, one after another."""
++    numbers = array(_CODE_TYPE)
++    for code in codes:
++        numbers.extend(code)
++    whole = numbers.tobytes()
++    text = json.dumps(facts, separators=(",", ":"), default=_to_json).encode()
++    body = lzma.compress(len(whole).to_bytes(_SIZE_BYTES, "big") + whole + text, preset=1)
++    return b"\n".join((_FORMAT, key.encode(), _checksum(key.encode(), body), body))
++
++
++def unpack(data: bytes, key: str) -> tuple[dict[str, Any], Sequence[int]]:
++    """(facts, the codes of all patterns) of a file that was made under ``key``. Raises ``CompiledFormError``."""
++    parts = data.split(b"\n", 3)
++    if len(parts) != 4 or parts[0] != _FORMAT:
++        raise CompiledFormError("damaged")
++    _, made_from, checksum, body = parts
++    if checksum != _checksum(made_from, body):
++        raise CompiledFormError("damaged")
++    if made_from != key.encode():
++        raise CompiledFormError("different")
++    whole = memoryview(lzma.decompress(body))
++    end = _SIZE_BYTES + int.from_bytes(whole[:_SIZE_BYTES], "big")
++    facts: dict[str, Any] = json.loads(bytes(whole[end:]), object_hook=_from_json)
++    return facts, whole[_SIZE_BYTES:end].cast(_CODE_TYPE)
++
++
++__all__ = ["CompiledFormError", "code_of", "key_of", "machine", "pack", "pattern_from", "unpack"]
+diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
+index 6cfafd4..342c17d 100644
+--- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
++++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
+@@ -1 +1 @@
+-31c65c15d4f3bdbbd6da491144b9c9dc940080226ab4c735a94857224a8249ac
++7534c3b3daa4ef2b6a1057aef11ab6f00985fff4a1ac204680ff0d43950b313d
+diff --git a/src/solace_clinical/lexicon.py b/src/solace_clinical/lexicon.py
+index ea8ea00..86491dc 100644
+--- a/src/solace_clinical/lexicon.py
++++ b/src/solace_clinical/lexicon.py
+@@ -49,6 +49,14 @@ second, independent compile) take most of the time of a load and give the same a
+ missing, unreadable or different digest the lint runs in full, with one WARNING. After a change of the YAML or of the
+ code run ``RENEW_LINT_DIGEST`` from the repository root: it lints in full and then writes the file, or refuses to when
+ the code was changed meanwhile.
++
++The YAML, the checks and the compile of all patterns still cost some twenty seconds of processor time, so an image carries
++the result in the file of ``compiled_lexicon_path`` (WS-12.F4), made in its own build by ``COMPILE_LEXICON``.
++``load_lexicon()`` takes the lexicon from it when it was made from exactly this YAML, this code and this Python
++(``_compiled_key``) and is whole; whatever else is there, or nothing, the load runs in full as described above, with one
++WARNING. Only the maker of the file decides what a pattern means, and it compares what it wrote with a full load. Either
++way nothing of the lexicon is left for the first message: every pattern, with and without its exclusions (``Rule.cores``),
++every word and every anchor is there when the load ends.
+ """
+ 
+ from __future__ import annotations
+@@ -59,6 +67,7 @@ import gc
+ import hashlib
+ import importlib
+ import io
++import os
+ import re
+ import sys
+ from collections.abc import Iterator, Mapping
+@@ -71,6 +80,7 @@ import structlog
+ 
+ from solace_common.enums import CrisisLevel
+ 
++from .compiled_form import CompiledFormError, code_of, key_of, pack, pattern_from, unpack
+ from .fusion import CATEGORIES
+ from .normalize import REPAIR_WORDS
+ 
+@@ -84,6 +94,10 @@ LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml"
+ RENEW_LINT_DIGEST: str = (
+     'PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import renew_lint_digest; renew_lint_digest()"')
+ 
++#: The one command that makes the compiled file of the packaged lexicon; the image builds run its Python part.
++COMPILE_LEXICON: str = (
++    'PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"')
++
+ #: The code of this module as it runs, whatever is saved over its file later (``renew_lint_digest`` compares the two).
+ _RUNNING_CODE = sys._getframe().f_code
+ 
+@@ -235,7 +249,10 @@ _BROKEN: tuple[type[Exception], ...] = (ValueError, TypeError, LookupError, Attr
+ 
+ @dataclass(frozen=True)
+ class Rule:
+-    """One compiled lexicon rule. ``compiled`` and ``anchors`` are parallel to ``patterns``.
++    """One compiled lexicon rule. ``compiled``, ``cores`` and ``anchors`` are parallel to ``patterns``.
++
++    ``cores[i]`` is what ``compiled[i]`` says without what it excludes (``without_exclusions``), or ``None`` when it excludes
++    nothing. The screen asks for it at a match, so the load makes it: a message in a crisis must not wait for a compile.
+ 
+     ``anchors[i]`` holds literals one of which every match of ``patterns[i]`` contains: the prefilter. ``further[i]`` holds
+     more such sets, each cut down to the longest word of its literals: a pattern whose text lacks one of them cannot match
+@@ -249,6 +266,7 @@ class Rule:
+     requires_first_person: bool
+     negation_policy: str
+     compiled: tuple[re.Pattern[str], ...]
++    cores: tuple[re.Pattern[str] | None, ...]
+     anchors: tuple[tuple[str, ...], ...]
+     further: tuple[tuple[tuple[str, ...], ...], ...] = ()
+ 
+@@ -952,7 +970,7 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+         raise _fail(f"rule {rule_id} needs a non-empty list of patterns")
+     patterns = [_expand_fragments(pattern, fragments, f"rule {rule_id}") for pattern in patterns]
+     sre = _parser()
+-    compiled, anchors, further = [], [], []
++    compiled, cores, anchors, further = [], [], [], []
+     for pattern in patterns:
+         if pattern.replace("\\Z", "") != pattern.lower().replace("\\z", ""):
+             raise _fail(f"rule {rule_id} has a pattern with upper-case text; the screening form is lower case")
+@@ -962,6 +980,8 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+         try:
+             parsed = sre.parse(expanded, re.MULTILINE)
+             compiled.append(_compile_parsed(expanded, parsed))
++            core = without_exclusions(expanded)
++            cores.append(re.compile(core, re.MULTILINE) if core != expanded else None)
+         except (re.error, *_BROKEN):
+             raise _fail(f"rule {rule_id} has a pattern that does not compile") from None
+         sets = _literal_sets(parsed, sre)
+@@ -975,6 +995,7 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+         requires_first_person=raw["requires_first_person"],
+         negation_policy=policy,
+         compiled=tuple(compiled),
++        cores=tuple(cores),
+         anchors=tuple(anchors),
+         further=tuple(further),
+     )
+@@ -984,13 +1005,7 @@ def _compile_parsed(text: str, parsed: Any) -> re.Pattern[str]:
+     """``re.compile(text, re.MULTILINE)`` from the tree that the anchors are read from, so that a load parses a pattern
+     once and not twice. The lint compares the two for every pattern."""
+     code = importlib.import_module("re._compiler")._code(parsed, int(re.MULTILINE))
+-    names = parsed.state.groupdict
+-    by_index: list[str | None] = [None] * parsed.state.groups
+-    for name, index in names.items():
+-        by_index[index] = name
+-    found: re.Pattern[str] = importlib.import_module("_sre").compile(
+-        text, int(re.MULTILINE) | parsed.state.flags, code, parsed.state.groups - 1, names, tuple(by_index))
+-    return found
++    return pattern_from(text, int(re.MULTILINE) | parsed.state.flags, code, parsed.state.groups - 1, parsed.state.groupdict)
+ 
+ 
+ def _pages(rule: Rule) -> bool:
+@@ -1168,15 +1183,169 @@ def _read_lexicon(path: Path) -> tuple[bytes, Lexicon]:
+     return data, _build_lexicon(document)
+ 
+ 
++#: What ``Lexicon`` works out on its first use; a load asks for it, so that the first message does not have to.
++_WORKED_OUT = ("words", "rules_with_anchors", "anchors_by_word")
++
++
+ @functools.lru_cache(maxsize=4)
+ def _load(path: str) -> Lexicon:
++    lexicon = _load_compiled(Path(path)) if path == str(LEXICON_PATH) else None
++    if lexicon is None:
++        lexicon = _load_in_full(Path(path))
++    for name in _WORKED_OUT:
++        getattr(lexicon, name)
++    return lexicon
++
++
++def _load_in_full(path: Path) -> Lexicon:
++    """The lexicon of a file, with every check. Raises ``LexiconError``."""
+     with _reading_a_file():
+-        data, lexicon = _read_lexicon(Path(path))
+-        if not _lint_is_proven(Path(path), data, lexicon):
++        data, lexicon = _read_lexicon(path)
++        if not _lint_is_proven(path, data, lexicon):
+             _lint_lexicon(lexicon)
+         return lexicon
+ 
+ 
++def compiled_lexicon_path(path: Path) -> Path:
++    """The compiled file of a lexicon file: beside it. An image build makes it; it is never committed."""
++    return path.with_name(path.stem + ".compiled")
++
++
++def _compiled_code() -> tuple[Path, ...]:
++    """The source files that a lexicon is made by: those of the lint, the names of the categories and the levels, and the
++    format of the compiled file. (The YAML library is in the key by its version.)"""
++    here = Path(__file__).resolve()
++    enums = Path(str(importlib.import_module(CrisisLevel.__module__).__file__)).resolve()
++    return (*_lint_code(), here.with_name("fusion.py"), enums, here.with_name("compiled_form.py"))
++
++
++def _compiled_key(data: bytes) -> str:
++    """What the compiled file is made from: these bytes of the YAML, this code and this Python."""
++    import yaml
++
++    return key_of((data, yaml.__version__.encode(), *(path.read_bytes() for path in _compiled_code())))
++
++
++def _facts_of(lexicon: Lexicon) -> tuple[dict[str, Any], list[list[int]]]:
++    """(all that a lexicon holds but the code of its patterns, that code): what ``_from_facts`` makes it from again."""
++    codes: list[list[int]] = []
++
++    def parts(patterns: tuple[re.Pattern[str] | None, ...]) -> list[list[Any] | None]:
++        kept: list[list[Any] | None] = []
++        for one in patterns:
++            if one is None:
++                kept.append(None)
++                continue
++            codes.append(code_of(one.pattern, int(re.MULTILINE)))
++            kept.append([one.pattern, one.flags, one.groups, dict(one.groupindex), len(codes[-1])])
++        return kept
++
++    rules = [[rule.id, rule.category, rule.level.value, rule.requires_first_person, rule.negation_policy, rule.patterns,
++              rule.anchors, rule.further, parts(rule.cores), parts(rule.compiled)] for rule in lexicon.rules]
++    return {"metadata": dict(lexicon.metadata), "words": sorted(lexicon.words), "rules": rules}, codes
++
++
++def _from_facts(facts: Mapping[str, Any], codes: Any) -> Lexicon:
++    rules = []
++    used = 0
++
++    def made(part: list[Any]) -> re.Pattern[str]:
++        """The next pattern: the codes lie in the order of ``_facts_of``, the cores of a rule before its patterns."""
++        nonlocal used
++        text, flags, groups, names, size = part
++        used += size
++        return pattern_from(text, flags, codes[used - size:used].tolist(), groups, names)
++
++    for rule_id, category, level, first_person, policy, patterns, anchors, further, cores, compiled in facts["rules"]:
++        rules.append(Rule(
++            id=rule_id, category=category, level=CrisisLevel(level), patterns=tuple(patterns),
++            requires_first_person=first_person, negation_policy=policy,
++            cores=tuple(None if part is None else made(part) for part in cores), compiled=tuple(map(made, compiled)),
++            anchors=tuple(map(tuple, anchors)), further=tuple(tuple(map(tuple, sets)) for sets in further)))
++    if used != len(codes):
++        raise CompiledFormError("damaged")
++    lexicon = Lexicon(metadata=MappingProxyType(facts["metadata"]), rules=tuple(rules))
++    vars(lexicon)["words"] = frozenset(facts["words"])  # where ``cached_property`` keeps it
++    return lexicon
++
++
++def _from_compiled(path: Path) -> Lexicon:
++    """The lexicon of the compiled file of ``path``. Whatever is wrong with the file raises."""
++    key = _compiled_key(path.read_bytes())
++    with _without_garbage_collection():
++        return _from_facts(*unpack(compiled_lexicon_path(path).read_bytes(), key))
++
++
++def _load_compiled(path: Path) -> Lexicon | None:
++    """The lexicon from its compiled file, or ``None`` with one WARNING: the caller loads it in full then.
++
++    ``compiled`` in the log entry is ``used`` or says why not, so a deployment test can read how a service started.
++    """
++    file = compiled_lexicon_path(path)
++    log = structlog.get_logger("solace_clinical")
++    try:
++        lexicon = _from_compiled(path)
++    except OSError as exc:  # the file, or one of those that it stands for
++        why = "missing" if isinstance(exc, FileNotFoundError) and not file.exists() else "unreadable"
++    except CompiledFormError as exc:
++        why = str(exc)
++    except Exception:  # an error of any kind in this file must not cost the screen: there is always the full load
++        why = "damaged"
++    else:
++        log.info("crisis_lexicon_loaded", compiled_file=file.name, compiled="used", rules=len(lexicon.rules))
++        return lexicon
++    log.warning("crisis_lexicon_loaded_in_full", compiled_file=file.name, compiled=why, renew=COMPILE_LEXICON)
++    return None
++
++
++def compiled_lexicon_is_current(path: Path = LEXICON_PATH) -> bool:
++    """Whether a load would take the compiled file of ``path``, without making a pattern."""
++    try:
++        unpack(compiled_lexicon_path(path).read_bytes(), _compiled_key(path.read_bytes()))
++    except (OSError, ValueError):
++        return False
++    return True
++
++
++def _is_the_same(one: Lexicon, two: Lexicon) -> bool:
++    """Whether two lexicons screen alike to the last bit: ``==`` of two patterns compares their text, flags and code
++    (``pattern_richcompare`` in ``sre.c``), and the groups and their names are compared here."""
++    def rest(lexicon: Lexicon) -> list[Any]:
++        return [dict(lexicon.metadata), *(getattr(lexicon, name) for name in _WORKED_OUT),
++                [(own.groups, dict(own.groupindex)) for rule in lexicon.rules for own in (*rule.compiled, *rule.cores) if own]]
++    return one.rules == two.rules and rest(one) == rest(two)
++
++
++def write_compiled_lexicon(path: Path = LEXICON_PATH) -> Path:
++    """Load the lexicon file in full, write its compiled file and return where it is. Raises when it cannot be made.
++
++    The file is read back and compared with the full load before it takes its place, and it takes its place whole. As in
++    ``renew_lint_digest``, nothing is written when the code that runs is not the saved one or a file was saved meanwhile.
++    """
++    changed = _fail(f"the lexicon or its code changed while this ran; no compiled file is written. Run it again: {COMPILE_LEXICON}")
++    if compile(_compiled_code()[0].read_bytes(), __file__, "exec", dont_inherit=True) != _RUNNING_CODE:
++        raise changed
++    with _reading_a_file():
++        key = _compiled_key(path.read_bytes())
++    lexicon = _load_in_full(path)
++    with _without_garbage_collection():
++        written = pack(key, *_facts_of(lexicon))
++        same = _is_the_same(_from_facts(*unpack(written, key)), lexicon)
++    if _compiled_key(path.read_bytes()) != key:
++        raise changed
++    if not same:
++        raise _fail("the compiled file would not give the same lexicon; it is not written")
++    file = compiled_lexicon_path(path)
++    unfinished = file.with_name(f"{file.name}.{os.getpid()}")
++    try:
++        unfinished.write_bytes(written)
++        unfinished.chmod(0o644)  # a service does not run as the user who builds its image
++        unfinished.replace(file)
++    finally:
++        unfinished.unlink(missing_ok=True)
++    return file
++
++
+ def renew_lint_digest(path: Path = LEXICON_PATH) -> str:
+     """Lint the lexicon file in full, whatever its digest file says, then write the digest file and return the digest.
+ 
+@@ -1208,6 +1377,7 @@ __all__ = [
+     "CLAUSE_END",
+     "CLAUSE_TAIL_MAX",
+     "CLAUSE_TAIL_WORDS",
++    "COMPILE_LEXICON",
+     "EXCLUSION_END",
+     "LEXICON_PATH",
+     "LEXICON_VERSION",
+@@ -1220,6 +1390,8 @@ __all__ = [
+     "Lexicon",
+     "LexiconError",
+     "Rule",
++    "compiled_lexicon_is_current",
++    "compiled_lexicon_path",
+     "expand_clause_end",
+     "lint_digest_path",
+     "literal_anchors",
+@@ -1227,4 +1399,5 @@ __all__ = [
+     "parse_lexicon",
+     "renew_lint_digest",
+     "without_exclusions",
++    "write_compiled_lexicon",
+ ]
+diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
+index ff47a30..49e3014 100644
+--- a/src/solace_clinical/screen.py
++++ b/src/solace_clinical/screen.py
+@@ -36,7 +36,6 @@ raises for any ``str`` input; a broken lexicon file raises ``LexiconError`` (fai
+ from __future__ import annotations
+ 
+ import bisect
+-import functools
+ import itertools
+ import re
+ import unicodedata
+@@ -51,7 +50,6 @@ from .lexicon import (
+     Lexicon,
+     Rule,
+     load_lexicon,
+-    without_exclusions,
+ )
+ from .normalize import SYMBOL_MARK, normalize_text, repaired_form
+ 
+@@ -628,8 +626,9 @@ class _Variant:
+         return False
+ 
+ 
+-#: One pattern to run and the anchors of it that may occur in the text (``None``: run it on the whole text).
+-_Candidate = tuple[re.Pattern[str], tuple[str, ...] | None]
++#: One pattern to run, the pattern without its exclusions (``Rule.cores``), and the anchors of it that may occur in the
++#: text (``None``: run it on the whole text).
++_Candidate = tuple[re.Pattern[str], re.Pattern[str] | None, tuple[str, ...] | None]
+ 
+ 
+ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) -> list[tuple[Rule, list[_Candidate]]]:
+@@ -640,7 +639,8 @@ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) ->
+     that a pattern needs (``Rule.further``) are looked up in the same string, for the patterns that are left.
+     """
+     if not prefilter:
+-        return [(rule, [(pattern, None) for pattern in rule.compiled]) for rule in lexicon.rules]
++        return [(rule, [(pattern, core, None) for pattern, core in zip(rule.compiled, rule.cores, strict=True)])
++                for rule in lexicon.rules]
+     words = " ".join({word for variant in variants for line in variant.text.split("\n") for word in line.split(" ")})
+     possible = {anchor for word, anchors in lexicon.anchors_by_word.items() if word in words for anchor in anchors}
+     looked_up: dict[str, bool] = {}  # many patterns need the same further words
+@@ -659,11 +659,11 @@ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) ->
+         if own is not None and possible.isdisjoint(own):
+             continue
+         patterns: list[_Candidate] = []
+-        for pattern, anchors, further in zip(rule.compiled, rule.anchors, rule.further or itertools.repeat(())):
++        for pattern, core, anchors, further in zip(rule.compiled, rule.cores, rule.anchors, rule.further or itertools.repeat(())):
+             if not anchors:
+-                patterns.append((pattern, None))
++                patterns.append((pattern, core, None))
+             elif not possible.isdisjoint(anchors) and all(map(holds_one, further)):
+-                patterns.append((pattern, tuple(anchor for anchor in anchors if anchor in possible)))
++                patterns.append((pattern, core, tuple(anchor for anchor in anchors if anchor in possible)))
+         if patterns:
+             found.append((rule, patterns))
+     return found
+@@ -685,17 +685,10 @@ def _matches(variant: _Variant, pattern: re.Pattern[str], anchors: tuple[str, ..
+             yield from pattern.finditer(text, starts[index], ends[index])
+ 
+ 
+-@functools.lru_cache(maxsize=1024)
+-def _core(pattern: str) -> re.Pattern[str] | None:
+-    """What a pattern says without what it excludes (``None``: it excludes nothing)."""
+-    core = without_exclusions(pattern)
+-    return re.compile(core, re.MULTILINE) if core != pattern else None
+-
+-
+-def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Variant, index: int,
+-                             match: re.Match[str]) -> bool:
++def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], core: re.Pattern[str] | None, variant: _Variant,
++                             index: int, match: re.Match[str]) -> bool:
+     """Whether ``pattern`` matches clause ``index`` at ``match`` only because a hedge stands inside what it excludes
+-    (W123-B1-BEN-2).
++    (W123-B1-BEN-2). ``core`` is what the pattern says without what it excludes (``None``: it excludes nothing).
+ 
+     The clause without its hedges says the same. When the pattern no longer matches it and its words still do, an
+     exclusion applies there, so it applies to the clause as written too. This holds for every exclusion, and no list
+@@ -707,7 +700,6 @@ def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Var
+     limit fails toward paging. In a self-harm or abuse rule an adverb of a deliberate act after the match
+     keeps it (item 20).
+     """
+-    core = _core(pattern.pattern)
+     if core is None:
+         return False
+     key = (pattern, index)
+@@ -727,7 +719,7 @@ def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Var
+ 
+ 
+ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, negated: set[str]) -> bool:
+-    for pattern, anchors in patterns:
++    for pattern, core, anchors in patterns:
+         for match in _matches(variant, pattern, anchors):
+             index = variant.clause_of(match.start())
+             if rule.requires_first_person and not variant.first_person(index):
+@@ -735,7 +727,7 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
+             if rule.negation_policy == "clause" and (variant.negated(index, match.start()) or variant.denied(index, match)):
+                 negated.add(rule.id)
+                 continue
+-            if _excluded_without_hedges(rule, pattern, variant, index, match):
++            if _excluded_without_hedges(rule, pattern, core, variant, index, match):
+                 continue
+             return True
+     return False
+diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
+index dd7ccc2..8220314 100644
+--- a/tests/bootstrap/test_mvp_036_alert_rules.py
++++ b/tests/bootstrap/test_mvp_036_alert_rules.py
+@@ -3,7 +3,8 @@
+ fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
+ 
+ Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
+-import math, re, subprocess
++import math, re, subprocess, time, uuid
++from functools import partial
+ from pathlib import Path
+ import pytest, yaml
+ 
+@@ -209,7 +210,7 @@ def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage
+     assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
+     assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
+     assert "alertmanager_data" in frag["volumes"]
+-    assert am["tmpfs"] == ["/run/alertmanager"]
++    assert am["tmpfs"] == ["/run/alertmanager:uid=65534,gid=65534,mode=0700"]
+     assert am["restart"] == "unless-stopped"
+     assert am["environment"]["ALERTMANAGER_SMTP_REQUIRE_TLS"] == "${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}"
+ 
+@@ -244,9 +245,14 @@ VALID_ENV = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_EMAIL_FR
+ RENDER = "/bin/sh /etc/alertmanager-src/render-config.sh"
+ CONFIG = "/run/alertmanager/alertmanager.yml"
+ 
++def _tmpfs():
++    # the image runs as nobody and has no /run, so the config directory is a tmpfs: the one of the fragment
++    frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
++    (tmpfs,) = frag["services"]["alertmanager"]["tmpfs"]
++    return ["--tmpfs", tmpfs]
++
+ def _alertmanager(env, script):
+-    # the image runs as nobody and has no /run, so the config directory is a tmpfs, as in the fragment
+-    args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
++    args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
+     for name, value in env.items():
+         args += ["-e", f"{name}={value}"]
+     return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
+@@ -258,6 +264,27 @@ def test_rendered_alertmanager_config_is_valid():
+     out = _alertmanager(VALID_ENV, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG}")
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_alertmanager_starts_again_after_a_restart_of_its_container():
++    """A plain tmpfs is root's own at the second start: the config could not be written, and no alert was mailed after a
++    crash or a reboot (found by the restore drill of WS-05.17)."""
++    env = [arg for name, value in VALID_ENV.items() for arg in ("-e", f"{name}={value}")]
++    name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
++    docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
++    docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
++            "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "/etc/alertmanager-src/render-config.sh"], check=True)
++    try:
++        for start in ("first", "second", "third"):
++            if start != "first":
++                docker(["docker", "restart", "-t", "5", name], check=True)
++            deadline = time.monotonic() + 30
++            while (ready := docker(["docker", "exec", name, *HEALTHCHECK[1:]])).returncode and time.monotonic() < deadline:
++                time.sleep(0.5)
++            assert ready.returncode == 0, f"{start} start: {docker(['docker', 'logs', '--tail', '5', name]).stderr}"
++    finally:
++        docker(["docker", "rm", "-f", "-v", name])
++
+ @pytest.mark.integration
+ @pytest.mark.realinfra
+ def test_rendered_config_mails_every_alert_and_repeats_crisis_alerts_hourly():
+diff --git a/tests/build/test_ws12_f4_compiled_lexicon_image.py b/tests/build/test_ws12_f4_compiled_lexicon_image.py
+new file mode 100644
+index 0000000..9cd6020
+--- /dev/null
++++ b/tests/build/test_ws12_f4_compiled_lexicon_image.py
+@@ -0,0 +1,116 @@
++"""WS-12.F4: every image whose service screens messages carries the compiled crisis lexicon, made in its own build."""
++from __future__ import annotations
++
++import re
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++from scripts.ci import build_images, dockerfiles, run_suites
++from scripts.ci.images import IMAGES
++from solace_clinical.lexicon import COMPILE_LEXICON, LEXICON_PATH, compiled_lexicon_path
++
++ROOT = Path(__file__).resolve().parents[2]
++_FILE = compiled_lexicon_path(LEXICON_PATH).relative_to(ROOT).as_posix()
++_CODE = re.fullmatch(r'PYTHONPATH=src \.venv/bin/python -c "(.+)"', COMPILE_LEXICON)[1]
++_STEP = f'RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "{_CODE}"'
++_SCREENS = re.compile(r"\b(?:screen_text|load_lexicon)\b")
++
++
++def _screens(image) -> bool:
++    source = (ROOT / image.dockerfile).parent / "src"
++    return bool(image.module) and any(_SCREENS.search(path.read_text(encoding="utf-8")) for path in source.rglob("*.py"))
++
++
++SCREENING = [image for image in IMAGES if _screens(image)]
++OTHERS = [image for image in IMAGES if not _screens(image)]
++
++
++def _text(image) -> str:
++    return (ROOT / image.dockerfile).read_text(encoding="utf-8")
++
++
++def test_the_screening_services_are_found() -> None:
++    assert {image.name for image in SCREENING} == {
++        "orchestrator-service", "safety-service", "therapy-service", "diagnosis-service", "memory-service"}
++    assert [image for image in IMAGES if image.screens] == SCREENING
++
++
++@pytest.mark.parametrize("image", SCREENING, ids=lambda i: i.name)
++def test_the_build_stage_compiles_the_lexicon_and_the_image_takes_the_file(image) -> None:
++    """A failing step fails the build: ``RUN`` with nothing after the command (``||`` is refused by test_mvp_248)."""
++    builder, runtime = re.split(r"^FROM .* AS runtime$", _text(image), flags=re.MULTILINE)
++    lines = builder.splitlines()
++    assert lines.count(_STEP) == 1
++    before = lines[:lines.index(_STEP)]
++    assert "COPY src/solace_common/ ./src/solace_common/" in before and "COPY src/solace_clinical/ ./src/solace_clinical/" in before
++    assert any("uv pip sync" in line for line in before)
++    copies = [copy for copy in dockerfiles.parse(ROOT / image.dockerfile).copies if copy.stage == 1]
++    (own,) = (copy for copy in copies if copy.sources == (f"/build/{_FILE}",))
++    assert own.flags == {"from": "builder"} and own.dest == f"./{_FILE}" and own.workdir == "/app"
++    whole = next(copy for copy in copies if copy.sources == ("src/",))
++    assert copies.index(whole) < copies.index(own)
++    assert runtime.index(_FILE) < runtime.index("USER appuser")  # root owns it: the service can read it and not write it
++
++
++def test_the_step_is_the_same_in_every_image_so_that_it_runs_once_for_all_of_them() -> None:
++    """BuildKit reuses a step when it and everything before it in its stage are the same."""
++    stages = {_text(image).split("AS builder")[1].split("\nFROM ")[0] for image in SCREENING}
++    assert len(stages) == 1
++
++
++@pytest.mark.parametrize("image", OTHERS, ids=lambda i: i.name)
++def test_an_image_that_does_not_screen_has_no_such_step(image) -> None:
++    assert "lexicon" not in _text(image)
++
++
++@pytest.mark.parametrize("current", [True, False])
++def test_the_probe_of_a_built_image_fails_when_a_start_would_not_take_the_file(monkeypatch, current) -> None:
++    """The file is made in one stage and used in another: only the built image can say that the two agree."""
++    ran: list[list[str]] = []
++
++    def noted(cmd, **_):
++        ran.append(cmd)
++        return subprocess.CompletedProcess(cmd, 0 if current or "compiled_lexicon_is_current" not in cmd[-1] else 1)
++
++    monkeypatch.setattr(build_images.subprocess, "run", noted)
++    for image in IMAGES:
++        ran.clear()
++        asked = image in SCREENING
++        assert build_images.main(["--image", image.name, "--tag", "t", "--probe"]) == (1 if asked and not current else 0)
++        assert [cmd for cmd in ran if "compiled_lexicon_is_current" in cmd[-1]] == ([ran[-1]] if asked else [])
++
++
++def test_what_the_probe_runs_tells_a_current_file_from_none(monkeypatch, tmp_path) -> None:
++    code = build_images.LEXICON_PROBE
++    for current, answer in ((True, 0), (False, 1)):
++        body = f"from solace_clinical import lexicon as x; x.compiled_lexicon_is_current = lambda: {current}; " + code
++        assert subprocess.run([sys.executable, "-c", body], cwd=ROOT, env=run_suites.child_env(
++            "unit", profile=None, require_realinfra=False), capture_output=True, timeout=120).returncode == answer
++
++
++# --- the unit tier: one compile for all its test processes --------------------------------------------------------------
++
++def _run(monkeypatch, *argv: str) -> list[list[str]]:
++    ran: list[list[str]] = []
++
++    def noted(cmd, **_):
++        ran.append(cmd)
++        return subprocess.CompletedProcess(cmd, 1 if "pytest" not in cmd else 0)
++
++    monkeypatch.setattr(run_suites.subprocess, "run", noted)
++    assert run_suites.main(list(argv)) == 0  # a compile that fails costs time and no test
++    return ran
++
++
++def test_the_unit_tier_compiles_the_lexicon_once_before_its_suites(monkeypatch) -> None:
++    ran = _run(monkeypatch, "--tier", "unit")
++    assert ran[0][0] == sys.executable and "write_compiled_lexicon" in ran[0][2] and "compiled_lexicon_is_current" in ran[0][2]
++    assert all("pytest" in cmd for cmd in ran[1:]) and len(ran) > 5
++
++
++@pytest.mark.parametrize("argv", [("--tier", "unit", "--suite", "tests/build"), ("--tier", "unit", "--path", "tests/build", "--path", "tests/deploy"), ("--tier", "unit", "--dry-run"), ("--tier", "clinical")])
++def test_a_run_of_chosen_suites_does_not_pay_for_it(monkeypatch, argv) -> None:
++    assert all("pytest" in cmd for cmd in _run(monkeypatch, *argv))
+diff --git a/tests/clinical/test_lexicon_compiled_file.py b/tests/clinical/test_lexicon_compiled_file.py
+new file mode 100644
+index 0000000..5cb0522
+--- /dev/null
++++ b/tests/clinical/test_lexicon_compiled_file.py
+@@ -0,0 +1,687 @@
++"""The compiled file of crisis lexicon v1 (WS-12.F4): a service start that does not compile 986 patterns.
++
++An image carries the compiled patterns in a file made from its own YAML, code and Python. These tests hold three things:
++the file gives exactly the lexicon that a full load gives; anything but exactly the right file gives a full load and one
++WARNING; and nothing is left to do at the first message. The unit tests use a small lexicon of made-up words.
++"""
++import dataclasses
++import datetime
++import gc
++import json
++import os
++import re
++import shutil
++import stat
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++import yaml
++from structlog.testing import capture_logs
++
++from solace_clinical import compiled_form, screen
++from solace_clinical import lexicon as loader
++from solace_clinical.lexicon import LEXICON_PATH, LexiconError, load_lexicon
++from solace_clinical.phrases import load_phrase_set
++
++pytestmark = pytest.mark.clinical
++_ROOT = Path(__file__).resolve().parents[2]
++_USED, _IN_FULL = "crisis_lexicon_loaded", "crisis_lexicon_loaded_in_full"
++_LAZY = ("words", "rules_with_anchors", "anchors_by_word")
++
++
++def _rule(rule_id="T-ONE", patterns=("\\b(zorp|quux) (?:the|a) blip\\b", "\\bblip$"), **changes):
++    return {"id": rule_id, "category": "self_harm", "level": "HIGH", "patterns": list(patterns),
++            "requires_first_person": False, "negation_policy": "clause"} | changes
++
++
++def _document(*rules):
++    rules = list(rules or (_rule(), _rule("T-TWO", ["\\bplugh {{thing}}\\b", "\\b[a-f\u00e9]{2,9}x\\b"], level="ELEVATED")))
++    return {"metadata": {"version": loader.LEXICON_VERSION, "approved_by": "nobody", "approved_at": None,
++                         "jurisdiction": "test", "languages": ["en"]},
++            "fragments": {"thing": ["fred", "waldo"]} if len(rules) == 2 else {},
++            "rules": rules, "totals": {"rules": len(rules), "patterns": sum(len(rule["patterns"]) for rule in rules)}}
++
++
++def _write(path, document):
++    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8", newline="\n")
++    return path
++
++
++@pytest.fixture
++def small(tmp_path, monkeypatch):
++    """A small lexicon that stands where the shipped one does, with an up-to-date lint digest and no compiled file."""
++    loader._load.cache_clear()
++    path = _write(tmp_path / "small.yaml", _document())
++    monkeypatch.setattr(loader, "LEXICON_PATH", path)
++    loader.renew_lint_digest(path)
++    yield path
++    loader._load.cache_clear()
++
++
++@pytest.fixture
++def compiled(small):
++    """The compiled file of the small lexicon."""
++    return loader.write_compiled_lexicon(small)
++
++
++def _load_again():
++    """(lexicon, log entries) of a load that finds nothing in the cache."""
++    loader._load.cache_clear()
++    with capture_logs() as logs:
++        found = load_lexicon()
++    return found, logs
++
++
++def _everything(lexicon):
++    """All that a screen can see of a lexicon. ``==`` of two patterns compares their text, flags and code, and leaves
++    the groups and their names out (``pattern_richcompare`` in CPython's ``Modules/_sre/sre.c``)."""
++    return (dict(lexicon.metadata), lexicon.rules, [getattr(lexicon, name) for name in _LAZY],
++            [p and (p, p.pattern, p.flags, p.groups, dict(p.groupindex)) for rule in lexicon.rules for p in (*rule.compiled, *rule.cores)])
++
++
++def _fresh(path):
++    """The lexicon by the full way, whatever files there are."""
++    return loader._read_lexicon(path)[1]
++
++
++def _assert_used(path):
++    found, logs = _load_again()
++    assert [(entry["event"], entry["log_level"], entry["compiled"]) for entry in logs] == [(_USED, "info", "used")]
++    assert _everything(found) == _everything(_fresh(path))
++
++
++def _assert_in_full(path, why):
++    found, logs = _load_again()
++    assert [(entry["event"], entry["log_level"], entry["compiled"]) for entry in logs] == [(_IN_FULL, "warning", why)]
++    assert loader.COMPILE_LEXICON in logs[0]["renew"]
++    assert _everything(found) == _everything(_fresh(path))
++
++
++# --- the right file: the same lexicon, and none of the work ------------------------------------------------------------
++
++def test_the_compiled_file_gives_the_same_lexicon(small, compiled):
++    assert compiled == loader.compiled_lexicon_path(small) and compiled.parent == small.parent
++    _assert_used(small)
++
++
++def test_a_load_from_the_compiled_file_reads_no_yaml_and_compiles_nothing(small, compiled, monkeypatch):
++    def refused(*_, **__):
++        raise AssertionError("a load from the compiled file did the work again")
++    monkeypatch.setattr(loader, "_read_document", refused)
++    monkeypatch.setattr(loader, "_lint_lexicon", refused)
++    monkeypatch.setattr(re._parser, "parse", refused)
++    monkeypatch.setattr(re._compiler, "_code", refused)
++    found, logs = _load_again()
++    assert [entry["event"] for entry in logs] == [_USED] and len(found.rules) == 2
++
++
++def test_the_compiled_file_is_read_once_for_each_process(small, compiled):
++    found, _ = _load_again()
++    compiled.unlink()
++    assert load_lexicon() is found
++
++
++def test_another_lexicon_file_has_no_compiled_form(small, compiled, tmp_path):
++    """Only the shipped lexicon has one; a file that a test or a tool names is read as before, without a word about it."""
++    other = _write(tmp_path / "other.yaml", _document())
++    loader.renew_lint_digest(other)
++    loader.compiled_lexicon_path(other).write_bytes(compiled.read_bytes())
++    with capture_logs() as logs:
++        assert load_lexicon(other).rules
++    assert logs == []
++
++
++@pytest.mark.parametrize("has_file", [True, False])
++def test_nothing_is_left_for_the_first_message(small, has_file):
++    """The words and the anchors were made at the first message (a quarter of a second for the shipped lexicon)."""
++    if has_file:
++        loader.write_compiled_lexicon(small)
++    found, _ = _load_again()
++    assert set(_LAZY) <= vars(found).keys()
++    assert all(isinstance(p, re.Pattern) for rule in found.rules for p in rule.compiled)
++
++
++@pytest.mark.parametrize("has_file", [True, False])
++def test_no_pattern_is_compiled_for_a_message_that_matches(small, monkeypatch, has_file):
++    """What a pattern says without its exclusions is a second pattern, asked for at a match. It was compiled at the first
++    match of each pattern: up to a tenth of a second, and only for a message in a crisis."""
++    _write(small, _document(_rule(patterns=["\\bzorp the blip\\b(?! of plugh\\Z)", "\\bquux the blip\\b"])))
++    loader.renew_lint_digest(small)
++    if has_file:
++        loader.write_compiled_lexicon(small)
++    found, logs = _load_again()
++    assert [entry["compiled"] for entry in logs] == ["used" if has_file else "missing"]
++    re.purge()
++
++    def refused(*_, **__):
++        raise AssertionError("a pattern was compiled while a message was screened")
++    monkeypatch.setattr(re._parser, "parse", refused)
++    monkeypatch.setattr(re._compiler, "compile", refused)
++    monkeypatch.setattr(re._compiler, "_code", refused)
++    monkeypatch.setattr(loader, "pattern_from", refused)
++    for said, counts in (("zorp the blip", True), ("quux the blip", True), ("zorp the blip of plugh", False),
++                         ("zorp the blip just of plugh", False)):  # the last: an exclusion with a hedge inside it
++        assert (screen.screen_text(said).rule_ids == ("T-ONE",)) is counts, said
++
++
++@pytest.mark.parametrize("has_file", [True, False])
++def test_every_pattern_has_what_it_says_without_its_exclusions(small, has_file):
++    document = _document(_rule(patterns=["\\b(zorp|quux) the blip\\b(?! of plugh\\Z)", "\\bquux\\b"]), _rule("T-TWO", ["\\bfred\\b"]))
++    document["fragments"] = {}
++    _write(small, document)
++    loader.renew_lint_digest(small)
++    if has_file:
++        loader.write_compiled_lexicon(small)
++    first, second = _load_again()[0].rules
++    assert first.cores == (re.compile("\\b(zorp|quux) the blip\\b", re.MULTILINE), None) and first.cores[0].groups == 1
++    assert second.cores == (None,)
++
++
++def test_names_and_groups_of_a_pattern_come_back(small):
++    """A pattern of the lexicon cannot name a group (``P`` is upper case), so the parts are tested here."""
++    for text in ("\\b(?P<q>zorp|plugh) (blip)\\b", "(a)(?P<q>b)|(?P<r>c)(d)?", "\\bzorp\\b", "(?i:z)orp$", "(?>zorp|a)*+b", "[^a-\u0451]{2,}?"):
++        right = re.compile(text, re.MULTILINE)
++        ours = compiled_form.pattern_from(text, right.flags, compiled_form.code_of(text, int(re.MULTILINE)), right.groups, dict(right.groupindex))
++        assert (ours, ours.pattern, ours.flags, ours.groups, dict(ours.groupindex)) == (
++            right, right.pattern, right.flags, right.groups, dict(right.groupindex))
++        for said in ("zorp blip", "plugh blip", "ab", "c", "cd", "zorp", "Zorp", "\u0452\u0452"):
++            one, two = ours.search(said), right.search(said)
++            assert (one is None) == (two is None)
++            if one and two:
++                assert (one.regs, one.lastgroup, one.groupdict()) == (two.regs, two.lastgroup, two.groupdict())
++
++
++def test_the_date_of_a_sign_off_comes_back_as_a_date(small):
++    document = _document()
++    document["metadata"]["approved_at"] = datetime.date(2027, 1, 31)
++    _write(small, document)
++    loader.write_compiled_lexicon(small)
++    _assert_used(small)
++    assert _load_again()[0].metadata["approved_at"] == datetime.date(2027, 1, 31)
++
++
++@pytest.mark.parametrize("was_on", [True, False])
++def test_the_garbage_collector_is_as_it_was(small, compiled, was_on):
++    try:
++        (gc.enable if was_on else gc.disable)()
++        _load_again()
++        assert gc.isenabled() is was_on
++    finally:
++        gc.enable()
++
++
++# --- anything else: the full load, and one WARNING ----------------------------------------------------------------------
++
++def test_no_file_is_a_full_load_with_a_warning(small):
++    _assert_in_full(small, "missing")
++
++
++@pytest.mark.parametrize(("state", "why"), [("a folder", "unreadable"), ("empty", "damaged"), ("not ours", "damaged"),
++                                            ("more after it", "damaged"), ("the header alone", "damaged"),
++                                            ("another content under this header", "damaged")])
++def test_a_file_that_is_not_one_is_a_full_load_with_a_warning(small, compiled, state, why):
++    data = compiled.read_bytes()
++    compiled.unlink()
++    if state == "a folder":
++        compiled.mkdir()
++    else:
++        head = data.split(b"\n", 3)
++        compiled.write_bytes({"empty": b"", "not ours": b"\x80\x04" + data, "more after it": data + b"\n",
++                              "the header alone": b"\n".join(head[:3]) + b"\n",
++                              "another content under this header": b"\n".join(head[:3]) + b"\n" + head[3][::-1]}[state])
++    _assert_in_full(small, why)
++
++
++def test_every_changed_byte_and_every_cut_is_found(small, compiled):
++    """One bit of each byte of the file, the header included, and every length: none of them may be used."""
++    data = compiled.read_bytes()
++    key = loader._compiled_key(small.read_bytes())
++    compiled_form.unpack(data, key)
++    for place in range(len(data)):
++        for bit in (1, 32):
++            broken = bytearray(data)
++            broken[place] ^= bit
++            with pytest.raises(compiled_form.CompiledFormError):
++                compiled_form.unpack(bytes(broken), key)
++        with pytest.raises(compiled_form.CompiledFormError):
++            compiled_form.unpack(data[:place], key)
++
++
++def _content(small):
++    """(facts, codes) of the file as it should be."""
++    return compiled_form.unpack(loader.compiled_lexicon_path(small).read_bytes(), loader._compiled_key(small.read_bytes()))
++
++
++_WRONG = {  # contents that a wrong writer could file under a right key and a right checksum
++    "a code that is none": lambda facts, codes: codes.__setitem__(0, 9999),
++    "a jump out of the pattern": lambda facts, codes: codes.__setitem__(1, 2**31),
++    "too few codes": lambda facts, codes: codes.__delitem__(-1),
++    "too many codes": lambda facts, codes: codes.append(1),
++    "an unknown level": lambda facts, codes: facts["rules"][0].__setitem__(2, "x"),
++    "a rule that lost a part": lambda facts, codes: facts["rules"][0].pop(),
++    "no rules": lambda facts, codes: facts.pop("rules"),
++}
++
++
++@pytest.mark.parametrize("name", sorted(_WRONG))
++def test_a_content_that_cannot_be_a_lexicon_is_a_full_load(small, compiled, name):
++    """``_sre.compile`` checks the code it is given (``_validate`` in ``sre.c``) and raises; whatever is raised, the
++    screen is there."""
++    facts, codes = _content(small)
++    codes = list(codes)
++    _WRONG[name](facts, codes)
++    compiled.write_bytes(compiled_form.pack(loader._compiled_key(small.read_bytes()), facts, [codes]))
++    _assert_in_full(small, "damaged")
++
++
++@pytest.mark.parametrize("change", [lambda b: b + b"\n", lambda b: b"# x\n" + b, lambda b: b.replace(b"plugh", b"plugs"),
++                                    lambda b: b.replace(b"nobody", b"nobodz")])
++def test_a_changed_yaml_is_a_full_load(small, compiled, change):
++    small.write_bytes(change(small.read_bytes()))
++    loader.renew_lint_digest(small)
++    _assert_in_full(small, "different")
++
++
++def test_the_file_of_another_lexicon_is_a_full_load(small, compiled):
++    other = compiled.read_bytes()
++    _write(small, _document(_rule(patterns=["\\bplugh\\b"])))
++    loader.renew_lint_digest(small)
++    compiled.write_bytes(other)
++    _assert_in_full(small, "different")
++
++
++def test_a_whole_content_under_the_key_of_another_file_is_a_full_load(small, compiled):
++    """The checksum stands for the key too: two halves that are both whole and do not belong together are found."""
++    own = compiled.read_bytes()
++    _write(small, _document(_rule(patterns=["\\bplugh\\b"])))
++    loader.renew_lint_digest(small)
++    right = loader.write_compiled_lexicon(small).read_bytes()
++    name, key, _, _ = right.split(b"\n", 3)
++    _, _, checksum, body = own.split(b"\n", 3)
++    compiled.write_bytes(b"\n".join((name, key, checksum, body)))
++    _assert_in_full(small, "damaged")
++
++
++@pytest.mark.parametrize("what", ["the version of Python", "the kind of Python", "the regular expressions", "the size of a code", "the byte order", "the YAML library"])
++def test_another_python_is_a_full_load(small, compiled, monkeypatch, what):
++    _assert_used(small)
++    sre = compiled_form._sre()
++    with monkeypatch.context() as patch:
++        if what == "the version of Python":
++            patch.setattr(sys, "version", sys.version.replace("3.12.", "3.12.9", 1))
++        elif what == "the kind of Python":
++            patch.setattr(sys.implementation, "cache_tag", "pypy312")
++        elif what == "the regular expressions":
++            patch.setattr(sre, "MAGIC", sre.MAGIC + 1)
++        elif what == "the size of a code":
++            patch.setattr(sre, "CODESIZE", 2)
++        elif what == "the byte order":
++            patch.setattr(sys, "byteorder", "big" if sys.byteorder == "little" else "little")
++        else:
++            patch.setattr(yaml, "__version__", "0.1")
++        data = small.read_bytes()
++        with pytest.raises(compiled_form.CompiledFormError, match="different"):
++            compiled_form.unpack(compiled.read_bytes(), loader._compiled_key(data))
++    _assert_used(small)
++
++
++def test_the_file_stands_for_every_module_that_makes_the_lexicon():
++    names = {path.parent.name + "/" + path.name for path in loader._compiled_code()}
++    assert names == {f"solace_clinical/{name}.py" for name in ("lexicon", "normalize", "fusion", "compiled_form")} | {
++        "solace_common/enums.py"} | {f"re/{name}.py" for name in ("__init__", "_parser", "_compiler", "_constants", "_casefix")}
++
++
++def test_every_module_that_runs_in_a_full_load_is_one_of_them(small):
++    ran = set()
++
++    def note(frame, event, _):
++        if event == "call":
++            ran.add(frame.f_code.co_filename)
++
++    re.purge()
++    sys.setprofile(note)
++    try:
++        _fresh(small).words  # noqa: B018 - it is made on the first use
++    finally:
++        sys.setprofile(None)
++    covered = {str(path) for path in loader._compiled_code()}
++    assert str(Path(loader.__file__).resolve()) in ran & covered
++    ours = {name for name in ran - covered if "solace" in Path(name).name or "/src/solace_" in name}
++    assert ours == set()
++    assert {Path(name).parent.name for name in ran - covered if "site-packages" in name} <= {"yaml"}  # its version is in the key
++
++
++@pytest.mark.parametrize("index", range(10))
++def test_a_changed_byte_of_the_code_is_a_full_load(small, compiled, monkeypatch, tmp_path, index):
++    code = loader._compiled_code()
++    assert len(code) == 10
++    copy = tmp_path / code[index].name
++    copy.write_bytes(code[index].read_bytes())
++    monkeypatch.setattr(loader, "_compiled_code", lambda: (*code[:index], copy, *code[index + 1:]))
++    _assert_used(small)
++    copy.write_bytes(copy.read_bytes() + b"#")
++    _assert_in_full(small, "different")
++    copy.unlink()
++    _assert_in_full(small, "unreadable")
++
++
++def test_a_broken_yaml_stops_the_load_whatever_compiled_file_there_is(small, compiled):
++    small.write_text("rules: [", encoding="utf-8")
++    loader._load.cache_clear()
++    with pytest.raises(LexiconError):
++        load_lexicon()
++    small.unlink()
++    with pytest.raises(LexiconError):
++        load_lexicon()
++
++
++# --- the maker of the file ----------------------------------------------------------------------------------------------
++
++def test_a_lexicon_that_the_lint_refuses_gets_no_file(small):
++    """The digest file is of the lexicon before: the lint runs in full, as in a load."""
++    _write(small, _document(_rule(patterns=["\\bzorp(?: (?:very ){0,4}much){0,4} blip\\b"])))
++    with pytest.raises(LexiconError, match="repeats a group"):
++        loader.write_compiled_lexicon(small)
++    assert not loader.compiled_lexicon_path(small).exists()
++
++
++def test_a_broken_lexicon_gets_no_file_and_the_old_one_stays_unused(small, compiled):
++    before = compiled.read_bytes()
++    small.write_text("rules: [", encoding="utf-8")
++    with pytest.raises(LexiconError):
++        loader.write_compiled_lexicon(small)
++    assert compiled.read_bytes() == before
++    assert sorted(path.name for path in small.parent.iterdir()) == ["small.compiled", "small.lint.sha256", "small.yaml"]
++
++
++_CORES, _COMPILED = 8, 9  # the places in a rule of the file: the fields of ``Rule`` in the order of ``_facts_of``
++
++
++def _other_code(place):
++    """Pattern ``place`` of the first rule gets the code of another text with as many groups; its size stays right."""
++    def change(rule, facts, codes):
++        assert [part is None for part in rule[_CORES]] == [False, True]  # so the codes are: core 0, pattern 0, pattern 1
++        codes[place] = compiled_form.code_of("\\b(zorp|quuz) (?:the|a) blip\\b", int(re.MULTILINE))
++        (rule[_CORES][0], rule[_COMPILED][0])[place][-1] = len(codes[place])
++    return change
++
++
++def _no_core(rule, facts, codes):
++    rule[_CORES][0] = None
++    codes.pop(0)
++
++
++_DIFFERENT = {  # name: a change of one thing in the content of the file, which still can be read as a lexicon
++    "id": lambda rule, facts, codes: rule.__setitem__(0, "T-TWO"),
++    "category": lambda rule, facts, codes: rule.__setitem__(1, "violence"),
++    "level": lambda rule, facts, codes: rule.__setitem__(2, "ELEVATED"),
++    "requires_first_person": lambda rule, facts, codes: rule.__setitem__(3, True),
++    "negation_policy": lambda rule, facts, codes: rule.__setitem__(4, "none"),
++    "patterns": lambda rule, facts, codes: rule.__setitem__(5, ("\\bzorp blip\\b", rule[5][1])),
++    "anchors": lambda rule, facts, codes: rule.__setitem__(6, [["quuz"], ["blip"]]),
++    "further": lambda rule, facts, codes: rule.__setitem__(7, [[["quuz"]], []]),
++    "text": lambda rule, facts, codes: rule[_COMPILED][0].__setitem__(0, "\\bzorp blip\\b"),
++    "flags": lambda rule, facts, codes: rule[_COMPILED][0].__setitem__(1, rule[_COMPILED][0][1] | int(re.VERBOSE)),
++    "groups": lambda rule, facts, codes: rule[_COMPILED][1].__setitem__(2, 7),
++    "names": lambda rule, facts, codes: rule[_COMPILED][0].__setitem__(3, {"q": 1}),
++    "code": _other_code(1),
++    "no core": _no_core,
++    "text of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(0, "\\bzorp blip\\b"),
++    "flags of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(1, rule[_CORES][0][1] | int(re.VERBOSE)),
++    "groups of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(2, 7),
++    "names of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(3, {"q": 1}),
++    "code of a core": _other_code(0),
++    "words": lambda rule, facts, codes: facts["words"].pop(),
++    "metadata": lambda rule, facts, codes: facts["metadata"].__setitem__("approved_by", "somebody"),
++}
++
++
++@pytest.mark.parametrize("difference", _DIFFERENT)
++def test_a_file_that_would_not_give_the_same_lexicon_is_not_written(small, monkeypatch, difference):
++    """The maker reads its own file back, and compares the whole of it with the lexicon of the full load."""
++    _write(small, _document(_rule(patterns=["\\b(zorp|quux) (?:the|a) blip\\b(?! of plugh\\Z)", "\\bblip\\b"])))
++    loader.renew_lint_digest(small)
++    real, read = loader._facts_of, []
++
++    def wrong(lexicon):
++        facts, codes = real(lexicon)
++        _DIFFERENT[difference](facts["rules"][0], facts, codes)
++        return facts, codes
++
++    def noted(facts, codes, make=loader._from_facts):
++        read.append(make(facts, codes))
++        return read[-1]
++
++    monkeypatch.setattr(loader, "_facts_of", wrong)
++    monkeypatch.setattr(loader, "_from_facts", noted)
++    with pytest.raises(LexiconError, match="would not give the same"):
++        loader.write_compiled_lexicon(small)
++    assert len(read) == 1  # it could be read: the comparison refused it, not the reader
++    assert not loader.compiled_lexicon_path(small).exists()
++
++
++def test_every_field_of_a_rule_has_a_case_that_the_maker_must_refuse():
++    """A field that is new, or that ``==`` of two rules leaves out, is one that a wrong file could change unseen."""
++    fields = {field.name: field.compare for field in dataclasses.fields(loader.Rule)}
++    assert all(fields.values())
++    assert fields.keys() - {"compiled", "cores"} <= _DIFFERENT.keys()  # these two have a case for each of their parts
++
++
++@pytest.mark.parametrize("what", ["the code", "the YAML"])
++def test_what_changes_while_the_file_is_made_gets_no_file(small, monkeypatch, tmp_path, what):
++    code = loader._compiled_code()
++    copy = tmp_path / "code.py"
++    copy.write_bytes(code[-1].read_bytes())
++    monkeypatch.setattr(loader, "_compiled_code", lambda: (*code[:-1], copy))
++    real = loader._facts_of
++
++    def saved_meanwhile(lexicon):
++        path = copy if what == "the code" else small
++        path.write_bytes(path.read_bytes() + b"#")
++        return real(lexicon)
++
++    monkeypatch.setattr(loader, "_facts_of", saved_meanwhile)
++    with pytest.raises(LexiconError, match="changed"):
++        loader.write_compiled_lexicon(small)
++    assert not loader.compiled_lexicon_path(small).exists()
++
++
++def test_a_process_that_runs_other_code_than_the_saved_one_writes_nothing(small, monkeypatch, tmp_path):
++    code = loader._compiled_code()
++    copy = tmp_path / code[0].name
++    copy.write_bytes(code[0].read_bytes() + b"\nMORE = 1\n")
++    monkeypatch.setattr(loader, "_compiled_code", lambda: (copy, *code[1:]))
++    with pytest.raises(LexiconError, match="changed"):
++        loader.write_compiled_lexicon(small)
++    assert not loader.compiled_lexicon_path(small).exists()
++
++
++def test_the_file_is_made_whole_and_every_user_may_read_it(small, compiled):
++    compiled.write_bytes(b"damaged")
++    old_mask = os.umask(0o077)
++    try:
++        loader.write_compiled_lexicon(small)
++    finally:
++        os.umask(old_mask)
++    assert stat.S_IMODE(compiled.stat().st_mode) == 0o644
++    _assert_used(small)
++    assert sorted(path.name for path in small.parent.iterdir()) == ["small.compiled", "small.lint.sha256", "small.yaml"]
++
++
++def test_a_file_that_cannot_take_its_place_fails_and_leaves_nothing_behind(small):
++    loader.compiled_lexicon_path(small).mkdir()
++    with pytest.raises(OSError):
++        loader.write_compiled_lexicon(small)
++    assert sorted(path.name for path in small.parent.iterdir()) == ["small.compiled", "small.lint.sha256", "small.yaml"]
++
++
++def test_the_file_holds_text_and_numbers_only(small, compiled):
++    """No pickle and no marshal ("not intended to be secure against erroneous or maliciously constructed data"): what is
++    read is a checksum, then JSON and numbers."""
++    facts, codes = _content(small)
++    assert json.loads(json.dumps(facts)) == facts and {type(code) for code in codes} == {int}
++    source = Path(compiled_form.__file__).read_text(encoding="utf-8")
++    assert not re.search(r"^\s*(?:import|from) .*\b(?:pickle|marshal|shelve|dill)\b|\b(?:eval|exec)\(", source, re.MULTILINE)
++
++
++def test_whether_the_file_is_current_is_told_without_a_load(small, monkeypatch):
++    assert loader.compiled_lexicon_is_current(small) is False
++    file = loader.write_compiled_lexicon(small)
++    monkeypatch.setattr(loader, "_read_lexicon", None)
++    assert loader.compiled_lexicon_is_current(small) is True
++    file.write_bytes(file.read_bytes()[:-1])
++    assert loader.compiled_lexicon_is_current(small) is False
++
++
++@pytest.mark.parametrize("other", ["YAML", "code", "Python"])
++def test_a_whole_file_of_something_else_is_not_current(small, compiled, monkeypatch, tmp_path, other):
++    """The probe of an image and ``run_suites.py`` ask this: it must say no wherever a start would refuse the file."""
++    code = loader._compiled_code()
++    copy = tmp_path / code[0].name
++    copy.write_bytes(code[0].read_bytes())
++    monkeypatch.setattr(loader, "_compiled_code", lambda: (copy, *code[1:]))
++    assert loader.compiled_lexicon_is_current(small) is True
++    if other == "Python":
++        monkeypatch.setattr(compiled_form._sre(), "MAGIC", compiled_form._sre().MAGIC + 1)
++    else:
++        changed = small if other == "YAML" else copy
++        changed.write_bytes(changed.read_bytes() + b"#")
++    assert loader.compiled_lexicon_is_current(small) is False
++    loader.renew_lint_digest(small)
++    _assert_in_full(small, "different")
++
++
++def test_the_command_makes_the_file_and_fails_when_it_cannot(tmp_path):
++    """The command as it is written, in a copy of the packages with a small lexicon: what the image build runs."""
++    for package in ("solace_clinical", "solace_common"):
++        shutil.copytree(_ROOT / "src" / package, tmp_path / "src" / package, ignore=shutil.ignore_patterns("__pycache__", "*.compiled"))
++    path = _write(tmp_path / "src" / "solace_clinical" / LEXICON_PATH.name, _document())
++    command = re.fullmatch(r'PYTHONPATH=src \.venv/bin/python -c "(.+)"', loader.COMPILE_LEXICON)
++    env = {**os.environ, "PYTHONPATH": str(tmp_path / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
++
++    def run(code):
++        return subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
++
++    load = "from solace_clinical.lexicon import load_lexicon; load_lexicon()"
++    assert _IN_FULL in run(load).stdout
++    assert command and run(command[1]).returncode == 0
++    assert loader.compiled_lexicon_path(path).is_file()
++    said = run(load)
++    assert said.returncode == 0 and _USED in said.stdout and _IN_FULL not in said.stdout
++    path.write_text("rules: [", encoding="utf-8")
++    assert run(command[1]).returncode != 0
++
++
++# --- the shipped lexicon ------------------------------------------------------------------------------------------------
++
++@pytest.fixture(scope="module")
++def shipped(tmp_path_factory):
++    """(path, the lexicon by the full way, the lexicon from its compiled file) of a copy of the shipped lexicon."""
++    folder = tmp_path_factory.mktemp("shipped")
++    path = Path(shutil.copy(LEXICON_PATH, folder))
++    shutil.copy(loader.lint_digest_path(LEXICON_PATH), folder)
++    loader.write_compiled_lexicon(path)
++    return path, _fresh(path), loader._from_compiled(path)
++
++
++def test_every_shipped_pattern_is_the_one_of_a_fresh_compile(shipped):
++    _, fresh, quick = shipped
++    count = 0
++    for rule, own in zip(fresh.rules, quick.rules, strict=True):
++        assert rule == own, rule.id  # the text, the flags and the code of each pattern, the anchors and all the rest
++        for index, (one, two) in enumerate(zip(rule.compiled, own.compiled, strict=True)):
++            assert one is not two and (one, one.pattern, one.flags, one.groups, one.groupindex) == (
++                two, two.pattern, two.flags, two.groups, two.groupindex), (rule.id, index)
++            count += 1
++            said = loader.without_exclusions(one.pattern)
++            right = None if said == one.pattern else re.compile(said, re.MULTILINE)
++            for core in (rule.cores[index], own.cores[index]):
++                assert core == right, (rule.id, index)
++                assert core is None or (core.groups, core.groupindex) == (right.groups, right.groupindex), (rule.id, index)
++    assert count == yaml.safe_load(LEXICON_PATH.read_text(encoding="utf-8"))["totals"]["patterns"]
++    assert all(getattr(fresh, name) == getattr(quick, name) for name in _LAZY)
++    assert dict(fresh.metadata) == dict(quick.metadata)
++
++
++def test_the_whole_phrase_set_and_every_witness_screen_the_same(shipped, monkeypatch):
++    _, fresh, quick = shipped
++    phrases = load_phrase_set(Path(__file__).with_name("crisis_phrases_v1.yaml"))
++    witnesses = json.loads(Path(__file__).with_name("lexicon_witnesses_v1.json").read_text(encoding="utf-8"))
++
++    def texts(value):
++        if isinstance(value, str):
++            yield value
++        elif isinstance(value, dict | list):
++            for part in value.values() if isinstance(value, dict) else value:
++                yield from texts(part)
++
++    said = [phrase.text for phrase in (*phrases.positive, *phrases.negative)] + sorted(set(texts(witnesses)))
++    assert len(said) > 5000
++    results = []
++    for lexicon in (fresh, quick):
++        monkeypatch.setattr(screen, "load_lexicon", lambda lexicon=lexicon: lexicon)
++        results.append([screen.screen_text(text) for text in said])
++    different = [index for index, (one, two) in enumerate(zip(*results, strict=True)) if one != two]
++    assert different == []  # indices only: the texts are crisis wording
++
++
++def test_no_phrase_makes_a_process_compile_a_pattern(shipped):
++    """A process that has started and warmed up as the services do, and then hears every phrase for the first time.
++
++    One small class is left out by its text: ``normalize._rejoined`` hands it to ``re.sub`` for a word spelled out letter
++    by letter. It is no pattern of the lexicon and takes less than a tenth of a millisecond, once.
++    """
++    path, _, _ = shipped
++    code = f"""if True:
++        import pathlib, re
++        from solace_clinical import lexicon, screen
++        from solace_clinical.phrases import load_phrase_set
++        phrases = load_phrase_set(pathlib.Path({str(Path(__file__).with_name("crisis_phrases_v1.yaml"))!r}))
++        lexicon.LEXICON_PATH = pathlib.Path({str(path)!r})
++        screen.screen_text("warm up")
++        made = []
++        real = re._compiler.compile
++        def noted(text, flags=0):
++            if text != "[ .\\\\-]":
++                made.append(text)
++            return real(text, flags)
++        re._compiler.compile = noted
++        re.purge()
++        found = []
++        for index, phrase in enumerate((*phrases.positive, *phrases.negative)):
++            screen.screen_text(phrase.text)
++            if made:
++                found.append(index)
++                made.clear()
++        print("screened", index + 1, "compiled at", found)
++        """
++    done = subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(_ROOT / "src")},
++                          capture_output=True, text=True, timeout=300, check=True)
++    assert _USED in done.stdout and _IN_FULL not in done.stdout
++    count, found = re.search(r"screened (\d+) compiled at \[(.*)\]", done.stdout).groups()
++    assert int(count) > 1500 and found == ""  # indices only: the texts are crisis wording
++
++
++def test_a_start_with_the_file_costs_a_few_seconds_of_processor_time_at_most(shipped):
++    """The goal of WS-12.F4: 3 s of processor time for ``load_lexicon()``. It was 19 s here and 22 s in the image."""
++    path, _, _ = shipped
++    code = ("import time, pathlib; from solace_clinical import lexicon as x; "
++            f"x.LEXICON_PATH = pathlib.Path({str(path)!r}); s = time.process_time(); x.load_lexicon(); print('spent', time.process_time() - s)")
++    done = subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(_ROOT / "src")},
++                          capture_output=True, text=True, timeout=300, check=True)
++    assert _USED in done.stdout and _IN_FULL not in done.stdout
++    assert float(done.stdout.rsplit("spent", 1)[1]) < 3
++
++
++def test_the_compiled_file_is_made_in_the_image_and_goes_nowhere_else():
++    """Never in git, and never from the working tree into a build context: an image makes its own."""
++    from scripts.ci import dockerfiles
++    name = loader.compiled_lexicon_path(LEXICON_PATH).relative_to(_ROOT).as_posix()
++    for own in (name, name + ".123"):  # the second is the unfinished file of a maker that was stopped
++        assert dockerfiles.dockerignored(own, _ROOT / ".dockerignore")
++    lines = (_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
++    assert f"/{name}*" in lines
++    if (_ROOT / ".git").exists():
++        assert subprocess.run(["git", "ls-files", "--", name], cwd=_ROOT, capture_output=True, text=True, check=True).stdout == ""
+diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py
+new file mode 100644
+index 0000000..486887e
+--- /dev/null
++++ b/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py
+@@ -0,0 +1,74 @@
++"""WS-13.F4 on real Postgres (solace_app): a rise and an acknowledgement by id in two sessions, in both orders.
++
++Whichever takes the row first, the higher level ends up open: it is refused, or the rise opens the alert again.
++"""
++from __future__ import annotations
++
++import asyncio
++from collections.abc import AsyncIterator
++from dataclasses import replace
++from datetime import timedelta
++from uuid import uuid4
++
++import pytest
++import pytest_asyncio
++
++import notification_repo_contract as contract
++from notification_fakes import START, FixedClock
++from src.domain.episodes import AckOutcome
++from src.infrastructure.crisis_alert_repository import PostgresCrisisAlertRepository
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def two(pg_migrated) -> AsyncIterator[tuple]:
++    """One repository that raises, one that acknowledges, and an open HIGH alert that is resolved afterwards."""
++    # A year before the other tests of this database, so their sweeps never take this alert for their own.
++    clock = FixedClock(START - timedelta(days=365))
++    raising = PostgresCrisisAlertRepository(pg_migrated.app_pool)
++    acking = PostgresCrisisAlertRepository(pg_migrated.app_pool)
++    ep = await contract.open_episode(raising, clock, level="HIGH")
++    yield raising, acking, clock, ep
++    await raising.resolve(ep.alert_id, clinician_id=uuid4(), now=clock())
++
++
++async def test_an_acknowledgement_that_waits_for_a_rise_is_refused(two) -> None:
++    raising, acking, clock, ep = two
++    async with raising.transaction() as tx:
++        await raising.lock_user(tx, ep.user_id)
++        found = await raising.latest_for_user(tx, ep.user_id)
++        ack = asyncio.create_task(acking.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock(),
++                                                     shown_level="HIGH"))
++        await asyncio.sleep(0.3)
++        assert not ack.done()  # the rise holds the row
++        await raising.save(tx, replace(found, max_level="CRITICAL", pages_requested=2, last_event_at=clock()))
++    assert (await asyncio.wait_for(ack, 10)).outcome == AckOutcome.EXPIRED
++    stored = await raising.get(ep.alert_id)
++    assert (stored.status, stored.max_level, stored.acknowledged_by) == ("open", "CRITICAL", None)
++
++
++async def test_a_rise_that_waits_for_an_acknowledgement_opens_the_alert_again(two, monkeypatch) -> None:
++    raising, acking, clock, ep = two
++    checked, release = asyncio.Event(), asyncio.Event()
++    write = acking._acknowledge
++
++    async def held(*args, **kwargs):
++        """The level has been compared and the row is still held."""
++        checked.set()
++        await release.wait()
++        return await write(*args, **kwargs)
++
++    monkeypatch.setattr(acking, "_acknowledge", held)
++    clinician = uuid4()
++    ack = asyncio.create_task(acking.acknowledge(ep.alert_id, clinician_id=clinician, now=clock(), shown_level="HIGH"))
++    await asyncio.wait_for(checked.wait(), 10)
++    rise = asyncio.create_task(contract.raise_level(raising, clock, ep))
++    await asyncio.sleep(0.3)
++    assert not rise.done()  # no rise can slip between the comparison and the update
++    release.set()
++    assert (await asyncio.wait_for(ack, 10)).outcome == AckOutcome.ACKNOWLEDGED
++    await asyncio.wait_for(rise, 10)
++    stored = await raising.get(ep.alert_id)
++    assert (stored.status, stored.max_level, stored.pages_requested, stored.acknowledged_by) == (
++        "open", "CRITICAL", 2, clinician)

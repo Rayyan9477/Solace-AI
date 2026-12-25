@@ -6,23 +6,24 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-25 21:45 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-25 23:20 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W3 complete (`f34d8ec`, 21:34 UTC; identical to the tested tree). W0 to W2 are complete too. The second route sweep `wf_a1abbe5a-560` is done: 143 routes, no important gap, no route missed; nine minor findings stand, two refuted. `main` is `1a720d3` and is untouched; merging to `main` and pull requests stay with the owner.
-- **Minor findings:** WS-13.F6 (running; `wf_476c1473-0ed`, worktree `ws13f6`, base `f34d8ec`) lands on the branch and joins `w4b`.
-- **Counts (21:30 UTC, from the task rows in TRACKER.md):** 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 27 held in review; 6 in progress; 25 not started. 188 files in `exec-state/pending/`.
-- **W4 (worktree `w4b`):** first strict live pass complete (boot 58, chat 28, crisis 6, faults 14; dev boot 46). Joined afterwards: WS-12.15, WS-18.16, WS-12.F4 and WS-11.F4; one more live pass is due before the W4 landing.
-- **Running:** WS-03.10 and WS-04.13 and WS-15.19 with WS-15.21 (in review); WS-05.17 and WS-03.12 (implementing); the second route sweep `wf_a1abbe5a-560`.
-- **Before staging:** the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md` (hand-off, after WS-03.10).
+- **Phase:** W1, W2 and W3 are complete on the branch (W3 at `f34d8ec`, identical to the tested tree). `main` is `1a720d3` and is untouched; no merge to `main` now, and clinical sign-off comes later.
+- **Owner order (23:20 UTC):** the audit fixes and follow-ups of W1 to W3 first; then a testing round and a bug-finding round on W1 to W3; then W4. No new W4 or W5 lane starts until then.
+- **Counts (23:14 UTC, from the task rows in TRACKER.md):** 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 30 held in review; 7 in progress; 21 not started. 191 files in `exec-state/pending/`.
+- **Last save on GitHub:** `d9b1df7` (22:36 UTC); next 23:38 UTC.
+- **WS-04.F4 (done):** Alertmanager did not restart after a container restart, so no alert mail after a crash or reboot; fixed test first; goes out with the 23:38 UTC save and is in `w4b`.
+- **Follow-up tree `w3fu`:** WS-06.F3, WS-15.F2 (formerly WS-15.F1), WS-13.F4, WS-12.F5 (word list v1.1), WS-12.F4 (faster start) land on the branch; WS-13.F6 (audit minor findings) is in review.
+- **Bug-finding round:** `wf_23990543-f52` (read only, `w3fu`). Then the testing round: full regression, all of `tests/e2e` in strict, a restart of every container.
+- **Still running:** WS-04.13, WS-03.12, WS-03.11, WS-03.17, WS-13.17, WS-16.20. WS-05.17 is reviewed clean; its hold check is later.
+- **Waiting for the owner (other work continues):** X-07 (two custodians for the key escrow drill; public age recipients for SOPS); WS-12.13 (deletes about 20 unused files); X-05 (named on-call clinicians; blocks go-live); AWS details and clinician names at the end of W5; clinical sign-off later; X-06 (legal); merge to `main`.
 - **Container restart at 17:31 UTC:** nothing lost. After a restart: `service docker start`, then `echo 262144 > /sys/fs/cgroup/cpu/docker/cpu.shares`.
-- **Waiting for the owner (other work continues):** WS-12.13 (deletes about 20 unused files); X-05 (named on-call clinicians; blocks go-live); AWS details and clinician names at the end of W5; X-06 (legal); X-07 (public age recipients for SOPS, now due); merge to `main`.
-- **Owner gates:** X-15 and X-04 come after the controlled launch.
 
 ## Progress
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **276 / 334** (active 35, blocked 0, deferred 0).
+- Tasks done: **276 / 334** (active 37, blocked 0, deferred 0).
 - Register entries fixed: **283 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 

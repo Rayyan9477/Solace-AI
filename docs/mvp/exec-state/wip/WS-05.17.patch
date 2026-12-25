@@ -23,10 +23,10 @@ index 87b181b..4423e0f 100644
    NOTIFICATION_ACK_BASE_URL: http://api.e2e.invalid
 diff --git a/docs/mvp/exec-state/reports/WS-05.17-report.md b/docs/mvp/exec-state/reports/WS-05.17-report.md
 new file mode 100644
-index 0000000..eba0a14
+index 0000000..9dbb7ec
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-05.17-report.md
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,149 @@
 +# WS-05.17 report: the restore drill and its acceptance test
 +
 +Base tree `cbc45e9feae81fc3e514241292e75686295b52c0`. No git writes.
@@ -131,6 +131,51 @@ index 0000000..eba0a14
 +- The restore time with a real amount of data, and staging instead of production.
 +
 +The head tree id is in `snapshots/snapshots.log` (label `WS-05.17:head`).
++
++## Fix round 1
++
++All four findings are closed; none is disputed. SPEC-3 and CRITICAL-4 are the same defect.
++
++- **CRITICAL-1.** `_compose` gives every `run` a container name of its own and removes that container (`docker rm -f -v`) when the command does not
++  end with 0: a timeout, an interrupt, the pytest timeout, an error. A failed removal is logged and never hides the first error. The same holds for the
++  `docker run` that deletes the backups of root. `_remove_project` first removes the one-off containers of the project, runs `down`, and looks for
++  containers, volumes and networks that are left. It tries three times (a client that was killed can still finish making a container), then raises
++  ComposeError with their names. So the teardown fails and keeps the run dir, and a new run does not start on an old volume. Messages of plain docker
++  commands no longer say "docker compose".
++- **SPEC-3, CRITICAL-4.** The suite asserts on the report first. `reattach()` runs afterwards in each case, and when the drill failed its own error is
++  dropped. The assertion has a text of its own ("failed step: restore, failed checks: [...]"), because pytest had cut the list to `[...cksum_users']`.
++  A drill that refused (exit code 2, no report) is named too. When the edge is gone, later tests of the session still fail: the database is lost.
++- **SPEC-2.** The world of the unit suite notes each read of rows, and its full `up` rewrites every row. The order test now wants the reads between
++  `up postgres` and `up`. The driver needed no change, so RED for this one is a mutation: reading after the full `up` gave 22 failures (both), 18
++  (the markers only) and 22 (the patient only), where it was 0 before.
++
++RED on the code of round 0:
++
++    test_mvp_039_e2e_helpers.py + _w4_enterprise_suite.py + _restore_drill.py     19 failed, 213 passed
++    test_mvp_039_one_off_containers.py (new, real Docker)                         3 failed, 1 passed
++
++GREEN and regression (final files):
++
++    tests/solace_testing (SOLACE_REQUIRE_REALINFRA=1, with the 4 Docker cases)    1220 passed
++    tests/scripts                                                                 342 passed, 27 skipped
++    tests/deploy/test_env_contract.py                                             15 passed
++    tests/build/test_mvp_038_lint_gate.py + test_import_roots.py                  18 passed
++    live, strict production: test_w4_enterprise.py + test_w3_secrets_injection.py 27 passed (14 min 20 s), all 11 checks true, rpo 132, rto 98;
++                                                                                  the strict teardown left no container, volume or network
++
++18 further mutations of the harness and the suite on a copy: all caught (one, "containers are not checked", after a case was added).
++
++Not verified: a live drill that is cut off in the middle of a real restore. The probe project of the Docker test stands for it.
++
++Rulings (proposed):
++
++9. The cleanup of a project fails when something is left, for every e2e suite and `e2e down` - a silent leftover gives the next run an old database -
++   a teardown error where a foreign container is attached to the stack.
++10. The guard is in `_compose`, not in the drill - so no later caller can forget it - it works only when `run` is the first word (the cleanup finds
++    the others).
++
++The new file `tests/solace_testing/test_mvp_039_one_off_containers.py` skips without Docker, and fails there with SOLACE_REQUIRE_REALINFRA=1.
++The head tree id of this round is in `snapshots/snapshots.log` (label `WS-05.17:fix1-head`).
 diff --git a/scripts/test/restore_drill.py b/scripts/test/restore_drill.py
 new file mode 100644
 index 0000000..f9f9006
@@ -509,7 +554,7 @@ index 0000000..f9f9006
 +if __name__ == "__main__":
 +    raise SystemExit(main())
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
-index f789ba8..29d8366 100644
+index f789ba8..37e1cf5 100644
 --- a/src/solace_testing/e2e.py
 +++ b/src/solace_testing/e2e.py
 @@ -5,10 +5,11 @@ The stack is the real images, built from this checkout and started by ``docker c
@@ -526,7 +571,17 @@ index f789ba8..29d8366 100644
  
  * ``<run dir>`` (``SOLACE_E2E_RUN_DIR``, default ``%TEMP%/solace-e2e/<project>``) holds ``e2e.env`` and
    ``secrets/`` from ``python -m scripts.test.gen_e2e_env``: fresh secrets every run, never printed.
-@@ -68,9 +69,11 @@ PROD_FILE = ROOT / "docker-compose.prod.yml"
+@@ -22,7 +23,8 @@ The observability file adds Alertmanager, and ``alertmanager-e2e.yml`` lets it m
+   180 s. A service may stay down only while ``tests/e2e/expected_failures.yaml`` expects its
+   ``test_mvp_039_call_reaches_each_service[<service>]`` case to fail at hop ``service_live`` for this profile and
+   the entry is not yet due (:func:`services_allowed_down`); that case then reports it.
+-* :func:`stop_stack` removes the containers, volumes and the run dir unless ``SOLACE_E2E_KEEP`` is set.
++* :func:`stop_stack` removes the containers, volumes and the run dir unless ``SOLACE_E2E_KEEP`` is set, and fails when
++  something of the project is left.
+ 
+ ``python -m solace_testing.e2e up|down|logs|ps [SERVICE]`` (scripts/test/e2e_stack.ps1) drives the same stack for
+ an operator; ``up`` keeps it.
+@@ -68,9 +70,11 @@ PROD_FILE = ROOT / "docker-compose.prod.yml"
  TEST_FILE = ROOT / "docker-compose.test.yml"
  OBSERVABILITY_FILE = ROOT / "docker-compose.observability.yml"  # Alertmanager (WS-04.7)
  ALERTMANAGER_FILE = ROOT / "infrastructure" / "test" / "compose" / "alertmanager-e2e.yml"  # only with OBSERVABILITY_FILE
@@ -538,7 +593,16 @@ index f789ba8..29d8366 100644
  # a registry source, NAME or NAME.<service>; the certificate files have lower-case names
  _SECRET_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*(?:\.[a-z][a-z0-9-]*)?")
  # Written by scripts/test/gen_e2e_env.py into every run dir it creates; only a dir holding it (or an empty one) is
-@@ -192,9 +195,24 @@ def _remove_run_dir(run_dir: Path) -> None:
+@@ -129,6 +133,8 @@ GEN_TIMEOUT_S = 300.0
+ CONFIG_TIMEOUT_S = 120.0
+ UP_TIMEOUT_S = 3600.0   # the first run builds every image
+ DOWN_TIMEOUT_S = 600.0
++RM_TIMEOUT_S = 120.0
++DOWN_PAUSES_S = (2.0, 5.0)      # before the second and the third try to remove a project
+ LIVE_TIMEOUT_S = 180.0
+ AUX_READY_TIMEOUT_S = 60.0
+ READY_POLL_S = 2.0
+@@ -192,9 +198,25 @@ def _remove_run_dir(run_dir: Path) -> None:
      if not (run_dir / RUN_MARKER).is_file() and any(run_dir.iterdir()):
          raise RuntimeError(f"refusing to delete {run_dir}: it is not an e2e run dir (no {RUN_MARKER}); "
                             "point SOLACE_E2E_RUN_DIR at a new or earlier run dir")
@@ -554,16 +618,17 @@ index f789ba8..29d8366 100644
 +        shutil.rmtree(target)
 +    except PermissionError:
 +        image = f"solace/pg-backup:{os.environ.get('SOLACE_IMAGE_TAG') or 'dev'}"
-+        args = ["run", "--rm", "--network", "none", "-v", f"{target}:/backup-target", "--entrypoint", "find", image,
++        name = f"solace-e2e-cleanup-{secrets.token_hex(4)}"
++        args = ["run", "--rm", "--name", name, "--network", "none", "-v", f"{target}:/backup-target", "--entrypoint", "find", image,
 +                "/backup-target", "-mindepth", "1", "-delete"]
-+        _run(["docker", *args], args, check=True, timeout=DOWN_TIMEOUT_S)
++        _run_container(["docker", *args], args, name, check=True, timeout=DOWN_TIMEOUT_S)
 +        shutil.rmtree(target)
 +
 +
  @dataclass(frozen=True)
  class StackConfig:
      """Which stack to run. ``project``, ``compose_files`` and ``run_dir`` are derived when not given."""
-@@ -223,6 +241,8 @@ class StackConfig:
+@@ -223,6 +245,8 @@ class StackConfig:
              files = [BASE_FILE, PROD_FILE, TEST_FILE] if self.profile == "strict" else [BASE_FILE, TEST_FILE]
              if OBSERVABILITY_FILE.is_file():
                  files += [OBSERVABILITY_FILE, ALERTMANAGER_FILE]
@@ -572,7 +637,58 @@ index f789ba8..29d8366 100644
              if self.profile == "dev":
                  files.append(LLM_DEV_FILE)
              object.__setattr__(self, "compose_files", [str(f) for f in files])
-@@ -680,6 +700,13 @@ class Stack:
+@@ -286,24 +310,46 @@ def _tail(text: str, lines: int = 30) -> str:
+ 
+ def _run(argv: list[str], args: Sequence[str], *, check: bool, timeout: float, input: str | None = None,
+          hidden: Iterable[str] = (), cwd: Path = ROOT) -> subprocess.CompletedProcess:
++    command = f"{'docker compose' if argv[1] == 'compose' else 'docker'} {_describe(args)}"
+     try:
+         proc = subprocess.run(argv, cwd=cwd, env=_compose_env(), capture_output=True, text=True, encoding="utf-8",  # noqa: S603
+                               errors="replace", timeout=timeout, input=input, check=False)
+     except FileNotFoundError:
+         raise ComposeError("the docker CLI is not on PATH") from None
+     except subprocess.TimeoutExpired:
+-        raise ComposeError(f"docker compose {_describe(args)} did not finish within {timeout:g}s") from None
++        raise ComposeError(f"{command} did not finish within {timeout:g}s") from None
+     if check and proc.returncode != 0:
+-        raise ComposeError(f"docker compose {_describe(args)} exited {proc.returncode}:\n"
++        raise ComposeError(f"{command} exited {proc.returncode}:\n"
+                            f"{_scrub(_tail(proc.stderr or proc.stdout), hidden)}")
+     return proc
+ 
+ 
++def _run_container(argv: list[str], args: Sequence[str], name: str, **kwargs: Any) -> subprocess.CompletedProcess:
++    """:func:`_run` for a command that starts the container ``name``, which is gone when this returns or raises: Docker
++    leaves it running, with its volumes, when only the client ends (a timeout, an interrupt, a lost daemon)."""
++    proc = None
++    try:
++        proc = _run(argv, args, **kwargs)
++        return proc
++    finally:
++        if proc is None or proc.returncode != 0:    # after a 0 the container has ended, and --rm has removed it
++            removal = ["rm", "-f", "-v", name]
++            try:
++                _run(["docker", *removal], removal, check=True, timeout=RM_TIMEOUT_S)
++            except ComposeError:    # it must not hide the first error; _remove_project looks again
++                _log.warning("e2e_container_not_removed", container=name)
++
++
+ def _compose(config: StackConfig, args: Sequence[str], *, check: bool = True, timeout: float = COMPOSE_TIMEOUT_S,
+              input: str | None = None) -> subprocess.CompletedProcess:
++    """``docker compose <args>`` for the project. ``run`` as the first word gets a container that cannot outlive the command."""
+     hidden = _hidden_values(config.env_file)
+-    argv = _compose_argv(config.project, config.env_file, config.compose_files) + list(args)
+-    return _run(argv, args, check=check, timeout=timeout, input=input, hidden=hidden)
++    argv = _compose_argv(config.project, config.env_file, config.compose_files)
++    if args[0] == "run":
++        name = f"{config.project}-run-{secrets.token_hex(4)}"
++        return _run_container([*argv, "run", "--name", name, *args[1:]], args, name, check=check, timeout=timeout, input=input,
++                              hidden=hidden)
++    return _run([*argv, *args], args, check=check, timeout=timeout, input=input, hidden=hidden)
+ 
+ 
+ def compose_config(files: Sequence[str | Path], env_file: Path, *, project: str = "solace-e2e-render") -> dict:
+@@ -680,6 +726,13 @@ class Stack:
      def __post_init__(self) -> None:
          self.fault = Faults(self)
  
@@ -586,7 +702,47 @@ index f789ba8..29d8366 100644
      def compose(self, *args: str, check: bool = True, timeout: float = COMPOSE_TIMEOUT_S) -> subprocess.CompletedProcess:
          """``docker compose <args>`` for this stack (same project, files and env file as the fixture)."""
          return _compose(self.config, args, check=check, timeout=timeout)
-@@ -905,7 +932,8 @@ def wait_ready(stack: Stack, service: str, timeout: float, *, status: int = 200)
+@@ -791,13 +844,36 @@ def _generate_env(config: StackConfig) -> None:
+         raise RuntimeError(f"python -m scripts.test.gen_e2e_env exited {proc.returncode}:\n{_tail(proc.stderr)}")
+ 
+ 
++def _labelled(project: str, *listing: str, field: str = "Name") -> list[str]:
++    """The names that ``docker <listing>`` gives for what belongs to the project."""
++    args = [*listing, "--filter", f"label=com.docker.compose.project={project}", "--format", f"{{{{.{field}}}}}"]
++    return _run(["docker", *args], args, check=True, timeout=RM_TIMEOUT_S).stdout.split()
++
++
+ def _remove_project(config: StackConfig) -> None:
+     """``docker compose -p <project> down -v --remove-orphans`` by project label alone (no files, no env file),
+-    from a directory without compose files, so a stale or half-written run is removed too."""
++    from a directory without compose files, so a stale or half-written run is removed too.
++
++    ``down`` ignores the containers of ``compose run``, keeps what they use and still exits 0. So they are removed first, and
++    ComposeError names what is left at the end: the next run must not start on an old volume.
++    """
+     config.run_dir.parent.mkdir(parents=True, exist_ok=True)
+     args = ["down", "-v", "--remove-orphans"]
+-    _run(["docker", "compose", "-p", config.project, *args], args, check=True, timeout=DOWN_TIMEOUT_S,
+-         cwd=config.run_dir.parent)
++    for pause in (*DOWN_PAUSES_S, None):
++        one_offs = _labelled(config.project, "ps", "-a", "--filter", "label=com.docker.compose.oneoff=True", field="Names")
++        if one_offs:
++            removal = ["rm", "-f", "-v", *one_offs]     # no check: one that ends just now is being removed already
++            _run(["docker", *removal], removal, check=False, timeout=RM_TIMEOUT_S)
++        _run(["docker", "compose", "-p", config.project, *args], args, check=True, timeout=DOWN_TIMEOUT_S,
++             cwd=config.run_dir.parent)
++        left = [*(f"container {name}" for name in _labelled(config.project, "ps", "-a", field="Names")),
++                *(f"volume {name}" for name in _labelled(config.project, "volume", "ls")),
++                *(f"network {name}" for name in _labelled(config.project, "network", "ls"))]
++        if not left:
++            return
++        if pause is not None:
++            time.sleep(pause)
++    raise ComposeError(f"docker compose down left something of {config.project} behind: {', '.join(left)}")
+ 
+ 
+ def _teardown(config: StackConfig, *, strict: bool) -> None:
+@@ -905,7 +981,8 @@ def wait_ready(stack: Stack, service: str, timeout: float, *, status: int = 200)
          time.sleep(min(READY_POLL_S, left))
  
  
@@ -596,7 +752,7 @@ index f789ba8..29d8366 100644
      edge = _published(config, "caddy", EDGE_API_PORT)
      auth = _published(config, "caddy", EDGE_AUTH_PORT)
      mail_api = _published(config, "mailpit", MAILPIT_API_PORT)
-@@ -926,7 +954,7 @@ def _start(config: StackConfig) -> Stack:
+@@ -926,7 +1003,7 @@ def _start(config: StackConfig) -> Stack:
      _compose(config, ["config", "--quiet"], timeout=CONFIG_TIMEOUT_S)  # render errors before any build
      _compose(config, ["up", "-d", "--remove-orphans", *([] if config.reuse else ["--build"])], timeout=UP_TIMEOUT_S)
      _check_migrate(config)
@@ -605,7 +761,7 @@ index f789ba8..29d8366 100644
      stack.not_live = _wait_live(stack, services_allowed_down(config.profile))
      _log.info("e2e_stack_up", project=config.project, profile=config.profile, environment=config.environment,
                edge=stack.edge_url, auth=stack.edge_auth_url, down=sorted(stack.not_live))
-@@ -1625,14 +1653,16 @@ def _last_json(text: str) -> dict | None:
+@@ -1625,14 +1702,16 @@ def _last_json(text: str) -> dict | None:
      return value if isinstance(value, dict) else None
  
  
@@ -625,7 +781,7 @@ index f789ba8..29d8366 100644
      result = _last_json(proc.stdout)
      if result is None or not isinstance(result.get("ok"), bool) or result["ok"] is not (proc.returncode == 0):
          raise ComposeError(f"audit verify exited {proc.returncode} without a result that fits:\n"
-@@ -1886,6 +1916,7 @@ __all__ = [
+@@ -1886,6 +1965,7 @@ __all__ = [
      "StackConfig",
      "TestUser",
      "WsClient",
@@ -736,10 +892,10 @@ index fabe93e..48b8d81 100644
          assert {s: names for s, names in leaks.items() if names} == {}
 diff --git a/tests/e2e/test_w4_enterprise.py b/tests/e2e/test_w4_enterprise.py
 new file mode 100644
-index 0000000..f26dcde
+index 0000000..dd2bde9
 --- /dev/null
 +++ b/tests/e2e/test_w4_enterprise.py
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,43 @@
 +"""W4 enterprise suite: the database of the strict stack is lost and comes back (MVP-039, WS-05.17; strict profile).
 +
 +The drill itself, its steps and its report are in scripts/test/restore_drill.py. It takes about a quarter of an hour, because it
@@ -747,6 +903,7 @@ index 0000000..f26dcde
 +"""
 +from __future__ import annotations
 +
++import contextlib
 +import json
 +from pathlib import Path
 +
@@ -764,22 +921,30 @@ index 0000000..f26dcde
 +        assert "docker-compose.backup.yml" in {Path(path).name for path in config.compose_files}
 +    with hop("restore_drill"):
 +        report_path = config.run_dir / "restore-drill.json"
-+        rc = restore_drill.main(["--project", e2e_stack.project, "--env-file", str(config.env_file),
-+                                 *(word for path in config.compose_files for word in ("--compose-file", path)),
-+                                 "--out", str(report_path)])
-+        e2e_stack.reattach()        # the stack was stopped and started, so its ports are other ones for every later test
-+        report = json.loads(report_path.read_text(encoding="utf-8"))
-+        assert [name for name, ok in report["checks"].items() if not ok] == [] and report["failed_step"] is None
-+        assert rc == 0
-+        assert report["rpo_seconds"] <= 900 and report["rto_seconds"] <= 14400
-+        assert report["backup_target"]                                        # D-25: the drill says which target it used
-+        assert report["backup_target"] != "local" or "D-25" in report["target_note"]
++        # the stack is stopped and started, so its ports are other ones for every later test
++        try:
++            rc = restore_drill.main(["--project", e2e_stack.project, "--env-file", str(config.env_file),
++                                     *(word for path in config.compose_files for word in ("--compose-file", path)),
++                                     "--out", str(report_path)])
++            assert rc != 2, "the drill refused, exit code 2: its reason is in the captured stderr"
++            report = json.loads(report_path.read_text(encoding="utf-8"))
++            failed = [name for name, ok in report["checks"].items() if not ok]
++            assert not failed and report["failed_step"] is None, f"failed step: {report['failed_step']}, failed checks: {failed}"
++            assert rc == 0
++            assert report["rpo_seconds"] <= 900 and report["rto_seconds"] <= 14400
++            assert report["backup_target"]                                    # D-25: the drill says which target it used
++            assert report["backup_target"] != "local" or "D-25" in report["target_note"]
++        except BaseException:
++            with contextlib.suppress(Exception):    # a drill that stopped half way left no edge, and this must not hide why
++                e2e_stack.reattach()
++            raise
++        e2e_stack.reattach()
 diff --git a/tests/scripts/test_mvp_039_restore_drill.py b/tests/scripts/test_mvp_039_restore_drill.py
 new file mode 100644
-index 0000000..b8c9e7c
+index 0000000..bbf2d41
 --- /dev/null
 +++ b/tests/scripts/test_mvp_039_restore_drill.py
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,355 @@
 +"""The restore drill on a small world: it passes when everything comes back, and names what did not (MVP-039, WS-05.17).
 +
 +The world is a database with write-ahead log: a restore brings back what was written up to the last archived segment, and a
@@ -791,6 +956,7 @@ index 0000000..b8c9e7c
 +import json
 +import re
 +from datetime import UTC, datetime
++from itertools import groupby
 +from pathlib import Path
 +from subprocess import CompletedProcess
 +from types import SimpleNamespace
@@ -849,6 +1015,7 @@ index 0000000..b8c9e7c
 +        if "pg_walfile_name" in query:
 +            return [{"wal": f"{1:08X}{0:08X}{len(self.segments):08X}"}]
 +        table = re.search(r"FROM (\w+) r", query)[1]
++        self.done.append("rows read")
 +        if table == "users" and params[0] in self.names and self.defect == "never_settles":
 +            self.rows["users", params[0], params[0]] = f"touched at {self.now}"
 +        return [{"id": row, "checksum": f"md5 {content}"} for (name, owner, row), content in self.rows.items()
@@ -937,6 +1104,8 @@ index 0000000..b8c9e7c
 +                # as after the loss of a host: a container that is only started again can keep the state of the old one
 +                assert rest[-1] == "postgres" or "--force-recreate" in rest
 +                self.pass_time(10)
++                if rest[-1] != "postgres":          # the services write again: no row stays as the restore made it
++                    self.rows = {(table, owner, str(uuid4())): "written by a service" for table, owner, _ in self.rows}
 +            case _:
 +                raise AssertionError(args)
 +        return CompletedProcess(args, 0, out, "")
@@ -1051,8 +1220,10 @@ index 0000000..b8c9e7c
 +
 +def test_the_steps_come_in_the_only_safe_order(run):
 +    world, *_ = run()
-+    order = [step for step in world.done if step in {"backup", "volume", "restore", "up postgres", "up", "stopped"}]
-+    assert order == ["backup", "stopped", "volume", "restore", "up postgres", "up"]
++    steps = {"rows read", "backup", "volume", "restore", "up postgres", "up", "stopped"}
++    order = [step for step, _ in groupby(step for step in world.done if step in steps)]
++    # the restored rows are read while only postgres runs
++    assert order == ["rows read", "backup", "stopped", "volume", "restore", "up postgres", "rows read", "up"]
 +    assert {step for step in world.done if step.startswith("ready")} == {f"ready {name}" for name in e2e.MVP_SERVICES}
 +    assert "acknowledged" in world.done                  # an open episode is paged again, and its row changes
 +    assert world.attached == 2                           # the ports are other ones after the start
@@ -1235,7 +1406,7 @@ index 0000000..c72e4a9
 +    (run_dir / "other.env").write_text('ENVIRONMENT="production"\n', encoding="utf-8")
 +    assert drill.main(_argv(run_dir, env_file=str(run_dir / "other.env"))) == 2 and drills == []
 diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-index b00a4c6..2ef82c5 100644
+index b00a4c6..5ca8708 100644
 --- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
 +++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
 @@ -6,6 +6,7 @@ import base64
@@ -1279,7 +1450,7 @@ index b00a4c6..2ef82c5 100644
      monkeypatch.setattr(e2e, "_remove_project", lambda config: None)
      monkeypatch.setattr(e2e, "_generate_env", lambda config: (_ for _ in ()).throw(RuntimeError("generator reached")))
      foreign = tmp_path / "foreign"
-@@ -405,6 +414,73 @@ def test_mvp_039_only_a_marked_or_empty_run_dir_is_ever_deleted(tmp_path, monkey
+@@ -405,6 +414,189 @@ def test_mvp_039_only_a_marked_or_empty_run_dir_is_ever_deleted(tmp_path, monkey
      assert not (tmp_path / "again").exists()
  
  
@@ -1331,6 +1502,122 @@ index b00a4c6..2ef82c5 100644
 +    assert (run_dir / e2e.RUN_MARKER).is_file()
 +
 +
++# --------------------------------------------------------------------------------------------- one-off containers
++
++@pytest.fixture
++def docker_cli(monkeypatch, tmp_path):
++    """``docker_cli(answer)``: every docker command goes to ``answer(words)``, whose result is an exit code, an output or an
++    error to raise. Returns the config of a run and the list of the commands."""
++    def _install(answer):
++        ran = []
++
++        def run(argv, **kwargs):
++            words = argv[1:]
++            if words[0] == "compose":       # without the options of the project
++                words = ["compose", *words[words.index("up" if "up" in words else "down" if "down" in words else "run"):]]
++            ran.append(words)
++            result = answer(words)
++            if isinstance(result, BaseException):
++                raise result
++            code, out = result if isinstance(result, tuple) else (result, "")
++            return subprocess.CompletedProcess(argv, code, out, "Resource is still in use" if code == 0 else "it failed")
++
++        monkeypatch.setattr(e2e.subprocess, "run", run)
++        monkeypatch.setattr(e2e.time, "sleep", lambda seconds: None)
++        return e2e.StackConfig("dev", "development", lane="zzut", run_dir=tmp_path / "run"), ran
++
++    return _install
++
++
++@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("docker", 5), KeyboardInterrupt(), pytest.fail.Exception("Timeout")],
++                         ids=["the timeout of the command", "an interrupt", "the timeout of the test"])
++@pytest.mark.parametrize("cleanup", [0, 1, subprocess.TimeoutExpired("docker", 5)], ids=["removed", "refused", "no answer"])
++def test_mvp_039_a_run_that_is_cut_off_takes_its_container_with_it(docker_cli, error, cleanup):
++    config, ran = docker_cli(lambda words: error if words[0] == "compose" else cleanup)
++    expected = e2e.ComposeError if isinstance(error, subprocess.TimeoutExpired) else type(error)
++    with pytest.raises(expected) as seen:           # the first error, also when the removal fails
++        e2e._compose(config, ["run", "--rm", "-T", "backup", "backup-now"], timeout=5)
++    if expected is e2e.ComposeError:
++        assert str(seen.value) == "docker compose run --rm -T did not finish within 5s"
++    [command, removal] = ran
++    name = command[command.index("--name") + 1]
++    assert command == ["compose", "run", "--name", name, "--rm", "-T", "backup", "backup-now"]
++    assert name.startswith("solace-e2e-zzut-") and removal == ["rm", "-f", "-v", name]
++
++
++def test_mvp_039_only_a_run_that_did_not_end_well_is_cleaned_up(docker_cli):
++    config, ran = docker_cli(lambda words: 0)
++    e2e._compose(config, ["run", "--rm", "-T", "backup", "status"])
++    e2e._compose(config, ["run", "--rm", "-T", "backup", "status"])
++    e2e._compose(config, ["up", "-d"])
++    assert [words[1] for words in ran] == ["run", "run", "up"] and "--name" not in ran[2]
++    assert ran[0][3] != ran[1][3]                   # two at a time do not get in each other's way
++    config, ran = docker_cli(lambda words: 1 if words[0] == "compose" else 0)
++    assert e2e._compose(config, ["run", "--rm", "-T", "backup", "status"], check=False).returncode == 1
++    assert ran[1][:3] == ["rm", "-f", "-v"]         # a client that lost the daemon also ends with an error
++
++
++def test_mvp_039_the_container_that_deletes_the_backups_goes_too(docker_cli, tmp_path, monkeypatch):
++    run_dir = _marked(tmp_path / "root")
++    _root_owned_target(run_dir, monkeypatch)
++    monkeypatch.undo()
++    monkeypatch.setattr(e2e.shutil, "rmtree", lambda path: (_ for _ in ()).throw(PermissionError(13, "Permission denied")))
++    _, ran = docker_cli(lambda words: subprocess.TimeoutExpired("docker", 5) if words[0] == "run" else 0)
++    with pytest.raises(e2e.ComposeError, match="^docker run --rm .*did not finish"):
++        e2e._remove_run_dir(run_dir)
++    [command, removal] = ran
++    assert removal == ["rm", "-f", "-v", command[command.index("--name") + 1]] and (run_dir / e2e.RUN_MARKER).is_file()
++
++
++class _Project:
++    """What Docker holds of a project. ``down`` ignores the one-off containers and all that they use, and exits 0."""
++
++    def __init__(self, *, one_off: bool = True, held: tuple[str, ...] = (), late: bool = False):
++        self.containers, self.one_offs, self.held, self.late = ["p-db-1"], ["p-run-1"] if one_off else [], held, late
++        self.volumes, self.networks = ["p_data"], ["p_default"]
++
++    def __call__(self, words):
++        if words[0] == "compose":
++            self.containers = []
++            if not self.one_offs:
++                self.volumes = [name for name in self.volumes if name in self.held]
++                self.networks = [name for name in self.networks if name in self.held]
++            if self.late:                                           # its client was killed while it made the container
++                self.one_offs, self.volumes, self.late = ["p-run-2"], ["p_data"], False
++            return 0
++        if words[0] == "rm":
++            self.one_offs = [name for name in self.one_offs if name not in words or name in self.held]
++            return 0
++        assert "label=com.docker.compose.project=solace-e2e-zzut" in words
++        if words[0] == "ps":
++            assert "-a" in words
++            found = self.one_offs if "label=com.docker.compose.oneoff=True" in words else self.containers + self.one_offs
++        else:
++            found = {"volume": self.volumes, "network": self.networks}[words[0]]
++        return 0, "".join(f"{name}\n" for name in found)
++
++
++@pytest.mark.parametrize("state", [{}, {"one_off": False}, {"late": True}], ids=["a one-off", "none", "a late one"])
++def test_mvp_039_the_cleanup_of_a_project_is_whole(docker_cli, state):
++    project = _Project(**state)
++    config, _ = docker_cli(project)
++    e2e._remove_project(config)
++    assert (project.containers, project.one_offs, project.volumes, project.networks) == ([], [], [], [])
++
++
++@pytest.mark.parametrize(("held", "named"), [
++    (("p_data",), "behind: volume p_data"), (("p_default",), "behind: network p_default"),
++    (("p-run-1",), "behind: container p-run-1, volume p_data, network p_default")])
++def test_mvp_039_a_cleanup_that_is_not_whole_fails_and_keeps_the_run_dir(docker_cli, held, named):
++    config, _ = docker_cli(_Project(held=held))
++    _marked(config.run_dir)
++    with pytest.raises(e2e.ComposeError, match=f"{named}$"):
++        e2e._teardown(config, strict=True)
++    with pytest.raises(e2e.ComposeError, match=f"{named}$"):        # and nothing new starts on what is left
++        e2e._start(config)
++    assert (config.run_dir / e2e.RUN_MARKER).is_file()
++
++
 +# --------------------------------------------------------------------------------------------- new ports after a restart
 +
 +def test_mvp_039_reattach_reads_the_ports_that_docker_chose_after_a_restart(monkeypatch):
@@ -1353,7 +1640,7 @@ index b00a4c6..2ef82c5 100644
  # --------------------------------------------------------------------------------------------- the e2e conftest
  
  class _FakeItem:
-@@ -1068,6 +1144,13 @@ def test_mvp_039_audit_verify_joins_the_last_lines_of_both_streams(monkeypatch,
+@@ -1068,6 +1260,13 @@ def test_mvp_039_audit_verify_joins_the_last_lines_of_both_streams(monkeypatch,
                      "solace_security.audit_runtime", "verify"]
  
  
@@ -1367,6 +1654,114 @@ index b00a4c6..2ef82c5 100644
  @pytest.mark.parametrize(("code", "stdout"), [(1, ""), (127, "no such command\n"), (1, '{"ok": true, "first_bad_seq": null}\n'),
                                                (0, '{"ok": false, "first_bad_seq": 1}\n')])
  def test_mvp_039_audit_verify_never_reads_a_broken_run_as_a_result(monkeypatch, code, stdout):
+diff --git a/tests/solace_testing/test_mvp_039_one_off_containers.py b/tests/solace_testing/test_mvp_039_one_off_containers.py
+new file mode 100644
+index 0000000..2b8333a
+--- /dev/null
++++ b/tests/solace_testing/test_mvp_039_one_off_containers.py
+@@ -0,0 +1,102 @@
++"""A container of ``docker compose run`` never outlives its command or its stack (MVP-039, WS-05.17). Real Docker.
++
++Docker leaves such a container running when only its client is killed, and ``down`` ignores it, keeps the volumes and the
++network that it uses, and still exits 0.
++"""
++from __future__ import annotations
++
++import subprocess
++from uuid import uuid4
++
++import pytest
++
++from solace_testing import e2e, realinfra
++
++pytestmark = pytest.mark.realinfra
++
++SERVICE = f"""
++    image: {realinfra.MAILPIT_FALLBACK_IMAGE}
++    entrypoint: [sh, -c]
++    stop_grace_period: 0s
++    volumes: ["data:/data"]
++"""
++PROBE = f"""
++services:
++  db:{SERVICE}
++    command: ["sleep 600"]
++  once:{SERVICE}
++    profiles: [ops]
++volumes:
++  data:
++"""
++STAYS = "touch /data/started; sleep 600"
++
++
++def _docker(*args: str) -> str:
++    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=120, check=True).stdout  # noqa: S603, S607
++
++
++def _left(project: str) -> dict[str, list[str]]:
++    label = f"label=com.docker.compose.project={project}"
++    return {what: _docker(*listing, "-q", "--filter", label).split() for what, listing in
++            {"container": ("ps", "-a"), "volume": ("volume", "ls"), "network": ("network", "ls")}.items()}
++
++
++@pytest.fixture
++def stack(tmp_path):
++    """A small running project of the harness: ``db`` holds the volume, ``once`` runs on demand."""
++    realinfra.require_docker()
++    run_dir = tmp_path / "run"
++    run_dir.mkdir()
++    for name, text in {e2e.RUN_MARKER: "solace-e2e run dir\n", e2e.ENV_FILE_NAME: "", "probe.yml": PROBE}.items():
++        (run_dir / name).write_text(text, encoding="utf-8")
++    config = e2e.StackConfig("dev", "development", lane=f"zz{uuid4().hex[:8]}", run_dir=run_dir,
++                             compose_files=[str(run_dir / "probe.yml")])
++    try:
++        e2e._compose(config, ["up", "-d"], timeout=300)
++        yield e2e.Stack(urls={}, edge_url="", edge_auth_url="", project=config.project, mailpit_api="", fake_llm_control="",
++                        pg_superuser_dsn=None, config=config, mail=None, llm=None)  # type: ignore[arg-type]
++    finally:
++        left = _left(config.project)
++        for what, remove in {"container": ("rm", "-f", "-v"), "volume": ("volume", "rm"), "network": ("network", "rm")}.items():
++            if left[what]:
++                _docker(*remove, *left[what])
++
++
++def test_a_command_that_ran_out_of_time_leaves_no_container(stack):
++    before = _left(stack.project)
++    with pytest.raises(e2e.ComposeError, match="docker compose run --rm -T did not finish within 15s"):
++        stack.compose("run", "--rm", "-T", "once", STAYS, timeout=15)
++    stack.compose("exec", "-T", "db", "test", "-e", "/data/started")        # it did run
++    assert _left(stack.project) == before
++    e2e._teardown(stack.config, strict=True)
++    assert _left(stack.project) == {"container": [], "volume": [], "network": []}
++
++
++def test_a_command_that_ended_gives_its_output_and_its_exit_code(stack):
++    assert stack.compose("run", "--rm", "-T", "once", "echo done").stdout == "done\n"
++    assert stack.compose("run", "--rm", "-T", "once", "exit 3", check=False).returncode == 3
++    assert len(_left(stack.project)["container"]) == 1
++
++
++def test_the_cleanup_removes_a_container_whose_client_is_gone(stack):
++    """As after a killed test process: nothing could tidy up behind it."""
++    _docker("compose", "-p", stack.project, "-f", stack.config.compose_files[0], "run", "-d", "once", STAYS)
++    assert len(_left(stack.project)["container"]) == 2
++    e2e._teardown(stack.config, strict=True)
++    assert _left(stack.project) == {"container": [], "volume": [], "network": []} and not stack.config.run_dir.exists()
++
++
++def test_a_cleanup_that_leaves_something_behind_says_so(stack):
++    """Otherwise the next run of the lane starts on the old volume with new passwords."""
++    foreign, volume = f"{stack.project}-foreign", f"{stack.project}_data"
++    _docker("run", "-d", "--name", foreign, "--network", "none", "-v", f"{volume}:/data", "--entrypoint", "sleep",
++            realinfra.MAILPIT_FALLBACK_IMAGE, "600")
++    try:
++        with pytest.raises(e2e.ComposeError, match=f"volume {volume}") as refused:
++            e2e._teardown(stack.config, strict=True)
++        assert "container" not in str(refused.value) and (stack.config.run_dir / e2e.RUN_MARKER).is_file()
++    finally:
++        _docker("rm", "-f", foreign)
++    e2e._teardown(stack.config, strict=True)
++    assert _left(stack.project)["volume"] == [] and not stack.config.run_dir.exists()
 diff --git a/tests/solace_testing/test_mvp_039_overlay_w1_env.py b/tests/solace_testing/test_mvp_039_overlay_w1_env.py
 index bb40654..3440ef0 100644
 --- a/tests/solace_testing/test_mvp_039_overlay_w1_env.py
@@ -1399,10 +1794,10 @@ index bb40654..3440ef0 100644
 +        assert not services["pg-backup"]["environment"].get("BACKUP_S3_URI")     # no run writes to a bucket
 diff --git a/tests/solace_testing/test_mvp_039_w4_enterprise_suite.py b/tests/solace_testing/test_mvp_039_w4_enterprise_suite.py
 new file mode 100644
-index 0000000..226c4c7
+index 0000000..2988660
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w4_enterprise_suite.py
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,90 @@
 +"""MVP-039 (WS-05.17): the W4 suite accepts a drill that passed, and names the hop of each that did not. No Docker."""
 +from __future__ import annotations
 +
@@ -1422,21 +1817,28 @@ index 0000000..226c4c7
 +@pytest.fixture
 +def judge(monkeypatch, tmp_path):
 +    """``judge(report, code)`` runs the suite on a drill with that result; returns the arguments and the order of the calls."""
-+    def _judge(changed=None, code=0, fragment=True):
++    def _judge(changed=None, code=0, fragment=True, caddy=True):
 +        if not fragment:
 +            monkeypatch.setattr(e2e, "BACKUP_FILE", tmp_path / "docker-compose.backup.yml")
 +        config, calls = e2e.StackConfig("strict", "production", lane="zzut", run_dir=tmp_path), []
 +
 +        def main(argv):
 +            calls.append(argv)
-+            (tmp_path / "restore-drill.json").write_text(json.dumps({**GOOD, **(changed or {})}), encoding="utf-8")
++            if code != 2:
++                (tmp_path / "restore-drill.json").write_text(json.dumps({**GOOD, **(changed or {})}), encoding="utf-8")
 +            return code
 +
++        def reattach():
++            calls.append("reattach")
++            if not caddy:
++                raise e2e.ComposeError('docker compose port caddy 8080 exited 1:\nservice "caddy" is not running')
++
 +        monkeypatch.setattr(suite.restore_drill, "main", main)
-+        stack = SimpleNamespace(config=config, project=config.project, reattach=lambda: calls.append("reattach"))
++        stack = SimpleNamespace(config=config, project=config.project, reattach=reattach)
 +        try:
 +            suite.test_restore_drill_meets_rpo_and_rto(stack)
 +        except HopFailure as failure:
++            _judge.said = str(failure)
 +            return failure.hop, calls
 +        return None, calls
 +
@@ -1467,3 +1869,22 @@ index 0000000..226c4c7
 +def test_a_drill_that_failed_is_not_accepted(judge, changed, code):
 +    hop, calls = judge(changed, code)
 +    assert hop == "restore_drill" and calls[-1] == "reattach"
++
++
++@pytest.mark.parametrize(("step", "caddy"), [("restore", False), ("destroy", False), ("compare", True)])
++def test_the_failure_names_the_step_and_the_checks_also_when_the_edge_is_down(judge, step, caddy):
++    """After the step ``destroy`` nothing publishes a port, so the new ports cannot be read."""
++    checks = dict.fromkeys(suite.restore_drill.CHECKS, False)
++    hop, calls = judge({"checks": checks, "failed_step": step}, 1, caddy=caddy)
++    assert hop == "restore_drill" and calls[-1] == "reattach"
++    assert f"failed step: {step}, failed checks: {list(checks)}" in judge.said and "caddy" not in judge.said
++
++
++def test_a_drill_that_refused_wrote_no_report_and_the_failure_says_so(judge):
++    hop, _ = judge(code=2)
++    assert hop == "restore_drill" and "exit code 2" in judge.said
++
++
++def test_a_drill_that_passed_with_an_edge_that_is_down_is_not_accepted(judge):
++    hop, _ = judge(caddy=False)
++    assert hop == "restore_drill" and "caddy" in judge.said

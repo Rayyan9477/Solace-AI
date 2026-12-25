@@ -13,7 +13,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 23 | 5 | 30 | 0 | 276 | 0 | 0 | 334 |
+| Tasks | 21 | 7 | 30 | 0 | 276 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
@@ -22,7 +22,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | W2 | 16 / 16 | 61 / 61 | 0 | 0 |
 | W3 | 24 / 24 | 40 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 22 | 0 |
-| W5 | 0 / 7 | 0 / 25 | 13 | 0 |
+| W5 | 0 / 7 | 0 / 25 | 15 | 0 |
 
 | Workstream | Done / total |
 |---|---|
@@ -462,10 +462,10 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-15.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-1518-stepped-care-level-and-referral-flag-reach-the-plan-and-session-completion-advances-it) | Stepped-care level and referral flag reach the plan, and session completion advances it | medium | standard | Sonnet | no | WS-15.17 | MVP-204 | `todo` |  |
 | [WS-16.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-1619-low-confidence-hypotheses-are-withheld-or-flagged-for-clinician-review) | Low-confidence hypotheses are withheld or flagged for clinician review | medium | safety-critical | Opus | no | WS-16.18 | MVP-130 | `todo` |  |
 | [WS-15.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-1519-therapy-session-records-hold-the-replies-the-agenda-and-the-skills-practiced) | Therapy session records hold the replies, the agenda and the skills practiced | medium | standard | Sonnet | no | WS-15.18 | MVP-206 | `review` | built and reviewed clean, tree 44ffdd8; held patch until W5 barrier |
-| [WS-16.20](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-1620-llm-symptom-and-differential-output-parses-robustly-and-failures-are-visible) | LLM symptom and differential output parses robustly and failures are visible | low | standard | Sonnet | no | WS-16.19 | MVP-259, MVP-261 | `todo` |  |
+| [WS-16.20](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-1620-llm-symptom-and-differential-output-parses-robustly-and-failures-are-visible) | LLM symptom and differential output parses robustly and failures are visible | low | standard | Sonnet | no | WS-16.19 | MVP-259, MVP-261 | `in-progress` | early lane 2026-12-25 |
 | [WS-18.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1815-no-fabricated-evidence-the-untrained-roberta-stub-and-the-liwc-placeholder-stop-counting-and-no-evidence-detections-change-no-profile) | No fabricated evidence: the untrained RoBERTa stub and the LIWC placeholder stop counting, and no-evidence detections change no profile | low | standard | Sonnet | no | - | MVP-300, MVP-305 | `review` | built and reviewed clean, tree cc1daf3; held patch until W3 closes (W5 task; after WS-18.12) |
 | [WS-12.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-1215-durable-risk-history-that-survives-restarts-keeps-no-message-text-and-is-erased-w5) | Durable risk history that survives restarts, keeps no message text and is erased (W5) | medium | safety-critical | Opus | yes | - | MVP-175 | `review` | built and reviewed clean, tree 6e49bb4; held patch until the W5 landing (after 12.14) |
-| [WS-13.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1317-compact-crisis-sms-for-critical-pages-when-sms-is-enabled) | Compact crisis SMS for CRITICAL pages when SMS is enabled | medium | safety-critical | Opus | no | - | MVP-152 | `todo` |  |
+| [WS-13.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1317-compact-crisis-sms-for-critical-pages-when-sms-is-enabled) | Compact crisis SMS for CRITICAL pages when SMS is enabled | medium | safety-critical | Opus | no | - | MVP-152 | `in-progress` | early lane 2026-12-25 |
 | [WS-15.20](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-1520-durable-session-numbering-and-an-o1-redis-write-path) | Durable session numbering and an O(1) Redis write path | low | standard | Sonnet | no | WS-15.19 | MVP-318, MVP-320 | `todo` |  |
 | [WS-16.21](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-1621-session-lifecycle-cleanup-no-global-lock-across-redis-io-merged-and-honest-history-bounded-caches-with-durable-numbering-truthful-greetings) | Session lifecycle cleanup: no global lock across Redis I/O, merged and honest history, bounded caches with durable numbering, truthful greetings | low | standard | Opus | no | WS-16.20 | MVP-251, MVP-254, MVP-255, MVP-256 | `todo` |  |
 | [WS-17.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-1715-consolidate-the-previous-session-automatically-with-a-crisis-aware-summary) | Consolidate the previous session automatically with a crisis-aware summary | medium | safety-critical | Opus | yes | - | MVP-142, MVP-148 | `todo` |  |

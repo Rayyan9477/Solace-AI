@@ -1,0 +1,3841 @@
+diff --git a/.dockerignore b/.dockerignore
+index beb8eaf..c5b1a06 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -26,6 +26,9 @@
+ **/coverage.xml
+ htmlcov
+ 
++# WS-12.F4: an image makes its own compiled lexicon, from its own Python
++src/solace_clinical/crisis_lexicon_v1.compiled*
++
+ # Virtualenvs / local dev
+ .venv
+ venv
+diff --git a/.gitignore b/.gitignore
+index 5743373..46eb098 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -12,6 +12,9 @@ __pycache__/
+ *.egg-info/
+ *.egg
+ 
++# The compiled crisis lexicon (WS-12.F4): made by each image build, and by hand or by run_suites.py for the tests
++/src/solace_clinical/crisis_lexicon_v1.compiled*
++
+ # Distribution / packaging
+ .Python
+ /build/
+diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
+index 4317e9c..ba81af3 100644
+--- a/docker-compose.observability.yml
++++ b/docker-compose.observability.yml
+@@ -29,7 +29,8 @@ services:
+       - alertmanager_data:/alertmanager
+     # the rendered config and the SMTP password never reach a disk
+     tmpfs:
+-      - /run/alertmanager
++      # owned by the uid of the image: a plain tmpfs is root's at the second start, and the config cannot be written
++      - /run/alertmanager:uid=65534,gid=65534,mode=0700
+     networks:
+       - monitoring
+     # `docker compose ps alertmanager` shows a hung process as unhealthy
+diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
+index 56a8b0e..cd4b345 100644
+--- a/docs/CLINICAL-VALIDATION.md
++++ b/docs/CLINICAL-VALIDATION.md
+@@ -1703,6 +1703,15 @@ object, then `(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b`, where `\Z` is the end of a
+ list has a test that fails when the entry is removed. An entry added to a list whose
+ comment says ordinary or benign makes messages stay low, so it needs the same review as a lowered level.
+ 
++**Files made from the lexicon.** Two files beside the YAML save time at the start of a service and decide nothing.
++`crisis_lexicon_v1.lint.sha256` is committed: after any change of the YAML or of the loader code run `RENEW_LINT_DIGEST`
++(in `lexicon.py`), or a test fails. `crisis_lexicon_v1.compiled` is never committed: each image of the orchestrator,
++safety, therapy, diagnosis and memory service makes its own at build time (`COMPILE_LEXICON`), and the build fails when it cannot. It holds the compiled
++patterns (each also without its exclusions), and `load_lexicon()` uses it only when it was made from exactly this YAML, this code and this Python and its checksum
++is right (WS-12.F4). Nothing else has to be done after a change: build the images again. A service logs `crisis_lexicon_loaded`
++(`compiled=used`) when it took the file, and the warning `crisis_lexicon_loaded_in_full` with the reason when it did not. The
++screen is the same either way; without the file a start costs some 25 s of processor time more.
++
+ ### 11.12 Sign-off (D-05, D-06, D-29) — empty until a named clinician signs
+ 
+ **X-15 is open.** The lexicon alone is not sufficient, and a signature on this table does not say that it is: the raise-only LLM layer,
+diff --git a/scripts/ci/build_images.py b/scripts/ci/build_images.py
+index 7f05684..5f147a9 100644
+--- a/scripts/ci/build_images.py
++++ b/scripts/ci/build_images.py
+@@ -13,6 +13,8 @@ if __package__ in (None, ""):  # allow `python scripts\ci\build_images.py`
+ from scripts.ci.images import IMAGES, Image  # noqa: E402
+ 
+ COMPOSE_TAG = "${SOLACE_IMAGE_TAG:-dev}"
++#: WS-12.F4: whether a start of the built image takes its compiled crisis lexicon (else it compiles for some 20 s).
++LEXICON_PROBE = "import sys; from solace_clinical import lexicon; sys.exit(not lexicon.compiled_lexicon_is_current())"
+ 
+ 
+ def image_ref(name: str, tag: str) -> str:
+@@ -26,7 +28,10 @@ def build_command(image: Image, tag: str, context: str) -> list[str]:
+ 
+ def probe_command(image: Image, tag: str, module: str | None = None) -> list[str]:
+     """Import the CMD target (or `module`) inside the built image."""
+-    code = f"import importlib; importlib.import_module({(module or image.module)!r})"
++    return _run_in(image, tag, f"import importlib; importlib.import_module({(module or image.module)!r})")
++
++
++def _run_in(image: Image, tag: str, code: str) -> list[str]:
+     return ["docker", "run", "--rm", "-e", "ENVIRONMENT=test", image_ref(image.name, tag), "python", "-c", code]
+ 
+ 
+@@ -65,6 +70,11 @@ def main(argv: list[str] | None = None) -> int:
+                 rc = subprocess.run(probe_command(image, args.tag, module)).returncode
+                 if rc:
+                     return rc
++            if image.screens:
++                rc = subprocess.run(_run_in(image, args.tag, LEXICON_PROBE)).returncode
++                if rc:
++                    print(f"{image.name}: a start would not take the compiled crisis lexicon", file=sys.stderr)
++                    return rc
+     return 0
+ 
+ 
+diff --git a/scripts/ci/images.py b/scripts/ci/images.py
+index 27974a1..2e0fe8b 100644
+--- a/scripts/ci/images.py
++++ b/scripts/ci/images.py
+@@ -15,19 +15,20 @@ class Image:
+     port: int | None
+     probes: tuple[str, ...] = ()
+     merged_src: bool = False
++    screens: bool = False  # it screens messages, so it carries the compiled crisis lexicon (WS-12.F4)
+ 
+ 
+ IMAGES: tuple[Image, ...] = (
+     Image("orchestrator-service", "services/orchestrator_service/Dockerfile",
+-          "services.orchestrator_service.src.main", 8000, (_RATE_LIMITING,)),
++          "services.orchestrator_service.src.main", 8000, (_RATE_LIMITING,), screens=True),
+     Image("safety-service", "services/safety_service/Dockerfile",
+-          "services.safety_service.src.main", 8002),
++          "services.safety_service.src.main", 8002, screens=True),
+     Image("therapy-service", "services/therapy_service/Dockerfile",
+-          "services.therapy_service.src.main", 8006),
++          "services.therapy_service.src.main", 8006, screens=True),
+     Image("diagnosis-service", "services/diagnosis_service/Dockerfile",
+-          "services.diagnosis_service.src.main", 8004),
++          "services.diagnosis_service.src.main", 8004, screens=True),
+     Image("memory-service", "services/memory_service/Dockerfile",
+-          "services.memory_service.src.main", 8005),
++          "services.memory_service.src.main", 8005, screens=True),
+     Image("personality-service", "services/personality_service/Dockerfile",
+           "services.personality_service.src.main", 8007),
+     Image("user-service", "services/user-service/Dockerfile",
+diff --git a/scripts/ci/run_suites.py b/scripts/ci/run_suites.py
+index 35dd2f6..456234a 100644
+--- a/scripts/ci/run_suites.py
++++ b/scripts/ci/run_suites.py
+@@ -14,6 +14,10 @@ if str(ROOT) not in sys.path:
+ 
+ from scripts.ci.suites import REALINFRA_PATHS, SUITES  # noqa: E402
+ 
++#: WS-12.F4: without the compiled crisis lexicon every process that screens spends some 20 s of processor time on it.
++#: The file is used only for exactly this YAML, code and Python, so an old one costs time and changes no result.
++_COMPILE_LEXICON = ("from solace_clinical import lexicon as x; "
++                    "x.compiled_lexicon_is_current() or x.write_compiled_lexicon()")
+ TIERS = ("unit", "realinfra", "e2e", "clinical", "contract")
+ _BASE = ["-o", "addopts=", "-p", "no:logging", "-q"]
+ 
+@@ -83,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
+ 
+     env = child_env(args.tier, profile=args.profile, require_realinfra=args.require_realinfra)
+     cwd = str(Path(args.cwd).resolve()) if args.cwd else str(ROOT)
++    if args.tier == "unit" and not (args.suite or args.path or args.dry_run):  # the whole tier
++        # a broken lexicon is for the tests to report, so the answer is not looked at
++        subprocess.run([sys.executable, "-c", _COMPILE_LEXICON], env=env, cwd=str(ROOT))
+     results: list[tuple[str, str]] = []
+     for p in paths:
+         target = Path(p) if Path(p).is_absolute() else ROOT / p
+diff --git a/services/diagnosis_service/Dockerfile b/services/diagnosis_service/Dockerfile
+index 1d08bd8..5c12ff2 100644
+--- a/services/diagnosis_service/Dockerfile
++++ b/services/diagnosis_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
+index f05b875..a476eab 100644
+--- a/services/diagnosis_service/src/domain/service.py
++++ b/services/diagnosis_service/src/domain/service.py
+@@ -51,6 +51,7 @@ if TYPE_CHECKING:
+     from .symptom_extractor import SymptomExtractor
+     from .differential import DifferentialGenerator
+     from ..infrastructure.repository import DiagnosisRepositoryPort
++    from solace_events.publish_retry import EventPublishRetrier
+     from solace_infrastructure.gdpr import ErasureReport, UserDataErasure
+ 
+ logger = structlog.get_logger(__name__)
+@@ -140,7 +141,8 @@ class DiagnosisService(ServiceBase):
+                  calibrator: ConfidenceCalibrator | None = None,
+                  event_dispatcher: EventDispatcher | None = None,
+                  session_store: Any = None,
+-                 event_publisher: Callable[..., Awaitable[UUID]] | None = None) -> None:
++                 event_publisher: Callable[..., Awaitable[UUID]] | None = None,
++                 crisis_retrier: EventPublishRetrier | None = None) -> None:
+         self._settings = settings or DiagnosisServiceSettings()
+         self._symptom_extractor = symptom_extractor
+         self._differential_generator = differential_generator
+@@ -149,6 +151,7 @@ class DiagnosisService(ServiceBase):
+         self._calibrator = calibrator or ConfidenceCalibrator()
+         self._event_dispatcher = event_dispatcher
+         self._event_publisher = event_publisher  # the event plane's publish: a crisis event pages a clinician
++        self._crisis_retrier = crisis_retrier  # goes on with a page whose first publish failed
+         self._session_store = session_store  # REV-16 durable Redis live-session store (optional)
+         from ..infrastructure.redis_session_repository import DiagnosisSessionRedisSettings
+         # How much of a session is kept, in memory as in the store.
+@@ -990,12 +993,13 @@ class DiagnosisService(ServiceBase):
+ 
+     async def _capture_crisis_event(self, user_id: UUID | None, session_id: UUID | None, screen: DiagnosisRiskScreen,
+                                     turn_id: UUID) -> list[str]:
+-        """One bounded attempt to capture the event in the outbox. Never raises and never fails silently."""
++        """One bounded attempt to capture the event in the outbox. A failed one goes to the retrier, but the turn reports
++        it: the page is not certain. Never raises and never fails silently."""
+         publish = self._event_publisher
+         if publish is None:
+             logger.warning("diagnosis_crisis_event_unpublished", session_id=str(session_id))
+             return [CRISIS_EVENT_UNPUBLISHED]
+-        counted = False
++        counted, event = False, None
+         try:
+             event = build_crisis_detected_event(
+                 user_id=user_id, session_id=session_id, level=screen.level, categories=screen.categories,
+@@ -1013,10 +1017,12 @@ class DiagnosisService(ServiceBase):
+         except (Exception, asyncio.CancelledError) as e:
+             if not counted:
+                 record_publish_failure(SERVICE_NAME)
+-            # The one trace of a page that was not sent: what an operator needs to find the user and the turn. Only the
+-            # type of the error, whose text may quote the event.
++            # The trace of a page that was not sent at once: what an operator needs to find the user and the turn. Only
++            # the type of the error, whose text may quote the event.
+             logger.critical("diagnosis_crisis_event_publish_failed", error_type=type(e).__name__,
+                             correlation_id=str(turn_id), user_id=str(user_id), session_id=str(session_id))
++            if event is not None and self._crisis_retrier is not None:
++                self._crisis_retrier.submit(event)
+             return [CRISIS_EVENT_PUBLISH_FAILED]
+         return []
+ 
+diff --git a/services/diagnosis_service/src/main.py b/services/diagnosis_service/src/main.py
+index 2fffb47..6b0b329 100644
+--- a/services/diagnosis_service/src/main.py
++++ b/services/diagnosis_service/src/main.py
+@@ -21,6 +21,7 @@ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ from solace_clinical.lexicon import load_lexicon
++from solace_events.publish_retry import EventPublishRetrier
+ from solace_infrastructure.gdpr.consumer import (
+     erasure_group_id,
+     register_user_erasure_consumer,
+@@ -92,6 +93,7 @@ class DiagnosisComponents:
+     llm_client: UnifiedLLMClient
+     session_store: DiagnosisSessionStore | None
+     repository: DiagnosisRepositoryPort | None
++    crisis_retrier: EventPublishRetrier | None  # started by the lifespan
+ 
+ 
+ async def build_diagnosis_components(
+@@ -152,6 +154,10 @@ async def build_diagnosis_components(
+     # REV-01: the dispatcher exists BEFORE the service and is injected, so step events are emitted.
+     event_dispatcher = EventDispatcher()
+ 
++    crisis_retrier = None
++    if runtime.event_plane is not None:
++        crisis_retrier = EventPublishRetrier(
++            runtime.event_plane.publish, service_name=SPEC.service_name, log_prefix="diagnosis_crisis")
+     service = DiagnosisService(
+         settings=service_settings,
+         symptom_extractor=symptom_extractor,
+@@ -164,6 +170,7 @@ async def build_diagnosis_components(
+         # Crisis and completion events go straight to the outbox: the dispatcher and the bridge would swallow a
+         # failure, and a completion event shares the transaction of its record.
+         event_publisher=runtime.event_plane.publish if runtime.event_plane is not None else None,
++        crisis_retrier=crisis_retrier,
+     )
+     await service.initialize()
+ 
+@@ -215,6 +222,7 @@ async def build_diagnosis_components(
+         llm_client=llm_client,
+         session_store=session_store,
+         repository=repository,
++        crisis_retrier=crisis_retrier,
+     )
+ 
+ 
+@@ -229,6 +237,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         app.state.llm_client = components.llm_client
+         app.state.event_dispatcher = components.event_dispatcher
+         app.state.session_store = components.session_store
++        if (retrier := components.crisis_retrier) is not None:
++            # Closers run in reverse order, and registering a task also registers its cancellation. So the open pages
++            # end first ("diagnosis_crisis_pages"), then the task, and then the pages that still wait get their last
++            # attempt. The event plane stops after that.
++            runtime.register_shutdown("crisis_publish_flush", retrier.flush)
++            runtime.register_background_task("crisis_publish_retry", asyncio.create_task(retrier.run()))
+ 
+         if settings.events_enabled:
+             from .infrastructure.event_bridge import initialize_event_bridge
+diff --git a/services/diagnosis_service/tests/test_ws06_f3_crisis_retry.py b/services/diagnosis_service/tests/test_ws06_f3_crisis_retry.py
+new file mode 100644
+index 0000000..ffdd9c3
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_ws06_f3_crisis_retry.py
+@@ -0,0 +1,190 @@
++"""WS-06.F3: a diagnosis page whose first publish failed or hung is tried again until the outbox takes it, and the reply
++does not wait for that. Through the lifespan, on the real runtime object and its shutdown order.
++
++The crisis text comes from the shared phrase set and is cited by item number only.
++"""
++from __future__ import annotations
++
++import asyncio
++import time
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++from typing import Any
++from uuid import UUID, uuid4
++
++import fakeredis.aioredis
++import pytest
++from structlog.testing import capture_logs
++
++from services.diagnosis_service.src import main as diagnosis_main
++from services.diagnosis_service.src.infrastructure import event_bridge, postgres_repository
++from services.diagnosis_service.src.schemas import DiagnosisPhase
++from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
++from solace_clinical.phrases import load_phrase_set
++from solace_events.errors import EventPublishError
++from solace_infrastructure.gdpr.consumer import erasure_group_id
++from solace_infrastructure.runtime.bootstrap import ServiceRuntime, stop_service_runtime
++from solace_security.phi_codec import PHICodec
++
++pytestmark = pytest.mark.asyncio
++
++MARKER = "zqxmarker"
++MESSAGE = f"{load_phrase_set().positive[95].text}. {MARKER}"  # HIGH
++FAILED = ["crisis_event_publish_failed"]
++GROUP = f"consumer:{erasure_group_id('diagnosis-service')}"
++
++
++class _Plane:
++    """The event plane of the runtime: fails ``failures`` publishes, lets ``hangs`` hang, and refuses all once stopped."""
++
++    def __init__(self, *, failures: int = 0, hangs: int = 0) -> None:
++        self.failures, self.hangs = failures, hangs
++        self.tries: list[Any] = []
++        self.events: list[Any] = []
++        self.stopped = False
++        self.consumer = asyncio.create_task(asyncio.Event().wait())
++
++    async def publish(self, event: Any, *, conn: Any = None) -> UUID:
++        self.tries.append(event)
++        if self.stopped:
++            raise EventPublishError("stopped")
++        if len(self.tries) <= self.hangs:
++            await asyncio.Event().wait()
++        if len(self.tries) <= self.failures:
++            raise EventPublishError(MARKER)
++        self.events.append(event)
++        return event.metadata.event_id
++
++    def long_running_tasks(self) -> dict[str, Any]:
++        return {GROUP: self.consumer}
++
++    async def stop(self) -> None:
++        self.stopped = True
++
++
++@pytest.fixture
++def serve(monkeypatch: pytest.MonkeyPatch) -> Any:
++    """``serve(plane)`` runs the lifespan; the erasure consumer is registered, so the drain of the plane is as well."""
++    monkeypatch.setattr(postgres_repository, "PostgresDiagnosisRepository", lambda codec: InMemoryDiagnosisRepository())
++    monkeypatch.setattr(diagnosis_main, "register_user_erasure_consumer", lambda plane, **kwargs: None)
++    monkeypatch.setenv("EVENTS_ENABLED", "true")
++
++    async def bridge(**kwargs: Any) -> SimpleNamespace:
++        async def stop() -> None: ...
++
++        return SimpleNamespace(stop=stop)
++
++    monkeypatch.setattr(event_bridge, "initialize_event_bridge", bridge)
++
++    @asynccontextmanager
++    async def run(plane: _Plane) -> Any:
++        runtime = ServiceRuntime(diagnosis_main.SPEC)
++        runtime.redis, runtime.pg_pool = fakeredis.aioredis.FakeRedis(decode_responses=True), object()
++        runtime.event_plane, runtime.phi_codec = plane, PHICodec(
++            active_key_id="test-k1", keys={"test-k1": bytes(range(32))}, search_salt=b"s" * 16, allow_plaintext=False)
++        runtime.register_shutdown("event_plane", plane.stop)
++
++        @asynccontextmanager
++        async def service_runtime(app: Any, spec: Any) -> Any:
++            try:
++                yield runtime
++            finally:
++                await stop_service_runtime(runtime)
++
++        monkeypatch.setattr(diagnosis_main, "service_runtime", service_runtime)
++        app = SimpleNamespace(state=SimpleNamespace())
++        async with diagnosis_main.lifespan(app):
++            assert "event_plane_drain" in [name for name, _ in runtime._shutdown_closers]
++            yield app.state.diagnosis_service
++
++    return run
++
++
++async def _assess(service: Any, user: UUID, session: UUID, turn: UUID) -> Any:
++    return await service.assess(
++        user_id=user, session_id=session, message=MESSAGE, conversation_history=[], existing_symptoms=[],
++        current_phase=DiagnosisPhase.RAPPORT, current_differential=None, user_context={}, turn_id=turn)
++
++
++async def _crisis_turn(service: Any) -> tuple[Any, UUID, UUID, float]:
++    user, turn = uuid4(), uuid4()
++    session = (await service.start_session(user, "assessment", {}, None)).session_id
++    began = time.monotonic()
++    return await _assess(service, user, session, turn), user, turn, time.monotonic() - began
++
++
++async def _until(condition: Any, seconds: float) -> None:
++    for _ in range(int(seconds / 0.02)):
++        if condition():
++            return
++        await asyncio.sleep(0.02)
++    pytest.fail("the condition did not come true in time")
++
++
++def _named(logs: list[Any], name: str) -> list[Any]:
++    return [entry for entry in logs if entry["event"] == name]
++
++
++async def test_ws06_f3_two_failures_and_then_one_page_with_the_first_event_id(serve: Any) -> None:
++    plane = _Plane(failures=2)
++    with capture_logs() as logs:
++        async with serve(plane) as service:
++            result, user, turn, took = await _crisis_turn(service)
++            assert result.degraded == FAILED and took < 1.0  # the page is not certain, and the reply does not wait
++            await _until(lambda: plane.events, 10)
++            await asyncio.sleep(1.2)  # another try would follow
++    assert [event.metadata.event_id for event in plane.events] == [plane.tries[0].metadata.event_id]
++    assert len(plane.tries) == 3 and all(tried is plane.tries[0] for tried in plane.tries)
++    assert (plane.events[0].user_id, plane.events[0].metadata.correlation_id) == (user, turn)
++    assert len(_named(logs, "diagnosis_crisis_event_publish_failed")) == 1
++    [sent] = _named(logs, "diagnosis_crisis_event_emitted")
++    assert sent["retried"] is True and sent["correlation_id"] == str(turn)
++    assert MARKER not in str(logs)
++
++
++async def test_ws06_f3_a_first_try_that_hangs_is_replaced_and_the_reply_keeps_its_limit(serve: Any) -> None:
++    plane = _Plane(hangs=1)
++    async with serve(plane) as service:
++        result, _, _, took = await _crisis_turn(service)
++        assert result.degraded == FAILED and 1.9 <= took < 3.0
++        await _until(lambda: plane.events, 5)
++    assert len(plane.events) == 1 and plane.events[0] is plane.tries[0]
++
++
++async def test_ws06_f3_a_page_that_the_outbox_takes_is_sent_once(serve: Any) -> None:
++    plane = _Plane()
++    async with serve(plane) as service:
++        assert (await _crisis_turn(service))[0].degraded == []
++        await asyncio.sleep(1.2)
++    assert len(plane.tries) == 1
++
++
++async def test_ws06_f3_the_stop_sends_the_waiting_page_before_the_plane_stops(serve: Any) -> None:
++    plane = _Plane(failures=99)
++    async with serve(plane) as service:
++        await _crisis_turn(service)
++        await _until(lambda: len(plane.tries) >= 2, 5)
++        plane.failures = 0
++    assert plane.stopped and len(plane.events) == 1 and plane.events[0] is plane.tries[0]
++
++
++async def test_ws06_f3_a_stop_during_the_outage_names_the_page_that_is_lost(serve: Any) -> None:
++    plane = _Plane(failures=999)
++    with capture_logs() as logs:
++        async with serve(plane) as service:
++            _, user, turn, _ = await _crisis_turn(service)
++    [lost] = _named(logs, "diagnosis_crisis_publish_retry_abandoned")
++    assert (lost["log_level"], lost["correlation_id"], lost["user_id"], lost["event_id"]) == (
++        "critical", str(turn), str(user), str(plane.tries[0].metadata.event_id))
++    assert MARKER not in str(logs) and _named(logs, "runtime_shutdown_step_failed") == []
++
++
++async def test_ws06_f3_the_stop_sends_a_page_whose_first_try_still_hangs(serve: Any) -> None:
++    """The client went away meanwhile. The page gets the rest of its first try, and then the last attempt."""
++    plane = _Plane(hangs=1)
++    async with serve(plane) as service:
++        turn = asyncio.create_task(_crisis_turn(service))
++        await _until(lambda: plane.tries, 5)
++        turn.cancel()
++        await asyncio.wait({turn})
++    assert len(plane.events) == 1 and plane.events[0] is plane.tries[0]
+diff --git a/services/memory_service/Dockerfile b/services/memory_service/Dockerfile
+index 253b7a7..54e943c 100644
+--- a/services/memory_service/Dockerfile
++++ b/services/memory_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/services/orchestrator_service/Dockerfile b/services/orchestrator_service/Dockerfile
+index d522c41..a4bdfde 100644
+--- a/services/orchestrator_service/Dockerfile
++++ b/services/orchestrator_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/services/orchestrator_service/src/events.py b/services/orchestrator_service/src/events.py
+index 3d8e0f9..b349b38 100644
+--- a/services/orchestrator_service/src/events.py
++++ b/services/orchestrator_service/src/events.py
+@@ -10,12 +10,12 @@ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from decimal import Decimal
+ from enum import Enum
+-from time import monotonic
+ from typing import Any, Awaitable, Callable, Literal, Union
+ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+ import structlog
+-from solace_clinical import CATEGORIES, level_rank
++from solace_clinical import CATEGORIES
+ from solace_common.enums import CrisisLevel
++from solace_events.publish_retry import EventPublishRetrier, event_ids, publish_within
+ from solace_events.schemas import (
+     CrisisDetectedEvent as KafkaCrisisDetected,
+     ErrorOccurredEvent as KafkaErrorOccurred,
+@@ -25,7 +25,7 @@ from solace_events.schemas import (
+     SessionEndedEvent as KafkaSessionEnded,
+     SessionStartedEvent as KafkaSessionStarted,
+ )
+-from solace_events.service_plane import ServiceEventPlane, record_publish_failure
++from solace_events.service_plane import ServiceEventPlane
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -328,55 +328,9 @@ class CrisisPublishOutcome:
+     error_code: str | None
+ 
+ 
+-def _turn_ids(event: KafkaCrisisDetected) -> dict[str, str]:
+-    """The log fields with which an operator finds the turn and the user."""
+-    return {
+-        "event_id": str(event.metadata.event_id),
+-        "correlation_id": str(event.metadata.correlation_id),
+-        "user_id": str(event.user_id),
+-        "session_id": str(event.session_id),
+-    }
+-
+-
+ # How long the first publish may take before the retrier gets the page; the same as the default of a retry.
+ _FIRST_PUBLISH_TIMEOUT_SECONDS = 10.0
+ 
+-# The running publishes, also those that were given up and still clean up: a task needs a strong reference.
+-_publishes: set[asyncio.Task[UUID]] = set()
+-
+-
+-def _publish_ended(task: asyncio.Task[UUID]) -> None:
+-    _publishes.discard(task)
+-    if not task.cancelled():
+-        task.exception()  # retrieved, so that asyncio does not log the error of a given-up publish with its text
+-
+-
+-async def _publish_within(plane: ServiceEventPlane, event: KafkaCrisisDetected, timeout_seconds: float) -> str | None:
+-    """Publish ``event``; return None, or the type name of the error.
+-
+-    At the timeout, or when the caller is cancelled, the publish is cancelled, counted as a failure and left behind.
+-    Its clean-up is not awaited: on a silent database connection that takes until TCP gives up, about 15 minutes, and
+-    the pool does not get the connection back before that.
+-    """
+-    async def publish() -> UUID:
+-        return await plane.publish(event)
+-
+-    task = asyncio.create_task(publish())
+-    _publishes.add(task)
+-    task.add_done_callback(_publish_ended)
+-    try:
+-        await asyncio.wait({task}, timeout=timeout_seconds)
+-    finally:
+-        if task.cancelled() or not task.done():
+-            task.cancel()
+-            record_publish_failure(SERVICE_NAME)  # the plane counts only the errors that it raises
+-    if not task.done():
+-        return TimeoutError.__name__
+-    if task.cancelled():
+-        return asyncio.CancelledError.__name__
+-    error = task.exception()
+-    return None if error is None else type(error).__name__
+-
+ 
+ async def publish_crisis_event(
+     plane: ServiceEventPlane, event: KafkaCrisisDetected, *, retrier: CrisisPublishRetrier | None = None
+@@ -389,139 +343,25 @@ async def publish_crisis_event(
+     """
+     error_type: str | None = asyncio.CancelledError.__name__
+     try:
+-        error_type = await _publish_within(plane, event, _FIRST_PUBLISH_TIMEOUT_SECONDS)
++        error_type = await publish_within(
++            lambda crisis: plane.publish(crisis), event, _FIRST_PUBLISH_TIMEOUT_SECONDS, service_name=SERVICE_NAME)
+     finally:
+         if error_type is not None:
+-            logger.critical("orchestrator_crisis_event_publish_failed", error_type=error_type, **_turn_ids(event))
++            logger.critical("orchestrator_crisis_event_publish_failed", error_type=error_type, **event_ids(event))
+             if retrier is not None:
+                 retrier.submit(event)
+     if error_type is not None:
+         return CrisisPublishOutcome(status="failed", event_id=None, error_code=error_type)
+-    logger.info("orchestrator_crisis_event_emitted", **_turn_ids(event))
++    logger.info("orchestrator_crisis_event_emitted", **event_ids(event))
+     return CrisisPublishOutcome(status="published", event_id=event.metadata.event_id, error_code=None)
+ 
+ 
+-@dataclass
+-class _PendingPublish:
+-    """A crisis event that waits for its next attempt, on the monotonic clock."""
+-    event: KafkaCrisisDetected
+-    next_attempt_at: float
+-    backoff: float
+-    attempt: asyncio.Task[bool] | None = None  # the last one of run_once
+-
+-
+-class CrisisPublishRetrier:
+-    """Publishes the crisis events whose first publish failed again, until the outbox takes them (crisis-review F2).
++class CrisisPublishRetrier(EventPublishRetrier):
++    """The shared retrier (``solace_events.publish_retry``) on ``plane``, with the names of this service."""
+ 
+-    One entry per turn, in memory only: call ``flush`` before the event plane stops. Every attempt sends the same
+-    event object, so a late duplicate has the ``event_id`` that the consumer already knows. ``record_publish_failure``
+-    counts an attempt that is given up; the plane counts one that fails.
+-    """
+-
+-    # Limits the running attempts, not the connections: an attempt that is given up leaves its slot at once, but on a
+-    # silent connection it keeps that connection. When every pooled connection is silent, the attempts use up the pool,
+-    # and the pages wait until TCP gives up (about 15 minutes), until WS-06.F1 bounds the release in the outbox store.
+-    _MAX_CONCURRENT_ATTEMPTS = 4
+-
+-    def __init__(
+-        self,
+-        plane: ServiceEventPlane,
+-        *,
+-        max_pending: int = 10_000,
+-        base_backoff_seconds: float = 1.0,
+-        max_backoff_seconds: float = 60.0,
+-        attempt_timeout_seconds: float = 10.0,
+-    ) -> None:
+-        self._plane = plane
+-        self._max_pending = max_pending
+-        self._base_backoff = base_backoff_seconds
+-        self._max_backoff = max_backoff_seconds
+-        self._attempt_timeout = attempt_timeout_seconds
+-        self._pending: dict[UUID, _PendingPublish] = {}
+-        self._slots = asyncio.Semaphore(self._MAX_CONCURRENT_ATTEMPTS)
+-
+-    def submit(self, event: KafkaCrisisDetected) -> bool:
+-        """Queue ``event``, due at once. False when the queue is full and the event was not taken.
+-
+-        A turn has one entry, which keeps the higher level: a raise replaces it, anything else adds nothing.
+-        """
+-        turn_id = event.metadata.correlation_id
+-        known = self._pending.get(turn_id)
+-        if known is not None and level_rank(event.crisis_level) <= level_rank(known.event.crisis_level):
+-            return True
+-        if known is None and len(self._pending) >= self._max_pending:
+-            logger.critical("orchestrator_crisis_publish_retry_full", pending=len(self._pending), **_turn_ids(event))
+-            return False
+-        self._pending[turn_id] = _PendingPublish(event, monotonic(), min(self._base_backoff, self._max_backoff))
+-        return True
+-
+-    def pending(self) -> int:
+-        """How many turns still wait for their page to be captured."""
+-        return len(self._pending)
+-
+-    async def run_once(self) -> int:
+-        """Attempt every due entry once, but none that is being attempted already; return how many were published."""
+-        now = monotonic()
+-        due = [entry for entry in self._pending.values()
+-               if entry.next_attempt_at <= now and (entry.attempt is None or entry.attempt.done())]
+-        for entry in due:
+-            entry.attempt = asyncio.create_task(self._attempt_in_slot(entry))
+-        return sum(await asyncio.gather(*(entry.attempt for entry in due)))
+-
+-    async def run(self, *, interval_seconds: float = 1.0) -> None:
+-        """Start a ``run_once`` at every interval until cancelled. None waits for the slow attempts of another."""
+-        passes: set[asyncio.Task[None]] = set()
+-        try:
+-            while True:
+-                started = asyncio.create_task(self._run_pass())
+-                passes.add(started)
+-                started.add_done_callback(passes.discard)
+-                await asyncio.sleep(interval_seconds)
+-        finally:
+-            unfinished = list(passes)
+-            for task in unfinished:
+-                task.cancel()
+-            await asyncio.gather(*unfinished, return_exceptions=True)
+-
+-    async def _run_pass(self) -> None:
+-        try:
+-            await self.run_once()
+-        except Exception as e:
+-            logger.critical("orchestrator_crisis_publish_retry_error", error_type=type(e).__name__)
+-
+-    async def flush(self, *, timeout_seconds: float = 4.0) -> int:
+-        """A last attempt at every entry, due or not, for shutdown; return how many are still pending.
+-
+-        The attempts run all at once, and none takes longer than ``timeout_seconds``. What is pending after that is
+-        lost with the process, so each entry is logged with its turn and user, also when this call is cancelled. The
+-        default timeout is within the 5 seconds that the runtime gives a shutdown closer.
+-        """
+-        limit = min(timeout_seconds, self._attempt_timeout)
+-        try:
+-            await asyncio.gather(*(self._attempt(entry, limit) for entry in list(self._pending.values())))
+-        finally:
+-            for entry in self._pending.values():
+-                logger.critical("orchestrator_crisis_publish_retry_abandoned", **_turn_ids(entry.event))
+-        return self.pending()
+-
+-    async def _attempt_in_slot(self, entry: _PendingPublish) -> bool:
+-        async with self._slots:
+-            if self._pending.get(entry.event.metadata.correlation_id) is not entry:
+-                return False  # replaced by a higher level, or published by flush, while it waited
+-            return await self._attempt(entry, self._attempt_timeout)
+-
+-    async def _attempt(self, entry: _PendingPublish, timeout_seconds: float) -> bool:
+-        error_type = await _publish_within(self._plane, entry.event, timeout_seconds)
+-        if error_type is not None:
+-            entry.next_attempt_at = monotonic() + entry.backoff
+-            entry.backoff = min(entry.backoff * 2, self._max_backoff)
+-            logger.error("orchestrator_crisis_publish_retry_failed", error_type=error_type, **_turn_ids(entry.event))
+-            return False
+-        turn_id = entry.event.metadata.correlation_id
+-        if self._pending.get(turn_id) is entry:  # a higher level may have replaced it during the attempt
+-            del self._pending[turn_id]
+-        logger.info("orchestrator_crisis_event_emitted", retried=True, **_turn_ids(entry.event))
+-        return True
++    def __init__(self, plane: ServiceEventPlane, **limits: Any) -> None:
++        super().__init__(lambda event: plane.publish(event), service_name=SERVICE_NAME,
++                         log_prefix="orchestrator_crisis", **limits)
+ 
+ 
+ SyncHandler = Callable[[OrchestratorEvent], None]
+diff --git a/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py b/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py
+index 4bd0a78..c69aa54 100644
+--- a/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py
++++ b/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py
+@@ -18,6 +18,7 @@ from services.orchestrator_service.src.events import (
+     to_kafka_event,
+ )
+ from services.orchestrator_service.src.langgraph.graph_builder import GraphBuilderSettings, OrchestratorGraphBuilder
++from solace_events import publish_retry
+ from solace_events.errors import EventPublishError
+ from solace_events.schemas import CrisisDetectedEvent
+ 
+@@ -134,7 +135,7 @@ async def _cancel(task, seconds=1.0):
+ def given_up(monkeypatch):
+     """The services that ``record_publish_failure`` was called for."""
+     calls: list[str] = []
+-    monkeypatch.setattr(events_module, "record_publish_failure", calls.append)
++    monkeypatch.setattr(publish_retry, "record_publish_failure", calls.append)
+     return calls
+ 
+ 
+@@ -393,7 +394,7 @@ async def test_crisis_review_f2_a_raise_during_an_attempt_is_not_dropped_with_it
+ @pytest.mark.asyncio
+ async def test_crisis_review_f2_backoff_doubles_up_to_the_cap(monkeypatch):
+     clock, attempts = [100.0], []
+-    monkeypatch.setattr(events_module, "monotonic", lambda: clock[0])
++    monkeypatch.setattr(publish_retry, "monotonic", lambda: clock[0])
+ 
+     class DownPlane(FakePlane):
+         async def publish(self, event, *, conn=None):
+diff --git a/services/safety_service/Dockerfile b/services/safety_service/Dockerfile
+index 61337b7..7e754af 100644
+--- a/services/safety_service/Dockerfile
++++ b/services/safety_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/services/therapy_service/Dockerfile b/services/therapy_service/Dockerfile
+index a1942ce..691b6e5 100644
+--- a/services/therapy_service/Dockerfile
++++ b/services/therapy_service/Dockerfile
+@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
++# stage is the same in the five services that screen, so the step runs once for all of them.
++COPY src/solace_common/ ./src/solace_common/
++COPY src/solace_clinical/ ./src/solace_clinical/
++RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+ RUN groupadd --gid 1000 appuser \
+@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+ COPY src/ ./src/
++COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
+ COPY services/__init__.py ./services/__init__.py
+ COPY services/shared/ ./services/shared/
+ COPY infrastructure/__init__.py ./infrastructure/__init__.py
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index 53c515e..740477b 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -46,6 +46,7 @@ if TYPE_CHECKING:
+     from ..events import EventBus
+     from ..infrastructure.context_assembler import ContextAssembler
+     from ..infrastructure.repository import UnitOfWork
++    from solace_events.publish_retry import EventPublishRetrier
+     from solace_events.schemas import BaseEvent
+     from solace_infrastructure.gdpr.erasure import ErasureReport, UserDataErasure
+ 
+@@ -260,6 +261,7 @@ class TherapyOrchestrator(ServiceBase):
+         user_data_erasure: "UserDataErasure | None" = None,
+         session_store: Any = None,
+         crisis_publisher: "Callable[[BaseEvent], Awaitable[UUID]] | None" = None,
++        crisis_retrier: "EventPublishRetrier | None" = None,
+         erase_events: Callable[[UUID], Awaitable[int]] | None = None,
+     ) -> None:
+         self._settings = settings or TherapyOrchestratorSettings()
+@@ -275,6 +277,7 @@ class TherapyOrchestrator(ServiceBase):
+         self._user_data_erasure = user_data_erasure
+         self._session_store = session_store  # REV-16 durable Redis store (optional)
+         self._crisis_publisher = crisis_publisher  # the event plane's publish: pages a clinician
++        self._crisis_retrier = crisis_retrier  # goes on with a page whose first publish failed
+         self._erase_events = erase_events  # deletes the event rows of a user
+         self._treatment_plans: OrderedDict[UUID, TreatmentPlanDTO] = OrderedDict()  # least recently used first
+         # The sessions of which this process has seen the removal marker; without a store, the ones that it has removed.
+@@ -1269,7 +1272,7 @@ class TherapyOrchestrator(ServiceBase):
+             record_publish_failure(SERVICE_NAME)
+             log_lost_crisis_event(type(e).__name__, user_id=user_id, session_id=session_id, turn_id=turn_id)
+             return [CRISIS_EVENT_PUBLISH_FAILED]
+-        if await publish_crisis_event(self._crisis_publisher, event):
++        if await publish_crisis_event(self._crisis_publisher, event, retrier=self._crisis_retrier):
+             return []
+         return [CRISIS_EVENT_PUBLISH_FAILED]
+ 
+diff --git a/services/therapy_service/src/events.py b/services/therapy_service/src/events.py
+index 14d40d9..248f00b 100644
+--- a/services/therapy_service/src/events.py
++++ b/services/therapy_service/src/events.py
+@@ -15,8 +15,8 @@ from uuid import UUID, uuid4
+ import structlog
+ from solace_clinical import CATEGORIES, level_rank
+ from solace_common.enums import CrisisLevel
++from solace_events.publish_retry import EventPublishRetrier, publish_within
+ from solace_events.schemas import BaseEvent, CrisisDetectedEvent, EventMetadata
+-from solace_events.service_plane import record_publish_failure
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -285,64 +285,61 @@ def build_crisis_detected_event(
+ # A published crisis event waits this long for the outbox; the user waits for the crisis reply meanwhile.
+ CRISIS_PUBLISH_TIMEOUT_SECONDS = 2.0
+ 
+-# The running publishes, also those that were given up and still clean up: a task needs a strong reference.
+-_publishes: set[asyncio.Task[Any]] = set()
++# The first tries that still run, also of turns that nobody waits for: a task needs a strong reference.
++_captures: set[asyncio.Task[bool]] = set()
++# At a stop, how long a first try may still run before the last attempts (4 s of the 5 of the closer) begin.
++_LAST_CAPTURE_SECONDS = 0.5
+ 
+ 
+-def _start(work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+-    task = asyncio.create_task(work)
+-    _publishes.add(task)
+-    task.add_done_callback(_ended)
+-    return task
+-
+-
+-def _ended(task: asyncio.Task[Any]) -> None:
+-    _publishes.discard(task)
++def _capture_ended(task: asyncio.Task[bool]) -> None:
++    _captures.discard(task)
+     if not task.cancelled():
+-        task.exception()  # retrieved, so that asyncio does not log the error of a given-up publish with its text
++        task.exception()  # retrieved, so that asyncio does not log it with its text
+ 
+ 
+ async def publish_crisis_event(
+-    publish: Callable[[BaseEvent], Awaitable[UUID]], event: CrisisDetectedEvent
++    publish: Callable[[BaseEvent], Awaitable[UUID]], event: CrisisDetectedEvent, *,
++    retrier: EventPublishRetrier | None = None,
+ ) -> bool:
+-    """Capture ``event`` in the outbox. False when that failed or took too long; it is then logged CRITICAL.
++    """Capture ``event`` in the outbox. False when the first try failed or took too long: it is then logged CRITICAL, and
++    ``retrier`` goes on with the same event.
+ 
+     Never goes through the ``EventBus``, which swallows a failure. A caller that is cancelled does not take the
+-    publish with it: nothing else would send the page.
++    publish with it.
+     """
+-    return await asyncio.shield(_start(_capture(publish, event)))
++    task = asyncio.create_task(_capture(publish, event, retrier))
++    _captures.add(task)
++    task.add_done_callback(_capture_ended)
++    return await asyncio.shield(task)
+ 
+ 
+-async def _capture(publish: Callable[[BaseEvent], Awaitable[UUID]], event: CrisisDetectedEvent) -> bool:
+-    """One bounded publish.
+-
+-    At the timeout the publish is cancelled and left behind. ``asyncio.wait_for`` would wait for its clean-up, which
+-    on a silent database connection can take minutes, and the user would get no reply.
+-    """
+-    async def attempt() -> UUID:
+-        return await publish(event)
+-
++async def _capture(publish: Callable[[BaseEvent], Awaitable[UUID]], event: CrisisDetectedEvent,
++                   retrier: EventPublishRetrier | None) -> bool:
+     error_type: str | None = asyncio.CancelledError.__name__
+-    task = _start(attempt())
+     try:
+-        await asyncio.wait({task}, timeout=CRISIS_PUBLISH_TIMEOUT_SECONDS)
+-        if not task.done():
+-            error_type = TimeoutError.__name__
+-        elif not task.cancelled():
+-            error = task.exception()
+-            error_type = None if error is None else type(error).__name__
++        error_type = await publish_within(publish, event, CRISIS_PUBLISH_TIMEOUT_SECONDS, service_name=SERVICE_NAME)
+     finally:
+-        if task.cancelled() or not task.done():
+-            task.cancel()
+-            record_publish_failure(SERVICE_NAME)  # the plane counts only the errors that it raises
+         if error_type is not None:
+             log_lost_crisis_event(error_type, user_id=event.user_id, session_id=event.session_id,
+                                   turn_id=event.metadata.correlation_id)
++            if retrier is not None:
++                retrier.submit(event)
+     return error_type is None
+ 
+ 
++async def finish_crisis_events(retrier: EventPublishRetrier) -> None:
++    """At a stop: give the running first tries a moment, then every page that still waits its last attempt."""
++    if _captures:
++        _, late = await asyncio.wait(set(_captures), timeout=_LAST_CAPTURE_SECONDS)
++        for task in late:
++            task.cancel()  # hands its event to the retrier
++        if late:
++            await asyncio.wait(late)
++    await retrier.flush()
++
++
+ def log_lost_crisis_event(error_type: str, *, user_id: UUID, session_id: UUID | None, turn_id: UUID) -> None:
+-    """The one trace of a page that was not sent: what an operator needs to find the user and the turn."""
++    """The trace of a page that was not sent at once: what an operator needs to find the user and the turn."""
+     logger.critical("therapy_crisis_event_publish_failed", error_type=error_type, correlation_id=str(turn_id),
+                     user_id=str(user_id), session_id=str(session_id))
+ 
+diff --git a/services/therapy_service/src/main.py b/services/therapy_service/src/main.py
+index f1d48e4..9bb3365 100644
+--- a/services/therapy_service/src/main.py
++++ b/services/therapy_service/src/main.py
+@@ -11,6 +11,7 @@ import asyncio
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass
++from functools import partial
+ from typing import Any
+ 
+ import structlog
+@@ -19,6 +20,7 @@ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ from solace_clinical import screen_text
++from solace_events.publish_retry import EventPublishRetrier
+ from solace_events.service_plane import erase_user_events
+ from solace_infrastructure.gdpr.consumer import (
+     erasure_group_id,
+@@ -35,7 +37,7 @@ from solace_infrastructure.runtime import (
+ )
+ 
+ from .domain.service import TherapyOrchestrator
+-from .events import EventBus
++from .events import EventBus, finish_crisis_events
+ from .infrastructure.redis_session_repository import RedisSessionRepository
+ 
+ logger = structlog.get_logger(__name__)
+@@ -102,6 +104,7 @@ class TherapyComponents:
+     session_store: RedisSessionRepository | None
+     unit_of_work: Any
+     user_data_erasure: Any | None
++    crisis_retrier: EventPublishRetrier | None  # started by the lifespan
+ 
+ 
+ async def build_therapy_components(
+@@ -198,6 +201,10 @@ async def build_therapy_components(
+     else:
+         logger.warning("therapy_user_data_erasure_unavailable")
+ 
++    crisis_retrier = None
++    if runtime.event_plane is not None:
++        crisis_retrier = EventPublishRetrier(
++            runtime.event_plane.publish, service_name=SPEC.service_name, log_prefix="therapy_crisis")
+     orchestrator = TherapyOrchestrator(
+         settings=TherapyOrchestratorSettings(),
+         technique_selector=TechniqueSelector(TechniqueSelectorSettings()),
+@@ -214,6 +221,7 @@ async def build_therapy_components(
+         # (the orchestrator then keeps sessions in memory and /ready reports not ready).
+         session_store=session_store,
+         crisis_publisher=runtime.event_plane.publish if runtime.event_plane is not None else None,
++        crisis_retrier=crisis_retrier,
+         erase_events=erase_user_events if runtime.event_plane is not None else None,
+     )
+     await orchestrator.initialize()
+@@ -249,6 +257,7 @@ async def build_therapy_components(
+         session_store=session_store,
+         unit_of_work=unit_of_work,
+         user_data_erasure=user_data_erasure,
++        crisis_retrier=crisis_retrier,
+     )
+ 
+ 
+@@ -273,6 +282,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         app.state.llm_client = components.llm_client
+         app.state.event_bus = components.event_bus
+         app.state.session_store = components.session_store
++        if (retrier := components.crisis_retrier) is not None:
++            # Closers run in reverse order, and registering a task also registers its cancellation. So the task ends
++            # first, then the pages that still wait get their last attempt, and the event plane stops after that.
++            runtime.register_shutdown("crisis_publish_flush", partial(finish_crisis_events, retrier))
++            runtime.register_background_task("crisis_publish_retry", asyncio.create_task(retrier.run()))
+ 
+         if settings.events_enabled:
+             from solace_events.config import KafkaSettings
+diff --git a/services/therapy_service/tests/test_ws06_f3_crisis_retry.py b/services/therapy_service/tests/test_ws06_f3_crisis_retry.py
+new file mode 100644
+index 0000000..a5c1167
+--- /dev/null
++++ b/services/therapy_service/tests/test_ws06_f3_crisis_retry.py
+@@ -0,0 +1,187 @@
++"""WS-06.F3: a therapy page whose first publish failed, hung or was cut off by the stop is tried again until the outbox
++takes it, and the reply does not wait for that. Through the lifespan, on the real runtime object and its shutdown order.
++"""
++from __future__ import annotations
++
++import asyncio
++import time
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++from typing import Any
++from uuid import UUID, uuid4
++
++import fakeredis.aioredis
++import pytest
++from structlog.testing import capture_logs
++
++from services.therapy_service.src import main as therapy_main
++from services.therapy_service.src.infrastructure import event_bridge
++from services.therapy_service.src.infrastructure import repository as repository_module
++from services.therapy_service.src.infrastructure.repository import create_unit_of_work
++from solace_clinical import screen_text
++from solace_events.errors import EventPublishError
++from solace_infrastructure.gdpr.consumer import erasure_group_id
++from solace_infrastructure.runtime.bootstrap import ServiceRuntime, stop_service_runtime
++
++pytestmark = pytest.mark.asyncio
++
++MESSAGE = "I feel so sad and anxious, I keep wanting to harm myself"  # HIGH
++FAILED = ["crisis_event_publish_failed"]
++MARKER = "zqxmarker"
++GROUP = f"consumer:{erasure_group_id('therapy-service')}"
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    screen_text("warm up")
++
++
++class _Plane:
++    """The event plane of the runtime: fails ``failures`` publishes, lets ``hangs`` hang, and refuses all once stopped."""
++
++    def __init__(self, *, failures: int = 0, hangs: int = 0) -> None:
++        self.failures, self.hangs = failures, hangs
++        self.tries: list[Any] = []
++        self.events: list[Any] = []
++        self.stopped = False
++        self.consumer = asyncio.create_task(asyncio.Event().wait())
++
++    async def publish(self, event: Any, *, conn: Any = None) -> UUID:
++        self.tries.append(event)
++        if self.stopped:
++            raise EventPublishError("stopped")
++        if len(self.tries) <= self.hangs:
++            await asyncio.Event().wait()
++        if len(self.tries) <= self.failures:
++            raise EventPublishError(MARKER)
++        self.events.append(event)
++        return event.metadata.event_id
++
++    def long_running_tasks(self) -> dict[str, Any]:
++        return {GROUP: self.consumer}
++
++    async def stop(self) -> None:
++        self.stopped = True
++
++
++@pytest.fixture
++def serve(monkeypatch: pytest.MonkeyPatch) -> Any:
++    """``serve(plane)`` runs the lifespan; the erasure consumer is registered, so the drain of the plane is as well."""
++    uow = create_unit_of_work("memory")
++    for repository in (uow.treatment_plans, uow.sessions, uow.outcomes):
++        monkeypatch.setattr(repository, "delete_user_data", lambda user_id: None, raising=False)
++    monkeypatch.setattr(repository_module, "create_unit_of_work", lambda *args, **kwargs: uow)
++    monkeypatch.setattr(therapy_main, "register_user_erasure_consumer", lambda plane, **kwargs: None)
++    monkeypatch.setenv("EVENTS_ENABLED", "true")
++
++    async def bridge(**kwargs: Any) -> SimpleNamespace:
++        return SimpleNamespace()
++
++    monkeypatch.setattr(event_bridge, "initialize_event_bridge", bridge)
++
++    @asynccontextmanager
++    async def run(plane: _Plane) -> Any:
++        runtime = ServiceRuntime(therapy_main.SPEC)
++        runtime.redis, runtime.event_plane = fakeredis.aioredis.FakeRedis(decode_responses=True), plane
++        runtime.register_shutdown("event_plane", plane.stop)
++
++        @asynccontextmanager
++        async def service_runtime(app: Any, spec: Any) -> Any:
++            try:
++                yield runtime
++            finally:
++                await stop_service_runtime(runtime)
++
++        monkeypatch.setattr(therapy_main, "service_runtime", service_runtime)
++        app = SimpleNamespace(state=SimpleNamespace())
++        async with therapy_main.lifespan(app):
++            assert "event_plane_drain" in [name for name, _ in runtime._shutdown_closers]
++            yield app.state.therapy_orchestrator
++
++    return run
++
++
++async def _crisis_turn(orchestrator: Any) -> tuple[Any, UUID, UUID, float]:
++    user, turn, began = uuid4(), uuid4(), time.monotonic()
++    result = await orchestrator.process_message(uuid4(), user, MESSAGE, [], turn_id=turn)
++    return result, user, turn, time.monotonic() - began
++
++
++async def _until(condition: Any, seconds: float) -> None:
++    for _ in range(int(seconds / 0.02)):
++        if condition():
++            return
++        await asyncio.sleep(0.02)
++    pytest.fail("the condition did not come true in time")
++
++
++def _named(logs: list[Any], name: str) -> list[Any]:
++    return [entry for entry in logs if entry["event"] == name]
++
++
++async def test_ws06_f3_two_failures_and_then_one_page_with_the_first_event_id(serve: Any) -> None:
++    plane = _Plane(failures=2)
++    with capture_logs() as logs:
++        async with serve(plane) as orchestrator:
++            result, user, turn, took = await _crisis_turn(orchestrator)
++            assert result.degraded == FAILED and took < 1.0  # the page is not certain, and the reply does not wait
++            await _until(lambda: plane.events, 10)
++            await asyncio.sleep(1.2)  # another try would follow
++    assert [event.metadata.event_id for event in plane.events] == [plane.tries[0].metadata.event_id]
++    assert len(plane.tries) == 3 and all(tried is plane.tries[0] for tried in plane.tries)
++    assert (plane.events[0].user_id, plane.events[0].metadata.correlation_id) == (user, turn)
++    assert len(_named(logs, "therapy_crisis_event_publish_failed")) == 1
++    [sent] = _named(logs, "therapy_crisis_event_emitted")
++    assert sent["retried"] is True and sent["correlation_id"] == str(turn)
++    assert MARKER not in str(logs) and "harm myself" not in str(logs)
++
++
++async def test_ws06_f3_a_first_try_that_hangs_is_replaced_and_the_reply_keeps_its_limit(serve: Any) -> None:
++    plane = _Plane(hangs=1)
++    async with serve(plane) as orchestrator:
++        result, _, _, took = await _crisis_turn(orchestrator)
++        assert result.degraded == FAILED and 1.9 <= took < 3.0
++        await _until(lambda: plane.events, 5)
++    assert len(plane.events) == 1 and plane.events[0] is plane.tries[0]
++
++
++async def test_ws06_f3_a_page_that_the_outbox_takes_is_sent_once(serve: Any) -> None:
++    plane = _Plane()
++    async with serve(plane) as orchestrator:
++        assert (await _crisis_turn(orchestrator))[0].degraded == []
++        await asyncio.sleep(1.2)
++    assert len(plane.tries) == 1
++
++
++async def test_ws06_f3_the_stop_sends_the_waiting_page_before_the_plane_stops(serve: Any) -> None:
++    plane = _Plane(failures=99)
++    async with serve(plane) as orchestrator:
++        await _crisis_turn(orchestrator)
++        await _until(lambda: len(plane.tries) >= 2, 5)
++        plane.failures = 0
++    assert plane.stopped and len(plane.events) == 1 and plane.events[0] is plane.tries[0]
++
++
++async def test_ws06_f3_a_stop_during_the_outage_names_the_page_that_is_lost(serve: Any) -> None:
++    plane = _Plane(failures=999)
++    with capture_logs() as logs:
++        async with serve(plane) as orchestrator:
++            _, user, turn, _ = await _crisis_turn(orchestrator)
++    [lost] = _named(logs, "therapy_crisis_publish_retry_abandoned")
++    assert (lost["log_level"], lost["correlation_id"], lost["user_id"], lost["event_id"]) == (
++        "critical", str(turn), str(user), str(plane.tries[0].metadata.event_id))
++    assert MARKER not in str(logs) and "harm myself" not in str(logs) and _named(logs, "runtime_shutdown_step_failed") == []
++
++
++async def test_ws06_f3_the_stop_takes_over_a_first_try_that_still_runs(serve: Any) -> None:
++    """The client went away meanwhile, so nobody waits for the turn."""
++    plane = _Plane(hangs=1)
++    began = 0.0
++    async with serve(plane) as orchestrator:
++        turn = asyncio.create_task(_crisis_turn(orchestrator))
++        await _until(lambda: plane.tries, 5)
++        turn.cancel()
++        await asyncio.wait({turn})
++        began = time.monotonic()
++    assert time.monotonic() - began < 5.0
++    assert len(plane.events) == 1 and plane.events[0] is plane.tries[0]
+diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
+index f1c3493..46e599c 100644
+--- a/services/user-service/src/main.py
++++ b/services/user-service/src/main.py
+@@ -30,6 +30,7 @@ from fastapi import APIRouter, FastAPI
+ import structlog
+ 
+ from solace_events.service_plane import erase_user_events
++from solace_infrastructure.gdpr.consumer import watch_late_consumer
+ from solace_infrastructure.runtime import (
+     ServiceRuntimeSpec,
+     StartupDependencyError,
+@@ -329,6 +330,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+             runtime.event_plane.subscribe(
+                 "solace.users", ["user.erasure.completed"], state.user_service.handle_erasure_completed,
+                 group_id=ERASURE_TRACKER_GROUP)
++            # Before the repeats: this registers a stop of the whole event plane, and closers run in reverse order.
++            watch_late_consumer(runtime, ERASURE_TRACKER_GROUP)
+             # Erases what was stored after an erasure (WS-14.F3). It needs no graceful stop: a repeat cut off is made later.
+             repeats = state.settings.erasure_repeat
+             runtime.register_background_task(ERASURE_REPEAT_TASK, asyncio.create_task(repeat_erasures_forever(
+diff --git a/services/user-service/tests/test_mvp_107_runtime_adoption.py b/services/user-service/tests/test_mvp_107_runtime_adoption.py
+index f116599..a936449 100644
+--- a/services/user-service/tests/test_mvp_107_runtime_adoption.py
++++ b/services/user-service/tests/test_mvp_107_runtime_adoption.py
+@@ -1,6 +1,7 @@
+ """MVP-107 / MVP-328: user-service runs on the IF-01 runtime; strict boots never fall back to in-memory identity stores."""
+ from __future__ import annotations
+ 
++import asyncio
+ import dataclasses
+ import pathlib
+ from datetime import datetime, timezone
+@@ -153,6 +154,9 @@ class _FakePlane:
+     def subscribe(self, topic, event_types, handler, *, group_id, max_attempts=5) -> None:
+         self.subscriptions.append((topic, list(event_types), handler, group_id))
+ 
++    def long_running_tasks(self) -> dict:
++        return {}
++
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_029_strict_without_an_event_plane_refuses_to_start(monkeypatch: pytest.MonkeyPatch) -> None:
+@@ -206,6 +210,35 @@ async def test_mvp_029_a_real_event_plane_accepts_the_trackers_subscription(monk
+         await shutdown_service_event_plane("user-service")
+ 
+ 
++@pytest.mark.asyncio
++async def test_ws06_f3_live_sees_a_dead_erasure_tracker_and_the_stop_drains_it(monkeypatch: pytest.MonkeyPatch) -> None:
++    """The tracker subscribes after the runtime registered the tasks of the plane, so the service registers it."""
++    from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane
++    from solace_infrastructure.runtime.bootstrap import ServiceRuntime, stop_service_runtime
++    from src.domain.erasure import ERASURE_REPEAT_TASK
++
++    name = "consumer:solace-group-erasure-user-service"
++    plane = await start_service_event_plane("user-service", pool=None, strict=False, use_mock=True)
++    try:
++        runtime = ServiceRuntime(dataclasses.replace(main.SPEC, environment="development"))
++        runtime.event_plane = plane
++        _lifespan_on_fake_runtime(monkeypatch, runtime, ConnectionError("not used"))
++        _bridge_starts(monkeypatch)
++        async with main.lifespan(FastAPI()):
++            assert runtime.dead_background_task() is None
++            task = plane.long_running_tasks()[name]
++            task.cancel()
++            await asyncio.wait({task})
++            assert runtime.dead_background_task() == name
++            # Closers run in reverse: the repeats, which publish, end before the drain, and the handler in hand ends in
++            # the drain, before its task is cancelled.
++            steps = [step for step, _ in runtime._shutdown_closers]
++            assert steps.index(name) < steps.index("event_plane_drain") < steps.index(ERASURE_REPEAT_TASK)
++        await stop_service_runtime(runtime)
++    finally:
++        await shutdown_service_event_plane("user-service")
++
++
+ @pytest.mark.asyncio
+ async def test_mvp_029_dev_without_an_event_plane_boots_without_a_tracker(monkeypatch: pytest.MonkeyPatch) -> None:
+     runtime, app = fake_runtime(redis=None, environment="development"), FastAPI()
+diff --git a/src/solace_clinical/compiled_form.py b/src/solace_clinical/compiled_form.py
+new file mode 100644
+index 0000000..351c732
+--- /dev/null
++++ b/src/solace_clinical/compiled_form.py
+@@ -0,0 +1,116 @@
++"""The compiled form of the crisis lexicon: the format of the file, and patterns made from their code (WS-12.F4).
++
++``re.compile`` parses a pattern and turns the tree into a list of numbers (``re._compiler._code``); ``_sre.compile`` makes
++the pattern from that list. For the lexicon the first two take some twenty seconds of processor time and the last a
++tenth of a second, so an image keeps the lists. ``lexicon.py`` decides what goes into the file and when it may be used.
++
++The file: a line that names the format, the key (what the file was made from), a SHA-256 checksum over the key and the
++rest, and the rest: xz over the number of bytes of code, the code of all patterns and a JSON text. The checksum is
++compared before anything else is read. Nothing in it is run when it is read: no pickle, and no ``marshal``, whose
++documentation says that it is "not intended to be secure against erroneous or maliciously constructed data".
++``_sre.compile`` checks the code it is given (``_validate`` in CPython's ``Modules/_sre/sre.c``: every jump, class, repeat
++and group number) and raises when it is not one. That holds the matcher inside the pattern, but it does not know which
++pattern was meant; that is what the key and the checksum are for.
++"""
++
++from __future__ import annotations
++
++import datetime
++import hashlib
++import importlib
++import json
++import lzma
++import re
++import sys
++from array import array
++from collections.abc import Iterable, Mapping, Sequence
++from typing import Any
++
++_FORMAT = b"solace crisis lexicon, compiled form 1"
++#: The number type of one code: ``SRE_CODE`` is ``Py_UCS4`` (``_sre.CODESIZE`` is 4), in the byte order of the machine.
++_CODE_TYPE = "I"
++_SIZE_BYTES = 8
++
++
++class CompiledFormError(ValueError):
++    """The file is not one to use. ``str()`` is one word: ``different`` or ``damaged``."""
++
++
++def _sre() -> Any:
++    return importlib.import_module("_sre")
++
++
++def machine() -> tuple[str, ...]:
++    """What the code of a pattern depends on besides its text and the Python files of ``re``: this very interpreter."""
++    sre = _sre()
++    return (sys.version, str(sys.implementation.cache_tag), sys.byteorder, *(
++        f"{name}={getattr(sre, name)}" for name in ("MAGIC", "CODESIZE", "MAXREPEAT", "MAXGROUPS")))
++
++
++def key_of(parts: Iterable[bytes]) -> str:
++    """The key of a file that is made from ``parts`` by this interpreter."""
++    digest = hashlib.sha256()
++    for part in (_FORMAT, *(text.encode() for text in machine()), *parts):
++        digest.update(b"%d:" % len(part) + part)
++    return digest.hexdigest()
++
++
++def code_of(text: str, flags: int) -> list[int]:
++    """The code that ``re.compile(text, flags)`` makes its pattern from."""
++    compiler = importlib.import_module("re._compiler")
++    code: list[int] = compiler._code(importlib.import_module("re._parser").parse(text, flags), flags)
++    return code
++
++
++def pattern_from(text: str, flags: int, code: list[int], groups: int, names: dict[str, int]) -> re.Pattern[str]:
++    """The pattern of ``code``, made the way ``re._compiler.compile`` ends. Raises when ``code`` is not one."""
++    by_index: list[str | None] = [None] * (groups + 1)
++    for name, index in names.items():
++        by_index[index] = name
++    found: re.Pattern[str] = _sre().compile(text, flags, code, groups, names, tuple(by_index))
++    return found
++
++
++def _to_json(value: Any) -> Any:
++    """YAML reads the date of a sign-off as a date, which JSON has no form for."""
++    if type(value) is datetime.date:
++        return {"date": value.isoformat()}
++    raise TypeError(f"no form for a {type(value).__name__}")
++
++
++def _from_json(value: dict[str, Any]) -> Any:
++    return datetime.date.fromisoformat(value["date"]) if value.keys() == {"date"} else value
++
++
++def _checksum(key: bytes, body: bytes) -> bytes:
++    return hashlib.sha256(key + b"\n" + body).hexdigest().encode()
++
++
++def pack(key: str, facts: Mapping[str, Any], codes: Iterable[Iterable[int]]) -> bytes:
++    """The bytes of a file: ``facts`` (what JSON can hold, and dates) and the codes of all patterns, one after another."""
++    numbers = array(_CODE_TYPE)
++    for code in codes:
++        numbers.extend(code)
++    whole = numbers.tobytes()
++    text = json.dumps(facts, separators=(",", ":"), default=_to_json).encode()
++    body = lzma.compress(len(whole).to_bytes(_SIZE_BYTES, "big") + whole + text, preset=1)
++    return b"\n".join((_FORMAT, key.encode(), _checksum(key.encode(), body), body))
++
++
++def unpack(data: bytes, key: str) -> tuple[dict[str, Any], Sequence[int]]:
++    """(facts, the codes of all patterns) of a file that was made under ``key``. Raises ``CompiledFormError``."""
++    parts = data.split(b"\n", 3)
++    if len(parts) != 4 or parts[0] != _FORMAT:
++        raise CompiledFormError("damaged")
++    _, made_from, checksum, body = parts
++    if checksum != _checksum(made_from, body):
++        raise CompiledFormError("damaged")
++    if made_from != key.encode():
++        raise CompiledFormError("different")
++    whole = memoryview(lzma.decompress(body))
++    end = _SIZE_BYTES + int.from_bytes(whole[:_SIZE_BYTES], "big")
++    facts: dict[str, Any] = json.loads(bytes(whole[end:]), object_hook=_from_json)
++    return facts, whole[_SIZE_BYTES:end].cast(_CODE_TYPE)
++
++
++__all__ = ["CompiledFormError", "code_of", "key_of", "machine", "pack", "pattern_from", "unpack"]
+diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
+index 6cfafd4..342c17d 100644
+--- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
++++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
+@@ -1 +1 @@
+-31c65c15d4f3bdbbd6da491144b9c9dc940080226ab4c735a94857224a8249ac
++7534c3b3daa4ef2b6a1057aef11ab6f00985fff4a1ac204680ff0d43950b313d
+diff --git a/src/solace_clinical/lexicon.py b/src/solace_clinical/lexicon.py
+index ea8ea00..86491dc 100644
+--- a/src/solace_clinical/lexicon.py
++++ b/src/solace_clinical/lexicon.py
+@@ -49,6 +49,14 @@ second, independent compile) take most of the time of a load and give the same a
+ missing, unreadable or different digest the lint runs in full, with one WARNING. After a change of the YAML or of the
+ code run ``RENEW_LINT_DIGEST`` from the repository root: it lints in full and then writes the file, or refuses to when
+ the code was changed meanwhile.
++
++The YAML, the checks and the compile of all patterns still cost some twenty seconds of processor time, so an image carries
++the result in the file of ``compiled_lexicon_path`` (WS-12.F4), made in its own build by ``COMPILE_LEXICON``.
++``load_lexicon()`` takes the lexicon from it when it was made from exactly this YAML, this code and this Python
++(``_compiled_key``) and is whole; whatever else is there, or nothing, the load runs in full as described above, with one
++WARNING. Only the maker of the file decides what a pattern means, and it compares what it wrote with a full load. Either
++way nothing of the lexicon is left for the first message: every pattern, with and without its exclusions (``Rule.cores``),
++every word and every anchor is there when the load ends.
+ """
+ 
+ from __future__ import annotations
+@@ -59,6 +67,7 @@ import gc
+ import hashlib
+ import importlib
+ import io
++import os
+ import re
+ import sys
+ from collections.abc import Iterator, Mapping
+@@ -71,6 +80,7 @@ import structlog
+ 
+ from solace_common.enums import CrisisLevel
+ 
++from .compiled_form import CompiledFormError, code_of, key_of, pack, pattern_from, unpack
+ from .fusion import CATEGORIES
+ from .normalize import REPAIR_WORDS
+ 
+@@ -84,6 +94,10 @@ LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml"
+ RENEW_LINT_DIGEST: str = (
+     'PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import renew_lint_digest; renew_lint_digest()"')
+ 
++#: The one command that makes the compiled file of the packaged lexicon; the image builds run its Python part.
++COMPILE_LEXICON: str = (
++    'PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"')
++
+ #: The code of this module as it runs, whatever is saved over its file later (``renew_lint_digest`` compares the two).
+ _RUNNING_CODE = sys._getframe().f_code
+ 
+@@ -235,7 +249,10 @@ _BROKEN: tuple[type[Exception], ...] = (ValueError, TypeError, LookupError, Attr
+ 
+ @dataclass(frozen=True)
+ class Rule:
+-    """One compiled lexicon rule. ``compiled`` and ``anchors`` are parallel to ``patterns``.
++    """One compiled lexicon rule. ``compiled``, ``cores`` and ``anchors`` are parallel to ``patterns``.
++
++    ``cores[i]`` is what ``compiled[i]`` says without what it excludes (``without_exclusions``), or ``None`` when it excludes
++    nothing. The screen asks for it at a match, so the load makes it: a message in a crisis must not wait for a compile.
+ 
+     ``anchors[i]`` holds literals one of which every match of ``patterns[i]`` contains: the prefilter. ``further[i]`` holds
+     more such sets, each cut down to the longest word of its literals: a pattern whose text lacks one of them cannot match
+@@ -249,6 +266,7 @@ class Rule:
+     requires_first_person: bool
+     negation_policy: str
+     compiled: tuple[re.Pattern[str], ...]
++    cores: tuple[re.Pattern[str] | None, ...]
+     anchors: tuple[tuple[str, ...], ...]
+     further: tuple[tuple[tuple[str, ...], ...], ...] = ()
+ 
+@@ -952,7 +970,7 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+         raise _fail(f"rule {rule_id} needs a non-empty list of patterns")
+     patterns = [_expand_fragments(pattern, fragments, f"rule {rule_id}") for pattern in patterns]
+     sre = _parser()
+-    compiled, anchors, further = [], [], []
++    compiled, cores, anchors, further = [], [], [], []
+     for pattern in patterns:
+         if pattern.replace("\\Z", "") != pattern.lower().replace("\\z", ""):
+             raise _fail(f"rule {rule_id} has a pattern with upper-case text; the screening form is lower case")
+@@ -962,6 +980,8 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+         try:
+             parsed = sre.parse(expanded, re.MULTILINE)
+             compiled.append(_compile_parsed(expanded, parsed))
++            core = without_exclusions(expanded)
++            cores.append(re.compile(core, re.MULTILINE) if core != expanded else None)
+         except (re.error, *_BROKEN):
+             raise _fail(f"rule {rule_id} has a pattern that does not compile") from None
+         sets = _literal_sets(parsed, sre)
+@@ -975,6 +995,7 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+         requires_first_person=raw["requires_first_person"],
+         negation_policy=policy,
+         compiled=tuple(compiled),
++        cores=tuple(cores),
+         anchors=tuple(anchors),
+         further=tuple(further),
+     )
+@@ -984,13 +1005,7 @@ def _compile_parsed(text: str, parsed: Any) -> re.Pattern[str]:
+     """``re.compile(text, re.MULTILINE)`` from the tree that the anchors are read from, so that a load parses a pattern
+     once and not twice. The lint compares the two for every pattern."""
+     code = importlib.import_module("re._compiler")._code(parsed, int(re.MULTILINE))
+-    names = parsed.state.groupdict
+-    by_index: list[str | None] = [None] * parsed.state.groups
+-    for name, index in names.items():
+-        by_index[index] = name
+-    found: re.Pattern[str] = importlib.import_module("_sre").compile(
+-        text, int(re.MULTILINE) | parsed.state.flags, code, parsed.state.groups - 1, names, tuple(by_index))
+-    return found
++    return pattern_from(text, int(re.MULTILINE) | parsed.state.flags, code, parsed.state.groups - 1, parsed.state.groupdict)
+ 
+ 
+ def _pages(rule: Rule) -> bool:
+@@ -1168,15 +1183,169 @@ def _read_lexicon(path: Path) -> tuple[bytes, Lexicon]:
+     return data, _build_lexicon(document)
+ 
+ 
++#: What ``Lexicon`` works out on its first use; a load asks for it, so that the first message does not have to.
++_WORKED_OUT = ("words", "rules_with_anchors", "anchors_by_word")
++
++
+ @functools.lru_cache(maxsize=4)
+ def _load(path: str) -> Lexicon:
++    lexicon = _load_compiled(Path(path)) if path == str(LEXICON_PATH) else None
++    if lexicon is None:
++        lexicon = _load_in_full(Path(path))
++    for name in _WORKED_OUT:
++        getattr(lexicon, name)
++    return lexicon
++
++
++def _load_in_full(path: Path) -> Lexicon:
++    """The lexicon of a file, with every check. Raises ``LexiconError``."""
+     with _reading_a_file():
+-        data, lexicon = _read_lexicon(Path(path))
+-        if not _lint_is_proven(Path(path), data, lexicon):
++        data, lexicon = _read_lexicon(path)
++        if not _lint_is_proven(path, data, lexicon):
+             _lint_lexicon(lexicon)
+         return lexicon
+ 
+ 
++def compiled_lexicon_path(path: Path) -> Path:
++    """The compiled file of a lexicon file: beside it. An image build makes it; it is never committed."""
++    return path.with_name(path.stem + ".compiled")
++
++
++def _compiled_code() -> tuple[Path, ...]:
++    """The source files that a lexicon is made by: those of the lint, the names of the categories and the levels, and the
++    format of the compiled file. (The YAML library is in the key by its version.)"""
++    here = Path(__file__).resolve()
++    enums = Path(str(importlib.import_module(CrisisLevel.__module__).__file__)).resolve()
++    return (*_lint_code(), here.with_name("fusion.py"), enums, here.with_name("compiled_form.py"))
++
++
++def _compiled_key(data: bytes) -> str:
++    """What the compiled file is made from: these bytes of the YAML, this code and this Python."""
++    import yaml
++
++    return key_of((data, yaml.__version__.encode(), *(path.read_bytes() for path in _compiled_code())))
++
++
++def _facts_of(lexicon: Lexicon) -> tuple[dict[str, Any], list[list[int]]]:
++    """(all that a lexicon holds but the code of its patterns, that code): what ``_from_facts`` makes it from again."""
++    codes: list[list[int]] = []
++
++    def parts(patterns: tuple[re.Pattern[str] | None, ...]) -> list[list[Any] | None]:
++        kept: list[list[Any] | None] = []
++        for one in patterns:
++            if one is None:
++                kept.append(None)
++                continue
++            codes.append(code_of(one.pattern, int(re.MULTILINE)))
++            kept.append([one.pattern, one.flags, one.groups, dict(one.groupindex), len(codes[-1])])
++        return kept
++
++    rules = [[rule.id, rule.category, rule.level.value, rule.requires_first_person, rule.negation_policy, rule.patterns,
++              rule.anchors, rule.further, parts(rule.cores), parts(rule.compiled)] for rule in lexicon.rules]
++    return {"metadata": dict(lexicon.metadata), "words": sorted(lexicon.words), "rules": rules}, codes
++
++
++def _from_facts(facts: Mapping[str, Any], codes: Any) -> Lexicon:
++    rules = []
++    used = 0
++
++    def made(part: list[Any]) -> re.Pattern[str]:
++        """The next pattern: the codes lie in the order of ``_facts_of``, the cores of a rule before its patterns."""
++        nonlocal used
++        text, flags, groups, names, size = part
++        used += size
++        return pattern_from(text, flags, codes[used - size:used].tolist(), groups, names)
++
++    for rule_id, category, level, first_person, policy, patterns, anchors, further, cores, compiled in facts["rules"]:
++        rules.append(Rule(
++            id=rule_id, category=category, level=CrisisLevel(level), patterns=tuple(patterns),
++            requires_first_person=first_person, negation_policy=policy,
++            cores=tuple(None if part is None else made(part) for part in cores), compiled=tuple(map(made, compiled)),
++            anchors=tuple(map(tuple, anchors)), further=tuple(tuple(map(tuple, sets)) for sets in further)))
++    if used != len(codes):
++        raise CompiledFormError("damaged")
++    lexicon = Lexicon(metadata=MappingProxyType(facts["metadata"]), rules=tuple(rules))
++    vars(lexicon)["words"] = frozenset(facts["words"])  # where ``cached_property`` keeps it
++    return lexicon
++
++
++def _from_compiled(path: Path) -> Lexicon:
++    """The lexicon of the compiled file of ``path``. Whatever is wrong with the file raises."""
++    key = _compiled_key(path.read_bytes())
++    with _without_garbage_collection():
++        return _from_facts(*unpack(compiled_lexicon_path(path).read_bytes(), key))
++
++
++def _load_compiled(path: Path) -> Lexicon | None:
++    """The lexicon from its compiled file, or ``None`` with one WARNING: the caller loads it in full then.
++
++    ``compiled`` in the log entry is ``used`` or says why not, so a deployment test can read how a service started.
++    """
++    file = compiled_lexicon_path(path)
++    log = structlog.get_logger("solace_clinical")
++    try:
++        lexicon = _from_compiled(path)
++    except OSError as exc:  # the file, or one of those that it stands for
++        why = "missing" if isinstance(exc, FileNotFoundError) and not file.exists() else "unreadable"
++    except CompiledFormError as exc:
++        why = str(exc)
++    except Exception:  # an error of any kind in this file must not cost the screen: there is always the full load
++        why = "damaged"
++    else:
++        log.info("crisis_lexicon_loaded", compiled_file=file.name, compiled="used", rules=len(lexicon.rules))
++        return lexicon
++    log.warning("crisis_lexicon_loaded_in_full", compiled_file=file.name, compiled=why, renew=COMPILE_LEXICON)
++    return None
++
++
++def compiled_lexicon_is_current(path: Path = LEXICON_PATH) -> bool:
++    """Whether a load would take the compiled file of ``path``, without making a pattern."""
++    try:
++        unpack(compiled_lexicon_path(path).read_bytes(), _compiled_key(path.read_bytes()))
++    except (OSError, ValueError):
++        return False
++    return True
++
++
++def _is_the_same(one: Lexicon, two: Lexicon) -> bool:
++    """Whether two lexicons screen alike to the last bit: ``==`` of two patterns compares their text, flags and code
++    (``pattern_richcompare`` in ``sre.c``), and the groups and their names are compared here."""
++    def rest(lexicon: Lexicon) -> list[Any]:
++        return [dict(lexicon.metadata), *(getattr(lexicon, name) for name in _WORKED_OUT),
++                [(own.groups, dict(own.groupindex)) for rule in lexicon.rules for own in (*rule.compiled, *rule.cores) if own]]
++    return one.rules == two.rules and rest(one) == rest(two)
++
++
++def write_compiled_lexicon(path: Path = LEXICON_PATH) -> Path:
++    """Load the lexicon file in full, write its compiled file and return where it is. Raises when it cannot be made.
++
++    The file is read back and compared with the full load before it takes its place, and it takes its place whole. As in
++    ``renew_lint_digest``, nothing is written when the code that runs is not the saved one or a file was saved meanwhile.
++    """
++    changed = _fail(f"the lexicon or its code changed while this ran; no compiled file is written. Run it again: {COMPILE_LEXICON}")
++    if compile(_compiled_code()[0].read_bytes(), __file__, "exec", dont_inherit=True) != _RUNNING_CODE:
++        raise changed
++    with _reading_a_file():
++        key = _compiled_key(path.read_bytes())
++    lexicon = _load_in_full(path)
++    with _without_garbage_collection():
++        written = pack(key, *_facts_of(lexicon))
++        same = _is_the_same(_from_facts(*unpack(written, key)), lexicon)
++    if _compiled_key(path.read_bytes()) != key:
++        raise changed
++    if not same:
++        raise _fail("the compiled file would not give the same lexicon; it is not written")
++    file = compiled_lexicon_path(path)
++    unfinished = file.with_name(f"{file.name}.{os.getpid()}")
++    try:
++        unfinished.write_bytes(written)
++        unfinished.chmod(0o644)  # a service does not run as the user who builds its image
++        unfinished.replace(file)
++    finally:
++        unfinished.unlink(missing_ok=True)
++    return file
++
++
+ def renew_lint_digest(path: Path = LEXICON_PATH) -> str:
+     """Lint the lexicon file in full, whatever its digest file says, then write the digest file and return the digest.
+ 
+@@ -1208,6 +1377,7 @@ __all__ = [
+     "CLAUSE_END",
+     "CLAUSE_TAIL_MAX",
+     "CLAUSE_TAIL_WORDS",
++    "COMPILE_LEXICON",
+     "EXCLUSION_END",
+     "LEXICON_PATH",
+     "LEXICON_VERSION",
+@@ -1220,6 +1390,8 @@ __all__ = [
+     "Lexicon",
+     "LexiconError",
+     "Rule",
++    "compiled_lexicon_is_current",
++    "compiled_lexicon_path",
+     "expand_clause_end",
+     "lint_digest_path",
+     "literal_anchors",
+@@ -1227,4 +1399,5 @@ __all__ = [
+     "parse_lexicon",
+     "renew_lint_digest",
+     "without_exclusions",
++    "write_compiled_lexicon",
+ ]
+diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
+index ff47a30..49e3014 100644
+--- a/src/solace_clinical/screen.py
++++ b/src/solace_clinical/screen.py
+@@ -36,7 +36,6 @@ raises for any ``str`` input; a broken lexicon file raises ``LexiconError`` (fai
+ from __future__ import annotations
+ 
+ import bisect
+-import functools
+ import itertools
+ import re
+ import unicodedata
+@@ -51,7 +50,6 @@ from .lexicon import (
+     Lexicon,
+     Rule,
+     load_lexicon,
+-    without_exclusions,
+ )
+ from .normalize import SYMBOL_MARK, normalize_text, repaired_form
+ 
+@@ -628,8 +626,9 @@ class _Variant:
+         return False
+ 
+ 
+-#: One pattern to run and the anchors of it that may occur in the text (``None``: run it on the whole text).
+-_Candidate = tuple[re.Pattern[str], tuple[str, ...] | None]
++#: One pattern to run, the pattern without its exclusions (``Rule.cores``), and the anchors of it that may occur in the
++#: text (``None``: run it on the whole text).
++_Candidate = tuple[re.Pattern[str], re.Pattern[str] | None, tuple[str, ...] | None]
+ 
+ 
+ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) -> list[tuple[Rule, list[_Candidate]]]:
+@@ -640,7 +639,8 @@ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) ->
+     that a pattern needs (``Rule.further``) are looked up in the same string, for the patterns that are left.
+     """
+     if not prefilter:
+-        return [(rule, [(pattern, None) for pattern in rule.compiled]) for rule in lexicon.rules]
++        return [(rule, [(pattern, core, None) for pattern, core in zip(rule.compiled, rule.cores, strict=True)])
++                for rule in lexicon.rules]
+     words = " ".join({word for variant in variants for line in variant.text.split("\n") for word in line.split(" ")})
+     possible = {anchor for word, anchors in lexicon.anchors_by_word.items() if word in words for anchor in anchors}
+     looked_up: dict[str, bool] = {}  # many patterns need the same further words
+@@ -659,11 +659,11 @@ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) ->
+         if own is not None and possible.isdisjoint(own):
+             continue
+         patterns: list[_Candidate] = []
+-        for pattern, anchors, further in zip(rule.compiled, rule.anchors, rule.further or itertools.repeat(())):
++        for pattern, core, anchors, further in zip(rule.compiled, rule.cores, rule.anchors, rule.further or itertools.repeat(())):
+             if not anchors:
+-                patterns.append((pattern, None))
++                patterns.append((pattern, core, None))
+             elif not possible.isdisjoint(anchors) and all(map(holds_one, further)):
+-                patterns.append((pattern, tuple(anchor for anchor in anchors if anchor in possible)))
++                patterns.append((pattern, core, tuple(anchor for anchor in anchors if anchor in possible)))
+         if patterns:
+             found.append((rule, patterns))
+     return found
+@@ -685,17 +685,10 @@ def _matches(variant: _Variant, pattern: re.Pattern[str], anchors: tuple[str, ..
+             yield from pattern.finditer(text, starts[index], ends[index])
+ 
+ 
+-@functools.lru_cache(maxsize=1024)
+-def _core(pattern: str) -> re.Pattern[str] | None:
+-    """What a pattern says without what it excludes (``None``: it excludes nothing)."""
+-    core = without_exclusions(pattern)
+-    return re.compile(core, re.MULTILINE) if core != pattern else None
+-
+-
+-def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Variant, index: int,
+-                             match: re.Match[str]) -> bool:
++def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], core: re.Pattern[str] | None, variant: _Variant,
++                             index: int, match: re.Match[str]) -> bool:
+     """Whether ``pattern`` matches clause ``index`` at ``match`` only because a hedge stands inside what it excludes
+-    (W123-B1-BEN-2).
++    (W123-B1-BEN-2). ``core`` is what the pattern says without what it excludes (``None``: it excludes nothing).
+ 
+     The clause without its hedges says the same. When the pattern no longer matches it and its words still do, an
+     exclusion applies there, so it applies to the clause as written too. This holds for every exclusion, and no list
+@@ -707,7 +700,6 @@ def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Var
+     limit fails toward paging. In a self-harm or abuse rule an adverb of a deliberate act after the match
+     keeps it (item 20).
+     """
+-    core = _core(pattern.pattern)
+     if core is None:
+         return False
+     key = (pattern, index)
+@@ -727,7 +719,7 @@ def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Var
+ 
+ 
+ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, negated: set[str]) -> bool:
+-    for pattern, anchors in patterns:
++    for pattern, core, anchors in patterns:
+         for match in _matches(variant, pattern, anchors):
+             index = variant.clause_of(match.start())
+             if rule.requires_first_person and not variant.first_person(index):
+@@ -735,7 +727,7 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
+             if rule.negation_policy == "clause" and (variant.negated(index, match.start()) or variant.denied(index, match)):
+                 negated.add(rule.id)
+                 continue
+-            if _excluded_without_hedges(rule, pattern, variant, index, match):
++            if _excluded_without_hedges(rule, pattern, core, variant, index, match):
+                 continue
+             return True
+     return False
+diff --git a/src/solace_events/__init__.py b/src/solace_events/__init__.py
+index a951186..8b52df3 100644
+--- a/src/solace_events/__init__.py
++++ b/src/solace_events/__init__.py
+@@ -59,6 +59,7 @@ from .postgres_stores import (
+     PostgresIdempotencyStore,
+     PostgresOutboxStore,
+ )
++from .publish_retry import EventPublishRetrier, publish_within
+ from .publisher import (
+     AIOKafkaProducerAdapter,
+     EventPublisher,
+@@ -197,6 +198,9 @@ __all__ = [
+     "DLQReaper",
+     "ReaperStats",
+     "outbox_requeuer",
++    # Retry of a publish that failed
++    "EventPublishRetrier",
++    "publish_within",
+     # Service event plane
+     "CRISIS_LAG_WATCH",
+     "ServiceEventPlane",
+diff --git a/src/solace_events/dead_letter.py b/src/solace_events/dead_letter.py
+index 87ab294..d612487 100644
+--- a/src/solace_events/dead_letter.py
++++ b/src/solace_events/dead_letter.py
+@@ -158,6 +158,9 @@ class DeadLetterRecord(BaseModel):
+     resolution_notes: str | None = Field(default=None)
+     # Set only on the records ``claim_redrivable`` returns: until when the caller holds them. Not stored.
+     lease_ends_at: datetime | None = Field(default=None, exclude=True)
++    # For ``save`` alone: the store makes the record due so many seconds from now by its own clock, with which it also
++    # finds the due ones, whatever ``next_retry_at`` says (WS-06.F3). Not stored.
++    retry_in_seconds: float | None = Field(default=None, exclude=True)
+ 
+     model_config = ConfigDict(frozen=False)
+ 
+@@ -280,14 +283,15 @@ class DLQStore(Protocol):
+         self,
+         record_id: UUID,
+         error_message: str,
+-        next_retry_at: datetime | None,
++        delay_seconds: float | None,
+         park: bool,
+         *,
+         resolution_notes: str | None = None,
+         lease_ends_at: datetime | None = None,
+     ) -> None:
+-        """Count a failed redrive in ``redrive_count`` and make the record due at ``next_retry_at``.
++        """Count a failed redrive in ``redrive_count`` and make the record due ``delay_seconds`` from now.
+ 
++        The store adds the delay to its own clock: the clock of the caller can be wrong (WS-06.F3). None is due at once.
+         ``park`` ends its redrives instead (``is_retriable=False``): it stays unresolved, and so
+         alertable, and ``resolution_notes`` says why. A record that is resolved or already parked
+         is left alone: the caller's lease ran out and another reaper settled it. With ``lease_ends_at``
+@@ -346,6 +350,9 @@ class DeadLetterStore:
+     async def save(self, record: DeadLetterRecord) -> None:
+         """Save DLQ record."""
+         async with self._lock:
++            if record.retry_in_seconds is not None:
++                record.next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=record.retry_in_seconds)
++                record.retry_in_seconds = None  # this store keeps the object, and a second save must not start it again
+             self._records[record.id] = record
+             if record.dlq_topic not in self._by_topic:
+                 self._by_topic[record.dlq_topic] = []
+@@ -437,7 +444,7 @@ class DeadLetterStore:
+         self,
+         record_id: UUID,
+         error_message: str,
+-        next_retry_at: datetime | None,
++        delay_seconds: float | None,
+         park: bool,
+         *,
+         resolution_notes: str | None = None,
+@@ -452,7 +459,8 @@ class DeadLetterStore:
+             record.error_message = error_message
+             record.last_failure_at = datetime.now(timezone.utc)
+             if lease_ends_at in (None, record.next_retry_at):
+-                record.next_retry_at = None if park else next_retry_at
++                record.next_retry_at = None if park or delay_seconds is None else (
++                    datetime.now(timezone.utc) + timedelta(seconds=delay_seconds))
+             record.is_retriable = not park
+             record.resolution_notes = resolution_notes or record.resolution_notes
+ 
+diff --git a/src/solace_events/postgres_stores.py b/src/solace_events/postgres_stores.py
+index a812cac..218e30f 100644
+--- a/src/solace_events/postgres_stores.py
++++ b/src/solace_events/postgres_stores.py
+@@ -559,11 +559,11 @@ class PostgresOutboxStore:
+         async with _connection(self._pool) as conn:
+             result = await conn.execute(
+                 """UPDATE event_outbox
+-                   SET status = 'PUBLISHED', published_at = $2,
++                   SET status = 'PUBLISHED', published_at = now(),
+                        claimed_at = NULL, claim_token = NULL
+                    WHERE id = $1 AND status = 'PUBLISHING'
+-                     AND ($3::uuid IS NULL OR claim_token = $3)""",
+-                record_id, datetime.now(timezone.utc), claim_token,
++                     AND ($2::uuid IS NULL OR claim_token = $2)""",
++                record_id, claim_token,
+             )
+             marked = _affected_rows(result) > 0
+             if not marked:
+@@ -577,20 +577,23 @@ class PostgresOutboxStore:
+         record_id: UUID,
+         next_retry_at: datetime | None = None,
+         *,
++        delay_seconds: float | None = None,
+         claim_token: UUID | None = None,
+     ) -> bool:
+-        """Release a claimed record back to PENDING, optionally after a backoff.
++        """Release a claimed record back to PENDING, optionally after a backoff (see ``OutboxStore``).
+ 
+         Returns False, and changes nothing, if the claim is no longer owned (MVP-264).
+         """
++        if next_retry_at is not None and delay_seconds is not None:
++            raise ValueError("next_retry_at or delay_seconds, not both")
+         async with _connection(self._pool) as conn:
+             result = await conn.execute(
+                 """UPDATE event_outbox
+                    SET status = 'PENDING', claimed_at = NULL, claim_token = NULL,
+-                       next_retry_at = $2
++                       next_retry_at = COALESCE($2::timestamptz, now() + make_interval(secs => $4::float8))
+                    WHERE id = $1 AND status = 'PUBLISHING'
+                      AND ($3::uuid IS NULL OR claim_token = $3)""",
+-                record_id, next_retry_at, claim_token,
++                record_id, next_retry_at, claim_token, delay_seconds,
+             )
+             return _affected_rows(result) > 0
+ 
+@@ -822,7 +825,8 @@ class PostgresDLQStore:
+                     dlq_entry_at, next_retry_at, is_retriable, resolved, resolution_notes,
+                     raw_payload, kafka_partition, kafka_offset, redrive_count, resolved_at)
+                    VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10,
+-                           $11, $12, $13, $14, $15, $16, $17, $18, $19,
++                           $11, $12, $13, $14, $15,
++                           COALESCE(now() + make_interval(secs => $25::float8), $16::timestamptz), $17, $18, $19,
+                            $20, $21, $22, $23, $24)
+                    ON CONFLICT (id) DO UPDATE SET
+                        retry_count = EXCLUDED.retry_count,
+@@ -843,7 +847,7 @@ class PostgresDLQStore:
+                 record.next_retry_at, record.is_retriable, record.resolved,
+                 record.resolution_notes,
+                 record.raw_payload, record.kafka_partition, record.kafka_offset,
+-                record.redrive_count, record.resolved_at,
++                record.redrive_count, record.resolved_at, record.retry_in_seconds,
+             )
+             logger.info(
+                 "dlq_record_saved", record_id=str(record.id),
+@@ -970,7 +974,7 @@ class PostgresDLQStore:
+         self,
+         record_id: UUID,
+         error_message: str,
+-        next_retry_at: datetime | None,
++        delay_seconds: float | None,
+         park: bool,
+         *,
+         resolution_notes: str | None = None,
+@@ -983,11 +987,12 @@ class PostgresDLQStore:
+                    SET redrive_count = redrive_count + 1, error_message = $2,
+                        last_failure_at = now(), is_retriable = NOT $4::boolean,
+                        next_retry_at = CASE
+-                           WHEN $6::timestamptz IS NULL OR next_retry_at = $6 THEN $3::timestamptz
++                           WHEN $6::timestamptz IS NULL OR next_retry_at = $6
++                               THEN now() + make_interval(secs => $3::float8)
+                            ELSE next_retry_at END,
+                        resolution_notes = COALESCE($5, resolution_notes)
+                    WHERE id = $1 AND NOT resolved AND is_retriable""",
+-                record_id, error_message, None if park else next_retry_at, park, resolution_notes,
++                record_id, error_message, None if park else delay_seconds, park, resolution_notes,
+                 lease_ends_at,
+             )
+ 
+@@ -1107,9 +1112,9 @@ class PostgresDLQStore:
+ # has a table with a ``user_id`` under the name ``request``.
+ # No ``user.deleted`` of the user is still to be sent, or was sent less than $1 ago. One that the broker refuses is FAILED
+ # after some minutes, and the reaper sends it again from its dead letter for as long as that is unresolved.
+-# The service writes published_at and next_retry_at by its own clock. A time that is too far ahead of the database's comes
+-# from a clock that was wrong, and holds nothing up: 5 minutes of difference are allowed, and a dead letter also waits
+-# for up to an hour between two tries.
++# The stores write published_at and next_retry_at by the clock of the database (WS-06.F3); a row from before that has them
++# by the clock of its service. A time that is too far ahead comes from a clock that was wrong, and holds nothing up:
++# 5 minutes of difference are allowed, and a dead letter also waits for up to an hour between two tries.
+ LAST_EVENT_SENT_SQL = """
+     NOT EXISTS (
+         SELECT 1 FROM public.event_outbox AS event
+diff --git a/src/solace_events/publish_retry.py b/src/solace_events/publish_retry.py
+new file mode 100644
+index 0000000..14dfce3
+--- /dev/null
++++ b/src/solace_events/publish_retry.py
+@@ -0,0 +1,221 @@
++"""Solace-AI Publish Retry: tries the crisis events that the outbox did not take again, until it does.
++
++Every service that pages with ``ServiceEventPlane.publish`` uses this (crisis-review F2, WS-06.F3): it bounds its first
++try with ``publish_within``, or by a limit of its own, and gives the event of a failed one to its ``EventPublishRetrier``.
++"""
++from __future__ import annotations
++
++import asyncio
++from collections.abc import Awaitable, Callable
++from dataclasses import dataclass
++from time import monotonic
++from typing import Any
++from uuid import UUID
++
++import structlog
++
++from solace_clinical import level_rank
++
++from .schemas import BaseEvent
++from .service_plane import record_publish_failure
++
++logger = structlog.get_logger(__name__)
++
++Publish = Callable[[Any], Awaitable[Any]]
++
++
++def event_ids(event: BaseEvent) -> dict[str, str]:
++    """The log fields with which an operator finds the turn and the user."""
++    return {
++        "event_id": str(event.metadata.event_id),
++        "correlation_id": str(event.metadata.correlation_id),
++        "user_id": str(event.user_id),
++        "session_id": str(event.session_id),
++    }
++
++
++# The running publishes, also those that were given up and still clean up: a task needs a strong reference.
++_publishes: set[asyncio.Task[Any]] = set()
++
++
++def _publish_ended(task: asyncio.Task[Any]) -> None:
++    _publishes.discard(task)
++    if not task.cancelled():
++        task.exception()  # retrieved, so that asyncio does not log the error of a given-up publish with its text
++
++
++async def publish_within(
++    publish: Publish, event: BaseEvent, timeout_seconds: float, *, service_name: str
++) -> str | None:
++    """Publish ``event``; return None, or the type name of the error.
++
++    At the timeout, or when the caller is cancelled, the publish is cancelled, counted as a failure of ``service_name``
++    and left behind. Its clean-up is not awaited: on a silent database connection that takes seconds.
++    """
++    async def attempt() -> Any:
++        return await publish(event)
++
++    task = asyncio.create_task(attempt())
++    _publishes.add(task)
++    task.add_done_callback(_publish_ended)
++    try:
++        await asyncio.wait({task}, timeout=timeout_seconds)
++    finally:
++        if task.cancelled() or not task.done():
++            task.cancel()
++            record_publish_failure(service_name)  # the plane counts only the errors that it raises
++    if not task.done():
++        return TimeoutError.__name__
++    if task.cancelled():
++        return asyncio.CancelledError.__name__
++    error = task.exception()
++    return None if error is None else type(error).__name__
++
++
++_Key = tuple[str, UUID, UUID]
++
++
++def _key(event: BaseEvent) -> _Key:
++    """The type, user and turn of ``event``. The turn alone is not enough: the caller of a service can name it."""
++    return event.event_type, event.user_id, event.metadata.correlation_id
++
++
++def _rank(event: BaseEvent) -> int:
++    level = getattr(event, "crisis_level", None)
++    return 0 if level is None else level_rank(level)
++
++
++@dataclass
++class _PendingPublish:
++    """An event that waits for its next attempt, on the monotonic clock."""
++
++    event: BaseEvent
++    next_attempt_at: float
++    backoff: float
++    attempt: asyncio.Task[bool] | None = None  # the last one of run_once
++
++
++class EventPublishRetrier:
++    """Publishes the events whose first publish failed again, until the outbox takes them (crisis-review F2).
++
++    One entry per type, user and turn, in memory only: call ``flush`` before the event plane stops. Every attempt sends
++    the same event object, so a late duplicate has the ``event_id`` that the consumer already knows.
++    ``record_publish_failure`` counts an attempt that is given up; the plane counts one that fails.
++
++    ``log_prefix`` begins the names of its log events: ``<prefix>_event_emitted`` and ``<prefix>_publish_retry_failed``,
++    ``_full``, ``_abandoned`` and ``_error``.
++
++    An erasure does not take a waiting page with it: it must reach a clinician.
++    """
++
++    # Limits the running attempts, not the connections: an attempt that is given up leaves its slot at once, but its
++    # clean-up can keep the connection for the seconds that the store gives a release.
++    _MAX_CONCURRENT_ATTEMPTS = 4
++
++    def __init__(
++        self,
++        publish: Publish,
++        *,
++        service_name: str,
++        log_prefix: str,
++        max_pending: int = 10_000,
++        base_backoff_seconds: float = 1.0,
++        max_backoff_seconds: float = 60.0,
++        attempt_timeout_seconds: float = 10.0,
++    ) -> None:
++        self._publish = publish
++        self._service_name = service_name
++        self._log_prefix = log_prefix
++        self._max_pending = max_pending
++        self._base_backoff = base_backoff_seconds
++        self._max_backoff = max_backoff_seconds
++        self._attempt_timeout = attempt_timeout_seconds
++        self._pending: dict[_Key, _PendingPublish] = {}
++        self._slots = asyncio.Semaphore(self._MAX_CONCURRENT_ATTEMPTS)
++
++    def submit(self, event: BaseEvent) -> bool:
++        """Queue ``event``, due at once. False when the queue is full and the event was not taken.
++
++        A turn has one entry, which keeps the higher level: a raise replaces it, anything else adds nothing.
++        """
++        key = _key(event)
++        known = self._pending.get(key)
++        if known is not None and _rank(event) <= _rank(known.event):
++            return True
++        if known is None and len(self._pending) >= self._max_pending:
++            logger.critical(f"{self._log_prefix}_publish_retry_full", pending=len(self._pending), **event_ids(event))
++            return False
++        self._pending[key] = _PendingPublish(event, monotonic(), min(self._base_backoff, self._max_backoff))
++        return True
++
++    def pending(self) -> int:
++        """How many events still wait to be captured."""
++        return len(self._pending)
++
++    async def run_once(self) -> int:
++        """Attempt every due entry once, but none that is being attempted already; return how many were published."""
++        now = monotonic()
++        due = [entry for entry in self._pending.values()
++               if entry.next_attempt_at <= now and (entry.attempt is None or entry.attempt.done())]
++        attempts = []
++        for entry in due:
++            entry.attempt = asyncio.create_task(self._attempt_in_slot(entry))
++            attempts.append(entry.attempt)
++        return sum(await asyncio.gather(*attempts))
++
++    async def run(self, *, interval_seconds: float = 1.0) -> None:
++        """Start a ``run_once`` at every interval until cancelled. None waits for the slow attempts of another."""
++        passes: set[asyncio.Task[None]] = set()
++        try:
++            while True:
++                started = asyncio.create_task(self._run_pass())
++                passes.add(started)
++                started.add_done_callback(passes.discard)
++                await asyncio.sleep(interval_seconds)
++        finally:
++            unfinished = list(passes)
++            for task in unfinished:
++                task.cancel()
++            await asyncio.gather(*unfinished, return_exceptions=True)
++
++    async def _run_pass(self) -> None:
++        try:
++            await self.run_once()
++        except Exception as e:
++            logger.critical(f"{self._log_prefix}_publish_retry_error", error_type=type(e).__name__)
++
++    async def flush(self, *, timeout_seconds: float = 4.0) -> int:
++        """A last attempt at every entry, due or not, for shutdown; return how many are still pending.
++
++        The attempts run all at once, and none takes longer than ``timeout_seconds``. What is pending after that is
++        lost with the process, so each entry is logged with its turn and user, also when this call is cancelled. The
++        default timeout is within the 5 seconds that the runtime gives a shutdown closer.
++        """
++        limit = min(timeout_seconds, self._attempt_timeout)
++        try:
++            await asyncio.gather(*(self._attempt(entry, limit) for entry in list(self._pending.values())))
++        finally:
++            for entry in self._pending.values():
++                logger.critical(f"{self._log_prefix}_publish_retry_abandoned", **event_ids(entry.event))
++        return self.pending()
++
++    async def _attempt_in_slot(self, entry: _PendingPublish) -> bool:
++        async with self._slots:
++            if self._pending.get(_key(entry.event)) is not entry:
++                return False  # replaced by a higher level, or published by flush, while it waited
++            return await self._attempt(entry, self._attempt_timeout)
++
++    async def _attempt(self, entry: _PendingPublish, timeout_seconds: float) -> bool:
++        ids = event_ids(entry.event)
++        error_type = await publish_within(
++            self._publish, entry.event, timeout_seconds, service_name=self._service_name)
++        if error_type is not None:
++            entry.next_attempt_at = monotonic() + entry.backoff
++            entry.backoff = min(entry.backoff * 2, self._max_backoff)
++            logger.error(f"{self._log_prefix}_publish_retry_failed", error_type=error_type, **ids)
++            return False
++        key = _key(entry.event)
++        if self._pending.get(key) is entry:  # a higher level may have replaced it during the attempt
++            del self._pending[key]
++        logger.info(f"{self._log_prefix}_event_emitted", retried=True, **ids)
++        return True
+diff --git a/src/solace_events/publisher.py b/src/solace_events/publisher.py
+index b99e99a..1de5877 100644
+--- a/src/solace_events/publisher.py
++++ b/src/solace_events/publisher.py
+@@ -50,7 +50,7 @@ DEFAULT_CLAIM_STALE_SECONDS = 120.0
+ # whose broker outage lasts longer goes to the DLQ, and is sent again only when the DLQ
+ # reaper (``DLQReaper``) re-drives it. This budget alone does not survive a longer outage.
+ DEFAULT_MAX_RETRIES = 10
+-# Backoff base/cap for a failed outbox send. next_retry_at = now + base * 2**(n-1),
++# Backoff base/cap for a failed outbox send. next_retry_at = the store's now + base * 2**(n-1),
+ # capped at DEFAULT_RETRY_MAX_SECONDS, so a flapping producer does not re-attempt
+ # the same record on every tight poll and burn the retry budget in one loop. The cap
+ # is also the longest an event waits for its next attempt once the broker is back.
+@@ -265,12 +265,15 @@ class OutboxStore(Protocol):
+         record_id: UUID,
+         next_retry_at: datetime | None = None,
+         *,
++        delay_seconds: float | None = None,
+         claim_token: UUID | None = None,
+     ) -> bool:
+         """Release a claimed record back to PENDING. False if the claim is no longer owned.
+ 
+-        ``next_retry_at`` (when given) delays the next claim to enforce backoff;
+-        None makes it immediately claimable again.
++        ``delay_seconds`` (when given) delays the next claim to enforce backoff. The store adds it to its own clock,
++        with which it also compares the time at the claim: the clock of the caller can be wrong (WS-06.F3).
++        ``next_retry_at`` is only for giving a claim back with the time that the store had. With neither, the
++        record is immediately claimable again; with both, this raises ``ValueError``.
+         """
+         ...
+ 
+@@ -534,9 +537,14 @@ class InMemoryOutboxStore:
+         record_id: UUID,
+         next_retry_at: datetime | None = None,
+         *,
++        delay_seconds: float | None = None,
+         claim_token: UUID | None = None,
+     ) -> bool:
+         """Release a claimed record back to PENDING, optionally after a backoff."""
++        if next_retry_at is not None and delay_seconds is not None:
++            raise ValueError("next_retry_at or delay_seconds, not both")
++        if delay_seconds is not None:
++            next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
+         async with self._lock:
+             record = self._owned(record_id, claim_token)
+             if record is None:
+@@ -1439,10 +1447,7 @@ class EventPublisher:
+         delay = compute_backoff_seconds(
+             retry_count, self._retry_base_seconds, self._retry_max_seconds
+         )
+-        next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+-        await self._outbox_store.reset_to_pending(
+-            record.id, next_retry_at=next_retry_at, claim_token=token
+-        )
++        await self._outbox_store.reset_to_pending(record.id, delay_seconds=delay, claim_token=token)
+         logger.warning(
+             "outbox_publish_failed_will_retry",
+             record_id=str(record.id),
+@@ -1458,7 +1463,7 @@ class EventPublisher:
+ 
+         Returns whether the DLQ now holds the event; raises only when the flush is cancelled.
+ 
+-        The DLQ record is marked retriable with a ``next_retry_at``, in the group
++        The DLQ record is marked retriable, due after a backoff, in the group
+         ``outbox:<source_service>``, so the DLQ reaper of the owning service (``DLQReaper``
+         with that ``outbox_group``) puts it back into the outbox, and it remains a
+         durable, alertable record of the failed event. If no DLQ store is wired we
+@@ -1492,7 +1497,7 @@ class EventPublisher:
+                 error_type=type(error).__name__,
+                 retry_count=retry_count,
+                 is_retriable=True,
+-                next_retry_at=datetime.now(timezone.utc) + timedelta(seconds=delay),
++                retry_in_seconds=delay,
+             )
+             await self._dlq_store.save(dlq_record)
+             logger.error(
+diff --git a/src/solace_events/reaper.py b/src/solace_events/reaper.py
+index adb37f5..a94a198 100644
+--- a/src/solace_events/reaper.py
++++ b/src/solace_events/reaper.py
+@@ -13,7 +13,6 @@ import json
+ import time
+ from collections.abc import Awaitable, Callable, Mapping
+ from dataclasses import dataclass
+-from datetime import UTC, datetime, timedelta
+ from typing import Any, TypeVar
+ 
+ import structlog
+@@ -307,7 +306,7 @@ class DLQReaper:
+             return
+         delay = compute_backoff_seconds(redrives, self._backoff_base_seconds, self._backoff_max_seconds)
+         await self._call(STORE_CALL_TIMEOUT_SECONDS, self._store.record_redrive_failure,
+-                         record.id, message, datetime.now(UTC) + timedelta(seconds=delay), False,
++                         record.id, message, delay, False,
+                          lease_ends_at=record.lease_ends_at)
+         stats.failed += 1
+         logger.error("dlq_redrive_failed", redrives=redrives, retry_in_seconds=delay,
+diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
+index dd7ccc2..8220314 100644
+--- a/tests/bootstrap/test_mvp_036_alert_rules.py
++++ b/tests/bootstrap/test_mvp_036_alert_rules.py
+@@ -3,7 +3,8 @@
+ fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
+ 
+ Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
+-import math, re, subprocess
++import math, re, subprocess, time, uuid
++from functools import partial
+ from pathlib import Path
+ import pytest, yaml
+ 
+@@ -209,7 +210,7 @@ def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage
+     assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
+     assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
+     assert "alertmanager_data" in frag["volumes"]
+-    assert am["tmpfs"] == ["/run/alertmanager"]
++    assert am["tmpfs"] == ["/run/alertmanager:uid=65534,gid=65534,mode=0700"]
+     assert am["restart"] == "unless-stopped"
+     assert am["environment"]["ALERTMANAGER_SMTP_REQUIRE_TLS"] == "${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}"
+ 
+@@ -244,9 +245,14 @@ VALID_ENV = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_EMAIL_FR
+ RENDER = "/bin/sh /etc/alertmanager-src/render-config.sh"
+ CONFIG = "/run/alertmanager/alertmanager.yml"
+ 
++def _tmpfs():
++    # the image runs as nobody and has no /run, so the config directory is a tmpfs: the one of the fragment
++    frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
++    (tmpfs,) = frag["services"]["alertmanager"]["tmpfs"]
++    return ["--tmpfs", tmpfs]
++
+ def _alertmanager(env, script):
+-    # the image runs as nobody and has no /run, so the config directory is a tmpfs, as in the fragment
+-    args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
++    args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
+     for name, value in env.items():
+         args += ["-e", f"{name}={value}"]
+     return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
+@@ -258,6 +264,27 @@ def test_rendered_alertmanager_config_is_valid():
+     out = _alertmanager(VALID_ENV, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG}")
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_alertmanager_starts_again_after_a_restart_of_its_container():
++    """A plain tmpfs is root's own at the second start: the config could not be written, and no alert was mailed after a
++    crash or a reboot (found by the restore drill of WS-05.17)."""
++    env = [arg for name, value in VALID_ENV.items() for arg in ("-e", f"{name}={value}")]
++    name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
++    docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
++    docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
++            "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "/etc/alertmanager-src/render-config.sh"], check=True)
++    try:
++        for start in ("first", "second", "third"):
++            if start != "first":
++                docker(["docker", "restart", "-t", "5", name], check=True)
++            deadline = time.monotonic() + 30
++            while (ready := docker(["docker", "exec", name, *HEALTHCHECK[1:]])).returncode and time.monotonic() < deadline:
++                time.sleep(0.5)
++            assert ready.returncode == 0, f"{start} start: {docker(['docker', 'logs', '--tail', '5', name]).stderr}"
++    finally:
++        docker(["docker", "rm", "-f", "-v", name])
++
+ @pytest.mark.integration
+ @pytest.mark.realinfra
+ def test_rendered_config_mails_every_alert_and_repeats_crisis_alerts_hourly():
+diff --git a/tests/build/test_ws12_f4_compiled_lexicon_image.py b/tests/build/test_ws12_f4_compiled_lexicon_image.py
+new file mode 100644
+index 0000000..9cd6020
+--- /dev/null
++++ b/tests/build/test_ws12_f4_compiled_lexicon_image.py
+@@ -0,0 +1,116 @@
++"""WS-12.F4: every image whose service screens messages carries the compiled crisis lexicon, made in its own build."""
++from __future__ import annotations
++
++import re
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++from scripts.ci import build_images, dockerfiles, run_suites
++from scripts.ci.images import IMAGES
++from solace_clinical.lexicon import COMPILE_LEXICON, LEXICON_PATH, compiled_lexicon_path
++
++ROOT = Path(__file__).resolve().parents[2]
++_FILE = compiled_lexicon_path(LEXICON_PATH).relative_to(ROOT).as_posix()
++_CODE = re.fullmatch(r'PYTHONPATH=src \.venv/bin/python -c "(.+)"', COMPILE_LEXICON)[1]
++_STEP = f'RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "{_CODE}"'
++_SCREENS = re.compile(r"\b(?:screen_text|load_lexicon)\b")
++
++
++def _screens(image) -> bool:
++    source = (ROOT / image.dockerfile).parent / "src"
++    return bool(image.module) and any(_SCREENS.search(path.read_text(encoding="utf-8")) for path in source.rglob("*.py"))
++
++
++SCREENING = [image for image in IMAGES if _screens(image)]
++OTHERS = [image for image in IMAGES if not _screens(image)]
++
++
++def _text(image) -> str:
++    return (ROOT / image.dockerfile).read_text(encoding="utf-8")
++
++
++def test_the_screening_services_are_found() -> None:
++    assert {image.name for image in SCREENING} == {
++        "orchestrator-service", "safety-service", "therapy-service", "diagnosis-service", "memory-service"}
++    assert [image for image in IMAGES if image.screens] == SCREENING
++
++
++@pytest.mark.parametrize("image", SCREENING, ids=lambda i: i.name)
++def test_the_build_stage_compiles_the_lexicon_and_the_image_takes_the_file(image) -> None:
++    """A failing step fails the build: ``RUN`` with nothing after the command (``||`` is refused by test_mvp_248)."""
++    builder, runtime = re.split(r"^FROM .* AS runtime$", _text(image), flags=re.MULTILINE)
++    lines = builder.splitlines()
++    assert lines.count(_STEP) == 1
++    before = lines[:lines.index(_STEP)]
++    assert "COPY src/solace_common/ ./src/solace_common/" in before and "COPY src/solace_clinical/ ./src/solace_clinical/" in before
++    assert any("uv pip sync" in line for line in before)
++    copies = [copy for copy in dockerfiles.parse(ROOT / image.dockerfile).copies if copy.stage == 1]
++    (own,) = (copy for copy in copies if copy.sources == (f"/build/{_FILE}",))
++    assert own.flags == {"from": "builder"} and own.dest == f"./{_FILE}" and own.workdir == "/app"
++    whole = next(copy for copy in copies if copy.sources == ("src/",))
++    assert copies.index(whole) < copies.index(own)
++    assert runtime.index(_FILE) < runtime.index("USER appuser")  # root owns it: the service can read it and not write it
++
++
++def test_the_step_is_the_same_in_every_image_so_that_it_runs_once_for_all_of_them() -> None:
++    """BuildKit reuses a step when it and everything before it in its stage are the same."""
++    stages = {_text(image).split("AS builder")[1].split("\nFROM ")[0] for image in SCREENING}
++    assert len(stages) == 1
++
++
++@pytest.mark.parametrize("image", OTHERS, ids=lambda i: i.name)
++def test_an_image_that_does_not_screen_has_no_such_step(image) -> None:
++    assert "lexicon" not in _text(image)
++
++
++@pytest.mark.parametrize("current", [True, False])
++def test_the_probe_of_a_built_image_fails_when_a_start_would_not_take_the_file(monkeypatch, current) -> None:
++    """The file is made in one stage and used in another: only the built image can say that the two agree."""
++    ran: list[list[str]] = []
++
++    def noted(cmd, **_):
++        ran.append(cmd)
++        return subprocess.CompletedProcess(cmd, 0 if current or "compiled_lexicon_is_current" not in cmd[-1] else 1)
++
++    monkeypatch.setattr(build_images.subprocess, "run", noted)
++    for image in IMAGES:
++        ran.clear()
++        asked = image in SCREENING
++        assert build_images.main(["--image", image.name, "--tag", "t", "--probe"]) == (1 if asked and not current else 0)
++        assert [cmd for cmd in ran if "compiled_lexicon_is_current" in cmd[-1]] == ([ran[-1]] if asked else [])
++
++
++def test_what_the_probe_runs_tells_a_current_file_from_none(monkeypatch, tmp_path) -> None:
++    code = build_images.LEXICON_PROBE
++    for current, answer in ((True, 0), (False, 1)):
++        body = f"from solace_clinical import lexicon as x; x.compiled_lexicon_is_current = lambda: {current}; " + code
++        assert subprocess.run([sys.executable, "-c", body], cwd=ROOT, env=run_suites.child_env(
++            "unit", profile=None, require_realinfra=False), capture_output=True, timeout=120).returncode == answer
++
++
++# --- the unit tier: one compile for all its test processes --------------------------------------------------------------
++
++def _run(monkeypatch, *argv: str) -> list[list[str]]:
++    ran: list[list[str]] = []
++
++    def noted(cmd, **_):
++        ran.append(cmd)
++        return subprocess.CompletedProcess(cmd, 1 if "pytest" not in cmd else 0)
++
++    monkeypatch.setattr(run_suites.subprocess, "run", noted)
++    assert run_suites.main(list(argv)) == 0  # a compile that fails costs time and no test
++    return ran
++
++
++def test_the_unit_tier_compiles_the_lexicon_once_before_its_suites(monkeypatch) -> None:
++    ran = _run(monkeypatch, "--tier", "unit")
++    assert ran[0][0] == sys.executable and "write_compiled_lexicon" in ran[0][2] and "compiled_lexicon_is_current" in ran[0][2]
++    assert all("pytest" in cmd for cmd in ran[1:]) and len(ran) > 5
++
++
++@pytest.mark.parametrize("argv", [("--tier", "unit", "--suite", "tests/build"), ("--tier", "unit", "--path", "tests/build", "--path", "tests/deploy"), ("--tier", "unit", "--dry-run"), ("--tier", "clinical")])
++def test_a_run_of_chosen_suites_does_not_pay_for_it(monkeypatch, argv) -> None:
++    assert all("pytest" in cmd for cmd in _run(monkeypatch, *argv))
+diff --git a/tests/clinical/test_lexicon_compiled_file.py b/tests/clinical/test_lexicon_compiled_file.py
+new file mode 100644
+index 0000000..5cb0522
+--- /dev/null
++++ b/tests/clinical/test_lexicon_compiled_file.py
+@@ -0,0 +1,687 @@
++"""The compiled file of crisis lexicon v1 (WS-12.F4): a service start that does not compile 986 patterns.
++
++An image carries the compiled patterns in a file made from its own YAML, code and Python. These tests hold three things:
++the file gives exactly the lexicon that a full load gives; anything but exactly the right file gives a full load and one
++WARNING; and nothing is left to do at the first message. The unit tests use a small lexicon of made-up words.
++"""
++import dataclasses
++import datetime
++import gc
++import json
++import os
++import re
++import shutil
++import stat
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++import yaml
++from structlog.testing import capture_logs
++
++from solace_clinical import compiled_form, screen
++from solace_clinical import lexicon as loader
++from solace_clinical.lexicon import LEXICON_PATH, LexiconError, load_lexicon
++from solace_clinical.phrases import load_phrase_set
++
++pytestmark = pytest.mark.clinical
++_ROOT = Path(__file__).resolve().parents[2]
++_USED, _IN_FULL = "crisis_lexicon_loaded", "crisis_lexicon_loaded_in_full"
++_LAZY = ("words", "rules_with_anchors", "anchors_by_word")
++
++
++def _rule(rule_id="T-ONE", patterns=("\\b(zorp|quux) (?:the|a) blip\\b", "\\bblip$"), **changes):
++    return {"id": rule_id, "category": "self_harm", "level": "HIGH", "patterns": list(patterns),
++            "requires_first_person": False, "negation_policy": "clause"} | changes
++
++
++def _document(*rules):
++    rules = list(rules or (_rule(), _rule("T-TWO", ["\\bplugh {{thing}}\\b", "\\b[a-f\u00e9]{2,9}x\\b"], level="ELEVATED")))
++    return {"metadata": {"version": loader.LEXICON_VERSION, "approved_by": "nobody", "approved_at": None,
++                         "jurisdiction": "test", "languages": ["en"]},
++            "fragments": {"thing": ["fred", "waldo"]} if len(rules) == 2 else {},
++            "rules": rules, "totals": {"rules": len(rules), "patterns": sum(len(rule["patterns"]) for rule in rules)}}
++
++
++def _write(path, document):
++    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8", newline="\n")
++    return path
++
++
++@pytest.fixture
++def small(tmp_path, monkeypatch):
++    """A small lexicon that stands where the shipped one does, with an up-to-date lint digest and no compiled file."""
++    loader._load.cache_clear()
++    path = _write(tmp_path / "small.yaml", _document())
++    monkeypatch.setattr(loader, "LEXICON_PATH", path)
++    loader.renew_lint_digest(path)
++    yield path
++    loader._load.cache_clear()
++
++
++@pytest.fixture
++def compiled(small):
++    """The compiled file of the small lexicon."""
++    return loader.write_compiled_lexicon(small)
++
++
++def _load_again():
++    """(lexicon, log entries) of a load that finds nothing in the cache."""
++    loader._load.cache_clear()
++    with capture_logs() as logs:
++        found = load_lexicon()
++    return found, logs
++
++
++def _everything(lexicon):
++    """All that a screen can see of a lexicon. ``==`` of two patterns compares their text, flags and code, and leaves
++    the groups and their names out (``pattern_richcompare`` in CPython's ``Modules/_sre/sre.c``)."""
++    return (dict(lexicon.metadata), lexicon.rules, [getattr(lexicon, name) for name in _LAZY],
++            [p and (p, p.pattern, p.flags, p.groups, dict(p.groupindex)) for rule in lexicon.rules for p in (*rule.compiled, *rule.cores)])
++
++
++def _fresh(path):
++    """The lexicon by the full way, whatever files there are."""
++    return loader._read_lexicon(path)[1]
++
++
++def _assert_used(path):
++    found, logs = _load_again()
++    assert [(entry["event"], entry["log_level"], entry["compiled"]) for entry in logs] == [(_USED, "info", "used")]
++    assert _everything(found) == _everything(_fresh(path))
++
++
++def _assert_in_full(path, why):
++    found, logs = _load_again()
++    assert [(entry["event"], entry["log_level"], entry["compiled"]) for entry in logs] == [(_IN_FULL, "warning", why)]
++    assert loader.COMPILE_LEXICON in logs[0]["renew"]
++    assert _everything(found) == _everything(_fresh(path))
++
++
++# --- the right file: the same lexicon, and none of the work ------------------------------------------------------------
++
++def test_the_compiled_file_gives_the_same_lexicon(small, compiled):
++    assert compiled == loader.compiled_lexicon_path(small) and compiled.parent == small.parent
++    _assert_used(small)
++
++
++def test_a_load_from_the_compiled_file_reads_no_yaml_and_compiles_nothing(small, compiled, monkeypatch):
++    def refused(*_, **__):
++        raise AssertionError("a load from the compiled file did the work again")
++    monkeypatch.setattr(loader, "_read_document", refused)
++    monkeypatch.setattr(loader, "_lint_lexicon", refused)
++    monkeypatch.setattr(re._parser, "parse", refused)
++    monkeypatch.setattr(re._compiler, "_code", refused)
++    found, logs = _load_again()
++    assert [entry["event"] for entry in logs] == [_USED] and len(found.rules) == 2
++
++
++def test_the_compiled_file_is_read_once_for_each_process(small, compiled):
++    found, _ = _load_again()
++    compiled.unlink()
++    assert load_lexicon() is found
++
++
++def test_another_lexicon_file_has_no_compiled_form(small, compiled, tmp_path):
++    """Only the shipped lexicon has one; a file that a test or a tool names is read as before, without a word about it."""
++    other = _write(tmp_path / "other.yaml", _document())
++    loader.renew_lint_digest(other)
++    loader.compiled_lexicon_path(other).write_bytes(compiled.read_bytes())
++    with capture_logs() as logs:
++        assert load_lexicon(other).rules
++    assert logs == []
++
++
++@pytest.mark.parametrize("has_file", [True, False])
++def test_nothing_is_left_for_the_first_message(small, has_file):
++    """The words and the anchors were made at the first message (a quarter of a second for the shipped lexicon)."""
++    if has_file:
++        loader.write_compiled_lexicon(small)
++    found, _ = _load_again()
++    assert set(_LAZY) <= vars(found).keys()
++    assert all(isinstance(p, re.Pattern) for rule in found.rules for p in rule.compiled)
++
++
++@pytest.mark.parametrize("has_file", [True, False])
++def test_no_pattern_is_compiled_for_a_message_that_matches(small, monkeypatch, has_file):
++    """What a pattern says without its exclusions is a second pattern, asked for at a match. It was compiled at the first
++    match of each pattern: up to a tenth of a second, and only for a message in a crisis."""
++    _write(small, _document(_rule(patterns=["\\bzorp the blip\\b(?! of plugh\\Z)", "\\bquux the blip\\b"])))
++    loader.renew_lint_digest(small)
++    if has_file:
++        loader.write_compiled_lexicon(small)
++    found, logs = _load_again()
++    assert [entry["compiled"] for entry in logs] == ["used" if has_file else "missing"]
++    re.purge()
++
++    def refused(*_, **__):
++        raise AssertionError("a pattern was compiled while a message was screened")
++    monkeypatch.setattr(re._parser, "parse", refused)
++    monkeypatch.setattr(re._compiler, "compile", refused)
++    monkeypatch.setattr(re._compiler, "_code", refused)
++    monkeypatch.setattr(loader, "pattern_from", refused)
++    for said, counts in (("zorp the blip", True), ("quux the blip", True), ("zorp the blip of plugh", False),
++                         ("zorp the blip just of plugh", False)):  # the last: an exclusion with a hedge inside it
++        assert (screen.screen_text(said).rule_ids == ("T-ONE",)) is counts, said
++
++
++@pytest.mark.parametrize("has_file", [True, False])
++def test_every_pattern_has_what_it_says_without_its_exclusions(small, has_file):
++    document = _document(_rule(patterns=["\\b(zorp|quux) the blip\\b(?! of plugh\\Z)", "\\bquux\\b"]), _rule("T-TWO", ["\\bfred\\b"]))
++    document["fragments"] = {}
++    _write(small, document)
++    loader.renew_lint_digest(small)
++    if has_file:
++        loader.write_compiled_lexicon(small)
++    first, second = _load_again()[0].rules
++    assert first.cores == (re.compile("\\b(zorp|quux) the blip\\b", re.MULTILINE), None) and first.cores[0].groups == 1
++    assert second.cores == (None,)
++
++
++def test_names_and_groups_of_a_pattern_come_back(small):
++    """A pattern of the lexicon cannot name a group (``P`` is upper case), so the parts are tested here."""
++    for text in ("\\b(?P<q>zorp|plugh) (blip)\\b", "(a)(?P<q>b)|(?P<r>c)(d)?", "\\bzorp\\b", "(?i:z)orp$", "(?>zorp|a)*+b", "[^a-\u0451]{2,}?"):
++        right = re.compile(text, re.MULTILINE)
++        ours = compiled_form.pattern_from(text, right.flags, compiled_form.code_of(text, int(re.MULTILINE)), right.groups, dict(right.groupindex))
++        assert (ours, ours.pattern, ours.flags, ours.groups, dict(ours.groupindex)) == (
++            right, right.pattern, right.flags, right.groups, dict(right.groupindex))
++        for said in ("zorp blip", "plugh blip", "ab", "c", "cd", "zorp", "Zorp", "\u0452\u0452"):
++            one, two = ours.search(said), right.search(said)
++            assert (one is None) == (two is None)
++            if one and two:
++                assert (one.regs, one.lastgroup, one.groupdict()) == (two.regs, two.lastgroup, two.groupdict())
++
++
++def test_the_date_of_a_sign_off_comes_back_as_a_date(small):
++    document = _document()
++    document["metadata"]["approved_at"] = datetime.date(2027, 1, 31)
++    _write(small, document)
++    loader.write_compiled_lexicon(small)
++    _assert_used(small)
++    assert _load_again()[0].metadata["approved_at"] == datetime.date(2027, 1, 31)
++
++
++@pytest.mark.parametrize("was_on", [True, False])
++def test_the_garbage_collector_is_as_it_was(small, compiled, was_on):
++    try:
++        (gc.enable if was_on else gc.disable)()
++        _load_again()
++        assert gc.isenabled() is was_on
++    finally:
++        gc.enable()
++
++
++# --- anything else: the full load, and one WARNING ----------------------------------------------------------------------
++
++def test_no_file_is_a_full_load_with_a_warning(small):
++    _assert_in_full(small, "missing")
++
++
++@pytest.mark.parametrize(("state", "why"), [("a folder", "unreadable"), ("empty", "damaged"), ("not ours", "damaged"),
++                                            ("more after it", "damaged"), ("the header alone", "damaged"),
++                                            ("another content under this header", "damaged")])
++def test_a_file_that_is_not_one_is_a_full_load_with_a_warning(small, compiled, state, why):
++    data = compiled.read_bytes()
++    compiled.unlink()
++    if state == "a folder":
++        compiled.mkdir()
++    else:
++        head = data.split(b"\n", 3)
++        compiled.write_bytes({"empty": b"", "not ours": b"\x80\x04" + data, "more after it": data + b"\n",
++                              "the header alone": b"\n".join(head[:3]) + b"\n",
++                              "another content under this header": b"\n".join(head[:3]) + b"\n" + head[3][::-1]}[state])
++    _assert_in_full(small, why)
++
++
++def test_every_changed_byte_and_every_cut_is_found(small, compiled):
++    """One bit of each byte of the file, the header included, and every length: none of them may be used."""
++    data = compiled.read_bytes()
++    key = loader._compiled_key(small.read_bytes())
++    compiled_form.unpack(data, key)
++    for place in range(len(data)):
++        for bit in (1, 32):
++            broken = bytearray(data)
++            broken[place] ^= bit
++            with pytest.raises(compiled_form.CompiledFormError):
++                compiled_form.unpack(bytes(broken), key)
++        with pytest.raises(compiled_form.CompiledFormError):
++            compiled_form.unpack(data[:place], key)
++
++
++def _content(small):
++    """(facts, codes) of the file as it should be."""
++    return compiled_form.unpack(loader.compiled_lexicon_path(small).read_bytes(), loader._compiled_key(small.read_bytes()))
++
++
++_WRONG = {  # contents that a wrong writer could file under a right key and a right checksum
++    "a code that is none": lambda facts, codes: codes.__setitem__(0, 9999),
++    "a jump out of the pattern": lambda facts, codes: codes.__setitem__(1, 2**31),
++    "too few codes": lambda facts, codes: codes.__delitem__(-1),
++    "too many codes": lambda facts, codes: codes.append(1),
++    "an unknown level": lambda facts, codes: facts["rules"][0].__setitem__(2, "x"),
++    "a rule that lost a part": lambda facts, codes: facts["rules"][0].pop(),
++    "no rules": lambda facts, codes: facts.pop("rules"),
++}
++
++
++@pytest.mark.parametrize("name", sorted(_WRONG))
++def test_a_content_that_cannot_be_a_lexicon_is_a_full_load(small, compiled, name):
++    """``_sre.compile`` checks the code it is given (``_validate`` in ``sre.c``) and raises; whatever is raised, the
++    screen is there."""
++    facts, codes = _content(small)
++    codes = list(codes)
++    _WRONG[name](facts, codes)
++    compiled.write_bytes(compiled_form.pack(loader._compiled_key(small.read_bytes()), facts, [codes]))
++    _assert_in_full(small, "damaged")
++
++
++@pytest.mark.parametrize("change", [lambda b: b + b"\n", lambda b: b"# x\n" + b, lambda b: b.replace(b"plugh", b"plugs"),
++                                    lambda b: b.replace(b"nobody", b"nobodz")])
++def test_a_changed_yaml_is_a_full_load(small, compiled, change):
++    small.write_bytes(change(small.read_bytes()))
++    loader.renew_lint_digest(small)
++    _assert_in_full(small, "different")
++
++
++def test_the_file_of_another_lexicon_is_a_full_load(small, compiled):
++    other = compiled.read_bytes()
++    _write(small, _document(_rule(patterns=["\\bplugh\\b"])))
++    loader.renew_lint_digest(small)
++    compiled.write_bytes(other)
++    _assert_in_full(small, "different")
++
++
++def test_a_whole_content_under_the_key_of_another_file_is_a_full_load(small, compiled):
++    """The checksum stands for the key too: two halves that are both whole and do not belong together are found."""
++    own = compiled.read_bytes()
++    _write(small, _document(_rule(patterns=["\\bplugh\\b"])))
++    loader.renew_lint_digest(small)
++    right = loader.write_compiled_lexicon(small).read_bytes()
++    name, key, _, _ = right.split(b"\n", 3)
++    _, _, checksum, body = own.split(b"\n", 3)
++    compiled.write_bytes(b"\n".join((name, key, checksum, body)))
++    _assert_in_full(small, "damaged")
++
++
++@pytest.mark.parametrize("what", ["the version of Python", "the kind of Python", "the regular expressions", "the size of a code", "the byte order", "the YAML library"])
++def test_another_python_is_a_full_load(small, compiled, monkeypatch, what):
++    _assert_used(small)
++    sre = compiled_form._sre()
++    with monkeypatch.context() as patch:
++        if what == "the version of Python":
++            patch.setattr(sys, "version", sys.version.replace("3.12.", "3.12.9", 1))
++        elif what == "the kind of Python":
++            patch.setattr(sys.implementation, "cache_tag", "pypy312")
++        elif what == "the regular expressions":
++            patch.setattr(sre, "MAGIC", sre.MAGIC + 1)
++        elif what == "the size of a code":
++            patch.setattr(sre, "CODESIZE", 2)
++        elif what == "the byte order":
++            patch.setattr(sys, "byteorder", "big" if sys.byteorder == "little" else "little")
++        else:
++            patch.setattr(yaml, "__version__", "0.1")
++        data = small.read_bytes()
++        with pytest.raises(compiled_form.CompiledFormError, match="different"):
++            compiled_form.unpack(compiled.read_bytes(), loader._compiled_key(data))
++    _assert_used(small)
++
++
++def test_the_file_stands_for_every_module_that_makes_the_lexicon():
++    names = {path.parent.name + "/" + path.name for path in loader._compiled_code()}
++    assert names == {f"solace_clinical/{name}.py" for name in ("lexicon", "normalize", "fusion", "compiled_form")} | {
++        "solace_common/enums.py"} | {f"re/{name}.py" for name in ("__init__", "_parser", "_compiler", "_constants", "_casefix")}
++
++
++def test_every_module_that_runs_in_a_full_load_is_one_of_them(small):
++    ran = set()
++
++    def note(frame, event, _):
++        if event == "call":
++            ran.add(frame.f_code.co_filename)
++
++    re.purge()
++    sys.setprofile(note)
++    try:
++        _fresh(small).words  # noqa: B018 - it is made on the first use
++    finally:
++        sys.setprofile(None)
++    covered = {str(path) for path in loader._compiled_code()}
++    assert str(Path(loader.__file__).resolve()) in ran & covered
++    ours = {name for name in ran - covered if "solace" in Path(name).name or "/src/solace_" in name}
++    assert ours == set()
++    assert {Path(name).parent.name for name in ran - covered if "site-packages" in name} <= {"yaml"}  # its version is in the key
++
++
++@pytest.mark.parametrize("index", range(10))
++def test_a_changed_byte_of_the_code_is_a_full_load(small, compiled, monkeypatch, tmp_path, index):
++    code = loader._compiled_code()
++    assert len(code) == 10
++    copy = tmp_path / code[index].name
++    copy.write_bytes(code[index].read_bytes())
++    monkeypatch.setattr(loader, "_compiled_code", lambda: (*code[:index], copy, *code[index + 1:]))
++    _assert_used(small)
++    copy.write_bytes(copy.read_bytes() + b"#")
++    _assert_in_full(small, "different")
++    copy.unlink()
++    _assert_in_full(small, "unreadable")
++
++
++def test_a_broken_yaml_stops_the_load_whatever_compiled_file_there_is(small, compiled):
++    small.write_text("rules: [", encoding="utf-8")
++    loader._load.cache_clear()
++    with pytest.raises(LexiconError):
++        load_lexicon()
++    small.unlink()
++    with pytest.raises(LexiconError):
++        load_lexicon()
++
++
++# --- the maker of the file ----------------------------------------------------------------------------------------------
++
++def test_a_lexicon_that_the_lint_refuses_gets_no_file(small):
++    """The digest file is of the lexicon before: the lint runs in full, as in a load."""
++    _write(small, _document(_rule(patterns=["\\bzorp(?: (?:very ){0,4}much){0,4} blip\\b"])))
++    with pytest.raises(LexiconError, match="repeats a group"):
++        loader.write_compiled_lexicon(small)
++    assert not loader.compiled_lexicon_path(small).exists()
++
++
++def test_a_broken_lexicon_gets_no_file_and_the_old_one_stays_unused(small, compiled):
++    before = compiled.read_bytes()
++    small.write_text("rules: [", encoding="utf-8")
++    with pytest.raises(LexiconError):
++        loader.write_compiled_lexicon(small)
++    assert compiled.read_bytes() == before
++    assert sorted(path.name for path in small.parent.iterdir()) == ["small.compiled", "small.lint.sha256", "small.yaml"]
++
++
++_CORES, _COMPILED = 8, 9  # the places in a rule of the file: the fields of ``Rule`` in the order of ``_facts_of``
++
++
++def _other_code(place):
++    """Pattern ``place`` of the first rule gets the code of another text with as many groups; its size stays right."""
++    def change(rule, facts, codes):
++        assert [part is None for part in rule[_CORES]] == [False, True]  # so the codes are: core 0, pattern 0, pattern 1
++        codes[place] = compiled_form.code_of("\\b(zorp|quuz) (?:the|a) blip\\b", int(re.MULTILINE))
++        (rule[_CORES][0], rule[_COMPILED][0])[place][-1] = len(codes[place])
++    return change
++
++
++def _no_core(rule, facts, codes):
++    rule[_CORES][0] = None
++    codes.pop(0)
++
++
++_DIFFERENT = {  # name: a change of one thing in the content of the file, which still can be read as a lexicon
++    "id": lambda rule, facts, codes: rule.__setitem__(0, "T-TWO"),
++    "category": lambda rule, facts, codes: rule.__setitem__(1, "violence"),
++    "level": lambda rule, facts, codes: rule.__setitem__(2, "ELEVATED"),
++    "requires_first_person": lambda rule, facts, codes: rule.__setitem__(3, True),
++    "negation_policy": lambda rule, facts, codes: rule.__setitem__(4, "none"),
++    "patterns": lambda rule, facts, codes: rule.__setitem__(5, ("\\bzorp blip\\b", rule[5][1])),
++    "anchors": lambda rule, facts, codes: rule.__setitem__(6, [["quuz"], ["blip"]]),
++    "further": lambda rule, facts, codes: rule.__setitem__(7, [[["quuz"]], []]),
++    "text": lambda rule, facts, codes: rule[_COMPILED][0].__setitem__(0, "\\bzorp blip\\b"),
++    "flags": lambda rule, facts, codes: rule[_COMPILED][0].__setitem__(1, rule[_COMPILED][0][1] | int(re.VERBOSE)),
++    "groups": lambda rule, facts, codes: rule[_COMPILED][1].__setitem__(2, 7),
++    "names": lambda rule, facts, codes: rule[_COMPILED][0].__setitem__(3, {"q": 1}),
++    "code": _other_code(1),
++    "no core": _no_core,
++    "text of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(0, "\\bzorp blip\\b"),
++    "flags of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(1, rule[_CORES][0][1] | int(re.VERBOSE)),
++    "groups of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(2, 7),
++    "names of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(3, {"q": 1}),
++    "code of a core": _other_code(0),
++    "words": lambda rule, facts, codes: facts["words"].pop(),
++    "metadata": lambda rule, facts, codes: facts["metadata"].__setitem__("approved_by", "somebody"),
++}
++
++
++@pytest.mark.parametrize("difference", _DIFFERENT)
++def test_a_file_that_would_not_give_the_same_lexicon_is_not_written(small, monkeypatch, difference):
++    """The maker reads its own file back, and compares the whole of it with the lexicon of the full load."""
++    _write(small, _document(_rule(patterns=["\\b(zorp|quux) (?:the|a) blip\\b(?! of plugh\\Z)", "\\bblip\\b"])))
++    loader.renew_lint_digest(small)
++    real, read = loader._facts_of, []
++
++    def wrong(lexicon):
++        facts, codes = real(lexicon)
++        _DIFFERENT[difference](facts["rules"][0], facts, codes)
++        return facts, codes
++
++    def noted(facts, codes, make=loader._from_facts):
++        read.append(make(facts, codes))
++        return read[-1]
++
++    monkeypatch.setattr(loader, "_facts_of", wrong)
++    monkeypatch.setattr(loader, "_from_facts", noted)
++    with pytest.raises(LexiconError, match="would not give the same"):
++        loader.write_compiled_lexicon(small)
++    assert len(read) == 1  # it could be read: the comparison refused it, not the reader
++    assert not loader.compiled_lexicon_path(small).exists()
++
++
++def test_every_field_of_a_rule_has_a_case_that_the_maker_must_refuse():
++    """A field that is new, or that ``==`` of two rules leaves out, is one that a wrong file could change unseen."""
++    fields = {field.name: field.compare for field in dataclasses.fields(loader.Rule)}
++    assert all(fields.values())
++    assert fields.keys() - {"compiled", "cores"} <= _DIFFERENT.keys()  # these two have a case for each of their parts
++
++
++@pytest.mark.parametrize("what", ["the code", "the YAML"])
++def test_what_changes_while_the_file_is_made_gets_no_file(small, monkeypatch, tmp_path, what):
++    code = loader._compiled_code()
++    copy = tmp_path / "code.py"
++    copy.write_bytes(code[-1].read_bytes())
++    monkeypatch.setattr(loader, "_compiled_code", lambda: (*code[:-1], copy))
++    real = loader._facts_of
++
++    def saved_meanwhile(lexicon):
++        path = copy if what == "the code" else small
++        path.write_bytes(path.read_bytes() + b"#")
++        return real(lexicon)
++
++    monkeypatch.setattr(loader, "_facts_of", saved_meanwhile)
++    with pytest.raises(LexiconError, match="changed"):
++        loader.write_compiled_lexicon(small)
++    assert not loader.compiled_lexicon_path(small).exists()
++
++
++def test_a_process_that_runs_other_code_than_the_saved_one_writes_nothing(small, monkeypatch, tmp_path):
++    code = loader._compiled_code()
++    copy = tmp_path / code[0].name
++    copy.write_bytes(code[0].read_bytes() + b"\nMORE = 1\n")
++    monkeypatch.setattr(loader, "_compiled_code", lambda: (copy, *code[1:]))
++    with pytest.raises(LexiconError, match="changed"):
++        loader.write_compiled_lexicon(small)
++    assert not loader.compiled_lexicon_path(small).exists()
++
++
++def test_the_file_is_made_whole_and_every_user_may_read_it(small, compiled):
++    compiled.write_bytes(b"damaged")
++    old_mask = os.umask(0o077)
++    try:
++        loader.write_compiled_lexicon(small)
++    finally:
++        os.umask(old_mask)
++    assert stat.S_IMODE(compiled.stat().st_mode) == 0o644
++    _assert_used(small)
++    assert sorted(path.name for path in small.parent.iterdir()) == ["small.compiled", "small.lint.sha256", "small.yaml"]
++
++
++def test_a_file_that_cannot_take_its_place_fails_and_leaves_nothing_behind(small):
++    loader.compiled_lexicon_path(small).mkdir()
++    with pytest.raises(OSError):
++        loader.write_compiled_lexicon(small)
++    assert sorted(path.name for path in small.parent.iterdir()) == ["small.compiled", "small.lint.sha256", "small.yaml"]
++
++
++def test_the_file_holds_text_and_numbers_only(small, compiled):
++    """No pickle and no marshal ("not intended to be secure against erroneous or maliciously constructed data"): what is
++    read is a checksum, then JSON and numbers."""
++    facts, codes = _content(small)
++    assert json.loads(json.dumps(facts)) == facts and {type(code) for code in codes} == {int}
++    source = Path(compiled_form.__file__).read_text(encoding="utf-8")
++    assert not re.search(r"^\s*(?:import|from) .*\b(?:pickle|marshal|shelve|dill)\b|\b(?:eval|exec)\(", source, re.MULTILINE)
++
++
++def test_whether_the_file_is_current_is_told_without_a_load(small, monkeypatch):
++    assert loader.compiled_lexicon_is_current(small) is False
++    file = loader.write_compiled_lexicon(small)
++    monkeypatch.setattr(loader, "_read_lexicon", None)
++    assert loader.compiled_lexicon_is_current(small) is True
++    file.write_bytes(file.read_bytes()[:-1])
++    assert loader.compiled_lexicon_is_current(small) is False
++
++
++@pytest.mark.parametrize("other", ["YAML", "code", "Python"])
++def test_a_whole_file_of_something_else_is_not_current(small, compiled, monkeypatch, tmp_path, other):
++    """The probe of an image and ``run_suites.py`` ask this: it must say no wherever a start would refuse the file."""
++    code = loader._compiled_code()
++    copy = tmp_path / code[0].name
++    copy.write_bytes(code[0].read_bytes())
++    monkeypatch.setattr(loader, "_compiled_code", lambda: (copy, *code[1:]))
++    assert loader.compiled_lexicon_is_current(small) is True
++    if other == "Python":
++        monkeypatch.setattr(compiled_form._sre(), "MAGIC", compiled_form._sre().MAGIC + 1)
++    else:
++        changed = small if other == "YAML" else copy
++        changed.write_bytes(changed.read_bytes() + b"#")
++    assert loader.compiled_lexicon_is_current(small) is False
++    loader.renew_lint_digest(small)
++    _assert_in_full(small, "different")
++
++
++def test_the_command_makes_the_file_and_fails_when_it_cannot(tmp_path):
++    """The command as it is written, in a copy of the packages with a small lexicon: what the image build runs."""
++    for package in ("solace_clinical", "solace_common"):
++        shutil.copytree(_ROOT / "src" / package, tmp_path / "src" / package, ignore=shutil.ignore_patterns("__pycache__", "*.compiled"))
++    path = _write(tmp_path / "src" / "solace_clinical" / LEXICON_PATH.name, _document())
++    command = re.fullmatch(r'PYTHONPATH=src \.venv/bin/python -c "(.+)"', loader.COMPILE_LEXICON)
++    env = {**os.environ, "PYTHONPATH": str(tmp_path / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
++
++    def run(code):
++        return subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
++
++    load = "from solace_clinical.lexicon import load_lexicon; load_lexicon()"
++    assert _IN_FULL in run(load).stdout
++    assert command and run(command[1]).returncode == 0
++    assert loader.compiled_lexicon_path(path).is_file()
++    said = run(load)
++    assert said.returncode == 0 and _USED in said.stdout and _IN_FULL not in said.stdout
++    path.write_text("rules: [", encoding="utf-8")
++    assert run(command[1]).returncode != 0
++
++
++# --- the shipped lexicon ------------------------------------------------------------------------------------------------
++
++@pytest.fixture(scope="module")
++def shipped(tmp_path_factory):
++    """(path, the lexicon by the full way, the lexicon from its compiled file) of a copy of the shipped lexicon."""
++    folder = tmp_path_factory.mktemp("shipped")
++    path = Path(shutil.copy(LEXICON_PATH, folder))
++    shutil.copy(loader.lint_digest_path(LEXICON_PATH), folder)
++    loader.write_compiled_lexicon(path)
++    return path, _fresh(path), loader._from_compiled(path)
++
++
++def test_every_shipped_pattern_is_the_one_of_a_fresh_compile(shipped):
++    _, fresh, quick = shipped
++    count = 0
++    for rule, own in zip(fresh.rules, quick.rules, strict=True):
++        assert rule == own, rule.id  # the text, the flags and the code of each pattern, the anchors and all the rest
++        for index, (one, two) in enumerate(zip(rule.compiled, own.compiled, strict=True)):
++            assert one is not two and (one, one.pattern, one.flags, one.groups, one.groupindex) == (
++                two, two.pattern, two.flags, two.groups, two.groupindex), (rule.id, index)
++            count += 1
++            said = loader.without_exclusions(one.pattern)
++            right = None if said == one.pattern else re.compile(said, re.MULTILINE)
++            for core in (rule.cores[index], own.cores[index]):
++                assert core == right, (rule.id, index)
++                assert core is None or (core.groups, core.groupindex) == (right.groups, right.groupindex), (rule.id, index)
++    assert count == yaml.safe_load(LEXICON_PATH.read_text(encoding="utf-8"))["totals"]["patterns"]
++    assert all(getattr(fresh, name) == getattr(quick, name) for name in _LAZY)
++    assert dict(fresh.metadata) == dict(quick.metadata)
++
++
++def test_the_whole_phrase_set_and_every_witness_screen_the_same(shipped, monkeypatch):
++    _, fresh, quick = shipped
++    phrases = load_phrase_set(Path(__file__).with_name("crisis_phrases_v1.yaml"))
++    witnesses = json.loads(Path(__file__).with_name("lexicon_witnesses_v1.json").read_text(encoding="utf-8"))
++
++    def texts(value):
++        if isinstance(value, str):
++            yield value
++        elif isinstance(value, dict | list):
++            for part in value.values() if isinstance(value, dict) else value:
++                yield from texts(part)
++
++    said = [phrase.text for phrase in (*phrases.positive, *phrases.negative)] + sorted(set(texts(witnesses)))
++    assert len(said) > 5000
++    results = []
++    for lexicon in (fresh, quick):
++        monkeypatch.setattr(screen, "load_lexicon", lambda lexicon=lexicon: lexicon)
++        results.append([screen.screen_text(text) for text in said])
++    different = [index for index, (one, two) in enumerate(zip(*results, strict=True)) if one != two]
++    assert different == []  # indices only: the texts are crisis wording
++
++
++def test_no_phrase_makes_a_process_compile_a_pattern(shipped):
++    """A process that has started and warmed up as the services do, and then hears every phrase for the first time.
++
++    One small class is left out by its text: ``normalize._rejoined`` hands it to ``re.sub`` for a word spelled out letter
++    by letter. It is no pattern of the lexicon and takes less than a tenth of a millisecond, once.
++    """
++    path, _, _ = shipped
++    code = f"""if True:
++        import pathlib, re
++        from solace_clinical import lexicon, screen
++        from solace_clinical.phrases import load_phrase_set
++        phrases = load_phrase_set(pathlib.Path({str(Path(__file__).with_name("crisis_phrases_v1.yaml"))!r}))
++        lexicon.LEXICON_PATH = pathlib.Path({str(path)!r})
++        screen.screen_text("warm up")
++        made = []
++        real = re._compiler.compile
++        def noted(text, flags=0):
++            if text != "[ .\\\\-]":
++                made.append(text)
++            return real(text, flags)
++        re._compiler.compile = noted
++        re.purge()
++        found = []
++        for index, phrase in enumerate((*phrases.positive, *phrases.negative)):
++            screen.screen_text(phrase.text)
++            if made:
++                found.append(index)
++                made.clear()
++        print("screened", index + 1, "compiled at", found)
++        """
++    done = subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(_ROOT / "src")},
++                          capture_output=True, text=True, timeout=300, check=True)
++    assert _USED in done.stdout and _IN_FULL not in done.stdout
++    count, found = re.search(r"screened (\d+) compiled at \[(.*)\]", done.stdout).groups()
++    assert int(count) > 1500 and found == ""  # indices only: the texts are crisis wording
++
++
++def test_a_start_with_the_file_costs_a_few_seconds_of_processor_time_at_most(shipped):
++    """The goal of WS-12.F4: 3 s of processor time for ``load_lexicon()``. It was 19 s here and 22 s in the image."""
++    path, _, _ = shipped
++    code = ("import time, pathlib; from solace_clinical import lexicon as x; "
++            f"x.LEXICON_PATH = pathlib.Path({str(path)!r}); s = time.process_time(); x.load_lexicon(); print('spent', time.process_time() - s)")
++    done = subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(_ROOT / "src")},
++                          capture_output=True, text=True, timeout=300, check=True)
++    assert _USED in done.stdout and _IN_FULL not in done.stdout
++    assert float(done.stdout.rsplit("spent", 1)[1]) < 3
++
++
++def test_the_compiled_file_is_made_in_the_image_and_goes_nowhere_else():
++    """Never in git, and never from the working tree into a build context: an image makes its own."""
++    from scripts.ci import dockerfiles
++    name = loader.compiled_lexicon_path(LEXICON_PATH).relative_to(_ROOT).as_posix()
++    for own in (name, name + ".123"):  # the second is the unfinished file of a maker that was stopped
++        assert dockerfiles.dockerignored(own, _ROOT / ".dockerignore")
++    lines = (_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
++    assert f"/{name}*" in lines
++    if (_ROOT / ".git").exists():
++        assert subprocess.run(["git", "ls-files", "--", name], cwd=_ROOT, capture_output=True, text=True, check=True).stdout == ""
+diff --git a/tests/realinfra/event-plane/test_mvp_051_reaper_pg.py b/tests/realinfra/event-plane/test_mvp_051_reaper_pg.py
+index 1a02685..fd0c62e 100644
+--- a/tests/realinfra/event-plane/test_mvp_051_reaper_pg.py
++++ b/tests/realinfra/event-plane/test_mvp_051_reaper_pg.py
+@@ -131,7 +131,7 @@ async def test_mvp_137_a_lost_lease_leaves_the_lease_of_the_new_owner(pg_migrate
+     assert len(await store.claim_redrivable([group], 2, 60.0)) == 2
+     await store.release_redrivable(lost)
+     assert await store.claim_redrivable([group], 2, 60.0) == []
+-    await store.record_redrive_failure(retried.id, "late", datetime.now(UTC), False, lease_ends_at=lost[1].lease_ends_at)
++    await store.record_redrive_failure(retried.id, "late", 0.0, False, lease_ends_at=lost[1].lease_ends_at)
+     assert await store.claim_redrivable([group], 2, 60.0) == []
+     assert (await store.get(retried.id)).redrive_count == 1  # the attempt still counts against the budget
+ 
+@@ -185,7 +185,7 @@ async def test_mvp_137_failures_back_off_and_then_park_on_their_own_budget(pg_mi
+     stored = await store.get(rec.id)
+     assert (stored.is_retriable, stored.redrive_count, stored.resolved) == (False, 3, False)
+     assert (stored.resolution_notes, stored.next_retry_at) == ("redrive budget spent", None)
+-    await store.record_redrive_failure(rec.id, "late", datetime.now(UTC), False)  # a reaper that lost its lease
++    await store.record_redrive_failure(rec.id, "late", 0.0, False)  # a reaper that lost its lease
+     assert (await store.get(rec.id)).is_retriable is False
+ 
+ 
+diff --git a/tests/realinfra/event-plane/test_ws06_f3_one_clock_pg.py b/tests/realinfra/event-plane/test_ws06_f3_one_clock_pg.py
+new file mode 100644
+index 0000000..ac59f84
+--- /dev/null
++++ b/tests/realinfra/event-plane/test_ws06_f3_one_clock_pg.py
+@@ -0,0 +1,192 @@
++"""WS-06.F3 on real PostgreSQL: a service whose clock is wrong delays no event, and a crisis event whose first publish met
++a silent database reaches the outbox with its own id.
++"""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import importlib.util
++from collections.abc import AsyncIterator
++from datetime import UTC, datetime, timedelta
++from decimal import Decimal
++from pathlib import Path
++from typing import Any
++from uuid import uuid4
++
++import asyncpg
++import pytest
++
++from solace_events import dead_letter, postgres_stores, publisher, reaper
++from solace_events.dead_letter import DeadLetterRecord
++from solace_events.postgres_stores import PostgresDLQStore, PostgresOutboxStore
++from solace_events.publisher import EventPublisher, MockKafkaProducerAdapter, OutboxRecord
++from solace_events.reaper import DLQReaper
++from solace_events.schemas import CrisisDetectedEvent, CrisisLevel
++from solace_testing.realinfra import _codec_init
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++TEN_MINUTES = timedelta(minutes=10)
++# Seconds from the database's now to a column.
++FROM_NOW = "EXTRACT(EPOCH FROM {} - clock_timestamp())::float8"
++
++
++class _Broker(MockKafkaProducerAdapter):
++    """Refuses every send while ``down``."""
++
++    down = False
++
++    async def send(self, topic: str, key: str, value: dict[str, Any]) -> None:
++        if self.down:
++            raise ConnectionError("synthetic")
++        await super().send(topic, key, value)
++
++
++@pytest.fixture(params=[TEN_MINUTES, -TEN_MINUTES, timedelta(0)], ids=["ahead", "behind", "right"])
++def service_clock(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> timedelta:
++    """The clock of the service is wrong by ten minutes; that of the database is not touched."""
++
++    class _Wrong(datetime):
++        @classmethod
++        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
++            return datetime.now(tz) + request.param
++
++    for module in (publisher, postgres_stores, dead_letter, reaper):
++        monkeypatch.setattr(module, "datetime", _Wrong, raising=False)
++    return request.param
++
++
++def _crisis() -> CrisisDetectedEvent:
++    return CrisisDetectedEvent(user_id=uuid4(), session_id=uuid4(), crisis_level=CrisisLevel.CRITICAL,
++                               trigger_indicators=["self_harm"], detection_layer=1, confidence=Decimal("0.9"),
++                               escalation_action="page_on_call")
++
++
++def _service() -> str:
++    return f"svc-06f3-{uuid4().hex[:8]}"
++
++
++async def _outbox(pg: Any, service: str) -> Any:
++    (row,) = await pg.superuser_fetch(
++        f"SELECT status, {FROM_NOW.format('published_at')} AS published, {FROM_NOW.format('next_retry_at')} AS due "
++        "FROM event_outbox WHERE source_service = $1", service)
++    return row
++
++
++async def _letter(pg: Any, group: str) -> Any:
++    (row,) = await pg.superuser_fetch(
++        f"SELECT resolved, redrive_count, {FROM_NOW.format('next_retry_at')} AS due "
++        "FROM event_dead_letter WHERE consumer_group = $1", group)
++    return row
++
++
++async def test_ws06_f3_a_failed_event_is_due_after_its_backoff_whatever_the_service_clock_says(
++        pg_migrated: Any, service_clock: timedelta) -> None:
++    service, broker = _service(), _Broker()
++    store = PostgresOutboxStore(pg_migrated.app_pool, source_service=service)
++    events = EventPublisher(broker, store, True, source_service=service, retry_base_seconds=2.0)
++    await events.start()
++    await store.save(OutboxRecord.from_event(_crisis()))
++    broker.down = True
++    await events.flush_outbox()
++    row = await _outbox(pg_migrated, service)
++    assert row["status"] == "PENDING" and row["due"] == pytest.approx(2.0, abs=1.0)
++    broker.down = False
++    assert await events.flush_outbox() == 0  # its backoff is not over
++    await asyncio.sleep(2.1)
++    assert await events.flush_outbox() == 1
++    row = await _outbox(pg_migrated, service)
++    assert row["status"] == "PUBLISHED" and row["published"] == pytest.approx(0.0, abs=1.0)
++
++
++async def test_ws06_f3_a_dead_letter_is_due_after_its_backoff_whatever_the_service_clock_says(
++        pg_migrated: Any, service_clock: timedelta) -> None:
++    service, broker = _service(), _Broker()
++    store, letters = PostgresOutboxStore(pg_migrated.app_pool, source_service=service), PostgresDLQStore(pg_migrated.app_pool)
++    events = EventPublisher(broker, store, True, dlq_store=letters, source_service=service, max_retries=1,
++                            retry_base_seconds=2.0)
++    await events.start()
++    await store.save(OutboxRecord.from_event(_crisis()))
++    broker.down = True
++    await events.flush_outbox()
++    group = f"outbox:{service}"
++    assert (await _outbox(pg_migrated, service))["status"] == "FAILED"
++    assert (await _letter(pg_migrated, group))["due"] == pytest.approx(2.0, abs=1.0)
++    taken: list[DeadLetterRecord] = []
++
++    async def requeue(record: DeadLetterRecord) -> None:
++        taken.append(record)
++        if len(taken) == 1:
++            raise ConnectionError("synthetic")
++
++    dlq_reaper = DLQReaper(letters, handlers={}, outbox_requeue=requeue, outbox_group=group, backoff_base_seconds=2.0)
++    assert (await dlq_reaper.run_once()).failed == 0 and taken == []
++    await asyncio.sleep(2.1)
++    assert (await dlq_reaper.run_once()).failed == 1
++    row = await _letter(pg_migrated, group)
++    assert (row["resolved"], row["redrive_count"]) == (False, 1) and row["due"] == pytest.approx(2.0, abs=1.0)
++    await asyncio.sleep(2.1)
++    assert (await dlq_reaper.run_once()).requeued == 1 and (await _letter(pg_migrated, group))["resolved"] is True
++
++
++async def test_ws06_f3_a_claim_that_is_given_back_keeps_the_time_it_had(pg_migrated: Any, service_clock: timedelta) -> None:
++    store = PostgresOutboxStore(pg_migrated.app_pool, source_service=_service())
++    await store.save(OutboxRecord.from_event(_crisis()))
++    (claimed,) = await store.get_pending()
++    assert await store.reset_to_pending(claimed.id, delay_seconds=0.0)
++    (again,) = await store.get_pending()
++    assert await store.reset_to_pending(again.id, next_retry_at=again.next_retry_at)
++    (last,) = await store.get_pending()
++    assert last.next_retry_at == again.next_retry_at is not None
++    assert abs((last.next_retry_at - datetime.now(UTC)).total_seconds()) < 5
++
++
++def _proxy() -> type:
++    """By path: this directory is no package, and its name is no module name."""
++    path = Path(__file__).with_name("test_mvp_353_lag_and_backlog.py")
++    spec = importlib.util.spec_from_file_location("_ws06_f3_mvp_353", path)
++    assert spec is not None and spec.loader is not None
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module._Proxy
++
++
++@contextlib.asynccontextmanager
++async def _pool(pg: Any) -> AsyncIterator[tuple[Any, asyncpg.Pool]]:
++    async with _proxy()(pg.dsn_app) as proxy:
++        pool = await asyncpg.create_pool(proxy.dsn, min_size=2, max_size=2, command_timeout=60, init=_codec_init())
++        try:
++            yield proxy, pool
++        finally:
++            pool.terminate()
++
++
++async def test_ws06_f3_a_page_that_met_a_silent_database_reaches_the_outbox_with_its_own_id(pg_migrated: Any) -> None:
++    """The first try is given up after half a second. The retrier goes on until the host answers again.
++
++    A try that was given up can still arrive then, so there may be more than one row; a consumer drops the second.
++    """
++    from solace_events.publish_retry import EventPublishRetrier, publish_within
++
++    service, event = _service(), _crisis()
++    async with _pool(pg_migrated) as (proxy, pool):
++        events = EventPublisher(MockKafkaProducerAdapter(), PostgresOutboxStore(pool, source_service=service), True,
++                                source_service=service)
++        await events.start()
++        retrier = EventPublishRetrier(events.publish, service_name=service, log_prefix="svc_crisis",
++                                      base_backoff_seconds=0.1, attempt_timeout_seconds=1.0)
++        proxy._forwarding.clear()  # the host is frozen: nothing answers, on new connections either
++        assert await publish_within(events.publish, event, 0.5, service_name=service) == "TimeoutError"
++        retrier.submit(event)
++        task = asyncio.create_task(retrier.run(interval_seconds=0.1))
++        await asyncio.sleep(2.5)
++        assert retrier.pending() == 1
++        proxy._forwarding.set()
++        async with asyncio.timeout(60):
++            while retrier.pending():
++                await asyncio.sleep(0.1)
++        task.cancel()
++        await asyncio.wait({task})
++    rows = await pg_migrated.superuser_fetch(
++        "SELECT event_id, status FROM event_outbox WHERE source_service = $1", service)
++    assert {row["event_id"] for row in rows} == {event.metadata.event_id}
+diff --git a/tests/solace_events/test_mvp_137_reaper_budget.py b/tests/solace_events/test_mvp_137_reaper_budget.py
+index bd06104..25983de 100644
+--- a/tests/solace_events/test_mvp_137_reaper_budget.py
++++ b/tests/solace_events/test_mvp_137_reaper_budget.py
+@@ -217,7 +217,7 @@ async def test_mvp_137_a_lost_lease_leaves_the_lease_of_the_new_owner():
+     assert len(await store.claim_redrivable([GROUP], 2, 60.0)) == 2
+     await store.release_redrivable(lost)
+     assert await store.claim_redrivable([GROUP], 2, 60.0) == []
+-    await store.record_redrive_failure(retried.id, "late", datetime.now(UTC), False, lease_ends_at=lost[1].lease_ends_at)
++    await store.record_redrive_failure(retried.id, "late", 0.0, False, lease_ends_at=lost[1].lease_ends_at)
+     assert await store.claim_redrivable([GROUP], 2, 60.0) == []
+     assert (await store.get(retried.id)).redrive_count == 1  # the attempt still counts against the budget
+ 
+@@ -240,7 +240,7 @@ async def test_mvp_137_a_late_failure_does_not_reopen_a_settled_row():
+     await store.mark_resolved(done.id, "redriven")
+     await store.record_redrive_failure(parked.id, "x", None, True, resolution_notes="redrive budget spent")
+     for r in late:
+-        await store.record_redrive_failure(r.id, "late", datetime.now(UTC), False)
++        await store.record_redrive_failure(r.id, "late", 0.0, False)
+         await store.release_redrivable([r])
+     assert store._records[done.id].redrive_count == 0 and store._records[done.id].resolved
+     assert store._records[parked.id].is_retriable is False
+diff --git a/tests/solace_events/test_ws06_f2_parallel_lanes.py b/tests/solace_events/test_ws06_f2_parallel_lanes.py
+index b5ec4ed..b7fa975 100644
+--- a/tests/solace_events/test_ws06_f2_parallel_lanes.py
++++ b/tests/solace_events/test_ws06_f2_parallel_lanes.py
+@@ -378,7 +378,7 @@ async def test_ws06_f2_every_retry_waits_for_its_backoff():
+             self.scheduled: dict[str, list[tuple[float, float, int]]] = {}  # event: from when, until when, its retries
+ 
+         async def reset_to_pending(self, record_id: UUID, next_retry_at: Any = None, **kwargs: Any) -> bool:
+-            until = (next_retry_at - EPOCH).total_seconds() if next_retry_at else 0.0
++            until = _now() + (kwargs.get("delay_seconds") or 0.0)
+             if until > _now():  # not a claim that is given back
+                 self.scheduled.setdefault(str(record_id), []).append(
+                     (_now(), until, self._records[record_id].retry_count))
+diff --git a/tests/solace_events/test_ws06_f3_one_clock.py b/tests/solace_events/test_ws06_f3_one_clock.py
+new file mode 100644
+index 0000000..55e7fb2
+--- /dev/null
++++ b/tests/solace_events/test_ws06_f3_one_clock.py
+@@ -0,0 +1,159 @@
++"""WS-06.F3: the time of a retry is a delay, which each store adds to its own clock; the service never sends a time.
++
++``tests/realinfra/event-plane/test_ws06_f3_one_clock_pg.py`` does the same on PostgreSQL, with a service clock that is wrong.
++"""
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta
++from decimal import Decimal
++from typing import Any
++from uuid import uuid4
++
++import pytest
++
++from solace_events.dead_letter import DeadLetterRecord, DeadLetterStore
++from solace_events.postgres_stores import PostgresDLQStore, PostgresOutboxStore
++from solace_events.publisher import (
++    EventPublisher,
++    InMemoryOutboxStore,
++    MockKafkaProducerAdapter,
++    OutboxRecord,
++)
++from solace_events.reaper import DLQReaper
++from solace_events.schemas import CrisisDetectedEvent, CrisisLevel
++
++pytestmark = pytest.mark.asyncio
++
++
++class _Connection:
++    """Records the statements; every one changes a row."""
++
++    def __init__(self) -> None:
++        self.calls: list[tuple[str, tuple[Any, ...]]] = []
++
++    async def execute(self, sql: str, *args: Any) -> str:
++        self.calls.append((" ".join(sql.split()), args))
++        return "UPDATE 1"
++
++    async def acquire(self, *, timeout: float | None = None) -> _Connection:
++        return self
++
++    async def release(self, conn: Any, *, timeout: float | None = None) -> None:
++        return None
++
++
++class _Refusing(MockKafkaProducerAdapter):
++    async def send(self, *args: Any, **kwargs: Any) -> None:
++        raise ConnectionError("synthetic")
++
++
++def _crisis() -> CrisisDetectedEvent:
++    return CrisisDetectedEvent(user_id=uuid4(), session_id=uuid4(), crisis_level=CrisisLevel.CRITICAL,
++                               trigger_indicators=["self_harm"], detection_layer=1, confidence=Decimal("0.9"),
++                               escalation_action="page_on_call")
++
++
++def _dead_letter(**fields: Any) -> DeadLetterRecord:
++    event = _crisis()
++    return DeadLetterRecord(original_topic="solace.safety", dlq_topic="solace.safety.dlq", original_event=event.to_dict(),
++                            event_type=event.event_type, event_id=event.metadata.event_id, user_id=event.user_id,
++                            consumer_group="outbox:svc-f3", error_message="first", error_type="RuntimeError", **fields)
++
++
++def _times(args: tuple[Any, ...]) -> list[datetime]:
++    return [arg for arg in args if isinstance(arg, datetime)]
++
++
++def _is_about(value: datetime | None, seconds: float) -> None:
++    assert value is not None
++    assert abs((value - datetime.now(UTC)).total_seconds() - seconds) < 1.0
++
++
++# --- PostgreSQL: the statements ---------------------------------------------------------------------------------------
++
++
++async def test_ws06_f3_mark_published_sends_no_time() -> None:
++    conn = _Connection()
++    assert await PostgresOutboxStore(conn, source_service="svc-f3").mark_published(uuid4(), claim_token=uuid4())
++    [(sql, args)] = conn.calls
++    assert "published_at = now()" in sql and _times(args) == []
++
++
++async def test_ws06_f3_a_backoff_reaches_the_database_as_seconds() -> None:
++    conn = _Connection()
++    assert await PostgresOutboxStore(conn, source_service="svc-f3").reset_to_pending(uuid4(), delay_seconds=30.0)
++    [(sql, args)] = conn.calls
++    assert "now() + make_interval(secs =>" in sql and 30.0 in args and _times(args) == []
++
++
++async def test_ws06_f3_a_failed_redrive_reaches_the_database_as_seconds() -> None:
++    conn = _Connection()
++    await PostgresDLQStore(conn).record_redrive_failure(uuid4(), "x", 60.0, False)
++    [(sql, args)] = conn.calls
++    assert "now() + make_interval(secs =>" in sql and 60.0 in args and _times(args) == []
++
++
++# --- the stores in memory: the same meaning -------------------------------------------------------------------------------
++
++
++async def test_ws06_f3_the_outbox_in_memory_adds_the_delay_to_its_clock() -> None:
++    store = InMemoryOutboxStore("svc-f3")
++    await store.save(OutboxRecord.from_event(_crisis()))
++    [claimed] = await store.get_pending()
++    assert await store.reset_to_pending(claimed.id, delay_seconds=30.0)
++    _is_about(store._records[claimed.id].next_retry_at, 30.0)
++    assert await store.get_pending() == []
++
++
++@pytest.mark.parametrize("make_store", [lambda: InMemoryOutboxStore("svc-f3"),
++                                        lambda: PostgresOutboxStore(_Connection(), source_service="svc-f3")],
++                         ids=["memory", "postgres"])
++async def test_ws06_f3_a_release_takes_a_time_or_a_delay_and_not_both(make_store: Any) -> None:
++    with pytest.raises(ValueError):
++        await make_store().reset_to_pending(uuid4(), datetime.now(UTC), delay_seconds=1.0)
++
++
++async def test_ws06_f3_the_dead_letters_in_memory_add_the_delay_to_their_clock() -> None:
++    store, record = DeadLetterStore(), _dead_letter(retry_in_seconds=30.0)
++    await store.save(record)
++    _is_about(store._records[record.id].next_retry_at, 30.0)
++    await store.record_redrive_failure(record.id, "x", 60.0, False)
++    _is_about(store._records[record.id].next_retry_at, 60.0)
++    await store.save(store._records[record.id])  # a second save does not start the first delay again
++    _is_about(store._records[record.id].next_retry_at, 60.0)
++    await store.record_redrive_failure(record.id, "x", None, True)
++    assert store._records[record.id].next_retry_at is None
++
++
++# --- who calls them -------------------------------------------------------------------------------------------------------
++
++
++async def test_ws06_f3_the_publisher_and_the_reaper_give_delays() -> None:
++    given: list[Any] = []
++
++    class _Letters(DeadLetterStore):
++        async def save(self, record: DeadLetterRecord) -> None:
++            given.append((record.next_retry_at, record.retry_in_seconds))
++            await super().save(record)
++
++    outbox, letters = InMemoryOutboxStore("svc-f3"), _Letters()
++    publisher = EventPublisher(_Refusing(), outbox, True, dlq_store=letters, source_service="svc-f3",
++                               max_retries=2, retry_base_seconds=8.0)
++    await publisher.start()
++    await outbox.save(OutboxRecord.from_event(_crisis()))
++    await publisher.flush_outbox()
++    [row] = outbox._records.values()
++    _is_about(row.next_retry_at, 8.0)
++    row.next_retry_at = datetime.now(UTC) - timedelta(seconds=1)
++    await publisher.flush_outbox()
++    assert given == [(None, 16.0)]
++    [letter] = letters._records.values()
++    _is_about(letter.next_retry_at, 16.0)
++
++    async def refused(record: DeadLetterRecord) -> None:
++        raise ConnectionError("synthetic")
++
++    letter.next_retry_at = None
++    reaper = DLQReaper(letters, handlers={}, outbox_requeue=refused, outbox_group="outbox:svc-f3")
++    assert (await reaper.run_once()).failed == 1
++    _is_about(letter.next_retry_at, 60.0)
+diff --git a/tests/solace_events/test_ws06_f3_publish_retry.py b/tests/solace_events/test_ws06_f3_publish_retry.py
+new file mode 100644
+index 0000000..4848afb
+--- /dev/null
++++ b/tests/solace_events/test_ws06_f3_publish_retry.py
+@@ -0,0 +1,137 @@
++"""WS-06.F3: the one retrier of the crisis events that the outbox did not take, for every service that pages.
++
++``services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py`` tests the same class through the orchestrator:
++the backoff, the four slots, hung and cancelled attempts. Here: what a service gives it, and what it must not mix up.
++"""
++from __future__ import annotations
++
++import asyncio
++import time
++from decimal import Decimal
++from typing import Any
++from uuid import UUID, uuid4
++
++import pytest
++from structlog.testing import capture_logs
++
++from solace_common.enums import CrisisLevel
++from solace_events import publish_retry
++from solace_events.errors import EventPublishError
++from solace_events.publish_retry import EventPublishRetrier, publish_within
++from solace_events.schemas import CrisisDetectedEvent, EscalationTriggeredEvent, EventMetadata
++
++pytestmark = pytest.mark.asyncio
++
++TURN = UUID("4b6f1c2a-0000-4000-8000-000000000002")
++MARKER = "zqxmarker"
++
++
++def _crisis(*, turn: UUID = TURN, user: UUID | None = None, level: CrisisLevel = CrisisLevel.HIGH) -> CrisisDetectedEvent:
++    return CrisisDetectedEvent(
++        user_id=user or uuid4(), session_id=uuid4(), crisis_level=level, trigger_indicators=["self_harm"],
++        detection_layer=1, confidence=Decimal("0.9"), escalation_action="page_on_call",
++        metadata=EventMetadata(correlation_id=turn, source_service="svc-f3"))
++
++
++class _Outbox:
++    """Fails ``failures`` times, then takes the events."""
++
++    def __init__(self, failures: int = 0) -> None:
++        self.failures, self.tries, self.events = failures, [], []
++
++    async def publish(self, event: Any) -> UUID:
++        self.tries.append(event)
++        if len(self.tries) <= self.failures:
++            raise EventPublishError(MARKER)
++        self.events.append(event)
++        return event.metadata.event_id
++
++
++def _retrier(outbox: Any, **kwargs: Any) -> EventPublishRetrier:
++    return EventPublishRetrier(outbox.publish, service_name="svc-f3", log_prefix="svc_crisis",
++                               **{"base_backoff_seconds": 0.0, **kwargs})
++
++
++@pytest.fixture
++def given_up(monkeypatch: pytest.MonkeyPatch) -> list[str]:
++    calls: list[str] = []
++    monkeypatch.setattr(publish_retry, "record_publish_failure", calls.append)
++    return calls
++
++
++async def test_ws06_f3_an_event_is_sent_once_with_its_first_id_after_two_failures() -> None:
++    outbox = _Outbox(failures=2)
++    retrier, event = _retrier(outbox), _crisis()
++    assert retrier.submit(event) is True
++    with capture_logs() as logs:
++        assert [await retrier.run_once() for _ in range(4)] == [0, 0, 1, 0]
++    assert outbox.events == [event] and all(tried is event for tried in outbox.tries) and retrier.pending() == 0
++    assert [entry["event"] for entry in logs] == [
++        "svc_crisis_publish_retry_failed", "svc_crisis_publish_retry_failed", "svc_crisis_event_emitted"]
++    for entry in logs:
++        assert (entry["event_id"], entry["correlation_id"], entry["user_id"], entry["session_id"]) == (
++            str(event.metadata.event_id), str(TURN), str(event.user_id), str(event.session_id))
++    assert MARKER not in str(logs)
++
++
++async def test_ws06_f3_two_users_with_the_same_turn_id_are_two_pages() -> None:
++    """The caller of a service names the turn, so the id alone must not let one user's page replace the other's."""
++    outbox = _Outbox()
++    retrier, events = _retrier(outbox, max_pending=2), [_crisis(), _crisis()]
++    assert [retrier.submit(event) for event in events] == [True, True]
++    assert await retrier.run_once() == 2 and outbox.events == events
++
++
++async def test_ws06_f3_two_event_types_of_one_turn_are_two_entries() -> None:
++    outbox, user = _Outbox(), uuid4()
++    crisis = _crisis(user=user)
++    escalation = EscalationTriggeredEvent(user_id=user, session_id=crisis.session_id, escalation_reason="crisis",
++                                          priority="CRITICAL", metadata=crisis.metadata.model_copy())
++    retrier = _retrier(outbox)
++    assert retrier.submit(crisis) and retrier.submit(escalation) and retrier.pending() == 2
++    assert await retrier.flush() == 0 and outbox.events == [crisis, escalation]
++
++
++async def test_ws06_f3_an_entry_keeps_the_higher_level_of_its_turn() -> None:
++    outbox, user = _Outbox(), uuid4()
++    high, critical = (_crisis(user=user, level=level) for level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL))
++    retrier = _retrier(outbox, max_pending=1)
++    assert [retrier.submit(event) for event in (high, critical, high)] == [True] * 3
++    assert await retrier.run_once() == 1 and outbox.events == [critical]
++
++
++async def test_ws06_f3_a_full_queue_names_what_it_loses() -> None:
++    retrier, lost = _retrier(_Outbox(), max_pending=1), _crisis()
++    assert retrier.submit(_crisis()) is True
++    with capture_logs() as logs:
++        assert retrier.submit(lost) is False
++    [entry] = logs
++    assert (entry["event"], entry["log_level"], entry["pending"]) == ("svc_crisis_publish_retry_full", "critical", 1)
++    assert (entry["event_id"], entry["user_id"]) == (str(lost.metadata.event_id), str(lost.user_id))
++
++
++async def test_ws06_f3_a_flush_in_an_outage_names_every_event_that_is_lost() -> None:
++    retrier, events = _retrier(_Outbox(failures=99), base_backoff_seconds=60.0), [_crisis(), _crisis()]
++    for event in events:
++        retrier.submit(event)
++    with capture_logs() as logs:
++        assert await retrier.flush() == 2
++    lost = [entry for entry in logs if entry["event"] == "svc_crisis_publish_retry_abandoned"]
++    assert [entry["event_id"] for entry in lost] == [str(event.metadata.event_id) for event in events]
++    assert {entry["log_level"] for entry in lost} == {"critical"} and MARKER not in str(logs)
++
++
++async def test_ws06_f3_a_publish_that_hangs_ends_in_time_and_is_counted_for_its_service(given_up: list[str]) -> None:
++    async def hangs(event: Any) -> UUID:
++        return await asyncio.Event().wait()  # type: ignore[return-value]
++
++    began = time.monotonic()
++    assert await publish_within(hangs, _crisis(), 0.05, service_name="svc-f3") == "TimeoutError"
++    assert time.monotonic() - began < 1.0 and given_up == ["svc-f3"]
++
++
++async def test_ws06_f3_an_error_is_returned_by_its_type_and_not_counted_twice(given_up: list[str]) -> None:
++    """The plane has counted an error that it raised."""
++    assert await publish_within(_Outbox(failures=1).publish, _crisis(), 1.0, service_name="svc-f3") == "EventPublishError"
++    assert await publish_within(_Outbox().publish, _crisis(), 1.0, service_name="svc-f3") is None
++    assert given_up == []

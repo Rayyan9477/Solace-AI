@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-13.F6-report.md b/docs/mvp/exec-state/reports/WS-13.F6-report.md
 new file mode 100644
-index 0000000..e614a48
+index 0000000..c88c5cf
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-13.F6-report.md
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,143 @@
 +# WS-13.F6 report: the last small gaps of the audit trail
 +
 +Status: DONE_WITH_CONCERNS. Base tree `e3180826943c66930267bbcff63916099b522640`; the head tree is in `snapshots.log` under `WS-13.F6:head`.
@@ -32,12 +32,12 @@ index 0000000..e614a48
 +| user: on-call, both PUT routes | ERROR row `on_call_unconfirmed` (new, not in the brief) | the same row (new) |
 +| user: care team | ERROR row (new) | the same row (new) |
 +| user: Google account | `account_created` when the link proves it, else ERROR (new) | ERROR row (new) |
-+| user: address confirmed by Google | callback: ERROR row (new). Link: had PARTIAL and ERROR rows | callback: ERROR (new). Link: PARTIAL (new) |
-+| user: Google link | had an ERROR row of `audited_sign_in` | ERROR, or PARTIAL once linked (new) |
++| user: address confirmed by Google | callback and link: ERROR row `email_verification_unavailable` (new; link since fix round 1) | the same row (new); on a link also PARTIAL `account_linked` |
++| user: Google link | ERROR row `account_linked` (fix round 1), beside the `session_unavailable` of the sign-in | ERROR, or PARTIAL once linked (new) |
 +| user: register | had an ERROR row, which names no account | ERROR row with the account, from the domain (new) |
 +| user: verify-email, password, account setup | had an ERROR row | ERROR row, from the domain (new); anonymous where only the token names the account |
 +| user: deletion, repeated erasure, logout, session ends, link of a session limit | had a row | had a row |
-+| command: account left behind | ERROR row `account_left_behind` (new, not in the brief) | the same row, also after a second Ctrl-C (new) |
++| command: account left behind | ERROR row `account_left_behind` (new, not in the brief) | the same row, also after a second Ctrl-C, or a first one while a failed run is cleaned up (fix round 1) |
 +| command: assignment | ERROR row (new) | the same row (new) |
 +| erasure consumer, 7 services | PARTIAL or ERROR row (new) | row `cancelled` with the stores emptied by then (new) |
 +| memory, therapy, diagnosis, safety, personality, user profile and preferences | row in the `finally` of a dependency, outcome FAILURE with the status | the same row |
@@ -121,6 +121,32 @@ index 0000000..e614a48
 +
 +- The command inside the built image and in a strict environment with real secret files (unit tests cover the guard; the process test ran in `test`).
 +- The erasure rows, consent and assignment on PostgreSQL (unit tests only, as the controller limited the real runs).
++
++## Fix round 1
++
++Start tree `a37fbc1a2bf189d0937f3477daa34a2b741ae98a`; the head tree is in `snapshots.log` under `WS-13.F6:fix1-head`. All five findings are closed.
++
++| Finding | Change | RED |
++|---|---|---|
++| CRITICAL-1 | `_remove_unfinished_account` itself turns a Ctrl-C into `ProvisioningCancelled(id)`, so a failed run and an interrupted one behave alike. The message names the account | the new case `lost` failed: no row |
++| CRITICAL-2a | a link whose store call failed leaves `AUTH_OAUTH_LOGIN` ERROR `account_linked`, beside the `session_unavailable` of the sign-in | only `session_unavailable` |
++| CRITICAL-2b | callback and link share `_verify_address`: a lost or cancelled confirmation leaves ERROR `email_verification_unavailable` with the action of its route | 2 cases failed (lost, cancelled) |
++| SPEC-1, 2, 3 | tests only; the code was right. Cancelled confirmation (linked and new account), verify-email cancelled before the store, refused link cancelled during its row (both refusals), a pool that does not close (error and cancel) | the reviewers' mutations now fail: 3, 1, 2 and 2 cases |
++
++**A second look (differs from the proposed fix of 2a).** Two cases of `test_mvp_347_auth_audit_events.py` say that a link or a confirmation that was *not* stored gets no such row. They are not this
++task's to change, so after an error (not after a cancel) the route looks once, for 0.5 s at most, and leaves the row out only when the store says that the change is not there. A look that fails, hangs or is
++cancelled leaves the row. The callback's confirmation uses the same helper, so it no longer writes a row for a change that is not there.
++
++Mutations on a copy (removed): 14. Twelve were killed at once; two (the refusal inside `_verify_address`, no look after a cancel) got a case and are killed now.
++
++Regression, one process at a time, after the last source change: user-service 2163 passed; notification-service 1129 passed, 1 skipped; memory_service 2577; tests/solace_infrastructure 1027;
++tests/solace_security 5451; tests/scripts 290 passed, 27 skipped; lint gate and import roots 18.
++
++Proposed ruling: a failed link or confirmation that a second look does not find has no row of its own - two tests of WS-08.14 ask for that, and `session_unavailable` names the account - when the
++database finishes the statement only after the look, the change has no ERROR row. The callback's next sign-in still writes `email_verified` if the address was not confirmed. To close that window, drop the look and
++change the two expectations in `test_mvp_347_auth_audit_events.py`.
++
++Not verified: these paths on real PostgreSQL (in-memory stores only); the real-database file of this task was not run again, because no code that it covers changed.
 diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
 index 83f3589..8e3f9ba 100644
 --- a/docs/runbooks/crisis-escalation.md
@@ -772,10 +798,10 @@ index 0000000..f7024c3
 +    raise SystemExit(main(configure_logging=True))
 diff --git a/services/notification-service/tests/test_ws13_f6_crisis_lookup.py b/services/notification-service/tests/test_ws13_f6_crisis_lookup.py
 new file mode 100644
-index 0000000..d1655af
+index 0000000..759355d
 --- /dev/null
 +++ b/services/notification-service/tests/test_ws13_f6_crisis_lookup.py
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,310 @@
 +"""WS-13.F6: the operator's look at open alerts and dead letters names every patient in the audit trail first."""
 +from __future__ import annotations
 +
@@ -1018,6 +1044,24 @@ index 0000000..d1655af
 +    env.trail_error = interrupted
 +    code, out, err = _run(env, "open-alerts", *OPERATOR, "--emergency")
 +    assert (code, out) == (1, "") and "interrupted" in err.splitlines()[-1] and env.closed == 1
++
++
++@pytest.mark.parametrize("error", [ConnectionError, asyncio.CancelledError])
++def test_a_pool_that_does_not_close_does_not_cost_the_table(env, error) -> None:
++    """The rows are written: the trail says that the patients were shown."""
++    working = env.pool_factory
++
++    async def pool_factory():
++        pool, _ = await working()
++
++        async def close() -> None:
++            raise error("synthetic")
++        return pool, close
++
++    env.pool_factory = pool_factory
++    code, out, err = _run(env, "open-alerts", *OPERATOR)
++    assert code == 0 and out.splitlines()[-1] == "(2 rows)" and str(P1) in out and str(P2) in out
++    assert len(env.written) == 2 and "nothing is shown" not in err and "synthetic" not in err
 +
 +
 +@pytest.mark.parametrize("emergency", [(), ("--emergency",)], ids=["normal", "emergency"])
@@ -1423,10 +1467,18 @@ index c5d103f..a7ef079 100644
  
  
 diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
-index be7c9cf..8a4ba6c 100644
+index be7c9cf..6d285e5 100644
 --- a/services/user-service/src/domain/service.py
 +++ b/services/user-service/src/domain/service.py
-@@ -175,9 +175,10 @@ class ServiceIntegrationSettings(BaseSettings):
+@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
+ from urllib.parse import urlencode, urlsplit
+ from uuid import UUID, uuid4
+ 
++import asyncpg
+ import httpx
+ import structlog
+ from pydantic import Field
+@@ -175,9 +176,10 @@ class ServiceIntegrationSettings(BaseSettings):
  
  @dataclass
  class CreateUserResult:
@@ -1438,7 +1490,7 @@ index be7c9cf..8a4ba6c 100644
      error: str | None = None
      error_code: str | None = None
  
-@@ -250,12 +251,13 @@ class UpdatePreferencesResult:
+@@ -250,12 +252,13 @@ class UpdatePreferencesResult:
  
  @dataclass
  class ConsentResult:
@@ -1453,7 +1505,7 @@ index be7c9cf..8a4ba6c 100644
  
  
  # --- Domain Service ---
-@@ -378,6 +380,7 @@ class UserService:
+@@ -378,6 +381,7 @@ class UserService:
          - Initial status is PENDING_VERIFICATION
          - A one-time verification token is issued and emailed once the account is saved
          - A value that no account may hold is CREATE_FAILED, whether or not the address is known (MVP-217)
@@ -1461,7 +1513,7 @@ index be7c9cf..8a4ba6c 100644
  
          Args:
              email: User email (will be normalized)
-@@ -396,6 +399,7 @@ class UserService:
+@@ -396,6 +400,7 @@ class UserService:
          from ..infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
          from ..infrastructure.repository import DuplicateEntityError
  
@@ -1469,7 +1521,7 @@ index be7c9cf..8a4ba6c 100644
          try:
              if external_identity is not None and self._oauth_accounts is None:
                  raise RuntimeError("there is no store for the link")
-@@ -415,6 +419,7 @@ class UserService:
+@@ -415,6 +420,7 @@ class UserService:
              # written as the new user (MVP-034, MVP-106).
              link = {} if external_identity is None else {
                  "external_identity": external_identity, "oauth_account_repository": self._oauth_accounts}
@@ -1477,7 +1529,7 @@ index be7c9cf..8a4ba6c 100644
              with acting_as_user(user.user_id):
                  saved_user = await self._user_repo.save_with_preferences(
                      user,
-@@ -457,13 +462,29 @@ class UserService:
+@@ -457,13 +463,29 @@ class UserService:
                  error=REGISTRATION_FAILED,
                  error_code="IDENTITY_LINKED",
              )
@@ -1507,30 +1559,73 @@ index be7c9cf..8a4ba6c 100644
      async def provision_privileged_account(
          self,
          *,
-@@ -497,8 +518,8 @@ class UserService:
+@@ -497,8 +519,8 @@ class UserService:
              ProvisionResult with the user ID and the raw setup token, or an error
  
          Raises:
 -            ProvisioningCancelled: the task was cancelled; removing the new account was tried first
 -            asyncio.CancelledError: cancelled again during that removal; the account may still exist
-+            ProvisioningCancelled: the task was cancelled; removing the new account was tried first. Cancelled again
-+                during that removal, it names the account, which may still exist
++            ProvisioningCancelled: the task was cancelled; removing the new account was tried first. Cancelled during
++                that removal, also of a failed run, it names the account, which may still exist
          """
          # Imported here: infrastructure.repository imports this package.
          from ..infrastructure.repository import DuplicateEntityError
-@@ -548,7 +569,10 @@ class UserService:
+@@ -509,6 +531,7 @@ class UserService:
+             return ProvisionResult(error=PROVISIONING_FAILED, error_code="SERVICE_UNAVAILABLE")
+ 
+         new_id: UUID | None = None
++        saved = False
+         try:
+             if await self._user_repo.get_by_email(email.lower().strip()):
+                 return ProvisionResult(error="Email already registered", error_code="EMAIL_EXISTS")
+@@ -529,6 +552,7 @@ class UserService:
+                     UserPreferences(user_id=user.user_id),
+                     preferences_repository=self._prefs_repo,
+                 )
++            saved = True
+             token = await self._account_tokens.issue(new_id, "account_setup", ACCOUNT_SETUP_TTL)
+             if on_call and not await self._user_repo.set_on_call_flags(new_id, on_call=True, backup=backup):
+                 raise RuntimeError("the new account was not found")
+@@ -547,21 +571,30 @@ class UserService:
+             return ProvisionResult(error="Email already registered", error_code="EMAIL_EXISTS")
          except asyncio.CancelledError:
              logger.warning("privileged_account_provisioning_cancelled")
-             # Not protected: a second Ctrl-C abandons the removal and can leave the account (see the runbook).
+-            # Not protected: a second Ctrl-C abandons the removal and can leave the account (see the runbook).
 -            left = await self._remove_unfinished_account(new_id)
-+            try:
-+                left = await self._remove_unfinished_account(new_id)
-+            except asyncio.CancelledError:
-+                left = new_id
-             raise ProvisioningCancelled(left) from None
+-            raise ProvisioningCancelled(left) from None
++            raise ProvisioningCancelled(await self._remove_unfinished_account(new_id)) from None
          except Exception as e:
              logger.error("privileged_account_provisioning_failed", error_type=type(e).__name__)
-@@ -924,6 +948,7 @@ class UserService:
+-            left = await self._remove_unfinished_account(new_id)
++            # An insert whose connection failed can still be on its way.
++            left = await self._remove_unfinished_account(
++                new_id, may_arrive=not saved and isinstance(e, (OSError, asyncpg.PostgresError, asyncpg.InterfaceError)))
+             return ProvisionResult(user_id=left, error=PROVISIONING_FAILED, error_code="PROVISION_FAILED")
+ 
+-    async def _remove_unfinished_account(self, user_id: UUID | None) -> UUID | None:
+-        """Delete an account whose provisioning did not finish, if there is one; its ID if it could not be deleted."""
++    async def _remove_unfinished_account(self, user_id: UUID | None, *, may_arrive: bool = False) -> UUID | None:
++        """Delete an account whose provisioning did not finish, if there is one; its ID if it could not be deleted.
++
++        ``may_arrive``: also its ID if there is none, because the database can finish the insert after this look.
++
++        Raises:
++            ProvisioningCancelled: Ctrl-C during the removal, which is not protected from it; it names the account,
++                which can be left (see the runbook)
++        """
+         if user_id is None:
+             return None
+         try:
+-            await self._user_repo.delete(user_id)
+-            return None
++            removed = await self._user_repo.delete(user_id)
++            return user_id if may_arrive and not removed else None
++        except asyncio.CancelledError:
++            raise ProvisioningCancelled(user_id) from None
+         except Exception as e:
+             logger.error("unfinished_account_not_removed", user_id=str(user_id), error_type=type(e).__name__)
+             return user_id
+@@ -924,6 +957,7 @@ class UserService:
          Returns:
              PasswordChangeResult indicating success or error
          """
@@ -1538,7 +1633,7 @@ index be7c9cf..8a4ba6c 100644
          try:
              user = await self._user_repo.get_by_id(user_id)
              if not user:
-@@ -951,6 +976,7 @@ class UserService:
+@@ -951,6 +985,7 @@ class UserService:
                  )
  
              # Persist the password, unless the account or its password changed since the read
@@ -1546,7 +1641,7 @@ index be7c9cf..8a4ba6c 100644
              if not await self._user_repo.replace_password_hash(
                  user_id, old_hash=user.password_hash, new_hash=new_password_hash,
              ):
-@@ -966,6 +992,10 @@ class UserService:
+@@ -966,6 +1001,10 @@ class UserService:
  
              return PasswordChangeResult(success=True)
  
@@ -1557,7 +1652,7 @@ index be7c9cf..8a4ba6c 100644
          except Exception as e:
              logger.error("password_change_failed", user_id=str(user_id), error_type=type(e).__name__)
              return PasswordChangeResult(
-@@ -1005,6 +1035,9 @@ class UserService:
+@@ -1005,6 +1044,9 @@ class UserService:
              logger.info("account_setup_completed", user_id=str(user_id))
              return PasswordChangeResult(success=True, user_id=user_id)
  
@@ -1567,7 +1662,7 @@ index be7c9cf..8a4ba6c 100644
          except Exception as e:
              logger.error("account_setup_failed", error_type=type(e).__name__)
              return PasswordChangeResult(error=ACCOUNT_SETUP_FAILED, error_code="CHANGE_FAILED")
-@@ -1034,6 +1067,7 @@ class UserService:
+@@ -1034,6 +1076,7 @@ class UserService:
              EmailVerificationResult indicating success or error
          """
          verified_id: UUID | None = None
@@ -1575,7 +1670,7 @@ index be7c9cf..8a4ba6c 100644
          invalid_token = EmailVerificationResult(error="Invalid verification token", error_code="INVALID_TOKEN")
          already_verified = EmailVerificationResult(error="Email already verified", error_code="ALREADY_VERIFIED")
          try:
-@@ -1048,6 +1082,7 @@ class UserService:
+@@ -1048,6 +1091,7 @@ class UserService:
              if self._account_tokens is None:
                  logger.warning("verification_tokens_unavailable")
                  return invalid_token
@@ -1583,7 +1678,7 @@ index be7c9cf..8a4ba6c 100644
              completed = await self._account_tokens.complete_email_verification(
                  token, user_id=user_id, user_repository=self._user_repo,
              )
-@@ -1069,6 +1104,10 @@ class UserService:
+@@ -1069,6 +1113,10 @@ class UserService:
  
              return EmailVerificationResult(success=True, user_id=verified_id)
  
@@ -1594,7 +1689,7 @@ index be7c9cf..8a4ba6c 100644
          except Exception as e:
              logger.error("email_verification_failed", user_id=str(user_id), error_type=type(e).__name__)
              return EmailVerificationResult(
-@@ -1461,6 +1500,7 @@ class UserService:
+@@ -1461,6 +1509,7 @@ class UserService:
          # Imported here: infrastructure.repository imports this package.
          from ..infrastructure.repository import EntityNotFoundError
  
@@ -1602,7 +1697,7 @@ index be7c9cf..8a4ba6c 100644
          try:
              if not await self._account_exists(user_id):
                  return ConsentResult(error="User not found", error_code="USER_NOT_FOUND")
-@@ -1479,6 +1519,7 @@ class UserService:
+@@ -1479,6 +1528,7 @@ class UserService:
                  user_agent=user_agent,
              )
  
@@ -1610,7 +1705,7 @@ index be7c9cf..8a4ba6c 100644
              saved_consent = await self._consent_repo.save(consent)
  
              logger.info(
-@@ -1499,6 +1540,7 @@ class UserService:
+@@ -1499,6 +1549,7 @@ class UserService:
              return ConsentResult(
                  error=CONSENT_RECORD_FAILED,
                  error_code="RECORD_FAILED",
@@ -1716,7 +1811,7 @@ index dcb603c..f02ca7f 100644
          # Not an HTTPException: that would nest the code under "detail", and the pager's contract has it at the
          # top level, where a missing route's 404 cannot be mistaken for it.
 diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
-index 5c8db44..d7a056c 100644
+index 5c8db44..682ffed 100644
 --- a/services/user-service/src/oauth.py
 +++ b/services/user-service/src/oauth.py
 @@ -33,6 +33,7 @@ time; when that is ``None`` they 404, so existing suites and the frontend
@@ -1727,6 +1822,15 @@ index 5c8db44..d7a056c 100644
  import functools
  import hashlib
  import hmac
+@@ -43,7 +44,7 @@ import re
+ import secrets
+ import time
+ from dataclasses import asdict, dataclass
+-from typing import Any, Callable, Literal
++from typing import Any, Awaitable, Callable, Literal
+ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+ from uuid import UUID
+ 
 @@ -53,6 +54,7 @@ from fastapi.responses import RedirectResponse
  from pydantic import BaseModel, Field
  
@@ -1735,15 +1839,25 @@ index 5c8db44..d7a056c 100644
  
  from .api import TokenResponse
  from .api_deps import identity_backend_or_503, in_strict_environment, request_ip
-@@ -701,6 +703,7 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
+@@ -113,6 +115,7 @@ _LOGIN_FLOW = "login"
+ _LINK_FLOW = "link"
+ 
+ _GOOGLE = "google"  # ``oauth_accounts.provider``
++_SECOND_LOOK_SECONDS = 0.5  # for a change whose store call failed: the person waits for the error
+ 
+ _DEV_REDIRECT_URI = "http://localhost:8001/api/v1/auth/oauth/google/callback"
+ _DEV_REDIRECT_ORIGINS = "http://localhost:3000"
+@@ -700,7 +703,8 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
+                     linked = True
                      if _is_unverified(user):
                          # If this fails, the next Google sign-in repairs it: the subject is linked now.
-                         await svc.user_repository.mark_email_verified(user_id)
+-                        await svc.user_repository.mark_email_verified(user_id)
++                        await _verify_address(svc, user_id, action=_LINK, second_look=True)
 +                        await _audit_account(AuditOutcome.SUCCESS, "email_verified", action=_LINK, user_id=user_id)
                  except OAuthSubjectAlreadyLinked:
                      reason = "oauth_subject_linked"
                      refused = HTTPException(
-@@ -719,10 +722,14 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
+@@ -719,10 +723,20 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
                  svc, request, user, amr=(_GOOGLE,), operation="google_link", refused=_invalid_credentials,
                  action=_LINK, progress=progress, password_hash=password_hash, reason_code="account_linked",
              )
@@ -1752,17 +1866,23 @@ index 5c8db44..d7a056c 100644
 -                await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.PARTIAL, action=_LINK,
 -                                       user_id=user_id, reason_code="account_linked")
 +        except BaseException as exc:
-+            # The link is for good, although no session began. One whose store call was cancelled may be, and nobody else
-+            # writes a row of that: ``audited_sign_in`` sees errors only (WS-13.F6).
-+            cancelled = isinstance(exc, asyncio.CancelledError) and refused is None
-+            if (linked or cancelled) and not getattr(request.state, "sign_in_row_begun", False):
-+                await bounded(audit_auth_event(
-+                    AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.PARTIAL if linked else AuditOutcome.ERROR,
-+                    action=_LINK, user_id=user_id, reason_code="account_linked"))
++            # The link is for good, although no session began. One that the store neither confirmed nor refused may be: the
++            # call failed, or it was cancelled. The row of ``audited_sign_in`` does not say so (WS-13.F6).
++            async def write_row(outcome: AuditOutcome) -> None:
++                await bounded(audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=outcome, action=_LINK,
++                                               user_id=user_id, reason_code="account_linked"))
++
++            async def is_linked() -> bool:
++                return await accounts.get_user_id(_GOOGLE, payload["subject"]) == user_id
++
++            if linked and not getattr(request.state, "sign_in_row_begun", False):
++                await write_row(AuditOutcome.PARTIAL)
++            elif not linked and refused is None:
++                await _audit_unless_absent(exc, is_linked, functools.partial(write_row, AuditOutcome.ERROR))
              raise
  
  
-@@ -789,6 +796,7 @@ async def _sign_in(
+@@ -789,6 +803,7 @@ async def _sign_in(
          pass
  
      logger.info("google_oauth_login_succeeded", user_id=str(user.user_id))
@@ -1770,7 +1890,7 @@ index 5c8db44..d7a056c 100644
      await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.SUCCESS, action=action, user_id=user_id,
                             reason_code=reason_code, session_id=session.session_id, amr=amr, mfa=False)
      return TokenResponse(
-@@ -880,6 +888,13 @@ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResol
+@@ -880,6 +895,13 @@ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResol
      return GoogleResolution("link_required", user_id=existing.user_id)
  
  
@@ -1784,7 +1904,7 @@ index 5c8db44..d7a056c 100644
  def _google_address(identity: GoogleIdentity) -> str:
      """The spelling under which registration stores the address, so that an account with it is found."""
      try:
-@@ -902,6 +917,7 @@ async def _linked_account(svc: Any, identity: GoogleIdentity, address: str) -> G
+@@ -902,6 +924,7 @@ async def _linked_account(svc: Any, identity: GoogleIdentity, address: str) -> G
      if user is not None and _is_unverified(user) and user.email == address:
          # The last step of the sign-in that linked it failed.
          user = await _mark_email_verified(svc, user)
@@ -1792,7 +1912,7 @@ index 5c8db44..d7a056c 100644
      return GoogleResolution("user", user, user_id)
  
  
-@@ -910,6 +926,9 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
+@@ -910,6 +933,9 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
  
      Account and link are stored together: without the link nobody could use the account, and it would keep the address
      from its owner. It gets a random password that nobody knows: login is via Google.
@@ -1802,7 +1922,7 @@ index 5c8db44..d7a056c 100644
      """
      password_hash = await svc.password_service.hash_password_async(secrets.token_urlsafe(32))
      result = await svc.user_service.create_user(
-@@ -919,7 +938,24 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
+@@ -919,7 +945,24 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
          send_verification_email=False,  # Google has proved the address
          external_identity=ExternalIdentity(_GOOGLE, identity.provider_user_id),
      )
@@ -1828,14 +1948,57 @@ index 5c8db44..d7a056c 100644
  
  
  def _account_not_created() -> HTTPException:
-@@ -935,3 +971,7 @@ async def _mark_email_verified(svc: Any, user: Any) -> Any:
+@@ -931,7 +974,49 @@ def _account_not_created() -> HTTPException:
+ async def _mark_email_verified(svc: Any, user: Any) -> Any:
+     """The stored user, now verified; 403 if the account was deleted since it was read."""
+     try:
+-        return await svc.user_repository.mark_email_verified(user.user_id)
++        return await _verify_address(svc, user.user_id, action=_CALLBACK, second_look=False)
      except EntityNotFoundError:
          # Not recreated here: this request overlapped the deletion. A new sign-in creates a new account.
          raise _account_deleted(user.user_id) from None
-+    except BaseException:  # a cancelled request too: the address may be verified all the same
-+        await _audit_account(
-+            AuditOutcome.ERROR, "email_verification_unavailable", action=_CALLBACK, user_id=user.user_id)
++
++
++async def _verify_address(svc: Any, user_id: UUID, *, action: str, second_look: bool) -> Any:
++    """The stored user, now verified. Without an answer the address may be verified all the same, and a row says so.
++
++    ``second_look``: no row when the store then says that it is not verified. The callback does without: the database can
++    finish the statement after that look, and its other row names nobody.
++    """
++    async def is_verified() -> bool:
++        current = await svc.user_repository.get_by_id(user_id)
++        return current is None or not _is_unverified(current)  # an account that has ended no longer tells
++
++    try:
++        return await svc.user_repository.mark_email_verified(user_id)
++    except EntityNotFoundError:
 +        raise
++    except BaseException as exc:
++        write_row = functools.partial(
++            _audit_account, AuditOutcome.ERROR, "email_verification_unavailable", action=action, user_id=user_id)
++        await (_audit_unless_absent(exc, is_verified, write_row) if second_look else write_row())
++        raise
++
++
++async def _audit_unless_absent(
++    exc: BaseException, is_stored: Callable[[], Awaitable[bool]], write_row: Callable[[], Awaitable[None]],
++) -> None:
++    """The row of a change whose store call ended in ``exc``, unless a second look finds that it was not made.
++
++    No look for a cancelled request. A look that fails, hangs or is cancelled itself leaves the doubt, and so the row.
++    Only for the link route: a change that the database finishes after the look has no row of its own there, only the
++    ``session_unavailable`` of the sign-in, which names the account and not the change.
++    """
++    absent = False
++    try:
++        if not isinstance(exc, asyncio.CancelledError):
++            async with asyncio.timeout(_SECOND_LOOK_SECONDS):
++                absent = not await is_stored()
++    except Exception as error:
++        logger.warning("google_oauth_change_unconfirmed", error_type=type(error).__name__)
++    finally:
++        if not absent:
++            await write_row()
 diff --git a/services/user-service/tests/test_mvp_105_audit_events.py b/services/user-service/tests/test_mvp_105_audit_events.py
 index 90a4370..3091930 100644
 --- a/services/user-service/tests/test_mvp_105_audit_events.py
@@ -1857,10 +2020,10 @@ index 90a4370..3091930 100644
  @pytest.mark.parametrize("interrupted", [AuditEventType.ADMIN_CLINICIAN_PROVISIONED,
 diff --git a/services/user-service/tests/test_ws13_f6_unconfirmed_changes_audit.py b/services/user-service/tests/test_ws13_f6_unconfirmed_changes_audit.py
 new file mode 100644
-index 0000000..ee6c8be
+index 0000000..6d47fb1
 --- /dev/null
 +++ b/services/user-service/tests/test_ws13_f6_unconfirmed_changes_audit.py
-@@ -0,0 +1,730 @@
+@@ -0,0 +1,1002 @@
 +"""WS-13.F6: a change that may be stored without an answer, an account that Google made, and a care team that was refused
 +or could not be read are in the audit trail."""
 +from __future__ import annotations
@@ -1874,6 +2037,7 @@ index 0000000..ee6c8be
 +from urllib.parse import parse_qs, urlsplit
 +from uuid import UUID, uuid4
 +
++import asyncpg
 +import httpx
 +import jwt
 +import pytest
@@ -1899,7 +2063,9 @@ index 0000000..ee6c8be
 +from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
 +from src.api import router as api_router
 +from src.domain.value_objects import AccountStatus, UserRole
++from src.infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
 +from src.infrastructure.oauth_google import GoogleIdentity
++from src.infrastructure.repository import EntityNotFoundError
 +from src.internal_api import internal_router
 +
 +V1 = "/api/v1"
@@ -2191,8 +2357,13 @@ index 0000000..ee6c8be
 +    assert call["resource_id"] == str(left.user_id) and command.closed == [1]
 +
 +
-+def test_an_account_that_a_second_ctrl_c_leaves_is_in_an_error_row(command, monkeypatch) -> None:
++@pytest.mark.parametrize("first", ["ctrl-c", "lost"])
++def test_an_account_whose_removal_a_ctrl_c_ends_is_in_an_error_row(command, monkeypatch, first) -> None:
++    """The run was interrupted already, or a store had failed and the first Ctrl-C meets the removal."""
 +    import signal
++
++    async def down(*args: Any, **kwargs: Any) -> None:
++        raise ConnectionError(SECRET_TEXT)
 +
 +    async def ctrl_c(*args: Any, **kwargs: Any) -> None:
 +        asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGINT)
@@ -2200,13 +2371,14 @@ index 0000000..ee6c8be
 +
 +    previous = signal.signal(signal.SIGINT, signal.default_int_handler)  # a background shell ignores SIGINT
 +    try:
-+        monkeypatch.setattr(command.tokens, "issue", ctrl_c)
++        monkeypatch.setattr(command.tokens, "issue", ctrl_c if first == "ctrl-c" else down)
 +        monkeypatch.setattr(command.users, "delete", ctrl_c)
 +        code, out, message = command.run()
 +    finally:
 +        signal.signal(signal.SIGINT, previous)
 +    [left] = [u for u in asyncio.run(command.users.list_users()) if u.role is UserRole.CLINICIAN]
-+    assert (code, out) == (1, []) and "an account may exist" in message
++    assert (code, out) == (1, [])
++    assert ("an account may exist" if first == "ctrl-c" else f"interrupted; account {left.user_id} may have been left") in message
 +    [call] = command.spy.calls
 +    assert _what(call) == (E.ADMIN_CLINICIAN_PROVISIONED, O.ERROR, "provision_clinician", "account_left_behind")
 +    assert _whose(call) == ("system", "provision_clinician_cli", str(left.user_id)) and command.closed == [1]
@@ -2218,6 +2390,43 @@ index 0000000..ee6c8be
 +
 +    monkeypatch.setattr(command.tokens, "issue", down)
 +    assert command.run()[:2] == (1, []) and command.spy.calls == []
++
++
++@pytest.mark.parametrize("error", [ConnectionResetError, asyncpg.ConnectionDoesNotExistError, asyncpg.AdminShutdownError,
++                                   asyncpg.InterfaceError])
++def test_an_account_whose_insert_lands_after_its_removal_is_in_an_error_row(command, monkeypatch, error) -> None:
++    """The line broke at the COMMIT, and the database finishes it only after the DELETE found nothing."""
++    save, delete, waiting = command.users.save_with_preferences, command.users.delete, []
++
++    async def cut_off(*args: Any, **kwargs: Any) -> None:
++        waiting.append((args, kwargs))
++        raise error(SECRET_TEXT)
++
++    async def too_early(user_id: UUID) -> bool:
++        removed = await delete(user_id)
++        args, kwargs = waiting.pop()
++        await save(*args, **kwargs)
++        return removed
++
++    monkeypatch.setattr(command.users, "save_with_preferences", cut_off)
++    monkeypatch.setattr(command.users, "delete", too_early)
++    code, out, message = command.run()
++    [left] = [u for u in asyncio.run(command.users.list_users()) if u.role is UserRole.CLINICIAN]
++    assert (code, out) == (1, []) and f"account {left.user_id} may have been left behind" in message
++    [call] = command.spy.calls
++    assert _what(call) == (E.ADMIN_CLINICIAN_PROVISIONED, O.ERROR, "provision_clinician", "account_left_behind")
++    assert _whose(call) == ("system", "provision_clinician_cli", str(left.user_id)) and command.closed == [1]
++
++
++def test_a_stored_account_that_is_gone_before_its_removal_needs_no_row(command, monkeypatch) -> None:
++    """Its insert was confirmed, so nothing can still arrive."""
++    async def removed_by_somebody(user_id: UUID, *args: Any) -> None:
++        await command.users.delete(user_id)
++        raise ConnectionError(SECRET_TEXT)
++
++    monkeypatch.setattr(command.tokens, "issue", removed_by_somebody)
++    code, out, message = command.run()
++    assert (code, out) == (1, []) and "no account was created" in message and command.spy.calls == []
 +
 +
 +# --- An account that Google made, an address that Google confirmed --------------------------------------------------------
@@ -2372,10 +2581,14 @@ index 0000000..ee6c8be
 +    assert [_what(call) for call in world.spy.calls] == [(E.AUTH_LOGIN_FAILED, O.DENIED, CALLBACK, "account_link_required")]
 +
 +
++async def _pending_owner(world):
++    return await seed_user(world.state, email="owner@example.com", status=AccountStatus.PENDING_VERIFICATION, verified=False)
++
++
 +@pytest.mark.parametrize("answer", ["confirmed", "lost"])
 +async def test_an_address_that_google_confirms_for_an_account_has_the_row_of_verify_email(
 +        world, monkeypatch, answer) -> None:
-+    user = await seed_user(world.state, email="owner@example.com", status=AccountStatus.PENDING_VERIFICATION, verified=False)
++    user = await _pending_owner(world)
 +    await world.state.oauth_account_repository.link(user.user_id, "google", "g-own")
 +    _google(world)
 +    if answer == "lost":
@@ -2387,6 +2600,54 @@ index 0000000..ee6c8be
 +                           else _security(O.ERROR, CALLBACK, "email_verification_unavailable"))
 +    assert _whose(call) == ("user", str(user.user_id), str(user.user_id))
 +    assert [_what(row) for row in refused] == ([] if answer == "confirmed" else [REFUSED])
++
++
++@pytest.mark.parametrize("account", ["linked", "new"])
++async def test_a_callback_that_is_cancelled_while_the_address_is_confirmed_leaves_an_error_row(
++        world, monkeypatch, account) -> None:
++    if account == "linked":
++        user = await _pending_owner(world)
++        await world.state.oauth_account_repository.link(user.user_id, "google", "g-own")
++    _google(world)
++    stored = _stalls_after_the_change(monkeypatch, world.users, "mark_email_verified")
++    await _cancelled_once(stored, _callback(world))
++    user = await _account(world)
++    *created, call = world.spy.calls
++    assert user.email_verified and _what(call) == _security(O.ERROR, CALLBACK, "email_verification_unavailable")
++    assert [_what(row) for row in created] == (
++        [] if account == "linked" else [_security(O.SUCCESS, CALLBACK, "account_created")])
++    assert {_whose(row) for row in world.spy.calls} == {("user", str(user.user_id), str(user.user_id))}
++
++
++@pytest.mark.parametrize("lands", [True, False])
++@pytest.mark.parametrize("account", ["linked", "new"])
++async def test_a_confirmation_by_the_callback_that_is_not_there_yet_has_its_row(world, monkeypatch, account, lands) -> None:
++    """The database can finish the statement after the answer, and then no later sign-in would name the change."""
++    if account == "linked":
++        user = await _pending_owner(world)
++        await world.state.oauth_account_repository.link(user.user_id, "google", "g-own")
++    _google(world)
++    mark = world.users.mark_email_verified
++
++    async def cut_off(user_id: UUID) -> None:
++        raise ConnectionError(SECRET_TEXT)
++
++    monkeypatch.setattr(world.users, "mark_email_verified", cut_off)
++    assert set(await _callback(world)) == {"error"}
++    user = await _account(world)
++    assert not user.email_verified
++    created = [] if account == "linked" else [_security(O.SUCCESS, CALLBACK, "account_created")]
++    assert [_what(call) for call in world.spy.calls] == [
++        *created, _security(O.ERROR, CALLBACK, "email_verification_unavailable"), REFUSED]
++    assert _whose(world.spy.calls[-2]) == ("user", str(user.user_id), str(user.user_id))
++
++    monkeypatch.setattr(world.users, "mark_email_verified", mark)
++    if lands:
++        await mark(user.user_id)
++    world.spy.calls.clear()
++    assert set(await _callback(world)) == {"code"}
++    assert [_what(call) for call in world.spy.calls] == (
++        [] if lands else [_security(O.SUCCESS, CALLBACK, "email_verified")])
 +
 +
 +async def _link(world) -> httpx.Response:
@@ -2432,6 +2693,178 @@ index 0000000..ee6c8be
 +    outcome = {"link": O.ERROR, "session": O.PARTIAL, "row": O.SUCCESS}[stalls]
 +    assert [_what(call) for call in world.spy.calls] == [(E.AUTH_OAUTH_LOGIN, outcome, LINK, "account_linked")]
 +    assert _whose(world.spy.calls[0]) == ("user", str(user.user_id), str(user.user_id))
++
++
++LINK_FAILED = (E.AUTH_LOGIN_FAILED, O.ERROR, LINK, "session_unavailable")  # of the sign-in, as after every 503
++
++
++async def test_a_link_without_an_answer_leaves_the_error_row_of_a_cancelled_one(world, monkeypatch) -> None:
++    user = await seed_user(world.state, email="owner@example.com")
++    _google(world)
++    links = world.state.oauth_account_repository
++    _loses_the_answer(monkeypatch, links, "link")
++    assert (await _link(world)).status_code == 503
++    assert await links.get_user_id("google", "g-own") == user.user_id
++    assert [_what(call) for call in world.spy.calls] == [(E.AUTH_OAUTH_LOGIN, O.ERROR, LINK, "account_linked"), LINK_FAILED]
++    assert {_whose(call) for call in world.spy.calls} == {("user", str(user.user_id), str(user.user_id))}
++
++
++@pytest.mark.parametrize("ends", ["lost", "cancelled"])
++async def test_an_address_that_a_link_may_have_verified_has_the_error_row_of_verify_email(world, monkeypatch, ends) -> None:
++    user = await _pending_owner(world)
++    _google(world)
++    if ends == "lost":
++        _loses_the_answer(monkeypatch, world.users, "mark_email_verified")
++        assert (await _link(world)).status_code == 503
++    else:
++        await _cancelled_once(_stalls_after_the_change(monkeypatch, world.users, "mark_email_verified"), _link(world))
++    assert (await _account(world)).email_verified
++    assert [_what(call) for call in world.spy.calls] == [
++        _security(O.ERROR, LINK, "email_verification_unavailable"), (E.AUTH_OAUTH_LOGIN, O.PARTIAL, LINK, "account_linked"),
++        *([LINK_FAILED] if ends == "lost" else [])]
++    assert {_whose(call) for call in world.spy.calls} == {("user", str(user.user_id), str(user.user_id))}
++
++
++async def _unanswered(world, monkeypatch, change: str) -> SimpleNamespace:
++    """A link, or its confirmation of the address, that fails: the store of the change, the look at it, its rows."""
++    linked = change == "link"
++    await (seed_user(world.state, email="owner@example.com") if linked else _pending_owner(world))
++    _google(world)
++    partial = (E.AUTH_OAUTH_LOGIN, O.PARTIAL, LINK, "account_linked")
++    return SimpleNamespace(
++        store=world.state.oauth_account_repository if linked else world.users,
++        method="link" if linked else "mark_email_verified", look="get_user_id" if linked else "get_by_id",
++        doubt=(E.AUTH_OAUTH_LOGIN, O.ERROR, LINK, "account_linked") if linked
++        else _security(O.ERROR, LINK, "email_verification_unavailable"),
++        certain=[] if linked else [partial])
++
++
++def _after_the_change(monkeypatch, change: SimpleNamespace, then: Any) -> None:
++    """The change is made and its answer is lost; the next look at it ends in ``then``."""
++    make, look = getattr(change.store, change.method), getattr(change.store, change.look)
++    made = []
++
++    async def lost(*args: Any, **kwargs: Any) -> None:
++        await make(*args, **kwargs)
++        made.append(1)
++        raise ConnectionError(SECRET_TEXT)
++
++    async def looks(*args: Any) -> Any:
++        return await (then() if made else look(*args))
++
++    monkeypatch.setattr(change.store, change.method, lost)
++    monkeypatch.setattr(change.store, change.look, looks)
++
++
++@pytest.mark.parametrize("name", ["link", "address"])
++async def test_a_change_that_a_second_look_does_not_find_has_no_row(world, monkeypatch, name) -> None:
++    """On the link route only, as two cases of WS-08.14 ask. One that lands after the look is named by no row."""
++    change = await _unanswered(world, monkeypatch, name)
++
++    async def down(*args: Any, **kwargs: Any) -> None:
++        raise ConnectionError(SECRET_TEXT)
++
++    monkeypatch.setattr(change.store, change.method, down)
++    assert (await _link(world)).status_code == 503
++    assert [_what(call) for call in world.spy.calls] == [*change.certain, LINK_FAILED]
++
++
++@pytest.mark.parametrize("name", ["link", "address"])
++@pytest.mark.parametrize("look", ["down", "hangs"])
++async def test_a_second_look_without_an_answer_leaves_the_doubt_and_its_row(world, monkeypatch, name, look) -> None:
++    change = await _unanswered(world, monkeypatch, name)
++
++    async def fails() -> None:
++        if look == "hangs":
++            await asyncio.sleep(30)
++        raise ConnectionError(SECRET_TEXT)
++
++    _after_the_change(monkeypatch, change, fails)
++    started = time.monotonic()
++    assert (await _link(world)).status_code == 503 and time.monotonic() - started < 5
++    assert [_what(call) for call in world.spy.calls] == [change.doubt, *change.certain, LINK_FAILED]
++
++
++@pytest.mark.parametrize("name", ["link", "address"])
++async def test_a_request_that_is_cancelled_during_the_second_look_leaves_the_row(world, monkeypatch, name) -> None:
++    change, looking = await _unanswered(world, monkeypatch, name), asyncio.Event()
++
++    async def slow() -> None:
++        looking.set()
++        await asyncio.sleep(0.4)
++
++    _after_the_change(monkeypatch, change, slow)
++    await _cancelled_once(looking, _link(world))
++    assert [_what(call) for call in world.spy.calls] == [change.doubt, *change.certain]
++
++
++@pytest.mark.parametrize("name", ["link", "address"])
++async def test_a_cancelled_change_has_its_row_also_when_it_is_not_there_yet(world, monkeypatch, name) -> None:
++    """The database can still be at it."""
++    change, reached = await _unanswered(world, monkeypatch, name), asyncio.Event()
++
++    async def is_at_it(*args: Any, **kwargs: Any) -> None:
++        reached.set()
++        await asyncio.sleep(30)
++
++    monkeypatch.setattr(change.store, change.method, is_at_it)
++    await _cancelled_once(reached, _link(world))
++    assert [_what(call) for call in world.spy.calls] == [change.doubt, *change.certain]
++
++
++async def test_an_account_that_ended_since_leaves_the_doubt_about_its_address(world, monkeypatch) -> None:
++    change = await _unanswered(world, monkeypatch, "address")
++
++    async def ended() -> None:
++        return None
++
++    _after_the_change(monkeypatch, change, ended)
++    assert (await _link(world)).status_code == 503
++    assert [_what(call) for call in world.spy.calls] == [change.doubt, *change.certain, LINK_FAILED]
++
++
++@pytest.mark.parametrize("ends", ["answered", "cancelled"])
++@pytest.mark.parametrize("reason", ["oauth_subject_linked", "account_unavailable"])
++async def test_a_link_that_the_store_refused_leaves_the_row_of_the_refusal_only(world, monkeypatch, reason, ends) -> None:
++    await seed_user(world.state, email="owner@example.com")
++    _google(world)
++    links, writing = world.state.oauth_account_repository, asyncio.Event()
++
++    async def refuses(user_id: UUID, *args: Any, **kwargs: Any) -> None:
++        raise OAuthSubjectAlreadyLinked if reason == "oauth_subject_linked" else EntityNotFoundError("User", user_id)
++
++    async def slow(event_type, **kwargs) -> None:
++        await world.spy(event_type, **kwargs)
++        writing.set()
++        await asyncio.sleep(0.2)
++
++    monkeypatch.setattr(links, "link", refuses)
++    if ends == "answered":
++        assert (await _link(world)).status_code == (409 if reason == "oauth_subject_linked" else 401)
++    else:
++        async with client_for(world.app) as client:
++            code = _query(await google_round_trip(client))["link_code"]
++            world.spy.calls.clear()
++            monkeypatch.setattr(audit_runtime, "audit", slow)
++            await _cancelled_once(writing, client.post(
++                f"{V1}/auth/oauth/google/link", json={"link_code": code, "password": PASSWORD}))
++    assert await links.get_user_id("google", "g-own") is None
++    assert [_what(call) for call in world.spy.calls] == [(E.AUTH_LOGIN_FAILED, O.DENIED, LINK, reason)]
++
++
++async def test_an_account_that_ended_before_its_address_was_confirmed_has_no_row_of_a_verification(
++        world, monkeypatch) -> None:
++    await _pending_owner(world)
++    _google(world)
++
++    async def gone(user_id: UUID) -> None:
++        await world.users.delete(user_id)
++        raise EntityNotFoundError("User", user_id)
++
++    monkeypatch.setattr(world.users, "mark_email_verified", gone)
++    assert (await _link(world)).status_code == 401
++    assert [_what(call) for call in world.spy.calls] == [
++        (E.AUTH_LOGIN_FAILED, O.DENIED, LINK, "account_unavailable"), (E.AUTH_OAUTH_LOGIN, O.PARTIAL, LINK, "account_linked")]
 +
 +
 +# --- A change of an account that is cancelled in the middle ---------------------------------------------------------------
@@ -2495,11 +2928,13 @@ index 0000000..ee6c8be
 +        assert _whose(call) == ("user", account, account) and call["resource_id"] == account
 +
 +
-+async def test_a_request_that_is_cancelled_before_the_change_leaves_no_row(world, monkeypatch) -> None:
-+    change = await _account_change(world, "password")
++@pytest.mark.parametrize(("name", "store", "read"), [
++    ("password", "password_service", "verify_password_async"), ("verify", "user_repository", "get_by_id")])
++async def test_a_request_that_is_cancelled_before_the_change_leaves_no_row(world, monkeypatch, name, store, read) -> None:
++    change = await _account_change(world, name)
 +    world.spy.calls.clear()
-+    stored = _stalls_after_the_change(monkeypatch, world.state.password_service, "verify_password_async")
-+    await _cancelled_once(stored, change.send())
++    reached = _stalls_after_the_change(monkeypatch, getattr(world.state, store), read)
++    await _cancelled_once(reached, change.send())
 +    assert world.spy.calls == []
 +
 +
