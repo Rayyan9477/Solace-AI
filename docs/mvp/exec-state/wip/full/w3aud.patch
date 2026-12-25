@@ -3189,6 +3189,20 @@ index cb4bc7d..17aba76 100644
      app.dependency_overrides[get_user_service] = lambda: service
  
      answer = TestClient(app).put("/users/me", json={"display_name": "New", "avatar_url": "", "bio": ""})
+diff --git a/services/user-service/tests/test_mvp_347_auth_audit_events.py b/services/user-service/tests/test_mvp_347_auth_audit_events.py
+index 3672294..35d7c28 100644
+--- a/services/user-service/tests/test_mvp_347_auth_audit_events.py
++++ b/services/user-service/tests/test_mvp_347_auth_audit_events.py
+@@ -887,7 +887,8 @@ async def test_mvp_347_a_wrong_current_password_is_a_failed_authentication(spy,
+         r = await c.post(CHANGE, headers=bearer(tokens["access_token"]),
+                          json={"current_password": PASSWORD, "new_password": NEW})
+         assert r.status_code == 400
+-    assert _rows(spy) == [_failed("bad_password")]
++    # The second may have changed the password (WS-13.F5).
++    assert _rows(spy) == [_failed("bad_password"), (E.AUTH_PASSWORD_CHANGED, O.ERROR, "password_change_unavailable")]
+     assert spy.calls[0]["action"] == f"POST {CHANGE}" and spy.calls[0]["resource_id"] == _sid(tokens)
+ 
+ 
 diff --git a/services/user-service/tests/test_ws13_f5_access_and_account_audit.py b/services/user-service/tests/test_ws13_f5_access_and_account_audit.py
 new file mode 100644
 index 0000000..2b43872

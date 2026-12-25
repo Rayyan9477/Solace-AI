@@ -1,0 +1,101 @@
+diff --git a/services/diagnosis_service/tests/test_mvp_314_status_permission.py b/services/diagnosis_service/tests/test_mvp_314_status_permission.py
+index a611645..b5cb171 100644
+--- a/services/diagnosis_service/tests/test_mvp_314_status_permission.py
++++ b/services/diagnosis_service/tests/test_mvp_314_status_permission.py
+@@ -15,7 +15,7 @@ def test_mvp_314_no_unguarded_service_route() -> None:
+ 
+ 
+ @pytest.mark.parametrize("service, status_code", [
+-    ("orchestrator-service", 200), ("therapy-service", 200), ("personality-service", 403), ("analytics-service", 403)])
++    ("orchestrator-service", 200), ("therapy-service", 403), ("personality-service", 403), ("analytics-service", 403)])
+ async def test_mvp_314_only_a_service_that_may_read_diagnosis_gets_the_status(service, status_code) -> None:
+     app = create_application()
+     app.state.diagnosis_service = DiagnosisService()
+diff --git a/services/memory_service/tests/test_mvp_059_api_ownership.py b/services/memory_service/tests/test_mvp_059_api_ownership.py
+index 5e86b34..17bc8e5 100644
+--- a/services/memory_service/tests/test_mvp_059_api_ownership.py
++++ b/services/memory_service/tests/test_mvp_059_api_ownership.py
+@@ -196,13 +196,14 @@ def test_mvp_059_an_obo_call_reaches_no_other_user(token_client, route) -> None:
+ 
+ 
+ def test_ws_17_4_status_needs_the_read_memory_permission(token_client) -> None:
+-    # personality-service may read memory but not write it, so it pins which permission is asked for.
+-    for reader in ("orchestrator-service", "personality-service"):
++    for reader in ("orchestrator-service", "therapy-service"):
+         allowed = token_client.get("/api/v1/memory/status", headers=_service_headers(reader))
+         assert allowed.status_code == 200, f"{reader}: {allowed.text}"
+-    refused = token_client.get("/api/v1/memory/status", headers=_service_headers("notification-service"))
+-    assert refused.status_code == 403
+-    assert "statistics" not in refused.text
++    # diagnosis-service may write memory but not read it, so it pins which permission is asked for.
++    for other in ("diagnosis-service", "notification-service"):
++        refused = token_client.get("/api/v1/memory/status", headers=_service_headers(other))
++        assert refused.status_code == 403, other
++        assert "statistics" not in refused.text
+ 
+ 
+ def test_ws_17_4_no_service_route_is_unguarded() -> None:
+diff --git a/services/personality_service/tests/test_mvp_314_personality_route_permissions.py b/services/personality_service/tests/test_mvp_314_personality_route_permissions.py
+index a4226bc..4d13e1a 100644
+--- a/services/personality_service/tests/test_mvp_314_personality_route_permissions.py
++++ b/services/personality_service/tests/test_mvp_314_personality_route_permissions.py
+@@ -198,7 +198,7 @@ def _bearer(service: str, on_behalf_of: str | None = None) -> dict[str, str]:
+ 
+ 
+ @pytest.mark.parametrize(("service", "allowed"), [
+-    ("orchestrator-service", {*WRITES, *READS}), ("therapy-service", set(READS)), ("memory-service", set())])
++    ("orchestrator-service", {*WRITES, *READS}), ("therapy-service", set()), ("memory-service", set())])
+ @pytest.mark.usefixtures("jwt_manager")
+ def test_mvp_314_the_matrix_decides_which_service_may_call(service, allowed) -> None:
+     headers = _bearer(service)
+diff --git a/src/solace_security/service_auth.py b/src/solace_security/service_auth.py
+index 0cc744a..f3ed29a 100644
+--- a/src/solace_security/service_auth.py
++++ b/src/solace_security/service_auth.py
+@@ -107,20 +107,17 @@ SERVICE_PERMISSIONS: dict[ServiceIdentity, list[ServicePermission]] = {
+         ServicePermission.SEND_CRISIS_ALERT,
+     ],
+     ServiceIdentity.THERAPY: [
++        # It calls memory-service only: the orchestrator hands it the diagnosis and the style
+         ServicePermission.READ_USER,
+         ServicePermission.READ_MEMORY,
+-        ServicePermission.READ_PERSONALITY,
+-        ServicePermission.READ_DIAGNOSIS,
+         ServicePermission.WRITE_MEMORY,
+     ],
+     ServiceIdentity.DIAGNOSIS: [
+         ServicePermission.READ_USER,
+-        ServicePermission.READ_MEMORY,
+         ServicePermission.WRITE_MEMORY,
+     ],
+     ServiceIdentity.PERSONALITY: [
+         ServicePermission.READ_USER,
+-        ServicePermission.READ_MEMORY,
+     ],
+     ServiceIdentity.MEMORY: [
+         ServicePermission.READ_USER,
+diff --git a/tests/security/test_mvp_314_service_routes_guarded.py b/tests/security/test_mvp_314_service_routes_guarded.py
+index 4584db2..0d7132c 100644
+--- a/tests/security/test_mvp_314_service_routes_guarded.py
++++ b/tests/security/test_mvp_314_service_routes_guarded.py
+@@ -83,15 +83,14 @@ PUBLIC_ROUTES = {
+ }
+ # The authentication dependencies that a service has of its own, next to the two shared ones.
+ OWN_AUTH = {"user-service": ("src.api_deps:get_current_user", "src.mfa:_enrolling")}
+-# Who holds each permission that a route of the nine apps asks for. Written out for the same reason. therapy-service
+-# calls neither personality nor diagnosis, and diagnosis and personality do not call memory: the owner of the matrix
+-# decides on those four grants (hand-off of WS-07.9). Take the name out here when a grant goes.
++# Who holds each permission that a route of the nine apps asks for. Written out for the same reason: only a service
++# that calls such a route holds its permission. Change both when a grant comes or goes.
+ HOLDERS = {
+     "service:escalate": {"safety-service"},
+-    "service:read:diagnosis": {"orchestrator-service", "therapy-service"},
+-    "service:read:memory": {"diagnosis-service", "orchestrator-service", "personality-service", "therapy-service"},
++    "service:read:diagnosis": {"orchestrator-service"},
++    "service:read:memory": {"orchestrator-service", "therapy-service"},
+     "service:read:oncall": {"notification-service"},
+-    "service:read:personality": {"orchestrator-service", "therapy-service"},
++    "service:read:personality": {"orchestrator-service"},
+     "service:read:safety": {"orchestrator-service"},
+     "service:read:therapy": {"orchestrator-service"},
+     "service:write:analytics": set(),  # events reach analytics over Kafka

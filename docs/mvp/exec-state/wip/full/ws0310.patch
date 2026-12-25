@@ -854,10 +854,10 @@ index 0000000..eb6f221
 +esac
 diff --git a/deploy/backup/solace-restore.sh b/deploy/backup/solace-restore.sh
 new file mode 100644
-index 0000000..06b7caf
+index 0000000..4974b2e
 --- /dev/null
 +++ b/deploy/backup/solace-restore.sh
-@@ -0,0 +1,633 @@
+@@ -0,0 +1,638 @@
 +#!/bin/sh
 +# solace-restore: rebuild the Postgres data directory from the encrypted backup (MVP-037, D-09). Runs as root in
 +# solace/pg-backup, with postgres stopped.
@@ -1265,13 +1265,13 @@ index 0000000..06b7caf
 +        fetch "$name"
 +        why=$?
 +        if [ "$why" = 0 ]; then
-+            count=$((count + 1))
++            count=$((count + 1)) REACHED=$number # also the segment in which the replay stops
 +            [ "${before%????????????????}" = "${name%????????????????}" ] || before=
 +            if [ -n "$target" ] && ends_of "$name" "$before" | awk -v target="$target.000000" '$0 "" > target "" { found = 1 } END { exit !found }'; then
 +                STOP=target
 +                break
 +            fi
-+            before=$name REACHED=$number
++            before=$name
 +        elif in_base "$name"; then
 +            before=
 +        else
@@ -1431,14 +1431,19 @@ index 0000000..06b7caf
 +fi
 +find_last
 +collect_wal
-+# A later base backup that the replay goes past may be from after a rotation: then the rows that follow need its keys. Its
-+# backup key does not count, because all of that WAL has just been read.
++# A later base backup that the replay reaches may be from after a rotation: then the rows that follow need its keys. Its
++# backup key does not count, because all of that WAL has just been read. The rotation was before that base backup, but nobody
++# recorded when, so a replay that ends before it only says so.
 +later=
 +for id in $BASES; do
-+    if [ -n "$later" ] && [ -n "$HELD" ] && on_line "$id" && [ "$(segment_number "$(manifest "$id" start_wal_segment)")" -le "$REACHED" ]; then
++    if [ -n "$later" ] && [ -n "$HELD" ] && on_line "$id"; then
 +        names=$(missing_keys "$id" | grep -vx BACKUP_ENCRYPTION_KEY | one_line)
-+        [ -z "$names" ] ||
++        if [ -n "$names" ] && [ "$(segment_number "$(manifest "$id" start_wal_segment)")" -gt "$REACHED" ]; then
++            log "the later base backup $id has other keys: $names. If they were replaced before the end of this restore, its last changes need them"
++            break
++        elif [ -n "$names" ]; then
 +            refuse_keys "key material does not match backup manifest: $names. The changes from $id on need these keys; restore with them, or give a --target-time before that"
++        fi
 +    fi
 +    [ "$id" != "$backup_id" ] || later=1
 +done
@@ -2352,7 +2357,7 @@ index 0000000..b1d30c3
 +        temporary.unlink(missing_ok=True)
 +    return path
 diff --git a/deploy/render_secrets.py b/deploy/render_secrets.py
-index b99787b..ac28941 100644
+index b99787b..1361176 100644
 --- a/deploy/render_secrets.py
 +++ b/deploy/render_secrets.py
 @@ -1,7 +1,7 @@
@@ -2364,7 +2369,7 @@ index b99787b..ac28941 100644
  
  The first form decrypts ``F`` with the pinned ``sops`` and writes ``DIR``, the ``SOLACE_SECRETS_DIR`` of
  docker-compose.prod.yml: one file per secret of deploy/env/env-contract.yaml, mode 0400, owned by the uid that reads
-@@ -10,12 +10,17 @@ the directory of the last render stays as it is.
+@@ -10,12 +10,19 @@ the directory of the last render stays as it is.
  
  - A required secret that is missing or blank stops the render. An optional one that is absent becomes an empty file,
    because compose cannot mount a file that does not exist; empty keeps the feature behind it off.
@@ -2379,12 +2384,14 @@ index b99787b..ac28941 100644
  ``--check`` reads the encrypted file without decrypting it: names that are missing or unknown, values in plaintext and
 -a missing age recipient. Run it before you ship a file.
 +a missing age recipient. The file must be encrypted to every escrow recipient of ``L``, so that it survives the loss of
-+the deploy key, and to one more, the deploy key itself. ``L`` is by default the ``escrow-recipients.txt`` of the directory
-+that holds the SOPS files, and a list that is missing or empty fails the check. Run it before you ship a file.
++the deploy key, to the deploy key itself, and to nobody else. ``L`` is by default the ``escrow-recipients.txt`` of the directory
++that holds the SOPS files, and a list that is missing or empty fails the check. The deploy key is the one recipient in the
++rule of ``.sops.yaml`` for the file that is no custodian's. For an earlier version of a file, which may have an earlier deploy
++key, the check only counts: one recipient that is no custodian's. Run it before you ship a file.
  
  Both print names and counts only, never a value or the output of sops. Exit codes: 0 done; 1 refused or failed; 2 bad
  arguments. Runbook: docs/runbooks/secrets.md.
-@@ -38,26 +43,32 @@ from typing import Protocol
+@@ -38,26 +45,34 @@ from typing import Protocol
  import yaml
  
  from deploy.env.registry import (
@@ -2407,6 +2414,7 @@ index b99787b..ac28941 100644
  SOPS_TIMEOUT_SECONDS = 60
  MOUNTINFO = Path("/proc/self/mountinfo")
 +ESCROW_LIST = "escrow-recipients.txt"
++CREATION_RULES = ".sops.yaml"
  
  # written into the same directory by scripts/db/gen_certs.py
  TLS_KEY_FILE = "server.key"
@@ -2414,10 +2422,11 @@ index b99787b..ac28941 100644
  
  _ENCRYPTED = re.compile(r"ENC\[AES256_GCM,data:[^,\]]+,iv:[^,\]]+,tag:[^,\]]+,type:(?P<type>[a-z]+)\]")
 +_AGE_RECIPIENT = re.compile(r"age1(?:pq1)?[02-9ac-hj-np-z]{58,}")   # native ones; a plugin's needs a program nobody pinned
++_OTHER_KEYS = ("kms", "gcp_kms", "hckms", "azure_kv", "hc_vault", "pgp", "key_groups")     # what SOPS writes beside ``age``
  _URL_SAFE = re.compile(r"[A-Za-z0-9._~-]+")
  
  
-@@ -200,11 +211,15 @@ def _collect(rows: list[EnvVar], source: SecretSource) -> tuple[dict[str, str],
+@@ -200,11 +215,15 @@ def _collect(rows: list[EnvVar], source: SecretSource) -> tuple[dict[str, str],
              value = ""
              if any(row.required_in_strict for row in strict[name]):
                  missing.append(name)
@@ -2436,7 +2445,7 @@ index b99787b..ac28941 100644
      unsafe = sorted(part for part in parts if not _URL_SAFE.fullmatch(given[part]))
      if unsafe:
          raise SecretRenderError(f"not URL-safe, but part of a URL (use letters, digits, - and _): {', '.join(unsafe)}")
-@@ -277,12 +292,17 @@ def render(environment: str, out_dir: Path, *, source: SecretSource, registry: I
+@@ -277,12 +296,17 @@ def render(environment: str, out_dir: Path, *, source: SecretSource, registry: I
      rows = list(registry) if registry is not None else load_registry()
      given, derived, empty = _collect(rows, source)
      owners = {name: secret_file_owner(rows, name) for name in (*given, *derived)}
@@ -2454,7 +2463,7 @@ index b99787b..ac28941 100644
          kept = _carry_over(out, new, own=own)
          _swap(new, out)
      except (OSError, UnicodeError) as exc:
-@@ -299,8 +319,31 @@ def render(environment: str, out_dir: Path, *, source: SecretSource, registry: I
+@@ -299,8 +323,50 @@ def render(environment: str, out_dir: Path, *, source: SecretSource, registry: I
      return RenderReport(names=list(given), derived=list(derived), out_dir=out, owners=owners, empty=empty, kept=kept)
  
  
@@ -2480,49 +2489,85 @@ index b99787b..ac28941 100644
 +    return found
 +
 +
-+def check_encrypted(path: Path, registry: Iterable[EnvVar] | None = None, *, escrow_recipients: Sequence[str] = ()) -> list[str]:
++def read_deploy_recipient(sops_file: Path, escrow_recipients: Iterable[str]) -> str:
++    """The public deploy key of ``sops_file``: the only recipient that is not in ``escrow_recipients`` in the first creation rule
++    for that file, in the ``.sops.yaml`` beside it. ``ValueError``, without quoting the rule, when there is not exactly one."""
++    path = sops_file.with_name(CREATION_RULES)
++    try:
++        document = yaml.safe_load(path.read_text(encoding="utf-8"))
++        rule = next(r for r in document["creation_rules"] if re.search(r.get("path_regex") or "", sops_file.name))
++        listed = rule["age"].split(",") if isinstance(rule["age"], str) else rule["age"]
++        others = {str(r).strip() for r in listed} - set(escrow_recipients)
++    except (OSError, ValueError, yaml.YAMLError, re.error, RecursionError, LookupError, TypeError, AttributeError, StopIteration):
++        others = set()
++    if len(others) != 1 or not _AGE_RECIPIENT.fullmatch("".join(others)):
++        raise ValueError(f"{path}: it must have a rule for {sops_file.name} whose age recipients are the custodians and one other, the "
++                         "deploy key (docs/runbooks/secrets.md, Escrow)")
++    return others.pop()
++
++
++def check_encrypted(path: Path, registry: Iterable[EnvVar] | None = None, *, escrow_recipients: Sequence[str] = (),
++                    deploy_recipient: str | None = None) -> list[str]:
 +    """What is wrong with the SOPS file at ``path``, by name and without decrypting it; empty when it can be shipped.
 +
-+    It must be encrypted to all ``escrow_recipients`` and to another one. Without any, that is a problem too.
++    It must be encrypted to all ``escrow_recipients``, of which none is a problem too, and to exactly one more: the
++    ``deploy_recipient`` when it is given.
 +    """
      rows = list(registry) if registry is not None else load_registry()
      strict = sources(rows, "strict")
      supplied = file_secret_sources(rows, "strict")
-@@ -339,21 +382,34 @@ def check_encrypted(path: Path, registry: Iterable[EnvVar] | None = None) -> lis
+@@ -339,21 +405,50 @@ def check_encrypted(path: Path, registry: Iterable[EnvVar] | None = None) -> lis
                              else f"{name}: is no secret of a strict environment")
      problems += [f"{name}: missing" for name in supplied
                   if name not in seen and any(row.required_in_strict for row in strict[name])]
 -    if not _has_age_recipient(metadata):
 -        problems.append("sops: the file names no age recipient")
-+    return problems + _recipient_problems(_age_recipients(metadata), set(escrow_recipients))
++    keys = _master_keys(metadata)
++    return problems + _recipient_problems(_age_recipients(keys), set(escrow_recipients), deploy_recipient) + [
++        f"sops: the file can also be opened with {kind}, which is neither the deploy key nor a listed custodian"
++        for kind in _OTHER_KEYS if keys.get(kind)]
 +
 +
-+def _recipient_problems(recipients: set[str], escrow: set[str]) -> list[str]:
++def _recipient_problems(recipients: set[str], escrow: set[str], deploy: str | None) -> list[str]:
 +    if not recipients:
 +        return ["sops: the file names no age recipient"]
 +    if not escrow:
 +        return ["sops: no escrow recipient is known, so the file cannot be checked for them"]
 +    problems = [f"sops: the file is not encrypted to the escrow recipient {recipient}" for recipient in sorted(escrow - recipients)]
-+    if not recipients - escrow:
++    others = sorted(recipients - escrow)
++    if not others:
 +        problems.append("sops: the file has no deploy recipient, only custodians can open it")
++    elif deploy is not None:
++        if deploy not in others:
++            problems.append(f"sops: the file is not encrypted to the deploy key {deploy}, so the operator cannot open it")
++        problems += [f"sops: the file is also encrypted to {other}, which is neither the deploy key nor a listed custodian"
++                     for other in others if other != deploy]
++    elif len(others) > 1:
++        problems.append(f"sops: only one recipient, the deploy key, may be missing in the escrow list, but {len(others)} are: {', '.join(others)}")
      return problems
  
  
 -def _has_age_recipient(metadata: yaml.Node | None) -> bool:
-+def _age_recipients(metadata: yaml.Node | None) -> set[str]:
-+    """The recipients that can each open the file alone; none when an entry is broken. SOPS writes several key groups, of
-+    which one is not enough, under ``key_groups`` and not here."""
++def _master_keys(metadata: yaml.Node | None) -> dict[str, object]:
++    """The ``sops`` block of the file; empty when it is missing or broken."""
      if metadata is None:
 -        return False
-+        return set()
++        return {}
      try:
          document = yaml.safe_load(yaml.serialize(metadata))
      except (yaml.YAMLError, RecursionError, ValueError):
 -        return False
-+        return set()
-     entries = document.get("age") if isinstance(document, dict) else None
+-    entries = document.get("age") if isinstance(document, dict) else None
 -    return isinstance(entries, list) and bool(entries) and all(
 -        isinstance(entry, dict) and str(entry.get("recipient") or "").startswith("age1") for entry in entries)
++        return {}
++    return document if isinstance(document, dict) else {}
++
++
++def _age_recipients(keys: Mapping[str, object]) -> set[str]:
++    """The recipients that can each open the file alone; none when an entry is broken. SOPS writes several key groups, of
++    which one is not enough, under ``key_groups`` and not here."""
++    entries = keys.get("age")
 +    if not isinstance(entries, list) or not all(isinstance(entry, dict) and entry.get("enc") for entry in entries):
 +        return set()
 +    found = {str(entry.get("recipient") or "") for entry in entries}
@@ -2530,7 +2575,7 @@ index b99787b..ac28941 100644
  
  
  def _build_source(args: argparse.Namespace) -> SecretSource:
-@@ -366,6 +422,12 @@ def _belongs_to(path: Path, environment: str) -> bool:
+@@ -366,6 +461,12 @@ def _belongs_to(path: Path, environment: str) -> bool:
          path.name.endswith(".sops.yaml") and path.parent.name == environment and path.parent.parent.name == "history")
  
  
@@ -2543,7 +2588,7 @@ index b99787b..ac28941 100644
  def _parser() -> argparse.ArgumentParser:
      parser = argparse.ArgumentParser(prog="python -m deploy.render_secrets", description=(__doc__ or "").split("\n")[0])
      parser.add_argument("--env", required=True, choices=STRICT_ENVIRONMENTS)
-@@ -373,6 +435,8 @@ def _parser() -> argparse.ArgumentParser:
+@@ -373,6 +474,8 @@ def _parser() -> argparse.ArgumentParser:
      mode = parser.add_mutually_exclusive_group(required=True)
      mode.add_argument("--out", type=Path, metavar="DIR", help="the secrets directory, for example /run/secrets/<env>")
      mode.add_argument("--check", action="store_true", help="look for problems without decrypting")
@@ -2552,7 +2597,7 @@ index b99787b..ac28941 100644
      return parser
  
  
-@@ -386,10 +450,17 @@ def main(argv: Sequence[str] | None = None) -> int:
+@@ -386,10 +489,19 @@ def main(argv: Sequence[str] | None = None) -> int:
          args = _parser().parse_args(argv)
      except SystemExit as exc:  # argparse: --help (0) or a usage error (2), already reported
          return exc.code if isinstance(exc.code, int) else 2
@@ -2565,9 +2610,11 @@ index b99787b..ac28941 100644
 -        problems = check_encrypted(args.sops_file)
 +        try:
 +            escrow = read_escrow_recipients(args.escrow_recipients or _escrow_list(args.sops_file))
++            current = args.sops_file.name == f"{args.env}.sops.yaml"
++            deploy = read_deploy_recipient(args.sops_file, escrow) if current else None
 +        except ValueError as exc:
 +            return _fail(str(exc))
-+        problems = check_encrypted(args.sops_file, escrow_recipients=escrow)
++        problems = check_encrypted(args.sops_file, escrow_recipients=escrow, deploy_recipient=deploy)
          for problem in problems:
              _fail(problem)
          print(f"render_secrets: {args.sops_file.name}: {len(problems)} problems")
@@ -4928,10 +4975,10 @@ index 7f306eb..0000000
 \ No newline at end of file
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
 new file mode 100644
-index 0000000..135c8c2
+index 0000000..7e12a61
 --- /dev/null
 +++ b/docs/runbooks/backup-restore.md
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,241 @@
 +# Runbook: backup and restore
 +
 +How Postgres is backed up, how to restore it, and the monthly drill (MVP-037, D-09). Postgres holds every record that
@@ -5075,6 +5122,10 @@ index 0000000..135c8c2
 +  `encryption_key_id` in its `manifest.json`.
 +- **`BACKUP_ENCRYPTION_KEY`, or a key that has no retired form:** render the SOPS file of the time of the backup, from
 +  `deploy/secrets/history/`.
++
++A restore that ends before a later base backup with other keys does not stop, because no backup knows when exactly the keys were
++replaced. It says `the later base backup ... has other keys: <names>`. When the rotation was before your `--target-time`, stop
++there and restore with the new keys, and the old ones among the retired: the last changes need the new ones.
 +
 +`--accept-key-mismatch` restores in spite of it. It is for an examination of what can still be read, on another project name as in
 +[the drill](#the-drill-every-month). Never start the services on such a database: they would add rows under other keys, and
@@ -5289,7 +5340,7 @@ index a742f52..e0e0f96 100644
 +A patient who lost their second factor gets the same checks and the same command. They then log in with the password alone,
 +and can set a new second factor up in the app.
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index 78cddb7..c431741 100644
+index 78cddb7..dd0e71c 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
 @@ -8,6 +8,9 @@ re-keys them for staging and production (D-07, IF-22, MVP-348, MVP-349).
@@ -5375,11 +5426,11 @@ index 78cddb7..c431741 100644
  
 -Check the file before every shipment. It needs no key and names each problem.
 +Check the file before every shipment. It needs no key and names each problem, also when the file is not encrypted to every
-+custodian.
++custodian, or is encrypted to somebody who is neither a custodian nor the deploy key of `.sops.yaml`.
  
  ```bash
  python -m deploy.render_secrets --check --env staging --sops-file deploy/secrets/staging.sops.yaml
-@@ -169,6 +182,91 @@ To look at the file or change it by hand, use an editor on the workstation with
+@@ -169,6 +182,109 @@ To look at the file or change it by hand, use an editor on the workstation with
  (`deploy/sops/tools.json`): `sops --config deploy/secrets/.sops.yaml edit deploy/secrets/staging.sops.yaml`. While the
  editor is open, the plaintext is in a temporary file on that workstation, so its disk must be encrypted.
  
@@ -5392,7 +5443,7 @@ index 78cddb7..c431741 100644
 +
 +| Key of a custodian | Opens | Needed when |
 +|---|---|---|
-+| age key (`escrow.agekey`) | the SOPS file of every environment, and its history | the operator's age key is lost |
++| age key (`escrow.agekey`) | the SOPS file of every environment, and each earlier version that was made while they were a custodian | the operator's age key is lost |
 +| escrow identity (`escrow.pem`) | the escrow bundles that were made for this custodian | the SOPS file is lost as well |
 +
 +The owner names the custodians (X-07). Until `deploy/secrets/escrow-recipients.txt` holds their public age keys, `--check`
@@ -5411,16 +5462,19 @@ index 78cddb7..c431741 100644
 +
 +**2. The operator** writes the public age keys into `deploy/secrets/escrow-recipients.txt`, one per line. The creation rule of
 +[a new file](#create-the-file-of-an-environment) takes them from there. Files that exist already get them like this, with the
-+environment's key in `SOPS_AGE_KEY_FILE`; do the same for each other environment, and again whenever the list changes:
++environment's key in `SOPS_AGE_KEY_FILE`; do the same for each other environment, and again whenever the list changes. `sops rotate`
++belongs to it: `updatekeys` alone keeps the data key, so with an earlier version of the file, somebody who was taken out of the list
++could also open the new one.
 +
 +```bash
 +ESCROW=$(tr -d '\r' < deploy/secrets/escrow-recipients.txt | grep '^age1' | paste -sd, -)
 +[ -n "$ESCROW" ] && sed -i "s/^    age: .*/    age: $(age-keygen -y "$SOPS_AGE_KEY_FILE"),$ESCROW/" deploy/secrets/.sops.yaml \
-+  && sops --config deploy/secrets/.sops.yaml updatekeys --yes deploy/secrets/staging.sops.yaml
++  && sops --config deploy/secrets/.sops.yaml updatekeys --yes deploy/secrets/staging.sops.yaml \
++  && sops rotate -i deploy/secrets/staging.sops.yaml
 +```
 +
 +The `sed` line is for a `.sops.yaml` with the rule of one environment. With two, change the `age:` line of each by hand: every
-+environment keeps its own key.
++environment keeps its own key. `--check` reads that file too: each environment has the custodians and exactly one other key.
 +
 +**3. A bundle for each custodian,** now and **after every rotation** of a value of `KEY_MATERIAL`, also of a signing key:
 +
@@ -5449,8 +5503,14 @@ index 78cddb7..c431741 100644
 +changes. Then replace the lost key as in [Re-key after a compromise](#re-key-after-a-compromise).
 +
 +**When the SOPS file is lost as well,** the bundle gives the key material back. Take the public age keys again from
-+`escrow-recipients.txt`, make a new key for the environment and a new `.sops.yaml`, as for a new file. In the tools image, started
-+with `--tmpfs /plain:mode=0700` too:
++`escrow-recipients.txt`, make a new key for the environment and a new `.sops.yaml`, as for a new file. Then open a shell of the
++tools image that also has a directory in memory, `/plain`:
++
++```bash
++docker run --rm -it --network none --user "$(id -u):$(id -g)" \
++  --tmpfs "/plain:mode=0700,uid=$(id -u),gid=$(id -g)" \
++  -v "$PWD:/src" -v "$HOME/solace-keys:/keys" solace/sops-tools bash
++```
 +
 +```bash
 +python -m deploy.key_escrow recover --bundle "$(ls /keys/staging-*.bundle | tail -n 1)" \
@@ -5464,14 +5524,23 @@ index 78cddb7..c431741 100644
 +[database passwords](#database-passwords). `ENCRYPTION_KEY_ID` of the settings file must be the old one: `encryption_key_id` in the
 +`manifest.json` of the newest backup.
 +
-+**When a custodian leaves or loses a key,** take their line out of the list, put the new one in, and repeat steps 2 to 4. When the
-+key may have leaked, do [Re-key after a compromise](#re-key-after-a-compromise) instead, with the new list: that person could
-+read every value.
++**When a custodian leaves,** they could read every value, and nobody can prove that no copy of their keys is left. So treat it like an
++operator who leaves:
++
++1. Take their line out of the list, put the new custodian's in, and do step 2 for every environment.
++2. Rotate every value of every environment: the numbered list of [Re-key after a compromise](#re-key-after-a-compromise), from its
++   second point on. Do it after step 2, never before: the leaver can open whatever has the old data key.
++3. Do steps 3 and 4 with the custodians of the new list.
++4. Take back both offline media with their `escrow.agekey`, `escrow.pem` and bundles, and see that they are destroyed. Write that into
++   the ledger.
++
++**When a custodian loses a key,** the same, unless it is certain that nobody else can have it, for example because the medium was
++destroyed in front of you. Only then steps 1 to 4 of this section with a new key, without new values, are enough.
 +
  ### Render on the host
  
  [DEPLOY.md](../../infrastructure/aws-staging/DEPLOY.md), section 6, has the commands: check that the session is not
-@@ -219,36 +317,52 @@ print(json.dumps(generate_value({v.source: v.format for v in load_registry()}[sy
+@@ -219,36 +335,52 @@ print(json.dumps(generate_value({v.source: v.format for v in load_registry()}[sy
  new_value REDIS_PASSWORD
  ```
  
@@ -5541,7 +5610,7 @@ index 78cddb7..c431741 100644
  | `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | There is no way to keep the old value next to the new one: search or stored user data would be lost. After a compromise the owner decides. |
  
  The PHI master key. `OLD_ID` is the current `ENCRYPTION_KEY_ID` of the settings file (`k1` when it is not set):
-@@ -267,8 +381,10 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
+@@ -267,8 +399,10 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
  
  Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
  
@@ -5553,12 +5622,12 @@ index 78cddb7..c431741 100644
  
  ### Database passwords
  
-@@ -311,9 +427,12 @@ export SOPS_AGE_KEY_FILE=/keys/staging-2.agekey
+@@ -311,15 +445,18 @@ export SOPS_AGE_KEY_FILE=/keys/staging-2.agekey
  sops rotate -i "$FILE"
  ```
  
-+The custodians stay in the list; when it is a custodian's key that leaked, change
-+[the list](#escrow) and the `age:` line of `.sops.yaml` instead of the first block.
++The custodians stay in the list. When it is a custodian's key that leaked, no block of this section is needed: do step 2 of
++[Escrow](#escrow) with the new list instead, for every environment, because a custodian opens them all.
 +
  1. `updatekeys` changes who can open the file, and `sops rotate` encrypts it with a new data key. Neither changes a value.
 -2. Now rotate every value with the table above, the PHI master key through `ENCRYPTION_RETIRED_KEYS_JSON`. Revoke the
@@ -5568,8 +5637,15 @@ index 78cddb7..c431741 100644
  3. Make a new checkpoint, ship it, render with the new key and start the stack.
  4. The owner decides about the values that cannot change, and whether the leak must be reported.
  5. Destroy every copy of the old private key, as soon as nobody needs an earlier version of the file. Copies of the old
+    files that others already have stay readable with the leaked key; that is why step 2 is not optional.
+ 
+-Do the same when an operator who had the key leaves.
++Do the same when an operator who had the key leaves. For a custodian: [Escrow](#escrow), "When a custodian leaves".
+ 
+ ## Clean the keys out of a working-tree `.env` (owner, once)
+ 
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
-index b0ab048..c526d47 100644
+index b0ab048..ad31485 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
 +++ b/infrastructure/aws-staging/DEPLOY.md
 @@ -391,7 +391,9 @@ The host gets the exact tree of a checkpoint as an archive, through the artifact
@@ -5578,7 +5654,7 @@ index b0ab048..c526d47 100644
  On the workstation, in the repository root. `TREE` is the checkpoint's tree id. The tree must hold the encrypted file
 -`deploy/secrets/staging.sops.yaml` ([secrets runbook](../../docs/runbooks/secrets.md)).
 +`deploy/secrets/staging.sops.yaml` ([secrets runbook](../../docs/runbooks/secrets.md)). The check also wants it encrypted to
-+every custodian of `deploy/secrets/escrow-recipients.txt`; **while the owner has not filled that list, it fails and nothing can be
++the deploy key of `deploy/secrets/.sops.yaml`, to every custodian of `deploy/secrets/escrow-recipients.txt` and to nobody else; **while the owner has not filled that list, it fails and nothing can be
 +shipped** ("Escrow" in the same runbook).
  
  ```bash
@@ -21173,10 +21249,10 @@ index 0000000..8156495
 +        p.down()
 diff --git a/tests/deploy/test_mvp_037_backup_scripts.py b/tests/deploy/test_mvp_037_backup_scripts.py
 new file mode 100644
-index 0000000..985b070
+index 0000000..8b234e2
 --- /dev/null
 +++ b/tests/deploy/test_mvp_037_backup_scripts.py
-@@ -0,0 +1,1677 @@
+@@ -0,0 +1,1719 @@
 +"""MVP-037: the backup and restore scripts themselves, run on the host with the real gpg and stand-ins for Postgres,
 +su-exec and the AWS CLI. What they refuse, what a metric stamp means, and what survives a crash, a key rotation,
 +another cluster and a failing upload. The real containers: test_mvp_037_backup_restore.py."""
@@ -22750,6 +22826,48 @@ index 0000000..985b070
 +    assert host.run("solace-restore", "--wipe", "--backup-id", "20260101T000000Z").returncode == 0
 +
 +
++def _rotated_at_five(host, **commits):
++    """A base in segment 2, a rotation, a base in segment 5 under the new keys two days ago, and the old secrets on this host again."""
++    host.add_base("20260101T000000Z", 2, days_old=3)
++    host.material(**ROTATED)
++    host.add_base("20260102T000000Z", 5, days_old=2)
++    host.material()
++    _wal(host, *map(segment, range(2, 8)))
++    host.commits(**commits)
++
++
++@pytest.mark.parametrize("stop", [5, 6])
++def test_the_segment_in_which_a_replay_stops_counts_too(host, stop):
++    # the target time is after the start of the later base, whose segment is replayed up to that time
++    _rotated_at_five(host, s4=2.5 * 86400, **{f"s{stop}": 86400})
++    assert _refused(host, "--backup-id", "20260101T000000Z", "--target-time", _ago(1.5 * 86400)) == {"ENCRYPTION_MASTER_KEY", "AUDIT_HMAC_KEY"}
++
++
++@pytest.mark.parametrize("fits", [False, True])
++def test_a_restore_that_ends_before_a_base_with_other_keys_says_so(host, fits):
++    # the rotation was somewhere before that base; only the operator knows whether it was after the target time
++    _rotated_at_five(host, s4=2.2 * 86400)
++    if fits:
++        host.material(**ROTATED)
++    res = host.run("solace-restore", "--target-time", _ago(2.5 * 86400))
++    assert res.returncode == 0 and " backup_id=20260101T000000Z " in res.stdout and MISMATCH not in res.stderr, res.stderr
++    notes = [line for line in res.stderr.splitlines() if "20260102T000000Z has other keys: AUDIT_HMAC_KEY, ENCRYPTION_MASTER_KEY" in line]
++    assert len(notes) == (0 if fits else 1), res.stderr
++
++
++def test_a_later_base_that_a_restore_left_behind_asks_for_no_key(host):
++    # it is newer than the base, but on the part of timeline 1 that the followed timeline 2 does not hold
++    host.add_base("20260101T000000Z", 2, days_old=5)
++    host.material(**ROTATED)
++    host.add_base("20260102T000000Z", 6, days_old=4)
++    host.material()
++    _wal(host, *map(segment, range(2, 8)), segment(5, 2), segment(6, 2), segment(7, 2))
++    _wal(host, "00000002.history", text=FORKS["00000002.history"])
++    res = host.run("solace-restore")
++    assert res.returncode == 0 and " backup_id=20260101T000000Z " in res.stdout, res.stderr
++    assert MISMATCH not in res.stderr and "has other keys" not in res.stderr
++
++
 +def test_the_backup_key_of_a_later_base_does_not_matter_once_the_wal_was_read(host):
 +    # the WAL after the rotation of the backup key is still on this host in clear, so the older key is enough
 +    host.add_base("20260101T000000Z", 2, days_old=3)
@@ -23237,7 +23355,7 @@ index 0000000..f77e4b5
 +    for text in (note, generate_dev_env.__doc__):
 +        assert "RS256" in text and "AUTH_ACCEPT_LEGACY_HS256=false" in text, text
 diff --git a/tests/deploy/test_mvp_348_secrets_store.py b/tests/deploy/test_mvp_348_secrets_store.py
-index 183f6fc..a5b1138 100644
+index 183f6fc..4da4805 100644
 --- a/tests/deploy/test_mvp_348_secrets_store.py
 +++ b/tests/deploy/test_mvp_348_secrets_store.py
 @@ -1,6 +1,7 @@
@@ -23342,15 +23460,16 @@ index 183f6fc..a5b1138 100644
  
  
  # --- the command --------------------------------------------------------------------------------------------------
-@@ -587,6 +603,7 @@ def test_cli_renders_an_earlier_version_of_the_same_environment(tmp_path, cli_so
+@@ -587,6 +603,8 @@ def test_cli_renders_an_earlier_version_of_the_same_environment(tmp_path, cli_so
  def test_cli_check_needs_no_key(tmp_path, registry, capsys, monkeypatch):
      monkeypatch.delenv("SOPS_AGE_KEY_FILE", raising=False)
      path = tmp_path / "staging.sops.yaml"
 +    (tmp_path / "escrow-recipients.txt").write_text(ESCROW + "\n", encoding="utf-8")
++    (tmp_path / ".sops.yaml").write_text("creation_rules:\n  - path_regex: staging\\.sops\\.yaml$\n    age: age1" + "q" * 58 + f",{ESCROW}\n", encoding="utf-8")
      args = ["--check", "--env", "staging", "--sops-file", str(path)]
      path.write_text(yaml.safe_dump(_encrypted_doc(registry)), encoding="utf-8")
      assert main(args) == 0
-@@ -659,14 +676,20 @@ def test_real_sops_and_age_round_trip_in_the_pinned_container(sops_tools, tmp_pa
+@@ -659,14 +677,21 @@ def test_real_sops_and_age_round_trip_in_the_pinned_container(sops_tools, tmp_pa
      (tmp_path / "plain.yaml").write_text(yaml.safe_dump(values), encoding="utf-8")  # synthetic, throwaway
      script = textwrap.dedent(f"""
          set -eu
@@ -23361,6 +23480,7 @@ index 183f6fc..a5b1138 100644
          age-keygen -o /work/key.txt 2>/dev/null && chmod 0400 /work/key.txt
 +        age-keygen -o /work/escrow-key.txt 2>/dev/null
 +        age-keygen -y /work/escrow-key.txt > /work/escrow.txt
++        printf 'creation_rules:\\n  - age: %s,%s\\n' "$(age-keygen -y /work/key.txt)" "$(cat /work/escrow.txt)" > /work/.sops.yaml
 +        CHECK="python -m deploy.render_secrets --check --env staging --sops-file /work/staging.sops.yaml --escrow-recipients /work/escrow.txt"
          sops --encrypt --age "$(age-keygen -y /work/key.txt)" --input-type yaml --output-type yaml \\
              /work/plain.yaml > /work/staging.sops.yaml
@@ -23373,7 +23493,7 @@ index 183f6fc..a5b1138 100644
          SOPS_AGE_KEY_FILE=/work/key.txt python -m deploy.render_secrets --env staging \\
              --sops-file /work/staging.sops.yaml --out /run/secrets/staging
          stat -c '%n %a %u' /run/secrets/staging/* > /work/stat.txt
-@@ -685,11 +708,12 @@ def test_real_sops_and_age_round_trip_in_the_pinned_container(sops_tools, tmp_pa
+@@ -685,11 +710,12 @@ def test_real_sops_and_age_round_trip_in_the_pinned_container(sops_tools, tmp_pa
      assert res.returncode == 0, res.stderr[-2000:]
      assert all(v not in res.stdout + res.stderr for v in values.values())
      rows = [line.split() for line in (tmp_path / "stat.txt").read_text(encoding="utf-8").splitlines()]
@@ -23389,7 +23509,7 @@ index 183f6fc..a5b1138 100644
      assert (tmp_path / "dirmode.txt").read_text(encoding="utf-8").strip() == "700"
      assert (tmp_path / "stat-after.txt").read_text(encoding="utf-8") == (tmp_path / "stat.txt").read_text(encoding="utf-8")
      assert (tmp_path / "left.txt").read_text(encoding="utf-8").split() == ["staging"]
-@@ -697,6 +721,11 @@ def test_real_sops_and_age_round_trip_in_the_pinned_container(sops_tools, tmp_pa
+@@ -697,6 +723,11 @@ def test_real_sops_and_age_round_trip_in_the_pinned_container(sops_tools, tmp_pa
      assert b"AUTH_SECRET_KEY" in encrypted and values["AUTH_SECRET_KEY"].encode() not in encrypted
  
  
@@ -23401,7 +23521,7 @@ index 183f6fc..a5b1138 100644
  @pytest.mark.integration
  @pytest.mark.realinfra
  def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools, tmp_path, registry):
-@@ -704,6 +733,7 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
+@@ -704,6 +735,7 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
      create, rotate, rekey = (_blocks(RUNBOOK, h) for h in ("Create the file of an environment", "Rotate a secret", "Re-key after a compromise"))
      (tmp_path / "secrets").mkdir()
      (tmp_path / "keys").mkdir()
@@ -23409,7 +23529,7 @@ index 183f6fc..a5b1138 100644
      typed = {"EMAIL_SMTP_USERNAME": "synthetic-user", "EMAIL_SMTP_PASSWORD": "synthetic-password-1", "BASIC_AUTH_HASH": "$2a$14$" + "x" * 53}
      inner = [b.replace("deploy/secrets/", "/work/secrets/") for b in (*create[1:], *rotate, *rekey)]   # create[0] starts the container
      make_key, new_file, supplied, check = inner[:len(create) - 1]
-@@ -711,12 +741,15 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
+@@ -711,12 +743,15 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
                         for line in supplied.splitlines())
      assert all(f"| type_secret {name}" in typing for name in typed)
      decrypt = "sops --decrypt --output-type json /work/secrets/staging.sops.yaml"
@@ -23427,7 +23547,7 @@ index 183f6fc..a5b1138 100644
          new_key, switch, *after, f"{decrypt} > /work/third.json",
          f"if SOPS_AGE_KEY_FILE=/keys/staging.agekey {decrypt} >/dev/null 2>&1; then exit 9; fi",
          "python -m deploy.render_secrets --check --env staging --sops-file /work/secrets/staging.sops.yaml",
-@@ -724,24 +757,32 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
+@@ -724,24 +759,32 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
      ])
      res = sops_tools(script, work=tmp_path)
      assert res.returncode == 0, res.stderr[-3000:]
@@ -23470,7 +23590,7 @@ index 183f6fc..a5b1138 100644
      history = list((tmp_path / "secrets/history/staging").iterdir())
      assert history and all(re.fullmatch(r"\d{8}T\d{6}Z\.sops\.yaml", p.name) for p in history)
  
-@@ -766,7 +807,7 @@ def test_the_host_render_of_the_deploy_runbook_leaves_a_complete_directory(sops_
+@@ -766,7 +809,7 @@ def test_the_host_render_of_the_deploy_runbook_leaves_a_complete_directory(sops_
      assert res.returncode == 0, res.stderr[-2000:]
      one, two = ((tmp_path / f"{n}.txt").read_text(encoding="utf-8") for n in ("one", "two"))
      modes = {Path(n).name: (mode, uid) for n, mode, uid in (line.split() for line in one.splitlines())}
@@ -23677,10 +23797,10 @@ index 2bb1b39..5967c4a 100644
  @pytest.mark.integration
 diff --git a/tests/deploy/test_mvp_350_key_escrow.py b/tests/deploy/test_mvp_350_key_escrow.py
 new file mode 100644
-index 0000000..75132fa
+index 0000000..b5934cf
 --- /dev/null
 +++ b/tests/deploy/test_mvp_350_key_escrow.py
-@@ -0,0 +1,506 @@
+@@ -0,0 +1,636 @@
 +"""MVP-350: key material survives the host (escrow), backups record key ids not keys, and a restore onto
 +mismatched keys is refused instead of producing unreadable PHI."""
 +import functools
@@ -23689,7 +23809,7 @@ index 0000000..75132fa
 +import re
 +import shutil
 +import stat
-+import textwrap
++import subprocess
 +
 +import pytest
 +import yaml
@@ -23711,12 +23831,12 @@ index 0000000..75132fa
 +    render,
 +)
 +from deploy.render_secrets import main as render_cli
-+from tests.deploy.conftest import REPO
++from tests.deploy.conftest import REPO, _scrubbed_env
 +
 +BACKUP = "docker-compose.backup.yml"
 +RETIRED = {"ENCRYPTION_RETIRED_KEYS_JSON": json.dumps({"k0": "0a" * 32}), "AUDIT_HMAC_RETIRED_KEYS_JSON": json.dumps(["old-audit-" + "a" * 32])}
 +ENC = "ENC[AES256_GCM,data:AAAA,iv:BBBB,tag:CCCC,type:str]"
-+ESCROW, ESCROW_2, DEPLOY_KEY = ("age1" + c * 58 for c in "ewd")   # synthetic recipients, not real keys
++ESCROW, ESCROW_2, DEPLOY_KEY, FORMER = ("age1" + c * 58 for c in "ewdf")   # synthetic recipients, not real keys
 +LIST = REPO / "deploy/secrets/escrow-recipients.txt"
 +RUNBOOK = (REPO / "docs/runbooks/secrets.md").read_text(encoding="utf-8")
 +BACKUP_RUNBOOK = (REPO / "docs/runbooks/backup-restore.md").read_text(encoding="utf-8")
@@ -24032,6 +24152,67 @@ index 0000000..75132fa
 +    assert "escrow" in problem
 +
 +
++@pytest.mark.parametrize("others", [(FORMER,), (FORMER, "age1" + "x" * 58)])
++def test_a_file_that_somebody_else_can_open_is_refused(tmp_path, others):
++    # a former custodian, whose line went out of the list without `updatekeys`
++    path = _sops_file(tmp_path / "production.sops.yaml", [DEPLOY_KEY, *others, ESCROW])
++    problem, = check_encrypted(path, escrow_recipients=[ESCROW])            # which one is the deploy key is not known here
++    assert all(r in problem for r in (DEPLOY_KEY, *others)) and ESCROW not in problem
++    problems = check_encrypted(path, escrow_recipients=[ESCROW], deploy_recipient=DEPLOY_KEY)
++    assert len(problems) == len(others) and all(DEPLOY_KEY not in p for p in problems)
++    assert all(any(r in p for p in problems) for r in others)
++
++
++def test_a_former_custodian_does_not_stand_in_for_the_deploy_key(tmp_path):
++    path = _sops_file(tmp_path / "production.sops.yaml", [FORMER, ESCROW, ESCROW_2])
++    problems = check_encrypted(path, escrow_recipients=[ESCROW, ESCROW_2], deploy_recipient=DEPLOY_KEY)
++    assert len(problems) == 2 and any(FORMER in p for p in problems) and any(DEPLOY_KEY in p for p in problems)
++
++
++@pytest.mark.parametrize("kind", ["pgp", "kms", "gcp_kms", "azure_kv", "hc_vault", "key_groups"])
++def test_a_file_that_opens_with_another_kind_of_key_is_refused(tmp_path, kind):
++    path = tmp_path / "production.sops.yaml"
++    problem, = check_encrypted(_sops_file(path, [DEPLOY_KEY, ESCROW], **{kind: [{"enc": "synthetic"}]}), escrow_recipients=[ESCROW])
++    assert kind in problem
++    assert check_encrypted(_sops_file(path, [DEPLOY_KEY, ESCROW], **{kind: []}), escrow_recipients=[ESCROW]) == []   # as older versions write it
++
++
++def _rules(directory, *rules):
++    """The .sops.yaml of a directory; a rule is ``(environment, recipients)``, as the runbook writes it."""
++    (directory / ".sops.yaml").write_text(yaml.safe_dump({"creation_rules": [
++        {"path_regex": rf"{env}\.sops\.yaml$", "age": ",".join(recipients)} for env, recipients in rules]}), encoding="utf-8")
++
++
++def test_the_check_takes_the_deploy_key_from_the_creation_rule_of_the_environment(tmp_path, capsys):
++    path = tmp_path / "staging.sops.yaml"
++    (tmp_path / "escrow-recipients.txt").write_text(f"{ESCROW}\n{ESCROW_2}\n", encoding="utf-8")
++    _rules(tmp_path, ("production", [FORMER, ESCROW, ESCROW_2]), ("staging", [DEPLOY_KEY, ESCROW, ESCROW_2]))
++    for recipients, named in (([DEPLOY_KEY, ESCROW, ESCROW_2], []), ([DEPLOY_KEY, FORMER, ESCROW, ESCROW_2], [FORMER]),
++                              ([FORMER, ESCROW, ESCROW_2], [FORMER, DEPLOY_KEY])):
++        assert _cli_check(_sops_file(path, recipients)) == (1 if named else 0)
++        err = capsys.readouterr().err
++        assert [r for r in (FORMER, DEPLOY_KEY, ESCROW, ESCROW_2) if r in err] == named
++
++
++@pytest.mark.parametrize("rule", [None, "oops: [", "oops", "creation_rules: oops", [], [{"path_regex": "production", "age": DEPLOY_KEY}],
++                                  [{"path_regex": "(oops", "age": DEPLOY_KEY}], [{"age": ESCROW}], [{"age": f"{DEPLOY_KEY},{FORMER},{ESCROW}"}],
++                                  [{"key_groups": [{"age": [DEPLOY_KEY]}]}], [{"age": 7}], [{"age": ["oops-synthetic", ESCROW]}]], ids=str)
++def test_a_creation_rule_without_exactly_one_deploy_key_stops_the_check(tmp_path, capsys, rule):
++    (tmp_path / "escrow-recipients.txt").write_text(f"{ESCROW}\n", encoding="utf-8")
++    if rule is not None:
++        (tmp_path / ".sops.yaml").write_text(rule if isinstance(rule, str) else yaml.safe_dump({"creation_rules": rule}), encoding="utf-8")
++    assert _cli_check(_sops_file(tmp_path / "staging.sops.yaml", [DEPLOY_KEY, ESCROW])) == 1
++    err = capsys.readouterr().err
++    assert ".sops.yaml" in err and "deploy key" in err and "oops" not in err
++
++
++@pytest.mark.parametrize("rule", [{"age": [DEPLOY_KEY, ESCROW]}, {"path_regex": "", "age": f"{ESCROW}, {DEPLOY_KEY}"}], ids=["list", "every-file"])
++def test_the_creation_rule_is_read_as_sops_reads_it(tmp_path, rule):
++    (tmp_path / "escrow-recipients.txt").write_text(f"{ESCROW}\n", encoding="utf-8")
++    (tmp_path / ".sops.yaml").write_text(yaml.safe_dump({"creation_rules": [rule, {"age": FORMER}]}), encoding="utf-8")     # the first one counts
++    assert _cli_check(_sops_file(tmp_path / "staging.sops.yaml", [DEPLOY_KEY, ESCROW])) == 0
++
++
 +def _cli_check(path, *args):
 +    return render_cli(["--check", "--env", "staging", "--sops-file", str(path), *map(str, args)])
 +
@@ -24053,12 +24234,14 @@ index 0000000..75132fa
 +    path = _sops_file(tmp_path / "staging.sops.yaml", [DEPLOY_KEY, ESCROW])
 +    (tmp_path / "escrow-recipients.txt").write_text(f"# custodian 1\n{ESCROW}\n", encoding="utf-8")
 +    (tmp_path / "other.txt").write_text(f"{ESCROW_2}\r\n", encoding="utf-8")
++    _rules(tmp_path, ("staging", [DEPLOY_KEY, ESCROW]))
 +    assert _cli_check(path) == 0
 +    assert _cli_check(path, "--escrow-recipients", tmp_path / "other.txt") == 1
 +    old = tmp_path / "history/staging/20261224T000000Z.sops.yaml"      # an earlier version has the same list
 +    old.parent.mkdir(parents=True)
 +    shutil.copy(path, old)
-+    assert _cli_check(old) == 0
++    _rules(tmp_path, ("staging", [FORMER, ESCROW]))                     # it may have the deploy key of its own time
++    assert _cli_check(old) == 0 and _cli_check(path) == 1
 +
 +
 +def test_the_list_belongs_to_the_check_only(tmp_path, capsys):
@@ -24104,6 +24287,9 @@ index 0000000..75132fa
 +    for needle in ("two custodians", "offline", "deploy/secrets/escrow-recipients.txt", "after every rotation", "deploy.key_escrow export",
 +                   "deploy.key_escrow verify", "deploy.key_escrow recover", "updatekeys", "X-07", "35 days"):
 +        assert needle in text, needle
++    leaves = " ".join(re.search(r"\*\*When a custodian leaves.*?(?=\n\*\*When|\Z)", _section(RUNBOOK, "Escrow"), re.S)[0].split())
++    for needle in ("every environment", "Rotate every value", "#re-key-after-a-compromise", "offline media", "destroyed"):
++        assert needle in leaves, needle
 +    rotate = " ".join(_section(RUNBOOK, "Rotate a secret").split())
 +    assert "new escrow bundle" in rotate
 +
@@ -24119,43 +24305,107 @@ index 0000000..75132fa
 +# --- real sops and age --------------------------------------------------------------------------------------------
 +
 +
++def _bash_blocks(heading):
++    return re.findall(r"^```bash\n(.*?)^```$", _section(RUNBOOK, heading), re.M | re.S)
++
++
++@pytest.fixture
++def operator(_sops_tools_image, tmp_path):
++    """``operator(start, script) -> CompletedProcess``: ``script`` in the shell that the block ``start`` of the runbook opens, on a copy
++    of deploy/ and as a user who is not root, like the operator of a workstation. Only the image name and the terminal differ."""
++    uid = os.getuid() or 1000
++    tree, keys = tmp_path / "src", tmp_path / "solace-keys"
++    shutil.copytree(REPO / "deploy", tree / "deploy", ignore=shutil.ignore_patterns("__pycache__", "*.sops.yaml", ".sops.yaml", "history"))
++    (tree / "deploy/secrets/escrow-recipients.txt").write_text("# none yet\n", encoding="utf-8")
++    keys.mkdir(mode=0o700)
++
++    def run(start, script):
++        command = start[start.index("docker run "):]
++        for old, new in ((" -it ", " -i "), (" solace/sops-tools bash", f" {_sops_tools_image} bash")):
++            assert old in command, command
++            command = command.replace(old, new)
++        for path in (tree, keys, *tree.rglob("*"), *keys.rglob("*")) if os.getuid() == 0 else ():
++            os.chown(path, uid, uid)
++        return subprocess.run(["bash", "-c", f"id() {{ echo {uid}; }}\n{command}"], cwd=tree, env=_scrubbed_env() | {"HOME": str(tmp_path)},  # noqa: S603, S607
++                              input=f"set -eu\nmain() {{\n{script}\n}}\nmain < /dev/null\n", capture_output=True, text=True, timeout=300, check=False)
++    return run
++
++
++NEW_FILE = """
++    export SOPS_AGE_KEY_FILE=/keys/staging.agekey
++    age-keygen -o "$SOPS_AGE_KEY_FILE" 2>/dev/null && chmod 0400 "$SOPS_AGE_KEY_FILE"
++    RECIPIENTS=$(age-keygen -y "$SOPS_AGE_KEY_FILE")
++    for custodian in $CUSTODIANS; do
++      age-keygen -o /keys/$custodian.agekey 2>/dev/null
++      RECIPIENTS=$RECIPIENTS,$(age-keygen -y /keys/$custodian.agekey)
++    done
++    printf 'creation_rules:\\n  - path_regex: staging\\\\.sops\\\\.yaml$\\n    age: %s\\n' "$RECIPIENTS" > deploy/secrets/.sops.yaml
++    sops --config deploy/secrets/.sops.yaml encrypt --filename-override deploy/secrets/staging.sops.yaml /keys/plain.yaml > deploy/secrets/staging.sops.yaml
++    rm /keys/plain.yaml
++"""
++
++
 +@pytest.mark.integration
 +@pytest.mark.realinfra
-+def test_the_escrow_commands_of_the_runbook_work_and_each_way_back_opens(sops_tools, tmp_path):
-+    """The operator's and custodians' blocks as they stand in docs/runbooks/secrets.md, on throwaway keys: a file that knows only
-+    the deploy key gets the two custodians, one custodian's key alone renders it, and a bundle rebuilds the key material."""
-+    blocks = [b.replace("deploy/secrets/", "/work/secrets/").replace("/plain/", "/run/secrets/") for b in re.findall(r"^```bash\n(.*?)^```$", _section(RUNBOOK, "Escrow"), re.M | re.S)
-+              if "docker run" not in b]
-+    custodian, add, export, verify, recover = blocks
-+    (tmp_path / "secrets").mkdir()
-+    (tmp_path / "plain.yaml").write_text(yaml.safe_dump(_strict_values()), encoding="utf-8")     # synthetic, throwaway
-+    script = "\n".join(["set -eu", "trap 'chmod -R a+rwX /work' EXIT", "mkdir /keys", textwrap.dedent("""
-+        export SOPS_AGE_KEY_FILE=/keys/staging.agekey
-+        age-keygen -o "$SOPS_AGE_KEY_FILE" 2>/dev/null && chmod 0400 "$SOPS_AGE_KEY_FILE"
-+        printf 'creation_rules:\\n  - path_regex: staging\\\\.sops\\\\.yaml$\\n    age: %s\\n' "$(age-keygen -y "$SOPS_AGE_KEY_FILE")" > /work/secrets/.sops.yaml
-+        sops --config /work/secrets/.sops.yaml encrypt --filename-override /work/secrets/staging.sops.yaml /work/plain.yaml > /work/secrets/staging.sops.yaml
-+        rm /work/plain.yaml
-+        CHECK="python -m deploy.render_secrets --check --env staging --sops-file /work/secrets/staging.sops.yaml"
-+        printf '# none yet\\n' > /work/secrets/escrow-recipients.txt
-+        if $CHECK; then exit 9; fi
-+        """), custodian, "mv /keys/escrow.agekey /keys/first.agekey; mv /keys/escrow.pem /keys/first.pem; mv /keys/escrow.pub.pem /keys/first.pub.pem",
-+        custodian, "cp /keys/escrow.pub.pem /keys/second.pub.pem", "age-keygen -y /keys/first.agekey >> /work/secrets/escrow-recipients.txt",
-+        "age-keygen -y /keys/escrow.agekey >> /work/secrets/escrow-recipients.txt", add, "$CHECK", export,
-+        "python -m deploy.render_secrets --env staging --sops-file /work/secrets/staging.sops.yaml --out /run/secrets/staging",
-+        "cp /run/secrets/staging/key-ids.json /keys/key-ids.json", verify,
-+        "rm -rf /run/secrets/staging; rm -f /keys/staging.agekey",      # the operator's key is lost: one custodian is enough
-+        "SOPS_AGE_KEY_FILE=/keys/first.agekey python -m deploy.render_secrets --env staging --sops-file /work/secrets/staging.sops.yaml --out /run/secrets/staging",
-+        "cmp /run/secrets/staging/key-ids.json /keys/key-ids.json",
-+        "rm /work/secrets/staging.sops.yaml", recover,                  # the file is lost as well
-+        "SOPS_AGE_KEY_FILE=/keys/first.agekey sops decrypt --output-type json /work/secrets/staging.sops.yaml > /work/recovered.json",
-+        "ls /run/secrets > /work/left.txt"])
-+    res = sops_tools(script, work=tmp_path)
-+    assert res.returncode == 0, res.stderr[-3000:]
-+    values = _strict_values()
-+    assert json.loads((tmp_path / "recovered.json").read_text(encoding="utf-8")) == {n: values[n] for n in KEY_MATERIAL}
-+    shown = res.stdout + res.stderr
++def test_the_escrow_commands_of_the_runbook_work_and_each_way_back_opens(operator, sops_tools, tmp_path):
++    """The operator's and custodians' blocks as they stand in docs/runbooks/secrets.md, each in the shell that the runbook starts, on
++    throwaway keys: a file that knows only the deploy key gets the two custodians, one custodian's key alone renders it, and a bundle
++    rebuilds the key material."""
++    start = _bash_blocks("Create the file of an environment")[0]
++    custodian, add, export, verify, start_with_memory, recover = _bash_blocks("Escrow")
++    assert "docker run" in start_with_memory and "--tmpfs" in start_with_memory
++    (tmp_path / "solace-keys/plain.yaml").write_text(yaml.safe_dump(_strict_values()), encoding="utf-8")     # synthetic, throwaway
++    shown = []
++
++    def step(res):
++        assert res.returncode == 0, res.stderr[-3000:]
++        shown.append(res.stdout + res.stderr)
++
++    check = "python -m deploy.render_secrets --check --env staging --sops-file deploy/secrets/staging.sops.yaml"
++    step(operator(start, "\n".join([
++        "CUSTODIANS=", NEW_FILE, f"if {check}; then exit 9; fi",
++        custodian, "mv /keys/escrow.agekey /keys/first.agekey; mv /keys/escrow.pem /keys/first.pem; mv /keys/escrow.pub.pem /keys/first.pub.pem",
++        custodian, "cp /keys/escrow.pub.pem /keys/second.pub.pem", "age-keygen -y /keys/first.agekey >> deploy/secrets/escrow-recipients.txt",
++        "age-keygen -y /keys/escrow.agekey >> deploy/secrets/escrow-recipients.txt", add, check, export])))
++    render_it = "python -m deploy.render_secrets --env staging --sops-file /work/src/deploy/secrets/staging.sops.yaml --out /run/secrets/staging"
++    step(sops_tools("\n".join([         # the host renders as root
++        "set -eu", f"SOPS_AGE_KEY_FILE=/work/solace-keys/staging.agekey {render_it}",
++        "cat /run/secrets/staging/key-ids.json > /work/solace-keys/key-ids.json; chmod 0644 /work/solace-keys/key-ids.json",
++        "rm -rf /run/secrets/staging",   # the operator's key is lost: one custodian is enough
++        f"SOPS_AGE_KEY_FILE=/work/solace-keys/first.agekey {render_it}",
++        "cmp /run/secrets/staging/key-ids.json /work/solace-keys/key-ids.json"]), work=tmp_path))
++    step(operator(start, verify))
++    (tmp_path / "src/deploy/secrets/staging.sops.yaml").unlink()         # the file is lost as well
++    step(operator(start_with_memory, "\n".join([
++        recover, "SOPS_AGE_KEY_FILE=/keys/first.agekey sops decrypt --output-type json deploy/secrets/staging.sops.yaml > /keys/recovered.json",
++        "ls -A /plain > /keys/left.txt"])))
++    values, shown = _strict_values(), "".join(shown)
++    assert json.loads((tmp_path / "solace-keys/recovered.json").read_text(encoding="utf-8")) == {n: values[n] for n in KEY_MATERIAL}
 +    assert not [n for n, v in values.items() if v in shown] and "SECRET-KEY" not in shown and "PRIVATE KEY" not in shown
-+    assert (tmp_path / "left.txt").read_text(encoding="utf-8").split() == ["staging"]            # no plaintext file is left
++    assert (tmp_path / "solace-keys/left.txt").read_text(encoding="utf-8") == ""             # no plaintext file is left
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_a_custodian_who_left_cannot_open_what_is_written_later(operator, tmp_path):
++    """Step 2 of the runbook after a change of the list. The leaver keeps their key and an earlier version of the file, whose entry for
++    them holds its data key: put into the new file, it must not open a value that was set after they left."""
++    start = _bash_blocks("Create the file of an environment")[0]
++    change = _bash_blocks("Escrow")[1]
++    (tmp_path / "solace-keys/plain.yaml").write_text("A: synthetic-before\n", encoding="utf-8")
++    splice = ("import yaml; old, new = (yaml.safe_load(open(p)) for p in ('/keys/earlier.sops.yaml', 'deploy/secrets/staging.sops.yaml')); "
++              "new['sops']['age'] = old['sops']['age']; yaml.safe_dump(new, open('/keys/spliced.sops.yaml', 'w'))")
++    res = operator(start, "\n".join([
++        "CUSTODIANS='first leaver'", NEW_FILE, "cp deploy/secrets/staging.sops.yaml /keys/earlier.sops.yaml",
++        "SOPS_AGE_KEY_FILE=/keys/leaver.agekey sops decrypt /keys/earlier.sops.yaml > /dev/null",
++        "age-keygen -o /keys/next.agekey 2>/dev/null",
++        "for c in first next; do age-keygen -y /keys/$c.agekey; done > deploy/secrets/escrow-recipients.txt", change,
++        """printf '"synthetic-after"' | sops set --value-stdin deploy/secrets/staging.sops.yaml '["A"]'""", f'python -c "{splice}"',
++        "for c in first next; do SOPS_AGE_KEY_FILE=/keys/$c.agekey sops decrypt deploy/secrets/staging.sops.yaml | grep -q synthetic-after; done",
++        "echo the others can open it",
++        "for f in deploy/secrets/staging.sops.yaml /keys/spliced.sops.yaml; do",
++        "  if SOPS_AGE_KEY_FILE=/keys/leaver.agekey sops decrypt $f 2>/dev/null; then echo the leaver opens $f; exit 9; fi", "done"]))
++    assert res.returncode == 0 and "the others can open it" in res.stdout, res.stdout[-500:] + res.stderr[-2000:]
 +
 +
 +# --- the drill ----------------------------------------------------------------------------------------------------
@@ -24188,7 +24438,7 @@ index 0000000..75132fa
 +    p.destroy_volume("postgres", "postgres_data")
 +    assert p.run("pg-restore", profiles=["restore"]).returncode == 0
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
-index 57a2fb4..ad450ca 100644
+index 57a2fb4..2a77893 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
 @@ -16,6 +16,7 @@ import structlog
@@ -24233,15 +24483,16 @@ index 57a2fb4..ad450ca 100644
  
  
  LINUX = {"core.autocrlf": "false"}
-@@ -281,6 +286,7 @@ WINDOWS = {"core.autocrlf": "true"}         # the default of Git for Windows, an
+@@ -281,6 +286,8 @@ WINDOWS = {"core.autocrlf": "true"}         # the default of Git for Windows, an
  def test_only_a_tree_with_the_checked_secrets_is_uploaded(tmp_path, in_tree, on_disk, ships, config, disk_newline):
      repo, file = tmp_path / "repo", tmp_path / "repo/deploy/secrets/staging.sops.yaml"
      file.parent.mkdir(parents=True)
 +    file.with_name("escrow-recipients.txt").write_text(ESCROW + "\n", encoding="utf-8")
++    file.with_name(".sops.yaml").write_text("creation_rules:\n  - path_regex: staging\\.sops\\.yaml$\n    age: age1" + "q" * 58 + f",{ESCROW}\n", encoding="utf-8")
      (repo / "README").write_text("synthetic\ntext\n", encoding="utf-8", newline=disk_newline)
      (tmp_path / "attributes").write_text("* text=auto\n", encoding="utf-8")
      env = {k: v for k, v in _scrubbed_env().items() if not k.startswith("GIT_")} | {"PYTHONPATH": str(REPO), "PROFILE": "none"}
-@@ -352,17 +358,24 @@ def test_the_secrets_runbook_warns_about_every_key_that_cannot_change():
+@@ -352,17 +359,24 @@ def test_the_secrets_runbook_warns_about_every_key_that_cannot_change():
  def test_the_rotation_table_covers_every_secret_of_the_file(registry):
      # a re-key after a compromise replaces every value "with the table above"
      section = SECRETS_RUNBOOK.split("\n### Rotate a secret\n", 1)[1].split("\n### ", 1)[0]
@@ -24269,7 +24520,7 @@ index 57a2fb4..ad450ca 100644
  def test_no_documented_command_prints_a_secret(name):
      blocks = "\n".join(re.findall(r"^ *```bash\n(.*?)^ *```$", (REPO / name).read_text(encoding="utf-8"), re.M | re.S))
      assert not re.search(r"print\(['\"][A-Z_]+=", blocks)
-@@ -373,7 +386,8 @@ def test_no_documented_command_prints_a_secret(name):
+@@ -373,7 +387,8 @@ def test_no_documented_command_prints_a_secret(name):
          assert not re.search(r"\bcat /run/(?:secrets|solace-age)", line) or "PASSWORD=" in line, line
  
  
@@ -24279,7 +24530,7 @@ index 57a2fb4..ad450ca 100644
  @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
  def test_every_documented_bash_block_parses(name):
      text = (REPO / name).read_text(encoding="utf-8")
-@@ -407,7 +421,7 @@ def test_the_settings_file_of_the_runbook_renders_the_strict_stack(render, regis
+@@ -407,7 +422,7 @@ def test_the_settings_file_of_the_runbook_renders_the_strict_stack(render, regis
      base = set(render("strict").env) - secret
      config = render("strict", environment="staging", overrides={k: v for k, v in settings.items() if k != "SOLACE_SECRETS_DIR"},
                      drop=tuple(sorted(base - set(settings) - {"SOLACE_SECRETS_DIR"})),
@@ -24288,7 +24539,7 @@ index 57a2fb4..ad450ca 100644
      assert config["services"]["safety-service"]["environment"]["ENVIRONMENT"] == "staging"
      assert set(secret_values_for_render(registry, "strict")) <= set(config["configs"])
  
-@@ -426,7 +440,8 @@ def test_the_scan_refuses_the_settings_block_until_the_operator_has_chosen(tmp_p
+@@ -426,7 +441,8 @@ def test_the_scan_refuses_the_settings_block_until_the_operator_has_chosen(tmp_p
  
  @pytest.mark.parametrize("name", [
      "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md", "docs/KNOWN-LIMITATIONS.md", "docs/runbooks/alerting.md",
@@ -24298,7 +24549,7 @@ index 57a2fb4..ad450ca 100644
  def test_no_deploy_text_names_the_retired_env_file(name):
      text = (REPO / name).read_text(encoding="utf-8")
      assert not re.search(r"\.?env\.prod", text)
-@@ -434,12 +449,59 @@ def test_no_deploy_text_names_the_retired_env_file(name):
+@@ -434,12 +450,59 @@ def test_no_deploy_text_names_the_retired_env_file(name):
          assert SETTINGS_FILE.search(text)
  
  
@@ -24361,7 +24612,7 @@ index 57a2fb4..ad450ca 100644
  # --- the limitations ----------------------------------------------------------------------------------------------
  
  
-@@ -505,3 +567,11 @@ def test_no_log_line_of_a_429_ties_a_locale_to_a_request(capsys, monkeypatch):
+@@ -505,3 +568,11 @@ def test_no_log_line_of_a_429_ties_a_locale_to_a_request(capsys, monkeypatch):
  def test_registry_example_points_at_the_tmpfs():
      row = next(v for v in load_registry() if v.name == "SOLACE_SECRETS_DIR")
      assert row.example == "/run/secrets/staging" and "/run/solace/secrets" not in row.notes

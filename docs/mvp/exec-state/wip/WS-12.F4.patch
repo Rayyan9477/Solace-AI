@@ -48,10 +48,10 @@ index 56a8b0e..cd4b345 100644
  **X-15 is open.** The lexicon alone is not sufficient, and a signature on this table does not say that it is: the raise-only LLM layer,
 diff --git a/docs/mvp/exec-state/reports/WS-12.F4-report.md b/docs/mvp/exec-state/reports/WS-12.F4-report.md
 new file mode 100644
-index 0000000..4c2b1c0
+index 0000000..bcc81b4
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F4-report.md
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,173 @@
 +# WS-12.F4: the crisis word list loads fast
 +
 +**Status:** done. `load_lexicon()` costs 0.39 s of processor time in the service image (21.5 s before) and 0.26 s here (19 s before). The screen is the same.
@@ -194,6 +194,37 @@ index 0000000..4c2b1c0
 +Ruling: the 656 patterns are kept in the file and not built by a warm-up at start - a warm-up would cost each start about 5 s and could be left out of a service - cost if wrong: 48 MB more memory in each process that screens.
 +
 +Hand-off: `normalize._rejoined`: give `re.sub`'s class a name at module level (one line), renew the lint digest, and take the exception out of `test_no_phrase_makes_a_process_compile_a_pattern`.
++
++## Fix round 2
++
++**WS-12.F4-R1-SPEC-1, closed, with the class behind it.** The finding is right: no case held the comparison of a core's code. The same was true of twelve more things in the file: a rule's id, category, level,
++first-person mark, negation policy, pattern texts and further anchors, the text and the flags of a compiled pattern and of a core, and the names in a core. Only the tests change; `_is_the_same` was and is correct, so
++`src/`, the YAML and the lint digest are as after round 1.
++
++- `test_a_file_that_would_not_give_the_same_lexicon_is_not_written` has 21 cases (8 before), one for each thing that the file holds, "code of a core" among them. All eight old cases and their assertions are kept.
++  Each also asserts that the wrong file could be read back, so the comparison refuses it and not the reader.
++- `test_every_field_of_a_rule_has_a_case_that_the_maker_must_refuse` (new): a field of `Rule` that `==` leaves out, or a new one without a case, fails.
++- The helper `_everything` and the test of the shipped patterns compare the patterns and cores themselves too, and no longer rely on `==` of two rules for it.
++
++**RED** (the code is correct, so RED is a mutation, on a `cp -r` copy; the tests of round 1 and of this round against each of 29 changes):
++
++| Change | round 1 | now |
++| --- | --- | --- |
++| `Rule.cores` with `compare=False` (the finding's scenario) | 8 passed | 4 failed: text, flags and code of a core; the field test |
++| only text and flags of the cores compared | 8 passed | 1 failed: code of a core |
++| all changes but the reviewer's own (28) | 10 caught | 28 caught (`anchors` with `compare=False` by the field test alone: `anchors_by_word` still compares them) |
++
++The 29th is the reviewer's own mutation: all fields but `cores`, and `rest()` as it is. It lets nothing through and passes in both rounds, because `rest()` compares `rules_with_anchors`, which holds the rules
++themselves, cores included. The gap opens only when `==` of two rules leaves the cores out, or when both comparisons change; both are in the table.
++
++**GREEN:** `not_written` and the field test 22 passed; `test_lexicon_compiled_file.py` 94 passed (within the clinical suite below).
++
++**Regression** (one pytest process at a time, on the full load; the files of `src/solace_clinical` had the same SHA-256 before and after):
++
++- `tests/clinical` without the properties 4,776 passed (4,762 and 14 new); `test_screen_text_properties.py` PROPS
++- `tests/build` with `activate.sh`: 313 passed, 1 skipped, 1 failed: `test_mvp_008_secret_and_artifact_paths_stay_ignored[.venv/x]` as before, because `.venv` is a link in this worktree.
++- Old-rule parity 5, shared screen 1,747, service conformance 21 passed.
++- Not run again: the service suites beyond the list, and image timings (nothing that enters an image changed). No container, image or volume of this lane is left.
 diff --git a/scripts/ci/build_images.py b/scripts/ci/build_images.py
 index 7f05684..5f147a9 100644
 --- a/scripts/ci/build_images.py

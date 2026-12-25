@@ -9958,7 +9958,7 @@ index 0000000..a13fbb5
 +            assert time.monotonic() - started < 2
 +    assert (await h.repo.get(h.episode.alert_id)).status == "acknowledged"
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
-index c038b76..dcdc032 100644
+index c038b76..2a2fcce 100644
 --- a/services/orchestrator_service/src/api.py
 +++ b/services/orchestrator_service/src/api.py
 @@ -4,16 +4,18 @@ Chat endpoints, WebSocket handler, and REST API for multi-agent orchestration.
@@ -9971,8 +9971,9 @@ index c038b76..dcdc032 100644
  import os
  import re
  import time
- from collections import Counter
+-from collections import Counter
 -from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
++from collections import Counter, deque
 +from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
  from concurrent.futures import ThreadPoolExecutor
  from contextlib import contextmanager, suppress
@@ -10012,20 +10013,19 @@ index c038b76..dcdc032 100644
  
  # Authentication dependencies from shared security library
  from solace_security.auth import TokenPayload
-@@ -92,6 +98,12 @@ INTERNAL_ERROR = "internal_error"
+@@ -92,6 +98,11 @@ INTERNAL_ERROR = "internal_error"
  # The message got no turn: while it waited, the access token has ended, or its user has withdrawn a consent.
  AUTH_EXPIRED = "auth_expired"
  THREAD_REGISTRY_UNAVAILABLE = "thread_registry_unavailable"
 +THREAD_NOT_FOUND = "THREAD_NOT_FOUND"
 +HISTORY_UNAVAILABLE = "HISTORY_UNAVAILABLE"
 +RATE_LIMIT_EXCEEDED = "RATE_LIMIT_EXCEEDED"
-+# How many audit rows of refused messages may be written at once, one for a user. No limit holds for these messages, and a
-+# process writes two rows at a time: a flood would hold up the rows of all others until they are lost.
-+MAX_REFUSED_AUDIT_ROWS = 64
++# How many audit rows of refused messages may wait to be written, over all users: some megabytes of memory.
++MAX_WAITING_REFUSED_ROWS = 2000
  # How long a message waits for the registry to say whose thread it names.
  THREAD_CHECK_TIMEOUT_SECONDS = 2.0
  # The same for a message that shows a risk: a crisis reply is due within 3 s, and the turn counts this wait as its own.
-@@ -138,6 +150,9 @@ _UNREAD_FRAMES_HELD = 64
+@@ -138,6 +149,9 @@ _UNREAD_FRAMES_HELD = 64
  # the request would count the wait.
  MEMORY_DRAIN_SECONDS = 2.0
  MEMORY_STOP_SECONDS = 4.0
@@ -10035,39 +10035,16 @@ index c038b76..dcdc032 100644
  # A longer WebSocket frame is parsed in a thread: to find the texts of a refused one can take seconds.
  _LARGE_FRAME = 65_536
  
-@@ -150,6 +165,31 @@ _background: set[asyncio.Task[Any]] = set()
+@@ -150,6 +164,8 @@ _background: set[asyncio.Task[Any]] = set()
  _registry_calls: set[asyncio.Task[Any]] = set()
  # And for the turns that are written to memory, of REST and of open and ended sockets.
  _memory_writes: set[asyncio.Task[Any]] = set()
 +# And for the audit rows, which no answer waits for.
 +_audit_rows: set[asyncio.Task[Any]] = set()
-+
-+
-+class _Places:
-+    """
-+    At most ``limit`` pieces of work for refused messages at once, and one for a user.
-+
-+    A limiter has already refused these callers, or none holds for them: nothing else bounds what they can use.
-+    """
-+
-+    def __init__(self, limit: int) -> None:
-+        self._limit = limit
-+        self._users: set[str] = set()
-+
-+    def take(self, user_id: str) -> Callable[[], None] | None:
-+        """The function that gives the place back, or None when there is no place."""
-+        if user_id in self._users or len(self._users) >= self._limit:
-+            return None
-+        self._users.add(user_id)
-+        return partial(self._users.discard, user_id)
-+
-+
-+# Of the audit rows of refused messages, over REST and sockets.
-+_refused_rows = _Places(MAX_REFUSED_AUDIT_ROWS)
  # How many sockets each thread has open in this process.
  _open_sockets: Counter[str] = Counter()
  # A client that drops its connection comes back within this time, else it has left the thread.
-@@ -189,9 +229,13 @@ class _MessageRoute(APIRoute):
+@@ -189,9 +205,13 @@ class _MessageRoute(APIRoute):
                  if not messages:  # "crisis": null would say that something was screened
                      logger.warning("chat_refused_body_not_screened", reason="no_message_found")
                      raise
@@ -10083,7 +10060,7 @@ index c038b76..dcdc032 100644
                  content = {**json.loads(answer.body), "crisis": crisis.to_dict() if crisis else None}
                  return JSONResponse(content, status_code=answer.status_code)
  
-@@ -306,8 +350,7 @@ def _message_sender(
+@@ -306,8 +326,7 @@ def _message_sender(
      graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
  ) -> None:
      """Who sent the messages of this request, for ``_MessageRoute``. Dependencies run before the body is validated."""
@@ -10093,7 +10070,7 @@ index c038b76..dcdc032 100644
  
  
  def get_memory_writer(request: Request) -> MemoryTurnWriter | None:
-@@ -788,6 +831,175 @@ async def _bind_stand_in(
+@@ -788,6 +807,232 @@ async def _bind_stand_in(
          await registry.record_turn(place.thread_id, user_id, turn_id)
  
  
@@ -10127,8 +10104,10 @@ index c038b76..dcdc032 100644
 +    codes: Sequence[str] = ()
 +    # How many messages the request has, or its answer shows.
 +    count: int | None = None
-+    # Whether it is written only when there is a place in ``_refused_rows``.
-+    bounded: bool = False
++    # Of a message or a socket that got no turn: it is written through ``_refused_rows``.
++    refusal: bool = False
++    # Whether it had no place there. It is not in the trail then.
++    lost: bool = False
 +    # With the request id of the turn: a socket writes the row when that is not bound any more.
 +    context: Context = field(default_factory=copy_context)
 +
@@ -10150,6 +10129,60 @@ index c038b76..dcdc032 100644
 +        return reason if len(reason) <= _MAX_REASON_CHARS else reason[:_MAX_REASON_CHARS + 1].rpartition(",")[0]
 +
 +
++class _RefusedRows:
++    """
++    The audit rows of refused messages, over REST and sockets. One is written at a time, and the users take turns.
++
++    No limit holds for these messages, and a process writes two rows at a time: a flood would hold up the rows of all
++    others until they are lost. So these rows leave one of the two to the others, and wait here and not for the writer,
++    which gives a row up after 4.5 s. When too many wait, the user who has the most loses the newest one.
++    """
++
++    def __init__(self, limit: int) -> None:
++        self._limit = limit
++        # By user, in the order of their turns. The function starts to write the row.
++        self._waiting: dict[str, deque[tuple[_AuditRow, Callable[[], asyncio.Task[Any]]]]] = {}
++        self._writer: asyncio.Task[Any] | None = None
++
++    def add(self, user_id: str, row: _AuditRow, start: Callable[[], asyncio.Task[Any]]) -> None:
++        if sum(map(len, self._waiting.values())) >= self._limit:
++            most = max(self._waiting.values(), key=len)
++            if len(most) <= len(self._waiting.get(user_id, ())) + 1:
++                self._lose(row, "QueueFull")
++                return
++            self._lose(most.pop()[0], "QueueFull")
++        self._waiting.setdefault(user_id, deque()).append((row, start))
++        if not self._writer:
++            self._writer = _in_background(self._write(), _audit_rows)
++
++    async def _write(self) -> None:
++        try:
++            while self._waiting:
++                user_id = next(iter(self._waiting))
++                rows = self._waiting.pop(user_id)
++                _, start = rows.popleft()
++                if rows:
++                    self._waiting[user_id] = rows  # behind the other users
++                await asyncio.wait({start()})
++        finally:  # the event loop is closing when some still wait
++            self._writer = None
++            waiting, self._waiting = self._waiting, {}
++            for rows in waiting.values():
++                for row, _ in rows:
++                    self._lose(row, "CancelledError")
++
++    @staticmethod
++    def _lose(row: _AuditRow, error_type: str) -> None:
++        """Counted and logged like a row that could not be written."""
++        row.lost = True
++        if runtime := audit_runtime._runtime:
++            # With the ids of the row: this can run for the request of another user.
++            row.context.run(audit_runtime._report_lost, runtime, row.event_type.value, error_type, attempts=0)
++
++
++_refused_rows = _RefusedRows(MAX_WAITING_REFUSED_ROWS)
++
++
 +class _AuditTrail:
 +    """
 +    The rows of one request or socket in the audit trail (IF-14): one for each read of a history, each turn, each replay
@@ -10167,32 +10200,32 @@ index c038b76..dcdc032 100644
 +        self._rows: list[_AuditRow] = []
 +
 +    def add(self, event_type: AuditEventType, resource_type: str, thread_id: str | None = None, *, own: bool = False,
-+            count: int | None = None, bounded: bool = False) -> _AuditRow:
++            count: int | None = None, refusal: bool = False) -> _AuditRow:
 +        """A row that ``write`` writes. The route fills in what it learns until then."""
 +        with structlog.contextvars.bound_contextvars(**self._ids):
-+            row = _AuditRow(event_type, resource_type, thread_id, own, count=count, bounded=bounded)
++            row = _AuditRow(event_type, resource_type, thread_id, own, count=count, refusal=refusal)
 +        self._rows.append(row)
 +        return row
 +
-+    def foreign_thread(self, thread_id: str | None, status_code: int | None = None, *, count: int | None = None) -> None:
-+        """A message for a thread that is not the caller's."""
-+        self.add(AuditEventType.PHI_WRITE, CHAT_TURN, thread_id, count=count).refused(THREAD_NOT_FOUND, status_code)
++    def foreign_thread(self, thread_id: str | None, status_code: int | None = None, *,
++                       count: int | None = None) -> _AuditRow:
++        """A message or a socket for a thread that is not the caller's."""
++        row = self.add(AuditEventType.PHI_WRITE, CHAT_TURN, thread_id, count=count, refusal=True)
++        row.refused(THREAD_NOT_FOUND, status_code)
++        return row
 +
-+    def no_consent(self, status_code: int | None = None, *, count: int | None = None) -> None:
-+        """
-+        A socket or messages of a user without the required consents. Nobody has looked whose thread they name.
-+
-+        Such a user can open one socket after the other, for which no limit holds. Requests have the rate limiter.
-+        """
-+        self.add(AuditEventType.PHI_WRITE, CHAT_TURN, own=True, count=count, bounded=status_code is None).refused(
-+            CONSENT_REQUIRED, status_code)
++    def no_consent(self, status_code: int | None = None, *, count: int | None = None) -> _AuditRow:
++        """A socket or messages of a user without the required consents. Nobody has looked whose thread they name."""
++        row = self.add(AuditEventType.PHI_WRITE, CHAT_TURN, own=True, count=count, refusal=True)
++        row.refused(CONSENT_REQUIRED, status_code)
++        return row
 +
 +    def shown_crisis(self, code: str, status_code: int | None = None) -> None:
 +        """
 +        A message without another row, whose refusal shows a crisis object: it tells of what the user wrote. ``code`` is
 +        that of the refusal. Nobody has looked whose thread the message names.
 +        """
-+        self.add(AuditEventType.PHI_WRITE, CHAT_TURN, own=True, bounded=True).refused(code, status_code)
++        self.add(AuditEventType.PHI_WRITE, CHAT_TURN, own=True, refusal=True).refused(code, status_code)
 +
 +    def broke_off(self, error: BaseException) -> None:
 +        """The request ends with ``error``: a row that has no status yet gets this one's."""
@@ -10200,41 +10233,42 @@ index c038b76..dcdc032 100644
 +            row.status_code = row.status_code or audit_runtime._status_of(error)
 +
 +    def write(self) -> None:
-+        """Start to write the rows, each in the background: nobody waits for one, a crisis reply least of all."""
++        """Write the rows in the background: nobody waits for one, a crisis reply least of all."""
 +        rows, self._rows = self._rows, []
++        for row in rows:
++            if row.refusal:
++                _refused_rows.add(str(self._user.user_id), row, partial(self._start, row))
++            else:
++                self._start(row)
++
++    def _start(self, row: _AuditRow) -> asyncio.Task[Any]:
++        """Start to write one row."""
 +        user = self._user
 +        via_service = None
 +        if user.is_service_token:  # a user token can carry this name in its own claims
 +            via_service = user.via_service or user.metadata.get("via_service")
-+        for row in rows:
-+            give_back = _refused_rows.take(str(user.user_id)) if row.bounded else None
-+            if row.bounded and not give_back:
-+                logger.warning("chat_refused_message_without_audit_row", code=row.reason)
-+                continue
-+            details = dict(self._details)
-+            if row.status_code is not None:
-+                details["status_code"] = row.status_code
-+            if row.codes:
-+                details["reason_code"] = row.reason
-+            if row.count is not None:
-+                details["count"] = row.count
-+            if via_service:
-+                details["via_service"] = via_service
-+                if not row.own:  # else the subject column names the user
-+                    details["on_behalf_of"] = user.user_id
-+            write = row.context.run(_in_background, audit_runtime.audit(
-+                row.event_type,
-+                actor_id=via_service or user.user_id,
-+                actor_type="service" if via_service else "user",
-+                action=f"{details['method']} {details['route']}",
-+                outcome=row.outcome,
-+                resource_type=row.resource_type,
-+                resource_id=_thread_ref(row.thread_id) if row.thread_id else None,
-+                subject_user_id=user.user_id if row.own else None,
-+                details=details,
-+            ), _audit_rows)
-+            if give_back:
-+                write.add_done_callback(lambda _, ended=give_back: ended())
++        details = dict(self._details)
++        if row.status_code is not None:
++            details["status_code"] = row.status_code
++        if row.codes:
++            details["reason_code"] = row.reason
++        if row.count is not None:
++            details["count"] = row.count
++        if via_service:
++            details["via_service"] = via_service
++            if not row.own:  # else the subject column names the user
++                details["on_behalf_of"] = user.user_id
++        return row.context.run(_in_background, audit_runtime.audit(
++            row.event_type,
++            actor_id=via_service or user.user_id,
++            actor_type="service" if via_service else "user",
++            action=f"{details['method']} {details['route']}",
++            outcome=row.outcome,
++            resource_type=row.resource_type,
++            resource_id=_thread_ref(row.thread_id) if row.thread_id else None,
++            subject_user_id=user.user_id if row.own else None,
++            details=details,
++        ), _audit_rows)
 +
 +
 +def _route_of(connection: HTTPConnection) -> str:
@@ -10261,7 +10295,7 @@ index c038b76..dcdc032 100644
 +
 +
 +async def finish_audit_rows() -> None:
-+    """At shutdown: give the rows that are still written a moment. ``audit()`` reports one that is lost."""
++    """At shutdown: give the rows that are still written, or wait for it, a moment. One that is lost is reported."""
 +    if _audit_rows:
 +        await asyncio.wait(set(_audit_rows), timeout=AUDIT_STOP_SECONDS)
 +
@@ -10269,7 +10303,7 @@ index c038b76..dcdc032 100644
  # Writes one turn to memory when it is called.
  _Write = Callable[[], Coroutine[Any, Any, None]]
  
-@@ -904,6 +1116,7 @@ async def process_chat_message(
+@@ -904,6 +1149,7 @@ async def process_chat_message(
      graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
      registry: ThreadRegistry | None = Depends(get_thread_registry),
      writer: MemoryTurnWriter | None = Depends(get_memory_writer),
@@ -10277,7 +10311,7 @@ index c038b76..dcdc032 100644
  ) -> Any:
      """
      Process a message of the authenticated user through the multi-agent orchestration system.
-@@ -915,17 +1128,21 @@ async def process_chat_message(
+@@ -915,17 +1161,21 @@ async def process_chat_message(
      logger.info("chat_request_received", user_id=current_user.user_id, message_length=len(request_data.message))
      answer_by = received_at + CRISIS_ANSWER_SECONDS
      if not consent_ok(current_user):
@@ -10300,7 +10334,7 @@ index c038b76..dcdc032 100644
      if writer is not None:
          background.add_task(_start_memory_writes, [
              _memory_write(writer, current_user.user_id, place, turn_id, request_data.message, answer.response)])
-@@ -971,6 +1188,7 @@ async def get_conversation_history(
+@@ -971,6 +1221,7 @@ async def get_conversation_history(
      session_id: str,
      thread_id: str = Query(..., description="Thread ID for conversation lookup"),
      limit: int = Query(default=50, ge=1, le=200, description="Maximum messages to return"),
@@ -10308,7 +10342,7 @@ index c038b76..dcdc032 100644
      current_user: AuthenticatedUser = Depends(get_current_user),
      graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
      registry: ThreadRegistry | None = Depends(get_thread_registry),
-@@ -982,7 +1200,9 @@ async def get_conversation_history(
+@@ -982,7 +1233,9 @@ async def get_conversation_history(
      an empty one.
      """
      user_id = current_user.user_id
@@ -10318,7 +10352,7 @@ index c038b76..dcdc032 100644
          return _thread_not_found()
      try:
          if registry is None:
-@@ -994,13 +1214,17 @@ async def get_conversation_history(
+@@ -994,13 +1247,17 @@ async def get_conversation_history(
          finally:
              lookup.cancel()  # nothing happens to a call that is done
          if lookup.result() is None:
@@ -10337,7 +10371,7 @@ index c038b76..dcdc032 100644
      return ConversationHistoryResponse(
          thread_id=thread_id,
          messages=messages,
-@@ -1011,7 +1235,7 @@ async def get_conversation_history(
+@@ -1011,7 +1268,7 @@ async def get_conversation_history(
  
  def _thread_not_found() -> JSONResponse:
      """The 404 of a request without a message."""
@@ -10346,7 +10380,7 @@ index c038b76..dcdc032 100644
  
  
  def _ws_thread_id(user_id: str, session_id: str) -> str:
-@@ -1069,20 +1293,25 @@ async def _parsed_frame(raw: str) -> tuple[ClientFrame, str | None]:
+@@ -1069,20 +1326,26 @@ async def _parsed_frame(raw: str) -> tuple[ClientFrame, str | None]:
  
  
  class _WsCloseError(Exception):
@@ -10354,16 +10388,17 @@ index c038b76..dcdc032 100644
 +    """
 +    The server ends the socket. ``frames`` is what to send before the close.
 +
-+    ``refusal`` is the code of the audit rows of the messages that still wait then. ``has_row``: the refusal has a row
-+    already, and no message yet. It is that of the first message that is shown a crisis.
++    ``refusal`` is the code of the audit rows of the messages that still wait then. ``row`` is that of the refusal, when it
++    has one and no message yet. It is that of the first message that is shown a crisis.
 +    """
      event = "websocket_closed_by_server"
  
 -    def __init__(self, code: int, reason: str, frames: list[dict[str, Any]]) -> None:
-+    def __init__(self, code: int, reason: str, frames: list[dict[str, Any]], refusal: str, has_row: bool = False) -> None:
++    def __init__(self, code: int, reason: str, frames: list[dict[str, Any]], refusal: str,
++                 row: _AuditRow | None = None) -> None:
          super().__init__(reason)
 -        self.code, self.reason, self.frames = code, reason, frames
-+        self.code, self.reason, self.frames, self.refusal, self.has_row = code, reason, frames, refusal, has_row
++        self.code, self.reason, self.frames, self.refusal, self.row = code, reason, frames, refusal, row
  
  
  class _WsThreadRefusedError(_WsCloseError):
@@ -10372,12 +10407,12 @@ index c038b76..dcdc032 100644
  
 -    def __init__(self, alert: list[dict[str, Any]]) -> None:
 -        super().__init__(WS_FOREIGN_THREAD, "Thread not found", alert)
-+    def __init__(self, alert: list[dict[str, Any]], has_row: bool = False) -> None:
-+        super().__init__(WS_FOREIGN_THREAD, "Thread not found", alert, THREAD_NOT_FOUND, has_row)
++    def __init__(self, alert: list[dict[str, Any]], row: _AuditRow | None = None) -> None:
++        super().__init__(WS_FOREIGN_THREAD, "Thread not found", alert, THREAD_NOT_FOUND, row)
  
  
  class _WsTokenExpiredError(_WsCloseError):
-@@ -1090,16 +1319,16 @@ class _WsTokenExpiredError(_WsCloseError):
+@@ -1090,16 +1353,16 @@ class _WsTokenExpiredError(_WsCloseError):
  
      def __init__(self, alert: list[dict[str, Any]]) -> None:
          error = error_frame("AUTH_EXPIRED", "The access token is not valid any more")
@@ -10390,23 +10425,29 @@ index c038b76..dcdc032 100644
      event = "websocket_consent_refused"
  
 -    def __init__(self, alert: list[dict[str, Any]]) -> None:
-+    def __init__(self, alert: list[dict[str, Any]], has_row: bool = False) -> None:
++    def __init__(self, alert: list[dict[str, Any]], row: _AuditRow | None = None) -> None:
          error = error_frame(CONSENT_REQUIRED, _CONSENT_MESSAGE)
 -        super().__init__(WS_FOREIGN_THREAD, "Consent required", [*alert, error])
-+        super().__init__(WS_FOREIGN_THREAD, "Consent required", [*alert, error], CONSENT_REQUIRED, has_row)
++        super().__init__(WS_FOREIGN_THREAD, "Consent required", [*alert, error], CONSENT_REQUIRED, row)
  
  
  class _WsThreads:
-@@ -1141,7 +1370,7 @@ class _WsThreads:
+@@ -1136,12 +1399,12 @@ class _WsThreads:
+         Give the registry a moment for the socket's own thread. Its first frame takes over a lookup that needs longer.
+ 
+         Raises:
+-            _WsThreadRefusedError: The user cannot have a thread for this session.
++            ThreadNotOwned: The user cannot have a thread for this session.
+         """
          call = self._own_lookup.call
          await _wait_until([call], self._own_lookup.started + CRISIS_THREAD_CHECK_SECONDS)
          if _foreign(call):
 -            raise _WsThreadRefusedError([])
-+            raise _WsThreadRefusedError([], has_row=True)
++            raise ThreadNotOwned
  
      async def place(self, named: str | None, text: str) -> _Place:
          """
-@@ -1169,7 +1398,7 @@ class _WsThreads:
+@@ -1169,7 +1432,7 @@ class _WsThreads:
  async def _ws_answer(
      graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str, threads: _WsThreads, raw: str,
      received_at: float, turn_id: UUID, writer: MemoryTurnWriter | None, writes: _OrderedWrites, token: WsToken,
@@ -10415,7 +10456,7 @@ index c038b76..dcdc032 100644
  ) -> list[dict[str, Any]]:
      """
      The server frames that answer one client frame, ``safety.alert`` first. A chat message is one turn, ``turn_id``.
-@@ -1195,9 +1424,13 @@ async def _ws_answer(
+@@ -1195,9 +1458,13 @@ async def _ws_answer(
      async def shows_risk() -> bool:
          return bool(texts) and await asyncio.to_thread(_shows_risk, texts)
  
@@ -10432,7 +10473,7 @@ index c038b76..dcdc032 100644
  
      place: _Place | None = None
      try:
-@@ -1207,6 +1440,7 @@ async def _ws_answer(
+@@ -1207,6 +1474,7 @@ async def _ws_answer(
          if valid and admitted == "ok" and frame and frame.content and not asked.code.done():
              place = await threads.place(named, frame.content)
      except ThreadNotOwned:
@@ -10440,7 +10481,7 @@ index c038b76..dcdc032 100644
          raise _WsThreadRefusedError(await alert()) from None
      except asyncio.CancelledError:
          if texts:
-@@ -1215,31 +1449,35 @@ async def _ws_answer(
+@@ -1215,31 +1483,35 @@ async def _ws_answer(
                                           locale=_token_locale(token.claims)))
          raise
      if not valid:
@@ -10448,8 +10489,8 @@ index c038b76..dcdc032 100644
 +        raise _WsTokenExpiredError(await alert(AUTH_EXPIRED))
      if not consent_ok(AuthenticatedUser.from_payload(token.claims)):  # a new token can have lost it
 -        raise _WsConsentRefusedError(await alert())
-+        trail.no_consent()
-+        raise _WsConsentRefusedError(await alert(), has_row=not texts)
++        row = trail.no_consent()
++        raise _WsConsentRefusedError(await alert(), None if texts else row)
      if asked.code.done():  # nothing is awaited between here and the turn
 -        raise asked.error(await alert())
 +        raise asked.error(await alert(asked.error([]).refusal))
@@ -10482,7 +10523,7 @@ index c038b76..dcdc032 100644
      reply = chat_response_frame(result, thread_id=place.thread_id, client_message_id=frame.client_message_id)
      # Started here, while the frame's ids are bound; it runs while the reply is sent, which does not wait for it.
      if writer is not None:
-@@ -1266,7 +1504,7 @@ class _WsCloseRequest:
+@@ -1266,7 +1538,7 @@ class _WsCloseRequest:
          """What ends the socket, once it was asked for."""
          if (code := self.code.result()) == WS_TOKEN_EXPIRED:
              return _WsTokenExpiredError(alert)
@@ -10491,7 +10532,7 @@ index c038b76..dcdc032 100644
  
  
  # The text of a client frame, and when it was read.
-@@ -1304,7 +1542,7 @@ async def _ws_next_frame(receiving: asyncio.Task[_Received], token: WsToken, ask
+@@ -1304,7 +1576,7 @@ async def _ws_next_frame(receiving: asyncio.Task[_Received], token: WsToken, ask
          if receiving.done():
              return receiving.result()
          if time.monotonic() >= idle_until:
@@ -10500,7 +10541,7 @@ index c038b76..dcdc032 100644
          if wait > 0:
              continue
          check = _in_background(token.holds(no_risk), set())
-@@ -1388,23 +1626,28 @@ class _Unread:
+@@ -1388,23 +1660,28 @@ class _Unread:
  
  async def _ws_screen_unread(
      unread: _Unread, outbox: SocketOutbox, graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str,
@@ -10535,7 +10576,7 @@ index c038b76..dcdc032 100644
          if _now() >= until:
              return
          wait = 0.0  # what came during the page has been read
-@@ -1412,19 +1655,20 @@ async def _ws_screen_unread(
+@@ -1412,19 +1689,20 @@ async def _ws_screen_unread(
  
  async def _ws_left_behind(
      websocket: WebSocket, outbox: SocketOutbox, graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str,
@@ -10559,17 +10600,17 @@ index c038b76..dcdc032 100644
  ) -> None:
      """
      Close the socket. First come the frames of ``end`` and the screen of the messages that still wait in it.
-@@ -1437,19 +1681,28 @@ async def _ws_close(
+@@ -1437,19 +1715,28 @@ async def _ws_close(
          logger.warning(end.event, crisis=crisis)
      else:
          logger.info(end.event, code=end.code, reason=end.reason, session_id=session_id, crisis=crisis)
-+    has_row = end.has_row
++    of_refusal = end.row
 +
 +    def row() -> None:
-+        nonlocal has_row
-+        if not has_row:
++        nonlocal of_refusal
++        if not of_refusal or of_refusal.lost:
 +            trail.shown_crisis(end.refusal)
-+        has_row = False
++        of_refusal = None
 +
      unread = _Unread(websocket, receiving)
 +    screen = partial(_ws_screen_unread, unread, outbox, graph_builder, user_id, session_id, row, trail, locale=locale)
@@ -10591,7 +10632,7 @@ index c038b76..dcdc032 100644
      finally:
          unread.stop()
  
-@@ -1531,7 +1784,8 @@ async def websocket_chat_endpoint(
+@@ -1531,7 +1818,8 @@ async def websocket_chat_endpoint(
          # Before accept, so a real client sees HTTP 403 and not the close code.
          await websocket.close(code=4401, reason="Authentication failed")
          return
@@ -10601,7 +10642,7 @@ index c038b76..dcdc032 100644
  
      # A browser drops a socket whose server selects a subprotocol that it did not offer.
      offered = websocket.scope.get("subprotocols") or ()
-@@ -1543,6 +1797,9 @@ async def websocket_chat_endpoint(
+@@ -1543,6 +1831,9 @@ async def websocket_chat_endpoint(
      connection_id = str(uuid4())
      graph_builder: OrchestratorGraphBuilder | None = getattr(websocket.app.state, "graph_builder", None)
      limiter: WsLimiter | None = getattr(websocket.app.state, "ws_limiter", None)
@@ -10611,7 +10652,7 @@ index c038b76..dcdc032 100644
      asked = _WsCloseRequest()
      try:
          admitted = not limiter or await limiter.register(user_id, connection_id, closer=asked)
-@@ -1551,7 +1808,7 @@ async def websocket_chat_endpoint(
+@@ -1551,7 +1842,7 @@ async def websocket_chat_endpoint(
          raise
      if not admitted:
          await _ws_close(websocket, SocketOutbox(websocket, None, thread_id, None), graph_builder, user_id, session_id,
@@ -10620,7 +10661,7 @@ index c038b76..dcdc032 100644
                          locale=_token_locale(auth_result.payload))
          return
      active_connections: dict[str, set] = getattr(websocket.app.state, "active_connections", {})
-@@ -1584,14 +1841,16 @@ async def websocket_chat_endpoint(
+@@ -1584,14 +1875,15 @@ async def websocket_chat_endpoint(
      threads: _WsThreads | None = None
      writer: MemoryTurnWriter | None = getattr(websocket.app.state, "memory_writer", None)
      writes = _OrderedWrites()
@@ -10635,22 +10676,20 @@ index c038b76..dcdc032 100644
      try:
          if not may_chat:
 -            raise _WsConsentRefusedError([])
-+            trail.no_consent()
-+            raise _WsConsentRefusedError([], has_row=True)
++            raise _WsConsentRefusedError([], trail.no_consent())
          threads = _WsThreads(getattr(websocket.app.state, "thread_registry", None), str(user_id), session_id, thread_id)
          await websocket.send_json({
              "type": "connected",
-@@ -1606,10 +1865,20 @@ async def websocket_chat_endpoint(
+@@ -1606,10 +1898,19 @@ async def websocket_chat_endpoint(
              await websocket.close(code=1011)
              receiving.cancel()
              return
 -        await threads.handshake()
 +        try:
 +            await threads.handshake()
-+        except _WsThreadRefusedError:
-+            trail.foreign_thread(thread_id)
++        except ThreadNotOwned:
 +            outbox.drop()  # else the close would send the replay
-+            raise
++            raise _WsThreadRefusedError([], trail.foreign_thread(thread_id)) from None
 +        if replay:
 +            replay.own = True
          # REV-23: on reconnect, replay the outbound tail the client missed BEFORE
@@ -10662,7 +10701,7 @@ index c038b76..dcdc032 100644
          follower = _in_background(outbox.follow())
          while True:
              receiving = receiving or _receive(websocket)
-@@ -1620,9 +1889,10 @@ async def websocket_chat_endpoint(
+@@ -1620,9 +1921,10 @@ async def websocket_chat_endpoint(
                  request_id=mint_id(), correlation_id=correlation_id, turn_id=turn_id
              ):
                  frames = await _ws_answer(graph_builder, user_id, session_id, threads, raw, received_at,
@@ -10674,7 +10713,7 @@ index c038b76..dcdc032 100644
              await threads.noted()
      except asyncio.CancelledError:
          if receiving:
-@@ -1636,6 +1906,7 @@ async def websocket_chat_endpoint(
+@@ -1636,6 +1938,7 @@ async def websocket_chat_endpoint(
          # The type only: an exception can quote a message.
          logger.error("websocket_error", error_type=type(e).__name__, session_id=session_id)
      finally:
@@ -10682,7 +10721,7 @@ index c038b76..dcdc032 100644
          outbox.close()
          if follower:
              follower.cancel()
-@@ -1652,10 +1923,10 @@ async def websocket_chat_endpoint(
+@@ -1652,10 +1955,10 @@ async def websocket_chat_endpoint(
          if limiter:  # next to the close: a Redis that hangs must not hold up the alert of the last message
              released = _in_background(limiter.release(user_id, connection_id))
      if refused:  # also without a graph builder: the page fails then, and the client still gets the resources
@@ -10695,7 +10734,7 @@ index c038b76..dcdc032 100644
                                locale=_token_locale(auth.claims))
      elif receiving:
          receiving.cancel()
-@@ -1684,8 +1955,8 @@ def _risk_ranks(texts: list[str]) -> list[int]:
+@@ -1684,8 +1987,8 @@ def _risk_ranks(texts: list[str]) -> list[int]:
  
  def _refused_item(item: int, crisis: CrisisInfo | None) -> BatchItemRefused:
      """The error object of a message of a batch whose thread is not the user's."""
@@ -10706,7 +10745,7 @@ index c038b76..dcdc032 100644
                              crisis=crisis.to_dict() if crisis else None)
  
  
-@@ -1720,6 +1991,7 @@ async def process_batch_messages(
+@@ -1720,6 +2023,7 @@ async def process_batch_messages(
      graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
      registry: ThreadRegistry | None = Depends(get_thread_registry),
      writer: MemoryTurnWriter | None = Depends(get_memory_writer),
@@ -10714,7 +10753,7 @@ index c038b76..dcdc032 100644
  ) -> Any:
      """
      Process at most 10 chat messages of the authenticated user, two at a time. The answers have the order of the messages.
-@@ -1741,6 +2013,7 @@ async def process_batch_messages(
+@@ -1741,6 +2045,7 @@ async def process_batch_messages(
      user_id, locale = current_user.user_id, current_user.locale
      answer_by = received_at + CRISIS_ANSWER_SECONDS
      if not consent_ok(current_user):
@@ -10722,7 +10761,7 @@ index c038b76..dcdc032 100644
          return await _refusal(status.HTTP_403_FORBIDDEN, CONSENT_REQUIRED, _CONSENT_MESSAGE, graph_builder, user_id,
                                messages, answer_by, locale=locale)
      waiting = dict(enumerate(messages))
-@@ -1755,6 +2028,13 @@ async def process_batch_messages(
+@@ -1755,6 +2060,13 @@ async def process_batch_messages(
          # All threads are checked before the first turn. The screens say what is urgent: each turn screens again.
          places, ranks = await asyncio.gather(_places(registry, user_id, messages),
                                               asyncio.to_thread(_risk_ranks, [sent.message for sent in messages]))
@@ -10736,7 +10775,7 @@ index c038b76..dcdc032 100644
          ready = _now()
          urgent = {item for item, rank in enumerate(ranks) if rank >= risk_rank(CrisisLevel.HIGH)}
  
-@@ -1817,6 +2097,8 @@ async def process_batch_messages(
+@@ -1817,6 +2129,8 @@ async def process_batch_messages(
                            else _reply(place, turn_ids[item], crisis, [TURN_TIMEOUT]))
                  logger.warning("chat_batch_item_cut", item=item, turn_id=str(turn_ids[item]))
              answers.append(answer)
@@ -10746,7 +10785,7 @@ index c038b76..dcdc032 100644
              if writer is not None and isinstance(answer, ChatMessageResponse) and item not in gone:
                  writes.append(_memory_write(writer, user_id, place, turn_ids[item], sent.message, answer.response))
 diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
-index b2b84f0..5978c27 100644
+index b2b84f0..1436da2 100644
 --- a/services/orchestrator_service/src/main.py
 +++ b/services/orchestrator_service/src/main.py
 @@ -22,7 +22,7 @@ from uuid import UUID
@@ -10758,7 +10797,7 @@ index b2b84f0..5978c27 100644
  from pydantic import Field
  from pydantic_settings import BaseSettings, SettingsConfigDict
  
-@@ -50,10 +50,14 @@ from .api import (
+@@ -50,10 +50,13 @@ from .api import (
      CRISIS_ANSWER_SECONDS,
      MAX_MESSAGE_LENGTH,
      PAGE_SEARCH_SECONDS,
@@ -10767,13 +10806,12 @@ index b2b84f0..5978c27 100644
      _background,
      _crisis_of_refused,
      _in_background,
-+    _Places,
      _sent_messages,
 +    finish_audit_rows,
      finish_memory_writes,
      router,
  )
-@@ -165,6 +169,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+@@ -165,6 +168,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
          runtime.register_shutdown("agent_clients", agent_clients.close_all)
          configure_agent_runtime(clients=agent_clients, threads=app.state.thread_registry)
          app.state.memory_writer = MemoryTurnWriter(agent_clients.agent_client("memory-service"))
@@ -10782,57 +10820,29 @@ index b2b84f0..5978c27 100644
          # Registered after agent_clients, so it runs before the clients close.
          runtime.register_shutdown("memory_writes", finish_memory_writes)
  
-@@ -351,34 +357,14 @@ def create_application() -> FastAPI:
-     )
-     screen_refused = partial(
-         _screen_rate_limited_message,
--        _ScreenPlaces(MAX_LARGE_REFUSED_SCREENS),
--        _ScreenPlaces(MAX_SMALL_REFUSED_SCREENS),
-+        _Places(MAX_LARGE_REFUSED_SCREENS),
-+        _Places(MAX_SMALL_REFUSED_SCREENS),
-         _LargeBodyPace(),
-     )
-     set_refused_message_hook(app, screen_refused, max_body_bytes=SPEC.max_request_body_bytes)
-     return app
+@@ -361,7 +366,7 @@ def create_application() -> FastAPI:
  
- 
--class _ScreenPlaces:
--    """
+ class _ScreenPlaces:
+     """
 -    The refused requests in progress that hold more than one short message, at most ``limit``, and one for a user.
--
--    The limiter has already refused these callers, so nothing else bounds the memory and the screening time that they
--    can use.
--    """
--
--    def __init__(self, limit: int) -> None:
--        self._limit = limit
--        self._users: set[str] = set()
--
--    def take(self, user_id: str) -> Callable[[], None] | None:
--        """The function that gives the place back, or None when there is no place."""
--        if user_id in self._users or len(self._users) >= self._limit:
--            return None
--        self._users.add(user_id)
--        return partial(self._users.discard, user_id)
--
--
- class _LargeBodyPace:
-     """Lets large refused bodies be parsed in the order of their arrival, at ``LARGE_REFUSED_BYTES_PER_SECOND``."""
++    The refused requests in progress that hold more than one short message: at most ``limit``, and one for a user.
  
-@@ -400,7 +386,11 @@ def _is_small(request: Request) -> bool:
+     The limiter has already refused these callers, so nothing else bounds the memory and the screening time that they
+     can use.
+@@ -400,7 +405,11 @@ def _is_small(request: Request) -> bool:
  
  
  async def _screen_rate_limited_message(
 -    large: _ScreenPlaces, small: _ScreenPlaces, pace: _LargeBodyPace, request: Request, read_body: RefusedBodyReader
-+    large: _Places,
-+    small: _Places,
++    large: _ScreenPlaces,
++    small: _ScreenPlaces,
 +    pace: _LargeBodyPace,
 +    request: Request,
 +    read_body: RefusedBodyReader,
  ) -> dict[str, Any]:
      """Screen a chat message that the rate limiter refuses, and page once for a crisis (IF-12, F3).
  
-@@ -408,6 +398,7 @@ async def _screen_rate_limited_message(
+@@ -408,6 +417,7 @@ async def _screen_rate_limited_message(
      screened: there is no user to page for. One short message is always screened, which is cheap.
      Anything more needs a place: in ``large`` before a body over ``SMALL_REFUSED_BODY_BYTES`` is
      read, else in ``small``. It is kept until the screen ends, which can be after the 429.
@@ -10840,7 +10850,7 @@ index b2b84f0..5978c27 100644
  
      Returns:
          ``crisis`` for the 429: the crisis object, or None for a message that calls for nothing.
-@@ -447,11 +438,17 @@ async def _screen_rate_limited_message(
+@@ -447,7 +457,13 @@ async def _screen_rate_limited_message(
      if not in_time:
          logger.warning("chat_refused_message_still_screening")
          return {}
@@ -10855,11 +10865,6 @@ index b2b84f0..5978c27 100644
  
  
  async def _screen_refused_body(
--    small: _ScreenPlaces | None,
-+    small: _Places | None,
-     pace: _LargeBodyPace,
-     graph_builder: OrchestratorGraphBuilder | None,
-     user_id: str,
 diff --git a/services/orchestrator_service/src/websocket.py b/services/orchestrator_service/src/websocket.py
 index 34a56fc..8c17ec1 100644
 --- a/services/orchestrator_service/src/websocket.py
@@ -10916,7 +10921,7 @@ index 7cf65e2..3cf198f 100644
          graph_builder=graph,
          registry=registry,
 diff --git a/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
-index 8796eb4..be64316 100644
+index 8796eb4..7b692a8 100644
 --- a/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
 +++ b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
 @@ -14,19 +14,23 @@ from uuid import uuid4
@@ -10943,12 +10948,12 @@ index 8796eb4..be64316 100644
  from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
  from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
  
-@@ -309,6 +313,55 @@ async def test_the_429_does_not_wait_for_a_slow_page_or_screen(edge, jwt_manager
+@@ -309,6 +313,54 @@ async def test_the_429_does_not_wait_for_a_slow_page_or_screen(edge, jwt_manager
          assert any(e["event"] == "chat_refused_message_still_screening" for e in logs)
  
  
 +async def test_ws11_f4_a_429_with_a_crisis_leaves_one_row_and_waits_for_none(edge, jwt_manager, monkeypatch):
-+    """No limit holds for these messages: a user has one row at a time, or a flood would push those of others out."""
++    """No limit holds for these messages: their rows are written one at a time, or a flood would push out others."""
 +    from services.orchestrator_service.src import main
 +
 +    levels = ["ELEVATED", "HIGH", None, "HIGH", "HIGH"]
@@ -10976,24 +10981,23 @@ index 8796eb4..be64316 100644
 +        with capture_logs() as logs:
 +            first = await send()
 +            assert first.json()["crisis"]["level"] == "ELEVATED" and len(rows) == 1  # which pages nobody
-+            assert (await send()).json()["crisis"]["level"] == "HIGH" and len(rows) == 1  # the first still hangs
++            assert (await send()).json()["crisis"]["level"] == "HIGH" and len(rows) == 1  # it waits for the first
 +            assert (await send(headers=_bearer(jwt_manager, other))).json()["crisis"] is None and len(rows) == 1
 +            assert set((await send(headers={})).json()) == STATIC and len(rows) == 1  # nobody knows the caller
 +            await send(headers=_bearer(jwt_manager, other))
-+        stored.set()
-+        await asyncio.wait(set(api._audit_rows))
-+        await asyncio.sleep(0)
-+        await send(BATCH + "/")
-+    assert [row["actor_id"] for row in rows] == [USER, other, USER]
-+    assert [(e["log_level"], e["code"]) for e in logs if e["event"] == "chat_refused_message_without_audit_row"] == [
-+        ("warning", "RATE_LIMIT_EXCEEDED")]
++            stored.set()
++            await api.finish_audit_rows()
++            await send(BATCH + "/")
++            await api.finish_audit_rows()
++    assert [row["actor_id"] for row in rows] == [USER, USER, other, USER]
++    assert not [e for e in logs if e["event"] == "audit_write_failed"]
 +    # The message is the caller's. Nobody has compared the thread that it names.
 +    assert rows[0] == {
 +        "event_type": AuditEventType.PHI_WRITE, "actor_id": USER, "actor_type": "user", "subject_user_id": USER,
 +        "action": f"POST {CHAT}", "outcome": AuditOutcome.DENIED, "resource_type": "chat_turn", "resource_id": None,
 +        "details": {"method": "POST", "route": CHAT, "status_code": 429, "reason_code": "RATE_LIMIT_EXCEEDED"},
 +        "request_id": first.headers["X-Request-ID"]}
-+    assert rows[2]["action"] == f"POST {BATCH}" and CRISIS_TEXT not in repr(rows)
++    assert rows[3]["action"] == f"POST {BATCH}" and CRISIS_TEXT not in repr(rows)
 +
 +
  def test_the_429_can_be_read_by_a_browser_and_carries_the_request_id(edge, jwt_manager, monkeypatch):
@@ -11001,10 +11005,10 @@ index 8796eb4..be64316 100644
      answer = TestClient(edge()).post(CHAT, content=json.dumps({"message": CRISIS_TEXT}),
 diff --git a/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py b/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py
 new file mode 100644
-index 0000000..6ea1a92
+index 0000000..5ab0096
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py
-@@ -0,0 +1,1082 @@
+@@ -0,0 +1,1318 @@
 +"""WS-11.F4: a read of a chat history, a chat turn, a replay and a refusal leave a row in the audit trail (IF-14).
 +
 +The rows pass through the real ``AuditWriter``; only the write to PostgreSQL is replaced, by ``Store``. No crisis lexicon
@@ -11033,6 +11037,7 @@ index 0000000..6ea1a92
 +from services.orchestrator_service.tests.ws_wire import (
 +    BASE,
 +    CALM_TEXT,
++    CRISIS,
 +    CRISIS_TEXT,
 +    OTHER,
 +    USER,
@@ -11047,6 +11052,7 @@ index 0000000..6ea1a92
 +)
 +from solace_infrastructure.runtime import ServiceRuntimeSpec
 +from solace_infrastructure.runtime import http as runtime_http
++from solace_infrastructure.runtime.metrics import AUDIT_WRITE_FAILURES
 +from solace_security import audit_runtime
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
@@ -11064,19 +11070,27 @@ index 0000000..6ea1a92
 +
 +
 +class Store:
-+    """Keeps the rows that the writer is asked to add. ``hung``: it never answers. ``fails``: it refuses each one."""
++    """
++    Keeps the rows that the writer is asked to add. ``hung``: it never answers. ``fails``: it refuses each one.
++    ``seconds``: how long it takes for one, two at a time like the real one. ``written``: those that it has added.
++    """
 +
 +    def __init__(self):
-+        self.records, self.hung, self.fails = [], False, False
++        self.records, self.written, self.hung, self.fails, self.seconds = [], [], False, False, 0.0
 +        self.on_append = lambda: None
++        self._slots = asyncio.Semaphore(audit_runtime._MAX_WRITES_PER_PROCESS)
 +
 +    async def append(self, record):
++        if self.seconds:
++            async with self._slots:
++                await asyncio.sleep(self.seconds)
 +        self.records.append(record)
 +        self.on_append()
 +        if self.hung:
 +            await asyncio.Event().wait()
 +        if self.fails:
 +            raise ConnectionError(SECRET)
++        self.written.append(record)
 +        return len(self.records)
 +
 +    async def rows(self):
@@ -11369,12 +11383,12 @@ index 0000000..6ea1a92
 +    sent = [{"message": SECRET, "thread_id": OWN}, {"message": CALM_TEXT, "thread_id": THEIRS}, {"message": CALM_TEXT},
 +            {"message": CALM_TEXT, "thread_id": THEIRS}]
 +    answers = (await _post(await _app(), BATCH, sent)).json()
-+    rows = await store.rows()
++    rows = sorted(await store.rows(), key=lambda row: row.outcome == "denied")  # those are written one after the other
 +    assert [(row.outcome, row.subject_user_id, row.resource_id) for row in rows] == [
-+        ("success", USER, OWN), ("denied", None, THEIRS), ("success", USER, answers[2]["thread_id"]),
++        ("success", USER, OWN), ("success", USER, answers[2]["thread_id"]), ("denied", None, THEIRS),
 +        ("denied", None, THEIRS)]
 +    assert {(row.action, row.details["status_code"], row.details["count"]) for row in rows} == {(f"POST {BATCH}", 200, 4)}
-+    assert [row.details.get("reason_code") for row in rows] == [None, "THREAD_NOT_FOUND", None, "THREAD_NOT_FOUND"]
++    assert [row.details.get("reason_code") for row in rows] == [None, None, "THREAD_NOT_FOUND", "THREAD_NOT_FOUND"]
 +
 +
 +@pytest.mark.asyncio
@@ -11795,6 +11809,37 @@ index 0000000..6ea1a92
 +
 +
 +@pytest.mark.asyncio
++@pytest.mark.parametrize("text", [CALM_TEXT, CRISIS_TEXT], ids=["calm", "crisis"])
++@pytest.mark.parametrize("close_code, code", [(4401, "auth_expired"), (1001, "CLOSED_BY_SERVER")],
++                         ids=["erased user", "closed"])
++async def test_a_message_that_was_read_when_the_service_closes_the_socket_leaves_one_row(store, jwt, text, close_code,
++                                                                                       code):
++    """Its token is still checked then: it gets no turn, and does not wait for the close."""
++    app = await _app()
++    limiter, checked = _limits(app), []
++
++    async def check(token):
++        checked.append(token)
++        if len(checked) == 2:  # that of the message; the first is that of the socket
++            asyncio.get_running_loop().call_soon(lambda: checked.append(
++                asyncio.ensure_future(limiter.close_user(USER, close_code))))
++            await asyncio.sleep(0.05)
++        return accepted()
++    jwt.side_effect = check
++    wire = Wire(app, SESSION)
++    wire.say(chat(text))
++    heard = kinds(await wire.ended())
++    crisis = text == CRISIS_TEXT
++    assert heard == ["connected", *["safety.alert"] * crisis, *["AUTH_EXPIRED"] * (close_code == 4401)]
++    assert wire.code == close_code and app.state.graph_builder.turns == []
++    if crisis:
++        row = await store.row()
++        assert _is_denied(row, code) and row.request_id and row.correlation_id
++    else:
++        assert await store.rows() == []
++
++
++@pytest.mark.asyncio
 +async def test_a_message_that_waits_in_a_socket_over_the_cap_leaves_one_row(store):
 +    app = await _app()
 +    _limits(app, max_per_user=0)
@@ -11821,7 +11866,8 @@ index 0000000..6ea1a92
 +
 +@pytest.mark.asyncio
 +@pytest.mark.parametrize("crosses", [(), [chat(CRISIS_TEXT)]], ids=["one message", "two messages"])
-+@pytest.mark.parametrize("refusal", ["consent", "consent of a new token", "thread of the socket", "thread of the frame"])
++@pytest.mark.parametrize("refusal", ["consent", "consent of a new token", "consent at the message", "thread of the socket",
++                                     "thread of the frame"])
 +async def test_a_refusal_of_the_user_or_the_thread_counts_for_one_message(store, jwt, refusal, crosses):
 +    """Its row is that of the first message that is shown a crisis. A later one has its own."""
 +    app = await _app()
@@ -11831,6 +11877,9 @@ index 0000000..6ea1a92
 +    elif refusal == "consent of a new token":
 +        jwt.side_effect = lambda token: token_ok(USER, cns=NO_CONSENT if token == "new" else {"ok": True})
 +        said.insert(0, {"type": "auth", "token": "new"})
++    elif refusal == "consent at the message":
++        checks = iter([True])
++        jwt.side_effect = lambda token: token_ok(USER, cns={"ok": next(checks, False)})
 +    elif refusal == "thread of the socket":
 +        app.state.thread_registry._bindings[OWN_SOCKET] = await app.state.thread_registry.get_binding(THEIRS, OTHER)
 +    else:
@@ -11857,70 +11906,234 @@ index 0000000..6ea1a92
 +    assert (row.outcome, row.details["reason_code"], bool(row.resource_id)) == ("failure", code, True)
 +
 +
-+# --- refused messages cannot push out the rows of others --------------------------------------------------------------
++# --- refused messages cannot push out the rows of others, and lose none of their own ----------------------------------
 +
 +
 +def _lost(logs):
-+    return [entry for entry in logs if entry["event"] == "chat_refused_message_without_audit_row"]
++    return [entry["error_type"] for entry in logs if entry["event"] == "audit_write_failed"]
 +
 +
-+def test_rest_and_socket_share_one_row_at_a_time_for_a_user(store, virtual_time, jwt):
-+    """No limit holds for a refused message, and a process writes two rows at a time."""
++def _failures():
++    return AUDIT_WRITE_FAILURES.labels(service="orchestrator-service")._value.get()
++
++
++def _actors(records):
++    return [record["actor_id"] for record in records]
++
++
++def _as(user_id):
++    return AuthenticatedUser(user_id=user_id, token_type=TokenType.ACCESS)
++
++
++@pytest.mark.parametrize("seconds", [0.0, 0.005, 0.1, 0.5])
++def test_refused_messages_close_together_have_a_row_each(store, virtual_time, seconds):
++    """The next one is refused while the row of the one before is still written."""
++    async def work():
++        store.seconds = seconds
++        counts = []
++
++        async def noted():
++            counts.append(len(await store.rows()))
++        app = await _app()
++        assert kinds(await _talk(app, CRISIS_TEXT, CRISIS_TEXT, answers=4)).count("safety.alert") == 2
++        await noted()
++        answers = await asyncio.gather(*(_post(app, CHAT, _invalid(CRISIS_TEXT)) for _ in range(3)))
++        assert all(answer.json()["crisis"] for answer in answers)
++        await noted()
++        _limits(app, messages_per_minute=0)
++        wire = Wire(app, SESSION)
++        wire.say(chat(CRISIS_TEXT), chat(CRISIS_TEXT))
++        assert kinds(await wire.ended()).count("safety.alert") == 2 and wire.code == 4429
++        await noted()
++        return counts
++    with capture_logs() as logs:
++        assert virtual_time(work)[0] == [2, 5, 7]
++    assert _lost(logs) == [] and len({record["event_id"] for record in store.written}) == 7
++
++
++def test_the_rows_of_refused_messages_are_written_one_at_a_time_and_the_users_take_turns(store, virtual_time):
++    """Over REST and sockets together. The rows of a turn do not wait for them."""
 +    async def work():
 +        store.hung = True
-+        mine = await _app()
-+        theirs = await _app(user=AuthenticatedUser(user_id=OTHER, token_type=TokenType.ACCESS))
++        mine, theirs = await _app(), await _app(user=_as(OTHER))
 +        await _post(mine, CHAT, _invalid(CRISIS_TEXT))
 +        await _post(mine, BATCH, [_invalid(CRISIS_TEXT)])
 +        await _talk(mine, CRISIS_TEXT, CRISIS_TEXT, answers=4)
 +        await _post(theirs, CHAT, _invalid(CRISIS_TEXT))
 +        await asyncio.sleep(0.1)
-+        while_written = [record["actor_id"] for record in store.records]
-+        await asyncio.sleep(10)  # the writer has given up
++        refused_only = _actors(store.records)
++        await _post(theirs, CHAT, {"message": CRISIS_TEXT, "thread_id": THEIRS})
++        await asyncio.sleep(0.1)
++        with_a_turn = _actors(store.records)
++        await asyncio.sleep(4)  # the writer has given up the first one
 +        store.hung = False
-+        await _talk(mine, CRISIS_TEXT, answers=2)
-+        await store.rows()
-+        return while_written, [record["actor_id"] for record in store.records]
++        rows = await store.rows()
++        return refused_only, with_a_turn, [(row.actor_id, row.details.get("reason_code")) for row in rows]
 +    with capture_logs() as logs:
-+        (while_written, all_of_them), _ = virtual_time(work)
-+    assert while_written == [USER, OTHER] and all_of_them == [USER, OTHER, USER]
-+    assert [(entry["log_level"], entry["code"]) for entry in _lost(logs)] == [
-+        ("warning", "VALIDATION_ERROR"), ("warning", "INVALID_FRAME"), ("warning", "INVALID_FRAME")]
-+    assert USER not in repr(_lost(logs))
++        (refused_only, with_a_turn, rows), _ = virtual_time(work)
++    assert refused_only == [USER] and with_a_turn == [USER, OTHER]
++    assert rows == [(USER, "VALIDATION_ERROR"), (OTHER, None), (USER, "VALIDATION_ERROR"), (OTHER, "VALIDATION_ERROR"),
++                    (USER, "INVALID_FRAME"), (USER, "INVALID_FRAME")]
++    # Those that hung: that of the first message, and that of the turn. The queue goes on after them.
++    assert _lost(logs) == ["TimeoutError"] * 2
 +
 +
-+def test_all_users_together_have_a_limited_number_of_rows_of_refused_messages(store, virtual_time):
-+    async def work():
-+        store.hung = True
-+        app = await _app()
-+        for number in range(api.MAX_REFUSED_AUDIT_ROWS + 2):
-+            user = AuthenticatedUser(user_id=f"9b4e1f5a-0000-4000-8000-{number:012d}", token_type=TokenType.ACCESS)
-+            app.dependency_overrides[get_current_user] = lambda user=user: user
-+            assert (await _post(app, CHAT, _invalid(CRISIS_TEXT))).json()["crisis"]
-+        held = len(api._audit_rows)
-+        await asyncio.sleep(400)
-+        return held, len(api._audit_rows)
-+    with capture_logs() as logs:
-+        assert virtual_time(work)[0] == (64, 0)
-+    assert len(_lost(logs)) == 2 and api.MAX_REFUSED_AUDIT_ROWS == 64
-+
-+
-+def test_a_user_without_consent_who_opens_one_socket_after_the_other_has_one_row_at_a_time(store, virtual_time, jwt):
-+    """No limit of messages holds for them: their sockets are closed before the first one."""
-+    jwt.return_value = token_ok(USER, cns=NO_CONSENT)
++@pytest.mark.parametrize("refusal", ["a long session", "a NUL in the session", "no consent"])
++def test_a_user_who_opens_one_refused_socket_after_the_other_pushes_out_no_row(store, virtual_time, jwt, refusal):
++    """No limit holds for them: their sockets are closed before the first message, and are not counted any more."""
++    session = {"a long session": "s" * 300, "a NUL in the session": "a\x00"}.get(refusal, SESSION)
++    if refusal == "no consent":
++        jwt.return_value = token_ok(USER, cns=NO_CONSENT)
 +
 +    async def work():
-+        store.hung = True
-+        app = await _app()
-+        for _ in range(5):
-+            wire = Wire(app, SESSION)
-+            await wire.hear(1)
-+            wire.leave()
++        store.seconds = 0.05
++        mine, theirs = await _app(), await _app(user=_as(OTHER))
++        _limits(mine)
++        wires = []
++        for _ in range(300):
++            wires.append(Wire(mine, session))
++            await asyncio.sleep(0.02)  # three at a time are allowed
++        before = len(store.written)
++        assert (await _post(theirs, CHAT, {"message": CRISIS_TEXT, "thread_id": THEIRS})).status_code == 200
++        assert (await _post(theirs, CHAT, _invalid(CRISIS_TEXT))).json()["crisis"]
++        for wire in wires:
 +            await wire.ended()
-+        return len(store.records)
++        await store.rows()
++        return before, {wire.code for wire in wires}
++    with capture_logs() as logs:
++        (before, codes), _ = virtual_time(work)
++    actors = _actors(store.written)
++    assert codes == {4403}
++    assert before < 250 and actors.count(USER) == 300 and _lost(logs) == []
++    assert actors[before:before + 6].count(OTHER) == 2
++
++
++@pytest.mark.parametrize("refusal, path, body, requests", [
++    ("foreign thread", BATCH, [{"message": CALM_TEXT, "thread_id": THEIRS}] * 10, 6),
++    ("no consent", CHAT, {"message": CALM_TEXT}, 60)], ids=["batches", "no consent"])
++def test_the_refused_requests_of_one_user_push_out_no_row(store, virtual_time, refusal, path, body, requests):
++    """The rate limiter lets them through, and counts a batch, which has up to ten rows, as one request."""
++    async def work():
++        store.seconds = 0.2
++        mine = await _app(user=_user(cns=NO_CONSENT) if refusal == "no consent" else None)
++        theirs = await _app(user=_as(OTHER))
++        await asyncio.gather(*(_post(mine, path, body) for _ in range(requests)))
++        await _post(theirs, CHAT, {"message": CRISIS_TEXT, "thread_id": THEIRS})
++        await asyncio.sleep(0.5)
++        soon = _actors(store.written).count(OTHER)
++        await store.rows()
++        return soon
 +    with capture_logs() as logs:
 +        assert virtual_time(work)[0] == 1
-+    assert [entry["code"] for entry in _lost(logs)] == ["CONSENT_REQUIRED"] * 4
++    assert _actors(store.written).count(USER) == 60 and _lost(logs) == []
++
++
++def test_the_refused_messages_of_many_users_push_out_no_row(store, virtual_time):
++    async def work():
++        store.seconds = 0.2
++        app = await _app()
++        for number in range(100):
++            user = _as(f"9b4e1f5a-0000-4000-8000-{number:012d}")
++            app.dependency_overrides[get_current_user] = lambda user=user: user
++            assert (await _post(app, CHAT, _invalid(CRISIS_TEXT))).json()["crisis"]
++        app.dependency_overrides[get_current_user] = lambda: _as(OTHER)
++        await _post(app, CHAT, {"message": CRISIS_TEXT, "thread_id": THEIRS})
++        await asyncio.sleep(0.5)
++        soon = _actors(store.written).count(OTHER)
++        await store.rows()
++        return soon
++    with capture_logs() as logs:
++        assert virtual_time(work)[0] == 1
++    assert len(store.written) == 101 and _lost(logs) == []
++
++
++def test_a_refusal_without_consent_over_rest_keeps_its_row_too(store, virtual_time):
++    async def work():
++        store.hung = True
++        app = await _app(user=_user(cns=NO_CONSENT))
++        for _ in range(2):
++            answer = await _post(app, CHAT, {"message": CRISIS_TEXT})
++            assert answer.status_code == 403 and answer.json()["crisis"]
++        await store.rows()
++        return [json.loads(record["details"])["reason_code"] for record in store.records]
++    assert virtual_time(work)[0] == ["CONSENT_REQUIRED"] * 2
++
++
++def test_a_full_queue_takes_a_row_from_the_user_who_has_the_most(store, virtual_time, monkeypatch):
++    """The newest one. The loss is counted like that of any other row."""
++    monkeypatch.setattr(api, "_refused_rows", api._RefusedRows(4))
++    failures = _failures()
++
++    async def work():
++        store.seconds = 0.05
++        mine, theirs = await _app(), await _app(user=_as(OTHER))
++        lost = []
++        sender = iter(range(9))
++
++        async def as_sent(*args, **kwargs):
++            structlog.contextvars.bind_contextvars(request_id=f"request-{next(sender)}")
++            return CRISIS
++        monkeypatch.setattr(api, "_crisis_of_refused", as_sent)
++        for app, path in ((mine, CHAT),) * 5 + ((mine, BATCH), (theirs, CHAT), (theirs, CHAT), (theirs, BATCH)):
++            body = _invalid(CRISIS_TEXT)
++            assert (await _post(app, path, body if path == CHAT else [body])).json()["crisis"]
++            await asyncio.sleep(0)
++            lost.append(_failures() - failures)
++        rows = await store.rows()
++        return lost, [(row.actor_id, row.action) for row in rows]
++    with capture_logs(processors=[structlog.contextvars.merge_contextvars]) as logs:
++        (lost, rows), _ = virtual_time(work)
++    # One is written and four wait; then the batch of USER has no place, OTHER gets two, and has as many as USER.
++    assert lost == [0] * 5 + [1, 2, 3, 4]
++    assert rows == [(USER, f"POST {CHAT}"), (USER, f"POST {CHAT}"), (OTHER, f"POST {CHAT}"), (USER, f"POST {CHAT}"),
++                    (OTHER, f"POST {CHAT}")]
++    assert _lost(logs) == ["QueueFull"] * 4 and USER not in repr(logs)
++    # Each loss has the id of the request whose row is lost, and not of the one that took its place.
++    assert [entry["request_id"] for entry in logs if entry["event"] == "audit_write_failed"] == [
++        "request-5", "request-4", "request-3", "request-8"]
++    assert api.MAX_WAITING_REFUSED_ROWS >= 1000
++
++
++def test_users_with_one_row_each_do_not_push_each_other_out(store, virtual_time, monkeypatch):
++    monkeypatch.setattr(api, "_refused_rows", api._RefusedRows(2))
++
++    async def work():
++        store.seconds = 0.05
++        app = await _app()
++        for number in range(4):
++            app.dependency_overrides[get_current_user] = lambda number=number: _as(f"9b4e1f5a-0000-4000-8000-{number:012d}")
++            await _post(app, CHAT, _invalid(CRISIS_TEXT))
++        return [int(row.actor_id[-1]) for row in await store.rows()]
++    assert virtual_time(work)[0] == [0, 1, 2]
++
++
++@pytest.mark.parametrize("refusal", ["no consent", "thread of the socket"])
++@pytest.mark.parametrize("full", [False, True], ids=["place", "no place"])
++def test_a_message_has_its_own_row_when_that_of_the_refusal_is_lost(store, virtual_time, jwt, monkeypatch, refusal, full):
++    """Two sockets are refused while the row of an earlier one is written. The second one's client then writes."""
++    monkeypatch.setattr(api, "_refused_rows", api._RefusedRows(1 if full else 9))
++    if refusal == "no consent":
++        jwt.return_value = token_ok(USER, cns=NO_CONSENT)
++    session = SESSION if refusal == "no consent" else "s" * 300
++
++    async def work():
++        store.seconds = 0.2
++        app = await _app()
++        wires = []
++        for _ in range(3):
++            wires.append(Wire(app, session))
++            await wires[-1].hear(1)  # the error of the refusal, or ``connected``
++            await asyncio.sleep(0.01)
++        await asyncio.sleep(0.7)
++        before = len(store.written)
++        wires[-1].say(chat(CRISIS_TEXT))
++        assert kinds(await wires[-1].ended()) == ["safety.alert"] and wires[-1].code == 4403
++        for wire in wires:
++            await wire.ended()
++        return before, len(await store.rows())
++    with capture_logs() as logs:
++        assert virtual_time(work)[0] == ((2, 3) if full else (3, 3))
++    assert _lost(logs) == ["QueueFull"] * full
 +
 +
 +async def _everything_refused():
@@ -12024,10 +12237,16 @@ index 0000000..6ea1a92
 +
 +@pytest.mark.parametrize("trouble", ["hung", "fails"])
 +def test_a_store_that_hangs_or_fails_changes_no_answer_and_no_time(store, virtual_time, trouble):
-+    before, seconds = virtual_time(_everything)
++    async def timed():
++        clock = asyncio.get_running_loop().time
++        started = clock()
++        answers, seconds = await _everything(), clock() - started
++        await store.rows()
++        return answers, seconds
++    (before, seconds), _ = virtual_time(timed)
 +    rows = len(store.records)
 +    setattr(store, trouble, True)
-+    after, slower = virtual_time(_everything)
++    (after, slower), _ = virtual_time(timed)
 +    assert before == ([200, 404, 200, 200, 404, *["safety.alert", "chat.response"] * 2,
 +                       "connected", *["safety.alert", "chat.response"] * 2, "safety.alert"], 4403)
 +    assert after == before and abs(slower - seconds) < 0.05
@@ -12048,6 +12267,27 @@ index 0000000..6ea1a92
 +    (_, left), seconds = virtual_time(work)
 +    # The writer has given up by then, and has reported the row as lost.
 +    assert left == 0 and 4 < seconds < 5
++
++
++def test_a_stop_writes_the_rows_that_wait_and_reports_those_that_it_cannot(store, virtual_time):
++    async def work(seconds):
++        store.seconds = seconds
++        app = await _app()
++        for _ in range(9):
++            await _post(app, CHAT, _invalid(CRISIS_TEXT))
++        await api.finish_audit_rows()
++        return len(store.written)
++    with capture_logs() as logs:
++        assert virtual_time(lambda: work(0.1))[0] == 9 and _lost(logs) == []
++    store.written.clear()
++    store._slots = asyncio.Semaphore(2)
++    with capture_logs() as logs:
++        written, seconds = virtual_time(lambda: work(1.0))
++    assert written == 4 and seconds < 5 and len(_lost(logs)) == 5
++    # Nothing is left for the next one.
++    store._slots = asyncio.Semaphore(2)
++    store.written.clear()
++    assert virtual_time(lambda: work(0.1))[0] == 9
 +
 +
 +def test_the_service_waits_for_its_rows_after_everything_that_can_add_one(monkeypatch):

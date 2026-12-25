@@ -1,20 +1,20 @@
-# Self-contained patches, saved 2026-12-25 18:31 UTC
+# Self-contained patches, saved 2026-12-25 19:32 UTC
 
 Restore: `git worktree add --detach <dir> <base>`, then `git apply --index --binary <patch>` in it. No other patch is needed.
 
 | Worktree | Base (on the pushed branch) | Lines |
 |---|---|---|
-| w4b | 9e4ad618b | 33457 |
-| ws12f4 | 9e4ad618b | 14624 |
-| ws0710 | 9e4ad618b | 26706 |
-| ws1215 | 9e4ad618b | 27018 |
-| ws1615 | 9e4ad618b | 26176 |
-| ws0314 | 9e4ad618b | 19560 |
-| ws0313 | 9e4ad618b | 25180 |
-| ws1316 | 9e4ad618b | 24958 |
-| ws13f5 | 9e4ad618b | 27712 |
-| ws11f4 | 9e4ad618b | 27324 |
-| w3aud | 9e4ad618b | 4496 |
-| ws0412 | 9e4ad618b | 25640 |
-| ws0310 | 9e4ad618b | 26882 |
-| ws0709 | 9e4ad618b | 26560 |
+| w4b | e246a90a3 | 34020 |
+| ws12f4 | e246a90a3 | 14624 |
+| ws0710 | e246a90a3 | 26706 |
+| ws1215 | e246a90a3 | 27018 |
+| ws1615 | e246a90a3 | 26176 |
+| ws0314 | e246a90a3 | 19560 |
+| ws0313 | e246a90a3 | 25180 |
+| ws1316 | e246a90a3 | 24958 |
+| ws13f5 | e246a90a3 | 27712 |
+| ws11f4 | e246a90a3 | 27564 |
+| w3aud | e246a90a3 | 4510 |
+| ws0412 | e246a90a3 | 25640 |
+| ws0310 | e246a90a3 | 27133 |
+| ws0709 | e246a90a3 | 26560 |

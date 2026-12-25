@@ -1,0 +1,480 @@
+diff --git a/docs/mvp/exec-state/reports/WS-07.9-report.md b/docs/mvp/exec-state/reports/WS-07.9-report.md
+new file mode 100644
+index 0000000..b23fa9b
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-07.9-report.md
+@@ -0,0 +1,97 @@
++# WS-07.9 report: no service-token route without a permission check (MVP-314)
++
++Status: DONE. Base tree `feb5b0c2cdbadd8617ba2968f66087bd35743e82`, head tree: see the controller result (taken after this file).
++
++## Files
++- new `tests/security/test_mvp_314_service_routes_guarded.py`
++- new `services/therapy_service/tests/test_mvp_314_status_guard.py`
++- `services/therapy_service/src/api.py`: `GET /status` takes `require_service_permission(READ_THERAPY)` (W4-W5-readiness ruling 1; 15.11 closed without it)
++
++## RED (scratch trees made with git archive)
++- Therapy test on the base tree: `8 failed, 1 passed` (every non-orchestrator service got 200).
++- Acceptance test on `1a720d3` services with today's `src/solace_security` (the test needs its markers): `10 failed, 19 passed`.
++  Unguarded: analytics, diagnosis, memory, personality, safety, therapy. The old user-service has no shared authentication,
++  and the three staff apps have no marked staff route, so the sanity assertions are red there too.
++- The MFA and `from_payload` scans are also proved by their own self-tests (a bare and a half-covered staff route; an aliased import).
++
++## GREEN and regression
++- The two new files: 38 passed. No unguarded route on the current tree, no staff route without MFA, no `from_payload`.
++- tests/security 94 passed; services/therapy_service/tests 2253 passed, 1 xfailed; tests/contracts + conformance + lint gate + import roots 176 passed.
++- ruff: `api.py` has the same 23 findings as before; the new test has one S603 (fixed command, no outside input).
++
++## Proposed rulings
++- Ruling: therapy `GET /status` asks `service:read:therapy` in this task - 15.11 landed without it - if wrong, a caller other than the orchestrator gets 403 (none found).
++- Ruling: the probe is the test file run as a script, with `_probe_env()` of the conformance test and an empty cwd, not the brief's `-c` string - it reads no `.env` and works on Linux - if wrong, only the test harness changes.
++- Ruling: the MFA check is one-way (staff roles of `require_roles` must be in `require_mfa_for_roles`) - notification `GET /channels` checks its role in the handler (handoff 1457) - if wrong, removing MFA from an in-handler check is not caught here.
++
++## Hand-offs
++- Met and can be ticked: 410, 414, 1164, 1441, 1457.
++
++## Not verified
++- In-handler role checks (`has_role_with_mfa`, `can_access_subject`, notification `GET /channels`) carry no marker.
++- (Closed in fix round 1 for a route with no authentication dependency.) `find_unguarded_service_routes` sees only `get_current_service`.
++- No real infrastructure, no lifespan: routes are read from the imported app.
++
++## Fix round 1
++
++Only the acceptance test changed: no production code and no other test file.
++
++**R0-MINOR-1, closed.** The probe also returns `open`: every route of the real app (plain Starlette routes, WebSockets, mounts and
++hosts included) with no authentication dependency. It must equal `RUNTIME_ROUTES + PUBLIC_ROUTES[service]`, two written-out lists.
++- `PUBLIC_ROUTES` is the list of the finding, each entry with its reason. The docs paths are listed, not skipped, so that nothing
++  hides behind them. It is a list comparison: a second open route under a known label is red too.
++- user-service authenticates with its own `api_deps.get_current_user` and `mfa._enrolling`. `OWN_AUTH` names both; without it,
++  its logged-in routes would sit in the public list and could lose their guard unseen.
++- `get_current_user_optional` counts as open.
++
++**R0-MINOR-2, handed off, with the optional check added.** `service_auth.py` is not declared here, so the grants are unchanged. `HOLDERS` writes out
++who holds each of the 10 permissions that the nine apps ask for; a wider or a removed grant has to be made there too.
++
++RED:
++- New tests with the old scan: `11 failed, 29 passed` (it returns no `open` and no `permissions`).
++- Mutations on a copy, old file against new file, `-k <service>`:
++
++| Mutation | Old | New |
++|---|---|---|
++| safety: `POST` route without a Depends | 3 passed | 1 failed |
++| orchestrator: `get_current_service` only in the handler | 3 passed | 1 failed |
++| memory: `app.add_route`, check in the handler | 3 passed | 1 failed |
++| therapy: `/status` without its dependency | 3 passed | 1 failed |
++| therapy: a mounted ASGI application | 3 passed | 1 failed |
++| user: `PUT /users/me` without its own dependency | 3 passed | 1 failed |
++| matrix: diagnosis gets `service:escalate` | no such test | 1 failed |
++
++GREEN: the acceptance file 40 passed. Regression: tests/security 105 passed; tests/contracts, conformance, lint gate and import
++roots 176 passed; services/therapy_service/tests 2253 passed, 1 xfailed. ruff: the same one S603 as before.
++
++Hand-off (owner of `src/solace_security/service_auth.py`): remove the unused grants READ_PERSONALITY and READ_DIAGNOSIS from
++`ServiceIdentity.THERAPY`. READ_PERSONALITY matters: personality `/style` and `/adapt` answer a plain service token for any user.
++READ_MEMORY of diagnosis and personality looks unused too (no outbound call in their source; it opens only memory `/status`).
++Then take the names out of `HOLDERS`. `tests/integration/test_service_integration.py` asserts these reads only for the orchestrator, so it stays green.
++
++Not verified:
++- What a public handler checks itself (WebSocket token, acknowledgement link, one-time tokens): the services' own tests do that.
++- A service route changed to `get_current_user` is authenticated and stays green here; for therapy `/status` the therapy test catches it.
++
++## Fix round 2
++
++Only the acceptance test changed: no production code and no other test file.
++
++**R1-MINOR-1, closed.** `inspect_app` makes every list route by route from the one walk of `_routes`, so all checks see the same routes.
++- `unguarded` comes from that walk (Host routes included). The shared `find_unguarded_service_routes` stays as a second assertion (`helper`).
++- `staff` and `no_mfa` are judged for each route. The dict by label is gone, so two handlers on one path do not hide each other.
++- Both self-tests have a Host case and two handlers on one path, in both orders. The first one now also checks `unguarded`.
++
++RED: the new self-test cases with the old scan: `2 failed, 1 passed` (`GET internal.test/token` and `GET /first` are missing).
++Mutations on a copy, old scan against new scan, `-k <service>`:
++
++| Mutation | Old | New |
++|---|---|---|
++| orchestrator: `app.host()` with a sub-application, `POST /x8` with `get_current_service` only | 4 passed | 1 failed |
++| analytics: staff `GET /x9` without MFA, then a second `GET /x9` with `get_current_user` | 4 passed | 1 failed |
++
++GREEN: the acceptance file 40 passed. Regression: tests/security 105 passed; tests/contracts, conformance, lint gate and import
++roots 176 passed; services/therapy_service/tests 2253 passed, 1 xfailed. ruff: the same one S603 as before.
++
++Hand-off (owner of `src/solace_security/middleware.py`): `find_unguarded_service_routes` walks only `Mount`, so the services' own
++tests that call it do not see Host routes. No service uses Host today, and this acceptance test covers it.
+diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
+index bfec148..6536ed7 100644
+--- a/services/therapy_service/src/api.py
++++ b/services/therapy_service/src/api.py
+@@ -36,11 +36,11 @@ from solace_security.middleware import (
+     AuthenticatedService,
+     get_current_user,
+     get_current_user_optional,
+-    get_current_service,
+     require_roles,
+     require_permissions,
++    require_service_permission,
+ )
+-from solace_security.service_auth import forwarded_auth_headers
++from solace_security.service_auth import ServicePermission, forwarded_auth_headers
+ 
+ 
+ logger = structlog.get_logger(__name__)
+@@ -725,7 +725,7 @@ async def erase_user_data(
+ @router.get("/status", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
+ async def get_service_status(
+     orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
+-    _service: AuthenticatedService = Depends(get_current_service),
++    _service: AuthenticatedService = Depends(require_service_permission(ServicePermission.READ_THERAPY.value)),
+ ) -> dict[str, Any]:
+     """
+     Get therapy service status and statistics.
+diff --git a/services/therapy_service/tests/test_mvp_314_status_guard.py b/services/therapy_service/tests/test_mvp_314_status_guard.py
+new file mode 100644
+index 0000000..af3afe8
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_314_status_guard.py
+@@ -0,0 +1,36 @@
++"""MVP-314: therapy GET /status asks a service for ``service:read:therapy``, not only for a service token."""
++from __future__ import annotations
++
++import httpx
++import pytest
++from fastapi import FastAPI
++
++from services.therapy_service.src import api as therapy_api
++from solace_security.middleware import AuthenticatedService, get_current_service
++from solace_security.service_auth import ServiceIdentity, resolve_service_permissions
++
++
++class _Status:
++    async def get_status(self) -> dict:
++        return {"status": "operational"}
++
++
++async def _get_status(service: ServiceIdentity) -> httpx.Response:
++    app = FastAPI()
++    app.include_router(therapy_api.router)
++    app.dependency_overrides[therapy_api.get_therapy_orchestrator] = _Status
++    app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
++        service_name=service.value, permissions=resolve_service_permissions(service.value))
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
++        return await client.get("/status")
++
++
++async def test_mvp_314_the_orchestrator_reads_the_status() -> None:
++    response = await _get_status(ServiceIdentity.ORCHESTRATOR)
++    assert (response.status_code, response.json()) == (200, {"status": "operational"})
++
++
++@pytest.mark.parametrize("service", [s for s in ServiceIdentity if s is not ServiceIdentity.ORCHESTRATOR],
++                         ids=lambda s: s.value)
++async def test_mvp_314_a_service_without_the_grant_is_refused(service) -> None:
++    assert (await _get_status(service)).status_code == 403
+diff --git a/tests/security/test_mvp_314_service_routes_guarded.py b/tests/security/test_mvp_314_service_routes_guarded.py
+new file mode 100644
+index 0000000..4584db2
+--- /dev/null
++++ b/tests/security/test_mvp_314_service_routes_guarded.py
+@@ -0,0 +1,302 @@
++"""MVP-314 acceptance: every route that accepts a service token enforces a receiver-side permission.
++
++Also (Ruling WS-07.11 2): a route that asks for a staff role also asks staff for a second factor, and
++(Ruling WS-07.4) no service of the nine reads permissions from a token with ``AuthenticatedService.from_payload``.
++A route with no authentication dependency (none at all, a check only inside the handler, a plain Starlette
++route) must be in ``RUNTIME_ROUTES`` or ``PUBLIC_ROUTES``. The role checks made inside a handler
++(``has_role_with_mfa``, ``can_access_subject``) carry no marker and are outside this file.
++
++Each app is imported in a fresh interpreter: this file, run as a script, is that probe.
++"""
++from __future__ import annotations
++
++import ast
++import importlib
++import json
++import os
++import subprocess
++import sys
++import tempfile
++from functools import cache
++
++import pytest
++from fastapi import Depends, FastAPI
++from fastapi.routing import APIRoute, APIWebSocketRoute
++from starlette.responses import PlainTextResponse
++from starlette.routing import Host, Mount, WebSocketRoute
++
++from solace_security.middleware import (
++    find_unguarded_service_routes,
++    get_current_service,
++    get_current_user,
++    get_current_user_optional,
++    require_mfa_for_roles,
++    require_roles,
++    require_service_permission,
++)
++from solace_security.service_auth import SERVICE_PERMISSIONS
++from tests.bootstrap.test_service_conformance import REPO, SERVICES, _probe_env
++
++STAFF_ROLES = frozenset({"clinician", "admin", "superadmin"})
++# The apps that have staff routes today: the MFA check must see them, or it checks nothing.
++STAFF_APPS = {"analytics-service", "notification-service", "user-service"}
++# What the runtime serves without a token: probes, metrics and the API docs, which strict switches off.
++RUNTIME_ROUTES = ["GET /live", "GET /ready", "GET /health", "GET /metrics", "GET,HEAD /openapi.json",
++                  "GET,HEAD /docs", "GET,HEAD /docs/oauth2-redirect", "GET,HEAD /redoc"]
++# Every other route that no dependency authenticates. Written out, so that a new one is added on purpose:
++# an entry needs a reason why a caller without a token may reach the handler.
++PUBLIC_ROUTES = {
++    "analytics-service": [],
++    "diagnosis-service": ["GET /"],  # service name and version
++    "memory-service": [],
++    "notification-service": [
++        "GET /api/v1/notifications/health",
++        # The one-time token in the link of the crisis page is the credential.
++        "GET /api/v1/notifications/crisis-alerts/ack/{token}",
++        "POST /api/v1/notifications/crisis-alerts/ack/{token}",
++    ],
++    "orchestrator-service": [
++        "GET /api/v1/orchestrator/agents",  # static list
++        "WEBSOCKET /api/v1/orchestrator/ws/{session_id}",  # the handler checks the token (subprotocol or query)
++    ],
++    "personality-service": ["GET /api/v1/personality/traits", "GET /api/v1/personality/styles"],  # static lists
++    "safety-service": [],
++    "therapy-service": ["GET /", "GET /api/v1/therapy/techniques"],  # name and version, static list
++    "user-service": [
++        "GET /.well-known/jwks.json",  # public keys
++        # Before a login there is no access token: a password, a one-time token or a code is the credential.
++        "POST /api/v1/auth/register",
++        "POST /api/v1/auth/login",
++        "POST /api/v1/auth/refresh",
++        "POST /api/v1/auth/revoke-token",  # the token to revoke is the credential
++        "POST /api/v1/auth/verify-email",
++        "POST /api/v1/auth/resend-verification",
++        "POST /api/v1/auth/mfa/verify",
++        "POST /api/v1/auth/password/forgot",
++        "POST /api/v1/auth/password/reset",
++        "GET /api/v1/auth/oauth/google/start",
++        "GET /api/v1/auth/oauth/google/callback",
++        "POST /api/v1/auth/oauth/google/exchange",
++        "POST /api/v1/auth/oauth/google/link",
++        "POST /api/v1/users/account-setup",
++    ],
++}
++# The authentication dependencies that a service has of its own, next to the two shared ones.
++OWN_AUTH = {"user-service": ("src.api_deps:get_current_user", "src.mfa:_enrolling")}
++# Who holds each permission that a route of the nine apps asks for. Written out for the same reason. therapy-service
++# calls neither personality nor diagnosis, and diagnosis and personality do not call memory: the owner of the matrix
++# decides on those four grants (hand-off of WS-07.9). Take the name out here when a grant goes.
++HOLDERS = {
++    "service:escalate": {"safety-service"},
++    "service:read:diagnosis": {"orchestrator-service", "therapy-service"},
++    "service:read:memory": {"diagnosis-service", "orchestrator-service", "personality-service", "therapy-service"},
++    "service:read:oncall": {"notification-service"},
++    "service:read:personality": {"orchestrator-service", "therapy-service"},
++    "service:read:safety": {"orchestrator-service"},
++    "service:read:therapy": {"orchestrator-service"},
++    "service:write:analytics": set(),  # events reach analytics over Kafka
++    "service:write:notification": {"user-service"},
++    "service:write:personality": {"orchestrator-service"},
++}
++_MARK = "REPORT="
++
++
++def _calls(dependant):
++    for sub in dependant.dependencies:
++        yield sub.call
++        yield from _calls(sub)
++
++
++def _routes(routes, prefix=""):
++    """``("<METHODS> <path>", dependency calls)`` of every route, those of mounted applications included.
++
++    A route of another kind (a plain Starlette route, a mounted application without routes) has no calls.
++    """
++    for route in routes:
++        path = prefix + getattr(route, "path", getattr(route, "host", ""))
++        if isinstance(route, Mount | Host) and route.routes:
++            yield from _routes(route.routes, path)
++        elif isinstance(route, APIRoute | APIWebSocketRoute):
++            methods = ",".join(sorted(getattr(route, "methods", None) or ())) or "WEBSOCKET"
++            yield f"{methods} {path}", list(_calls(route.dependant))
++        else:
++            methods = ",".join(sorted(getattr(route, "methods", None) or ())) or type(route).__name__.upper()
++            yield f"{methods} {path}", []
++
++
++def _marked(calls, marker: str) -> set[str]:
++    return {str(getattr(role, "value", role)) for call in calls for role in getattr(call, marker, ())}
++
++
++def inspect_app(app: FastAPI, own_auth=()) -> dict:
++    """What the tests below check. Every list is made route by route from the same walk, never from a dict by label."""
++    routes = list(_routes(app.routes))
++    authentication = [get_current_user, get_current_service, *own_auth]
++    staff = [(label, _marked(calls, "__solace_roles__") & STAFF_ROLES, calls) for label, calls in routes]
++    return {
++        "unguarded": sorted(label for label, calls in routes if get_current_service in calls
++                            and not _marked(calls, "__solace_service_permissions__")),
++        # The helper that the services' own tests use. It does not walk Host routes.
++        "helper": find_unguarded_service_routes(app),
++        # Without the shared dependencies (a stub, a scan that sees no route) the two lists are empty for nothing.
++        "authenticated": sum(any(call in (get_current_user, get_current_service) for call in calls)
++                             for _label, calls in routes),
++        "staff": sorted(label for label, roles, _ in staff if roles),
++        "no_mfa": sorted(label for label, roles, calls in staff
++                         if not roles <= _marked(calls, "__solace_mfa_roles__")),
++        # A list and not a set: a second open route under a known label counts too.
++        "open": sorted(label for label, calls in routes if not any(call in authentication for call in calls)),
++        "permissions": sorted(set().union(*(_marked(calls, "__solace_service_permissions__")
++                                            for _label, calls in routes))),
++    }
++
++
++@cache
++def _report(service: str) -> dict:
++    svc = SERVICES[service]
++    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "HOME") if k in os.environ}
++    env.update(_probe_env(), PYTHONPATH=os.pathsep.join(str(p) for p in svc.paths), ENVIRONMENT="test",
++               TELEMETRY_ENABLED="false")
++    # The working directory has no .env file, so that no settings class reads one.
++    with tempfile.TemporaryDirectory() as empty:
++        out = subprocess.run([sys.executable, __file__, svc.module, *OWN_AUTH.get(service, ())], cwd=empty, env=env,
++                             capture_output=True, text=True, timeout=240)
++    assert out.returncode == 0, out.stderr[-3000:]
++    return json.loads([line for line in out.stdout.splitlines() if line.startswith(_MARK)][-1][len(_MARK):])
++
++
++@pytest.mark.parametrize("service", sorted(SERVICES))
++def test_every_service_token_route_enforces_a_permission(service):
++    report = _report(service)
++    assert report["authenticated"], f"{service}: the scan sees no route with authentication"
++    assert report["unguarded"] == report["helper"] == [], f"{service} has service-token routes without a permission"
++
++
++@pytest.mark.parametrize("service", sorted(SERVICES))
++def test_a_route_without_authentication_is_a_known_public_one(service):
++    assert _report(service)["open"] == sorted(RUNTIME_ROUTES + PUBLIC_ROUTES[service]), (
++        f"{service}: a route lost its authentication dependency, or the list of public routes is out of date")
++
++
++def test_each_permission_that_a_route_asks_for_has_only_its_known_holders():
++    asked = set().union(*(_report(service)["permissions"] for service in SERVICES))
++    granted = {permission: {identity.value for identity, grants in SERVICE_PERMISSIONS.items()
++                            if permission in {grant.value for grant in grants}} for permission in asked}
++    assert granted == HOLDERS
++
++
++def test_the_scan_reports_every_route_without_an_authentication_dependency():
++    app = FastAPI(openapi_url=None)
++
++    async def handler():
++        return None
++
++    async def own_auth():
++        return None
++
++    async def in_the_handler(request):
++        await get_current_service(request, None)
++
++    async def asgi(scope, receive, send):
++        await PlainTextResponse("")(scope, receive, send)
++
++    app.add_api_route("/none", handler, methods=["POST"])
++    app.add_api_route("/optional", handler, dependencies=[Depends(get_current_user_optional)])
++    app.add_api_route("/own", handler, dependencies=[Depends(own_auth)])
++    app.add_api_route("/user", handler, dependencies=[Depends(get_current_user)])
++    app.add_api_route("/role", handler, dependencies=[Depends(require_roles("admin"))])
++    app.add_api_route("/service", handler, dependencies=[Depends(require_service_permission("service:x"))])
++    app.add_api_route("/twice", handler)
++    app.add_api_route("/twice", handler)
++    app.add_api_websocket_route("/socket", handler)
++    app.add_route("/plain", in_the_handler, methods=["POST"])
++    app.router.routes.append(WebSocketRoute("/plain-socket", in_the_handler))
++    app.mount("/asgi", asgi)
++    sub = FastAPI(openapi_url=None)
++    sub.add_api_route("/none", handler)
++    app.mount("/sub", sub)
++    app.host("internal.test", sub)
++    # Two handlers on one path: the router serves the first, whichever of them has the guard.
++    guarded, bare = Depends(require_service_permission("service:x")), Depends(get_current_service)
++    for path, dependency in (("/first", bare), ("/first", guarded), ("/last", guarded), ("/last", bare)):
++        app.add_api_route(path, handler, dependencies=[dependency])
++    sub.add_api_route("/token", handler, dependencies=[bare])
++
++    expected = ["GET /optional", "GET /sub/none", "GET /twice", "GET /twice", "GET internal.test/none",
++                "MOUNT /asgi", "POST /none", "POST /plain", "WEBSOCKET /socket", "WEBSOCKETROUTE /plain-socket"]
++    assert inspect_app(app, [own_auth])["open"] == expected
++    assert inspect_app(app)["open"] == sorted([*expected, "GET /own"])
++    assert inspect_app(app)["permissions"] == ["service:x"]
++    assert inspect_app(app)["unguarded"] == ["GET /first", "GET /last", "GET /sub/token", "GET internal.test/token"]
++
++
++@pytest.mark.parametrize("service", sorted(SERVICES))
++def test_every_staff_route_asks_for_a_second_factor(service):
++    report = _report(service)
++    assert report["staff"] or service not in STAFF_APPS, f"{service}: the scan sees no staff route"
++    assert report["no_mfa"] == [], f"{service} has staff routes without require_mfa_for_roles for every staff role"
++
++
++def test_the_scan_reports_a_staff_route_without_a_second_factor():
++    app = FastAPI()
++
++    @app.get("/bare", dependencies=[Depends(require_roles("admin"))])
++    def bare():
++        return None
++
++    @app.get("/half", dependencies=[Depends(require_roles("admin", "clinician")),
++                                    Depends(require_mfa_for_roles("admin"))])
++    def half():
++        return None
++
++    @app.get("/covered", dependencies=[Depends(require_roles("admin")), Depends(require_mfa_for_roles("admin"))])
++    def covered():
++        return None
++
++    sub = FastAPI()
++    sub.add_api_route("/bare", bare, dependencies=[Depends(require_roles("clinician"))])
++    app.mount("/sub", sub)
++    app.host("internal.test", sub)
++    # Two handlers on one path: each one is checked, and neither hides the other.
++    staff, user = Depends(require_roles("admin")), Depends(get_current_user)
++    for path, dependency in (("/first", staff), ("/first", user), ("/last", user), ("/last", staff)):
++        app.add_api_route(path, bare, dependencies=[dependency])
++
++    no_mfa = ["GET /bare", "GET /first", "GET /half", "GET /last", "GET /sub/bare", "GET internal.test/bare"]
++    assert inspect_app(app)["no_mfa"] == no_mfa
++    assert inspect_app(app)["staff"] == sorted([*no_mfa, "GET /covered"])
++
++
++def _from_payload_uses(source: str) -> list[int]:
++    """Line numbers that read ``from_payload`` of the service principal, under any imported name."""
++    tree = ast.parse(source)
++    names = {"AuthenticatedService", "CurrentService"}
++    names |= {alias.asname for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
++              for alias in node.names if alias.name in names and alias.asname}
++    return [node.lineno for node in ast.walk(tree)
++            if isinstance(node, ast.Attribute) and node.attr == "from_payload"
++            and getattr(node.value, "attr", getattr(node.value, "id", None)) in names]
++
++
++@pytest.mark.parametrize("service", sorted(SERVICES))
++def test_no_service_takes_permissions_from_the_token(service):
++    source_dir = (REPO / SERVICES[service].main_py).parent
++    files = sorted(source_dir.rglob("*.py"))
++    assert files
++    uses = [f"{path.relative_to(REPO)}:{line}" for path in files
++            for line in _from_payload_uses(path.read_text(encoding="utf-8"))]
++    assert uses == [], "AuthenticatedService.from_payload trusts the permissions claim; use get_current_service"
++
++
++def test_the_source_scan_reports_from_payload():
++    source = ("from solace_security.middleware import AuthenticatedService as Principal\n"
++              "Principal.from_payload(p)\nmiddleware.CurrentService.from_payload(p)\n"
++              "AuthenticatedUser.from_payload(p)\n")
++    assert _from_payload_uses(source) == [2, 3]
++
++
++if __name__ == "__main__":
++    sys.path.pop(0)  # this directory: the app is found on PYTHONPATH alone
++    checked = importlib.import_module(sys.argv[1]).app
++    own = [getattr(importlib.import_module(name.partition(":")[0]), name.partition(":")[2]) for name in sys.argv[2:]]
++    print(_MARK + json.dumps(inspect_app(checked, own)))

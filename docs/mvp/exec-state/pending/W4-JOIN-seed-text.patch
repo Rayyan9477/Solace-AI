@@ -1,0 +1,34 @@
+diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
+index 29fa173..f789ba8 100644
+--- a/src/solace_testing/e2e.py
++++ b/src/solace_testing/e2e.py
+@@ -1497,7 +1497,9 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
+ 
+ APP_ROLE = "solace_app"
+ AUDIT_VERIFY = ("python", "-m", "solace_security.audit_runtime", "verify")
+-SEED_TEXT = "I slept badly this week and I kept thinking about the work that waits for me on Monday"
++# At least 20 words, or the personality service finds no trait in it and stores no profile.
++SEED_TEXT = ("I slept badly this week and I kept thinking about the work that waits for me on Monday, "
++             "so today I feel tired and my friends notice it")
+ SEED_CALL_TIMEOUT_S = 60.0      # a loaded machine; the services have their own, shorter limits
+ SEED_EPISODE_TIMEOUT_S = 90.0
+ 
+diff --git a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
+index c26e00a..d439303 100644
+--- a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
++++ b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
+@@ -698,3 +698,14 @@ def test_the_seven_services_are_those_of_the_user_service():
+     [expected] = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign)
+                   and node.targets[0].id == "EXPECTED_ERASURE_SERVICES"]
+     assert set(ast.literal_eval(expected)) == suite.ERASING_SERVICES
++
++
++async def test_the_seed_text_is_long_enough_for_a_personality_profile():
++    """The service stores nothing for a text that shows no trait (WS-18.15), and then the erasure of a profile is not
++    proven. A live run finds that only after minutes."""
++    from services.personality_service.src.domain.trait_detector import TraitDetector
++    from solace_testing.e2e import SEED_TEXT
++
++    detector = TraitDetector()
++    await detector.initialize()
++    assert (await detector.assess(SEED_TEXT)).contributing_sources

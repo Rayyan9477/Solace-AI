@@ -13,7 +13,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 31 | 3 | 24 | 0 | 276 | 0 | 0 | 334 |
+| Tasks | 31 | 2 | 25 | 0 | 276 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
@@ -421,7 +421,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-04.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-0414-log-shipping-to-loki-with-retention) | Log shipping to Loki with retention | medium | security-critical | Opus | yes | WS-04.13 | MVP-114 | `todo` |  |
 | [WS-05.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0518-w4-enterprise-acceptance-mfa-password-reset-alert-firing-rs256-only-and-per-service-keys-written-red) | W4 enterprise acceptance: MFA, password reset, alert firing, RS256-only and per-service keys, written red | high | security-critical | Opus | yes | WS-05.17 | MVP-039 | `todo` |  |
 | [WS-07.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-0711-require_mfa_for_roles-and-mfa-in-clinician-subject-scoping) | require_mfa_for_roles and MFA in clinician subject scoping | blocker | security-critical | Opus | no | - | MVP-344 | `review` | built and reviewed clean, tree b7ee0a7; held patch until the W3 barrier (W4; with or after 08.16) |
-| [WS-07.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-079-acceptance-no-service-token-route-in-the-nine-mvp-apps-lacks-a-permission-check) | Acceptance: no service-token route in the nine MVP apps lacks a permission check | low | security-critical | Opus | no | - | MVP-314 | `in-progress` | early lane 2026-12-25 |
+| [WS-07.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-079-acceptance-no-service-token-route-in-the-nine-mvp-apps-lacks-a-permission-check) | Acceptance: no service-token route in the nine MVP apps lacks a permission check | low | security-critical | Opus | no | - | MVP-314 | `review` | built and reviewed clean, tree 7b7b65e; held patch until the W4 barrier (after 07.11, 13.16) |
 | [WS-08.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-0815-slot-013-mfa-factor-and-recovery-code-tables-under-rls-and-the-password-reset-token-table) | Slot 013: MFA factor and recovery-code tables under RLS, and the password-reset token table | blocker | security-critical | Opus | yes | - | MVP-099, MVP-344 | `review` | built and reviewed clean, tree c617cf3; held patch until W4 (with 12.14; after the W3 barrier; recreate every database at head) |
 
 ### W4 Phase B (services): 7 tasks
