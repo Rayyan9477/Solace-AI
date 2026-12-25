@@ -7,18 +7,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from datetime import timedelta
 from uuid import uuid4
 
 import asyncpg
+import jwt
 import pytest
 import pytest_asyncio
 from identity_testkit import (
     PASSWORD,
+    SECRET,
     GoogleIdentity,
     PostgresAccountTokenRepository,
     PostgresErasureRequestRepository,
     PostgresUserPreferencesRepository,
     PostgresUserRepository,
+    api_router,
     bearer,
     build_identity_app,
     claims,
@@ -30,7 +35,8 @@ from identity_testkit import (
     seed_user,
 )
 
-from solace_security import audit_runtime
+from solace_security import audit_runtime, middleware
+from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
 
 pytestmark = [pytest.mark.realinfra, pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 LOGIN = "/api/v1/auth/login"
@@ -169,5 +175,68 @@ async def test_mvp_347_the_life_of_an_account_on_postgres_is_one_verifiable_stor
     assert (by_service["action"], by_route["action"]) == ("delete_user", "DELETE /api/v1/users/me")
     assert {r["details"]["erasure_request_id"] for r in (by_service, by_route)} == {deleted.json()["erasure_request_id"]}
     assert "@" not in repr(found) and "Pat Synthetic" not in repr(found) and "[REDACTED]" not in repr(found)
+    result = await audit_runtime.verify_chain()
+    assert result.ok is True and result.checked >= len(found)
+
+
+async def test_ws13_f5_an_account_from_registration_to_a_deletion_that_first_stops_half_way(pg_migrated, rows, monkeypatch):
+    """A registration, a verified address, a changed profile, a partial and a whole deletion, and the look at its state."""
+
+    class Plane:
+        down = True
+
+        async def publish(self, event, *, conn=None) -> None:
+            if self.down:
+                raise ConnectionError("synthetic")
+
+    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
+    monkeypatch.setattr(middleware, "_get_jwt_manager", lambda: manager)
+    app, state = build_identity_app()
+    app.include_router(api_router, prefix="/api/v1")
+    users, tokens_repo, plane = PostgresUserRepository(), PostgresAccountTokenRepository(), Plane()
+    state.user_repository = users
+    state.user_service = type(state.user_service)(
+        user_repository=users, preferences_repository=PostgresUserPreferencesRepository(),
+        password_service=state.password_service, account_token_repository=tokens_repo,
+        erasure_request_repository=PostgresErasureRequestRepository(), event_plane=plane)
+    email, admin = f"lee-{uuid4().hex[:8]}@example.com", str(uuid4())
+    register, verify, me = "/api/v1/auth/register", "/api/v1/auth/verify-email", "/api/v1/users/me"
+
+    async with client_for(app) as c:
+        for _ in range(2):  # the second one finds the address taken
+            answer = await c.post(register, json={"email": email, "password": PASSWORD, "display_name": "Lee Synthetic"})
+            assert answer.status_code == 202
+        uid = str((await users.get_by_email(email)).user_id)
+        link = await tokens_repo.issue((await users.get_by_email(email)).user_id, "email_verification", timedelta(hours=1))
+        assert [(await c.post(verify, json={"token": link})).status_code for _ in range(2)] == [204, 400]
+        tokens = await login(c, email=email)
+        changed = await c.put(me, json={"bio": "synthetic words"}, headers=bearer(tokens["access_token"]))
+        assert changed.status_code == 200
+        assert (await c.delete(me, headers=await reauth_headers(c, tokens))).status_code == 503
+        plane.down = False
+        deleted = await c.delete(me, headers=await reauth_headers(c, tokens))
+        assert deleted.status_code == 202
+        now = int(time.time())
+        staff = jwt.encode({"sub": admin, "type": "access", "jti": str(uuid4()), "iat": now, "exp": now + 600,
+                            "iss": "solace-ai", "aud": "solace-ai-api", "roles": ["admin"], "mfa": True,
+                            "amr": ["pwd", "otp"]}, SECRET, algorithm="HS256")
+        state_of_it = await c.get(f"/api/v1/admin/erasure-requests/{deleted.json()['erasure_request_id']}",
+                                  headers=bearer(staff))
+        assert state_of_it.status_code == 200
+
+    found = await rows()
+    assert [(r["event_type"], r["outcome"], r["details"].get("reason_code"), r["actor_id"], r["subject"]) for r in found] == [
+        ("security_event", "success", "account_created", uid, uid),
+        ("security_event", "denied", "address_not_available", "anonymous", None),
+        ("security_event", "success", "email_verified", uid, uid),
+        ("auth_login_failed", "denied", "email_verification_refused", "anonymous", None),
+        ("auth_login_succeeded", "success", None, uid, uid),
+        ("phi_write", "success", None, uid, uid),
+        ("account_deleted", "partial", "last_step_failed", uid, uid),
+        ("account_deleted", "success", None, uid, uid),
+        ("account_deleted", "success", None, uid, uid),
+        ("phi_read", "success", None, admin, uid),
+    ]
+    assert not [text for text in ("@", "Lee Synthetic", "synthetic words", link, "[REDACTED]") if text in repr(found)]
     result = await audit_runtime.verify_chain()
     assert result.ok is True and result.checked >= len(found)

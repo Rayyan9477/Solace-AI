@@ -23,6 +23,7 @@ from structlog.testing import capture_logs
 
 from solace_clinical import canonical_locale
 from solace_security import auth as shared_auth
+from solace_security import middleware
 from src.api import router as api_router
 from src.auth import InMemoryRefreshRotationStore, locale_claim_for
 from src.domain.entities import normalize_locale
@@ -54,7 +55,11 @@ async def test_d29_loc_claim_is_the_profile_locale_at_login_and_refresh():
     assert "loc" not in claims(tokens["refresh_token"]) and "loc" not in claims(refreshed["refresh_token"])
 
 
-async def test_d29_a_profile_change_through_the_route_shows_at_the_next_refresh():
+async def test_d29_a_profile_change_through_the_route_shows_at_the_next_refresh(monkeypatch):
+    # The audit row of the route reads the same token through the shared check (WS-13.F5).
+    manager = shared_auth.JWTManager(
+        shared_auth.AuthSettings(secret_key=SECRET), token_blacklist=shared_auth.InMemoryTokenBlacklist())
+    monkeypatch.setattr(middleware, "_get_jwt_manager", lambda: manager)
     app, state = build_identity_app()
     app.include_router(api_router, prefix="/api/v1")
     await seed_user(state)

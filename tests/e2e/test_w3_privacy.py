@@ -35,6 +35,7 @@ import pytest
 from solace_testing.e2e import (
     ENTRY_SCRIPT,
     OVERLAY_SERVICES,
+    SEED_TEXT,
     Stack,
     TestUser,
     audit_verify,
@@ -629,6 +630,50 @@ async def test_audit_trail_records_auth_and_phi_access_and_detects_tampering(e2e
         done = {row["event_type"] for row in _audit_rows(e2e_stack, user) if row["outcome"] == "success"}
         missing = sorted({"auth_login_succeeded", "phi_read", "account_deleted"} - done)
         _check(not missing, f"not in the audit trail: {missing}")
+
+
+# What the journey below leaves about the patient: (writer, access) -> at least so many rows of success.
+JOURNEY_ROWS = {("orchestrator-service", "phi_write"): 2, ("orchestrator-service", "phi_read"): 1,
+                ("safety-service", "phi_write"): 2, ("user-service", "phi_write"): 1, ("notification-service", "phi_read"): 1}
+
+
+async def test_every_access_of_a_journey_is_in_the_audit_trail(e2e_stack):
+    """The W3 exit criterion on one patient: their turns, their history, a change of their data, the list on which staff see
+    them, and the attempt of a stranger (WS-13.F5, WS-11.F4)."""
+    user, clinician = await _patient(e2e_stack)
+    stranger = await make_user(e2e_stack)
+    with hop("journey"):
+        turn = await chat_rest(e2e_stack, user, SEED_TEXT)
+        crisis = await chat_rest(e2e_stack, user, CRISIS, turn["thread_id"])
+        _check(crisis["crisis"], "the crisis message raised no crisis")
+        [episode] = crisis_episodes(e2e_stack, user.id, timeout=PAGE_TIMEOUT_S)
+        wait_for_episode_page(e2e_stack, clinician.email, episode["alert_id"], PAGE_TIMEOUT_S)
+        history = f"/api/v1/orchestrator/sessions/{turn['session_id']}/history?thread_id={turn['thread_id']}"
+        own = await e2e_stack.edge("GET", history, token=user.access_token)
+        change = await e2e_stack.edge("PUT", "/api/v1/users/me/preferences", site="auth", token=user.access_token,
+                                      json={"theme": "dark"})
+        listed = await asyncio.to_thread(e2e_stack.call, "notification-service", "GET",
+                                         "/api/v1/notifications/crisis-alerts?status=open",
+                                         headers={"Authorization": f"Bearer {clinician.access_token}"}, timeout=60.0)
+        foreign = await e2e_stack.edge("GET", history, token=stranger.access_token)
+        statuses = (own.status_code, change.status_code, listed.status, foreign.status_code)
+        _check(statuses == (200, 200, 200, 404), f"history, change, alert list, stranger: HTTP {statuses}")
+        _check(str(user.id) in listed.text, "the alert list does not show the patient, so its row proves nothing")
+    with hop("journey_audited"):
+        deadline = time.monotonic() + PAGE_TIMEOUT_S        # a row is written after its reply
+        while True:
+            rows = Counter((row["writer_service"], row["event_type"]) for row in _audit_rows(e2e_stack, user)
+                           if row["outcome"] == "success")
+            lost = [f"{writer} {event}: {rows[writer, event]} of {count}" for (writer, event), count in JOURNEY_ROWS.items()
+                    if rows[writer, event] < count]
+            if not any((row["writer_service"], row["event_type"], row["outcome"]) == ("orchestrator-service", "phi_read", "denied")
+                       for row in _audit_rows(e2e_stack, stranger)):
+                lost.append("the stranger's attempt")
+            if not lost or time.monotonic() > deadline:
+                break
+            await asyncio.sleep(POLL_S)
+        _check(not lost, f"not in the audit trail: {lost}")
+        _assert_verified(e2e_stack)
 
 
 ROUNDS = 8

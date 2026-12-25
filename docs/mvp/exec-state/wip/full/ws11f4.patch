@@ -11030,10 +11030,10 @@ index 8796eb4..c8b7bac 100644
      answer = TestClient(edge()).post(CHAT, content=json.dumps({"message": CRISIS_TEXT}),
 diff --git a/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py b/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py
 new file mode 100644
-index 0000000..b7de887
+index 0000000..e21b38e
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py
-@@ -0,0 +1,1356 @@
+@@ -0,0 +1,1387 @@
 +"""WS-11.F4: a read of a chat history, a chat turn, a replay and a refusal leave a row in the audit trail (IF-14).
 +
 +The rows pass through the real ``AuditWriter``; only the write to PostgreSQL is replaced, by ``Store``. No crisis lexicon
@@ -11956,6 +11956,37 @@ index 0000000..b7de887
 +    code = "CONSENT_REQUIRED" if consent else "THREAD_NOT_FOUND"
 +    assert (first.outcome, first.details["reason_code"], first.subject_user_id) == ("denied", code, USER if consent else None)
 +    assert len(more) == len(crosses) and all(_is_denied(row, code) and row.correlation_id for row in more)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("thread, code", [(None, "CONSENT_REQUIRED"), (THEIRS, "THREAD_NOT_FOUND")],
++                         ids=["consent at the message", "thread of the frame"])
++async def test_a_crisis_message_after_a_calm_refused_one_has_its_own_row(store, jwt, thread, code):
++    """The row of the calm message does not stand for the one that crosses the close and is shown a crisis."""
++    app = await _app()
++    if not thread:
++        checks = iter([True])
++        jwt.side_effect = lambda token: token_ok(USER, cns={"ok": next(checks, False)})
++    wire = Wire(app, SESSION, crosses=[chat(CRISIS_TEXT)])
++    wire.say(chat(CALM_TEXT, **({"thread_id": thread} if thread else {})))
++    await wire.ended()
++    assert wire.code == 4403 and len(app.state.graph_builder.paged) == 1
++    calm, crisis = await store.rows()
++    assert (calm.outcome, calm.details["reason_code"]) == ("denied", code)
++    assert _is_denied(crisis, code) and crisis.correlation_id
++
++
++@pytest.mark.asyncio
++async def test_two_crisis_messages_that_a_closing_socket_reads_apart_have_a_row_each(store):
++    """The first waits in the socket, the second crosses the close: two pages, so two rows."""
++    app = await _app()
++    _limits(app, max_per_user=0)
++    wire = Wire(app, SESSION, crosses=[chat(CRISIS_TEXT)])
++    wire.say(chat(CRISIS_TEXT))
++    await wire.ended()
++    rows = await store.rows()
++    assert wire.code == 4429 and len(app.state.graph_builder.paged) == 2
++    assert len(rows) == 2 and all(_is_denied(row, "TOO_MANY_CONNECTIONS") for row in rows)
 +
 +
 +@pytest.mark.asyncio

@@ -14,6 +14,7 @@ Architecture Layer: Presentation
 from __future__ import annotations
 
 import time
+from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
@@ -25,6 +26,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
 import structlog
 
+from solace_security import audit_runtime
 from solace_security.audit import AuditEventType, AuditOutcome
 
 from .domain.entities import User, normalize_email, normalize_locale
@@ -80,6 +82,7 @@ logger = structlog.get_logger(__name__)
 router = APIRouter()
 
 # The ``action`` of the audit rows (MVP-347).
+_REGISTER = "POST /api/v1/auth/register"
 _LOGIN = "POST /api/v1/auth/login"
 _REFRESH = "POST /api/v1/auth/refresh"
 _REAUTH = "POST /api/v1/auth/reauth"
@@ -87,6 +90,7 @@ _LOGOUT = "POST /api/v1/auth/logout"
 _REVOKE_TOKEN = "POST /api/v1/auth/revoke-token"  # noqa: S105 - a route
 _CHANGE_PASSWORD = "POST /api/v1/users/me/password"  # noqa: S105 - a route
 _DELETE_ACCOUNT = "DELETE /api/v1/users/me"
+_VERIFY_EMAIL = "POST /api/v1/auth/verify-email"
 
 
 def _mask_email(email: str) -> str:
@@ -303,6 +307,31 @@ def _resend_email_allowed(email: str, *, now: float | None = None) -> bool:
     return True
 
 
+async def _audit_account_event(
+    outcome: AuditOutcome, *, action: str, reason_code: str, user_id: UUID | None = None,
+) -> None:
+    """Write the row of a registration or of a verified address (WS-13.F5). Waits for it a second at most."""
+    await audit_runtime.bounded(audit_auth_event(
+        AuditEventType.SECURITY_EVENT, outcome=outcome, action=action, user_id=user_id, reason_code=reason_code))
+
+
+async def _write_account_row(request: Request) -> None:
+    """Write the row that the handler left in ``request.state.account_row``, once."""
+    row = getattr(request.state, "account_row", None)
+    if row is not None:
+        request.state.account_row = None
+        await _audit_account_event(**row)
+
+
+async def _account_row_is_written(request: Request) -> AsyncIterator[None]:
+    """Dependency: the background work of an answer writes the row, before the mail. When the answer cannot be sent, or the
+    request is cancelled, there is no background work, and the row is written here: the change is stored."""
+    try:
+        yield
+    finally:
+        await _write_account_row(request)
+
+
 async def _send_first_verification_email(user_service: UserService, user: User) -> None:
     """Background work of a registration. The answer is out, so nothing here may raise."""
     try:
@@ -486,6 +515,7 @@ class PasswordChangeRequest(BaseModel):
     "/auth/register",
     response_model=RegisterResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(_account_row_is_written)],
     tags=["Authentication"],
 )
 async def register(
@@ -500,7 +530,8 @@ async def register(
 
     The answer is 202 ``{"status": "accepted"}`` for a new address and for a known one (MVP-217): only the mailbox
     tells which. A new account gets its verification link, the owner of a known address a notice. Both mails are sent
-    after the response, so it does not wait for either. The caller's password is stored for a new address only, so
+    after the response, so it does not wait for either; the audit row of each case is written there too, before the mail.
+    The caller's password is stored for a new address only, so
     ``login`` must not tell the two cases apart either.
     """
     # Hash password
@@ -517,16 +548,23 @@ async def register(
     )
 
     if result.error_code == "EMAIL_EXISTS":
+        request.state.account_row = {
+            "outcome": AuditOutcome.DENIED, "action": _REGISTER, "reason_code": "address_not_available"}
+        background_tasks.add_task(_write_account_row, request)
         background_tasks.add_task(_notify_account_exists, user_service, request_data.email)
         return RegisterResponse()
 
     if not result.success or not result.user:
         logger.error("registration_unavailable", error_code=result.error_code or "UNKNOWN_ERROR")
+        await _audit_account_event(AuditOutcome.ERROR, action=_REGISTER, reason_code="registration_unavailable")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"code": "REGISTRATION_UNAVAILABLE", "message": "Registration is unavailable, try again later"},
         )
 
+    request.state.account_row = {"outcome": AuditOutcome.SUCCESS, "action": _REGISTER, "reason_code": "account_created",
+                                 "user_id": result.user.user_id}
+    background_tasks.add_task(_write_account_row, request)
     background_tasks.add_task(_send_first_verification_email, user_service, result.user)
 
     # Increment stats
@@ -1036,6 +1074,11 @@ async def change_password(
         if result.error_code == "INVALID_PASSWORD":
             await audit_login_refused("bad_password", action=_CHANGE_PASSWORD, user_id=current_user.user_id,
                                       session_id=current_user.session_id)
+        elif result.error_code == "CHANGE_FAILED":  # the password may be changed all the same
+            await audit_runtime.bounded(audit_auth_event(
+                AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.ERROR, action=_CHANGE_PASSWORD,
+                user_id=current_user.user_id, reason_code="password_change_unavailable",
+                session_id=current_user.session_id))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=result.error or "Failed to change password",
@@ -1160,9 +1203,11 @@ async def delete_current_user(
 @router.post(
     "/auth/verify-email",
     status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(_account_row_is_written)],
     tags=["Authentication"],
 )
 async def verify_email(
+    request: Request,
     request_data: VerifyEmailRequest | None = None,
     user_id: UUID | None = None,
     token: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
@@ -1171,6 +1216,8 @@ async def verify_email(
     """Verify user email address.
 
     Takes the token of the emailed link in a JSON body, or in the legacy ``?user_id=&token=`` query. The body wins.
+
+    The audit row names the account only once its link was used: anybody can send a ``user_id``.
     """
     if request_data is not None:
         token = request_data.token
@@ -1183,10 +1230,14 @@ async def verify_email(
     if not result.success:
         if result.error_code == "VERIFICATION_FAILED":
             # The store failed, so the link may still be good: calling it bad would lock the user out.
+            await _audit_account_event(AuditOutcome.ERROR, action=_VERIFY_EMAIL, user_id=result.user_id,
+                                       reason_code="email_verification_unavailable")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail={"code": "VERIFICATION_UNAVAILABLE", "message": "Email verification is unavailable, try again later"},
             )
+        await audit_runtime.bounded(
+            audit_login_refused("email_verification_refused", action=_VERIFY_EMAIL, user_id=None))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
@@ -1195,6 +1246,9 @@ async def verify_email(
             },
         )
 
+    # No mail follows, so the dependency alone writes the row, after the answer.
+    request.state.account_row = {"outcome": AuditOutcome.SUCCESS, "action": _VERIFY_EMAIL, "reason_code": "email_verified",
+                                 "user_id": result.user_id}
     logger.info("email_verified", user_id=str(user_id) if user_id else None)
 
 

@@ -6,13 +6,13 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-25 19:40 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-25 21:30 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 to W3 are done and on the branch `claude/sleepy-bell-1va8qc` (landing `8e17f4d`, 15:28 UTC). The last save is `45f1e23` (19:32 UTC); the next is at 20:33 UTC. `main` is `1a720d3` and is untouched; merging to `main` and pull requests stay with the owner.
-- **Open W3 point, the audit rows:** the W3 exit criterion "every PHI access has a row" was not met at the barrier: 13 routes or cases in a sweep of 148, plus a 14th found later (`POST /users/account-setup`), now closed. WS-13.F5 and WS-11.F4 are built, reviewed and merged in `w3aud`. Strict live run of `w3aud`: boot and secrets 56, chat 28, crisis 6 passed; faults still running. Left: the last round of WS-11.F4, its merge, the chat part live again, the landing.
-- **Counts (19:33 UTC, from the task rows in TRACKER.md):** 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 25 held in review; 6 in progress; 27 not started. 184 files in `exec-state/pending/`.
-- **W4 (worktree `w4b`):** WS-07.9, WS-07.10 with WS-08.19, WS-03.13, WS-04.12 and WS-16.15 with WS-16.18 are held and joined. WS-12.15 is in its hold check. Seven `W4-JOIN-*` patches land with W4. The first strict live run of `w4b`: crisis 6, faults 14, chat 19 of 21, boot 55 of 60; the 7 failures were test faults and are corrected; boot and chat run again.
-- **Running:** WS-12.F4, WS-03.10, WS-04.13, WS-15.19 with WS-15.21, WS-18.16. **Next:** WS-04.14, WS-05.17, WS-17.15, WS-16.19 with WS-16.20, WS-03.12, WS-06.13.
+- **Phase:** W0 to W2 are done and on the branch `claude/sleepy-bell-1va8qc`. W3 is landed, and its second route sweep is running; do not call W3 complete until it reports. The last save on GitHub is `0befe3e` (20:33 UTC); the W3 audit landing (29 files) goes out at 22:05 UTC at the latest. `main` is `1a720d3` and is untouched; merging to `main` and pull requests stay with the owner.
+- **W3 audit rows (landed):** WS-13.F5 and WS-11.F4 close the gaps of the first sweep (13 routes or cases, plus a 14th, `POST /users/account-setup`). Final strict live run of `w3aud`: 104 passed (boot and secrets 56, chat, privacy and OAuth 28, crisis and alert delivery 6, faults 14), with a new live journey test that every access is in the audit trail. Offline on the final tree: orchestrator 8652, integration 435, contracts and gates 176, real PostgreSQL 2, all passed.
+- **Counts (21:30 UTC, from the task rows in TRACKER.md):** 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 27 held in review; 6 in progress; 25 not started. 188 files in `exec-state/pending/`.
+- **W4 (worktree `w4b`):** first strict live pass complete (boot 58, chat 28, crisis 6, faults 14; dev boot 46). Joined afterwards: WS-12.15, WS-18.16, WS-12.F4 and WS-11.F4; one more live pass is due before the W4 landing.
+- **Running:** WS-03.10 and WS-04.13 and WS-15.19 with WS-15.21 (in review); WS-05.17 and WS-03.12 (implementing); the second route sweep `wf_a1abbe5a-560`.
 - **Before staging:** the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md` (hand-off, after WS-03.10).
 - **Container restart at 17:31 UTC:** nothing lost. After a restart: `service docker start`, then `echo 262144 > /sys/fs/cgroup/cpu/docker/cpu.shares`.
 - **Waiting for the owner (other work continues):** WS-12.13 (deletes about 20 unused files); X-05 (named on-call clinicians; blocks go-live); AWS details and clinician names at the end of W5; X-06 (legal); X-07 (public age recipients for SOPS, now due); merge to `main`.

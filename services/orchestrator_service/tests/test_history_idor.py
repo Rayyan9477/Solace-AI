@@ -12,8 +12,9 @@ import json
 
 import pytest
 
-from services.orchestrator_service.src.api import get_conversation_history
+from services.orchestrator_service.src.api import CHAT_HISTORY, _AuditRow, get_conversation_history
 from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
+from solace_security.audit import AuditEventType
 from solace_security.auth import TokenType
 from solace_security.middleware import AuthenticatedUser
 
@@ -44,6 +45,7 @@ async def _history(user: str, graph: _Graph):
         session_id="s1",
         thread_id=THREAD,
         limit=50,
+        row=_AuditRow(AuditEventType.PHI_READ, CHAT_HISTORY),
         current_user=_user(user),
         graph_builder=graph,
         registry=registry,

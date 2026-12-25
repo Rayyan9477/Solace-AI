@@ -11,6 +11,7 @@ Principles: Clean API Design, Dependency Injection, DTOs
 from __future__ import annotations
 
 import unicodedata
+from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Literal
 from urllib.parse import urlsplit
@@ -29,7 +30,7 @@ from solace_security.middleware import get_current_user as get_principal
 from .domain.entities import UserPreferences, normalize_locale
 from .domain.value_objects import ConsentType, PasswordPolicy
 from .domain.service import CLINICIAN_NOT_ACTIVE, UpdateUserResult, UserService
-from .auth import SessionRevoker
+from .auth import SessionRevoker, audit_auth_event, audit_login_refused
 from .infrastructure.jwt_service import TokenPayload
 from .infrastructure.password_service import PasswordService
 # Re-exported for importers of ``src.api`` (``oauth.py`` line 36 imports TokenResponse from here
@@ -50,6 +51,8 @@ from .api_deps import (  # noqa: F401
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
+
+_ACCOUNT_SETUP = "POST /api/v1/users/account-setup"  # the ``action`` of its audit rows (MVP-347)
 
 
 # --- Request/Response Models ---
@@ -220,6 +223,36 @@ async def _audit_change(
     ))
 
 
+async def _audit_refusal(
+    request: Request, caller: AuthenticatedUser = Depends(get_principal),
+) -> AsyncIterator[None]:
+    """Dependency of an admin change: a 403 leaves a DENIED row, before the answer and for a second at most.
+
+    It must come before the role check. The row names the actor as ``audit_phi_access`` does, and no patient: the caller may
+    not touch their record. It is a write and not a change of the kind that ``_audit_change`` records.
+    """
+    try:
+        yield
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_403_FORBIDDEN:
+            route = request.scope["route"].path
+            details: dict[str, str | int] = {"method": request.method, "route": route, "status_code": exc.status_code}
+            via_service = (caller.via_service or caller.metadata.get("via_service")) if caller.is_service_token else None
+            if via_service:
+                details |= {"via_service": via_service, "on_behalf_of": caller.user_id}
+            await audit_runtime.bounded(audit_runtime.audit(
+                AuditEventType.PHI_WRITE, actor_id=via_service or caller.user_id,
+                actor_type="service" if via_service else "user", action=f"{request.method} {route}",
+                outcome=AuditOutcome.DENIED, resource_type="clinician",
+                resource_id=audit_runtime.route_uuid(request.path_params.get("user_id")), subject_user_id=None,
+                details=details))
+        raise
+
+
+# For a route whose handler writes the row of the change itself.
+_ADMIN_CHANGE = [Depends(_audit_refusal)]
+
+
 def preferences_to_response(prefs: UserPreferences) -> PreferencesResponse:
     """Convert UserPreferences entity to PreferencesResponse DTO."""
     return PreferencesResponse(
@@ -268,6 +301,7 @@ async def get_current_user_profile(
     "/users/me",
     response_model=UserResponse,
     tags=["Users"],
+    dependencies=[Depends(audit_runtime.audit_phi_access("user_profile"))],
 )
 async def update_current_user_profile(
     request_data: UpdateProfileRequest,
@@ -315,6 +349,15 @@ async def complete_account_setup(
     result = await user_service.complete_account_setup(
         request_data.token, await password_service.hash_password_async(request_data.new_password),
     )
+    if result.success:
+        row = audit_auth_event(AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.SUCCESS, action=_ACCOUNT_SETUP,
+                               user_id=result.user_id, reason_code="account_setup")
+    elif result.error_code == "INVALID_TOKEN":
+        row = audit_login_refused("account_setup_refused", action=_ACCOUNT_SETUP, user_id=None)
+    else:  # the password may be set all the same
+        row = audit_auth_event(AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.ERROR, action=_ACCOUNT_SETUP,
+                               user_id=None, reason_code="account_setup_unavailable")
+    await audit_runtime.bounded(row)
     if not result.success:
         raise HTTPException(
             status_code=(status.HTTP_400_BAD_REQUEST if result.error_code == "INVALID_TOKEN"
@@ -356,6 +399,7 @@ async def get_preferences(
     "/users/me/preferences",
     response_model=PreferencesResponse,
     tags=["Preferences"],
+    dependencies=[Depends(audit_runtime.audit_phi_access("user_preferences"))],
 )
 async def update_preferences(
     request_data: UpdatePreferencesRequest,
@@ -619,6 +663,7 @@ async def get_on_call_clinicians(
     "/users/{user_id}/on-call",
     status_code=status.HTTP_204_NO_CONTENT,
     tags=["Clinicians"],
+    dependencies=_ADMIN_CHANGE,
 )
 async def set_on_call_status(
     user_id: UUID,
@@ -645,6 +690,7 @@ async def set_on_call_status(
     "/admin/clinicians/{user_id}/on-call",
     status_code=status.HTTP_204_NO_CONTENT,
     tags=["Admin"],
+    dependencies=_ADMIN_CHANGE,
 )
 async def set_clinician_on_call(
     user_id: UUID,
@@ -673,6 +719,7 @@ async def set_clinician_on_call(
     response_model=AssignmentResponse,
     status_code=status.HTTP_201_CREATED,
     tags=["Admin"],
+    dependencies=_ADMIN_CHANGE,
 )
 async def create_assignment(
     request: AssignmentRequest,
@@ -701,9 +748,13 @@ async def create_assignment(
     "/admin/erasure-requests/{request_id}",
     response_model=ErasureStatusResponse,
     tags=["Admin"],
+    # The patient is known once the handler has read the request; a refusal names nobody.
+    dependencies=[Depends(audit_runtime.audit_phi_access(
+        "erasure_request", subject=lambda request: getattr(request.state, "erased_user_id", None)))],
 )
 async def get_erasure_request(
     request_id: UUID,
+    request: Request,
     _admin: AuthenticatedUser = Depends(require_roles("admin")),
     user_service: UserService = Depends(get_user_service),
 ) -> ErasureStatusResponse:
@@ -714,6 +765,7 @@ async def get_erasure_request(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=_error_detail("ERASURE_REQUEST_NOT_FOUND", "Erasure request not found"),
         )
+    request.state.erased_user_id = str(erasure.user_id)
     return ErasureStatusResponse(
         request_id=erasure.request_id,
         user_id=erasure.user_id,

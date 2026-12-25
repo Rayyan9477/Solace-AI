@@ -21,6 +21,42 @@ index 87b181b..4423e0f 100644
    # notification
    NOTIFICATION_FALLBACK_ONCALL_EMAIL: fallback-oncall@test.invalid
    NOTIFICATION_ACK_BASE_URL: http://api.e2e.invalid
+diff --git a/docs/mvp/exec-state/reports/WS-05.17-report.md b/docs/mvp/exec-state/reports/WS-05.17-report.md
+new file mode 100644
+index 0000000..212f261
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-05.17-report.md
+@@ -0,0 +1,30 @@
++# WS-05.17 report: the restore drill and its acceptance test
++
++Base tree `cbc45e9feae81fc3e514241292e75686295b52c0`. No git writes.
++
++## What was built
++
++- `scripts/test/restore_drill.py` (new): `python -m scripts.test.restore_drill --project <p> --env-file <run dir>/e2e.env --compose-file <f>... --out <json>`.
++  Steps: seed, backup, write, destroy, restore, start, compare. Exit 0 passed, 1 failed, 2 refused before anything was touched. The module text
++  describes each step and the report.
++- `src/solace_testing/e2e.py`: `docker-compose.backup.yml` joins the strict stack only; `attach_stack(config)` (was `_build_stack`),
++  `Stack.reattach()` (new ports after a stop and a start), `audit_verify(expect_tip=...)`, and a cleanup that also works when the
++  backups belong to root.
++- `docker-compose.test.yml`: `"auth-mfa": 500` (hand-off of WS-08.16, line 1373), and the file list in its header.
++- `tests/e2e/test_w4_enterprise.py` (new). No manifest entry (readiness section): the suite is green.
++- `tests/e2e/test_w3_secrets_injection.py`: `pg-backup` is checked like every reader of the strict stack. `backup` and `pg-restore` run on
++  demand, so an `up` still never starts them; the suite now creates their containers without a start and checks them for file secrets and
++  leaked values too. All old assertions stay.
++- Tests: `tests/scripts/test_mvp_039_restore_drill_args.py` (arguments and refusals), `tests/scripts/test_mvp_039_restore_drill.py` (the drill on
++  a small world with one defect at a time), `tests/solace_testing/test_mvp_039_w4_enterprise_suite.py`; new cases in `test_mvp_039_e2e_helpers.py` and
++  `test_mvp_039_overlay_w1_env.py`.
++- `gen_e2e_env.py` needed no change: WS-03.9 already writes `BACKUP_TARGET_DIR`.
++
++## RED
++
++    test_mvp_039_e2e_helpers.py + _overlay_w1_env.py      14 failed, 179 passed (file list, cleanup, reattach, expected tip, auth-mfa, pg-backup)
++    test_mvp_039_restore_drill*.py                        ImportError: cannot import name 'restore_drill' from 'scripts.test'
++
++A stack without the fragment fails at hop `backup_fragment` (`test_without_the_backup_file_the_suite_says_that_nothing_is_backed_up`). This was
++not repeated on a live stack.
++@LIVE@
 diff --git a/scripts/test/restore_drill.py b/scripts/test/restore_drill.py
 new file mode 100644
 index 0000000..017c378
@@ -659,10 +695,10 @@ index 0000000..f26dcde
 +        assert report["backup_target"] != "local" or "D-25" in report["target_note"]
 diff --git a/tests/scripts/test_mvp_039_restore_drill.py b/tests/scripts/test_mvp_039_restore_drill.py
 new file mode 100644
-index 0000000..66660ec
+index 0000000..e782aca
 --- /dev/null
 +++ b/tests/scripts/test_mvp_039_restore_drill.py
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,341 @@
 +"""The restore drill on a small world: it passes when everything comes back, and names what did not (MVP-039, WS-05.17).
 +
 +The world is a database with write-ahead log: a restore brings back what was written up to the last archived segment, and a
@@ -775,6 +811,8 @@ index 0000000..66660ec
 +        self.done.append(f"ready {service}")
 +        if self.defect == "never_ready" and service == "therapy-service":
 +            raise TimeoutError(f"{service}: /ready is not 200")
++        if self.defect == "unknown_error":
++            raise RuntimeError(SECRET)
 +
 +    def docker(self, *args):
 +        if args[:2] == ("volume", "ls"):
@@ -974,6 +1012,14 @@ index 0000000..66660ec
 +    assert report["rto_seconds"] is None and step in printed.err
 +    if step != "start":
 +        assert "up" not in world.done                    # never an empty database in place of the lost one
++
++
++def test_an_error_of_a_library_is_named_by_its_type_only(run):
++    _, code, report, printed = run("unknown_error")
++    assert (code, report["failed_step"]) == (1, "start") and "start failed: RuntimeError\n" in printed.err
++    assert SECRET not in printed.out + printed.err
++    _, _, _, printed = run("never_ready")               # an error of the harness was written to be shown
++    assert "TimeoutError: therapy-service: /ready is not 200" in printed.err
 +
 +
 +def test_a_drill_against_the_bucket_has_no_note(run):

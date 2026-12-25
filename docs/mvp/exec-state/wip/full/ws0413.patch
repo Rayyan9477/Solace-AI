@@ -2095,7 +2095,7 @@ index 0000000..f049c79
 +  postgres-ca.crt:
 +    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/postgres-ca.crt
 diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
-index 4317e9c..dd81321 100644
+index 4317e9c..dadf788 100644
 --- a/docker-compose.observability.yml
 +++ b/docker-compose.observability.yml
 @@ -1,16 +1,38 @@
@@ -2140,7 +2140,7 @@ index 4317e9c..dd81321 100644
      image: prom/alertmanager:v0.27.0
      # renders the config from the environment, refuses an unusable one (exit 64), then execs alertmanager
      entrypoint: ["/bin/sh", "/etc/alertmanager-src/render-config.sh"]
-@@ -46,5 +68,133 @@ services:
+@@ -46,5 +68,138 @@ services:
          max-size: "10m"
          max-file: "3"
  
@@ -2219,10 +2219,11 @@ index 4317e9c..dd81321 100644
 +        max-size: "10m"
 +        max-file: "3"
 +
-+  # Restarts a container with the label solace.autoheal: "true" (the nine app services) that Docker calls unhealthy. The
-+  # label has no project in it: it does so for every compose project on this host.
++  # Restarts a container of this project with the label solace.autoheal: "true" (the nine app services) that Docker calls
++  # unhealthy. Our loop, not the one of the image: see the file.
 +  autoheal:
 +    image: willfarrell/autoheal:1.2.0
++    entrypoint: ["/bin/sh", "/autoheal.sh"]
 +    <<: *hardening
 +    read_only: true
 +    pids_limit: 64
@@ -2234,18 +2235,22 @@ index 4317e9c..dd81321 100644
 +          pids: 64
 +    environment:
 +      AUTOHEAL_CONTAINER_LABEL: solace.autoheal
++      # compose sets it: other stacks can run on this host
++      AUTOHEAL_PROJECT: ${COMPOSE_PROJECT_NAME:?set by docker compose}
 +      AUTOHEAL_INTERVAL: "10"
 +      AUTOHEAL_START_PERIOD: "90"
 +      # The stop_grace_period of the app services, which a restart through the API ignores: safety-service and
 +      # orchestrator-service hold crisis events in memory and write them while they stop. curl must wait longer than that.
 +      AUTOHEAL_DEFAULT_STOP_TIMEOUT: "60"
 +      CURL_TIMEOUT: "120"
-+      # a unix socket, because 1.2.0 takes tcp:// for TLS with client certificates; so it needs no network at all
++      # a unix socket, so it needs no network at all
 +      DOCKER_SOCK: /sock/proxy.sock
 +    network_mode: none
 +    volumes:
 +      - docker_proxy_sock:/sock:ro
-+    # it looks for the socket once, when it starts
++      - ./infrastructure/autoheal/autoheal.sh:/autoheal.sh:ro
++    # longer than CURL_TIMEOUT: it stops only after the restarts that have begun
++    stop_grace_period: 130s
 +    depends_on:
 +      docker-socket-proxy:
 +        condition: service_healthy
@@ -5019,7 +5024,7 @@ index 7f306eb..0000000
 -}
 \ No newline at end of file
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index a8d7ec5..f392bce 100644
+index a8d7ec5..20907bc 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -5,18 +5,18 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
@@ -5077,7 +5082,7 @@ index a8d7ec5..f392bce 100644
  
  **Escalate** to the on-call clinical lead if the service is safety-service or orchestrator-service, and step 1 still names it 10 minutes after the first mail or step 3 shows a dropped event. Tell the owner of the service otherwise.
  
-@@ -239,6 +246,30 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+@@ -239,6 +246,38 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
  
  **Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service or notification-service is down: people in crisis may get no answer, or no clinician is told. Otherwise tell the owner of the service.
  
@@ -5085,7 +5090,7 @@ index a8d7ec5..f392bce 100644
 +
 +**Meaning.** One of two things happened to the service in the mail. Its process is a new one since at most 15 minutes: it hung and autoheal restarted it, it crashed and Docker restarted it, or somebody deployed it. Or one of its background tasks has ended, and autoheal is about to restart it. Metrics: `process_start_time_seconds` and `solace_background_task_up`.
 +
-+Autoheal restarts an app service after about 1 minute of failed `/live` checks. The service gets 60 seconds to finish and is then killed. Prometheus cannot scrape a hung process, so for a hang this mail comes after the restart, and [ServiceNotReady](#servicenotready) may come first.
++Autoheal restarts an app service after about 1 minute of failed `/live` checks. The service gets 60 seconds to finish and is then killed; a hung one needs them all, so it starts again about 2 to 3 minutes after it hung, and then has to come up. When several services hang, they are restarted side by side, and none waits for another. Prometheus cannot scrape a hung process, so for a hang this mail comes after the restart, and [ServiceNotReady](#servicenotready) may come first.
 +
 +**A deploy or a restart by hand raises it too**, once for each service that was recreated, and it ends about 20 minutes later. Silence it for the planned time, before you start:
 +
@@ -5101,14 +5106,22 @@ index a8d7ec5..f392bce 100644
 +4. Is it a loop? More than one restart in the log of autoheal means that the cause is still there. If the service only needs longer than 3 minutes to start, or the loop makes things worse, stop the restarts: `docker compose stop autoheal`. Start it again afterwards with `docker compose up -d autoheal`; until then a service that hangs stays hung.
 +5. safety-service and orchestrator-service hold in memory the crisis events that they could not store yet, and a process that hung or was killed lost them. For these two do step 6 of [CrisisEventPublishFailures](#crisiseventpublishfailures).
 +
-+Autoheal looks at the label `solace.autoheal` only, so it restarts the unhealthy app services of every compose project on the host, also those of a second stack beside this one. It never touches Postgres, Redis, Kafka or a container that is stopped.
++Autoheal restarts only the unhealthy app services (label `solace.autoheal`) of its own compose project, never those of a second stack on the host, and never Postgres, Redis or Kafka. It asks Docker again right before each restart, and leaves a service alone that has recovered, is stopped or paused, or got a stop signal within the last 90 seconds. The log then says `leaving it alone`.
++
++**Before you stop, remove or redeploy a service that hangs, or the whole stack while one hangs, stop autoheal.** Docker does not take back a restart that has begun: it would start the service again after your stop. This command returns when no restart is running any more, after 2 minutes at most:
++
++```bash
++docker compose stop autoheal && docker compose stop <service>
++```
++
++Do the same when you give a stop more time than the usual 60 seconds (`stop -t`). Afterwards look at `docker compose ps`, and start autoheal again: `docker compose up -d autoheal`.
 +
 +**Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service or notification-service was restarted more than once, or if step 5 finds an event. Otherwise tell the owner of the service.
 +
  ## RateLimitBackendErrors
  
  **Meaning.** Within about the last hour, the service in the mail could not reach Redis to count requests. It may work again by now. While Redis is away, login and the other auth routes answer 503, and all other routes, chat included, run without a limit (D-26). Metric: `solace_rate_limit_backend_errors_total`.
-@@ -263,3 +294,127 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+@@ -263,3 +302,127 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
  3. Was a session revoked for a security reason (stolen device, password reset) before or during the failures? [Is it still happening](#is-it-still-happening) shows how to find when they were. List those accounts for the security owner.
  
  **Escalate** to the security owner at once if step 3 finds a session, also when the failures have stopped. Otherwise tell the platform owner if step 1 still names a service 10 minutes after the first mail.
@@ -5707,6 +5720,94 @@ index 78cddb7..650ec8f 100644
  3. Make a new checkpoint, ship it, render with the new key and start the stack.
  4. The owner decides about the values that cannot change, and whether the leak must be reported.
  5. Destroy every copy of the old private key, as soon as nobody needs an earlier version of the file. Copies of the old
+diff --git a/infrastructure/autoheal/autoheal.sh b/infrastructure/autoheal/autoheal.sh
+new file mode 100644
+index 0000000..cbd3e9d
+--- /dev/null
++++ b/infrastructure/autoheal/autoheal.sh
+@@ -0,0 +1,82 @@
++#!/bin/sh
++# Restarts the containers of its own compose project that have the label <AUTOHEAL_CONTAINER_LABEL>=true and that Docker
++# calls unhealthy (MVP-119, WS-04.13; docker-compose.observability.yml, service autoheal, which sets every variable).
++#
++# In place of the loop of the image willfarrell/autoheal:1.2.0 (sh, curl and jq come from there). That one restarts on a
++# list that can be minutes old, waits for each restart before the next one, and starts again what somebody stops:
++#   - Docker is asked again right before each restart, so a container that has recovered or was stopped is left alone.
++#   - A container that somebody is stopping still counts as running and unhealthy until its grace is over. Only the events
++#     tell: the signal of the stop is one. Docker keeps the last 256 events of the whole host, about a minute of health
++#     checks, so every round reads them and `signals` remembers them for longer than a stop takes.
++#   - The restarts run side by side. The signal of our own restart is in the events too, so there is never a second one.
++#   - Docker does not take back a restart that has begun. So when this script is stopped it ends only after the last one:
++#     after `docker compose stop autoheal` nothing comes back.
++# It fails closed: without an answer from Docker it restarts nothing, says so in the log and asks again.
++# tests/bootstrap/test_mvp_119_autoheal.py
++set -u
++set -o pipefail
++
++# how long a signal counts as "is being stopped": the grace, then the kill, and some time for Docker
++HOLD=$((AUTOHEAL_DEFAULT_STOP_TIMEOUT + 30))
++OURS="\"label\":[\"${AUTOHEAL_CONTAINER_LABEL}=true\",\"com.docker.compose.project=${AUTOHEAL_PROJECT}\"]"
++signals=""      # lines "<time> <container id>"
++stopping=""
++nap=""
++
++say() { echo "$(date '+%d-%m-%Y %H:%M:%S') $*"; }
++
++# ask <path> [curl options]: a GET
++ask() {
++  path="$1"; shift
++  curl -fsS -G --max-time 10 --unix-socket "$DOCKER_SOCK" "$@" "http://localhost$path"
++}
++
++unhealthy() {
++  ask /containers/json --data-urlencode "filters={\"health\":[\"unhealthy\"],$OURS}" | jq -r '.[] | "\(.Id) \(.Names[0])"'
++}
++
++# The signals that end a process (INT, QUIT, KILL, TERM), sent by `docker stop`, `kill` or `restart`. Not HUP or STOP.
++recent_signals() {
++  now=$(jq -n now)
++  ask /events --data-urlencode "since=$((${now%.*} - HOLD))" --data-urlencode "until=$now" \
++      --data-urlencode "filters={\"type\":[\"container\"],\"event\":[\"kill\"],$OURS}" |
++    jq -r 'select(.Actor.Attributes.signal | IN("2", "3", "9", "15")) | "\(.time) \(.Actor.ID)"'
++}
++
++heal() {
++  id="$1"; who="Container $2 ($(echo "$id" | cut -c 1-12))"
++  fresh=$(recent_signals) && state=$(ask "/containers/$id/json" | jq -r '"\(.State.Status) and \(.State.Health.Status)"') ||
++    { say "$who: Docker did not answer - leaving it alone"; return; }
++  case "$signals $fresh" in *"$id"*) say "$who is being stopped or restarted already - leaving it alone"; return;; esac
++  [ "$state" = "running and unhealthy" ] || { say "$who is $state now - leaving it alone"; return; }
++  [ -z "$stopping" ] || return
++  say "$who found to be unhealthy - Restarting container now with ${AUTOHEAL_DEFAULT_STOP_TIMEOUT}s timeout"
++  curl -fsS -X POST --max-time "$CURL_TIMEOUT" --unix-socket "$DOCKER_SOCK" \
++      "http://localhost/containers/$id/restart?t=$AUTOHEAL_DEFAULT_STOP_TIMEOUT" || say "$who: the restart failed" &
++}
++
++# sh runs a trap only after the command that it waits for, so the nap is a job of its own
++trap 'stopping=1; [ -z "$nap" ] || kill "$nap" 2>/dev/null' TERM INT
++
++begin=$(($(date +%s) + AUTOHEAL_START_PERIOD))
++while [ -z "$stopping" ]; do
++  if new=$(recent_signals) && list=$(unhealthy); then
++    signals=$(printf '%s\n%s\n' "$signals" "$new" | awk -v from="$(($(date +%s) - HOLD))" '$1 >= from' | sort -u)
++    if [ "$(date +%s)" -ge "$begin" ]; then
++      # not a pipe: the restarts must be jobs of this shell, or it could not wait for them
++      while read -r id name; do
++        [ -z "$id" ] || heal "$id" "$name"
++      done <<EOF
++$list
++EOF
++    fi
++  else
++    say "Docker did not answer - restarting nothing"
++  fi
++  [ -z "$stopping" ] || break
++  sleep "$AUTOHEAL_INTERVAL" & nap=$!
++  wait "$nap"
++done
++
++say "Stopping, after the restarts that have begun"
++wait
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
 index b0ab048..1639a41 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
@@ -5752,17 +5853,17 @@ index b0ab048..1639a41 100644
  their files, which is on purpose. Repeat 6.2, 6.3 and 6.5.
 diff --git a/infrastructure/docker-socket-proxy/haproxy.cfg b/infrastructure/docker-socket-proxy/haproxy.cfg
 new file mode 100644
-index 0000000..f007cb4
+index 0000000..31d1ed8
 --- /dev/null
 +++ b/infrastructure/docker-socket-proxy/haproxy.cfg
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,61 @@
 +# The only way to the Docker socket (MVP-119, WS-04.13; docker-compose.observability.yml, service docker-socket-proxy).
 +#
 +# Whoever reaches the Docker socket owns the host. This file replaces the rules of the image, whose switches cannot allow
 +# a restart alone: POST=0 refuses it too, and POST=1 with CONTAINERS=1 also lets create, exec and archive through.
 +#
 +# Two doors, each closed by default:
-+#   /sock/proxy.sock   for autoheal, which has no network: list and inspect the containers, restart one
++#   /sock/proxy.sock   for autoheal, which has no network: list and inspect the containers, read the events, restart one
 +#   tcp 2375           for the log shipper (WS-04.14) on the internal network socketproxy: reading only
 +# To add a request, add a whole path with ^ and $. Never `archive` (reads any file, the secrets too), `exec`, `create`,
 +# `attach` or `stop`. The path is compared as it was sent, so an encoded one (%2F) never matches.
@@ -5790,10 +5891,14 @@ index 0000000..f007cb4
 +    bind /sock/proxy.sock mode 660
 +    acl list path_reg ^(/v[0-9.]+)?/containers/json$
 +    acl inspect path_reg ^(/v[0-9.]+)?/containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/json$
++    # who is being stopped: only the events tell
++    acl events path_reg ^(/v[0-9.]+)?/events$
 +    acl restart path_reg ^(/v[0-9.]+)?/containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/restart$
-+    # Docker speaks h2c: after an upgrade the proxy only copies bytes and asks no rule again. And no request here has a body.
-+    http-request deny if { req.hdr_cnt(upgrade) gt 0 } or { req.hdr_cnt(transfer-encoding) gt 0 } or { req.hdr_val(content-length) gt 0 }
-+    http-request deny unless METH_GET list or METH_GET inspect or { method POST } restart
++    # Docker speaks h2c: after an upgrade the proxy only copies bytes and asks no rule again. And no request here has a body:
++    # the length is compared as text, because as a number it has 32 bits here, and HTTP/2 is refused, because there a body
++    # needs no header.
++    http-request deny if { req.ver 2.0 } or { req.hdr_cnt(upgrade) gt 0 } or { req.hdr_cnt(transfer-encoding) gt 0 } or { req.fhdr(content-length) -m reg [^0] }
++    http-request deny unless METH_GET list or METH_GET inspect or METH_GET events or { method POST } restart
 +    # there is a look at the list every few seconds; restarts and refusals stay in the log
 +    http-request set-log-level silent if METH_GET
 +    default_backend docker
@@ -5805,7 +5910,7 @@ index 0000000..f007cb4
 +    acl list path_reg ^(/v[0-9.]+)?/containers/json$
 +    acl container path_reg ^(/v[0-9.]+)?/containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/(json|logs)$
 +    acl networks path_reg ^(/v[0-9.]+)?/networks$
-+    http-request deny if { req.hdr_cnt(upgrade) gt 0 } or { req.hdr_cnt(transfer-encoding) gt 0 } or { req.hdr_val(content-length) gt 0 }
++    http-request deny if { req.ver 2.0 } or { req.hdr_cnt(upgrade) gt 0 } or { req.hdr_cnt(transfer-encoding) gt 0 } or { req.fhdr(content-length) -m reg [^0] }
 +    # METH_GET is GET and HEAD
 +    http-request deny unless METH_GET ping or METH_GET version or METH_GET list or METH_GET container or METH_GET networks
 +    http-request set-log-level silent
@@ -27428,17 +27533,17 @@ index 0000000..4e369c5
 +    assert stack.call("node-exporter", "id", "-u").strip() == "65533"
 diff --git a/tests/bootstrap/test_mvp_119_autoheal.py b/tests/bootstrap/test_mvp_119_autoheal.py
 new file mode 100644
-index 0000000..c69a7f2
+index 0000000..84e2128
 --- /dev/null
 +++ b/tests/bootstrap/test_mvp_119_autoheal.py
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,482 @@
 +# tests/bootstrap/test_mvp_119_autoheal.py
 +"""MVP-119: a hung container is restarted and alerted; only a proxy that allows nothing but a restart sees the socket.
 +
 +The rule's behaviour is in infrastructure/prometheus/tests/solace_rules_test.yml (promtool); the whole way on the full
 +stack is in tests/e2e/test_mvp_119_autoheal_restart.py. Here: the settings, every request the proxy may let through (against
-+a stand-in for Docker, so that a hole can harm nothing), and one real restart through the real Docker. Every autoheal that
-+this file starts watches a label of its own: other stacks run on the same host."""
++a stand-in for Docker, so that a hole can harm nothing), what autoheal does with each answer of Docker, and real restarts
++through the real Docker. Every autoheal that this file starts watches a label of its own: other stacks run on the same host."""
 +import json, re, secrets, shlex, subprocess, time
 +from pathlib import Path
 +import pytest, yaml
@@ -27450,6 +27555,7 @@ index 0000000..c69a7f2
 +PROXY_IMAGE, AUTOHEAL_IMAGE = "tecnativa/docker-socket-proxy:0.3.0", "willfarrell/autoheal:1.2.0"
 +HAPROXY_CFG = REPO / "infrastructure/docker-socket-proxy/haproxy.cfg"
 +CFG_TARGET = "/usr/local/etc/haproxy/haproxy.cfg"
++LOOP = REPO / "infrastructure/autoheal/autoheal.sh"
 +COMPOSE_FILES = ["docker-compose.yml", "docker-compose.prod.yml", "docker-compose.observability.yml", "docker-compose.backup.yml"]
 +
 +def _compose(name="docker-compose.observability.yml"):
@@ -27466,10 +27572,13 @@ index 0000000..c69a7f2
 +    assert svc["image"] == AUTOHEAL_IMAGE and svc["restart"] == "unless-stopped"
 +    assert env["AUTOHEAL_CONTAINER_LABEL"] == "solace.autoheal"
 +    assert (env["AUTOHEAL_INTERVAL"], env["AUTOHEAL_START_PERIOD"]) == ("10", "90")
-+    # 1.2.0 speaks TLS with client certificates to tcp://, so it gets a unix socket, and then it needs no network
++    # a unix socket, so it needs no network
 +    assert env["DOCKER_SOCK"] == "/sock/proxy.sock" and svc["network_mode"] == "none" and "networks" not in svc
-+    assert svc["volumes"] == ["docker_proxy_sock:/sock:ro"]
-+    # it looks for the socket once, when it starts, and exits without one
++    # our loop and not the one of the image, which restarts on an old list, one container after the other
++    assert svc["volumes"] == ["docker_proxy_sock:/sock:ro", "./infrastructure/autoheal/autoheal.sh:/autoheal.sh:ro"]
++    assert svc["entrypoint"] == ["/bin/sh", "/autoheal.sh"] and "command" not in svc and LOOP.is_file()
++    # only its own compose project: other stacks run on the same host
++    assert env["AUTOHEAL_PROJECT"].startswith("${COMPOSE_PROJECT_NAME:?")
 +    assert svc["depends_on"] == {PROXY: {"condition": "service_healthy"}}
 +
 +def test_a_restart_leaves_a_service_its_whole_grace_period():
@@ -27481,6 +27590,8 @@ index 0000000..c69a7f2
 +    assert len(grace) == 9
 +    assert int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) >= max(grace)
 +    assert int(env["CURL_TIMEOUT"]) >= int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) + 30
++    # `docker compose stop autoheal` waits for the restarts that Docker has already begun
++    assert int(_service(AUTOHEAL)["stop_grace_period"].removesuffix("s")) > int(env["CURL_TIMEOUT"])
 +
 +def test_a_slow_start_is_not_a_hang():
 +    # /live answers only when the start is over, which took a loaded host up to 106 s. A container that is restarted for
@@ -27503,6 +27614,7 @@ index 0000000..c69a7f2
 +    assert holders == [PROXY]
 +    svc = _service(PROXY)
 +    assert "/var/run/docker.sock:/var/run/docker.sock:ro" in svc["volumes"] and svc["image"] == PROXY_IMAGE
++    assert svc["restart"] == "unless-stopped"     # without it autoheal reaches nothing, and nothing reports that
 +
 +def test_the_proxy_is_on_an_internal_network_of_its_own():
 +    frag = _compose()
@@ -27559,12 +27671,14 @@ index 0000000..c69a7f2
 +    doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
 +    return " ".join(doc.split(f"\n## {title}\n", 1)[1].split("\n## ", 1)[0].split())
 +
-+def test_the_runbook_explains_a_deploy_and_whom_autoheal_touches():
++def test_the_runbook_explains_a_deploy_a_stop_and_whom_autoheal_touches():
 +    text = _section("ContainerUnhealthy")
 +    assert "deploy" in text and "silence add alertname=ContainerUnhealthy" in text
 +    # Prometheus cannot scrape a hung process, so the mail comes after the restart
 +    assert "after the restart" in text and "[ServiceNotReady](#servicenotready)" in text
-+    assert "every compose project on the host" in text
++    assert "of its own compose project" in text and "every compose project" not in text
++    # Docker cannot take back a restart that has begun, so a stop by hand waits for autoheal first
++    assert "Before you stop" in text and "docker compose stop autoheal && docker compose stop" in text
 +    assert "docker compose logs autoheal" in text and "docker compose stop autoheal" in text
 +
 +# --- real containers ------------------------------------------------------------------------------------------------
@@ -27630,6 +27744,7 @@ index 0000000..c69a7f2
 +ID = "0123456789abcdef" * 4
 +RESTART = f"/containers/{ID}/restart"
 +UNIX_ALLOWED = [("GET", "/containers/json"), ("GET", "/v1.45/containers/json"), ("GET", f"/containers/{ID}/json"),
++                ("GET", "/events?since=1&until=2"), ("GET", "/v1.45/events"),
 +                ("POST", RESTART), ("POST", RESTART + "?t=60"), ("POST", "/v1.45/containers/solace-safety-service-1/restart")]
 +TCP_ALLOWED = [("GET", "/_ping"), ("HEAD", "/_ping"), ("GET", "/version"), ("GET", "/containers/json?all=1"), ("GET", f"/v1.45/containers/{ID}/json"),
 +               ("GET", f"/v1.45/containers/{ID}/logs?follow=1&stdout=1"), ("GET", "/v1.45/networks")]
@@ -27641,7 +27756,7 @@ index 0000000..c69a7f2
 +    # reading files, processes or what is typed
 +    ("GET", f"/containers/{ID}/archive?path=/run/secrets"), ("HEAD", f"/containers/{ID}/archive?path=/"), ("GET", f"/containers/{ID}/export"),
 +    ("GET", f"/containers/{ID}/top"), ("GET", f"/containers/{ID}/changes"), ("GET", f"/containers/{ID}/attach/ws"),
-+    ("POST", f"/containers/{ID}/attach"), ("GET", "/secrets"), ("GET", "/configs"), ("GET", "/info"), ("GET", "/events"),
++    ("POST", f"/containers/{ID}/attach"), ("GET", "/secrets"), ("GET", "/configs"), ("GET", "/info"), ("POST", "/events"), ("GET", "/events/"),
 +    ("GET", "/images/json"), ("GET", "/volumes"),
 +    # taking a service away
 +    ("POST", f"/containers/{ID}/stop"), ("POST", f"/containers/{ID}/kill"), ("POST", f"/containers/{ID}/pause"),
@@ -27678,13 +27793,70 @@ index 0000000..c69a7f2
 +    # in any allowed request, and is where two parsers can disagree about the end of one.
 +    unix, tcp = doors
 +    extras = ([], ["-H", "Connection: Upgrade, HTTP2-Settings", "-H", "Upgrade: h2c", "-H", "HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA"],
-+              ["-H", "Upgrade: tcp"], ["--data", "x=1"], ["-H", "Transfer-Encoding: chunked", "--data", "x"])
++              ["-H", "Upgrade: tcp"], ["--data", "x=1"], ["-H", "Transfer-Encoding: chunked", "--data", "x"],
++              # as a number of 32 bits these two are 0 or less
++              ["-H", "Content-Length: 2147483648"], ["-H", "Content-Length: 4294967296"], ["-H", "Content-Length: 1"],
++              # HTTP/2 can carry a body that no header announces, and no client here needs it
++              ["--http2-prior-knowledge", "--data", "x=1", "-H", "Content-Length:"], ["--http2-prior-knowledge"])
 +    for send, method, path in ((unix, "POST", RESTART), (unix, "GET", "/containers/json"), (tcp, "GET", "/_ping")):
-+        assert [status for status, _ in send(*((method, path, *extra) for extra in extras))] == [200, 403, 403, 403, 403], path
-+    # HTTP/2 from its first byte is unpacked by the proxy, which asks the same rules
-+    prior = "--http2-prior-knowledge"
-+    answers = unix(("POST", RESTART, prior), ("POST", "/containers/create", prior), ("GET", f"/containers/{ID}/archive", prior))
-+    assert [status for status, _ in answers] == [200, 403, 403]
++        assert [status for status, _ in send(*((method, path, *extra) for extra in extras))] == [200] + [403] * 9, path
++        # Docker's own client says so when it has no body
++        assert [status for status, _ in send((method, path, "-H", "Content-Length: 0"), (method, path, "--http1.0"))] == [200, 200], path
++
++# Each container is on the list as unhealthy, and this is what Docker says about it a moment later.
++SAYS = {"hung": ("running", "unhealthy"), "reloaded": ("running", "unhealthy"), "recovered": ("running", "healthy"), "restarted": ("running", "starting"),
++        "stopped": ("exited", "unhealthy"), "paused": ("paused", "unhealthy"), "terminated": ("running", "unhealthy"), "killed": ("running", "unhealthy")}
++SIGNALS = {"reloaded": 1, "terminated": 15, "killed": 9}
++
++def _answers(events):
++    ids = {name: f"{i:x}" * 64 for i, name in enumerate(SAYS, start=1)}
++    def answer(body, condition, status=200):
++        return f"    http-request return status {status} content-type application/json string '{body}' if {{ {condition} }}\n"
++    listed = json.dumps([{"Id": i, "Names": [f"/x-{name}-1"], "State": "running", "Labels": {}} for name, i in ids.items()])
++    signals = " ".join(json.dumps({"Type": "container", "Action": "kill", "time": int(time.time()) + 60,
++                                  "Actor": {"ID": ids[name], "Attributes": {"signal": str(signal)}}}) for name, signal in SIGNALS.items())
++    rules = answer(listed, "path /containers/json")
++    if events == "error":
++        rules += answer("{}", "path /events", 500)
++    else:       # Docker forgets old events, and a stop can begin after the list was read
++        rules += answer(signals, f"path /events }} {{ sc0_http_req_cnt {'eq' if events == 'first' else 'gt'} 1") + answer("{}", "path /events")
++    for name, (status, health) in SAYS.items():
++        rules += answer(json.dumps({"Id": ids[name], "State": {"Status": status, "Health": {"Status": health}}}), f"path /containers/{ids[name]}/json")
++    return ids, ("global\n    log stdout format raw daemon\n    tune.bufsize 65536\ndefaults\n    mode http\n    log global\n    timeout client 10s\n"
++                 '    timeout connect 10s\n    timeout server 10s\nfrontend docker\n    log-format "%HM %HU"\n    bind /sock/proxy.sock mode 660\n'
++                 "    bind :2375\n    stick-table type string len 80 size 100 expire 1h store http_req_cnt\n    http-request track-sc0 path\n"
++                 f"{rules}    http-request return status 204 if METH_POST\n    http-request return status 200\n")
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++@pytest.mark.parametrize("events", ["first", "later", "error"])
++def test_autoheal_asks_docker_again_before_each_restart(tmp_path, events):
++    ids, cfg = _answers(events)
++    (tmp_path / "fake.cfg").write_text(cfg, encoding="utf-8")
++    (tmp_path / "fake.cfg").chmod(0o644)
++    project = _project(tmp_path, {"services": {
++        PROXY: {"entrypoint": ["haproxy", "-db", "-f", "/fake.cfg"], "volumes": [f"{tmp_path / 'fake.cfg'}:/fake.cfg:ro"]},
++        AUTOHEAL: {"environment": {"AUTOHEAL_START_PERIOD": "0", "AUTOHEAL_INTERVAL": "1"}}}}, "ws0413-says")
++    def restarted():
++        asked = re.findall(r"POST /containers/(\w+)/restart\?t=60", project._call(["logs", "--no-color", PROXY]).stdout)
++        return {name for name, i in ids.items() if i in asked}
++    def log():
++        proc = project._call(["logs", "--no-color", AUTOHEAL])
++        return proc.stdout + proc.stderr
++    try:
++        project.up([AUTOHEAL])
++        if events != "error":
++            _wait("autoheal did not restart the hung containers", lambda: {"hung", "reloaded"} <= restarted())
++            time.sleep(4)
++            assert restarted() == {"hung", "reloaded"}
++            assert f"/x-hung-1 ({ids['hung'][:12]}) found to be unhealthy - Restarting container now with 60s timeout" in log()
++            assert f"/x-terminated-1 ({ids['terminated'][:12]}) is being stopped" in log()
++        else:       # it cannot see who is being stopped, so it touches nothing, and says so
++            _wait("autoheal did not report Docker's error", lambda: "Docker did not answer" in log())
++            time.sleep(4)
++            assert restarted() == set()
++    finally:
++        project.down()
 +
 +def _docker(*args, check=True):
 +    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=180, check=check).stdout.strip()
@@ -27700,20 +27872,22 @@ index 0000000..c69a7f2
 +
 +@pytest.fixture
 +def healer(tmp_path):
-+    """The real proxy and autoheal of the compose files on the real Docker; autoheal watches only this test's own label."""
++    """The real proxy and autoheal of the compose files on the real Docker; autoheal watches only this test's own label and project."""
 +    label = f"solace.test.{secrets.token_hex(6)}"
 +    project = _project(tmp_path, {"services": {AUTOHEAL: {"environment": {
 +        "AUTOHEAL_CONTAINER_LABEL": label, "AUTOHEAL_START_PERIOD": "1", "AUTOHEAL_INTERVAL": "2"}}}}, "ws0413-heal")
 +    env = _rendered(project)[AUTOHEAL]["environment"]
 +    assert env["AUTOHEAL_CONTAINER_LABEL"] == label     # or it would restart containers of the other stacks here
++    assert env["AUTOHEAL_PROJECT"] == project.name
 +    started = []
-+    def patient(name, *labels):
++    def patient(name, *labels, on_term="sleep 12; touch /saved; exit 0", of=project.name, retries=2):
 +        # never healthy in its first life, and well after a restart; it needs 12 s to put its work away before it stops
-+        script = "trap 'sleep 12; touch /saved; exit 0' TERM; [ -e /seen ] && touch /well; touch /seen; while :; do sleep 1; done"
++        script = f"trap '{on_term}' TERM; [ -e /seen ] && touch /well; touch /seen; while :; do sleep 1; done"
 +        full = f"{project.name}-{name}"
 +        started.append(full)
-+        _docker("run", "-d", "--name", full, "--network", "none", *(x for v in labels for x in ("--label", v)), "--health-cmd", "test -e /well",
-+                "--health-interval", "1s", "--health-retries", "2", "--entrypoint", "sh", AUTOHEAL_IMAGE, "-c", script)
++        _docker("run", "-d", "--name", full, "--network", "none", "--label", f"com.docker.compose.project={of}",
++                *(x for v in labels for x in ("--label", v)), "--health-cmd", "test -e /well",
++                "--health-interval", "1s", "--health-retries", str(retries), "--entrypoint", "sh", AUTOHEAL_IMAGE, "-c", script)
 +        return full
 +    try:
 +        yield project, label, patient
@@ -27727,8 +27901,9 @@ index 0000000..c69a7f2
 +def test_autoheal_restarts_an_unhealthy_container_and_no_other(healer):
 +    project, label, patient = healer
 +    sick, stranger, stopped = patient("sick", f"{label}=true"), patient("stranger", "solace.other=true"), patient("stopped", f"{label}=true")
++    neighbour = patient("neighbour", f"{label}=true", of=f"{project.name}-2")      # the same service of another stack on this host
 +    before = {}
-+    for name in (sick, stranger, stopped):
++    for name in (sick, stranger, stopped, neighbour):
 +        _wait(f"{name} never became unhealthy", lambda name=name: _state(name)["Health"]["Status"] == "unhealthy")
 +        before[name] = _state(name)["StartedAt"]
 +    _docker("kill", stopped)
@@ -27738,10 +27913,54 @@ index 0000000..c69a7f2
 +    assert _state(sick)["StartedAt"] != before[sick]
 +    _docker("exec", sick, "test", "-e", "/saved")      # autoheal's default timeout would have killed it after 10 s
 +    time.sleep(6)                       # three more rounds
-+    assert _state(stranger)["StartedAt"] == before[stranger] and _state(stranger)["Status"] == "running"
++    for other in (stranger, neighbour):
++        assert _state(other)["StartedAt"] == before[other] and _state(other)["Status"] == "running"
 +    assert _state(stopped)["Status"] == "exited" and _state(stopped)["StartedAt"] == before[stopped]
 +    log = project._call(["logs", "--no-color", AUTOHEAL]).stdout
-+    assert sick in log and stranger not in log and stopped not in log
++    assert sick in log and stranger not in log and stopped not in log and neighbour not in log
++
++HANGS = ":"         # a hung process does nothing with TERM and is killed at the end of its grace
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_a_hung_container_that_somebody_stops_stays_stopped(healer):
++    project, label, patient = healer
++    project.up([AUTOHEAL])
++    hung = patient("hung", f"{label}=true", on_term=HANGS, retries=5)
++    before = _state(hung)["StartedAt"]
++    # unhealthy after 5 s and running for 15 more: autoheal looks at it several times while the stop waits
++    stop = subprocess.Popen(["docker", "stop", "-t", "20", hung], stdout=subprocess.DEVNULL)
++    _wait("the container never became unhealthy during its stop", lambda: _state(hung)["Health"]["Status"] == "unhealthy", 15)
++    assert _state(hung)["Running"]
++    assert stop.wait(timeout=90) == 0
++    time.sleep(6)
++    after = _state(hung)
++    assert after["Status"] == "exited" and after["StartedAt"] == before
++    log = project._call(["logs", "--no-color", AUTOHEAL]).stdout
++    assert f"/{hung} (" in log and "is being stopped" in log and "Restarting container now" not in log
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_a_hung_container_delays_no_other_and_autoheal_stops_only_after_its_restart(healer):
++    project, label, patient = healer
++    hung = patient("hung", f"{label}=true", on_term=HANGS)
++    before = _state(hung)["StartedAt"]
++    project.up([AUTOHEAL])
++    def log():
++        return project._call(["logs", "--no-color", AUTOHEAL]).stdout
++    _wait("autoheal did not see the hung container", lambda: hung in log())
++    begun = time.monotonic()
++    quick = patient("quick", f"{label}=true", on_term="exit 0")
++    first = _state(quick)["StartedAt"]
++    _wait("the hung container held up the restart of the other one", lambda: _state(quick)["StartedAt"] != first, 30)
++    assert _state(hung)["StartedAt"] == before and time.monotonic() - begun < 50     # it still has its 60 s
++    assert log().count("Restarting container now") == 2      # one for each: the restart that runs is not asked for again
++    # Docker does not take back a restart that has begun, so this must not return before it is over
++    project._check("stop", project._call(["stop", AUTOHEAL]))
++    assert time.monotonic() - begun > 40 and _state(hung)["StartedAt"] != before
++    _docker("stop", "-t", "1", hung)
++    time.sleep(3)
++    assert _state(hung)["Status"] == "exited"
 +
 +@pytest.mark.integration
 +@pytest.mark.realinfra
@@ -31189,10 +31408,10 @@ index 0000000..7414eb9
 +        p.down()
 diff --git a/tests/e2e/test_mvp_119_autoheal_restart.py b/tests/e2e/test_mvp_119_autoheal_restart.py
 new file mode 100644
-index 0000000..1507798
+index 0000000..9d142ab
 --- /dev/null
 +++ b/tests/e2e/test_mvp_119_autoheal_restart.py
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,50 @@
 +"""MVP-119: a notification-service that hangs (SIGSTOP) turns unhealthy, autoheal restarts it, and the operator gets a mail
 +(WS-04.13; dev and strict profiles)."""
 +from __future__ import annotations
@@ -31235,7 +31454,8 @@ index 0000000..1507798
 +                assert time.monotonic() < deadline, f"autoheal did not restart the hung container within {RECOVERY_S} s: {state}"
 +                time.sleep(5)
 +            wait_ready(e2e_stack, SERVICE, 120)
-+        assert SERVICE in e2e_stack.logs("autoheal")
++        # by its id: another stack on this host has a container of the same service
++        assert f"({container[:12]}) found to be unhealthy" in e2e_stack.logs("autoheal")
 +        with hop("alert_email"):
 +            mail = wait_for_alert(e2e_stack, ALERT, 420, seen=seen, service=SERVICE)
 +            assert mail.subject.strip() == f"[Solace ALERT FIRING] {ALERT} {SERVICE}"

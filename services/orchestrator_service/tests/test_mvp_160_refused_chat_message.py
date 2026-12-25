@@ -14,19 +14,23 @@ from uuid import uuid4
 
 import httpx
 import pytest
+import structlog
 from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
 from services.orchestrator_service.src import api
 from services.orchestrator_service.src.langgraph import crisis_screen as cs
 from services.orchestrator_service.src.langgraph.graph_builder import (
+    CrisisInfo,
     GraphBuilderSettings,
     OrchestratorGraphBuilder,
     TurnResult,
     TurnSettings,
 )
 from solace_clinical import FALLBACK_RESOURCES_VERSION, RESOURCES_VERSION, crisis_resources
+from solace_security import audit_runtime
 from solace_security import middleware as auth
+from solace_security.audit import AuditEventType, AuditOutcome
 from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
 from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
 
@@ -307,6 +311,79 @@ async def test_the_429_does_not_wait_for_a_slow_page_or_screen(edge, jwt_manager
         assert time.monotonic() - started < 2.5
         assert _is_refused(answer) and set(answer.json()) == STATIC
         assert any(e["event"] == "chat_refused_message_still_screening" for e in logs)
+
+
+async def test_ws11_f4_a_429_with_a_crisis_leaves_one_row_and_waits_for_none(edge, jwt_manager, monkeypatch):
+    """No limit holds for these messages: their rows are written one at a time, or a flood would push out others."""
+    from services.orchestrator_service.src import main
+
+    levels = ["ELEVATED", "HIGH", None, "HIGH", "HIGH"]
+
+    async def screened(*args, **kwargs):
+        level = levels.pop(0)
+        return level and CrisisInfo(level=level, categories=["synthetic"], resources=[], resources_version="test-1")
+
+    rows, stored = [], asyncio.Event()
+
+    async def hang(event_type, **fields):
+        rows.append({"event_type": event_type, **fields,
+                     "request_id": structlog.contextvars.get_contextvars()["request_id"]})
+        await stored.wait()
+    monkeypatch.setattr(audit_runtime, "audit", hang)
+    monkeypatch.setattr(main, "_crisis_of_refused", screened)
+    other, mine = "9b4e1f5a-0000-4000-8000-000000000009", _bearer(jwt_manager)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=edge()), base_url="http://edge") as client:
+        async def send(path=CHAT, headers=mine):
+            answer = await client.post(path, json=[{"message": CRISIS_TEXT}] * 2 if path != CHAT else
+                                       {"message": CRISIS_TEXT, "thread_id": str(uuid4())}, headers=headers)
+            await asyncio.sleep(0)
+            assert _is_refused(answer)
+            return answer
+        with capture_logs() as logs:
+            first = await send()
+            assert first.json()["crisis"]["level"] == "ELEVATED" and len(rows) == 1  # which pages nobody
+            assert (await send()).json()["crisis"]["level"] == "HIGH" and len(rows) == 1  # it waits for the first
+            assert (await send(headers=_bearer(jwt_manager, other))).json()["crisis"] is None and len(rows) == 1
+            assert set((await send(headers={})).json()) == STATIC and len(rows) == 1  # nobody knows the caller
+            await send(headers=_bearer(jwt_manager, other))
+            stored.set()
+            await api.finish_audit_rows()
+            await send(BATCH + "/")
+            await api.finish_audit_rows()
+    assert [row["actor_id"] for row in rows] == [USER, USER, other, USER]
+    assert not [e for e in logs if e["event"] == "audit_write_failed"]
+    # The message is the caller's. Nobody has compared the thread that it names.
+    assert rows[0] == {
+        "event_type": AuditEventType.PHI_WRITE, "actor_id": USER, "actor_type": "user", "subject_user_id": USER,
+        "action": f"POST {CHAT}", "outcome": AuditOutcome.DENIED, "resource_type": "chat_turn", "resource_id": None,
+        "details": {"method": "POST", "route": CHAT, "status_code": 429, "reason_code": "RATE_LIMIT_EXCEEDED"},
+        "request_id": first.headers["X-Request-ID"]}
+    assert rows[3]["action"] == f"POST {BATCH}" and CRISIS_TEXT not in repr(rows)
+
+
+@pytest.mark.parametrize("path, body", [(CHAT, {"message": CRISIS_TEXT}), (BATCH, [{"message": CRISIS_TEXT}] * 2)],
+                         ids=["chat", "batch"])
+def test_ws11_f4_no_429_waits_for_its_row_not_even_a_moment(edge, jwt_manager, monkeypatch, in_virtual_time, path, body):
+    """Measured on the clock of the loop: a wait with a time limit counts too."""
+    from services.orchestrator_service.src import main
+
+    async def screened(*args, **kwargs):
+        return CrisisInfo(level="HIGH", categories=["synthetic"], resources=[], resources_version="test-1")
+    asked = []
+
+    async def hang(event_type, **fields):
+        asked.append(event_type)
+        await asyncio.Event().wait()
+    monkeypatch.setattr(audit_runtime, "audit", hang)
+    monkeypatch.setattr(main, "_crisis_of_refused", screened)
+
+    async def work():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=edge()), base_url="http://edge") as client:
+            for _ in range(2):  # the second one's row waits for the first one's
+                answer = await client.post(path, json=body, headers=_bearer(jwt_manager))
+                assert _is_refused(answer) and answer.json()["crisis"]["level"] == "HIGH"
+    _, seconds = in_virtual_time(work)
+    assert seconds < 0.05 and asked == [AuditEventType.PHI_WRITE]
 
 
 def test_the_429_can_be_read_by_a_browser_and_carries_the_request_id(edge, jwt_manager, monkeypatch):

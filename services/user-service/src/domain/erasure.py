@@ -54,7 +54,9 @@ omission is explicit, never silent):
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+import contextlib
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
@@ -64,7 +66,14 @@ import structlog
 
 from solace_common.request_context import acting_as_user
 from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent
-from solace_infrastructure.gdpr.erasure import ErasureBudget, UserDataErasure, run_within
+from solace_infrastructure.gdpr.erasure import (
+    ErasureBudget,
+    ErasureIncomplete,
+    UserDataErasure,
+    run_within,
+)
+from solace_security import audit_runtime
+from solace_security.audit import AuditEventType, AuditOutcome
 
 if TYPE_CHECKING:
     from solace_events.service_plane import ServiceEventPlane
@@ -130,13 +139,31 @@ class ErasureRepeat:
     repeat_count: int
 
 
-def _by_uuid(delete: Callable[[UUID], Awaitable[int]]) -> Callable[[str], Awaitable[int]]:
-    """The deleter as the orchestrator calls it: with the user id as text. It logs a failure by its type only."""
+# The stores that the current erasure has emptied. A run that is cancelled returns no report, and what is gone stays gone.
+_emptied: ContextVar[dict[str, int] | None] = ContextVar("emptied_stores", default=None)
+
+
+@contextlib.contextmanager
+def noting_erased_stores() -> Iterator[dict[str, int]]:
+    """The stores that an erasure inside has emptied so far, with their rows. For the audit row of one that is cancelled."""
+    stores: dict[str, int] = {}
+    token = _emptied.set(stores)
+    try:
+        yield stores
+    finally:
+        _emptied.reset(token)
+
+
+def _register(erasure: UserDataErasure, name: str, delete: Callable[[UUID], Awaitable[int]]) -> None:
+    """Register a deleter as the orchestrator calls it: with the user id as text. It logs a failure by its type only."""
 
     async def _erase(user_id: str) -> int:
-        return await delete(UUID(user_id))
+        deleted = await delete(UUID(user_id))
+        if (stores := _emptied.get()) is not None:
+            stores[name] = deleted
+        return deleted
 
-    return _erase
+    erasure.register(name, _erase)
 
 
 def build_user_data_erasure(
@@ -163,13 +190,41 @@ def build_user_data_erasure(
         return 1 if await preferences_repository.delete(user_id) else 0
 
     erasure = UserDataErasure()
-    erasure.register("user_preferences", _by_uuid(_erase_user_preferences))
-    erasure.register("clinician_assignments", _by_uuid(user_repository.delete_assignments_for_user))
+    _register(erasure, "user_preferences", _erase_user_preferences)
+    _register(erasure, "clinician_assignments", user_repository.delete_assignments_for_user)
     if account_token_repository is not None:
-        erasure.register("account_tokens", _by_uuid(account_token_repository.delete_for_user))
+        _register(erasure, "account_tokens", account_token_repository.delete_for_user)
     if erase_events is not None:
-        erasure.register("event_tables", _by_uuid(erase_events))
+        _register(erasure, "event_tables", erase_events)
     return erasure
+
+
+def unfinished(stores: Mapping[str, int]) -> AuditOutcome:
+    """The outcome of an erasure that stopped half way, with the stores that it emptied."""
+    return AuditOutcome.PARTIAL if stores else AuditOutcome.ERROR
+
+
+def erased_stores_details(
+    stores: Mapping[str, int], *, request_id: UUID | None = None, reason_code: str | None = None,
+) -> dict[str, str | int]:
+    """What the audit row of an erasure says: names of stores, how many rows went, and why it stopped if it did."""
+    details: dict[str, str | int] = {"stores": ",".join(sorted(stores)), "count": sum(stores.values())}
+    if request_id is not None:
+        details["erasure_request_id"] = str(request_id)
+    if reason_code is not None:
+        details["reason_code"] = reason_code
+    return details
+
+
+async def _audit_repeat(
+    repeat: ErasureRepeat, stores: Mapping[str, int], *, outcome: AuditOutcome, reason_code: str | None = None,
+) -> None:
+    """The row of what one repeat erased here, as the other services write theirs. Waits for it a second at most."""
+    await audit_runtime.bounded(audit_runtime.audit(
+        AuditEventType.ACCOUNT_ERASED_IN_SERVICE, actor_id="user-service", actor_type="service", action="repeat_erasure",
+        outcome=outcome, resource_type="user_data", subject_user_id=str(repeat.user_id),
+        details={"service": "user-service", "attempt": repeat.repeat_count + 1,
+                 **erased_stores_details(stores, request_id=repeat.request_id, reason_code=reason_code)}))
 
 
 def _stopping() -> bool:
@@ -212,10 +267,23 @@ async def _repeat_erasure(
     repeat: ErasureRepeat, requests: ErasureRequestRepository, plane: ServiceEventPlane, erasure: UserDataErasure,
     gap: timedelta,
 ) -> bool:
-    """Repeat one erasure; False if it is not due any more: another process has published it."""
+    """Repeat one erasure; False if it is not due any more: another process has published it.
+
+    What it erases has its audit row before the event goes out: publishing can fail, and the data is gone all the same.
+    """
     budget = ErasureBudget(REPEAT_ERASE_SECONDS, parts=len(erasure.store_names))
-    with acting_as_user(repeat.user_id):
-        report = await erasure.erase(str(repeat.user_id), budget=budget)
+    with noting_erased_stores() as emptied:
+        try:
+            with acting_as_user(repeat.user_id):
+                report = await erasure.erase(str(repeat.user_id), budget=budget)
+        except ErasureIncomplete as exc:
+            await _audit_repeat(repeat, exc.report.deleted, reason_code="store_failed",
+                                outcome=unfinished(exc.report.deleted))
+            raise
+        except asyncio.CancelledError:
+            await _audit_repeat(repeat, emptied, reason_code="cancelled", outcome=unfinished(emptied))
+            raise
+    await _audit_repeat(repeat, report.deleted, outcome=AuditOutcome.SUCCESS)
     # The metadata brings a new event id: a consumer skips one that it has handled.
     event = UserDeletedKafkaEvent(
         user_id=repeat.user_id,

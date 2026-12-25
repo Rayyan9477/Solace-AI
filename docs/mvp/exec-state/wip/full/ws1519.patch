@@ -15085,7 +15085,7 @@ index cb0967d..6536ed7 100644
      """
      Get therapy service status and statistics.
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index 53c515e..93a544a 100644
+index 53c515e..0d67303 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -32,7 +32,10 @@ from ..schemas import (
@@ -15109,7 +15109,33 @@ index 53c515e..93a544a 100644
  MEMORY_CONTEXT_UNAVAILABLE = "memory_context_unavailable"
  CRISIS_EVENT_PUBLISH_FAILED = "crisis_event_publish_failed"
  CRISIS_EVENT_UNPUBLISHED = "crisis_event_unpublished"
-@@ -783,6 +788,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -365,6 +370,16 @@ class TherapyOrchestrator(ServiceBase):
+             return self._reconcile(session, durable)
+         return None if self._is_unconfirmed(session) else session
+ 
++    async def _newest_copy(self, session: Any, *, timeout: float) -> Any:
++        """The session as another request, on any worker, has left it while this turn waited; ``session`` when nobody
++        has a newer one, or the store does not answer within ``timeout`` seconds."""
++        try:
++            newest = await self._load_session(session.session_id, timeout=timeout)
++        except Exception as e:
++            logger.warning("session_not_read_again", session_id=str(session.session_id), error_type=type(e).__name__)
++            newest = None
++        return newest or self._session_manager.get_session(session.session_id) or session
++
+     async def _read_stored(self, session_id: UUID) -> tuple[Any, bool]:
+         """The stored copy of a session, and whether a worker has removed it or erased its user."""
+         durable = await _stored(self._session_store.get_session, session_id)
+@@ -635,6 +650,8 @@ class TherapyOrchestrator(ServiceBase):
+                 return True
+             raised = replace(record, current_risk=max_risk(record.current_risk, risk),
+                              safety_flags=[*record.safety_flags, *(f for f in flags if f not in record.safety_flags)])
++            if raised.next_session_focus and self._has_suicide_risk(raised):
++                raised.next_session_focus = self._next_focus(raised)  # it may name a skill
+             if raised == record:
+                 return True
+             try:
+@@ -783,6 +800,7 @@ class TherapyOrchestrator(ServiceBase):
          initial_message = ResponseGenerator.generate_initial_message(session.session_number, treatment_plan)
          suggested_agenda = ResponseGenerator.generate_suggested_agenda(treatment_plan, session.session_number)
          self._session_manager.transition_phase(session_id=session_id, target_phase=SessionPhase.OPENING, trigger="session_start")
@@ -15117,7 +15143,7 @@ index 53c515e..93a544a 100644
          # REV-16: persist the new session durably so a later message on any worker
          # (or after a restart) recovers it via read-through.
          await self._persist_session(session)
-@@ -849,8 +855,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -849,8 +867,8 @@ class TherapyOrchestrator(ServiceBase):
          self._stats["messages_processed"] += 1
          start_time = time.perf_counter()
          resolved_locale = shown_locale(locale)
@@ -15128,7 +15154,7 @@ index 53c515e..93a544a 100644
          time_allowed = self._settings.max_processing_time_ms / 1000
          deadline = start_time + time_allowed
          reserve = min(FINAL_PERSIST_RESERVE_SECONDS, time_allowed / 2)
-@@ -922,7 +928,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -922,7 +940,8 @@ class TherapyOrchestrator(ServiceBase):
              return await self._handle_crisis(session_id, session, screen, degraded, resolved_locale, start_time)
          # Store the screened turn now: what follows can end the turn early, or wait while a
          # concurrent request replaces the cached session, and either would lose the risk.
@@ -15138,11 +15164,12 @@ index 53c515e..93a544a 100644
              degraded.append(SESSION_PERSIST_FAILED)
  
          # Assemble context from Memory Service if enabled; the turn goes on without it
-@@ -958,8 +965,13 @@ class TherapyOrchestrator(ServiceBase):
+@@ -958,8 +977,14 @@ class TherapyOrchestrator(ServiceBase):
                  return failure("Treatment plan not found", "TREATMENT_PLAN_NOT_FOUND")
              # A session at risk is never left without an answer. The check-in needs nothing from the plan.
              degraded.append(TREATMENT_PLAN_UNAVAILABLE)
 +            checkin = ResponseGenerator.generate_safety_checkin_response(crisis_resources(resolved_locale))
++            session = await self._newest_copy(session, timeout=(deadline - time.perf_counter()) / 2)
 +            self._record_reply(session, checkin)
 +            if not await self._persist_session(session, timeout=deadline - time.perf_counter()):
 +                if SESSION_PERSIST_FAILED not in degraded:
@@ -15153,7 +15180,7 @@ index 53c515e..93a544a 100644
                  current_phase=session.current_phase,
                  next_steps=ResponseGenerator.generate_safety_next_steps(),
                  processing_time_ms=int((time.perf_counter() - start_time) * 1000),
-@@ -973,6 +985,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -973,6 +998,7 @@ class TherapyOrchestrator(ServiceBase):
              message=message,
              treatment_plan=treatment_plan,
              conversation_history=conversation_history,
@@ -15161,7 +15188,7 @@ index 53c515e..93a544a 100644
          )
  
          technique = technique_result.get("technique")
-@@ -993,9 +1006,19 @@ class TherapyOrchestrator(ServiceBase):
+@@ -993,9 +1019,19 @@ class TherapyOrchestrator(ServiceBase):
              response_text = ResponseGenerator.with_resources(response_text, crisis_resources(resolved_locale))
          if is_checkin:
              technique = None  # the check-in offers none, so neither the result nor the session may name one
@@ -15182,7 +15209,7 @@ index 53c515e..93a544a 100644
  
          homework = None
          if self._settings.enable_homework_assignment and technique:
-@@ -1011,6 +1034,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1011,6 +1047,7 @@ class TherapyOrchestrator(ServiceBase):
          self._session_manager.update_state(session_id, {"engagement_score": engagement})
  
          session = self._session_manager.get_session(session_id) or session  # it may have ended meanwhile
@@ -15190,7 +15217,94 @@ index 53c515e..93a544a 100644
  
          # REV-16: durably write-through the turn's accumulated state (messages,
          # techniques, phase, engagement AND any safety_flags/current_risk set by
-@@ -1285,8 +1309,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1085,8 +1122,8 @@ class TherapyOrchestrator(ServiceBase):
+             raise
+         logger.info("session_end_completed", session_id=str(session_id), duration_minutes=duration_minutes)
+         return SessionEndResult(
+-            summary=ResponseGenerator.generate_session_summary(session, duration_minutes) if generate_summary else None,
+-            duration_minutes=duration_minutes, recommendations=ResponseGenerator.generate_recommendations(session),
++            summary=self._summary(session, duration_minutes) if generate_summary else None,
++            duration_minutes=duration_minutes, recommendations=self._recommendations(session),
+             session_number=session.session_number)
+ 
+     async def _end_removed_session(
+@@ -1096,6 +1133,8 @@ class TherapyOrchestrator(ServiceBase):
+ 
+         Whose session it was is known from the cached copy or from the record; without both, or after an erasure,
+         there is nothing to end."""
++        from ..infrastructure.redis_session_repository import merge_safety_fields
++
+         if await self._is_known_erased(user_id):
+             return SessionEndResult.failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
+         cached, record = self._session_manager.get_session(session_id), None
+@@ -1107,13 +1146,20 @@ class TherapyOrchestrator(ServiceBase):
+         erased = ours and not await self._raise_record(session_id)
+         if ours:
+             self._forget(session_id)
++            if record is not None and not erased:
++                # As corrected: its risk decides what the answer may advise.
++                record = await _stored(self._unit_of_work.sessions.get, session_id) or record
++                if cached is None:
++                    session = record
++                else:
++                    merge_safety_fields(cached, record)
+         if not ours or erased:
+             return SessionEndResult.failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
+         ended_at = record.ended_at if record is not None and record.ended_at else datetime.now(timezone.utc)
+         duration_minutes = int((ended_at - session.started_at).total_seconds() / 60)
+         summary = None
+         if generate_summary and cached is not None:
+-            summary = ResponseGenerator.generate_session_summary(cached, duration_minutes)
++            summary = self._summary(cached, duration_minutes)
+         elif generate_summary:
+             summary = SessionSummaryDTO(
+                 session_id=session_id, user_id=user_id, session_number=record.session_number,
+@@ -1121,16 +1167,20 @@ class TherapyOrchestrator(ServiceBase):
+                 insights_gained=record.insights_gained, session_rating=record.session_rating,
+                 summary_text=record.summary, next_session_focus=record.next_session_focus)
+         return SessionEndResult(summary=summary, duration_minutes=duration_minutes,
+-                                recommendations=ResponseGenerator.generate_recommendations(session),
++                                recommendations=self._recommendations(session),
+                                 session_number=session.session_number)
+ 
+     async def _record_and_remove(self, session: Any, ended_at: datetime, generate_summary: bool) -> Any:
+         """Record the session, then remove it from the store, unless a turn was stored in between: then again.
+ 
+         So the record has the risk of the last stored turn before the session goes. When this fails, or other turns
+-        overtake every try, the session stays live. Returns the session as it was removed; ``SessionErased`` when its
+-        user was erased meanwhile."""
+-        from ..infrastructure.redis_session_repository import SessionPersistConflict
++        overtake every try, the session stays live. Returns the session as it was removed, with the risk of its record;
++        ``SessionErased`` when its user was erased meanwhile."""
++        from ..infrastructure.redis_session_repository import (
++            SessionPersistConflict,
++            merge_safety_fields,
++        )
++
+         session_id, record = session.session_id, None
+         if self._unit_of_work:
+             # An end that failed can have recorded a risk that the store does not have.
+@@ -1155,6 +1205,8 @@ class TherapyOrchestrator(ServiceBase):
+             await self._correct_failed_end(session_id)
+             raise
+         self._forget(session_id)
++        if record is not None:
++            merge_safety_fields(session, record)
+         return session
+ 
+     async def _save_record(
+@@ -1185,8 +1237,9 @@ class TherapyOrchestrator(ServiceBase):
+                 current_risk=max_risk(live.current_risk, record.current_risk if record else RiskLevel.NONE),
+                 safety_flags=[*known, *(flag for flag in flags if flag not in known)],
+                 summary=ResponseGenerator.generate_summary_text(live) if generate_summary else "",
+-                next_session_focus=ResponseGenerator.generate_next_focus(live) if generate_summary else "",
+             )
++            if generate_summary:
++                entity.next_session_focus = self._next_focus(entity)
+             if entity == record:
+                 break
+             await _stored(self._unit_of_work.sessions.save, entity)
+@@ -1285,8 +1338,10 @@ class TherapyOrchestrator(ServiceBase):
          alerts = sorted(screen.categories)
          self._stats["crisis_interventions"] += 1
          logger.warning("crisis_intervention_triggered", session_id=str(session_id), alert_count=len(alerts))
@@ -15201,7 +15315,7 @@ index 53c515e..93a544a 100644
              # REV-16: durably persist the crisis escalation (safety_flags + current_risk
              # set by _apply_screen, plus the CLOSING transition) with CAS-merge so a
              # concurrent write can never clobber it. A failure must not cost the user the reply:
-@@ -1297,7 +1323,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1297,7 +1352,7 @@ class TherapyOrchestrator(ServiceBase):
                  logger.critical("session_persist_failed", session_id=str(session_id), error_type=type(e).__name__)
                  degraded.append(SESSION_PERSIST_FAILED)
          return TherapyMessageResult(
@@ -15210,7 +15324,7 @@ index 53c515e..93a544a 100644
              current_phase=session.current_phase if session is not None else SessionPhase.CLOSING,
              technique_applied=None, safety_alerts=alerts,
              next_steps=["Contact crisis services", "Ensure immediate safety", "Consider emergency services"],
-@@ -1305,12 +1331,23 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1305,12 +1360,49 @@ class TherapyOrchestrator(ServiceBase):
              risk_level=screen.level, risk_categories=list(alerts), degraded=degraded,
          )
  
@@ -15228,13 +15342,39 @@ index 53c515e..93a544a 100644
 +    def _risk_contraindications(self, session: Any) -> list[str]:
 +        """What the risk of the session forbids a technique (D-05). Reads the cached session as well."""
 +        cached = self._session_manager.get_session(session.session_id) or session
-+        flagged = any(not SUICIDE_RISK_FLAGS.isdisjoint(s.safety_flags) for s in (session, cached))
-+        return [HIGH_SUICIDE_RISK] if flagged or self._is_at_risk(session) else []
++        return [HIGH_SUICIDE_RISK] if any(map(self._has_suicide_risk, (session, cached))) else []
++
++    @staticmethod
++    def _has_suicide_risk(session: Any) -> bool:
++        """Whether a session, or its record, counts as at high suicide risk (D-05): by its level or by a flag."""
++        return (level_rank(known_risk(session.current_risk)) >= level_rank(RiskLevel.ELEVATED)
++                or not SUICIDE_RISK_FLAGS.isdisjoint(session.safety_flags))
++
++    def _advisable(self, session: Any) -> Any:
++        """``session`` as the advice at its end may name it. A practiced skill is history: at high suicide risk no
++        advice names one, because only its name is kept, nor homework from a technique that the risk forbids."""
++        if not self._has_suicide_risk(session):
++            return session
++        forbidden = {technique.technique_id for technique in getattr(session, "techniques_used", ())
++                     if HIGH_SUICIDE_RISK in technique.contraindications}
++        homework = [h for h in session.homework_assigned if h.technique_id not in forbidden]
++        return replace(session, skills_practiced=[], homework_assigned=homework)
++
++    def _next_focus(self, session: Any) -> str:
++        return ResponseGenerator.generate_next_focus(self._advisable(session))
++
++    def _recommendations(self, session: Any) -> list[str]:
++        return ResponseGenerator.generate_recommendations(self._advisable(session))
++
++    def _summary(self, session: Any, duration_minutes: int) -> SessionSummaryDTO:
++        summary = ResponseGenerator.generate_session_summary(session, duration_minutes)
++        summary.next_session_focus = self._next_focus(session)
++        return summary
 +
      async def _generate_response(
          self,
          session: Any,
-@@ -1393,14 +1430,21 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1393,14 +1485,21 @@ class TherapyOrchestrator(ServiceBase):
          return text, LLM_TIMEOUT if reason == "timeout" else LLM_UNAVAILABLE, is_checkin
  
      async def _select_technique(
@@ -15259,7 +15399,7 @@ index 53c515e..93a544a 100644
          selection = await self._technique_selector.select_technique(
              user_id=session.user_id, diagnosis=treatment_plan.primary_diagnosis, severity=treatment_plan.severity,
              modality=treatment_plan.primary_modality, session_phase=session.current_phase, user_context=user_context,
-@@ -1412,7 +1456,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1412,7 +1511,7 @@ class TherapyOrchestrator(ServiceBase):
          """Attempt automatic phase transition if criteria met."""
          if not self._session_manager:
              return
@@ -15268,7 +15408,7 @@ index 53c515e..93a544a 100644
          duration_sec = (datetime.now(timezone.utc) - session.started_at).total_seconds()
          target_phase = None
          if session.current_phase == SessionPhase.OPENING and message_count >= 6:
-@@ -1423,9 +1467,13 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1423,9 +1522,13 @@ class TherapyOrchestrator(ServiceBase):
              self._session_manager.transition_phase(session_id, target_phase, trigger="automatic")
  
      def _create_homework_assignment(self, technique: TechniqueDTO, session: Any) -> HomeworkDTO | None:
@@ -15283,7 +15423,7 @@ index 53c515e..93a544a 100644
  
          # Use HomeworkManager if wired
          if self._homework_manager:
-@@ -1440,7 +1488,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1440,7 +1543,10 @@ class TherapyOrchestrator(ServiceBase):
                  "Body Scan": "mindfulness_practice",
              }
              template_name = template_map.get(technique.name)
@@ -15295,7 +15435,7 @@ index 53c515e..93a544a 100644
                  assignment = self._homework_manager.assign_homework(
                      user_id=session.user_id,
                      template_name=template_name,
-@@ -1458,6 +1509,9 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1458,6 +1564,9 @@ class TherapyOrchestrator(ServiceBase):
                      )
  
          # Fallback to inline creation
@@ -15305,7 +15445,7 @@ index 53c515e..93a544a 100644
          descriptions = {
              "Thought Record": "Complete a thought record when you notice a strong negative emotion. Identify the situation, thought, emotion, and evidence.",
              "Behavioral Activation": "Schedule and complete 3 pleasant activities this week. Rate your mood before and after each activity.",
-@@ -1466,7 +1520,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1466,7 +1575,7 @@ class TherapyOrchestrator(ServiceBase):
              "Values Clarification": "Reflect on your top 3 values and write one way you can honor each value this week.",
          }
          return HomeworkDTO(
@@ -16020,10 +16160,10 @@ index 0000000..b495383
 +    assert EXPOSURE in result.response_text if llm_fails else result.response_text == "a reply"
 diff --git a/services/therapy_service/tests/test_mvp_206_session_record_complete.py b/services/therapy_service/tests/test_mvp_206_session_record_complete.py
 new file mode 100644
-index 0000000..3ea11be
+index 0000000..ea1a5de
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_206_session_record_complete.py
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,335 @@
 +"""MVP-206: the therapy record reflects the work done in the session.
 +
 +Crisis text comes from the phrase lists of the MVP-195 tests, so none is written here.
@@ -16036,19 +16176,24 @@ index 0000000..3ea11be
 +import fakeredis.aioredis
 +import pytest
 +
-+from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.service import (
++    SESSION_PERSIST_FAILED,
++    TREATMENT_PLAN_UNAVAILABLE,
++    TherapyOrchestrator,
++)
 +from services.therapy_service.src.domain.session_manager import SessionManager
 +from services.therapy_service.src.domain.technique_selector import TechniqueSelector
 +from services.therapy_service.src.infrastructure.redis_session_repository import (
 +    RedisSessionRepository,
 +)
++from services.therapy_service.src.infrastructure.repository import create_unit_of_work
 +from services.therapy_service.src.schemas import RiskLevel, SessionPhase
 +from services.therapy_service.tests.test_mvp_195_shared_lexicon_screen import (
 +    ELEVATED_TEXT,
 +    KILL_SELF,
 +    NORMAL,
 +)
-+from solace_clinical import screen_text
++from solace_clinical import level_rank, screen_text
 +
 +AVOIDING = "I have been avoiding my friends lately"
 +
@@ -16162,6 +16307,198 @@ index 0000000..3ea11be
 +    alone = manager.calculate_engagement_score(session)
 +    session.messages.append({"role": "assistant", "content": "a reply"})
 +    assert manager.calculate_engagement_score(session) == alone == pytest.approx(0.5)
++
++
++# ---- The check-in without a plan: its write is reported, and it puts no older copy back ----
++
++class _FailingWrites:
++    """The store, whose writes with the given numbers fail once it is armed."""
++
++    def __init__(self, store: RedisSessionRepository, failing: set[int]) -> None:
++        self._store, self._failing, self.writes = store, failing, None
++
++    def __getattr__(self, name: str):
++        return getattr(self._store, name)
++
++    async def save_session_cas_merge(self, session) -> None:
++        if self.writes is not None:
++            self.writes += 1
++            if self.writes in self._failing:
++                raise ConnectionError("down")
++        await self._store.save_session_cas_merge(session)
++
++
++@pytest.mark.parametrize("failing", [{2}, {1, 2}], ids=["reply", "both"])
++async def test_mvp_206_an_unstored_check_in_is_reported_once(failing) -> None:
++    store = _FailingWrites(_store(), failing)
++    orch, _, uid, start = await _started(session_store=store)
++    orch._treatment_plans.clear()
++    store.writes = 0
++    result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])
++    assert result.success is True and store.writes == 2
++    assert sorted(result.degraded) == [SESSION_PERSIST_FAILED, TREATMENT_PLAN_UNAVAILABLE]
++
++
++@pytest.mark.parametrize("adopted", [True, False], ids=["this-worker-has-it", "only-the-other-has-it"])
++async def test_mvp_206_the_check_in_overwrites_no_turn_of_another_worker(adopted: bool) -> None:
++    store = _store()
++    orch, _, uid, start = await _started(session_store=store)
++    other = TherapyOrchestrator(
++        technique_selector=TechniqueSelector(), session_manager=SessionManager(), session_store=store)
++    await other.initialize()
++    crisis = []
++
++    async def slow_plan(*args, **kwargs):
++        crisis.append(await other.process_message(start.session_id, uid, KILL_SELF, []))
++        if adopted:
++            await orch.get_session_state(start.session_id)
++        raise ConnectionError("down")
++
++    orch._get_plan = slow_plan
++    result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])
++    stored = await store.get_session(start.session_id)
++    assert (stored.current_phase, stored.current_risk) == (SessionPhase.CLOSING, RiskLevel.CRITICAL)
++    assert [m["role"] for m in stored.messages] == ["user", "user", "assistant", "assistant"]
++    assert [m["content"] for m in stored.messages[1:]] == [KILL_SELF, crisis[0].response_text, result.response_text]
++    assert result.current_phase == SessionPhase.CLOSING and SESSION_PERSIST_FAILED not in result.degraded
++
++
++async def test_mvp_206_the_check_in_is_given_when_the_second_look_fails() -> None:
++    store = _store()
++    orch, _, uid, start = await _started(session_store=store)
++
++    async def down(*args, **kwargs):
++        raise ConnectionError("down")
++
++    async def no_plan(*args, **kwargs):
++        read, store.get_session = store.get_session, down
++        orch._read_back = lambda: setattr(store, "get_session", read)
++
++    orch._get_plan = no_plan
++    result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])
++    orch._read_back()
++    assert result.success is True and result.degraded == [TREATMENT_PLAN_UNAVAILABLE]
++    assert _roles(await store.get_session(start.session_id)) == ["user", "assistant"]
++
++
++# ---- A practiced skill is history: at risk, no text of the end tells the user to go on with it (D-05) ----
++
++EXPOSURE = "Exposure Hierarchy"
++HOMEWORK_ADVICE = "Complete assigned homework before next session"
++
++
++async def _exposure_practiced(store, uow, **kwargs):
++    """The user's second session, in which the recency penalty on the first technique makes exposure the choice."""
++    manager = SessionManager()
++    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=manager,
++                               session_store=store, unit_of_work=uow, **kwargs)
++    await orch.initialize()
++    uid = uuid4()
++    for _ in range(2):
++        start = await orch.start_session(uid, uuid4(), {"diagnosis": "Anxiety"})
++        manager.get_session(start.session_id).current_phase = SessionPhase.WORKING
++        await orch.process_message(start.session_id, uid, NORMAL, [])
++    session = manager.get_session(start.session_id)
++    assert session.skills_practiced == [EXPOSURE] and session.homework_assigned
++    return orch, uid, start.session_id
++
++
++def _assert_no_advice(result) -> None:
++    assert EXPOSURE not in result.summary.next_session_focus and result.summary.next_session_focus
++    assert not [r for r in result.recommendations if EXPOSURE in r] and HOMEWORK_ADVICE not in result.recommendations
++
++
++async def test_mvp_206_without_a_risk_the_end_names_the_skill() -> None:
++    uow = create_unit_of_work()
++    orch, uid, sid = await _exposure_practiced(_store(), uow)
++    result = await orch.end_session(sid, uid)
++    assert EXPOSURE in result.summary.next_session_focus and HOMEWORK_ADVICE in result.recommendations
++    assert [r for r in result.recommendations if EXPOSURE in r]
++    assert EXPOSURE in (await uow.sessions.get(sid)).next_session_focus
++
++
++@pytest.mark.parametrize("texts", [[ELEVATED_TEXT], [KILL_SELF], [ELEVATED_TEXT, KILL_SELF]],
++                         ids=["elevated", "crisis", "both"])
++async def test_mvp_206_no_practice_advice_at_risk(texts) -> None:
++    uow = create_unit_of_work()
++    orch, uid, sid = await _exposure_practiced(_store(), uow)
++    for text in texts:
++        await orch.process_message(sid, uid, text, [])
++    result = await orch.end_session(sid, uid)
++    record = await uow.sessions.get(sid)
++    assert level_rank(record.current_risk) >= level_rank(RiskLevel.ELEVATED)
++    _assert_no_advice(result)
++    assert record.next_session_focus == result.summary.next_session_focus
++    assert EXPOSURE in result.summary.skills_practiced and EXPOSURE in record.skills_practiced
++
++
++async def test_mvp_206_no_practice_advice_with_a_suicide_risk_flag() -> None:
++    uow = create_unit_of_work()
++    orch, uid, sid = await _exposure_practiced(_store(), uow)
++    orch._session_manager.get_session(sid).safety_flags.append("self_harm")
++    result = await orch.end_session(sid, uid)
++    _assert_no_advice(result)
++    assert EXPOSURE not in (await uow.sessions.get(sid)).next_session_focus
++
++
++async def test_mvp_206_homework_that_the_risk_allows_is_still_advised() -> None:
++    orch, uid, sid = await _exposure_practiced(_store(), create_unit_of_work())
++    session = orch._session_manager.get_session(sid)
++    session.homework_assigned.append(session.homework_assigned[0].model_copy(update={"technique_id": uuid4()}))
++    session.current_risk = RiskLevel.HIGH
++    result = await orch.end_session(sid, uid)
++    assert HOMEWORK_ADVICE in result.recommendations and len(result.summary.homework_assigned) == 2
++
++
++async def test_mvp_206_the_risk_of_an_earlier_failed_end_counts() -> None:
++    """The record can hold a risk that the store does not have."""
++    uow = create_unit_of_work()
++    orch, uid, sid = await _exposure_practiced(_store(), uow)
++    session = orch._session_manager.get_session(sid)
++    record = await orch._save_record(session, None, session.updated_at, True)
++    record.current_risk = RiskLevel.CRITICAL
++    await uow.sessions.save(record)
++    result = await orch.end_session(sid, uid)
++    _assert_no_advice(result)
++    assert EXPOSURE not in (await uow.sessions.get(sid)).next_session_focus
++
++
++@pytest.mark.parametrize("record_raised", [True, False], ids=["record-raised", "only-the-marker-raised"])
++async def test_mvp_206_a_risk_after_the_end_takes_the_advice_out_of_the_record(record_raised: bool) -> None:
++    store, uow = _store(), create_unit_of_work()
++    orch, uid, sid = await _exposure_practiced(store, uow)
++    assert EXPOSURE in (await orch.end_session(sid, uid)).summary.next_session_focus
++    if record_raised:
++        await orch.process_message(sid, uid, KILL_SELF, [])
++        assert EXPOSURE not in (await uow.sessions.get(sid)).next_session_focus
++    else:  # the worker of the crisis message raised the marker, then lost Postgres
++        await store.raise_removed(sid, RiskLevel.CRITICAL, [])
++    _assert_no_advice(await orch.end_session(sid, uid))  # the answer of the first end may have been lost
++    record = await uow.sessions.get(sid)
++    assert record.current_risk == RiskLevel.CRITICAL and EXPOSURE not in record.next_session_focus
++    assert record.skills_practiced == [EXPOSURE]
++
++
++async def test_mvp_206_an_old_copy_of_an_ended_session_gives_no_advice() -> None:
++    """Another worker has ended the session and then seen the crisis; this worker still has the calm copy."""
++    store, uow = _store(), create_unit_of_work()
++    orch, uid, sid = await _exposure_practiced(store, uow)
++    other = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                                session_store=store, unit_of_work=uow)
++    await other.initialize()
++    await other.end_session(sid, uid)
++    await other.process_message(sid, uid, KILL_SELF, [])
++    assert orch._session_manager.get_session(sid).current_risk == RiskLevel.NONE
++    _assert_no_advice(await orch.end_session(sid, uid))
++
++
++async def test_mvp_206_a_record_without_a_summary_gets_none_from_a_late_risk() -> None:
++    uow = create_unit_of_work()
++    orch, uid, sid = await _exposure_practiced(_store(), uow)
++    await orch.end_session(sid, uid, generate_summary=False)
++    await orch.process_message(sid, uid, KILL_SELF, [])
++    record = await uow.sessions.get(sid)
++    assert record.current_risk == RiskLevel.CRITICAL and record.next_session_focus == ""
 diff --git a/services/therapy_service/tests/test_mvp_207_phi_free_logs.py b/services/therapy_service/tests/test_mvp_207_phi_free_logs.py
 index 65fb071..31821ec 100644
 --- a/services/therapy_service/tests/test_mvp_207_phi_free_logs.py

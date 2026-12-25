@@ -9,6 +9,9 @@ from fastapi.testclient import TestClient
 from fixtures import InMemoryUserPreferencesRepository, InMemoryUserRepository
 from pydantic import ValidationError
 
+from solace_security.auth import TokenType
+from solace_security.middleware import AuthenticatedUser
+from solace_security.middleware import get_current_user as audited_user
 from src.api import UpdateProfileRequest, get_current_user, get_user_service, router
 from src.domain.entities import User
 from src.domain.service import UserService
@@ -60,6 +63,7 @@ def test_d29_the_profile_route_answers_422_and_hands_the_service_only_canonical_
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id="synthetic")
+    app.dependency_overrides[audited_user] = lambda: AuthenticatedUser(user_id="synthetic", token_type=TokenType.ACCESS)
     app.dependency_overrides[get_user_service] = lambda: _Service()
     client = TestClient(app)
     assert client.put("/users/me", json={"locale": "english"}).status_code == 422

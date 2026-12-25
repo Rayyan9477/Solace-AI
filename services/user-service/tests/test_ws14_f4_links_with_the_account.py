@@ -24,6 +24,7 @@ from identity_testkit import (
 from runtime_fakes import fake_runtime
 from structlog.testing import capture_logs
 
+from solace_security.audit import AuditOutcome
 from src import main
 from src.infrastructure.oauth_google import GoogleIdentity
 
@@ -121,7 +122,9 @@ async def test_ws14_f4_links_that_cannot_be_deleted_undo_the_deletion(monkeypatc
     assert await state.user_repository.get_by_id(user_id) == before
     assert await state.oauth_account_repository.get_user_id("google", "g-own") == user_id
     assert not [e for e in logs if e["event"] in ("gdpr_erasure_audit", "user_deleted")]
-    assert spy.calls == [] and "synthetic-secret" not in repr(logs)
+    [row] = spy.calls  # of what the stores erased; the links are still there (WS-13.F5)
+    assert row["outcome"] is AuditOutcome.PARTIAL and "oauth_accounts" not in row["details"]["stores"]
+    assert "synthetic-secret" not in repr(logs) and "synthetic-secret" not in repr(row)
     if path == "fanout":
         assert state.user_service._event_plane.published == [] and state.user_service._erasure_requests._requests == {}
     assert (await state.user_service.delete_user(user_id)).success is True

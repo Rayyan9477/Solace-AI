@@ -9,6 +9,9 @@ from fastapi.testclient import TestClient
 from fixtures import InMemoryUserPreferencesRepository, InMemoryUserRepository
 from pydantic import ValidationError
 
+from solace_security.auth import TokenType
+from solace_security.middleware import AuthenticatedUser
+from solace_security.middleware import get_current_user as audited_user
 from src.api import UpdateProfileRequest, get_current_user, get_user_service, router
 from src.domain.entities import User
 from src.domain.service import UserService
@@ -69,6 +72,7 @@ async def test_mvp_329_an_empty_value_clears_the_field(stored) -> None:
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id=user.user_id)
+    app.dependency_overrides[audited_user] = lambda: AuthenticatedUser(user_id=str(user.user_id), token_type=TokenType.ACCESS)
     app.dependency_overrides[get_user_service] = lambda: service
 
     answer = TestClient(app).put("/users/me", json={"display_name": "New", "avatar_url": "", "bio": ""})

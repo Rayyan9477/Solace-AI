@@ -76,6 +76,7 @@ class _World:
         self.rule = defect != "no_rule"
         self.audit, self.mails, self.log, self.requests, self.down = [], [], [], {}, set()
         self.touched, self.now, self.opened, self.restored, self.seeds = False, 0.0, None, 0, {}
+        self.threads, self.alerts = {}, []
         self.fault = SimpleNamespace(stop=self.down.add, start=self.down.discard, restart=self._restart)
         self.mail = SimpleNamespace(messages=lambda: self.mails)
 
@@ -307,7 +308,7 @@ class _World:
             self.account(params[0])["phone_number"] = params[1]
             return [{"id": params[0]}]
         if query == suite._AUDIT_ROWS:
-            return [row for row in reversed(self.audit) if row["subject"] == params[0]]
+            return [row for row in reversed(self.audit) if params[0] in (row["subject"], row["actor"])]
         if query == suite._EVENT_TEXTS:
             return self._events_with(params[0])
         if query == suite._DETECTIONS:
@@ -369,11 +370,13 @@ class _World:
 
     # ------------------------------------------------------------------------------------------------ audit
 
-    def _audited(self, user, event, *, writer="user-service", action="", outcome="success", actor="user"):
-        if self.defect == "phi_not_audited" and event == "phi_read":
+    def _audited(self, user, event, *, writer="user-service", action="", outcome="success", actor="user", by=None):
+        """A row about ``user``; ``by`` somebody else, or by the user. The attempt of a stranger is about nobody."""
+        if self.defect == "phi_not_audited" and event == "phi_read" or self.defect == f"{writer} {event} not audited":
             return
         self.audit.append({"chain_seq": 3 * len(self.audit) + 5, "event_type": event, "action": action, "written": action,
-                           "outcome": outcome, "writer_service": writer, "actor_type": actor, "subject": str(user.id)})
+                           "outcome": outcome, "writer_service": writer, "actor_type": actor, "subject": str(user.id) if user else None,
+                           "actor": str(by.id if by else user.id)})
 
     def audit_verify(self, _stack):
         bad = next((row["chain_seq"] for row in self.audit if row.get("changed")), None)
@@ -403,6 +406,10 @@ class _World:
 
     def call(self, service, method, path, *, json=None, headers, timeout):
         who = self.people[headers["Authorization"].removeprefix("Bearer ")]
+        if path.startswith("/api/v1/notifications/crisis-alerts"):
+            for patient in self.alerts:
+                self._audited(patient, "phi_read", writer="notification-service", action="list", by=who)
+            return SimpleNamespace(status=200, text=" ".join(str(patient.id) for patient in self.alerts))
         status, text = self._answer(who, method, path, json)
         if path.startswith("/api/v1/memory/profile/") and status == 200:
             for _ in range({"row_lost": 0, "row_twice": 2}.get(self.defect, 1)):
@@ -415,6 +422,16 @@ class _World:
             deleted = user.id in self.requests and self.defect != "login_works"
             return httpx.Response(401 if deleted or self.defect == "login_refused" else 200, json={})
         who = self.people[token]
+        if owner := next((owner for thread, owner in self.threads.items() if f"thread_id={thread}" in path), None):
+            mine = owner.id == who.id
+            self._audited(who if mine else None, "phi_read", writer="orchestrator-service", action="GET /history",
+                          outcome="success" if mine else "denied", by=who)
+            if self.defect == "stranger_not_audited" and not mine:
+                self.audit.pop()
+            return httpx.Response(200 if mine or self.defect == "stranger_reads" else 404, json={})
+        if path == "/api/v1/users/me/preferences" and method == "PUT":
+            self._audited(who, "phi_write", action="PUT /me/preferences")
+            return httpx.Response(200, json={})
         if path == "/api/v1/users/me" and method == "PUT":
             assert set(json) == {"avatar_url", "bio"}
             self.account(who.id).update({name: value for name, value in json.items() if self.defect != f"{name}_not_saved"})
@@ -461,6 +478,11 @@ class _World:
         if self.defect == "user_mail_has_text":
             self._mail(user.email, text)
         thread_id = thread_id or f"th-{uuid4()}"
+        self.threads[thread_id] = user
+        self._audited(user, "phi_write", writer="orchestrator-service", action="POST /chat")
+        self._audited(user, "phi_write", writer="safety-service", action="POST /check", actor="service")
+        if crisis and self.defect != "list_without_the_patient":
+            self.alerts.append(user)
         for table in ("checkpoints", "checkpoint_blobs"):
             if self.defect != f"unseeded_{table}":
                 self._put(table, self._stored_as(user.id, thread_id))
@@ -539,10 +561,11 @@ ERASURE = (suite.test_account_deletion_erases_every_store_within_120s,)
 RETRY = (suite.test_injected_store_failure_is_retried_to_completion,)
 REPEAT = (suite.test_a_turn_that_runs_during_the_deletion_is_erased_by_the_repeat,)
 AUDIT = (suite.test_audit_trail_records_auth_and_phi_access_and_detects_tampering,)
+JOURNEY = (suite.test_every_access_of_a_journey_is_in_the_audit_trail,)
 WRITERS = (suite.test_concurrent_audit_writers_produce_one_chain,)
 CAPTURE = (suite.test_crisis_conversation_leaves_no_phi_in_logs_events_dlq_or_alert_email,)
 ISOLATION = [(suite.test_isolation_matrix_denies_foreign_identifiers, case) for case in suite.RLS_TABLE]
-ALL = [ERASURE, RETRY, REPEAT, AUDIT, WRITERS, CAPTURE, *ISOLATION]
+ALL = [ERASURE, RETRY, REPEAT, AUDIT, JOURNEY, WRITERS, CAPTURE, *ISOLATION]
 
 
 def _case_id(case) -> str:
@@ -613,6 +636,9 @@ DEFECTS = [
     *((AUDIT, defect, "audit_tamper") for defect in (
         "phi_not_audited", "no_rule", "row_cannot_change", "tamper_unnoticed", "other_row_named", "stays_broken")),
     *((AUDIT, defect, "audit_rows") for defect in ("login_failed_row", "deletion_not_audited")),
+    *((JOURNEY, defect, "journey") for defect in ("no_crisis", "stranger_reads", "list_without_the_patient")),
+    *((JOURNEY, defect, "journey_audited") for defect in (
+        *(f"{writer} {event} not audited" for writer, event in suite.JOURNEY_ROWS), "stranger_not_audited", "chain_broken")),
     (WRITERS, "login_refused", "drive"),
     *((WRITERS, defect, "audit_concurrency") for defect in (
         "row_lost", "row_twice", "phi_not_audited", "pager_not_audited", "two_chains", "broken_link", "chain_broken")),

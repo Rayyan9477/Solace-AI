@@ -251,7 +251,7 @@ async def test_mvp_213_verify_email_accepts_the_token_from_the_emailed_link():
 
     async def verify_email(user_id, token):  # spy with WS-14.6's signature verify_email(user_id: UUID | None, token)
         seen.append((user_id, token))
-        return SimpleNamespace(success=token == "tok-123", error="internal detail", error_code="INVALID_TOKEN")
+        return SimpleNamespace(success=token == "tok-123", error="internal detail", error_code="INVALID_TOKEN", user_id=uid)
 
     state.user_service.verify_email = verify_email
     async with client_for(app) as c:
@@ -272,7 +272,7 @@ async def test_mvp_213_the_body_wins_over_the_query():
 
     async def verify_email(user_id, token):
         seen.append((user_id, token))
-        return SimpleNamespace(success=True, error=None, error_code=None)
+        return SimpleNamespace(success=True, error=None, error_code=None, user_id=uuid4())
 
     state.user_service.verify_email = verify_email
     query = {"user_id": str(query_id), "token": "from-query"}

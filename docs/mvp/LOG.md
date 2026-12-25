@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-25 (21:30 UTC): W3 audit landing staged (29 files); second route sweep running; W4 first strict pass complete
+- At 21:30 UTC (tracker): 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 27 held in review; 6 in progress; 25 not started. 188 files in `exec-state/pending/`.
+- Last save on GitHub: `0befe3e` (20:33 UTC). The W3 audit landing (WS-13.F5 without its W4 parts, WS-11.F4, the live journey test; 29 files) is staged in the main checkout and goes out at 22:05 UTC at the latest.
+- WS-11.F4 is finished after three closing rounds, with no product fault in the last. Merged into `w3aud`, `w3e2e` and `w4b`; final patch `pending/WS-11.F4.patch`.
+- Final strict live run of `w3aud`: boot and secrets 56, chat, privacy and OAuth 28, crisis and alert delivery 6, faults 14 (104 passed). New live test `test_every_access_of_a_journey_is_in_the_audit_trail` (`tests/e2e/test_w3_privacy.py`) passed with the two other audit tests (3 passed). Offline on the final tree: orchestrator 8652, integration 435, contracts and gates 176, real PostgreSQL 2, all passed.
+- Status wording: W3 is "landed, second sweep running". Not "W3 complete" until `wf_a1abbe5a-560` (four sweepers, skeptics and a critic) reports.
+- W4 (`w4b`): first strict live pass complete (boot 58, chat 28, crisis 6, faults 14; dev boot 46). WS-12.15, WS-18.16, WS-12.F4 and WS-11.F4 joined afterwards; one more live pass is due before the W4 landing.
+- Running: WS-03.10 (`wf_1683dda8-c1d`), WS-04.13 (`wf_7c653b87-cc0`), WS-15.19 with WS-15.21 (`wf_19104bc1-bad`) in review; WS-05.17 (`wf_933b277d-9d3`) and WS-03.12 (`wf_2aa6a108-c4f`) implementing.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-25 (19:40 UTC): W3 audit fix in `w3aud` (WS-13.F5, WS-11.F4); W4 lanes held and joined in `w4b`; container restart at 17:31 UTC
 - At 19:33 UTC (tracker): 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 25 held in review; 6 in progress; 27 not started. 184 files in `exec-state/pending/`.
 - Container restart at 17:31 UTC; nothing lost. After a restart: `service docker start`, then `echo 262144 > /sys/fs/cgroup/cpu/docker/cpu.shares`.

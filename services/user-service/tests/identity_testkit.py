@@ -20,6 +20,7 @@ from fixtures import (
 )
 
 from solace_infrastructure.runtime import ServiceRuntimeSpec, create_service_app
+from src.api import router as api_router  # noqa: F401 - for tests/realinfra, which take service names from here
 from src.api_auth import auth_router
 from src.auth import (
     InMemoryFailureCounter,

@@ -1509,7 +1509,7 @@ index 7cf65e2..3cf198f 100644
          graph_builder=graph,
          registry=registry,
 diff --git a/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
-index 8796eb4..7b692a8 100644
+index 8796eb4..c8b7bac 100644
 --- a/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
 +++ b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
 @@ -14,19 +14,23 @@ from uuid import uuid4
@@ -1536,7 +1536,7 @@ index 8796eb4..7b692a8 100644
  from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
  from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
  
-@@ -309,6 +313,54 @@ async def test_the_429_does_not_wait_for_a_slow_page_or_screen(edge, jwt_manager
+@@ -309,6 +313,79 @@ async def test_the_429_does_not_wait_for_a_slow_page_or_screen(edge, jwt_manager
          assert any(e["event"] == "chat_refused_message_still_screening" for e in logs)
  
  
@@ -1588,15 +1588,40 @@ index 8796eb4..7b692a8 100644
 +    assert rows[3]["action"] == f"POST {BATCH}" and CRISIS_TEXT not in repr(rows)
 +
 +
++@pytest.mark.parametrize("path, body", [(CHAT, {"message": CRISIS_TEXT}), (BATCH, [{"message": CRISIS_TEXT}] * 2)],
++                         ids=["chat", "batch"])
++def test_ws11_f4_no_429_waits_for_its_row_not_even_a_moment(edge, jwt_manager, monkeypatch, in_virtual_time, path, body):
++    """Measured on the clock of the loop: a wait with a time limit counts too."""
++    from services.orchestrator_service.src import main
++
++    async def screened(*args, **kwargs):
++        return CrisisInfo(level="HIGH", categories=["synthetic"], resources=[], resources_version="test-1")
++    asked = []
++
++    async def hang(event_type, **fields):
++        asked.append(event_type)
++        await asyncio.Event().wait()
++    monkeypatch.setattr(audit_runtime, "audit", hang)
++    monkeypatch.setattr(main, "_crisis_of_refused", screened)
++
++    async def work():
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=edge()), base_url="http://edge") as client:
++            for _ in range(2):  # the second one's row waits for the first one's
++                answer = await client.post(path, json=body, headers=_bearer(jwt_manager))
++                assert _is_refused(answer) and answer.json()["crisis"]["level"] == "HIGH"
++    _, seconds = in_virtual_time(work)
++    assert seconds < 0.05 and asked == [AuditEventType.PHI_WRITE]
++
++
  def test_the_429_can_be_read_by_a_browser_and_carries_the_request_id(edge, jwt_manager, monkeypatch):
      monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://app.example.test")
      answer = TestClient(edge()).post(CHAT, content=json.dumps({"message": CRISIS_TEXT}),
 diff --git a/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py b/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py
 new file mode 100644
-index 0000000..5ab0096
+index 0000000..e21b38e
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py
-@@ -0,0 +1,1318 @@
+@@ -0,0 +1,1387 @@
 +"""WS-11.F4: a read of a chat history, a chat turn, a replay and a refusal leave a row in the audit trail (IF-14).
 +
 +The rows pass through the real ``AuditWriter``; only the write to PostgreSQL is replaced, by ``Store``. No crisis lexicon
@@ -2362,6 +2387,11 @@ index 0000000..5ab0096
 +    _limits(app, max_per_user=0)
 +
 +
++async def _over_the_limit(app, monkeypatch, jwt, wire):
++    _limits(app, messages_per_minute=0)
++    wire.say(chat(CALM_TEXT), chat(CALM_TEXT))
++
++
 +def _closed_by_the_service(close_code):
 +    async def closed(app, monkeypatch, jwt, wire):
 +        limiter = _limits(app)
@@ -2379,8 +2409,9 @@ index 0000000..5ab0096
 +@pytest.mark.parametrize("text", [CALM_TEXT, CRISIS_TEXT], ids=["calm", "crisis"])
 +@pytest.mark.parametrize("end, code, closed", [
 +    (_idle, "IDLE_TIMEOUT", 1000), (_expired_while_idle, "auth_expired", 4401), (_over_the_cap, "TOO_MANY_CONNECTIONS", 4429),
-+    (_closed_by_the_service(4401), "auth_expired", 4401), (_closed_by_the_service(1001), "CLOSED_BY_SERVER", 1001)],
-+    ids=["idle", "expired", "too many sockets", "erased user", "closed"])
++    (_over_the_limit, "RATE_LIMITED", 4429), (_closed_by_the_service(4401), "auth_expired", 4401),
++    (_closed_by_the_service(1001), "CLOSED_BY_SERVER", 1001)],
++    ids=["idle", "expired", "too many sockets", "too many messages", "erased user", "closed"])
 +async def test_a_message_that_crosses_the_close_and_shows_a_crisis_leaves_one_row(store, monkeypatch, jwt, text, end, code,
 +                                                                                closed):
 +    app = await _app()
@@ -2437,6 +2468,38 @@ index 0000000..5ab0096
 +    assert _is_denied(await store.row(), "TOO_MANY_CONNECTIONS")
 +
 +
++class Unreading(Wire):
++    """A client that takes no ``safety.alert``: ``sending`` is set when the first one begins, and it never ends."""
++
++    def __init__(self, *args, **kwargs):
++        self.sending = asyncio.Event()
++        super().__init__(*args, **kwargs)
++
++    async def _send(self, message):
++        if message["type"] == "websocket.send" and json.loads(message["text"])["type"] == "safety.alert":
++            self.sending.set()
++            await asyncio.Event().wait()
++        await super()._send(message)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("limits, said, code", [
++    ({}, [chat(CRISIS_TEXT, thread_id=7)], "INVALID_FRAME"),
++    ({"messages_per_minute": 0}, [chat(CALM_TEXT), chat(CRISIS_TEXT)], "RATE_LIMITED"),
++    ({"max_per_user": 0}, [chat(CRISIS_TEXT)], "TOO_MANY_CONNECTIONS")],
++    ids=["the socket stays open", "the message closes the socket", "the socket was closing"])
++async def test_a_stop_while_the_alert_of_a_refused_message_is_sent_keeps_its_row(store, limits, said, code):
++    app = await _app()
++    _limits(app, **limits)
++    wire = Unreading(app, SESSION)
++    wire.say(*said)
++    async with asyncio.timeout(5):
++        await wire.sending.wait()
++    wire.handler.cancel()
++    await asyncio.wait({wire.handler})
++    assert wire.handler.cancelled() and _is_denied(await store.row(), code)
++
++
 +@pytest.mark.asyncio
 +async def test_a_crisis_message_that_a_client_left_behind_leaves_one_row(store):
 +    """A client that comes back gets the alert, or has it on another socket: whether it was seen is not known here."""
@@ -2481,6 +2544,37 @@ index 0000000..5ab0096
 +    code = "CONSENT_REQUIRED" if consent else "THREAD_NOT_FOUND"
 +    assert (first.outcome, first.details["reason_code"], first.subject_user_id) == ("denied", code, USER if consent else None)
 +    assert len(more) == len(crosses) and all(_is_denied(row, code) and row.correlation_id for row in more)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("thread, code", [(None, "CONSENT_REQUIRED"), (THEIRS, "THREAD_NOT_FOUND")],
++                         ids=["consent at the message", "thread of the frame"])
++async def test_a_crisis_message_after_a_calm_refused_one_has_its_own_row(store, jwt, thread, code):
++    """The row of the calm message does not stand for the one that crosses the close and is shown a crisis."""
++    app = await _app()
++    if not thread:
++        checks = iter([True])
++        jwt.side_effect = lambda token: token_ok(USER, cns={"ok": next(checks, False)})
++    wire = Wire(app, SESSION, crosses=[chat(CRISIS_TEXT)])
++    wire.say(chat(CALM_TEXT, **({"thread_id": thread} if thread else {})))
++    await wire.ended()
++    assert wire.code == 4403 and len(app.state.graph_builder.paged) == 1
++    calm, crisis = await store.rows()
++    assert (calm.outcome, calm.details["reason_code"]) == ("denied", code)
++    assert _is_denied(crisis, code) and crisis.correlation_id
++
++
++@pytest.mark.asyncio
++async def test_two_crisis_messages_that_a_closing_socket_reads_apart_have_a_row_each(store):
++    """The first waits in the socket, the second crosses the close: two pages, so two rows."""
++    app = await _app()
++    _limits(app, max_per_user=0)
++    wire = Wire(app, SESSION, crosses=[chat(CRISIS_TEXT)])
++    wire.say(chat(CRISIS_TEXT))
++    await wire.ended()
++    rows = await store.rows()
++    assert wire.code == 4429 and len(app.state.graph_builder.paged) == 2
++    assert len(rows) == 2 and all(_is_denied(row, "TOO_MANY_CONNECTIONS") for row in rows)
 +
 +
 +@pytest.mark.asyncio
@@ -4935,6 +5029,69 @@ index 818e24f..0b538eb 100644
      if path == "fanout":
          assert state.user_service._event_plane.published == [] and state.user_service._erasure_requests._requests == {}
      assert (await state.user_service.delete_user(user_id)).success is True
+diff --git a/tests/e2e/test_w3_privacy.py b/tests/e2e/test_w3_privacy.py
+index 19db4e0..1ede113 100644
+--- a/tests/e2e/test_w3_privacy.py
++++ b/tests/e2e/test_w3_privacy.py
+@@ -35,6 +35,7 @@ import pytest
+ from solace_testing.e2e import (
+     ENTRY_SCRIPT,
+     OVERLAY_SERVICES,
++    SEED_TEXT,
+     Stack,
+     TestUser,
+     audit_verify,
+@@ -631,6 +632,50 @@ async def test_audit_trail_records_auth_and_phi_access_and_detects_tampering(e2e
+         _check(not missing, f"not in the audit trail: {missing}")
+ 
+ 
++# What the journey below leaves about the patient: (writer, access) -> at least so many rows of success.
++JOURNEY_ROWS = {("orchestrator-service", "phi_write"): 2, ("orchestrator-service", "phi_read"): 1,
++                ("safety-service", "phi_write"): 2, ("user-service", "phi_write"): 1, ("notification-service", "phi_read"): 1}
++
++
++async def test_every_access_of_a_journey_is_in_the_audit_trail(e2e_stack):
++    """The W3 exit criterion on one patient: their turns, their history, a change of their data, the list on which staff see
++    them, and the attempt of a stranger (WS-13.F5, WS-11.F4)."""
++    user, clinician = await _patient(e2e_stack)
++    stranger = await make_user(e2e_stack)
++    with hop("journey"):
++        turn = await chat_rest(e2e_stack, user, SEED_TEXT)
++        crisis = await chat_rest(e2e_stack, user, CRISIS, turn["thread_id"])
++        _check(crisis["crisis"], "the crisis message raised no crisis")
++        [episode] = crisis_episodes(e2e_stack, user.id, timeout=PAGE_TIMEOUT_S)
++        wait_for_episode_page(e2e_stack, clinician.email, episode["alert_id"], PAGE_TIMEOUT_S)
++        history = f"/api/v1/orchestrator/sessions/{turn['session_id']}/history?thread_id={turn['thread_id']}"
++        own = await e2e_stack.edge("GET", history, token=user.access_token)
++        change = await e2e_stack.edge("PUT", "/api/v1/users/me/preferences", site="auth", token=user.access_token,
++                                      json={"theme": "dark"})
++        listed = await asyncio.to_thread(e2e_stack.call, "notification-service", "GET",
++                                         "/api/v1/notifications/crisis-alerts?status=open",
++                                         headers={"Authorization": f"Bearer {clinician.access_token}"}, timeout=60.0)
++        foreign = await e2e_stack.edge("GET", history, token=stranger.access_token)
++        statuses = (own.status_code, change.status_code, listed.status, foreign.status_code)
++        _check(statuses == (200, 200, 200, 404), f"history, change, alert list, stranger: HTTP {statuses}")
++        _check(str(user.id) in listed.text, "the alert list does not show the patient, so its row proves nothing")
++    with hop("journey_audited"):
++        deadline = time.monotonic() + PAGE_TIMEOUT_S        # a row is written after its reply
++        while True:
++            rows = Counter((row["writer_service"], row["event_type"]) for row in _audit_rows(e2e_stack, user)
++                           if row["outcome"] == "success")
++            lost = [f"{writer} {event}: {rows[writer, event]} of {count}" for (writer, event), count in JOURNEY_ROWS.items()
++                    if rows[writer, event] < count]
++            if not any((row["writer_service"], row["event_type"], row["outcome"]) == ("orchestrator-service", "phi_read", "denied")
++                       for row in _audit_rows(e2e_stack, stranger)):
++                lost.append("the stranger's attempt")
++            if not lost or time.monotonic() > deadline:
++                break
++            await asyncio.sleep(POLL_S)
++        _check(not lost, f"not in the audit trail: {lost}")
++        _assert_verified(e2e_stack)
++
++
+ ROUNDS = 8
+ 
+ 
 diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py b/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
 index 9f2c3a6..f83816d 100644
 --- a/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
@@ -5377,3 +5534,104 @@ index 0000000..1012cf0
 +    assert "CRITICAL" not in repr([dict(r) for r in rows])
 +    result = await audit_runtime.verify_chain()
 +    assert result.ok is True and result.checked == len(rows)
+diff --git a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
+index 5d333e7..426bad9 100644
+--- a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
++++ b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
+@@ -76,6 +76,7 @@ class _World:
+         self.rule = defect != "no_rule"
+         self.audit, self.mails, self.log, self.requests, self.down = [], [], [], {}, set()
+         self.touched, self.now, self.opened, self.restored, self.seeds = False, 0.0, None, 0, {}
++        self.threads, self.alerts = {}, []
+         self.fault = SimpleNamespace(stop=self.down.add, start=self.down.discard, restart=self._restart)
+         self.mail = SimpleNamespace(messages=lambda: self.mails)
+ 
+@@ -307,7 +308,7 @@ class _World:
+             self.account(params[0])["phone_number"] = params[1]
+             return [{"id": params[0]}]
+         if query == suite._AUDIT_ROWS:
+-            return [row for row in reversed(self.audit) if row["subject"] == params[0]]
++            return [row for row in reversed(self.audit) if params[0] in (row["subject"], row["actor"])]
+         if query == suite._EVENT_TEXTS:
+             return self._events_with(params[0])
+         if query == suite._DETECTIONS:
+@@ -369,11 +370,13 @@ class _World:
+ 
+     # ------------------------------------------------------------------------------------------------ audit
+ 
+-    def _audited(self, user, event, *, writer="user-service", action="", outcome="success", actor="user"):
+-        if self.defect == "phi_not_audited" and event == "phi_read":
++    def _audited(self, user, event, *, writer="user-service", action="", outcome="success", actor="user", by=None):
++        """A row about ``user``; ``by`` somebody else, or by the user. The attempt of a stranger is about nobody."""
++        if self.defect == "phi_not_audited" and event == "phi_read" or self.defect == f"{writer} {event} not audited":
+             return
+         self.audit.append({"chain_seq": 3 * len(self.audit) + 5, "event_type": event, "action": action, "written": action,
+-                           "outcome": outcome, "writer_service": writer, "actor_type": actor, "subject": str(user.id)})
++                           "outcome": outcome, "writer_service": writer, "actor_type": actor, "subject": str(user.id) if user else None,
++                           "actor": str(by.id if by else user.id)})
+ 
+     def audit_verify(self, _stack):
+         bad = next((row["chain_seq"] for row in self.audit if row.get("changed")), None)
+@@ -403,6 +406,10 @@ class _World:
+ 
+     def call(self, service, method, path, *, json=None, headers, timeout):
+         who = self.people[headers["Authorization"].removeprefix("Bearer ")]
++        if path.startswith("/api/v1/notifications/crisis-alerts"):
++            for patient in self.alerts:
++                self._audited(patient, "phi_read", writer="notification-service", action="list", by=who)
++            return SimpleNamespace(status=200, text=" ".join(str(patient.id) for patient in self.alerts))
+         status, text = self._answer(who, method, path, json)
+         if path.startswith("/api/v1/memory/profile/") and status == 200:
+             for _ in range({"row_lost": 0, "row_twice": 2}.get(self.defect, 1)):
+@@ -415,6 +422,16 @@ class _World:
+             deleted = user.id in self.requests and self.defect != "login_works"
+             return httpx.Response(401 if deleted or self.defect == "login_refused" else 200, json={})
+         who = self.people[token]
++        if owner := next((owner for thread, owner in self.threads.items() if f"thread_id={thread}" in path), None):
++            mine = owner.id == who.id
++            self._audited(who if mine else None, "phi_read", writer="orchestrator-service", action="GET /history",
++                          outcome="success" if mine else "denied", by=who)
++            if self.defect == "stranger_not_audited" and not mine:
++                self.audit.pop()
++            return httpx.Response(200 if mine or self.defect == "stranger_reads" else 404, json={})
++        if path == "/api/v1/users/me/preferences" and method == "PUT":
++            self._audited(who, "phi_write", action="PUT /me/preferences")
++            return httpx.Response(200, json={})
+         if path == "/api/v1/users/me" and method == "PUT":
+             assert set(json) == {"avatar_url", "bio"}
+             self.account(who.id).update({name: value for name, value in json.items() if self.defect != f"{name}_not_saved"})
+@@ -461,6 +478,11 @@ class _World:
+         if self.defect == "user_mail_has_text":
+             self._mail(user.email, text)
+         thread_id = thread_id or f"th-{uuid4()}"
++        self.threads[thread_id] = user
++        self._audited(user, "phi_write", writer="orchestrator-service", action="POST /chat")
++        self._audited(user, "phi_write", writer="safety-service", action="POST /check", actor="service")
++        if crisis and self.defect != "list_without_the_patient":
++            self.alerts.append(user)
+         for table in ("checkpoints", "checkpoint_blobs"):
+             if self.defect != f"unseeded_{table}":
+                 self._put(table, self._stored_as(user.id, thread_id))
+@@ -539,10 +561,11 @@ ERASURE = (suite.test_account_deletion_erases_every_store_within_120s,)
+ RETRY = (suite.test_injected_store_failure_is_retried_to_completion,)
+ REPEAT = (suite.test_a_turn_that_runs_during_the_deletion_is_erased_by_the_repeat,)
+ AUDIT = (suite.test_audit_trail_records_auth_and_phi_access_and_detects_tampering,)
++JOURNEY = (suite.test_every_access_of_a_journey_is_in_the_audit_trail,)
+ WRITERS = (suite.test_concurrent_audit_writers_produce_one_chain,)
+ CAPTURE = (suite.test_crisis_conversation_leaves_no_phi_in_logs_events_dlq_or_alert_email,)
+ ISOLATION = [(suite.test_isolation_matrix_denies_foreign_identifiers, case) for case in suite.RLS_TABLE]
+-ALL = [ERASURE, RETRY, REPEAT, AUDIT, WRITERS, CAPTURE, *ISOLATION]
++ALL = [ERASURE, RETRY, REPEAT, AUDIT, JOURNEY, WRITERS, CAPTURE, *ISOLATION]
+ 
+ 
+ def _case_id(case) -> str:
+@@ -613,6 +636,9 @@ DEFECTS = [
+     *((AUDIT, defect, "audit_tamper") for defect in (
+         "phi_not_audited", "no_rule", "row_cannot_change", "tamper_unnoticed", "other_row_named", "stays_broken")),
+     *((AUDIT, defect, "audit_rows") for defect in ("login_failed_row", "deletion_not_audited")),
++    *((JOURNEY, defect, "journey") for defect in ("no_crisis", "stranger_reads", "list_without_the_patient")),
++    *((JOURNEY, defect, "journey_audited") for defect in (
++        *(f"{writer} {event} not audited" for writer, event in suite.JOURNEY_ROWS), "stranger_not_audited", "chain_broken")),
+     (WRITERS, "login_refused", "drive"),
+     *((WRITERS, defect, "audit_concurrency") for defect in (
+         "row_lost", "row_twice", "phi_not_audited", "pager_not_audited", "two_chains", "broken_link", "chain_broken")),

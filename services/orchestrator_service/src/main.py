@@ -22,7 +22,7 @@ from uuid import UUID
 
 import httpx
 import structlog
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, status
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -50,10 +50,13 @@ from .api import (
     CRISIS_ANSWER_SECONDS,
     MAX_MESSAGE_LENGTH,
     PAGE_SEARCH_SECONDS,
+    RATE_LIMIT_EXCEEDED,
+    _AuditTrail,
     _background,
     _crisis_of_refused,
     _in_background,
     _sent_messages,
+    finish_audit_rows,
     finish_memory_writes,
     router,
 )
@@ -165,6 +168,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         runtime.register_shutdown("agent_clients", agent_clients.close_all)
         configure_agent_runtime(clients=agent_clients, threads=app.state.thread_registry)
         app.state.memory_writer = MemoryTurnWriter(agent_clients.agent_client("memory-service"))
+        # Before the closers of all that still works on a message, so that it runs after them.
+        runtime.register_shutdown("audit_rows", finish_audit_rows)
         # Registered after agent_clients, so it runs before the clients close.
         runtime.register_shutdown("memory_writes", finish_memory_writes)
 
@@ -361,7 +366,7 @@ def create_application() -> FastAPI:
 
 class _ScreenPlaces:
     """
-    The refused requests in progress that hold more than one short message, at most ``limit``, and one for a user.
+    The refused requests in progress that hold more than one short message: at most ``limit``, and one for a user.
 
     The limiter has already refused these callers, so nothing else bounds the memory and the screening time that they
     can use.
@@ -400,7 +405,11 @@ def _is_small(request: Request) -> bool:
 
 
 async def _screen_rate_limited_message(
-    large: _ScreenPlaces, small: _ScreenPlaces, pace: _LargeBodyPace, request: Request, read_body: RefusedBodyReader
+    large: _ScreenPlaces,
+    small: _ScreenPlaces,
+    pace: _LargeBodyPace,
+    request: Request,
+    read_body: RefusedBodyReader,
 ) -> dict[str, Any]:
     """Screen a chat message that the rate limiter refuses, and page once for a crisis (IF-12, F3).
 
@@ -408,6 +417,7 @@ async def _screen_rate_limited_message(
     screened: there is no user to page for. One short message is always screened, which is cheap.
     Anything more needs a place: in ``large`` before a body over ``SMALL_REFUSED_BODY_BYTES`` is
     read, else in ``small``. It is kept until the screen ends, which can be after the 429.
+    A 429 that shows a crisis starts its audit row, and does not wait for it.
 
     Returns:
         ``crisis`` for the 429: the crisis object, or None for a message that calls for nothing.
@@ -447,7 +457,13 @@ async def _screen_rate_limited_message(
     if not in_time:
         logger.warning("chat_refused_message_still_screening")
         return {}
-    return screen.result()  # raises what the screen raised; the limiter logs it
+    answer = screen.result()  # raises what the screen raised; the limiter logs it
+    if answer.get("crisis"):
+        # The limiter runs before the router. It calls the hook only for the paths of /chat and /batch, which hold no id.
+        trail = _AuditTrail(user, request.method, request.url.path.rstrip("/"))
+        trail.shown_crisis(RATE_LIMIT_EXCEEDED, status.HTTP_429_TOO_MANY_REQUESTS)
+        trail.write()
+    return answer
 
 
 async def _screen_refused_body(

@@ -361,6 +361,7 @@ async def test_mvp_105_an_assignment_is_audited_with_both_people(world) -> None:
 
 
 async def test_mvp_105_a_refused_change_is_not_audited_as_one(world) -> None:
+    """A 403 leaves a DENIED row (WS-13.F5), a target that is no clinician none."""
     clinician, patient = await _clinician(world.users), await seed_user(world.state)
     on_call = {"on_call": True, "backup": False}
     for roles, target in ((["user"], clinician), (["admin"], patient)):
@@ -371,7 +372,8 @@ async def test_mvp_105_a_refused_change_is_not_audited_as_one(world) -> None:
                                        headers=headers)).status_code in (400, 403)
         assert (await world.client.post("/api/v1/admin/assignments", headers=headers, json={
             "clinician_id": str(target.user_id), "user_id": str(uuid4())})).status_code in (403, 404)
-    assert world.audits == []
+    assert [(event_type, row["outcome"], row["subject_user_id"]) for event_type, row in world.audits] == [
+        (AuditEventType.PHI_WRITE, AuditOutcome.DENIED, None)] * 3
 
 
 # --- Consent ---
@@ -597,10 +599,11 @@ async def test_mvp_105_a_failed_or_repeated_deletion_is_not_audited_as_one(audit
     with monkeypatch.context() as patch:
         patch.setattr(svc._erasure_requests, "finalize", broken)
         assert (await svc.delete_user(user.user_id)).error_code == "DELETE_FAILED"
-    assert audits == []
+    assert [row["outcome"] for _, row in audits] == [AuditOutcome.PARTIAL]  # what it erased is gone (WS-13.F5)
+    audits.clear()
     assert (await svc.delete_user(user.user_id)).success
     assert (await svc.delete_user(user.user_id)).error_code == "USER_NOT_FOUND"
-    assert len(audits) == 1
+    assert [row["outcome"] for _, row in audits] == [AuditOutcome.SUCCESS]
 
 
 async def test_mvp_105_a_stuck_audit_does_not_hold_back_the_end_of_the_sessions(audits, monkeypatch) -> None:

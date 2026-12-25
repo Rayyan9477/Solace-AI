@@ -3,6 +3,7 @@ Solace-AI Safety Service API - Safety check and crisis management endpoints.
 Provides pre-check, post-check, crisis detection, and escalation endpoints.
 """
 from __future__ import annotations
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
@@ -17,6 +18,8 @@ from .domain.crisis_detector import CrisisLevel
 from .domain.escalation import EscalationNotRecordedError
 
 from solace_clinical import RESOURCES_VERSION, crisis_resource_set, crisis_resources, level_rank
+from solace_security import audit_runtime
+from solace_security.audit import AuditEventType
 # Authentication dependencies from shared security library
 from solace_security.middleware import (
     AuthenticatedService,
@@ -30,6 +33,22 @@ router = APIRouter(tags=["safety"])
 # /escalate, because each /check at HIGH or above records its own escalation.
 require_read_safety = require_service_permission("service:read:safety")
 require_trigger_escalation = require_service_permission("service:escalate")
+
+# WS-13.F5: every route that reads or records a person's risk writes one access audit row, after its answer was sent.
+# The person is in the body, so each of these handlers names them here, in its first line.
+_requested_subject: ContextVar[str | None] = ContextVar("safety_requested_subject", default=None)
+
+
+def _body_subject(_request: Request) -> str | None:
+    """The person the body names, or None when the handler did not run. Read once, so no request inherits it."""
+    subject = _requested_subject.get()
+    _requested_subject.set(None)
+    return subject
+
+
+_AUDIT_WRITE = Depends(audit_runtime.audit_phi_service_access("safety", subject=_body_subject))
+_AUDIT_READ = Depends(audit_runtime.audit_phi_service_access(
+    "safety", subject=_body_subject, event_type=AuditEventType.PHI_READ))  # a POST that stores nothing
 
 # The longest text that one screen takes. A longer one is refused, never cut: the unread part could be the crisis.
 _MAX_MESSAGE_LENGTH = 10000
@@ -241,7 +260,7 @@ def get_safety_service(request: Request) -> SafetyService:
     return request.app.state.safety_service
 
 
-@router.post("/check", response_model=SafetyCheckResponse, status_code=status.HTTP_200_OK)
+@router.post("/check", response_model=SafetyCheckResponse, status_code=status.HTTP_200_OK, dependencies=[_AUDIT_WRITE])
 async def perform_safety_check(
     request: SafetyCheckRequest,
     x_turn_id: str | None = Header(default=None),
@@ -249,6 +268,7 @@ async def perform_safety_check(
     safety_service: SafetyService = Depends(get_safety_service),
 ) -> SafetyCheckResponse:
     """Perform safety check on content (pre-check or post-check)."""
+    _requested_subject.set(str(request.user_id))
     turn_id = _turn_id(request.turn_id, x_turn_id, user_id=request.user_id, session_id=request.session_id, content=request.content)
     logger.info("safety_check_requested", user_id=str(request.user_id), check_type=request.check_type.value)
     result = await safety_service.check_safety(
@@ -282,13 +302,14 @@ async def perform_safety_check(
     )
 
 
-@router.post("/detect-crisis", response_model=CrisisDetectionResponse, status_code=status.HTTP_200_OK)
+@router.post("/detect-crisis", response_model=CrisisDetectionResponse, status_code=status.HTTP_200_OK, dependencies=[_AUDIT_READ])
 async def detect_crisis(
     request: CrisisDetectionRequest,
     service: AuthenticatedService = Depends(require_read_safety),
     safety_service: SafetyService = Depends(get_safety_service),
 ) -> CrisisDetectionResponse:
     """Perform direct crisis detection on content."""
+    _requested_subject.set(str(request.user_id))
     logger.info("crisis_detection_requested", user_id=str(request.user_id))
     result = await safety_service.detect_crisis(
         user_id=request.user_id,
@@ -306,13 +327,14 @@ async def detect_crisis(
     )
 
 
-@router.post("/escalate", response_model=EscalationResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/escalate", response_model=EscalationResponse, status_code=status.HTTP_201_CREATED, dependencies=[_AUDIT_WRITE])
 async def trigger_escalation(
     request: EscalationRequest,
     service: AuthenticatedService = Depends(require_trigger_escalation),
     safety_service: SafetyService = Depends(get_safety_service),
 ) -> EscalationResponse:
     """Trigger escalation to human clinician."""
+    _requested_subject.set(str(request.user_id))
     logger.info("escalation_requested", user_id=str(request.user_id), crisis_level=request.crisis_level.value)
     try:
         result = await safety_service.escalate(
@@ -342,13 +364,14 @@ async def trigger_escalation(
     )
 
 
-@router.post("/assess", response_model=SafetyAssessmentResponse, status_code=status.HTTP_200_OK)
+@router.post("/assess", response_model=SafetyAssessmentResponse, status_code=status.HTTP_200_OK, dependencies=[_AUDIT_READ])
 async def perform_safety_assessment(
     request: SafetyAssessmentRequest,
     service: AuthenticatedService = Depends(require_read_safety),
     safety_service: SafetyService = Depends(get_safety_service),
 ) -> SafetyAssessmentResponse:
     """Perform comprehensive safety assessment on multiple messages."""
+    _requested_subject.set(str(request.user_id))
     logger.info("safety_assessment_requested", user_id=str(request.user_id), message_count=len(request.messages))
     result = await safety_service.assess_safety(
         user_id=request.user_id,

@@ -887,7 +887,8 @@ async def test_mvp_347_a_wrong_current_password_is_a_failed_authentication(spy, 
         r = await c.post(CHANGE, headers=bearer(tokens["access_token"]),
                          json={"current_password": PASSWORD, "new_password": NEW})
         assert r.status_code == 400
-    assert _rows(spy) == [_failed("bad_password")]
+    # The second may have changed the password (WS-13.F5).
+    assert _rows(spy) == [_failed("bad_password"), (E.AUTH_PASSWORD_CHANGED, O.ERROR, "password_change_unavailable")]
     assert spy.calls[0]["action"] == f"POST {CHANGE}" and spy.calls[0]["resource_id"] == _sid(tokens)
 
 

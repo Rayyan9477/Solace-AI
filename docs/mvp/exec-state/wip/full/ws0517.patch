@@ -37843,10 +37843,10 @@ index 552dc05..5f05555 100644
 +    assert not (tmp_path / "run").exists()
 diff --git a/tests/scripts/test_mvp_039_restore_drill.py b/tests/scripts/test_mvp_039_restore_drill.py
 new file mode 100644
-index 0000000..66660ec
+index 0000000..e782aca
 --- /dev/null
 +++ b/tests/scripts/test_mvp_039_restore_drill.py
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,341 @@
 +"""The restore drill on a small world: it passes when everything comes back, and names what did not (MVP-039, WS-05.17).
 +
 +The world is a database with write-ahead log: a restore brings back what was written up to the last archived segment, and a
@@ -37959,6 +37959,8 @@ index 0000000..66660ec
 +        self.done.append(f"ready {service}")
 +        if self.defect == "never_ready" and service == "therapy-service":
 +            raise TimeoutError(f"{service}: /ready is not 200")
++        if self.defect == "unknown_error":
++            raise RuntimeError(SECRET)
 +
 +    def docker(self, *args):
 +        if args[:2] == ("volume", "ls"):
@@ -38158,6 +38160,14 @@ index 0000000..66660ec
 +    assert report["rto_seconds"] is None and step in printed.err
 +    if step != "start":
 +        assert "up" not in world.done                    # never an empty database in place of the lost one
++
++
++def test_an_error_of_a_library_is_named_by_its_type_only(run):
++    _, code, report, printed = run("unknown_error")
++    assert (code, report["failed_step"]) == (1, "start") and "start failed: RuntimeError\n" in printed.err
++    assert SECRET not in printed.out + printed.err
++    _, _, _, printed = run("never_ready")               # an error of the harness was written to be shown
++    assert "TimeoutError: therapy-service: /ready is not 200" in printed.err
 +
 +
 +def test_a_drill_against_the_bucket_has_no_note(run):

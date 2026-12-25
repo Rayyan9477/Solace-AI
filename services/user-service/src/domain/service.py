@@ -33,6 +33,7 @@ from solace_events.schemas import (
     UserDeletedKafkaEvent,
     UserErasureCompletedKafkaEvent,
 )
+from solace_infrastructure.gdpr.erasure import ErasureIncomplete
 from solace_infrastructure.runtime import is_strict_environment
 from solace_security import audit_runtime
 from solace_security.audit import AuditEventType, AuditOutcome
@@ -41,7 +42,15 @@ from solace_security.service_auth import service_auth_headers
 
 from .consent import ConsentPolicySettings, ConsentStatus, evaluate_consent_status
 from .entities import User, UserPreferences
-from .erasure import EXPECTED_ERASURE_SERVICES, ErasureStatus, build_user_data_erasure, repeat_due_erasures
+from .erasure import (
+    EXPECTED_ERASURE_SERVICES,
+    ErasureStatus,
+    build_user_data_erasure,
+    erased_stores_details,
+    noting_erased_stores,
+    repeat_due_erasures,
+    unfinished,
+)
 from .value_objects import AccountStatus, CareTeam, ClinicianContact, ConsentRecord, ConsentType, UserRole
 
 if TYPE_CHECKING:
@@ -214,16 +223,18 @@ class DeleteUserResult:
 
 @dataclass
 class PasswordChangeResult:
-    """Result of password change operation."""
+    """Result of password change operation. ``user_id`` names the account that a set-password link opened."""
     success: bool = False
+    user_id: UUID | None = None
     error: str | None = None
     error_code: str | None = None
 
 
 @dataclass
 class EmailVerificationResult:
-    """Result of email verification operation."""
+    """Result of email verification operation. ``user_id`` is the account whose link was used, also when a later step failed."""
     success: bool = False
+    user_id: UUID | None = None
     error: str | None = None
     error_code: str | None = None
 
@@ -703,6 +714,8 @@ class UserService:
           of it: refused in strict, before anything is erased; local only elsewhere.
         - An account whose PII cannot be decrypted is erased like any other.
         - All sessions should be revoked by caller.
+        - An erasure that began and did not finish leaves an audit row too, never one of success (WS-13.F5). That goes
+          for a cancelled one as well, which still raises ``CancelledError``.
 
         Args:
             user_id: User identifier
@@ -713,6 +726,9 @@ class UserService:
         """
         # Callers can pass the user's own words, which must not be stored, published or logged.
         reason = reason if reason in ERASURE_REASONS else "user_request"
+        erased_stores: dict[str, int] | None = None  # what is gone for good, once the erasure has run
+        emptied: dict[str, int] | None = None  # the same for one that is cancelled; None before it begins and with its row
+        request_id: UUID | None = None
         try:
             # Preserve the existing 404/not-found contract before erasing.
             if not await self._account_exists(user_id):
@@ -729,9 +745,10 @@ class UserService:
             # Drive every registered PHI store, as the user: under RLS a delete without that
             # context removes nothing and reports success. On partial failure the shared
             # contract raises ErasureIncomplete (caught below) and the users row stays as it is.
-            with acting_as_user(user_id):
+            with acting_as_user(user_id), noting_erased_stores() as emptied:
                 report = await self._get_user_data_erasure().erase(str(user_id))
 
+            erased_stores = emptied = report.deleted
             stores = dict(report.deleted)  # the last step adds the rows that it deletes
             request_id = uuid4() if fanout else None
             if request_id is not None:
@@ -740,6 +757,9 @@ class UserService:
                 logger.warning("erasure_fanout_unavailable", user_id=str(user_id))
                 erased = await self._finish_local_erasure(user_id, stores)
             if not erased:
+                emptied = None
+                await self._audit_deletion(user_id, reason, erased_stores, outcome=AuditOutcome.PARTIAL,
+                                           reason_code="account_gone")
                 return DeleteUserResult(
                     error="User not found",
                     error_code="USER_NOT_FOUND",
@@ -764,25 +784,45 @@ class UserService:
                 reason=reason,
             )
 
+        except asyncio.CancelledError as e:  # by a stop of the service, or raised by a client by itself
+            if emptied is not None:
+                logger.error("user_deletion_failed", user_id=str(user_id), error_type=type(e).__name__)
+                # The row is a task of its own, so it goes on without this one.
+                await self._audit_deletion(user_id, reason, emptied, outcome=unfinished(emptied),
+                                           reason_code="cancelled", request_id=request_id)
+            raise
         except Exception as e:
             logger.error("user_deletion_failed", user_id=str(user_id), error_type=type(e).__name__)
+            if isinstance(e, ErasureIncomplete):
+                await self._audit_deletion(user_id, reason, e.report.deleted, reason_code="store_failed",
+                                           outcome=unfinished(e.report.deleted))
+            elif erased_stores is not None:
+                # With the id: the commit may have worked and only its answer be lost.
+                await self._audit_deletion(user_id, reason, erased_stores, outcome=AuditOutcome.PARTIAL,
+                                           reason_code="last_step_failed", request_id=request_id)
             return DeleteUserResult(
                 error=ACCOUNT_DELETION_FAILED,
                 error_code="DELETE_FAILED",
             )
 
-        # The row of the users table is not in "stores": it is anonymised, not erased.
-        details: dict[str, str | int] = {"stores": ",".join(sorted(stores)), "count": sum(stores.values())}
-        if request_id is not None:
-            details["erasure_request_id"] = str(request_id)
+        await self._audit_deletion(user_id, reason, stores, outcome=AuditOutcome.SUCCESS, request_id=request_id)
+        return DeleteUserResult(success=True, erasure_request_id=request_id)
+
+    @staticmethod
+    async def _audit_deletion(
+        user_id: UUID, reason: str, stores: dict[str, int], *, outcome: AuditOutcome, reason_code: str | None = None,
+        request_id: UUID | None = None,
+    ) -> None:
+        """The row of a deletion, with the stores that it erased. The row of the users table is not among them: it is
+        anonymised, not erased."""
         by_user = reason == "user_request"
         # A second at most: the caller still has to end the user's sessions.
         await audit_runtime.bounded(audit_runtime.audit(
             AuditEventType.ACCOUNT_DELETED, actor_id=str(user_id) if by_user else "user-service",
-            actor_type="user" if by_user else "system", action="delete_user", outcome=AuditOutcome.SUCCESS,
-            resource_type="user_account", resource_id=str(user_id), subject_user_id=str(user_id), details=details,
+            actor_type="user" if by_user else "system", action="delete_user", outcome=outcome,
+            resource_type="user_account", resource_id=str(user_id), subject_user_id=str(user_id),
+            details=erased_stores_details(stores, request_id=request_id, reason_code=reason_code),
         ))
-        return DeleteUserResult(success=True, erasure_request_id=request_id)
 
     async def _finish_local_erasure(self, user_id: UUID, stores: dict[str, int]) -> bool:
         """Anonymise the user and delete the links together, without a request; False if the user is gone."""
@@ -963,7 +1003,7 @@ class UserService:
 
             self._stats["password_changes"] += 1
             logger.info("account_setup_completed", user_id=str(user_id))
-            return PasswordChangeResult(success=True)
+            return PasswordChangeResult(success=True, user_id=user_id)
 
         except Exception as e:
             logger.error("account_setup_failed", error_type=type(e).__name__)
@@ -993,6 +1033,7 @@ class UserService:
         Returns:
             EmailVerificationResult indicating success or error
         """
+        verified_id: UUID | None = None
         invalid_token = EmailVerificationResult(error="Invalid verification token", error_code="INVALID_TOKEN")
         already_verified = EmailVerificationResult(error="Email already verified", error_code="ALREADY_VERIFIED")
         try:
@@ -1015,6 +1056,7 @@ class UserService:
             user_id, newly_verified = completed
             if not newly_verified:
                 return already_verified
+            verified_id = user_id
 
             # Update statistics
             self._stats["email_verifications"] += 1
@@ -1025,11 +1067,12 @@ class UserService:
 
             logger.info("email_verified", user_id=str(user_id))
 
-            return EmailVerificationResult(success=True)
+            return EmailVerificationResult(success=True, user_id=verified_id)
 
         except Exception as e:
             logger.error("email_verification_failed", user_id=str(user_id), error_type=type(e).__name__)
             return EmailVerificationResult(
+                user_id=verified_id,
                 error=EMAIL_VERIFICATION_FAILED,
                 error_code="VERIFICATION_FAILED",
             )

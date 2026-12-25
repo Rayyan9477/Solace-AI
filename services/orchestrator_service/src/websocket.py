@@ -531,6 +531,8 @@ class SocketOutbox:
         self._frames: deque[dict[str, Any]] = deque()
         self._sending = asyncio.Lock()
         self._from_others = asyncio.Event()
+        # How many frames the client gets again.
+        self.replayed = 0
         if replay_buffer is None:
             return
         self._open.setdefault(thread_id, set()).add(self)
@@ -548,6 +550,7 @@ class SocketOutbox:
                 "latest_seq": replay.latest_seq,
             })
         self._frames.extend(replay.messages)
+        self.replayed = len(replay.messages)
 
     def put(self, frames: list[dict[str, Any]]) -> None:
         """Queue frames, and buffer the ones that are replayed. They are safe before the first of them is sent."""
@@ -558,6 +561,10 @@ class SocketOutbox:
                     other._frames.append(frame)
                     other._from_others.set()
             self._frames.append(frame)
+
+    def drop(self) -> None:
+        """Forget the queued frames: the socket's thread has turned out not to be the user's."""
+        self._frames.clear()
 
     async def flush(self) -> None:
         """Send all queued frames. A frame that cannot be sent stays, so the next call fails too."""

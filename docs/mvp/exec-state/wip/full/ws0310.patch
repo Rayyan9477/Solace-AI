@@ -5340,7 +5340,7 @@ index a742f52..e0e0f96 100644
 +A patient who lost their second factor gets the same checks and the same command. They then log in with the password alone,
 +and can set a new second factor up in the app.
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index 78cddb7..dd0e71c 100644
+index 78cddb7..39db20f 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
 @@ -8,6 +8,9 @@ re-keys them for staging and production (D-07, IF-22, MVP-348, MVP-349).
@@ -5430,7 +5430,7 @@ index 78cddb7..dd0e71c 100644
  
  ```bash
  python -m deploy.render_secrets --check --env staging --sops-file deploy/secrets/staging.sops.yaml
-@@ -169,6 +182,109 @@ To look at the file or change it by hand, use an editor on the workstation with
+@@ -169,6 +182,121 @@ To look at the file or change it by hand, use an editor on the workstation with
  (`deploy/sops/tools.json`): `sops --config deploy/secrets/.sops.yaml edit deploy/secrets/staging.sops.yaml`. While the
  editor is open, the plaintext is in a temporary file on that workstation, so its disk must be encrypted.
  
@@ -5500,11 +5500,23 @@ index 78cddb7..dd0e71c 100644
 +the result into the ledger, never a value. Repeat this check once a year, with the offline copies.
 +
 +**When the operator's key is lost,** a custodian renders or decrypts with their own age key in `SOPS_AGE_KEY_FILE`; nothing else
-+changes. Then replace the lost key as in [Re-key after a compromise](#re-key-after-a-compromise).
++changes. Then the custodian replaces the lost key, in the shell of the tools image on their workstation, with the present
++`deploy/secrets/` of the repository:
++
++```bash
++export SOPS_AGE_KEY_FILE=/keys/escrow.agekey
++```
++
++In the same shell, run the two blocks of [Re-key after a compromise](#re-key-after-a-compromise) and `--check`. They do not need the
++lost key: the old public key is the first one in the `age:` line of `.sops.yaml`, and the first block replaces it there. Give
++`staging-2.agekey` to the operator in person, on an offline medium, delete it and `escrow.agekey` from the workstation, and ship the
++two changed files. Unless it is certain that nobody else can have the lost key, rotate every value as well: the numbered list of that
++section, from its second point on.
 +
 +**When the SOPS file is lost as well,** the bundle gives the key material back. Take the public age keys again from
-+`escrow-recipients.txt`, make a new key for the environment and a new `.sops.yaml`, as for a new file. Then open a shell of the
-+tools image that also has a directory in memory, `/plain`:
++`escrow-recipients.txt`, make a new key for the environment and a new `.sops.yaml`, as for a new file. When `.sops.yaml` is still
++there, it names the lost key: run only the first block of [Re-key after a compromise](#re-key-after-a-compromise) instead, which makes
++the new key and puts it in. Then open a shell of the tools image that also has a directory in memory, `/plain`:
 +
 +```bash
 +docker run --rm -it --network none --user "$(id -u):$(id -g)" \
@@ -5540,7 +5552,7 @@ index 78cddb7..dd0e71c 100644
  ### Render on the host
  
  [DEPLOY.md](../../infrastructure/aws-staging/DEPLOY.md), section 6, has the commands: check that the session is not
-@@ -219,36 +335,52 @@ print(json.dumps(generate_value({v.source: v.format for v in load_registry()}[sy
+@@ -219,36 +347,52 @@ print(json.dumps(generate_value({v.source: v.format for v in load_registry()}[sy
  new_value REDIS_PASSWORD
  ```
  
@@ -5610,7 +5622,7 @@ index 78cddb7..dd0e71c 100644
  | `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | There is no way to keep the old value next to the new one: search or stored user data would be lost. After a compromise the owner decides. |
  
  The PHI master key. `OLD_ID` is the current `ENCRYPTION_KEY_ID` of the settings file (`k1` when it is not set):
-@@ -267,8 +399,10 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
+@@ -267,8 +411,10 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
  
  Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
  
@@ -5622,7 +5634,31 @@ index 78cddb7..dd0e71c 100644
  
  ### Database passwords
  
-@@ -311,15 +445,18 @@ export SOPS_AGE_KEY_FILE=/keys/staging-2.agekey
+@@ -297,13 +443,20 @@ docker compose up -d --force-recreate
+ ### Re-key after a compromise
+ 
+ When a private key may have leaked, whoever has it can read every value of that file and of its history. So replace the
+-key pair, then every value. In the shell of the tools image, with the old key still in `SOPS_AGE_KEY_FILE`:
++key pair, then every value. In the shell of the tools image, with the old key still in `SOPS_AGE_KEY_FILE`, or a custodian's when
++the old one is lost:
+ 
+ ```bash
+-age-keygen -o /keys/staging-2.agekey 2>/dev/null && chmod 0400 /keys/staging-2.agekey
+-sed -i "s/$(age-keygen -y /keys/staging.agekey)/$(age-keygen -y /keys/staging-2.agekey)/" deploy/secrets/.sops.yaml
++age-keygen -o /keys/staging-2.agekey 2>/dev/null && chmod 0400 /keys/staging-2.agekey \
++  && NEW=$(age-keygen -y /keys/staging-2.agekey) \
++  && sed -i "/path_regex: staging/,/^    age:/s/^    age: [^,]*/    age: $NEW/" deploy/secrets/.sops.yaml \
++  && grep -q "^    age: $NEW" deploy/secrets/.sops.yaml || echo "NOT replaced: staging-2.agekey exists already, or .sops.yaml has another form"
+ ```
+ 
++It replaces the first key of the `age:` line, where this runbook puts the environment's own key. Go on only when it prints nothing.
++From then on `SOPS_AGE_KEY_FILE` is the new file wherever this runbook asks for it. At a later re-key, take the next number,
++`staging-3`, in both blocks.
++
+ ```bash
+ FILE=deploy/secrets/staging.sops.yaml
+ sops --config deploy/secrets/.sops.yaml updatekeys --yes "$FILE"
+@@ -311,15 +464,18 @@ export SOPS_AGE_KEY_FILE=/keys/staging-2.agekey
  sops rotate -i "$FILE"
  ```
  
@@ -23797,10 +23833,10 @@ index 2bb1b39..5967c4a 100644
  @pytest.mark.integration
 diff --git a/tests/deploy/test_mvp_350_key_escrow.py b/tests/deploy/test_mvp_350_key_escrow.py
 new file mode 100644
-index 0000000..b5934cf
+index 0000000..f6acf7a
 --- /dev/null
 +++ b/tests/deploy/test_mvp_350_key_escrow.py
-@@ -0,0 +1,636 @@
+@@ -0,0 +1,675 @@
 +"""MVP-350: key material survives the host (escrow), backups record key ids not keys, and a restore onto
 +mismatched keys is refused instead of producing unreadable PHI."""
 +import functools
@@ -24352,7 +24388,8 @@ index 0000000..b5934cf
 +    throwaway keys: a file that knows only the deploy key gets the two custodians, one custodian's key alone renders it, and a bundle
 +    rebuilds the key material."""
 +    start = _bash_blocks("Create the file of an environment")[0]
-+    custodian, add, export, verify, start_with_memory, recover = _bash_blocks("Escrow")
++    custodian, add, export, verify, *_, start_with_memory, recover = _bash_blocks("Escrow")
++    new_deploy_key = _bash_blocks("Re-key after a compromise")[0]
 +    assert "docker run" in start_with_memory and "--tmpfs" in start_with_memory
 +    (tmp_path / "solace-keys/plain.yaml").write_text(yaml.safe_dump(_strict_values()), encoding="utf-8")     # synthetic, throwaway
 +    shown = []
@@ -24375,9 +24412,12 @@ index 0000000..b5934cf
 +        f"SOPS_AGE_KEY_FILE=/work/solace-keys/first.agekey {render_it}",
 +        "cmp /run/secrets/staging/key-ids.json /work/solace-keys/key-ids.json"]), work=tmp_path))
 +    step(operator(start, verify))
-+    (tmp_path / "src/deploy/secrets/staging.sops.yaml").unlink()         # the file is lost as well
++    (tmp_path / "src/deploy/secrets/staging.sops.yaml").unlink()         # the file is lost as well, .sops.yaml with the lost key is not
++    (tmp_path / "solace-keys/staging.agekey").unlink()
 +    step(operator(start_with_memory, "\n".join([
-+        recover, "SOPS_AGE_KEY_FILE=/keys/first.agekey sops decrypt --output-type json deploy/secrets/staging.sops.yaml > /keys/recovered.json",
++        new_deploy_key, recover,
++        "for c in first staging-2; do",
++        "  SOPS_AGE_KEY_FILE=/keys/$c.agekey sops decrypt --output-type json deploy/secrets/staging.sops.yaml > /keys/recovered.json; done",
 +        "ls -A /plain > /keys/left.txt"])))
 +    values, shown = _strict_values(), "".join(shown)
 +    assert json.loads((tmp_path / "solace-keys/recovered.json").read_text(encoding="utf-8")) == {n: values[n] for n in KEY_MATERIAL}
@@ -24406,6 +24446,41 @@ index 0000000..b5934cf
 +        "for f in deploy/secrets/staging.sops.yaml /keys/spliced.sops.yaml; do",
 +        "  if SOPS_AGE_KEY_FILE=/keys/leaver.agekey sops decrypt $f 2>/dev/null; then echo the leaver opens $f; exit 9; fi", "done"]))
 +    assert res.returncode == 0 and "the others can open it" in res.stdout, res.stdout[-500:] + res.stderr[-2000:]
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_a_custodian_replaces_a_lost_key_of_the_operator(operator, tmp_path):
++    """The way back of the runbook when the operator's key is gone, in the custodian's own shell and with their key only. Twice, because the
++    key after it can be lost too, and with a rule for a second environment, which must keep its key."""
++    start = _bash_blocks("Create the file of an environment")[0]
++    lost = re.search(r"\*\*When the operator's key is lost.*?(?=\n\*\*When)", _section(RUNBOOK, "Escrow"), re.S)[0]
++    assert "#re-key-after-a-compromise" in lost
++    replace = "\n".join([*re.findall(r"^```bash\n(.*?)^```$", lost, re.M | re.S), *_bash_blocks("Re-key after a compromise")])
++    (tmp_path / "solace-keys/plain.yaml").write_text(yaml.safe_dump(_strict_values()), encoding="utf-8")     # synthetic, throwaway
++    res = operator(start, "\n".join([
++        "CUSTODIANS='escrow second'", NEW_FILE, "age-keygen -o /keys/production.agekey 2>/dev/null",
++        "for c in escrow second; do age-keygen -y /keys/$c.agekey; done > deploy/secrets/escrow-recipients.txt",
++        "ESCROW=$(paste -sd, deploy/secrets/escrow-recipients.txt)",
++        """printf '  - path_regex: production\\\\.sops\\\\.yaml$\\n    age: %s\\n' "$(age-keygen -y /keys/production.agekey),$ESCROW" >> deploy/secrets/.sops.yaml"""]))
++    assert res.returncode == 0, res.stderr[-3000:]
++    rules, store, keys = tmp_path / "src/deploy/secrets/.sops.yaml", tmp_path / "src/deploy/secrets/staging.sops.yaml", tmp_path / "solace-keys"
++    before = yaml.safe_load(rules.read_text(encoding="utf-8"))["creation_rules"]
++    assert [r["path_regex"] for r in before] == [r"staging\.sops\.yaml$", r"production\.sops\.yaml$"]
++    for name, block in (("staging-2", replace), ("staging-3", replace.replace("staging-2", "staging-3"))):
++        for key in {*keys.glob("staging*.agekey")}:
++            key.unlink()
++        old = yaml.safe_load(rules.read_text(encoding="utf-8"))["creation_rules"][0]["age"].split(",")
++        res = operator(start, "\n".join([
++            block, "python -m deploy.render_secrets --check --env staging --sops-file deploy/secrets/staging.sops.yaml",
++            f"for c in {name} escrow second; do SOPS_AGE_KEY_FILE=/keys/$c.agekey sops decrypt deploy/secrets/staging.sops.yaml > /dev/null; done",
++            f"age-keygen -y /keys/{name}.agekey > /keys/new.pub"]))
++        assert res.returncode == 0, res.stdout[-1000:] + res.stderr[-3000:]
++        assert not [n for n, v in _strict_values().items() if v in res.stdout + res.stderr] and "SECRET-KEY" not in res.stdout + res.stderr
++        new = [(keys / "new.pub").read_text(encoding="utf-8").strip(), *old[1:]]
++        staging, production = yaml.safe_load(rules.read_text(encoding="utf-8"))["creation_rules"]
++        assert new[0] != old[0] and staging["age"].split(",") == new and production == before[1]
++        assert {r["recipient"] for r in yaml.safe_load(store.read_text(encoding="utf-8"))["sops"]["age"]} == set(new)
 +
 +
 +# --- the drill ----------------------------------------------------------------------------------------------------

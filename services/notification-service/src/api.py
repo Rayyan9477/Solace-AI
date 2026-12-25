@@ -9,6 +9,7 @@ Principles: REST, Input Validation, Structured Responses
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated, Any, Literal, Optional
@@ -22,7 +23,7 @@ import structlog
 
 try:
     from solace_security.audit import AuditEventType, AuditOutcome
-    from solace_security.audit_runtime import audit, bounded
+    from solace_security.audit_runtime import audit, audit_phi_access, bounded, route_uuid
     from solace_security.middleware import (
         AuthenticatedUser,
         AuthenticatedService,
@@ -87,15 +88,24 @@ except ImportError:
 
     class AuditEventType(str, Enum):
         CRISIS_ALERT_ACKNOWLEDGED = "crisis_alert_acknowledged"
+        PHI_READ = "phi_read"
+        PHI_WRITE = "phi_write"
 
     class AuditOutcome(str, Enum):
         SUCCESS = "success"
+        DENIED = "denied"
 
     async def audit(event_type, **fields):
         logger.error("audit_not_installed", event_type=event_type.value)
 
     async def bounded(awaitable, *, seconds=1.0):
         await awaitable
+
+    def audit_phi_access(resource_type, **_options):
+        return get_current_user  # raises, so no patient is shown without a row
+
+    def route_uuid(value):
+        return None
 
 from .domain import (
     NotificationService,
@@ -123,6 +133,8 @@ crisis_router = APIRouter(prefix="/api/v1/notifications/crisis-alerts", tags=["c
 CRISIS_ALERT_LIST_LIMIT = 1000
 # Half of the second a response waits for its audit row, so a slow lookup leaves time for the row.
 AUDIT_LOOKUP_TIMEOUT_SECONDS = 0.5
+# For the rows of all patients in one list. A stop of the service waits for them, and has 60 s for everything.
+SHOWN_PATIENTS_AUDIT_SECONDS = 30.0
 
 # Singleton registry to avoid per-request instantiation
 _template_registry = None
@@ -571,6 +583,86 @@ async def _audit_clinician_change(action: Literal["acknowledge", "resolve"], ale
     await _audit_change(action, alert_id, actor_id=str(clinician_id), actor_type="user", subject=subject)
 
 
+def _audit_actor(caller: AuthenticatedUser) -> tuple[dict[str, str], dict[str, str]]:
+    """Who a row names: the caller, or the service that acts for them, as in ``audit_phi_access``. The second dict is for
+    the details: it names both when a service acts."""
+    via_service = (caller.via_service or caller.metadata.get("via_service")) if caller.is_service_token else None
+    if not via_service:
+        return {"actor_id": caller.user_id, "actor_type": "user"}, {}
+    return ({"actor_id": via_service, "actor_type": "service"},
+            {"via_service": via_service, "on_behalf_of": caller.user_id})
+
+
+async def _audit_refusal(
+    request: Request, caller: AuthenticatedUser = Depends(get_current_user),
+) -> AsyncIterator[None]:
+    """Dependency: a 403 leaves a DENIED row, before the answer and for a second at most. It must come first.
+
+    It is a write and not an acknowledgement, so that the count of those stays right. What was done has its own row.
+    """
+    try:
+        yield
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_403_FORBIDDEN:
+            route = request.scope["route"].path
+            actor, acting_for = _audit_actor(caller)
+            await bounded(audit(
+                AuditEventType.PHI_WRITE, **actor, action=f"{request.method} {route}",
+                outcome=AuditOutcome.DENIED, resource_type="crisis_alert",
+                resource_id=route_uuid(request.path_params.get("alert_id")), subject_user_id=None,
+                details={"method": request.method, "route": route, "status_code": exc.status_code, **acting_for}))
+        raise
+
+
+async def _audit_patients_shown(
+    request: Request, caller: AuthenticatedUser = Depends(get_current_user),
+) -> AsyncIterator[None]:
+    """Dependency: one PHI_READ row for each alert that the handler left in ``request.state.alerts_shown``.
+
+    It must come before ``audit_phi_access``: it then ends after it, so the answer goes out first, then the row of the
+    request, then these. A request that is cancelled or fails before their turn counts them: they may have been shown.
+    """
+    try:
+        yield
+    except BaseException:
+        if shown := getattr(request.state, "alerts_shown", ()):
+            _report_rows_lost(len(shown))
+        raise
+    await _audit_each_shown(getattr(request.state, "alerts_shown", ()), *_audit_actor(caller))
+
+
+async def _audit_each_shown(shown: Sequence[CrisisEpisode], actor: dict[str, str], details: dict[str, str]) -> None:
+    """Write the rows one after the other: all services share one chain, and a process has two writes at a time.
+
+    ``audit`` reports a row that it could not write. The rows that were not begun, because the limit passed or the
+    process ends, are counted here.
+    """
+    not_begun = len(shown)
+    try:
+        async with asyncio.timeout(SHOWN_PATIENTS_AUDIT_SECONDS):
+            for episode in shown:
+                not_begun -= 1
+                await audit(
+                    AuditEventType.PHI_READ, **actor, action="list", outcome=AuditOutcome.SUCCESS,
+                    resource_type="crisis_alert", resource_id=str(episode.alert_id),
+                    subject_user_id=str(episode.user_id), details=details)
+    except TimeoutError:
+        pass
+    finally:
+        if not_begun:
+            _report_rows_lost(not_begun)
+
+
+def _report_rows_lost(count: int) -> None:
+    """Count and log rows that never reached ``audit``, as it does for a row that it lost."""
+    # Imported here: this module also loads without solace_security, which solace_infrastructure needs.
+    from solace_infrastructure.runtime.metrics import AUDIT_WRITE_FAILURES
+
+    AUDIT_WRITE_FAILURES.labels(service="notification-service").inc(count)
+    logger.critical("audit_write_failed", service="notification-service", event_type=AuditEventType.PHI_READ.value,
+                    error_type="NotBegun", count=count)
+
+
 def _link_response(page: str, status_code: int = status.HTTP_200_OK) -> HTMLResponse:
     return HTMLResponse(page, status_code=status_code, headers=ACK_RESPONSE_HEADERS)
 
@@ -641,18 +733,27 @@ async def acknowledge_by_link(token: str, request: Request) -> HTMLResponse:
     return _link_response(render_result_page(result.outcome))
 
 
-@crisis_router.get("", response_model=CrisisAlertList)
+@crisis_router.get("", response_model=CrisisAlertList, dependencies=[
+    Depends(_audit_patients_shown),
+    Depends(audit_phi_access("crisis_alert", subject=lambda _request: None)),  # the request is about no single patient
+])
 async def list_crisis_alerts(
+    request: Request,
     status_filter: Literal["open", "acknowledged"] = Query(alias="status"),
     _: UUID = Depends(_clinician_id),
     alerts: CrisisAlertRepository = Depends(_crisis_alerts),
 ) -> CrisisAlertList:
-    """List the open or the acknowledged crisis alerts. Requires clinician or admin role."""
+    """List the open or the acknowledged crisis alerts. Requires clinician or admin role.
+
+    The audit trail names every patient shown.
+    """
     episodes = await alerts.list_episodes(statuses=[status_filter], limit=CRISIS_ALERT_LIST_LIMIT)
-    return CrisisAlertList(alerts=[CrisisAlertInfo.model_validate(episode) for episode in episodes])
+    shown = CrisisAlertList(alerts=[CrisisAlertInfo.model_validate(episode) for episode in episodes])
+    request.state.alerts_shown = episodes  # last: a list that could not be built showed nobody
+    return shown
 
 
-@crisis_router.post("/{alert_id}/acknowledge")
+@crisis_router.post("/{alert_id}/acknowledge", dependencies=[Depends(_audit_refusal)])
 async def acknowledge_crisis_alert(
     alert_id: UUID,
     clinician_id: UUID = Depends(_clinician_id),
@@ -671,7 +772,7 @@ async def acknowledge_crisis_alert(
     return {"alert_id": alert_id, "status": "acknowledged", "acknowledged_at": result.at}
 
 
-@crisis_router.post("/{alert_id}/resolve")
+@crisis_router.post("/{alert_id}/resolve", dependencies=[Depends(_audit_refusal)])
 async def resolve_crisis_alert(
     alert_id: UUID,
     clinician_id: UUID = Depends(_clinician_id),
