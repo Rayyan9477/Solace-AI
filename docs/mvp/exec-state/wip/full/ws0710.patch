@@ -73,7 +73,7 @@ index a1469d2..3e452bb 100644
  # secret: yes | required in strict: as a file | format: urlsafe24 | the Redis server's requirepass and every client's password (one source, so a rotation reaches them all). URL-safe, because REDIS_URL carries it.
  REDIS_PASSWORD=
 diff --git a/CLAUDE.md b/CLAUDE.md
-index 258897e..7b8c919 100644
+index 705a78f..7b8c919 100644
 --- a/CLAUDE.md
 +++ b/CLAUDE.md
 @@ -53,11 +53,11 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
@@ -81,7 +81,7 @@ index 258897e..7b8c919 100644
    - `snapshots/snapshots.log`: checkpoint tree ids.
    - `plan/` holds the schedule DAG.
 -- **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`.
--  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure.
+-  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure. One W3 exit criterion is still open: 13 routes or cases write no audit row; WS-13.F5 and WS-11.F4 close them, before other new work.
 -  - W4 and W5 tasks that are built wait as patches in `docs/mvp/exec-state/pending/` until the W4 barrier; the tracker shows them as `review`. Unfinished lanes are in `exec-state/wip/`.
 -  - Next: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
 -  - WS-12.13 deletes unused files and waits for the owner's word. WS-12.F5 (word list v1.1) comes before the launch.
@@ -2555,10 +2555,10 @@ index 56a8b0e..81b4613 100644
  
  ## 7. Personality model
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 7a0adad..6f5f54a 100644
+index 7a0adad..f5e9f89 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
-@@ -134,13 +134,14 @@ Service-to-service auth uses bearer tokens (`solace_security.service_auth`)
+@@ -134,13 +134,16 @@ Service-to-service auth uses bearer tokens (`solace_security.service_auth`)
  over plain HTTP within the docker network. Caddy-terminated TLS
  covers the public boundary. mTLS via Istio is planned post-MVP.
  
@@ -2575,11 +2575,13 @@ index 7a0adad..6f5f54a 100644
 +wrong key (MVP-209). Plain development, which has no keys, still signs both with the shared `AUTH_SECRET_KEY`; with the
 +generated files of `docker-compose.secrets.yml` it can check tokens as strict does (`docs/runbooks/secrets.md`).
 +
-+A service key has no overlap at a rotation: the whole stack starts again with the new keys.
++A service key has no overlap at a rotation: the whole stack starts again with the new keys. After a leak of a service token or key,
++rotate `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>` of that service. A new `AUTH_SECRET_KEY` revokes no token there: staging and
++production still ask for a value, but sign and accept nothing with it.
  
  ### 3.5 Row-level security on 3 of ~15 tables
  
-@@ -174,6 +175,23 @@ explicitly.** Tracked as REV-32; a deploy-time assertion lands at B.3.
+@@ -174,6 +177,23 @@ explicitly.** Tracked as REV-32; a deploy-time assertion lands at B.3.
  > holds in full at runtime. Wiring the startup call + integration test is a launch-blocking follow-up, verified at
  > Stage 3. The base-compose `*_ENVIRONMENT` literals were made overridable (Wave 1).
  
@@ -2975,6 +2977,1308 @@ index f1a38ab..21fd44e 100644
 +Answer: `200` with the public keys that check the tokens, each under its `kid`: the key that signs now and, during a rotation, the
 +one before it. Staging and production always sign with RS256. `{"keys": []}` means a development environment that signs with a shared
 +secret.
+diff --git a/docs/mvp/exec-state/reviews/phi-audit-sweep-2026-12-25.json b/docs/mvp/exec-state/reviews/phi-audit-sweep-2026-12-25.json
+deleted file mode 100644
+index 7f306eb..0000000
+--- a/docs/mvp/exec-state/reviews/phi-audit-sweep-2026-12-25.json
++++ /dev/null
+@@ -1,1295 +0,0 @@
+-{
+-  "summary": "Read-only sweep: which routes give or change patient data without an audit row, each finding verified",
+-  "agentCount": 10,
+-  "logs": [],
+-  "result": [
+-    {
+-      "group": "notification-analytics-config",
+-      "routes_checked": [
+-        {
+-          "route": "notification: GET /api/v1/notifications/crisis-alerts",
+-          "result": "gap",
+-          "why": "Returns user_id, max_level, status, sources and categories of up to 1000 alerts to a clinician or admin. No row on success and none on a 403 (role or MFA). See N-1."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/crisis-alerts/{alert_id}/acknowledge",
+-          "result": "gap",
+-          "why": "The first acknowledgement writes one correct row (crisis_alert_acknowledged, actor = clinician, subject = patient, resource = alert). A repeat by the same clinician returns the patient's user_id and writes no row. See N-2."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/crisis-alerts/{alert_id}/resolve",
+-          "result": "audited",
+-          "why": "A real resolve writes one row with the clinician, the patient and the alert (seen in a probe). Repeat, 403, 404 and 409 write none, accepted by the WS-13.15 ruling of 2026-12-23 (progress.md:1414). That ruling still fits here: no answer of this route holds a patient id or level. A failed patient lookup leaves the subject empty (ruling, progress.md:1411)."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/crisis-alerts/ack/{token}",
+-          "result": "audited",
+-          "why": "A link acknowledgement writes one row: actor_type system, actor_id ack_link, subject = patient, resource = alert. No person can be named as actor, because the token is the credential (D-08). A repeated click and a refused, unknown or expired link write no row (progress.md:1414). The pages name no patient."
+-        },
+-        {
+-          "route": "notification: GET /api/v1/notifications/crisis-alerts/ack/{token}",
+-          "result": "no_phi",
+-          "why": "HTML with the first 8 characters of the alert id and the level only. It names no patient, holds no user id and changes nothing. No row on opening it (progress.md:1414 audits changes only)."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/send",
+-          "result": "service_internal",
+-          "why": "Service token with service:write:notification, which SERVICE_PERMISSIONS grants to user-service only (src/solace_security/service_auth.py:129). No caller of /send was found in the services. The answer holds counts only. No audit row. The route takes any TemplateType, also clinician_alert, crisis_escalation and session_summary, so a future caller could mail health data without a row."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/email",
+-          "result": "service_internal",
+-          "why": "Same guard. The only callers are in user-service and send email_verification, account_exists and password_reset: account mail without a health fact. The answer holds counts only."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/sms",
+-          "result": "service_internal",
+-          "why": "Same guard as /send. No caller found in the services. The answer holds counts only."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/push",
+-          "result": "service_internal",
+-          "why": "Same guard as /send. No caller found in the services. The answer holds counts only."
+-        },
+-        {
+-          "route": "notification: GET /api/v1/notifications/templates",
+-          "result": "no_phi",
+-          "why": "Static template names, descriptions and variable names."
+-        },
+-        {
+-          "route": "notification: GET /api/v1/notifications/templates/{template_type}",
+-          "result": "no_phi",
+-          "why": "Static metadata of one template."
+-        },
+-        {
+-          "route": "notification: GET /api/v1/notifications/channels",
+-          "result": "no_phi",
+-          "why": "Channel type and status. Admin with a second factor."
+-        },
+-        {
+-          "route": "notification: GET /api/v1/notifications/health",
+-          "result": "no_phi",
+-          "why": "Channel availability flags."
+-        },
+-        {
+-          "route": "analytics: GET /api/v1/analytics/dashboard",
+-          "result": "no_phi",
+-          "why": "Counters over all users. No user or session id is stored in a metric or a label (aggregations.py track_* methods)."
+-        },
+-        {
+-          "route": "analytics: POST /api/v1/analytics/metrics/query",
+-          "result": "no_phi",
+-          "why": "Aggregates by event type, risk level, modality, technique, severity or model. No id label is written."
+-        },
+-        {
+-          "route": "analytics: GET /api/v1/analytics/metrics/names",
+-          "result": "no_phi",
+-          "why": "Metric names only."
+-        },
+-        {
+-          "route": "analytics: GET /api/v1/analytics/reports/types",
+-          "result": "no_phi",
+-          "why": "Static list of report types."
+-        },
+-        {
+-          "route": "analytics: POST /api/v1/analytics/reports/generate",
+-          "result": "no_phi",
+-          "why": "The report is built from the same aggregates."
+-        },
+-        {
+-          "route": "analytics: GET /api/v1/analytics/reports/{report_type}",
+-          "result": "no_phi",
+-          "why": "The report is built from the same aggregates."
+-        },
+-        {
+-          "route": "analytics: GET /api/v1/analytics/consumer/stats",
+-          "result": "no_phi",
+-          "why": "Consumer configuration and event counts by category."
+-        },
+-        {
+-          "route": "analytics: GET /api/v1/analytics/stats",
+-          "result": "no_phi",
+-          "why": "Bucket, report and consumer counts."
+-        },
+-        {
+-          "route": "analytics: POST /api/v1/analytics/events/ingest",
+-          "result": "service_internal",
+-          "why": "Takes a user_id with an event (for example a crisis level), keeps only counters and answers with a new event id. It needs service:write:analytics, which SERVICE_PERMISSIONS grants to no service, so every caller gets 403 today. The service runs with audited=False, so a later grant would need the audit wiring first."
+-        },
+-        {
+-          "route": "config: GET /api/v1/health",
+-          "result": "no_phi",
+-          "why": "Component status. All config_service routes: the service is frozen and not deployed in the MVP (D-19)."
+-        },
+-        {
+-          "route": "config: GET /api/v1/config/sections/{section}",
+-          "result": "no_phi",
+-          "why": "System configuration."
+-        },
+-        {
+-          "route": "config: GET /api/v1/config/{key:path}",
+-          "result": "no_phi",
+-          "why": "System configuration."
+-        },
+-        {
+-          "route": "config: POST /api/v1/config/reload",
+-          "result": "no_phi",
+-          "why": "Reloads system configuration."
+-        },
+-        {
+-          "route": "config: GET /api/v1/secrets",
+-          "result": "no_phi",
+-          "why": "Secret metadata, no values and no patient."
+-        },
+-        {
+-          "route": "config: GET /api/v1/secrets/{name:path}",
+-          "result": "no_phi",
+-          "why": "Secret metadata, no values and no patient."
+-        },
+-        {
+-          "route": "config: PUT /api/v1/secrets/{name:path}",
+-          "result": "no_phi",
+-          "why": "System secret, not about a patient."
+-        },
+-        {
+-          "route": "config: DELETE /api/v1/secrets/{name:path}",
+-          "result": "no_phi",
+-          "why": "System secret, not about a patient."
+-        },
+-        {
+-          "route": "config: GET /api/v1/flags",
+-          "result": "no_phi",
+-          "why": "Flag definitions. The answer model leaves out allowed_users and blocked_users."
+-        },
+-        {
+-          "route": "config: GET /api/v1/flags/{key}",
+-          "result": "no_phi",
+-          "why": "One flag definition, same answer model."
+-        },
+-        {
+-          "route": "config: POST /api/v1/flags",
+-          "result": "no_phi",
+-          "why": "Creates a flag. It can hold user ids in allow and block lists, with no health fact."
+-        },
+-        {
+-          "route": "config: PUT /api/v1/flags/{key}",
+-          "result": "no_phi",
+-          "why": "Updates a flag, as above."
+-        },
+-        {
+-          "route": "config: DELETE /api/v1/flags/{key}",
+-          "result": "no_phi",
+-          "why": "Deletes a flag."
+-        },
+-        {
+-          "route": "config: POST /api/v1/flags/{key}/evaluate",
+-          "result": "no_phi",
+-          "why": "A flag result for a user id that the caller gave. No health fact in the answer."
+-        },
+-        {
+-          "route": "config: POST /api/v1/flags/evaluate/bulk",
+-          "result": "no_phi",
+-          "why": "Booleans by flag key."
+-        },
+-        {
+-          "route": "config: GET /api/v1/flags/{key}/enabled",
+-          "result": "no_phi",
+-          "why": "A boolean and the caller's own user_id parameter."
+-        },
+-        {
+-          "route": "config: GET /, GET /ready, GET /live",
+-          "result": "no_phi",
+-          "why": "Service status only."
+-        },
+-        {
+-          "route": "notification and analytics (shared runtime): GET /live, GET /ready, GET /health, GET /metrics",
+-          "result": "no_phi",
+-          "why": "Mounted by create_service_app. Readiness details and Prometheus series labelled by service, check, outcome, source or level, with no id."
+-        },
+-        {
+-          "route": "all three apps: GET and HEAD /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-          "result": "no_phi",
+-          "why": "API schema and documentation pages."
+-        },
+-        {
+-          "route": "all three apps: WebSocket routes",
+-          "result": "no_phi",
+-          "why": "None exist. The walk of app.routes found only Route and APIRoute objects and no mounted sub-application."
+-        }
+-      ],
+-      "gaps": [
+-        {
+-          "id": "N-1",
+-          "route": "GET /api/v1/notifications/crisis-alerts?status=open|acknowledged",
+-          "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/ws1316/services/notification-service/src/api.py:666-674 (list_crisis_alerts); answer model CrisisAlertInfo in the same file",
+-          "data": "For each alert: the patient's user_id, alert_id, max_level, status, sources, categories (for example suicidal_ideation) and times. Up to 1000 alerts of any patient, with no check of an assignment.",
+-          "who": "Any clinician or admin with a second factor. An on-behalf-of token cannot read it: that principal has only the role user and gets 403. From outside, the Caddyfile routes only /crisis-alerts/* to this service and docs/API-HANDOFF.md:70 says that the bare list path is not reachable today, so the exposure is on the internal network until that changes.",
+-          "evidence": "The handler discards the caller (`_: UUID = Depends(_clinician_id)`), and neither the route nor the router nor the middleware (RequestContextMiddleware, RequestBodyLimitMiddleware) writes a row. Probe with signed tokens and a recorder in place of audit(): 200 with user_id, CRITICAL and suicidal_ideation for a clinician and for an admin, 0 rows. 403 MFA_REQUIRED and 403 for the role user, 0 rows. No ruling accepts this: the WS-13.15 ruling (progress.md:1414) speaks of changes, repeated clicks, links, 404 and 409, not of this read. The ledger of /home/user/Solace-AI, line 2646, records it as an open gap.",
+-          "fix": "1) Put Depends(audit_phi_access(\"crisis_alert\", subject=lambda request: None)) first in dependencies=[...], so that a success and a role or MFA refusal both leave a row with the actor. Without the subject argument the row would name the clinician as the patient. 2) That row names no patient, so also write one PHI_READ row for each alert shown: actor = clinician id, resource_id = alert_id, subject_user_id = episode.user_id. Write these rows one after the other in one task under bounded(...), not with gather: a process has 2 audit slots and each row has a 4.5 s deadline, so many parallel rows would be lost. A page size far below 1000 keeps this safe, because acknowledged alerts stay listed until somebody resolves them. Alternative with one row: leave user_id out of the list and let the audited acknowledgement name the patient. Test: two patients in the list give rows that name both, and a 403 gives one denied row."
+-        },
+-        {
+-          "id": "N-2",
+-          "route": "POST /api/v1/notifications/crisis-alerts/{alert_id}/acknowledge (repeat)",
+-          "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/ws1316/services/notification-service/src/api.py:696-703",
+-          "data": "The user_id of the patient of a crisis alert, together with the fact that the alert exists and was acknowledged.",
+-          "who": "The clinician whose acknowledgement the alert has, on every later call while the alert stays acknowledged. A second clinician and an admin get user_id null.",
+-          "evidence": "Line 697 writes the row only `if result.outcome is AckOutcome.ACKNOWLEDGED`, but lines 700-703 return `episode.user_id if may_know` for ALREADY_ACKNOWLEDGED too. Probe: the first call gave 200 with user_id and 1 row, the second gave 200 with the same user_id and 0 rows. Worst case: the lookup of the first call fails, so its row has no subject and its answer has null; the repeat then names the patient and no row anywhere links this clinician's access to that patient. The ruling 'none for a repeated click' (WS-13.15, progress.md:1414, 2026-12-23) was made before the route gave patient data: user_id came with WS-13.16 on 2026-12-25. The WS-13.16 report proposes user_id in the repeated answer (its ruling 1) and does not mention the missing row. A 403 for role or MFA also writes no row here; the 2026-12-23 ruling lists 404 and 409 but not 403, although its cost line says that refused attempts are not in the trail.",
+-          "fix": "When may_know is true and the outcome is not ACKNOWLEDGED, write a row before the answer: await bounded(audit(AuditEventType.PHI_READ, actor_id=str(clinician_id), actor_type=\"user\", action=\"acknowledge_repeat\", outcome=AuditOutcome.SUCCESS, resource_type=\"crisis_alert\", resource_id=str(alert_id), subject_user_id=str(episode.user_id))). Keep it a read event, so that the count of real acknowledgements stays right. Record a ruling that narrows progress.md:1414 to answers without patient data, and decide there whether a 403 on the acknowledge and resolve routes gets a denied row, as other PHI routes do. Test: the second call by the same clinician gives exactly one PHI_READ row with the patient, and a call by another clinician gives none."
+-        }
+-      ],
+-      "not_checked": [
+-        "Real rows in audit_events: no Docker or Postgres was used. The probe replaced api.audit with a recorder and used the in-memory alert store. That the runtime calls configure_service_audit for notification-service (SPEC audited=True) was read, not run.",
+-        "Mails that are sent without an HTTP route, so outside the route list: a crisis update (level, categories and, with consent, the patient's name and contact) and the monitoring digest (user id, level, categories) reach clinicians and write no audit row, only a delivery record. docs/mvp/exec-state/briefs/W3-readiness.md:1576 (WS-13.15, ruling 3) says so on purpose and a test pins it for the update. I found no line of its own for it in progress.md. The owner of the W3 exit criterion should confirm that it still holds.",
+-        "The erasure consumer and the event-plane consumers of notification and analytics were not checked for audit rows, because they are not routes.",
+-        "Whether the edge really blocks the bare list path /api/v1/notifications/crisis-alerts: read from the Caddyfile and docs/API-HANDOFF.md, not tried against a running Caddy.",
+-        "A client that disconnects between the committed acknowledgement and the audit row, and a commit whose answer was lost (ruling at progress.md:1023, a 503 page on the link): not run.",
+-        "Application logs were not swept for patient ids. Seen in passing: analytics logs user_id at debug level in session_event_tracked (aggregations.py:636).",
+-        "The other services, user-service included, are not part of this sweep; only its calls to the notification routes were read."
+-      ],
+-      "verdicts": [
+-        {
+-          "id": "N-1",
+-          "real": true,
+-          "severity": "important",
+-          "reason": "Confirmed by reading the code and by a probe. list_crisis_alerts (services/notification-service/src/api.py:666-674) discards the caller and calls neither audit() nor audit_phi_access. The runtime only configures the audit sink, and its middlewares (RequestContextMiddleware, RequestBodyLimitMiddleware) write no access row. Probe with a recorder in place of audit(), called as a clinician with a second factor: 200 with the patient's user_id, CRITICAL and suicidal_ideation, and 0 rows. Any clinician or admin can read up to 1000 alerts this way, with no check of an assignment. The rows CRISIS_ALERT_SENT and CRISIS_ALERT_ACKNOWLEDGED name other actors or other actions, so the reader cannot be found from them. No ruling covers this read: progress.md:1414 is about changes, repeated clicks, links, 404 and 409. The Caddyfile routes only crisis-alerts/*, so the bare path is not reachable from outside today. That lowers the exposure but does not remove the gap, and an open hand-off (handoffs.md:1360) already considers routing it."
+-        },
+-        {
+-          "id": "N-2",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "Confirmed by a probe. The row is written only for AckOutcome.ACKNOWLEDGED (api.py:697-699), but lines 700-703 return user_id for ALREADY_ACKNOWLEDGED too. When the lookup of the first call failed, that call answered user_id null and left one row with no subject. The repeat then answered with the patient's user_id and wrote no row, so the only call that named the patient is not in the trail. The ruling at progress.md:1414 (no row for a repeated click) dates from before the answer held patient data, and the WS-13.16 report does not mention the missing row. It is minor for three reasons. Only the clinician who holds the acknowledgement gets the id. In the normal case the first row already names the same clinician, alert and patient, so only the later access and its time are lost. The claimed worst case, 'no row anywhere links', is overstated: the first row has the actor and the alert_id, and the CRISIS_ALERT_SENT or CRISIS_ALERT_FAILED rows of the same alert_id carry subject_user_id, so the patient can normally be found by a join. An existing test (test_a_clinician_acknowledges_and_resolves_with_one_row_each) fixes the present behaviour and must change with the fix."
+-        }
+-      ]
+-    },
+-    {
+-      "group": "user",
+-      "routes_checked": [
+-        {
+-          "route": "GET /openapi.json, /docs, /docs/oauth2-redirect, /redoc (also HEAD)",
+-          "result": "no_phi",
+-          "why": "FastAPI schema pages. No WebSocket route and no mounted sub-app exist: I built the app with create_app() and walked app.router.routes."
+-        },
+-        {
+-          "route": "GET /live, GET /ready, GET /health",
+-          "result": "no_phi",
+-          "why": "Shared routes of the service runtime; check names and states only."
+-        },
+-        {
+-          "route": "GET /metrics",
+-          "result": "no_phi",
+-          "why": "Shared runtime route, no user data in its declared metrics. I did not scrape a live one, see not_checked."
+-        },
+-        {
+-          "route": "GET /.well-known/jwks.json",
+-          "result": "no_phi",
+-          "why": "Public signing keys only."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/register",
+-          "result": "gap",
+-          "why": "Creates an account and writes no audit row. The answer itself is the same for known and unknown addresses. See U5."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/login",
+-          "result": "audited",
+-          "why": "By reading: every decided outcome writes a row with the account as actor and subject (success, wrong password, lockout, unknown address as a keyed hash, unavailable, unverified, second-factor step, outage after the right password)."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/refresh",
+-          "result": "audited",
+-          "why": "Success, reuse and account_unavailable write a row. A malformed or expired token, and a session that had already ended, give 401 without a row; no patient data is shown."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/reauth",
+-          "result": "audited",
+-          "why": "Wrong proof, a too old Google sign-in and an ended session write a row. A successful reauth writes none: named in Ruling WS-08.14 'Proposed 12' (progress.md line 2225)."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/logout",
+-          "result": "audited",
+-          "why": "AUTH_LOGOUT is written in a finally block, also when the revocation fails."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/revoke-token",
+-          "result": "audited",
+-          "why": "AUTH_TOKEN_REVOKED on success and on a store failure. An invalid token gives 401 without a row."
+-        },
+-        {
+-          "route": "POST /api/v1/users/me/password",
+-          "result": "audited",
+-          "why": "Change, repeat (already_changed), wrong password and the end of the session each write a row. CHANGE_FAILED (400) changes nothing and writes none."
+-        },
+-        {
+-          "route": "DELETE /api/v1/users/me",
+-          "result": "gap",
+-          "why": "A completed deletion writes two rows and a refused reauth token writes one. A deletion that fails after the local stores were erased writes none. See U3. A request without an X-Reauth-Token gets 401 without a row; nothing is touched."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/verify-email",
+-          "result": "gap",
+-          "why": "Makes a pending account active, or refuses a wrong link; neither writes a row. See U5."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/resend-verification",
+-          "result": "no_phi",
+-          "why": "Always 204, tells nothing about an account. It sends a mail and changes no account state."
+-        },
+-        {
+-          "route": "GET /api/v1/auth/oauth/google/start",
+-          "result": "audited",
+-          "why": "Shows no person. A refused redirect_uri writes an anonymous row (Ruling WS-08.14, line 2216)."
+-        },
+-        {
+-          "route": "GET /api/v1/auth/oauth/google/callback",
+-          "result": "audited",
+-          "why": "Every callback that ends with an error writes one row; Cancel writes none (Ruling WS-08.14, line 2215). A successful one is recorded by /exchange."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/oauth/google/exchange",
+-          "result": "audited",
+-          "why": "Success, second-factor step, refused code, unavailable account and outage each write a row."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/oauth/google/link",
+-          "result": "audited",
+-          "why": "Success, wrong password, lockout, subject linked elsewhere, and a stored link without a session (partial) each write a row."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/mfa/verify",
+-          "result": "audited",
+-          "why": "Success, wrong code, refused token, used-up attempts, account lock and outage each write a row."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/mfa/enroll/start",
+-          "result": "audited",
+-          "why": "Refused proofs and outages of an enrollment token write a row. A successful start writes none: the new secret does nothing until confirm, which is recorded."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/mfa/enroll/confirm",
+-          "result": "audited",
+-          "why": "AUTH_MFA_ENROLLED on success and on a half-done store; wrong codes and ended sessions write rows too."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/mfa/recovery-codes",
+-          "result": "audited",
+-          "why": "Success, refusal, wrong code and an ended session each write a row (Ruling WS-08.F1, line 2573)."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/password/forgot",
+-          "result": "no_phi",
+-          "why": "One fixed answer. The link that is mailed is recorded only when it is used."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/password/reset",
+-          "result": "audited",
+-          "why": "Success names the account; a refused link is a row without an account (Ruling WS-08.18, line 2513)."
+-        },
+-        {
+-          "route": "POST /api/v1/users/account-setup",
+-          "result": "audited",
+-          "why": "Success names the account; a refused link writes an anonymous row. A weak password is refused before the token is looked at, without a row."
+-        },
+-        {
+-          "route": "GET /api/v1/users/me",
+-          "result": "audited",
+-          "why": "audit_phi_access('user_profile') runs first; actor and subject are the caller. Probe: one phi_read success row."
+-        },
+-        {
+-          "route": "PUT /api/v1/users/me",
+-          "result": "gap",
+-          "why": "Changes and returns the full profile with no row. See U2."
+-        },
+-        {
+-          "route": "GET /api/v1/users/me/preferences",
+-          "result": "audited",
+-          "why": "audit_phi_access('user_preferences') runs first; the subject is the caller, who can only read their own."
+-        },
+-        {
+-          "route": "PUT /api/v1/users/me/preferences",
+-          "result": "gap",
+-          "why": "Changes and returns all preferences with no row. See U2."
+-        },
+-        {
+-          "route": "GET /api/v1/users/me/consent",
+-          "result": "audited",
+-          "why": "audit_phi_access('consent_record') runs first; own records only."
+-        },
+-        {
+-          "route": "POST /api/v1/users/me/consent",
+-          "result": "audited",
+-          "why": "Every stored decision, a repeat too, writes CONSENT_CHANGED with the user as subject, before the sessions are ended. A refused one writes none, as decided in docs/mvp/exec-state/briefs/W3-readiness.md line 1171 ('audited only on success'). The end of the sessions after a revocation has no row of its own; the consent row stands for it."
+-        },
+-        {
+-          "route": "GET /api/v1/users/{user_id}",
+-          "result": "audited",
+-          "why": "The subject comes from the path, not from the caller. Probe with a clinician: unassigned gives 403 and a denied row, assigned gives 200 and a success row; both name the clinician as actor and the patient as subject."
+-        },
+-        {
+-          "route": "GET /api/v1/users/on-call-clinicians",
+-          "result": "no_phi",
+-          "why": "Names and contact details of clinicians only."
+-        },
+-        {
+-          "route": "PUT /api/v1/users/{user_id}/on-call",
+-          "result": "audited",
+-          "why": "No patient data. A stored change writes ADMIN_ONCALL_CHANGED; refusals write none (W3-readiness.md line 1171)."
+-        },
+-        {
+-          "route": "PUT /api/v1/admin/clinicians/{user_id}/on-call",
+-          "result": "audited",
+-          "why": "As the route above."
+-        },
+-        {
+-          "route": "POST /api/v1/admin/assignments",
+-          "result": "audited",
+-          "why": "Success and repeat each write a row: patient as subject, clinician as resource_id, admin as actor (Ruling WS-14.18, line 1959). Probe: a clinician who tries to assign a patient to themselves gets 403 and no row. That was accepted for this very route in W3-readiness.md line 1171 and is pinned by test_mvp_105_a_refused_change_is_not_audited_as_one, so I do not report it as a gap. The decision is in the readiness file; I did not find it in the ledger."
+-        },
+-        {
+-          "route": "GET /api/v1/admin/erasure-requests/{request_id}",
+-          "result": "gap",
+-          "why": "Shows a patient's id next to counts of safety plans, safety events and crisis episodes, with no row for any outcome. See U1."
+-        },
+-        {
+-          "route": "GET /api/v1/internal/clinicians/on-call",
+-          "result": "service_internal",
+-          "why": "Service token with service:read:oncall only; clinicians only, no patient."
+-        },
+-        {
+-          "route": "GET /api/v1/internal/users/{user_id}/care-team",
+-          "result": "gap",
+-          "why": "200 and 404 write a row with the service as actor and the patient as subject. A 403 and a 5xx write none. See U4. An on-behalf-of user cannot occur here: only the orchestrator may act for a user, and it lacks service:read:oncall."
+-        }
+-      ],
+-      "gaps": [
+-        {
+-          "id": "U1",
+-          "route": "GET /api/v1/admin/erasure-requests/{request_id}",
+-          "where": "services/user-service/src/api.py:713-748 (dependencies=[_ADMIN_MFA] at 717, read at 725, answer at 731-748)",
+-          "data": "The erased patient's user_id next to each service's store names and row counts. Those are health facts: safety-service reports safety_plans, safety_events, contraindication checks and escalations, notification-service reports crisis_episodes_pseudonymized, diagnosis-service its sessions.",
+-          "who": "Any admin with a second factor. A refused caller (another role, or no second factor) leaves no audit row either.",
+-          "evidence": "Probe on the real routes with real tokens: 200 with stores {safety_plans: 1, safety_events: 4} and {crisis_episodes_pseudonymized: 2} beside the user_id, and 0 audit rows. A clinician got 403 and 0 rows. The handler does not log the read either. I found no ruling that accepts this; the only open hand-off on the route (handoffs.md line 824) is about MFA.",
+-          "fix": "Put audit_phi_access('erasure_request', subject=...) first in dependencies, before _ADMIN_MFA. The patient is known only after the lookup, so let the handler store erasure.user_id on request.state and let the subject callable read it (None for a 403 or 404). Tests: 200 names admin and patient; 403 and 404 give a denied row."
+-        },
+-        {
+-          "id": "U2",
+-          "route": "PUT /api/v1/users/me and PUT /api/v1/users/me/preferences",
+-          "where": "services/user-service/src/api.py:271-294 and 364-387 (no dependencies, no _audit_change call)",
+-          "data": "The full profile (email, name, bio, locale, status, last login) and all preferences (screen reader and other accessibility flags, research data sharing). The GET of the same data is audited as user_profile and user_preferences. The locale also chooses the crisis resources.",
+-          "who": "The account's own user, or whoever holds their access token.",
+-          "evidence": "Probe: PUT with {} returned the full profile and the full preferences, so it works as an unaudited read; PUT with bio and locale, and with accessibility_screen_reader and data_sharing_research, stored the change. All four gave 0 rows, while GET /users/me gave one. Known but never decided: WS-14.18-report.md line 51, and open hand-offs in handoffs.md lines 1220 and 1223. No ruling accepts it.",
+-          "fix": "Add dependencies=[Depends(audit_runtime.audit_phi_access('user_profile'))] and ('user_preferences') to the two PUT routes. The method gives PHI_WRITE, and the subject is rightly the caller. Tests: success, 400 and an empty body each give one row. Then tick both hand-offs."
+-        },
+-        {
+-          "id": "U3",
+-          "route": "DELETE /api/v1/users/me",
+-          "where": "services/user-service/src/domain/service.py:746-785 (stores erased at 746, last step at 751, except branch returns DELETE_FAILED with a log line only at 781); services/user-service/src/api_auth.py:1202-1229 (no row when the account still exists)",
+-          "data": "The patient's preferences, their clinician assignments and their event rows are already deleted for good when a later store or the last step fails.",
+-          "who": "The account's own user; the patient's clinicians lose access through the deleted assignments.",
+-          "evidence": "Probe on UserService.delete_user with a finalize that fails: DELETE_FAILED, the preferences were gone, 0 audit rows. By reading, the route adds a row only if the account is gone or cannot be read. test_mvp_105_a_failed_or_repeated_deletion_is_not_audited_as_one pins 'no row' so that a failure is not recorded as a deletion, but no ruling accepts that erased data leaves no trace. For the other services Ruling WS-14.13 (line 1670) says that each erased attempt writes its own row.",
+-          "fix": "In the except branch, when the erasure had started, write ACCOUNT_DELETED with outcome PARTIAL or ERROR through bounded(), with the stores that were erased (take the report from ErasureIncomplete, or from the finished erase when only the last step failed). Change the test to expect that row and still no SUCCESS row."
+-        },
+-        {
+-          "id": "U4",
+-          "route": "GET /api/v1/internal/users/{user_id}/care-team",
+-          "where": "services/user-service/src/internal_api.py:28-31 (permission check at router level) and 80-92 (the row is queued only after get_care_team returned)",
+-          "data": "The path names a patient. The refused answer holds no patient data; on success the route gives the patient's clinicians and, with consent, name, email and phone.",
+-          "who": "Any service with a valid token but without service:read:oncall. A read that ends in a 5xx has notification-service as caller.",
+-          "evidence": "Probe: notification-service got 200 and one row; memory-service got 403 and 0 rows, only the log line service_authorization_failed. The 5xx case is by reading: the exception leaves the handler before add_task. WS-14.18-report.md line 52 lists both as a limit; I found no ruling that accepts them. For comparison, Ruling WS-18.8 (line 2153) keeps a row for a call without the permission. Low severity: no data is given.",
+-          "fix": "Keep the background task for 200 and 404, so that a page never waits (W3-readiness ruling). For a refusal and an error, write a PHI_READ row with outcome DENIED or ERROR, the service as actor and the path id as subject, from a small dependency placed before the permission check, and make sure 200 and 404 do not get a second row. Do not use audit_phi_service_access as it is without checking that it cannot delay the pager."
+-        },
+-        {
+-          "id": "U5",
+-          "route": "POST /api/v1/auth/register and POST /api/v1/auth/verify-email",
+-          "where": "services/user-service/src/api_auth.py:504-550 and 1245-1278",
+-          "data": "No health data. These are authentication events: an account is created, and an account becomes active and able to sign in.",
+-          "who": "Anyone, without a login.",
+-          "evidence": "Probe: register gave 202 and 0 rows, a wrong verification token gave 400 and 0 rows; a successful verification has no audit call by reading. The goal says every auth event has a row. WS-08.14-report.md line 66 lists both as not covered because the brief names none. Account setup, listed there too, was fixed later; these two were not. I found no ledger ruling. A refused reset link and a refused setup link do write a row. Low severity.",
+-          "fix": "Either add rows, or record a ruling that the exit criterion leaves them out. For rows: verify-email writes one for success (the service result must return the user id) and one anonymous refusal. For register, write the row in the background after the answer: a row written before it for new addresses only would tell a stranger by its delay whether the address is known (the point of MVP-217)."
+-        }
+-      ],
+-      "not_checked": [
+-        "No real PostgreSQL, Redis or Docker: the probes used the real routers and real tokens with in-memory stores, and a spy in place of audit_runtime.audit. That the rows reach audit_events and that the chain verifies was not run.",
+-        "The probes covered GET and PUT /users/me, PUT preferences, GET /users/{id}, care-team, assignments, erasure-requests, register, verify-email with a wrong token, and a failed delete_user. Login, refresh, reauth, logout, revoke-token, password, Google, MFA, account-setup and the consent routes were checked by reading. I ran only test_mvp_105_audit_events.py (37 passed) and test_mvp_103_admin_mfa.py (16 passed).",
+-        "For the clinician read of GET /users/{id} the assignment checker was a stub; the SQL checker and the 72-hour crisis access were not run.",
+-        "Not a route, so not listed as a gap: the background repeat of an erasure (services/user-service/src/domain/erasure.py:221-243) deletes late rows of a patient and writes only the log line erasure_repeated, no audit row. Somebody should decide whether it needs one.",
+-        "The label values of a live /metrics page were not scraped, and the text of /ready in a failed state was not looked at.",
+-        "Rulings were searched by keyword in progress.md, handoffs.md, the W3 readiness file and the reports of WS-14.18, WS-08.14 and WS-14.16. A ruling worded differently could have been missed.",
+-        "The worktree changed during the work: its WS-13.16 and WS-14.21 changes were committed as 067c888. The api.py line numbers were read again afterwards."
+-      ],
+-      "verdicts": [
+-        {
+-          "id": "U1",
+-          "real": true,
+-          "severity": "important",
+-          "reason": "Confirmed by code and probe. api.py:713-748 has only _ADMIN_MFA and require_roles, with no audit dependency and no _audit_change call. With a recording audit service on the real route, an admin got 200 with user_id beside safety-service stores {safety_plans: 1} and 0 audit rows; a clinician got 403 and 0 rows. The handler does not log the read, no DB trigger writes audit_events, and I found no ruling that accepts it. The user_id is the same id used as subject elsewhere in the trail, so the patient is identifiable there. (I stubbed get_erasure_status with a synthetic status; routing and authorization were real.)"
+-        },
+-        {
+-          "id": "U2",
+-          "real": true,
+-          "severity": "important",
+-          "reason": "Confirmed by probe. PUT /users/me with {} returned the full profile (email, name, locale, status, last_login) with 0 rows; PUT with bio and PUT /users/me/preferences with accessibility_screen_reader each returned 200 with 0 rows. GET /users/me in the same run wrote one PHI_READ row. The only trace is a log line (profile_updated / preferences_updated). WS-14.18-report lists both as not audited because the brief does not name them, and handoffs.md lines 1220 and 1223 are still open; no ruling accepts it."
+-        },
+-        {
+-          "id": "U3",
+-          "real": true,
+-          "severity": "important",
+-          "reason": "Confirmed by a probe on the real DELETE route with a last step that raises: 503 ERASURE_INCOMPLETE, the preferences were gone, 0 audit rows, only the log line user_deletion_failed. In service.py erase() runs first and the except branch returns without audit. In api_auth.py a row is written only when the account is gone or unreadable. By reading, clinician_assignments, account tokens and event rows are erased in the same call, so a live patient can lose the care team with no trace. Ruling WS-14.15 accepts that the data is not restored, not that no row is written. A later successful retry writes a row for its own run only, and it may never come. The existing test pins only that a failure must not look like a deletion; a PARTIAL or ERROR row needs that test changed."
+-        },
+-        {
+-          "id": "U4",
+-          "real": false,
+-          "severity": "minor",
+-          "reason": "Refuted under the given definition. Every answer that gives care-team data has a row: the probe with notification-service gave 200 and one PHI_READ row with the service as actor and the patient as subject, and a 404 queues a DENIED row. The unaudited cases are a 403 (memory-service, 0 rows, body holds only the missing permission) and a 5xx, where the handler raised before any answer. In both nobody sees or changes patient data. The refusal is logged as service_authorization_failed with the service name. A DENIED row would be consistent with other routes, but its absence hides no access."
+-        },
+-        {
+-          "id": "U5",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "Could not be refuted, but low severity. Probe: register gave 202 and created an account with 0 rows; a bad verification token gave 400 with 0 rows. By reading, a successful verify-email changes email_verified and PENDING_VERIFICATION to ACTIVE with a log line only. Register stores a person's email, name, timezone and locale, so identifiable data is created and changed with no audit row, and the plan's exit criterion (line 424) says every auth event in the journeys has a row. In mitigation: no health data is returned, the WS-08.14 brief lists its events by route without these two, IF-14 has no event type for them, and WS-08.14-report names them as uncovered. That is a scope note, not a ruling. Either a row or a recorded ruling closes it; a register row must be written in the background so that timing does not show whether the address is known."
+-        }
+-      ]
+-    },
+-    {
+-      "group": "safety-diagnosis",
+-      "routes_checked": [
+-        {
+-          "route": "safety GET /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-          "result": "no_phi",
+-          "why": "FastAPI schema pages; static."
+-        },
+-        {
+-          "route": "safety GET /live, /ready, /health, /metrics (shared runtime routers)",
+-          "result": "no_phi",
+-          "why": "Component states and counters only. No user id among the answers seen in the code."
+-        },
+-        {
+-          "route": "safety POST /api/v1/safety/check",
+-          "result": "gap",
+-          "why": "Answers user_id with crisis level, risk score, categories and risk factors, and writes the escalation record and risk history. No audit call in the service. Probe: 200, repeat and 403 each wrote 0 rows."
+-        },
+-        {
+-          "route": "safety POST /api/v1/safety/escalate",
+-          "result": "gap",
+-          "why": "Writes an escalation record for a named patient and starts a page. Probe: 201 and 403 wrote 0 rows. The 503 path has no audit call either."
+-        },
+-        {
+-          "route": "safety POST /api/v1/safety/assess",
+-          "result": "gap",
+-          "why": "Answers user_id with overall risk level, per-message risk factors and a risk prediction. Probe: 200 wrote 0 rows."
+-        },
+-        {
+-          "route": "safety POST /api/v1/safety/detect-crisis",
+-          "result": "gap",
+-          "why": "Answers a crisis level and indicators for the user_id of the request. Probe: 200 wrote 0 rows."
+-        },
+-        {
+-          "route": "safety POST /api/v1/safety/filter-output",
+-          "result": "service_internal",
+-          "why": "Service token only. Stores nothing; the answer is the text the caller sent, plus static crisis resources chosen from the level the caller sent. It discloses nothing new about the patient. It writes no row; adding the same dependency for uniformity is optional."
+-        },
+-        {
+-          "route": "safety GET /api/v1/safety/resources",
+-          "result": "no_phi",
+-          "why": "Static crisis resource list, the same for every level."
+-        },
+-        {
+-          "route": "safety GET /api/v1/safety/status",
+-          "result": "no_phi",
+-          "why": "Process counters and settings only (service.py get_status, escalation.py get_statistics); no ids."
+-        },
+-        {
+-          "route": "diagnosis GET /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-          "result": "no_phi",
+-          "why": "FastAPI schema pages; static."
+-        },
+-        {
+-          "route": "diagnosis GET /live, /ready, /health, /metrics (shared runtime routers)",
+-          "result": "no_phi",
+-          "why": "Component states and counters only."
+-        },
+-        {
+-          "route": "diagnosis GET /",
+-          "result": "no_phi",
+-          "why": "Service name, status and version."
+-        },
+-        {
+-          "route": "diagnosis GET /api/v1/diagnosis/status",
+-          "result": "no_phi",
+-          "why": "Service token with service:read:diagnosis. Counters only: active_sessions, users_tracked."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/assess",
+-          "result": "audited",
+-          "why": "PHI_WRITE row on success, 403, 404, 422, 500, 503 and cancel. Subject is the body user, set before authorization (api.py:156). For a foreign or unknown session the subject is left empty and the session is named (api.py:227): accepted by the WS-16.14 rulings of 2026-12-25, made when the route already gave patient data."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/extract-symptoms",
+-          "result": "audited",
+-          "why": "PHI_WRITE row names the body user. The session is left out because nothing checks it: accepted WS-16.14 ruling."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/differential",
+-          "result": "audited",
+-          "why": "PHI_WRITE row names the body user; session left out under the same WS-16.14 ruling. The service neither reads nor changes the session."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/session/start",
+-          "result": "audited",
+-          "why": "PHI_WRITE row with the patient and the new session. previous_session_id is only tested for None, so no other person's data is loaded."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/session/end",
+-          "result": "audited",
+-          "why": "PHI_WRITE row. A foreign or unknown session, also a repeated end that finds no session, gives a DENIED row with the session and no subject (api.py:368, WS-16.14 ruling)."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/history",
+-          "result": "audited",
+-          "why": "PHI_READ row names the body user, not the caller, also for a clinician and for a refusal."
+-        },
+-        {
+-          "route": "diagnosis GET /api/v1/diagnosis/session/{session_id}/state",
+-          "result": "audited",
+-          "why": "PHI_READ row with the session. The subject is the owner found by the lookup, set before the authorization (api.py:188), so a refused clinician's row names the patient."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/challenge/{session_id}",
+-          "result": "audited",
+-          "why": "PHI_WRITE row; same owner lookup as /state."
+-        },
+-        {
+-          "route": "diagnosis DELETE /api/v1/diagnosis/user/{user_id}",
+-          "result": "audited",
+-          "why": "PHI_DELETE row with the user in the path as subject, also on a refusal of another caller. A repeat runs the same dependency and writes another row."
+-        }
+-      ],
+-      "gaps": [
+-        {
+-          "id": "SAFETY-AUDIT-1",
+-          "route": "POST /api/v1/safety/check",
+-          "where": "services/safety_service/src/api.py:244-282 (route has only require_read_safety and get_safety_service); no import of solace_security.audit_runtime in services/safety_service/src, although main.py:73 says audited=True",
+-          "data": "Answer: user_id, session_id, crisis_level, risk_score, categories, risk_factors, protective_factors. Effect: risk history and cached assessment of the patient, and at HIGH or CRITICAL an escalation record plus its events (domain/service.py check_safety, _record_or_retry).",
+-          "who": "A service with service:read:safety. In the matrix that is orchestrator-service only, with an on-behalf-of token (crisis_screen.py:349), so this is in every chat turn. No human caller.",
+-          "evidence": "Probe on the real router and real SafetyService, with AuditWriter._append recording: check 200 -> 0 rows, same turn repeated 200 -> 0 rows, caller without the permission 403 -> 0 rows. The body of the 200 held user_id and is_safe=false. The orchestrator has no audit call either (only audited=True in its main.py:136). Notification-service writes rows per page (crisis_paging.py _audit_page), so a LOW or ELEVATED reading leaves no row in any of the services I read, and the reading itself is never recorded. I found no ruling in ledger/progress.md that accepts this. WS-18.F1 gave personality's service-token routes a row in the same situation.",
+-          "fix": "Add dependencies=[Depends(audit_phi_service_access(\"safety\", subject=_body_subject))] to the route decorator, so it runs before require_read_safety, and set a ContextVar with str(request.user_id) as the first line of the handler, as personality_service/src/api.py does. Keep PHI_WRITE. The actor is then orchestrator-service and on_behalf_of appears only if the body names another user. A normal reply is sent before the row is written, so the crisis reply is not delayed; an error reply waits 1 s at most. Test that a hanging trail does not hold back a crisis answer. A 403 for a missing permission will name no person, which the WS-18.8 ruling accepts for personality. Cost: one more row on the shared chain lock per chat turn."
+-        },
+-        {
+-          "id": "SAFETY-AUDIT-2",
+-          "route": "POST /api/v1/safety/escalate",
+-          "where": "services/safety_service/src/api.py:309-342",
+-          "data": "Effect: a stored escalation record for user_id with crisis level and reason, and an EscalationTriggeredEvent that leads to a page. Answer: escalation id, priority and status.",
+-          "who": "A service with service:escalate. Only safety-service itself holds it in SERVICE_PERMISSIONS, so no other service gets past the 403 today. SafetyServiceClient.trigger_escalation in the orchestrator (safety_agent.py:219) targets it but lacks the permission.",
+-          "evidence": "Probe: 201 -> 0 rows, 403 -> 0 rows. The 503 for EscalationNotRecordedError (api.py:326-332) says that the record may exist, and it has no audit call. No ruling found. Low exposure today, but the route is live and changes a patient's record.",
+-          "fix": "Same dependency as SAFETY-AUDIT-1, PHI_WRITE, subject from the body. The 503 then leaves a FAILURE row that names the patient. If resource_id should hold the escalation id, the shared dependency cannot do it and a direct audit(...) call is needed."
+-        },
+-        {
+-          "id": "SAFETY-AUDIT-3",
+-          "route": "POST /api/v1/safety/assess",
+-          "where": "services/safety_service/src/api.py:345-370",
+-          "data": "Answer: user_id with overall_risk_level, overall_risk_score, message_assessments (risk factors per message), trajectory_analysis, risk_prediction and requires_intervention.",
+-          "who": "A service with service:read:safety (orchestrator-service only). I found no caller in services/ or src/, so it is outside today's journeys.",
+-          "evidence": "Probe: 200 with user_id and overall_risk_level CRITICAL -> 0 rows. No ruling found.",
+-          "fix": "Same dependency with event_type=AuditEventType.PHI_READ, because assess_safety stores nothing about the patient. Subject from the body."
+-        },
+-        {
+-          "id": "SAFETY-AUDIT-4",
+-          "route": "POST /api/v1/safety/detect-crisis",
+-          "where": "services/safety_service/src/api.py:285-306",
+-          "data": "Answer: crisis_detected, crisis_level, trigger_indicators and confidence for the user_id in the request. The answer does not repeat the id.",
+-          "who": "A service with service:read:safety (orchestrator-service only). I found no caller in services/ or src/, so it is outside today's journeys.",
+-          "evidence": "Probe: 200 with crisis_level CRITICAL and trigger_indicators suicidal_ideation, suicide_plan -> 0 rows. No ruling found.",
+-          "fix": "Same dependency with event_type=AuditEventType.PHI_READ and the subject from the body. A route-coverage test like test_mvp_091_the_cases_here_cover_every_route_of_the_service in the diagnosis suite would keep all safety routes covered."
+-        }
+-      ],
+-      "not_checked": [
+-        "No row was written to a real PostgreSQL audit_events table: no Docker. The safety probe used the real router and SafetyService with a recording AuditWriter, get_current_service overridden and an in-memory escalation store, on a bare FastAPI app without the runtime middleware.",
+-        "Safety 422, 500 and 503 answers were not run. That they write no row follows from the code, which has no audit call.",
+-        "Diagnosis was checked by reading the code and by running services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py (187 passed). That file replaces the audit function in most cases, and I wrote no separate probe for diagnosis. A repeated DELETE and a repeated session/end were judged from the code only.",
+-        "A request that get_current_user or get_current_service refuses with 401 leaves no row on any of these routes; audit_phi_access documents this. I did not check whether another component records such refusals.",
+-        "A 413 from RequestBodyLimitMiddleware, a 404 for an unknown path and a 405 come before the route dependencies and were not probed; they show no patient data.",
+-        "Label values on /metrics and the texts of the /ready checks were not reviewed in full; I looked at the shared modules only in part.",
+-        "Kafka consumers and background work of the two services (erasure, crisis record retries, event bridge) are not routes. I did not check their rows, apart from seeing that the shared erasure consumer calls audit().",
+-        "That the orchestrator has no audit call comes from a text search. Its own routes belong to another part of the sweep.",
+-        "Rulings were searched by keyword in ledger/progress.md, not read line by line. The pending and wip patches were searched only for safety api.py together with audit calls; none adds one.",
+-        "The worktree shows docs/mvp/exec-state/snapshots/snapshots.log as modified, with WS-13.16 checkpoint lines from 14:59 and 15:11 UTC. I did not write them."
+-      ],
+-      "verdicts": [
+-        {
+-          "id": "SAFETY-AUDIT-1",
+-          "real": true,
+-          "severity": "important",
+-          "reason": "Could not refute. In services/safety_service/src/api.py:244-282 the route has only require_read_safety and get_safety_service. Nothing in services/safety_service/src calls audit(); audited=True in main.py only configures the writer (bootstrap._start_audit). My probe used the real router, the real SafetyService and a recording AuditWriter._append. /check returned 200 with user_id, crisis_level CRITICAL and categories, and wrote 0 rows. A control route with audit_phi_service_access wrote 1 row in the same process. The call also reads and changes in-process patient state (conversation history, risk history, cached assessment) and stores an escalation at HIGH or CRITICAL. The orchestrator has no audit() call. Notification-service writes a row only for a page (actor notification-service, action page), so it does not show this access or its caller, and LOW or ELEVATED readings leave nothing. The structlog line and the outbox events are not the audit trail and do not name the calling service. I found no ruling that accepts the gap."
+-        },
+-        {
+-          "id": "SAFETY-AUDIT-2",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "Could not refute. In api.py:309-342 the only dependency is the permission check. Probe: a safety-service token got 201 (escalation stored as PENDING, page_requested) with 0 rows; an orchestrator token got 403 with 0 rows. EscalationRecord has no field for the caller (source, but no actor), so the actor cannot be found there either. A later page row in notification-service names notification-service as the actor, not whoever escalated. The route writes a patient's record and leads to a page. Minor because only safety-service holds service:escalate in SERVICE_PERMISSIONS, and the orchestrator's client method would get a 403, so no other service can use the route today."
+-        },
+-        {
+-          "id": "SAFETY-AUDIT-3",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "Could not refute, but the exposure is small. In api.py:345-370 there is no audit dependency. Probe: 200 with user_id, overall_risk_level CRITICAL and per-message risk factors, 0 rows. In its favour: assess_safety (domain/service.py:870-910) reads no stored patient data, stores nothing and publishes nothing; the result comes only from the messages that the caller sent. It is still a new suicide-risk assessment tied to a named user_id and given to the caller, and no row shows who got it. I found no caller in services/ or src/, and only orchestrator-service has the permission, so minor. PHI_READ is the right event type."
+-        },
+-        {
+-          "id": "SAFETY-AUDIT-4",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "The weakest of the four, but not refuted. In api.py:285-306 there is no audit dependency. Probe: 200 with crisis_level CRITICAL and trigger_indicators suicidal_ideation and suicide_plan, 0 rows. In its favour: detect_crisis (domain/service.py:552-569) uses only the content, history and risk history in the request, reads and stores nothing about the patient, and does not repeat the id in the answer. The request must name user_id, though, so the caller receives a clinical crisis reading about an identified patient, and only a log line holds the user id, without the caller. I found no caller in services/ or src/, and only orchestrator-service has the permission, so minor."
+-        }
+-      ]
+-    },
+-    {
+-      "group": "orchestrator",
+-      "routes_checked": [
+-        {
+-          "route": "GET /api/v1/orchestrator/sessions/{session_id}/history",
+-          "result": "gap",
+-          "why": "Returns the decrypted chat transcript of an identified patient from the orchestrator's own checkpoint store. Probe of the real app with audit() replaced by a spy: owner 200, on-behalf-of principal 200, other user 404, clinician role 404, damaged checkpoint 503, and 0 audit calls in all five. No other service is called, so no row exists anywhere. See ORCH-1."
+-        },
+-        {
+-          "route": "WEBSOCKET /api/v1/orchestrator/ws/{session_id}",
+-          "result": "gap",
+-          "why": "Runs patient turns, sends chat.response and safety.alert, and refuses foreign threads with 4403. The handler has no audit call. A normal turn leaves only the rows that memory-service writes for its own part. See ORCH-2."
+-        },
+-        {
+-          "route": "POST /api/v1/orchestrator/chat",
+-          "result": "gap",
+-          "why": "Success shows only indirectly, through memory-service rows with actor orchestrator-service and the patient as subject. The orchestrator writes no row for its own checkpoint write, for the 404 on a foreign thread, for the 403 without consent, or for a turn whose memory calls fail. See ORCH-3."
+-        },
+-        {
+-          "route": "POST /api/v1/orchestrator/batch",
+-          "result": "gap",
+-          "why": "Same as /chat for each of up to 10 messages. A foreign thread is an error object inside a 200 (BatchItemRefused), so a row based on the HTTP status alone would not show the refusal. See ORCH-3."
+-        },
+-        {
+-          "route": "POST /api/v1/orchestrator/sessions",
+-          "result": "no_phi",
+-          "why": "Creates an empty thread binding for the caller and returns new ids. initial_context is reduced to a boolean, and metadata is only the caller's own input echoed back, not stored. No health fact and no other person's data. It writes no audit row. Therapy audits its session start, so add a phi_write row here only if the team wants the two to match."
+-        },
+-        {
+-          "route": "GET /api/v1/orchestrator/agents",
+-          "result": "no_phi",
+-          "why": "Static list of agent types. No user data."
+-        },
+-        {
+-          "route": "GET /live",
+-          "result": "no_phi",
+-          "why": "Shared runtime route. Process state only."
+-        },
+-        {
+-          "route": "GET /ready",
+-          "result": "no_phi",
+-          "why": "Shared runtime route. Results of dependency checks, no user data."
+-        },
+-        {
+-          "route": "GET /health",
+-          "result": "no_phi",
+-          "why": "Same endpoint function as /ready."
+-        },
+-        {
+-          "route": "GET /metrics",
+-          "result": "no_phi",
+-          "why": "Shared runtime route for Prometheus. The orchestrator crisis counter that I read (CRISIS_DETECTED) has the labels source and level, no user id."
+-        },
+-        {
+-          "route": "GET /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-          "result": "no_phi",
+-          "why": "API schema and documentation pages. bootstrap.py turns them on or off with its docs flag."
+-        }
+-      ],
+-      "gaps": [
+-        {
+-          "id": "ORCH-1",
+-          "route": "GET /api/v1/orchestrator/sessions/{session_id}/history",
+-          "where": "services/orchestrator_service/src/api.py:969 (route has no audit dependency), :999 (transcript is read), and the _thread_not_found() and HISTORY_UNAVAILABLE returns in the same handler",
+-          "data": "Up to 200 messages of a patient's therapy chat, user and assistant text, decrypted from the LangGraph checkpoint and tied to the user id. No row on success, on the 404 for another person's thread, on the 503, or for a repeat.",
+-          "who": "The patient reads their own thread. Any signed-in user, a clinician or admin included, can try another person's thread_id and gets a 404 that leaves no trace. A clinician cannot read a patient's thread here, so there is no wrong-subject row, only a missing one.",
+-          "evidence": "The orchestrator source has no audit() or audit_phi_access call; the only hit for 'audit' in services/orchestrator_service/src is SPEC audited=True at main.py:136, which configures the trail. Walking the dependants of every route shows no audit dependency. Probe with audit() replaced by a spy: 200, 200 (on-behalf-of principal), 404, 404 (clinician role), 503, and 0 calls each time. The same kind of self-read is audited in memory (/profile/{user_id}) and user-service (/me). The W3 E2E suite calls this route in its foreign_thread case but asserts no audit row for it. I found no ruling in progress.md that exempts it, and WS-11 is listed as a consumer of IF-14.",
+-          "fix": "Write one PHI_READ row per request, resource_type such as 'chat_history', resource_id the thread id once it is verified, subject the caller only after registry.get_binding says the thread is theirs. For a foreign or unknown thread write DENIED with the caller as actor and an empty subject, as rulings WS-15.15 (progress.md:2351, 2355) and WS-16.14 (2435) do. Do not just add the shared audit_phi_access: this handler returns JSONResponse for 404 and 503, which that dependency cannot see, so it would record SUCCESS 200 with the caller as subject. Raise HTTPException (keeping the IF-12 body) or use a local dependency like therapy and diagnosis. Test 200, foreign 404, 503 and a repeat."
+-        },
+-        {
+-          "id": "ORCH-2",
+-          "route": "WEBSOCKET /api/v1/orchestrator/ws/{session_id}",
+-          "where": "services/orchestrator_service/src/api.py:1476 (websocket_chat_endpoint), _ws_answer (turn via _run_turn; foreign thread at :1210), _ws_close; replay in websocket.py SocketOutbox.__init__ (:539-550)",
+-          "data": "Chat messages and replies of a patient, and safety.alert frames with crisis level and categories. With the replay buffer on, a reconnect sends earlier replies and alerts again. No orchestrator row for a turn, for a frame that names another person's thread (closed with 4403), for a consent refusal, or for a replay.",
+-          "who": "The signed-in user of the socket; every turn runs as that user. A user who names someone else's thread_id is refused with no audit row.",
+-          "evidence": "No audit call in api.py or websocket.py. By code, a turn that runs calls memory-service /context (PHI_READ) and /session/message (PHI_WRITE), which are audited there with the patient as subject and the orchestrator as actor. That trace is missing when the memory calls fail, and a crisis turn skips /context (route_after_safety goes to crisis_handler), so it depends on the later writes alone. The 4403 path calls no audited service; it only logs websocket_thread_refused, without the user id. A HIGH or CRITICAL message is paged, and notification-service then writes a crisis_alert row for the page, not for the refusal. The replay buffer is off by default and refused in staging and production, so replay matters in development and test only.",
+-          "fix": "audit_phi_access takes a Request and cannot be used on a WebSocket. Call audit() directly from the handler: one PHI_WRITE per turn (or, by a recorded ruling, one per socket) with actor and subject the socket's user and resource_id the verified thread, and one DENIED row with an empty subject when _WsThreadRefusedError is raised. Start it after the reply is queued and wait with bounded(), so that it never delays a crisis reply."
+-        },
+-        {
+-          "id": "ORCH-3",
+-          "route": "POST /api/v1/orchestrator/chat and POST /api/v1/orchestrator/batch",
+-          "where": "services/orchestrator_service/src/api.py:897 (chat), :923 (foreign thread, 404), :1712 (batch), refuse() in process_batch_messages and :1816 (item refused inside a 200); main.py _screen_rate_limited_message (crisis object in a 429)",
+-          "data": "The patient's message and reply, the crisis level and resources in the answer, and the turn stored in the orchestrator's own checkpoint. No orchestrator row for the turn or for a refused attempt on another person's thread.",
+-          "who": "The signed-in user, for themselves. A user who sends another person's thread_id gets THREAD_NOT_FOUND with no audit row.",
+-          "evidence": "Neither route has an audit dependency (seen in the dependant trees) and api.py has no audit call. Partly covered by code: a turn that runs normally leaves memory-service rows that name the patient, with orchestrator-service as actor. Not covered: the checkpoint write itself, a turn whose memory calls fail (MemoryTurnWriter counts and logs a failed write and goes on), the 404, the consent 403, the 429 with a crisis object, and a refused batch item. For a refused HIGH or CRITICAL message the page gets its own row in notification-service; an ELEVATED one pages nobody and leaves no row. I found no ruling that accepts the downstream rows as enough.",
+-          "fix": "Write one PHI_WRITE row per turn after the answer is ready, actor and subject the caller, resource_id the verified thread, details turn status and a count for a batch. Write a DENIED row with an empty subject for each foreign thread, a batch item included, since the HTTP status of the batch stays 200. These handlers also return JSONResponse for refusals, so the shared dependency would record SUCCESS. Use bounded() after the reply so that the 3 s crisis budget is not touched. If the team prefers to rely on the memory rows for successful turns, record that as a ruling; the refusals still need a row."
+-        }
+-      ],
+-      "not_checked": [
+-        "No Docker and no real Postgres: I did not see audit rows in the database. The history result comes from the real app with dependency overrides, an in-memory thread registry, a stub graph and a spy in place of audit(). The lifespan did not run.",
+-        "I did not drive /chat, /batch, the WebSocket or the 429 hook with the spy. Those findings come from reading the code, the absence of any audit call in the service source, and the dependency trees.",
+-        "The statement that a normal turn leaves memory-service rows comes from reading memory_node.py and the _AUDITED lists in memory_service/src/api.py, not from a live turn.",
+-        "Downstream services: whether safety-service /check, therapy, diagnosis and personality write the right rows for calls from the orchestrator. I saw no audit() or audit_phi_access use in safety_service/src/api.py, but that service is outside this part.",
+-        "Requests without a valid token (HTTP 401, WebSocket 4401) write no audit row here. The audit_phi_access docstring states this as its rule (no valid caller, no row). I found no separate ruling in progress.md and did not count it as a gap.",
+-        "On-behalf-of calls to the orchestrator: by SERVICE_PERMISSIONS only the orchestrator itself may act for a user, so I treat this as not reachable by another service today. A new grant would make the calling service invisible on these routes.",
+-        "I searched progress.md, handoffs.md and the WS-10, WS-11 and IF-14 plan texts by keyword for rulings on orchestrator auditing and found none that accept these gaps. I did not read the ledger line by line, nor the held patches in exec-state/pending and exec-state/wip (WS-11.8 included), which may already change these routes.",
+-        "Admin tools or scripts that read checkpoints or orchestrator_threads directly in the database."
+-      ],
+-      "verdicts": [
+-        {
+-          "id": "ORCH-1",
+-          "real": true,
+-          "severity": "important",
+-          "reason": "Could not refute. get_conversation_history (api.py:969) has no audit dependency. No source file in the orchestrator calls or imports the audit API; the only hit is SPEC audited=True, and that only configures the trail (bootstrap _start_audit) and writes no rows. The transcript comes from the orchestrator's own LangGraph checkpoint and the owner lookup from its own registry. No other audited service is called, so there is no downstream row either. My probe with audit_runtime.audit replaced by a recorder gave: own thread 200 with 1 message, foreign thread 404, 0 rows. So a full decrypted chat transcript of an identifiable patient can be read, and only a log line could show it. I found no exempting ruling in the ledger, and memory /profile/{user_id} audits the same kind of self-read. Limit: only the patient (or a service token acting for them) can get data here; a foreign caller sees nothing. The missing 404 row is therefore a lost trace of an attempt, not of a disclosure. The fix note is right that the shared dependency cannot see a returned JSONResponse and would record SUCCESS."
+-        },
+-        {
+-          "id": "ORCH-2",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "Partly refuted, but a gap remains. In the normal case the turn can be found: the writer posts each user message and reply to memory-service /session/message, which is audited (_AUDITED) with orchestrator-service as actor and the patient as subject; /context is audited too. The gap is a turn whose memory calls do not reach memory-service. MemoryTurnWriter._write swallows the exception and only counts and logs it, and the memory node falls back to an empty context. The reply is still sent and the turn is still stored in the orchestrator checkpoint. If no personality, therapy or diagnosis call was made, no audit row exists. The 4403 path (_WsThreadRefusedError, _ws_close) writes no row, and its log line does not name the user; no patient data is disclosed there. Replay is off by default and refused in staging and production, so it does not add to the severity. Judged by reading the code; I did not probe the socket itself."
+-        },
+-        {
+-          "id": "ORCH-3",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "Partly refuted, but a gap remains. In the normal case /chat and /batch turns leave memory-service /session/message rows naming the patient, with orchestrator-service as actor. The orchestrator itself writes none. My probe used a recorder in place of audit() and a memory client that raises ConnectionError: /chat answered 200 with an empty degraded list, /batch answered 200 with one reply and one refused item, a foreign thread_id on /chat gave 404, and 0 audit rows were written in total. The builder was a stub, so the probe shows the route and the writer; the checkpoint write in a real turn is from reading the code. So when memory-service is unreachable, a patient's message and reply are processed and stored in the checkpoint with no row, unless an audited agent service was also called. The refused foreign thread, also inside a 200 batch, leaves no row; it discloses nothing, so it is an accountability gap and not an untracked disclosure. I found no ruling that accepts the best-effort downstream rows as enough."
+-        }
+-      ]
+-    },
+-    {
+-      "group": "therapy-memory-personality",
+-      "routes_checked": [
+-        {
+-          "route": "ALL THREE: GET /live, /ready, /health (shared runtime router)",
+-          "result": "no_phi",
+-          "why": "src/solace_infrastructure/runtime/health.py returns service name, version and named checks (ok/critical/detail). No user id. No auth, no row."
+-        },
+-        {
+-          "route": "ALL THREE: GET /metrics (shared runtime router)",
+-          "result": "no_phi",
+-          "why": "Prometheus series of the runtime. The three services define no Counter, Gauge or Histogram of their own."
+-        },
+-        {
+-          "route": "ALL THREE: GET,HEAD /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-          "result": "no_phi",
+-          "why": "FastAPI schema pages, no data. Present under ENVIRONMENT=test."
+-        },
+-        {
+-          "route": "therapy GET /",
+-          "result": "no_phi",
+-          "why": "Constant service info, main.py:311-314."
+-        },
+-        {
+-          "route": "therapy POST /api/v1/therapy/sessions/start",
+-          "result": "audited",
+-          "why": "_WRITES_SESSION runs first. Subject is the body user_id, set before the ownership check, so a 403 names the other user; session id is in resource_id on success. An invalid body gives a row without a subject."
+-        },
+-        {
+-          "route": "therapy POST /api/v1/therapy/sessions/{session_id}/message",
+-          "result": "audited",
+-          "why": "One row per call, with the session in resource_id and via_service/on_behalf_of for obo tokens. The subject is empty for an unknown or foreign session and for a 500. A failed turn at ELEVATED or above shows the caller's own risk level (api.py:75-77) while that row names them only as actor or on_behalf_of. Accepted by Ruling WS-15.15 (ledger 2351, 2355), which was made AFTER the ruling that put the level in the failure detail (WS-15.11, ledger 2274)."
+-        },
+-        {
+-          "route": "therapy POST /api/v1/therapy/sessions/{session_id}/end",
+-          "result": "audited",
+-          "why": "Same dependency. A foreign session is a 403 row with the session and no subject; the caller is not named as the patient. 409 SESSION_BUSY also has no subject, under Ruling WS-15.15."
+-        },
+-        {
+-          "route": "therapy GET /api/v1/therapy/sessions/{session_id}/state",
+-          "result": "audited",
+-          "why": "PHI_READ. The subject is the session owner, set before the 403 check (api.py:491), so a refusal names the real patient. A 404 names the session only."
+-        },
+-        {
+-          "route": "therapy GET /api/v1/therapy/sessions/{session_id}/treatment-plan",
+-          "result": "audited",
+-          "why": "PHI_READ. The subject is plan.user_id, set before the 403 check."
+-        },
+-        {
+-          "route": "therapy POST /api/v1/therapy/sessions/{session_id}/homework",
+-          "result": "audited",
+-          "why": "PHI_WRITE. The subject is set only when the owner succeeded. A foreign session is a 404 row with the session and no subject (Ruling WS-15.15)."
+-        },
+-        {
+-          "route": "therapy GET /api/v1/therapy/techniques",
+-          "result": "no_phi",
+-          "why": "Static technique catalogue. No caller and no patient."
+-        },
+-        {
+-          "route": "therapy DELETE /api/v1/therapy/sessions/{session_id}",
+-          "result": "audited",
+-          "why": "PHI_DELETE. The subject is the owner, set before the 403 check. A repeat is a 404 row with the session id."
+-        },
+-        {
+-          "route": "therapy DELETE /api/v1/therapy/users/{user_id}",
+-          "result": "audited",
+-          "why": "PHI_DELETE on therapy_records. The subject comes from the path, and an admin with MFA is the actor. Refusals, 409 and 503 also give a row."
+-        },
+-        {
+-          "route": "therapy GET /api/v1/therapy/status",
+-          "result": "no_phi",
+-          "why": "Service token only. Counters: statistics, active_sessions, treatment_plans_loaded. No ids."
+-        },
+-        {
+-          "route": "therapy GET /api/v1/therapy/users/{user_id}/progress",
+-          "result": "audited",
+-          "why": "PHI_READ. The subject comes from the path; only the user themself passes, and a 403 names the other user."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/store",
+-          "result": "audited",
+-          "why": "_AUDITED is first. The subject is the body user_id as _authorize saw it, set before the check. A clinician is the actor and the patient the subject, on success and on refusal."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/retrieve",
+-          "result": "audited",
+-          "why": "PHI_READ through _AUDITED_READ. Same subject rule. Records are looked up by user_id, so a foreign session_id returns nothing of another person."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/context",
+-          "result": "audited",
+-          "why": "PHI_READ through _AUDITED_READ. Same subject rule. A refused obo call has the service as actor and on_behalf_of naming the acting user."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/session/start",
+-          "result": "audited",
+-          "why": "PHI_WRITE. The answer can hold previous_session_summary. The subject is the body user_id."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/session/end",
+-          "result": "gap",
+-          "why": "Success and 403 are audited correctly. A 404 for another person's session writes a DENIED row whose subject is the caller and which names no session. See MEM-1."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/session/message",
+-          "result": "gap",
+-          "why": "Same foreign-session 404 as /session/end. See MEM-1. All other outcomes are audited with the right patient."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/consolidate",
+-          "result": "gap",
+-          "why": "Same foreign-session 404 as /session/end. See MEM-1. All other outcomes are audited with the right patient."
+-        },
+-        {
+-          "route": "memory GET /api/v1/memory/profile/{user_id}",
+-          "result": "audited",
+-          "why": "PHI_READ. The subject is the checked id, else the path id, so a 422 or 503 also names the patient. A clinician read names the patient."
+-        },
+-        {
+-          "route": "memory GET /api/v1/memory/status",
+-          "result": "no_phi",
+-          "why": "Service permission needed. Counts per tier, active_sessions, users_tracked. No ids."
+-        },
+-        {
+-          "route": "memory DELETE /api/v1/memory/user/{user_id}",
+-          "result": "audited",
+-          "why": "PHI_DELETE. The subject is the path user; an admin is the actor. Every repeat writes a row."
+-        },
+-        {
+-          "route": "personality POST /api/v1/personality/detect",
+-          "result": "audited",
+-          "why": "audit_phi_service_access. The actor is the service, the subject the body user_id, set before the acting-user check, and on_behalf_of is set when it differs. A service without the permission gives a row without a person (Ruling WS-18.8, ledger 2153). A user's own ACCESS token is refused with 401 before the body is parsed and leaves no row (probed); nothing is read."
+-        },
+-        {
+-          "route": "personality POST /api/v1/personality/style",
+-          "result": "audited",
+-          "why": "As /detect. The read is recorded as PHI_WRITE: accepted by Rulings WS-18.F1 (ledger 2012) and WS-09.F4 (ledger 2248), both made while the route already gave patient data."
+-        },
+-        {
+-          "route": "personality POST /api/v1/personality/adapt",
+-          "result": "audited",
+-          "why": "As /style, with the same PHI_WRITE rulings."
+-        },
+-        {
+-          "route": "personality GET /api/v1/personality/profile/{user_id}",
+-          "result": "audited",
+-          "why": "PHI_READ. The subject comes from the path. Only the user themself passes; 403, 404, 422 and 503 leave a row that names the path person."
+-        },
+-        {
+-          "route": "personality POST /api/v1/personality/profile/update",
+-          "result": "audited",
+-          "why": "PHI_WRITE. Same service dependency and subject rule as /detect."
+-        },
+-        {
+-          "route": "personality DELETE /api/v1/personality/user/{user_id}",
+-          "result": "audited",
+-          "why": "PHI_DELETE. The subject comes from the path; an admin with MFA is the actor. Repeats and an incomplete erasure (500) give a row."
+-        },
+-        {
+-          "route": "personality GET /api/v1/personality/status",
+-          "result": "no_phi",
+-          "why": "Service permission needed. Request and profile counts only."
+-        },
+-        {
+-          "route": "personality GET /api/v1/personality/traits",
+-          "result": "no_phi",
+-          "why": "Constant text."
+-        },
+-        {
+-          "route": "personality GET /api/v1/personality/styles",
+-          "result": "no_phi",
+-          "why": "Constant text."
+-        }
+-      ],
+-      "gaps": [
+-        {
+-          "id": "MEM-1",
+-          "route": "memory POST /api/v1/memory/session/end, POST /api/v1/memory/session/message, POST /api/v1/memory/consolidate",
+-          "where": "services/memory_service/src/api.py:304, :332, :358 (_foreign_session_as_404) with api.py:92 (_requested_subject.set(subject) in _authorize) and api.py:71 (_AUDITED, which has no resource_id). The owner check is services/memory_service/src/domain/service.py:534-542, called at :550, :604 and :673.",
+-          "data": "An attempt to end, write to or consolidate ANOTHER person's memory session. Nothing of the owner is read or changed: the call is refused with 404. What is wrong is the audit row. Its outcome is DENIED, its subject_user_id is the user_id from the body (normally the caller), and it names neither the session nor the owner.",
+-          "who": "Any signed-in user who sends their own user_id with somebody else's session_id. Also a service acting for a user: the subject is then the acting user, so on_behalf_of is left out as well. Also a clinician assigned to patient A who sends a session of patient B: the row says that access to A was denied.",
+-          "evidence": "services/memory_service/tests/test_mvp_091_memory_phi_audit.py:198-206 (test_supports_mvp_091_another_users_session_is_a_denied_row) pins it: _who_whose_how(rows) == ('user', other, other, DENIED), and it asserts that neither session_id nor owner is in the row. I ran the file: 116 passed. The trail therefore shows a cross-patient attempt as a person refused their own data, and it cannot be told from any other 404. No ruling accepts this for memory: the WS-17.14 rulings (ledger 1975-1980) do not mention it, and Ruling WS-17.12 (ledger 1832) only sets the 404. Therapy treated the same case as a defect (WS-15.15 report, fix round 1, CRITICAL-2) and ruled the other way: 'naming the caller would record access to their own data' (ledger 2351, 2355) and 'a DENIED row for a foreign session must name the session' (ledger 2349). Severity: medium. It is a wrong row on a refused attempt, not a missing row and not a disclosure. Limit: the check sees only sessions that are active in this process. For any other session id the call succeeds on the caller's own records, and the row is then right.",
+-          "fix": "In _foreign_session_as_404, before the 404 is raised, replace the noted subject: let SessionOwnershipError carry the owner's id, which _require_session_owner already has as session.user_id, and call _requested_subject.set(str(owner)). The row then reads actor=caller, subject=owner, DENIED, and for an obo call on_behalf_of appears by itself because the subject differs. The HTTP answer stays the same 404 without the owner. If the owner should not be named, follow the therapy rule instead: leave the subject empty (the setter needs a 'known to be nobody' value, since None falls back to the path) and put the session id in resource_id, which needs a resource_id callable on audit_phi_access. Change the assertion in the test at lines 205-206 first (RED). Add the obo case and the clinician-with-another-patient's-session case."
+-        }
+-      ],
+-      "not_checked": [
+-        "No row was seen in a real audit_events table: no Docker, so tests and probes captured the call to audit(). I read that the runtime calls configure_service_audit for a spec with audited=True (all three set it, bootstrap.py around line 584), but I did not run a lifespan against Postgres.",
+-        "I walked the routes of the three imported apps under ENVIRONMENT=test. I found no WebSocket route and no mounted sub-app. I did not import them under staging or production settings, where the docs routes may differ.",
+-        "Erasure through Kafka (the user-erasure consumers of the three services) is not a route. None of the three calls audit() there; I did not check whether user-service writes the row for each store.",
+-        "Refusals before the audit dependency leave no row, and I did not count them as gaps because nothing is read: a 401 for a missing or invalid token (documented in audit_phi_access and the WS-09.12 report), a user ACCESS token on the personality service routes (probed on /style, /detect and /adapt: 401, no row), a body that is not JSON (probed on memory /context: 422, no row), and a body over the size limit (from the middleware order, not probed). I found no ledger ruling that names the user-token case; the controller may want one.",
+-        "For memory /session/end, /session/message and /consolidate I relied on the existing test for the foreign-session row. The obo and the assigned-clinician variants of MEM-1 come from reading the code, not from a run.",
+-        "Tests run: test_mvp_091_memory_phi_audit.py 116 passed, test_ws18_f1_access_audit.py 132 passed, test_mvp_207_phi_free_logs.py (therapy) 65 passed. The full suites were not run.",
+-        "Data that leaves these services in outbound calls (LLM, memory context for therapy) and in events was not reviewed for audit rows."
+-      ],
+-      "verdicts": [
+-        {
+-          "id": "MEM-1",
+-          "real": false,
+-          "severity": "minor",
+-          "reason": "Refuted against the given definition of real (a person can see or change an identifiable patient's data and no row shows the access, its actor and its patient). The facts about the row are correct, but no patient data is accessed. _require_session_owner is the first statement of end_session, add_message and consolidate (service.py:550, 604, 673), before any read, write or statistic. The answer is a fixed 404 'Session not found' that names nobody. Probe with a recording audit service on all three routes: a foreign active session gave 404 each time, and the owner's session stayed active with 0 messages. The finding itself says nothing of the owner is read or changed. A session that is not active in this process passes the check, but its records are then keyed by the caller's own user_id (Postgres record, tiers, and the Redis key working:<user>:<session>), so the row naming the caller is right. The clinician case is the same: assigned to A and sending B's session, the clinician sees nothing of B.\n\nOne claim in the evidence is wrong: that the attempt 'cannot be told from any other 404'. In memory api.py the only source of a 404 is _foreign_session_as_404 (line 170), used on exactly these three routes. An unknown session id answers 200 or 201 with outcome SUCCESS (probed). So a DENIED row with status_code 404 on these routes always marks an attempt on another person's session, and it names the true actor.\n\nWhat remains is a quality weakness on refused attempts: the row names the caller (or the acting user, or patient A) as subject, and holds neither the owner nor the session id, so an auditor cannot find which patient was targeted. This differs from the WS-15.15 and WS-16.14 rulings for therapy and diagnosis (ledger 2349, 2351, 2355, 2435), and the test at lines 198-206 pins it. Aligning memory with those rulings is a reasonable minor follow-up, but it is not an unaudited access."
+-        }
+-      ]
+-    }
+-  ],
+-  "workflowProgress": [
+-    {
+-      "type": "workflow_phase",
+-      "index": 1,
+-      "title": "Find"
+-    },
+-    {
+-      "type": "workflow_phase",
+-      "index": 2,
+-      "title": "Verify"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 1,
+-      "label": "find:notification-analytics-config",
+-      "phaseIndex": 1,
+-      "phaseTitle": "Find",
+-      "agentId": "a080d16986718e88e",
+-      "agentType": "agent-skills:security-auditor",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212317113,
+-      "queuedAt": 1798212317066,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212493094,
+-      "tokens": 281704,
+-      "toolCalls": 33,
+-      "durationMs": 175975,
+-      "resultPreview": "{\"routes_checked\":[{\"route\":\"notification: GET /api/v1/notifications/crisis-alerts\",\"result\":\"gap\",\"why\":\"Returns user_id, max_level, status, sources and categories of up to 1000 alerts to a clinician or admin. No row on success and none on a 403 (role or MFA). See N-1.\"},{\"route\":\"notification: POST /api/v1/notifications/crisis-alerts/{alert_id}/acknowledge\",\"result\":\"gap\",\"why\":\"The first acknow…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 2,
+-      "label": "find:user",
+-      "phaseIndex": 1,
+-      "phaseTitle": "Find",
+-      "agentId": "aceaa5e03e0dab414",
+-      "agentType": "agent-skills:security-auditor",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212317114,
+-      "queuedAt": 1798212317066,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212571584,
+-      "tokens": 271922,
+-      "toolCalls": 32,
+-      "durationMs": 253517,
+-      "resultPreview": "{\"routes_checked\":[{\"route\":\"GET /openapi.json, /docs, /docs/oauth2-redirect, /redoc (also HEAD)\",\"result\":\"no_phi\",\"why\":\"FastAPI schema pages. No WebSocket route and no mounted sub-app exist: I built the app with create_app() and walked app.router.routes.\"},{\"route\":\"GET /live, GET /ready, GET /health\",\"result\":\"no_phi\",\"why\":\"Shared routes of the service runtime; check names and states only.\"},…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 3,
+-      "label": "find:safety-diagnosis",
+-      "phaseIndex": 1,
+-      "phaseTitle": "Find",
+-      "agentId": "adb49580ac72c3dff",
+-      "agentType": "agent-skills:security-auditor",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212317115,
+-      "queuedAt": 1798212317066,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212606158,
+-      "tokens": 221529,
+-      "toolCalls": 25,
+-      "durationMs": 288091,
+-      "resultPreview": "{\"routes_checked\":[{\"route\":\"safety GET /openapi.json, /docs, /docs/oauth2-redirect, /redoc\",\"result\":\"no_phi\",\"why\":\"FastAPI schema pages; static.\"},{\"route\":\"safety GET /live, /ready, /health, /metrics (shared runtime routers)\",\"result\":\"no_phi\",\"why\":\"Component states and counters only. No user id among the answers seen in the code.\"},{\"route\":\"safety POST /api/v1/safety/check\",\"result\":\"gap\",\"…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 4,
+-      "label": "find:orchestrator",
+-      "phaseIndex": 1,
+-      "phaseTitle": "Find",
+-      "agentId": "ac5e5ac23fa1770e8",
+-      "agentType": "agent-skills:security-auditor",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212317115,
+-      "queuedAt": 1798212317066,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212461127,
+-      "tokens": 229118,
+-      "toolCalls": 28,
+-      "durationMs": 143060,
+-      "resultPreview": "{\"routes_checked\":[{\"route\":\"GET /api/v1/orchestrator/sessions/{session_id}/history\",\"result\":\"gap\",\"why\":\"Returns the decrypted chat transcript of an identified patient from the orchestrator's own checkpoint store. Probe of the real app with audit() replaced by a spy: owner 200, on-behalf-of principal 200, other user 404, clinician role 404, damaged checkpoint 503, and 0 audit calls in all five. …"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 5,
+-      "label": "find:therapy-memory-personality",
+-      "phaseIndex": 1,
+-      "phaseTitle": "Find",
+-      "agentId": "a7fafe4c0a2626e1a",
+-      "agentType": "agent-skills:security-auditor",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212317116,
+-      "queuedAt": 1798212317066,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212587912,
+-      "tokens": 208809,
+-      "toolCalls": 21,
+-      "durationMs": 269845,
+-      "resultPreview": "{\"routes_checked\":[{\"route\":\"ALL THREE: GET /live, /ready, /health (shared runtime router)\",\"result\":\"no_phi\",\"why\":\"src/solace_infrastructure/runtime/health.py returns service name, version and named checks (ok/critical/detail). No user id. No auth, no row.\"},{\"route\":\"ALL THREE: GET /metrics (shared runtime router)\",\"result\":\"no_phi\",\"why\":\"Prometheus series of the runtime. The three services de…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 6,
+-      "label": "verify:orchestrator",
+-      "phaseIndex": 2,
+-      "phaseTitle": "Verify",
+-      "agentId": "a0cdfc10c1bc01c55",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212461158,
+-      "queuedAt": 1798212461137,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212565940,
+-      "tokens": 143711,
+-      "toolCalls": 12,
+-      "durationMs": 104781,
+-      "resultPreview": "{\"verdicts\":[{\"id\":\"ORCH-1\",\"real\":true,\"severity\":\"important\",\"reason\":\"Could not refute. get_conversation_history (api.py:969) has no audit dependency. No source file in the orchestrator calls or imports the audit API; the only hit is SPEC audited=True, and that only configures the trail (bootstrap _start_audit) and writes no rows. The transcript comes from the orchestrator's own LangGraph check…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 7,
+-      "label": "verify:notification-analytics-config",
+-      "phaseIndex": 2,
+-      "phaseTitle": "Verify",
+-      "agentId": "a72d020b6aaad74ac",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212493113,
+-      "queuedAt": 1798212493103,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212550130,
+-      "tokens": 131044,
+-      "toolCalls": 10,
+-      "durationMs": 57017,
+-      "resultPreview": "{\"verdicts\":[{\"id\":\"N-1\",\"real\":true,\"severity\":\"important\",\"reason\":\"Confirmed by reading the code and by a probe. list_crisis_alerts (services/notification-service/src/api.py:666-674) discards the caller and calls neither audit() nor audit_phi_access. The runtime only configures the audit sink, and its middlewares (RequestContextMiddleware, RequestBodyLimitMiddleware) write no access row. Probe …"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 8,
+-      "label": "verify:user",
+-      "phaseIndex": 2,
+-      "phaseTitle": "Verify",
+-      "agentId": "a152605d9579e4183",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212571602,
+-      "queuedAt": 1798212571593,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212689036,
+-      "tokens": 178482,
+-      "toolCalls": 18,
+-      "durationMs": 117433,
+-      "resultPreview": "{\"verdicts\":[{\"id\":\"U1\",\"real\":true,\"severity\":\"important\",\"reason\":\"Confirmed by code and probe. api.py:713-748 has only _ADMIN_MFA and require_roles, with no audit dependency and no _audit_change call. With a recording audit service on the real route, an admin got 200 with user_id beside safety-service stores {safety_plans: 1} and 0 audit rows; a clinician got 403 and 0 rows. The handler does no…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 9,
+-      "label": "verify:therapy-memory-personality",
+-      "phaseIndex": 2,
+-      "phaseTitle": "Verify",
+-      "agentId": "afc9db868adac87ac",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212587930,
+-      "queuedAt": 1798212587921,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212687704,
+-      "tokens": 118151,
+-      "toolCalls": 6,
+-      "durationMs": 99774,
+-      "resultPreview": "{\"verdicts\":[{\"id\":\"MEM-1\",\"real\":false,\"severity\":\"minor\",\"reason\":\"Refuted against the given definition of real (a person can see or change an identifiable patient's data and no row shows the access, its actor and its patient). The facts about the row are correct, but no patient data is accessed. _require_session_owner is the first statement of end_session, add_message and consolidate (service.p…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 10,
+-      "label": "verify:safety-diagnosis",
+-      "phaseIndex": 2,
+-      "phaseTitle": "Verify",
+-      "agentId": "af65ed5d44c76a488",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212606215,
+-      "queuedAt": 1798212606190,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212711884,
+-      "tokens": 150401,
+-      "toolCalls": 11,
+-      "durationMs": 105658,
+-      "resultPreview": "{\"verdicts\":[{\"id\":\"SAFETY-AUDIT-1\",\"real\":true,\"severity\":\"important\",\"reason\":\"Could not refute. In services/safety_service/src/api.py:244-282 the route has only require_read_safety and get_safety_service. Nothing in services/safety_service/src calls audit(); audited=True in main.py only configures the writer (bootstrap._start_audit). My probe used the real router, the real SafetyService and a r…"
+-    }
+-  ],
+-  "totalTokens": 1934871,
+-  "totalToolCalls": 196
+-}
+\ No newline at end of file
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
 new file mode 100644
 index 0000000..34b61c8
@@ -24344,16 +25648,17 @@ index 66f761e..d2ac2a3 100644
          mw._get_jwt_manager()
 diff --git a/tests/solace_security/test_mvp_209_rs256_and_service_keys.py b/tests/solace_security/test_mvp_209_rs256_and_service_keys.py
 new file mode 100644
-index 0000000..e7b933a
+index 0000000..4e27932
 --- /dev/null
 +++ b/tests/solace_security/test_mvp_209_rs256_and_service_keys.py
-@@ -0,0 +1,427 @@
+@@ -0,0 +1,448 @@
 +"""MVP-209: user tokens RS256-only in strict envs; service tokens signed with per-service keys (kid = service name)."""
 +from __future__ import annotations
 +
 +import hashlib
 +import json
 +import os
++import re
 +import stat
 +import subprocess
 +import sys
@@ -24541,6 +25846,26 @@ index 0000000..e7b933a
 +    act_as(SAFETY)
 +    checked = _manager(SAFETY).validate_service_token(token)
 +    assert checked.authenticated and checked.service_name == ORCHESTRATOR
++
++
++def test_only_a_new_service_key_invalidates_the_tokens_of_a_leaked_one(monkeypatch, act_as, keys):
++    """What an operator has to rotate in strict: the key of the service, not the shared AUTH_SECRET_KEY."""
++    act_as(ORCHESTRATOR)
++    monkeypatch.setenv("ENVIRONMENT", "staging")
++    stolen = ServiceTokenManager(_rs256(keys), ServiceAuthSettings(service_name=ORCHESTRATOR)).create_service_token(ORCHESTRATOR).token
++    new_secret = _rs256(keys, secret_key="another-test-secret-32-bytes-long")
++    assert _verifier(new_secret).decode_token(stolen, TokenType.SERVICE).success is True
++    monkeypatch.setenv(PUBLIC, json.dumps({ORCHESTRATOR: keys["other"][1], SAFETY: keys[SAFETY][1]}))
++    monkeypatch.setenv(PRIVATE, keys[SAFETY][0])
++    assert _verifier(new_secret).decode_token(stolen, TokenType.SERVICE).success is False
++
++
++def test_the_limitations_say_which_secret_to_rotate_after_a_leak():
++    text = (REPO / "docs/KNOWN-LIMITATIONS.md").read_text(encoding="utf-8")
++    section = " ".join(re.search(r"^### 3\.4 .*?(?=^### )", text, re.M | re.S).group().split())
++    leak, = re.findall(r"After a leak of a service token or key[^.]*\.<service>`[^.]*\.", section)
++    assert f"rotate `{PRIVATE}.<service>`" in leak
++    assert "A new `AUTH_SECRET_KEY` revokes no token there" in section
 +
 +
 +def test_an_on_behalf_of_token_is_signed_with_the_service_key(act_as):

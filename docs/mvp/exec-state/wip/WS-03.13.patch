@@ -11,7 +11,7 @@ index cb04847..f049c79 100644
    tmpfs:
      - /run/solace-backup:mode=0711
 diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
-index ac05c2a..1a6ebe3 100644
+index ac05c2a..09e0844 100644
 --- a/docker-compose.prod.yml
 +++ b/docker-compose.prod.yml
 @@ -30,7 +30,9 @@
@@ -192,7 +192,7 @@ index ac05c2a..1a6ebe3 100644
            memory: 512m
  
    # ---- Observability: only reachable via Caddy's basic-auth frontend ----
-@@ -440,16 +477,31 @@ services:
+@@ -440,70 +477,79 @@ services:
      entrypoint: ["sh", "-c", "if [ ! -s \"$$GF_SECURITY_ADMIN_PASSWORD__FILE\" ]; then echo 'grafana: GF_SECURITY_ADMIN_PASSWORD__FILE names no password' >&2; exit 1; fi; printf '%s' \"$$(cat \"$$GF_SECURITY_ADMIN_PASSWORD__FILE\")\" | grafana cli --homepath \"$$GF_PATHS_HOME\" --config \"$$GF_PATHS_CONFIG\" admin reset-admin-password --password-from-stdin >/dev/null 2>&1 || { echo 'grafana: resetting the admin password failed' >&2; exit 1; }; exec /run.sh"]
      logging: *default-logging
      <<: *default-restart
@@ -222,9 +222,25 @@ index ac05c2a..1a6ebe3 100644
 +          cpus: "0.5"
 +          memory: 1G
  
-   # ---- Dev-profile tools: never published, even if a strict run adds --profile dev ----
+-  # ---- Dev-profile tools: never published, even if a strict run adds --profile dev ----
++  # ---- Dev-profile tools: limited like the rest and never published, even if a strict run adds --profile dev ----
    mailhog:
-@@ -462,48 +514,32 @@ networks:
+     ports: !reset []
++    deploy:
++      resources:
++        limits:
++          cpus: "0.5"
++          memory: 512M
+ 
+   kafka-ui:
+     ports: !reset []
++    deploy:
++      resources:
++        limits:
++          cpus: "0.5"
++          memory: 512M
+ 
+ networks:
    frontend:
      driver: bridge
  
@@ -502,10 +518,10 @@ index 0000000..b785562
 +exec "$@"
 diff --git a/docs/mvp/exec-state/reports/WS-03.13-report.md b/docs/mvp/exec-state/reports/WS-03.13-report.md
 new file mode 100644
-index 0000000..6396ded
+index 0000000..cf8ae41
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.13-report.md
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,139 @@
 +# WS-03.13: container confinement and autoheal labels (MVP-354)
 +
 +Base tree `206555657c6c011b3aebdc92b4ff3043a090d0ed`. Head: checkpoint "WS-03.13:head". No git writes.
@@ -604,6 +620,47 @@ index 0000000..6396ded
 +
 +Also open: turn latency under the CPU limits (1.0 for each app, 2.0 for postgres) is unmeasured, as is `fs.protected_regular` on a real host (it is 0
 +on this VM; the claim above is the kernel's documented rule).
++
++## Fix round 1
++
++Both findings accepted and closed. Files: `docker-compose.prod.yml`, `tests/deploy/test_mvp_354_confinement.py`, this report.
++
++- **R0-SPEC-1 (capabilities only bounded from above).** `_confined` now asserts that `cap_add` equals `ALLOWED_CAPS`, in strict and in dev. The same
++  weakness in the line above it: `pids_limit: -1` (unlimited) passed; it must be greater than 0 now.
++- **R0-SPEC-2 (`mailhog` and `kafka-ui` without limits).** Both have 0.5 CPU and 512M in the strict overlay. The `strict` fixture and the dev render use
++  every profile (`*`) instead of a list, so a service behind a new profile is checked too, and the strict test names the services it must see.
++
++RED:
++
++    R0-SPEC-2, new test on the old overlay                 1 failed, 11 passed, 1 skipped (test_every_strict_container_is_confined)
++    R0-SPEC-1: today's lists are right, so the RED is by mutation of a copy, whose base was 12 passed, 1 skipped:
++      caddy without cap_add                                2 failed (strict and dev)
++      &root-capabilities reduced to [DAC_OVERRIDE]         2 failed
++      weaviate without cap_add                             3 failed
++      backup file without CHOWN                            1 failed
++
++The reviewer's guess about caddy is right: with `cap_drop ALL` and no `cap_add`, `caddy version` ends with `exec /usr/bin/caddy: operation not
++permitted` (exit 255); with NET_BIND_SERVICE it runs.
++
++GREEN:
++
++    test_mvp_354_confinement.py, unit                      12 passed, 1 skipped
++    the same with SOLACE_REQUIRE_REALINFRA=1               13 passed (89 s)
++    mailhog and kafka-ui, real containers, these limits    UI answers; /actuator/health UP; no OOM kill, no restart; 2 MiB and 174 MiB of 512 MiB
++                                                           (kafka-ui without a broker)
++
++The first run with SOLACE_REQUIRE_REALINFRA=1 failed (1 failed, 12 passed) in the build of the pg-backup image: `activate.sh` was not sourced in that
++shell, so `apk` had no network. With it sourced, the run above.
++
++Regression:
++
++    tests/deploy                                           806 passed, 69 skipped (the Docker cases; not run again in this round, except the one above)
++    tests/scripts                                          294 passed, 27 skipped
++    tests/solace_testing                                   1171 passed
++    test_mvp_038_lint_gate.py, test_import_roots.py        18 passed
++
++Hand-off to WS-04.12, 04.13 and 04.14, changed: `ALLOWED_CAPS` is the exact set now. A service that adds a capability needs its entry there, and an entry
++needs its service in the strict render, so load the observability file in the `strict` fixture together with it.
 diff --git a/tests/deploy/conftest.py b/tests/deploy/conftest.py
 index bbb54c1..e89ba15 100644
 --- a/tests/deploy/conftest.py
@@ -682,10 +739,10 @@ index b134c06..a38ca48 100644
             "-v", f"{REPO / 'docker/entrypoint.sh'}:{APP_ENTRYPOINT}:ro", "-v", f"{tmp_path / 'secrets'}:/run/secrets:ro",
 diff --git a/tests/deploy/test_mvp_354_confinement.py b/tests/deploy/test_mvp_354_confinement.py
 new file mode 100644
-index 0000000..8e1acbb
+index 0000000..8ac5e67
 --- /dev/null
 +++ b/tests/deploy/test_mvp_354_confinement.py
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,145 @@
 +"""MVP-354: every strict container drops capabilities, forbids privilege escalation and has pids/CPU limits;
 +app containers run read-only; Caddy holds no NET_RAW."""
 +import os
@@ -706,18 +763,20 @@ index 0000000..8e1acbb
 +
 +@pytest.fixture
 +def strict(render):
-+    """Every service of the strict stack: the backup file, and the ones behind a profile."""
-+    return render("strict", fragments=[BACKUP], profiles=["restore", "ops", "vector"])
++    """Every service of the strict stack: the backup file, and the ones behind any profile (dev included)."""
++    return render("strict", fragments=[BACKUP], profiles=["*"])
 +
 +
 +def _confined(name, svc):
 +    assert svc.get("cap_drop") == ["ALL"], name
 +    assert "no-new-privileges:true" in svc.get("security_opt", []), name
-+    assert svc.get("pids_limit"), name
-+    assert set(svc.get("cap_add", [])) <= ALLOWED_CAPS.get(name, set()), name
++    assert int(svc.get("pids_limit") or 0) > 0, name   # -1 is unlimited
++    # equal, not a subset: a service that loses a capability of its list does not start (caddy's binary cannot even be executed)
++    assert set(svc.get("cap_add", [])) == ALLOWED_CAPS.get(name, set()), name
 +
 +
 +def test_every_strict_container_is_confined(strict):
++    assert set(ALLOWED_CAPS) | {"mailhog", "kafka-ui"} <= set(strict.services)   # no profile hides one
 +    for name, svc in strict.services.items():
 +        _confined(name, svc)
 +        limits = svc.get("deploy", {}).get("resources", {}).get("limits", {})
@@ -727,7 +786,7 @@ index 0000000..8e1acbb
 +
 +
 +def test_dev_runs_with_the_same_confinement(render):
-+    r = render("dev", profiles=["dev", "vector"])
++    r = render("dev", profiles=["*"])
 +    assert {"mailhog", "kafka-ui", "weaviate"} <= set(r.services)
 +    for name, svc in r.services.items():
 +        _confined(name, svc)

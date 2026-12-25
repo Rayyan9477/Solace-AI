@@ -1,0 +1,1723 @@
+diff --git a/docs/mvp/exec-state/reports/WS-11.F4-report.md b/docs/mvp/exec-state/reports/WS-11.F4-report.md
+new file mode 100644
+index 0000000..0d33975
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.F4-report.md
+@@ -0,0 +1,66 @@
++# WS-11.F4 report: audit rows for chat history, chat turns and the WebSocket
++
++Status: DONE. Base tree `b8188b06eed5f07a40be67491e9336d7f401b2b8`; the head tree is in `snapshots/snapshots.log`.
++
++## What is built
++
++| Access | Row |
++|---|---|
++| `GET .../history` | one `phi_read` per request: success, 404 (`denied`, no patient), 503 and 422 (`failure`) |
++| `POST /chat` | one `phi_write` per turn; `denied` for a foreign thread (404) and for a missing consent (403) |
++| `POST /batch` | one `phi_write` per message, with the count of the batch; `denied` for each foreign thread inside the 200 |
++| WebSocket | one `phi_write` per turn; `denied` for a foreign thread (4403) and a missing consent; one `phi_read` for a replay |
++
++- The rows hold ids and codes only. `resource_id` is the thread; `reason_code` holds the degraded codes of the turn.
++- No answer waits for a row: each is its own task, started after the reply is sent. A stop waits up to 4.8 s for them (`audit_rows` in `main.py`).
++- `audit_runtime.py` is not changed.
++
++## Files
++
++- `services/orchestrator_service/src/api.py`, `src/websocket.py` (`SocketOutbox.replayed`), `src/main.py`
++- New: `services/orchestrator_service/tests/test_ws11_f4_audit_rows.py`, `tests/realinfra/orchestrator-edge-contracts/test_ws11_f4_audit_rows_pg.py`
++- `services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py`: one new case for the 429
++- `services/orchestrator_service/tests/test_history_idor.py`: setup only (the direct call passes the new `row`)
++
++## RED
++
++`51 failed, 1 passed`. The cases that ask for a row failed with `assert 0 == 1` (no row) on the real routes; the two of the stop failed because `finish_audit_rows` and its closer did not exist. The one pass was the list of routes. Four cases came later, so they have no RED run of their own:
++the row before the end of the socket (two mutants fail it), a user token that claims a service (it guards the copied rule and no mutant was run against it), and the 429 and the held chain, which state what must not happen.
++
++## GREEN and regression
++
++- New file: 54 cases, all pass. 15 mutants were run on a copy: 14 failed a case, and the case for the 15th (user token that claims a service) was added after that run.
++- `services/orchestrator_service/tests`: 8555 passed
++- `tests/integration`: 435 passed
++- `tests/contracts`, `test_mvp_055_codec_adoption.py`, `test_service_conformance.py`: 223 passed
++- `tests/bootstrap`: 633 passed, 33 skipped
++- An earlier full run had one red, `test_mvp_072_the_rest_error_tables...`: it calls `_thread_not_found()` without an argument. The helper has its old signature again.
++- ruff: no new finding in `api.py` against the base.
++
++## Real PostgreSQL
++
++2 cases: the stored rows with `verify_chain` (16 rows), and a crisis reply while another writer holds the chain lock. Both passed on a local PostgreSQL 16 process with the repo's init-db and migrations, not on the compose image. For the controller:
++
++```bash
++SOLACE_REQUIRE_REALINFRA=1 .venv/bin/python -m pytest tests/realinfra/orchestrator-edge-contracts/test_ws11_f4_audit_rows_pg.py -o addopts= -p no:logging -q
++```
++
++## Proposed rulings
++
++1. A message without a turn or a refusal of its user or thread has no row (429, 422, a frame that is not valid, 4429, 4401) - nothing of it is stored, a page has its own row in notification-service, and no limit holds for messages over the limit, so rows for them would let one client push out those of others - cost if wrong: an ELEVATED message in a 429 is found in the logs only; one row in `_screen_rate_limited_message`.
++2. A DENIED row names the thread that the caller asked for, with an empty subject - as WS-15.15; without it nobody can see whose thread was tried - cost if wrong: a query by `resource_id` must leave out `denied`.
++3. A thread that is not made of UUIDs is stored as `sha256:<digest>` - the client picks the session in `<user>:<session>`, so it can be a name - cost if wrong: such a thread is looked up by its digest.
++4. A missing consent is DENIED with the caller as subject and no thread - the message is theirs, and nobody has compared the thread - cost if wrong: one argument.
++5. A batch item with `turn_timeout` is a `failure`, also when its turn goes on after the answer - the user got no reply of the turn - cost if wrong: `failure` does not mean that nothing was stored.
++6. A local trail in `api.py` in place of `audit_phi_access`, and no `bounded()` - the shared one sees neither a returned JSONResponse, a batch item nor a socket, and not waiting is stricter than one second - cost if wrong: about 100 lines to move to the shared module.
++7. `POST /sessions` has no row - it makes new ids and stores no text - cost if wrong: one line and one list entry.
++
++## Hand-offs
++
++- WS-05 (`tests/e2e/test_w3_privacy.py`): the `foreign_thread` case can now ask for the orchestrator's `denied` row.
++- WS-13.F5: the coverage test here (each route leaves a row, or a list says why not) can serve as a pattern.
++
++## Not verified
++
++- The two real-PostgreSQL cases on the compose image, and the E2E suite.
++- The rows of a service process that is stopped with SIGTERM: only `finish_audit_rows` and the order of the closers are tested.
+diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
+index c038b76..253ac0f 100644
+--- a/services/orchestrator_service/src/api.py
++++ b/services/orchestrator_service/src/api.py
+@@ -4,16 +4,18 @@ Chat endpoints, WebSocket handler, and REST API for multi-agent orchestration.
+ """
+ from __future__ import annotations
+ import asyncio
++import hashlib
+ import json
+ import math
+ import os
+ import re
+ import time
+ from collections import Counter
+-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
++from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
+ from concurrent.futures import ThreadPoolExecutor
+ from contextlib import contextmanager, suppress
+-from dataclasses import dataclass, replace
++from contextvars import Context, copy_context
++from dataclasses import dataclass, field, replace
+ from datetime import datetime, timezone
+ from functools import cache, partial
+ from itertools import groupby
+@@ -36,14 +38,15 @@ from fastapi.exceptions import RequestValidationError
+ from fastapi.responses import JSONResponse
+ from fastapi.routing import APIRoute
+ from pydantic import BaseModel, Field, field_validator
++from starlette.requests import HTTPConnection
+ from starlette.websockets import WebSocketState
+ import structlog
+ 
+ from .agents.diagnosis_agent import end_provider_sessions
+-from .infrastructure.thread_registry import ThreadBinding, ThreadNotOwned, ThreadRegistry, validate_thread_id
++from .infrastructure.thread_registry import _UUID, ThreadBinding, ThreadNotOwned, ThreadRegistry, validate_thread_id
+ from .langgraph import CrisisInfo, OrchestratorGraphBuilder, TurnResult
+ from .langgraph.crisis_screen import SCREEN_ERROR_RULE_ID, risk_rank, screen_local
+-from .langgraph.graph_builder import TURN_TIMEOUT
++from .langgraph.graph_builder import GRAPH_ERROR, TURN_TIMEOUT
+ from .langgraph.memory_node import MemoryTurnWriter
+ from .response.safety_copy import SAFE_FALLBACK_TEXT, crisis_reply_text
+ from .websocket import (
+@@ -71,6 +74,9 @@ from solace_common.request_context import acting_as_user
+ from solace_infrastructure.runtime import is_strict_environment
+ from solace_infrastructure.runtime.http import mint_id
+ 
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
++
+ # Authentication dependencies from shared security library
+ from solace_security.auth import TokenPayload
+ from solace_security.middleware import (
+@@ -92,6 +98,9 @@ INTERNAL_ERROR = "internal_error"
+ # The message got no turn: while it waited, the access token has ended, or its user has withdrawn a consent.
+ AUTH_EXPIRED = "auth_expired"
+ THREAD_REGISTRY_UNAVAILABLE = "thread_registry_unavailable"
++THREAD_NOT_FOUND = "THREAD_NOT_FOUND"
++HISTORY_UNAVAILABLE = "HISTORY_UNAVAILABLE"
++RATE_LIMIT_EXCEEDED = "RATE_LIMIT_EXCEEDED"
+ # How long a message waits for the registry to say whose thread it names.
+ THREAD_CHECK_TIMEOUT_SECONDS = 2.0
+ # The same for a message that shows a risk: a crisis reply is due within 3 s, and the turn counts this wait as its own.
+@@ -138,6 +147,9 @@ _UNREAD_FRAMES_HELD = 64
+ # the request would count the wait.
+ MEMORY_DRAIN_SECONDS = 2.0
+ MEMORY_STOP_SECONDS = 4.0
++# How long a stop of the service waits for the audit rows that are still written: longer than ``audit()`` can take, and
++# under the 5 s that the runtime gives a step.
++AUDIT_STOP_SECONDS = 4.8
+ # A longer WebSocket frame is parsed in a thread: to find the texts of a refused one can take seconds.
+ _LARGE_FRAME = 65_536
+ 
+@@ -150,6 +162,8 @@ _background: set[asyncio.Task[Any]] = set()
+ _registry_calls: set[asyncio.Task[Any]] = set()
+ # And for the turns that are written to memory, of REST and of open and ended sockets.
+ _memory_writes: set[asyncio.Task[Any]] = set()
++# And for the audit rows, which no answer waits for.
++_audit_rows: set[asyncio.Task[Any]] = set()
+ # How many sockets each thread has open in this process.
+ _open_sockets: Counter[str] = Counter()
+ # A client that drops its connection comes back within this time, else it has left the thread.
+@@ -788,6 +802,161 @@ async def _bind_stand_in(
+         await registry.record_turn(place.thread_id, user_id, turn_id)
+ 
+ 
++# The type of the resource in a row of the audit trail. The id is that of the thread in both.
++CHAT_HISTORY = "chat_history"
++CHAT_TURN = "chat_turn"
++_MAX_REASON_CHARS = 128
++_ID_THREAD = re.compile(rf"{_UUID}(?::{_UUID})?", re.IGNORECASE | re.ASCII)
++
++
++def _thread_ref(thread_id: str) -> str:
++    """The thread as the audit trail names it. A client picks the session in ``<user>:<session>``, so that can be any
++    text, a name too: a thread that is not made of ids is stored as its digest, by which it can still be looked for."""
++    if _ID_THREAD.fullmatch(thread_id):
++        return thread_id
++    return f"sha256:{hashlib.sha256(thread_id.encode(errors='replace')).hexdigest()}"
++
++
++@dataclass
++class _AuditRow:
++    """One access to a thread. A failure until its route says how it ended, so a request that breaks off has a row too."""
++    event_type: AuditEventType
++    resource_type: str
++    # The thread that was used, or the one that a refused caller has named.
++    thread_id: str | None = None
++    # Whether the data is that of the caller. Else the row names no patient: it would read as access to their own data.
++    own: bool = False
++    outcome: AuditOutcome = AuditOutcome.FAILURE
++    # Of the answer. A socket has none.
++    status_code: int | None = None
++    codes: Sequence[str] = ()
++    # How many messages the request has, or its answer shows.
++    count: int | None = None
++    # With the request id of the turn: a socket writes the row when that is not bound any more.
++    context: Context = field(default_factory=copy_context)
++
++    def refused(self, code: str, status_code: int | None = None) -> None:
++        self.outcome, self.codes, self.status_code = AuditOutcome.DENIED, [code], status_code
++
++    def ended(self, degraded: Sequence[str], status_code: int | None = None) -> None:
++        """The turn has an answer, with these codes of what did not work. A safe reply in place of one is a failure."""
++        self.codes, self.status_code = degraded, status_code
++        if AUTH_EXPIRED in degraded:
++            self.outcome = AuditOutcome.DENIED
++        elif not {INTERNAL_ERROR, GRAPH_ERROR, TURN_TIMEOUT} & set(degraded):
++            self.outcome = AuditOutcome.SUCCESS
++
++    @property
++    def reason(self) -> str:
++        """The codes, as many as fit into the detail."""
++        reason = ",".join(self.codes)
++        return reason if len(reason) <= _MAX_REASON_CHARS else reason[:_MAX_REASON_CHARS + 1].rpartition(",")[0]
++
++
++class _AuditTrail:
++    """
++    The rows of one request or socket in the audit trail (IF-14): one for each read of a history, each turn, each replay
++    and each refusal. They hold ids and codes only.
++
++    A message that gets neither a turn nor a refusal of its user or thread has none: one over a limit, one that is not
++    valid, or one of a caller who is not known. Nothing of it is stored here, and its page has a row of its own. Only a
++    429 that shows a crisis has a row (``rate_limited``), as not every crisis has a page.
++    """
++
++    def __init__(self, user: AuthenticatedUser, method: str, route: str) -> None:
++        """``route`` is the template: a path can hold an id."""
++        self._user = user
++        self._details: dict[str, str | int | bool] = {"method": method, "route": route}
++        self._rows: list[_AuditRow] = []
++
++    def add(self, event_type: AuditEventType, resource_type: str, thread_id: str | None = None, *, own: bool = False,
++            count: int | None = None) -> _AuditRow:
++        """A row that ``write`` writes. The route fills in what it learns until then."""
++        row = _AuditRow(event_type, resource_type, thread_id, own, count=count)
++        self._rows.append(row)
++        return row
++
++    def foreign_thread(self, thread_id: str | None, status_code: int | None = None, *, count: int | None = None) -> None:
++        """A message for a thread that is not the caller's."""
++        self.add(AuditEventType.PHI_WRITE, CHAT_TURN, thread_id, count=count).refused(THREAD_NOT_FOUND, status_code)
++
++    def no_consent(self, status_code: int | None = None, *, count: int | None = None) -> None:
++        """A socket or messages of a user without the required consents. Nobody has looked whose thread they name."""
++        self.add(AuditEventType.PHI_WRITE, CHAT_TURN, own=True, count=count).refused(CONSENT_REQUIRED, status_code)
++
++    def rate_limited(self) -> None:
++        """A 429 with a crisis object, which tells of what the user wrote. Nobody has looked whose thread they name."""
++        self.add(AuditEventType.PHI_WRITE, CHAT_TURN, own=True).refused(
++            RATE_LIMIT_EXCEEDED, status.HTTP_429_TOO_MANY_REQUESTS)
++
++    def broke_off(self, error: BaseException) -> None:
++        """The request ends with ``error``: a row that has no status yet gets this one's."""
++        for row in self._rows:
++            row.status_code = row.status_code or audit_runtime._status_of(error)
++
++    def write(self) -> list[asyncio.Task[Any]]:
++        """Start to write the rows, each in the background: nobody waits for one, a crisis reply least of all."""
++        rows, self._rows = self._rows, []
++        writes: list[asyncio.Task[Any]] = []
++        user = self._user
++        via_service = None
++        if user.is_service_token:  # a user token can carry this name in its own claims
++            via_service = user.via_service or user.metadata.get("via_service")
++        for row in rows:
++            details = dict(self._details)
++            if row.status_code is not None:
++                details["status_code"] = row.status_code
++            if row.codes:
++                details["reason_code"] = row.reason
++            if row.count is not None:
++                details["count"] = row.count
++            if via_service:
++                details["via_service"] = via_service
++                if not row.own:  # else the subject column names the user
++                    details["on_behalf_of"] = user.user_id
++            writes.append(row.context.run(_in_background, audit_runtime.audit(
++                row.event_type,
++                actor_id=via_service or user.user_id,
++                actor_type="service" if via_service else "user",
++                action=f"{details['method']} {details['route']}",
++                outcome=row.outcome,
++                resource_type=row.resource_type,
++                resource_id=_thread_ref(row.thread_id) if row.thread_id else None,
++                subject_user_id=user.user_id if row.own else None,
++                details=details,
++            ), _audit_rows))
++        return writes
++
++
++def _route_of(connection: HTTPConnection) -> str:
++    return getattr(connection.scope.get("route"), "path", "__unmatched__")
++
++
++async def _audit_trail(
++    request: Request, current_user: AuthenticatedUser = Depends(get_current_user)
++) -> AsyncIterator[_AuditTrail]:
++    """The rows of one request, written once its answer is sent, or when it has none: its data may have been used."""
++    trail = _AuditTrail(current_user, request.method, _route_of(request))
++    try:
++        yield trail
++    except BaseException as e:
++        trail.broke_off(e)
++        raise
++    finally:
++        trail.write()
++
++
++async def _history_row(trail: _AuditTrail = Depends(_audit_trail)) -> _AuditRow:
++    """The row of a request for a history. Take it before the other dependencies, or one that refuses leaves no row."""
++    return trail.add(AuditEventType.PHI_READ, CHAT_HISTORY)
++
++
++async def finish_audit_rows() -> None:
++    """At shutdown: give the rows that are still written a moment. ``audit()`` reports one that is lost."""
++    if _audit_rows:
++        await asyncio.wait(set(_audit_rows), timeout=AUDIT_STOP_SECONDS)
++
++
+ # Writes one turn to memory when it is called.
+ _Write = Callable[[], Coroutine[Any, Any, None]]
+ 
+@@ -904,6 +1073,7 @@ async def process_chat_message(
+     graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
+     registry: ThreadRegistry | None = Depends(get_thread_registry),
+     writer: MemoryTurnWriter | None = Depends(get_memory_writer),
++    trail: _AuditTrail = Depends(_audit_trail),
+ ) -> Any:
+     """
+     Process a message of the authenticated user through the multi-agent orchestration system.
+@@ -915,17 +1085,21 @@ async def process_chat_message(
+     logger.info("chat_request_received", user_id=current_user.user_id, message_length=len(request_data.message))
+     answer_by = received_at + CRISIS_ANSWER_SECONDS
+     if not consent_ok(current_user):
++        trail.no_consent(status.HTTP_403_FORBIDDEN, count=1)
+         return await _refusal(status.HTTP_403_FORBIDDEN, CONSENT_REQUIRED, _CONSENT_MESSAGE, graph_builder,
+                               current_user.user_id, [request_data], answer_by, locale=current_user.locale)
+     with _paged_when_left(graph_builder, current_user.user_id, {0: request_data}, answer_by,
+                           locale=current_user.locale):
+         [place] = await _places(registry, current_user.user_id, [request_data])
+     if place is None:
+-        return await _refusal(status.HTTP_404_NOT_FOUND, "THREAD_NOT_FOUND", "Thread not found", graph_builder,
++        trail.foreign_thread(request_data.thread_id, status.HTTP_404_NOT_FOUND)
++        return await _refusal(status.HTTP_404_NOT_FOUND, THREAD_NOT_FOUND, "Thread not found", graph_builder,
+                               current_user.user_id, [request_data], answer_by, locale=current_user.locale)
++    row = trail.add(AuditEventType.PHI_WRITE, CHAT_TURN, place.thread_id, own=True)
+     turn_id = UUID(mint_id())
+     answer = await _answer(graph_builder, registry, current_user.user_id, request_data, received_at, place, turn_id,
+                            locale=current_user.locale)
++    row.ended(answer.degraded, status.HTTP_200_OK)
+     if writer is not None:
+         background.add_task(_start_memory_writes, [
+             _memory_write(writer, current_user.user_id, place, turn_id, request_data.message, answer.response)])
+@@ -971,6 +1145,7 @@ async def get_conversation_history(
+     session_id: str,
+     thread_id: str = Query(..., description="Thread ID for conversation lookup"),
+     limit: int = Query(default=50, ge=1, le=200, description="Maximum messages to return"),
++    row: _AuditRow = Depends(_history_row),
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
+     registry: ThreadRegistry | None = Depends(get_thread_registry),
+@@ -982,7 +1157,9 @@ async def get_conversation_history(
+     an empty one.
+     """
+     user_id = current_user.user_id
++    row.thread_id = thread_id
+     if not validate_thread_id(thread_id, user_id):
++        row.refused(THREAD_NOT_FOUND, status.HTTP_404_NOT_FOUND)
+         return _thread_not_found()
+     try:
+         if registry is None:
+@@ -994,13 +1171,17 @@ async def get_conversation_history(
+         finally:
+             lookup.cancel()  # nothing happens to a call that is done
+         if lookup.result() is None:
++            row.refused(THREAD_NOT_FOUND, status.HTTP_404_NOT_FOUND)
+             return _thread_not_found()
++        row.own = True
+         with acting_as_user(user_id):
+             messages = await graph_builder.get_thread_messages(thread_id, limit=limit)
+     except Exception as e:
+         # The thread is the caller's or its owner is not known: a lost key or a damaged checkpoint is no "not found".
+         logger.error("history_unavailable", error_type=type(e).__name__)
+-        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "HISTORY_UNAVAILABLE", "The history cannot be read right now")
++        row.codes, row.status_code = [HISTORY_UNAVAILABLE], status.HTTP_503_SERVICE_UNAVAILABLE
++        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, HISTORY_UNAVAILABLE, "The history cannot be read right now")
++    row.outcome, row.status_code, row.count = AuditOutcome.SUCCESS, status.HTTP_200_OK, len(messages)
+     return ConversationHistoryResponse(
+         thread_id=thread_id,
+         messages=messages,
+@@ -1011,7 +1192,7 @@ async def get_conversation_history(
+ 
+ def _thread_not_found() -> JSONResponse:
+     """The 404 of a request without a message."""
+-    return _error(status.HTTP_404_NOT_FOUND, "THREAD_NOT_FOUND", "Thread not found")
++    return _error(status.HTTP_404_NOT_FOUND, THREAD_NOT_FOUND, "Thread not found")
+ 
+ 
+ def _ws_thread_id(user_id: str, session_id: str) -> str:
+@@ -1169,7 +1350,7 @@ class _WsThreads:
+ async def _ws_answer(
+     graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str, threads: _WsThreads, raw: str,
+     received_at: float, turn_id: UUID, writer: MemoryTurnWriter | None, writes: _OrderedWrites, token: WsToken,
+-    limits: SocketLimits, asked: _WsCloseRequest,
++    limits: SocketLimits, asked: _WsCloseRequest, trail: _AuditTrail,
+ ) -> list[dict[str, Any]]:
+     """
+     The server frames that answer one client frame, ``safety.alert`` first. A chat message is one turn, ``turn_id``.
+@@ -1207,6 +1388,7 @@ async def _ws_answer(
+         if valid and admitted == "ok" and frame and frame.content and not asked.code.done():
+             place = await threads.place(named, frame.content)
+     except ThreadNotOwned:
++        trail.foreign_thread(named or _ws_thread_id(user_id, session_id))
+         raise _WsThreadRefusedError(await alert()) from None
+     except asyncio.CancelledError:
+         if texts:
+@@ -1217,6 +1399,7 @@ async def _ws_answer(
+     if not valid:
+         raise _WsTokenExpiredError(await alert())
+     if not consent_ok(AuthenticatedUser.from_payload(token.claims)):  # a new token can have lost it
++        trail.no_consent()
+         raise _WsConsentRefusedError(await alert())
+     if asked.code.done():  # nothing is awaited between here and the turn
+         raise asked.error(await alert())
+@@ -1230,16 +1413,19 @@ async def _ws_answer(
+         return [*shown, error_frame(refusal.code, str(refusal))]
+     if not frame or not place:
+         return [{"type": "auth.ok" if frame and frame.type == "auth" else "pong"}]
++    row = trail.add(AuditEventType.PHI_WRITE, CHAT_TURN, place.thread_id, own=True)
+     try:
+         result = await _run_turn(graph_builder, threads.registry, user_id, place, frame.content, turn_id, "ws",
+                                  received_at, locale=_token_locale(token.claims), notes=threads.notes)
+     except Exception as e:
+         # The type only: an exception can quote the message.
+         logger.error("websocket_turn_failed", turn_id=str(turn_id), error_type=type(e).__name__)
++        row.ended([INTERNAL_ERROR])
+         if writer is not None:  # what the user said; an error is no reply
+             writes.add(_memory_write(writer, user_id, place, turn_id, frame.content, ""))
+         return [*await alert(), error_frame("INTERNAL", "The message could not be processed")]
+     result = replace(result, degraded=[*place.degraded, *result.degraded])
++    row.ended(result.degraded)
+     reply = chat_response_frame(result, thread_id=place.thread_id, client_message_id=frame.client_message_id)
+     # Started here, while the frame's ids are bound; it runs while the reply is sent, which does not wait for it.
+     if writer is not None:
+@@ -1531,7 +1717,8 @@ async def websocket_chat_endpoint(
+         # Before accept, so a real client sees HTTP 403 and not the close code.
+         await websocket.close(code=4401, reason="Authentication failed")
+         return
+-    may_chat = consent_ok(AuthenticatedUser.from_payload(auth_result.payload))
++    user = AuthenticatedUser.from_payload(auth_result.payload)
++    may_chat = consent_ok(user)
+ 
+     # A browser drops a socket whose server selects a subprotocol that it did not offer.
+     offered = websocket.scope.get("subprotocols") or ()
+@@ -1586,11 +1773,19 @@ async def websocket_chat_endpoint(
+     writes = _OrderedWrites()
+     # MVP-356: one for the connection, so that its frames can be found together. The runtime's when it bound one.
+     correlation_id = structlog.contextvars.get_contextvars().get("correlation_id") or mint_id()
++    connection_ids = partial(structlog.contextvars.bound_contextvars, correlation_id=correlation_id)
++    trail = _AuditTrail(user, "WS", _route_of(websocket))
++    replay: _AuditRow | None = None
++    if outbox.replayed:
++        with connection_ids():
++            replay = trail.add(AuditEventType.PHI_READ, CHAT_HISTORY, thread_id, count=outbox.replayed)
+     auth, limits = WsToken(access_token, user_id, auth_result.payload), SocketLimits(limiter, user_id)
+     refused: _WsCloseError | None = None
+     released: asyncio.Task[None] | None = None
+     try:
+         if not may_chat:
++            with connection_ids():
++                trail.no_consent()
+             raise _WsConsentRefusedError([])
+         threads = _WsThreads(getattr(websocket.app.state, "thread_registry", None), str(user_id), session_id, thread_id)
+         await websocket.send_json({
+@@ -1606,10 +1801,21 @@ async def websocket_chat_endpoint(
+             await websocket.close(code=1011)
+             receiving.cancel()
+             return
+-        await threads.handshake()
++        try:
++            await threads.handshake()
++        except _WsThreadRefusedError:
++            with connection_ids():
++                trail.foreign_thread(thread_id)
++            outbox.drop()  # else the close would send the replay
++            raise
++        if replay:
++            replay.own = True
+         # REV-23: on reconnect, replay the outbound tail the client missed BEFORE
+         # resuming live streaming.
+         await outbox.flush()
++        if replay:
++            replay.outcome = AuditOutcome.SUCCESS
++        trail.write()
+         follower = _in_background(outbox.follow())
+         while True:
+             receiving = receiving or _receive(websocket)
+@@ -1620,9 +1826,10 @@ async def websocket_chat_endpoint(
+                 request_id=mint_id(), correlation_id=correlation_id, turn_id=turn_id
+             ):
+                 frames = await _ws_answer(graph_builder, user_id, session_id, threads, raw, received_at,
+-                                          UUID(turn_id), writer, writes, auth, limits, asked)
++                                          UUID(turn_id), writer, writes, auth, limits, asked, trail)
+             outbox.put(frames)
+             await outbox.flush()
++            trail.write()
+             await threads.noted()
+     except asyncio.CancelledError:
+         if receiving:
+@@ -1636,6 +1843,7 @@ async def websocket_chat_endpoint(
+         # The type only: an exception can quote a message.
+         logger.error("websocket_error", error_type=type(e).__name__, session_id=session_id)
+     finally:
++        trail.write()  # of a socket that ends with a refusal, or whose client could not be sent the last reply
+         outbox.close()
+         if follower:
+             follower.cancel()
+@@ -1684,8 +1892,8 @@ def _risk_ranks(texts: list[str]) -> list[int]:
+ 
+ def _refused_item(item: int, crisis: CrisisInfo | None) -> BatchItemRefused:
+     """The error object of a message of a batch whose thread is not the user's."""
+-    logger.info("chat_batch_item_refused", item=item, code="THREAD_NOT_FOUND", crisis_level=crisis.level if crisis else None)
+-    return BatchItemRefused(error=_error_object("THREAD_NOT_FOUND", "Thread not found"),
++    logger.info("chat_batch_item_refused", item=item, code=THREAD_NOT_FOUND, crisis_level=crisis.level if crisis else None)
++    return BatchItemRefused(error=_error_object(THREAD_NOT_FOUND, "Thread not found"),
+                             crisis=crisis.to_dict() if crisis else None)
+ 
+ 
+@@ -1720,6 +1928,7 @@ async def process_batch_messages(
+     graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
+     registry: ThreadRegistry | None = Depends(get_thread_registry),
+     writer: MemoryTurnWriter | None = Depends(get_memory_writer),
++    trail: _AuditTrail = Depends(_audit_trail),
+ ) -> Any:
+     """
+     Process at most 10 chat messages of the authenticated user, two at a time. The answers have the order of the messages.
+@@ -1741,6 +1950,7 @@ async def process_batch_messages(
+     user_id, locale = current_user.user_id, current_user.locale
+     answer_by = received_at + CRISIS_ANSWER_SECONDS
+     if not consent_ok(current_user):
++        trail.no_consent(status.HTTP_403_FORBIDDEN, count=len(messages))
+         return await _refusal(status.HTTP_403_FORBIDDEN, CONSENT_REQUIRED, _CONSENT_MESSAGE, graph_builder, user_id,
+                               messages, answer_by, locale=locale)
+     waiting = dict(enumerate(messages))
+@@ -1755,6 +1965,13 @@ async def process_batch_messages(
+         # All threads are checked before the first turn. The screens say what is urgent: each turn screens again.
+         places, ranks = await asyncio.gather(_places(registry, user_id, messages),
+                                              asyncio.to_thread(_risk_ranks, [sent.message for sent in messages]))
++        # One for each message, in their order. The status is that of the whole answer.
++        rows: dict[int, _AuditRow] = {}
++        for item, (sent, place) in enumerate(zip(messages, places, strict=True)):
++            if place is None:
++                trail.foreign_thread(sent.thread_id, status.HTTP_200_OK, count=len(messages))
++            else:
++                rows[item] = trail.add(AuditEventType.PHI_WRITE, CHAT_TURN, place.thread_id, own=True, count=len(messages))
+         ready = _now()
+         urgent = {item for item, rank in enumerate(ranks) if rank >= risk_rank(CrisisLevel.HIGH)}
+ 
+@@ -1817,6 +2034,8 @@ async def process_batch_messages(
+                           else _reply(place, turn_ids[item], crisis, [TURN_TIMEOUT]))
+                 logger.warning("chat_batch_item_cut", item=item, turn_id=str(turn_ids[item]))
+             answers.append(answer)
++            if isinstance(answer, ChatMessageResponse):
++                rows[item].ended(answer.degraded, status.HTTP_200_OK)
+             # With the reply that the user is shown.
+             if writer is not None and isinstance(answer, ChatMessageResponse) and item not in gone:
+                 writes.append(_memory_write(writer, user_id, place, turn_ids[item], sent.message, answer.response))
+diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
+index b2b84f0..0cd52d5 100644
+--- a/services/orchestrator_service/src/main.py
++++ b/services/orchestrator_service/src/main.py
+@@ -40,7 +40,7 @@ from solace_infrastructure.runtime import (
+     service_runtime,
+ )
+ from solace_infrastructure.runtime.http import spec_is_strict
+-from solace_security.middleware import _bearer_scheme, get_current_user
++from solace_security.middleware import AuthenticatedUser, _bearer_scheme, get_current_user
+ from solace_security.production_guards import is_strict_environment
+ from solace_security.rate_limit import RefusedBodyReader, set_refused_message_hook
+ 
+@@ -50,10 +50,12 @@ from .api import (
+     CRISIS_ANSWER_SECONDS,
+     MAX_MESSAGE_LENGTH,
+     PAGE_SEARCH_SECONDS,
++    _AuditTrail,
+     _background,
+     _crisis_of_refused,
+     _in_background,
+     _sent_messages,
++    finish_audit_rows,
+     finish_memory_writes,
+     router,
+ )
+@@ -87,6 +89,9 @@ SMALL_REFUSED_BODY_BYTES = 65_536
+ # small ones have places of their own, so that large bodies cannot keep out an ordinary batch.
+ MAX_LARGE_REFUSED_SCREENS = 16
+ MAX_SMALL_REFUSED_SCREENS = 64
++# How many audit rows of refused requests may be written at once, one for a user. No limit holds for these requests, and a
++# process writes two rows at a time: a flood would hold up the rows of all others until they are lost.
++MAX_REFUSED_AUDIT_ROWS = 64
+ # How fast large refused bodies are parsed, over all users, and how much of that may be used at once. To parse 1 MiB can
+ # hold the event loop for some 200 ms, and a thread does not help: the parser keeps the interpreter lock.
+ LARGE_REFUSED_BYTES_PER_SECOND = 1_048_576
+@@ -165,6 +170,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         runtime.register_shutdown("agent_clients", agent_clients.close_all)
+         configure_agent_runtime(clients=agent_clients, threads=app.state.thread_registry)
+         app.state.memory_writer = MemoryTurnWriter(agent_clients.agent_client("memory-service"))
++        # Before the closers of all that still works on a message, so that it runs after them.
++        runtime.register_shutdown("audit_rows", finish_audit_rows)
+         # Registered after agent_clients, so it runs before the clients close.
+         runtime.register_shutdown("memory_writes", finish_memory_writes)
+ 
+@@ -354,6 +361,7 @@ def create_application() -> FastAPI:
+         _ScreenPlaces(MAX_LARGE_REFUSED_SCREENS),
+         _ScreenPlaces(MAX_SMALL_REFUSED_SCREENS),
+         _LargeBodyPace(),
++        _ScreenPlaces(MAX_REFUSED_AUDIT_ROWS),
+     )
+     set_refused_message_hook(app, screen_refused, max_body_bytes=SPEC.max_request_body_bytes)
+     return app
+@@ -361,7 +369,8 @@ def create_application() -> FastAPI:
+ 
+ class _ScreenPlaces:
+     """
+-    The refused requests in progress that hold more than one short message, at most ``limit``, and one for a user.
++    The refused requests in progress that hold more than one short message, or whose audit row is being written: at most
++    ``limit``, and one for a user.
+ 
+     The limiter has already refused these callers, so nothing else bounds the memory and the screening time that they
+     can use.
+@@ -400,7 +409,12 @@ def _is_small(request: Request) -> bool:
+ 
+ 
+ async def _screen_rate_limited_message(
+-    large: _ScreenPlaces, small: _ScreenPlaces, pace: _LargeBodyPace, request: Request, read_body: RefusedBodyReader
++    large: _ScreenPlaces,
++    small: _ScreenPlaces,
++    pace: _LargeBodyPace,
++    audited: _ScreenPlaces,
++    request: Request,
++    read_body: RefusedBodyReader,
+ ) -> dict[str, Any]:
+     """Screen a chat message that the rate limiter refuses, and page once for a crisis (IF-12, F3).
+ 
+@@ -408,6 +422,7 @@ async def _screen_rate_limited_message(
+     screened: there is no user to page for. One short message is always screened, which is cheap.
+     Anything more needs a place: in ``large`` before a body over ``SMALL_REFUSED_BODY_BYTES`` is
+     read, else in ``small``. It is kept until the screen ends, which can be after the 429.
++    A 429 that shows a crisis gets an audit row, with a place in ``audited``.
+ 
+     Returns:
+         ``crisis`` for the 429: the crisis object, or None for a message that calls for nothing.
+@@ -447,7 +462,23 @@ async def _screen_rate_limited_message(
+     if not in_time:
+         logger.warning("chat_refused_message_still_screening")
+         return {}
+-    return screen.result()  # raises what the screen raised; the limiter logs it
++    answer = screen.result()  # raises what the screen raised; the limiter logs it
++    if answer.get("crisis"):
++        _audit_refused_crisis(audited, user, request)
++    return answer
++
++
++def _audit_refused_crisis(places: _ScreenPlaces, user: AuthenticatedUser, request: Request) -> None:
++    """Start to write the audit row of a 429 that shows a crisis. The 429 does not wait for it."""
++    give_back = places.take(str(user.user_id))
++    if not give_back:
++        logger.warning("chat_refused_crisis_without_audit_row")
++        return
++    # The limiter runs before the router. It calls the hook only for the paths of /chat and /batch, which hold no id.
++    trail = _AuditTrail(user, request.method, request.url.path.rstrip("/"))
++    trail.rate_limited()
++    for write in trail.write():
++        write.add_done_callback(lambda _: give_back())
+ 
+ 
+ async def _screen_refused_body(
+diff --git a/services/orchestrator_service/src/websocket.py b/services/orchestrator_service/src/websocket.py
+index 34a56fc..8c17ec1 100644
+--- a/services/orchestrator_service/src/websocket.py
++++ b/services/orchestrator_service/src/websocket.py
+@@ -531,6 +531,8 @@ class SocketOutbox:
+         self._frames: deque[dict[str, Any]] = deque()
+         self._sending = asyncio.Lock()
+         self._from_others = asyncio.Event()
++        # How many frames the client gets again.
++        self.replayed = 0
+         if replay_buffer is None:
+             return
+         self._open.setdefault(thread_id, set()).add(self)
+@@ -548,6 +550,7 @@ class SocketOutbox:
+                 "latest_seq": replay.latest_seq,
+             })
+         self._frames.extend(replay.messages)
++        self.replayed = len(replay.messages)
+ 
+     def put(self, frames: list[dict[str, Any]]) -> None:
+         """Queue frames, and buffer the ones that are replayed. They are safe before the first of them is sent."""
+@@ -559,6 +562,10 @@ class SocketOutbox:
+                     other._from_others.set()
+             self._frames.append(frame)
+ 
++    def drop(self) -> None:
++        """Forget the queued frames: the socket's thread has turned out not to be the user's."""
++        self._frames.clear()
++
+     async def flush(self) -> None:
+         """Send all queued frames. A frame that cannot be sent stays, so the next call fails too."""
+         async with self._sending:
+diff --git a/services/orchestrator_service/tests/test_history_idor.py b/services/orchestrator_service/tests/test_history_idor.py
+index 7cf65e2..3cf198f 100644
+--- a/services/orchestrator_service/tests/test_history_idor.py
++++ b/services/orchestrator_service/tests/test_history_idor.py
+@@ -12,8 +12,9 @@ import json
+ 
+ import pytest
+ 
+-from services.orchestrator_service.src.api import get_conversation_history
++from services.orchestrator_service.src.api import CHAT_HISTORY, _AuditRow, get_conversation_history
+ from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from solace_security.audit import AuditEventType
+ from solace_security.auth import TokenType
+ from solace_security.middleware import AuthenticatedUser
+ 
+@@ -44,6 +45,7 @@ async def _history(user: str, graph: _Graph):
+         session_id="s1",
+         thread_id=THREAD,
+         limit=50,
++        row=_AuditRow(AuditEventType.PHI_READ, CHAT_HISTORY),
+         current_user=_user(user),
+         graph_builder=graph,
+         registry=registry,
+diff --git a/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
+index 8796eb4..8e946a5 100644
+--- a/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
++++ b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
+@@ -14,19 +14,23 @@ from uuid import uuid4
+ 
+ import httpx
+ import pytest
++import structlog
+ from fastapi.testclient import TestClient
+ from structlog.testing import capture_logs
+ 
+ from services.orchestrator_service.src import api
+ from services.orchestrator_service.src.langgraph import crisis_screen as cs
+ from services.orchestrator_service.src.langgraph.graph_builder import (
++    CrisisInfo,
+     GraphBuilderSettings,
+     OrchestratorGraphBuilder,
+     TurnResult,
+     TurnSettings,
+ )
+ from solace_clinical import FALLBACK_RESOURCES_VERSION, RESOURCES_VERSION, crisis_resources
++from solace_security import audit_runtime
+ from solace_security import middleware as auth
++from solace_security.audit import AuditEventType, AuditOutcome
+ from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
+ from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
+ 
+@@ -309,6 +313,54 @@ async def test_the_429_does_not_wait_for_a_slow_page_or_screen(edge, jwt_manager
+         assert any(e["event"] == "chat_refused_message_still_screening" for e in logs)
+ 
+ 
++async def test_ws11_f4_a_429_with_a_crisis_leaves_one_row_and_waits_for_none(edge, jwt_manager, monkeypatch):
++    """No limit holds for these messages: a user has one row at a time, or a flood would push those of others out."""
++    from services.orchestrator_service.src import main
++
++    levels = ["ELEVATED", "HIGH", None, "HIGH", "HIGH"]
++
++    async def screened(*args, **kwargs):
++        level = levels.pop(0)
++        return level and CrisisInfo(level=level, categories=["synthetic"], resources=[], resources_version="test-1")
++
++    rows, stored = [], asyncio.Event()
++
++    async def hang(event_type, **fields):
++        rows.append({"event_type": event_type, **fields,
++                     "request_id": structlog.contextvars.get_contextvars()["request_id"]})
++        await stored.wait()
++    monkeypatch.setattr(audit_runtime, "audit", hang)
++    monkeypatch.setattr(main, "_crisis_of_refused", screened)
++    other, mine = "9b4e1f5a-0000-4000-8000-000000000009", _bearer(jwt_manager)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=edge()), base_url="http://edge") as client:
++        async def send(path=CHAT, headers=mine):
++            answer = await client.post(path, json=[{"message": CRISIS_TEXT}] * 2 if path != CHAT else
++                                       {"message": CRISIS_TEXT, "thread_id": str(uuid4())}, headers=headers)
++            await asyncio.sleep(0)
++            assert _is_refused(answer)
++            return answer
++        with capture_logs() as logs:
++            first = await send()
++            assert first.json()["crisis"]["level"] == "ELEVATED" and len(rows) == 1  # which pages nobody
++            assert (await send()).json()["crisis"]["level"] == "HIGH" and len(rows) == 1  # the first still hangs
++            assert (await send(headers=_bearer(jwt_manager, other))).json()["crisis"] is None and len(rows) == 1
++            assert set((await send(headers={})).json()) == STATIC and len(rows) == 1  # nobody knows the caller
++            await send(headers=_bearer(jwt_manager, other))
++        stored.set()
++        await asyncio.wait(set(api._audit_rows))
++        await asyncio.sleep(0)
++        await send(BATCH + "/")
++    assert [row["actor_id"] for row in rows] == [USER, other, USER]
++    assert [e["log_level"] for e in logs if e["event"] == "chat_refused_crisis_without_audit_row"] == ["warning"]
++    # The message is the caller's. Nobody has compared the thread that it names.
++    assert rows[0] == {
++        "event_type": AuditEventType.PHI_WRITE, "actor_id": USER, "actor_type": "user", "subject_user_id": USER,
++        "action": f"POST {CHAT}", "outcome": AuditOutcome.DENIED, "resource_type": "chat_turn", "resource_id": None,
++        "details": {"method": "POST", "route": CHAT, "status_code": 429, "reason_code": "RATE_LIMIT_EXCEEDED"},
++        "request_id": first.headers["X-Request-ID"]}
++    assert rows[2]["action"] == f"POST {BATCH}" and CRISIS_TEXT not in repr(rows)
++
++
+ def test_the_429_can_be_read_by_a_browser_and_carries_the_request_id(edge, jwt_manager, monkeypatch):
+     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://app.example.test")
+     answer = TestClient(edge()).post(CHAT, content=json.dumps({"message": CRISIS_TEXT}),
+diff --git a/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py b/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py
+new file mode 100644
+index 0000000..c7fe5e6
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py
+@@ -0,0 +1,758 @@
++"""WS-11.F4: a read of a chat history, a chat turn, a replay and a refusal leave a row in the audit trail (IF-14).
++
++The rows pass through the real ``AuditWriter``; only the write to PostgreSQL is replaced, by ``Store``. No crisis lexicon
++is loaded. The rows on a real PostgreSQL are in ``tests/realinfra/orchestrator-edge-contracts``.
++"""
++from __future__ import annotations
++
++import asyncio
++import hashlib
++import json
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++from uuid import uuid4
++
++import httpx
++import pytest
++import structlog
++
++from services.orchestrator_service.src import api, main
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.replay_buffer import InMemoryReplayBufferStore
++from services.orchestrator_service.tests.conftest import token_ok
++from services.orchestrator_service.tests.ws_wire import (
++    BASE,
++    CALM_TEXT,
++    CRISIS_TEXT,
++    OTHER,
++    USER,
++    FakeBuilder,
++    Wire,
++    accepted,
++    chat,
++    kinds,
++    make_app,
++    stub_screen,
++)
++from solace_infrastructure.runtime import ServiceRuntimeSpec
++from solace_infrastructure.runtime import http as runtime_http
++from solace_security import audit_runtime
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++SESSION = "5e550000-0000-4000-8000-000000000001"
++OWN, THEIRS = "11111111-0000-4000-8000-000000000001", "22222222-0000-4000-8000-000000000002"
++OWN_SOCKET, THEIR_SOCKET = f"{USER}:{SESSION}", f"{OTHER}:{SESSION}"
++SECRET = "zzsynthetic private words"
++CHAT, BATCH = f"{BASE}/chat", f"{BASE}/batch"
++HISTORY = f"{BASE}/sessions/{SESSION}/history"
++HISTORY_ROUTE = f"{BASE}/sessions/{{session_id}}/history"
++WS_ROUTE = f"{BASE}/ws/{{session_id}}"
++
++pytestmark = pytest.mark.timeout(60, func_only=True)
++
++
++class Store:
++    """Keeps the rows that the writer is asked to add. ``hung``: it never answers. ``fails``: it refuses each one."""
++
++    def __init__(self):
++        self.records, self.hung, self.fails = [], False, False
++        self.on_append = lambda: None
++
++    async def append(self, record):
++        self.records.append(record)
++        self.on_append()
++        if self.hung:
++            await asyncio.Event().wait()
++        if self.fails:
++            raise ConnectionError(SECRET)
++        return len(self.records)
++
++    async def rows(self):
++        """The rows, once every write has ended."""
++        while running := {*getattr(api, "_audit_rows", ()), *audit_runtime._running}:
++            await asyncio.wait(running)
++        return [SimpleNamespace(**{**record, "details": json.loads(record["details"])}) for record in self.records]
++
++    async def row(self):
++        rows = await self.rows()
++        assert len(rows) == 1, [vars(row) for row in rows]
++        return rows[0]
++
++
++@pytest.fixture(autouse=True)
++def store(monkeypatch):
++    kept = Store()
++    keyring = audit_runtime.AuditKeyring.from_keys("synthetic-" * 4)
++    writer = audit_runtime.AuditWriter("orchestrator-service", object(), keyring)
++    writer._append = kept.append
++    monkeypatch.setattr(audit_runtime, "_runtime",
++                        audit_runtime._AuditRuntime(object(), keyring, writer, strict=False))
++    monkeypatch.setattr(api, "screen_local", stub_screen)
++    return kept
++
++
++@pytest.fixture(autouse=True)
++def jwt(monkeypatch):
++    """What the JWT manager says about a socket's token; a list gives one answer after the other."""
++    manager = SimpleNamespace(validate_access_token_async=AsyncMock(return_value=accepted()))
++    monkeypatch.setattr("solace_security.middleware._get_jwt_manager", lambda: manager)
++    return manager.validate_access_token_async
++
++
++class Builder(FakeBuilder):
++    """
++    Also has a history. ``fail``: the turn or the read raises. ``slow``: the messages whose turn never ends. A turn takes
++    ``seconds``.
++    """
++
++    def __init__(self, fail=False, slow=(), degraded=(), seconds=0.0):
++        super().__init__()
++        self.fail, self.slow, self.degraded, self.seconds = fail, slow, list(degraded), seconds
++
++    async def run_turn(self, **kw):
++        if self.fail:
++            raise RuntimeError(SECRET)
++        result = await super().run_turn(**kw)
++        await asyncio.sleep(3600 if kw["message"] in self.slow else self.seconds)
++        result.degraded.extend(self.degraded)
++        return result
++
++    async def get_thread_messages(self, thread_id, *, limit):
++        if self.fail:
++            raise RuntimeError(SECRET)
++        return [{"role": "user", "content": SECRET}, {"role": "assistant", "content": SECRET}]
++
++
++class DownRegistry(InMemoryThreadRegistry):
++    async def bind_or_verify(self, **ids):
++        raise ConnectionError(SECRET)
++
++    async def get_binding(self, thread_id, user_id):
++        raise ConnectionError(SECRET)
++
++
++@pytest.fixture
++def virtual_time(in_virtual_time, monkeypatch):
++    """``in_virtual_time``, without the threads of anyio for sync dependencies: its clock would not wait for them."""
++    async def at_once(work, *args, **kwargs):
++        return work(*args, **kwargs)
++    monkeypatch.setattr("fastapi.dependencies.utils.run_in_threadpool", at_once)
++    return in_virtual_time
++
++
++async def _registry():
++    registry = InMemoryThreadRegistry()
++    for thread_id, user_id in ((OWN, USER), (OWN_SOCKET, USER), (THEIRS, OTHER), (THEIR_SOCKET, OTHER)):
++        await registry.bind_or_verify(thread_id=thread_id, user_id=user_id, session_id=SESSION, channel="rest")
++    return registry
++
++
++async def _app(builder=None, registry=None, user=None):
++    app = make_app(builder or Builder(), registry or await _registry())
++    principal = user or AuthenticatedUser(user_id=USER, token_type=TokenType.ACCESS)
++    app.dependency_overrides[get_current_user] = lambda: principal
++    runtime_http.install_exception_handlers(
++        app, ServiceRuntimeSpec(service_name="orchestrator-service", environment="test", edge=True))
++    return app
++
++
++def _client(app):
++    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://edge", timeout=60)
++
++
++async def _post(app, path, body):
++    async with _client(app) as client:
++        return await client.post(path, json=body)
++
++
++async def _read(app, thread_id, **query):
++    async with _client(app) as client:
++        return await client.get(HISTORY, params={"thread_id": thread_id, **query})
++
++
++def _user(**fields):
++    return AuthenticatedUser(user_id=USER, token_type=TokenType.ACCESS, **fields)
++
++
++NO_CONSENT = {"ok": False}
++
++
++# --- the history (ORCH-1) -------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_a_read_of_the_history_leaves_a_row(store):
++    assert (await _read(await _app(), OWN)).status_code == 200
++    row = await store.row()
++    assert (row.event_type, row.outcome, row.action) == ("phi_read", "success", f"GET {HISTORY_ROUTE}")
++    assert (row.actor_id, row.actor_type, row.subject_user_id) == (USER, "user", USER)
++    assert (row.resource_type, row.resource_id) == ("chat_history", OWN)
++    assert row.details == {"method": "GET", "route": HISTORY_ROUTE, "status_code": 200, "count": 2}
++
++
++@pytest.mark.asyncio
++async def test_each_read_of_the_history_has_its_own_row(store):
++    app = await _app()
++    for _ in range(2):
++        await _read(app, OWN)
++    assert [row.resource_id for row in await store.rows()] == [OWN, OWN]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("thread_id", [THEIRS, THEIR_SOCKET, str(uuid4())], ids=["bound", "by its name", "unknown"])
++async def test_the_history_of_a_foreign_thread_leaves_a_denied_row_without_a_patient(store, thread_id):
++    assert (await _read(await _app(), thread_id)).status_code == 404
++    row = await store.row()
++    assert (row.event_type, row.outcome, row.actor_id, row.subject_user_id) == ("phi_read", "denied", USER, None)
++    assert row.resource_id == thread_id  # what the caller asked for
++    assert row.details == {"method": "GET", "route": HISTORY_ROUTE, "status_code": 404, "reason_code": "THREAD_NOT_FOUND"}
++
++
++@pytest.mark.asyncio
++async def test_a_history_whose_owner_is_not_known_names_no_patient(store):
++    assert (await _read(await _app(registry=DownRegistry()), OWN)).status_code == 503
++    row = await store.row()
++    assert (row.outcome, row.subject_user_id, row.resource_id) == ("failure", None, OWN)
++    assert (row.details["status_code"], row.details["reason_code"]) == (503, "HISTORY_UNAVAILABLE")
++
++
++@pytest.mark.asyncio
++async def test_a_history_that_cannot_be_read_names_the_patient(store):
++    assert (await _read(await _app(Builder(fail=True)), OWN)).status_code == 503
++    row = await store.row()
++    assert (row.outcome, row.subject_user_id, row.resource_id) == ("failure", USER, OWN)
++
++
++@pytest.mark.asyncio
++async def test_a_history_request_that_does_not_reach_the_handler_leaves_a_row_too(store):
++    app = await _app()
++    assert (await _read(app, OWN, limit=0)).status_code == 422
++    del app.state.graph_builder
++    assert (await _read(app, OWN)).status_code == 503
++    rows = await store.rows()
++    assert [(row.outcome, row.details["status_code"], row.subject_user_id, row.resource_id) for row in rows] == [
++        ("failure", 422, None, None), ("failure", 503, None, None)]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("thread_id, subject, more", [(OWN, USER, {}), (THEIRS, None, {"on_behalf_of": USER})],
++                         ids=["own", "foreign"])
++async def test_a_service_that_reads_for_the_user_is_the_actor(store, thread_id, subject, more):
++    user = AuthenticatedUser(user_id=USER, token_type=TokenType.SERVICE, via_service="memory-service")
++    await _read(await _app(user=user), thread_id)
++    row = await store.row()
++    assert (row.actor_id, row.actor_type, row.subject_user_id) == ("memory-service", "service", subject)
++    assert row.details["via_service"] == "memory-service"
++    assert {key: row.details[key] for key in row.details if key == "on_behalf_of"} == more
++
++
++@pytest.mark.asyncio
++async def test_a_user_token_cannot_put_a_service_in_its_place(store):
++    await _read(await _app(user=_user(metadata={"via_service": "memory-service"})), OWN)
++    row = await store.row()
++    assert (row.actor_id, row.actor_type) == (USER, "user") and "via_service" not in row.details
++
++
++# --- a turn over REST (ORCH-3) --------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_a_chat_turn_leaves_a_row(store):
++    answer = await _post(await _app(), CHAT, {"message": SECRET, "thread_id": OWN, "session_id": SECRET})
++    assert answer.status_code == 200
++    row = await store.row()
++    assert (row.event_type, row.outcome, row.action) == ("phi_write", "success", f"POST {CHAT}")
++    assert (row.actor_id, row.subject_user_id) == (USER, USER)
++    assert (row.resource_type, row.resource_id) == ("chat_turn", OWN)
++    assert row.details == {"method": "POST", "route": CHAT, "status_code": 200}
++
++
++@pytest.mark.asyncio
++async def test_the_row_of_a_turn_on_a_new_thread_names_that_thread(store):
++    answer = await _post(await _app(), CHAT, {"message": CALM_TEXT})
++    assert (await store.row()).resource_id == answer.json()["thread_id"]
++
++
++@pytest.mark.asyncio
++async def test_the_row_of_a_turn_says_what_did_not_work(store):
++    answer = await _post(await _app(Builder(degraded=["llm_unavailable"]), DownRegistry()), CHAT,
++                         {"message": CALM_TEXT, "thread_id": OWN})
++    row = await store.row()
++    assert row.outcome == "success" and row.details["reason_code"] == "thread_registry_unavailable,llm_unavailable"
++    assert row.resource_id == answer.json()["thread_id"] != OWN  # nobody has said whose OWN is
++
++
++@pytest.mark.asyncio
++async def test_many_codes_are_cut_after_a_whole_one(store):
++    codes = [f"synthetic_code_number_{n}" for n in range(9)]
++    await _post(await _app(Builder(degraded=codes)), CHAT, {"message": CALM_TEXT})
++    reason = (await store.row()).details["reason_code"]
++    assert reason.split(",") == codes[:5]
++
++
++@pytest.mark.asyncio
++async def test_a_turn_that_fails_leaves_a_failure(store):
++    assert (await _post(await _app(Builder(fail=True)), CHAT, {"message": SECRET, "thread_id": OWN})).status_code == 200
++    row = await store.row()
++    assert (row.outcome, row.subject_user_id, row.resource_id) == ("failure", USER, OWN)
++    assert row.details["reason_code"] == "internal_error"
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("code", ["graph_error", "turn_timeout"])
++@pytest.mark.parametrize("send, thread_id", [
++    (lambda app: _post(app, CHAT, {"message": SECRET, "thread_id": OWN}), OWN),
++    (lambda app: _post(app, BATCH, [{"message": SECRET, "thread_id": OWN}]), OWN),
++    (lambda app: _talk(app, chat(SECRET), answers=1), OWN_SOCKET)], ids=["chat", "batch", "socket"])
++async def test_a_turn_that_the_builder_gave_up_leaves_a_failure(store, send, thread_id, code):
++    """The real builder raises nothing then: it returns the safe reply, with the code."""
++    await send(await _app(Builder(degraded=["synthetic_code", code])))
++    row = await store.row()
++    assert (row.outcome, row.subject_user_id, row.resource_id) == ("failure", USER, thread_id)
++    assert row.details["reason_code"] == f"synthetic_code,{code}"
++
++
++@pytest.mark.asyncio
++async def test_a_turn_whose_client_leaves_has_a_row(store):
++    builder = Builder(slow=(CALM_TEXT,))
++    request = asyncio.create_task(_post(await _app(builder), CHAT, {"message": CALM_TEXT, "thread_id": OWN}))
++    async with asyncio.timeout(10):
++        while not builder.turns:
++            await asyncio.sleep(0.01)
++    request.cancel()
++    await asyncio.wait({request})
++    row = await store.row()
++    assert (row.outcome, row.subject_user_id, row.resource_id) == ("failure", USER, OWN)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("thread_id", [THEIRS, THEIR_SOCKET], ids=["bound", "by its name"])
++@pytest.mark.parametrize("message", [CALM_TEXT, CRISIS_TEXT], ids=["calm", "crisis"])
++async def test_a_message_for_a_foreign_thread_leaves_a_denied_row(store, thread_id, message):
++    assert (await _post(await _app(), CHAT, {"message": message, "thread_id": thread_id})).status_code == 404
++    row = await store.row()
++    assert (row.event_type, row.outcome, row.actor_id, row.subject_user_id) == ("phi_write", "denied", USER, None)
++    assert row.resource_id == thread_id
++    assert (row.details["status_code"], row.details["reason_code"]) == (404, "THREAD_NOT_FOUND")
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("path, body, count", [
++    (CHAT, {"message": CALM_TEXT, "thread_id": THEIRS}, 1), (BATCH, [{"message": CALM_TEXT}] * 3, 3)],
++    ids=["chat", "batch"])
++async def test_a_refusal_without_consent_leaves_one_denied_row(store, path, body, count):
++    assert (await _post(await _app(user=_user(cns=NO_CONSENT)), path, body)).status_code == 403
++    row = await store.row()
++    # Nobody has compared the thread of the message with the caller.
++    assert (row.outcome, row.actor_id, row.subject_user_id, row.resource_id) == ("denied", USER, USER, None)
++    assert (row.details["status_code"], row.details["reason_code"]) == (403, "CONSENT_REQUIRED")
++    assert row.details["count"] == count
++
++
++# --- a batch ----------------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_each_message_of_a_batch_has_a_row(store):
++    sent = [{"message": SECRET, "thread_id": OWN}, {"message": CALM_TEXT, "thread_id": THEIRS}, {"message": CALM_TEXT},
++            {"message": CALM_TEXT, "thread_id": THEIRS}]
++    answers = (await _post(await _app(), BATCH, sent)).json()
++    rows = await store.rows()
++    assert [(row.outcome, row.subject_user_id, row.resource_id) for row in rows] == [
++        ("success", USER, OWN), ("denied", None, THEIRS), ("success", USER, answers[2]["thread_id"]),
++        ("denied", None, THEIRS)]
++    assert {(row.action, row.details["status_code"], row.details["count"]) for row in rows} == {(f"POST {BATCH}", 200, 4)}
++    assert [row.details.get("reason_code") for row in rows] == [None, "THREAD_NOT_FOUND", None, "THREAD_NOT_FOUND"]
++
++
++@pytest.mark.asyncio
++async def test_each_message_of_a_batch_whose_client_leaves_has_a_row(store):
++    """Their turns have begun, and what they store stays: the rows cannot wait for the answer."""
++    builder = Builder(slow=(CRISIS_TEXT,))
++    sent = [{"message": SECRET, "thread_id": OWN}, {"message": CRISIS_TEXT, "thread_id": OWN_SOCKET},
++            {"message": CALM_TEXT, "thread_id": THEIRS}]
++    request = asyncio.create_task(_post(await _app(builder), BATCH, sent))
++    async with asyncio.timeout(10):
++        while len(builder.turns) < 2:
++            await asyncio.sleep(0.01)
++    assert not request.done()
++    request.cancel()
++    await asyncio.wait({request})
++    rows = await store.rows()
++    assert [(row.event_type, row.outcome, row.subject_user_id, row.resource_id, row.details["count"]) for row in rows] == [
++        ("phi_write", "failure", USER, OWN, 3), ("phi_write", "failure", USER, OWN_SOCKET, 3),
++        ("phi_write", "denied", None, THEIRS, 3)]
++
++
++@pytest.mark.asyncio
++async def test_a_message_of_a_batch_whose_user_may_not_chat_any_more_is_denied(store, monkeypatch):
++    monkeypatch.setattr(api, "_may_still_chat", AsyncMock(return_value=False))
++    answers = (await _post(await _app(Builder(seconds=0.1)), BATCH, [{"message": CALM_TEXT}] * 3)).json()
++    assert answers[2]["degraded"] == ["auth_expired"]
++    rows = await store.rows()
++    assert [row.outcome for row in rows] == ["success", "success", "denied"]
++    assert (rows[2].details["reason_code"], rows[2].subject_user_id) == ("auth_expired", USER)
++
++
++def test_a_message_of_a_batch_that_is_cut_or_has_no_turn_has_a_row(store, virtual_time):
++    async def work():
++        answer = await _post(await _app(Builder(slow=(CRISIS_TEXT,))), BATCH, [{"message": CRISIS_TEXT}] * 3)
++        for turn in list(api._background):
++            turn.cancel()
++        return answer.json(), await store.rows()
++    (answers, rows), _ = virtual_time(work)
++    assert [answer["degraded"] for answer in answers] == [["turn_timeout"]] * 3
++    assert [(row.outcome, row.details["reason_code"], row.resource_id) for row in rows] == [
++        ("failure", "turn_timeout", answer["thread_id"]) for answer in answers]
++
++
++# --- the socket (ORCH-2) --------------------------------------------------------------------------------------------
++
++
++async def _talk(app, *frames, answers, session=SESSION):
++    """What one client hears who says ``frames``, waits for ``answers`` and then leaves."""
++    wire = Wire(app, session)
++    wire.say(*frames)
++    heard = await wire.hear(1 + answers)
++    wire.leave()
++    await wire.ended()
++    return heard[1:]
++
++
++@pytest.mark.asyncio
++async def test_each_turn_of_a_socket_has_a_row(store):
++    frames = [chat(SECRET), {"type": "ping"}, "{", chat(CALM_TEXT, thread_id=OWN)]
++    heard = await _talk(await _app(), *frames, answers=4)
++    assert kinds(heard) == ["chat.response", "pong", "INVALID_FRAME", "chat.response"]
++    rows = await store.rows()
++    assert [(row.event_type, row.outcome, row.resource_id) for row in rows] == [
++        ("phi_write", "success", OWN_SOCKET), ("phi_write", "success", OWN)]
++    assert {(row.action, row.actor_id, row.subject_user_id, row.resource_type) for row in rows} == {
++        (f"WS {WS_ROUTE}", USER, USER, "chat_turn")}
++    assert rows[0].details == {"method": "WS", "route": WS_ROUTE}
++
++
++@pytest.mark.asyncio
++async def test_the_row_of_a_turn_does_not_wait_for_the_end_of_the_socket(store):
++    app = await _app()
++    app.state.replay_buffer = InMemoryReplayBufferStore(max_per_session=10)
++    await _talk(app, chat("one"), answers=1)
++    wire = Wire(app, SESSION, token="t&last_seq=0")
++    await wire.hear(2)
++    assert await _soon(store, 2) == "phi_read"
++    wire.say(chat("two"))
++    await wire.hear(1)
++    assert await _soon(store, 3) == "phi_write" and not wire.handler.done()
++    wire.leave()
++    await wire.ended()
++
++
++async def _soon(store, count):
++    """The type of the row that makes ``count``."""
++    async with asyncio.timeout(3):
++        while len(store.records) < count:
++            await asyncio.sleep(0.01)
++    return store.records[-1]["event_type"]
++
++
++@pytest.mark.asyncio
++async def test_the_row_of_a_turn_has_the_ids_of_that_turn(store):
++    ids = []
++
++    class Noting(Builder):
++        async def run_turn(self, **kw):
++            context = structlog.contextvars.get_contextvars()
++            ids.append((context["request_id"], context["correlation_id"]))
++            return await super().run_turn(**kw)
++    await _talk(await _app(Noting()), chat("one"), chat("two"), answers=2)
++    assert [(row.request_id, row.correlation_id) for row in await store.rows()] == ids and len(set(ids)) == 2
++
++
++@pytest.mark.asyncio
++async def test_a_turn_that_fails_on_a_socket_leaves_a_failure(store):
++    assert kinds(await _talk(await _app(Builder(fail=True)), chat(SECRET), answers=1)) == ["INTERNAL"]
++    row = await store.row()
++    assert (row.outcome, row.resource_id, row.details["reason_code"]) == ("failure", OWN_SOCKET, "internal_error")
++
++
++@pytest.mark.asyncio
++async def test_a_turn_whose_client_has_left_the_socket_has_a_row(store):
++    class Leaving(Builder):
++        async def run_turn(self, **kw):
++            wire.leave()
++            return await super().run_turn(**kw)
++    wire = Wire(await _app(Leaving()), SESSION)
++    wire.say(chat(CALM_TEXT))
++    await wire.ended()
++    row = await store.row()
++    assert (row.outcome, row.resource_id) == ("success", OWN_SOCKET)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("message", [CALM_TEXT, CRISIS_TEXT], ids=["calm", "crisis"])
++async def test_a_frame_for_a_foreign_thread_leaves_a_denied_row(store, message):
++    wire = Wire(await _app(), SESSION)
++    wire.say(chat(message, thread_id=THEIRS))
++    await wire.ended()
++    assert wire.code == 4403
++    row = await store.row()
++    assert (row.event_type, row.outcome, row.actor_id, row.subject_user_id) == ("phi_write", "denied", USER, None)
++    assert (row.resource_id, row.details["reason_code"]) == (THEIRS, "THREAD_NOT_FOUND")
++
++
++@pytest.mark.asyncio
++async def test_a_socket_for_a_thread_that_the_user_cannot_have_leaves_a_denied_row(store):
++    registry = await _registry()
++    registry._bindings[OWN_SOCKET] = await registry.get_binding(THEIRS, OTHER)
++    wire = Wire(await _app(registry=registry), SESSION)
++    await wire.ended()
++    assert wire.code == 4403
++    row = await store.row()
++    assert (row.outcome, row.subject_user_id, row.resource_id) == ("denied", None, OWN_SOCKET) and row.correlation_id
++
++
++@pytest.mark.asyncio
++async def test_a_socket_without_consent_leaves_a_denied_row(store, jwt):
++    jwt.return_value = token_ok(USER, cns=NO_CONSENT)
++    wire = Wire(await _app(), SESSION)
++    await wire.ended()
++    row = await store.row()
++    assert (row.outcome, row.actor_id, row.subject_user_id, row.resource_id) == ("denied", USER, USER, None)
++    assert row.details["reason_code"] == "CONSENT_REQUIRED" and row.correlation_id
++
++
++@pytest.mark.asyncio
++async def test_a_socket_whose_new_token_has_no_consent_leaves_a_denied_row(store, jwt):
++    jwt.side_effect = lambda token: token_ok(USER, cns=NO_CONSENT if token == "new" else {"ok": True})
++    wire = Wire(await _app(), SESSION)
++    wire.say({"type": "auth", "token": "new"})
++    await wire.ended()
++    assert wire.code == 4403
++    row = await store.row()
++    assert (row.outcome, row.subject_user_id, row.details["reason_code"]) == ("denied", USER, "CONSENT_REQUIRED")
++
++
++@pytest.mark.asyncio
++async def test_a_replay_leaves_one_read(store):
++    app = await _app()
++    app.state.replay_buffer = InMemoryReplayBufferStore(max_per_session=10)
++    await _talk(app, chat("one"), chat("two"), chat("three"), answers=3)
++    before = len(await store.rows())
++    wire = Wire(app, SESSION, token="t&last_seq=1")
++    assert kinds(await wire.hear(3)) == ["connected", "chat.response", "chat.response"]
++    wire.leave()
++    await wire.ended()
++    [row] = (await store.rows())[before:]
++    assert (row.event_type, row.outcome, row.resource_type) == ("phi_read", "success", "chat_history")
++    assert (row.actor_id, row.subject_user_id, row.resource_id) == (USER, USER, OWN_SOCKET)
++    assert row.details == {"method": "WS", "route": WS_ROUTE, "count": 2} and row.correlation_id
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cursor", ["", "&last_seq=3"], ids=["no cursor", "nothing missed"])
++async def test_a_socket_that_gets_nothing_again_leaves_no_row(store, cursor):
++    app = await _app()
++    app.state.replay_buffer = InMemoryReplayBufferStore(max_per_session=10)
++    await _talk(app, chat("one"), chat("two"), chat("three"), answers=3)
++    before = len(await store.rows())
++    wire = Wire(app, SESSION, token=f"t{cursor}")
++    await wire.hear(1)
++    wire.leave()
++    await wire.ended()
++    assert before == 3 and len(await store.rows()) == before
++
++
++class Impatient(Wire):
++    """A client that is gone after it has heard ``hears`` frames."""
++
++    def __init__(self, app, hears, **more):
++        self._hears = hears
++        super().__init__(app, SESSION, **more)
++
++    async def _send(self, message):
++        if message["type"] == "websocket.send" and self._sent.qsize() == self._hears:
++            self.leave()
++        await super()._send(message)
++
++
++async def _missed_replies(store):
++    """An app with three replies that a client can ask for again, and how many rows there are so far."""
++    app = await _app()
++    app.state.replay_buffer = InMemoryReplayBufferStore(max_per_session=10)
++    await _talk(app, chat("one"), chat("two"), chat("three"), answers=3)
++    return app, len(await store.rows())
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("heard, patient", [([], None), (["connected"], USER), (["connected", "chat.response"], USER)],
++                         ids=["nothing", "no reply", "one reply"])
++async def test_a_replay_that_the_client_does_not_get_is_a_failure(store, heard, patient):
++    app, before = await _missed_replies(store)
++    assert kinds(await Impatient(app, len(heard), token="t&last_seq=0").ended()) == heard
++    [row] = (await store.rows())[before:]
++    assert (row.event_type, row.outcome, row.actor_id, row.subject_user_id) == ("phi_read", "failure", USER, patient)
++    assert (row.resource_id, row.details["count"]) == (OWN_SOCKET, 3) and row.correlation_id
++
++
++@pytest.mark.asyncio
++async def test_a_service_that_is_not_ready_replays_nothing_and_does_not_say_so(store):
++    app, before = await _missed_replies(store)
++    app.state.graph_builder = None
++    assert kinds(await Wire(app, SESSION, token="t&last_seq=0").ended()) == ["connected", "INTERNAL"]
++    [row] = (await store.rows())[before:]
++    assert (row.event_type, row.outcome, row.subject_user_id) == ("phi_read", "failure", None)
++
++
++@pytest.mark.asyncio
++async def test_a_socket_whose_thread_is_refused_gets_no_replay(store):
++    app, before = await _missed_replies(store)
++    registry = app.state.thread_registry
++    registry._bindings[OWN_SOCKET] = await registry.get_binding(THEIRS, OTHER)
++    wire = Wire(app, SESSION, token="t&last_seq=0")
++    assert kinds(await wire.ended()) == ["connected"] and wire.code == 4403
++    rows = (await store.rows())[before:]
++    assert [(row.event_type, row.outcome, row.subject_user_id, row.resource_id) for row in rows] == [
++        ("phi_read", "failure", None, OWN_SOCKET), ("phi_write", "denied", None, OWN_SOCKET)]
++
++
++# --- what a row says --------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_a_session_name_of_the_client_is_only_stored_as_its_digest(store):
++    """A client picks the session of a socket: the text could be a name, and the trail holds ids and codes only."""
++    app = await _app()
++    named = f"{USER}:Jane Synthetic"
++    await _post(app, CHAT, {"message": CALM_TEXT, "thread_id": named})
++    await _read(app, named)
++    await _read(app, SECRET)
++    digest, other = (f"sha256:{hashlib.sha256(text.encode()).hexdigest()}" for text in (named, SECRET))
++    rows = await store.rows()
++    assert [row.resource_id for row in rows] == [digest, digest, other]
++    assert "Jane" not in repr(rows) and SECRET not in repr(rows)
++
++
++@pytest.mark.asyncio
++async def test_no_row_and_no_line_of_it_holds_what_was_said(store, capsys):
++    store.fails = True
++    app = await _app(Builder(fail=True))
++    await _post(app, CHAT, {"message": SECRET, "session_id": SECRET, "thread_id": SECRET})
++    await _post(app, BATCH, [{"message": SECRET, "session_id": SECRET}, {"message": SECRET, "thread_id": SECRET}])
++    await _talk(app, chat(SECRET), answers=1)
++    await _read(app, OWN)
++    rows = await store.rows()
++    assert len(rows) == 5 and SECRET not in repr(rows)
++    lines = [line for line in capsys.readouterr().out.splitlines() if "audit" in line]
++    assert SECRET not in "".join(lines)
++
++
++# --- nothing waits for a row ------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("method, path, query, body", [
++    ("POST", CHAT, "", {"message": CRISIS_TEXT}), ("POST", CHAT, "", {"message": CRISIS_TEXT, "thread_id": THEIRS}),
++    ("POST", BATCH, "", [{"message": CRISIS_TEXT}] * 2), ("GET", HISTORY, f"thread_id={OWN}", None)],
++    ids=["chat", "refused chat", "batch", "history"])
++async def test_the_answer_is_sent_before_the_row_is_written(store, method, path, query, body):
++    events, sent = [], json.dumps(body).encode() if body else b""
++    store.on_append = lambda: events.append("row")
++    asked = [{"type": "http.request", "body": sent, "more_body": False}]
++
++    async def receive():
++        return asked.pop() if asked else await asyncio.Event().wait()
++
++    async def send(message):
++        if message["type"] == "http.response.body" and not message.get("more_body"):
++            await asyncio.sleep(0.05)  # a slow client
++            events.append("answer")
++    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "scheme": "http",
++             "path": path, "raw_path": path.encode(), "root_path": "", "query_string": query.encode(),
++             "headers": [(b"content-type", b"application/json")], "client": ("test", 1), "server": ("test", 80)}
++    await (await _app())(scope, receive, send)
++    await store.rows()
++    assert events[0] == "answer" and set(events[1:]) == {"row"}
++
++
++async def _everything():
++    """One request of each kind, and what the clients got."""
++    app = await _app()
++    app.state.replay_buffer = InMemoryReplayBufferStore(max_per_session=10)
++    got = [(await _post(app, path, body)).status_code for path, body in (
++        (CHAT, {"message": CRISIS_TEXT, "thread_id": OWN}), (CHAT, {"message": CRISIS_TEXT, "thread_id": THEIRS}),
++        (BATCH, [{"message": CRISIS_TEXT}, {"message": CRISIS_TEXT, "thread_id": THEIRS}]))]
++    got += [(await _read(app, thread_id)).status_code for thread_id in (OWN, THEIRS)]
++    got += kinds(await _talk(app, chat(CRISIS_TEXT), chat(CRISIS_TEXT), answers=4))
++    wire = Wire(app, SESSION, token="t&last_seq=0")
++    wire.say(chat(CRISIS_TEXT, thread_id=THEIRS))
++    got += kinds(await wire.hear(6))
++    await wire.ended()
++    return got, wire.code
++
++
++@pytest.mark.parametrize("trouble", ["hung", "fails"])
++def test_a_store_that_hangs_or_fails_changes_no_answer_and_no_time(store, virtual_time, trouble):
++    before, seconds = virtual_time(_everything)
++    rows = len(store.records)
++    setattr(store, trouble, True)
++    after, slower = virtual_time(_everything)
++    assert before == ([200, 404, 200, 200, 404, *["safety.alert", "chat.response"] * 2,
++                       "connected", *["safety.alert", "chat.response"] * 2, "safety.alert"], 4403)
++    assert after == before and abs(slower - seconds) < 0.05
++    # The store was asked for every row.
++    assert rows == 10 and len(store.records) == 2 * rows
++
++
++# --- the stop ---------------------------------------------------------------------------------------------------------
++
++
++def test_a_stop_waits_for_the_rows_that_are_still_written(store, virtual_time):
++    async def work():
++        await _post(await _app(), CHAT, {"message": CALM_TEXT})
++        await api.finish_audit_rows()
++        return len(store.records), len(api._audit_rows)
++    assert virtual_time(work)[0] == (1, 0)
++    store.hung = True
++    (_, left), seconds = virtual_time(work)
++    # The writer has given up by then, and has reported the row as lost.
++    assert left == 0 and 4 < seconds < 5
++
++
++def test_the_service_waits_for_its_rows_after_everything_that_can_add_one(monkeypatch):
++    source = "\n".join(line for line in open(main.__file__, encoding="utf-8") if "register_shutdown(" in line)
++    names = [line.split('"')[1] for line in source.splitlines() if '"' in line]
++    # Closers run in reverse order.
++    assert names.index("audit_rows") < names.index("memory_writes") < names.index("refused_screens")
++    assert main.finish_audit_rows is api.finish_audit_rows
++
++
++# --- every route ------------------------------------------------------------------------------------------------------
++
++_NO_ROW = {
++    ("POST", f"{BASE}/sessions"): "makes new ids for the caller; it keeps no text and reads nothing of a patient",
++    ("GET", f"{BASE}/agents"): "a fixed list",
++    **{("GET", path): "the runtime's own page: no patient data"
++       for path in ("/live", "/ready", "/health", "/metrics", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc")},
++}
++_AUDITED = {
++    ("POST", CHAT): lambda app: _post(app, CHAT, {"message": CALM_TEXT}),
++    ("POST", BATCH): lambda app: _post(app, BATCH, [{"message": CALM_TEXT}]),
++    ("GET", HISTORY_ROUTE): lambda app: _read(app, OWN),
++    ("WS", WS_ROUTE): lambda app: _talk(app, chat(CALM_TEXT), answers=1),
++}
++
++
++def test_every_route_is_audited_or_says_why_it_needs_no_row():
++    """A new route fails here until it is in one of the two lists; one in ``_AUDITED`` must also leave a row below."""
++    running = {(method, route.path) for route in main.app.routes
++               for method in (getattr(route, "methods", None) or {"WS"}) - {"HEAD"}}
++    assert running == set(_AUDITED) | set(_NO_ROW) and not set(_AUDITED) & set(_NO_ROW)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("route", _AUDITED, ids=lambda route: " ".join(route))
++async def test_every_audited_route_leaves_a_row_that_names_it(store, route):
++    await _AUDITED[route](await _app())
++    row = await store.row()
++    assert row.action == " ".join(route) and row.writer_service == "orchestrator-service"
+diff --git a/tests/realinfra/orchestrator-edge-contracts/test_ws11_f4_audit_rows_pg.py b/tests/realinfra/orchestrator-edge-contracts/test_ws11_f4_audit_rows_pg.py
+new file mode 100644
+index 0000000..2645642
+--- /dev/null
++++ b/tests/realinfra/orchestrator-edge-contracts/test_ws11_f4_audit_rows_pg.py
+@@ -0,0 +1,144 @@
++"""WS-11.F4 on real PostgreSQL: the rows of a history, of chat turns, of a batch and of a socket are in ``audit_events``,
++say who did what to whom, and leave the chain intact."""
++from __future__ import annotations
++
++import json
++import uuid
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++from urllib.parse import unquote, urlparse
++
++import asyncpg
++import httpx
++import pytest
++import pytest_asyncio
++from pydantic import SecretStr
++
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src.infrastructure.thread_registry import PostgresThreadRegistry
++from services.orchestrator_service.tests.ws_wire import (
++    BASE,
++    CRISIS_TEXT,
++    OTHER,
++    USER,
++    FakeBuilder,
++    Wire,
++    accepted,
++    chat,
++    make_app,
++    stub_screen,
++)
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++from solace_infrastructure.postgres import PostgresSettings
++from solace_security import audit_runtime as ar
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.asyncio(loop_scope="session")]
++
++TEXT = "zzsynthetic private words"
++SESSION = "5e550000-0000-4000-8000-000000000001"
++OWN, THEIRS = "11111111-0000-4000-8000-000000000001", "22222222-0000-4000-8000-000000000002"
++SOCKET = f"{USER}:{SESSION}"
++HISTORY = f"GET {BASE}/sessions/{{session_id}}/history"
++_ROWS = """
++    SELECT writer_service, event_type, action, outcome, actor_type, actor_id, subject_user_id::text AS subject,
++           resource_type, resource_id, details::text AS details
++    FROM audit_events ORDER BY chain_seq
++"""
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def db(pg_migrated, monkeypatch):
++    """A database of its own, and a pool with its name, in which the orchestrator writes as ``solace_app``."""
++    database = await pg_migrated.create_database(f"audit11f4_{uuid.uuid4().hex[:8]}")
++    dsn = urlparse(database.dsn_app)
++    await ConnectionPoolManager.register_pool(database.database, PostgresSettings(
++        host=dsn.hostname, port=dsn.port, database=dsn.path.lstrip("/"), user=unquote(dsn.username),
++        password=SecretStr(unquote(dsn.password)), ssl_mode="disable"))
++    monkeypatch.setenv("AUDIT_HMAC_KEY", "audit-key-A-" + "a" * 32)
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "")
++    ar.reset_audit_runtime()
++    await ar.configure_service_audit("orchestrator-service", database.app_pool)
++    try:
++        yield database
++    finally:
++        ar.reset_audit_runtime()
++        await ConnectionPoolManager.close_pool(database.database)
++
++
++class Builder(FakeBuilder):
++    async def get_thread_messages(self, thread_id, *, limit):
++        return [{"role": "user", "content": TEXT}]
++
++
++async def _rows(db):
++    conn = await asyncpg.connect(db.dsn_superuser, timeout=30)
++    try:
++        return await conn.fetch(_ROWS)
++    finally:
++        await conn.close()
++
++
++async def test_ws11_f4_the_stored_rows_name_the_actor_the_patient_and_the_access(db, monkeypatch) -> None:
++    monkeypatch.setattr(api, "screen_local", stub_screen)
++    manager = SimpleNamespace(validate_access_token_async=AsyncMock(return_value=accepted()))
++    monkeypatch.setattr("solace_security.middleware._get_jwt_manager", lambda: manager)
++    registry = PostgresThreadRegistry(pool_name=db.database)
++    await registry.bind_or_verify(thread_id=THEIRS, user_id=OTHER, session_id=SESSION, channel="rest")
++    app = make_app(Builder(), registry)
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=USER, token_type=TokenType.ACCESS)
++
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://edge", timeout=60) as client:
++        async def written(answer, status):
++            assert answer.status_code == status
++            await api.finish_audit_rows()
++        for thread_id, status in ((OWN, 200), (THEIRS, 404)):
++            await written(await client.post(f"{BASE}/chat", json={"message": TEXT, "thread_id": thread_id}), status)
++            await written(await client.get(f"{BASE}/sessions/{SESSION}/history", params={"thread_id": thread_id}), status)
++        await written(await client.post(f"{BASE}/batch", json=[{"message": TEXT, "thread_id": OWN}] * 10), 200)
++    wire = Wire(app, SESSION)
++    wire.say(chat(TEXT), chat(TEXT, thread_id=THEIRS))
++    await wire.ended()
++    assert wire.code == 4403
++    await api.finish_audit_rows()
++
++    rows = await _rows(db)
++    assert {(row["writer_service"], row["actor_type"], row["actor_id"]) for row in rows} == {
++        ("orchestrator-service", "user", USER)}
++    socket = f"WS {BASE}/ws/{{session_id}}"
++    stored = [(row["event_type"], row["action"], row["outcome"], row["subject"], row["resource_type"], row["resource_id"])
++              for row in rows]
++    assert stored[:4] == [
++        ("phi_write", f"POST {BASE}/chat", "success", USER, "chat_turn", OWN),
++        ("phi_read", HISTORY, "success", USER, "chat_history", OWN),
++        ("phi_write", f"POST {BASE}/chat", "denied", None, "chat_turn", THEIRS),
++        ("phi_read", HISTORY, "denied", None, "chat_history", THEIRS),
++    ]
++    assert stored[4:14] == [("phi_write", f"POST {BASE}/batch", "success", USER, "chat_turn", OWN)] * 10
++    # The two of the socket are written side by side.
++    assert sorted(stored[14:], key=lambda row: row[2]) == [
++        ("phi_write", socket, "denied", None, "chat_turn", THEIRS), ("phi_write", socket, "success", USER, "chat_turn", SOCKET)]
++    assert json.loads(rows[3]["details"])["reason_code"] == "THREAD_NOT_FOUND"
++    assert TEXT not in repr([dict(row) for row in rows])
++    result = await ar.verify_chain()
++    assert result.ok and result.checked == 16
++
++
++async def test_ws11_f4_a_crisis_reply_does_not_wait_for_a_chain_that_another_writer_holds(db, monkeypatch) -> None:
++    monkeypatch.setattr(api, "screen_local", stub_screen)
++    app = make_app(Builder(), PostgresThreadRegistry(pool_name=db.database))
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=USER, token_type=TokenType.ACCESS)
++    holder = await asyncpg.connect(db.dsn_superuser, timeout=30)
++    try:
++        async with holder.transaction():
++            await holder.execute("SELECT pg_advisory_xact_lock(hashtext('solace_audit_chain'))")
++            transport = httpx.ASGITransport(app=app)
++            async with httpx.AsyncClient(transport=transport, base_url="http://edge", timeout=60) as client:
++                answer = await client.post(f"{BASE}/chat", json={"message": CRISIS_TEXT, "thread_id": OWN})
++            assert answer.status_code == 200 and answer.json()["crisis"]["level"] == "HIGH"
++            assert api._audit_rows and await _rows(db) == []  # answered while the row still waits
++    finally:
++        await holder.close()
++    await api.finish_audit_rows()
++    assert [row["outcome"] for row in await _rows(db)] == ["success"] and (await ar.verify_chain()).ok

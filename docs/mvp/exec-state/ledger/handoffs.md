@@ -1455,3 +1455,13 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-13.16) Owner of docs/runbooks/crisis-escalation.md: say that acknowledge, resolve and list need a second factor (403 MFA_REQUIRED without it; the link always works), and that a clinician who acknowledges by id gets the patient's user_id in the answer. After the link they still get it by phone.
 - [ ] (from WS-13.16) Owner of docs/API-HANDOFF.md: the clinician and admin rows of the staff table can say 'with a second factor'.
 - [ ] (from WS-13.16) WS-07.9: notification GET /channels checks the role in its handler, so it carries __solace_mfa_roles__ but not __solace_roles__.
+- [ ] (from WS-04.12) WS-03.13: node-exporter has no CPU, memory or pid limit yet. The /textfile mount of the strict user-service is still open (handoffs 585).
+- [ ] (from WS-04.12) WS-03.11: the nightly job must write /textfile/solace_audit.prom under exactly that name and world-readable. AuditVerifyTextfileStale is silent until the first run, so check the file once after the timer is installed.
+- [ ] (from WS-04.12) WS-05.17 and WS-05.18: BackupStale fires 5 minutes after the metric is aged. In dev it and WalArchiveStale always fire.
+- [ ] (from WS-04.12) Owner of infrastructure/alertmanager/alertmanager.yml.tmpl: the comment on the labels in a mail lacks mountpoint and reason.
+- [ ] (from WS-04.12) To tick: 583 (as replaced by 588), 588, 915, 951, 1031, 1427. 1028 belongs to WS-08 and nothing here depends on it.
+- [ ] (from WS-16.15) WS-16.19: ranked() and without_residual() run before anything is withheld, and _calibrate_confidence now keeps every field. The rules of both tasks go into section 4.6; both reports have a list for the clinician, including the minimums of Bulimia Nervosa and Binge Eating Disorder.
+- [ ] (from WS-16.15) Tick: the timing test of test_mvp_129 (best of up to three rounds, same bound, also for its sister test).
+- [ ] (from WS-16.15) Tick: the _NOT_DENIABLE note of WS-16.17 (no new entry needed; tested).
+- [ ] (from WS-16.15) Tick: criteria_missing of LLM hypotheses from WS-16.10 (answered by the ranking).
+- [ ] (from WS-16.15) WS-16.19: a hypothesis that meets its minimum criteria now stays in the differential below 0.30 and can be the primary one; the withholding rule must expect it.

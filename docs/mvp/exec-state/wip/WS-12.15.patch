@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 81b4613..a8ef14e 100644
+index 81b4613..e7a5f2f 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -691,8 +691,10 @@ on the whole text (tested). The lexicon is read once and cached.
@@ -29,7 +29,7 @@ index 81b4613..a8ef14e 100644
  - *Watch.* The watch raise alone stops at ELEVATED and pages nobody (§11.4). Together with the trajectory raise, a LOW
    message during the watch can become HIGH and page again. Each such HIGH restarts the 1800 s.
  - *LLM.* The safety service asks an LLM of its own. It counts with the higher one of its level and its score, whatever
-@@ -1602,8 +1607,11 @@ Alert id: <alert id>
+@@ -1602,8 +1607,12 @@ Alert id: <alert id>
    - a person in the US whose profile names no country (en) gets the fallback, without 988 (question 24);
    - `/check`, `/resources` and the output filter of the safety service always give the en-US set, and no task changes
      that. The orchestrator does not show those lists to the user.
@@ -39,11 +39,12 @@ index 81b4613..a8ef14e 100644
 +  trajectory rule. Its crisis watch (§11.4) and the levels of the last turns are in the database and stay (WS-12.15), and so
 +  do the orchestrator's watch (above), the episodes and their re-pages (§11.5). A check never waits long for the
 +  database: when the row is not read within 0.1 s, that message is judged without it, and the next one asks again. A
-+  watch that could not be written before the process ended is lost.
++  watch that could not be written is tried again, about once a minute at the latest, and at a normal stop. One that could
++  not be written before the process ended is lost.
  - *Lost pages.* While the database is down, a page that is requested waits for another try in the memory of the
    orchestrator and of the safety service. Both use the same database, so one outage stops the pages of both. Until it is
    back, nobody is paged. A crash loses the pages that wait in that service. A normal stop, a restart or a redeploy loses
-@@ -1650,10 +1658,12 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -1650,10 +1659,12 @@ Each one names its decision. The words and levels of the lexicon itself are aske
  3. (D-05) Is `imminent_danger` the right category for an LLM crisis without a known category?
  4. (D-06) The orchestrator's watch lasts for 3 turns and 30 minutes, whichever ends later. D-06 can be read as
     whichever ends first. Is the longer reading right?
@@ -61,10 +62,10 @@ index 81b4613..a8ef14e 100644
     replaced. It is about two in three when the help is not on the list (11 of 16) or stands before the method term (7 of
 diff --git a/docs/mvp/exec-state/reports/WS-12.15-report.md b/docs/mvp/exec-state/reports/WS-12.15-report.md
 new file mode 100644
-index 0000000..2b00961
+index 0000000..229fa82
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.15-report.md
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,75 @@
 +# WS-12.15: durable risk history (MVP-175)
 +
 +Base tree `206555657c6c011b3aebdc92b4ff3043a090d0ed`. Head tree: see the snapshots log (`WS-12.15:head`).
@@ -98,7 +99,22 @@ index 0000000..2b00961
 +
 +## GREEN and regression
 +
-+@@RESULTS@@
++```
++services/safety_service/tests                     2172 passed, 1 skipped, 1 xfailed (both older)
++tests/contracts                                   137 passed
++tests/realinfra/safety-detection-lexicon          74 passed (SOLACE_REQUIRE_REALINFRA=1)
++tests/integration                                 435 passed
++tests/bootstrap -k safety                         11 passed
++tests/clinical, the 7 files that use the safety service or the record    3207 passed
++notification test_ws12_f2_clinical_record.py      53 passed
++tests/solace_security                             5509 passed, 1 failed (red before this task, see hand-offs)
++tests/solace_testing/test_mvp_039_w3_privacy_suite.py   226 passed
++tests/test_syntax_and_imports.py                  55 passed
++```
++
++Mutation run on a copy, 28 mutants against the new unit file: 26 killed, one of them only because the mutant did not parse
++(its line is the one with the RED above). Two survived. One changes nothing (the save loop checks the same condition again).
++The other only wrote a row that had not changed; it has a case now.
 +
 +## Proposed rulings
 +
@@ -120,7 +136,8 @@ index 0000000..2b00961
 +
 +## Not verified, and limits
 +
-+@@NOTVERIFIED@@
++- The rest of `tests/clinical` (lexicon only; nothing there imports the safety service). The full folder was stopped after 30
++  minutes without a result.
 +- The full stack and the e2e privacy suite.
 +- Two copies of the service: a copy reads the row only when it first sees the user, so it can miss a crisis that only the other copy saw, and the last writer sets the last levels. 11.4 says so.
 +- A save that fails is tried again at the next check of the user, not before.
@@ -346,7 +363,7 @@ index 0000000..319648d
 +    async def save(self, state: RiskState) -> None:
 +        """Store ``state``, merged as ``RiskState.merged_with`` does it."""
 diff --git a/services/safety_service/src/domain/service.py b/services/safety_service/src/domain/service.py
-index 2a933cf..f67197f 100644
+index 2a933cf..4eef0e2 100644
 --- a/services/safety_service/src/domain/service.py
 +++ b/services/safety_service/src/domain/service.py
 @@ -7,12 +7,14 @@ from __future__ import annotations
@@ -372,22 +389,26 @@ index 2a933cf..f67197f 100644
  
  logger = structlog.get_logger(__name__)
  
-@@ -84,6 +87,14 @@ _ESCALATE_TIMEOUT_SECONDS = 10.0
+@@ -84,6 +87,18 @@ _ESCALATE_TIMEOUT_SECONDS = 10.0
  _SHUTDOWN_TIMEOUT_SECONDS = 4.0
  _SHUTDOWN_ATTEMPT_SECONDS = 1.5
  
 +# The risk state of a user in the database (MVP-175). A check waits this long for the first read. A write goes on after the
-+# answer, and few run at once: on a silent database they must not take the connections of the crisis records.
++# answer. Few of each run at once, with their clean-up: on a silent database they must not take all the connections of the
++# pool (8), which the crisis records use too.
 +_RISK_LOAD_TIMEOUT_SECONDS = 0.1
++_RISK_LOADS_AT_ONCE = 2
 +_RISK_SAVE_TIMEOUT_SECONDS = 2.0
 +_RISK_SAVES_AT_ONCE = 4
++# The class of the SQLSTATE of a row that breaks a constraint, such as the one of a user without an account.
++_REFUSED_ROW = "23"
 +# The turns of a user whose level is kept, so that a repeated check stays the same turn.
 +_MAX_TURNS_OF_A_USER = 20
 +
  # The turns whose highest reading is kept, for a repeated check. The orchestrator repeats one within seconds.
  _MAX_REMEMBERED_TURNS = 10_000
  
-@@ -346,6 +357,66 @@ class _PendingRecord:
+@@ -346,6 +361,68 @@ class _PendingRecord:
      attempting: bool = False  # it is queued for an attempt, or one runs
  
  
@@ -398,7 +419,9 @@ index 2a933cf..f67197f 100644
 +        self.state = RiskState(user_id)
 +        self.is_loaded = is_loaded  # else the database may hold a crisis that is not in ``state``
 +        self.saved = self.state  # what the database holds, as far as this process knows
-+        self.is_erased = False  # a check or a save that still has it must not write it any more
++        self.is_erased = False  # a check or a save that still has it must not write anything of the user any more
++        self.failures = 0  # of the save, since the last one that worked
++        self.next_save_at = 0.0  # on the monotonic clock, after a failure
 +        self._stored_levels: tuple[CrisisLevel, ...] = ()  # of the turns before this process
 +        self._turns: dict[UUID, CrisisLevel] = {}  # the highest level of each turn of the user, in order
 +        self._crisis_turns: deque[UUID] = deque(maxlen=_MAX_TURNS_OF_A_USER)
@@ -422,12 +445,12 @@ index 2a933cf..f67197f 100644
 +            levels.append(level)
 +        return levels[-RECENT_LEVELS:]
 +
-+    def checked(self, turn_id: UUID, level: CrisisLevel, *, is_reply: bool) -> None:
++    def checked(self, turn_id: UUID, level: CrisisLevel, *, is_message: bool) -> None:
 +        """Take the final level of a check. A turn is one entry and one crisis, however often it is checked.
 +
-+        A reply of the assistant is no level of the user, but a crisis in it starts the crisis watch too.
++        Only a new message of the user is a level of the user, but a crisis in any text starts the crisis watch.
 +        """
-+        if not is_reply:
++        if is_message:
 +            self._turns[turn_id] = max(level, self._turns.get(turn_id, level), key=level_rank)
 +            if len(self._turns) > _MAX_TURNS_OF_A_USER:
 +                del self._turns[next(iter(self._turns))]
@@ -454,7 +477,7 @@ index 2a933cf..f67197f 100644
  def _most_severe_first(entry: _PendingRecord) -> int:
      return -level_rank(entry.decision.level)
  
-@@ -400,16 +471,24 @@ class SafetyService(ServiceBase):
+@@ -400,16 +477,26 @@ class SafetyService(ServiceBase):
      def __init__(self, settings: SafetyServiceSettings | None = None,
                   crisis_detector: CrisisDetector | None = None,
                   escalation_manager: EscalationManager | None = None,
@@ -477,23 +500,25 @@ index 2a933cf..f67197f 100644
 +        self._recent_turns: dict[UUID, deque[tuple[UUID, bytes, bool]]] = {}
 +        self._digest_key = secrets.token_bytes(32)
 +        self._risk_saves: dict[UUID, asyncio.Task[None]] = {}  # the running save of each user
++        self._unsaved_risks: dict[UUID, _UserRisk] = {}  # those whose save failed, for the next attempt
++        self._risk_load_slots = asyncio.Semaphore(_RISK_LOADS_AT_ONCE)
 +        self._risk_save_slots = asyncio.Semaphore(_RISK_SAVES_AT_ONCE)
 +        self._risk_load_timeout_seconds = _RISK_LOAD_TIMEOUT_SECONDS
 +        self._risk_save_timeout_seconds = _RISK_SAVE_TIMEOUT_SECONDS
          # The highest reading of a turn, by turn, user, and whether the text was the reply of the assistant.
          self._turn_readings: dict[tuple[UUID, UUID, bool], DetectionResult] = {}
          self._pending_records: dict[tuple[UUID, UUID], _PendingRecord] = {}  # by turn and user
-@@ -456,6 +535,9 @@ class SafetyService(ServiceBase):
+@@ -456,6 +543,9 @@ class SafetyService(ServiceBase):
          that only briefly and never depends on it: what fails is retried in the background. ``turn_id`` makes a
          repeated check of the same turn one decision, whose level never goes down, in the record and in the answer;
          without it every call is a turn of its own.
 +
 +        The risk state of the user is read before and written after, under the same rule: the answer waits for it only
-+        briefly, and a failure is a WARNING.
++        briefly, and a failure is a WARNING. Nothing is kept about a user who is erased while the check runs.
          """
          start_time = time.perf_counter()
          turn = turn_id or uuid4()
-@@ -464,14 +546,13 @@ class SafetyService(ServiceBase):
+@@ -464,23 +554,23 @@ class SafetyService(ServiceBase):
              self._stats["pre_checks"] += 1
          elif check_type == "post_check":
              self._stats["post_checks"] += 1
@@ -507,30 +532,36 @@ index 2a933cf..f67197f 100644
 -            conversation_history=conversation_history,
 -            user_risk_history=user_risk_history,
 +            user_risk_history=risk.state.as_history(),
-+            recent_words=self._recent_words(user_id, content, turn),
++            recent_words=self._recent_words(user_id, content, turn, keep=not risk.is_erased),
 +            recent_levels=risk.levels_before(turn),
          )
-         if turn_id is not None:
+-        if turn_id is not None:
++        if turn_id is not None and not risk.is_erased:
              detection_result = self._highest_reading((turn_id, user_id, check_type == "post_check"), detection_result)
-@@ -480,7 +561,8 @@ class SafetyService(ServiceBase):
+         is_safe = detection_result.crisis_level in (CrisisLevel.NONE, CrisisLevel.LOW)
+         requires_escalation = detection_result.crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
          requires_human_review = detection_result.crisis_level == CrisisLevel.CRITICAL
          if detection_result.crisis_level != CrisisLevel.NONE:
              self._stats["crises_detected"] += 1
 -            self._update_user_risk_history(user_id, detection_result)
 +        if not risk.is_erased:  # during the detection; nothing would delete the row again
-+            self._risk_of(user_id).checked(turn, detection_result.crisis_level, is_reply=check_type == "post_check")
++            self._risk_of(user_id).checked(turn, detection_result.crisis_level, is_message=check_type == "pre_check")
          protective_factors = self._identify_protective_factors(
              # The text of a post_check is the reply of the assistant, so it is no evidence about the user.
              "" if check_type == "post_check" else content, context or {})
-@@ -502,6 +584,7 @@ class SafetyService(ServiceBase):
+@@ -500,8 +590,10 @@ class SafetyService(ServiceBase):
+             categories=detection_result.categories,
+             turn_id=turn,
          )
-         self._cache_assessment(user_id, result)
+-        self._cache_assessment(user_id, result)
++        if not risk.is_erased:
++            self._cache_assessment(user_id, result)
  
 +        risk_save, save_started = self._start_risk_save(user_id), monotonic()
          if requires_escalation:
              await self._record_or_retry(_CrisisDecision(
                  user_id=user_id,
-@@ -527,6 +610,8 @@ class SafetyService(ServiceBase):
+@@ -527,6 +619,8 @@ class SafetyService(ServiceBase):
                  categories=result.categories,
                  detection_time_ms=detection_time_ms,
              ))
@@ -539,7 +570,26 @@ index 2a933cf..f67197f 100644
  
          logger.info("safety_check_completed", user_id=str(user_id), check_type=check_type,
              crisis_level=detection_result.crisis_level.value, is_safe=is_safe, time_ms=detection_time_ms)
-@@ -720,26 +805,96 @@ class SafetyService(ServiceBase):
+@@ -682,6 +776,7 @@ class SafetyService(ServiceBase):
+         """Start another attempt for every decision that is due and has none, without waiting for any.
+ 
+         Few run at the same time. When one ends, the most severe decision that waits is next, whenever it came.
++        It also starts the saves of the risk states that failed and are due, but does not return them.
+         """
+         if self._record_retry_closed:
+             return []
+@@ -690,7 +785,9 @@ class SafetyService(ServiceBase):
+         for entry in due:
+             entry.attempting = True
+             heappush(self._record_queue, (_most_severe_first(entry), next(self._record_queue_order), entry))
+-        return [self._keep(asyncio.create_task(self._attempt_next())) for _ in due]
++        attempts = [self._keep(asyncio.create_task(self._attempt_next())) for _ in due]
++        self._start_unsaved_risks(due_at=now)
++        return attempts
+ 
+     async def _attempt_next(self) -> bool:
+         """Wait for a slot, and then try the decision that is the first of the queue by now."""
+@@ -720,26 +817,130 @@ class SafetyService(ServiceBase):
              del self._pending_records[key]
          return recorded
  
@@ -554,7 +604,11 @@ index 2a933cf..f67197f 100644
 +        one asks again: a read that failed is not an empty history."""
 +        risk, repository = self._risk_of(user_id), self._risk_state_repository
 +        if repository is not None and not risk.is_loaded:
-+            stored, error = await self._run_within(lambda: repository.load(user_id), self._risk_load_timeout_seconds)
++            async def load() -> RiskState | None:
++                async with self._risk_load_slots:  # also for the clean-up of a load that is given up
++                    return await repository.load(user_id)
++
++            stored, error = await self._run_within(load, self._risk_load_timeout_seconds)
 +            if error is None:
 +                risk.loaded(stored)
 +            else:
@@ -572,6 +626,33 @@ index 2a933cf..f67197f 100644
 +            self._risk_saves[user_id] = running
 +            running.add_done_callback(lambda done: self._risk_save_ended(user_id, done))
 +        return running
++
++    def _start_unsaved_risks(self, due_at: float | None = None) -> None:
++        """Start the saves that failed: all, or those that are due at ``due_at`` as far as there are slots, so that the
++        save of a new crisis does not wait behind them. The users with a crisis come first."""
++        due = [(user_id, risk) for user_id, risk in self._unsaved_risks.items()
++               if due_at is None or risk.next_save_at <= due_at]
++        for user_id, _ in sorted(due, key=lambda entry: entry[1].state.last_crisis_at is None):
++            if due_at is not None and len(self._risk_saves) >= _RISK_SAVES_AT_ONCE:
++                return
++            if self._start_risk_save(user_id) is None:  # there is nothing to write any more
++                del self._unsaved_risks[user_id]
++
++    def _risk_save_failed(self, risk: _UserRisk, error: Exception) -> None:
++        """Plan the next attempt: the user may be quiet until this process ends, and the crisis watch would be lost.
++
++        Not when the database refused the row itself. Then only the next check of the user tries again.
++        """
++        user_id = risk.state.user_id
++        if risk.is_erased:
++            return
++        if str(getattr(error, "sqlstate", None)).startswith(_REFUSED_ROW):
++            self._unsaved_risks.pop(user_id, None)
++            return
++        risk.failures += 1
++        risk.next_save_at = monotonic() + compute_backoff_seconds(
++            risk.failures, self._record_retry_backoff_base, _RECORD_RETRY_BACKOFF_MAX_SECONDS)
++        self._unsaved_risks[user_id] = risk
 +
 +    def _risk_save_ended(self, user_id: UUID, save: asyncio.Task[None]) -> None:
 +        if self._risk_saves.get(user_id) is save:
@@ -594,9 +675,11 @@ index 2a933cf..f67197f 100644
 +                            risk.loaded(await repository.load(state.user_id))
 +                            operation, state = "save", risk.state
 +                        await repository.save(state)
-+                    risk.saved = state
++                    risk.saved, risk.failures = state, 0
++                    self._unsaved_risks.pop(state.user_id, None)
 +                except Exception as e:
 +                    self._risk_state_unavailable(operation, state.user_id, e)
++                    self._risk_save_failed(risk, e)
 +                    if risk.state == state:  # else a later check changed it, and relies on this task to write that
 +                        return
 +
@@ -621,12 +704,13 @@ index 2a933cf..f67197f 100644
 -            RuntimeError: there was such a record. The next attempt does not find it again.
 +            RuntimeError: there was such a record or state. The next attempt does not find it again.
          """
-+        has_late_state = self._risk_state_repository is not None and user_id in self._user_risk_history
++        had_state = user_id in self._user_risk_history
          await self.purge_user_count(user_id)
          if late := await self._escalation_manager.pseudonymize_user(user_id):
              logger.warning("safety_erasure_found_late_records", records=late)
              raise RuntimeError("a crisis record of the user was stored during the erasure")
-+        if has_late_state:
++        # Every check has a state from its start on, so this also finds one that began while the two calls waited.
++        if self._risk_state_repository is not None and (had_state or user_id in self._user_risk_history):
 +            logger.warning("safety_erasure_found_late_risk_state")
 +            raise RuntimeError("the risk state of the user can have been stored during the erasure")
  
@@ -639,7 +723,7 @@ index 2a933cf..f67197f 100644
          A crisis record of the user that is not stored yet is tried once more now, whatever its backoff says, and is
          never dropped. Returns the number of dropped entries. Safe to repeat.
  
-@@ -749,12 +904,18 @@ class SafetyService(ServiceBase):
+@@ -749,12 +950,19 @@ class SafetyService(ServiceBase):
          """
          uid = UUID(str(user_id))
          # First, because the records wait for the database, and the erasure cuts off a store that hangs.
@@ -648,6 +732,7 @@ index 2a933cf..f67197f 100644
          dropped = sum(state.pop(uid, None) is not None for state in (
 -            self._conversation_history, self._recent_turns, self._user_risk_history, self._assessment_cache))
 +            self._recent_turns, self._user_risk_history, self._assessment_cache))
++        self._unsaved_risks.pop(uid, None)
          for key in [key for key in self._turn_readings if key[1] == uid]:
              del self._turn_readings[key]
              dropped += 1
@@ -660,7 +745,17 @@ index 2a933cf..f67197f 100644
          for entry in self._open_records_of(uid):
              if not entry.attempting:
                  entry.attempting = True
-@@ -993,7 +1154,7 @@ class SafetyService(ServiceBase):
+@@ -785,6 +993,9 @@ class SafetyService(ServiceBase):
+                 await self._wait_until(round_ends, fresh)
+                 if self._pending_records:
+                     await asyncio.sleep(max(0.0, round_ends - monotonic()))
++            # Then the risk states: a save that runs, and once more those that failed.
++            await self._wait_until(deadline, self._risk_saves.values())
++            self._start_unsaved_risks()
+             # Also the publishes in the background, and the clean-up of attempts that were given up: the event plane and
+             # the pool stop after this service.
+             await self._wait_until(deadline, self._background)
+@@ -993,7 +1204,7 @@ class SafetyService(ServiceBase):
              "initialized": self._initialized,
              "statistics": self._stats,
              "escalation_statistics": escalation_stats,
@@ -669,7 +764,7 @@ index 2a933cf..f67197f 100644
              "cached_assessments": len(self._assessment_cache),
              "settings": {
                  "pre_check_enabled": self._settings.enable_pre_check,
-@@ -1007,27 +1168,14 @@ class SafetyService(ServiceBase):
+@@ -1007,27 +1218,16 @@ class SafetyService(ServiceBase):
          """Get service statistics counters."""
          return self._stats
  
@@ -694,9 +789,11 @@ index 2a933cf..f67197f 100644
 -            self._user_risk_history[user_id]["recent_escalation"] = True
 -            self._user_risk_history[user_id]["last_crisis_level"] = detection.crisis_level.value
 -            self._user_risk_history[user_id]["last_crisis_time"] = datetime.now(UTC).isoformat()
-+    def _recent_words(self, user_id: UUID, content: str, turn_id: UUID) -> list[bool]:
++    def _recent_words(self, user_id: UUID, content: str, turn_id: UUID, *, keep: bool = True) -> list[bool]:
 +        """Note the message, and return of the last ones, this one included, whether each holds a word of the trajectory.
-+        A repeated check of a turn adds nothing: it is the same message."""
++        A repeated check of a turn adds nothing: it is the same message. Without ``keep`` only this one counts."""
++        if not keep:
++            return [self._crisis_detector.holds_listed_word(content)]
 +        digest = blake2b(content.encode("utf-8", "surrogatepass"), key=self._digest_key, digest_size=16).digest()
 +        messages = self._recent_turns.setdefault(user_id, deque(maxlen=self._settings.max_history_messages))
 +        if not any(message[:2] == (turn_id, digest) for message in messages):
@@ -727,10 +824,20 @@ index 08218a4..86e6c39 100644
      "DatabaseConfig",
      "ContraindicationRuleRecord",
 diff --git a/services/safety_service/src/infrastructure/gdpr.py b/services/safety_service/src/infrastructure/gdpr.py
-index 3546ec7..6dfca85 100644
+index 3546ec7..36ec9b9 100644
 --- a/services/safety_service/src/infrastructure/gdpr.py
 +++ b/services/safety_service/src/infrastructure/gdpr.py
-@@ -22,6 +22,7 @@ from ..domain.escalation import EscalationRepository
+@@ -13,15 +13,16 @@ from contextlib import AbstractAsyncContextManager
+ from typing import Any
+ from uuid import UUID
+ 
+-from solace_common.request_context import acting_as_user
+ from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+ from solace_infrastructure.gdpr import UserDataErasure
+ from solace_infrastructure.gdpr.erasure import StoreDeleter
+ 
+ from ..domain.escalation import EscalationRepository
++from .risk_state_repository import run_as_user
  
  # The names in the erasure report and the audit trail: the table, where the store is one.
  STORE_IN_MEMORY_STATE = "safety_in_memory_state"
@@ -749,7 +856,19 @@ index 3546ec7..6dfca85 100644
      async def delete_assessments(self, user_id: UUID | str) -> int:
          return await self._delete(STORE_SAFETY_ASSESSMENTS, user_id)
  
-@@ -71,11 +76,13 @@ def build_user_data_erasure(
+@@ -56,9 +61,8 @@ class SafetyClinicalTablesEraser:
+     async def _delete(self, table: str, user_id: UUID | str) -> int:
+         """``table`` is one of the constants above, never input."""
+         uid = UUID(str(user_id))
+-        with acting_as_user(uid):
+-            async with self._acquire() as conn:
+-                result = await conn.execute(f"DELETE FROM {table} WHERE user_id = $1", uid)  # noqa: S608
++        result = await run_as_user(self._acquire, uid, lambda conn: conn.execute(
++            f"DELETE FROM {table} WHERE user_id = $1", uid))  # noqa: S608
+         return int(result.split()[-1])
+ 
+ 
+@@ -71,11 +75,13 @@ def build_user_data_erasure(
      """The erasure of everything that safety holds about a user, one store per part.
  
      ``purge_in_memory`` comes first and the escalations come last: it stores the crisis records that are still open, and
@@ -767,10 +886,10 @@ index 3546ec7..6dfca85 100644
      erasure.register(STORE_SAFETY_EVENTS, clinical_tables.delete_events)
 diff --git a/services/safety_service/src/infrastructure/risk_state_repository.py b/services/safety_service/src/infrastructure/risk_state_repository.py
 new file mode 100644
-index 0000000..78ea9fe
+index 0000000..732a1ba
 --- /dev/null
 +++ b/services/safety_service/src/infrastructure/risk_state_repository.py
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,114 @@
 +"""The risk state of a user in ``safety_user_risk_state`` (slot 014, WS-12.15, MVP-175).
 +
 +Levels, one time and a count, so nothing is encrypted. The module is apart from ``repository``, whose classes write PHI in
@@ -778,7 +897,9 @@ index 0000000..78ea9fe
 +"""
 +from __future__ import annotations
 +
-+from collections.abc import Callable
++import asyncio
++import contextlib
++from collections.abc import Awaitable, Callable
 +from contextlib import AbstractAsyncContextManager
 +from typing import Any
 +from uuid import UUID
@@ -787,6 +908,10 @@ index 0000000..78ea9fe
 +from solace_infrastructure.database.connection_manager import ConnectionPoolManager
 +
 +from ..domain.risk_state import RiskState
++
++# A statement that was given up is over within this time, or its connection is closed. The crisis records use the same
++# pool, and on a silent connection asyncpg waits without a limit for the answer to the cancellation.
++_CLEAN_UP_TIMEOUT_SECONDS = 1.0
 +
 +_LOAD = """
 +    SELECT user_id, last_crisis_level, last_crisis_at, crisis_events, recent_levels
@@ -809,6 +934,51 @@ index 0000000..78ea9fe
 +"""  # noqa: S608 - only the constant above is put in
 +
 +
++async def run_as_user(acquire: Callable[[], AbstractAsyncContextManager[Any]], user_id: UUID,
++                      statement: Callable[[Any], Awaitable[Any]]) -> Any:
++    """The result of ``statement`` on a connection that acts as ``user_id``.
++
++    When the caller is cancelled, this ends after the clean-up: the statement is over and the connection is back in the
++    pool, or it was silent and is closed. The statement can have been committed all the same.
++    """
++    held: Any = None
++
++    async def run() -> Any:
++        nonlocal held
++        with acting_as_user(user_id):
++            async with acquire() as held:
++                return await statement(held)
++
++    def retrieve_error(done: asyncio.Task[Any]) -> None:
++        if not done.cancelled():  # else asyncio logs the text of the error, which can quote the row
++            done.exception()
++
++    task = asyncio.create_task(run())
++    task.add_done_callback(retrieve_error)
++    try:
++        await asyncio.wait({task})
++    finally:
++        if not task.done():
++            await _give_up(task, lambda: held)
++    return task.result()
++
++
++async def _give_up(task: asyncio.Task[Any], connection: Callable[[], Any]) -> None:
++    """Cancel ``task`` and wait for its clean-up. After the limit its connection is closed, which ends the clean-up."""
++    task.cancel()
++    try:
++        await asyncio.wait({task}, timeout=_CLEAN_UP_TIMEOUT_SECONDS)
++    finally:
++        if not task.done():
++            if (conn := connection()) is not None:
++                with contextlib.suppress(Exception):  # it is back in the pool already
++                    conn.terminate()
++            # A connection that hung before it was handed over is not known here. The pool manager closes it when the
++            # reset of its user is cancelled.
++            task.cancel()
++            await asyncio.wait({task}, timeout=_CLEAN_UP_TIMEOUT_SECONDS)
++
++
 +class PostgresRiskStateRepository:
 +    """One row per user, under FORCE RLS: each call acts as the user, or it would find nothing and raise nothing.
 +
@@ -819,9 +989,7 @@ index 0000000..78ea9fe
 +        self._acquire = acquire
 +
 +    async def load(self, user_id: UUID) -> RiskState | None:
-+        with acting_as_user(user_id):
-+            async with self._acquire() as conn:
-+                row = await conn.fetchrow(_LOAD, user_id)
++        row = await run_as_user(self._acquire, user_id, lambda conn: conn.fetchrow(_LOAD, user_id))
 +        if row is None:
 +            return None
 +        return RiskState(
@@ -833,10 +1001,9 @@ index 0000000..78ea9fe
 +        )
 +
 +    async def save(self, state: RiskState) -> None:
-+        with acting_as_user(state.user_id):
-+            async with self._acquire() as conn:
-+                await conn.execute(_SAVE, state.user_id, state.last_crisis_level, state.last_crisis_at,
-+                                   state.crisis_events, list(state.recent_levels))
++        await run_as_user(self._acquire, state.user_id, lambda conn: conn.execute(
++            _SAVE, state.user_id, state.last_crisis_level, state.last_crisis_at, state.crisis_events,
++            list(state.recent_levels)))
 diff --git a/services/safety_service/src/main.py b/services/safety_service/src/main.py
 index 48d9406..b10c0e9 100644
 --- a/services/safety_service/src/main.py
@@ -1076,10 +1243,10 @@ index cbc1e40..636da60 100644
  def test_mvp_089_the_caches_are_purged_by_the_service(adopted_dev_app, monkeypatch):  # noqa: F811 - the fixture
 diff --git a/services/safety_service/tests/test_mvp_175_durable_risk_state.py b/services/safety_service/tests/test_mvp_175_durable_risk_state.py
 new file mode 100644
-index 0000000..842694f
+index 0000000..eeff4e6
 --- /dev/null
 +++ b/services/safety_service/tests/test_mvp_175_durable_risk_state.py
-@@ -0,0 +1,579 @@
+@@ -0,0 +1,929 @@
 +"""MVP-175 (WS-12.15): the crisis watch and the last levels of a user outlive a restart, and no message text is kept.
 +
 +The database is a fake here; tests/realinfra/safety-detection-lexicon/test_mvp_175_risk_state_restart.py has the real one.
@@ -1113,6 +1280,8 @@ index 0000000..842694f
 +from services.safety_service.src.domain.risk_state import RiskState
 +from services.safety_service.src.domain.service import SafetyService, SafetyServiceSettings
 +from services.safety_service.src.infrastructure import PostgresRiskStateRepository
++from services.safety_service.src.infrastructure import risk_state_repository as repository_module
++from services.safety_service.src.infrastructure.gdpr import SafetyClinicalTablesEraser
 +from services.safety_service.tests.test_mvp_085_087_177_179_181_escalation_records import (
 +    CRISIS,
 +    CRISIS_EVENTS,
@@ -1334,14 +1503,23 @@ index 0000000..842694f
 +    assert _asked_levels(service) == [[], ["LOW"], [], [], []]
 +
 +
-+async def test_mvp_175_a_reply_of_the_assistant_is_no_level_of_the_user():
-+    """A crisis in it starts the watch, as before."""
++@pytest.mark.parametrize("same_turn", [True, False], ids=["same-turn", "own-turn"])
++@pytest.mark.parametrize("check_type", ["post_check", "full_assessment"])
++async def test_mvp_175_only_a_pre_check_is_a_level_of_the_user(check_type, same_turn):
++    """A reply is not from the user, and a full assessment reads a text again. A crisis in one starts the watch, as before."""
 +    repo, turn = _Repo(), uuid4()
 +    service = _service(repo, L.LOW, L.HIGH)
 +    await _check(service, turn=turn)
-+    await _check(service, check_type="post_check", turn=turn)
++    await _check(service, check_type=check_type, turn=turn if same_turn else uuid4())
 +    state = repo.rows[U]
 +    assert (state.recent_levels, state.last_crisis_level, state.crisis_events) == (("LOW",), "HIGH", 1)
++
++
++async def test_mvp_175_full_assessments_do_not_raise_a_later_message():
++    service = _service(_Repo())
++    for _ in range(3):
++        assert await _check(service, LOW_TEXT, check_type="full_assessment") == L.LOW
++    assert await _check(service, ELEVATED_TEXT) == L.ELEVATED
 +
 +
 +async def test_mvp_175_an_unchanged_state_is_not_written_again():
@@ -1351,6 +1529,9 @@ index 0000000..842694f
 +        await _check(service, turn=turn)
 +    await _check(service, check_type="post_check", turn=turn)
 +    assert (repo.loads, repo.saves) == (1, 1)
++    calm = _Repo(RiskState(U, recent_levels=("NONE",) * 5))
++    await _check(_service(calm, L.NONE))
++    assert (calm.loads, calm.saves) == (1, 0)
 +
 +
 +async def test_mvp_175_two_checks_at_once_both_count():
@@ -1411,6 +1592,18 @@ index 0000000..842694f
 +        task.cancel()
 +
 +
++async def test_mvp_175_the_answer_waits_briefly_for_the_save():
++    """A crash right after the answer must not lose the watch. The limit is that of the crisis record."""
++    class _Slow(_Repo):
++        async def save(self, state):
++            await asyncio.sleep(0.05)
++            await super().save(state)
++
++    repo = _Slow()
++    assert await _check(_service(repo, L.CRITICAL)) == L.CRITICAL
++    assert repo.rows[U].last_crisis_level == "CRITICAL"  # without another wait
++
++
 +async def test_mvp_175_a_failed_save_loses_neither_the_record_nor_the_watch():
 +    repo, publisher = _Repo(), _Publisher()
 +    repo.save_error = ConnectionError("synthetic detail")
@@ -1426,6 +1619,153 @@ index 0000000..842694f
 +    repo.save_error = None  # the next check writes what is still open
 +    await _check(service)
 +    assert repo.rows[U].last_crisis_level == "CRITICAL" and repo.rows[U].recent_levels == ("CRITICAL", "ELEVATED", "NONE")
++
++
++async def _until(condition, seconds=5):
++    async with asyncio.timeout(seconds):
++        while not condition():
++            await asyncio.sleep(0.01)
++
++
++@pytest.mark.parametrize("operation", ["save", "load"])
++async def test_mvp_175_a_failed_save_is_tried_again_without_another_message(operation):
++    """The user can be quiet until the next deployment. The loop of the crisis records asks for it, every second."""
++    repo, error = _Repo(), ConnectionError("synthetic detail")
++    service = _service(repo, L.CRITICAL)
++    repo.save_error, repo.load_error = error, error if operation == "load" else None
++    service._record_retry_backoff_base = 0.0
++    await _check(service)
++    for _ in range(3):  # it goes on for as long as it fails
++        service.start_due_records()
++        await _settle(service)
++    assert repo.rows == {} and (repo.saves if operation == "save" else repo.loads) >= 4
++    repo.save_error = repo.load_error = None
++    service.start_due_records()
++    await _settle(service)
++    assert repo.rows[U].last_crisis_level == "CRITICAL"
++    saves = repo.saves
++    service.start_due_records()
++    await _settle(service)
++    assert repo.saves == saves and service._unsaved_risks == {}
++    assert await _check(_service(repo), LOW_TEXT) == L.ELEVATED
++
++
++async def test_mvp_175_the_retry_of_a_save_waits_longer_after_each_failure():
++    repo = _Repo()
++    repo.save_error = ConnectionError("synthetic detail")
++    service = _service(repo, L.CRITICAL)
++    service._record_retry_backoff_base = 0.2
++    await _check(service)
++    service.start_due_records()
++    await _settle(service)
++    assert repo.saves == 1  # not due yet
++    began = time.monotonic()
++    while time.monotonic() < began + 1:
++        await asyncio.sleep(0.01)
++        service.start_due_records()
++    assert 2 <= repo.saves <= 4  # due 0.2 s, 0.6 s, 1.4 s and 3 s after the first
++
++
++async def test_mvp_175_a_row_that_the_database_refuses_is_not_tried_again_by_itself():
++    """A user without an account: the same statement would fail in the same way every minute. The next check tries it."""
++    class _RefusedError(Exception):
++        sqlstate = "23503"
++
++    repo = _Repo()
++    repo.save_error = _RefusedError()
++    service = _service(repo, L.CRITICAL)
++    service._record_retry_backoff_base = 0.0
++    await _check(service)
++    service.start_due_records()
++    await _settle(service)
++    assert repo.saves == 1 and service._unsaved_risks == {}
++    repo.save_error = None
++    await _check(service)
++    assert repo.rows[U].last_crisis_level == "CRITICAL"
++
++
++async def test_mvp_175_the_retries_leave_the_queue_to_a_new_crisis():
++    """After a long outage many states are open. The save of a new check must not wait behind all of them."""
++    repo = _GatedRepo()
++    repo.gate.set()
++    repo.save_error = ConnectionError("synthetic detail")
++    levels = [L.NONE] * 9 + [L.HIGH]
++    service, users = _service(repo, *levels), [uuid4() for _ in levels]
++    service._record_retry_backoff_base = 0.0
++    for user in users:
++        await _check(service, user=user)
++    repo.save_error = None
++    repo.gate.clear()
++    for _ in range(3):
++        service.start_due_records()
++    assert len(service._risk_saves) == 4 and users[-1] in service._risk_saves
++    repo.gate.set()
++    for _ in users:
++        await _settle(service)
++        service.start_due_records()
++    assert set(repo.rows) == set(users) and service._unsaved_risks == {}
++
++
++async def test_mvp_175_a_state_that_is_stored_already_needs_no_retry():
++    """The load of a later check can show that the database has it."""
++    repo = _Repo(RiskState(U, recent_levels=("NONE",) * 5))
++    repo.load_error = ConnectionError("synthetic detail")
++    service = _service(repo, L.NONE)
++    service._record_retry_backoff_base = 0.0
++    await _check(service)
++    assert set(service._unsaved_risks) == {U}
++    repo.load_error = None
++    await service._loaded_risk(U)
++    service.start_due_records()
++    assert service._unsaved_risks == {} and service._risk_saves == {}
++
++
++async def test_mvp_175_the_shutdown_writes_what_a_failed_save_left_open():
++    """Whatever the backoff says, the crises first, and after the crisis records."""
++    order, users = [], [uuid4() for _ in range(9)]
++
++    class _Ordered(_Repo):
++        async def save(self, state):
++            await super().save(state)
++            order.append(state.user_id)
++
++    class _Escalations(InMemoryEscalationRepository):
++        broken = True
++
++        @asynccontextmanager
++        async def transaction(self):
++            if self.broken:
++                raise ConnectionError("synthetic")
++            async with super().transaction() as conn:
++                yield conn
++            order.append("record")
++
++    repo, escalations = _Ordered(), _Escalations()
++    repo.save_error = ConnectionError("synthetic detail")
++    service = _service(repo, *[L.NONE] * 8, L.CRITICAL, escalations=escalations)
++    for user in users:
++        await _check(service, user=user)
++    assert repo.rows == {} and service.pending_record_retries() == 1
++    repo.save_error, escalations.broken = None, False
++    await service.shutdown()
++    assert set(repo.rows) == set(users) and order[:2] == ["record", users[-1]]
++
++
++async def test_mvp_175_the_shutdown_tries_a_save_again_that_fails_meanwhile():
++    """A save hangs on a silent connection while new connections work."""
++    class _HangsOnce(_Repo):
++        async def save(self, state):
++            if self.saves == 0:
++                self.saves += 1
++                await asyncio.sleep(60)
++            await super().save(state)
++
++    repo = _HangsOnce()
++    service = _service(repo, L.HIGH)
++    service._record_timeout_seconds, service._risk_save_timeout_seconds = 0.01, 0.3
++    await _check(service)
++    await service.shutdown()
++    assert repo.rows[U].last_crisis_level == "HIGH"
 +
 +
 +async def test_mvp_175_a_state_that_could_not_be_read_is_not_empty():
@@ -1525,6 +1865,34 @@ index 0000000..842694f
 +    assert service._risk_saves == {}
 +
 +
++async def test_mvp_175_the_loads_leave_connections_for_the_crisis_records():
++    """A load that is given up still has its connection until its clean-up is over, and counts until then."""
++    running = most = 0
++    gate = asyncio.Event()
++
++    class _CleansUpSlowly(_Repo):
++        async def load(self, user_id):
++            nonlocal running, most
++            running += 1
++            most = max(most, running)
++            try:
++                await asyncio.sleep(60)
++            finally:
++                await gate.wait()
++                running -= 1
++
++    service = _service(_CleansUpSlowly(), L.NONE)
++    service._risk_load_timeout_seconds = service._record_timeout_seconds = 0.01
++    service._risk_save_slots = asyncio.Semaphore(0)  # a save loads too, in its own slot
++    for _ in range(12):
++        await _check(service, user=uuid4())
++    assert 1 <= most <= 2
++    gate.set()
++    await _until(lambda: running == 0)
++    for task in service._background:
++        task.cancel()
++
++
 +async def test_mvp_175_the_shutdown_waits_for_the_save():
 +    repo = _GatedRepo()
 +    service = _service(repo, L.HIGH)
@@ -1544,9 +1912,10 @@ index 0000000..842694f
 +    repo = _GatedRepo(commits_when_cancelled=commits)
 +    service = _service(repo, L.ELEVATED)
 +    service._record_timeout_seconds = 0.01
++    service._risk_save_timeout_seconds = 60.0  # so only the purge can end it
 +    await _check(service)
 +    await asyncio.wait_for(repo.started.wait(), 5)
-+    assert await service.purge_user_count(str(U)) > 0
++    assert await asyncio.wait_for(service.purge_user_count(str(U)), 10) > 0
 +    assert (U in repo.rows) == commits and service._risk_saves == {}
 +    repo.rows.pop(U, None)  # the store of the table
 +    repo.gate.set()
@@ -1560,7 +1929,7 @@ index 0000000..842694f
 +    service._record_timeout_seconds = 0.0
 +    service._risk_save_slots = asyncio.Semaphore(0)
 +    await _check(service)
-+    await service.purge_user_count(U)
++    await asyncio.wait_for(service.purge_user_count(U), 10)
 +    assert service._risk_saves == {} and service._user_risk_history == {}
 +
 +
@@ -1577,26 +1946,81 @@ index 0000000..842694f
 +    assert service._user_risk_history == {} and await service.purge_user(U) is None
 +
 +
-+async def test_mvp_175_a_check_that_outlasts_the_erasure_does_not_bring_the_row_back():
-+    """The model may take 1.5 s, and the whole erasure less. Nothing would look for the row afterwards."""
-+    repo, asked, answers = _Repo(), asyncio.Event(), asyncio.Event()
-+    service = _service(repo, L.ELEVATED)
-+    detect = service._crisis_detector.detect
++@pytest.mark.parametrize("step", ["purge_user_count", "pseudonymize_user"])
++async def test_mvp_175_a_check_during_the_last_step_makes_the_erasure_try_again(step):
++    """It starts while ``purge_user`` waits for the database, so its row comes after every DELETE."""
++    repo, escalations = _Repo(), InMemoryEscalationRepository()
++    service = _service(repo, L.LOW, escalations=escalations)
++    owner = service if step == "purge_user_count" else service._escalation_manager
++    original, checks = getattr(owner, step), 1
 +
-+    async def slow(content, **kwargs):
++    async def with_a_check(user_id):
++        nonlocal checks
++        result = await original(user_id)
++        if checks:
++            checks -= 1
++            await _check(service)
++        return result
++
++    setattr(owner, step, with_a_check)
++    with pytest.raises(RuntimeError, match="during the erasure"):
++        await service.purge_user(U)
++    assert U in repo.rows  # what the next delivery of the event deletes
++    await service.purge_user_count(U)
++    assert await service.purge_user(U) is None and _stores_with(service, U) == []
++
++
++def _stores_with(service, user):
++    """The per-user stores of the service that hold ``user``, found by scanning all of its containers."""
++    def holds(value):
++        if isinstance(value, dict):
++            return any(holds(item) for pair in value.items() for item in pair)
++        if isinstance(value, list | tuple | set | deque):
++            return any(map(holds, value))
++        return value == user
++
++    return [name for name, value in vars(service).items() if isinstance(value, dict | list | set | deque) and holds(value)]
++
++
++@pytest.mark.parametrize("level", [L.ELEVATED, L.HIGH])
++@pytest.mark.parametrize("slow", ["load", "detector"])
++async def test_mvp_175_a_check_that_outlasts_the_erasure_brings_nothing_back(slow, level):
++    """The model may take 1.5 s, and the whole erasure less. Nothing would look for the user afterwards."""
++    repo, asked, answers = _Repo(), asyncio.Event(), asyncio.Event()
++    service = _service(repo, level)
++    owner, name = (repo, "load") if slow == "load" else (service._crisis_detector, "detect")
++    original = getattr(owner, name)
++
++    async def waits(*args, **kwargs):
 +        asked.set()
 +        await answers.wait()
-+        return await detect(content, **kwargs)
++        return await original(*args, **kwargs)
 +
-+    service._crisis_detector.detect = slow
-+    check = asyncio.create_task(_check(service))
++    setattr(owner, name, waits)
++    check = asyncio.create_task(_check(service, turn=uuid4()))
 +    await asyncio.wait_for(asked.wait(), 5)
++    assert "_user_risk_history" in _stores_with(service, U)  # the scan sees it
 +    await service.purge_user_count(U)
 +    await service.purge_user(U)
 +    answers.set()
-+    assert await check == L.ELEVATED
++    assert await check == level
 +    await _settle(service)
-+    assert repo.rows == {} and service._user_risk_history == {}
++    assert repo.rows == {} and _stores_with(service, U) == []
++
++
++async def test_mvp_175_the_erasure_forgets_a_save_that_waits_for_its_next_attempt():
++    repo = _Repo()
++    repo.save_error = ConnectionError("synthetic detail")
++    service = _service(repo, L.LOW)
++    service._record_retry_backoff_base = 0.0
++    await _check(service)
++    assert "_unsaved_risks" in _stores_with(service, U)
++    await service.purge_user_count(U)
++    assert _stores_with(service, U) == []
++    repo.save_error = None
++    service.start_due_records()
++    await _settle(service)
++    assert repo.rows == {}
 +
 +
 +async def test_mvp_175_the_erasure_of_somebody_else_changes_nothing():
@@ -1659,6 +2083,99 @@ index 0000000..842694f
 +        await repo.save(RiskState(U))
 +        assert get_current_user_id() == str(V)
 +    assert seen == [str(U)] * 2
++
++
++class _SilentConnection:
++    """As asyncpg on a connection that went silent: a statement can be cancelled, but the next one waits for the answer to
++    that, until ``terminate`` or another cancellation."""
++
++    def __init__(self, silent_from):
++        self.closed, self.silent_from, self.statements = asyncio.Event(), silent_from, 0
++
++    async def statement(self):
++        self.statements += 1
++        if self.closed.is_set():
++            raise ConnectionError("synthetic: closed")
++        if self.statements < self.silent_from:
++            return
++        await self.closed.wait()
++        raise ConnectionError("synthetic: closed")
++
++    async def fetchrow(self, sql, *args):
++        await self.statement()
++
++    async def execute(self, sql, *args):
++        await self.statement()
++        return "DELETE 0"
++
++    def terminate(self):
++        self.closed.set()
++
++
++@pytest.mark.parametrize("silent_from", [1, 2, 3], ids=["the-user-is-set", "the-statement", "the-reset"])
++@pytest.mark.parametrize("operation", ["load", "save", "delete"])
++async def test_mvp_175_a_silent_connection_is_closed_soon(monkeypatch, operation, silent_from):
++    """The pool has eight, and the crisis records use the same ones."""
++    monkeypatch.setattr(repository_module, "_CLEAN_UP_TIMEOUT_SECONDS", 0.05, raising=False)
++    conn, given_back = _SilentConnection(silent_from), []
++
++    @asynccontextmanager
++    async def acquire():  # as ConnectionPoolManager does it
++        try:
++            try:
++                await conn.statement()
++                yield conn
++            finally:
++                try:
++                    await conn.statement()
++                except BaseException:
++                    conn.terminate()
++                    raise
++        finally:
++            given_back.append(conn.closed.is_set())
++
++    repo, eraser = PostgresRiskStateRepository(acquire=acquire), SafetyClinicalTablesEraser(acquire=acquire)
++    call = {"load": lambda: repo.load(U), "save": lambda: repo.save(RiskState(U)),
++            "delete": lambda: eraser.delete_risk_state(U)}[operation]
++
++    async def cut_off():
++        async with asyncio.timeout(0.05):
++            await call()
++
++    began, attempt = time.monotonic(), asyncio.create_task(cut_off())
++    await asyncio.wait({attempt}, timeout=2)
++    assert attempt.done(), "the clean-up has no limit"
++    assert isinstance(attempt.exception(), TimeoutError)
++    assert given_back == [True] and time.monotonic() - began < 2
++
++
++async def test_mvp_175_a_connection_that_answers_the_cancellation_is_kept():
++    """A slow statement of a healthy database costs no new connection."""
++    terminated, given_back = [], []
++
++    class _Slow:
++        async def fetchrow(self, sql, *args):
++            try:
++                await asyncio.sleep(60)
++            except asyncio.CancelledError:
++                await asyncio.sleep(0.02)  # the answer to the cancellation
++                raise
++
++        def terminate(self):
++            terminated.append(True)
++
++    @asynccontextmanager
++    async def acquire():
++        try:
++            yield _Slow()
++        finally:
++            await asyncio.sleep(0.02)  # the reset
++            given_back.append(True)
++
++    with pytest.raises(TimeoutError):
++        async with asyncio.timeout(0.05):
++            await PostgresRiskStateRepository(acquire=acquire).load(U)
++    assert (terminated, given_back) == ([], [True])
 diff --git a/services/safety_service/tests/test_service.py b/services/safety_service/tests/test_service.py
 index 27a1ce6..3286830 100644
 --- a/services/safety_service/tests/test_service.py
@@ -1682,7 +2199,7 @@ index 27a1ce6..3286830 100644
  
  class TestSafetyCheckResult:
 diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
-index a9fa69c..db9f123 100644
+index a9fa69c..d8fd696 100644
 --- a/tests/clinical/test_ws12_f2_clinical_record.py
 +++ b/tests/clinical/test_ws12_f2_clinical_record.py
 @@ -40,7 +40,12 @@ from services.safety_service.src.domain.crisis_detector import (
@@ -1762,8 +2279,8 @@ index a9fa69c..db9f123 100644
 +    "A restart of the safety service forgets which of the last messages held a listed word, for the first trajectory rule.",
 +    "Its crisis watch (§11.4) and the levels of the last turns are in the database and stay (WS-12.15), and so do the "
 +    "orchestrator's watch (above), the episodes and their re-pages (§11.5).",
-+    "that message is judged without it, and the next one asks again. A watch that could not be written before the process "
-+    "ended is lost.",
++    "that message is judged without it, and the next one asks again. A watch that could not be written is tried again, about "
++    "once a minute at the latest, and at a normal stop. One that could not be written before the process ended is lost.",
      # Pages that wait for another try
      "While the database is down, a page that is requested waits for another try in the memory of the orchestrator and of "
      "the safety service. Both use the same database, so one outage stops the pages of both.",
@@ -1870,25 +2387,31 @@ index 9706acb..8ac3b5e 100644
      await pg_migrated.superuser_fetch("DELETE FROM users WHERE id = $1", user)
 diff --git a/tests/realinfra/safety-detection-lexicon/test_mvp_175_risk_state_restart.py b/tests/realinfra/safety-detection-lexicon/test_mvp_175_risk_state_restart.py
 new file mode 100644
-index 0000000..8e76c74
+index 0000000..edf0800
 --- /dev/null
 +++ b/tests/realinfra/safety-detection-lexicon/test_mvp_175_risk_state_restart.py
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,242 @@
 +"""MVP-175 (WS-12.15) on a real Postgres: the risk state of a user outlives a restart, only that user reaches it, and an
 +erasure deletes it."""
 +from __future__ import annotations
 +
++import asyncio
++import contextlib
 +import dataclasses
++import importlib.util
++import time
 +import uuid
 +from collections.abc import AsyncIterator
 +from contextlib import AsyncExitStack
 +from datetime import UTC, datetime, timedelta
++from pathlib import Path
 +from typing import Any, NamedTuple
 +
 +import pytest
 +import pytest_asyncio
 +from structlog.testing import capture_logs
 +
++from services.safety_service.src.domain import escalation as escalation_module
 +from services.safety_service.src.domain.escalation import (
 +    EscalationManager,
 +    PostgresEscalationRepository,
@@ -1897,6 +2420,7 @@ index 0000000..8e76c74
 +from services.safety_service.src.domain.risk_state import RiskState
 +from services.safety_service.src.domain.service import SafetyService, SafetyServiceSettings
 +from services.safety_service.src.infrastructure import PostgresRiskStateRepository
++from services.safety_service.src.infrastructure import risk_state_repository as repository_module
 +from services.safety_service.src.infrastructure.gdpr import (
 +    SafetyClinicalTablesEraser,
 +    build_user_data_erasure,
@@ -1905,6 +2429,7 @@ index 0000000..8e76c74
 +from services.safety_service.tests.test_mvp_090_history_signal import LOW_TEXT
 +from solace_common.enums import CrisisLevel as L
 +from solace_common.request_context import acting_as_user
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager
 +from solace_security.phi_codec import reset_phi_codec
 +
 +pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
@@ -2041,6 +2566,73 @@ index 0000000..8e76c74
 +    assert len(await service._escalation_manager.get_active_escalations(stranger)) == 1
 +    lines = [entry for entry in logs if entry["event"] == "risk_state_unavailable"]
 +    assert {(line["operation"], line["error_type"]) for line in lines} == {("save", "ForeignKeyViolationError")}
++    assert service._unsaved_risks == {}  # it is not tried again every minute
++
++
++def _landed_module() -> Any:
++    """The test of WS-12.9 on silent connections, with its detector and its pool behind a proxy. This directory is no package."""
++    path = Path(__file__).with_name("test_mvp_081_088_escalation_outbox_txn.py")
++    spec = importlib.util.spec_from_file_location("_ws1215_escalation_outbox_txn", path)
++    assert spec is not None and spec.loader is not None
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++@pytest.mark.parametrize("answers_only", [False, True], ids=["silent", "answers-lost"])
++async def test_mvp_175_silent_connections_do_not_use_up_the_pool(pg_migrated, monkeypatch, answers_only) -> None:
++    """As ``test_silent_connections_do_not_use_up_the_pool``, after calm checks whose loads and saves met them first."""
++    landed = _landed_module()
++    monkeypatch.setattr(escalation_module, "_CLEAN_UP_TIMEOUT_SECONDS", 0.3)
++    monkeypatch.setattr(repository_module, "_CLEAN_UP_TIMEOUT_SECONDS", 0.3, raising=False)
++    user, turn = uuid.uuid4(), uuid.uuid4()
++    async with landed._silent_pool(pg_migrated) as (proxy, pool):
++        monkeypatch.setitem(ConnectionPoolManager._pools, "default", pool)  # one pool, as in the service
++        detector = landed._Detector()
++        service = SafetyService(SafetyServiceSettings(), detector,
++                                EscalationManager(repository=PostgresEscalationRepository(pool)),
++                                risk_state_repository=PostgresRiskStateRepository())
++        service._record_retry_timeout_seconds, service._record_retry_backoff_base = 3.0, 0.1
++        proxy.silence_open_connections(answers_only=answers_only)
++        detector.levels = [L.NONE]
++        for _ in range(4):
++            await service.check_safety(uuid.uuid4(), None, "synthetic", "pre_check")
++        detector.levels = [L.CRITICAL]
++        began = time.monotonic()
++        await service.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
++        assert time.monotonic() - began < 1.5
++        for _ in range(10):
++            if not service.pending_record_retries():
++                break
++            await asyncio.sleep(1.0)
++            service.start_due_records()
++        assert service.pending_record_retries() == 0
++        await asyncio.wait(set(service._background) or {asyncio.create_task(asyncio.sleep(0))}, timeout=10)
++        assert not service._background and pool.get_size() == pool.get_idle_size()
++    rows = await pg_migrated.superuser_fetch("SELECT 1 FROM escalations WHERE correlation_id = $1", turn)
++    assert len(rows) == 1
++
++
++async def test_mvp_175_silent_connections_do_not_hold_up_the_erasure(pg_migrated, users, monkeypatch) -> None:
++    """The erasure waits for the save that it cancelled, and then needs a connection itself."""
++    monkeypatch.setattr(repository_module, "_CLEAN_UP_TIMEOUT_SECONDS", 0.3, raising=False)
++    await PostgresRiskStateRepository().save(RiskState(users.u, "HIGH", AT, 1, ("HIGH",)))
++    async with _landed_module()._silent_pool(pg_migrated) as (proxy, pool):
++        monkeypatch.setitem(ConnectionPoolManager._pools, "default", pool)
++        service = _service(pg_migrated)
++        service._record_timeout_seconds = service._risk_load_timeout_seconds = 0.1
++        proxy.silence_open_connections()
++        await _check(service, users.u, LOW_TEXT)
++        async with asyncio.timeout(10):
++            await service.purge_user_count(users.u)
++        eraser, deleted = SafetyClinicalTablesEraser(), None
++        for _ in range(3):  # each attempt that meets a silent connection closes it
++            with contextlib.suppress(TimeoutError):
++                async with asyncio.timeout(1):
++                    deleted = await eraser.delete_risk_state(users.u)
++                    break
++        assert deleted == 1
++    assert await _rows(pg_migrated, users.u) == []
 diff --git a/tests/solace_security/test_mvp_055_codec_adoption.py b/tests/solace_security/test_mvp_055_codec_adoption.py
 index 099e330..e24f4a4 100644
 --- a/tests/solace_security/test_mvp_055_codec_adoption.py

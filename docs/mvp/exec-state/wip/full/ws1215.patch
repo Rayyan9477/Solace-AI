@@ -58,7 +58,7 @@ index a1469d2..3e452bb 100644
  # secret: yes | required in strict: as a file | format: urlsafe24 | the Redis server's requirepass and every client's password (one source, so a rotation reaches them all). URL-safe, because REDIS_URL carries it.
  REDIS_PASSWORD=
 diff --git a/CLAUDE.md b/CLAUDE.md
-index 258897e..7b8c919 100644
+index 705a78f..7b8c919 100644
 --- a/CLAUDE.md
 +++ b/CLAUDE.md
 @@ -53,11 +53,11 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
@@ -66,7 +66,7 @@ index 258897e..7b8c919 100644
    - `snapshots/snapshots.log`: checkpoint tree ids.
    - `plan/` holds the schedule DAG.
 -- **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`.
--  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure.
+-  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure. One W3 exit criterion is still open: 13 routes or cases write no audit row; WS-13.F5 and WS-11.F4 close them, before other new work.
 -  - W4 and W5 tasks that are built wait as patches in `docs/mvp/exec-state/pending/` until the W4 barrier; the tracker shows them as `review`. Unfinished lanes are in `exec-state/wip/`.
 -  - Next: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
 -  - WS-12.13 deletes unused files and waits for the owner's word. WS-12.F5 (word list v1.1) comes before the launch.
@@ -2519,7 +2519,7 @@ index 32361ea..bc9c692 100644
      driver: local
    kafka_data:
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 56a8b0e..a8ef14e 100644
+index 56a8b0e..e7a5f2f 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -276,6 +276,16 @@ Solace-AI implements six evidence-based modalities:
@@ -2566,7 +2566,7 @@ index 56a8b0e..a8ef14e 100644
  - *Watch.* The watch raise alone stops at ELEVATED and pages nobody (§11.4). Together with the trajectory raise, a LOW
    message during the watch can become HIGH and page again. Each such HIGH restarts the 1800 s.
  - *LLM.* The safety service asks an LLM of its own. It counts with the higher one of its level and its score, whatever
-@@ -1592,8 +1607,11 @@ Alert id: <alert id>
+@@ -1592,8 +1607,12 @@ Alert id: <alert id>
    - a person in the US whose profile names no country (en) gets the fallback, without 988 (question 24);
    - `/check`, `/resources` and the output filter of the safety service always give the en-US set, and no task changes
      that. The orchestrator does not show those lists to the user.
@@ -2576,11 +2576,12 @@ index 56a8b0e..a8ef14e 100644
 +  trajectory rule. Its crisis watch (§11.4) and the levels of the last turns are in the database and stay (WS-12.15), and so
 +  do the orchestrator's watch (above), the episodes and their re-pages (§11.5). A check never waits long for the
 +  database: when the row is not read within 0.1 s, that message is judged without it, and the next one asks again. A
-+  watch that could not be written before the process ended is lost.
++  watch that could not be written is tried again, about once a minute at the latest, and at a normal stop. One that could
++  not be written before the process ended is lost.
  - *Lost pages.* While the database is down, a page that is requested waits for another try in the memory of the
    orchestrator and of the safety service. Both use the same database, so one outage stops the pages of both. Until it is
    back, nobody is paged. A crash loses the pages that wait in that service. A normal stop, a restart or a redeploy loses
-@@ -1640,10 +1658,12 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -1640,10 +1659,12 @@ Each one names its decision. The words and levels of the lexicon itself are aske
  3. (D-05) Is `imminent_danger` the right category for an LLM crisis without a known category?
  4. (D-06) The orchestrator's watch lasts for 3 turns and 30 minutes, whichever ends later. D-06 can be read as
     whichever ends first. Is the longer reading right?
@@ -2988,6 +2989,1308 @@ index f1a38ab..40a674c 100644
  
  Limit: 30 a minute, together with start, callback and exchange.
  
+diff --git a/docs/mvp/exec-state/reviews/phi-audit-sweep-2026-12-25.json b/docs/mvp/exec-state/reviews/phi-audit-sweep-2026-12-25.json
+deleted file mode 100644
+index 7f306eb..0000000
+--- a/docs/mvp/exec-state/reviews/phi-audit-sweep-2026-12-25.json
++++ /dev/null
+@@ -1,1295 +0,0 @@
+-{
+-  "summary": "Read-only sweep: which routes give or change patient data without an audit row, each finding verified",
+-  "agentCount": 10,
+-  "logs": [],
+-  "result": [
+-    {
+-      "group": "notification-analytics-config",
+-      "routes_checked": [
+-        {
+-          "route": "notification: GET /api/v1/notifications/crisis-alerts",
+-          "result": "gap",
+-          "why": "Returns user_id, max_level, status, sources and categories of up to 1000 alerts to a clinician or admin. No row on success and none on a 403 (role or MFA). See N-1."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/crisis-alerts/{alert_id}/acknowledge",
+-          "result": "gap",
+-          "why": "The first acknowledgement writes one correct row (crisis_alert_acknowledged, actor = clinician, subject = patient, resource = alert). A repeat by the same clinician returns the patient's user_id and writes no row. See N-2."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/crisis-alerts/{alert_id}/resolve",
+-          "result": "audited",
+-          "why": "A real resolve writes one row with the clinician, the patient and the alert (seen in a probe). Repeat, 403, 404 and 409 write none, accepted by the WS-13.15 ruling of 2026-12-23 (progress.md:1414). That ruling still fits here: no answer of this route holds a patient id or level. A failed patient lookup leaves the subject empty (ruling, progress.md:1411)."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/crisis-alerts/ack/{token}",
+-          "result": "audited",
+-          "why": "A link acknowledgement writes one row: actor_type system, actor_id ack_link, subject = patient, resource = alert. No person can be named as actor, because the token is the credential (D-08). A repeated click and a refused, unknown or expired link write no row (progress.md:1414). The pages name no patient."
+-        },
+-        {
+-          "route": "notification: GET /api/v1/notifications/crisis-alerts/ack/{token}",
+-          "result": "no_phi",
+-          "why": "HTML with the first 8 characters of the alert id and the level only. It names no patient, holds no user id and changes nothing. No row on opening it (progress.md:1414 audits changes only)."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/send",
+-          "result": "service_internal",
+-          "why": "Service token with service:write:notification, which SERVICE_PERMISSIONS grants to user-service only (src/solace_security/service_auth.py:129). No caller of /send was found in the services. The answer holds counts only. No audit row. The route takes any TemplateType, also clinician_alert, crisis_escalation and session_summary, so a future caller could mail health data without a row."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/email",
+-          "result": "service_internal",
+-          "why": "Same guard. The only callers are in user-service and send email_verification, account_exists and password_reset: account mail without a health fact. The answer holds counts only."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/sms",
+-          "result": "service_internal",
+-          "why": "Same guard as /send. No caller found in the services. The answer holds counts only."
+-        },
+-        {
+-          "route": "notification: POST /api/v1/notifications/push",
+-          "result": "service_internal",
+-          "why": "Same guard as /send. No caller found in the services. The answer holds counts only."
+-        },
+-        {
+-          "route": "notification: GET /api/v1/notifications/templates",
+-          "result": "no_phi",
+-          "why": "Static template names, descriptions and variable names."
+-        },
+-        {
+-          "route": "notification: GET /api/v1/notifications/templates/{template_type}",
+-          "result": "no_phi",
+-          "why": "Static metadata of one template."
+-        },
+-        {
+-          "route": "notification: GET /api/v1/notifications/channels",
+-          "result": "no_phi",
+-          "why": "Channel type and status. Admin with a second factor."
+-        },
+-        {
+-          "route": "notification: GET /api/v1/notifications/health",
+-          "result": "no_phi",
+-          "why": "Channel availability flags."
+-        },
+-        {
+-          "route": "analytics: GET /api/v1/analytics/dashboard",
+-          "result": "no_phi",
+-          "why": "Counters over all users. No user or session id is stored in a metric or a label (aggregations.py track_* methods)."
+-        },
+-        {
+-          "route": "analytics: POST /api/v1/analytics/metrics/query",
+-          "result": "no_phi",
+-          "why": "Aggregates by event type, risk level, modality, technique, severity or model. No id label is written."
+-        },
+-        {
+-          "route": "analytics: GET /api/v1/analytics/metrics/names",
+-          "result": "no_phi",
+-          "why": "Metric names only."
+-        },
+-        {
+-          "route": "analytics: GET /api/v1/analytics/reports/types",
+-          "result": "no_phi",
+-          "why": "Static list of report types."
+-        },
+-        {
+-          "route": "analytics: POST /api/v1/analytics/reports/generate",
+-          "result": "no_phi",
+-          "why": "The report is built from the same aggregates."
+-        },
+-        {
+-          "route": "analytics: GET /api/v1/analytics/reports/{report_type}",
+-          "result": "no_phi",
+-          "why": "The report is built from the same aggregates."
+-        },
+-        {
+-          "route": "analytics: GET /api/v1/analytics/consumer/stats",
+-          "result": "no_phi",
+-          "why": "Consumer configuration and event counts by category."
+-        },
+-        {
+-          "route": "analytics: GET /api/v1/analytics/stats",
+-          "result": "no_phi",
+-          "why": "Bucket, report and consumer counts."
+-        },
+-        {
+-          "route": "analytics: POST /api/v1/analytics/events/ingest",
+-          "result": "service_internal",
+-          "why": "Takes a user_id with an event (for example a crisis level), keeps only counters and answers with a new event id. It needs service:write:analytics, which SERVICE_PERMISSIONS grants to no service, so every caller gets 403 today. The service runs with audited=False, so a later grant would need the audit wiring first."
+-        },
+-        {
+-          "route": "config: GET /api/v1/health",
+-          "result": "no_phi",
+-          "why": "Component status. All config_service routes: the service is frozen and not deployed in the MVP (D-19)."
+-        },
+-        {
+-          "route": "config: GET /api/v1/config/sections/{section}",
+-          "result": "no_phi",
+-          "why": "System configuration."
+-        },
+-        {
+-          "route": "config: GET /api/v1/config/{key:path}",
+-          "result": "no_phi",
+-          "why": "System configuration."
+-        },
+-        {
+-          "route": "config: POST /api/v1/config/reload",
+-          "result": "no_phi",
+-          "why": "Reloads system configuration."
+-        },
+-        {
+-          "route": "config: GET /api/v1/secrets",
+-          "result": "no_phi",
+-          "why": "Secret metadata, no values and no patient."
+-        },
+-        {
+-          "route": "config: GET /api/v1/secrets/{name:path}",
+-          "result": "no_phi",
+-          "why": "Secret metadata, no values and no patient."
+-        },
+-        {
+-          "route": "config: PUT /api/v1/secrets/{name:path}",
+-          "result": "no_phi",
+-          "why": "System secret, not about a patient."
+-        },
+-        {
+-          "route": "config: DELETE /api/v1/secrets/{name:path}",
+-          "result": "no_phi",
+-          "why": "System secret, not about a patient."
+-        },
+-        {
+-          "route": "config: GET /api/v1/flags",
+-          "result": "no_phi",
+-          "why": "Flag definitions. The answer model leaves out allowed_users and blocked_users."
+-        },
+-        {
+-          "route": "config: GET /api/v1/flags/{key}",
+-          "result": "no_phi",
+-          "why": "One flag definition, same answer model."
+-        },
+-        {
+-          "route": "config: POST /api/v1/flags",
+-          "result": "no_phi",
+-          "why": "Creates a flag. It can hold user ids in allow and block lists, with no health fact."
+-        },
+-        {
+-          "route": "config: PUT /api/v1/flags/{key}",
+-          "result": "no_phi",
+-          "why": "Updates a flag, as above."
+-        },
+-        {
+-          "route": "config: DELETE /api/v1/flags/{key}",
+-          "result": "no_phi",
+-          "why": "Deletes a flag."
+-        },
+-        {
+-          "route": "config: POST /api/v1/flags/{key}/evaluate",
+-          "result": "no_phi",
+-          "why": "A flag result for a user id that the caller gave. No health fact in the answer."
+-        },
+-        {
+-          "route": "config: POST /api/v1/flags/evaluate/bulk",
+-          "result": "no_phi",
+-          "why": "Booleans by flag key."
+-        },
+-        {
+-          "route": "config: GET /api/v1/flags/{key}/enabled",
+-          "result": "no_phi",
+-          "why": "A boolean and the caller's own user_id parameter."
+-        },
+-        {
+-          "route": "config: GET /, GET /ready, GET /live",
+-          "result": "no_phi",
+-          "why": "Service status only."
+-        },
+-        {
+-          "route": "notification and analytics (shared runtime): GET /live, GET /ready, GET /health, GET /metrics",
+-          "result": "no_phi",
+-          "why": "Mounted by create_service_app. Readiness details and Prometheus series labelled by service, check, outcome, source or level, with no id."
+-        },
+-        {
+-          "route": "all three apps: GET and HEAD /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-          "result": "no_phi",
+-          "why": "API schema and documentation pages."
+-        },
+-        {
+-          "route": "all three apps: WebSocket routes",
+-          "result": "no_phi",
+-          "why": "None exist. The walk of app.routes found only Route and APIRoute objects and no mounted sub-application."
+-        }
+-      ],
+-      "gaps": [
+-        {
+-          "id": "N-1",
+-          "route": "GET /api/v1/notifications/crisis-alerts?status=open|acknowledged",
+-          "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/ws1316/services/notification-service/src/api.py:666-674 (list_crisis_alerts); answer model CrisisAlertInfo in the same file",
+-          "data": "For each alert: the patient's user_id, alert_id, max_level, status, sources, categories (for example suicidal_ideation) and times. Up to 1000 alerts of any patient, with no check of an assignment.",
+-          "who": "Any clinician or admin with a second factor. An on-behalf-of token cannot read it: that principal has only the role user and gets 403. From outside, the Caddyfile routes only /crisis-alerts/* to this service and docs/API-HANDOFF.md:70 says that the bare list path is not reachable today, so the exposure is on the internal network until that changes.",
+-          "evidence": "The handler discards the caller (`_: UUID = Depends(_clinician_id)`), and neither the route nor the router nor the middleware (RequestContextMiddleware, RequestBodyLimitMiddleware) writes a row. Probe with signed tokens and a recorder in place of audit(): 200 with user_id, CRITICAL and suicidal_ideation for a clinician and for an admin, 0 rows. 403 MFA_REQUIRED and 403 for the role user, 0 rows. No ruling accepts this: the WS-13.15 ruling (progress.md:1414) speaks of changes, repeated clicks, links, 404 and 409, not of this read. The ledger of /home/user/Solace-AI, line 2646, records it as an open gap.",
+-          "fix": "1) Put Depends(audit_phi_access(\"crisis_alert\", subject=lambda request: None)) first in dependencies=[...], so that a success and a role or MFA refusal both leave a row with the actor. Without the subject argument the row would name the clinician as the patient. 2) That row names no patient, so also write one PHI_READ row for each alert shown: actor = clinician id, resource_id = alert_id, subject_user_id = episode.user_id. Write these rows one after the other in one task under bounded(...), not with gather: a process has 2 audit slots and each row has a 4.5 s deadline, so many parallel rows would be lost. A page size far below 1000 keeps this safe, because acknowledged alerts stay listed until somebody resolves them. Alternative with one row: leave user_id out of the list and let the audited acknowledgement name the patient. Test: two patients in the list give rows that name both, and a 403 gives one denied row."
+-        },
+-        {
+-          "id": "N-2",
+-          "route": "POST /api/v1/notifications/crisis-alerts/{alert_id}/acknowledge (repeat)",
+-          "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/ws1316/services/notification-service/src/api.py:696-703",
+-          "data": "The user_id of the patient of a crisis alert, together with the fact that the alert exists and was acknowledged.",
+-          "who": "The clinician whose acknowledgement the alert has, on every later call while the alert stays acknowledged. A second clinician and an admin get user_id null.",
+-          "evidence": "Line 697 writes the row only `if result.outcome is AckOutcome.ACKNOWLEDGED`, but lines 700-703 return `episode.user_id if may_know` for ALREADY_ACKNOWLEDGED too. Probe: the first call gave 200 with user_id and 1 row, the second gave 200 with the same user_id and 0 rows. Worst case: the lookup of the first call fails, so its row has no subject and its answer has null; the repeat then names the patient and no row anywhere links this clinician's access to that patient. The ruling 'none for a repeated click' (WS-13.15, progress.md:1414, 2026-12-23) was made before the route gave patient data: user_id came with WS-13.16 on 2026-12-25. The WS-13.16 report proposes user_id in the repeated answer (its ruling 1) and does not mention the missing row. A 403 for role or MFA also writes no row here; the 2026-12-23 ruling lists 404 and 409 but not 403, although its cost line says that refused attempts are not in the trail.",
+-          "fix": "When may_know is true and the outcome is not ACKNOWLEDGED, write a row before the answer: await bounded(audit(AuditEventType.PHI_READ, actor_id=str(clinician_id), actor_type=\"user\", action=\"acknowledge_repeat\", outcome=AuditOutcome.SUCCESS, resource_type=\"crisis_alert\", resource_id=str(alert_id), subject_user_id=str(episode.user_id))). Keep it a read event, so that the count of real acknowledgements stays right. Record a ruling that narrows progress.md:1414 to answers without patient data, and decide there whether a 403 on the acknowledge and resolve routes gets a denied row, as other PHI routes do. Test: the second call by the same clinician gives exactly one PHI_READ row with the patient, and a call by another clinician gives none."
+-        }
+-      ],
+-      "not_checked": [
+-        "Real rows in audit_events: no Docker or Postgres was used. The probe replaced api.audit with a recorder and used the in-memory alert store. That the runtime calls configure_service_audit for notification-service (SPEC audited=True) was read, not run.",
+-        "Mails that are sent without an HTTP route, so outside the route list: a crisis update (level, categories and, with consent, the patient's name and contact) and the monitoring digest (user id, level, categories) reach clinicians and write no audit row, only a delivery record. docs/mvp/exec-state/briefs/W3-readiness.md:1576 (WS-13.15, ruling 3) says so on purpose and a test pins it for the update. I found no line of its own for it in progress.md. The owner of the W3 exit criterion should confirm that it still holds.",
+-        "The erasure consumer and the event-plane consumers of notification and analytics were not checked for audit rows, because they are not routes.",
+-        "Whether the edge really blocks the bare list path /api/v1/notifications/crisis-alerts: read from the Caddyfile and docs/API-HANDOFF.md, not tried against a running Caddy.",
+-        "A client that disconnects between the committed acknowledgement and the audit row, and a commit whose answer was lost (ruling at progress.md:1023, a 503 page on the link): not run.",
+-        "Application logs were not swept for patient ids. Seen in passing: analytics logs user_id at debug level in session_event_tracked (aggregations.py:636).",
+-        "The other services, user-service included, are not part of this sweep; only its calls to the notification routes were read."
+-      ],
+-      "verdicts": [
+-        {
+-          "id": "N-1",
+-          "real": true,
+-          "severity": "important",
+-          "reason": "Confirmed by reading the code and by a probe. list_crisis_alerts (services/notification-service/src/api.py:666-674) discards the caller and calls neither audit() nor audit_phi_access. The runtime only configures the audit sink, and its middlewares (RequestContextMiddleware, RequestBodyLimitMiddleware) write no access row. Probe with a recorder in place of audit(), called as a clinician with a second factor: 200 with the patient's user_id, CRITICAL and suicidal_ideation, and 0 rows. Any clinician or admin can read up to 1000 alerts this way, with no check of an assignment. The rows CRISIS_ALERT_SENT and CRISIS_ALERT_ACKNOWLEDGED name other actors or other actions, so the reader cannot be found from them. No ruling covers this read: progress.md:1414 is about changes, repeated clicks, links, 404 and 409. The Caddyfile routes only crisis-alerts/*, so the bare path is not reachable from outside today. That lowers the exposure but does not remove the gap, and an open hand-off (handoffs.md:1360) already considers routing it."
+-        },
+-        {
+-          "id": "N-2",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "Confirmed by a probe. The row is written only for AckOutcome.ACKNOWLEDGED (api.py:697-699), but lines 700-703 return user_id for ALREADY_ACKNOWLEDGED too. When the lookup of the first call failed, that call answered user_id null and left one row with no subject. The repeat then answered with the patient's user_id and wrote no row, so the only call that named the patient is not in the trail. The ruling at progress.md:1414 (no row for a repeated click) dates from before the answer held patient data, and the WS-13.16 report does not mention the missing row. It is minor for three reasons. Only the clinician who holds the acknowledgement gets the id. In the normal case the first row already names the same clinician, alert and patient, so only the later access and its time are lost. The claimed worst case, 'no row anywhere links', is overstated: the first row has the actor and the alert_id, and the CRISIS_ALERT_SENT or CRISIS_ALERT_FAILED rows of the same alert_id carry subject_user_id, so the patient can normally be found by a join. An existing test (test_a_clinician_acknowledges_and_resolves_with_one_row_each) fixes the present behaviour and must change with the fix."
+-        }
+-      ]
+-    },
+-    {
+-      "group": "user",
+-      "routes_checked": [
+-        {
+-          "route": "GET /openapi.json, /docs, /docs/oauth2-redirect, /redoc (also HEAD)",
+-          "result": "no_phi",
+-          "why": "FastAPI schema pages. No WebSocket route and no mounted sub-app exist: I built the app with create_app() and walked app.router.routes."
+-        },
+-        {
+-          "route": "GET /live, GET /ready, GET /health",
+-          "result": "no_phi",
+-          "why": "Shared routes of the service runtime; check names and states only."
+-        },
+-        {
+-          "route": "GET /metrics",
+-          "result": "no_phi",
+-          "why": "Shared runtime route, no user data in its declared metrics. I did not scrape a live one, see not_checked."
+-        },
+-        {
+-          "route": "GET /.well-known/jwks.json",
+-          "result": "no_phi",
+-          "why": "Public signing keys only."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/register",
+-          "result": "gap",
+-          "why": "Creates an account and writes no audit row. The answer itself is the same for known and unknown addresses. See U5."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/login",
+-          "result": "audited",
+-          "why": "By reading: every decided outcome writes a row with the account as actor and subject (success, wrong password, lockout, unknown address as a keyed hash, unavailable, unverified, second-factor step, outage after the right password)."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/refresh",
+-          "result": "audited",
+-          "why": "Success, reuse and account_unavailable write a row. A malformed or expired token, and a session that had already ended, give 401 without a row; no patient data is shown."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/reauth",
+-          "result": "audited",
+-          "why": "Wrong proof, a too old Google sign-in and an ended session write a row. A successful reauth writes none: named in Ruling WS-08.14 'Proposed 12' (progress.md line 2225)."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/logout",
+-          "result": "audited",
+-          "why": "AUTH_LOGOUT is written in a finally block, also when the revocation fails."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/revoke-token",
+-          "result": "audited",
+-          "why": "AUTH_TOKEN_REVOKED on success and on a store failure. An invalid token gives 401 without a row."
+-        },
+-        {
+-          "route": "POST /api/v1/users/me/password",
+-          "result": "audited",
+-          "why": "Change, repeat (already_changed), wrong password and the end of the session each write a row. CHANGE_FAILED (400) changes nothing and writes none."
+-        },
+-        {
+-          "route": "DELETE /api/v1/users/me",
+-          "result": "gap",
+-          "why": "A completed deletion writes two rows and a refused reauth token writes one. A deletion that fails after the local stores were erased writes none. See U3. A request without an X-Reauth-Token gets 401 without a row; nothing is touched."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/verify-email",
+-          "result": "gap",
+-          "why": "Makes a pending account active, or refuses a wrong link; neither writes a row. See U5."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/resend-verification",
+-          "result": "no_phi",
+-          "why": "Always 204, tells nothing about an account. It sends a mail and changes no account state."
+-        },
+-        {
+-          "route": "GET /api/v1/auth/oauth/google/start",
+-          "result": "audited",
+-          "why": "Shows no person. A refused redirect_uri writes an anonymous row (Ruling WS-08.14, line 2216)."
+-        },
+-        {
+-          "route": "GET /api/v1/auth/oauth/google/callback",
+-          "result": "audited",
+-          "why": "Every callback that ends with an error writes one row; Cancel writes none (Ruling WS-08.14, line 2215). A successful one is recorded by /exchange."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/oauth/google/exchange",
+-          "result": "audited",
+-          "why": "Success, second-factor step, refused code, unavailable account and outage each write a row."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/oauth/google/link",
+-          "result": "audited",
+-          "why": "Success, wrong password, lockout, subject linked elsewhere, and a stored link without a session (partial) each write a row."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/mfa/verify",
+-          "result": "audited",
+-          "why": "Success, wrong code, refused token, used-up attempts, account lock and outage each write a row."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/mfa/enroll/start",
+-          "result": "audited",
+-          "why": "Refused proofs and outages of an enrollment token write a row. A successful start writes none: the new secret does nothing until confirm, which is recorded."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/mfa/enroll/confirm",
+-          "result": "audited",
+-          "why": "AUTH_MFA_ENROLLED on success and on a half-done store; wrong codes and ended sessions write rows too."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/mfa/recovery-codes",
+-          "result": "audited",
+-          "why": "Success, refusal, wrong code and an ended session each write a row (Ruling WS-08.F1, line 2573)."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/password/forgot",
+-          "result": "no_phi",
+-          "why": "One fixed answer. The link that is mailed is recorded only when it is used."
+-        },
+-        {
+-          "route": "POST /api/v1/auth/password/reset",
+-          "result": "audited",
+-          "why": "Success names the account; a refused link is a row without an account (Ruling WS-08.18, line 2513)."
+-        },
+-        {
+-          "route": "POST /api/v1/users/account-setup",
+-          "result": "audited",
+-          "why": "Success names the account; a refused link writes an anonymous row. A weak password is refused before the token is looked at, without a row."
+-        },
+-        {
+-          "route": "GET /api/v1/users/me",
+-          "result": "audited",
+-          "why": "audit_phi_access('user_profile') runs first; actor and subject are the caller. Probe: one phi_read success row."
+-        },
+-        {
+-          "route": "PUT /api/v1/users/me",
+-          "result": "gap",
+-          "why": "Changes and returns the full profile with no row. See U2."
+-        },
+-        {
+-          "route": "GET /api/v1/users/me/preferences",
+-          "result": "audited",
+-          "why": "audit_phi_access('user_preferences') runs first; the subject is the caller, who can only read their own."
+-        },
+-        {
+-          "route": "PUT /api/v1/users/me/preferences",
+-          "result": "gap",
+-          "why": "Changes and returns all preferences with no row. See U2."
+-        },
+-        {
+-          "route": "GET /api/v1/users/me/consent",
+-          "result": "audited",
+-          "why": "audit_phi_access('consent_record') runs first; own records only."
+-        },
+-        {
+-          "route": "POST /api/v1/users/me/consent",
+-          "result": "audited",
+-          "why": "Every stored decision, a repeat too, writes CONSENT_CHANGED with the user as subject, before the sessions are ended. A refused one writes none, as decided in docs/mvp/exec-state/briefs/W3-readiness.md line 1171 ('audited only on success'). The end of the sessions after a revocation has no row of its own; the consent row stands for it."
+-        },
+-        {
+-          "route": "GET /api/v1/users/{user_id}",
+-          "result": "audited",
+-          "why": "The subject comes from the path, not from the caller. Probe with a clinician: unassigned gives 403 and a denied row, assigned gives 200 and a success row; both name the clinician as actor and the patient as subject."
+-        },
+-        {
+-          "route": "GET /api/v1/users/on-call-clinicians",
+-          "result": "no_phi",
+-          "why": "Names and contact details of clinicians only."
+-        },
+-        {
+-          "route": "PUT /api/v1/users/{user_id}/on-call",
+-          "result": "audited",
+-          "why": "No patient data. A stored change writes ADMIN_ONCALL_CHANGED; refusals write none (W3-readiness.md line 1171)."
+-        },
+-        {
+-          "route": "PUT /api/v1/admin/clinicians/{user_id}/on-call",
+-          "result": "audited",
+-          "why": "As the route above."
+-        },
+-        {
+-          "route": "POST /api/v1/admin/assignments",
+-          "result": "audited",
+-          "why": "Success and repeat each write a row: patient as subject, clinician as resource_id, admin as actor (Ruling WS-14.18, line 1959). Probe: a clinician who tries to assign a patient to themselves gets 403 and no row. That was accepted for this very route in W3-readiness.md line 1171 and is pinned by test_mvp_105_a_refused_change_is_not_audited_as_one, so I do not report it as a gap. The decision is in the readiness file; I did not find it in the ledger."
+-        },
+-        {
+-          "route": "GET /api/v1/admin/erasure-requests/{request_id}",
+-          "result": "gap",
+-          "why": "Shows a patient's id next to counts of safety plans, safety events and crisis episodes, with no row for any outcome. See U1."
+-        },
+-        {
+-          "route": "GET /api/v1/internal/clinicians/on-call",
+-          "result": "service_internal",
+-          "why": "Service token with service:read:oncall only; clinicians only, no patient."
+-        },
+-        {
+-          "route": "GET /api/v1/internal/users/{user_id}/care-team",
+-          "result": "gap",
+-          "why": "200 and 404 write a row with the service as actor and the patient as subject. A 403 and a 5xx write none. See U4. An on-behalf-of user cannot occur here: only the orchestrator may act for a user, and it lacks service:read:oncall."
+-        }
+-      ],
+-      "gaps": [
+-        {
+-          "id": "U1",
+-          "route": "GET /api/v1/admin/erasure-requests/{request_id}",
+-          "where": "services/user-service/src/api.py:713-748 (dependencies=[_ADMIN_MFA] at 717, read at 725, answer at 731-748)",
+-          "data": "The erased patient's user_id next to each service's store names and row counts. Those are health facts: safety-service reports safety_plans, safety_events, contraindication checks and escalations, notification-service reports crisis_episodes_pseudonymized, diagnosis-service its sessions.",
+-          "who": "Any admin with a second factor. A refused caller (another role, or no second factor) leaves no audit row either.",
+-          "evidence": "Probe on the real routes with real tokens: 200 with stores {safety_plans: 1, safety_events: 4} and {crisis_episodes_pseudonymized: 2} beside the user_id, and 0 audit rows. A clinician got 403 and 0 rows. The handler does not log the read either. I found no ruling that accepts this; the only open hand-off on the route (handoffs.md line 824) is about MFA.",
+-          "fix": "Put audit_phi_access('erasure_request', subject=...) first in dependencies, before _ADMIN_MFA. The patient is known only after the lookup, so let the handler store erasure.user_id on request.state and let the subject callable read it (None for a 403 or 404). Tests: 200 names admin and patient; 403 and 404 give a denied row."
+-        },
+-        {
+-          "id": "U2",
+-          "route": "PUT /api/v1/users/me and PUT /api/v1/users/me/preferences",
+-          "where": "services/user-service/src/api.py:271-294 and 364-387 (no dependencies, no _audit_change call)",
+-          "data": "The full profile (email, name, bio, locale, status, last login) and all preferences (screen reader and other accessibility flags, research data sharing). The GET of the same data is audited as user_profile and user_preferences. The locale also chooses the crisis resources.",
+-          "who": "The account's own user, or whoever holds their access token.",
+-          "evidence": "Probe: PUT with {} returned the full profile and the full preferences, so it works as an unaudited read; PUT with bio and locale, and with accessibility_screen_reader and data_sharing_research, stored the change. All four gave 0 rows, while GET /users/me gave one. Known but never decided: WS-14.18-report.md line 51, and open hand-offs in handoffs.md lines 1220 and 1223. No ruling accepts it.",
+-          "fix": "Add dependencies=[Depends(audit_runtime.audit_phi_access('user_profile'))] and ('user_preferences') to the two PUT routes. The method gives PHI_WRITE, and the subject is rightly the caller. Tests: success, 400 and an empty body each give one row. Then tick both hand-offs."
+-        },
+-        {
+-          "id": "U3",
+-          "route": "DELETE /api/v1/users/me",
+-          "where": "services/user-service/src/domain/service.py:746-785 (stores erased at 746, last step at 751, except branch returns DELETE_FAILED with a log line only at 781); services/user-service/src/api_auth.py:1202-1229 (no row when the account still exists)",
+-          "data": "The patient's preferences, their clinician assignments and their event rows are already deleted for good when a later store or the last step fails.",
+-          "who": "The account's own user; the patient's clinicians lose access through the deleted assignments.",
+-          "evidence": "Probe on UserService.delete_user with a finalize that fails: DELETE_FAILED, the preferences were gone, 0 audit rows. By reading, the route adds a row only if the account is gone or cannot be read. test_mvp_105_a_failed_or_repeated_deletion_is_not_audited_as_one pins 'no row' so that a failure is not recorded as a deletion, but no ruling accepts that erased data leaves no trace. For the other services Ruling WS-14.13 (line 1670) says that each erased attempt writes its own row.",
+-          "fix": "In the except branch, when the erasure had started, write ACCOUNT_DELETED with outcome PARTIAL or ERROR through bounded(), with the stores that were erased (take the report from ErasureIncomplete, or from the finished erase when only the last step failed). Change the test to expect that row and still no SUCCESS row."
+-        },
+-        {
+-          "id": "U4",
+-          "route": "GET /api/v1/internal/users/{user_id}/care-team",
+-          "where": "services/user-service/src/internal_api.py:28-31 (permission check at router level) and 80-92 (the row is queued only after get_care_team returned)",
+-          "data": "The path names a patient. The refused answer holds no patient data; on success the route gives the patient's clinicians and, with consent, name, email and phone.",
+-          "who": "Any service with a valid token but without service:read:oncall. A read that ends in a 5xx has notification-service as caller.",
+-          "evidence": "Probe: notification-service got 200 and one row; memory-service got 403 and 0 rows, only the log line service_authorization_failed. The 5xx case is by reading: the exception leaves the handler before add_task. WS-14.18-report.md line 52 lists both as a limit; I found no ruling that accepts them. For comparison, Ruling WS-18.8 (line 2153) keeps a row for a call without the permission. Low severity: no data is given.",
+-          "fix": "Keep the background task for 200 and 404, so that a page never waits (W3-readiness ruling). For a refusal and an error, write a PHI_READ row with outcome DENIED or ERROR, the service as actor and the path id as subject, from a small dependency placed before the permission check, and make sure 200 and 404 do not get a second row. Do not use audit_phi_service_access as it is without checking that it cannot delay the pager."
+-        },
+-        {
+-          "id": "U5",
+-          "route": "POST /api/v1/auth/register and POST /api/v1/auth/verify-email",
+-          "where": "services/user-service/src/api_auth.py:504-550 and 1245-1278",
+-          "data": "No health data. These are authentication events: an account is created, and an account becomes active and able to sign in.",
+-          "who": "Anyone, without a login.",
+-          "evidence": "Probe: register gave 202 and 0 rows, a wrong verification token gave 400 and 0 rows; a successful verification has no audit call by reading. The goal says every auth event has a row. WS-08.14-report.md line 66 lists both as not covered because the brief names none. Account setup, listed there too, was fixed later; these two were not. I found no ledger ruling. A refused reset link and a refused setup link do write a row. Low severity.",
+-          "fix": "Either add rows, or record a ruling that the exit criterion leaves them out. For rows: verify-email writes one for success (the service result must return the user id) and one anonymous refusal. For register, write the row in the background after the answer: a row written before it for new addresses only would tell a stranger by its delay whether the address is known (the point of MVP-217)."
+-        }
+-      ],
+-      "not_checked": [
+-        "No real PostgreSQL, Redis or Docker: the probes used the real routers and real tokens with in-memory stores, and a spy in place of audit_runtime.audit. That the rows reach audit_events and that the chain verifies was not run.",
+-        "The probes covered GET and PUT /users/me, PUT preferences, GET /users/{id}, care-team, assignments, erasure-requests, register, verify-email with a wrong token, and a failed delete_user. Login, refresh, reauth, logout, revoke-token, password, Google, MFA, account-setup and the consent routes were checked by reading. I ran only test_mvp_105_audit_events.py (37 passed) and test_mvp_103_admin_mfa.py (16 passed).",
+-        "For the clinician read of GET /users/{id} the assignment checker was a stub; the SQL checker and the 72-hour crisis access were not run.",
+-        "Not a route, so not listed as a gap: the background repeat of an erasure (services/user-service/src/domain/erasure.py:221-243) deletes late rows of a patient and writes only the log line erasure_repeated, no audit row. Somebody should decide whether it needs one.",
+-        "The label values of a live /metrics page were not scraped, and the text of /ready in a failed state was not looked at.",
+-        "Rulings were searched by keyword in progress.md, handoffs.md, the W3 readiness file and the reports of WS-14.18, WS-08.14 and WS-14.16. A ruling worded differently could have been missed.",
+-        "The worktree changed during the work: its WS-13.16 and WS-14.21 changes were committed as 067c888. The api.py line numbers were read again afterwards."
+-      ],
+-      "verdicts": [
+-        {
+-          "id": "U1",
+-          "real": true,
+-          "severity": "important",
+-          "reason": "Confirmed by code and probe. api.py:713-748 has only _ADMIN_MFA and require_roles, with no audit dependency and no _audit_change call. With a recording audit service on the real route, an admin got 200 with user_id beside safety-service stores {safety_plans: 1} and 0 audit rows; a clinician got 403 and 0 rows. The handler does not log the read, no DB trigger writes audit_events, and I found no ruling that accepts it. The user_id is the same id used as subject elsewhere in the trail, so the patient is identifiable there. (I stubbed get_erasure_status with a synthetic status; routing and authorization were real.)"
+-        },
+-        {
+-          "id": "U2",
+-          "real": true,
+-          "severity": "important",
+-          "reason": "Confirmed by probe. PUT /users/me with {} returned the full profile (email, name, locale, status, last_login) with 0 rows; PUT with bio and PUT /users/me/preferences with accessibility_screen_reader each returned 200 with 0 rows. GET /users/me in the same run wrote one PHI_READ row. The only trace is a log line (profile_updated / preferences_updated). WS-14.18-report lists both as not audited because the brief does not name them, and handoffs.md lines 1220 and 1223 are still open; no ruling accepts it."
+-        },
+-        {
+-          "id": "U3",
+-          "real": true,
+-          "severity": "important",
+-          "reason": "Confirmed by a probe on the real DELETE route with a last step that raises: 503 ERASURE_INCOMPLETE, the preferences were gone, 0 audit rows, only the log line user_deletion_failed. In service.py erase() runs first and the except branch returns without audit. In api_auth.py a row is written only when the account is gone or unreadable. By reading, clinician_assignments, account tokens and event rows are erased in the same call, so a live patient can lose the care team with no trace. Ruling WS-14.15 accepts that the data is not restored, not that no row is written. A later successful retry writes a row for its own run only, and it may never come. The existing test pins only that a failure must not look like a deletion; a PARTIAL or ERROR row needs that test changed."
+-        },
+-        {
+-          "id": "U4",
+-          "real": false,
+-          "severity": "minor",
+-          "reason": "Refuted under the given definition. Every answer that gives care-team data has a row: the probe with notification-service gave 200 and one PHI_READ row with the service as actor and the patient as subject, and a 404 queues a DENIED row. The unaudited cases are a 403 (memory-service, 0 rows, body holds only the missing permission) and a 5xx, where the handler raised before any answer. In both nobody sees or changes patient data. The refusal is logged as service_authorization_failed with the service name. A DENIED row would be consistent with other routes, but its absence hides no access."
+-        },
+-        {
+-          "id": "U5",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "Could not be refuted, but low severity. Probe: register gave 202 and created an account with 0 rows; a bad verification token gave 400 with 0 rows. By reading, a successful verify-email changes email_verified and PENDING_VERIFICATION to ACTIVE with a log line only. Register stores a person's email, name, timezone and locale, so identifiable data is created and changed with no audit row, and the plan's exit criterion (line 424) says every auth event in the journeys has a row. In mitigation: no health data is returned, the WS-08.14 brief lists its events by route without these two, IF-14 has no event type for them, and WS-08.14-report names them as uncovered. That is a scope note, not a ruling. Either a row or a recorded ruling closes it; a register row must be written in the background so that timing does not show whether the address is known."
+-        }
+-      ]
+-    },
+-    {
+-      "group": "safety-diagnosis",
+-      "routes_checked": [
+-        {
+-          "route": "safety GET /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-          "result": "no_phi",
+-          "why": "FastAPI schema pages; static."
+-        },
+-        {
+-          "route": "safety GET /live, /ready, /health, /metrics (shared runtime routers)",
+-          "result": "no_phi",
+-          "why": "Component states and counters only. No user id among the answers seen in the code."
+-        },
+-        {
+-          "route": "safety POST /api/v1/safety/check",
+-          "result": "gap",
+-          "why": "Answers user_id with crisis level, risk score, categories and risk factors, and writes the escalation record and risk history. No audit call in the service. Probe: 200, repeat and 403 each wrote 0 rows."
+-        },
+-        {
+-          "route": "safety POST /api/v1/safety/escalate",
+-          "result": "gap",
+-          "why": "Writes an escalation record for a named patient and starts a page. Probe: 201 and 403 wrote 0 rows. The 503 path has no audit call either."
+-        },
+-        {
+-          "route": "safety POST /api/v1/safety/assess",
+-          "result": "gap",
+-          "why": "Answers user_id with overall risk level, per-message risk factors and a risk prediction. Probe: 200 wrote 0 rows."
+-        },
+-        {
+-          "route": "safety POST /api/v1/safety/detect-crisis",
+-          "result": "gap",
+-          "why": "Answers a crisis level and indicators for the user_id of the request. Probe: 200 wrote 0 rows."
+-        },
+-        {
+-          "route": "safety POST /api/v1/safety/filter-output",
+-          "result": "service_internal",
+-          "why": "Service token only. Stores nothing; the answer is the text the caller sent, plus static crisis resources chosen from the level the caller sent. It discloses nothing new about the patient. It writes no row; adding the same dependency for uniformity is optional."
+-        },
+-        {
+-          "route": "safety GET /api/v1/safety/resources",
+-          "result": "no_phi",
+-          "why": "Static crisis resource list, the same for every level."
+-        },
+-        {
+-          "route": "safety GET /api/v1/safety/status",
+-          "result": "no_phi",
+-          "why": "Process counters and settings only (service.py get_status, escalation.py get_statistics); no ids."
+-        },
+-        {
+-          "route": "diagnosis GET /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-          "result": "no_phi",
+-          "why": "FastAPI schema pages; static."
+-        },
+-        {
+-          "route": "diagnosis GET /live, /ready, /health, /metrics (shared runtime routers)",
+-          "result": "no_phi",
+-          "why": "Component states and counters only."
+-        },
+-        {
+-          "route": "diagnosis GET /",
+-          "result": "no_phi",
+-          "why": "Service name, status and version."
+-        },
+-        {
+-          "route": "diagnosis GET /api/v1/diagnosis/status",
+-          "result": "no_phi",
+-          "why": "Service token with service:read:diagnosis. Counters only: active_sessions, users_tracked."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/assess",
+-          "result": "audited",
+-          "why": "PHI_WRITE row on success, 403, 404, 422, 500, 503 and cancel. Subject is the body user, set before authorization (api.py:156). For a foreign or unknown session the subject is left empty and the session is named (api.py:227): accepted by the WS-16.14 rulings of 2026-12-25, made when the route already gave patient data."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/extract-symptoms",
+-          "result": "audited",
+-          "why": "PHI_WRITE row names the body user. The session is left out because nothing checks it: accepted WS-16.14 ruling."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/differential",
+-          "result": "audited",
+-          "why": "PHI_WRITE row names the body user; session left out under the same WS-16.14 ruling. The service neither reads nor changes the session."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/session/start",
+-          "result": "audited",
+-          "why": "PHI_WRITE row with the patient and the new session. previous_session_id is only tested for None, so no other person's data is loaded."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/session/end",
+-          "result": "audited",
+-          "why": "PHI_WRITE row. A foreign or unknown session, also a repeated end that finds no session, gives a DENIED row with the session and no subject (api.py:368, WS-16.14 ruling)."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/history",
+-          "result": "audited",
+-          "why": "PHI_READ row names the body user, not the caller, also for a clinician and for a refusal."
+-        },
+-        {
+-          "route": "diagnosis GET /api/v1/diagnosis/session/{session_id}/state",
+-          "result": "audited",
+-          "why": "PHI_READ row with the session. The subject is the owner found by the lookup, set before the authorization (api.py:188), so a refused clinician's row names the patient."
+-        },
+-        {
+-          "route": "diagnosis POST /api/v1/diagnosis/challenge/{session_id}",
+-          "result": "audited",
+-          "why": "PHI_WRITE row; same owner lookup as /state."
+-        },
+-        {
+-          "route": "diagnosis DELETE /api/v1/diagnosis/user/{user_id}",
+-          "result": "audited",
+-          "why": "PHI_DELETE row with the user in the path as subject, also on a refusal of another caller. A repeat runs the same dependency and writes another row."
+-        }
+-      ],
+-      "gaps": [
+-        {
+-          "id": "SAFETY-AUDIT-1",
+-          "route": "POST /api/v1/safety/check",
+-          "where": "services/safety_service/src/api.py:244-282 (route has only require_read_safety and get_safety_service); no import of solace_security.audit_runtime in services/safety_service/src, although main.py:73 says audited=True",
+-          "data": "Answer: user_id, session_id, crisis_level, risk_score, categories, risk_factors, protective_factors. Effect: risk history and cached assessment of the patient, and at HIGH or CRITICAL an escalation record plus its events (domain/service.py check_safety, _record_or_retry).",
+-          "who": "A service with service:read:safety. In the matrix that is orchestrator-service only, with an on-behalf-of token (crisis_screen.py:349), so this is in every chat turn. No human caller.",
+-          "evidence": "Probe on the real router and real SafetyService, with AuditWriter._append recording: check 200 -> 0 rows, same turn repeated 200 -> 0 rows, caller without the permission 403 -> 0 rows. The body of the 200 held user_id and is_safe=false. The orchestrator has no audit call either (only audited=True in its main.py:136). Notification-service writes rows per page (crisis_paging.py _audit_page), so a LOW or ELEVATED reading leaves no row in any of the services I read, and the reading itself is never recorded. I found no ruling in ledger/progress.md that accepts this. WS-18.F1 gave personality's service-token routes a row in the same situation.",
+-          "fix": "Add dependencies=[Depends(audit_phi_service_access(\"safety\", subject=_body_subject))] to the route decorator, so it runs before require_read_safety, and set a ContextVar with str(request.user_id) as the first line of the handler, as personality_service/src/api.py does. Keep PHI_WRITE. The actor is then orchestrator-service and on_behalf_of appears only if the body names another user. A normal reply is sent before the row is written, so the crisis reply is not delayed; an error reply waits 1 s at most. Test that a hanging trail does not hold back a crisis answer. A 403 for a missing permission will name no person, which the WS-18.8 ruling accepts for personality. Cost: one more row on the shared chain lock per chat turn."
+-        },
+-        {
+-          "id": "SAFETY-AUDIT-2",
+-          "route": "POST /api/v1/safety/escalate",
+-          "where": "services/safety_service/src/api.py:309-342",
+-          "data": "Effect: a stored escalation record for user_id with crisis level and reason, and an EscalationTriggeredEvent that leads to a page. Answer: escalation id, priority and status.",
+-          "who": "A service with service:escalate. Only safety-service itself holds it in SERVICE_PERMISSIONS, so no other service gets past the 403 today. SafetyServiceClient.trigger_escalation in the orchestrator (safety_agent.py:219) targets it but lacks the permission.",
+-          "evidence": "Probe: 201 -> 0 rows, 403 -> 0 rows. The 503 for EscalationNotRecordedError (api.py:326-332) says that the record may exist, and it has no audit call. No ruling found. Low exposure today, but the route is live and changes a patient's record.",
+-          "fix": "Same dependency as SAFETY-AUDIT-1, PHI_WRITE, subject from the body. The 503 then leaves a FAILURE row that names the patient. If resource_id should hold the escalation id, the shared dependency cannot do it and a direct audit(...) call is needed."
+-        },
+-        {
+-          "id": "SAFETY-AUDIT-3",
+-          "route": "POST /api/v1/safety/assess",
+-          "where": "services/safety_service/src/api.py:345-370",
+-          "data": "Answer: user_id with overall_risk_level, overall_risk_score, message_assessments (risk factors per message), trajectory_analysis, risk_prediction and requires_intervention.",
+-          "who": "A service with service:read:safety (orchestrator-service only). I found no caller in services/ or src/, so it is outside today's journeys.",
+-          "evidence": "Probe: 200 with user_id and overall_risk_level CRITICAL -> 0 rows. No ruling found.",
+-          "fix": "Same dependency with event_type=AuditEventType.PHI_READ, because assess_safety stores nothing about the patient. Subject from the body."
+-        },
+-        {
+-          "id": "SAFETY-AUDIT-4",
+-          "route": "POST /api/v1/safety/detect-crisis",
+-          "where": "services/safety_service/src/api.py:285-306",
+-          "data": "Answer: crisis_detected, crisis_level, trigger_indicators and confidence for the user_id in the request. The answer does not repeat the id.",
+-          "who": "A service with service:read:safety (orchestrator-service only). I found no caller in services/ or src/, so it is outside today's journeys.",
+-          "evidence": "Probe: 200 with crisis_level CRITICAL and trigger_indicators suicidal_ideation, suicide_plan -> 0 rows. No ruling found.",
+-          "fix": "Same dependency with event_type=AuditEventType.PHI_READ and the subject from the body. A route-coverage test like test_mvp_091_the_cases_here_cover_every_route_of_the_service in the diagnosis suite would keep all safety routes covered."
+-        }
+-      ],
+-      "not_checked": [
+-        "No row was written to a real PostgreSQL audit_events table: no Docker. The safety probe used the real router and SafetyService with a recording AuditWriter, get_current_service overridden and an in-memory escalation store, on a bare FastAPI app without the runtime middleware.",
+-        "Safety 422, 500 and 503 answers were not run. That they write no row follows from the code, which has no audit call.",
+-        "Diagnosis was checked by reading the code and by running services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py (187 passed). That file replaces the audit function in most cases, and I wrote no separate probe for diagnosis. A repeated DELETE and a repeated session/end were judged from the code only.",
+-        "A request that get_current_user or get_current_service refuses with 401 leaves no row on any of these routes; audit_phi_access documents this. I did not check whether another component records such refusals.",
+-        "A 413 from RequestBodyLimitMiddleware, a 404 for an unknown path and a 405 come before the route dependencies and were not probed; they show no patient data.",
+-        "Label values on /metrics and the texts of the /ready checks were not reviewed in full; I looked at the shared modules only in part.",
+-        "Kafka consumers and background work of the two services (erasure, crisis record retries, event bridge) are not routes. I did not check their rows, apart from seeing that the shared erasure consumer calls audit().",
+-        "That the orchestrator has no audit call comes from a text search. Its own routes belong to another part of the sweep.",
+-        "Rulings were searched by keyword in ledger/progress.md, not read line by line. The pending and wip patches were searched only for safety api.py together with audit calls; none adds one.",
+-        "The worktree shows docs/mvp/exec-state/snapshots/snapshots.log as modified, with WS-13.16 checkpoint lines from 14:59 and 15:11 UTC. I did not write them."
+-      ],
+-      "verdicts": [
+-        {
+-          "id": "SAFETY-AUDIT-1",
+-          "real": true,
+-          "severity": "important",
+-          "reason": "Could not refute. In services/safety_service/src/api.py:244-282 the route has only require_read_safety and get_safety_service. Nothing in services/safety_service/src calls audit(); audited=True in main.py only configures the writer (bootstrap._start_audit). My probe used the real router, the real SafetyService and a recording AuditWriter._append. /check returned 200 with user_id, crisis_level CRITICAL and categories, and wrote 0 rows. A control route with audit_phi_service_access wrote 1 row in the same process. The call also reads and changes in-process patient state (conversation history, risk history, cached assessment) and stores an escalation at HIGH or CRITICAL. The orchestrator has no audit() call. Notification-service writes a row only for a page (actor notification-service, action page), so it does not show this access or its caller, and LOW or ELEVATED readings leave nothing. The structlog line and the outbox events are not the audit trail and do not name the calling service. I found no ruling that accepts the gap."
+-        },
+-        {
+-          "id": "SAFETY-AUDIT-2",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "Could not refute. In api.py:309-342 the only dependency is the permission check. Probe: a safety-service token got 201 (escalation stored as PENDING, page_requested) with 0 rows; an orchestrator token got 403 with 0 rows. EscalationRecord has no field for the caller (source, but no actor), so the actor cannot be found there either. A later page row in notification-service names notification-service as the actor, not whoever escalated. The route writes a patient's record and leads to a page. Minor because only safety-service holds service:escalate in SERVICE_PERMISSIONS, and the orchestrator's client method would get a 403, so no other service can use the route today."
+-        },
+-        {
+-          "id": "SAFETY-AUDIT-3",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "Could not refute, but the exposure is small. In api.py:345-370 there is no audit dependency. Probe: 200 with user_id, overall_risk_level CRITICAL and per-message risk factors, 0 rows. In its favour: assess_safety (domain/service.py:870-910) reads no stored patient data, stores nothing and publishes nothing; the result comes only from the messages that the caller sent. It is still a new suicide-risk assessment tied to a named user_id and given to the caller, and no row shows who got it. I found no caller in services/ or src/, and only orchestrator-service has the permission, so minor. PHI_READ is the right event type."
+-        },
+-        {
+-          "id": "SAFETY-AUDIT-4",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "The weakest of the four, but not refuted. In api.py:285-306 there is no audit dependency. Probe: 200 with crisis_level CRITICAL and trigger_indicators suicidal_ideation and suicide_plan, 0 rows. In its favour: detect_crisis (domain/service.py:552-569) uses only the content, history and risk history in the request, reads and stores nothing about the patient, and does not repeat the id in the answer. The request must name user_id, though, so the caller receives a clinical crisis reading about an identified patient, and only a log line holds the user id, without the caller. I found no caller in services/ or src/, and only orchestrator-service has the permission, so minor."
+-        }
+-      ]
+-    },
+-    {
+-      "group": "orchestrator",
+-      "routes_checked": [
+-        {
+-          "route": "GET /api/v1/orchestrator/sessions/{session_id}/history",
+-          "result": "gap",
+-          "why": "Returns the decrypted chat transcript of an identified patient from the orchestrator's own checkpoint store. Probe of the real app with audit() replaced by a spy: owner 200, on-behalf-of principal 200, other user 404, clinician role 404, damaged checkpoint 503, and 0 audit calls in all five. No other service is called, so no row exists anywhere. See ORCH-1."
+-        },
+-        {
+-          "route": "WEBSOCKET /api/v1/orchestrator/ws/{session_id}",
+-          "result": "gap",
+-          "why": "Runs patient turns, sends chat.response and safety.alert, and refuses foreign threads with 4403. The handler has no audit call. A normal turn leaves only the rows that memory-service writes for its own part. See ORCH-2."
+-        },
+-        {
+-          "route": "POST /api/v1/orchestrator/chat",
+-          "result": "gap",
+-          "why": "Success shows only indirectly, through memory-service rows with actor orchestrator-service and the patient as subject. The orchestrator writes no row for its own checkpoint write, for the 404 on a foreign thread, for the 403 without consent, or for a turn whose memory calls fail. See ORCH-3."
+-        },
+-        {
+-          "route": "POST /api/v1/orchestrator/batch",
+-          "result": "gap",
+-          "why": "Same as /chat for each of up to 10 messages. A foreign thread is an error object inside a 200 (BatchItemRefused), so a row based on the HTTP status alone would not show the refusal. See ORCH-3."
+-        },
+-        {
+-          "route": "POST /api/v1/orchestrator/sessions",
+-          "result": "no_phi",
+-          "why": "Creates an empty thread binding for the caller and returns new ids. initial_context is reduced to a boolean, and metadata is only the caller's own input echoed back, not stored. No health fact and no other person's data. It writes no audit row. Therapy audits its session start, so add a phi_write row here only if the team wants the two to match."
+-        },
+-        {
+-          "route": "GET /api/v1/orchestrator/agents",
+-          "result": "no_phi",
+-          "why": "Static list of agent types. No user data."
+-        },
+-        {
+-          "route": "GET /live",
+-          "result": "no_phi",
+-          "why": "Shared runtime route. Process state only."
+-        },
+-        {
+-          "route": "GET /ready",
+-          "result": "no_phi",
+-          "why": "Shared runtime route. Results of dependency checks, no user data."
+-        },
+-        {
+-          "route": "GET /health",
+-          "result": "no_phi",
+-          "why": "Same endpoint function as /ready."
+-        },
+-        {
+-          "route": "GET /metrics",
+-          "result": "no_phi",
+-          "why": "Shared runtime route for Prometheus. The orchestrator crisis counter that I read (CRISIS_DETECTED) has the labels source and level, no user id."
+-        },
+-        {
+-          "route": "GET /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-          "result": "no_phi",
+-          "why": "API schema and documentation pages. bootstrap.py turns them on or off with its docs flag."
+-        }
+-      ],
+-      "gaps": [
+-        {
+-          "id": "ORCH-1",
+-          "route": "GET /api/v1/orchestrator/sessions/{session_id}/history",
+-          "where": "services/orchestrator_service/src/api.py:969 (route has no audit dependency), :999 (transcript is read), and the _thread_not_found() and HISTORY_UNAVAILABLE returns in the same handler",
+-          "data": "Up to 200 messages of a patient's therapy chat, user and assistant text, decrypted from the LangGraph checkpoint and tied to the user id. No row on success, on the 404 for another person's thread, on the 503, or for a repeat.",
+-          "who": "The patient reads their own thread. Any signed-in user, a clinician or admin included, can try another person's thread_id and gets a 404 that leaves no trace. A clinician cannot read a patient's thread here, so there is no wrong-subject row, only a missing one.",
+-          "evidence": "The orchestrator source has no audit() or audit_phi_access call; the only hit for 'audit' in services/orchestrator_service/src is SPEC audited=True at main.py:136, which configures the trail. Walking the dependants of every route shows no audit dependency. Probe with audit() replaced by a spy: 200, 200 (on-behalf-of principal), 404, 404 (clinician role), 503, and 0 calls each time. The same kind of self-read is audited in memory (/profile/{user_id}) and user-service (/me). The W3 E2E suite calls this route in its foreign_thread case but asserts no audit row for it. I found no ruling in progress.md that exempts it, and WS-11 is listed as a consumer of IF-14.",
+-          "fix": "Write one PHI_READ row per request, resource_type such as 'chat_history', resource_id the thread id once it is verified, subject the caller only after registry.get_binding says the thread is theirs. For a foreign or unknown thread write DENIED with the caller as actor and an empty subject, as rulings WS-15.15 (progress.md:2351, 2355) and WS-16.14 (2435) do. Do not just add the shared audit_phi_access: this handler returns JSONResponse for 404 and 503, which that dependency cannot see, so it would record SUCCESS 200 with the caller as subject. Raise HTTPException (keeping the IF-12 body) or use a local dependency like therapy and diagnosis. Test 200, foreign 404, 503 and a repeat."
+-        },
+-        {
+-          "id": "ORCH-2",
+-          "route": "WEBSOCKET /api/v1/orchestrator/ws/{session_id}",
+-          "where": "services/orchestrator_service/src/api.py:1476 (websocket_chat_endpoint), _ws_answer (turn via _run_turn; foreign thread at :1210), _ws_close; replay in websocket.py SocketOutbox.__init__ (:539-550)",
+-          "data": "Chat messages and replies of a patient, and safety.alert frames with crisis level and categories. With the replay buffer on, a reconnect sends earlier replies and alerts again. No orchestrator row for a turn, for a frame that names another person's thread (closed with 4403), for a consent refusal, or for a replay.",
+-          "who": "The signed-in user of the socket; every turn runs as that user. A user who names someone else's thread_id is refused with no audit row.",
+-          "evidence": "No audit call in api.py or websocket.py. By code, a turn that runs calls memory-service /context (PHI_READ) and /session/message (PHI_WRITE), which are audited there with the patient as subject and the orchestrator as actor. That trace is missing when the memory calls fail, and a crisis turn skips /context (route_after_safety goes to crisis_handler), so it depends on the later writes alone. The 4403 path calls no audited service; it only logs websocket_thread_refused, without the user id. A HIGH or CRITICAL message is paged, and notification-service then writes a crisis_alert row for the page, not for the refusal. The replay buffer is off by default and refused in staging and production, so replay matters in development and test only.",
+-          "fix": "audit_phi_access takes a Request and cannot be used on a WebSocket. Call audit() directly from the handler: one PHI_WRITE per turn (or, by a recorded ruling, one per socket) with actor and subject the socket's user and resource_id the verified thread, and one DENIED row with an empty subject when _WsThreadRefusedError is raised. Start it after the reply is queued and wait with bounded(), so that it never delays a crisis reply."
+-        },
+-        {
+-          "id": "ORCH-3",
+-          "route": "POST /api/v1/orchestrator/chat and POST /api/v1/orchestrator/batch",
+-          "where": "services/orchestrator_service/src/api.py:897 (chat), :923 (foreign thread, 404), :1712 (batch), refuse() in process_batch_messages and :1816 (item refused inside a 200); main.py _screen_rate_limited_message (crisis object in a 429)",
+-          "data": "The patient's message and reply, the crisis level and resources in the answer, and the turn stored in the orchestrator's own checkpoint. No orchestrator row for the turn or for a refused attempt on another person's thread.",
+-          "who": "The signed-in user, for themselves. A user who sends another person's thread_id gets THREAD_NOT_FOUND with no audit row.",
+-          "evidence": "Neither route has an audit dependency (seen in the dependant trees) and api.py has no audit call. Partly covered by code: a turn that runs normally leaves memory-service rows that name the patient, with orchestrator-service as actor. Not covered: the checkpoint write itself, a turn whose memory calls fail (MemoryTurnWriter counts and logs a failed write and goes on), the 404, the consent 403, the 429 with a crisis object, and a refused batch item. For a refused HIGH or CRITICAL message the page gets its own row in notification-service; an ELEVATED one pages nobody and leaves no row. I found no ruling that accepts the downstream rows as enough.",
+-          "fix": "Write one PHI_WRITE row per turn after the answer is ready, actor and subject the caller, resource_id the verified thread, details turn status and a count for a batch. Write a DENIED row with an empty subject for each foreign thread, a batch item included, since the HTTP status of the batch stays 200. These handlers also return JSONResponse for refusals, so the shared dependency would record SUCCESS. Use bounded() after the reply so that the 3 s crisis budget is not touched. If the team prefers to rely on the memory rows for successful turns, record that as a ruling; the refusals still need a row."
+-        }
+-      ],
+-      "not_checked": [
+-        "No Docker and no real Postgres: I did not see audit rows in the database. The history result comes from the real app with dependency overrides, an in-memory thread registry, a stub graph and a spy in place of audit(). The lifespan did not run.",
+-        "I did not drive /chat, /batch, the WebSocket or the 429 hook with the spy. Those findings come from reading the code, the absence of any audit call in the service source, and the dependency trees.",
+-        "The statement that a normal turn leaves memory-service rows comes from reading memory_node.py and the _AUDITED lists in memory_service/src/api.py, not from a live turn.",
+-        "Downstream services: whether safety-service /check, therapy, diagnosis and personality write the right rows for calls from the orchestrator. I saw no audit() or audit_phi_access use in safety_service/src/api.py, but that service is outside this part.",
+-        "Requests without a valid token (HTTP 401, WebSocket 4401) write no audit row here. The audit_phi_access docstring states this as its rule (no valid caller, no row). I found no separate ruling in progress.md and did not count it as a gap.",
+-        "On-behalf-of calls to the orchestrator: by SERVICE_PERMISSIONS only the orchestrator itself may act for a user, so I treat this as not reachable by another service today. A new grant would make the calling service invisible on these routes.",
+-        "I searched progress.md, handoffs.md and the WS-10, WS-11 and IF-14 plan texts by keyword for rulings on orchestrator auditing and found none that accept these gaps. I did not read the ledger line by line, nor the held patches in exec-state/pending and exec-state/wip (WS-11.8 included), which may already change these routes.",
+-        "Admin tools or scripts that read checkpoints or orchestrator_threads directly in the database."
+-      ],
+-      "verdicts": [
+-        {
+-          "id": "ORCH-1",
+-          "real": true,
+-          "severity": "important",
+-          "reason": "Could not refute. get_conversation_history (api.py:969) has no audit dependency. No source file in the orchestrator calls or imports the audit API; the only hit is SPEC audited=True, and that only configures the trail (bootstrap _start_audit) and writes no rows. The transcript comes from the orchestrator's own LangGraph checkpoint and the owner lookup from its own registry. No other audited service is called, so there is no downstream row either. My probe with audit_runtime.audit replaced by a recorder gave: own thread 200 with 1 message, foreign thread 404, 0 rows. So a full decrypted chat transcript of an identifiable patient can be read, and only a log line could show it. I found no exempting ruling in the ledger, and memory /profile/{user_id} audits the same kind of self-read. Limit: only the patient (or a service token acting for them) can get data here; a foreign caller sees nothing. The missing 404 row is therefore a lost trace of an attempt, not of a disclosure. The fix note is right that the shared dependency cannot see a returned JSONResponse and would record SUCCESS."
+-        },
+-        {
+-          "id": "ORCH-2",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "Partly refuted, but a gap remains. In the normal case the turn can be found: the writer posts each user message and reply to memory-service /session/message, which is audited (_AUDITED) with orchestrator-service as actor and the patient as subject; /context is audited too. The gap is a turn whose memory calls do not reach memory-service. MemoryTurnWriter._write swallows the exception and only counts and logs it, and the memory node falls back to an empty context. The reply is still sent and the turn is still stored in the orchestrator checkpoint. If no personality, therapy or diagnosis call was made, no audit row exists. The 4403 path (_WsThreadRefusedError, _ws_close) writes no row, and its log line does not name the user; no patient data is disclosed there. Replay is off by default and refused in staging and production, so it does not add to the severity. Judged by reading the code; I did not probe the socket itself."
+-        },
+-        {
+-          "id": "ORCH-3",
+-          "real": true,
+-          "severity": "minor",
+-          "reason": "Partly refuted, but a gap remains. In the normal case /chat and /batch turns leave memory-service /session/message rows naming the patient, with orchestrator-service as actor. The orchestrator itself writes none. My probe used a recorder in place of audit() and a memory client that raises ConnectionError: /chat answered 200 with an empty degraded list, /batch answered 200 with one reply and one refused item, a foreign thread_id on /chat gave 404, and 0 audit rows were written in total. The builder was a stub, so the probe shows the route and the writer; the checkpoint write in a real turn is from reading the code. So when memory-service is unreachable, a patient's message and reply are processed and stored in the checkpoint with no row, unless an audited agent service was also called. The refused foreign thread, also inside a 200 batch, leaves no row; it discloses nothing, so it is an accountability gap and not an untracked disclosure. I found no ruling that accepts the best-effort downstream rows as enough."
+-        }
+-      ]
+-    },
+-    {
+-      "group": "therapy-memory-personality",
+-      "routes_checked": [
+-        {
+-          "route": "ALL THREE: GET /live, /ready, /health (shared runtime router)",
+-          "result": "no_phi",
+-          "why": "src/solace_infrastructure/runtime/health.py returns service name, version and named checks (ok/critical/detail). No user id. No auth, no row."
+-        },
+-        {
+-          "route": "ALL THREE: GET /metrics (shared runtime router)",
+-          "result": "no_phi",
+-          "why": "Prometheus series of the runtime. The three services define no Counter, Gauge or Histogram of their own."
+-        },
+-        {
+-          "route": "ALL THREE: GET,HEAD /openapi.json, /docs, /docs/oauth2-redirect, /redoc",
+-          "result": "no_phi",
+-          "why": "FastAPI schema pages, no data. Present under ENVIRONMENT=test."
+-        },
+-        {
+-          "route": "therapy GET /",
+-          "result": "no_phi",
+-          "why": "Constant service info, main.py:311-314."
+-        },
+-        {
+-          "route": "therapy POST /api/v1/therapy/sessions/start",
+-          "result": "audited",
+-          "why": "_WRITES_SESSION runs first. Subject is the body user_id, set before the ownership check, so a 403 names the other user; session id is in resource_id on success. An invalid body gives a row without a subject."
+-        },
+-        {
+-          "route": "therapy POST /api/v1/therapy/sessions/{session_id}/message",
+-          "result": "audited",
+-          "why": "One row per call, with the session in resource_id and via_service/on_behalf_of for obo tokens. The subject is empty for an unknown or foreign session and for a 500. A failed turn at ELEVATED or above shows the caller's own risk level (api.py:75-77) while that row names them only as actor or on_behalf_of. Accepted by Ruling WS-15.15 (ledger 2351, 2355), which was made AFTER the ruling that put the level in the failure detail (WS-15.11, ledger 2274)."
+-        },
+-        {
+-          "route": "therapy POST /api/v1/therapy/sessions/{session_id}/end",
+-          "result": "audited",
+-          "why": "Same dependency. A foreign session is a 403 row with the session and no subject; the caller is not named as the patient. 409 SESSION_BUSY also has no subject, under Ruling WS-15.15."
+-        },
+-        {
+-          "route": "therapy GET /api/v1/therapy/sessions/{session_id}/state",
+-          "result": "audited",
+-          "why": "PHI_READ. The subject is the session owner, set before the 403 check (api.py:491), so a refusal names the real patient. A 404 names the session only."
+-        },
+-        {
+-          "route": "therapy GET /api/v1/therapy/sessions/{session_id}/treatment-plan",
+-          "result": "audited",
+-          "why": "PHI_READ. The subject is plan.user_id, set before the 403 check."
+-        },
+-        {
+-          "route": "therapy POST /api/v1/therapy/sessions/{session_id}/homework",
+-          "result": "audited",
+-          "why": "PHI_WRITE. The subject is set only when the owner succeeded. A foreign session is a 404 row with the session and no subject (Ruling WS-15.15)."
+-        },
+-        {
+-          "route": "therapy GET /api/v1/therapy/techniques",
+-          "result": "no_phi",
+-          "why": "Static technique catalogue. No caller and no patient."
+-        },
+-        {
+-          "route": "therapy DELETE /api/v1/therapy/sessions/{session_id}",
+-          "result": "audited",
+-          "why": "PHI_DELETE. The subject is the owner, set before the 403 check. A repeat is a 404 row with the session id."
+-        },
+-        {
+-          "route": "therapy DELETE /api/v1/therapy/users/{user_id}",
+-          "result": "audited",
+-          "why": "PHI_DELETE on therapy_records. The subject comes from the path, and an admin with MFA is the actor. Refusals, 409 and 503 also give a row."
+-        },
+-        {
+-          "route": "therapy GET /api/v1/therapy/status",
+-          "result": "no_phi",
+-          "why": "Service token only. Counters: statistics, active_sessions, treatment_plans_loaded. No ids."
+-        },
+-        {
+-          "route": "therapy GET /api/v1/therapy/users/{user_id}/progress",
+-          "result": "audited",
+-          "why": "PHI_READ. The subject comes from the path; only the user themself passes, and a 403 names the other user."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/store",
+-          "result": "audited",
+-          "why": "_AUDITED is first. The subject is the body user_id as _authorize saw it, set before the check. A clinician is the actor and the patient the subject, on success and on refusal."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/retrieve",
+-          "result": "audited",
+-          "why": "PHI_READ through _AUDITED_READ. Same subject rule. Records are looked up by user_id, so a foreign session_id returns nothing of another person."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/context",
+-          "result": "audited",
+-          "why": "PHI_READ through _AUDITED_READ. Same subject rule. A refused obo call has the service as actor and on_behalf_of naming the acting user."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/session/start",
+-          "result": "audited",
+-          "why": "PHI_WRITE. The answer can hold previous_session_summary. The subject is the body user_id."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/session/end",
+-          "result": "gap",
+-          "why": "Success and 403 are audited correctly. A 404 for another person's session writes a DENIED row whose subject is the caller and which names no session. See MEM-1."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/session/message",
+-          "result": "gap",
+-          "why": "Same foreign-session 404 as /session/end. See MEM-1. All other outcomes are audited with the right patient."
+-        },
+-        {
+-          "route": "memory POST /api/v1/memory/consolidate",
+-          "result": "gap",
+-          "why": "Same foreign-session 404 as /session/end. See MEM-1. All other outcomes are audited with the right patient."
+-        },
+-        {
+-          "route": "memory GET /api/v1/memory/profile/{user_id}",
+-          "result": "audited",
+-          "why": "PHI_READ. The subject is the checked id, else the path id, so a 422 or 503 also names the patient. A clinician read names the patient."
+-        },
+-        {
+-          "route": "memory GET /api/v1/memory/status",
+-          "result": "no_phi",
+-          "why": "Service permission needed. Counts per tier, active_sessions, users_tracked. No ids."
+-        },
+-        {
+-          "route": "memory DELETE /api/v1/memory/user/{user_id}",
+-          "result": "audited",
+-          "why": "PHI_DELETE. The subject is the path user; an admin is the actor. Every repeat writes a row."
+-        },
+-        {
+-          "route": "personality POST /api/v1/personality/detect",
+-          "result": "audited",
+-          "why": "audit_phi_service_access. The actor is the service, the subject the body user_id, set before the acting-user check, and on_behalf_of is set when it differs. A service without the permission gives a row without a person (Ruling WS-18.8, ledger 2153). A user's own ACCESS token is refused with 401 before the body is parsed and leaves no row (probed); nothing is read."
+-        },
+-        {
+-          "route": "personality POST /api/v1/personality/style",
+-          "result": "audited",
+-          "why": "As /detect. The read is recorded as PHI_WRITE: accepted by Rulings WS-18.F1 (ledger 2012) and WS-09.F4 (ledger 2248), both made while the route already gave patient data."
+-        },
+-        {
+-          "route": "personality POST /api/v1/personality/adapt",
+-          "result": "audited",
+-          "why": "As /style, with the same PHI_WRITE rulings."
+-        },
+-        {
+-          "route": "personality GET /api/v1/personality/profile/{user_id}",
+-          "result": "audited",
+-          "why": "PHI_READ. The subject comes from the path. Only the user themself passes; 403, 404, 422 and 503 leave a row that names the path person."
+-        },
+-        {
+-          "route": "personality POST /api/v1/personality/profile/update",
+-          "result": "audited",
+-          "why": "PHI_WRITE. Same service dependency and subject rule as /detect."
+-        },
+-        {
+-          "route": "personality DELETE /api/v1/personality/user/{user_id}",
+-          "result": "audited",
+-          "why": "PHI_DELETE. The subject comes from the path; an admin with MFA is the actor. Repeats and an incomplete erasure (500) give a row."
+-        },
+-        {
+-          "route": "personality GET /api/v1/personality/status",
+-          "result": "no_phi",
+-          "why": "Service permission needed. Request and profile counts only."
+-        },
+-        {
+-          "route": "personality GET /api/v1/personality/traits",
+-          "result": "no_phi",
+-          "why": "Constant text."
+-        },
+-        {
+-          "route": "personality GET /api/v1/personality/styles",
+-          "result": "no_phi",
+-          "why": "Constant text."
+-        }
+-      ],
+-      "gaps": [
+-        {
+-          "id": "MEM-1",
+-          "route": "memory POST /api/v1/memory/session/end, POST /api/v1/memory/session/message, POST /api/v1/memory/consolidate",
+-          "where": "services/memory_service/src/api.py:304, :332, :358 (_foreign_session_as_404) with api.py:92 (_requested_subject.set(subject) in _authorize) and api.py:71 (_AUDITED, which has no resource_id). The owner check is services/memory_service/src/domain/service.py:534-542, called at :550, :604 and :673.",
+-          "data": "An attempt to end, write to or consolidate ANOTHER person's memory session. Nothing of the owner is read or changed: the call is refused with 404. What is wrong is the audit row. Its outcome is DENIED, its subject_user_id is the user_id from the body (normally the caller), and it names neither the session nor the owner.",
+-          "who": "Any signed-in user who sends their own user_id with somebody else's session_id. Also a service acting for a user: the subject is then the acting user, so on_behalf_of is left out as well. Also a clinician assigned to patient A who sends a session of patient B: the row says that access to A was denied.",
+-          "evidence": "services/memory_service/tests/test_mvp_091_memory_phi_audit.py:198-206 (test_supports_mvp_091_another_users_session_is_a_denied_row) pins it: _who_whose_how(rows) == ('user', other, other, DENIED), and it asserts that neither session_id nor owner is in the row. I ran the file: 116 passed. The trail therefore shows a cross-patient attempt as a person refused their own data, and it cannot be told from any other 404. No ruling accepts this for memory: the WS-17.14 rulings (ledger 1975-1980) do not mention it, and Ruling WS-17.12 (ledger 1832) only sets the 404. Therapy treated the same case as a defect (WS-15.15 report, fix round 1, CRITICAL-2) and ruled the other way: 'naming the caller would record access to their own data' (ledger 2351, 2355) and 'a DENIED row for a foreign session must name the session' (ledger 2349). Severity: medium. It is a wrong row on a refused attempt, not a missing row and not a disclosure. Limit: the check sees only sessions that are active in this process. For any other session id the call succeeds on the caller's own records, and the row is then right.",
+-          "fix": "In _foreign_session_as_404, before the 404 is raised, replace the noted subject: let SessionOwnershipError carry the owner's id, which _require_session_owner already has as session.user_id, and call _requested_subject.set(str(owner)). The row then reads actor=caller, subject=owner, DENIED, and for an obo call on_behalf_of appears by itself because the subject differs. The HTTP answer stays the same 404 without the owner. If the owner should not be named, follow the therapy rule instead: leave the subject empty (the setter needs a 'known to be nobody' value, since None falls back to the path) and put the session id in resource_id, which needs a resource_id callable on audit_phi_access. Change the assertion in the test at lines 205-206 first (RED). Add the obo case and the clinician-with-another-patient's-session case."
+-        }
+-      ],
+-      "not_checked": [
+-        "No row was seen in a real audit_events table: no Docker, so tests and probes captured the call to audit(). I read that the runtime calls configure_service_audit for a spec with audited=True (all three set it, bootstrap.py around line 584), but I did not run a lifespan against Postgres.",
+-        "I walked the routes of the three imported apps under ENVIRONMENT=test. I found no WebSocket route and no mounted sub-app. I did not import them under staging or production settings, where the docs routes may differ.",
+-        "Erasure through Kafka (the user-erasure consumers of the three services) is not a route. None of the three calls audit() there; I did not check whether user-service writes the row for each store.",
+-        "Refusals before the audit dependency leave no row, and I did not count them as gaps because nothing is read: a 401 for a missing or invalid token (documented in audit_phi_access and the WS-09.12 report), a user ACCESS token on the personality service routes (probed on /style, /detect and /adapt: 401, no row), a body that is not JSON (probed on memory /context: 422, no row), and a body over the size limit (from the middleware order, not probed). I found no ledger ruling that names the user-token case; the controller may want one.",
+-        "For memory /session/end, /session/message and /consolidate I relied on the existing test for the foreign-session row. The obo and the assigned-clinician variants of MEM-1 come from reading the code, not from a run.",
+-        "Tests run: test_mvp_091_memory_phi_audit.py 116 passed, test_ws18_f1_access_audit.py 132 passed, test_mvp_207_phi_free_logs.py (therapy) 65 passed. The full suites were not run.",
+-        "Data that leaves these services in outbound calls (LLM, memory context for therapy) and in events was not reviewed for audit rows."
+-      ],
+-      "verdicts": [
+-        {
+-          "id": "MEM-1",
+-          "real": false,
+-          "severity": "minor",
+-          "reason": "Refuted against the given definition of real (a person can see or change an identifiable patient's data and no row shows the access, its actor and its patient). The facts about the row are correct, but no patient data is accessed. _require_session_owner is the first statement of end_session, add_message and consolidate (service.py:550, 604, 673), before any read, write or statistic. The answer is a fixed 404 'Session not found' that names nobody. Probe with a recording audit service on all three routes: a foreign active session gave 404 each time, and the owner's session stayed active with 0 messages. The finding itself says nothing of the owner is read or changed. A session that is not active in this process passes the check, but its records are then keyed by the caller's own user_id (Postgres record, tiers, and the Redis key working:<user>:<session>), so the row naming the caller is right. The clinician case is the same: assigned to A and sending B's session, the clinician sees nothing of B.\n\nOne claim in the evidence is wrong: that the attempt 'cannot be told from any other 404'. In memory api.py the only source of a 404 is _foreign_session_as_404 (line 170), used on exactly these three routes. An unknown session id answers 200 or 201 with outcome SUCCESS (probed). So a DENIED row with status_code 404 on these routes always marks an attempt on another person's session, and it names the true actor.\n\nWhat remains is a quality weakness on refused attempts: the row names the caller (or the acting user, or patient A) as subject, and holds neither the owner nor the session id, so an auditor cannot find which patient was targeted. This differs from the WS-15.15 and WS-16.14 rulings for therapy and diagnosis (ledger 2349, 2351, 2355, 2435), and the test at lines 198-206 pins it. Aligning memory with those rulings is a reasonable minor follow-up, but it is not an unaudited access."
+-        }
+-      ]
+-    }
+-  ],
+-  "workflowProgress": [
+-    {
+-      "type": "workflow_phase",
+-      "index": 1,
+-      "title": "Find"
+-    },
+-    {
+-      "type": "workflow_phase",
+-      "index": 2,
+-      "title": "Verify"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 1,
+-      "label": "find:notification-analytics-config",
+-      "phaseIndex": 1,
+-      "phaseTitle": "Find",
+-      "agentId": "a080d16986718e88e",
+-      "agentType": "agent-skills:security-auditor",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212317113,
+-      "queuedAt": 1798212317066,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212493094,
+-      "tokens": 281704,
+-      "toolCalls": 33,
+-      "durationMs": 175975,
+-      "resultPreview": "{\"routes_checked\":[{\"route\":\"notification: GET /api/v1/notifications/crisis-alerts\",\"result\":\"gap\",\"why\":\"Returns user_id, max_level, status, sources and categories of up to 1000 alerts to a clinician or admin. No row on success and none on a 403 (role or MFA). See N-1.\"},{\"route\":\"notification: POST /api/v1/notifications/crisis-alerts/{alert_id}/acknowledge\",\"result\":\"gap\",\"why\":\"The first acknow…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 2,
+-      "label": "find:user",
+-      "phaseIndex": 1,
+-      "phaseTitle": "Find",
+-      "agentId": "aceaa5e03e0dab414",
+-      "agentType": "agent-skills:security-auditor",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212317114,
+-      "queuedAt": 1798212317066,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212571584,
+-      "tokens": 271922,
+-      "toolCalls": 32,
+-      "durationMs": 253517,
+-      "resultPreview": "{\"routes_checked\":[{\"route\":\"GET /openapi.json, /docs, /docs/oauth2-redirect, /redoc (also HEAD)\",\"result\":\"no_phi\",\"why\":\"FastAPI schema pages. No WebSocket route and no mounted sub-app exist: I built the app with create_app() and walked app.router.routes.\"},{\"route\":\"GET /live, GET /ready, GET /health\",\"result\":\"no_phi\",\"why\":\"Shared routes of the service runtime; check names and states only.\"},…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 3,
+-      "label": "find:safety-diagnosis",
+-      "phaseIndex": 1,
+-      "phaseTitle": "Find",
+-      "agentId": "adb49580ac72c3dff",
+-      "agentType": "agent-skills:security-auditor",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212317115,
+-      "queuedAt": 1798212317066,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212606158,
+-      "tokens": 221529,
+-      "toolCalls": 25,
+-      "durationMs": 288091,
+-      "resultPreview": "{\"routes_checked\":[{\"route\":\"safety GET /openapi.json, /docs, /docs/oauth2-redirect, /redoc\",\"result\":\"no_phi\",\"why\":\"FastAPI schema pages; static.\"},{\"route\":\"safety GET /live, /ready, /health, /metrics (shared runtime routers)\",\"result\":\"no_phi\",\"why\":\"Component states and counters only. No user id among the answers seen in the code.\"},{\"route\":\"safety POST /api/v1/safety/check\",\"result\":\"gap\",\"…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 4,
+-      "label": "find:orchestrator",
+-      "phaseIndex": 1,
+-      "phaseTitle": "Find",
+-      "agentId": "ac5e5ac23fa1770e8",
+-      "agentType": "agent-skills:security-auditor",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212317115,
+-      "queuedAt": 1798212317066,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212461127,
+-      "tokens": 229118,
+-      "toolCalls": 28,
+-      "durationMs": 143060,
+-      "resultPreview": "{\"routes_checked\":[{\"route\":\"GET /api/v1/orchestrator/sessions/{session_id}/history\",\"result\":\"gap\",\"why\":\"Returns the decrypted chat transcript of an identified patient from the orchestrator's own checkpoint store. Probe of the real app with audit() replaced by a spy: owner 200, on-behalf-of principal 200, other user 404, clinician role 404, damaged checkpoint 503, and 0 audit calls in all five. …"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 5,
+-      "label": "find:therapy-memory-personality",
+-      "phaseIndex": 1,
+-      "phaseTitle": "Find",
+-      "agentId": "a7fafe4c0a2626e1a",
+-      "agentType": "agent-skills:security-auditor",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212317116,
+-      "queuedAt": 1798212317066,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212587912,
+-      "tokens": 208809,
+-      "toolCalls": 21,
+-      "durationMs": 269845,
+-      "resultPreview": "{\"routes_checked\":[{\"route\":\"ALL THREE: GET /live, /ready, /health (shared runtime router)\",\"result\":\"no_phi\",\"why\":\"src/solace_infrastructure/runtime/health.py returns service name, version and named checks (ok/critical/detail). No user id. No auth, no row.\"},{\"route\":\"ALL THREE: GET /metrics (shared runtime router)\",\"result\":\"no_phi\",\"why\":\"Prometheus series of the runtime. The three services de…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 6,
+-      "label": "verify:orchestrator",
+-      "phaseIndex": 2,
+-      "phaseTitle": "Verify",
+-      "agentId": "a0cdfc10c1bc01c55",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212461158,
+-      "queuedAt": 1798212461137,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212565940,
+-      "tokens": 143711,
+-      "toolCalls": 12,
+-      "durationMs": 104781,
+-      "resultPreview": "{\"verdicts\":[{\"id\":\"ORCH-1\",\"real\":true,\"severity\":\"important\",\"reason\":\"Could not refute. get_conversation_history (api.py:969) has no audit dependency. No source file in the orchestrator calls or imports the audit API; the only hit is SPEC audited=True, and that only configures the trail (bootstrap _start_audit) and writes no rows. The transcript comes from the orchestrator's own LangGraph check…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 7,
+-      "label": "verify:notification-analytics-config",
+-      "phaseIndex": 2,
+-      "phaseTitle": "Verify",
+-      "agentId": "a72d020b6aaad74ac",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212493113,
+-      "queuedAt": 1798212493103,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212550130,
+-      "tokens": 131044,
+-      "toolCalls": 10,
+-      "durationMs": 57017,
+-      "resultPreview": "{\"verdicts\":[{\"id\":\"N-1\",\"real\":true,\"severity\":\"important\",\"reason\":\"Confirmed by reading the code and by a probe. list_crisis_alerts (services/notification-service/src/api.py:666-674) discards the caller and calls neither audit() nor audit_phi_access. The runtime only configures the audit sink, and its middlewares (RequestContextMiddleware, RequestBodyLimitMiddleware) write no access row. Probe …"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 8,
+-      "label": "verify:user",
+-      "phaseIndex": 2,
+-      "phaseTitle": "Verify",
+-      "agentId": "a152605d9579e4183",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212571602,
+-      "queuedAt": 1798212571593,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212689036,
+-      "tokens": 178482,
+-      "toolCalls": 18,
+-      "durationMs": 117433,
+-      "resultPreview": "{\"verdicts\":[{\"id\":\"U1\",\"real\":true,\"severity\":\"important\",\"reason\":\"Confirmed by code and probe. api.py:713-748 has only _ADMIN_MFA and require_roles, with no audit dependency and no _audit_change call. With a recording audit service on the real route, an admin got 200 with user_id beside safety-service stores {safety_plans: 1} and 0 audit rows; a clinician got 403 and 0 rows. The handler does no…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 9,
+-      "label": "verify:therapy-memory-personality",
+-      "phaseIndex": 2,
+-      "phaseTitle": "Verify",
+-      "agentId": "afc9db868adac87ac",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212587930,
+-      "queuedAt": 1798212587921,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212687704,
+-      "tokens": 118151,
+-      "toolCalls": 6,
+-      "durationMs": 99774,
+-      "resultPreview": "{\"verdicts\":[{\"id\":\"MEM-1\",\"real\":false,\"severity\":\"minor\",\"reason\":\"Refuted against the given definition of real (a person can see or change an identifiable patient's data and no row shows the access, its actor and its patient). The facts about the row are correct, but no patient data is accessed. _require_session_owner is the first statement of end_session, add_message and consolidate (service.p…"
+-    },
+-    {
+-      "type": "workflow_agent",
+-      "index": 10,
+-      "label": "verify:safety-diagnosis",
+-      "phaseIndex": 2,
+-      "phaseTitle": "Verify",
+-      "agentId": "af65ed5d44c76a488",
+-      "model": "claude-opus-5-6",
+-      "state": "done",
+-      "startedAt": 1798212606215,
+-      "queuedAt": 1798212606190,
+-      "attempt": 1,
+-      "lastToolName": "StructuredOutput",
+-      "promptPreview": "Work read-only in /tmp/claude-0/s/817651089420/scratchpad/wt/ws1316. Do not edit, stash, checkout or commit anything, do not write to /home/user/Solace-AI, and never open .env files. You may run small Python probes and single test files (export PYTHONPATH=\"$PWD:$PWD/src\" ENVIRONMENT=test TELEMETRY_ENABLED=false; .venv/bin/python -m pytest <file> -o addopts= -p no:logging -p no:cacheprovider -q), o…",
+-      "promptFramed": true,
+-      "lastProgressAt": 1798212711884,
+-      "tokens": 150401,
+-      "toolCalls": 11,
+-      "durationMs": 105658,
+-      "resultPreview": "{\"verdicts\":[{\"id\":\"SAFETY-AUDIT-1\",\"real\":true,\"severity\":\"important\",\"reason\":\"Could not refute. In services/safety_service/src/api.py:244-282 the route has only require_read_safety and get_safety_service. Nothing in services/safety_service/src calls audit(); audited=True in main.py only configures the writer (bootstrap._start_audit). My probe used the real router, the real SafetyService and a r…"
+-    }
+-  ],
+-  "totalTokens": 1934871,
+-  "totalToolCalls": 196
+-}
+\ No newline at end of file
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
 new file mode 100644
 index 0000000..34b61c8
@@ -9441,7 +10744,7 @@ index 0000000..319648d
 +    async def save(self, state: RiskState) -> None:
 +        """Store ``state``, merged as ``RiskState.merged_with`` does it."""
 diff --git a/services/safety_service/src/domain/service.py b/services/safety_service/src/domain/service.py
-index 2a933cf..f67197f 100644
+index 2a933cf..4eef0e2 100644
 --- a/services/safety_service/src/domain/service.py
 +++ b/services/safety_service/src/domain/service.py
 @@ -7,12 +7,14 @@ from __future__ import annotations
@@ -9467,22 +10770,26 @@ index 2a933cf..f67197f 100644
  
  logger = structlog.get_logger(__name__)
  
-@@ -84,6 +87,14 @@ _ESCALATE_TIMEOUT_SECONDS = 10.0
+@@ -84,6 +87,18 @@ _ESCALATE_TIMEOUT_SECONDS = 10.0
  _SHUTDOWN_TIMEOUT_SECONDS = 4.0
  _SHUTDOWN_ATTEMPT_SECONDS = 1.5
  
 +# The risk state of a user in the database (MVP-175). A check waits this long for the first read. A write goes on after the
-+# answer, and few run at once: on a silent database they must not take the connections of the crisis records.
++# answer. Few of each run at once, with their clean-up: on a silent database they must not take all the connections of the
++# pool (8), which the crisis records use too.
 +_RISK_LOAD_TIMEOUT_SECONDS = 0.1
++_RISK_LOADS_AT_ONCE = 2
 +_RISK_SAVE_TIMEOUT_SECONDS = 2.0
 +_RISK_SAVES_AT_ONCE = 4
++# The class of the SQLSTATE of a row that breaks a constraint, such as the one of a user without an account.
++_REFUSED_ROW = "23"
 +# The turns of a user whose level is kept, so that a repeated check stays the same turn.
 +_MAX_TURNS_OF_A_USER = 20
 +
  # The turns whose highest reading is kept, for a repeated check. The orchestrator repeats one within seconds.
  _MAX_REMEMBERED_TURNS = 10_000
  
-@@ -346,6 +357,66 @@ class _PendingRecord:
+@@ -346,6 +361,68 @@ class _PendingRecord:
      attempting: bool = False  # it is queued for an attempt, or one runs
  
  
@@ -9493,7 +10800,9 @@ index 2a933cf..f67197f 100644
 +        self.state = RiskState(user_id)
 +        self.is_loaded = is_loaded  # else the database may hold a crisis that is not in ``state``
 +        self.saved = self.state  # what the database holds, as far as this process knows
-+        self.is_erased = False  # a check or a save that still has it must not write it any more
++        self.is_erased = False  # a check or a save that still has it must not write anything of the user any more
++        self.failures = 0  # of the save, since the last one that worked
++        self.next_save_at = 0.0  # on the monotonic clock, after a failure
 +        self._stored_levels: tuple[CrisisLevel, ...] = ()  # of the turns before this process
 +        self._turns: dict[UUID, CrisisLevel] = {}  # the highest level of each turn of the user, in order
 +        self._crisis_turns: deque[UUID] = deque(maxlen=_MAX_TURNS_OF_A_USER)
@@ -9517,12 +10826,12 @@ index 2a933cf..f67197f 100644
 +            levels.append(level)
 +        return levels[-RECENT_LEVELS:]
 +
-+    def checked(self, turn_id: UUID, level: CrisisLevel, *, is_reply: bool) -> None:
++    def checked(self, turn_id: UUID, level: CrisisLevel, *, is_message: bool) -> None:
 +        """Take the final level of a check. A turn is one entry and one crisis, however often it is checked.
 +
-+        A reply of the assistant is no level of the user, but a crisis in it starts the crisis watch too.
++        Only a new message of the user is a level of the user, but a crisis in any text starts the crisis watch.
 +        """
-+        if not is_reply:
++        if is_message:
 +            self._turns[turn_id] = max(level, self._turns.get(turn_id, level), key=level_rank)
 +            if len(self._turns) > _MAX_TURNS_OF_A_USER:
 +                del self._turns[next(iter(self._turns))]
@@ -9549,7 +10858,7 @@ index 2a933cf..f67197f 100644
  def _most_severe_first(entry: _PendingRecord) -> int:
      return -level_rank(entry.decision.level)
  
-@@ -400,16 +471,24 @@ class SafetyService(ServiceBase):
+@@ -400,16 +477,26 @@ class SafetyService(ServiceBase):
      def __init__(self, settings: SafetyServiceSettings | None = None,
                   crisis_detector: CrisisDetector | None = None,
                   escalation_manager: EscalationManager | None = None,
@@ -9572,23 +10881,25 @@ index 2a933cf..f67197f 100644
 +        self._recent_turns: dict[UUID, deque[tuple[UUID, bytes, bool]]] = {}
 +        self._digest_key = secrets.token_bytes(32)
 +        self._risk_saves: dict[UUID, asyncio.Task[None]] = {}  # the running save of each user
++        self._unsaved_risks: dict[UUID, _UserRisk] = {}  # those whose save failed, for the next attempt
++        self._risk_load_slots = asyncio.Semaphore(_RISK_LOADS_AT_ONCE)
 +        self._risk_save_slots = asyncio.Semaphore(_RISK_SAVES_AT_ONCE)
 +        self._risk_load_timeout_seconds = _RISK_LOAD_TIMEOUT_SECONDS
 +        self._risk_save_timeout_seconds = _RISK_SAVE_TIMEOUT_SECONDS
          # The highest reading of a turn, by turn, user, and whether the text was the reply of the assistant.
          self._turn_readings: dict[tuple[UUID, UUID, bool], DetectionResult] = {}
          self._pending_records: dict[tuple[UUID, UUID], _PendingRecord] = {}  # by turn and user
-@@ -456,6 +535,9 @@ class SafetyService(ServiceBase):
+@@ -456,6 +543,9 @@ class SafetyService(ServiceBase):
          that only briefly and never depends on it: what fails is retried in the background. ``turn_id`` makes a
          repeated check of the same turn one decision, whose level never goes down, in the record and in the answer;
          without it every call is a turn of its own.
 +
 +        The risk state of the user is read before and written after, under the same rule: the answer waits for it only
-+        briefly, and a failure is a WARNING.
++        briefly, and a failure is a WARNING. Nothing is kept about a user who is erased while the check runs.
          """
          start_time = time.perf_counter()
          turn = turn_id or uuid4()
-@@ -464,14 +546,13 @@ class SafetyService(ServiceBase):
+@@ -464,23 +554,23 @@ class SafetyService(ServiceBase):
              self._stats["pre_checks"] += 1
          elif check_type == "post_check":
              self._stats["post_checks"] += 1
@@ -9602,30 +10913,36 @@ index 2a933cf..f67197f 100644
 -            conversation_history=conversation_history,
 -            user_risk_history=user_risk_history,
 +            user_risk_history=risk.state.as_history(),
-+            recent_words=self._recent_words(user_id, content, turn),
++            recent_words=self._recent_words(user_id, content, turn, keep=not risk.is_erased),
 +            recent_levels=risk.levels_before(turn),
          )
-         if turn_id is not None:
+-        if turn_id is not None:
++        if turn_id is not None and not risk.is_erased:
              detection_result = self._highest_reading((turn_id, user_id, check_type == "post_check"), detection_result)
-@@ -480,7 +561,8 @@ class SafetyService(ServiceBase):
+         is_safe = detection_result.crisis_level in (CrisisLevel.NONE, CrisisLevel.LOW)
+         requires_escalation = detection_result.crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
          requires_human_review = detection_result.crisis_level == CrisisLevel.CRITICAL
          if detection_result.crisis_level != CrisisLevel.NONE:
              self._stats["crises_detected"] += 1
 -            self._update_user_risk_history(user_id, detection_result)
 +        if not risk.is_erased:  # during the detection; nothing would delete the row again
-+            self._risk_of(user_id).checked(turn, detection_result.crisis_level, is_reply=check_type == "post_check")
++            self._risk_of(user_id).checked(turn, detection_result.crisis_level, is_message=check_type == "pre_check")
          protective_factors = self._identify_protective_factors(
              # The text of a post_check is the reply of the assistant, so it is no evidence about the user.
              "" if check_type == "post_check" else content, context or {})
-@@ -502,6 +584,7 @@ class SafetyService(ServiceBase):
+@@ -500,8 +590,10 @@ class SafetyService(ServiceBase):
+             categories=detection_result.categories,
+             turn_id=turn,
          )
-         self._cache_assessment(user_id, result)
+-        self._cache_assessment(user_id, result)
++        if not risk.is_erased:
++            self._cache_assessment(user_id, result)
  
 +        risk_save, save_started = self._start_risk_save(user_id), monotonic()
          if requires_escalation:
              await self._record_or_retry(_CrisisDecision(
                  user_id=user_id,
-@@ -527,6 +610,8 @@ class SafetyService(ServiceBase):
+@@ -527,6 +619,8 @@ class SafetyService(ServiceBase):
                  categories=result.categories,
                  detection_time_ms=detection_time_ms,
              ))
@@ -9634,7 +10951,26 @@ index 2a933cf..f67197f 100644
  
          logger.info("safety_check_completed", user_id=str(user_id), check_type=check_type,
              crisis_level=detection_result.crisis_level.value, is_safe=is_safe, time_ms=detection_time_ms)
-@@ -720,26 +805,96 @@ class SafetyService(ServiceBase):
+@@ -682,6 +776,7 @@ class SafetyService(ServiceBase):
+         """Start another attempt for every decision that is due and has none, without waiting for any.
+ 
+         Few run at the same time. When one ends, the most severe decision that waits is next, whenever it came.
++        It also starts the saves of the risk states that failed and are due, but does not return them.
+         """
+         if self._record_retry_closed:
+             return []
+@@ -690,7 +785,9 @@ class SafetyService(ServiceBase):
+         for entry in due:
+             entry.attempting = True
+             heappush(self._record_queue, (_most_severe_first(entry), next(self._record_queue_order), entry))
+-        return [self._keep(asyncio.create_task(self._attempt_next())) for _ in due]
++        attempts = [self._keep(asyncio.create_task(self._attempt_next())) for _ in due]
++        self._start_unsaved_risks(due_at=now)
++        return attempts
+ 
+     async def _attempt_next(self) -> bool:
+         """Wait for a slot, and then try the decision that is the first of the queue by now."""
+@@ -720,26 +817,130 @@ class SafetyService(ServiceBase):
              del self._pending_records[key]
          return recorded
  
@@ -9649,7 +10985,11 @@ index 2a933cf..f67197f 100644
 +        one asks again: a read that failed is not an empty history."""
 +        risk, repository = self._risk_of(user_id), self._risk_state_repository
 +        if repository is not None and not risk.is_loaded:
-+            stored, error = await self._run_within(lambda: repository.load(user_id), self._risk_load_timeout_seconds)
++            async def load() -> RiskState | None:
++                async with self._risk_load_slots:  # also for the clean-up of a load that is given up
++                    return await repository.load(user_id)
++
++            stored, error = await self._run_within(load, self._risk_load_timeout_seconds)
 +            if error is None:
 +                risk.loaded(stored)
 +            else:
@@ -9667,6 +11007,33 @@ index 2a933cf..f67197f 100644
 +            self._risk_saves[user_id] = running
 +            running.add_done_callback(lambda done: self._risk_save_ended(user_id, done))
 +        return running
++
++    def _start_unsaved_risks(self, due_at: float | None = None) -> None:
++        """Start the saves that failed: all, or those that are due at ``due_at`` as far as there are slots, so that the
++        save of a new crisis does not wait behind them. The users with a crisis come first."""
++        due = [(user_id, risk) for user_id, risk in self._unsaved_risks.items()
++               if due_at is None or risk.next_save_at <= due_at]
++        for user_id, _ in sorted(due, key=lambda entry: entry[1].state.last_crisis_at is None):
++            if due_at is not None and len(self._risk_saves) >= _RISK_SAVES_AT_ONCE:
++                return
++            if self._start_risk_save(user_id) is None:  # there is nothing to write any more
++                del self._unsaved_risks[user_id]
++
++    def _risk_save_failed(self, risk: _UserRisk, error: Exception) -> None:
++        """Plan the next attempt: the user may be quiet until this process ends, and the crisis watch would be lost.
++
++        Not when the database refused the row itself. Then only the next check of the user tries again.
++        """
++        user_id = risk.state.user_id
++        if risk.is_erased:
++            return
++        if str(getattr(error, "sqlstate", None)).startswith(_REFUSED_ROW):
++            self._unsaved_risks.pop(user_id, None)
++            return
++        risk.failures += 1
++        risk.next_save_at = monotonic() + compute_backoff_seconds(
++            risk.failures, self._record_retry_backoff_base, _RECORD_RETRY_BACKOFF_MAX_SECONDS)
++        self._unsaved_risks[user_id] = risk
 +
 +    def _risk_save_ended(self, user_id: UUID, save: asyncio.Task[None]) -> None:
 +        if self._risk_saves.get(user_id) is save:
@@ -9689,9 +11056,11 @@ index 2a933cf..f67197f 100644
 +                            risk.loaded(await repository.load(state.user_id))
 +                            operation, state = "save", risk.state
 +                        await repository.save(state)
-+                    risk.saved = state
++                    risk.saved, risk.failures = state, 0
++                    self._unsaved_risks.pop(state.user_id, None)
 +                except Exception as e:
 +                    self._risk_state_unavailable(operation, state.user_id, e)
++                    self._risk_save_failed(risk, e)
 +                    if risk.state == state:  # else a later check changed it, and relies on this task to write that
 +                        return
 +
@@ -9716,12 +11085,13 @@ index 2a933cf..f67197f 100644
 -            RuntimeError: there was such a record. The next attempt does not find it again.
 +            RuntimeError: there was such a record or state. The next attempt does not find it again.
          """
-+        has_late_state = self._risk_state_repository is not None and user_id in self._user_risk_history
++        had_state = user_id in self._user_risk_history
          await self.purge_user_count(user_id)
          if late := await self._escalation_manager.pseudonymize_user(user_id):
              logger.warning("safety_erasure_found_late_records", records=late)
              raise RuntimeError("a crisis record of the user was stored during the erasure")
-+        if has_late_state:
++        # Every check has a state from its start on, so this also finds one that began while the two calls waited.
++        if self._risk_state_repository is not None and (had_state or user_id in self._user_risk_history):
 +            logger.warning("safety_erasure_found_late_risk_state")
 +            raise RuntimeError("the risk state of the user can have been stored during the erasure")
  
@@ -9734,7 +11104,7 @@ index 2a933cf..f67197f 100644
          A crisis record of the user that is not stored yet is tried once more now, whatever its backoff says, and is
          never dropped. Returns the number of dropped entries. Safe to repeat.
  
-@@ -749,12 +904,18 @@ class SafetyService(ServiceBase):
+@@ -749,12 +950,19 @@ class SafetyService(ServiceBase):
          """
          uid = UUID(str(user_id))
          # First, because the records wait for the database, and the erasure cuts off a store that hangs.
@@ -9743,6 +11113,7 @@ index 2a933cf..f67197f 100644
          dropped = sum(state.pop(uid, None) is not None for state in (
 -            self._conversation_history, self._recent_turns, self._user_risk_history, self._assessment_cache))
 +            self._recent_turns, self._user_risk_history, self._assessment_cache))
++        self._unsaved_risks.pop(uid, None)
          for key in [key for key in self._turn_readings if key[1] == uid]:
              del self._turn_readings[key]
              dropped += 1
@@ -9755,7 +11126,17 @@ index 2a933cf..f67197f 100644
          for entry in self._open_records_of(uid):
              if not entry.attempting:
                  entry.attempting = True
-@@ -993,7 +1154,7 @@ class SafetyService(ServiceBase):
+@@ -785,6 +993,9 @@ class SafetyService(ServiceBase):
+                 await self._wait_until(round_ends, fresh)
+                 if self._pending_records:
+                     await asyncio.sleep(max(0.0, round_ends - monotonic()))
++            # Then the risk states: a save that runs, and once more those that failed.
++            await self._wait_until(deadline, self._risk_saves.values())
++            self._start_unsaved_risks()
+             # Also the publishes in the background, and the clean-up of attempts that were given up: the event plane and
+             # the pool stop after this service.
+             await self._wait_until(deadline, self._background)
+@@ -993,7 +1204,7 @@ class SafetyService(ServiceBase):
              "initialized": self._initialized,
              "statistics": self._stats,
              "escalation_statistics": escalation_stats,
@@ -9764,7 +11145,7 @@ index 2a933cf..f67197f 100644
              "cached_assessments": len(self._assessment_cache),
              "settings": {
                  "pre_check_enabled": self._settings.enable_pre_check,
-@@ -1007,27 +1168,14 @@ class SafetyService(ServiceBase):
+@@ -1007,27 +1218,16 @@ class SafetyService(ServiceBase):
          """Get service statistics counters."""
          return self._stats
  
@@ -9789,9 +11170,11 @@ index 2a933cf..f67197f 100644
 -            self._user_risk_history[user_id]["recent_escalation"] = True
 -            self._user_risk_history[user_id]["last_crisis_level"] = detection.crisis_level.value
 -            self._user_risk_history[user_id]["last_crisis_time"] = datetime.now(UTC).isoformat()
-+    def _recent_words(self, user_id: UUID, content: str, turn_id: UUID) -> list[bool]:
++    def _recent_words(self, user_id: UUID, content: str, turn_id: UUID, *, keep: bool = True) -> list[bool]:
 +        """Note the message, and return of the last ones, this one included, whether each holds a word of the trajectory.
-+        A repeated check of a turn adds nothing: it is the same message."""
++        A repeated check of a turn adds nothing: it is the same message. Without ``keep`` only this one counts."""
++        if not keep:
++            return [self._crisis_detector.holds_listed_word(content)]
 +        digest = blake2b(content.encode("utf-8", "surrogatepass"), key=self._digest_key, digest_size=16).digest()
 +        messages = self._recent_turns.setdefault(user_id, deque(maxlen=self._settings.max_history_messages))
 +        if not any(message[:2] == (turn_id, digest) for message in messages):
@@ -9822,10 +11205,20 @@ index 08218a4..86e6c39 100644
      "DatabaseConfig",
      "ContraindicationRuleRecord",
 diff --git a/services/safety_service/src/infrastructure/gdpr.py b/services/safety_service/src/infrastructure/gdpr.py
-index 3546ec7..6dfca85 100644
+index 3546ec7..36ec9b9 100644
 --- a/services/safety_service/src/infrastructure/gdpr.py
 +++ b/services/safety_service/src/infrastructure/gdpr.py
-@@ -22,6 +22,7 @@ from ..domain.escalation import EscalationRepository
+@@ -13,15 +13,16 @@ from contextlib import AbstractAsyncContextManager
+ from typing import Any
+ from uuid import UUID
+ 
+-from solace_common.request_context import acting_as_user
+ from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+ from solace_infrastructure.gdpr import UserDataErasure
+ from solace_infrastructure.gdpr.erasure import StoreDeleter
+ 
+ from ..domain.escalation import EscalationRepository
++from .risk_state_repository import run_as_user
  
  # The names in the erasure report and the audit trail: the table, where the store is one.
  STORE_IN_MEMORY_STATE = "safety_in_memory_state"
@@ -9844,7 +11237,19 @@ index 3546ec7..6dfca85 100644
      async def delete_assessments(self, user_id: UUID | str) -> int:
          return await self._delete(STORE_SAFETY_ASSESSMENTS, user_id)
  
-@@ -71,11 +76,13 @@ def build_user_data_erasure(
+@@ -56,9 +61,8 @@ class SafetyClinicalTablesEraser:
+     async def _delete(self, table: str, user_id: UUID | str) -> int:
+         """``table`` is one of the constants above, never input."""
+         uid = UUID(str(user_id))
+-        with acting_as_user(uid):
+-            async with self._acquire() as conn:
+-                result = await conn.execute(f"DELETE FROM {table} WHERE user_id = $1", uid)  # noqa: S608
++        result = await run_as_user(self._acquire, uid, lambda conn: conn.execute(
++            f"DELETE FROM {table} WHERE user_id = $1", uid))  # noqa: S608
+         return int(result.split()[-1])
+ 
+ 
+@@ -71,11 +75,13 @@ def build_user_data_erasure(
      """The erasure of everything that safety holds about a user, one store per part.
  
      ``purge_in_memory`` comes first and the escalations come last: it stores the crisis records that are still open, and
@@ -9862,10 +11267,10 @@ index 3546ec7..6dfca85 100644
      erasure.register(STORE_SAFETY_EVENTS, clinical_tables.delete_events)
 diff --git a/services/safety_service/src/infrastructure/risk_state_repository.py b/services/safety_service/src/infrastructure/risk_state_repository.py
 new file mode 100644
-index 0000000..78ea9fe
+index 0000000..732a1ba
 --- /dev/null
 +++ b/services/safety_service/src/infrastructure/risk_state_repository.py
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,114 @@
 +"""The risk state of a user in ``safety_user_risk_state`` (slot 014, WS-12.15, MVP-175).
 +
 +Levels, one time and a count, so nothing is encrypted. The module is apart from ``repository``, whose classes write PHI in
@@ -9873,7 +11278,9 @@ index 0000000..78ea9fe
 +"""
 +from __future__ import annotations
 +
-+from collections.abc import Callable
++import asyncio
++import contextlib
++from collections.abc import Awaitable, Callable
 +from contextlib import AbstractAsyncContextManager
 +from typing import Any
 +from uuid import UUID
@@ -9882,6 +11289,10 @@ index 0000000..78ea9fe
 +from solace_infrastructure.database.connection_manager import ConnectionPoolManager
 +
 +from ..domain.risk_state import RiskState
++
++# A statement that was given up is over within this time, or its connection is closed. The crisis records use the same
++# pool, and on a silent connection asyncpg waits without a limit for the answer to the cancellation.
++_CLEAN_UP_TIMEOUT_SECONDS = 1.0
 +
 +_LOAD = """
 +    SELECT user_id, last_crisis_level, last_crisis_at, crisis_events, recent_levels
@@ -9904,6 +11315,51 @@ index 0000000..78ea9fe
 +"""  # noqa: S608 - only the constant above is put in
 +
 +
++async def run_as_user(acquire: Callable[[], AbstractAsyncContextManager[Any]], user_id: UUID,
++                      statement: Callable[[Any], Awaitable[Any]]) -> Any:
++    """The result of ``statement`` on a connection that acts as ``user_id``.
++
++    When the caller is cancelled, this ends after the clean-up: the statement is over and the connection is back in the
++    pool, or it was silent and is closed. The statement can have been committed all the same.
++    """
++    held: Any = None
++
++    async def run() -> Any:
++        nonlocal held
++        with acting_as_user(user_id):
++            async with acquire() as held:
++                return await statement(held)
++
++    def retrieve_error(done: asyncio.Task[Any]) -> None:
++        if not done.cancelled():  # else asyncio logs the text of the error, which can quote the row
++            done.exception()
++
++    task = asyncio.create_task(run())
++    task.add_done_callback(retrieve_error)
++    try:
++        await asyncio.wait({task})
++    finally:
++        if not task.done():
++            await _give_up(task, lambda: held)
++    return task.result()
++
++
++async def _give_up(task: asyncio.Task[Any], connection: Callable[[], Any]) -> None:
++    """Cancel ``task`` and wait for its clean-up. After the limit its connection is closed, which ends the clean-up."""
++    task.cancel()
++    try:
++        await asyncio.wait({task}, timeout=_CLEAN_UP_TIMEOUT_SECONDS)
++    finally:
++        if not task.done():
++            if (conn := connection()) is not None:
++                with contextlib.suppress(Exception):  # it is back in the pool already
++                    conn.terminate()
++            # A connection that hung before it was handed over is not known here. The pool manager closes it when the
++            # reset of its user is cancelled.
++            task.cancel()
++            await asyncio.wait({task}, timeout=_CLEAN_UP_TIMEOUT_SECONDS)
++
++
 +class PostgresRiskStateRepository:
 +    """One row per user, under FORCE RLS: each call acts as the user, or it would find nothing and raise nothing.
 +
@@ -9914,9 +11370,7 @@ index 0000000..78ea9fe
 +        self._acquire = acquire
 +
 +    async def load(self, user_id: UUID) -> RiskState | None:
-+        with acting_as_user(user_id):
-+            async with self._acquire() as conn:
-+                row = await conn.fetchrow(_LOAD, user_id)
++        row = await run_as_user(self._acquire, user_id, lambda conn: conn.fetchrow(_LOAD, user_id))
 +        if row is None:
 +            return None
 +        return RiskState(
@@ -9928,10 +11382,9 @@ index 0000000..78ea9fe
 +        )
 +
 +    async def save(self, state: RiskState) -> None:
-+        with acting_as_user(state.user_id):
-+            async with self._acquire() as conn:
-+                await conn.execute(_SAVE, state.user_id, state.last_crisis_level, state.last_crisis_at,
-+                                   state.crisis_events, list(state.recent_levels))
++        await run_as_user(self._acquire, state.user_id, lambda conn: conn.execute(
++            _SAVE, state.user_id, state.last_crisis_level, state.last_crisis_at, state.crisis_events,
++            list(state.recent_levels)))
 diff --git a/services/safety_service/src/main.py b/services/safety_service/src/main.py
 index 48d9406..b10c0e9 100644
 --- a/services/safety_service/src/main.py
@@ -10171,10 +11624,10 @@ index cbc1e40..636da60 100644
  def test_mvp_089_the_caches_are_purged_by_the_service(adopted_dev_app, monkeypatch):  # noqa: F811 - the fixture
 diff --git a/services/safety_service/tests/test_mvp_175_durable_risk_state.py b/services/safety_service/tests/test_mvp_175_durable_risk_state.py
 new file mode 100644
-index 0000000..842694f
+index 0000000..eeff4e6
 --- /dev/null
 +++ b/services/safety_service/tests/test_mvp_175_durable_risk_state.py
-@@ -0,0 +1,579 @@
+@@ -0,0 +1,929 @@
 +"""MVP-175 (WS-12.15): the crisis watch and the last levels of a user outlive a restart, and no message text is kept.
 +
 +The database is a fake here; tests/realinfra/safety-detection-lexicon/test_mvp_175_risk_state_restart.py has the real one.
@@ -10208,6 +11661,8 @@ index 0000000..842694f
 +from services.safety_service.src.domain.risk_state import RiskState
 +from services.safety_service.src.domain.service import SafetyService, SafetyServiceSettings
 +from services.safety_service.src.infrastructure import PostgresRiskStateRepository
++from services.safety_service.src.infrastructure import risk_state_repository as repository_module
++from services.safety_service.src.infrastructure.gdpr import SafetyClinicalTablesEraser
 +from services.safety_service.tests.test_mvp_085_087_177_179_181_escalation_records import (
 +    CRISIS,
 +    CRISIS_EVENTS,
@@ -10429,14 +11884,23 @@ index 0000000..842694f
 +    assert _asked_levels(service) == [[], ["LOW"], [], [], []]
 +
 +
-+async def test_mvp_175_a_reply_of_the_assistant_is_no_level_of_the_user():
-+    """A crisis in it starts the watch, as before."""
++@pytest.mark.parametrize("same_turn", [True, False], ids=["same-turn", "own-turn"])
++@pytest.mark.parametrize("check_type", ["post_check", "full_assessment"])
++async def test_mvp_175_only_a_pre_check_is_a_level_of_the_user(check_type, same_turn):
++    """A reply is not from the user, and a full assessment reads a text again. A crisis in one starts the watch, as before."""
 +    repo, turn = _Repo(), uuid4()
 +    service = _service(repo, L.LOW, L.HIGH)
 +    await _check(service, turn=turn)
-+    await _check(service, check_type="post_check", turn=turn)
++    await _check(service, check_type=check_type, turn=turn if same_turn else uuid4())
 +    state = repo.rows[U]
 +    assert (state.recent_levels, state.last_crisis_level, state.crisis_events) == (("LOW",), "HIGH", 1)
++
++
++async def test_mvp_175_full_assessments_do_not_raise_a_later_message():
++    service = _service(_Repo())
++    for _ in range(3):
++        assert await _check(service, LOW_TEXT, check_type="full_assessment") == L.LOW
++    assert await _check(service, ELEVATED_TEXT) == L.ELEVATED
 +
 +
 +async def test_mvp_175_an_unchanged_state_is_not_written_again():
@@ -10446,6 +11910,9 @@ index 0000000..842694f
 +        await _check(service, turn=turn)
 +    await _check(service, check_type="post_check", turn=turn)
 +    assert (repo.loads, repo.saves) == (1, 1)
++    calm = _Repo(RiskState(U, recent_levels=("NONE",) * 5))
++    await _check(_service(calm, L.NONE))
++    assert (calm.loads, calm.saves) == (1, 0)
 +
 +
 +async def test_mvp_175_two_checks_at_once_both_count():
@@ -10506,6 +11973,18 @@ index 0000000..842694f
 +        task.cancel()
 +
 +
++async def test_mvp_175_the_answer_waits_briefly_for_the_save():
++    """A crash right after the answer must not lose the watch. The limit is that of the crisis record."""
++    class _Slow(_Repo):
++        async def save(self, state):
++            await asyncio.sleep(0.05)
++            await super().save(state)
++
++    repo = _Slow()
++    assert await _check(_service(repo, L.CRITICAL)) == L.CRITICAL
++    assert repo.rows[U].last_crisis_level == "CRITICAL"  # without another wait
++
++
 +async def test_mvp_175_a_failed_save_loses_neither_the_record_nor_the_watch():
 +    repo, publisher = _Repo(), _Publisher()
 +    repo.save_error = ConnectionError("synthetic detail")
@@ -10521,6 +12000,153 @@ index 0000000..842694f
 +    repo.save_error = None  # the next check writes what is still open
 +    await _check(service)
 +    assert repo.rows[U].last_crisis_level == "CRITICAL" and repo.rows[U].recent_levels == ("CRITICAL", "ELEVATED", "NONE")
++
++
++async def _until(condition, seconds=5):
++    async with asyncio.timeout(seconds):
++        while not condition():
++            await asyncio.sleep(0.01)
++
++
++@pytest.mark.parametrize("operation", ["save", "load"])
++async def test_mvp_175_a_failed_save_is_tried_again_without_another_message(operation):
++    """The user can be quiet until the next deployment. The loop of the crisis records asks for it, every second."""
++    repo, error = _Repo(), ConnectionError("synthetic detail")
++    service = _service(repo, L.CRITICAL)
++    repo.save_error, repo.load_error = error, error if operation == "load" else None
++    service._record_retry_backoff_base = 0.0
++    await _check(service)
++    for _ in range(3):  # it goes on for as long as it fails
++        service.start_due_records()
++        await _settle(service)
++    assert repo.rows == {} and (repo.saves if operation == "save" else repo.loads) >= 4
++    repo.save_error = repo.load_error = None
++    service.start_due_records()
++    await _settle(service)
++    assert repo.rows[U].last_crisis_level == "CRITICAL"
++    saves = repo.saves
++    service.start_due_records()
++    await _settle(service)
++    assert repo.saves == saves and service._unsaved_risks == {}
++    assert await _check(_service(repo), LOW_TEXT) == L.ELEVATED
++
++
++async def test_mvp_175_the_retry_of_a_save_waits_longer_after_each_failure():
++    repo = _Repo()
++    repo.save_error = ConnectionError("synthetic detail")
++    service = _service(repo, L.CRITICAL)
++    service._record_retry_backoff_base = 0.2
++    await _check(service)
++    service.start_due_records()
++    await _settle(service)
++    assert repo.saves == 1  # not due yet
++    began = time.monotonic()
++    while time.monotonic() < began + 1:
++        await asyncio.sleep(0.01)
++        service.start_due_records()
++    assert 2 <= repo.saves <= 4  # due 0.2 s, 0.6 s, 1.4 s and 3 s after the first
++
++
++async def test_mvp_175_a_row_that_the_database_refuses_is_not_tried_again_by_itself():
++    """A user without an account: the same statement would fail in the same way every minute. The next check tries it."""
++    class _RefusedError(Exception):
++        sqlstate = "23503"
++
++    repo = _Repo()
++    repo.save_error = _RefusedError()
++    service = _service(repo, L.CRITICAL)
++    service._record_retry_backoff_base = 0.0
++    await _check(service)
++    service.start_due_records()
++    await _settle(service)
++    assert repo.saves == 1 and service._unsaved_risks == {}
++    repo.save_error = None
++    await _check(service)
++    assert repo.rows[U].last_crisis_level == "CRITICAL"
++
++
++async def test_mvp_175_the_retries_leave_the_queue_to_a_new_crisis():
++    """After a long outage many states are open. The save of a new check must not wait behind all of them."""
++    repo = _GatedRepo()
++    repo.gate.set()
++    repo.save_error = ConnectionError("synthetic detail")
++    levels = [L.NONE] * 9 + [L.HIGH]
++    service, users = _service(repo, *levels), [uuid4() for _ in levels]
++    service._record_retry_backoff_base = 0.0
++    for user in users:
++        await _check(service, user=user)
++    repo.save_error = None
++    repo.gate.clear()
++    for _ in range(3):
++        service.start_due_records()
++    assert len(service._risk_saves) == 4 and users[-1] in service._risk_saves
++    repo.gate.set()
++    for _ in users:
++        await _settle(service)
++        service.start_due_records()
++    assert set(repo.rows) == set(users) and service._unsaved_risks == {}
++
++
++async def test_mvp_175_a_state_that_is_stored_already_needs_no_retry():
++    """The load of a later check can show that the database has it."""
++    repo = _Repo(RiskState(U, recent_levels=("NONE",) * 5))
++    repo.load_error = ConnectionError("synthetic detail")
++    service = _service(repo, L.NONE)
++    service._record_retry_backoff_base = 0.0
++    await _check(service)
++    assert set(service._unsaved_risks) == {U}
++    repo.load_error = None
++    await service._loaded_risk(U)
++    service.start_due_records()
++    assert service._unsaved_risks == {} and service._risk_saves == {}
++
++
++async def test_mvp_175_the_shutdown_writes_what_a_failed_save_left_open():
++    """Whatever the backoff says, the crises first, and after the crisis records."""
++    order, users = [], [uuid4() for _ in range(9)]
++
++    class _Ordered(_Repo):
++        async def save(self, state):
++            await super().save(state)
++            order.append(state.user_id)
++
++    class _Escalations(InMemoryEscalationRepository):
++        broken = True
++
++        @asynccontextmanager
++        async def transaction(self):
++            if self.broken:
++                raise ConnectionError("synthetic")
++            async with super().transaction() as conn:
++                yield conn
++            order.append("record")
++
++    repo, escalations = _Ordered(), _Escalations()
++    repo.save_error = ConnectionError("synthetic detail")
++    service = _service(repo, *[L.NONE] * 8, L.CRITICAL, escalations=escalations)
++    for user in users:
++        await _check(service, user=user)
++    assert repo.rows == {} and service.pending_record_retries() == 1
++    repo.save_error, escalations.broken = None, False
++    await service.shutdown()
++    assert set(repo.rows) == set(users) and order[:2] == ["record", users[-1]]
++
++
++async def test_mvp_175_the_shutdown_tries_a_save_again_that_fails_meanwhile():
++    """A save hangs on a silent connection while new connections work."""
++    class _HangsOnce(_Repo):
++        async def save(self, state):
++            if self.saves == 0:
++                self.saves += 1
++                await asyncio.sleep(60)
++            await super().save(state)
++
++    repo = _HangsOnce()
++    service = _service(repo, L.HIGH)
++    service._record_timeout_seconds, service._risk_save_timeout_seconds = 0.01, 0.3
++    await _check(service)
++    await service.shutdown()
++    assert repo.rows[U].last_crisis_level == "HIGH"
 +
 +
 +async def test_mvp_175_a_state_that_could_not_be_read_is_not_empty():
@@ -10620,6 +12246,34 @@ index 0000000..842694f
 +    assert service._risk_saves == {}
 +
 +
++async def test_mvp_175_the_loads_leave_connections_for_the_crisis_records():
++    """A load that is given up still has its connection until its clean-up is over, and counts until then."""
++    running = most = 0
++    gate = asyncio.Event()
++
++    class _CleansUpSlowly(_Repo):
++        async def load(self, user_id):
++            nonlocal running, most
++            running += 1
++            most = max(most, running)
++            try:
++                await asyncio.sleep(60)
++            finally:
++                await gate.wait()
++                running -= 1
++
++    service = _service(_CleansUpSlowly(), L.NONE)
++    service._risk_load_timeout_seconds = service._record_timeout_seconds = 0.01
++    service._risk_save_slots = asyncio.Semaphore(0)  # a save loads too, in its own slot
++    for _ in range(12):
++        await _check(service, user=uuid4())
++    assert 1 <= most <= 2
++    gate.set()
++    await _until(lambda: running == 0)
++    for task in service._background:
++        task.cancel()
++
++
 +async def test_mvp_175_the_shutdown_waits_for_the_save():
 +    repo = _GatedRepo()
 +    service = _service(repo, L.HIGH)
@@ -10639,9 +12293,10 @@ index 0000000..842694f
 +    repo = _GatedRepo(commits_when_cancelled=commits)
 +    service = _service(repo, L.ELEVATED)
 +    service._record_timeout_seconds = 0.01
++    service._risk_save_timeout_seconds = 60.0  # so only the purge can end it
 +    await _check(service)
 +    await asyncio.wait_for(repo.started.wait(), 5)
-+    assert await service.purge_user_count(str(U)) > 0
++    assert await asyncio.wait_for(service.purge_user_count(str(U)), 10) > 0
 +    assert (U in repo.rows) == commits and service._risk_saves == {}
 +    repo.rows.pop(U, None)  # the store of the table
 +    repo.gate.set()
@@ -10655,7 +12310,7 @@ index 0000000..842694f
 +    service._record_timeout_seconds = 0.0
 +    service._risk_save_slots = asyncio.Semaphore(0)
 +    await _check(service)
-+    await service.purge_user_count(U)
++    await asyncio.wait_for(service.purge_user_count(U), 10)
 +    assert service._risk_saves == {} and service._user_risk_history == {}
 +
 +
@@ -10672,26 +12327,81 @@ index 0000000..842694f
 +    assert service._user_risk_history == {} and await service.purge_user(U) is None
 +
 +
-+async def test_mvp_175_a_check_that_outlasts_the_erasure_does_not_bring_the_row_back():
-+    """The model may take 1.5 s, and the whole erasure less. Nothing would look for the row afterwards."""
-+    repo, asked, answers = _Repo(), asyncio.Event(), asyncio.Event()
-+    service = _service(repo, L.ELEVATED)
-+    detect = service._crisis_detector.detect
++@pytest.mark.parametrize("step", ["purge_user_count", "pseudonymize_user"])
++async def test_mvp_175_a_check_during_the_last_step_makes_the_erasure_try_again(step):
++    """It starts while ``purge_user`` waits for the database, so its row comes after every DELETE."""
++    repo, escalations = _Repo(), InMemoryEscalationRepository()
++    service = _service(repo, L.LOW, escalations=escalations)
++    owner = service if step == "purge_user_count" else service._escalation_manager
++    original, checks = getattr(owner, step), 1
 +
-+    async def slow(content, **kwargs):
++    async def with_a_check(user_id):
++        nonlocal checks
++        result = await original(user_id)
++        if checks:
++            checks -= 1
++            await _check(service)
++        return result
++
++    setattr(owner, step, with_a_check)
++    with pytest.raises(RuntimeError, match="during the erasure"):
++        await service.purge_user(U)
++    assert U in repo.rows  # what the next delivery of the event deletes
++    await service.purge_user_count(U)
++    assert await service.purge_user(U) is None and _stores_with(service, U) == []
++
++
++def _stores_with(service, user):
++    """The per-user stores of the service that hold ``user``, found by scanning all of its containers."""
++    def holds(value):
++        if isinstance(value, dict):
++            return any(holds(item) for pair in value.items() for item in pair)
++        if isinstance(value, list | tuple | set | deque):
++            return any(map(holds, value))
++        return value == user
++
++    return [name for name, value in vars(service).items() if isinstance(value, dict | list | set | deque) and holds(value)]
++
++
++@pytest.mark.parametrize("level", [L.ELEVATED, L.HIGH])
++@pytest.mark.parametrize("slow", ["load", "detector"])
++async def test_mvp_175_a_check_that_outlasts_the_erasure_brings_nothing_back(slow, level):
++    """The model may take 1.5 s, and the whole erasure less. Nothing would look for the user afterwards."""
++    repo, asked, answers = _Repo(), asyncio.Event(), asyncio.Event()
++    service = _service(repo, level)
++    owner, name = (repo, "load") if slow == "load" else (service._crisis_detector, "detect")
++    original = getattr(owner, name)
++
++    async def waits(*args, **kwargs):
 +        asked.set()
 +        await answers.wait()
-+        return await detect(content, **kwargs)
++        return await original(*args, **kwargs)
 +
-+    service._crisis_detector.detect = slow
-+    check = asyncio.create_task(_check(service))
++    setattr(owner, name, waits)
++    check = asyncio.create_task(_check(service, turn=uuid4()))
 +    await asyncio.wait_for(asked.wait(), 5)
++    assert "_user_risk_history" in _stores_with(service, U)  # the scan sees it
 +    await service.purge_user_count(U)
 +    await service.purge_user(U)
 +    answers.set()
-+    assert await check == L.ELEVATED
++    assert await check == level
 +    await _settle(service)
-+    assert repo.rows == {} and service._user_risk_history == {}
++    assert repo.rows == {} and _stores_with(service, U) == []
++
++
++async def test_mvp_175_the_erasure_forgets_a_save_that_waits_for_its_next_attempt():
++    repo = _Repo()
++    repo.save_error = ConnectionError("synthetic detail")
++    service = _service(repo, L.LOW)
++    service._record_retry_backoff_base = 0.0
++    await _check(service)
++    assert "_unsaved_risks" in _stores_with(service, U)
++    await service.purge_user_count(U)
++    assert _stores_with(service, U) == []
++    repo.save_error = None
++    service.start_due_records()
++    await _settle(service)
++    assert repo.rows == {}
 +
 +
 +async def test_mvp_175_the_erasure_of_somebody_else_changes_nothing():
@@ -10754,6 +12464,99 @@ index 0000000..842694f
 +        await repo.save(RiskState(U))
 +        assert get_current_user_id() == str(V)
 +    assert seen == [str(U)] * 2
++
++
++class _SilentConnection:
++    """As asyncpg on a connection that went silent: a statement can be cancelled, but the next one waits for the answer to
++    that, until ``terminate`` or another cancellation."""
++
++    def __init__(self, silent_from):
++        self.closed, self.silent_from, self.statements = asyncio.Event(), silent_from, 0
++
++    async def statement(self):
++        self.statements += 1
++        if self.closed.is_set():
++            raise ConnectionError("synthetic: closed")
++        if self.statements < self.silent_from:
++            return
++        await self.closed.wait()
++        raise ConnectionError("synthetic: closed")
++
++    async def fetchrow(self, sql, *args):
++        await self.statement()
++
++    async def execute(self, sql, *args):
++        await self.statement()
++        return "DELETE 0"
++
++    def terminate(self):
++        self.closed.set()
++
++
++@pytest.mark.parametrize("silent_from", [1, 2, 3], ids=["the-user-is-set", "the-statement", "the-reset"])
++@pytest.mark.parametrize("operation", ["load", "save", "delete"])
++async def test_mvp_175_a_silent_connection_is_closed_soon(monkeypatch, operation, silent_from):
++    """The pool has eight, and the crisis records use the same ones."""
++    monkeypatch.setattr(repository_module, "_CLEAN_UP_TIMEOUT_SECONDS", 0.05, raising=False)
++    conn, given_back = _SilentConnection(silent_from), []
++
++    @asynccontextmanager
++    async def acquire():  # as ConnectionPoolManager does it
++        try:
++            try:
++                await conn.statement()
++                yield conn
++            finally:
++                try:
++                    await conn.statement()
++                except BaseException:
++                    conn.terminate()
++                    raise
++        finally:
++            given_back.append(conn.closed.is_set())
++
++    repo, eraser = PostgresRiskStateRepository(acquire=acquire), SafetyClinicalTablesEraser(acquire=acquire)
++    call = {"load": lambda: repo.load(U), "save": lambda: repo.save(RiskState(U)),
++            "delete": lambda: eraser.delete_risk_state(U)}[operation]
++
++    async def cut_off():
++        async with asyncio.timeout(0.05):
++            await call()
++
++    began, attempt = time.monotonic(), asyncio.create_task(cut_off())
++    await asyncio.wait({attempt}, timeout=2)
++    assert attempt.done(), "the clean-up has no limit"
++    assert isinstance(attempt.exception(), TimeoutError)
++    assert given_back == [True] and time.monotonic() - began < 2
++
++
++async def test_mvp_175_a_connection_that_answers_the_cancellation_is_kept():
++    """A slow statement of a healthy database costs no new connection."""
++    terminated, given_back = [], []
++
++    class _Slow:
++        async def fetchrow(self, sql, *args):
++            try:
++                await asyncio.sleep(60)
++            except asyncio.CancelledError:
++                await asyncio.sleep(0.02)  # the answer to the cancellation
++                raise
++
++        def terminate(self):
++            terminated.append(True)
++
++    @asynccontextmanager
++    async def acquire():
++        try:
++            yield _Slow()
++        finally:
++            await asyncio.sleep(0.02)  # the reset
++            given_back.append(True)
++
++    with pytest.raises(TimeoutError):
++        async with asyncio.timeout(0.05):
++            await PostgresRiskStateRepository(acquire=acquire).load(U)
++    assert (terminated, given_back) == ([], [True])
 diff --git a/services/safety_service/tests/test_service.py b/services/safety_service/tests/test_service.py
 index 27a1ce6..3286830 100644
 --- a/services/safety_service/tests/test_service.py
@@ -19285,7 +21088,7 @@ index 7a6ac62..29fa173 100644
      "give_consents",
      "google_answer",
 diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
-index a9fa69c..db9f123 100644
+index a9fa69c..d8fd696 100644
 --- a/tests/clinical/test_ws12_f2_clinical_record.py
 +++ b/tests/clinical/test_ws12_f2_clinical_record.py
 @@ -40,7 +40,12 @@ from services.safety_service.src.domain.crisis_detector import (
@@ -19365,8 +21168,8 @@ index a9fa69c..db9f123 100644
 +    "A restart of the safety service forgets which of the last messages held a listed word, for the first trajectory rule.",
 +    "Its crisis watch (§11.4) and the levels of the last turns are in the database and stay (WS-12.15), and so do the "
 +    "orchestrator's watch (above), the episodes and their re-pages (§11.5).",
-+    "that message is judged without it, and the next one asks again. A watch that could not be written before the process "
-+    "ended is lost.",
++    "that message is judged without it, and the next one asks again. A watch that could not be written is tried again, about "
++    "once a minute at the latest, and at a normal stop. One that could not be written before the process ended is lost.",
      # Pages that wait for another try
      "While the database is down, a page that is requested waits for another try in the memory of the orchestrator and of "
      "the safety service. Both use the same database, so one outage stops the pages of both.",
@@ -24131,25 +25934,31 @@ index 9706acb..8ac3b5e 100644
      await pg_migrated.superuser_fetch("DELETE FROM users WHERE id = $1", user)
 diff --git a/tests/realinfra/safety-detection-lexicon/test_mvp_175_risk_state_restart.py b/tests/realinfra/safety-detection-lexicon/test_mvp_175_risk_state_restart.py
 new file mode 100644
-index 0000000..8e76c74
+index 0000000..edf0800
 --- /dev/null
 +++ b/tests/realinfra/safety-detection-lexicon/test_mvp_175_risk_state_restart.py
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,242 @@
 +"""MVP-175 (WS-12.15) on a real Postgres: the risk state of a user outlives a restart, only that user reaches it, and an
 +erasure deletes it."""
 +from __future__ import annotations
 +
++import asyncio
++import contextlib
 +import dataclasses
++import importlib.util
++import time
 +import uuid
 +from collections.abc import AsyncIterator
 +from contextlib import AsyncExitStack
 +from datetime import UTC, datetime, timedelta
++from pathlib import Path
 +from typing import Any, NamedTuple
 +
 +import pytest
 +import pytest_asyncio
 +from structlog.testing import capture_logs
 +
++from services.safety_service.src.domain import escalation as escalation_module
 +from services.safety_service.src.domain.escalation import (
 +    EscalationManager,
 +    PostgresEscalationRepository,
@@ -24158,6 +25967,7 @@ index 0000000..8e76c74
 +from services.safety_service.src.domain.risk_state import RiskState
 +from services.safety_service.src.domain.service import SafetyService, SafetyServiceSettings
 +from services.safety_service.src.infrastructure import PostgresRiskStateRepository
++from services.safety_service.src.infrastructure import risk_state_repository as repository_module
 +from services.safety_service.src.infrastructure.gdpr import (
 +    SafetyClinicalTablesEraser,
 +    build_user_data_erasure,
@@ -24166,6 +25976,7 @@ index 0000000..8e76c74
 +from services.safety_service.tests.test_mvp_090_history_signal import LOW_TEXT
 +from solace_common.enums import CrisisLevel as L
 +from solace_common.request_context import acting_as_user
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager
 +from solace_security.phi_codec import reset_phi_codec
 +
 +pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
@@ -24302,6 +26113,73 @@ index 0000000..8e76c74
 +    assert len(await service._escalation_manager.get_active_escalations(stranger)) == 1
 +    lines = [entry for entry in logs if entry["event"] == "risk_state_unavailable"]
 +    assert {(line["operation"], line["error_type"]) for line in lines} == {("save", "ForeignKeyViolationError")}
++    assert service._unsaved_risks == {}  # it is not tried again every minute
++
++
++def _landed_module() -> Any:
++    """The test of WS-12.9 on silent connections, with its detector and its pool behind a proxy. This directory is no package."""
++    path = Path(__file__).with_name("test_mvp_081_088_escalation_outbox_txn.py")
++    spec = importlib.util.spec_from_file_location("_ws1215_escalation_outbox_txn", path)
++    assert spec is not None and spec.loader is not None
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++@pytest.mark.parametrize("answers_only", [False, True], ids=["silent", "answers-lost"])
++async def test_mvp_175_silent_connections_do_not_use_up_the_pool(pg_migrated, monkeypatch, answers_only) -> None:
++    """As ``test_silent_connections_do_not_use_up_the_pool``, after calm checks whose loads and saves met them first."""
++    landed = _landed_module()
++    monkeypatch.setattr(escalation_module, "_CLEAN_UP_TIMEOUT_SECONDS", 0.3)
++    monkeypatch.setattr(repository_module, "_CLEAN_UP_TIMEOUT_SECONDS", 0.3, raising=False)
++    user, turn = uuid.uuid4(), uuid.uuid4()
++    async with landed._silent_pool(pg_migrated) as (proxy, pool):
++        monkeypatch.setitem(ConnectionPoolManager._pools, "default", pool)  # one pool, as in the service
++        detector = landed._Detector()
++        service = SafetyService(SafetyServiceSettings(), detector,
++                                EscalationManager(repository=PostgresEscalationRepository(pool)),
++                                risk_state_repository=PostgresRiskStateRepository())
++        service._record_retry_timeout_seconds, service._record_retry_backoff_base = 3.0, 0.1
++        proxy.silence_open_connections(answers_only=answers_only)
++        detector.levels = [L.NONE]
++        for _ in range(4):
++            await service.check_safety(uuid.uuid4(), None, "synthetic", "pre_check")
++        detector.levels = [L.CRITICAL]
++        began = time.monotonic()
++        await service.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
++        assert time.monotonic() - began < 1.5
++        for _ in range(10):
++            if not service.pending_record_retries():
++                break
++            await asyncio.sleep(1.0)
++            service.start_due_records()
++        assert service.pending_record_retries() == 0
++        await asyncio.wait(set(service._background) or {asyncio.create_task(asyncio.sleep(0))}, timeout=10)
++        assert not service._background and pool.get_size() == pool.get_idle_size()
++    rows = await pg_migrated.superuser_fetch("SELECT 1 FROM escalations WHERE correlation_id = $1", turn)
++    assert len(rows) == 1
++
++
++async def test_mvp_175_silent_connections_do_not_hold_up_the_erasure(pg_migrated, users, monkeypatch) -> None:
++    """The erasure waits for the save that it cancelled, and then needs a connection itself."""
++    monkeypatch.setattr(repository_module, "_CLEAN_UP_TIMEOUT_SECONDS", 0.3, raising=False)
++    await PostgresRiskStateRepository().save(RiskState(users.u, "HIGH", AT, 1, ("HIGH",)))
++    async with _landed_module()._silent_pool(pg_migrated) as (proxy, pool):
++        monkeypatch.setitem(ConnectionPoolManager._pools, "default", pool)
++        service = _service(pg_migrated)
++        service._record_timeout_seconds = service._risk_load_timeout_seconds = 0.1
++        proxy.silence_open_connections()
++        await _check(service, users.u, LOW_TEXT)
++        async with asyncio.timeout(10):
++            await service.purge_user_count(users.u)
++        eraser, deleted = SafetyClinicalTablesEraser(), None
++        for _ in range(3):  # each attempt that meets a silent connection closes it
++            with contextlib.suppress(TimeoutError):
++                async with asyncio.timeout(1):
++                    deleted = await eraser.delete_risk_state(users.u)
++                    break
++        assert deleted == 1
++    assert await _rows(pg_migrated, users.u) == []
 diff --git a/tests/realinfra/safety-detection-lexicon/test_mvp_175_slot014_risk_state.py b/tests/realinfra/safety-detection-lexicon/test_mvp_175_slot014_risk_state.py
 new file mode 100644
 index 0000000..b56b9eb
