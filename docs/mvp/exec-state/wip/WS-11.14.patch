@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-11.14-report.md b/docs/mvp/exec-state/reports/WS-11.14-report.md
 new file mode 100644
-index 0000000..5203b2e
+index 0000000..a0c13ca
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.14-report.md
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,144 @@
 +# WS-11.14 and WS-11.F2: /batch is bounded (MVP-168, MVP-296), and a turn counts its time from the arrival of the message
 +
 +Trees `WS-11.14:base` (`a798f3a9`, which already holds the first drafts of the two new test files) and `WS-11.14:head` in `snapshots.log`. No git writes. Status: DONE_WITH_CONCERNS.
@@ -115,6 +115,39 @@ index 0000000..5203b2e
 +
 +**Seen, not changed**
 +- `/chat` writes the traceback of a failed turn (`exc_info=True`) before it pages. The development renderer needed 0.4 s of CPU, and 3.5 s on the loaded machine, for it. This is why `test_mvp_297_a_turn_that_fails_late_...` is red under load. It is older than this task.
++
++## Fix round 2
++Trees `WS-11.14:fix2-start` (the same sources as `fix1-head`) and `WS-11.14:fix2-head`. All three findings are closed. Where this section differs from the text above, this section holds.
++
++| Finding | Change |
++|---|---|
++| SPEC-1 | Test only. The test of the stop now has one crisis item between two calm ones, awaits both sets and compares the turn ids and the crisis: `_background` has the crisis turn, `_batch_turns` the two calm ones. |
++| SPEC-2 | Text only: the docstring of `/batch`, one sentence of "Fix round 1" and its ruling 2 now say that a HIGH or CRITICAL message without a turn is never seen by the safety service. The behaviour is unchanged. |
++| CRITICAL-2 | (a) The 0.1 s of grace counts from the moment the crisis is known, when that is after the 2.8 s. (b) `run_turn(on_risk=...)` tells its caller of a level of ELEVATED or above as soon as the turn finds it. An item that is cut shows that crisis with its resources and `turn_timeout`. |
++
++(b) closes more than the listed case. In a batch that is answered at 2.9 s for a crisis text, a calm item whose turn had already paged at 1.8 s also showed the calm reply. Only `/batch` passes `on_risk`; `/chat` and the WebSocket wait for their turn.
++
++**RED** (code of `fix2-start`): the case of the finding answered at 3.3 s with `crisis` null for the second message; the same for a crisis that is known from a text, and for ELEVATED. The cases of `on_risk` failed for the missing argument. The new assertion of SPEC-1 is green on the old code, as the finding says; its RED is the mutant with the two sets swapped (2 failed).
++
++**GREEN:** `test_ws11_f2_turn_clock.py` 90 passed, `test_mvp_168` 20 passed.
++
++**Mutants** on a `cp -r` copy (removed): 10, all killed. "LOW is told too" survived at first; the test got a LOW case.
++
++**Regression** (load 12 to 21)
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests`, four parts | 7806 passed, 4 failed |
++| `tests/integration` | 429 passed |
++| `tests/contracts`, `tests/alignment`, `test_service_conformance.py` | 129 passed, 6 xfailed |
++
++The 4 failures are wall-clock cases. Each has passed since, without the rest of the suite:
++- 297 `a_high_message_does_not_wait_long_...` [30.0-CRITICAL] and `a_turn_that_fails_late_...`: 3 of 3 runs passed.
++- 160 `a_flood_of_long_messages...` [many_users]: 4 of 6 runs passed. With the sources of `fix2-start`, 2 of 3 runs passed.
++- 018 `different_threads_still_run_concurrently` (limit 0.35 s): 5 of 11 runs passed, and 4 of 5 with the sources of HEAD. In the last three pairs, on a calmer machine, both passed each time. It calls `invoke`, which this task does not change.
++
++**Rulings, proposed**
++1. A HIGH or CRITICAL item without a turn is not sent to the safety service in the background either - it is paged already, and a check would only raise HIGH to CRITICAL - cost if wrong: see ruling 2 of fix round 1.
++2. A batch does not wait for safety checks that are still running when it is answered - the crisis reply comes first - cost if wrong: an item whose crisis only that service sees, and finds after the answer, shows the safe reply with `turn_timeout`; its turn still pages.
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
 index c68c08f..a8047e9 100644
 --- a/services/orchestrator_service/src/api.py

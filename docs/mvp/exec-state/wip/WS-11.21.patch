@@ -133,6 +133,129 @@ index 4bc7d7a..7e5c151 100644
  clinician-verified resources before its users join. The US texts and the
  fallback still need the clinician's sign-off.
  
+diff --git a/docs/mvp/exec-state/reports/WS-11.21-report.md b/docs/mvp/exec-state/reports/WS-11.21-report.md
+new file mode 100644
+index 0000000..7c71c37
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.21-report.md
+@@ -0,0 +1,117 @@
++# WS-11.21: the token's locale reaches every crisis resource of the edge, and therapy
++
++D-29, supports MVP-079. Base tree `44fc95d17e6a496605ba1599fe1e338e83198cf4`; the head tree is `WS-11.21:head` in `snapshots/snapshots.log`. No git writes.
++
++## What it does
++
++- The raw `loc` claim goes from the principal to `run_turn` and to every screen of a refused message: `/chat`, `/batch`, the 422, the 429 and all WebSocket paths. The edge corrects nothing; the builder and the edge fallback call `resolve_locale`.
++- The edge's own crisis object (`_local_crisis`) and its reply text use that locale.
++- WebSocket: one helper, `_token_locale(claims)`, asked for every frame and once more at the end of the socket.
++- 429: the limiter keeps the claim of the token that it has verified anyway, and the static list follows it. No second verification. Hand-offs 104 and 569 are done.
++- Therapy gets `"locale"` in the message body: the resolved one of the graph state, or `en-US`.
++- Records: hand-offs 911 and 953, as far as this task makes them true. What waits for WS-15.23 is named in both.
++
++## Files
++
++- Code: `services/orchestrator_service/src/{api,main}.py`, `src/agents/therapy_agent.py` of that service, `src/solace_security/rate_limit.py`, `tests/contracts/orchestrator__therapy/message.json`
++- Docs: `docs/API-HANDOFF.md` (section 5, "Crisis resources"), `docs/CLINICAL-VALIDATION.md` (locale gap, line above the texts, question 24), `docs/KNOWN-LIMITATIONS.md` 1.6
++- New test: `services/orchestrator_service/tests/test_mvp_079_locale_edge.py` (63)
++- New cases: `test_mvp_160_refused_chat_message.py` (12), `tests/solace_security/test_mvp_101_install_rate_limiting.py` (9), `tests/clinical/test_ws12_f2_clinical_record.py`
++- `tests/deploy/test_mvp_352_deploy_runbook.py`: the two tests that hand-off 953 names, rewritten for the new 1.6
++- Setup only: `test_mvp_016_runtime_adoption.py` (stub principal gets `locale`), `test_mvp_160_readiness.py` and `test_mvp_160_refused_chat_message.py` (two stubs take keywords)
++- `test_mvp_078_therapy_contract.py`: the exact body now has `locale`. The provider check of the example leaves out `locale` while `MessageRequest` has no such field (ruling 2).
++
++## RED
++
++- New file: `58 failed, 2 passed`. 54 are `KeyError: 'locale'`; the fallback and alert cases show the US list to `fr-FR` or `und`.
++- Two of these tests were wrong at first and are corrected: the one for messages left behind, seen red again with `KeyError: 'locale'`, and the one through the graph, whose fake answered for other services too. The mutants show that both can fail.
++- 429: `4 failed` in test_mvp_101 and `8 failed` in test_mvp_160, all with the US list.
++- After the code and before the records: the two-way tests in test_ws12_f2 and test_mvp_352 went red, as planned.
++
++## GREEN and regression (machine load 14 to 25 on 4 cores)
++
++| Suite | Result |
++|---|---|
++| final code: new file, 016, 100, 160 readiness, 101, limiter middleware, contracts, clinical record, 352, lint gate, import roots | 637 passed, 2 skipped, 5 xfailed |
++| `services/orchestrator_service/tests`, in 4 parts | 8009 passed, 7 failed (below) |
++| `tests/contracts` | 132 passed, 5 xfailed |
++| `tests/solace_security` | 5198 passed |
++| `tests/integration` | 431 passed |
++| test_mvp_352, test_ws12_f2, test_solace_clinical_core | 325 passed, 2 skipped |
++
++The 7 failures:
++
++- 2 in test_mvp_016: the stub principal had no `locale`. Corrected, green.
++- 5 measure wall clock under load: `never_holds_the_event_loop` (2), `tiny_messages_is_answered_in_time`, `a_flood_of_long_messages[many_users]`, `large_refused_frame_is_read_quickly[names]`, and in repeats `fails_late_leaves_the_page` and `high_message_does_not_wait_long[30.0]`. **On a copy of the base without this change the same tests fail under the same load** (5 in one run, 2 with the flood case in another). The frame test passes alone; its code is not touched.
++
++Mutants on a copy: 43, each drops or changes the locale at one place. 42 are caught by a behaviour test. The other one, the last screen after a close (`_ws_close_foreign`), needs a message in a very short window. The static test catches it: `test_d29_no_call_at_the_edge_leaves_the_locale_out` finds every call without `locale=` in `api.py` and `main.py`. It was switched off for the mutants.
++
++## Rulings (proposed)
++
++1. The 429 takes the locale from the token that the limiter has verified; without one it is en-US - no second verification - a user abroad with an expired token sees US numbers in a 429, as today.
++2. `locale` is pinned in `body_example` of `message.json`, and the check that the provider knows every key leaves it out until WS-15.23 - the contract format has no optional request keys, and the provider ignores the field - a renamed field is seen only when 15.23 lands. When it does, the exception is off by itself.
++3. `_crisis_of_refused`, `_page_refused` and `_answer` keep `locale=None` as default, and the static test finds a call without it - a missing argument must never cost a page at run time - a call from another module than `api.py` and `main.py` is not checked.
++4. Question 24 of the clinical record is replaced, not deleted: it now asks about `es-US` and `en` - it keeps the numbers of 25 and 26, and the old question ends with this task (question 22 still asks about the start before 15.23) - the clinician reads one more question.
++
++## For the join (the static test names every line that is missed)
++
++- **WS-11.16, 11.17, 11.19:** `WsToken.claims` is what `_token_locale` wants.
++  - `_ws_answer`: instead of the argument `locale`, use `_token_locale(token.claims)` at each use, after `token.replace`: in `alert()`, in `_page_refused` of the cancelled frame, in `_run_turn`.
++  - `_ws_close` (the new `_ws_close_foreign`) with its `_ws_screen_unread` calls, and `_ws_left_behind`: `locale=_token_locale(auth.claims)`.
++  - `_ws_close` for a socket over the cap runs before `WsToken` exists: `locale=_token_locale(auth_result.payload)`.
++- **WS-11.14:** `_message_sender` (the fourth value of the tuple); `_paged_when_left` and its `_page_refused`; `_answer` (`_run_turn`, `_crisis_of_refused`); both kinds of `_refusal`; in `/batch` `refuse`, `turn`, `without_turn`, and `_local_crisis(sent.message)` of a message that is cut. `_places` no longer pages there, so it needs no `locale`.
++- Test stubs of `_crisis_of_refused` or `_page_refused` with `*args` only need `**kwargs`.
++
++## Text for `docs/api/orchestrator.md` (WS-11.15; the file does not exist yet)
++
++> **Crisis resources.** `crisis.resources`, the `safety.alert` frame and `crisis_resources` of a 429 follow the claim `loc` of the access token (see auth.md). No field, query parameter or header changes them. Only `en-US` has resources of its own; any other locale gets the generic fallback, with `resources_version` `fallback-1.0.0`. A token without `loc`, and a 429 without a valid token, get the `en-US` ones. Show every entry as it is sent, in this order, and keep no copy in the app. `contact` is a text and not always a number; with `kind` `url` it is a web address, to be shown as a link. On a WebSocket the locale of the last accepted token counts.
++
++## Hand-offs
++
++- Tick `handoffs.md` 104, 569, 911 (with the line of WS-08.13 on the same record) and 953 (its WS-11.21 part).
++- WS-15.23: read `locale` from the message body. Two-way tests then ask for: the first point of the locale gap and the sentence in the therapy gap of the clinical record, and KNOWN-LIMITATIONS 1.6 with its two tests. Question 22 ends then too; no test watches it.
++- WS-12.12, clinician: question 24. **From this task on, a person in the US whose profile says `es-US` or `en` no longer sees 988 but the generic fallback.** This follows D-29 and `resolve_locale` as decided. Clients must always send the region.
++- Owner of the timing tests above: they fail on a loaded machine without any change.
++
++## Not verified
++
++- A whole stack with a real token of the user service (no Docker here). The tests use real tokens of the shared `JWTManager` with a `loc`, and stub principals.
++- A real `auth` frame that changes the locale (WS-11.16). A test changes the claims of an open socket instead.
++- An on-behalf-of principal has no locale (WS-07.12), so it gets en-US. No service calls the chat for a user today.
++
++## Fix round 1
++
++**WS-11.21-R0-MINOR-1 (the country in the log line of a served fallback): confirmed. This lane cannot fix it; it hands off a tested patch.** The leak is still in the tree.
++
++- Evidence, with the production logging chain of the runtime: one line has `locale_tag: fr-FR`, `request_id` and `turn_id`. It comes from `_record_fallback` in `src/solace_clinical/resources.py`, which this lane may not edit.
++- It is the only line with the locale on REST, on a WebSocket and through the whole graph.
++- No fix at the edge: most calls come from `graph_builder.py`, which is not a file of this task, and a correction at each caller would hide the cause.
++- New test, in `test_mvp_079_locale_edge.py`: `test_d29_the_edge_writes_the_locale_of_a_user_into_no_log_line` (REST and WebSocket, with the ids merged into each line). It accepts the line `crisis_resources_locale_fallback` by name and no other. So this lane and the next ones at the edge (11.14, 11.16) cannot add a second leak.
++- RED: without that exception both cases fail with `['crisis_resources_locale_fallback'] == []`. With a log line of the locale added in `_local_crisis`, the test as committed fails in both cases.
++- GREEN: with the patch below, on a copy, both cases pass without the exception, and so does the test below.
++
++**Hand-off to the lexicon lane (owner of `resources.py`), before a user outside the US joins:**
++
++1. `_record_fallback(reason)`: log only `reason`, drop `locale_tag`. `_lookup` then returns two values (its callers are `crisis_resource_set` and `resources_version`). Correct the module docstring: the line carries the ids of the request, so it never names the locale. The counter by reason stays.
++2. `tests/clinical/test_solace_clinical_core.py::test_d29_a_well_formed_unsupported_tag_logs_only_its_canonical_code` pins `locale_tag: fr-FR`. It is the only one of the 111 tests in that file that the patch breaks; it must expect the line without the tag. In `test_d29_unsupported_or_unknown_locale_gets_the_generic_fallback`, take `locale_tag` out of the allowed keys.
++3. Add this test, red today and green with the patch:
++
++```python
++def test_d29_the_fallback_line_never_ties_a_country_to_a_request(capsys):
++    before = structlog.get_config()
++    try:
++        configure_service_logging(ServiceRuntimeSpec(service_name="orchestrator-service", environment="production"))
++        with structlog.contextvars.bound_contextvars(request_id="0b7e2a10-0000-4000-8000-00000000000a"):
++            crisis_resource_set("fr-FR")
++    finally:
++        structlog.configure(**before)
++    (line,) = [json.loads(x) for x in capsys.readouterr().out.splitlines() if "locale_fallback" in x]
++    assert line["reason"] == "unsupported_locale" and "request_id" in line
++    assert "fr-fr" not in repr(line).lower()
++```
++
++4. Then change the last line of the edge test to `assert names == []`.
++
++Ruling (proposed): drop the tag and not the ids - lines beside it in the log would still join by time, and the ids are what on-call needs - nobody sees in the log which country is missing; the counter shows only that one is.
++
++@@REG@@
 diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
 index 32b0402..32a61d2 100644
 --- a/services/orchestrator_service/src/agents/therapy_agent.py
@@ -624,10 +747,10 @@ index fbeb2d9..d0be49d 100644
          assert {entry["role"] for entry in example["conversation_history"]} == {"user", "assistant"}
 diff --git a/services/orchestrator_service/tests/test_mvp_079_locale_edge.py b/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
 new file mode 100644
-index 0000000..bb7e0ee
+index 0000000..998ca98
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,512 @@
 +"""D-29: the token's locale reaches run_turn, every refusal screen, the edge fallback and therapy, with no lookup.
 +
 +The 429 is in test_mvp_160_refused_chat_message.py, because the limiter needs the real application.
@@ -643,6 +766,7 @@ index 0000000..bb7e0ee
 +
 +import httpx
 +import pytest
++import structlog
 +from fastapi import FastAPI
 +from fastapi.exceptions import RequestValidationError
 +from fastapi.responses import JSONResponse
@@ -665,6 +789,7 @@ index 0000000..bb7e0ee
 +from solace_clinical import FALLBACK_RESOURCES_VERSION, RESOURCES_VERSION, crisis_resources
 +from solace_clinical.phrases import load_phrase_set
 +from solace_common.request_context import acting_as_user
++from solace_infrastructure.runtime.http import RequestContextMiddleware
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
 +from solace_testing.contracts import ContractFile, assert_request_matches
@@ -837,7 +962,7 @@ index 0000000..bb7e0ee
 +    assert _locales(b.refused) == ["fr-FR"] and b.turns == []
 +
 +
-+# --- the edge's own crisis object ---------------------------------------------------------------------------------------
++# --- the edge's own crisis object -------------------------------------------------------------------------------------
 +
 +@pytest.mark.usefixtures("lexicon")
 +@pytest.mark.parametrize(("claim", "version"), CLAIMS)
@@ -1016,6 +1141,45 @@ index 0000000..bb7e0ee
 +        assert ws.receive_json()["code"] == "INVALID_FRAME"
 +    ws.__exit__(None, None, None)
 +    assert _locales(b.turns) == _locales(b.refused) == ["en-US", "fr-FR"]
++
++
++# --- the log ----------------------------------------------------------------------------------------------------------
++
++@pytest.fixture
++def lines():
++    """Every log line with the ids of its request, as the runtime writes it: ``capture_logs`` leaves the ids out."""
++    kept, before = [], structlog.get_config()
++
++    def keep(logger, method, event_dict):
++        kept.append(dict(event_dict))
++        raise structlog.DropEvent
++
++    structlog.configure(processors=[structlog.contextvars.merge_contextvars, keep])
++    yield kept
++    structlog.configure(**before)
++
++
++@pytest.mark.usefixtures("lexicon")
++@pytest.mark.parametrize("channel", ["rest", "ws"])
++def test_d29_the_edge_writes_the_locale_of_a_user_into_no_log_line(lines, channel):
++    """The ids of the request lead to the user, so a country beside them says where the user lives.
++
++    The line of ``solace_clinical`` about a served fallback still does it. Its owner has the hand-off (WS-11.21).
++    """
++    b = FakeBuilder(exc=RuntimeError("synthetic"), page_exc=RuntimeError("synthetic"))
++    if channel == "rest":
++        client = _rest(b, "fr-FR")
++        client.app.add_middleware(RequestContextMiddleware, service_name="orchestrator-service")
++        assert client.post(f"{BASE}/chat", json={"message": CRISIS_TEXT}).status_code == 200
++    else:
++        ws, _ = _socket(b, "fr-FR")
++        assert ws.receive_json()["type"] == "connected"
++        ws.send_json(_frame(CRISIS_TEXT))
++        assert ws.receive_json()["type"] == "safety.alert"
++        ws.__exit__(None, None, None)
++    names = [line["event"] for line in lines if "fr-fr" in repr(line).lower().replace("_", "-")]
++    assert any("request_id" in line for line in lines)
++    assert set(names) <= {"crisis_resources_locale_fallback"}
 +
 +
 +# --- every way through the edge ---------------------------------------------------------------------------------------

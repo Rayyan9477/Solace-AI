@@ -24346,10 +24346,10 @@ index 0000000..d0be49d
 +        assert {entry["role"] for entry in example["conversation_history"]} == {"user", "assistant"}
 diff --git a/services/orchestrator_service/tests/test_mvp_079_locale_edge.py b/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
 new file mode 100644
-index 0000000..bb7e0ee
+index 0000000..998ca98
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,512 @@
 +"""D-29: the token's locale reaches run_turn, every refusal screen, the edge fallback and therapy, with no lookup.
 +
 +The 429 is in test_mvp_160_refused_chat_message.py, because the limiter needs the real application.
@@ -24365,6 +24365,7 @@ index 0000000..bb7e0ee
 +
 +import httpx
 +import pytest
++import structlog
 +from fastapi import FastAPI
 +from fastapi.exceptions import RequestValidationError
 +from fastapi.responses import JSONResponse
@@ -24387,6 +24388,7 @@ index 0000000..bb7e0ee
 +from solace_clinical import FALLBACK_RESOURCES_VERSION, RESOURCES_VERSION, crisis_resources
 +from solace_clinical.phrases import load_phrase_set
 +from solace_common.request_context import acting_as_user
++from solace_infrastructure.runtime.http import RequestContextMiddleware
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
 +from solace_testing.contracts import ContractFile, assert_request_matches
@@ -24559,7 +24561,7 @@ index 0000000..bb7e0ee
 +    assert _locales(b.refused) == ["fr-FR"] and b.turns == []
 +
 +
-+# --- the edge's own crisis object ---------------------------------------------------------------------------------------
++# --- the edge's own crisis object -------------------------------------------------------------------------------------
 +
 +@pytest.mark.usefixtures("lexicon")
 +@pytest.mark.parametrize(("claim", "version"), CLAIMS)
@@ -24738,6 +24740,45 @@ index 0000000..bb7e0ee
 +        assert ws.receive_json()["code"] == "INVALID_FRAME"
 +    ws.__exit__(None, None, None)
 +    assert _locales(b.turns) == _locales(b.refused) == ["en-US", "fr-FR"]
++
++
++# --- the log ----------------------------------------------------------------------------------------------------------
++
++@pytest.fixture
++def lines():
++    """Every log line with the ids of its request, as the runtime writes it: ``capture_logs`` leaves the ids out."""
++    kept, before = [], structlog.get_config()
++
++    def keep(logger, method, event_dict):
++        kept.append(dict(event_dict))
++        raise structlog.DropEvent
++
++    structlog.configure(processors=[structlog.contextvars.merge_contextvars, keep])
++    yield kept
++    structlog.configure(**before)
++
++
++@pytest.mark.usefixtures("lexicon")
++@pytest.mark.parametrize("channel", ["rest", "ws"])
++def test_d29_the_edge_writes_the_locale_of_a_user_into_no_log_line(lines, channel):
++    """The ids of the request lead to the user, so a country beside them says where the user lives.
++
++    The line of ``solace_clinical`` about a served fallback still does it. Its owner has the hand-off (WS-11.21).
++    """
++    b = FakeBuilder(exc=RuntimeError("synthetic"), page_exc=RuntimeError("synthetic"))
++    if channel == "rest":
++        client = _rest(b, "fr-FR")
++        client.app.add_middleware(RequestContextMiddleware, service_name="orchestrator-service")
++        assert client.post(f"{BASE}/chat", json={"message": CRISIS_TEXT}).status_code == 200
++    else:
++        ws, _ = _socket(b, "fr-FR")
++        assert ws.receive_json()["type"] == "connected"
++        ws.send_json(_frame(CRISIS_TEXT))
++        assert ws.receive_json()["type"] == "safety.alert"
++        ws.__exit__(None, None, None)
++    names = [line["event"] for line in lines if "fr-fr" in repr(line).lower().replace("_", "-")]
++    assert any("request_id" in line for line in lines)
++    assert set(names) <= {"crisis_resources_locale_fallback"}
 +
 +
 +# --- every way through the edge ---------------------------------------------------------------------------------------

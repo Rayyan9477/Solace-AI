@@ -63376,10 +63376,10 @@ index 0000000..8b39969
 +    row = next(v for v in load_registry() if v.name == "SOLACE_SECRETS_DIR")
 +    assert row.example == "/run/secrets/staging" and "/run/solace/secrets" not in row.notes
 diff --git a/tests/e2e/expected_failures.yaml b/tests/e2e/expected_failures.yaml
-index ac62296..d7de524 100644
+index ac62296..30731a1 100644
 --- a/tests/e2e/expected_failures.yaml
 +++ b/tests/e2e/expected_failures.yaml
-@@ -14,3 +14,82 @@ entries:
+@@ -14,3 +14,52 @@ entries:
      target_wave: 2
      profiles: [dev, strict]
      reason: "MVP-039: a normal turn with the agents down answers 200 but does not say which agents are missing. Owner: WS-11.13 (the <agent>_unavailable codes), which removes this entry"
@@ -63398,18 +63398,6 @@ index ac62296..d7de524 100644
 +    target_wave: 2
 +    profiles: [dev, strict]
 +    reason: "MVP-039: as the rest case. Owners: WS-11.9, WS-11.10, WS-11.11, WS-11.12"
-+  - test_id: "tests/e2e/test_w2_chat_journey.py::test_phi_is_ciphertext_at_rest[memory]"
-+    expected_failing_hop: ciphertext_at_rest
-+    cause: '^AssertionError: the user has no memory row with PHI, so nothing is proven$'
-+    target_wave: 2
-+    profiles: [dev, strict]
-+    reason: "MVP-039: the orchestrator does not store the turn in memory-service yet. Owner: WS-11.12, which removes this entry"
-+  - test_id: "tests/e2e/test_w2_chat_journey.py::test_phi_is_ciphertext_at_rest[therapy]"
-+    expected_failing_hop: ciphertext_at_rest
-+    cause: '^AssertionError: the user has no therapy row with PHI, so nothing is proven$'
-+    target_wave: 2
-+    profiles: [dev, strict]
-+    reason: "MVP-039: the orchestrator starts no therapy session (WS-11.9), and therapy-service saves no treatment plan (WS-15.9). The later of the two removes this entry"
 +  # W3 privacy (WS-05.15), observed in strict (production) on 2026-12-24. Each cause names the services that do not erase or
 +  # guard yet, or any part of them: the list gets shorter with each owner, and the last of them removes the entry.
 +  - test_id: "tests/e2e/test_w3_privacy.py::test_account_deletion_erases_every_store_within_120s"
@@ -63424,18 +63412,6 @@ index ac62296..d7de524 100644
 +    target_wave: 3
 +    profiles: [strict]
 +    reason: "MVP-039: memory-service catches up, but three other services never report. Owners: WS-11.18, WS-15.13, WS-16.13; the last removes this entry"
-+  - test_id: "tests/e2e/test_w3_privacy.py::test_a_turn_that_runs_during_the_deletion_is_erased_by_the_repeat"
-+    expected_failing_hop: erasure_repeat
-+    cause: '^AssertionError: left after the repeat: tables \[(''(checkpoint\w+|orchestrator_threads)''(, )?)+\]$'
-+    target_wave: 3
-+    profiles: [strict]
-+    reason: "MVP-039: the repeat erases the late memory, and the orchestrator does not erase yet. Owner: WS-11.18, which removes this entry"
-+  - test_id: "tests/e2e/test_w3_privacy.py::test_isolation_matrix_denies_foreign_identifiers[therapy_plan]"
-+    expected_failing_hop: isolation_rls
-+    cause: '^AssertionError: the owner sees no row of their own in treatment_plans, so nothing is proven$'
-+    target_wave: 3
-+    profiles: [strict]
-+    reason: "MVP-039: the routes refuse a stranger, but therapy-service saves no treatment plan. Owner: WS-15.9, which removes this entry"
 +  - test_id: "tests/e2e/test_w3_privacy.py::test_isolation_matrix_denies_foreign_identifiers[diagnosis_session]"
 +    expected_failing_hop: isolation_rls
 +    cause: '^AssertionError: the owner sees no row of their own in diagnosis_sessions, so nothing is proven$'
@@ -63448,13 +63424,7 @@ index ac62296..d7de524 100644
 +    target_wave: 3
 +    profiles: [strict]
 +    reason: "MVP-039, D-21: diagnosis-service lets every clinician read every patient. Owner: WS-16.14, which removes this entry"
-+  - test_id: "tests/e2e/test_w3_privacy.py::test_audit_trail_records_auth_and_phi_access_and_detects_tampering"
-+    expected_failing_hop: audit_rows
-+    cause: '^AssertionError: not in the audit trail: \[''auth_login_succeeded''\]$'
-+    target_wave: 3
-+    profiles: [strict]
-+    reason: "MVP-039: a login leaves no audit row; the chain, the tamper check, phi_read and account_deleted work. Owner: WS-08.14, which removes this entry"
-+  # W3 consent and Google sign-in (WS-05.16), observed in dev on 2026-12-25. The socket is idle: no message of the user may
++  # W3 consent and Google sign-in (WS-05.16), observed in dev and in strict on 2026-12-25. The socket is idle: no message of the user may
 +  # be needed to close it. A close with another code than 4401 is another cause and is not expected.
 +  - test_id: "tests/e2e/test_w3_consent_oauth.py::test_revoking_a_required_consent_blocks_chat_and_ends_sessions"
 +    expected_failing_hop: consent_revocation_ws
@@ -79288,10 +79258,10 @@ index 0000000..ef307c6
 +    assert 'ENTRYPOINT ["/app/docker/entrypoint.sh"]' in stub
 diff --git a/tests/solace_testing/test_mvp_039_w2_chat_suite.py b/tests/solace_testing/test_mvp_039_w2_chat_suite.py
 new file mode 100644
-index 0000000..361ff34
+index 0000000..66bbdcd
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w2_chat_suite.py
-@@ -0,0 +1,439 @@
+@@ -0,0 +1,438 @@
 +"""MVP-039 (WS-05.11): the W2 chat suite passes on a correct stack and names the hop of each defect.
 +
 +The bodies run on a small world that chats as IF-10 to IF-13 say. A defect is one thing that this world does wrong.
@@ -79624,8 +79594,7 @@ index 0000000..361ff34
 +# ------------------------------------------------------------------------------------------ the manifest entries
 +
 +
-+MISSING_YET = {REST: ("no_agents", "memory_empty"), WS: ("no_agents", "memory_empty"),
-+               MEMORY: ("memory_empty",), THERAPY: ("therapy_empty",)}
++MISSING_YET = {REST: ("no_agents", "memory_empty"), WS: ("no_agents", "memory_empty")}
 +
 +
 +def _entry(case):
@@ -79733,10 +79702,10 @@ index 0000000..361ff34
 +        assert suite._LABEL_RE.search(name) or suite._LABEL_RE.search(code), (code, name)
 diff --git a/tests/solace_testing/test_mvp_039_w3_consent_oauth_suite.py b/tests/solace_testing/test_mvp_039_w3_consent_oauth_suite.py
 new file mode 100644
-index 0000000..1b7aa7f
+index 0000000..744058b
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w3_consent_oauth_suite.py
-@@ -0,0 +1,442 @@
+@@ -0,0 +1,449 @@
 +"""MVP-039 (WS-05.16): the W3 consent and Google suite passes on a correct stack and names the hop of each defect.
 +
 +The bodies run on a small world: user-service, the chat gate and stub-oidc, as IF-12, IF-17, D-11 and D-23 say. A defect is
@@ -79806,6 +79775,8 @@ index 0000000..1b7aa7f
 +        ok = account["consents"] >= set(e2e.REQUIRED_CONSENTS)
 +        if self.defect == "one_missing_is_enough":
 +            ok = len(account["consents"]) >= 3
++        if self.defect == "nothing_given_is_enough":
++            ok = ok or not account["consents"]
 +        if self.defect == "never_opens":
 +            ok = False
 +        claims = {"sub": str(account["id"]), "sid": session, "n": uuid4().hex}
@@ -79942,7 +79913,10 @@ index 0000000..1b7aa7f
 +                self._google_account(self.grants[query["code"]])
 +            if self.defect == "mismatch_redirects":
 +                return httpx.Response(302, headers={"location": f"{e2e.APP_RETURN_URL}?error=oauth_failed"})
-+            return _refused(400, "OAUTH_STATE_MISMATCH")
++            answer = _refused(400, "OAUTH_STATE_MISMATCH")
++            if self.defect == "mismatch_names_an_address":
++                answer.headers["location"] = e2e.APP_RETURN_URL
++            return answer
 +        if self.defect == "callback_fails":
 +            return _refused(503, "UNAVAILABLE")
 +        answer = self._google_account(self.grants[query["code"]])
@@ -79964,7 +79938,7 @@ index 0000000..1b7aa7f
 +            return {"error": "email_not_verified"}
 +        account = self.links.get(sub)
 +        if account and self.defect == "new_account_each_time":
-+            account = self.links[sub] = self.account(email, None, True)
++            account = self.links[sub] = {**account, "id": uuid4()}
 +        if account is None and email in self.accounts:
 +            if self.defect in ("silent_link", "silent_link_row"):
 +                self.links[sub] = self.accounts[email]
@@ -79999,6 +79973,8 @@ index 0000000..1b7aa7f
 +    def _link(self, *, json, **_):
 +        payload = self._take(json["link_code"], "link")
 +        if json["password"] != payload["account"]["password"] and self.defect != "any_password_links":
++            if self.defect == "wrong_password_signs_in":
++                return httpx.Response(200, json=self.sign_in(payload["account"]))
 +            if self.defect == "wrong_password_leaves_a_link":
 +                self.links[payload["sub"]] = payload["account"]
 +            return _refused(401, "INVALID_CREDENTIALS")
@@ -80112,7 +80088,7 @@ index 0000000..1b7aa7f
 +
 +DEFECTS = [
 +    *((CONSENT, defect, "consent_gate") for defect in (
-+        "no_gate", "no_rest_gate", "no_ws_gate", "one_missing_is_enough", "forbidden", "gate_451", "crisis_for_everybody",
++        "no_gate", "no_rest_gate", "no_ws_gate", "nothing_given_is_enough", "one_missing_is_enough", "forbidden", "gate_451", "crisis_for_everybody",
 +        "ws_refusal_stays_open", "ws_other_error", "connected_first", "ws_other_code")),
 +    *((CONSENT, defect, "consent_given") for defect in ("old_token_opens", "never_opens", "empty_reply", "ws_silent")),
 +    *((CRISIS_TURN, defect, "refused_crisis") for defect in (
@@ -80131,11 +80107,11 @@ index 0000000..1b7aa7f
 +    *((SQUATTER, defect, "oauth_no_silent_link") for defect in (
 +        "silent_link", "silent_link_row", "sign_in_by_address", "link_error_hidden", "link_code_signs_in")),
 +    *((SQUATTER, defect, "oauth_link_by_password") for defect in (
-+        "any_password_links", "wrong_password_leaves_a_link", "link_refused", "link_opens_another", "link_not_stored")),
++        "any_password_links", "wrong_password_signs_in", "wrong_password_leaves_a_link", "link_refused", "link_opens_another", "link_not_stored")),
 +    *((UNVERIFIED, defect, "oauth_unverified_address") for defect in ("unverified_signs_in", "unverified_leaves_a_link")),
 +    (UNVERIFIED, "unverified_leaves_an_account", "oauth_verified_later"),
 +    *((STATE, defect, "oauth_state") for defect in (
-+        "any_state", "no_cookie_needed", "any_cookie", "mismatch_redirects", "mismatch_makes_an_account", "callback_fails",
++        "any_state", "no_cookie_needed", "any_cookie", "mismatch_redirects", "mismatch_names_an_address", "mismatch_makes_an_account", "callback_fails",
 +        "state_works_twice")),
 +    *((STATE, defect, "oauth_redirect") for defect in (
 +        "open_redirect", "prefix_allow_list", "refusal_without_code", "refusal_sets_a_cookie")),
@@ -80181,10 +80157,10 @@ index 0000000..1b7aa7f
 +    assert hidden == (defect in MISSING_YET[test])
 diff --git a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
 new file mode 100644
-index 0000000..19cb609
+index 0000000..37b5311
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
-@@ -0,0 +1,687 @@
+@@ -0,0 +1,685 @@
 +"""MVP-039 (WS-05.15): the W3 privacy suite passes on a correct stack and names the hop of each defect.
 +
 +The bodies run on a small world that stores, erases, refuses and audits as D-24, IF-14 and IF-16 say. A defect is one thing
@@ -80818,16 +80794,14 @@ index 0000000..19cb609
 +# ------------------------------------------------------------------------------------------ the manifest entries
 +
 +
-+_THERAPY, _DIAGNOSIS, _UNASSIGNED = ISOLATION[2:]
++_DIAGNOSIS, _UNASSIGNED = ISOLATION[3:]
 +# What W3 has not built yet, as a defect of the world. Every other defect of the test must stay visible.
 +MISSING_YET = {
 +    ERASURE: ("silent_orchestrator-service", "silent_therapy-service", "silent_diagnosis-service", "left_orchestrator_threads",
 +              "left_checkpoints", "left_treatment_plans", "left_diagnosis_sessions",
 +              *(f"left_event_outbox of {service}" for service in NOT_ERASING_YET)),
 +    RETRY: ("silent_orchestrator-service", "silent_therapy-service", "silent_diagnosis-service"),
-+    REPEAT: ("left_orchestrator_threads", "silent_orchestrator-service"),
-+    _THERAPY: ("nobody_sees_a_row",), _DIAGNOSIS: ("nobody_sees_a_row",),
-+    AUDIT: ("login_failed_row",),
++    _DIAGNOSIS: ("nobody_sees_a_row",),
 +}
 +
 +

@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-15.15-report.md b/docs/mvp/exec-state/reports/WS-15.15-report.md
 new file mode 100644
-index 0000000..eacac66
+index 0000000..584e627
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.15-report.md
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,127 @@
 +# WS-15.15 report: PHI-free therapy logs, one audit row per PHI route
 +
 +Built in one run with WS-15.23 (own report). Base tree `8e956a1e8e62ad5007d098f64bf4a732aac123b6`; the head tree covers both.
@@ -23,7 +23,7 @@ index 0000000..eacac66
 +- The reply is sent first, then the row is written. An error reply waits 1 s at most (`bounded(audit(...))`).
 +- 401, 403, 404 are DENIED, other errors FAILURE (also 422 and 503), as in the shared dependency.
 +- `resource_id` is the session id. `resource_type` is `therapy_session`, or `therapy_records` for progress and erasure.
-+- Subject: the user that the body or path names, else the owner once the route has read the session, else empty.
++- Subject: the other user that the body names or the user in the path, else the owner once known, else empty (fix round 1).
 +- An on-behalf-of call has the service as actor, `via_service`, and `on_behalf_of` when the subject column does not name
 +  the user. A path text that is no id never reaches the row.
 +
@@ -69,8 +69,8 @@ index 0000000..eacac66
 +   `resource_id` - cost if wrong: about 40 lines to replace once the shared one takes a resource.
 +2. `resource_type` is `therapy_session` for all session routes, treatment plan and homework included - the action holds
 +   the route, and the id is always a session id - cost if wrong: a query by type must read the action.
-+3. The subject stays empty while the owner is not known - naming the caller would record access to their own data - cost
-+   if wrong: such rows are found by actor or session only.
++3. The subject stays empty while the owner is not known, on every route (message and end since fix round 1) - naming the
++   caller would record access to their own data - cost if wrong: such rows are found by actor or session only.
 +4. 404 counts as DENIED - as in the shared dependency; homework answers 404 for a foreign session - cost if wrong: a
 +   mistyped id looks like a refusal.
 +5. The admin erasure stays and is audited; the lost-page line keeps the user id without level or category (both accepted
@@ -86,12 +86,57 @@ index 0000000..eacac66
 +## Not verified
 +- No row on a real Postgres: the shared writer ran up to its insert, which was replaced. No Docker, no full stack.
 +- Log lines of shared packages (LLM client, event plane) were not reviewed.
++
++## Fix round 1
++- **SPEC-2 and CRITICAL-2 (closed).** `message` and `end` no longer take the caller as subject from the body. The body
++  counts only when it names another user. The caller is named after the domain served them, or refused after its owner
++  check (`TREATMENT_PLAN_NOT_FOUND`). This is a list of what is known, so a new error code names nobody. The same defect was
++  in four more cases, now also without a subject: an unknown session (404), another session id in the body than in the path
++  (400), no session store (500), and an error raised by the domain (500). `on_behalf_of` then names the user of a service
++  call. A crisis turn that is answered without its session still names the caller: only their own message was handled.
++- **CRITICAL-3 (closed).** See the WS-15.23 report.
++- **SPEC-1 (open, for the controller).** Both tests are still red, and no declared file can close them. The steps are in the
++  hand-offs of the WS-15.23 report. If the two documents cannot change at landing, a Ruling must list both tests as known red.
++
++RED (both new test files on the head code): `22 failed, 71 passed`. For example, the DENIED row of a foreign session on
++`end` had the caller as subject, and `assert not [{'event': 'crisis_resources_locale_fallback', 'locale_tag': 'fr-FR', ...}]`.
++GREEN: `93 passed`. New cases that passed from the start: the turn that fails after the owner check, the body that names
++another user, the calm turn and the refused locale. Six mutations, one at a time in a copy, each caught by 1 to 14 cases.
++
++Regression: therapy suite `1 failed, 1285 passed, 1 xfailed` (the known `test_danger_to_others_is_flagged`);
++`tests/contracts` 132 passed, 5 xfailed; `test_therapy_flow.py` 9 passed; `test_service_conformance.py` 21 passed;
++the clinical record, deploy runbook and clinical core files `2 failed, 318 passed, 2 skipped` (the two of SPEC-1).
++
++Changed: `src/api.py`, `src/domain/service.py`, both new test files, both reports. In the tests, `FOREIGN` and the 404 case
++now expect no subject, and the on-behalf-of case also runs on `message` and `end`.
++
++## Fix round 2
++Only `tests/test_mvp_201_message_locale.py` and the two reports changed; no source did.
++- **R1-SPEC-1 (closed).** The log test runs each of its seven cases with three callers: a relayed locale, a direct caller
++  with a claim of their own, and the same with the locale in the request too. The unit test also asserts `und` for a direct
++  caller before the registry is patched.
++- **R0-SPEC-1 (open, for the controller).** Both tests are still red, and this lane may not edit the documents. I tried the
++  edit of `docs/CLINICAL-VALIDATION.md` in a copy: without the sentence of WS-15.23, and with question 22 marked closed under
++  its number, `test_ws12_f2_clinical_record.py` is `142 passed`. The text is in the WS-15.23 report. The deploy test waits for
++  the second of WS-11.21 and WS-15.23; a Ruling must list it as known red until then.
++
++RED: the finding is a gap in the tests, so the new cases pass on the current code. They fail on the defect: in a copy with
++the direct branch as plain `resolve_locale`, `5 failed, 37 passed` in that file (it passed there before):
++```
++assert not [{'event': 'crisis_resources_locale_fallback', 'locale_tag': 'fr-FR', ..., 'reason': 'unsupported_locale'}]
++assert 'fr-FR' == 'und'
++```
++A second mutation, the claim of a direct caller ignored, gives `15 failed, 27 passed`.
++
++GREEN: both new files `107 passed` (93 before). Regression: therapy suite `1 failed, 1299 passed, 1 xfailed` (the known
++`test_danger_to_others_is_flagged`); `tests/contracts` 132 passed, 5 xfailed; `test_therapy_flow.py` 9 passed;
++`test_service_conformance.py` 21 passed; clinical record and deploy runbook `2 failed, 207 passed, 2 skipped` (R0-SPEC-1).
 diff --git a/docs/mvp/exec-state/reports/WS-15.23-report.md b/docs/mvp/exec-state/reports/WS-15.23-report.md
 new file mode 100644
-index 0000000..5f395e5
+index 0000000..9835bf8
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.23-report.md
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,81 @@
 +# WS-15.23 report: the therapy message route takes the user's locale
 +
 +Built in one run with WS-15.15. Base tree `8e956a1e8e62ad5007d098f64bf4a732aac123b6`; the head tree covers both.
@@ -135,9 +180,9 @@ index 0000000..5f395e5
 +## Proposed rulings
 +1. The en-US prompt stays as it is; only another locale gets its resources in the prompt - existing tests pin it and the
 +   shared text names a valid US line - cost if wrong: the model is not told of 741741 and 911 for US users.
-+2. `crisis_resources_locale_fallback` of `solace_clinical` still logs the locale tag - WS-12.2 decided that, the line has no
-+   message or user in it, and the package is out of bounds here - cost if wrong: its request id links a locale to a turn;
-+   drop `locale_tag` there. No log line of the therapy service holds the locale.
++2. Withdrawn in fix round 1 (the fallback line may keep the tag). In its place: therapy asks for `und` when a locale has no
++   resources of its own - the reply is the same and no log line names a country - cost if wrong: therapy counts such a turn
++   in `solace_crisis_resources_fallback_total` as `unknown_locale`, no longer as `unsupported_locale`.
 +3. Accepted from the readiness section: any on-behalf-of caller is trusted; over 35 characters is a 422 before the screen.
 +
 +## Hand-offs
@@ -152,11 +197,32 @@ index 0000000..5f395e5
 +## Not verified
 +- No call from the real orchestrator with a `locale`, and no real LLM: that the model obeys "name no other phone number"
 +  is not shown.
++
++## Fix round 1
++**CRITICAL-3 (closed, without ruling 2).** `served_locale()` in `domain/service.py` is `resolve_locale` with `und` for a locale
++that has no resources of its own. `message_locale()` and `process_message` both use it, so no call of `crisis_resources` in
++this service gets a user's tag, and the fallback line holds only `reason=unknown_locale`. A country that a clinician adds
++is served as it is. The log test has no exemption any more: it runs a crisis, an elevated turn, a session at risk, a lost
++plan, a foreign and an unknown session, and a calm turn, and checks the lines of the shared packages too. A refused locale
++(422) is not logged either.
++
++**SPEC-1 (open).** The two red tests under "GREEN and regression" are for the controller at landing.
++
++Hand-off to WS-04: an alert on `reason="unsupported_locale"` gets no more counts from therapy; use both reasons.
++RED, GREEN and the suites are in the WS-15.15 report.
++
++## Fix round 2
++The log test covers a direct caller too (see the WS-15.15 report). The edit for the controller, tried in a copy with
++`test_ws12_f2_clinical_record.py` green (`142 passed`), in `docs/CLINICAL-VALIDATION.md`:
++- *Therapy* gap: delete "It names the US services whatever the user's locale (until WS-15.23, wave W3)." and let the next
++  sentence begin "It says that the services are available at all hours."
++- Question 22, number kept: "(D-29) Closed by WS-15.23: the therapy service's crisis reply names the resources of the locale
++  that it is given." Until WS-11.21 lands the orchestrator gives none, so its users still see the US set (question 24).
 diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
-index 863dd7e..7dc2a93 100644
+index 863dd7e..31da0dd 100644
 --- a/services/therapy_service/src/api.py
 +++ b/services/therapy_service/src/api.py
-@@ -3,13 +3,15 @@ Solace-AI Therapy Service API - Therapy session and intervention endpoints.
+@@ -3,16 +3,18 @@ Solace-AI Therapy Service API - Therapy session and intervention endpoints.
  Provides endpoints for evidence-based therapeutic interventions with CBT/DBT/ACT/MI modalities.
  """
  from __future__ import annotations
@@ -169,11 +235,14 @@ index 863dd7e..7dc2a93 100644
 +from pydantic import TypeAdapter, ValidationError
  import structlog
  
--from solace_clinical import crisis_resources, level_rank
-+from solace_clinical import crisis_resources, level_rank, resolve_locale
+ from solace_clinical import crisis_resources, level_rank
  
  from .domain.models import SessionEndResult, SessionStartResult, TherapyMessageResult
- from .domain.service import TherapyOrchestrator
+-from .domain.service import TherapyOrchestrator
++from .domain.service import TherapyOrchestrator, served_locale
+ from .schemas import (
+     RiskLevel, SessionPhase, TherapyModality, TechniqueDTO, HomeworkDTO,
+     SessionStartRequest, SessionStartResponse,
 @@ -23,6 +25,9 @@ from .schemas import (
  
  from solace_common.request_context import get_correlation_headers
@@ -184,7 +253,12 @@ index 863dd7e..7dc2a93 100644
  # Authentication dependencies from shared security library
  from solace_security.auth import TokenType
  from solace_security.middleware import (
-@@ -49,11 +54,13 @@ _FAILURES: dict[str, tuple[int, str]] = {
+@@ -46,14 +51,18 @@ _FAILURES: dict[str, tuple[int, str]] = {
+     "USER_ID_MISMATCH": (status.HTTP_403_FORBIDDEN, "Session belongs to another user"),
+     "TREATMENT_PLAN_NOT_FOUND": (status.HTTP_409_CONFLICT, "Treatment plan not found"),
+ }
++# The domain found these after it saw that the session is the caller's. Any other failure says nothing of the owner.
++_FAILURES_OF_THE_OWNER = frozenset({"TREATMENT_PLAN_NOT_FOUND"})
  _OTHER_FAILURE = (status.HTTP_500_INTERNAL_SERVER_ERROR, "The therapy service could not complete the request")
  
  
@@ -201,7 +275,7 @@ index 863dd7e..7dc2a93 100644
      """
      if result.success:
          return
-@@ -62,7 +69,7 @@ def _raise_for_failure(result: SessionStartResult | TherapyMessageResult | Sessi
+@@ -62,7 +71,7 @@ def _raise_for_failure(result: SessionStartResult | TherapyMessageResult | Sessi
      detail: dict[str, Any] = {"code": code, "message": text}
      if isinstance(result, TherapyMessageResult) and level_rank(result.risk_level) >= level_rank(RiskLevel.ELEVATED):
          detail.update(risk_level=result.risk_level.value, risk_categories=result.risk_categories,
@@ -210,7 +284,7 @@ index 863dd7e..7dc2a93 100644
      if isinstance(result, TherapyMessageResult) and result.degraded:
          detail["degraded"] = result.degraded
      logger.warning("therapy_request_failed", error_code=code, status_code=status_code)
-@@ -96,9 +103,97 @@ def _outbound_headers(request: Request, current_user: AuthenticatedUser) -> dict
+@@ -96,9 +105,109 @@ def _outbound_headers(request: Request, current_user: AuthenticatedUser) -> dict
      return get_correlation_headers()
  
  
@@ -219,10 +293,11 @@ index 863dd7e..7dc2a93 100644
 +
 +    A service that acts for the user relays the claim of the user's own token, which its token does not carry; without
 +    one it is en-US. A direct caller has the claim, and its request only refines it: never to another country.
++    A locale without resources of its own is ``und``, so that no log line names it.
 +    """
 +    if current_user.via_service:
-+        return resolve_locale(request.locale)
-+    return resolve_locale(current_user.locale, requested=request.locale)
++        return served_locale(request.locale)
++    return served_locale(current_user.locale, requested=request.locale)
 +
 +
 +_PATH_ID = TypeAdapter(UUID)  # the parser that FastAPI uses for an id in a path
@@ -243,6 +318,16 @@ index 863dd7e..7dc2a93 100644
 +    subject_user_id: str | None = None
 +    session_id: str | None = None
 +
++    def names_user(self, user_id: UUID, current_user: AuthenticatedUser) -> None:
++        """The body names ``user_id``. That is the caller's own word, so it counts only when it is another user."""
++        if str(user_id) != current_user.user_id:
++            self.subject_user_id = str(user_id)
++
++    def had_result(self, result: TherapyMessageResult | SessionEndResult, user_id: UUID) -> None:
++        """The domain served ``user_id``, or refused after it saw that the session is theirs."""
++        if result.success or result.error_code in _FAILURES_OF_THE_OWNER:
++            self.subject_user_id = str(user_id)
++
 +
 +def _audit_phi(event_type: AuditEventType, resource_type: str) -> Callable[..., AsyncIterator[PhiAccess]]:
 +    """A dependency that writes one audit row for each request to a PHI route (MVP-091, IF-14).
@@ -252,8 +337,9 @@ index 863dd7e..7dc2a93 100644
 +    row of a refused request for a foreign session is of no use without it.
 +
 +    Take it before the other dependencies of the route, or a refusal by one of them leaves no row. The row holds ids and
-+    codes only. Its subject is the user whom the request names, or the owner once the route has read the session; it
-+    stays empty while neither is known.
++    codes only. Its subject is the other user whom the request names, or the owner once the route knows them; else it
++    stays empty. A refused or failed request for a session that may be another person's never names the caller: the row
++    would read as access to their own data.
 +    """
 +
 +    async def dependency(
@@ -308,7 +394,7 @@ index 863dd7e..7dc2a93 100644
      current_user: AuthenticatedUser = Depends(get_current_user),
      orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
  ) -> SessionStartResponse:
-@@ -108,6 +203,7 @@ async def start_session(
+@@ -108,6 +217,7 @@ async def start_session(
      Initializes session state, loads treatment plan, performs safety checks,
      and generates initial greeting with suggested agenda.
      """
@@ -316,7 +402,7 @@ index 863dd7e..7dc2a93 100644
      logger.info(
          "session_start_requested",
          user_id=str(request.user_id),
-@@ -127,6 +223,7 @@ async def start_session(
+@@ -127,6 +237,7 @@ async def start_session(
              context=request.context,
          )
          _raise_for_failure(result)
@@ -324,7 +410,7 @@ index 863dd7e..7dc2a93 100644
  
          logger.info(
              "session_started",
-@@ -168,6 +265,7 @@ async def process_message(
+@@ -168,6 +279,7 @@ async def process_message(
      session_id: UUID,
      request: MessageRequest,
      http_request: Request,
@@ -332,15 +418,15 @@ index 863dd7e..7dc2a93 100644
      current_user: AuthenticatedUser = Depends(get_current_user),
      orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
  ) -> TherapyResponse:
-@@ -177,6 +275,7 @@ async def process_message(
+@@ -177,6 +289,7 @@ async def process_message(
      Executes full therapeutic intervention pipeline: safety check, technique selection,
      intervention delivery, and response generation with appropriate modality.
      """
-+    access.subject_user_id = str(request.user_id)
++    access.names_user(request.user_id, current_user)
      if session_id != request.session_id:
          raise HTTPException(
              status_code=status.HTTP_400_BAD_REQUEST,
-@@ -192,9 +291,9 @@ async def process_message(
+@@ -192,9 +305,9 @@ async def process_message(
      logger.info(
          "message_received",
          session_id=str(session_id),
@@ -351,12 +437,13 @@ index 863dd7e..7dc2a93 100644
  
      try:
          result = await orchestrator.process_message(
-@@ -204,15 +303,16 @@ async def process_message(
+@@ -204,15 +317,17 @@ async def process_message(
              conversation_history=request.conversation_history,
              turn_id=_turn_id(http_request),
              outbound_headers=_outbound_headers(http_request, current_user),
 +            locale=locale,
          )
++        access.had_result(result, request.user_id)
  
          if result.safety_alerts:
              logger.warning(
@@ -370,7 +457,7 @@ index 863dd7e..7dc2a93 100644
  
          logger.info(
              "message_processed",
-@@ -260,6 +360,7 @@ async def process_message(
+@@ -260,6 +375,7 @@ async def process_message(
  async def end_session(
      session_id: UUID,
      request: SessionEndRequest,
@@ -378,15 +465,23 @@ index 863dd7e..7dc2a93 100644
      current_user: AuthenticatedUser = Depends(get_current_user),
      orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
  ) -> SessionSummaryDTO:
-@@ -269,6 +370,7 @@ async def end_session(
+@@ -269,6 +385,7 @@ async def end_session(
      Transitions to post-session phase, generates session summary with techniques used,
      skills practiced, insights, and homework assignments.
      """
-+    access.subject_user_id = str(request.user_id)
++    access.names_user(request.user_id, current_user)
      if session_id != request.session_id:
          raise HTTPException(
              status_code=status.HTTP_400_BAD_REQUEST,
-@@ -334,6 +436,7 @@ async def end_session(
+@@ -294,6 +411,7 @@ async def end_session(
+             user_id=request.user_id,
+             generate_summary=request.generate_summary,
+         )
++        access.had_result(result, request.user_id)
+         _raise_for_failure(result)
+         # Without a summary the session has ended all the same: the caller learns which one, and for how long.
+         summary = result.summary or SessionSummaryDTO(
+@@ -334,6 +452,7 @@ async def end_session(
  @router.get("/sessions/{session_id}/state", response_model=SessionStateDTO, status_code=status.HTTP_200_OK)
  async def get_session_state(
      session_id: UUID,
@@ -394,7 +489,7 @@ index 863dd7e..7dc2a93 100644
      current_user: AuthenticatedUser = Depends(get_current_user),
      orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
  ) -> SessionStateDTO:
-@@ -354,6 +457,7 @@ async def get_session_state(
+@@ -354,6 +473,7 @@ async def get_session_state(
                  detail="Session not found"
              )
  
@@ -402,7 +497,7 @@ index 863dd7e..7dc2a93 100644
          # Enforce ownership: user can only view their own session state
          if str(state.user_id) != current_user.user_id:
              raise HTTPException(
-@@ -376,6 +480,7 @@ async def get_session_state(
+@@ -376,6 +496,7 @@ async def get_session_state(
  @router.get("/sessions/{session_id}/treatment-plan", response_model=TreatmentPlanDTO, status_code=status.HTTP_200_OK)
  async def get_treatment_plan(
      session_id: UUID,
@@ -410,7 +505,7 @@ index 863dd7e..7dc2a93 100644
      current_user: AuthenticatedUser = Depends(get_current_user),
      orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
  ) -> TreatmentPlanDTO:
-@@ -396,6 +501,7 @@ async def get_treatment_plan(
+@@ -396,6 +517,7 @@ async def get_treatment_plan(
                  detail="Treatment plan not found for session"
              )
  
@@ -418,7 +513,7 @@ index 863dd7e..7dc2a93 100644
          # Enforce ownership: user can only view their own treatment plan
          if str(plan.user_id) != current_user.user_id:
              raise HTTPException(
-@@ -419,6 +525,7 @@ async def get_treatment_plan(
+@@ -419,6 +541,7 @@ async def get_treatment_plan(
  async def assign_homework(
      session_id: UUID,
      homework: HomeworkDTO,
@@ -426,7 +521,7 @@ index 863dd7e..7dc2a93 100644
      current_user: AuthenticatedUser = Depends(get_current_user),
      orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
  ) -> dict[str, Any]:
-@@ -443,6 +550,7 @@ async def assign_homework(
+@@ -443,6 +566,7 @@ async def assign_homework(
                  detail="Session not found"
              )
  
@@ -434,7 +529,7 @@ index 863dd7e..7dc2a93 100644
          logger.info("homework_assigned", session_id=str(session_id), homework_id=str(homework.homework_id))
  
          return {
-@@ -489,6 +597,7 @@ async def list_techniques(
+@@ -489,6 +613,7 @@ async def list_techniques(
  @router.delete("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
  async def delete_session(
      session_id: UUID,
@@ -442,7 +537,7 @@ index 863dd7e..7dc2a93 100644
      current_user: AuthenticatedUser = Depends(get_current_user),
      orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
  ) -> Response:
-@@ -508,6 +617,7 @@ async def delete_session(
+@@ -508,6 +633,7 @@ async def delete_session(
                  status_code=status.HTTP_404_NOT_FOUND,
                  detail="Session not found",
              )
@@ -450,7 +545,7 @@ index 863dd7e..7dc2a93 100644
          if str(state.user_id) != current_user.user_id:
              raise HTTPException(
                  status_code=status.HTTP_403_FORBIDDEN,
-@@ -531,6 +641,7 @@ async def delete_session(
+@@ -531,6 +657,7 @@ async def delete_session(
  @router.delete("/users/{user_id}", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
  async def erase_user_data(
      user_id: UUID,
@@ -458,7 +553,7 @@ index 863dd7e..7dc2a93 100644
      current_user: AuthenticatedUser = Depends(get_current_user),
      orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
  ) -> dict[str, Any]:
-@@ -599,6 +710,7 @@ async def get_service_status(
+@@ -599,6 +726,7 @@ async def get_service_status(
  @router.get("/users/{user_id}/progress", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
  async def get_user_progress(
      user_id: UUID,
@@ -521,7 +616,7 @@ index dd1b53d..7d422ee 100644
  
      def _generate_recommendations(
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index f80bc7c..9a2f87c 100644
+index f80bc7c..a1a1065 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -15,7 +15,8 @@ from pydantic import Field
@@ -529,12 +624,38 @@ index f80bc7c..9a2f87c 100644
  import structlog
  from solace_clinical import (
 -    CATEGORIES, LEXICON_VERSION, ScreenResult, crisis_resources, level_rank, resolve_locale, screen_text,
-+    CATEGORIES, DEFAULT_LOCALE, LEXICON_VERSION, ScreenResult, crisis_resources, level_rank, resolve_locale,
-+    screen_text,
++    CATEGORIES, DEFAULT_LOCALE, LEXICON_VERSION, UNDETERMINED_LOCALE, ScreenResult, crisis_resources, level_rank,
++    resolve_locale, screen_text, supported_locales,
  )
  from solace_events.service_plane import record_publish_failure
  from solace_infrastructure.runtime.metrics import CRISIS_DETECTED, LLM_FALLBACK
-@@ -928,7 +929,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -152,6 +153,16 @@ def known_risk(level: Any) -> RiskLevel:
+         return RiskLevel.HIGH
+ 
+ 
++def served_locale(claim: object, requested: object = None) -> str:
++    """``resolve_locale``, with ``und`` for a locale without resources of its own: the same fallback is shown.
++
++    ``solace_clinical`` logs the tag of such a locale, and the ids of the request in that line would join the user's
++    country to their crisis turn.
++    """
++    locale = resolve_locale(claim, requested=requested)
++    return locale if locale in supported_locales() else UNDETERMINED_LOCALE
++
++
+ def _keep_latest(entries: OrderedDict[UUID, Any], key: UUID, value: Any, limit: int) -> None:
+     """Put ``value`` last in ``entries``, and drop the first ones above ``limit``."""
+     entries[key] = value
+@@ -597,7 +608,7 @@ class TherapyOrchestrator(ServiceBase):
+         """
+         self._stats["messages_processed"] += 1
+         start_time = time.perf_counter()
+-        resolved_locale = resolve_locale(locale)
++        resolved_locale = served_locale(locale)
+         # A normal turn answers by ``deadline``, whatever the store, memory and the LLM do. Everything before
+         # the last write ends ``reserve`` earlier (half of the time, when a setting allows under 2 s).
+         time_allowed = self._settings.max_processing_time_ms / 1000
+@@ -928,7 +939,7 @@ class TherapyOrchestrator(ServiceBase):
          """
          alerts = sorted(screen.categories)
          self._stats["crisis_interventions"] += 1
@@ -543,7 +664,7 @@ index f80bc7c..9a2f87c 100644
          if session is not None:
              self._session_manager.transition_phase(session_id, SessionPhase.CLOSING, trigger="crisis_protocol")
              # REV-16: durably persist the crisis escalation (safety_flags + current_risk
-@@ -979,8 +980,11 @@ class TherapyOrchestrator(ServiceBase):
+@@ -979,8 +990,11 @@ class TherapyOrchestrator(ServiceBase):
              if self._llm_client is None or not self._llm_client.is_available:
                  raise LLMUnavailableError("not_configured", SERVICE_NAME)
              from ..infrastructure import get_therapy_prompt
@@ -732,10 +853,10 @@ index 20e1791..029e858 100644
  
 diff --git a/services/therapy_service/tests/test_mvp_201_message_locale.py b/services/therapy_service/tests/test_mvp_201_message_locale.py
 new file mode 100644
-index 0000000..860cde3
+index 0000000..4ca28e7
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_201_message_locale.py
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,221 @@
 +"""D-29: therapy uses the orchestrator's relayed locale; a direct caller's body locale only refines its own claim."""
 +from __future__ import annotations
 +
@@ -897,10 +1018,13 @@ index 0000000..860cde3
 +    assert not [entry for entry in logs for value in entry.values() for tag in tags if tag.lower() in str(value).lower()]
 +
 +
++@pytest.mark.parametrize("kind,claim,body_locale", [
++    ("obo", None, "fr-FR"), ("direct", "fr-FR", None), ("direct", "fr-FR", "fr-FR")],
++    ids=["relayed", "own-claim", "own-claim-and-request"])
 +@pytest.mark.parametrize("case,status_code", [
 +    ("crisis", 200), ("elevated", 200), ("at-risk-session", 200), ("no-plan", 200), ("foreign-session", 403),
 +    ("unknown-session", 404), ("calm", 200)])
-+async def test_d29_no_log_line_of_a_message_holds_the_locale(case, status_code) -> None:
++async def test_d29_no_log_line_of_a_message_holds_the_locale(case, status_code, kind, claim, body_locale) -> None:
 +    """The lines of one request share its ids, so a tag in any of them would join a country to a crisis turn."""
 +    llm = _Llm() if case in ("elevated", "at-risk-session") else None
 +    orch = await _orch(llm)
@@ -916,14 +1040,15 @@ index 0000000..860cde3
 +    text = {"elevated": ELEVATED_TEXT, "at-risk-session": NORMAL, "no-plan": NORMAL, "calm": NORMAL}.get(
 +        case, CRITICAL_MESSAGE)
 +    with capture_logs() as logs:
-+        response = await _send(orch, sid, _principal("obo", None), "fr-FR", text)
++        response = await _send(orch, sid, _principal(kind, claim), body_locale, text)
 +    assert response.status_code == status_code
 +    _assert_no_locale(logs, "fr-FR", "fr_FR")
 +    assert "message_received" in {entry["event"] for entry in logs}
 +    # The missing resources are still reported, each time that they are shown.
 +    fallback = [entry for entry in logs if entry["event"] == "crisis_resources_locale_fallback"]
-+    assert fallback == ([] if case == "calm" else [
-+        {"event": "crisis_resources_locale_fallback", "log_level": "warning", "reason": "unknown_locale"}])
++    assert bool(fallback) is (case != "calm")
++    assert all(entry == {"event": "crisis_resources_locale_fallback", "log_level": "warning", "reason": "unknown_locale"}
++               for entry in fallback)
 +
 +
 +async def test_d29_the_domain_logs_no_locale_either() -> None:
@@ -948,6 +1073,7 @@ index 0000000..860cde3
 +    """The day a clinician adds a country, its users get its resources and not the fallback."""
 +    request = MessageRequest(session_id=uuid4(), user_id=UID, message="x", locale="fr_fr")
 +    assert therapy_api.message_locale(_principal("obo", None), request) == "und"
++    assert therapy_api.message_locale(_principal("direct", "fr-FR"), request) == "und"
 +    entry = {"name": "Synthetic line", "contact": "Call 000 0000"}
 +    monkeypatch.setattr(resources, "_REGISTRY", {**resources._REGISTRY, "fr-FR": resources.LocaleResources("1", (entry,))})
 +    assert therapy_api.message_locale(_principal("obo", None), request) == "fr-FR"

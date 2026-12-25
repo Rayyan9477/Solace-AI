@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-15.14-report.md b/docs/mvp/exec-state/reports/WS-15.14-report.md
 new file mode 100644
-index 0000000..4d820dd
+index 0000000..f2f0452
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.14-report.md
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,118 @@
 +# WS-15.14: treatment plans are owner-checked and never bound across users (MVP-193)
 +
 +Status: DONE. Base tree `8e956a1e8e62ad5007d098f64bf4a732aac123b6`; the head tree id is in the lane's answer.
@@ -74,6 +74,54 @@ index 0000000..4d820dd
 +
 +## Not verified
 +The full stack (no full-stack run in this lane) and the merge with the parallel WS-15.9 and WS-15.15 lanes.
++
++# Fix round 1
++Base `8d5c346875b3c9bd82f8e7fb2a5e00d92864dbb1`. All four findings are closed. Where this section differs from the text
++above, this section holds.
++
++## What changed (`services/therapy_service/src/domain/service.py`)
++- CRITICAL-1: the second id is `uuid5(requested_id, str(user_id))`, so simultaneous first starts write one row, as under
++  a free id. `uuid4()` is used only when that id is another user's as well. One new method, `_plan_for_taken_id`, holds
++  the rule for the refused insert and for the cached occupier. The user's own plan that already lies under the second
++  id is used in any state, as under the requested id; it is never overwritten. A refusal under the random id raises.
++- SPEC-1 and CRITICAL-4: `start_session` caches no plan when the user was erased since the start began. This covers the
++  stored plan of the fallback and also a new plan whose row the erasure deleted: `end_session` stored both again.
++- SPEC-2: no change in the code; the missing tests are there.
++
++## RED (before the change)
++    unit: 8 failed, 16 passed
++      simultaneous starts [cached, one worker, two workers]: too many values to unpack (two plans)
++      erasure during the fallback [refused-insert]; erasure during the save: the plan is in the cache
++      ended plan under the second id [cached, refused-insert]: a second plan was made
++      a store that refuses every plan: 2 ids tried instead of 3 (existing case, number adapted)
++    real Postgres: 3 failed, 3 passed
++      asyncio.gather of two starts [cached-occupier, one-worker, two-workers]: assert (2 == 1) plans
++The SPEC-2 cases (another error in the first or the second save) are guards and passed before; their RED is the mutation
++`except Exception`, which now fails `...another_store_error_fails_the_start...[first-save]`.
++
++## GREEN
++    test_mvp_193_plan_ownership.py + test_mvp_190_durable_plans_and_risk.py: 64 passed
++    test_mvp_193_plan_ownership_pg.py (Docker): 6 passed
++@@MUT@@
++
++## Regression
++@@REG@@
++
++## Rulings (proposed)
++1. Second id made from the requested id and the user id, `uuid4()` only after it (replaces "else one under `uuid4()`" of
++   W3-readiness, step 2) - two simultaneous starts must meet in one row - cost if wrong: one more refused insert when
++   somebody has occupied both ids.
++2. An own plan under the second id is used even when it has ended - the requested id does the same, and a new plan there
++   would overwrite it - cost if wrong: an ended plan is used once more; no code ends plans today.
++
++## Hand-offs and concerns
++- WS-15.13: the cache write in `start_session` now checks for an erasure. Still open: the row of a new plan can be saved
++  after the erasure has deleted the others, and a session that starts during an erasure is bound to a plan whose row is
++  gone. Its end then stores no plan again, so on Postgres the record fails its foreign key and the end answers 500
++  (reasoned from the code, not run).
++- Two simultaneous first starts can still make two plans if somebody has occupied both the requested and the second id
++  of this user. That takes a deliberate attack on a user id; the user keeps a working plan, and later starts use the
++  newest.
 diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
 index 863dd7e..2a56096 100644
 --- a/services/therapy_service/src/api.py
@@ -100,7 +148,7 @@ index e2532de..4629c48 100644
      initial_message: str = ""
      suggested_agenda: list[str] = field(default_factory=list)
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index f80bc7c..cceb1ab 100644
+index f80bc7c..c79d36e 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -6,11 +6,12 @@ from __future__ import annotations
@@ -112,7 +160,8 @@ index f80bc7c..cceb1ab 100644
  from datetime import datetime, timezone, timedelta
  from functools import partial
  from typing import Any, Awaitable, Callable, Coroutine, Mapping, TYPE_CHECKING
- from uuid import UUID, uuid4
+-from uuid import UUID, uuid4
++from uuid import UUID, uuid4, uuid5
 +from asyncpg import InsufficientPrivilegeError, UniqueViolationError
  from pydantic import Field
  from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -126,7 +175,7 @@ index f80bc7c..cceb1ab 100644
      values = asdict(plan)
      values.update(plan_id=plan_id, goals=[TreatmentGoalEntity(**goal) for goal in values["goals"]])
      return TreatmentPlanEntity(**values)
-@@ -505,25 +506,59 @@ class TherapyOrchestrator(ServiceBase):
+@@ -505,25 +506,78 @@ class TherapyOrchestrator(ServiceBase):
          began = datetime.now(timezone.utc)
          read = _stored(self._unit_of_work.treatment_plans.get, plan_id)
          entity = await (read if timeout is None else _within(read, timeout))
@@ -153,22 +202,43 @@ index f80bc7c..cceb1ab 100644
              self._cache_plan(plan)
          return plan
  
-+    async def _store_new_plan(self, plan: TreatmentPlanDTO, entity: TreatmentPlanEntity) -> TreatmentPlanDTO:
++    def _is_taken(self, plan_id: UUID, user_id: UUID) -> bool:
++        """True when the cache holds another user's plan under this id: a new one would replace it."""
++        cached = self._treatment_plans.get(plan_id)
++        return cached is not None and cached.user_id != user_id
++
++    async def _plan_for_taken_id(self, taken_id: UUID, user_id: UUID) -> tuple[TreatmentPlanDTO | None, UUID]:
++        """The user's own plan to use when ``taken_id`` is another user's, if there is one, and the id for a new one.
++
++        That id is made from both ids: simultaneous starts then write one row, as they do under a free id. It is
++        random only when it is taken as well.
++        """
++        second_id = uuid5(taken_id, str(user_id))
++        plan = await self._newest_plan(user_id) or await self._get_plan(second_id, user_id)
++        return plan, uuid4() if self._is_taken(second_id, user_id) else second_id
++
++    async def _store_new_plan(
++        self, plan: TreatmentPlanDTO, entity: TreatmentPlanEntity, requested_id: UUID
++    ) -> TreatmentPlanDTO:
 +        """Store a new plan and return the user's plan to use: another one when the id is taken (MVP-193).
 +
 +        Row level security hides another user's row, so only the refused insert shows that its id is taken. The
-+        same refusal under a new id has another cause (no RLS user, no grant), and raises.
++        same refusal under a random id has another cause (no RLS user, no grant), and raises.
 +        """
-+        try:
-+            await _stored(self._unit_of_work.treatment_plans.save, entity)
-+            return plan
-+        except (InsufficientPrivilegeError, UniqueViolationError):
-+            pass
-+        own = await self._newest_plan(entity.user_id)
-+        if own is None:
-+            own = plan.model_copy(update={"plan_id": uuid4()})
-+            await _stored(self._unit_of_work.treatment_plans.save, replace(entity, plan_id=own.plan_id))
-+        return own
++        second_id = uuid5(requested_id, str(entity.user_id))
++        while True:
++            try:
++                await _stored(self._unit_of_work.treatment_plans.save, entity)
++                return plan
++            except (InsufficientPrivilegeError, UniqueViolationError):
++                if entity.plan_id not in (requested_id, second_id):
++                    raise
++            own, new_id = await self._plan_for_taken_id(requested_id, entity.user_id)
++            if own is not None:
++                return own
++            if entity.plan_id == second_id:
++                new_id = uuid4()
++            plan, entity = plan.model_copy(update={"plan_id": new_id}), replace(entity, plan_id=new_id)
 +
      async def start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
 -        """Start new therapy session."""
@@ -179,12 +249,10 @@ index f80bc7c..cceb1ab 100644
          if not self._session_manager:
              return SessionStartResult.failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
 -        treatment_plan = await self._get_plan(treatment_plan_id, user_id)
-+        plan_id = treatment_plan_id
++        plan_id, began = treatment_plan_id, datetime.now(timezone.utc)
 +        treatment_plan = await self._get_plan(plan_id, user_id)
-+        cached = self._treatment_plans.get(plan_id)
-+        if not treatment_plan and cached is not None and cached.user_id != user_id:
-+            # Another user's plan: a new one under this id would replace it.
-+            treatment_plan, plan_id = await self._newest_plan(user_id), uuid4()
++        if not treatment_plan and self._is_taken(plan_id, user_id):
++            treatment_plan, plan_id = await self._plan_for_taken_id(plan_id, user_id)
          if not treatment_plan:
 -            cached = self._treatment_plans.get(treatment_plan_id)
 -            if cached is not None and cached.user_id != user_id:
@@ -193,7 +261,7 @@ index f80bc7c..cceb1ab 100644
              if self._treatment_planner:
                  plan = self._treatment_planner.create_plan(
                      user_id=user_id,
-@@ -533,17 +568,19 @@ class TherapyOrchestrator(ServiceBase):
+@@ -533,17 +587,20 @@ class TherapyOrchestrator(ServiceBase):
                      phq9_score=context.get("phq9_score"),
                      initial_goals=context.get("initial_goals"),
                  )
@@ -209,16 +277,18 @@ index f80bc7c..cceb1ab 100644
              # plan that cannot be stored fails the start and not, much later, the end.
              if self._unit_of_work:
 -                await _stored(self._unit_of_work.treatment_plans.save, entity)
-+                treatment_plan = await self._store_new_plan(treatment_plan, entity)
-             self._cache_plan(treatment_plan)
+-            self._cache_plan(treatment_plan)
 -        session_id, session = self._session_manager.create_session(user_id=user_id, treatment_plan_id=treatment_plan_id, context=context)
++                treatment_plan = await self._store_new_plan(treatment_plan, entity, treatment_plan_id)
++            if not self._erased_since(user_id, began):  # else the end of the session would store it again
++                self._cache_plan(treatment_plan)
 +        session_id, session = self._session_manager.create_session(user_id=user_id, treatment_plan_id=treatment_plan.plan_id, context=context)
 +        if treatment_plan.plan_id != treatment_plan_id:
 +            logger.warning("treatment_plan_id_taken", session_id=str(session_id))
          initial_message = ResponseGenerator.generate_initial_message(session.session_number, treatment_plan)
          suggested_agenda = ResponseGenerator.generate_suggested_agenda(treatment_plan, session.session_number)
          self._session_manager.transition_phase(session_id=session_id, target_phase=SessionPhase.OPENING, trigger="session_start")
-@@ -559,14 +596,14 @@ class TherapyOrchestrator(ServiceBase):
+@@ -559,14 +616,14 @@ class TherapyOrchestrator(ServiceBase):
              event = SessionStartedEvent.create(
                  session_id=session_id,
                  user_id=user_id,
@@ -258,16 +328,17 @@ index 25728f7..f9cebc7 100644
  async def test_mvp_190_two_starts_of_one_user_at_the_same_time_both_succeed() -> None:
 diff --git a/services/therapy_service/tests/test_mvp_193_plan_ownership.py b/services/therapy_service/tests/test_mvp_193_plan_ownership.py
 new file mode 100644
-index 0000000..1bb8764
+index 0000000..b649f1e
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_193_plan_ownership.py
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,313 @@
 +"""MVP-193: a treatment plan id owned by another user never binds to the caller's session. Synthetic data only."""
 +from __future__ import annotations
 +
++import asyncio
 +from dataclasses import replace
 +from datetime import timedelta
-+from uuid import UUID, uuid4
++from uuid import UUID, uuid4, uuid5
 +
 +import asyncpg
 +import httpx
@@ -432,7 +503,7 @@ index 0000000..1bb8764
 +    orch = await _orch(uow)
 +    with pytest.raises(asyncpg.InsufficientPrivilegeError):
 +        await orch.start_session(user_b, uuid4(), {})
-+    assert len(set(tried)) == len(tried) == 2
++    assert len(set(tried)) == len(tried) == 3  # the requested id, the one made from it, and a random one
 +    assert orch._session_manager.get_user_sessions(user_b) == [] and not orch._treatment_plans
 +
 +
@@ -450,19 +521,130 @@ index 0000000..1bb8764
 +    assert event.payload["treatment_plan_id"] == str(start.treatment_plan_id) != str(plan_id)
 +
 +
-+async def test_mvp_193_an_erasure_during_the_fallback_leaves_no_plan_in_the_cache() -> None:
-+    uow, plan_id, user_b = create_unit_of_work("memory"), uuid4(), uuid4()
++@pytest.mark.parametrize("cached", [True, False], ids=["cached", "refused-insert"])
++async def test_mvp_193_an_erasure_during_the_fallback_leaves_no_plan_in_the_cache(cached) -> None:
++    uow, plan_id, user_a, user_b = create_unit_of_work("memory"), uuid4(), uuid4(), uuid4()
 +    own = await uow.treatment_plans.save(TreatmentPlanEntity(user_id=user_b))
 +    orch = await _orch(uow)
-+    await orch.start_session(uuid4(), plan_id, {})
++    if cached:
++        await orch.start_session(user_a, plan_id, {})
++    else:
++        _refuse_foreign_rows(uow, {plan_id: user_a}, asyncpg.InsufficientPrivilegeError)
 +
 +    async def _erased_meanwhile(user_id):
++        await uow.treatment_plans.delete(own.plan_id)
 +        orch._drop_cached_user_data(user_id)
 +        return [own]
 +
 +    uow.treatment_plans.get_active_by_user = _erased_meanwhile
-+    await orch.start_session(user_b, plan_id, {})
++    start = await orch.start_session(user_b, plan_id, {})
 +    assert own.plan_id not in orch._treatment_plans
++    await orch.end_session(start.session_id, user_b)  # it stores a cached plan whose row is gone
++    assert await uow.treatment_plans.get_by_user(user_b) == []
++
++
++async def test_mvp_193_an_erasure_during_the_save_leaves_no_plan_in_the_cache() -> None:
++    uow, user = create_unit_of_work("memory"), uuid4()
++    orch = await _orch(uow)
++
++    async def _erased_meanwhile(plan):
++        orch._drop_cached_user_data(plan.user_id)  # the erasure deletes the row right after it was written
++        return plan
++
++    save, uow.treatment_plans.save = uow.treatment_plans.save, _erased_meanwhile
++    start = await orch.start_session(user, uuid4(), {"diagnosis": "Insomnia"})
++    uow.treatment_plans.save = save
++    assert not orch._treatment_plans
++    await orch.end_session(start.session_id, user)
++    assert await uow.treatment_plans.get_by_user(user) == []
++
++
++@pytest.mark.parametrize("failing", [1, 2], ids=["first-save", "second-save"])
++async def test_mvp_193_another_store_error_fails_the_start_and_is_not_a_taken_id(failing) -> None:
++    """Only the two refusals show a taken id. After an outage the user must not get an older, or an empty, plan."""
++    uow, plan_id, user_b, saves = create_unit_of_work("memory"), uuid4(), uuid4(), []
++    if failing == 1:
++        await uow.treatment_plans.save(TreatmentPlanEntity(user_id=user_b, primary_diagnosis="Older"))
++    before = await uow.treatment_plans.get_by_user(user_b)
++    _refuse_foreign_rows(uow, {plan_id: uuid4()} if failing == 2 else {}, asyncpg.InsufficientPrivilegeError)
++    save = uow.treatment_plans.save
++
++    async def _fail_once(plan):
++        saves.append(plan.plan_id)
++        if len(saves) == failing:
++            raise ConnectionError("connection lost")
++        return await save(plan)
++
++    uow.treatment_plans.save = _fail_once
++    orch = await _orch(uow)
++    with pytest.raises(ConnectionError):
++        await orch.start_session(user_b, plan_id, {})
++    assert len(saves) == failing and await uow.treatment_plans.get_by_user(user_b) == before
++    assert orch._session_manager.get_user_sessions(user_b) == [] and not orch._treatment_plans
++
++
++@pytest.mark.parametrize("case", ["cached", "refused-one-worker", "refused-two-workers"])
++async def test_mvp_193_simultaneous_starts_with_a_taken_id_share_one_plan(case) -> None:
++    """Each start finds no plan of the user before the other one stores its own."""
++    uow, plan_id, user_a, user_b = create_unit_of_work("memory"), uuid4(), uuid4(), uuid4()
++    orch = await _orch(uow)
++    other = await _orch(uow) if case == "refused-two-workers" else orch
++    if case == "cached":
++        await orch.start_session(user_a, plan_id, {})
++    else:
++        _refuse_foreign_rows(uow, {plan_id: user_a}, asyncpg.InsufficientPrivilegeError)
++    both_looked, read = asyncio.Barrier(2), uow.treatment_plans.get_active_by_user
++
++    async def _read_together(user_id):
++        plans = await read(user_id)
++        await both_looked.wait()
++        return plans
++
++    uow.treatment_plans.get_active_by_user = _read_together
++    first, second = await asyncio.gather(*(o.start_session(user_b, plan_id, {}) for o in (orch, other)))
++    [stored] = await uow.treatment_plans.get_by_user(user_b)
++    assert first.treatment_plan_id == second.treatment_plan_id == stored.plan_id != plan_id
++    assert first.session_id != second.session_id
++
++
++@pytest.mark.parametrize("case", ["cached", "dev-store", "refused"])
++async def test_mvp_193_a_second_taken_id_still_gives_the_caller_a_plan(case) -> None:
++    """Whoever knows both ids can compute the second one and occupy it too."""
++    uow, plan_id, user_a, user_b = create_unit_of_work("memory"), uuid4(), uuid4(), uuid4()
++    second_id = uuid5(plan_id, str(user_b))
++    orch = await _orch(uow)
++    if case == "refused":
++        _refuse_foreign_rows(uow, {plan_id: user_a, second_id: user_a}, asyncpg.InsufficientPrivilegeError)
++    else:
++        for taken in (plan_id, second_id):
++            await orch.start_session(user_a, taken, {"diagnosis": "Panic disorder"})
++        if case == "dev-store":
++            orch = await _orch(uow)
++    starts = [await orch.start_session(user_b, plan_id, {}) for _ in range(2)]
++    [stored] = await uow.treatment_plans.get_by_user(user_b)
++    assert {start.treatment_plan_id for start in starts} == {stored.plan_id}
++    assert stored.plan_id not in (plan_id, second_id)
++    if case != "refused":
++        for taken in (plan_id, second_id):
++            kept = await uow.treatment_plans.get(taken)
++            assert (kept.user_id, kept.primary_diagnosis) == (user_a, "Panic disorder")
++
++
++@pytest.mark.parametrize("cached", [True, False], ids=["cached", "refused-insert"])
++async def test_mvp_193_an_ended_plan_under_the_second_id_is_not_overwritten(cached) -> None:
++    """The user's own plan under an id is used in any state, as under the requested id."""
++    uow, plan_id, user_a, user_b = create_unit_of_work("memory"), uuid4(), uuid4(), uuid4()
++    ended = await uow.treatment_plans.save(TreatmentPlanEntity(
++        plan_id=uuid5(plan_id, str(user_b)), user_id=user_b, primary_diagnosis="Ended", is_active=False))
++    orch = await _orch(uow)
++    if cached:
++        await orch.start_session(user_a, plan_id, {})
++    else:
++        _refuse_foreign_rows(uow, {plan_id: user_a}, asyncpg.InsufficientPrivilegeError)
++    start = await orch.start_session(user_b, plan_id, {"diagnosis": "Other"})
++    [stored] = await uow.treatment_plans.get_by_user(user_b)
++    assert start.treatment_plan_id == ended.plan_id
++    assert (stored.primary_diagnosis, stored.is_active) == ("Ended", False)
 diff --git a/tests/realinfra/therapy-service/test_mvp_096_end_session_real_pg.py b/tests/realinfra/therapy-service/test_mvp_096_end_session_real_pg.py
 index 709165e..d255321 100644
 --- a/tests/realinfra/therapy-service/test_mvp_096_end_session_real_pg.py
@@ -481,15 +663,16 @@ index 709165e..d255321 100644
  
 diff --git a/tests/realinfra/therapy-service/test_mvp_193_plan_ownership_pg.py b/tests/realinfra/therapy-service/test_mvp_193_plan_ownership_pg.py
 new file mode 100644
-index 0000000..b557a4b
+index 0000000..691623a
 --- /dev/null
 +++ b/tests/realinfra/therapy-service/test_mvp_193_plan_ownership_pg.py
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,118 @@
 +"""MVP-193: row level security hides another user's plan row, so its id shows as taken only when the insert is refused."""
 +from __future__ import annotations
 +
++import asyncio
 +from collections.abc import Iterator
-+from uuid import UUID, uuid4
++from uuid import UUID, uuid4, uuid5
 +
 +import asyncpg
 +import fakeredis
@@ -572,3 +755,33 @@ index 0000000..b557a4b
 +    with acting_as_user(None), pytest.raises(asyncpg.InsufficientPrivilegeError):
 +        await orch.start_session(user, uuid4(), {})
 +    assert orch._session_manager.get_user_sessions(user) == [] and not orch._treatment_plans
++
++
++@pytest.mark.parametrize("case", ["cached-occupier", "one-worker", "two-workers"])
++async def test_mvp_193_simultaneous_starts_with_a_taken_id_leave_one_plan(pg_migrated, phi_codec, case) -> None:
++    """The first two threads of a user, or a retry of the client, start together."""
++    uow, server = create_unit_of_work("postgres", codec=phi_codec), fakeredis.FakeServer()
++    owner = await _insert_user(pg_migrated.dsn_superuser)
++    for _ in range(5):  # nothing forces the overlap
++        caller, plan_id, worker = await _insert_user(pg_migrated.dsn_superuser), uuid4(), _worker(uow, server)
++        with acting_as_user(str(owner)):
++            occupier = worker if case == "cached-occupier" else _worker(uow, server)
++            await occupier.start_session(owner, plan_id, {})
++        other = _worker(uow, server) if case == "two-workers" else worker
++        with acting_as_user(str(caller)):
++            starts = await asyncio.gather(*(w.start_session(caller, plan_id, {}) for w in (worker, other)))
++        rows = await pg_migrated.superuser_fetch("SELECT id FROM treatment_plans WHERE user_id = $1", caller)
++        assert len(rows) == 1 and {start.treatment_plan_id for start in starts} == {rows[0]["id"]} != {plan_id}
++
++
++async def test_mvp_193_a_second_taken_id_gives_the_caller_a_plan_of_their_own(pg_migrated, phi_codec) -> None:
++    owner, caller = await _insert_user(pg_migrated.dsn_superuser), await _insert_user(pg_migrated.dsn_superuser)
++    uow, server, plan_id = create_unit_of_work("postgres", codec=phi_codec), fakeredis.FakeServer(), uuid4()
++    taken = {plan_id, uuid5(plan_id, str(caller))}
++    with acting_as_user(str(owner)):
++        for occupied in taken:
++            await _worker(uow, server).start_session(owner, occupied, {})
++    with acting_as_user(str(caller)):
++        starts = [await _worker(uow, server).start_session(caller, plan_id, {}) for _ in range(2)]
++    [row] = await pg_migrated.superuser_fetch("SELECT id FROM treatment_plans WHERE user_id = $1", caller)
++    assert {start.treatment_plan_id for start in starts} == {row["id"]} and row["id"] not in taken

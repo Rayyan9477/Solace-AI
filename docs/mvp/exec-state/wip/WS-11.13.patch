@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-11.13-report.md b/docs/mvp/exec-state/reports/WS-11.13-report.md
 new file mode 100644
-index 0000000..125f4d1
+index 0000000..8fec1cc
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.13-report.md
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,76 @@
 +# WS-11.13: agent failures surface as degraded reasons and a fallback metric
 +
 +Covers MVP-076. Trees `WS-11.13:base` (`ff0ca2e99458ed8d07f3f671c032853ce0994b83`) and `WS-11.13:head` in `snapshots.log`. No git writes. **Held patch.**
@@ -43,7 +43,16 @@ index 0000000..125f4d1
 +
 +| Regression | Result |
 +|---|---|
-+@@TABLE@@
++| orchestrator, in three parts (machine load 15 to 21) | 8107 passed, 14 failed, all wall-clock cases (below) |
++| `tests/integration` | 431 passed |
++| `tests/contracts` | 132 passed, 5 xfailed |
++| `tests/solace_testing` | 774 passed |
++
++The 14: `test_mvp_019 ..fallback_reply_during_the_watch..[hangs]`, `test_mvp_072 ..large_refused_frame..` (2), `test_mvp_069_slow_publish..`, `test_mvp_160` (3), `test_mvp_297` (6), `test_mvp_298 ..failed_graph..[none-hangs]`.
++Each failed on a time limit of the test or of a shortened turn. Run again alone, all passed at least once except one:
++`test_mvp_160 ..test_a_flood_of_long_messages_does_not_delay_a_refused_crisis_batch[many_users]` (`TimeoutError`) failed in every run at load 10 to 20. It fails the same way on an untouched copy of `HEAD` (3 of 3), so it is not this task's.
++It tests refused messages, which reach no agent. **The controller should run it on a quiet machine.**
++`test_mvp_297_a_turn_that_fails_late..` passed in 2 of 4 runs alone (2.6 s and 3.8 s against 2.5 s); its turn is a stub without agents.
 +
 +ruff: nothing in the new file, and no new finding in the changed ones.
 +
@@ -70,7 +79,7 @@ index 0000000..125f4d1
 +## Not verified
 +
 +- No live stack: the E2E test above has not run.
-+- A user id that is no UUID counts as `bad_response` for therapy, diagnosis, assessment and memory, although nobody was asked. The edge takes the id from a verified token, so I left it.
++- A user id that is no UUID counts as `bad_response` for therapy, diagnosis, assessment and memory, although nobody was asked. The id comes from a verified token, so I left it; I did not check that every issuer uses UUIDs.
 diff --git a/services/orchestrator_service/src/agents/assessment_agent.py b/services/orchestrator_service/src/agents/assessment_agent.py
 index 210039c..a41a98c 100644
 --- a/services/orchestrator_service/src/agents/assessment_agent.py

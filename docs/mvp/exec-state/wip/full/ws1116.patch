@@ -24599,7 +24599,7 @@ index fea4fbb..f683463 100644
      assert all(res["contact"] in r.response_text for res in crisis_resources("fr-FR"))
 diff --git a/services/orchestrator_service/tests/test_mvp_158_ws_limits.py b/services/orchestrator_service/tests/test_mvp_158_ws_limits.py
 new file mode 100644
-index 0000000..c365e21
+index 0000000..5aa3acf
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_158_ws_limits.py
 @@ -0,0 +1,585 @@
@@ -24764,14 +24764,13 @@ index 0000000..c365e21
 +
 +async def test_mvp_158_a_new_window_begins_also_for_a_user_who_goes_on(two_processes, monkeypatch):
 +    monkeypatch.setattr(websocket, "LIMIT_WINDOW_SECONDS", 1)
-+    one, two = two_processes
++    (one, two), started = two_processes, time.monotonic()
 +    for limiter in (one, two):
 +        assert await limiter.allow_message(USER)
-+    for _ in range(3):
-+        assert not await one.allow_message(USER)
-+        await asyncio.sleep(0.1)
-+    await asyncio.sleep(0.85)
-+    assert await one.allow_message(USER)
++    async with asyncio.timeout(1.9):  # a second window would end later
++        while not await one.allow_message(USER):
++            await asyncio.sleep(0.1)
++    assert time.monotonic() - started > 0.95  # refused until then
 +
 +
 +async def test_mvp_158_messages_of_two_sockets_share_the_limit(signed_in):
@@ -25179,10 +25178,11 @@ index 0000000..c365e21
 +    await limiter.register(USER, "a")
 +    [task] = runtime.tasks.values()
 +    try:
-+        with patch.object(redis, "pipeline", side_effect=RuntimeError("synthetic")):
-+            await asyncio.sleep(0.1)
-+        await redis.flushall()
 +        async with asyncio.timeout(3):
++            with patch.object(redis, "pipeline", side_effect=RuntimeError("synthetic")) as fails:
++                while not fails.called:
++                    await asyncio.sleep(0.01)
++            await redis.flushall()
 +            while not await redis.keys("*"):
 +                await asyncio.sleep(0.01)
 +        assert not task.done()
@@ -25992,10 +25992,10 @@ index 0000000..b41fc08
 +    assert [(await client.post("/x")).status_code for _ in range(3)] == [503, 404, 200]
 diff --git a/services/orchestrator_service/tests/test_mvp_163_ws_token_lifecycle.py b/services/orchestrator_service/tests/test_mvp_163_ws_token_lifecycle.py
 new file mode 100644
-index 0000000..1351dcd
+index 0000000..5a43548
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_163_ws_token_lifecycle.py
-@@ -0,0 +1,420 @@
+@@ -0,0 +1,422 @@
 +"""MVP-163: an expired, revoked or swapped token ends the socket instead of being trusted for its lifetime."""
 +from __future__ import annotations
 +
@@ -26255,9 +26255,11 @@ index 0000000..1351dcd
 +    monkeypatch.setattr(api, "WS_TOKEN_RECHECK_SECONDS", 0.05)
 +    started = time.monotonic()
 +    wire = await _connected(FakeBuilder())
-+    await asyncio.sleep(0.2)
++    async with asyncio.timeout(5):  # on a busy machine a check comes late
++        while len(tokens.asked) < 3 or time.monotonic() - started < 0.2:
++            await asyncio.sleep(0.005)
 +    # One check for each interval, and the one of the handshake: a check costs two reads of the revocation store.
-+    assert wire.code is None and 3 <= len(tokens.asked) <= 2 + (time.monotonic() - started) / 0.05
++    assert wire.code is None and len(tokens.asked) <= 2 + (time.monotonic() - started) / 0.05
 +    tokens.subjects.clear()
 +    assert kinds(await wire.ended()) == ["AUTH_EXPIRED"] and wire.code == 4401
 +
@@ -26265,11 +26267,11 @@ index 0000000..1351dcd
 +async def test_mvp_163_the_checks_do_not_put_off_the_idle_close(tokens, monkeypatch):
 +    """In production there are 60 of them before it."""
 +    monkeypatch.setattr(api, "WS_TOKEN_RECHECK_SECONDS", 0.02)
-+    monkeypatch.setattr(api, "WS_IDLE_SECONDS", 0.3)
++    monkeypatch.setattr(api, "WS_IDLE_SECONDS", 1.0)  # room for two of them, also when each comes late
 +    started = time.monotonic()
 +    wire = await _connected(FakeBuilder())
 +    assert await wire.ended() == [] and wire.code == 1000
-+    assert time.monotonic() - started >= 0.3 and len(tokens.asked) >= 4
++    assert time.monotonic() - started >= 1.0 and len(tokens.asked) >= 3
 +
 +
 +def test_mvp_163_an_idle_socket_is_checked_often_enough_for_a_withdrawn_consent():
