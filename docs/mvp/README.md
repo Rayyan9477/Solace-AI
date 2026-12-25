@@ -6,16 +6,16 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-25 08:20 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-25 10:10 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 passed (barrier tree `fe7022d`, 2026-11-24). W1 is open: 49 of 69 tasks are done (without the F tasks), and WS-12.3 (crisis lexicon v1) is in its last part and closing batch. No W1 chat task is on the branch yet: they are held patches. W2 is 1 of 77 and W3 is 0 of 64; both are being built and held. Work is on branch `claude/sleepy-bell-1va8qc` (HEAD `8138c09`, pushed; the W3 landing step 1 is `756e308`). `main` is `1a720d3` and is untouched.
-- **Counts (08:20 UTC, from the task rows in TRACKER.md):** 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 46 held in review; 10 in progress; 48 not started. 158 files in `exec-state/pending/`.
+- **Phase:** W0 passed (barrier tree `fe7022d`, 2026-11-24). W1 is open: 49 of 69 tasks are done (without the F tasks), and WS-12.3 (crisis lexicon v1) is in its last part and closing batch. No W1 chat task is on the branch yet: they are held patches. W2 is 1 of 77 and W3 is 0 of 64; both are being built and held. Work is on branch `claude/sleepy-bell-1va8qc` (HEAD `e4b20fc`, pushed at 09:20 UTC; the W3 landing step 1 is `756e308`). `main` is `1a720d3` and is untouched.
+- **Counts (10:02 UTC, from the task rows in TRACKER.md):** 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 48 held in review; 11 in progress; 45 not started. 160 files in `exec-state/pending/`.
 - **Decided today (owner, 2026-12-23):**
   - The provisional crisis values are accepted for building (gate R-33 open).
   - Clinician sign-off (X-15, X-04) comes after a controlled launch.
   - D13: the shared revocation check fails open on a Redis error for access and service tokens, and refuses refresh and API-key tokens.
   - Target: W1 to W3 engineering by 2026-12-25 19:00 UTC, with quality first.
-- **All W2 tasks are built, reviewed and held** (WS-11.15 and the WS-15.9 redesign were the last). Joined in `w3s3` with all held W3 work. **Regression of snapshot `w3run`:** 39 suites, about 26,000 tests, 3 reds (2 known: the therapy case waiting for the lexicon and `test_mvp_008` in worktrees; 1 corrected). **The full orchestrator suite must be rerun on `w3s3` before landing.** **Running:** WS-12.3 last recall round (`lexrev`), WS-16.13, WS-15.13 with WS-15.16, early W4 (WS-03.9 with WS-03.16, WS-08.16 with WS-08.17 and WS-05.18a, WS-16.16 with WS-16.17). **Order:** lexicon lane, W1 landing step 2, live runs (dev, strict, phrase recall, staging smoke), W1 barrier; then W2 and W3 together from `w3s3`; then W4 and W5. **Owner:** weekly usage is no longer a limit; keep other tasks going when something needs the owner. Dates: W1 on 25 December (evening, Pakistan time), W2 on 26, W3 on 27.
+- **All W2 tasks are built, reviewed and held.** Joined in `w3s3` with all held W3 work, including WS-16.13 (clean after three fix rounds). **Held for W4:** WS-08.16 with WS-08.17 and WS-05.18a. **New:** WS-08.F1 (must be built before the pilot), WS-09.15 (last W3 task) and WS-08.18 with WS-08.20 (W4). **W1:** WS-12.3's last review has one of two reviewers done (3 small findings). **Trial merge of the word list** (`w1s2`): no conflicts; the orchestrator suite shows 4 time-limit cases under load and is repeated before W1 step 2. **Running:** WS-12.3, WS-15.13 with WS-15.16, WS-03.9 with WS-03.16, WS-16.16 with WS-16.17, WS-09.15, WS-08.18 with WS-08.20. **Owner:** weekly usage is no longer a limit; keep other tasks going when something needs the owner. Dates: W1 on 25 December (evening, Pakistan time), W2 on 26, W3 on 27.
 - **Next:** WS-12.3 final round, then W1 landing step 2, the live runs and the W1 barrier; then the W2 landing step 2 and the W3 landing step 1 (the commit at about 22:05 UTC); then W4 and W5 after W3 (see HANDOVER sections 4 and 5).
 - **Owner actions open:** X-05 (named on-call clinicians; blocks go-live), X-07 (public age keys by the end of W3), X-14 (cloud egress host), X-01, X-03, X-06, X-08 and X-09. See [OPEN-ITEMS.md](OPEN-ITEMS.md).
 
@@ -23,7 +23,7 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **230 / 334** (active 56, blocked 0, deferred 0).
+- Tasks done: **230 / 334** (active 59, blocked 0, deferred 0).
 - Register entries fixed: **231 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 

@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-25 (10:10 UTC): WS-16.13 held and joined in `w3s3`; WS-08.16 held for W4; trial merge of the word list clean
+- At 10:02 UTC (tracker): 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 48 held in review; 11 in progress; 45 not started. 160 files in `exec-state/pending/`. The landed counts have not changed since 08:20.
+- Last commit pushed: `e4b20fc` (09:20 UTC; HEAD).
+- Held: WS-16.13 (W3; clean after three fix rounds; joined into `w3s3` with WS-16.12 and WS-16.14: contracts 175 passed, real Postgres 41 passed). WS-08.16 with WS-08.17 and WS-05.18a (W4; two-step login; clean after two fix rounds).
+- The diagnosis suite had 6 failures from the set-up of one file (no store); corrected, now 152 passed.
+- New small task WS-08.F1 (reset of a lost second factor): must be built before the pilot.
+- Trial merge of the word list onto the branch (`w1s2`, controller): no conflicts. Therapy 788, safety 2121 and diagnosis 3108 passed. Orchestrator 7600 passed; 4 time-limit cases failed under load (3 of 3 clean alone). The orchestrator suite is repeated before W1 step 2.
+- Running: WS-12.3 last review (one of two reviewers done; 3 small findings; no missed danger message) and its last recall round (`lexrev`); WS-15.13 with WS-15.16 (first review asked for changes); WS-03.9 with WS-03.16; WS-16.16 with WS-16.17; WS-09.15 (last W3 task; its case for the therapy Redis file stays red until WS-15.16 is joined); WS-08.18 with WS-08.20 (W4).
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-25 (08:20 UTC): all W2 tasks held; W2 and W3 joined in `w3s3`; regression of `w3run` run
 - At 08:20 UTC (tracker): 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 46 held in review; 10 in progress; 48 not started. 158 files in `exec-state/pending/`. The landed counts have not changed since 06:15.
 - Pushed: `72e9ef7` (07:17 UTC) and `8138c09` (08:19 UTC; HEAD).

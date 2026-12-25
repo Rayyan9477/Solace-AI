@@ -45711,7 +45711,7 @@ index dd1b53d..fe37ce6 100644
          """Get tracker statistics."""
          return {
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index 6caeb2d..0f4bd3a 100644
+index 6caeb2d..3954d08 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -5,32 +5,40 @@ Evidence-based hybrid (rules+LLM) therapy with CBT/DBT/ACT/MI/Mindfulness modali
@@ -46014,7 +46014,7 @@ index 6caeb2d..0f4bd3a 100644
              session.version = min(session.version, version)
              if crisis or not isinstance(e, Exception):
                  raise
-@@ -279,14 +420,282 @@ class TherapyOrchestrator(ServiceBase):
+@@ -279,14 +420,280 @@ class TherapyOrchestrator(ServiceBase):
              return False
          return True
  
@@ -46089,9 +46089,7 @@ index 6caeb2d..0f4bd3a 100644
 +        """Forget an erased user, and take nothing of them for ``ERASURE_LOCK_SECONDS``. Safe to repeat.
 +
 +        The ``purge_caches`` of the erasure consumer (IF-16). A crisis page that is under way goes on."""
-+        until = erasure_lock_end()
-+        _keep_latest(self._erased_users, user_id, until, MAX_ERASED_USERS)
-+        self._forget_user(user_id, until)
++        self._refuse_user(user_id, erasure_lock_end())
 +
 +    def _mark_removed(self, session_id: UUID) -> None:
 +        _keep_latest(self._removed_sessions, session_id, None, MAX_REMOVAL_MARKS)
@@ -46300,7 +46298,7 @@ index 6caeb2d..0f4bd3a 100644
              if self._treatment_planner:
                  plan = self._treatment_planner.create_plan(
                      user_id=user_id,
-@@ -296,17 +705,34 @@ class TherapyOrchestrator(ServiceBase):
+@@ -296,17 +703,34 @@ class TherapyOrchestrator(ServiceBase):
                      phq9_score=context.get("phq9_score"),
                      initial_goals=context.get("initial_goals"),
                  )
@@ -46339,7 +46337,7 @@ index 6caeb2d..0f4bd3a 100644
          duration_ms = int((time.perf_counter() - start_time) * 1000)
          logger.info("session_start_completed", session_id=str(session_id), duration_ms=duration_ms)
  
-@@ -316,14 +742,14 @@ class TherapyOrchestrator(ServiceBase):
+@@ -316,14 +740,14 @@ class TherapyOrchestrator(ServiceBase):
              event = SessionStartedEvent.create(
                  session_id=session_id,
                  user_id=user_id,
@@ -46357,7 +46355,7 @@ index 6caeb2d..0f4bd3a 100644
          )
  
      async def process_message(
-@@ -346,15 +772,27 @@ class TherapyOrchestrator(ServiceBase):
+@@ -346,15 +770,27 @@ class TherapyOrchestrator(ServiceBase):
              message: User message
              conversation_history: Conversation context
              turn_id: Correlation id of the turn's crisis event; a new one when missing
@@ -46388,7 +46386,7 @@ index 6caeb2d..0f4bd3a 100644
          # A normal turn answers by ``deadline``, whatever the store, memory and the LLM do. Everything before
          # the last write ends ``reserve`` earlier (half of the time, when a setting allows under 2 s).
          time_allowed = self._settings.max_processing_time_ms / 1000
-@@ -368,6 +806,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -368,6 +804,10 @@ class TherapyOrchestrator(ServiceBase):
          screen = screen_therapy_message(message)
          risk_categories = sorted(screen.categories)
          is_crisis = screen.level in (RiskLevel.HIGH, RiskLevel.CRITICAL)
@@ -46399,7 +46397,7 @@ index 6caeb2d..0f4bd3a 100644
          # The page goes out before the session checks: none of them may lose it.
          degraded = await self._publish_crisis(user_id, session_id, screen, turn_id or uuid4())
  
-@@ -388,13 +830,28 @@ class TherapyOrchestrator(ServiceBase):
+@@ -388,13 +828,28 @@ class TherapyOrchestrator(ServiceBase):
          except Exception as e:
              logger.error("session_store_unavailable", session_id=str(session_id), error_type=type(e).__name__)
              session = self._session_manager.get_session(session_id)
@@ -46430,7 +46428,7 @@ index 6caeb2d..0f4bd3a 100644
              return failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
  
          if session.user_id != user_id:
-@@ -410,30 +867,54 @@ class TherapyOrchestrator(ServiceBase):
+@@ -410,30 +865,54 @@ class TherapyOrchestrator(ServiceBase):
          if not await self._persist_session(session, timeout=time_left()):
              degraded.append(SESSION_PERSIST_FAILED)
  
@@ -46494,7 +46492,7 @@ index 6caeb2d..0f4bd3a 100644
          )
  
          technique = technique_result.get("technique")
-@@ -442,7 +923,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -442,7 +921,8 @@ class TherapyOrchestrator(ServiceBase):
              message=message,
              technique=technique,
              treatment_plan=treatment_plan,
@@ -46504,7 +46502,7 @@ index 6caeb2d..0f4bd3a 100644
              locale=resolved_locale,
              time_left=time_left,
          )
-@@ -460,7 +942,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -460,7 +940,7 @@ class TherapyOrchestrator(ServiceBase):
          homework = None
          if self._settings.enable_homework_assignment and technique:
              if technique.requires_homework and session.current_phase in (SessionPhase.WORKING, SessionPhase.CLOSING):
@@ -46513,7 +46511,7 @@ index 6caeb2d..0f4bd3a 100644
                  if homework:
                      self._session_manager.update_state(session_id, {"homework_assigned": homework})
                      self._stats["homework_assigned"] += 1
-@@ -470,7 +952,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -470,7 +950,7 @@ class TherapyOrchestrator(ServiceBase):
          engagement = self._session_manager.calculate_engagement_score(session)
          self._session_manager.update_state(session_id, {"engagement_score": engagement})
  
@@ -46522,7 +46520,7 @@ index 6caeb2d..0f4bd3a 100644
  
          # REV-16: durably write-through the turn's accumulated state (messages,
          # techniques, phase, engagement AND any safety_flags/current_risk set by
-@@ -495,20 +977,24 @@ class TherapyOrchestrator(ServiceBase):
+@@ -495,20 +975,24 @@ class TherapyOrchestrator(ServiceBase):
          )
  
      async def end_session(self, session_id: UUID, user_id: UUID, generate_summary: bool = True) -> SessionEndResult:
@@ -46553,7 +46551,7 @@ index 6caeb2d..0f4bd3a 100644
  
          # Publish session ended event before deleting session
          if self._event_bus:
-@@ -524,72 +1010,163 @@ class TherapyOrchestrator(ServiceBase):
+@@ -524,72 +1008,163 @@ class TherapyOrchestrator(ServiceBase):
              )
              await self._event_bus.publish(event)
  
@@ -46777,7 +46775,7 @@ index 6caeb2d..0f4bd3a 100644
  
      async def _publish_crisis(
          self, user_id: UUID, session_id: UUID, screen: ScreenResult, turn_id: UUID
-@@ -624,11 +1201,12 @@ class TherapyOrchestrator(ServiceBase):
+@@ -624,11 +1199,12 @@ class TherapyOrchestrator(ServiceBase):
      ) -> TherapyMessageResult:
          """Answer a crisis with the resources of ``locale``, whatever the session store does.
  
@@ -46792,7 +46790,7 @@ index 6caeb2d..0f4bd3a 100644
          if session is not None:
              self._session_manager.transition_phase(session_id, SessionPhase.CLOSING, trigger="crisis_protocol")
              # REV-16: durably persist the crisis escalation (safety_flags + current_risk
-@@ -653,7 +1231,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -653,7 +1229,7 @@ class TherapyOrchestrator(ServiceBase):
          """True when the session stands at ELEVATED or above. Reads the cached session as well: another request
          may have replaced it, with a higher risk, while this turn waited."""
          cached = self._session_manager.get_session(session.session_id) or session
@@ -46801,7 +46799,7 @@ index 6caeb2d..0f4bd3a 100644
  
      async def _generate_response(
          self,
-@@ -662,6 +1240,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -662,6 +1238,7 @@ class TherapyOrchestrator(ServiceBase):
          technique: TechniqueDTO | None,
          treatment_plan: TreatmentPlanDTO,
          conversation_history: list[dict[str, str]],
@@ -46809,7 +46807,7 @@ index 6caeb2d..0f4bd3a 100644
          locale: str,
          time_left: Callable[[], float],
      ) -> tuple[str, str | None, bool]:
-@@ -669,7 +1248,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -669,7 +1246,8 @@ class TherapyOrchestrator(ServiceBase):
          Generate therapeutic response using LLM with fallback to templates.
  
          Returns the reply and None, or a fallback and the degraded reason; then whether the reply is the
@@ -46819,7 +46817,7 @@ index 6caeb2d..0f4bd3a 100644
          or above is that check-in with the resources of ``locale``, never a phase template (MVP-098).
          """
          error_type = None
-@@ -677,8 +1257,11 @@ class TherapyOrchestrator(ServiceBase):
+@@ -677,8 +1255,11 @@ class TherapyOrchestrator(ServiceBase):
              if self._llm_client is None or not self._llm_client.is_available:
                  raise LLMUnavailableError("not_configured", SERVICE_NAME)
              from ..infrastructure import get_therapy_prompt
@@ -46832,7 +46830,7 @@ index 6caeb2d..0f4bd3a 100644
              )
              context = None
              if technique:
-@@ -690,6 +1273,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -690,6 +1271,7 @@ class TherapyOrchestrator(ServiceBase):
                      system_prompt=system_prompt,
                      user_message=message,
                      conversation_history=conversation_history,
@@ -46840,7 +46838,7 @@ index 6caeb2d..0f4bd3a 100644
                      context=context,
                      service_name="therapy_service",
                      metadata={
-@@ -760,7 +1344,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -760,7 +1342,7 @@ class TherapyOrchestrator(ServiceBase):
          if target_phase:
              self._session_manager.transition_phase(session_id, target_phase, trigger="automatic")
  
@@ -46849,7 +46847,7 @@ index 6caeb2d..0f4bd3a 100644
          """Create homework assignment from technique, using HomeworkManager when available."""
          if not technique.requires_homework:
              return None
-@@ -779,13 +1363,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -779,13 +1361,10 @@ class TherapyOrchestrator(ServiceBase):
              }
              template_name = template_map.get(technique.name)
              if template_name:
@@ -46865,7 +46863,7 @@ index 6caeb2d..0f4bd3a 100644
                      technique_id=technique.technique_id,
                  )
                  if assignment:
-@@ -812,12 +1393,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -812,12 +1391,8 @@ class TherapyOrchestrator(ServiceBase):
              technique_id=technique.technique_id, due_date=None, completed=False,
          )
  
@@ -46880,7 +46878,7 @@ index 6caeb2d..0f4bd3a 100644
          return TreatmentPlanDTO(
              plan_id=plan_id,
              user_id=plan.user_id,
-@@ -825,7 +1402,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -825,7 +1400,7 @@ class TherapyOrchestrator(ServiceBase):
              severity=plan.severity,
              primary_modality=plan.primary_modality,
              adjunct_modalities=plan.adjunct_modalities,
@@ -46889,7 +46887,7 @@ index 6caeb2d..0f4bd3a 100644
              sessions_completed=plan.total_sessions_completed,
              skills_acquired=plan.skills_acquired,
          )
-@@ -881,7 +1458,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -881,7 +1456,7 @@ class TherapyOrchestrator(ServiceBase):
          if not session:
              return None
  
@@ -46898,7 +46896,7 @@ index 6caeb2d..0f4bd3a 100644
  
      async def assign_homework(
          self, session_id: UUID, homework: HomeworkDTO, user_id: UUID | None = None
-@@ -914,11 +1491,34 @@ class TherapyOrchestrator(ServiceBase):
+@@ -914,11 +1489,34 @@ class TherapyOrchestrator(ServiceBase):
          return self._technique_selector.get_techniques_by_modality(modality)
  
      async def delete_session(self, session_id: UUID) -> None:
@@ -46937,7 +46935,7 @@ index 6caeb2d..0f4bd3a 100644
  
      async def erase_user_data(
          self, user_id: UUID, *, audit_emit: Any = None
-@@ -926,8 +1526,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -926,8 +1524,8 @@ class TherapyOrchestrator(ServiceBase):
          """GDPR right-to-erasure (REV-17): erase ALL of a user's therapy PHI.
  
          Drives the service's :class:`UserDataErasure` across every registered
@@ -46948,7 +46946,7 @@ index 6caeb2d..0f4bd3a 100644
          via the orchestrator's fail-loud contract — ``ErasureIncomplete`` if any
          store fails, so a partial erasure is never reported complete.
          """
-@@ -938,19 +1538,16 @@ class TherapyOrchestrator(ServiceBase):
+@@ -938,19 +1536,16 @@ class TherapyOrchestrator(ServiceBase):
          # therapy_sessions, outcome_measures) are RLS-protected, so an
          # admin-triggered erasure (request GUC = admin) would be RLS-filtered to the
          # admin's own rows and silently delete NOTHING while attesting the erasure
@@ -46978,7 +46976,7 @@ index 6caeb2d..0f4bd3a 100644
  
      async def get_user_progress(self, user_id: UUID) -> dict[str, Any]:
          """
-@@ -976,6 +1573,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -976,6 +1571,8 @@ class TherapyOrchestrator(ServiceBase):
              - mood_trend: Overall mood trajectory
              - engagement_score: Average engagement across sessions
          """
@@ -46987,7 +46985,7 @@ index 6caeb2d..0f4bd3a 100644
          # Get session history from session manager
          completed_sessions = 0
          total_minutes = 0
-@@ -1002,8 +1601,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1002,8 +1599,10 @@ class TherapyOrchestrator(ServiceBase):
                          session_dates.append(ps.started_at)
                          if last_session is None or ps.started_at > last_session:
                              last_session = ps.started_at
@@ -53604,6 +53602,217 @@ index a9e8097..170f8a4 100644
                           ids=["enrich_times_out", "enrich_fails"])
  async def test_mvp_321_a_failed_enrich_falls_back_to_the_callers_history(assembler) -> None:
      llm, history = _LLM(), [{"role": "user", "content": "hello"}]
+diff --git a/services/therapy_service/tests/test_mvp_196_expired_session_keeps_its_record.py b/services/therapy_service/tests/test_mvp_196_expired_session_keeps_its_record.py
+new file mode 100644
+index 0000000..c1eb524
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_196_expired_session_keeps_its_record.py
+@@ -0,0 +1,205 @@
++"""MVP-196: a session that nobody ended, and whose key in Redis is gone (expired, or lost with the data of Redis), is not
++an ended one. The copy of the worker is then all that is left of its risk, so an end records it, and never reports a
++success without the record."""
++from __future__ import annotations
++
++import asyncio
++from datetime import timedelta
++from uuid import uuid4
++
++import pytest
++
++from services.therapy_service.src.domain import service as service_module
++from services.therapy_service.src.events import EventType
++from services.therapy_service.src.infrastructure.redis_session_repository import (
++    marker_key,
++)
++from services.therapy_service.src.schemas import HomeworkDTO, RiskLevel
++from services.therapy_service.tests.test_mvp_190_durable_plans_and_risk import (
++    CRITICAL_TEXT,
++    ELEVATED_TEXT,
++    NORMAL,
++)
++from services.therapy_service.tests.test_mvp_192_removed_sessions import _once
++from services.therapy_service.tests.test_mvp_198_erasure_across_workers import _World
++from solace_clinical import crisis_resources, screen_text
++
++AGES = pytest.mark.parametrize("hours", [2, 25], ids=["redis-lost-it", "key-expired"])
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    screen_text("warm up")
++
++
++async def _old(world: _World, orch, text: str | None = CRITICAL_TEXT, hours: int = 25):
++    """A session that was left ``hours`` ago without an end, and that Redis does not have any more."""
++    sid = await world.session(orch)
++    if text is not None:
++        assert (await orch.process_message(sid, world.uid, text, [])).success is True
++    copy = orch._session_manager.get_session(sid)
++    copy.updated_at -= timedelta(hours=hours)
++    copy.started_at -= timedelta(hours=hours)
++    await world.look._client.flushall()
++    world.pages.events.clear()
++    return sid
++
++
++async def _risk(world: _World, sid) -> tuple | None:
++    record = await world.uow.sessions.get(sid)
++    return None if record is None else (record.current_risk, record.safety_flags)
++
++
++async def _broken(*args, **kwargs):
++    raise ConnectionError("synthetic")
++
++
++KNOWN = (RiskLevel.CRITICAL, sorted(screen_text(CRITICAL_TEXT).categories))
++
++
++@AGES
++async def test_mvp_196_the_end_of_a_session_whose_key_is_gone_stores_its_record(hours) -> None:
++    world = _World()
++    here, there = world.worker(), world.worker()
++    sid = await _old(world, here, hours=hours)
++    for worker in (here, here, there):  # the answer can get lost, and the end is sent again
++        end = await worker.end_session(sid, world.uid)
++        assert end.success is True and end.summary is not None
++        assert await _risk(world, sid) == KNOWN
++    record = await world.uow.sessions.get(sid)
++    assert record.ended_at is not None and record.summary
++    assert here._session_manager.get_session(sid) is None and await world.look.get_session(sid) is None
++    assert await world.look.is_removed(sid) is True  # as after any other end
++    ended = [e for e in here._event_bus.get_published_events() if e.event_type == EventType.SESSION_ENDED]
++    assert [e.aggregate_id for e in ended] == [sid]
++
++
++@pytest.mark.parametrize("first", ["state", "plan", "homework"])
++async def test_mvp_196_a_request_that_finds_no_session_does_not_cost_the_record(first) -> None:
++    world = _World()
++    here = world.worker()
++    sid = await _old(world, here)
++    if first == "homework":
++        task = HomeworkDTO(homework_id=uuid4(), technique_id=uuid4(), title="x", description="y")
++        assert await here.assign_homework(sid, task, world.uid) is False
++    else:
++        assert await (here.get_session_state(sid) if first == "state" else here.get_treatment_plan(sid)) is None
++    assert (await here.end_session(sid, world.uid)).success is True and await _risk(world, sid) == KNOWN
++
++
++@AGES
++@pytest.mark.parametrize("before", [None, ELEVATED_TEXT, CRITICAL_TEXT], ids=["calm", "elevated", "critical"])
++@pytest.mark.parametrize("text", [NORMAL, ELEVATED_TEXT, CRITICAL_TEXT], ids=["calm", "elevated", "critical"])
++async def test_mvp_196_a_turn_on_such_a_session_never_loses_a_risk(text, before, hours) -> None:
++    world = _World()
++    here = world.worker()
++    sid = await _old(world, here, before, hours)
++    result = await here.process_message(sid, world.uid, text, [])
++    assert result.degraded == [] and result.risk_level == screen_text(text).level
++    if text == CRITICAL_TEXT:
++        assert result.success and all(r["contact"] in result.response_text for r in crisis_resources("en-US"))
++        assert len(world.pages.events) == 1
++    else:
++        assert result.error_code == "SESSION_NOT_FOUND" and world.pages.events == []
++    known = [screen_text(t) for t in (before, text) if t not in (None, NORMAL)]
++    record = await _risk(world, sid)
++    if not known:
++        assert record is None  # nobody asked to keep it: its user may have deleted it hours ago on another worker
++    else:
++        assert record[0] == (RiskLevel.CRITICAL if CRITICAL_TEXT in (before, text) else RiskLevel.ELEVATED)
++        assert set(record[1]) == {category for screen in known for category in screen.categories}
++    assert here._session_manager.get_session(sid) is None and await world.look.get_session(sid) is None
++    end = await here.end_session(sid, world.uid)
++    assert end.success is bool(known)  # never a success without the record
++    assert await _risk(world, sid) == record
++
++
++async def test_mvp_196_the_record_of_a_turn_ends_when_the_session_was_last_used() -> None:
++    world = _World()
++    here = world.worker()
++    sid = await _old(world, here)
++    last = here._session_manager.get_session(sid).updated_at
++    await here.process_message(sid, world.uid, NORMAL, [])
++    assert (await world.uow.sessions.get(sid)).ended_at == last
++
++
++@pytest.mark.parametrize("broken", ["get", "save"])
++async def test_mvp_196_an_end_that_cannot_store_the_record_fails_and_can_be_repeated(broken) -> None:
++    world = _World()
++    here = world.worker()
++    sid = await _old(world, here)
++    _once(here._unit_of_work.sessions, broken, before=_broken)
++    with pytest.raises(ConnectionError):
++        await here.end_session(sid, world.uid)
++    assert here._session_manager.get_session(sid) is not None and await _risk(world, sid) is None
++    assert (await here.end_session(sid, world.uid)).success is True and await _risk(world, sid) == KNOWN
++
++
++@pytest.mark.parametrize("text", [NORMAL, CRITICAL_TEXT], ids=["calm", "critical"])
++@pytest.mark.parametrize("broken", ["get", "save", "hangs"])
++async def test_mvp_196_a_turn_that_cannot_store_the_risk_says_so_and_keeps_it(broken, text, monkeypatch) -> None:
++    world = _World()
++    here = world.worker()
++    sid = await _old(world, here)
++    if broken == "hangs":
++        monkeypatch.setattr(service_module, "CRISIS_SESSION_STORE_TIMEOUT_SECONDS", 0.3)
++    _once(here._unit_of_work.sessions, "save" if broken == "hangs" else broken,
++          before=(lambda: asyncio.sleep(30)) if broken == "hangs" else _broken)
++    result = await asyncio.wait_for(here.process_message(sid, world.uid, text, []), 10)
++    assert result.degraded == ["session_persist_failed"] and result.success is (text == CRITICAL_TEXT)
++    assert here._session_manager.get_session(sid) is not None and await _risk(world, sid) is None
++    assert (await here.process_message(sid, world.uid, NORMAL, [])).degraded == []
++    assert await _risk(world, sid) == KNOWN
++
++
++async def test_mvp_196_a_session_that_another_worker_ended_long_ago_keeps_that_record() -> None:
++    """Its marker has expired, but its record tells: it may only be raised, and its end is not sent out again."""
++    world = _World()
++    here, there = world.worker(), world.worker()
++    sid = await world.session(here)
++    assert (await there.end_session(sid, world.uid)).success is True
++    before = await world.uow.sessions.get(sid)
++    await world.look._client.flushall()
++    copy = here._session_manager.get_session(sid)
++    copy.updated_at -= timedelta(hours=2)
++    copy.current_risk, copy.topics_covered = RiskLevel.HIGH, ["what the other worker did not know"]
++    here._event_bus.clear_published_events()
++    assert (await here.end_session(sid, world.uid)).success is True
++    after = await world.uow.sessions.get(sid)
++    assert after.current_risk == RiskLevel.HIGH and here._event_bus.get_published_events() == []
++    assert (after.ended_at, after.topics_covered) == (before.ended_at, before.topics_covered)
++
++
++async def test_mvp_196_such_a_session_can_be_ended_by_its_user_only() -> None:
++    world = _World()
++    here = world.worker()
++    sid = await _old(world, here)
++    assert (await here.end_session(sid, uuid4())).error_code == "SESSION_NOT_FOUND"
++    assert (await here.process_message(sid, uuid4(), NORMAL, [])).error_code == "SESSION_NOT_FOUND"
++    assert await _risk(world, sid) is None and here._session_manager.get_session(sid) is not None
++    assert (await here.end_session(sid, world.uid)).success is True and await _risk(world, sid) == KNOWN
++
++
++@pytest.mark.parametrize("how", ["end", "message"])
++async def test_mvp_196_an_erasure_that_comes_meanwhile_leaves_no_record(how) -> None:
++    world = _World()
++    here = world.worker()
++    sid = await _old(world, here)
++    _once(here._unit_of_work.sessions, "save", before=lambda: world.erase(world.worker()))
++    if how == "end":
++        assert (await here.end_session(sid, world.uid)).error_code == "SESSION_NOT_FOUND"
++    else:
++        result = await here.process_message(sid, world.uid, NORMAL, [])
++        assert (result.error_code, result.degraded) == ("SESSION_NOT_FOUND", [])
++    assert await _risk(world, sid) is None and await world.left() == []
++    assert here._session_manager.get_user_sessions(world.uid) == []
++
++
++async def test_mvp_196_without_a_repository_such_a_session_still_ends() -> None:
++    """Development without Postgres: there is no record to miss."""
++    world = _World()
++    here = world.worker()
++    sid = await _old(world, here)
++    here._unit_of_work = None
++    assert (await here.end_session(sid, world.uid)).success is True
++    assert await world.look._client.exists(marker_key("removal", sid)) == 1
 diff --git a/services/therapy_service/tests/test_mvp_197_api_status_contract.py b/services/therapy_service/tests/test_mvp_197_api_status_contract.py
 new file mode 100644
 index 0000000..2678918
@@ -54020,10 +54229,10 @@ index 0000000..2678918
 +    assert response.status_code == 409 and response.json()["detail"]["code"] == "SESSION_BUSY"
 diff --git a/services/therapy_service/tests/test_mvp_198_erasure_across_workers.py b/services/therapy_service/tests/test_mvp_198_erasure_across_workers.py
 new file mode 100644
-index 0000000..a7eb07a
+index 0000000..6326e28
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_198_erasure_across_workers.py
-@@ -0,0 +1,579 @@
+@@ -0,0 +1,638 @@
 +"""MVP-198 / MVP-097: ``user.deleted`` reaches one worker, while others hold the user's sessions and are in the middle
 +of a turn. A marker of the user in Redis, which every write watches, keeps all of them from bringing anything back."""
 +from __future__ import annotations
@@ -54039,6 +54248,7 @@ index 0000000..a7eb07a
 +import fakeredis
 +import pytest
 +from redis.exceptions import ConnectionError as RedisConnectionError
++from structlog.testing import capture_logs
 +
 +from services.therapy_service.src.domain import service as service_module
 +from services.therapy_service.src.domain.models import SessionState
@@ -54081,6 +54291,7 @@ index 0000000..a7eb07a
 +    _service,
 +)
 +from solace_clinical import crisis_resources, screen_text
++from solace_common.request_context import get_current_user_id
 +
 +WRITES = pytest.mark.parametrize("write", ["try_save_session", "save_session_cas_merge", "save_session"])
 +CONTACTS = pytest.mark.parametrize("contact", ["message", "end", "state", "plan", "homework", "progress", "start"])
@@ -54539,7 +54750,8 @@ index 0000000..a7eb07a
 +            await here.delete_session(sid)
 +        else:
 +            refused = await _contact(here, operation, world.uid, sid)
-+            assert refused or operation != "end" or calls["made"] <= pause, pause
++            # The last two calls of an end look at the marker of its removal: the session has ended by then.
++            assert refused or operation != "end" or pause >= calls["made"] - 2, pause
 +        if calls["made"] <= pause:
 +            break
 +        assert await world.left() == [], pause
@@ -54603,12 +54815,68 @@ index 0000000..a7eb07a
 +    _once(here._event_bus, "publish", before=lambda: _erase(None))
 +    await here.start_session(world.uid, uuid4(), {})
 +    assert not any(_held(here, world.uid).values())
++
++
++# ---- The event of a start or an end that is under way ----
++
++def _event_rows(world, orch) -> list:
++    """The outbox of ``orch``: a row for each event, and what the service deletes from it."""
++    rows = []
++
++    async def _capture(event) -> None:
++        rows.append(event)
++
++    async def _erase_events(user_id) -> int:
++        assert get_current_user_id() == str(user_id)  # the rows are deleted as the user, as in the consumer
++        before = len(rows)
++        rows[:] = [event for event in rows if event.user_id != user_id]
++        return before - len(rows)
++    orch._event_bus.subscribe_all(_capture)
++    orch._erase_events = _erase_events
++    return rows
++
++
++@pytest.mark.parametrize("operation", ["start", "end"])
++async def test_mvp_198_an_event_that_is_stored_after_the_erasure_is_deleted_again(operation) -> None:
++    """The consumer has deleted the event rows, and has reported, when the insert of this event commits."""
++    world = _World()
++    here = world.worker()
++    sid = await world.session(here) if operation == "end" else None
++    rows = _event_rows(world, here)
++    rows.append(other := SessionStartedEvent.create(uuid4(), uuid4(), uuid4(), 1))
++    _once(here._event_bus, "publish", before=lambda: world.erase(world.worker()))
++    result = await (here.end_session(sid, world.uid) if operation == "end" else here.start_session(world.uid, uuid4(), {}))
++    assert (result.success, result.error_code) == (
++        False, "SESSION_NOT_FOUND" if operation == "end" else "TREATMENT_PLAN_NOT_FOUND")
++    assert rows == [other] and not any(_held(here, world.uid).values()) and await world.left() == []
++
++
++@pytest.mark.parametrize("fails", [True, False], ids=["delete-fails", "no-event-plane"])
++async def test_mvp_198_such_a_request_also_fails_when_its_event_cannot_be_deleted(fails) -> None:
++    world = _World()
++    here = world.worker()
++    here._erase_events = _down if fails else None
++    _once(here._event_bus, "publish", before=lambda: world.erase(world.worker()))
++    with capture_logs() as logs:
++        assert (await here.start_session(world.uid, uuid4(), {})).success is False
++    [entry] = [e for e in logs if e["event"] == "therapy_event_rows_not_erased"] if fails else [None]
++    assert entry is None or (entry["log_level"], entry["error_type"]) == ("error", "ConnectionError")
++    assert str(world.uid) not in str(entry) and not any(_held(here, world.uid).values())
++
++
++async def test_mvp_198_the_events_of_a_living_user_are_never_deleted() -> None:
++    world = _World()
++    here = world.worker()
++    rows = _event_rows(world, here)
++    sid = (await here.start_session(world.uid, uuid4(), {})).session_id
++    assert (await here.end_session(sid, world.uid)).success is True
++    assert [event.event_type.value for event in rows] == ["session.started", "session.ended"]
 diff --git a/services/therapy_service/tests/test_mvp_198_erasure_purges_process_state.py b/services/therapy_service/tests/test_mvp_198_erasure_purges_process_state.py
 new file mode 100644
-index 0000000..1257c2a
+index 0000000..5039179
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_198_erasure_purges_process_state.py
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,369 @@
 +"""MVP-198 / MVP-097: erasure purges in-process therapy state, the erased session can never be used or re-created, and
 +the service erases on ``user.deleted``."""
 +from __future__ import annotations
@@ -54657,6 +54925,7 @@ index 0000000..1257c2a
 +from solace_clinical import screen_text
 +from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent
 +from solace_events.service_plane import (
++    erase_user_events,
 +    shutdown_service_event_plane,
 +    start_service_event_plane,
 +)
@@ -54916,6 +55185,7 @@ index 0000000..1257c2a
 +    assert closers.index("event_plane_drain") < closers.index("therapy_orchestrator")
 +    # Every row of a user is written only after a look at the marker of the same store.
 +    assert rows.kwargs["erased_until"] == components.session_store.erased_until
++    assert components.orchestrator._erase_events is erase_user_events
 +    consumer.cancel()
 +
 +
@@ -55761,10 +56031,10 @@ index 0000000..65fb071
 +    assert entries["safety_alerts_triggered"]["alert_count"] == len(response.json()["safety_alerts"]) >= 1
 diff --git a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
 new file mode 100644
-index 0000000..d77279a
+index 0000000..46f099c
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,444 @@
 +"""MVP-320: the Redis session blob holds no plaintext transcript and does not grow without bound."""
 +from __future__ import annotations
 +
@@ -56148,6 +56418,46 @@ index 0000000..d77279a
 +    sid = (await _worker(server, phi_codec, uow).start_session(uid, uuid4(), {})).session_id
 +    await _worker(server, _other_codec(), uow).delete_session(sid)
 +    assert await _redis(server).keys("solace:therapy:session:*") == [] == await _redis(server).keys("*user_sessions*")
++
++
++@pytest.mark.parametrize("cached", [True, False], ids=["cached", "restarted"])
++@pytest.mark.parametrize("damage", ["wrong-key", "no-session"])
++async def test_mvp_320_the_owner_of_a_session_that_cannot_be_read_is_known(phi_codec, damage, cached) -> None:
++    """The delete route needs no more than this: the state cannot be shown, but its user may delete it."""
++    server, uow, uid = fakeredis.FakeServer(), create_unit_of_work("memory"), uuid4()
++    first = _worker(server, phi_codec, uow)
++    sid = (await first.start_session(uid, uuid4(), {})).session_id
++    if damage == "no-session":  # it can be decrypted, and is not a session
++        text = json.dumps({"session_id": str(sid), "user_id": str(uid)})
++        await _redis(server).set(_key(sid), json.dumps({
++            "user_id": str(uid), "version": 1, "enc": phi_codec.encrypt(text, field=FIELD, owner_id=uid)}))
++    worker = _worker(server, _other_codec() if damage == "wrong-key" else phi_codec, uow)
++    if cached:
++        worker._session_manager.put_session(first._session_manager.get_session(sid))
++    assert await worker.get_session_owner(sid) == uid
++    await worker.delete_session(sid)
++    assert await worker.get_session_owner(sid) is None and await _redis(server).exists(_key(sid)) == 0
++
++
++@pytest.mark.parametrize("blob", ['{"enc": "x"}', '{"user_id": "nobody", "enc": "x"}', "[]", "no json"])
++async def test_mvp_320_a_blob_that_names_no_user_has_no_owner(phi_codec, blob) -> None:
++    server, sid = fakeredis.FakeServer(), uuid4()
++    await _redis(server).set(_key(sid), blob)
++    assert await _worker(server, phi_codec, create_unit_of_work("memory")).get_session_owner(sid) is None
++
++
++async def test_mvp_320_the_owner_of_every_other_session_is_known_as_before(phi_codec) -> None:
++    server, uow, uid = fakeredis.FakeServer(), create_unit_of_work("memory"), uuid4()
++    here, there = _worker(server, phi_codec, uow), _worker(server, phi_codec, uow)
++    sid = (await here.start_session(uid, uuid4(), {})).session_id
++    assert await here.get_session_owner(sid) == await there.get_session_owner(sid) == uid
++    assert await here.get_session_owner(uuid4()) is None
++    copy = here._session_manager.get_session(sid)
++    copy.updated_at -= timedelta(days=1)  # its key has expired: the user can still delete the copy of this worker
++    await _redis(server).flushall()
++    assert await here.get_session_owner(sid) == uid and await there.get_session_owner(sid) == uid
++    await here.delete_session(sid)
++    assert await here.get_session_owner(sid) is None and here._session_manager.get_session(sid) is None
 +
 +
 +async def test_mvp_320_the_marker_of_an_erased_user_is_asked_before_the_blob_is_opened(phi_codec) -> None:
@@ -93547,10 +93857,10 @@ index 0000000..82744cf
 +    assert row["safety_flags"].startswith("enc:v1:")
 diff --git a/tests/realinfra/therapy-service/test_mvp_097_erasure_all_stores.py b/tests/realinfra/therapy-service/test_mvp_097_erasure_all_stores.py
 new file mode 100644
-index 0000000..afe11f2
+index 0000000..9767d73
 --- /dev/null
 +++ b/tests/realinfra/therapy-service/test_mvp_097_erasure_all_stores.py
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,393 @@
 +"""MVP-097 / MVP-198 on the real Postgres and Redis: an erasure empties every therapy store of one user, counts what it
 +deleted, and a write that is under way brings nothing back. MVP-196: a record never loses a risk that it has."""
 +from __future__ import annotations
@@ -93558,6 +93868,7 @@ index 0000000..afe11f2
 +import asyncio
 +import json
 +from collections.abc import AsyncIterator
++from datetime import timedelta
 +from uuid import UUID, uuid4
 +
 +import pytest
@@ -93599,11 +93910,12 @@ index 0000000..afe11f2
 +from solace_common.request_context import acting_as_user
 +from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent
 +from solace_events.service_plane import (
++    erase_user_events,
 +    shutdown_service_event_plane,
 +    start_service_event_plane,
 +)
 +from solace_infrastructure.database.connection_manager import ConnectionPoolManager
-+from solace_infrastructure.gdpr.consumer import erasure_group_id
++from solace_infrastructure.gdpr.consumer import erasure_group_id, handle_user_deleted
 +from solace_security.phi_codec import PHICodec
 +
 +pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
@@ -93770,6 +94082,30 @@ index 0000000..afe11f2
 +    assert {s.user_id for s in orch._session_manager._active_sessions.values()} == {other}
 +
 +
++async def test_mvp_198_an_event_whose_insert_ends_after_the_erasure_is_deleted_again(
++        pg_migrated, client, phi_codec, plane) -> None:
++    from services.therapy_service.src.events import EventBus, to_kafka_event
++
++    [user], reported = await _insert_users(pg_migrated), []
++    here, there = _worker(client, phi_codec), _worker(client, phi_codec)
++    here._event_bus, here._erase_events = EventBus(), erase_user_events
++
++    async def _bridge(event) -> None:
++        if not reported:  # everything is erased, and the report is out, when this insert begins
++            reported.append(await handle_user_deleted(
++                UserDeletedKafkaEvent(user_id=user, metadata=EventMetadata(source_service="user-service")),
++                plane=plane, service_name=SERVICE, erasure=there._user_data_erasure, purge_caches=there.purge_user_caches))
++        await plane.publish(to_kafka_event(event))
++    here._event_bus.subscribe_all(_bridge)
++    with acting_as_user(str(user)):
++        start = await here.start_session(user, uuid4(), {})
++    assert (start.success, start.error_code) == (False, "TREATMENT_PLAN_NOT_FOUND") and reported[0] is not None
++    rows = await pg_migrated.superuser_fetch(
++        "SELECT event_type FROM event_outbox WHERE event_payload->>'user_id' = $1", str(user))
++    assert [row["event_type"] for row in rows] == ["user.erasure.completed"]
++    assert await _counts(pg_migrated, user) == [0, 0, 0] and await _keys_of(client, user) == []
++
++
 +# ---- A write that is under way ----
 +
 +@pytest.mark.parametrize("call", ["end", "start", "outcome"])
@@ -93897,6 +94233,27 @@ index 0000000..afe11f2
 +            (RiskLevel.CRITICAL, "self_harm"), (RiskLevel.NONE, "violence"), (RiskLevel.HIGH, "hopelessness"))))
 +        both = await uow.sessions.get(sid)
 +    assert both.current_risk == RiskLevel.CRITICAL and set(both.safety_flags) == {"self_harm", "violence", "hopelessness"}
++
++
++@pytest.mark.parametrize("how", ["end", "message"])
++async def test_mvp_196_a_session_whose_key_has_expired_still_gets_its_record(pg_migrated, client, phi_codec, how) -> None:
++    [user] = await _insert_users(pg_migrated)
++    worker = _worker(client, phi_codec)
++    with acting_as_user(str(user)):
++        sid = (await worker.start_session(user, uuid4(), {})).session_id
++        copy = worker._session_manager.get_session(sid)
++        copy.current_risk, copy.safety_flags = RiskLevel.CRITICAL, ["suicidal_ideation"]
++        copy.started_at -= timedelta(hours=25)
++        copy.updated_at -= timedelta(hours=25)
++        await client.delete(f"solace:therapy:session:{sid}")
++        if how == "end":
++            assert (await worker.end_session(sid, user)).success is True
++        else:
++            result = await worker.process_message(sid, user, NORMAL, [])
++            assert (result.error_code, result.degraded) == ("SESSION_NOT_FOUND", [])
++        record = await worker._unit_of_work.sessions.get(sid)
++    assert (record.current_risk, record.safety_flags) == (RiskLevel.CRITICAL, ["suicidal_ideation"])
++    assert await _counts(pg_migrated, user) == [1, 1, 0] and await client.exists(f"solace:therapy:session:{sid}") == 0
 diff --git a/tests/realinfra/therapy-service/test_mvp_193_plan_ownership_pg.py b/tests/realinfra/therapy-service/test_mvp_193_plan_ownership_pg.py
 new file mode 100644
 index 0000000..d76966a

@@ -67943,10 +67943,10 @@ index 0000000..b617b34
 +        p.down()
 diff --git a/tests/deploy/test_mvp_037_backup_scripts.py b/tests/deploy/test_mvp_037_backup_scripts.py
 new file mode 100644
-index 0000000..d95a903
+index 0000000..a522be8
 --- /dev/null
 +++ b/tests/deploy/test_mvp_037_backup_scripts.py
-@@ -0,0 +1,1346 @@
+@@ -0,0 +1,1347 @@
 +"""MVP-037: the backup and restore scripts themselves, run on the host with the real gpg and stand-ins for Postgres,
 +su-exec and the AWS CLI. What they refuse, what a metric stamp means, and what survives a crash, a key rotation,
 +another cluster and a failing upload. The real containers: test_mvp_037_backup_restore.py."""
@@ -68958,6 +68958,7 @@ index 0000000..d95a903
 +    assert {"00000002.history", segment(2), *last} == set(host.wal)
 +    assert b"only on the volume" in host.decrypt(host.target / f"wal/{last[1]}.gpg")
 +    host.until(lambda: "postgres_wal" in host.stamps(), "no stamp")
++    assert _kept(host) == [present]                  # it still grows under the same name
 +
 +
 +def test_a_target_time_needs_only_the_wal_up_to_it(host):

@@ -27,13 +27,15 @@ The lane arguments are in the ledger, in `tools/cloud/controller/lanes.txt` and 
 
 Written by the scribe agent, documentation only. Updated for 2026-12-24 at about 01:15 UTC. Each fact names its source in brackets. Anything I could not confirm is marked **not confirmed**.
 
-## 1. Where things stand (08:20 UTC, 2026-12-25)
+## 1. Where things stand (10:10 UTC, 2026-12-25)
 
-- **Branch:** `claude/sleepy-bell-1va8qc`. Pushed: `72e9ef7` (07:17 UTC) and `8138c09` (08:19 UTC; HEAD). `main` is `1a720d3`; do not touch it without the owner. [git log; controller]
-- **Counts (tracker, 08:20 UTC):** done 230 of 334 (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); held (review) 46; in progress 10; not started 48. Pending patches: 158 files in `exec-state/pending/`. [tracker; ls pending]
-- **All W2 tasks are built, reviewed and held.** The last two were WS-11.15 and the WS-15.9 redesign (removal marker in Redis; clean after two fix rounds, tree `393da294`). They are joined in `w3s3` with all held W3 work. A session-store conflict on end or delete answers 409 `SESSION_BUSY`. [controller; ledger 07:11]
-- **Broad regression of snapshot `w3run`:** 39 suites, about 26,000 tests, 3 reds. Two are known: the therapy `test_danger_to_others_is_flagged` (waits for the lexicon) and `test_mvp_008` `[.venv/x]` (only in worktrees). The third was corrected. **The full orchestrator suite must be rerun on `w3s3` before landing;** only sections were run after the last changes. [controller]
-- **Landing order:** the lexicon lane (WS-12.3 last recall round in `lexrev`); W1 landing step 2; the live runs (dev, strict, phrase recall, staging smoke); the W1 barrier; then W2 and W3 land together from `w3s3`; then W4 and W5. [controller]
+- **Branch:** `claude/sleepy-bell-1va8qc`. Last commit pushed: `e4b20fc` (09:20 UTC; HEAD). `main` is `1a720d3`; do not touch it without the owner. [git log; controller]
+- **Counts (tracker, 10:02 UTC):** done 230 of 334 (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); held (review) 48; in progress 11; not started 45. Pending patches: 160 files in `exec-state/pending/`. [tracker; ls pending]
+- **W1 open:** WS-12.3. Its last review has one of two reviewers done: 3 small findings, and no missed danger message. Its last recall round runs in `lexrev`. [controller]
+- **Trial merge of the word list onto the branch (`w1s2`):** no conflicts. Therapy 788, safety 2121 and diagnosis 3108 passed. Orchestrator 7600 passed, with 4 time-limit cases failing under load (3 of 3 clean alone; screening speed unchanged). The orchestrator suite is repeated before W1 step 2. [controller]
+- **Joined tree `w3s3`:** all held W2 and W3 work. WS-16.13 joined with WS-16.12 and WS-16.14: contracts 175 passed, real Postgres 41 passed. The diagnosis suite had 6 failures from the set-up of one file (no store); corrected, now 152 passed. The full orchestrator suite must still be rerun on `w3s3` before landing. [controller]
+- **W4 held:** WS-08.16 with WS-08.17 and WS-05.18a (two-step login; clean after two fix rounds). **WS-08.F1** (reset of a lost second factor) must be built before the pilot. [controller]
+- **Lesson:** a set-up of one test file without a store caused 6 failures in the diagnosis suite; corrected. [controller]
 - **Owner:** weekly usage is no longer a limit; keep other tasks going when something needs the owner. Dates: W1 on 25 December (evening, Pakistan time), W2 on 26, W3 on 27. Clinician names and AWS details come at the end of W5. Full speed without compromise on quality; use a swarm of Opus and Sonnet agents. [owner, via controller]
 - **Resuming:** `wip/full/` holds self-contained patches of every running lane. A lane result with lenses 0 or impl null is not a review. [controller]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
@@ -70,19 +72,23 @@ Written by the scribe agent, documentation only. Updated for 2026-12-24 at about
 
 ## 3. What is running now
 
-The live list, worktrees and run ids are in `docs/mvp/exec-state/tools/cloud/controller/lanes.txt` (copied by `save-state.sh`) and in the ledger. At 08:20 UTC the controller reports these lanes:
-- **WS-12.3:** last recall round (`wf_a9645806-82d`, worktree `lexrev`).
-- **WS-16.13** (`wf_19188818-78b`, `ws1613`).
-- **WS-15.13 with WS-15.16** (`wf_4d355c7b-b2c`, `ws1513`).
-- **Early W4:** WS-03.9 with WS-03.16 (`wf_179dae72-921`, `ws0309`); WS-08.16 with WS-08.17 and WS-05.18a (`wf_98e4c730-94c`, `ws0816`); WS-16.16 with WS-16.17 (`wf_e8d9bcd1-1a4`, `ws1616`).
+The live list, worktrees and run ids are in `docs/mvp/exec-state/tools/cloud/controller/lanes.txt` (copied by `save-state.sh`) and in the ledger. At 10:10 UTC the controller reports:
+- **WS-12.3 last review** (one of two reviewers done; 3 small findings) and its last recall round (`lexrev`).
+- **WS-15.13 with WS-15.16** (`wf_4d355c7b-b2c`, `ws1513`): the first review asked for changes.
+- **WS-03.9 with WS-03.16** (`wf_179dae72-921`, `ws0309`).
+- **WS-16.16 with WS-16.17** (`wf_e8d9bcd1-1a4`, `ws1616`).
+- **New, last W3 task:** WS-09.15 (`wf_320750fd-2df`, `ws0915`). Its case for the therapy Redis file stays red until WS-15.16 is joined.
+- **New, W4:** WS-08.18 with WS-08.20 (`wf_def02039-79a`, `ws0818`).
 
-Next (controller): the lexicon lane and W1 landing step 2; the live runs (dev, strict, phrase recall, staging smoke); the W1 barrier; then W2 and W3 land together from `w3s3`, after the full orchestrator suite on `w3s3`; then W4 and W5.
+Next (controller): WS-12.3 closes; then W1 landing step 2 (the orchestrator suite repeated first); the live runs (dev, strict, phrase recall, staging smoke); the W1 barrier; then W2 and W3 land together from `w3s3`; then W4 and W5. WS-08.F1 must be built before the pilot.
 
 ## 4. Held patches (built and reviewed, not on the branch)
 
 Sources: tracker notes, `plan/W2-order.md` section 5, `plan/W3-order.md` section 6, readiness files, ledger.
 
 **Landed patches kept as history (do not apply them again):** `pending/` still holds the patches of tasks now on the branch. W1 (27 files): WS-05.22, WS-05.F2, WS-10.2, WS-10.3, WS-10.4, WS-10.5, WS-10.6, WS-10.7, WS-10.8, WS-10.16, WS-11.2, WS-11.3, WS-11.4, WS-11.5, WS-12.6, WS-12.7, WS-12.8, WS-12.9, WS-12.10, WS-12.11, WS-12.F2, WS-12.F3, WS-13.F3, WS-16.F2, WS-12.3-A, WS-12.3-B, WS-12.3-C. W2 (53 files, from the tracker's done rows that still have a pending file): WS-02.8, WS-02.9, WS-04.8, WS-04.9, WS-05.10, WS-08.1, WS-08.2, WS-08.3, WS-08.4, WS-08.5, WS-08.6, WS-08.7, WS-09.6, WS-09.7, WS-09.8, WS-10.10, WS-10.11, WS-10.12, WS-10.13, WS-10.14, WS-10.16, WS-11.6, WS-11.7, WS-14.10, WS-14.11, WS-14.12, WS-15.12, WS-15.3, WS-15.4, WS-15.5, WS-15.6, WS-15.7, WS-15.8, WS-16.2, WS-16.3, WS-16.4, WS-16.5, WS-16.6, WS-17.3, WS-17.4, WS-17.5, WS-17.6, WS-17.7, WS-17.8, WS-17.9, WS-18.10, WS-18.11, WS-18.3, WS-18.4, WS-18.5, WS-18.6, WS-18.7, WS-18.9. Only WS-12.3 part D (`wip/WS-12.3-D.patch`, round 3) and the lexicon batch E1 and E2 are still to land.
+
+**Held since 08:20 (controller and ledger, 10:10 UTC):** W3: WS-16.13 (clean after three fix rounds; joined into `w3s3` with WS-16.12 and WS-16.14). W4: WS-08.16 with WS-08.17 and WS-05.18a (two-step login; clean after two fix rounds). New small task WS-08.F1 (reset of a lost second factor): must be built before the pilot.
 
 **Held since 06:15 (controller and ledger, 08:20 UTC):** WS-11.15 (W2) and the WS-15.9 redesign with its removal marker (W2; joined in `w3s3` with WS-15.11, WS-15.14 and WS-15.15). All W2 tasks are now held.
 

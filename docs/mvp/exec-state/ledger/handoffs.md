@@ -1366,3 +1366,25 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-15.9) New owner needed (WS-15.13 or a new task): a limit on the age of a cached session, for the case after the marker has expired.
 - [ ] (from WS-15.9) WS-15.11 (api.py): when DELETE /sessions/{id} finds no state, call end_session(session_id, <caller>, generate_summary=False). It checks the owner and corrects the record: success means 204, SESSION_NOT_FOUND means 404.
 - [ ] (from WS-15.9) WS-15.11: delete_session, like end_session, can now raise SessionPersistConflict. The session is live and a retry is right, so answer 409 or 503, not 500.
+- [ ] (from WS-08.16) WS-08.F1 (before the pilot): an operator command to reset a factor and a route for new recovery codes; PostgresMFARepository.delete_for_user is ready for it.
+- [ ] (from WS-08.16) WS-08.18: a password reset must not start a session, or must go through mfa.step_up. Add the reset tokens to finalize and anonymize_with_links as the store identity_reset_tokens; with it the audit detail 'stores' has 116 of 128 characters.
+- [ ] (from WS-08.16) WS-08.18: hand-off 1342 is done for the factor only; the patient of tests/e2e/test_w3_privacy.py still needs a reset token.
+- [ ] (from WS-08.16) WS-07.11: require_mfa_for_roles is not built here (readiness ruling 5).
+- [ ] (from WS-08.16) Overlay owner (WS-05.18 or 05.17): add "auth-mfa": 500 to RATE_LIMIT_OVERRIDES_JSON in docker-compose.test.yml.
+- [ ] (from WS-08.16) WS-05.17 and WS-05.18: sign staff in with e2e.sign_in and user.authenticator, never with a bare /login.
+- [ ] (from WS-08.16) WS-14.17 or WS-05.15 owner: fix the red registration-contract harness test (give its stand-in a token argument and the consent route, or pass consents=False).
+- [ ] (from WS-08.16) Owner of services/user-service/src/auth.py: AuthenticationService.authenticate still makes tokens from a password alone. No route calls it; delete it.
+- [ ] (from WS-08.16) Taken here: 897, 1079, 1202, 1206, 1208, 1221, 1225 and 1340; the WS-08.16/08.17 part of 1026, 1029 and 1076; 1342 for the factor.
+- [ ] (from WS-08.16) Clients: after a user sets a second factor up, every other device is logged out. Handle the optional field other_sessions_ended=false of POST /api/v1/auth/mfa/enroll/confirm by offering the password change (docs/api/auth.md).
+- [ ] (from WS-08.16) Reports and alerts on failed logins: rows of auth_login_failed with outcome 'partial' (mfa_required, mfa_enrollment_required) are right passwords. Count wrong ones by reason_code, as hand-off 1208 says.
+- [ ] (from WS-08.16) Still open from the first round: "auth-mfa": 500 in RATE_LIMIT_OVERRIDES_JSON of docker-compose.test.yml. Without it the harness is now right but slow with more than five clinicians a minute.
+- [ ] (from WS-08.16) WS-08.F1 (already handed off in the WS-08.17 report): new recovery codes are now also needed for an enrollment whose answer was lost.
+- [ ] (from WS-08.16) WS-14.17 / WS-05.15 owner (already handed off): the stand-in in test_mvp_217_registration_contract.py needs a token argument.
+- [ ] (from WS-16.13) WS-15.13: ask for the marker inside the Postgres transaction, under a per-user lock that the delete takes too. Mark the stored sessions as removed during the erasure as well, or an old copy on another worker comes back after 2 h. Keys that outlive an erasure must not hold a session id, because the privacy E2E finds them.
+- [ ] (from WS-16.13) Join with WS-16.12/16.14: the hunks in api.py are only the try/except in extract_symptoms and start_session. A fake save_completed_session in a test needs the new argument is_erased (or **_), a fake plane needs subscribe and long_running_tasks, and a fake dispatcher needs purge_user.
+- [ ] (from WS-16.13) To tick for WS-16.13 (its part) in handoffs.md: 744, 806, 810, 812, 813, 1009, 1020, 1024, 1050, 1061, 1091, 1093, 1101, 1104, 1258, 1307, 1314, 1316. Line 1251 stays with the last of the three erasure tasks.
+- [ ] (from WS-16.13) WS-15.13 (therapy): do the same three things. A worker that meets the marker refuses the user itself for the time the marker has left; the store keeps the time of the erasure for longer than the marker; copies in memory from before that time are dropped.
+- [ ] (from WS-16.13) Join with WS-16.12/16.14: a fake dispatcher needs purge_user(user_id, before), and a fake session store needs get_erasure instead of is_erased. api.py is unchanged in this round.
+- [ ] (from WS-16.13) tests/e2e/expected_failures.yaml: nothing new in this round; the two W3 privacy entries named in the report stand as written there.
+- [ ] (from WS-16.13) Join with WS-16.12/16.14: DiagnosisService._checked is now async. get_session_state with user_id=None asks for no marker on an unknown session, which is harmless because it adds nothing. api.py is unchanged in this round.
+- [ ] (from WS-16.13) Join: _store_turn has a new keyword argument `seconds`. api.py is unchanged in this round; /assess already maps the 404.

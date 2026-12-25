@@ -1,0 +1,2742 @@
+diff --git a/docs/api/auth.md b/docs/api/auth.md
+index 9f3f870..9c8b925 100644
+--- a/docs/api/auth.md
++++ b/docs/api/auth.md
+@@ -1,7 +1,7 @@
+ # Auth API contract (user-service)
+ 
+ The sign-in contract for the web and mobile clients. The code is the contract (D-11) and this page describes it:
+-`services/user-service/src/api_auth.py`, `oauth.py` and `mfa.py`. A task that adds or changes an auth route changes this page too;
++`services/user-service/src/api_auth.py`, `oauth.py`, `mfa.py` and `password_reset.py`. A task that adds or changes an auth route changes this page too;
+ `services/user-service/tests/test_mvp_217_auth_contract_doc.py` compares the two.
+ 
+ Base URL: `https://auth.<domain>`, locally `http://localhost:8001`. Bodies are JSON.
+@@ -139,6 +139,44 @@ nothing is sent, and the answer does not tell.
+ 
+ Limit: 5 a minute.
+ 
++### `POST /api/v1/auth/password/forgot`
++
++For a user who forgot the password, or whose account is locked after wrong passwords. Body: `{"email": "..."}`. No login needed.
++
++Answer: `202`, always the same, whether the address has an account or not:
++
++```json
++{"status": "accepted"}
++```
++
++An account gets an email with a link that works once, for 30 minutes, at most 3 an hour. Each new link ends the older ones. The link opens
++the web app at `/reset-password?token=...`; the app asks for the new password and sends the next request. Say "If this address has an
++account, a link is on its way", and take the token out of the address bar (`history.replaceState`) before the page loads anything else.
++
++Limit: 5 a minute.
++
++### `POST /api/v1/auth/password/reset`
++
++Body: `token` of the emailed link and `new_password` (the rules of register).
++
++Answer: `200`. It gives no tokens, so log in next:
++
++```json
++{"status": "password_reset"}
++```
++
++- It logs out **every device** and ends every other reset link and set-password link of the account.
++- It verifies the address and lifts the lock after wrong passwords. A suspended account stays suspended.
++- It does not change the second factor: the next login asks for a code as before.
++
++| Status | Code | Meaning | What to do |
++|---|---|---|---|
++| 400 | `INVALID_RESET_TOKEN` | The link is unknown, expired or used, or there is a newer one | Offer a new link |
++| 422 | `VALIDATION_ERROR` | The new password is too weak. The link still works | Ask for another password |
++| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: the password could not be stored, or it was changed and some devices may still be logged in | Send the same request again. If that is a 400, offer a new link: another reset logs the devices out |
++
++Limit: 10 a minute, together with account-setup.
++
+ ### `POST /api/v1/users/account-setup`
+ 
+ Sets the first password of an account that an operator created (clinicians, administrators). Body: `token` of the one-time link
+@@ -153,12 +191,19 @@ and `new_password`. Answer: `204`; log in next.
+ 
+ Needs an access token. Body: `current_password` and `new_password` (the rules of register).
+ 
+-Answer: `204`. It logs out **every device, this one included**, so log in again with the new password.
++Answer: `204`. It logs out **every device, this one included**, so log in again with the new password. A reset link that was not used
++yet stops working.
+ 
+-| Status | Code | Meaning |
+-|---|---|---|
+-| 400 | `BAD_REQUEST` | The current password is wrong, or the password could not be changed |
+-| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | The password was changed, but some devices may still be logged in. Send the same request again |
++The fifth wrong password within 15 minutes ends this session. Wrong passwords and codes of reauth count too. The user's other sessions go
++on, and the login is not locked.
++
++| Status | Code | Meaning | What to do |
++|---|---|---|---|
++| 400 | `INVALID_PASSWORD` | The current password is wrong | Ask again; do not refresh or log out |
++| 400 | `CHANGE_FAILED` | The password could not be stored, or the account or its password changed in the meantime | Try again later, or log in again |
++| 401 | `SESSION_REVOKED` | Too many wrong passwords. This session is ended | Log in, or offer the reset link |
++| 401 | `INVALID_TOKEN` | The access token names no session (it is from an old version) | Log in |
++| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: nothing could be checked and nothing was changed, or the password was changed and some devices may still be logged in | Send the same request again |
+ 
+ Limit: 5 a minute.
+ 
+@@ -253,7 +298,7 @@ user with a second factor, and `purpose`, which is `account_delete` or `sensitiv
+ Send the token in the header `X-Reauth-Token`. It is good for 300 seconds, in the same session, for that purpose only. It is no access
+ token.
+ 
+-- **Google:** an account that Google sign-in created has a password that nobody knows. When `amr` holds `google`, send the body without
++- **Google:** an account that Google sign-in created has a password that nobody knows, until its user sets one with a reset link. When `amr` holds `google`, send the body without
+   `password` within 300 seconds of the sign-in; a refresh does not count as one. Later the answer is `REAUTH_REQUIRED`: send the user
+   through the Google sign-in again and use the new session.
+ - **Second factor:** a user who has one needs `code`, a code of the authenticator app or a recovery code. The password alone or a Google
+@@ -474,8 +519,8 @@ a 422 does not use it up.
+ 
+ A wrong password counts like one at login: five lock the account for 30 minutes.
+ 
+-An account that somebody else registered with the user's address cannot be linked, because nobody can tell the user its password. Offer
+-support.
++The password of an account that somebody else registered with the user's address is unknown to the user. Offer `/auth/password/forgot`: the
++mail goes to the user, the reset ends the other person's access, and the new password then links the Google account.
+ 
+ Limit: 30 a minute, together with start, callback and exchange.
+ 
+diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
+index c3ec4c8..b7eea78 100644
+--- a/services/user-service/src/api.py
++++ b/services/user-service/src/api.py
+@@ -29,7 +29,7 @@ from solace_security.middleware import get_current_user as get_principal
+ from .domain.entities import UserPreferences, normalize_locale
+ from .domain.value_objects import ConsentType, PasswordPolicy
+ from .domain.service import CLINICIAN_NOT_ACTIVE, UpdateUserResult, UserService
+-from .auth import SessionRevoker
++from .auth import SessionRevoker, audit_auth_event, audit_login_refused
+ from .infrastructure.jwt_service import TokenPayload
+ from .infrastructure.password_service import PasswordService
+ # Re-exported for importers of ``src.api`` (``oauth.py`` line 36 imports TokenResponse from here
+@@ -51,6 +51,8 @@ from .api_deps import (  # noqa: F401
+ logger = structlog.get_logger(__name__)
+ router = APIRouter()
+ 
++_ACCOUNT_SETUP = "POST /api/v1/users/account-setup"  # the ``action`` of its audit rows (MVP-347)
++
+ 
+ # --- Request/Response Models ---
+ 
+@@ -315,6 +317,11 @@ async def complete_account_setup(
+     result = await user_service.complete_account_setup(
+         request_data.token, await password_service.hash_password_async(request_data.new_password),
+     )
++    if result.success:
++        await audit_auth_event(AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.SUCCESS, action=_ACCOUNT_SETUP,
++                               user_id=result.user_id, reason_code="account_setup")
++    elif result.error_code == "INVALID_TOKEN":
++        await audit_login_refused("account_setup_refused", action=_ACCOUNT_SETUP, user_id=None)
+     if not result.success:
+         raise HTTPException(
+             status_code=(status.HTTP_400_BAD_REQUEST if result.error_code == "INVALID_TOKEN"
+diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
+index 7cb8391..06777e2 100644
+--- a/services/user-service/src/api_auth.py
++++ b/services/user-service/src/api_auth.py
+@@ -85,6 +85,7 @@ from .mfa import (
+     wrong_code,
+ )
+ from .oauth import oauth_router
++from .password_reset import PasswordResetTokenStore, get_password_reset_store, password_reset_router
+ 
+ logger = structlog.get_logger(__name__)
+ router = APIRouter()
+@@ -355,6 +356,23 @@ async def _send_new_verification_email(user_service: UserService, user: User) ->
+ # --- Request/Response Models ---
+ 
+ 
++def validate_password_strength(value: str) -> str:
++    """The one rule for every password that a user chooses: at registration, at a change and at a reset.
++
++    Raises:
++        ValueError: if the password is too weak. The text does not quote it.
++    """
++    if len(value) < 8:
++        raise ValueError("Password must be at least 8 characters")
++    if not any(c.isupper() for c in value):
++        raise ValueError("Password must contain at least one uppercase letter")
++    if not any(c.islower() for c in value):
++        raise ValueError("Password must contain at least one lowercase letter")
++    if not any(c.isdigit() for c in value):
++        raise ValueError("Password must contain at least one digit")
++    return value
++
++
+ class RegisterRequest(BaseModel):
+     """User registration request.
+ 
+@@ -400,15 +418,7 @@ class RegisterRequest(BaseModel):
+     @classmethod
+     def validate_password(cls, v: str) -> str:
+         """Validate password strength."""
+-        if len(v) < 8:
+-            raise ValueError("Password must be at least 8 characters")
+-        if not any(c.isupper() for c in v):
+-            raise ValueError("Password must contain at least one uppercase letter")
+-        if not any(c.islower() for c in v):
+-            raise ValueError("Password must contain at least one lowercase letter")
+-        if not any(c.isdigit() for c in v):
+-            raise ValueError("Password must contain at least one digit")
+-        return v
++        return validate_password_strength(v)
+ 
+ 
+ class RegisterResponse(BaseModel):
+@@ -471,23 +481,15 @@ class AccountDeletionResponse(BaseModel):
+ 
+ 
+ class PasswordChangeRequest(BaseModel):
+-    """Password change request."""
+-    current_password: str = Field(..., description="Current password")
++    """Password change request. The lengths also refuse a lone surrogate, which the password hasher cannot take."""
++    current_password: str = Field(..., min_length=1, max_length=1024, description="Current password")
+     new_password: str = Field(..., min_length=8, max_length=128, description="New password")
+ 
+     @field_validator("new_password")
+     @classmethod
+     def validate_new_password(cls, v: str) -> str:
+         """Validate new password strength."""
+-        if len(v) < 8:
+-            raise ValueError("Password must be at least 8 characters")
+-        if not any(c.isupper() for c in v):
+-            raise ValueError("Password must contain at least one uppercase letter")
+-        if not any(c.islower() for c in v):
+-            raise ValueError("Password must contain at least one lowercase letter")
+-        if not any(c.isdigit() for c in v):
+-            raise ValueError("Password must contain at least one digit")
+-        return v
++        return validate_password_strength(v)
+ 
+ 
+ # --- Authentication Endpoints ---
+@@ -889,7 +891,8 @@ async def reauth(
+                     detail={"code": "MFA_CODE_REQUIRED", "message": "Enter a code of your authenticator app"},
+                 )
+             if not await service.verify_any_code(user_id, request_data.code):
+-                await _refuse_wrong_proof(step_up_guard, session_id, user_id, wrong_code())
++                await _refuse_wrong_proof(
++                    step_up_guard, session_id, user_id, wrong_code(), action=_REAUTH, reason_code="reauth_failed")
+             await step_up_guard.clear(session_id)
+         elif request_data.code is not None:
+             raise HTTPException(
+@@ -915,7 +918,7 @@ async def reauth(
+                 await _refuse_wrong_proof(step_up_guard, session_id, user_id, HTTPException(
+                     status_code=status.HTTP_401_UNAUTHORIZED,
+                     detail={"code": "INVALID_CREDENTIALS", "message": "Wrong password"},
+-                ))
++                ), action=_REAUTH, reason_code="reauth_failed")
+             await step_up_guard.clear(session_id)
+ 
+     logger.info("reauth_succeeded", user_id=str(user_id), session_id=str(session_id), purpose=request_data.purpose)
+@@ -926,9 +929,10 @@ async def reauth(
+ 
+ 
+ async def _refuse_wrong_proof(
+-    step_up_guard: StepUpGuard, session_id: UUID, user_id: UUID, refusal: HTTPException,
++    step_up_guard: StepUpGuard, session_id: UUID, user_id: UUID, refusal: HTTPException, *, action: str, reason_code: str,
+ ) -> NoReturn:
+-    """Count a wrong password or code of a reauth and raise ``refusal``, or the end of the session if it was the last one."""
++    """Count a wrong password or code of a reauth or a password change and raise ``refusal``, or the end of the session if it
++    was the last one. ``action`` and ``reason_code`` are those of the audit row."""
+     ended: AuditOutcome | None = None  # None: the session goes on
+     try:
+         if await step_up_guard.record_failure(session_id):
+@@ -938,19 +942,19 @@ async def _refuse_wrong_proof(
+             ended = AuditOutcome.ERROR
+         raise
+     finally:  # the proof was wrong, whatever became of the count
+-        await audit_login_refused("reauth_failed", action=_REAUTH, user_id=user_id, session_id=session_id)
++        await audit_login_refused(reason_code, action=action, user_id=user_id, session_id=session_id)
+         if ended is not None:
+             await audit_auth_event(
+-                AuditEventType.AUTH_TOKEN_REVOKED, outcome=ended, action=_REAUTH, user_id=user_id,
++                AuditEventType.AUTH_TOKEN_REVOKED, outcome=ended, action=action, user_id=user_id,
+                 reason_code="stepup_failures", session_id=session_id)
+     if ended is not None:
+-        logger.warning("reauth_session_ended", user_id=str(user_id), session_id=str(session_id))
++        logger.warning("reauth_session_ended", user_id=str(user_id), session_id=str(session_id), route=action)
+         raise HTTPException(
+             status_code=status.HTTP_401_UNAUTHORIZED,
+             detail={"code": "SESSION_REVOKED",
+                     "message": "Too many wrong attempts. This session was ended, please log in again."},
+         )
+-    logger.warning("reauth_failed", user_id=str(user_id), session_id=str(session_id))
++    logger.warning("reauth_failed", user_id=str(user_id), session_id=str(session_id), route=action)
+     raise refusal
+ 
+ 
+@@ -1058,56 +1062,84 @@ async def change_password(
+     request_data: PasswordChangeRequest,
+     request: Request,
+     current_user: TokenPayload = Depends(get_current_user),
+-    user_service: UserService = Depends(get_user_service),
+     password_service: PasswordService = Depends(get_password_service),
+     user_repository: UserRepository = Depends(get_user_repository),
+     session_revoker: SessionRevoker = Depends(get_session_revoker),
++    step_up_guard: StepUpGuard = Depends(get_step_up_guard),
++    reset_store: PasswordResetTokenStore = Depends(get_password_reset_store),
+ ) -> None:
+     """Change current user's password and end every session, this one included.
+ 
+-    After a 503 the password is changed and some sessions may be left. The same request, sent again, ends them.
++    The current password is checked before anything else is done with the new one. Five wrong ones within 15 minutes end the
++    session, counted together with those of ``reauth`` (MVP-226). They do not lock the account: guessing with a stolen access
++    token must not lock the owner out.
++
++    After a 503 that says that the password was changed some sessions may be left. The same request, sent again, ends them.
++    Its ``current_password`` is wrong by then and its ``new_password`` is the password, so a wrong ``current_password`` counts
++    only if ``new_password`` is not the password either. Without that count ``new_password`` could be used for guessing.
++
++    A reset link that is out ends first, so that it cannot undo the change. If the change is then refused, the user asks for a
++    new link.
+     """
+-    # Hash new password
+-    new_password_hash = await password_service.hash_password_async(request_data.new_password)
+-
+-    # Change password via service
+-    result = await user_service.change_password(
+-        user_id=current_user.user_id,
+-        current_password=request_data.current_password,
+-        new_password_hash=new_password_hash,
+-    )
++    user_id, session_id = current_user.user_id, current_user.session_id
++    if session_id is None:
++        raise _invalid_token()  # nobody could count its guesses
+ 
+-    if not result.success and not (
+-        result.error_code == "INVALID_PASSWORD"
+-        and await _is_password_now(user_repository, password_service, current_user.user_id, request_data.new_password)
+-    ):
+-        if result.error_code == "INVALID_PASSWORD":
+-            await audit_login_refused("bad_password", action=_CHANGE_PASSWORD, user_id=current_user.user_id,
+-                                      session_id=current_user.session_id)
+-        raise HTTPException(
+-            status_code=status.HTTP_400_BAD_REQUEST,
+-            detail=result.error or "Failed to change password",
+-        )
++    with identity_backend_or_503("password_change", user_id=user_id):
++        with identity_backend("account_read"):
++            user = await user_repository.get_by_id(user_id)
++        if user is None:
++            raise _password_not_changed()
++        already_changed = False
++        if not (await password_service.verify_password_async(request_data.current_password, user.password_hash)).is_valid:
++            with identity_backend("account_read"):
++                already_changed = await _is_password_now(
++                    user_repository, password_service, user_id, request_data.new_password)
++            if not already_changed:
++                await _refuse_wrong_proof(step_up_guard, session_id, user_id, HTTPException(
++                    status_code=status.HTTP_400_BAD_REQUEST,
++                    detail={"code": "INVALID_PASSWORD", "message": "Current password is incorrect"},
++                ), action=_CHANGE_PASSWORD, reason_code="bad_password")
++        await step_up_guard.clear(session_id)
++        if not already_changed:
++            new_hash = await password_service.hash_password_async(request_data.new_password)
++            with identity_backend("password_reset_store"):
++                await reset_store.revoke(user_id)
++
++    if not already_changed:
++        try:
++            stored = await user_repository.replace_password_hash(user_id, old_hash=user.password_hash, new_hash=new_hash)
++        except Exception as e:
++            logger.error("password_change_failed", user_id=str(user_id), error_type=type(e).__name__)
++            stored = False
++        if not stored:
++            logger.warning("password_change_refused", user_id=str(user_id))
++            raise _password_not_changed()
+ 
+     # Revoke all sessions
+     try:
+         with identity_backend_or_503(
+-            "password_change", user_id=current_user.user_id,
++            "password_change", user_id=user_id,
+             message="Your password was changed, but your devices could not be logged out. Please try again later.",
+         ):
+-            await session_revoker.revoke_all(
+-                current_user.user_id, reason="password_change", caller=current_user.session_id,
+-            )
++            await session_revoker.revoke_all(user_id, reason="password_change", caller=session_id)
+     finally:  # the password is changed, whatever became of the sessions
+         await audit_auth_event(AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.SUCCESS,
+-                               action=_CHANGE_PASSWORD, user_id=current_user.user_id,
+-                               reason_code=None if result.success else "already_changed",
+-                               session_id=current_user.session_id)
++                               action=_CHANGE_PASSWORD, user_id=user_id,
++                               reason_code="already_changed" if already_changed else None, session_id=session_id)
+ 
+     # Increment stats
+     request.app.state.service.increment_stat("password_changes")
+ 
+-    logger.info("password_changed", user_id=str(current_user.user_id))
++    logger.info("password_changed", user_id=str(user_id))
++
++
++def _password_not_changed() -> HTTPException:
++    """The answer when the account or its password changed since it was read, or when the store failed."""
++    return HTTPException(
++        status_code=status.HTTP_400_BAD_REQUEST,
++        detail={"code": "CHANGE_FAILED", "message": "Your password could not be changed"},
++    )
+ 
+ 
+ @router.delete(
+@@ -1320,4 +1352,5 @@ auth_router = APIRouter()
+ auth_router.include_router(router, prefix="/api/v1")
+ auth_router.include_router(oauth_router, prefix="/api/v1")
+ auth_router.include_router(mfa_router, prefix="/api/v1")
++auth_router.include_router(password_reset_router, prefix="/api/v1")
+ auth_router.include_router(jwks_router)
+diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
+index a2aea17..8d608e0 100644
+--- a/services/user-service/src/domain/erasure.py
++++ b/services/user-service/src/domain/erasure.py
+@@ -27,6 +27,9 @@ Stores:
+   - ``account_tokens``, when its repository is given: HARD delete of every one-time
+     token row (:meth:`AccountTokenRepository.delete_for_user`), explicit for the same
+     reason.
++  - ``identity_reset_tokens``, when its store is given: the same for ``password_reset_tokens``
++    (:meth:`PasswordResetTokenStore.delete_for_user`, MVP-099). A user whose erasure then
++    fails can ask for a new link.
+   - ``event_tables``, when ``erase_events`` is given: this service's outbox and dead-letter
+     rows about the user (``solace_events.erase_user_events``).
+ 
+@@ -77,6 +80,7 @@ if TYPE_CHECKING:
+         UserPreferencesRepository,
+         UserRepository,
+     )
++    from ..password_reset import PasswordResetTokenStore
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -146,6 +150,7 @@ def build_user_data_erasure(
+     preferences_repository: UserPreferencesRepository,
+     *,
+     account_token_repository: AccountTokenRepository | None = None,
++    password_reset_store: PasswordResetTokenStore | None = None,
+     erase_events: Callable[[UUID], Awaitable[int]] | None = None,
+ ) -> UserDataErasure:
+     """Build a :class:`UserDataErasure` with the user-service PHI stores registered.
+@@ -154,6 +159,7 @@ def build_user_data_erasure(
+         user_repository: Repository owning the ``clinician_patient_assignments`` table.
+         preferences_repository: Repository owning the ``user_preferences`` table.
+         account_token_repository: Repository owning the ``account_tokens`` table.
++        password_reset_store: Store owning the ``password_reset_tokens`` table.
+         erase_events: Deletes this service's event rows about the user.
+ 
+     Returns:
+@@ -169,6 +175,8 @@ def build_user_data_erasure(
+     erasure.register("clinician_assignments", _by_uuid(user_repository.delete_assignments_for_user))
+     if account_token_repository is not None:
+         erasure.register("account_tokens", _by_uuid(account_token_repository.delete_for_user))
++    if password_reset_store is not None:
++        erasure.register("identity_reset_tokens", _by_uuid(password_reset_store.delete_for_user))
+     if erase_events is not None:
+         erasure.register("event_tables", _by_uuid(erase_events))
+     return erasure
+diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
+index 762dd40..22837ad 100644
+--- a/services/user-service/src/domain/service.py
++++ b/services/user-service/src/domain/service.py
+@@ -50,6 +50,7 @@ if TYPE_CHECKING:
+ 
+     from ..infrastructure.mfa_repository import MFARepository
+     from ..infrastructure.oauth_account_repository import OAuthAccountRepository
++    from ..password_reset import PasswordResetTokenStore
+     from ..infrastructure.repository import (
+         AccountTokenRepository,
+         ConsentRepository,
+@@ -215,8 +216,9 @@ class DeleteUserResult:
+ 
+ @dataclass
+ class PasswordChangeResult:
+-    """Result of password change operation."""
++    """Result of password change operation. ``user_id`` names the account that a set-password link opened."""
+     success: bool = False
++    user_id: UUID | None = None
+     error: str | None = None
+     error_code: str | None = None
+ 
+@@ -287,6 +289,7 @@ class UserService:
+         erase_events: Callable[[UUID], Awaitable[int]] | None = None,
+         oauth_account_repository: OAuthAccountRepository | None = None,
+         mfa_repository: MFARepository | None = None,
++        password_reset_store: PasswordResetTokenStore | None = None,
+         strict: bool = False,
+         consent_policy: ConsentPolicySettings | None = None,
+     ) -> None:
+@@ -311,6 +314,7 @@ class UserService:
+             erase_events: Deletes this service's event rows about a user
+             oauth_account_repository: The links to external accounts, which begin and end with the account
+             mfa_repository: The second factors, which end with the account
++            password_reset_store: The password reset links, which are erased with the account
+             strict: Refuse an erasure that the other services would not hear of
+             consent_policy: The document version that the required consents must have
+         """
+@@ -330,6 +334,7 @@ class UserService:
+         self._erase_events = erase_events
+         self._oauth_accounts = oauth_account_repository
+         self._mfa_factors = mfa_repository
++        self._password_resets = password_reset_store
+         self._strict = strict
+         self._consent_policy = consent_policy or ConsentPolicySettings()
+ 
+@@ -668,6 +673,7 @@ class UserService:
+                 self._user_repo,
+                 self._prefs_repo,
+                 account_token_repository=self._account_tokens,
++                password_reset_store=self._password_resets,
+                 erase_events=self._erase_events,
+             )
+         return self._user_data_erasure
+@@ -971,7 +977,7 @@ class UserService:
+ 
+             self._stats["password_changes"] += 1
+             logger.info("account_setup_completed", user_id=str(user_id))
+-            return PasswordChangeResult(success=True)
++            return PasswordChangeResult(success=True, user_id=user_id)
+ 
+         except Exception as e:
+             logger.error("account_setup_failed", error_type=type(e).__name__)
+diff --git a/services/user-service/src/identity_wiring.py b/services/user-service/src/identity_wiring.py
+index 1ce52ea..b64b66f 100644
+--- a/services/user-service/src/identity_wiring.py
++++ b/services/user-service/src/identity_wiring.py
+@@ -3,9 +3,8 @@ Solace-AI User Service - identity composition.
+ 
+ Builds the identity half of the user service on the IF-01 runtime: the JWT key manager and
+ token blacklist, the password service, the session manager, the refresh rotation store, the
+-step-up guard, the authentication service, the links to external accounts and the second factors (on the runtime's
+-Postgres pool),
+-the Google OAuth state and code stores and the cache of Google's signing keys. Every Redis-backed store uses the runtime's one Redis client
++step-up guard, the authentication service, the links to external accounts, the second factors and the password reset tokens (on the
++runtime's Postgres pool), the Google OAuth state and code stores and the cache of Google's signing keys. Every Redis-backed store uses the runtime's one Redis client
+ (``runtime.redis``). Split verbatim out of ``main.build_user_service_state`` (WS-14.3).
+ 
+ ``start_identity`` fills ``app.state.service`` (the ``ServiceState`` that ``main`` created) and
+@@ -44,6 +43,7 @@ from .auth import (
+     StepUpGuard,
+ )
+ from .mfa import MFAService
++from .password_reset import InMemoryPasswordResetTokenStore, PostgresPasswordResetTokenStore
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -220,18 +220,23 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
+     state.auth_service = auth_service
+ 
+     # Which account a Google identity signs in to (MVP-102). Also with Google sign-in off: the links that an earlier
+-    # configuration stored are erased with their account. And the second factors (MVP-344).
++    # configuration stored are erased with their account. And the second factors (MVP-344) and the password reset tokens
++    # (MVP-099), whose service ``main`` builds: it needs the user repository.
+     strict = _is_strict(runtime.spec.environment)
+     if runtime.pg_pool is not None:
+         state.oauth_account_repository = PostgresOAuthAccountRepository()
+         state.mfa_repository = PostgresMFARepository()
++        state.password_reset_store = PostgresPasswordResetTokenStore()
+     elif strict:
+-        raise StartupDependencyError("postgres", "user-service account links and second factors require the Postgres pool")
++        raise StartupDependencyError(
++            "postgres", "user-service account links, second factors and password reset tokens require the Postgres pool")
+     else:
+         logger.warning("oauth_account_store_in_memory", hint="Links to Google accounts are lost on restart (dev/test only)")
+         state.oauth_account_repository = InMemoryOAuthAccountRepository()
+         logger.warning("mfa_store_in_memory", hint="Second factors are lost on restart (dev/test only)")
+         state.mfa_repository = InMemoryMFARepository()
++        logger.warning("password_reset_store_in_memory", hint="Password reset links are lost on restart (dev/test only)")
++        state.password_reset_store = InMemoryPasswordResetTokenStore()
+     state.mfa_service = MFAService(state.mfa_repository)
+ 
+     # OAuth (REV-22, config-gated). Feature is OFF unless GOOGLE_OAUTH_CLIENT_ID +
+diff --git a/services/user-service/src/infrastructure/postgres_repository.py b/services/user-service/src/infrastructure/postgres_repository.py
+index ed28cfd..0d1f544 100644
+--- a/services/user-service/src/infrastructure/postgres_repository.py
++++ b/services/user-service/src/infrastructure/postgres_repository.py
+@@ -383,6 +383,25 @@ class PostgresUserRepository(UserRepository):
+         """
+         return await self._change(query, user_id, old_hash, new_hash, USABLE_STATUSES) is not None
+ 
++    async def reset_password(self, user_id: UUID, new_hash: str, *, conn: asyncpg.Connection | None = None) -> bool:
++        """Store the new password in PostgreSQL, unlock the account and mark the address verified."""
++        # The CASE reads the stored status, so a suspension made since the caller's read stays.
++        query = f"""
++            UPDATE {self._table} SET
++                password_hash = $2,
++                login_attempts = 0,
++                locked_until = NULL,
++                email_verified = true,
++                email_verification_token = NULL,
++                status = CASE WHEN status = $3 THEN $4 ELSE status END,
++                updated_at = now()
++            WHERE id = $1 AND deleted_at IS NULL
++            RETURNING id
++        """
++        change = self._change if conn is None else conn.fetchrow
++        return await change(query, user_id, new_hash, AccountStatus.PENDING_VERIFICATION.value,
++                            AccountStatus.ACTIVE.value) is not None
++
+     async def mark_email_verified(self, user_id: UUID) -> User:
+         """Mark the email address verified in PostgreSQL."""
+         row = await self._change(MARK_EMAIL_VERIFIED_SQL.format(schema=self._schema), user_id,
+@@ -1088,6 +1107,7 @@ LATE_ROWS_SQL = {
+     "user_preferences": "DELETE FROM public.user_preferences WHERE user_id = $1",
+     "clinician_assignments": "DELETE FROM public.clinician_patient_assignments WHERE patient_id = $1 OR clinician_id = $1",
+     "account_tokens": "DELETE FROM public.account_tokens WHERE user_id = $1",
++    "identity_reset_tokens": "DELETE FROM public.password_reset_tokens WHERE user_id = $1",
+     "oauth_accounts": "DELETE FROM public.oauth_accounts WHERE user_id = $1",
+     "identity_mfa": DELETE_FACTOR_SQL,
+ }
+diff --git a/services/user-service/src/infrastructure/repository.py b/services/user-service/src/infrastructure/repository.py
+index 9d5c789..42d062b 100644
+--- a/services/user-service/src/infrastructure/repository.py
++++ b/services/user-service/src/infrastructure/repository.py
+@@ -236,6 +236,23 @@ class UserRepository(ABC):
+         """
+         pass
+ 
++    @abstractmethod
++    async def reset_password(self, user_id: UUID, new_hash: str, *, conn: asyncpg.Connection | None = None) -> bool:
++        """
++        Store the password that the owner of the inbox chose (MVP-099): it lifts a lockout and verifies the address.
++
++        A PENDING_VERIFICATION account becomes ACTIVE, any other status stays. The caller has checked the proof.
++
++        Args:
++            user_id: User identifier
++            new_hash: New password (pre-hashed)
++            conn: Joins the open transaction of the caller, who then handles a database error
++
++        Returns:
++            True if written, False if the user does not exist or is deleted
++        """
++        pass
++
+     @abstractmethod
+     async def mark_email_verified(self, user_id: UUID) -> User:
+         """
+diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
+index 5a78b1d..f1f67be 100644
+--- a/services/user-service/src/main.py
++++ b/services/user-service/src/main.py
+@@ -46,6 +46,7 @@ from .identity_wiring import _is_strict, start_identity, stop_identity
+ from .infrastructure.jwt_service import JWTService, TokenBlacklist
+ from .infrastructure.password_service import PasswordService
+ from .infrastructure.token_service import TokenService, create_token_service
++from .password_reset import PasswordResetMailer, PasswordResetService, PasswordResetTokenStore
+ from .infrastructure.postgres_repository import PostgresAccountTokenRepository, PostgresErasureRequestRepository
+ from .infrastructure.repository import (
+     RepositoryFactory,
+@@ -132,6 +133,10 @@ class ServiceState:
+         self.mfa_repository: Any = None
+         self.mfa_service: Any = None
+ 
++        # The forgotten password (MVP-099). Without the service both routes answer with an outage.
++        self.password_reset_store: PasswordResetTokenStore | None = None
++        self.password_reset: PasswordResetService | None = None
++
+         # State tracking
+         self.initialized: bool = False
+         self.start_time: datetime = datetime.now(timezone.utc)
+@@ -155,6 +160,8 @@ class ServiceState:
+             **self._stats,
+             **user_service_stats,
+             **session_stats,
++            # The routes count a change and a reset here, and the service counts the set-password links.
++            "password_changes": self._stats["password_changes"] + user_service_stats.get("password_changes", 0),
+             "uptime_seconds": (datetime.now(timezone.utc) - self.start_time).total_seconds(),
+         }
+ 
+@@ -267,6 +274,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+         erase_events=erase_user_events if runtime.event_plane is not None else None,
+         oauth_account_repository=state.oauth_account_repository,  # set by identity (WS-08.12)
+         mfa_repository=state.mfa_repository,  # likewise (WS-08.17)
++        password_reset_store=state.password_reset_store,  # likewise (WS-08.18)
+         strict=_is_strict(SPEC.environment),
+         consent_policy=ConsentPolicySettings(),  # an invalid document version refuses the start
+     )
+@@ -278,6 +286,10 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+     state.preferences_repository = preferences_repository
+     state.consent_repository = consent_repository
+     state.user_service = user_service
++    state.password_reset = PasswordResetService(
++        state.password_reset_store, user_repository, password_service, state.session_revoker,
++        PasswordResetMailer(settings=integration_settings),
++    )
+ 
+     state.initialized = True
+     app.state.service = state
+diff --git a/services/user-service/src/password_reset.py b/services/user-service/src/password_reset.py
+new file mode 100644
+index 0000000..6be428c
+--- /dev/null
++++ b/services/user-service/src/password_reset.py
+@@ -0,0 +1,475 @@
++"""
++Solace-AI User Service - the forgotten password (MVP-099).
++
++``POST /auth/password/forgot`` mails a link to the address of an account, and ``POST /auth/password/reset`` turns the token of
++that link into a new password. The token works once, for 30 minutes, and only its sha256 is stored. A newer link ends the
++older ones. The answer to ``forgot`` is the same for every address and is out before the account is looked up.
++
++The link proves the inbox, so a reset verifies the address and lifts a lockout. It starts no session, ends every one there is
++and leaves the second factor alone: whoever has the mailbox only still has to give a code.
++
++``api_auth`` imports this module, so it imports that inside its functions.
++
++Architecture Layer: Presentation, with the service on top of ``PasswordResetTokenStore``
++"""
++from __future__ import annotations
++
++import asyncio
++import hashlib
++import secrets
++from collections.abc import AsyncIterator, Callable
++from contextlib import asynccontextmanager
++from dataclasses import dataclass
++from datetime import datetime, timedelta, timezone
++from typing import Literal, Protocol
++from urllib.parse import urlencode
++from uuid import UUID
++
++import asyncpg
++import httpx
++import structlog
++from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
++from pydantic import BaseModel, Field, field_validator
++
++from solace_infrastructure.database import ConnectionPoolManager
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.service_auth import service_auth_headers
++
++from .api_deps import identity_backend_or_503
++from .auth import SessionRevoker, audit_auth_event, audit_login_refused
++from .domain.entities import User
++from .domain.service import ServiceIntegrationSettings
++from .infrastructure.jwt_service import IdentityBackendUnavailable, identity_backend
++from .infrastructure.password_service import PasswordService
++from .infrastructure.repository import (
++    AccountTokenRepository,
++    EntityNotFoundError,
++    RepositoryError,
++    UserRepository,
++)
++
++logger = structlog.get_logger(__name__)
++
++PASSWORD_RESET_TTL_MINUTES = 30
++
++_RESET = "POST /api/v1/auth/password/reset"  # the ``action`` of the audit rows (MVP-347)
++_BUDGET = "password-reset:"  # of the mails to one address; no address holds a colon
++
++
++class InvalidResetToken(Exception):
++    """The token is unknown, used or expired, or its account has ended. Nobody is told which."""
++
++
++def hash_reset_token(token: str) -> str:
++    """What is stored of a token."""
++    return hashlib.sha256(token.encode()).hexdigest()
++
++
++# --- Stores ---
++
++
++class PasswordResetTokenStore(Protocol):
++    """One-time reset tokens, by their hash. No method needs a user in the request context."""
++
++    async def issue(self, user_id: UUID, token_hash: str, expires_at: datetime) -> None:
++        """Store a token and mark the user's older unused ones used: only the newest link works.
++
++        Raises:
++            EntityNotFoundError: The account does not exist or has ended, as far as the store can tell
++        """
++        ...
++
++    async def redeem(self, token_hash: str) -> UUID | None:
++        """Use a token up, atomically; its user, or None if it is unknown, used or expired."""
++        ...
++
++    async def complete_reset(self, token_hash: str, new_hash: str, *, user_repository: UserRepository) -> UUID | None:
++        """Use a token up and store the password it sets, both or neither; the user, or None if the token is refused.
++
++        The account changes as in ``UserRepository.reset_password``. The user's other reset links and the unused set-password
++        links of an operator end with it. After a failure the token still works.
++
++        Raises:
++            RepositoryError: The database refused a statement. The text quotes nothing.
++        """
++        ...
++
++    async def revoke(self, user_id: UUID) -> int:
++        """Mark the user's unused tokens used; how many there were."""
++        ...
++
++    async def delete_for_user(self, user_id: UUID) -> int:
++        """Delete every token row of the user, used or not (GDPR erasure); the number of rows."""
++        ...
++
++
++@dataclass
++class _Token:
++    user_id: UUID
++    expires_at: datetime
++    used: bool = False
++
++
++class InMemoryPasswordResetTokenStore:
++    """One process only: development without Postgres, and tests. It has no accounts, so it cannot see one end."""
++
++    def __init__(
++        self, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
++        *, account_tokens: AccountTokenRepository | None = None,
++    ) -> None:
++        """``account_tokens`` holds the set-password links that a reset ends."""
++        self._clock = clock
++        self._account_tokens = account_tokens
++        self._tokens: dict[str, _Token] = {}
++        self._lock = asyncio.Lock()
++
++    def _live(self, token_hash: str) -> _Token | None:
++        token = self._tokens.get(token_hash)
++        return None if token is None or token.used or token.expires_at <= self._clock() else token
++
++    def _end_all(self, user_id: UUID) -> int:
++        unused = [token for token in self._tokens.values() if token.user_id == user_id and not token.used]
++        for token in unused:
++            token.used = True
++        return len(unused)
++
++    async def issue(self, user_id: UUID, token_hash: str, expires_at: datetime) -> None:
++        """Store the token in place of the older ones."""
++        async with self._lock:
++            self._end_all(user_id)
++            self._tokens[token_hash] = _Token(user_id, expires_at)
++
++    async def redeem(self, token_hash: str) -> UUID | None:
++        """Mark the token used under the lock."""
++        async with self._lock:
++            token = self._live(token_hash)
++            if token is None:
++                return None
++            token.used = True
++            return token.user_id
++
++    async def complete_reset(self, token_hash: str, new_hash: str, *, user_repository: UserRepository) -> UUID | None:
++        """Store the password under the lock, then use the tokens up."""
++        async with self._lock:
++            token = self._live(token_hash)
++            if token is None or not await user_repository.reset_password(token.user_id, new_hash):
++                return None
++            self._end_all(token.user_id)
++            if self._account_tokens is not None:
++                await self._account_tokens.revoke(token.user_id, "account_setup")
++            return token.user_id
++
++    async def revoke(self, user_id: UUID) -> int:
++        """Mark the user's unused tokens used."""
++        async with self._lock:
++            return self._end_all(user_id)
++
++    async def delete_for_user(self, user_id: UUID) -> int:
++        """Delete the user's tokens."""
++        async with self._lock:
++            mine = [token_hash for token_hash, token in self._tokens.items() if token.user_id == user_id]
++            for token_hash in mine:
++                del self._tokens[token_hash]
++            return len(mine)
++
++
++class PostgresPasswordResetTokenStore:
++    """PostgreSQL implementation on the service's default pool.
++
++    ``password_reset_tokens`` has no row level security (slot 013): a token is looked up before anyone is authenticated. So
++    every statement names the user or the hash itself.
++    """
++
++    # An account that is ending is waited for, and then nothing is stored. Two links that are asked for at once wait for each
++    # other, so the later one ends the earlier: FOR SHARE, which the other inserts of user rows take, would let both live.
++    _LOCK_ACCOUNT_SQL = "SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE"
++    _INSERT_SQL = "INSERT INTO public.password_reset_tokens (token_hash, user_id, expires_at) VALUES ($1, $2, $3)"
++    _REDEEM_SQL = """
++        UPDATE public.password_reset_tokens SET used_at = now()
++        WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()
++        RETURNING user_id
++    """
++    _REVOKE_SQL = "UPDATE public.password_reset_tokens SET used_at = now() WHERE user_id = $1 AND used_at IS NULL"
++    # Locks the account before the token. A call that waited here sees the changed account, but still the unused token: only
++    # ``_REDEEM_SQL`` decides who wins.
++    _ACCOUNT_OF_TOKEN_SQL = """
++        SELECT u.id FROM public.password_reset_tokens t JOIN public.users u ON u.id = t.user_id
++        WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.expires_at > now() AND u.deleted_at IS NULL
++        FOR NO KEY UPDATE OF u
++    """
++    _END_SETUP_LINKS_SQL = """
++        UPDATE public.account_tokens SET used_at = now()
++        WHERE user_id = $1 AND purpose = 'account_setup' AND used_at IS NULL
++    """
++
++    def __init__(self, pool_name: str = "default") -> None:
++        self._pool_name = pool_name
++
++    @asynccontextmanager
++    async def _transaction(self) -> AsyncIterator[asyncpg.Connection]:
++        """A transaction on the pool; a database error becomes a ``RepositoryError`` without its text."""
++        try:
++            async with ConnectionPoolManager.transaction(self._pool_name) as conn:
++                yield conn
++        except (asyncpg.PostgresError, asyncpg.InterfaceError) as e:
++            logger.error("password_reset_store_failed", error_type=type(e).__name__)
++            # ``from None``: asyncpg's text can quote the whole row or a bind value.
++            raise RepositoryError("The password reset could not be stored or read") from None
++
++    async def issue(self, user_id: UUID, token_hash: str, expires_at: datetime) -> None:
++        """Store the token and end the older ones in one transaction."""
++        async with self._transaction() as conn:
++            if await conn.fetchval(self._LOCK_ACCOUNT_SQL, user_id) is None:
++                raise EntityNotFoundError("User", user_id)
++            await conn.execute(self._REVOKE_SQL, user_id)
++            await conn.execute(self._INSERT_SQL, token_hash, user_id, expires_at)
++
++    async def redeem(self, token_hash: str) -> UUID | None:
++        """One UPDATE, so only one caller can win."""
++        async with self._transaction() as conn:
++            return await conn.fetchval(self._REDEEM_SQL, token_hash)
++
++    async def complete_reset(self, token_hash: str, new_hash: str, *, user_repository: UserRepository) -> UUID | None:
++        """Use the token up, store the password and end the other links in one transaction."""
++        async with self._transaction() as conn:
++            user_id = await conn.fetchval(self._ACCOUNT_OF_TOKEN_SQL, token_hash)
++            if user_id is None or await conn.fetchval(self._REDEEM_SQL, token_hash) is None:
++                return None
++            if not await user_repository.reset_password(user_id, new_hash, conn=conn):
++                raise EntityNotFoundError("User", user_id)  # cannot happen under the lock; rolls the used token back
++            await conn.execute(self._REVOKE_SQL, user_id)
++            await conn.execute(self._END_SETUP_LINKS_SQL, user_id)
++            return user_id
++
++    async def revoke(self, user_id: UUID) -> int:
++        """Mark the user's unused tokens used."""
++        async with self._transaction() as conn:
++            return _count(await conn.execute(self._REVOKE_SQL, user_id))
++
++    async def delete_for_user(self, user_id: UUID) -> int:
++        """Delete the user's rows."""
++        async with self._transaction() as conn:
++            return _count(await conn.execute("DELETE FROM public.password_reset_tokens WHERE user_id = $1", user_id))
++
++
++def _count(command_status: str) -> int:
++    return int(command_status.split()[-1])
++
++
++# --- The mail ---
++
++
++class PasswordResetMailer:
++    """Sends the link through notification-service (IF-09, template ``password_reset``)."""
++
++    def __init__(
++        self, *, settings: ServiceIntegrationSettings | None = None,
++        http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
++    ) -> None:
++        self._settings = settings or ServiceIntegrationSettings()
++        self._http_client_factory = http_client_factory or (
++            lambda: httpx.AsyncClient(timeout=httpx.Timeout(self._settings.request_timeout)))
++
++    async def send(self, user: User, token: str, *, expiry_minutes: int) -> bool:
++        """Whether the mail was accepted. Never raises, and logs neither the token nor the address."""
++        payload = {
++            "to_email": user.email,
++            "template_type": "password_reset",
++            "variables": {
++                "display_name": user.display_name,
++                "reset_link": f"{self._settings.frontend_url.rstrip('/')}/reset-password?{urlencode({'token': token})}",
++                "expiry_minutes": expiry_minutes,
++            },
++            "priority": "high",
++        }
++        try:
++            headers = await service_auth_headers("notification-service")
++            async with self._http_client_factory() as client:
++                response = await client.post(
++                    f"{self._settings.notification_service_url}/api/v1/notifications/email", json=payload, headers=headers)
++        except Exception as e:
++            logger.warning("password_reset_email_failed", error_type=type(e).__name__)
++            return False
++        if not response.is_success:
++            logger.warning("password_reset_email_failed", status=response.status_code)
++            return False
++        return True
++
++
++class ResetMailer(Protocol):
++    """What the service needs of ``PasswordResetMailer``."""
++
++    async def send(self, user: User, token: str, *, expiry_minutes: int) -> bool:
++        """Whether the mail was accepted."""
++        ...
++
++
++# --- The service ---
++
++
++class PasswordResetService:
++    """Issues the links and sets the passwords."""
++
++    def __init__(
++        self, store: PasswordResetTokenStore, user_repository: UserRepository, password_service: PasswordService,
++        session_revoker: SessionRevoker, mailer: ResetMailer,
++    ) -> None:
++        self._store = store
++        self._users = user_repository
++        self._passwords = password_service
++        self._revoker = session_revoker
++        self._mailer = mailer
++
++    async def request_reset(self, email: str) -> None:
++        """Mail a new link to the address, if it has an account. Never raises: the answer is out."""
++        user = None
++        try:
++            user = await self._users.get_by_email(email)
++            if user is None:
++                logger.info("password_reset_unknown_address")
++                return
++            token = secrets.token_urlsafe(32)
++            expires_at = datetime.now(timezone.utc) + timedelta(minutes=PASSWORD_RESET_TTL_MINUTES)
++            await self._store.issue(user.user_id, hash_reset_token(token), expires_at)
++            sent = await self._mailer.send(user, token, expiry_minutes=PASSWORD_RESET_TTL_MINUTES)
++            logger.info("password_reset_requested", user_id=str(user.user_id), sent=sent)
++        except Exception as e:
++            logger.warning("password_reset_request_failed", user_id=None if user is None else str(user.user_id),
++                           error_type=type(e).__name__)
++
++    async def reset(self, token: str, new_password: str) -> UUID:
++        """Set the password that the link allows and end every session; the user.
++
++        The password is hashed before the token is touched, and stored together with the token's use, so after a failure of
++        either the link still works. The sessions end once the password is stored: a login with the old one could start
++        another before that.
++
++        Raises:
++            InvalidResetToken: The token is not good (any more)
++            HTTPException: 503 when the password could not be stored, or when it was and some sessions may be left
++        """
++        with identity_backend_or_503("password_reset", message="Your password could not be reset, try again later"):
++            with identity_backend("password_reset_store"):
++                new_hash = await self._passwords.hash_password_async(new_password)
++                user_id = await self._store.complete_reset(
++                    hash_reset_token(token), new_hash, user_repository=self._users)
++        if user_id is None:
++            raise InvalidResetToken
++        try:
++            with identity_backend_or_503(
++                "password_reset", user_id=user_id,
++                message="Your password was changed, but your devices could not be logged out. "
++                        "Please ask for a new link later and reset it once more.",
++            ):
++                await self._revoker.revoke_all(user_id, reason="password_reset")
++        finally:  # the password is changed, whatever became of the sessions
++            await audit_auth_event(AuditEventType.AUTH_PASSWORD_RESET, outcome=AuditOutcome.SUCCESS, action=_RESET,
++                                   user_id=user_id)
++        return user_id
++
++
++# --- Routes ---
++
++
++class ForgotPasswordRequest(BaseModel):
++    """The address of the account. As at login any text is taken: a provisioned account can have an address that
++    registration would refuse, and an answer of its own would tell nobody anything."""
++    email: str = Field(..., min_length=1, max_length=255, description="User email")
++
++
++class ForgotPasswordResponse(BaseModel):
++    """The one answer: it must not tell whether the address has an account."""
++    status: Literal["accepted"] = "accepted"
++
++
++class ResetPasswordRequest(BaseModel):
++    """The token of the emailed link and the new password, by the rules of register."""
++    token: str = Field(..., min_length=1, max_length=512, description="Token of the emailed link")
++    new_password: str = Field(..., min_length=8, max_length=128, description="New password")
++
++    @field_validator("new_password")
++    @classmethod
++    def validate_new_password(cls, v: str) -> str:
++        """Validate new password strength."""
++        from .api_auth import validate_password_strength
++
++        return validate_password_strength(v)
++
++
++class ResetPasswordResponse(BaseModel):
++    """The password is set. There is no session: log in next."""
++    status: Literal["password_reset"] = "password_reset"
++
++
++def get_password_reset_service(request: Request) -> PasswordResetService:
++    """The wired service; without one nobody can reset a password, so that is an outage."""
++    service = getattr(request.app.state.service, "password_reset", None)
++    with identity_backend_or_503("password_reset"):
++        if service is None:
++            raise IdentityBackendUnavailable("password_reset", "NotConfigured")
++    return service
++
++
++def get_password_reset_store(request: Request) -> PasswordResetTokenStore:
++    """The wired store, for a password change, which ends the links that are out."""
++    store = getattr(request.app.state.service, "password_reset_store", None)
++    with identity_backend_or_503("password_change"):
++        if store is None:
++            raise IdentityBackendUnavailable("password_reset_store", "NotConfigured")
++    return store
++
++
++password_reset_router = APIRouter()
++
++
++@password_reset_router.post(
++    "/auth/password/forgot",
++    response_model=ForgotPasswordResponse,
++    status_code=status.HTTP_202_ACCEPTED,
++    tags=["Authentication"],
++)
++async def forgot_password(
++    request_data: ForgotPasswordRequest,
++    background_tasks: BackgroundTasks,
++    service: PasswordResetService = Depends(get_password_reset_service),
++) -> ForgotPasswordResponse:
++    """Mail a link that sets a new password, at most 3 an hour to one address.
++
++    The answer is always the same. The account is looked up after it, so not even its time tells whether there is one.
++    """
++    from .api_auth import _login_address, _resend_email_allowed
++
++    address = _login_address(request_data.email)
++    if _resend_email_allowed(_BUDGET + address):
++        background_tasks.add_task(service.request_reset, address)
++    else:
++        logger.info("password_reset_throttled")
++    return ForgotPasswordResponse()
++
++
++@password_reset_router.post(
++    "/auth/password/reset",
++    response_model=ResetPasswordResponse,
++    tags=["Authentication"],
++)
++async def reset_password(
++    request_data: ResetPasswordRequest,
++    request: Request,
++    service: PasswordResetService = Depends(get_password_reset_service),
++) -> ResetPasswordResponse:
++    """Set a new password with the token of the emailed link, and end every session of the user.
++
++    The next login asks for the second factor as before. After a 503 that says that the password was changed the link is used
++    up: another reset ends the sessions that are left.
++    """
++    try:
++        user_id = await service.reset(request_data.token, request_data.new_password)
++    except InvalidResetToken:
++        await audit_login_refused("password_reset_refused", action=_RESET, user_id=None)
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail={"code": "INVALID_RESET_TOKEN", "message": "This link is invalid, expired or already used"},
++        ) from None
++    request.app.state.service.increment_stat("password_changes")
++    logger.info("password_reset_completed", user_id=str(user_id))
++    return ResetPasswordResponse()
+diff --git a/services/user-service/tests/fixtures.py b/services/user-service/tests/fixtures.py
+index 1e88834..c999f5a 100644
+--- a/services/user-service/tests/fixtures.py
++++ b/services/user-service/tests/fixtures.py
+@@ -149,6 +149,20 @@ class InMemoryUserRepository(UserRepository):
+             user.updated_at = _now()
+             return True
+ 
++    async def reset_password(self, user_id: UUID, new_hash: str, *, conn: Any = None) -> bool:
++        """Store the new password, unlock the account and mark the address verified."""
++        async with self._lock:
++            user = self._live(user_id)
++            if user is None:
++                return False
++            user.password_hash = new_hash
++            user.login_attempts, user.locked_until = 0, None
++            user.email_verified, user.email_verification_token = True, None
++            if user.status == AccountStatus.PENDING_VERIFICATION:
++                user.status = AccountStatus.ACTIVE
++            user.updated_at = _now()
++            return True
++
+     async def mark_email_verified(self, user_id: UUID) -> User:
+         """Mark the email address verified; only a pending account becomes active."""
+         async with self._lock:
+diff --git a/services/user-service/tests/identity_testkit.py b/services/user-service/tests/identity_testkit.py
+index cceecda..f80c9ca 100644
+--- a/services/user-service/tests/identity_testkit.py
++++ b/services/user-service/tests/identity_testkit.py
+@@ -56,7 +56,7 @@ from src.infrastructure.postgres_repository import (  # noqa: F401
+     PostgresUserPreferencesRepository,
+     PostgresUserRepository,
+ )
+-from src.infrastructure.repository import EntityNotFoundError  # noqa: F401
++from src.infrastructure.repository import EntityNotFoundError, RepositoryError  # noqa: F401
+ from src.mfa import (
+     MFAAlreadyEnrolled,  # noqa: F401 - for tests/realinfra
+     MFAService,
+@@ -64,6 +64,11 @@ from src.mfa import (
+     hash_recovery_code,
+ )
+ from src.oauth import InMemoryOAuthStateStore, InMemoryOneTimeCodeStore, parse_allowed_origins
++from src.password_reset import (
++    InMemoryPasswordResetTokenStore,
++    PasswordResetService,
++    PostgresPasswordResetTokenStore,  # noqa: F401 - for tests/realinfra
++)
+ 
+ SECRET = "test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"  # noqa: S105 - synthetic
+ PASSWORD = "Correct-Horse-9"  # noqa: S105 - synthetic
+@@ -114,6 +119,17 @@ def fake_codec(monkeypatch: Any) -> None:
+                         lambda: SimpleNamespace(search_hash=lambda value, *, purpose: "h" * 64))
+ 
+ 
++class RecordingResetMailer:
++    """Keeps every mail that ``PasswordResetMailer`` would send: the address, the raw token and the minutes it works."""
++
++    def __init__(self) -> None:
++        self.sent: list[tuple[str, str, int]] = []
++
++    async def send(self, user: User, token: str, *, expiry_minutes: int) -> bool:
++        self.sent.append((user.email, token, expiry_minutes))
++        return True
++
++
+ class PlainCodec:
+     """A reversible stand-in for the PHI codec: a stored secret never appears as it is."""
+ 
+@@ -141,6 +157,8 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
+     revoker = SessionRevoker(sessions, blacklist, access_token_ttl=timedelta(minutes=15))
+     failure_counter = overrides.pop("failure_counter", None) or InMemoryFailureCounter()
+     factors = InMemoryMFARepository()
++    reset_store = overrides.pop("reset_store", None) or InMemoryPasswordResetTokenStore(account_tokens=account_tokens)
++    reset_mailer = overrides.pop("reset_mailer", None) or RecordingResetMailer()
+     state = IdentityTestState(
+         stats={}, initialized=True, settings=None, token_blacklist=blacklist, password_service=passwords,
+         jwt_service=JWTService(JWTConfig(secret_key=SECRET), blacklist=blacklist),
+@@ -149,7 +167,7 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
+         user_service=UserService(user_repository=users, preferences_repository=prefs,
+                                  consent_repository=consents, password_service=passwords,
+                                  account_token_repository=account_tokens, oauth_account_repository=oauth_accounts,
+-                                 mfa_repository=factors),
++                                 mfa_repository=factors, password_reset_store=reset_store),
+         session_manager=sessions,
+         session_revoker=revoker,
+         rotation_store=InMemoryRefreshRotationStore(),
+@@ -158,6 +176,9 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
+         oauth_jwks_cache=None, oauth_code_store=None, oauth_allowed_origins=None,
+         oauth_account_repository=oauth_accounts,
+         mfa_repository=factors, mfa_service=MFAService(factors, codec=PlainCodec()),
++        password_reset_store=reset_store, reset_mailer=reset_mailer,
++        password_reset=PasswordResetService(
++            reset_store, overrides.get("user_repository") or users, passwords, revoker, reset_mailer),
+     )
+     for name, value in overrides.items():
+         setattr(state, name, value)
+diff --git a/services/user-service/tests/test_api.py b/services/user-service/tests/test_api.py
+index dff8886..450ccff 100644
+--- a/services/user-service/tests/test_api.py
++++ b/services/user-service/tests/test_api.py
+@@ -28,8 +28,10 @@ from src.infrastructure.token_service import create_token_service
+ from src.infrastructure.encryption_service import create_encryption_service
+ from src.domain.service import UserService
+ from src.mfa import MFAService
++from src.password_reset import InMemoryPasswordResetTokenStore
+ from src.auth import (
+-    AuthenticationService, InMemoryRefreshRotationStore, SessionConfig, SessionManager, SessionRevoker,
++    AuthenticationService, InMemoryFailureCounter, InMemoryRefreshRotationStore, SessionConfig, SessionManager, SessionRevoker,
++    StepUpGuard,
+ )
+ 
+ from fixtures import (
+@@ -79,6 +81,8 @@ def _build_test_app() -> FastAPI:
+         state.session_manager = SessionManager(session_config)
+         state.session_revoker = SessionRevoker(state.session_manager, blacklist, access_token_ttl=timedelta(minutes=15))
+         state.rotation_store = InMemoryRefreshRotationStore()
++        state.step_up_guard = StepUpGuard(InMemoryFailureCounter(), state.session_revoker)
++        state.password_reset_store = InMemoryPasswordResetTokenStore()
+         state.mfa_service = MFAService(InMemoryMFARepository())
+         state.auth_service = AuthenticationService(
+             session_manager=state.session_manager,
+diff --git a/services/user-service/tests/test_mvp_099_password_reset.py b/services/user-service/tests/test_mvp_099_password_reset.py
+new file mode 100644
+index 0000000..a9e775e
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_099_password_reset.py
+@@ -0,0 +1,646 @@
++"""MVP-099: a locked-out or forgetful user can recover the account by email, safely."""
++from __future__ import annotations
++
++import asyncio
++import json
++import re
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from typing import Any
++from urllib.parse import parse_qs, urlsplit
++from uuid import uuid4
++
++import httpx
++import pytest
++from fastapi import FastAPI
++from fixtures import InMemoryErasureRequestRepository
++from identity_testkit import (
++    PASSWORD,
++    bearer,
++    build_identity_app,
++    build_identity_state,
++    client_for,
++    enable_google_oauth,
++    google_round_trip,
++    install_audit_spy,
++    login,
++    seed_totp,
++    seed_user,
++)
++from runtime_fakes import fake_runtime
++from structlog.testing import capture_logs
++
++import src.password_reset as password_reset
++from solace_infrastructure.runtime import StartupDependencyError
++from solace_security.audit import AuditEventType as E
++from solace_security.audit import AuditOutcome as O
++from src import api_auth, identity_wiring, main
++from src.api import router as users_router
++from src.config import UserServiceSettings
++from src.domain.service import ServiceIntegrationSettings, UserService
++from src.domain.value_objects import AccountStatus, UserRole
++from src.infrastructure.oauth_google import GoogleIdentity
++from src.infrastructure.repository import RepositoryError
++from src.main import ServiceState
++from src.password_reset import (
++    InMemoryPasswordResetTokenStore,
++    PasswordResetMailer,
++    PasswordResetService,
++    PostgresPasswordResetTokenStore,
++)
++
++FORGOT = "/api/v1/auth/password/forgot"
++RESET = "/api/v1/auth/password/reset"
++LOGIN = "/api/v1/auth/login"
++SETUP = "/api/v1/users/account-setup"
++NEW = "Brand-New-Horse-3"
++ALICE = "alice@example.com"
++
++
++@pytest.fixture(autouse=True)
++def _fresh_budgets():
++    api_auth._reset_resend_throttle()
++    yield
++    api_auth._reset_resend_throttle()
++
++
++def _mailbox(state) -> list:
++    return state.reset_mailer.sent  # RecordingResetMailer from the test kit: (email, raw token, expiry_minutes)
++
++
++def _error(response: httpx.Response) -> tuple[int, str]:
++    return response.status_code, response.json()["error"]["code"]
++
++
++async def _down(*args: Any, **kwargs: Any) -> Any:
++    raise ConnectionError("synthetic-secret")
++
++
++async def _link(client: httpx.AsyncClient, state, email: str = ALICE) -> str:
++    """Ask for a reset and return the raw token of the mail."""
++    assert (await client.post(FORGOT, json={"email": email})).status_code == 202
++    assert _mailbox(state)[-1][0] == email
++    return _mailbox(state)[-1][1]
++
++
++async def _reset(client: httpx.AsyncClient, token: str, password: str = NEW) -> httpx.Response:
++    return await client.post(RESET, json={"token": token, "new_password": password})
++
++
++async def _set(state, user, **columns: Any) -> None:
++    current = await state.user_repository.get_by_id(user.user_id)
++    await state.user_repository.overwrite(current.model_copy(update=columns))
++
++
++# --- The brief's cases ---
++
++
++async def test_mvp_099_forgot_answers_the_same_for_known_and_unknown_addresses():
++    app, state = build_identity_app()
++    await seed_user(state)
++    sent = _mailbox(state)
++    async with client_for(app) as c:
++        known = await c.post(FORGOT, json={"email": "alice@example.com"})
++        unknown = await c.post(FORGOT, json={"email": "ghost@example.com"})
++    assert (known.status_code, unknown.status_code) == (202, 202) and known.json() == unknown.json()
++    assert known.json() == {"status": "accepted"}
++    assert [(e, m) for e, _t, m in sent] == [("alice@example.com", 30)]
++
++
++async def test_mvp_099_reset_sets_the_password_and_revokes_every_session():
++    app, state = build_identity_app()
++    await seed_user(state)
++    sent = _mailbox(state)
++    async with client_for(app) as c:
++        old = await login(c)
++        await c.post(FORGOT, json={"email": "alice@example.com"})
++        r = await c.post(RESET, json={"token": sent[0][1], "new_password": NEW})
++        assert r.status_code == 200 and r.json() == {"status": "password_reset"}
++        assert (await c.post("/api/v1/auth/refresh", json={"refresh_token": old["refresh_token"]})).status_code == 401
++        assert (await c.post("/api/v1/auth/logout", headers=bearer(old["access_token"]))).status_code == 401
++        assert (await c.post("/api/v1/auth/login", json={"email": "alice@example.com", "password": PASSWORD})).status_code == 401
++        assert (await c.post("/api/v1/auth/login", json={"email": "alice@example.com", "password": NEW})).status_code == 200
++
++
++async def test_mvp_099_token_is_single_use_and_older_tokens_die_on_a_new_request():
++    app, state = build_identity_app()
++    await seed_user(state)
++    sent = _mailbox(state)
++    async with client_for(app) as c:
++        await c.post(FORGOT, json={"email": "alice@example.com"})
++        await c.post(FORGOT, json={"email": "alice@example.com"})
++        stale = await c.post(RESET, json={"token": sent[0][1], "new_password": NEW})
++        fresh = await c.post(RESET, json={"token": sent[1][1], "new_password": NEW})
++        reused = await c.post(RESET, json={"token": sent[1][1], "new_password": NEW})
++    assert (stale.status_code, fresh.status_code, reused.status_code) == (400, 200, 400)
++    assert reused.json()["error"]["code"] == "INVALID_RESET_TOKEN"
++
++
++async def test_mvp_099_token_expires_after_30_minutes_and_is_stored_hashed():
++    clock = SimpleNamespace(now=datetime.now(timezone.utc))
++    store = InMemoryPasswordResetTokenStore(clock=lambda: clock.now)
++    app, state = build_identity_app(reset_store=store)
++    await seed_user(state)
++    sent = _mailbox(state)
++    async with client_for(app) as c:
++        await c.post(FORGOT, json={"email": "alice@example.com"})
++        assert sent[0][1] not in repr(store.__dict__)
++        clock.now += timedelta(minutes=31)
++        r = await c.post(RESET, json={"token": sent[0][1], "new_password": NEW})
++    assert r.status_code == 400
++
++
++async def test_mvp_099_reset_on_a_pending_account_proves_the_inbox_and_evicts_a_squatter_password():
++    app, state = build_identity_app()
++    squatter = await seed_user(state, email="victim@example.com", password="Attacker-Pass-1",
++                               status=AccountStatus.PENDING_VERIFICATION, verified=False)
++    sent = _mailbox(state)
++    async with client_for(app) as c:
++        await c.post(FORGOT, json={"email": "victim@example.com"})
++        await c.post(RESET, json={"token": sent[0][1], "new_password": NEW})
++        attacker = await c.post("/api/v1/auth/login", json={"email": "victim@example.com", "password": "Attacker-Pass-1"})
++    user = await state.user_repository.get_by_id(squatter.user_id)
++    assert (user.status, user.email_verified, attacker.status_code) == (AccountStatus.ACTIVE, True, 401)
++
++
++async def test_mvp_099_reset_email_goes_to_notification_with_a_service_token(monkeypatch):
++    requests: list[httpx.Request] = []
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        requests.append(request)
++        return httpx.Response(500 if len(requests) > 1 else 202)
++
++    async def fake_headers(target_service, *, on_behalf_of=None):
++        return {"Authorization": f"Bearer svc-{target_service}"}
++
++    monkeypatch.setattr(password_reset, "service_auth_headers", fake_headers)
++    settings = ServiceIntegrationSettings(notification_service_url="http://notification.test",
++                                          frontend_url="https://app.example")
++    mailer = PasswordResetMailer(settings=settings,
++                                 http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
++    user = SimpleNamespace(email="alice@example.com", display_name="Alice")
++    assert await mailer.send(user, "raw-token-1", expiry_minutes=30) is True
++    assert await mailer.send(user, "raw-token-2", expiry_minutes=30) is False
++    first = requests[0]
++    body = json.loads(first.content)
++    assert str(first.url) == "http://notification.test/api/v1/notifications/email"
++    assert first.headers["Authorization"] == "Bearer svc-notification-service"
++    assert body["to_email"] == "alice@example.com" and body["template_type"] == "password_reset"
++    assert body["priority"] == "high"
++    assert body["variables"] == {"display_name": "Alice", "expiry_minutes": 30,
++                                 "reset_link": "https://app.example/reset-password?token=raw-token-1"}
++
++
++# --- Asking for a link ---
++
++
++async def test_mvp_099_the_answer_to_forgot_is_out_before_the_account_is_looked_up(monkeypatch):
++    """A slow answer would tell that the address is known."""
++    app, state = build_identity_app()
++    await seed_user(state)
++    steps: list[str] = []
++    lookup = state.user_repository.get_by_email
++
++    async def get_by_email(email):
++        steps.append("lookup")
++        return await lookup(email)
++
++    async def watched(scope, receive, send):
++        async def noted(message):
++            await send(message)
++            if message["type"] == "http.response.body" and not message.get("more_body"):
++                steps.append("answered")
++
++        await app(scope, receive, noted)
++
++    monkeypatch.setattr(state.user_repository, "get_by_email", get_by_email)
++    async with client_for(watched) as c:
++        await c.post(FORGOT, json={"email": ALICE})
++    assert steps[-2:] == ["answered", "lookup"] and steps.count("lookup") == 1 and len(_mailbox(state)) == 1
++
++
++async def test_mvp_099_a_fourth_link_within_an_hour_is_not_sent_and_the_answer_does_not_tell():
++    app, state = build_identity_app()
++    await seed_user(state)
++    await seed_user(state, email="bob@example.com")
++    async with client_for(app) as c:
++        answers = [await c.post(FORGOT, json={"email": spelling})
++                   for spelling in (ALICE, "ALICE@example.com", "Alice@Example.com", ALICE)]
++        assert {(r.status_code, r.text) for r in answers} == {(202, '{"status":"accepted"}')}
++        assert len(_mailbox(state)) == 3
++        assert (await _reset(c, _mailbox(state)[-1][1])).status_code == 200  # the last link sent still works
++        await _link(c, state, "bob@example.com")
++    assert api_auth._resend_email_allowed(ALICE)  # the budget of the verification mails is another one
++
++
++async def test_mvp_099_a_provisioned_address_that_registration_would_refuse_gets_its_link():
++    app, state = build_identity_app()
++    await seed_user(state, email="doc@clinic.invalid", role=UserRole.CLINICIAN)
++    async with client_for(app) as c:
++        assert (await c.post(FORGOT, json={"email": "Doc@Clinic.invalid"})).status_code == 202
++    assert [email for email, _token, _minutes in _mailbox(state)] == ["doc@clinic.invalid"]
++
++
++@pytest.mark.parametrize("broken", ["lookup", "issue", "mail"])
++async def test_mvp_099_a_failure_behind_forgot_changes_no_answer_and_logs_no_secret(monkeypatch, broken):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    target = {"lookup": (state.user_repository, "get_by_email"), "issue": (state.password_reset_store, "issue"),
++              "mail": (state.reset_mailer, "send")}[broken]
++    monkeypatch.setattr(*target, _down)
++    async with client_for(app) as c:
++        with capture_logs() as logs:
++            r = await c.post(FORGOT, json={"email": ALICE})
++    assert (r.status_code, r.json()) == (202, {"status": "accepted"})
++    [line] = [entry for entry in logs if entry["log_level"] in ("warning", "error")]
++    assert (line["event"], line["error_type"]) == ("password_reset_request_failed", "ConnectionError")
++    assert "synthetic-secret" not in repr(logs) and ALICE not in repr(logs)
++    assert line.get("user_id") == (None if broken == "lookup" else str(user.user_id))
++
++
++async def test_mvp_099_neither_route_logs_the_token_or_the_address():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        with capture_logs() as logs:
++            token = await _link(c, state)
++            assert (await _reset(c, token)).status_code == 200
++            assert (await _reset(c, token)).status_code == 400
++            await c.post(FORGOT, json={"email": "ghost@example.com"})
++    said = repr(logs)
++    assert "password_reset_completed" in said
++    for secret in (token, password_reset.hash_reset_token(token), ALICE, "ghost@example.com", NEW):
++        assert secret not in said
++
++
++@pytest.mark.parametrize("body", [{}, {"email": ""}, {"email": "a" * 256}, {"email": "\ud800@example.com"}])
++async def test_mvp_099_forgot_refuses_what_is_no_address_field(body):
++    app, _state = build_identity_app()
++    async with client_for(app) as c:
++        r = await c.post(FORGOT, content=json.dumps(body), headers={"Content-Type": "application/json"})
++    assert _error(r) == (422, "VALIDATION_ERROR")
++
++
++# --- The mail ---
++
++
++async def test_mvp_099_a_mail_that_is_not_accepted_logs_a_code_and_nothing_else(monkeypatch):
++    async def fake_headers(target_service, *, on_behalf_of=None):
++        return {}
++
++    def unreachable(request: httpx.Request) -> httpx.Response:
++        raise httpx.ConnectError(f"no route to {request.url} with {request.content!r}")
++
++    async def no_token(target_service, *, on_behalf_of=None):
++        raise RuntimeError("raw-token alice@example.com")
++
++    settings = ServiceIntegrationSettings(notification_service_url="http://notification.test", frontend_url="https://app.example")
++    user, lines = SimpleNamespace(email=ALICE, display_name="Alice"), []
++    for handler, headers in ((lambda _: httpx.Response(502), fake_headers), (lambda _: httpx.Response(302), fake_headers),
++                             (unreachable, fake_headers), (unreachable, no_token)):
++        monkeypatch.setattr(password_reset, "service_auth_headers", headers)
++        mailer = PasswordResetMailer(
++            settings=settings, http_client_factory=lambda h=handler: httpx.AsyncClient(transport=httpx.MockTransport(h)))
++        with capture_logs() as logs:
++            assert await mailer.send(user, "raw-token", expiry_minutes=30) is False
++        lines += logs
++    assert lines == [{"event": "password_reset_email_failed", "log_level": "warning", **why} for why in (
++        {"status": 502}, {"status": 302}, {"error_type": "ConnectError"}, {"error_type": "RuntimeError"})]
++
++
++async def test_mvp_099_the_link_is_one_url_whatever_the_settings_and_the_token_hold(monkeypatch):
++    bodies = []
++
++    async def fake_headers(target_service, *, on_behalf_of=None):
++        return {}
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        bodies.append(json.loads(request.content))
++        return httpx.Response(202)
++
++    monkeypatch.setattr(password_reset, "service_auth_headers", fake_headers)
++    mailer = PasswordResetMailer(
++        settings=ServiceIntegrationSettings(notification_service_url="http://n.test", frontend_url="https://app.example/"),
++        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
++    assert await mailer.send(SimpleNamespace(email=ALICE, display_name="A"), "a+b&c", expiry_minutes=30)
++    link = bodies[0]["variables"]["reset_link"]
++    assert link.startswith("https://app.example/reset-password?") and parse_qs(urlsplit(link).query) == {"token": ["a+b&c"]}
++
++
++# --- Setting the password ---
++
++
++async def test_mvp_099_unknown_used_expired_and_ended_give_the_same_answer():
++    clock = SimpleNamespace(now=datetime.now(timezone.utc))
++    app, state = build_identity_app(reset_store=InMemoryPasswordResetTokenStore(clock=lambda: clock.now))
++    await seed_user(state)
++    ended = await seed_user(state, email="bob@example.com")
++    await seed_user(state, email="cleo@example.com")
++    async with client_for(app) as c:
++        used, gone = await _link(c, state), await _link(c, state, "bob@example.com")
++        expired = await _link(c, state, "cleo@example.com")
++        assert (await _reset(c, used)).status_code == 200
++        await state.user_repository.anonymize(ended.user_id)
++        answers = [await _reset(c, gone)]
++        clock.now += timedelta(minutes=31)
++        answers += [await _reset(c, token) for token in ("never-issued", used, expired)]
++    assert {_error(r) for r in answers} == {(400, "INVALID_RESET_TOKEN")}
++    assert len({re.sub(r'"request_id":"[^"]*"', "", r.text) for r in answers}) == 1
++
++
++@pytest.mark.parametrize("weak", ["Short-1", "no-capital-1", "NO-SMALL-1", "No-Digit-Here", "Aa1" + "x" * 126])
++async def test_mvp_099_a_weak_password_is_refused_and_does_not_use_the_link_up(weak):
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        token = await _link(c, state)
++        assert _error(await _reset(c, token, weak)) == (422, "VALIDATION_ERROR")
++        assert (await _reset(c, token)).status_code == 200
++
++
++def test_mvp_099_one_rule_decides_every_password_that_a_user_chooses():
++    assert api_auth.validate_password_strength(NEW) == NEW
++    for weak in ("Aa1-567", "no-capital-1", "NO-SMALL-1", "No-Digit-Here"):
++        with pytest.raises(ValueError, match="Password must"):
++            api_auth.validate_password_strength(weak)
++
++
++@pytest.mark.parametrize("broken", ["hash", "account", "store"])
++async def test_mvp_099_a_reset_that_cannot_be_stored_leaves_the_link_good(monkeypatch, broken):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        token = await _link(c, state)
++        with monkeypatch.context() as patch, capture_logs() as logs:
++            patch.setattr(*{"hash": (state.password_service, "hash_password_async"),
++                            "account": (state.user_repository, "reset_password"),
++                            "store": (state.password_reset_store, "complete_reset")}[broken], _down)
++            r = await _reset(c, token)
++        assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE") and "changed" not in r.json()["error"]["message"]
++        assert "synthetic-secret" not in r.text + repr(logs) and token not in repr(logs)
++        assert (await state.user_repository.get_by_id(user.user_id)).password_hash == user.password_hash
++        assert (await _reset(c, token)).status_code == 200
++
++
++async def test_mvp_099_of_parallel_uses_of_one_link_one_sets_the_password():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        token = await _link(c, state)
++        answers = await asyncio.gather(*(_reset(c, token, f"{NEW}{i}") for i in range(5)))
++        assert sorted(r.status_code for r in answers) == [200, 400, 400, 400, 400]
++        [winner] = [i for i, r in enumerate(answers) if r.status_code == 200]
++        await login(c, password=f"{NEW}{winner}")
++
++
++async def test_mvp_099_a_reset_opens_a_locked_account():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        for _ in range(5):
++            await c.post(LOGIN, json={"email": ALICE, "password": "Wrong-Horse-1"})
++        assert (await c.post(LOGIN, json={"email": ALICE, "password": PASSWORD})).status_code == 401
++        assert (await _reset(c, await _link(c, state))).status_code == 200
++        await login(c, password=NEW)
++
++
++@pytest.mark.parametrize("status", [AccountStatus.SUSPENDED, AccountStatus.INACTIVE])
++async def test_mvp_099_a_stopped_account_stays_stopped(status):
++    app, state = build_identity_app()
++    user = await seed_user(state, status=status)
++    async with client_for(app) as c:
++        assert (await _reset(c, await _link(c, state))).status_code == 200
++        assert _error(await c.post(LOGIN, json={"email": ALICE, "password": NEW})) == (401, "INVALID_CREDENTIALS")
++    assert (await state.user_repository.get_by_id(user.user_id)).status is status
++
++
++async def test_mvp_099_a_reset_gives_no_session_and_does_not_skip_the_second_factor():
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    await seed_totp(state, user)
++    async with client_for(app) as c:
++        r = await _reset(c, await _link(c, state))
++        assert (r.status_code, r.json(), dict(r.cookies)) == (200, {"status": "password_reset"}, {})
++        assert await state.session_manager.get_user_sessions(user.user_id) == []
++        answer = (await c.post(LOGIN, json={"email": ALICE, "password": NEW})).json()
++    assert answer["mfa_required"] is True and "access_token" not in answer
++    assert await state.mfa_service.has_confirmed_factor(user.user_id)
++
++
++async def test_mvp_099_a_reset_ends_an_unused_setup_link_and_every_other_reset_link():
++    """Whoever still holds the link of an operator must not set a password over the new one."""
++    app, state = build_identity_app()
++    app.include_router(users_router, prefix="/api/v1")
++    user = await seed_user(state, email="doc@example.com", role=UserRole.CLINICIAN)
++    other = await seed_user(state, email="doc2@example.com", role=UserRole.CLINICIAN)
++    setup = await state.account_token_repository.issue(user.user_id, "account_setup", timedelta(hours=72))
++    kept = await state.account_token_repository.issue(other.user_id, "account_setup", timedelta(hours=72))
++    async with client_for(app) as c:
++        token = await _link(c, state, "doc@example.com")
++        assert (await _reset(c, token)).status_code == 200
++        assert (await c.post(SETUP, json={"token": setup, "new_password": "Other-Horse-5"})).status_code == 400
++        assert (await c.post(SETUP, json={"token": kept, "new_password": "Other-Horse-5"})).status_code == 204
++        assert (await c.post(LOGIN, json={"email": "doc@example.com", "password": NEW})).status_code == 200
++
++
++async def test_mvp_099_devices_that_could_not_be_logged_out_are_reported_and_a_second_reset_ends_them(monkeypatch):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        old = await login(c)
++        with monkeypatch.context() as patch:
++            patch.setattr(state.session_manager, "revoke_all_user_sessions", _down)
++            r = await _reset(c, await _link(c, state))
++        assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++        assert r.json()["error"]["message"].startswith(
++            "Your password was changed, but your devices could not be logged out")
++        assert (await state.user_repository.get_by_id(user.user_id)).password_hash != user.password_hash
++        assert (await _reset(c, await _link(c, state))).status_code == 200
++        assert (await c.post("/api/v1/auth/refresh", json={"refresh_token": old["refresh_token"]})).status_code == 401
++
++
++@pytest.mark.parametrize("route, body", [(FORGOT, {"email": ALICE}), (RESET, {"token": "x", "new_password": NEW})])
++async def test_mvp_099_without_a_store_both_routes_are_an_outage(route, body):
++    app, _state = build_identity_app(password_reset=None)
++    async with client_for(app) as c:
++        assert _error(await c.post(route, json=body)) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++
++
++async def test_mvp_099_the_owner_of_an_address_that_a_stranger_registered_can_link_google_after_a_reset():
++    app, state = build_identity_app()
++    user = await seed_user(state, password="Attacker-Pass-1", status=AccountStatus.PENDING_VERIFICATION, verified=False)
++    enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-1", email=ALICE, email_verified=True))
++    async with client_for(app) as c:
++        assert (await _reset(c, await _link(c, state))).status_code == 200
++        code = parse_qs(urlsplit((await google_round_trip(c)).headers["location"]).query)["link_code"][0]
++        r = await c.post("/api/v1/auth/oauth/google/link", json={"link_code": code, "password": NEW})
++    assert r.status_code == 200 and "access_token" in r.json()
++    assert await state.oauth_account_repository.get_user_id("google", "g-1") == user.user_id
++
++
++# --- The audit trail (hand-offs 1202, 1205) ---
++
++
++async def test_mvp_099_a_reset_and_a_refused_link_are_audited(monkeypatch):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        token = await _link(c, state)
++        spy = install_audit_spy(monkeypatch)
++        assert (await _reset(c, token)).status_code == 200
++        assert (await _reset(c, token)).status_code == 400
++        token = await _link(c, state)
++        with monkeypatch.context() as patch:
++            patch.setattr(state.session_manager, "revoke_all_user_sessions", _down)
++            assert (await _reset(c, token)).status_code == 503
++    done, refused, half = spy.calls
++    for row in (done, half):
++        assert (row["event_type"], row["outcome"], row["subject_user_id"]) == (
++            E.AUTH_PASSWORD_RESET, O.SUCCESS, str(user.user_id))
++    assert (refused["event_type"], refused["outcome"], refused["actor_id"], refused["details"]) == (
++        E.AUTH_LOGIN_FAILED, O.DENIED, "anonymous", {"reason_code": "password_reset_refused"})
++    assert {row["action"] for row in spy.calls} == {f"POST {RESET}"}
++
++
++async def test_mvp_099_a_used_setup_link_is_audited_with_its_account(monkeypatch):
++    app, state = build_identity_app()
++    app.include_router(users_router, prefix="/api/v1")
++    user = await seed_user(state, role=UserRole.CLINICIAN)
++    token = await state.account_token_repository.issue(user.user_id, "account_setup", timedelta(hours=72))
++    spy = install_audit_spy(monkeypatch)
++    async with client_for(app) as c:
++        answers = [await c.post(SETUP, json={"token": token, "new_password": NEW}) for _ in range(2)]
++        with monkeypatch.context() as patch:
++            patch.setattr(state.account_token_repository, "complete_account_setup", _down)
++            answers.append(await c.post(SETUP, json={"token": token, "new_password": NEW}))
++    assert [r.status_code for r in answers] == [204, 400, 500]
++    done, refused = spy.calls  # a failure of the store proves nothing about the link
++    assert (done["event_type"], done["outcome"], done["subject_user_id"], done["details"]) == (
++        E.AUTH_PASSWORD_CHANGED, O.SUCCESS, str(user.user_id), {"reason_code": "account_setup"})
++    assert (refused["event_type"], refused["outcome"], refused["actor_id"], refused["details"]) == (
++        E.AUTH_LOGIN_FAILED, O.DENIED, "anonymous", {"reason_code": "account_setup_refused"})
++    assert done["action"] == refused["action"] == f"POST {SETUP}"
++
++
++# --- The store ---
++
++
++async def test_mvp_099_an_ended_or_unknown_account_gets_no_token():
++    state = build_identity_state()
++    service: PasswordResetService = state.password_reset
++    await service.request_reset("ghost@example.com")
++    assert _mailbox(state) == [] and await state.password_reset_store.delete_for_user(uuid4()) == 0
++
++
++async def test_mvp_099_redeem_is_single_use_and_delete_counts_the_rows_of_this_user_only():
++    store, now = InMemoryPasswordResetTokenStore(), datetime.now(timezone.utc)
++    user, other = uuid4(), uuid4()
++    await store.issue(user, "a" * 64, now - timedelta(seconds=1))
++    assert await store.redeem("a" * 64) is None
++    await store.issue(user, "b" * 64, now + timedelta(minutes=30))
++    await store.issue(other, "c" * 64, now + timedelta(minutes=30))
++    results = await asyncio.gather(*(store.redeem("b" * 64) for _ in range(5)))
++    assert results.count(user) == 1 and results.count(None) == 4
++    assert await store.delete_for_user(user) == 2 and await store.redeem("c" * 64) == other
++
++
++async def test_mvp_099_a_reset_writes_only_its_own_columns():
++    state = build_identity_state()
++    before = await seed_user(state, status=AccountStatus.PENDING_VERIFICATION, verified=False, login_attempts=5,
++                             locked_until=datetime.now(timezone.utc) + timedelta(minutes=30),
++                             email_verification_token="legacy", phone_number="+15555550100", is_on_call=True)
++    assert await state.user_repository.reset_password(before.user_id, "new-hash") is True
++    after = await state.user_repository.get_by_id(before.user_id)
++    changed = {name for name, value in after.model_dump().items() if value != getattr(before, name)}
++    assert changed == {"password_hash", "login_attempts", "locked_until", "email_verified", "email_verification_token",
++                       "status", "updated_at"}
++    assert (after.password_hash, after.login_attempts, after.locked_until) == ("new-hash", 0, None)
++    assert await state.user_repository.reset_password(uuid4(), "new-hash") is False
++
++
++# --- The end of the account (hand-offs 1026, 1341, 1370) ---
++
++
++@pytest.mark.parametrize("fanout", [True, False], ids=["request", "local"])
++async def test_mvp_099_the_deletion_of_an_account_erases_and_counts_its_reset_links(monkeypatch, fanout):
++    async def publish(event, *, conn=None) -> None:
++        return None
++
++    state = build_identity_state()
++    user, other = await seed_user(state), await seed_user(state, email="bob@example.com")
++    for email in (ALICE, "bob@example.com"):
++        await state.password_reset.request_reset(email)
++    requests = InMemoryErasureRequestRepository()
++    service = UserService(
++        user_repository=state.user_repository, preferences_repository=state.preferences_repository,
++        consent_repository=state.consent_repository, account_token_repository=state.account_token_repository,
++        oauth_account_repository=state.oauth_account_repository, mfa_repository=state.mfa_repository,
++        password_reset_store=state.password_reset_store, erase_events=lambda user_id: asyncio.sleep(0, 0),
++        erasure_request_repository=requests if fanout else None,
++        event_plane=SimpleNamespace(publish=publish) if fanout else None)
++    spy = install_audit_spy(monkeypatch)
++    result = await service.delete_user(user.user_id)
++    assert result.success and await state.password_reset_store.delete_for_user(user.user_id) == 0
++    [row] = spy.calls
++    assert "identity_reset_tokens" in row["details"]["stores"].split(",") and len(row["details"]["stores"]) == 116
++    if fanout:
++        assert requests.local_stores[result.erasure_request_id]["identity_reset_tokens"] == 1
++    assert await state.password_reset_store.delete_for_user(other.user_id) == 1
++
++
++# --- Wiring ---
++
++
++def _wired_app() -> FastAPI:
++    app = FastAPI()
++    app.state.service = ServiceState()
++    app.state.service.settings = UserServiceSettings()
++    return app
++
++
++def test_mvp_099_a_state_that_nobody_wired_has_no_reset():
++    assert (ServiceState().password_reset, ServiceState().password_reset_store) == (None, None)
++
++
++async def test_mvp_099_the_tokens_are_in_postgres_wherever_there_is_a_pool():
++    app = _wired_app()
++    await identity_wiring.start_identity(fake_runtime(pg_pool=object(), environment="development"), app)
++    assert isinstance(app.state.service.password_reset_store, PostgresPasswordResetTokenStore)
++
++
++async def test_mvp_099_strict_without_a_pool_does_not_start():
++    app = _wired_app()
++    with pytest.raises(StartupDependencyError, match="reset"):
++        await identity_wiring.start_identity(fake_runtime(redis=object(), environment="staging"), app)
++
++
++async def test_mvp_099_development_without_a_pool_says_that_links_are_lost():
++    app = _wired_app()
++    with capture_logs() as logs:
++        await identity_wiring.start_identity(fake_runtime(environment="development"), app)
++    assert isinstance(app.state.service.password_reset_store, InMemoryPasswordResetTokenStore)
++    assert "password_reset_store_in_memory" in [entry["event"] for entry in logs]
++
++
++async def test_mvp_099_main_composes_the_reset_from_the_stores_of_the_service(monkeypatch):
++    monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example")
++    app = FastAPI()
++    state = await main.build_user_service_state(fake_runtime(redis=None), app)
++    reset = state.password_reset
++    assert isinstance(reset, PasswordResetService)
++    assert (reset._store, reset._users, reset._passwords, reset._revoker) == (
++        state.password_reset_store, state.user_repository, state.password_service, state.session_revoker)
++    assert reset._mailer._settings is state.user_service._integration_settings
++    assert state.user_service._password_resets is state.password_reset_store
++
++
++async def test_mvp_099_a_database_error_is_an_outage_and_not_a_bad_link(monkeypatch):
++    app, state = build_identity_app()
++    await seed_user(state)
++
++    async def refused(*args, **kwargs):
++        raise RepositoryError("The password could not be reset")
++
++    monkeypatch.setattr(state.password_reset_store, "complete_reset", refused)
++    async with client_for(app) as c:
++        assert _error(await _reset(c, "x")) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
+diff --git a/services/user-service/tests/test_mvp_210_argon2_off_loop.py b/services/user-service/tests/test_mvp_210_argon2_off_loop.py
+index b39ffab..dbdc20a 100644
+--- a/services/user-service/tests/test_mvp_210_argon2_off_loop.py
++++ b/services/user-service/tests/test_mvp_210_argon2_off_loop.py
+@@ -7,6 +7,7 @@ import threading
+ import time
+ from concurrent.futures import ThreadPoolExecutor
+ from datetime import timedelta
++from uuid import uuid4
+ 
+ import pytest
+ from identity_testkit import (
+@@ -77,7 +78,8 @@ async def test_mvp_210_password_routes_do_not_block_the_event_loop(route, body,
+     passwords = _SlowPasswords(FAST_PASSWORDS)
+     app, state = build_identity_app(password_service=passwords)
+     user = await seed_user(state)
+-    token = state.jwt_service.generate_token_pair(user_id=user.user_id, email=user.email, role=user.role.value)
++    token = state.jwt_service.generate_token_pair(
++        user_id=user.user_id, email=user.email, role=user.role.value, session_id=uuid4())
+     passwords.calls.clear()
+     async with client_for(app) as c:
+         response, ticks = await ticks_during(c.post(route, json=body, headers=bearer(token.access_token)))
+@@ -211,7 +213,8 @@ class _HeldVerify(PasswordService):
+ 
+ 
+ async def _change_password(client, state, user) -> None:
+-    token = state.jwt_service.generate_token_pair(user_id=user.user_id, email=user.email, role=user.role.value)
++    token = state.jwt_service.generate_token_pair(
++        user_id=user.user_id, email=user.email, role=user.role.value, session_id=uuid4())
+     response = await client.post("/api/v1/users/me/password", headers=bearer(token.access_token),
+                                  json={"current_password": PASSWORD, "new_password": NEW_PASSWORD})
+     assert response.status_code == 204, response.text
+diff --git a/services/user-service/tests/test_mvp_217_auth_contract_doc.py b/services/user-service/tests/test_mvp_217_auth_contract_doc.py
+index 0c96f8f..dcb95c7 100644
+--- a/services/user-service/tests/test_mvp_217_auth_contract_doc.py
++++ b/services/user-service/tests/test_mvp_217_auth_contract_doc.py
+@@ -45,7 +45,7 @@ def test_every_auth_route_has_a_section_that_names_its_success_status():
+         assert f"`{status.get(route.path) or route.status_code or 200}`" in _section(method, route.path), route.path
+ 
+ 
+-@pytest.mark.parametrize("module", ["api_auth.py", "api_deps.py", "mfa.py"])
++@pytest.mark.parametrize("module", ["api_auth.py", "api_deps.py", "mfa.py", "password_reset.py"])
+ def test_every_error_code_of_the_identity_routes_is_documented(module):
+     codes = set(re.findall(r'"code": "([A-Z_]+)"', (SRC / module).read_text(encoding="utf-8")))
+     assert codes
+@@ -64,8 +64,13 @@ def test_every_error_code_of_the_identity_routes_is_documented(module):
+     ("/api/v1/auth/mfa/enroll/confirm", ["MFA_INVALID", "MFA_ALREADY_ENROLLED", "MFA_LOCKED", "shown this once",
+                                            "other_sessions_ended"]),
+     ("/api/v1/auth/reauth", ["MFA_CODE_REQUIRED", "MFA_INVALID", "MFA_NOT_ENROLLED"]),
++    ("/api/v1/auth/password/forgot", ["3 an hour", "30 minutes", "/reset-password?token="]),
++    ("/api/v1/auth/password/reset", ["INVALID_RESET_TOKEN", "VALIDATION_ERROR", "IDENTITY_BACKEND_UNAVAILABLE",
++                                      "every device", "second factor"]),
+     ("/api/v1/auth/verify-email", ["INVALID_VERIFICATION_TOKEN", "VERIFICATION_UNAVAILABLE"]),
+     ("/api/v1/users/me/password", ["every device", "IDENTITY_BACKEND_UNAVAILABLE"]),
++    ("/api/v1/users/me/password", ["INVALID_PASSWORD", "SESSION_REVOKED", "CHANGE_FAILED", "INVALID_TOKEN", "15 minutes",
++                                   "reset link"]),
+ ])
+ def test_the_codes_a_client_must_handle_are_in_the_section_of_their_route(path, codes):
+     section = _section("POST", path)
+diff --git a/services/user-service/tests/test_mvp_226_password_change_guard.py b/services/user-service/tests/test_mvp_226_password_change_guard.py
+new file mode 100644
+index 0000000..0af5671
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_226_password_change_guard.py
+@@ -0,0 +1,336 @@
++"""MVP-226: a stolen access token cannot brute-force the current password through POST /users/me/password."""
++from __future__ import annotations
++
++import json
++from typing import Any
++from uuid import UUID
++
++import httpx
++import pytest
++from identity_testkit import (
++    FAST_PASSWORDS,
++    PASSWORD,
++    bearer,
++    build_identity_app,
++    claims,
++    client_for,
++    install_audit_spy,
++    login,
++    seed_totp,
++    seed_user,
++)
++from structlog.testing import capture_logs
++
++from solace_security.audit import AuditEventType as E
++from solace_security.audit import AuditOutcome as O
++from src import api_auth
++from src.domain.value_objects import AccountStatus
++from src.infrastructure.password_service import PasswordService
++from src.main import ServiceState
++
++CHANGE = "/api/v1/users/me/password"
++REFRESH = "/api/v1/auth/refresh"
++WRONG = "Wrong-Horse-1"
++NEW = "Another-Horse-7"
++RIGHT = {"current_password": PASSWORD, "new_password": NEW}
++BAD = {"current_password": WRONG, "new_password": NEW}
++
++
++@pytest.fixture(autouse=True)
++def _fresh_budgets():
++    api_auth._reset_resend_throttle()
++    yield
++    api_auth._reset_resend_throttle()
++
++
++class _CountingPasswords(PasswordService):
++    def __init__(self, config):
++        super().__init__(config)
++        self.new_hashes = 0
++
++    async def hash_password_async(self, password):
++        self.new_hashes += 1
++        return await super().hash_password_async(password)
++
++
++def _error(response: httpx.Response) -> tuple[int, str]:
++    return response.status_code, response.json()["error"]["code"]
++
++
++async def _down(*args: Any, **kwargs: Any) -> Any:
++    raise ConnectionError("synthetic-secret")
++
++
++# --- The brief's cases ---
++
++
++async def test_mvp_226_wrong_current_password_never_hashes_the_new_one():
++    passwords = _CountingPasswords(FAST_PASSWORDS)
++    app, state = build_identity_app(password_service=passwords)
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        passwords.new_hashes = 0
++        r = await c.post(CHANGE, headers=bearer(tokens["access_token"]),
++                         json={"current_password": "Wrong-Horse-1", "new_password": "Another-Horse-7"})
++    assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_PASSWORD"
++    assert passwords.new_hashes == 0
++
++
++async def test_mvp_226_fifth_wrong_guess_ends_the_session_but_not_the_account():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        answers = [await c.post(CHANGE, headers=bearer(tokens["access_token"]),
++                                json={"current_password": f"Wrong-Horse-{i}", "new_password": "Another-Horse-7"})
++                   for i in range(5)]
++        refresh = await c.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
++        relogin = await c.post("/api/v1/auth/login", json={"email": "alice@example.com", "password": PASSWORD})
++    assert [_error(r) for r in answers] == [(400, "INVALID_PASSWORD")] * 4 + [(401, "SESSION_REVOKED")]
++    assert refresh.status_code == 401 and relogin.status_code == 200
++
++
++async def test_mvp_226_reauth_and_password_change_failures_share_one_budget():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        auth = bearer((await login(c))["access_token"])
++        for _ in range(3):
++            await c.post("/api/v1/auth/reauth", headers=auth, json={"password": "Wrong-Horse-1"})
++        await c.post(CHANGE, headers=auth, json={"current_password": "Wrong-Horse-1", "new_password": "Another-Horse-7"})
++        fifth = await c.post(CHANGE, headers=auth, json={"current_password": "Wrong-Horse-1",
++                                                         "new_password": "Another-Horse-7"})
++    assert fifth.json()["error"]["code"] == "SESSION_REVOKED"
++
++
++async def test_mvp_226_success_persists_through_the_user_repository_and_revokes_sessions():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        a, b = await login(c), await login(c)
++        r = await c.post(CHANGE, headers=bearer(a["access_token"]),
++                         json={"current_password": PASSWORD, "new_password": "Another-Horse-7"})
++        assert r.status_code == 204
++        assert (await c.post("/api/v1/auth/refresh", json={"refresh_token": b["refresh_token"]})).status_code == 401
++        assert (await c.post("/api/v1/auth/login", json={"email": "alice@example.com",
++                                                         "password": "Another-Horse-7"})).status_code == 200
++
++
++# --- The second path: a repeated change (readiness section) ---
++
++
++async def test_mvp_226_a_guess_in_the_new_password_is_counted_like_any_other():
++    """With a wrong ``current_password`` the route says whether ``new_password`` is the password. That is a guess as well."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        answers = [await c.post(CHANGE, headers=bearer(tokens["access_token"]),
++                                json={"current_password": WRONG, "new_password": f"Guessed-Horse-{i}"}) for i in range(5)]
++        late = await c.post(CHANGE, headers=bearer(tokens["access_token"]),
++                            json={"current_password": WRONG, "new_password": PASSWORD})
++    assert [_error(r) for r in answers] == [(400, "INVALID_PASSWORD")] * 4 + [(401, "SESSION_REVOKED")]
++    assert late.status_code == 401
++    assert (await state.user_repository.get_by_id(user.user_id)).password_hash == user.password_hash
++
++
++async def test_mvp_226_a_repeated_change_still_ends_the_sessions_and_is_not_counted(monkeypatch):
++    passwords = _CountingPasswords(FAST_PASSWORDS)
++    app, state = build_identity_app(password_service=passwords)
++    await seed_user(state)
++    async with client_for(app) as c:
++        first, other = await login(c), await login(c)
++        auth = bearer(first["access_token"])
++        for _ in range(4):
++            await c.post(CHANGE, headers=auth, json=BAD)
++        with monkeypatch.context() as patch:
++            patch.setattr(state.session_manager, "revoke_all_user_sessions", _down)
++            half = await c.post(CHANGE, headers=auth, json=RIGHT)
++        assert _error(half) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++        assert half.json()["error"]["message"].startswith("Your password was changed, but")
++        hashed = passwords.new_hashes
++        assert (await c.post(CHANGE, headers=auth, json=RIGHT)).status_code == 204
++        assert passwords.new_hashes == hashed
++        for device in (first, other):
++            assert (await c.post(REFRESH, json={"refresh_token": device["refresh_token"]})).status_code == 401
++
++
++# --- The count ---
++
++
++async def test_mvp_226_the_right_password_starts_the_count_again(monkeypatch):
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        auth = bearer((await login(c))["access_token"])
++        monkeypatch.setattr(state.user_repository, "replace_password_hash", _down)  # so that the session goes on
++        for _ in range(2):
++            for _ in range(4):
++                assert _error(await c.post(CHANGE, headers=auth, json=BAD)) == (400, "INVALID_PASSWORD")
++            assert _error(await c.post(CHANGE, headers=auth, json=RIGHT)) == (400, "CHANGE_FAILED")
++
++
++async def test_mvp_226_the_other_sessions_go_on_after_too_many_guesses():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        thief, owner = await login(c), await login(c)
++        for _ in range(5):
++            await c.post(CHANGE, headers=bearer(thief["access_token"]), json=BAD)
++        assert (await c.post(REFRESH, json={"refresh_token": thief["refresh_token"]})).status_code == 401
++        assert (await c.post(REFRESH, json={"refresh_token": owner["refresh_token"]})).status_code == 200
++
++
++async def test_mvp_226_the_guesses_and_the_end_of_the_session_are_audited(monkeypatch):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        spy = install_audit_spy(monkeypatch)
++        for _ in range(5):
++            await c.post(CHANGE, headers=bearer(tokens["access_token"]), json=BAD)
++    assert [(x["event_type"], x["outcome"], x["details"]["reason_code"]) for x in spy.calls] == (
++        [(E.AUTH_LOGIN_FAILED, O.FAILURE, "bad_password")] * 5 + [(E.AUTH_TOKEN_REVOKED, O.SUCCESS, "stepup_failures")])
++    assert {(x["action"], x["subject_user_id"], x["resource_id"]) for x in spy.calls} == {
++        (f"POST {CHANGE}", str(user.user_id), claims(tokens["access_token"])["sid"])}
++
++
++# --- Refusals and outages ---
++
++
++async def test_mvp_226_a_token_without_a_session_is_refused_before_the_password_is_looked_at():
++    """Nobody could count its guesses."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        session_id = UUID(claims((await login(c))["access_token"])["sid"])
++        old = state.jwt_service.generate_token_pair(user_id=user.user_id, email=user.email, role=user.role.value)
++        assert _error(await c.post(CHANGE, headers=bearer(old.access_token), json=RIGHT)) == (401, "INVALID_TOKEN")
++        assert await state.session_manager.validate_session(session_id)
++    assert (await state.user_repository.get_by_id(user.user_id)).password_hash == user.password_hash
++
++
++@pytest.mark.parametrize("broken", ["guard", "counter", "account", "links"])
++async def test_mvp_226_an_outage_changes_nothing_and_does_not_say_that_the_password_was_changed(monkeypatch, broken):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        auth = bearer((await login(c))["access_token"])
++        if broken == "guard":
++            state.step_up_guard = None
++        else:
++            monkeypatch.setattr(*{"counter": (state.failure_counter, "clear"), "account": (state.user_repository, "get_by_id"),
++                                  "links": (state.password_reset_store, "revoke")}[broken], _down)
++        with capture_logs() as logs:
++            r = await c.post(CHANGE, headers=auth, json=RIGHT)
++        monkeypatch.undo()
++    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE") and "was changed" not in r.text
++    assert "synthetic-secret" not in r.text + repr(logs)
++    assert (await state.user_repository.get_by_id(user.user_id)).password_hash == user.password_hash
++
++
++async def test_mvp_226_a_guess_that_cannot_be_counted_is_an_outage_and_is_audited(monkeypatch):
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        auth = bearer((await login(c))["access_token"])
++        spy = install_audit_spy(monkeypatch)
++        monkeypatch.setattr(state.failure_counter, "incr", _down)
++        assert _error(await c.post(CHANGE, headers=auth, json=BAD)) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++    assert [(x["event_type"], x["details"]["reason_code"]) for x in spy.calls] == [(E.AUTH_LOGIN_FAILED, "bad_password")]
++
++
++@pytest.mark.parametrize("happens", ["changed", "suspended", "ended"])
++async def test_mvp_226_an_account_that_changed_meanwhile_keeps_what_it_has(monkeypatch, happens):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    replace = state.user_repository.replace_password_hash
++
++    async def meanwhile(user_id, *, old_hash, new_hash):
++        row = state.user_repository._users[user_id]
++        if happens == "changed":
++            row.password_hash = "another-hash"
++        elif happens == "suspended":
++            row.status = AccountStatus.SUSPENDED
++        else:
++            await state.user_repository.anonymize(user_id)
++        return await replace(user_id, old_hash=old_hash, new_hash=new_hash)
++
++    async with client_for(app) as c:
++        tokens = await login(c)
++        monkeypatch.setattr(state.user_repository, "replace_password_hash", meanwhile)
++        assert _error(await c.post(CHANGE, headers=bearer(tokens["access_token"]), json=RIGHT)) == (400, "CHANGE_FAILED")
++    assert state.user_repository._users[user.user_id].password_hash == {
++        "changed": "another-hash", "suspended": user.password_hash, "ended": "DELETED"}[happens]
++
++
++@pytest.mark.parametrize("current", ["", "x" * 1025, "\ud800"], ids=["empty", "too-long", "surrogate"])
++async def test_mvp_226_a_password_that_nobody_can_have_is_no_guess(current):
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        auth = bearer((await login(c))["access_token"])
++        r = await c.post(CHANGE, headers={**auth, "Content-Type": "application/json"},
++                         content=json.dumps(RIGHT | {"current_password": current}))
++    assert _error(r) == (422, "VALIDATION_ERROR")
++
++
++async def test_mvp_226_a_user_with_a_second_factor_changes_the_password_without_a_code():
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        await seed_totp(state, user)
++        assert (await c.post(CHANGE, headers=bearer(tokens["access_token"]), json=RIGHT)).status_code == 204
++    assert await state.mfa_service.has_confirmed_factor(user.user_id)
++
++
++# --- Reset links (WS-08.18) ---
++
++
++async def test_mvp_226_a_change_ends_the_reset_links_that_are_out():
++    app, state = build_identity_app()
++    await seed_user(state)
++    await seed_user(state, email="bob@example.com")
++    async with client_for(app) as c:
++        for email in ("alice@example.com", "bob@example.com"):
++            await c.post("/api/v1/auth/password/forgot", json={"email": email})
++        old, foreign = (token for _email, token, _minutes in state.reset_mailer.sent)
++        tokens = await login(c)
++        assert (await c.post(CHANGE, headers=bearer(tokens["access_token"]), json=BAD)).status_code == 400
++        assert (await c.post(CHANGE, headers=bearer(tokens["access_token"]), json=RIGHT)).status_code == 204
++        answers = [await c.post("/api/v1/auth/password/reset", json={"token": token, "new_password": "Third-Horse-3"})
++                   for token in (old, foreign)]
++        assert [r.status_code for r in answers] == [400, 200]
++        await login(c, password=NEW)
++
++
++async def test_mvp_226_wrong_guesses_do_not_end_the_owners_reset_link():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        thief = bearer((await login(c))["access_token"])
++        await c.post("/api/v1/auth/password/forgot", json={"email": "alice@example.com"})
++        await c.post(CHANGE, headers=thief, json=BAD)
++        [(_email, token, _minutes)] = state.reset_mailer.sent
++        assert (await c.post("/api/v1/auth/password/reset", json={"token": token, "new_password": NEW})).status_code == 200
++
++
++# --- The count of the service's own statistics ---
++
++
++async def test_mvp_226_every_password_change_is_in_the_statistics():
++    app, identity = build_identity_app()
++    state = ServiceState()
++    for name, value in vars(identity).items():
++        if name != "stats":
++            setattr(state, name, value)
++    app.state.service = state
++    await seed_user(identity)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        assert (await c.post(CHANGE, headers=bearer(tokens["access_token"]), json=RIGHT)).status_code == 204
++        assert state.stats["password_changes"] == 1
++        state.user_service._stats["password_changes"] += 1  # as an account setup counts itself
++    assert state.stats["password_changes"] == 2
+diff --git a/tests/e2e/test_w3_privacy.py b/tests/e2e/test_w3_privacy.py
+index a8208a0..80362ca 100644
+--- a/tests/e2e/test_w3_privacy.py
++++ b/tests/e2e/test_w3_privacy.py
+@@ -66,6 +66,7 @@ pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(1500
+ ERASED_WITHIN_S = 120.0                 # D-24, as this test takes it
+ RETRIED_WITHIN_S = 180.0                # from the start of the service that was down
+ REPEATED_WITHIN_S = 240.0               # user-service starts, and makes its first pass 30 s later
++LINK_WITHIN_S = 15.0
+ DOWN_S = 60.0
+ POLL_S = 3.0
+ PAGE_TIMEOUT_S = 60.0
+@@ -99,6 +100,7 @@ SEEDED_TABLES = {
+     "user": ("user_preferences",),
+     "second factor": ("user_mfa_factors",),
+     "recovery codes": ("mfa_recovery_codes",),
++    "reset link": ("password_reset_tokens",),
+ }
+ SEEDED_KEYS = ("session:", "solace:memory:", "solace:therapy:", "solace:diagnosis:")
+ # user-service keeps two lists of the user's session ids, so that a revocation that failed halfway can be finished (WS-08.4,
+@@ -267,6 +269,15 @@ async def _fill_account(stack: Stack, user: TestUser) -> None:
+               _in_user_service(stack, _SEAL_PHONE, str(user.id), PHONE))
+ 
+ 
++async def _ask_for_a_reset_link(stack: Stack, user: TestUser) -> None:
++    """A password reset that nobody finishes. The service stores the link after its answer; ``stores_seeded`` says if it never did."""
++    asked = await stack.edge("POST", "/api/v1/auth/password/forgot", site="auth", json={"email": user.email})
++    _check(asked.status_code == 202, f"password/forgot: HTTP {asked.status_code}")
++    deadline = time.monotonic() + LINK_WITHIN_S
++    while not _rows_holding(stack, [str(user.id)]).get("password_reset_tokens") and time.monotonic() < deadline:
++        await asyncio.sleep(POLL_S)
++
++
+ def _unexplained(account: dict) -> list[str]:
+     """The columns without a value of which nobody said whether they are personal: their erasure would prove nothing."""
+     known = {*PERSON, *STAYS_IN_USERS, *CHANGES_IN_USERS, *EMPTY_BEFORE}
+@@ -351,6 +362,8 @@ async def test_account_deletion_erases_every_store_within_120s(e2e_stack):
+     user, seed = await _seeded_patient(e2e_stack)
+     with hop("second_factor"):
+         user = await enroll_second_factor(e2e_stack, user)
++    with hop("reset_link"):
++        await _ask_for_a_reset_link(e2e_stack, user)
+     with hop("look_before"):
+         await _fill_account(e2e_stack, user)
+         before = _look(e2e_stack, user, seed)
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_erasure_fanout_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_erasure_fanout_pg.py
+index 8f0c1c3..0cedcd4 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_erasure_fanout_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_erasure_fanout_pg.py
+@@ -376,3 +376,49 @@ async def test_mvp_344_an_erasure_that_fails_leaves_the_factor(mfa_svc, superuse
+     assert await _factor_rows(superuser_conn, uid) == (1, 10)
+     assert await superuser_conn.fetchval("SELECT deleted_at FROM users WHERE id = $1", uid) is None
+     assert (await mfa_svc.delete_user(uid)).success is True and await _factor_rows(superuser_conn, uid) == (0, 0)
++
++
++# --- The password reset links (R-10, WS-08.18) ---
++
++
++@pytest_asyncio.fixture(loop_scope="session", params=["fanout", "local"])
++async def reset_svc(request, us, plane):
++    return await _svc(us, plane if request.param == "fanout" else None,
++                      password_reset_store=us.mod("password_reset").PostgresPasswordResetTokenStore())
++
++
++async def _reset_rows(conn, uid) -> int:
++    return await conn.fetchval("SELECT count(*) FROM password_reset_tokens WHERE user_id = $1", uid)
++
++
++async def _issue_reset_link(svc, uid) -> None:
++    await svc._password_resets.issue(uid, uuid4().hex * 2, datetime.now(UTC) + timedelta(minutes=30))
++
++
++async def test_mvp_099_an_erasure_removes_and_counts_the_reset_links_of_this_user_only(reset_svc, superuser_conn) -> None:
++    uid, other = await _account(reset_svc), await _account(reset_svc)
++    for user_id in (uid, uid, other):
++        await _issue_reset_link(reset_svc, user_id)
++    with capture_logs() as logs:
++        result = await reset_svc.delete_user(uid)
++    assert result.success is True
++    assert (await _reset_rows(superuser_conn, uid), await _reset_rows(superuser_conn, other)) == (0, 1)
++    assert [e["stores"]["identity_reset_tokens"] for e in logs if e["event"] == "gdpr_erasure_audit"] == [2]
++
++
++async def test_mvp_099_a_link_asked_for_during_the_erasure_goes_with_it(us, plane, superuser_conn, monkeypatch) -> None:
++    svc = await _svc(us, plane, password_reset_store=us.mod("password_reset").PostgresPasswordResetTokenStore())
++    uid = await _account(svc)
++    await _issue_reset_link(svc, uid)
++    finalize = svc._erasure_requests.finalize
++
++    async def _late(*args, **kwargs):
++        await _issue_reset_link(svc, uid)
++        assert await _reset_rows(superuser_conn, uid) == 1
++        return await finalize(*args, **kwargs)
++
++    monkeypatch.setattr(svc._erasure_requests, "finalize", _late)
++    result = await svc.delete_user(uid)
++    assert result.success is True and await _reset_rows(superuser_conn, uid) == 0
++    stored = await superuser_conn.fetchval("SELECT local_stores FROM erasure_requests WHERE id = $1", result.erasure_request_id)
++    assert stored["identity_reset_tokens"] == 2
+diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py b/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py
+new file mode 100644
+index 0000000..d16ec79
+--- /dev/null
++++ b/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py
+@@ -0,0 +1,263 @@
++"""tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py
++MVP-099 on the migrated schema as solace_app: single use under concurrency, expiry by database time, hash at rest."""
++from __future__ import annotations
++
++import asyncio
++import hashlib
++from datetime import datetime, timedelta, timezone
++from uuid import uuid4
++
++import asyncpg
++import pytest
++import pytest_asyncio
++from identity_testkit import (
++    PASSWORD,
++    AccountStatus,
++    EntityNotFoundError,
++    PasswordResetService,
++    PostgresAccountTokenRepository,
++    PostgresErasureRequestRepository,
++    PostgresPasswordResetTokenStore,
++    PostgresUserPreferencesRepository,
++    PostgresUserRepository,
++    RecordingResetMailer,
++    RepositoryError,
++    UserRole,
++    build_identity_app,
++    client_for,
++    login,
++    seed_totp,
++    seed_user,
++)
++
++from solace_common.request_context import get_current_user_id
++from solace_security.phi_codec import get_phi_codec, reset_phi_codec
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++NEW = "Brand-New-Horse-3"
++HALF_AN_HOUR = timedelta(minutes=30)
++
++
++@pytest.fixture(autouse=True)
++def codec(monkeypatch):
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "synthetic-salt-for-tests-only-32b")
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "k1")
++    reset_phi_codec()
++    yield get_phi_codec()
++    reset_phi_codec()
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def su(pg_migrated):
++    conn = await asyncpg.connect(pg_migrated.dsn_superuser)
++    try:
++        yield conn
++    finally:
++        await conn.close()
++
++
++def _hash(token: str) -> str:
++    return hashlib.sha256(token.encode()).hexdigest()
++
++
++async def _issued(user_id, *, ttl: timedelta = HALF_AN_HOUR) -> str:
++    """The hash of a new token of the user."""
++    token_hash = _hash(uuid4().hex)
++    await PostgresPasswordResetTokenStore().issue(user_id, token_hash, datetime.now(timezone.utc) + ttl)
++    return token_hash
++
++
++async def _complete(token_hash: str, new_hash: str = "new-hash"):
++    return await PostgresPasswordResetTokenStore().complete_reset(
++        token_hash, new_hash, user_repository=PostgresUserRepository())
++
++
++async def _user(su, insert_minimal_user, **columns):
++    """A user with these columns; an account is active unless they say something else."""
++    user_id = await insert_minimal_user(su)
++    for name, value in {"status": "active", **columns}.items():
++        await su.execute(f"UPDATE users SET {name} = $2 WHERE id = $1", user_id, value)  # noqa: S608
++    return user_id
++
++
++async def _row(su, user_id) -> dict:
++    return dict(await su.fetchrow("SELECT * FROM users WHERE id = $1", user_id))
++
++
++async def _is_waiting(task: asyncio.Task) -> bool:
++    done, _ = await asyncio.wait({task}, timeout=1.0)
++    return not done
++
++
++async def _finalize(user_id, local_stores: dict, publish=None) -> bool:
++    async def _nothing(conn) -> None:
++        return None
++
++    return await PostgresErasureRequestRepository().finalize(
++        user_id, request_id=uuid4(), reason="user_request", local_stores=local_stores,
++        expected_services=("memory-service",), publish=publish or _nothing, user_repository=PostgresUserRepository())
++
++
++async def test_mvp_099_postgres_reset_tokens_are_single_use_and_expire(pg_migrated, insert_minimal_user):
++    su = await asyncpg.connect(pg_migrated.dsn_superuser)
++    try:
++        user_id = await insert_minimal_user(su)
++        store = PostgresPasswordResetTokenStore()
++        live, dead = hashlib.sha256(b"live-token").hexdigest(), hashlib.sha256(b"dead-token").hexdigest()
++        await store.issue(user_id, dead, datetime.now(timezone.utc) - timedelta(seconds=1))
++        assert await store.redeem(dead) is None  # expired, and not used up by a newer one yet
++        await store.issue(user_id, live, datetime.now(timezone.utc) + timedelta(minutes=30))
++        results = await asyncio.gather(*(store.redeem(live) for _ in range(5)))
++        assert results.count(user_id) == 1 and results.count(None) == 4
++        assert await store.redeem(dead) is None
++        rows = await su.fetch("SELECT token_hash, used_at FROM password_reset_tokens WHERE user_id = $1", user_id)
++        assert len(rows) == 2 and all(len(r["token_hash"]) == 64 and r["used_at"] is not None for r in rows)
++        assert await store.delete_for_user(user_id) == 2
++    finally:
++        await su.close()
++
++
++async def test_mvp_099_links_asked_for_at_once_leave_one_that_works(su, insert_minimal_user):
++    user_id = await _user(su, insert_minimal_user)
++    hashes = await asyncio.gather(*(_issued(user_id) for _ in range(5)))
++    assert await su.fetchval(
++        "SELECT count(*) FROM password_reset_tokens WHERE user_id = $1 AND used_at IS NULL", user_id) == 1
++    assert [await _complete(one) for one in hashes].count(user_id) == 1
++
++
++async def test_mvp_099_a_reset_changes_its_columns_and_ends_every_other_link(su, insert_minimal_user):
++    user_id = await _user(su, insert_minimal_user, status="pending_verification", login_attempts=5, email_verified=False,
++                          locked_until=datetime.now(timezone.utc) + HALF_AN_HOUR, email_verification_token="legacy")
++    other = await _user(su, insert_minimal_user)
++    tokens = PostgresAccountTokenRepository()
++    setup, others = await tokens.issue(user_id, "account_setup", HALF_AN_HOUR), await tokens.issue(other, "account_setup", HALF_AN_HOUR)
++    token_hash, foreign = await _issued(user_id), await _issued(other)
++    before = await _row(su, user_id)
++    assert get_current_user_id() is None and await _complete(token_hash) == user_id
++    after = await _row(su, user_id)
++    assert {name for name in after if after[name] != before[name]} == {
++        "password_hash", "login_attempts", "locked_until", "email_verified", "email_verification_token", "status", "updated_at"}
++    assert (after["password_hash"], after["login_attempts"], after["status"]) == ("new-hash", 0, "active")
++    assert await tokens.consume(setup, "account_setup") is None and await tokens.consume(others, "account_setup") == other
++    assert (await _complete(token_hash), await _complete(foreign)) == (None, other)
++
++
++@pytest.mark.parametrize("status", ["suspended", "inactive"])
++async def test_mvp_099_a_stopped_account_keeps_its_status(su, insert_minimal_user, status):
++    user_id = await _user(su, insert_minimal_user, status=status)
++    assert await _complete(await _issued(user_id)) == user_id
++    assert (await _row(su, user_id))["status"] == status
++
++
++async def test_mvp_099_an_expired_link_and_one_of_an_ended_account_change_nothing(su, insert_minimal_user):
++    late, ended = await _user(su, insert_minimal_user), await _user(su, insert_minimal_user)
++    old, gone = await _issued(late, ttl=timedelta(seconds=-1)), await _issued(ended)
++    await su.execute("UPDATE users SET deleted_at = now() WHERE id = $1", ended)
++    rows = [await _row(su, late), await _row(su, ended)]
++    assert (await _complete(old), await _complete(gone), await _complete(_hash("never"))) == (None,) * 3
++    assert [await _row(su, late), await _row(su, ended)] == rows
++
++
++@pytest.mark.parametrize("table, right", [("users", "UPDATE"), ("account_tokens", "UPDATE")])
++async def test_mvp_099_a_write_that_fails_leaves_the_link_good_and_quotes_nothing(su, insert_minimal_user, table, right):
++    user_id = await _user(su, insert_minimal_user)
++    token_hash, before = await _issued(user_id), await _row(su, user_id)
++    await su.execute(f"REVOKE {right} ON {table} FROM solace_app")
++    try:
++        with pytest.raises(RepositoryError) as failed:
++            await _complete(token_hash, "the-new-hash")
++    finally:
++        await su.execute(f"GRANT {right} ON {table} TO solace_app")
++    assert failed.value.__cause__ is None and "the-new-hash" not in str(failed.value) and token_hash not in str(failed.value)
++    assert await _row(su, user_id) == before
++    assert await _complete(token_hash) == user_id
++
++
++async def test_mvp_099_of_parallel_resets_with_one_link_one_wins(su, insert_minimal_user):
++    user_id = await _user(su, insert_minimal_user)
++    token_hash = await _issued(user_id)
++    results = await asyncio.gather(*(_complete(token_hash, f"hash-{i}") for i in range(5)))
++    assert sorted(map(str, results)) == sorted([str(user_id)] + ["None"] * 4)
++    assert (await _row(su, user_id))["password_hash"] == f"hash-{results.index(user_id)}"
++
++
++async def test_mvp_099_revoke_ends_the_unused_links_of_this_user_only(su, insert_minimal_user):
++    user_id, other = await _user(su, insert_minimal_user), await _user(su, insert_minimal_user)
++    mine, foreign = await _issued(user_id), await _issued(other)
++    store = PostgresPasswordResetTokenStore()
++    assert (await store.revoke(user_id), await store.revoke(user_id)) == (1, 0)
++    assert (await _complete(mine), await _complete(foreign)) == (None, other)
++
++
++# --- The end of the account ---
++
++
++async def test_mvp_099_an_ended_or_unknown_account_gets_no_token(su, insert_minimal_user):
++    user_id = await _user(su, insert_minimal_user)
++    assert await _finalize(user_id, {})
++    for gone in (user_id, uuid4()):
++        with pytest.raises(EntityNotFoundError):
++            await _issued(gone)
++    assert await su.fetchval("SELECT count(*) FROM password_reset_tokens WHERE user_id = $1", user_id) == 0
++
++
++async def test_mvp_099_a_link_stored_since_the_store_erase_goes_with_the_account(su, insert_minimal_user):
++    user_id, other, stores = await _user(su, insert_minimal_user), await _user(su, insert_minimal_user), {}
++    await _issued(user_id)
++    foreign = await _issued(other)
++    assert await _finalize(user_id, stores) and stores["identity_reset_tokens"] == 1
++    assert await su.fetchval("SELECT count(*) FROM password_reset_tokens WHERE user_id = $1", user_id) == 0
++    assert await _complete(foreign) == other
++
++
++@pytest.mark.parametrize("write", ["issue", "reset"])
++async def test_mvp_099_a_write_during_the_deletion_waits_and_then_stores_nothing(su, insert_minimal_user, write):
++    user_id, late = await _user(su, insert_minimal_user), []
++    token_hash = await _issued(user_id)
++
++    async def _publish(conn) -> None:  # the account is anonymised here, and not committed
++        late.append(asyncio.create_task(_issued(user_id) if write == "issue" else _complete(token_hash)))
++        assert await _is_waiting(late[0])
++
++    assert await _finalize(user_id, {}, _publish)
++    if write == "issue":
++        with pytest.raises(EntityNotFoundError):
++            await asyncio.wait_for(late[0], 10)
++    else:
++        assert await asyncio.wait_for(late[0], 10) is None
++    assert (await _row(su, user_id))["password_hash"] == "DELETED"
++    assert await su.fetchval("SELECT count(*) FROM password_reset_tokens WHERE user_id = $1", user_id) == 0
++
++
++# --- The routes on the Postgres stores ---
++
++
++@pytest.mark.parametrize("enrolled", [False, True])
++async def test_mvp_099_a_locked_out_clinician_gets_back_in_by_email(su, enrolled):
++    users, store, mailer = PostgresUserRepository(), PostgresPasswordResetTokenStore(), RecordingResetMailer()
++    app, state = build_identity_app(
++        user_repository=users, preferences_repository=PostgresUserPreferencesRepository(), reset_store=store, reset_mailer=mailer)
++    state.user_service._user_repo = users
++    assert isinstance(state.password_reset, PasswordResetService) and state.password_reset._users is users
++    email = f"doc-{uuid4().hex[:8]}@example.com"
++    user = await seed_user(state, email=email, role=UserRole.CLINICIAN if enrolled else UserRole.USER,
++                           status=AccountStatus.ACTIVE)
++    if enrolled:
++        await seed_totp(state, user)
++    base = "/api/v1/auth"
++    async with client_for(app) as c:
++        for _ in range(5):
++            await c.post(f"{base}/login", json={"email": email, "password": "Wrong-Horse-1"})
++        assert (await c.post(f"{base}/login", json={"email": email, "password": PASSWORD})).status_code == 401
++        assert (await c.post(f"{base}/password/forgot", json={"email": email})).status_code == 202
++        [(to, token, minutes)] = mailer.sent
++        assert (to, minutes) == (email, 30)
++        assert await su.fetchval("SELECT token_hash FROM password_reset_tokens WHERE user_id = $1", user.user_id) == _hash(token)
++        answers = [await c.post(f"{base}/password/reset", json={"token": token, "new_password": NEW}) for _ in range(2)]
++        assert [r.status_code for r in answers] == [200, 400]
++        if enrolled:
++            again = (await c.post(f"{base}/login", json={"email": email, "password": NEW})).json()
++            assert again["mfa_required"] is True and "access_token" not in again
++        else:
++            await login(c, email=email, password=NEW)
+diff --git a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
+index 8b80e89..4a7c264 100644
+--- a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
++++ b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
+@@ -39,7 +39,7 @@ STORES = {
+     "personality_profiles": ("personality-service", "user"), "notifications": ("notification-service", "user"),
+     "escalations": ("safety-service", "user"), "crisis_alerts": ("notification-service", "user"),
+     "user_preferences": ("user-service", "user"), "user_mfa_factors": ("user-service", "user"),
+-    "mfa_recovery_codes": ("user-service", "user"), "a_table_of_tomorrow": ("safety-service", "user"),
++    "mfa_recovery_codes": ("user-service", "user"), "password_reset_tokens": ("user-service", "user"), "a_table_of_tomorrow": ("safety-service", "user"),
+ }
+ KEYS = {"solace:memory:session:": ("memory-service", "memory"), "solace:therapy:session:": ("therapy-service", "therapy"),
+         "solace:diagnosis:user:": ("diagnosis-service", "user")}
+@@ -145,8 +145,9 @@ class _World:
+         if self.defect == "left_checkpoint_of_an_unknown_thread":
+             self._put("checkpoints", _key(user.id, "nobody knows it"), survives=True)
+         for table, (_, ids) in STORES.items():
+-            # only a failed turn writes the first, and only an enrollment the others
+-            if self.defect != f"unseeded_{table}" and table not in ("checkpoint_writes", "user_mfa_factors", "mfa_recovery_codes"):
++            # only a failed turn writes the first, only an enrollment the next two, and only a forgotten password the last
++            if self.defect != f"unseeded_{table}" and table not in (
++                    "checkpoint_writes", "user_mfa_factors", "mfa_recovery_codes", "password_reset_tokens"):
+                 self._put(table, *(seed[what] for what in ids.split()))
+         for service in WRITERS_OF_EVENTS:
+             self._put("event_outbox", seed["user"], source=service, event_type="session.started")
+@@ -425,6 +426,10 @@ class _World:
+             user = next(user for user in self.people.values() if user.email == json["email"])
+             deleted = user.id in self.requests and self.defect != "login_works"
+             return httpx.Response(401 if deleted or self.defect == "login_refused" else 200, json={})
++        if path == "/api/v1/auth/password/forgot":
++            if self.defect != "unseeded_password_reset_tokens":
++                self._put("password_reset_tokens", *(str(user.id) for user in self.people.values() if user.email == json["email"]))
++            return httpx.Response(500 if self.defect == "forgot_500" else 202, json={})
+         who = self.people[token]
+         if path == "/api/v1/users/me" and method == "PUT":
+             assert set(json) == {"avatar_url", "bio"}
+@@ -601,8 +606,9 @@ DEFECTS = [
+     *((ERASURE, defect, "stores_seeded") for defect in (
+         *(f"unseeded_{table}" for table in ("orchestrator_threads", "memory_records", "treatment_plans",
+                                             "diagnosis_sessions", "personality_profiles", "notifications", "user_preferences",
+-                                            "user_mfa_factors", "mfa_recovery_codes")),
++                                            "user_mfa_factors", "mfa_recovery_codes", "password_reset_tokens")),
+         "unseeded_key")),
++    (ERASURE, "forgot_500", "reset_link"),
+     *((RETRY, defect, "erasure_waits") for defect in ("does_not_wait", "unseeded_memory_records")),
+     *((RETRY, defect, "erasure_retry") for defect in (
+         "no_retry", "says_so_only", "erased_not_reported", "left_memory_records", "silent_safety-service",

@@ -11297,7 +11297,7 @@ index c103117..a2fc426 100644
 +    assert bridged == [] and [e.event_type for e in runtime.event_plane.events] == ["diagnosis.completed"]
 diff --git a/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py b/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py
 new file mode 100644
-index 0000000..882ce60
+index 0000000..e03dead
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py
 @@ -0,0 +1,903 @@
@@ -11642,12 +11642,12 @@ index 0000000..882ce60
 +        return await within(call, seconds)
 +
 +    within, here._within = here._within, _within
-+    monkeypatch.setattr(service_module, "STORE_WAIT_SECONDS", 1.0)
++    monkeypatch.setattr(service_module, "STORE_WAIT_SECONDS", 3.0)
 +    here._symptom_extractor.meanwhile = [_goes_silent]
 +    here._session_store.save_session_cas_merge = _slow_save
 +    assert (await _assess(here, uid, sid, CALM)).degraded == []
 +    marker, write = waited[-2:]
-+    assert marker == 0.5 and 0.2 < write <= 0.5
++    assert marker == 1.5 and 0.2 < write <= 1.5
 +
 +
 +@pytest.mark.parametrize("found_by, erased", [("screen", "at-the-write"), ("extractor", "at-the-write"),

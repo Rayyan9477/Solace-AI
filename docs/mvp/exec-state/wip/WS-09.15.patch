@@ -1,0 +1,211 @@
+diff --git a/docs/mvp/exec-state/reports/WS-09.15-report.md b/docs/mvp/exec-state/reports/WS-09.15-report.md
+new file mode 100644
+index 0000000..b39ff95
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-09.15-report.md
+@@ -0,0 +1,53 @@
++# WS-09.15: codec adoption lock (MVP-055)
++
++Status: done, with one expected red until the controller joins WS-15.16.
++Trees: base `449bf6352f4b69041444c41848e3b79f1ebceb05`; head is in the structured result.
++
++## Files (tests only)
++- `tests/solace_security/test_mvp_055_codec_adoption.py` (new)
++- `tests/integration/test_phi_encryption_activation.py` (hand-off 611: user-service moved from exempt to the runtime route, docstring)
++
++## What the lock checks
++- Each of 11 adopters imports `solace_security.phi_codec` (all three import forms) and calls `encrypt` and `decrypt` on a codec.
++  Notification stores no encrypted text, so it must call `crisis_pseudonym`.
++- Beyond the brief's eight: therapy `redis_session_repository.py` (15.16), memory `redis_cache.py`, notification `main.py`.
++  Orchestrator and diagnosis stores were already listed; the orchestrator thread registry holds ids only.
++- A file that names `encryption_key_id` reads `active_key_id` (hand-offs 478, 1063; MVP-055's constant 'primary').
++- No service code imports or calls the retired listener path; bootstrap calls `get_phi_codec` (a call, not the text).
++
++## RED
++Tree exported from `fc83e0e` (before the adoption), both test files copied in: `5 failed, 8 passed`, all five cases of
++the new file (imports: 11 files; calls; key id: user-service and diagnosis; legacy: diagnosis repository and
++safety `main.py`; bootstrap). The 8 passes are the activation file: user-service already declared `handles_phi=True`
++there, so its move has no historical RED; it is proved by mutation below.
++
++## GREEN and regression
++- `tests/solace_security`: `2 failed, 5383 passed`. The two are
++  `test_mvp_055_every_phi_repository_imports_the_codec` and `..._calls_the_codec`, each naming only
++  `therapy_service/src/infrastructure/redis_session_repository.py` (WS-15.16). Not skipped or xfailed.
++- `tests/integration/test_phi_encryption_activation.py`: all pass.
++- `tests/build/test_mvp_038_lint_gate.py`, `test_import_roots.py`: `18 passed`. Ruff clean on both files.
++- After the solace_security run one owner label in the new file changed (WS-14 to WS-13); the two test files were re-run.
++
++## Mutations (on a copy, WS-15.16 entry left out there)
++Each made exactly its own case fail: user-service `handles_phi=False`; memory cache without `encrypt`; diagnosis Redis
++without `decrypt`; personality stamping `'primary'`; notification without `crisis_pseudonym`; a returned
++`configure_phi_encryption` call; bootstrap warm-up left only as a comment. The copies were deleted.
++
++## Proposed rulings
++- ADOPTERS gains therapy Redis, memory `redis_cache.py` and notification `main.py` (CR-10 needs a ledger line) -
++  they are PHI paths on the codec - cost if wrong: a false red on a refactor, fixed by one line.
++- `encrypt`/`decrypt` count only when the receiver is named `codec` - Fernet ciphers have the same methods - cost if
++  wrong: a renamed attribute turns the case red (fails closed).
++
++## Hand-offs
++- Controller: join WS-15.16, then re-run the new file (expected all green). If 15.16 does not call its codec `codec`, the case stays red.
++- WS-03 (rotation runbook), from 925: keep a retired key at least the 30-day checkpoint TTL, longer for live threads.
++- No owner: user-service `infrastructure/encryption_service.py` (Fernet) is still exported and has no caller in
++  `services/user-service/src` outside its own package exports. Not deleted.
++- 528 needs no lock here: the raw-SQL suite of therapy owns column coverage.
++
++## Not verified
++- One codec call per file satisfies the lock; it does not prove every column is ciphertext. Mark MVP-055 fixed only
++  with the raw-SQL proof of every lane. No Docker here, no real-infrastructure run.
++- The readiness file says the last 20 messages (memory tier 2) are clear text in Redis with no owner; not re-checked.
+diff --git a/tests/integration/test_phi_encryption_activation.py b/tests/integration/test_phi_encryption_activation.py
+index 79a52fa..407d722 100644
+--- a/tests/integration/test_phi_encryption_activation.py
++++ b/tests/integration/test_phi_encryption_activation.py
+@@ -7,10 +7,9 @@ installs a *process-global* encryptor that the SQLAlchemy ``ClinicalBase`` event
+ listeners consult, so it only matters in a service process that persists
+ ClinicalBase clinical rows.
+ 
+-The six clinical services encrypt their PHI (today through the runtime's PHI codec, IF-13;
+-the last legacy call went with WS-12.12); the four flagged services persist **no**
+-ClinicalBase PHI and are exempt with a specific, documented reason:
+-  * user-service   — own non-ClinicalBase models + dedicated Fernet EncryptionService.
++The six clinical services and user-service encrypt their PHI (today through the runtime's PHI codec,
++IF-13; user-service's PII since WS-14.10, the last legacy call went with WS-12.12); the three other
++flagged services persist **no** ClinicalBase PHI and are exempt with a specific, documented reason:
+   * notification   — Postgres used only for the operational event outbox.
+   * analytics      — events live in ClickHouse, not SQLAlchemy.
+   * config         — system configuration / feature flags / secrets, no PHI.
+@@ -50,12 +49,12 @@ _PHI_VIA_RUNTIME = {
+     "personality_service",
+     "safety_service",
+     "therapy_service",
++    "user-service",
+ }
+ 
+ # Services deliberately exempt because they persist no ClinicalBase PHI. Explicit
+ # so the exemption stays a conscious, reviewed decision (see module docstring).
+ _EXEMPT = {
+-    "user-service",
+     "notification-service",
+     "analytics-service",
+     "config_service",
+diff --git a/tests/solace_security/test_mvp_055_codec_adoption.py b/tests/solace_security/test_mvp_055_codec_adoption.py
+new file mode 100644
+index 0000000..2813d48
+--- /dev/null
++++ b/tests/solace_security/test_mvp_055_codec_adoption.py
+@@ -0,0 +1,114 @@
++"""MVP-055 closure: every PHI repository uses the IF-13 codec; nothing uses the ORM-only listeners.
++
++This is a source lock (AST, so comments and docstrings do not count). It does not show that every column is
++ciphertext: the per-service real-infrastructure suites that read raw SQL do that. ADOPTERS is the contract of
++CR-10 and is amended only by a ledger Ruling.
++"""
++from __future__ import annotations
++
++import ast
++import pathlib
++
++REPO = pathlib.Path(__file__).resolve().parents[2]
++CODEC_MODULE = "solace_security.phi_codec"
++SEALS_AND_OPENS = ("encrypt", "decrypt")
++ADOPTERS = {
++    "services/user-service/src/infrastructure/postgres_repository.py": ("WS-14", SEALS_AND_OPENS),
++    "services/safety_service/src/domain/escalation.py": ("WS-12", SEALS_AND_OPENS),
++    "services/diagnosis_service/src/infrastructure/postgres_repository.py": ("WS-16", SEALS_AND_OPENS),
++    "services/diagnosis_service/src/infrastructure/redis_session_repository.py": ("WS-16", SEALS_AND_OPENS),
++    "services/therapy_service/src/infrastructure/postgres_repository.py": ("WS-15", SEALS_AND_OPENS),
++    "services/therapy_service/src/infrastructure/redis_session_repository.py": ("WS-15.16", SEALS_AND_OPENS),
++    "services/memory_service/src/infrastructure/postgres_repo.py": ("WS-17", SEALS_AND_OPENS),
++    "services/memory_service/src/infrastructure/redis_cache.py": ("WS-17", SEALS_AND_OPENS),
++    "services/personality_service/src/infrastructure/postgres_repository.py": ("WS-18", SEALS_AND_OPENS),
++    "services/orchestrator_service/src/langgraph/checkpointer.py": ("WS-10", SEALS_AND_OPENS),
++    # Stores no encrypted text: it keeps crisis records past an erasure under the codec's pseudonym (D-24).
++    "services/notification-service/src/main.py": ("WS-13", ("crisis_pseudonym",)),
++}
++LEGACY = {"configure_phi_encryption", "get_phi_encryptor", "FieldEncryptor", "create_field_encryptor"}
++
++
++def _tree(path: pathlib.Path) -> ast.Module:
++    return ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
++
++
++def _imports_codec(tree: ast.Module) -> bool:
++    for node in ast.walk(tree):
++        if isinstance(node, ast.ImportFrom):
++            if node.module == CODEC_MODULE:
++                return True
++            if node.module == "solace_security" and any(alias.name == "phi_codec" for alias in node.names):
++                return True
++        elif isinstance(node, ast.Import) and any(alias.name == CODEC_MODULE for alias in node.names):
++            return True
++    return False
++
++
++def _calls(tree: ast.Module, name: str) -> bool:
++    """A call of ``name``. ``encrypt`` and ``decrypt`` count only on a codec: a Fernet cipher has them too."""
++    for node in ast.walk(tree):
++        if not isinstance(node, ast.Call):
++            continue
++        func = node.func
++        if name in SEALS_AND_OPENS:
++            if isinstance(func, ast.Attribute) and func.attr == name and "codec" in ast.unparse(func.value).lower():
++                return True
++        elif (getattr(func, "id", None) or getattr(func, "attr", None)) == name:
++            return True
++    return False
++
++
++def _adopter_tree(relative: str) -> ast.Module:
++    path = REPO / relative
++    return _tree(path) if path.is_file() else ast.Module(body=[], type_ignores=[])
++
++
++def test_mvp_055_every_phi_repository_imports_the_codec():
++    missing = [f"{relative} ({owner})" for relative, (owner, _) in ADOPTERS.items()
++               if not _imports_codec(_adopter_tree(relative))]
++    assert missing == []
++
++
++def test_mvp_055_every_phi_repository_calls_the_codec():
++    """An import proves nothing: a type hint is enough for one."""
++    missing = []
++    for relative, (owner, required) in ADOPTERS.items():
++        tree = _adopter_tree(relative)
++        missing += [f"{relative}: {name} ({owner})" for name in required if not _calls(tree, name)]
++    assert missing == []
++
++
++def test_mvp_055_every_key_id_column_is_stamped_from_the_codec():
++    """A row's ``encryption_key_id`` names the key that sealed it, never a constant such as 'primary'."""
++    offenders, stamping = [], 0
++    for relative in ADOPTERS:
++        nodes = list(ast.walk(_adopter_tree(relative)))
++        if not any(isinstance(n, ast.Constant) and "encryption_key_id" in str(n.value) for n in nodes):
++            continue
++        stamping += 1
++        if not any(isinstance(n, ast.Attribute) and n.attr == "active_key_id" for n in nodes):
++            offenders.append(relative)
++    assert offenders == []
++    assert stamping >= 6, "the scan no longer finds the repositories that write a key id"
++
++
++def test_mvp_055_no_service_uses_the_retired_orm_listener_path():
++    offenders, scanned = [], 0
++    for path in (REPO / "services").rglob("*.py"):
++        if {"tests", "__pycache__", "config_service"} & set(path.relative_to(REPO).parts):
++            continue
++        scanned += 1
++        tree = _tree(path)
++        names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names}
++        names |= {getattr(node.func, "id", None) or getattr(node.func, "attr", None)
++                  for node in ast.walk(tree) if isinstance(node, ast.Call)}
++        if names & LEGACY:
++            offenders.append(path.relative_to(REPO).as_posix())
++    assert scanned > 0
++    assert offenders == []
++
++
++def test_mvp_055_bootstrap_warms_the_codec():
++    bootstrap = REPO / "src" / "solace_infrastructure" / "runtime" / "bootstrap.py"
++    assert _calls(_tree(bootstrap), "get_phi_codec")
