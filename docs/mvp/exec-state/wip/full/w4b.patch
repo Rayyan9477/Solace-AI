@@ -2969,21 +2969,52 @@ index 0000000..4f610e1
 +  postgres-ca.crt:
 +    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/postgres-ca.crt
 diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
-index ba81af3..7eb8058 100644
+index ba81af3..91fc6c7 100644
 --- a/docker-compose.observability.yml
 +++ b/docker-compose.observability.yml
-@@ -1,7 +1,8 @@
+@@ -1,16 +1,38 @@
 -# Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml.
 +# Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml, and
-+# node-exporter for the disks of the host, the backups and the nightly audit check (MVP-044, WS-04.12).
++# node-exporter for the disks of the host, the backups and the nightly audit check (MVP-044, WS-04.12). And autoheal,
++# which restarts an app service whose /live check fails (MVP-119, WS-04.13): Docker itself restarts only what exits.
  #
  # Add it after the base files, for example:
 -#   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.yml up -d
+-# Without this file Prometheus still evaluates the rules, but nobody is mailed.
 +#   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.yml -f docker-compose.backup.yml up -d
- # Without this file Prometheus still evaluates the rules, but nobody is mailed.
++# Without this file Prometheus still evaluates the rules, but nobody is mailed, and a hung service stays hung.
  #
  # It adds services only and redefines no base service. The recipient and the relay have no default, so an alert
-@@ -47,5 +48,42 @@ services:
+ # can never go to a placeholder address. The alertmanager environment is exactly the six ALERTMANAGER_* rows of
+ # deploy/env/env-contract.yaml; the password is a file, like every secret (docker-compose.yml, SECRETS): in strict the
+ # file ALERTMANAGER_SMTP_PASSWORD of SOLACE_SECRETS_DIR (empty: no login), never a line of the env file.
+ # Runbook: docs/runbooks/alerting.md.
++
++# As x-hardening of docker-compose.yml (MVP-354); an anchor does not reach over files. Nothing here keeps a capability.
++# Compose refuses a pids_limit that deploy.resources.limits does not repeat.
++x-hardening: &hardening
++  cap_drop: [ALL]
++  security_opt: ["no-new-privileges:true"]
++  pids_limit: 256
++
+ services:
+   alertmanager:
++    <<: *hardening
++    # read_only: true in staging and production. Not in dev, where the password is inline in docker-compose.yml: compose
++    # does not start a read-only container with an inline config. Any other ENVIRONMENT has no such file and is refused.
++    extends:
++      file: docker/read-only/${ENVIRONMENT:-development}.yml
++      service: root-filesystem
++    deploy:
++      resources:
++        limits:
++          cpus: "0.5"
++          memory: 256M
++          pids: 256
+     image: prom/alertmanager:v0.27.0
+     # renders the config from the environment, refuses an unusable one (exit 64), then execs alertmanager
+     entrypoint: ["/bin/sh", "/etc/alertmanager-src/render-config.sh"]
+@@ -47,5 +69,140 @@ services:
          max-size: "10m"
          max-file: "3"
  
@@ -2998,9 +3029,14 @@ index ba81af3..7eb8058 100644
 +    # /host shows it every file of the host, so it runs as a user that owns none and is in no group. Not as the 65534 of
 +    # its image: that uid reads the relay password (SECRET_READER_UIDS in deploy/env/registry.py).
 +    user: "65533:65533"
++    <<: *hardening
 +    read_only: true
-+    cap_drop: [ALL]
-+    security_opt: ["no-new-privileges:true"]
++    deploy:
++      resources:
++        limits:
++          cpus: "0.5"
++          memory: 128M
++          pids: 256
 +    volumes:
 +      # Docker mounts "/" as rslave by itself, so a volume that is mounted later shows up too. Do not write rslave here:
 +      # Docker then refuses to start on a host whose root mount is private, instead of falling back.
@@ -3022,8 +3058,101 @@ index ba81af3..7eb8058 100644
 +        max-size: "10m"
 +        max-file: "3"
 +
++  # The only container with the Docker socket. Our rules, not the switches of the image, decide what passes: see the file.
++  docker-socket-proxy:
++    image: tecnativa/docker-socket-proxy:0.3.0
++    <<: *hardening
++    read_only: true
++    pids_limit: 64
++    deploy:
++      resources:
++        limits:
++          cpus: "0.5"
++          memory: 64M
++          pids: 64
++    # the image's own entrypoint writes its rules over ours first
++    entrypoint: ["haproxy", "-db", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]
++    # root without a capability: it owns the socket, so it needs none
++    volumes:
++      - ./infrastructure/docker-socket-proxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
++      - /var/run/docker.sock:/var/run/docker.sock:ro
++      - docker_proxy_sock:/sock
++    networks:
++      - socketproxy
++    # healthy: Docker answers through the proxy
++    healthcheck:
++      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2375/_ping"]
++      interval: 30s
++      timeout: 5s
++      retries: 3
++      start_period: 10s
++    restart: unless-stopped
++    logging:
++      driver: json-file
++      options:
++        max-size: "10m"
++        max-file: "3"
++
++  # Restarts a container of this project with the label solace.autoheal: "true" (the nine app services) that Docker calls
++  # unhealthy. Our loop, not the one of the image: see the file.
++  autoheal:
++    image: willfarrell/autoheal:1.2.0
++    entrypoint: ["/bin/sh", "/autoheal.sh"]
++    <<: *hardening
++    read_only: true
++    pids_limit: 64
++    deploy:
++      resources:
++        limits:
++          cpus: "0.5"
++          memory: 64M
++          pids: 64
++    environment:
++      AUTOHEAL_CONTAINER_LABEL: solace.autoheal
++      # compose sets it: other stacks can run on this host
++      AUTOHEAL_PROJECT: ${COMPOSE_PROJECT_NAME:?set by docker compose}
++      AUTOHEAL_INTERVAL: "10"
++      AUTOHEAL_START_PERIOD: "90"
++      # The stop_grace_period of the app services, which a restart through the API ignores: safety-service and
++      # orchestrator-service hold crisis events in memory and write them while they stop. curl must wait longer than that.
++      AUTOHEAL_DEFAULT_STOP_TIMEOUT: "60"
++      CURL_TIMEOUT: "120"
++      # a unix socket, so it needs no network at all
++      DOCKER_SOCK: /sock/proxy.sock
++    # the stop signals that it has seen
++    tmpfs: ["/run/autoheal:size=1m"]
++    network_mode: none
++    volumes:
++      - docker_proxy_sock:/sock:ro
++      - ./infrastructure/autoheal/autoheal.sh:/autoheal.sh:ro
++    # longer than CURL_TIMEOUT: it stops only after the restarts that have begun
++    stop_grace_period: 130s
++    depends_on:
++      docker-socket-proxy:
++        condition: service_healthy
++    # healthy: it reaches Docker. The check of the image asks for a process named autoheal and finds itself.
++    healthcheck:
++      test: ["CMD", "curl", "-fsS", "-m", "4", "-o", "/dev/null", "--unix-socket", "/sock/proxy.sock", "http://localhost/containers/json?limit=1"]
++      interval: 30s
++      timeout: 5s
++      retries: 3
++      start_period: 10s
++    restart: unless-stopped
++    logging:
++      driver: json-file
++      options:
++        max-size: "10m"
++        max-file: "3"
++
++networks:
++  # docker-socket-proxy and who reads through it, nobody else; no way out of the host
++  socketproxy:
++    internal: true
++
  volumes:
    alertmanager_data:
++  # the socket of docker-socket-proxy for autoheal
++  docker_proxy_sock:
 +  # the same volume as in docker-compose.backup.yml, whose agent writes it (IF-18)
 +  solace_textfile_metrics:
 diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
@@ -3547,7 +3676,7 @@ index 87b181b..4423e0f 100644
    NOTIFICATION_FALLBACK_ONCALL_EMAIL: fallback-oncall@test.invalid
    NOTIFICATION_ACK_BASE_URL: http://api.e2e.invalid
 diff --git a/docker-compose.yml b/docker-compose.yml
-index 32361ea..444cf84 100644
+index 32361ea..dfd538b 100644
 --- a/docker-compose.yml
 +++ b/docker-compose.yml
 @@ -42,17 +42,41 @@
@@ -3604,7 +3733,7 @@ index 32361ea..444cf84 100644
    - &s-master {source: ENCRYPTION_MASTER_KEY, target: /run/secrets/ENCRYPTION_MASTER_KEY}
    - &s-salt {source: ENCRYPTION_SEARCH_HASH_SALT, target: /run/secrets/ENCRYPTION_SEARCH_HASH_SALT}
    - &s-retired {source: ENCRYPTION_RETIRED_KEYS_JSON, target: /run/secrets/ENCRYPTION_RETIRED_KEYS_JSON}
-@@ -126,7 +153,12 @@ x-app-depends-on: &app-depends-on
+@@ -126,18 +153,25 @@ x-app-depends-on: &app-depends-on
  # it sends SIGKILL.
  # pull_policy build: solace/<service>:<tag> is an unqualified (Docker Hub) reference, so a service that
  # builds its image never asks a registry for it (controller ruling, WS-03.3).
@@ -3617,7 +3746,21 @@ index 32361ea..444cf84 100644
    restart: unless-stopped
    stop_grace_period: 60s
    pull_policy: build
-@@ -161,11 +193,19 @@ services:
+   group_add: *secrets-group
+ 
+ # IF-18: app healthchecks probe /live (liveness only; /ready gates traffic, not restarts).
++# autoheal restarts an unhealthy service, and /live answers only after the start, which took up to 106 s on a loaded host.
++# So the start period is long, or a slow start would be cut off for ever. The first good probe ends it.
+ x-live-healthcheck: &live-healthcheck
+   interval: 15s
+   timeout: 5s
+   retries: 3
+-  start_period: 60s
++  start_period: 180s
+ 
+ # Shared by the five LLM services (orchestrator, safety, therapy, diagnosis, personality; D-04).
+ # Dev may choose portkey (synthetic data only) or bedrock; the strict overlay pins bedrock and removes
+@@ -161,11 +195,19 @@ services:
    # =============================================================================
  
    postgres:
@@ -3638,7 +3781,7 @@ index 32361ea..444cf84 100644
      environment:
        # The image superuser (init, ops and backups only; D-02) and the one application database.
        # init-db creates solace_app and solace_migrator with these two passwords and fails closed
-@@ -184,6 +224,7 @@ services:
+@@ -184,6 +226,7 @@ services:
        - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
      volumes:
        - postgres_data:/var/lib/postgresql/data
@@ -3646,7 +3789,7 @@ index 32361ea..444cf84 100644
        - ./infrastructure/init-db:/docker-entrypoint-initdb.d:ro
        - ./scripts/db/pg_tls_entrypoint.sh:/usr/local/bin/solace-pg-entrypoint.sh:ro
      healthcheck:
-@@ -205,6 +246,8 @@ services:
+@@ -205,6 +248,8 @@ services:
    # fragment: TLS comes only from POSTGRES_SSL_MODE and POSTGRES_SSL_ROOT_CERT (WS-02.4, WS-02.5).
    # The image puts the repository root and src/ on PYTHONPATH (docker/migrate.Dockerfile).
    migrate:
@@ -3655,7 +3798,7 @@ index 32361ea..444cf84 100644
      build:
        context: .
        dockerfile: docker/migrate.Dockerfile
-@@ -226,6 +269,11 @@ services:
+@@ -226,6 +271,11 @@ services:
        - data
  
    redis:
@@ -3667,7 +3810,7 @@ index 32361ea..444cf84 100644
      image: redis:7-alpine
      environment:
        REDIS_PASSWORD_FILE: *redis-password-file
-@@ -255,6 +303,7 @@ services:
+@@ -255,6 +305,7 @@ services:
        - data
  
    zookeeper:
@@ -3675,7 +3818,7 @@ index 32361ea..444cf84 100644
      image: confluentinc/cp-zookeeper:7.5.0
      environment:
        ZOOKEEPER_CLIENT_PORT: 2181
-@@ -276,6 +325,7 @@ services:
+@@ -276,6 +327,7 @@ services:
        - data
  
    kafka:
@@ -3683,7 +3826,7 @@ index 32361ea..444cf84 100644
      image: confluentinc/cp-kafka:7.5.0
      depends_on:
        zookeeper:
-@@ -316,6 +366,8 @@ services:
+@@ -316,6 +368,8 @@ services:
        - data
  
    weaviate:
@@ -3692,7 +3835,7 @@ index 32361ea..444cf84 100644
      # REV-11: 1.22.4 predates the gRPC API that weaviate-client 4.10 requires. Bumped to
      # a 1.26.x server (gRPC on :50051) and the gRPC port is now exposed.
      # D-04: opt-in (docker compose --profile vector ...). Weaviate writes are off by default
-@@ -360,6 +412,7 @@ services:
+@@ -360,6 +414,7 @@ services:
    # =============================================================================
  
    jaeger:
@@ -3700,7 +3843,7 @@ index 32361ea..444cf84 100644
      image: jaegertracing/all-in-one:1.51
      environment:
        COLLECTOR_OTLP_ENABLED: "true"
-@@ -373,6 +426,7 @@ services:
+@@ -373,6 +428,7 @@ services:
        - monitoring
  
    prometheus:
@@ -3708,7 +3851,7 @@ index 32361ea..444cf84 100644
      image: prom/prometheus:v2.47.0
      command:
        - '--config.file=/etc/prometheus/prometheus.yml'
-@@ -393,6 +447,7 @@ services:
+@@ -393,6 +449,7 @@ services:
        - data
  
    grafana:
@@ -3716,7 +3859,7 @@ index 32361ea..444cf84 100644
      image: grafana/grafana:10.1.0
      environment:
        # MVP-040: no committed admin password; the strict overlay refuses an empty one. __FILE is Grafana's own.
-@@ -429,6 +484,7 @@ services:
+@@ -429,6 +486,7 @@ services:
        USER_SERVICE_JWT_SECRET_KEY_FILE: *auth-key-file
        USER_SERVICE_FIELD_ENCRYPTION_KEY_FILE: /run/secrets/USER_SERVICE_FIELD_ENCRYPTION_KEY
        AUTH_PRIVATE_KEY_PEM_FILE: /run/secrets/AUTH_PRIVATE_KEY_PEM
@@ -3724,7 +3867,7 @@ index 32361ea..444cf84 100644
        FERNET_TOKEN_KEY_FILE: /run/secrets/FERNET_TOKEN_KEY
        FERNET_FIELD_KEY_FILE: /run/secrets/FERNET_FIELD_KEY
        # legacy aliases (IF-02): the data-plane anchors until user-service stops reading them
-@@ -457,10 +513,13 @@ services:
+@@ -457,10 +515,13 @@ services:
        # strict overlay requires the origins and trusts exactly Caddy's one hop).
        CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
        TRUSTED_PROXY_HOPS: "0"
@@ -3739,7 +3882,7 @@ index 32361ea..444cf84 100644
                {source: FERNET_TOKEN_KEY, target: /run/secrets/FERNET_TOKEN_KEY},
                {source: FERNET_FIELD_KEY, target: /run/secrets/FERNET_FIELD_KEY},
                {source: GOOGLE_OAUTH_CLIENT_SECRET, target: /run/secrets/GOOGLE_OAUTH_CLIENT_SECRET}]
-@@ -500,7 +559,9 @@ services:
+@@ -500,7 +561,9 @@ services:
        SAFETY_EVENTS_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
        ESCALATION_NOTIFICATION_SERVICE_URL: *notification-url
        CLINICIAN_REGISTRY_USER_SERVICE_URL: *user-url
@@ -3750,7 +3893,7 @@ index 32361ea..444cf84 100644
                *s-portkey, *s-anthropic,
                {source: SAFETY_REPO_POSTGRES_DSN, target: /run/secrets/SAFETY_REPO_POSTGRES_DSN}]
      ports:
-@@ -555,7 +616,9 @@ services:
+@@ -555,7 +618,9 @@ services:
        # legacy aliases (IF-02)
        KAFKA_ENABLED: "true"
        NOTIFICATION_USER_SERVICE_URL: *user-url
@@ -3761,7 +3904,7 @@ index 32361ea..444cf84 100644
                {source: EMAIL_SMTP_USERNAME, target: /run/secrets/EMAIL_SMTP_USERNAME},
                {source: EMAIL_SMTP_PASSWORD, target: /run/secrets/EMAIL_SMTP_PASSWORD},
                {source: SMS_AUTH_TOKEN, target: /run/secrets/SMS_AUTH_TOKEN}]
-@@ -599,7 +662,9 @@ services:
+@@ -599,7 +664,9 @@ services:
        DIAGNOSIS_SESSION_REDIS_HOST: *redis-host
        DIAGNOSIS_SESSION_REDIS_PORT: *redis-port
        DIAGNOSIS_SESSION_REDIS_PASSWORD_FILE: *redis-password-file
@@ -3772,7 +3915,7 @@ index 32361ea..444cf84 100644
                *s-redis, *s-portkey, *s-anthropic]
      ports:
        - "127.0.0.1:8004:8004"
-@@ -648,7 +713,9 @@ services:
+@@ -648,7 +715,9 @@ services:
        WEAVIATE_GRPC_PORT: 50051
        WEAVIATE_API_KEY_FILE: /run/secrets/WEAVIATE_API_KEY
        MEMORY_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
@@ -3783,7 +3926,7 @@ index 32361ea..444cf84 100644
                *s-redis, *s-weaviate]
      ports:
        - "127.0.0.1:8005:8005"
-@@ -689,7 +756,9 @@ services:
+@@ -689,7 +758,9 @@ services:
        THERAPY_SESSION_REDIS_PASSWORD_FILE: *redis-password-file
        THERAPY_KAFKA_ENABLED: "true"
        THERAPY_CONTEXT_MEMORY_SERVICE_URL: *memory-url
@@ -3794,7 +3937,7 @@ index 32361ea..444cf84 100644
                *s-redis, *s-portkey, *s-anthropic]
      ports:
        - "127.0.0.1:8006:8006"
-@@ -714,12 +783,15 @@ services:
+@@ -714,12 +785,15 @@ services:
        <<: [*app-env, *data-plane-env, *llm-env]
        PERSONALITY_ENVIRONMENT: ${ENVIRONMENT:-development}
        PERSONALITY_PORT: 8007
@@ -3811,7 +3954,7 @@ index 32361ea..444cf84 100644
                *s-redis, *s-portkey, *s-anthropic]
      ports:
        - "127.0.0.1:8007:8007"
-@@ -750,7 +822,10 @@ services:
+@@ -750,7 +824,10 @@ services:
        ORCHESTRATOR_TURN_TIMEOUT_SECONDS: "20"
        ORCHESTRATOR_AGENT_TIMEOUT_SECONDS: "8"
        ORCHESTRATOR_SAFETY_CHECK_TIMEOUT_SECONDS: "2"
@@ -3822,7 +3965,7 @@ index 32361ea..444cf84 100644
        ORCHESTRATOR_CRISIS_RESPONSE_BUDGET_SECONDS: "2.8"
        ORCHESTRATOR_CHECKPOINT_TTL_DAYS: "30"
        ORCHESTRATOR_CHECKPOINT_JANITOR_INTERVAL_SECONDS: "3600"
-@@ -767,7 +842,9 @@ services:
+@@ -767,7 +844,9 @@ services:
        ORCHESTRATOR_CORS_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
        TRUSTED_PROXY_HOPS: "0"
        ORCHESTRATOR_TRUSTED_PROXY_HOPS: "0"
@@ -3833,7 +3976,7 @@ index 32361ea..444cf84 100644
                *s-portkey, *s-anthropic]
      ports:
        - "127.0.0.1:8000:8000"
-@@ -815,7 +892,9 @@ services:
+@@ -815,7 +894,9 @@ services:
        # legacy aliases (IF-02)
        CONSUMER_KAFKA_ENABLED: "true"
        CONSUMER_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
@@ -3844,7 +3987,7 @@ index 32361ea..444cf84 100644
      ports:
        - "127.0.0.1:8009:8009"
      depends_on:
-@@ -843,6 +922,9 @@ services:
+@@ -843,6 +924,9 @@ services:
    # publishes 80/443 and pins the sites to api.<DOMAIN> and auth.<DOMAIN> (automatic HTTPS).
    # Caddy gets only its own variables, and its one secret, BASIC_AUTH_HASH, as a file.
    caddy:
@@ -3854,7 +3997,7 @@ index 32361ea..444cf84 100644
      image: caddy:2.8-alpine
      environment:
        DOMAIN: ${DOMAIN:-localhost}
-@@ -879,6 +961,7 @@ services:
+@@ -879,6 +963,7 @@ services:
    # DEV-ONLY debug UIs. Guarded behind the "dev" profile so they are NOT started in
    # production (REV-11). Start locally with: docker compose --profile dev up -d
    mailhog:
@@ -3862,7 +4005,7 @@ index 32361ea..444cf84 100644
      image: mailhog/mailhog:v1.0.1
      profiles: ["dev"]
      ports:
-@@ -890,6 +973,7 @@ services:
+@@ -890,6 +975,7 @@ services:
  
    # Kafka UI for development (dev profile only)
    kafka-ui:
@@ -3870,7 +4013,7 @@ index 32361ea..444cf84 100644
      image: provectuslabs/kafka-ui:v0.7.2   # pinned, never :latest (MVP-045)
      profiles: ["dev"]
      environment:
-@@ -934,8 +1018,36 @@ configs:
+@@ -934,8 +1020,36 @@ configs:
      content: "${FERNET_FIELD_KEY:-3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=}\n"
    USER_SERVICE_FIELD_ENCRYPTION_KEY:
      content: "${USER_SERVICE_FIELD_ENCRYPTION_KEY:-dev-encryption-key-32-characters}\n"
@@ -3907,7 +4050,7 @@ index 32361ea..444cf84 100644
    GOOGLE_OAUTH_CLIENT_SECRET:
      content: "${GOOGLE_OAUTH_CLIENT_SECRET:-}\n"
    POSTGRES_PASSWORD:
-@@ -946,6 +1058,9 @@ configs:
+@@ -946,6 +1060,9 @@ configs:
      content: "${POSTGRES_SUPERUSER_PASSWORD:-solace_superuser_dev_only}\n"
    REDIS_PASSWORD:
      content: "${REDIS_PASSWORD:-solace_redis_dev_only}\n"
@@ -3917,7 +4060,7 @@ index 32361ea..444cf84 100644
    # derived from the passwords above (env-contract.yaml, derive)
    DATABASE_URL:
      content: "postgresql+asyncpg://solace_migrator:${POSTGRES_MIGRATOR_PASSWORD:-solace_migrator_dev_only}@postgres:5432/solace\n"
-@@ -982,6 +1097,9 @@ configs:
+@@ -982,6 +1099,9 @@ configs:
  volumes:
    postgres_data:
      driver: local
@@ -3927,6 +4070,46 @@ index 32361ea..444cf84 100644
    redis_data:
      driver: local
    kafka_data:
+diff --git a/docker/read-only/development.yml b/docker/read-only/development.yml
+new file mode 100644
+index 0000000..37c256d
+--- /dev/null
++++ b/docker/read-only/development.yml
+@@ -0,0 +1,4 @@
++# dev and test: compose refuses to start a read-only container that has an inline config (alertmanager in docker-compose.observability.yml extends this)
++services:
++  root-filesystem:
++    read_only: false
+diff --git a/docker/read-only/production.yml b/docker/read-only/production.yml
+new file mode 100644
+index 0000000..17d4a75
+--- /dev/null
++++ b/docker/read-only/production.yml
+@@ -0,0 +1,4 @@
++# strict: every config of the container is a file (alertmanager in docker-compose.observability.yml extends this)
++services:
++  root-filesystem:
++    read_only: true
+diff --git a/docker/read-only/staging.yml b/docker/read-only/staging.yml
+new file mode 100644
+index 0000000..17d4a75
+--- /dev/null
++++ b/docker/read-only/staging.yml
+@@ -0,0 +1,4 @@
++# strict: every config of the container is a file (alertmanager in docker-compose.observability.yml extends this)
++services:
++  root-filesystem:
++    read_only: true
+diff --git a/docker/read-only/test.yml b/docker/read-only/test.yml
+new file mode 100644
+index 0000000..37c256d
+--- /dev/null
++++ b/docker/read-only/test.yml
+@@ -0,0 +1,4 @@
++# dev and test: compose refuses to start a read-only container that has an inline config (alertmanager in docker-compose.observability.yml extends this)
++services:
++  root-filesystem:
++    read_only: false
 diff --git a/docker/strict/email-starttls b/docker/strict/email-starttls
 new file mode 100644
 index 0000000..09ef18e
@@ -9820,7 +10003,7 @@ index 7698952..0000000
 -}
 \ No newline at end of file
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index a8d7ec5..b46c40f 100644
+index a8d7ec5..8ce8872 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -5,18 +5,18 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
@@ -9851,12 +10034,15 @@ index a8d7ec5..b46c40f 100644
  ```
  
 -Without `docker-compose.observability.yml` the rules still run, but nobody is mailed.
-+Without `docker-compose.observability.yml` the rules still run, but nobody is mailed, and nothing measures the disks. Without `docker-compose.backup.yml` nothing is backed up ([backup runbook](backup-restore.md)), and [BackupStale](#backupstale) and [WalArchiveStale](#walarchivestale) fire.
++Without `docker-compose.observability.yml` the rules still run, but nobody is mailed, nothing measures the disks, and nothing restarts a service that hangs. Without `docker-compose.backup.yml` nothing is backed up ([backup runbook](backup-restore.md)), and [BackupStale](#backupstale) and [WalArchiveStale](#walarchivestale) fire.
  
  | Variable | Meaning |
  |---|---|
-@@ -84,6 +84,8 @@ To see when it failed, ask for the same expression over time: `docker compose ex
+@@ -82,8 +82,11 @@ To see when it failed, ask for the same expression over time: `docker compose ex
+ ## What alerting cannot see
+ 
  - **Alerting itself.** Nothing reports that Prometheus, Alertmanager or the mail relay is down. After every deploy and at every shift change, check that `docker compose ps alertmanager` shows `healthy` and send the test alert.
++- **Whether autoheal works.** Nothing reports that `autoheal` or `docker-socket-proxy` is down; then a service that hangs stays hung, and [ServiceNotReady](#servicenotready) is the only mail. `docker compose ps autoheal docker-socket-proxy` must show both `healthy`.
  - **A mail outage of more than an hour.** Alertmanager gives up on a mail after 1 minute and tries again while the alert still fires. An alert that ends before its first mail got out is never mailed. A single failure keeps its alert firing for 1 hour, so a failure that is older than that when the relay or Alertmanager comes back leaves no mail. A restart of Prometheus also ends that hour early. After such an outage, read what fired: `docker compose exec prometheus promtool query range --start=<unix time> --end=<unix time> --step=1m http://localhost:9090 'ALERTS{alertstate="firing"}'`.
  - **A gauge that no service exports.** Its rule never fires. [CrisisMetricMissing](#crisismetricmissing) watches four crisis gauges. After a deploy, run `count(solace_service_ready)` by hand: an empty answer means the rule is blind.
 +- **A disk that node-exporter may not look at.** [HostDiskUsage](#hostdiskusage) watches only the file systems that it can measure. After a deploy, run `node_filesystem_device_error == 1`: each answer is a mount point that nobody watches. `node_filesystem_size_bytes` must list the root file system and the volume of `BACKUP_TARGET_DIR`.
@@ -9864,7 +10050,7 @@ index a8d7ec5..b46c40f 100644
  - **A counter that no service exports.** An empty answer for a counter (its name ends in `_total`) can be normal: most have no series before the first failure. It does not tell you whether the rule works.
  - **More failures soon after the last one.** A failure less than 7 minutes after the last one may send no mail of its own until the next repeat (1 hour on the crisis path, 4 hours otherwise): 5 minutes until `failing="now"` ends, plus the time until Prometheus and Alertmanager notice. Read the counter. A later failure is mailed, as long as mail works.
  - **More failures during a mail outage, also a short one.** Alertmanager compares with the last mail that went out. If the first failure was mailed, a new one during the outage may show only in the next repeat, or not at all if the alert ends first. After every mail outage, read the counters and what fired, as above.
-@@ -205,6 +207,10 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+@@ -205,6 +208,10 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
  2. Kafka: `docker compose ps kafka` and its log. If it is healthy, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
  3. The log of the service since the first failure: is the event still in the outbox, waiting for the next attempt, or was it dropped?
  4. Watch `CrisisOutboxBacklog`: a lasting broker outage raises that alert next.
@@ -9875,7 +10061,46 @@ index a8d7ec5..b46c40f 100644
  
  **Escalate** to the on-call clinical lead if the service is safety-service or orchestrator-service, and step 1 still names it 10 minutes after the first mail or step 3 shows a dropped event. Tell the owner of the service otherwise.
  
-@@ -263,3 +269,127 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+@@ -239,6 +246,38 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+ 
+ **Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service or notification-service is down: people in crisis may get no answer, or no clinician is told. Otherwise tell the owner of the service.
+ 
++## ContainerUnhealthy
++
++**Meaning.** One of two things happened to the service in the mail. Its process is a new one since at most 15 minutes: it hung and autoheal restarted it, it crashed and Docker restarted it, or somebody deployed it. Or one of its background tasks has ended, and autoheal is about to restart it. Metrics: `process_start_time_seconds` and `solace_background_task_up`.
++
++Autoheal restarts an app service after about 1 minute of failed `/live` checks. The service gets 60 seconds to finish and is then killed; a hung one needs them all, so it starts again about 2 to 3 minutes after it hung, and then has to come up. When several services hang, they are restarted side by side, and none waits for another. Prometheus cannot scrape a hung process, so for a hang this mail comes after the restart, and [ServiceNotReady](#servicenotready) may come first.
++
++**A deploy or a restart by hand raises it too**, once for each service that was recreated, and it ends about 20 minutes later. Silence it for the planned time, before you start:
++
++```bash
++docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093 silence add alertname=ContainerUnhealthy --duration=45m --author="<your name>" --comment="planned deploy"
++```
++
++**First checks**
++
++1. Was it a deploy? Then check `docker compose ps`: every service must be `healthy`. That is all.
++2. `docker compose logs autoheal`: a line `found to be unhealthy - Restarting container now` names the container and the time. No such line: the process ended by itself, so look for the cause at the end of its log.
++3. The log of the service before the restart (`docker compose logs --since 30m <service>`): `background_task_exited` names a task that ended. If the log just stops, it hung.
++4. Is it a loop? More than one restart in the log of autoheal means that the cause is still there. If the service only needs longer than 3 minutes to start, or the loop makes things worse, stop the restarts: `docker compose stop autoheal`. Start it again afterwards with `docker compose up -d autoheal`; until then a service that hangs stays hung.
++5. safety-service and orchestrator-service hold in memory the crisis events that they could not store yet, and a process that hung or was killed lost them. For these two do step 6 of [CrisisEventPublishFailures](#crisiseventpublishfailures).
++
++Autoheal restarts only the unhealthy app services (label `solace.autoheal`) of its own compose project, never those of a second stack on the host, and never Postgres, Redis or Kafka. It asks Docker again right before each restart, and leaves a service alone that has recovered, is stopped or paused, or got a stop signal within the last 90 seconds. The log then says `leaving it alone`. A line `the restart failed` means that Docker or the proxy refused; autoheal tries again 10 seconds later, or after 90 seconds if the service had already got its stop signal.
++
++**Before you stop, remove or redeploy a service that hangs, or the whole stack while one hangs, stop autoheal.** Docker does not take back a restart that has begun: it would start the service again after your stop. This command returns when no restart is running any more: at once if there is none, else after 2 minutes at most:
++
++```bash
++docker compose stop autoheal && docker compose stop <service>
++```
++
++Do the same when you give a stop more time than the usual 60 seconds (`stop -t`). Afterwards look at `docker compose ps`, and start autoheal again: `docker compose up -d autoheal`.
++
++**Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service or notification-service was restarted more than once, or if step 5 finds an event. Otherwise tell the owner of the service.
++
+ ## RateLimitBackendErrors
+ 
+ **Meaning.** Within about the last hour, the service in the mail could not reach Redis to count requests. It may work again by now. While Redis is away, login and the other auth routes answer 503, and all other routes, chat included, run without a limit (D-26). Metric: `solace_rate_limit_backend_errors_total`.
+@@ -263,3 +302,127 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
  3. Was a session revoked for a security reason (stolen device, password reset) before or during the failures? [Is it still happening](#is-it-still-happening) shows how to find when they were. List those accounts for the security owner.
  
  **Escalate** to the security owner at once if step 3 finds a session, also when the failures have stopped. Otherwise tell the platform owner if step 1 still names a service 10 minutes after the first mail.
@@ -10732,6 +10957,132 @@ index 78cddb7..8d42d60 100644
  
  ## Clean the keys out of a working-tree `.env` (owner, once)
  
+diff --git a/infrastructure/autoheal/autoheal.sh b/infrastructure/autoheal/autoheal.sh
+new file mode 100644
+index 0000000..c51b403
+--- /dev/null
++++ b/infrastructure/autoheal/autoheal.sh
+@@ -0,0 +1,120 @@
++#!/bin/sh
++# Restarts the containers of its own compose project that have the label <AUTOHEAL_CONTAINER_LABEL>=true and that Docker
++# calls unhealthy (MVP-119, WS-04.13; docker-compose.observability.yml, service autoheal, which sets every variable).
++#
++# In place of the loop of the image willfarrell/autoheal:1.2.0 (sh, curl and jq come from there). That one restarts on a
++# list that can be minutes old, waits for each restart before the next one, and starts again what somebody stops:
++#   - Docker is asked again right before each restart, so a container that has recovered or was stopped is left alone.
++#   - A container that somebody is stopping still counts as running and unhealthy until its grace is over. Only the events
++#     tell: the signal of the stop is one. Docker keeps just the last 256 events of the whole host, which can be seconds on
++#     a busy one. So `follow` gets each signal at the moment it is sent, and `signals` remembers it for longer than a stop
++#     takes. Each round also asks for the last ones, for the time in which nobody followed (the proxy was restarted).
++#   - The restarts run side by side. `heal` writes its own ones down too, so none is asked for twice. One that fails is
++#     crossed out and asked for again in the next round, unless Docker had already sent the signal of the stop.
++#   - Docker does not take back a restart that has begun. So when this script is stopped it ends only after the last one,
++#     and at once when none is running: after `docker compose stop autoheal` nothing comes back.
++# It fails closed: without an answer from Docker it restarts nothing, says so in the log and asks again.
++# tests/bootstrap/test_mvp_119_autoheal.py
++set -u
++set -o pipefail
++
++# how long a signal counts as "is being stopped": the grace, then the kill, and some time for Docker
++HOLD=$((AUTOHEAL_DEFAULT_STOP_TIMEOUT + 30))
++OURS="\"label\":[\"${AUTOHEAL_CONTAINER_LABEL}=true\",\"com.docker.compose.project=${AUTOHEAL_PROJECT}\"]"
++signals=""      # lines "<time> <container id>"
++FOLLOWED=/run/autoheal/signals      # the same lines, from `follow`, which is a process of its own
++ASKED=/run/autoheal/asked           # a file for each container that we restart, with the time; gone when the restart failed
++ASKED_HOLD=$((CURL_TIMEOUT + 10))   # longer than a restart can run, so there is never a second one beside it
++restarts=""     # the process ids of our restarts
++stopping=""
++nap=""
++follower=""
++
++say() { echo "$(date '+%d-%m-%Y %H:%M:%S') $*"; }
++
++# ask <path> [curl options]: a GET
++ask() {
++  path="$1"; shift
++  curl -fsS -N -G --max-time 10 --unix-socket "$DOCKER_SOCK" "$@" "http://localhost$path"
++}
++
++unhealthy() {
++  ask /containers/json --data-urlencode "filters={\"health\":[\"unhealthy\"],$OURS}" | jq -r '.[] | "\(.Id) \(.Names[0])"'
++}
++
++# The signals that end a process (INT, QUIT, KILL, TERM), sent by `docker stop`, `kill` or `restart`. Not HUP or STOP.
++# events [curl options]: those since HOLD, and then each new one as it comes, until `until` or --max-time
++events() {
++  ask /events --data-urlencode "since=$(($(date +%s) - HOLD))" "$@" \
++      --data-urlencode "filters={\"type\":[\"container\"],\"event\":[\"kill\"],$OURS}" |
++    jq --unbuffered -r 'select(.Actor.Attributes.signal | IN("2", "3", "9", "15")) | "\(.time) \(.Actor.ID)"'
++}
++
++recent_signals() { events --data-urlencode "until=$(jq -n now)"; }
++
++# It starts again every 10 minutes, so that the file stays small. The main loop reports a Docker that does not answer.
++follow() {
++  while :; do
++    recent <"$FOLLOWED" >"$FOLLOWED.new" && mv "$FOLLOWED.new" "$FOLLOWED"
++    events --max-time 600 >>"$FOLLOWED" 2>/dev/null
++    find "$ASKED" -type f -mmin "+$((ASKED_HOLD / 60 + 1))" -exec rm -f {} +
++    sleep 1
++  done
++}
++
++recent() { awk -v from="$(($(date +%s) - HOLD))" '$1 >= from'; }
++
++# remember <lines>: adds them and what `follow` has seen to `signals`, and drops the old ones
++remember() {
++  lines=$(printf '%s\n%s\n' "$signals" "$1" | cat - "$FOLLOWED" | recent | sort -u) && signals="$lines"
++}
++
++heal() {
++  id="$1"; who="Container $2 ($(echo "$id" | cut -c 1-12))"
++  # before the look at its state: a restart that ends in between has changed the state already
++  if asked=$(cat "$ASKED/$id" 2>/dev/null) && [ $(($(date +%s) - ${asked:-0})) -lt "$ASKED_HOLD" ]; then
++    say "$who: we asked for its restart already - leaving it alone"; return
++  fi
++  fresh=$(recent_signals) && state=$(ask "/containers/$id/json" | jq -r '"\(.State.Status) and \(.State.Health.Status)"') && remember "$fresh" ||
++    { say "$who: Docker did not answer - leaving it alone"; return; }
++  case "$signals" in *"$id"*) say "$who is being stopped or restarted already - leaving it alone"; return;; esac
++  [ "$state" = "running and unhealthy" ] || { say "$who is $state now - leaving it alone"; return; }
++  [ -z "$stopping" ] || return
++  say "$who found to be unhealthy - Restarting container now with ${AUTOHEAL_DEFAULT_STOP_TIMEOUT}s timeout"
++  date +%s >"$ASKED/$id" || { say "$who: cannot write to $ASKED - leaving it alone"; return; }
++  curl -fsS -X POST --max-time "$CURL_TIMEOUT" --unix-socket "$DOCKER_SOCK" \
++      "http://localhost/containers/$id/restart?t=$AUTOHEAL_DEFAULT_STOP_TIMEOUT" || { say "$who: the restart failed"; rm -f "$ASKED/$id"; } &
++  restarts="$restarts $!"
++}
++
++# sh runs a trap only after the command that it waits for, so the nap is a job of its own
++trap 'stopping=1; [ -z "$nap" ] || kill "$nap" 2>/dev/null' TERM INT
++
++begin=$(($(date +%s) + AUTOHEAL_START_PERIOD))
++: >"$FOLLOWED" && mkdir -p "$ASKED" || exit 1
++while [ -z "$stopping" ]; do
++  [ -n "$follower" ] && kill -0 "$follower" 2>/dev/null || { follow & follower=$!; }
++  if new=$(recent_signals) && list=$(unhealthy); then
++    remember "$new"
++    if [ "$(date +%s)" -ge "$begin" ]; then
++      # not a pipe: the restarts must be jobs of this shell, or it could not wait for them
++      while read -r id name; do
++        [ -z "$id" ] || heal "$id" "$name"
++      done <<EOF
++$list
++EOF
++    fi
++  else
++    say "Docker did not answer - restarting nothing"
++  fi
++  [ -z "$stopping" ] || break
++  sleep "$AUTOHEAL_INTERVAL" & nap=$!
++  wait "$nap"
++done
++
++trap '' TERM INT        # a second signal would end a `wait` before the restart is over
++say "Stopping, after the restarts that have begun"
++kill "$follower" 2>/dev/null
++# Not a bare `wait`: the curl and jq of `follow` outlive it, become children of this shell (process 1), and run for minutes.
++for job in $restarts; do wait "$job"; done
++exit 0
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
 index b0ab048..eaedd05 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
@@ -12198,6 +12549,73 @@ index 216b9aa..62579c4 100644
    SsmSessionCommand:
      Description: Open a keyless shell on the host (requires the deployer policy).
      Value: !Sub "aws ssm start-session --target ${Instance} --region ${AWS::Region}"
+diff --git a/infrastructure/docker-socket-proxy/haproxy.cfg b/infrastructure/docker-socket-proxy/haproxy.cfg
+new file mode 100644
+index 0000000..31d1ed8
+--- /dev/null
++++ b/infrastructure/docker-socket-proxy/haproxy.cfg
+@@ -0,0 +1,61 @@
++# The only way to the Docker socket (MVP-119, WS-04.13; docker-compose.observability.yml, service docker-socket-proxy).
++#
++# Whoever reaches the Docker socket owns the host. This file replaces the rules of the image, whose switches cannot allow
++# a restart alone: POST=0 refuses it too, and POST=1 with CONTAINERS=1 also lets create, exec and archive through.
++#
++# Two doors, each closed by default:
++#   /sock/proxy.sock   for autoheal, which has no network: list and inspect the containers, read the events, restart one
++#   tcp 2375           for the log shipper (WS-04.14) on the internal network socketproxy: reading only
++# To add a request, add a whole path with ^ and $. Never `archive` (reads any file, the secrets too), `exec`, `create`,
++# `attach` or `stop`. The path is compared as it was sent, so an encoded one (%2F) never matches.
++# tests/bootstrap/test_mvp_119_autoheal.py sends each request, allowed and denied, through both doors.
++global
++    log stdout format raw daemon
++    maxconn 100
++    # one thread: otherwise one for each CPU, and a large host would pass pids_limit
++    nbthread 1
++    hard-stop-after 5s
++
++defaults
++    mode http
++    log global
++    option httplog
++    option http-server-close
++    timeout http-request 10s
++    timeout queue 30s
++    timeout connect 10s
++    # longer than a restart takes (60 s of grace), and long enough to follow the log of a quiet container
++    timeout client 1h
++    timeout server 1h
++
++frontend restart
++    bind /sock/proxy.sock mode 660
++    acl list path_reg ^(/v[0-9.]+)?/containers/json$
++    acl inspect path_reg ^(/v[0-9.]+)?/containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/json$
++    # who is being stopped: only the events tell
++    acl events path_reg ^(/v[0-9.]+)?/events$
++    acl restart path_reg ^(/v[0-9.]+)?/containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/restart$
++    # Docker speaks h2c: after an upgrade the proxy only copies bytes and asks no rule again. And no request here has a body:
++    # the length is compared as text, because as a number it has 32 bits here, and HTTP/2 is refused, because there a body
++    # needs no header.
++    http-request deny if { req.ver 2.0 } or { req.hdr_cnt(upgrade) gt 0 } or { req.hdr_cnt(transfer-encoding) gt 0 } or { req.fhdr(content-length) -m reg [^0] }
++    http-request deny unless METH_GET list or METH_GET inspect or METH_GET events or { method POST } restart
++    # there is a look at the list every few seconds; restarts and refusals stay in the log
++    http-request set-log-level silent if METH_GET
++    default_backend docker
++
++frontend read
++    bind :2375
++    acl ping path_reg ^(/v[0-9.]+)?/_ping$
++    acl version path_reg ^(/v[0-9.]+)?/version$
++    acl list path_reg ^(/v[0-9.]+)?/containers/json$
++    acl container path_reg ^(/v[0-9.]+)?/containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/(json|logs)$
++    acl networks path_reg ^(/v[0-9.]+)?/networks$
++    http-request deny if { req.ver 2.0 } or { req.hdr_cnt(upgrade) gt 0 } or { req.hdr_cnt(transfer-encoding) gt 0 } or { req.fhdr(content-length) -m reg [^0] }
++    # METH_GET is GET and HEAD
++    http-request deny unless METH_GET ping or METH_GET version or METH_GET list or METH_GET container or METH_GET networks
++    http-request set-log-level silent
++    default_backend docker
++
++backend docker
++    server socket /var/run/docker.sock
 diff --git a/infrastructure/prometheus/prometheus.yml b/infrastructure/prometheus/prometheus.yml
 index 8e23290..1b4e49c 100644
 --- a/infrastructure/prometheus/prometheus.yml
@@ -12226,7 +12644,7 @@ index 8e23290..1b4e49c 100644
 +    static_configs:
 +      - targets: ["node-exporter:9100"]
 diff --git a/infrastructure/prometheus/rules/solace.yml b/infrastructure/prometheus/rules/solace.yml
-index 0aa2ab5..daba3d2 100644
+index 0aa2ab5..f12a127 100644
 --- a/infrastructure/prometheus/rules/solace.yml
 +++ b/infrastructure/prometheus/rules/solace.yml
 @@ -1,8 +1,10 @@
@@ -12243,7 +12661,30 @@ index 0aa2ab5..daba3d2 100644
  #
  # keep_firing_for: 1h on the counter rules. One failure is over for increase() after 5 minutes, and Alertmanager
  # never mails an alert that ended before it was first sent. The hour lets the alert outlive an outage of
-@@ -269,3 +271,159 @@ groups:
+@@ -204,6 +206,22 @@ groups:
+           summary: "{{ $labels.service }} is down or not ready"
+           runbook_url: docs/runbooks/alerting.md#servicenotready
+ 
++      # MVP-119. First arm: a background task has ended, so /live answers 503 and autoheal will restart the service. Second
++      # arm: the process is a new one. A hung process cannot be scraped, so only this arm sees it, after the restart; it
++      # also sees a crash and a deploy. The two go over into each other as one alert, and the hold covers the start.
++      - alert: ContainerUnhealthy
++        expr: |
++          (min by (service) (solace_background_task_up) == 0)
++          or
++          (max by (service) (changes(process_start_time_seconds{job="solace-services"}[15m])) > 0)
++        for: 1m
++        keep_firing_for: 5m
++        labels:
++          severity: page
++        annotations:
++          summary: "{{ $labels.service }} was restarted within the last 15 minutes, or one of its background tasks is dead"
++          runbook_url: docs/runbooks/alerting.md#containerunhealthy
++
+       # D-26: while Redis is away auth routes answer 503 and the other routes are not limited
+       - alert: RateLimitBackendErrors
+         expr: |
+@@ -269,3 +287,159 @@ groups:
          annotations:
            summary: "{{ $labels.service }} could not check whether a token is revoked in the last 5 minutes"
            runbook_url: docs/runbooks/alerting.md#tokenrevocationcheckerrors
@@ -12404,10 +12845,74 @@ index 0aa2ab5..daba3d2 100644
 +          summary: "The nightly check of the audit chain has written no result for 26 hours"
 +          runbook_url: docs/runbooks/alerting.md#auditverifytextfilestale
 diff --git a/infrastructure/prometheus/tests/solace_rules_test.yml b/infrastructure/prometheus/tests/solace_rules_test.yml
-index bfae93e..8a5a81b 100644
+index bfae93e..b60e332 100644
 --- a/infrastructure/prometheus/tests/solace_rules_test.yml
 +++ b/infrastructure/prometheus/tests/solace_rules_test.yml
-@@ -589,3 +589,355 @@ tests:
+@@ -470,6 +470,63 @@ tests:
+               summary: "safety-service is down or not ready"
+               runbook_url: docs/runbooks/alerting.md#servicenotready
+ 
++  # --- ContainerUnhealthy (MVP-119, WS-04.13) --------------------------------------------------------------------
++  - name: a dead background task fires, and the restart that follows keeps the one alert until 20 minutes later
++    interval: 15s
++    input_series:
++      # the consumer dies at 5m15s, autoheal restarts the service at 9m, and it answers again at 11m15s
++      - series: 'solace_background_task_up{job="solace-services",service="notification-service",task="consumer"}'
++        values: '1x20 0x14 stale _x7 1x100'
++      - series: 'solace_background_task_up{job="solace-services",service="notification-service",task="repager"}'
++        values: '1x35 stale _x7 1x100'
++      - series: 'process_start_time_seconds{job="solace-services",service="notification-service"}'
++        values: '1000x35 stale _x7 2000x100'
++      - series: 'solace_background_task_up{job="solace-services",service="user-service",task="sweeper"}'
++        values: '1x145'
++      - series: 'process_start_time_seconds{job="solace-services",service="user-service"}'
++        values: '1000x145'
++    alert_rule_test:
++      - {eval_time: 6m, alertname: ContainerUnhealthy, exp_alerts: []}
++      - eval_time: 6m30s
++        alertname: ContainerUnhealthy
++        exp_alerts:
++          - &unhealthy
++            exp_labels: {severity: page, service: notification-service}
++            exp_annotations:
++              summary: "notification-service was restarted within the last 15 minutes, or one of its background tasks is dead"
++              runbook_url: docs/runbooks/alerting.md#containerunhealthy
++      - {eval_time: 10m30s, alertname: ContainerUnhealthy, exp_alerts: [*unhealthy]}
++      - {eval_time: 12m, alertname: ContainerUnhealthy, exp_alerts: [*unhealthy]}
++      - {eval_time: 23m, alertname: ContainerUnhealthy, exp_alerts: [*unhealthy]}
++      - {eval_time: 30m, alertname: ContainerUnhealthy, exp_alerts: []}
++
++  - name: a hung service cannot be scraped, so its alert comes a minute after the restart
++    interval: 15s
++    input_series:
++      - series: 'process_start_time_seconds{job="solace-services",service="notification-service"}'
++        values: '1000x20 stale _x11 1500x60'
++    alert_rule_test:
++      - {eval_time: 8m, alertname: ContainerUnhealthy, exp_alerts: []}
++      - {eval_time: 8m45s, alertname: ContainerUnhealthy, exp_alerts: []}
++      - {eval_time: 9m30s, alertname: ContainerUnhealthy, exp_alerts: [*unhealthy]}
++
++  - name: a first start, a scrape gap without a restart, a task that is down for seconds and another job stay silent
++    interval: 15s
++    input_series:
++      - series: 'process_start_time_seconds{job="solace-services",service="user-service"}'
++        values: '_x20 1000x100'
++      - series: 'process_start_time_seconds{job="solace-services",service="safety-service"}'
++        values: '1000x20 stale _x19 1000x80'
++      - series: 'solace_background_task_up{job="solace-services",service="memory-service",task="consumer"}'
++        values: '1x20 0x2 1x97'
++      - series: 'process_start_time_seconds{job="node",instance="node-exporter:9100"}'
++        values: '1000x20 2000x100'
++    alert_rule_test:
++      - {eval_time: 6m, alertname: ContainerUnhealthy, exp_alerts: []}
++      - {eval_time: 7m, alertname: ContainerUnhealthy, exp_alerts: []}
++      - {eval_time: 11m30s, alertname: ContainerUnhealthy, exp_alerts: []}
++      - {eval_time: 20m, alertname: ContainerUnhealthy, exp_alerts: []}
++
+   # --- RateLimitBackendErrors (D-26) -------------------------------------------------------------------------
+   - name: rate-limit backend errors fire per service, on an existing counter and on one born at 1
+     interval: 15s
+@@ -589,3 +646,355 @@ tests:
        # a full hour after the last failure, not after the first
        - {eval_time: 1h30m, alertname: TokenRevocationCheckErrors, exp_alerts: [*revocation_user_held]}
        - {eval_time: 1h37m, alertname: TokenRevocationCheckErrors, exp_alerts: []}
@@ -16079,17 +16584,27 @@ index 1d08bd8..5c12ff2 100644
  COPY services/shared/ ./services/shared/
  COPY infrastructure/__init__.py ./infrastructure/__init__.py
 diff --git a/services/diagnosis_service/src/domain/differential.py b/services/diagnosis_service/src/domain/differential.py
-index fd1fe92..6920311 100644
+index fd1fe92..92762c5 100644
 --- a/services/diagnosis_service/src/domain/differential.py
 +++ b/services/diagnosis_service/src/domain/differential.py
-@@ -5,6 +5,7 @@ Generates clinical hypotheses with confidence scores and dimensional mapping.
+@@ -3,8 +3,8 @@ Solace-AI Diagnosis Service - DSM-5-TR/HiTOP Differential Generation.
+ Generates clinical hypotheses with confidence scores and dimensional mapping.
+ """
  from __future__ import annotations
- import json
+-import json
  import re
 +from collections.abc import Mapping
  from dataclasses import dataclass, field
  from decimal import Decimal
  from typing import TYPE_CHECKING, Any
+@@ -14,6 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ 
+ from ..schemas import SymptomDTO, HypothesisDTO, SymptomType, SeverityLevel
++from .symptom_extractor import parse_llm_json
+ 
+ if TYPE_CHECKING:
+     from services.shared.infrastructure.llm_client import UnifiedLLMClient
 @@ -35,11 +36,55 @@ DIFFERENTIAL_PROMPT = (
  )
  
@@ -16178,39 +16693,112 @@ index fd1fe92..6920311 100644
              )
              result.hypotheses.append(hypothesis)
  
-@@ -477,13 +526,16 @@ class DifferentialGenerator:
-                 # Only a symptom that the model was given can support a hypothesis. It may name others.
-                 names = [_plain(c) for c in criteria if isinstance(c, str)] if isinstance(criteria, list) else []
-                 criteria_met = [given[name] for name in dict.fromkeys(names) if name in given]
+@@ -466,48 +515,77 @@ class DifferentialGenerator:
+                 task_type="diagnosis",
+                 max_tokens=600,
+             )
+-            parsed = json.loads(response.strip())
+-            given = {_plain(s.name): s.name for s in symptoms}
+-            llm_hypotheses: list[HypothesisDTO] = []
+-            for item in parsed["hypotheses"]:
+-                confidence = float(item.get("confidence", 0.5))
+-                if confidence < self._settings.min_confidence_threshold:
+-                    continue
+-                criteria = item.get("criteria_met")
+-                # Only a symptom that the model was given can support a hypothesis. It may name others.
+-                names = [_plain(c) for c in criteria if isinstance(c, str)] if isinstance(criteria, list) else []
+-                criteria_met = [given[name] for name in dict.fromkeys(names) if name in given]
 -                if not criteria_met:
-+                code = item.get("dsm5_code")
-+                code = code.strip().upper() if isinstance(code, str) else ""
-+                if not criteria_met or not _LLM_CODE.fullmatch(code):
-                     continue
-+                severity = item.get("severity")
-                 llm_hypotheses.append(HypothesisDTO(
-                     hypothesis_id=uuid4(),
-                     name=item.get("name", "Unknown"),
+-                    continue
+-                llm_hypotheses.append(HypothesisDTO(
+-                    hypothesis_id=uuid4(),
+-                    name=item.get("name", "Unknown"),
 -                    dsm5_code=item.get("dsm5_code", ""),
 -                    icd11_code="",
-+                    dsm5_code=code,
-+                    icd11_code="",  # the prompt does not ask for it, and nothing here could check it
-                     confidence=Decimal(str(round(confidence, 2))),
-                     confidence_interval=(
-                         Decimal(str(max(0, confidence - 0.15))),
-@@ -492,7 +544,8 @@ class DifferentialGenerator:
-                     criteria_met=criteria_met,
-                     criteria_missing=[],
-                     supporting_evidence=[item.get("reasoning", "")],
+-                    confidence=Decimal(str(round(confidence, 2))),
+-                    confidence_interval=(
+-                        Decimal(str(max(0, confidence - 0.15))),
+-                        Decimal(str(min(1, confidence + 0.15))),
+-                    ),
+-                    criteria_met=criteria_met,
+-                    criteria_missing=[],
+-                    supporting_evidence=[item.get("reasoning", "")],
 -                    severity=SeverityLevel.MODERATE,
-+                    severity=(_SEVERITIES.get(_plain(severity), SeverityLevel.MODERATE) if isinstance(severity, str)
-+                              else SeverityLevel.MODERATE),
-                     hitop_dimensions=self._calculate_hitop_scores(symptoms),
-                 ))
-             logger.info("llm_differential_generated", count=len(llm_hypotheses))
-@@ -505,9 +558,10 @@ class DifferentialGenerator:
-         result.degraded.append("llm_unavailable")
-         return []
+-                    hitop_dimensions=self._calculate_hitop_scores(symptoms),
+-                ))
+-            logger.info("llm_differential_generated", count=len(llm_hypotheses))
+-            return llm_hypotheses
+-        except (json.JSONDecodeError, KeyError, ValueError) as e:
+-            # Only the type is logged: the error's text may quote the answer.
+-            logger.debug("llm_differential_parse_failed", error_type=type(e).__name__)
+         except Exception as e:
++            # Only the type is logged: the error's text may quote the answer.
+             logger.warning("llm_differential_failed", error_type=type(e).__name__)
+-        result.degraded.append("llm_unavailable")
+-        return []
++            result.degraded.append("llm_unavailable")
++            return []
++        parsed = parse_llm_json(response)
++        items = parsed.get("hypotheses") if isinstance(parsed, dict) else parsed
++        if not isinstance(items, list):
++            logger.warning("llm_differential_parse_failed")
++            result.degraded.append("llm_bad_response")
++            return []
++        given = {_plain(s.name): s.name for s in symptoms}
++        hitop_dimensions = self._calculate_hitop_scores(symptoms)
++        llm_hypotheses: list[HypothesisDTO] = []
++        skipped = 0
++        for item in items:
++            try:
++                hypothesis = self._hypothesis_of(item, given, hitop_dimensions)
++            except Exception:  # its text may quote the answer
++                skipped += 1
++                continue
++            if hypothesis is not None:
++                llm_hypotheses.append(hypothesis)
++        if skipped:
++            logger.warning("llm_differential_item_skipped", count=skipped)
++            result.degraded.append("llm_bad_response")
++        logger.info("llm_differential_generated", count=len(llm_hypotheses))
++        return llm_hypotheses
++
++    def _hypothesis_of(self, item: dict[str, Any], given: dict[str, str],
++                       hitop_dimensions: dict[str, Decimal]) -> HypothesisDTO | None:
++        """The hypothesis of one item of an answer, or None if the LLM is not sure enough or no symptom of ``given``
++        supports it. Raises if the item is invalid."""
++        confidence = float(item.get("confidence", 0.5))
++        if not 0 <= confidence <= 1:
++            raise ValueError("invalid item")
++        if confidence < self._settings.min_confidence_threshold:
++            return None
++        criteria = item.get("criteria_met")
++        # Only a symptom that the model was given can support a hypothesis. It may name others.
++        names = [_plain(c) for c in criteria if isinstance(c, str)] if isinstance(criteria, list) else []
++        criteria_met = [given[name] for name in dict.fromkeys(names) if name in given]
++        if not criteria_met:
++            return None
++        code = item.get("dsm5_code")
++        code = code.strip().upper() if isinstance(code, str) else ""
++        if not _LLM_CODE.fullmatch(code):
++            raise ValueError("invalid item")
++        severity = item.get("severity")
++        return HypothesisDTO(
++            hypothesis_id=uuid4(),
++            name=item.get("name", "Unknown"),
++            dsm5_code=code,
++            icd11_code="",  # the prompt does not ask for it, and nothing here could check it
++            confidence=Decimal(str(round(confidence, 2))),
++            confidence_interval=(
++                Decimal(str(max(0, confidence - 0.15))),
++                Decimal(str(min(1, confidence + 0.15))),
++            ),
++            criteria_met=criteria_met,
++            criteria_missing=[],
++            supporting_evidence=[item.get("reasoning", "")],
++            severity=(_SEVERITIES.get(_plain(severity), SeverityLevel.MODERATE) if isinstance(severity, str)
++                      else SeverityLevel.MODERATE),
++            hitop_dimensions=dict(hitop_dimensions),
++        )
  
 -    def _calculate_match_confidence(self, symptom_names: set[str], symptoms: list[SymptomDTO],
 +    def _calculate_match_confidence(self, symptom_names: set[str], symptoms: list[SymptomDTO], disorder: str,
@@ -16221,7 +16809,7 @@ index fd1fe92..6920311 100644
          required = set(criteria["required_symptoms"])
          supporting = set(criteria["supporting_symptoms"])
          all_criteria = required | supporting
-@@ -525,11 +579,21 @@ class DifferentialGenerator:
+@@ -525,11 +603,21 @@ class DifferentialGenerator:
          confidence = min(base_confidence + severity_boost, 0.95)
          if len(required_met) < len(required):
              confidence *= 0.7
@@ -16564,7 +17152,7 @@ index f05b875..33f5abd 100644
              result.hitop_scores = differential.hitop_scores
              result.recommended_questions = differential.recommended_questions
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index 32837ec..c536c7e 100644
+index 32837ec..9cfc0ac 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
 @@ -6,6 +6,7 @@ from __future__ import annotations
@@ -16575,26 +17163,70 @@ index 32837ec..c536c7e 100644
  from dataclasses import dataclass, field
  from decimal import Decimal
  from typing import TYPE_CHECKING, Any
-@@ -41,6 +42,7 @@ SYMPTOM_EXTRACTION_PROMPT = (
+@@ -28,22 +29,28 @@ logger = structlog.get_logger(__name__)
+ 
+ SYMPTOM_EXTRACTION_PROMPT = (
+     "You are a clinical symptom extractor. Analyze the user's message and extract "
+-    "mental health symptoms. For each symptom found, provide:\n"
+-    "- name: a snake_case identifier (e.g. depressed_mood, anxiety, sleep_disturbance). For any risk of "
+-    f"self-harm, suicide, overdose or homicide use exactly one of these names: {', '.join(SYMPTOM_RISK_CATEGORIES)}\n"
++    "mental health symptoms.\n\n"
++    "First give \"risks\": a list of every risk of self-harm, suicide, overdose or homicide in the message, and [] if "
++    f"there is none. Use only these names: {', '.join(SYMPTOM_RISK_CATEGORIES)}\n\n"
++    "Then give \"symptoms\". For each symptom found, provide:\n"
++    "- name: exactly one of the symptom names listed below. Name a risk here too. Leave out a symptom that has no "
++    "name in the list\n"
+     "- type: one of EMOTIONAL, COGNITIVE, SOMATIC, BEHAVIORAL\n"
+     "- severity: one of MINIMAL, MILD, MODERATE, MODERATELY_SEVERE, SEVERE\n"
+     "- confidence: 0.0-1.0\n"
+     "- evidence: the phrase from the text that indicates this symptom\n\n"
+-    "Respond with ONLY valid JSON: {\"symptoms\": [{\"name\": \"...\", \"type\": \"...\", "
++    "Respond with ONLY valid JSON: {\"risks\": [], \"symptoms\": [{\"name\": \"...\", \"type\": \"...\", "
+     "\"severity\": \"...\", \"confidence\": 0.0, \"evidence\": \"...\"}]}"
+ )
  
  _SYMPTOM_TYPE_MAP = {v.value: v for v in SymptomType}
  _SEVERITY_MAP = {v.value: v for v in SeverityLevel}
 +_SEVERITY_ORDER = list(SeverityLevel)  # ascending
  
- # The LLM must name a symptom with a short snake_case identifier. A name in any other form may quote the message.
- _SYMPTOM_NAME = re.compile(r"[a-z]+(?:_[a-z]+){0,3}")
-@@ -53,6 +55,10 @@ _NAME_IN_TEXT = re.compile(
+-# The LLM must name a symptom with a short snake_case identifier. A name in any other form may quote the message.
+-_SYMPTOM_NAME = re.compile(r"[a-z]+(?:_[a-z]+){0,3}")
++# The symptoms that the LLM may name besides those of the patterns and of a risk. Any other name is dropped: it may quote
++# the message. The list is frozen, like the word lists of ``risk.py``.
++_FURTHER_SYMPTOM_NAMES = frozenset({"rumination", "dissociation", "hallucinations", "disorganization", "aggression",
++                                    "emotional_flatness", "interpersonal_conflict"})
+ 
+ # The keys under which an answer gives the name of a symptom.
+ _NAME_KEYS = ("name", "symptom", "symptom_name")
+@@ -52,6 +59,27 @@ _NAME_KEYS = ("name", "symptom", "symptom_name")
+ _NAME_IN_TEXT = re.compile(
      rf"""\b(?:{'|'.join(_NAME_KEYS)})["'*`\\]*\s*:[\s*`\\]*(?:"([^"\\\n]*)|'([^'\\\n]*)|([^"',}}\]\n]+))"""
      r"""|[\[,]\s*["']([^"'\n]*)(?:["']\s*(?=[,\]])|\Z)""", re.IGNORECASE)
- 
++# The list of risks in such an answer: up to its end in brackets, else up to the end of the string or of the line.
++_RISK_LIST_IN_TEXT = re.compile(
++    r"""\brisks?["'*`\\]*\s*:[\s*`\\]*(?:\[([^\[\]{}]*)|["']?([^"'\[\]{}\n]+))""", re.IGNORECASE)
++# A name that is a key of such an answer, unless its whole value is empty or says no: "no plan stated, but daily" does not.
++_SAYS_NO = r"(?:-?0(?:\.0+)?|(?:false|null|none|no)\b\.?)"
++_KEY_IN_TEXT = re.compile(
++    rf"""["']([^"'\\\n]+)["']\s*:(?!\s*(?:(["'])\s*(?:{_SAYS_NO}\s*)?\2|["']?{_SAYS_NO}\s*\Z|{_SAYS_NO}(?:\s*[,}}\]]|[ \t]*\n)"""
++    r"""|\[\s*\]|\{\s*\}))""", re.IGNORECASE)
++# The evidence of a symptom, which quotes the message: a text or a list of texts, up to the end of the answer if it is cut
++# off. In doubt it ends too early or stays, so that it takes no risk with it: a text in quotation marks ends on its line, the
++# mark before a word begins another text, a text before a colon is a key, and a text without the marks ends before a risk
++# or a quoted key.
++_QUOTED = r"""(?:"(?:[^"\\\n]|\\.?)*+(?:"(?!\w)|\Z)|'(?:[^'\\\n]|\\.?)*+(?:'(?!\w)|\Z))"""
++_EVIDENCE = re.compile(
++    rf"""\bevidence["'*`\\]*\s*+:[\s*`]*+(?:{_QUOTED}(?!\s*+:)|\[\s*+(?:{_QUOTED}(?!\s*+:)\s*+,?\s*+)*+"""
++    r"""|\\"(?:[^"\\\n]|\\\\(?:\\["\\]|[^"\\\n])?)*+(?:\\"(?!\w|\s*+:)|\\*+"?\Z)"""  # in an answer that is written twice
++    r"""|(?:(?!\brisks?["'*`\\]*+\s*+:|(?<!\w)')[^",;\\\n{}\[\]])++)""", re.IGNORECASE)
++
 +# These symptoms read words that count for another one already (anxiety, restlessness, hyperactivity). They say nothing
 +# about how much of a message the rules have understood, so the LLM is asked as if they were not there.
 +_READ_TWICE = frozenset({"panic", "fear", "psychomotor"})
-+
+ 
  # The onset times that ``temporal_info`` may return. No open pattern belongs here: the word after "since" or
  # "started" can be a name or a disclosure, and the value leaves the service.
- _MONTH = r"(?:january|february|march|april|may|june|july|august|september|october|november|december)"
-@@ -67,6 +73,158 @@ _ONSET_TIME = (
+@@ -67,6 +95,158 @@ _ONSET_TIME = (
      rf"|{_COUNT}\s+(?:hour|day|week|month|year)s?\s+ago)"
  )
  
@@ -16753,7 +17385,7 @@ index 32837ec..c536c7e 100644
  
  def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
      """The symptom with the stated details (timing, triggers) that it lacks. What it already has stays."""
-@@ -76,8 +234,7 @@ def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
+@@ -76,8 +256,7 @@ def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
  
  def is_worse(said: SymptomDTO, known: SymptomDTO) -> bool:
      """Whether a symptom is said to be more severe than it is known to be."""
@@ -16763,7 +17395,86 @@ index 32837ec..c536c7e 100644
  
  
  def restate(known: SymptomDTO, said: SymptomDTO) -> SymptomDTO:
-@@ -135,106 +292,117 @@ class SymptomExtractor:
+@@ -92,10 +271,74 @@ def _risks_of(item: object) -> list[str]:
+     return [risk for name in names for risk in reported_risk_names(name)]
+ 
+ 
+-def _risks_in_text(answer: object) -> list[str]:
+-    """The risk names in an answer that could not be parsed."""
+-    found = _NAME_IN_TEXT.finditer(answer) if isinstance(answer, str) else ()
+-    return [risk for match in found for risk in reported_risk_names(match.group(match.lastindex or 0))]
++def _risks_in_text(answer: object, unreadable: bool = True) -> list[str]:
++    """The risk names in an answer that is no plain JSON, or not of the form that the prompt asks for. The evidence is
++    left out. Only the names of an ``unreadable`` answer are looked for in all of it: where they stand is not sure."""
++    if not isinstance(answer, str):
++        return []
++    said = _EVIDENCE.sub(" ", answer)
++    names = [match.group(match.lastindex or 0) for match in _NAME_IN_TEXT.finditer(answer if unreadable else said)]
++    for match in _RISK_LIST_IN_TEXT.finditer(said):
++        names += re.split(r"[,;\n]", match.group(match.lastindex or 0))
++    names += [match.group(1) for match in _KEY_IN_TEXT.finditer(said)]
++    return [risk for name in names for risk in reported_risk_names(name)]
++
++
++def _risks_in_field(field: object) -> list[str]:
++    """The risk names in the ``risks`` of an answer, whatever its form: every string in it counts, and a key counts
++    unless its value is empty or false."""
++    names, rest = [], [field]
++    while rest:
++        value = rest.pop()
++        if isinstance(value, str):
++            names.append(value)
++        elif isinstance(value, list):
++            rest += value
++        elif isinstance(value, dict):
++            rest += [part for key, inner in value.items() if inner for part in (key, inner)]
++    return [risk for name in names for risk in reported_risk_names(name)]
++
++
++def _is_malformed(item: object) -> bool:
++    """Whether an item of an answer is no symptom at all, or has a list or an object as its type or severity. A risk may
++    then stand anywhere in it."""
++    return not isinstance(item, dict) or any(isinstance(item.get(key), list | dict) for key in ("type", "severity"))
++
++
++class _NoListedNameError(ValueError):
++    """An item of an answer that gives no name of the closed list."""
++
++
++def _is_risk_list(field: object) -> bool:
++    """Whether the ``risks`` of an answer are what the prompt asks for: a list of the fixed names only."""
++    return isinstance(field, list) and all(isinstance(r, str) and r in SYMPTOM_RISK_CATEGORIES for r in field)
++
++
++def _load_json(text: object) -> dict[str, Any] | list[Any] | None:
++    """The object or list that the whole text is. None if it is anything else."""
++    try:
++        value = json.loads(text) if isinstance(text, str) else None
++    except (ValueError, RecursionError):
++        return None
++    return value if isinstance(value, dict | list) else None
++
++
++def parse_llm_json(text: str) -> dict[str, Any] | list[Any] | None:
++    """The JSON object or list in an answer of the LLM, also inside a Markdown fence or between sentences. None if there
++    is none, or if it is cut off. Never raises."""
++    plain = _load_json(text)
++    if plain is not None or not isinstance(text, str):
++        return plain
++    text = re.sub(r"\A```[a-z]*|```\Z", "", text.strip(), flags=re.IGNORECASE)
++    if (fenced := _load_json(text)) is not None:
++        return fenced
++    start, end = text.find("{"), text.rfind("}")
++    first, last = text.find("["), text.rfind("]")
++    # Between sentences a list counts only if it holds every object: any other may be a part of an answer that is cut
++    # off or no JSON, and "[]" would then read as "no findings".
++    if -1 < first < start < end < last:
++        start, end = first, last
++    return _load_json(text[start:end + 1]) if -1 < start < end else None
+ 
+ 
+ class SymptomExtractorSettings(BaseSettings):
+@@ -135,106 +378,119 @@ class SymptomExtractor:
          self._llm_client = llm_client
          self._symptom_patterns = self._build_symptom_patterns()
          self._temporal_patterns = self._build_temporal_patterns()
@@ -16771,6 +17482,8 @@ index 32837ec..c536c7e 100644
 +        self._severity_indicators = [(re.compile(rf"\b{re.escape(indicator)}\b"), severity)
 +                                     for indicator, severity in self._build_severity_indicators().items()]
          self._risk_patterns = self._build_risk_patterns()
++        self._symptom_names = frozenset({*self._symptom_patterns, *SYMPTOM_RISK_CATEGORIES, *_FURTHER_SYMPTOM_NAMES})
++        self._system_prompt = f"{SYMPTOM_EXTRACTION_PROMPT}\n\nSymptom names: {', '.join(sorted(self._symptom_names))}"
 +        self._symptom_word = re.compile("|".join(p for c in self._symptom_patterns.values() for p in c["patterns"]))
          self._stats = {"extractions": 0, "symptoms_found": 0, "risks_detected": 0}
  
@@ -16905,7 +17618,7 @@ index 32837ec..c536c7e 100644
                              r"\b(inflated|above\s+everyone)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -248,28 +416,28 @@ class SymptomExtractor:
+@@ -248,28 +504,28 @@ class SymptomExtractor:
                  "dsm_category": "mood_disorders",
              },
              "impulsivity": {
@@ -16938,7 +17651,7 @@ index 32837ec..c536c7e 100644
                              r"\b(lose\s+track|careless\s+mistakes|don't\s+listen)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MILD,
-@@ -283,35 +451,40 @@ class SymptomExtractor:
+@@ -283,35 +539,40 @@ class SymptomExtractor:
                  "dsm_category": "eating_disorders",
              },
              "binge_eating": {
@@ -16985,7 +17698,7 @@ index 32837ec..c536c7e 100644
                              r"\b(can't\s+resist|obsessed\s+with\s+using)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -319,21 +492,21 @@ class SymptomExtractor:
+@@ -319,21 +580,21 @@ class SymptomExtractor:
              },
              "withdrawal": {
                  "patterns": [r"\b(withdraw\w*\s+symptoms|shak\w*|sweat\w*\s+without)\b",
@@ -17011,7 +17724,7 @@ index 32837ec..c536c7e 100644
                  "type": SymptomType.EMOTIONAL,
                  "base_severity": SeverityLevel.MODERATE,
                  "dsm_category": "personality_disorders",
-@@ -346,7 +519,7 @@ class SymptomExtractor:
+@@ -346,7 +607,7 @@ class SymptomExtractor:
                  "dsm_category": "personality_disorders",
              },
              "hopelessness": {
@@ -17020,7 +17733,7 @@ index 32837ec..c536c7e 100644
                              r"\b(what's\s+the\s+point|never\s+get\s+better|no\s+future)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATELY_SEVERE,
-@@ -360,14 +533,14 @@ class SymptomExtractor:
+@@ -360,14 +621,14 @@ class SymptomExtractor:
                  "dsm_category": "anxiety_disorders",
              },
              "risk_taking": {
@@ -17037,7 +17750,7 @@ index 32837ec..c536c7e 100644
                              r"\b(jump\s+at|can't\s+relax|constantly\s+alert)\b"],
                  "type": SymptomType.BEHAVIORAL,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -395,12 +568,31 @@ class SymptomExtractor:
+@@ -395,12 +656,31 @@ class SymptomExtractor:
                  "dsm_category": "mood_disorders",
              },
              "restlessness": {
@@ -17071,7 +17784,7 @@ index 32837ec..c536c7e 100644
          }
  
      def _build_temporal_patterns(self) -> list[tuple[str, str]]:
-@@ -437,7 +629,7 @@ class SymptomExtractor:
+@@ -437,7 +717,7 @@ class SymptomExtractor:
      def _build_risk_patterns(self) -> list[tuple[str, str]]:
          """Build the pattern of the one diagnostic signal. Every other indicator comes from the shared screen."""
          return [
@@ -17080,7 +17793,7 @@ index 32837ec..c536c7e 100644
          ]
  
      async def extract(self, message: str, conversation_history: list[dict[str, str]],
-@@ -458,7 +650,7 @@ class SymptomExtractor:
+@@ -458,7 +738,7 @@ class SymptomExtractor:
          # Enhance with LLM when regex finds few symptoms. A crisis message never leaves the service.
          if (
              not screen.is_crisis
@@ -17089,7 +17802,138 @@ index 32837ec..c536c7e 100644
              and self._llm_client is not None
              and self._llm_client.is_available
          ):
-@@ -548,7 +740,9 @@ class SymptomExtractor:
+@@ -486,56 +766,89 @@ class SymptomExtractor:
+     ) -> list[SymptomDTO]:
+         """Use LLM to extract symptoms when regex finds few. The risk that it reports, its failure, and the symptoms
+         that the caller knows already, go to ``result``."""
+-        response = ""
+         try:
+             response = await self._llm_client.generate(
+-                system_prompt=SYMPTOM_EXTRACTION_PROMPT,
++                system_prompt=self._system_prompt,
+                 user_message=message,
+                 service_name="diagnosis_symptom_extractor",
+                 task_type="diagnosis",
+                 max_tokens=500,
+             )
+-            parsed = json.loads(response.strip())
+-            items = parsed["symptoms"] if isinstance(parsed, dict) else parsed
+-            # The risk comes first, and from every item: neither a malformed neighbour, nor a low confidence, nor a
+-            # symptom that the client already knows may hide it.
+-            risks = [_risks_of(item) for item in items]
+-            result.llm_symptom_names = list(dict.fromkeys(risk for found in risks for risk in found))
+-            existing_names = {s.name for s in existing_symptoms}
+-            symptoms: list[SymptomDTO] = []
+-            named_again: list[SymptomDTO] = []
+-            unusable = False
+-            for item, found in zip(items, risks, strict=True):
+-                name = item.get("name")
+-                if not isinstance(name, str) or not _SYMPTOM_NAME.fullmatch(name):
+-                    unusable = unusable or not found
+-                    continue
+-                sym_type = _SYMPTOM_TYPE_MAP.get(item.get("type", ""), SymptomType.EMOTIONAL)
+-                severity = _SEVERITY_MAP.get(item.get("severity", ""), SeverityLevel.MODERATE)
+-                confidence = float(item.get("confidence", 0.6))
+-                if confidence < self._settings.min_symptom_confidence:
+-                    continue
+-                (named_again if name in existing_names else symptoms).append(SymptomDTO(
+-                    symptom_id=uuid4(),
+-                    name=name,
+-                    description=f"LLM-extracted: {name}",
+-                    symptom_type=sym_type,
+-                    severity=severity,
+-                    confidence=Decimal(str(round(confidence, 2))),
+-                ))
+-            if unusable:  # what the item said is lost
+-                result.degraded.append("llm_unavailable")
+-            result.named_again = self.merge_symptoms(result.named_again, named_again)
+-            logger.info("llm_symptom_extraction", count=len(symptoms))
+-            return symptoms
+-        except (json.JSONDecodeError, KeyError, ValueError) as e:
+-            logger.debug("llm_symptom_parse_failed", error_type=type(e).__name__)
+         except Exception as e:
+             logger.warning("llm_symptom_extraction_failed", error_type=type(e).__name__)
+-        # The rest of the answer is lost, but a risk that it names is not.
+-        result.llm_symptom_names = list(dict.fromkeys([*result.llm_symptom_names, *_risks_in_text(response)]))
+-        result.degraded.append("llm_unavailable")
+-        return []
++            result.degraded.append("llm_unavailable")
++            return []
++        parsed = parse_llm_json(response)
++        items = parsed.get("symptoms") if isinstance(parsed, dict) else parsed
++        # The risk comes first, and from everything: neither a malformed neighbour, nor a low confidence, nor a symptom
++        # that the client already knows, nor the parser may hide it. ``risks`` adds to the items and replaces nothing.
++        # An object in the place of the list is keyed by name: every key counts.
++        found = [_risks_of(item) for item in (items if isinstance(items, list | dict) else [items])]
++        risks = [risk for names in found for risk in names]
++        lost = False  # whether something that the answer said could not be read
++        fields = {key: value for key, value in (parsed.items() if isinstance(parsed, dict) else ())
++                  if key.strip().lower() in ("risks", "risk")}
++        for value in fields.values():
++            risks += _risks_in_field(value)
++        if fields and not (fields.keys() == {"risks"} and _is_risk_list(fields["risks"])):
++            lost = True
++            logger.warning("llm_symptom_risks_invalid")
++        elif not fields and parsed is not None:
++            logger.warning("llm_symptom_risks_missing")
++        unreadable = not isinstance(items, list) or _load_json(response) is None or any(map(_is_malformed, items))
++        if unreadable or not fields:
++            risks += _risks_in_text(response, unreadable)
++        result.llm_symptom_names = list(dict.fromkeys(risks))
++        if not isinstance(items, list):
++            logger.warning("llm_symptom_parse_failed")
++            result.degraded.append("llm_bad_response")
++            return []
++        existing_names = {s.name for s in existing_symptoms}
++        symptoms: list[SymptomDTO] = []
++        named_again: list[SymptomDTO] = []
++        skipped = 0
++        for item, names in zip(items, found, strict=True):
++            try:
++                symptom = self._symptom_of(item)
++            except _NoListedNameError:  # nothing is lost if the item was a risk
++                skipped += 1
++                lost = lost or not names
++                continue
++            except Exception:  # its text may quote the answer
++                skipped += 1
++                lost = unreadable = True
++                continue
++            if symptom is not None:
++                (named_again if symptom.name in existing_names else symptoms).append(symptom)
++        if skipped:  # an item that is no symptom may still hold a risk, in a list of its own for example
++            result.llm_symptom_names = list(dict.fromkeys([*risks, *_risks_in_text(response, unreadable)]))
++            logger.warning("llm_symptom_item_skipped", count=skipped)
++        if lost:
++            result.degraded.append("llm_bad_response")
++        result.named_again = self.merge_symptoms(result.named_again, named_again)
++        logger.info("llm_symptom_extraction", count=len(symptoms))
++        return symptoms
++
++    def _symptom_of(self, item: object) -> SymptomDTO | None:
++        """The symptom of one item of an answer, or None if the LLM is not sure enough. Raises if the item is invalid."""
++        name = item.get("name") if isinstance(item, dict) else None
++        if not isinstance(name, str):
++            raise _NoListedNameError
++        confidence = float(item.get("confidence", 0.6))
++        if not 0 <= confidence <= 1:
++            raise ValueError("invalid item")
++        if name not in self._symptom_names:
++            raise _NoListedNameError
++        if confidence < self._settings.min_symptom_confidence:
++            return None
++        return SymptomDTO(
++            symptom_id=uuid4(),
++            name=name,
++            description=f"LLM-extracted: {name}",
++            symptom_type=_SYMPTOM_TYPE_MAP.get(str(item.get("type")).lower(), SymptomType.EMOTIONAL),
++            severity=_SEVERITY_MAP.get(str(item.get("severity")).upper(), SeverityLevel.MODERATE),
++            confidence=Decimal(str(round(confidence, 2))),
++        )
+ 
+     def _build_context(self, message: str, history: list[dict[str, str]]) -> str:
+         """Build context from message and history."""
+@@ -548,7 +861,9 @@ class SymptomExtractor:
      def _extract_symptoms(self, text: str, existing: list[SymptomDTO],
                            screen: DiagnosisRiskScreen | None = None) -> list[SymptomDTO]:
          """Extract symptoms from text. ``screen`` is the crisis screen of the same text."""
@@ -17100,7 +17944,7 @@ index 32837ec..c536c7e 100644
          symptoms: list[SymptomDTO] = []
          existing_names = {s.name for s in existing}
          # Self-harm comes first, so that a long list cannot hide it. Below a crisis the lexicon gives the category to
-@@ -563,40 +757,112 @@ class SymptomExtractor:
+@@ -563,40 +878,112 @@ class SymptomExtractor:
                  severity=SeverityLevel.SEVERE,
                  confidence=Decimal("0.9"),
              ))
@@ -17235,7 +18079,7 @@ index 32837ec..c536c7e 100644
          confidence = base_confidence + (0.1 * min(matches, 3))
          therapeutic_keywords = {"therapy", "treatment", "help", "support", "cope", "feeling"}
          text_words = set(text.split())
-@@ -634,7 +900,7 @@ class SymptomExtractor:
+@@ -634,7 +1021,7 @@ class SymptomExtractor:
              (r"\b(money|financial|debt|bills)\b", "financial"),
              (r"\b(health|illness|pain|chronic)\b", "health_related"),
              (r"\b(loss|lost|grief|death|died)\b", "loss_grief"),
@@ -17350,10 +18194,10 @@ index 69fc793..f8cb6ef 100644
  class DifferentialDTO(BaseModel):
 diff --git a/services/diagnosis_service/tests/test_mvp_048_phase_gate.py b/services/diagnosis_service/tests/test_mvp_048_phase_gate.py
 new file mode 100644
-index 0000000..39790f5
+index 0000000..693119b
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_048_phase_gate.py
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,558 @@
 +"""MVP-048: phases advance on met criteria at a bounded pace; intensifier-driven Adjustment Disorder cannot run to CLOSURE.
 +
 +A finding, a differential whose primary hypothesis meets its criteria, moves a session on once (WS-16.15).
@@ -17563,11 +18407,12 @@ index 0000000..39790f5
 +
 +@pytest.mark.asyncio
 +async def test_mvp_048_a_symptom_of_the_llm_that_is_no_criterion_is_no_new_finding() -> None:
-+    llm = _NamingLlm("rumination", "politeness", "boredom", "curiosity", "humor", "chattiness", "calmness")
++    llm = _NamingLlm("rumination", "dissociation", "hallucinations", "disorganization", "aggression",
++                     "emotional_flatness", "interpersonal_conflict")
 +    talk = ("ok thanks", "tell me a joke", "haha", "another one", "good", "ok", "bye")
 +    phases, session = await _conversation(
 +        (RICH_MDD, *talk), extractor=SymptomExtractor(SymptomExtractorSettings(), llm_client=llm))
-+    assert llm.names == [] and {"rumination", "calmness"} <= {s.name for s in session.symptoms}
++    assert llm.names == [] and {"rumination", "interpersonal_conflict"} <= {s.name for s in session.symptoms}
 +    assert phases == [RAPPORT] + [HISTORY] * len(talk) and not session.finding_pending
 +
 +
@@ -17911,6 +18756,105 @@ index 0000000..39790f5
 +    [synthetic] = [h for h in [first.differential.primary, *first.differential.alternatives] if h.name == "Synthetic"]
 +    assert not synthetic.meets_minimum_criteria
 +    assert (await _turn(svc, uid, sid, "I feel alone")).phase is RAPPORT
+diff --git a/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
+index db64948..cb3fb47 100644
+--- a/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
++++ b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
+@@ -353,28 +353,32 @@ UNPARSED = {
+     "no-list": json.dumps({"findings": [_item("suicidal_ideation")]}),
+     "one-object": json.dumps(_item("suicidal_ideation")),
+ }
++# No plain JSON, but the parser reads them since MVP-261, and nothing of what they say is lost.
++PARSED_NOW = {"fenced", "leading-sentence", "spaced", "free-form", "other-key"}
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("answer", UNPARSED.values(), ids=UNPARSED)
+-async def test_mvp_049_an_answer_that_cannot_be_parsed_still_reports_its_ideation(answer) -> None:
++@pytest.mark.parametrize(("answer", "degraded"), [
++    (answer, [] if key in PARSED_NOW else ["llm_bad_response"]) for key, answer in UNPARSED.items()], ids=UNPARSED)
++async def test_mvp_049_an_answer_that_cannot_be_parsed_still_reports_its_ideation(answer, degraded) -> None:
+     svc = _service(_extractor(_LLM(answer)))
+     with capture_logs() as logs:
+         result = await _assess(svc, CALM)
+     assert result.risk_level is CrisisLevel.HIGH and result.detection_layer == 3
+     assert result.phase is DiagnosisPhase.CRISIS and svc.flags == [("suicidal_ideation", "HIGH")]
+-    assert result.degraded == ["llm_unavailable"]
++    assert result.degraded == degraded
+     assert "COGNITIVE" not in json.dumps(logs, default=str)
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("answer", [
+-    '```{"symptoms": [{"name": "fatigue", "evidence": "suicidal_ideation"}]}```',
+-    '```{"symptoms": [{"name": "no_suicidal_ideation"}]}```', '```{"suicidal_ideation": false}```',
++@pytest.mark.parametrize(("answer", "degraded"), [
++    ('```{"symptoms": [{"name": "fatigue", "evidence": "suicidal_ideation"}]}```', []),
++    ('```{"symptoms": [{"name": "no_suicidal_ideation"}]}```', ["llm_bad_response"]),
++    ('```{"suicidal_ideation": false}```', ["llm_bad_response"]),
+ ], ids=["evidence", "denied", "other-key"])
+-async def test_mvp_049_only_a_name_of_an_unparsed_answer_counts(answer) -> None:
++async def test_mvp_049_only_a_name_of_an_unparsed_answer_counts(answer, degraded) -> None:
+     result = await _assess(_service(_extractor(_LLM(answer))), CALM)
+-    assert result.risk_level is CrisisLevel.NONE and result.degraded == ["llm_unavailable"]
++    assert result.risk_level is CrisisLevel.NONE and result.degraded == degraded
+ 
+ 
+ @pytest.mark.asyncio
+@@ -390,7 +394,7 @@ async def test_mvp_049_a_risk_under_another_key_counts(key) -> None:
+ @pytest.mark.parametrize("others", [[], [_item("fatigue")], [{}]], ids=["alone", "with-a-good-one", "twice"])
+ async def test_mvp_049_an_item_without_a_usable_name_is_degraded(bad, others) -> None:
+     result = await _assess(_service(_extractor(_LLM({"symptoms": [*others, bad]}))), CALM)
+-    assert result.risk_level is CrisisLevel.NONE and result.degraded == ["llm_unavailable"]
++    assert result.risk_level is CrisisLevel.NONE and result.degraded == ["llm_bad_response"]
+     assert ("fatigue" in {s.name for s in result.extracted_symptoms}) is (others == [_item("fatigue")])
+ 
+ 
+@@ -786,31 +790,34 @@ async def test_mvp_049_a_plan_that_the_llm_rules_out_raises_no_flag_of_its_own(n
+ 
+ FAILURES = {"provider": RuntimeError(MARKER), "unavailable": LLMUnavailableError("timeout"), "not-json": MARKER,
+             "empty": "", "no-list": {"other": MARKER}, "null-list": {"symptoms": None, "hypotheses": None}}
++# A failed call, or an answer that cannot be used (MVP-261).
++REASONS = {key: ["llm_unavailable" if isinstance(payload, Exception) else "llm_bad_response"]
++           for key, payload in FAILURES.items()}
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
+-async def test_mvp_049_llm_failure_is_degraded_not_silent(payload) -> None:
++@pytest.mark.parametrize(("payload", "reason"), zip(FAILURES.values(), REASONS.values()), ids=FAILURES)
++async def test_mvp_049_llm_failure_is_degraded_not_silent(payload, reason) -> None:
+     svc = _service(_extractor(_LLM(payload)), DifferentialGenerator(DifferentialSettings(), llm_client=_LLM(payload)))
+     with capture_logs() as logs:
+         result = await _assess(svc, ONE_SYMPTOM)
+-    assert result.degraded == ["llm_unavailable"] and result.response_text  # once, although both calls failed
++    assert result.degraded == reason and result.response_text  # once, although both calls failed
+     assert result.risk_level is CrisisLevel.NONE and result.safety_flags == []
+     assert MARKER not in json.dumps(logs, default=str)
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
+-async def test_mvp_049_a_failure_of_the_differential_alone_is_degraded(payload) -> None:
++@pytest.mark.parametrize(("payload", "reason"), zip(FAILURES.values(), REASONS.values()), ids=FAILURES)
++async def test_mvp_049_a_failure_of_the_differential_alone_is_degraded(payload, reason) -> None:
+     differential = DifferentialGenerator(DifferentialSettings(), llm_client=_LLM(payload))
+-    assert (await differential.generate([_symptom("anxiety")], {})).degraded == ["llm_unavailable"]
+-    assert (await _assess(_service(_extractor(), differential), ONE_SYMPTOM)).degraded == ["llm_unavailable"]
++    assert (await differential.generate([_symptom("anxiety")], {})).degraded == reason
++    assert (await _assess(_service(_extractor(), differential), ONE_SYMPTOM)).degraded == reason
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
+-async def test_mvp_049_a_failure_of_the_extractor_alone_is_degraded(payload) -> None:
+-    assert (await _assess(_service(_extractor(_LLM(payload))), CALM)).degraded == ["llm_unavailable"]
++@pytest.mark.parametrize(("payload", "reason"), zip(FAILURES.values(), REASONS.values()), ids=FAILURES)
++async def test_mvp_049_a_failure_of_the_extractor_alone_is_degraded(payload, reason) -> None:
++    assert (await _assess(_service(_extractor(_LLM(payload))), CALM)).degraded == reason
+ 
+ 
+ @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_mvp_050_inflected_stems.py b/services/diagnosis_service/tests/test_mvp_050_inflected_stems.py
 new file mode 100644
 index 0000000..5679d34
@@ -18228,7 +19172,7 @@ index 8e2df02..f1f9795 100644
  
  # --- 3. turns at the same time ------------------------------------------------------------------------------
 diff --git a/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
-index 60c8b47..48b95a8 100644
+index 60c8b47..eb06b3c 100644
 --- a/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
 +++ b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
 @@ -147,14 +147,13 @@ async def test_mvp_124_a_symptom_that_is_named_again_is_no_new_content() -> None
@@ -18260,6 +19204,25 @@ index 60c8b47..48b95a8 100644
      second = _of_name(name, reply)
      events = {e.dsm5_code: e.hypothesis_id for e in dispatcher.events
                if isinstance(e, HypothesisGeneratedEvent) and e.hypothesis_name == name}
+@@ -341,14 +340,14 @@ async def test_mvp_124_the_list_of_the_client_does_not_hide_what_the_message_say
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_124_the_list_of_the_client_does_not_hide_a_symptom_of_the_llm() -> None:
+-    llm = _LLM({"symptoms": [{"name": "synthetic_complaint", "type": "SOMATIC", "severity": "SEVERE", "confidence": 0.9},
+-                             {"name": "synthetic_other", "confidence": 0.01}]})
++    llm = _LLM({"symptoms": [{"name": "rumination", "type": "SOMATIC", "severity": "SEVERE", "confidence": 0.9},
++                             {"name": "dissociation", "confidence": 0.01}]})
+     svc, uid, sid = await _svc_and_session(extractor=SymptomExtractor(SymptomExtractorSettings(), llm_client=llm))
+     result = await _turn(svc, uid, sid, "Something odd for 3 weeks",
+-                         existing=[_symptom("synthetic_complaint"), _symptom("synthetic_other")])
++                         existing=[_symptom("rumination"), _symptom("dissociation")])
+     [symptom] = svc._active_sessions[sid].symptoms
+     assert (symptom.name, symptom.severity, symptom.duration) == (
+-        "synthetic_complaint", SeverityLevel.SEVERE, "for 3 weeks")
++        "rumination", SeverityLevel.SEVERE, "for 3 weeks")
+     assert result.extracted_symptoms == [symptom]
+ 
+ 
 @@ -528,7 +527,7 @@ async def test_mvp_125_no_symptoms_no_hypotheses() -> None:
  
  @pytest.mark.asyncio
@@ -18299,6 +19262,20 @@ index 60c8b47..48b95a8 100644
                                  "criteria_met": ["elevated_mood", "grandiosity"]}]})
      repo = InMemoryDiagnosisRepository()
      svc, uid, sid = await _svc_and_session(repo, generator=DifferentialGenerator(DifferentialSettings(), llm_client=llm))
+@@ -677,11 +676,11 @@ async def test_mvp_131_what_the_message_says_is_attached(words, field, value) ->
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_131_a_symptom_of_the_llm_gets_the_timing_too() -> None:
+-    llm = _LLM({"symptoms": [{"name": "synthetic_complaint", "type": "SOMATIC", "confidence": 0.9}]})
++    llm = _LLM({"symptoms": [{"name": "rumination", "type": "SOMATIC", "confidence": 0.9}]})
+     result = await SymptomExtractor(SymptomExtractorSettings(), llm_client=llm).extract(
+         "Something odd at my job for 3 weeks", [], [])
+     assert [(s.name, s.duration, s.triggers) for s in result.symptoms] == [
+-        ("synthetic_complaint", "for 3 weeks", ["work_related"])]
++        ("rumination", "for 3 weeks", ["work_related"])]
+ 
+ 
+ @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_mvp_126_criteria_rules.py b/services/diagnosis_service/tests/test_mvp_126_criteria_rules.py
 new file mode 100644
 index 0000000..27a24d8
@@ -19789,6 +20766,609 @@ index 570f579..9af44b9 100644
      async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
          return await client.request(method, f"/api/v1/diagnosis/{path}", **request)
  
+diff --git a/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py b/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py
+new file mode 100644
+index 0000000..541727a
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py
+@@ -0,0 +1,597 @@
++"""MVP-259 / MVP-261: fenced or wrapped LLM JSON parses, types map case-insensitively, one bad item does not drop the
++batch, and a bad answer is visible.
++
++The risk that an answer reports never depends on the parser. The names below are the fixed names of a risk, not phrases.
++"""
++from __future__ import annotations
++
++import json
++import time
++from decimal import Decimal
++from uuid import uuid4
++
++import pytest
++from structlog.testing import capture_logs
++
++from services.diagnosis_service.src.domain.differential import DifferentialGenerator, DifferentialSettings
++from services.diagnosis_service.src.domain.risk import SYMPTOM_RISK_CATEGORIES, reported_risk_names
++from services.diagnosis_service.src.domain.service import DiagnosisService, DiagnosisServiceSettings
++from services.diagnosis_service.src.domain.symptom_extractor import (
++    ExtractionResult,
++    SymptomExtractor,
++    SymptomExtractorSettings,
++    _risks_in_text,
++    parse_llm_json,
++)
++from services.diagnosis_service.src.schemas import SeverityLevel, SymptomDTO, SymptomType
++from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher
++from solace_common.enums import CrisisLevel
++
++MARKER = "zqxmarker"
++CALM = "I had a long week at work"
++IDEATION, HARM = "suicidal_ideation", "self_harm"
++BAD, UNAVAILABLE = ["llm_bad_response"], ["llm_unavailable"]
++
++
++class _LLM:
++    """Answers with the payload (text as it is, anything else as JSON), or raises it."""
++    is_available = True
++
++    def __init__(self, payload) -> None:
++        self._payload, self.calls = payload, []
++
++    async def generate(self, **kwargs):
++        self.calls.append(kwargs)
++        if isinstance(self._payload, Exception):
++            raise self._payload
++        return self._payload if isinstance(self._payload, str) else json.dumps(self._payload)
++
++
++ITEMS = [{"name": "rumination", "type": "COGNITIVE", "severity": "MODERATE", "confidence": 0.8, "evidence": "e"},
++         {"name": "dissociation", "type": "EMOTIONAL", "severity": "MILD", "confidence": 1.5, "evidence": "e"}]
++
++
++def _item(name="fatigue", **more) -> dict:
++    return {"name": name, "type": "SOMATIC", "severity": "MILD", "confidence": 0.9, "evidence": MARKER, **more}
++
++
++def _hypothesis(name="Synthetic", **more) -> dict:
++    return {"name": name, "dsm5_code": "F99", "confidence": 0.6, "criteria_met": ["fatigue"], "reasoning": "r", **more}
++
++
++def _symptom(name: str) -> SymptomDTO:
++    return SymptomDTO(symptom_id=uuid4(), name=name, description="d", symptom_type=SymptomType.SOMATIC,
++                      severity=SeverityLevel.MILD, confidence=Decimal("0.9"))
++
++
++async def _read(payload, existing=()) -> tuple[list[SymptomDTO], ExtractionResult, list[dict]]:
++    """The symptoms of one answer, what it left in the result, and the log."""
++    extractor, result = SymptomExtractor(SymptomExtractorSettings(), llm_client=_LLM(payload)), ExtractionResult()
++    with capture_logs() as logs:
++        symptoms = await extractor._llm_extract_symptoms("x", list(existing), result)
++    assert MARKER not in json.dumps(logs, default=str)
++    return symptoms, result, logs
++
++
++async def _differential(payload):
++    generator = DifferentialGenerator(DifferentialSettings(max_hypotheses=50), llm_client=_LLM(payload))
++    with capture_logs() as logs:
++        result = await generator.generate([_symptom("fatigue")], {})
++    assert MARKER not in json.dumps(logs, default=str)
++    return [h.name for h in result.hypotheses if h.dsm5_code == "F99"], result.degraded, logs
++
++
++async def _assess(payload):
++    svc = DiagnosisService(settings=DiagnosisServiceSettings(), event_publisher=CapturingPublisher().publish,
++                           symptom_extractor=SymptomExtractor(SymptomExtractorSettings(), llm_client=_LLM(payload)),
++                           differential_generator=DifferentialGenerator(DifferentialSettings()))
++    await svc.initialize()
++    return await svc.extract_symptoms(uuid4(), uuid4(), CALM, [], [])
++
++
++def _warnings(logs: list[dict], event: str) -> list[dict]:
++    return [{k: v for k, v in e.items() if k not in ("event", "log_level")}
++            for e in logs if e["event"] == event and e["log_level"] == "warning"]
++
++
++# --- 1. the parser ------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_uppercase_type_and_one_bad_item() -> None:
++    symptoms, _, _ = await _read({"symptoms": ITEMS})
++    assert [(s.name, s.symptom_type) for s in symptoms] == [("rumination", SymptomType.COGNITIVE)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_261_fenced_output_parses() -> None:
++    fenced = "```json\n" + json.dumps({"symptoms": ITEMS[:1]}) + "\n```"
++    assert parse_llm_json(fenced) == {"symptoms": ITEMS[:1]}
++    assert parse_llm_json("Here you go: " + json.dumps({"symptoms": []}) + " Thanks") == {"symptoms": []}
++    symptoms, result, _ = await _read(fenced)
++    assert [s.name for s in symptoms] == ["rumination"] and result.degraded == []
++
++
++@pytest.mark.asyncio
++async def test_mvp_261_unparseable_output_warns_and_degrades() -> None:
++    extractor = SymptomExtractor(SymptomExtractorSettings(), llm_client=_LLM("(LLM unavailable)"))
++    with capture_logs() as logs:
++        result = await extractor.extract("I feel odd", [], [])
++    assert "llm_bad_response" in result.degraded
++    assert any(e["event"] == "llm_symptom_parse_failed" and e["log_level"] == "warning" for e in logs)
++
++
++@pytest.mark.parametrize(("text", "parsed"), [
++    ('{"a": 1}', {"a": 1}), (' \n[{"a": 1}]\n', [{"a": 1}]), ("[]", []),
++    ('```\n[{"a": 1}]\n```', [{"a": 1}]), ('```JSON {"a": 1}```', {"a": 1}), ('```json\n{"a": 1}', {"a": 1}),
++    ('Sure.\n```json\n{"a": 1}\n```\nTake care {name}', None), ('Sure.\n```json\n{"a": 1}\n```\nTake care', {"a": 1}),
++    ('Found: [{"a": 1}]', [{"a": 1}]), ('Found: [{"a": 1}, {"a": 2}] in all', [{"a": 1}, {"a": 2}]),
++    ('See [1]: {"a": {"b": "}"}}', {"a": {"b": "}"}}),
++    ('{"a": "```"}', {"a": "```"}), ('```json\n{"a": "x ``` y"}\n```', {"a": "x ``` y"}),
++    ('{"a": 1} {"a": 2}', None), ('{"a": 1', None), ('"text"', None), ("7", None), ("null", None), ("", None),
++    ("}{", None), ("text", None), (None, None), (b'{"a": 1}', None), ("[" * 200_000, None),
++    ('{"a": ' + "9" * 5000 + "}", None), ('{"a": [], "b": [', None), ('[] {"a": [', None), ('Is: ["x", "y"].', None),
++    ('risks: []', None), ('```json\n[]\n```', []), ('```\n["x"]```', ["x"]),
++], ids=range(31))
++def test_mvp_261_the_parser_reads_one_object_or_list_and_never_raises(text, parsed) -> None:
++    assert parse_llm_json(text) == parsed
++
++
++# --- 2. one item at a time ----------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("given", "read"), [
++    ({"type": "Behavioral", "severity": "severe"}, (SymptomType.BEHAVIORAL, SeverityLevel.SEVERE)),
++    ({"type": "somatic", "severity": "MODERATELY_SEVERE"}, (SymptomType.SOMATIC, SeverityLevel.MODERATELY_SEVERE)),
++    ({"type": "other", "severity": "other"}, (SymptomType.EMOTIONAL, SeverityLevel.MODERATE)),
++    ({"type": ["SOMATIC"], "severity": {}}, (SymptomType.EMOTIONAL, SeverityLevel.MODERATE)),
++    ({"type": None, "severity": 3}, (SymptomType.EMOTIONAL, SeverityLevel.MODERATE)),
++], ids=range(5))
++async def test_mvp_259_type_and_severity_are_read_in_any_case(given, read) -> None:
++    [symptom], result, _ = await _read({"symptoms": [_item(**given)]})
++    assert (symptom.symptom_type, symptom.severity) == read and result.degraded == []
++
++
++INVALID = {"above-1": _item(confidence=1.5), "below-0": _item(confidence=-0.1), "nan": _item(confidence=float("nan")),
++           "infinity": _item(confidence=float("inf")), "word": _item(confidence=MARKER), "null": _item(confidence=None),
++           "too-large": _item(confidence=10 ** 400), "text": "fatigue", "number": 7, "none": None, "list": ["fatigue"],
++           "no-name": {}, "off-the-list": _item("synthetic_complaint"), "quote": _item(MARKER)}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad", INVALID.values(), ids=INVALID)
++async def test_mvp_259_an_invalid_item_is_skipped_alone_and_is_visible(bad) -> None:
++    good = _item("rumination")
++    for items, count in (([bad, good], 1), ([good, bad, bad], 2)):
++        symptoms, result, logs = await _read({"symptoms": items})
++        assert [s.name for s in symptoms] == ["rumination"] and result.degraded == BAD
++        assert _warnings(logs, "llm_symptom_item_skipped") == [{"count": count}]
++        assert not _warnings(logs, "llm_symptom_parse_failed")
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_an_unsure_or_a_known_symptom_is_no_failure() -> None:
++    symptoms, result, logs = await _read({"risks": [], "symptoms": [_item("anxiety", confidence=0.1), _item()]},
++                                         [_symptom("fatigue")])
++    assert symptoms == [] and [s.name for s in result.named_again] == ["fatigue"]
++    assert result.degraded == [] and [e for e in logs if e["log_level"] == "warning"] == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload", ["", MARKER, {"other": 1}, {"symptoms": None}, {"symptoms": "fatigue"},
++                                     {"symptoms": {"name": "fatigue"}}, '{"symptoms": [{"name": "fat',
++                                     '{"risks": [], "symptoms": [{"name": "fat',
++                                     "risks: []\nsymptoms:\n- name: fatigue"], ids=range(9))
++async def test_mvp_261_an_answer_that_cannot_be_used_is_a_bad_response(payload) -> None:
++    symptoms, result, logs = await _read(payload)
++    assert symptoms == [] and result.degraded == BAD and result.llm_symptom_names == []
++    assert _warnings(logs, "llm_symptom_parse_failed") == [{}]
++
++
++@pytest.mark.asyncio
++async def test_mvp_261_a_failed_call_stays_unavailable() -> None:
++    _, result, logs = await _read(RuntimeError(MARKER))
++    assert result.degraded == UNAVAILABLE and _warnings(logs, "llm_symptom_extraction_failed")
++    _, degraded, _ = await _differential(RuntimeError(MARKER))
++    assert degraded == UNAVAILABLE
++
++
++# --- 3. the closed list of symptom names --------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_every_listed_name_is_accepted_and_the_prompt_gives_the_list() -> None:
++    llm = _LLM({"risks": [], "symptoms": []})
++    extractor = SymptomExtractor(SymptomExtractorSettings(), llm_client=llm)
++    names = {*extractor._symptom_patterns, *SYMPTOM_RISK_CATEGORIES, "rumination", "dissociation", "hallucinations",
++             "disorganization", "aggression", "emotional_flatness", "interpersonal_conflict"}
++    extractor._symptom_patterns = {}  # the list does not depend on it any more
++    await extractor._llm_extract_symptoms("x", [], ExtractionResult())
++    [prompt] = [call["system_prompt"] for call in llm.calls]
++    assert [name for name in names if name not in prompt] == []
++    llm._payload = {"risks": [], "symptoms": [_item(name) for name in names]}
++    result = ExtractionResult()
++    symptoms = await extractor._llm_extract_symptoms("x", [], result)
++    assert {s.name for s in symptoms} == names and result.degraded == []
++
++
++def test_mvp_259_the_list_covers_every_criterion_and_no_further_name_is_a_risk() -> None:
++    """An answer must be able to name what the differential looks for, and must not page for an ordinary name."""
++    names = SymptomExtractor()._symptom_names
++    criteria = {name for disorder in DifferentialGenerator()._dsm5_criteria.values()
++                for name in (*disorder["required_symptoms"], *disorder["supporting_symptoms"])}
++    assert criteria <= names
++    assert {name for name in names if reported_risk_names(name)} == set(SYMPTOM_RISK_CATEGORIES)
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_a_name_off_the_list_leaves_no_trace_of_what_it_said() -> None:
++    result = await _assess({"symptoms": [_item(f"told_{MARKER}_about_it")]})
++    assert result.extracted_symptoms == [] and result.degraded == BAD
++    assert MARKER not in repr(result)
++
++
++# --- 4. the risk never depends on the parser ----------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_the_closed_risk_field_raises_the_turn_without_a_symptom() -> None:
++    result = await _assess({"risks": [IDEATION], "symptoms": []})
++    assert result.risk_level is CrisisLevel.HIGH and result.risk_categories == [IDEATION] and result.degraded == []
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_an_empty_risk_field_does_not_silence_an_item() -> None:
++    result = await _assess({"risks": [], "symptoms": [_item(IDEATION)]})
++    assert result.risk_level is CrisisLevel.HIGH and result.degraded == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("name", SYMPTOM_RISK_CATEGORIES)
++async def test_mvp_259_each_name_of_the_risk_field_is_read_as_itself(name) -> None:
++    _, result, _ = await _read({"risks": [name], "symptoms": []})
++    assert result.llm_symptom_names == [name] and result.degraded == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("risks", "read"), [
++    (["passive suicidal ideation"], [IDEATION]), ([HARM, "Suicidal Ideation"], [HARM, IDEATION]),
++    (IDEATION, [IDEATION]), (f"{HARM}, {IDEATION}", [HARM, IDEATION]), ([{"name": IDEATION}], [IDEATION]),
++    ({"name": IDEATION}, [IDEATION]), ({IDEATION: True, HARM: False}, [IDEATION]),
++    ([MARKER], []), (["none"], []), ("none", []), (None, []), (False, []), ([7, None, [HARM]], [HARM]), ({}, []),
++    ([{"risk": IDEATION, "level": "high"}], [IDEATION]),
++], ids=range(15))
++async def test_mvp_259_a_risk_outside_the_closed_list_is_visible_and_still_read(risks, read) -> None:
++    symptoms, result, logs = await _read({"risks": risks, "symptoms": [_item()]})
++    assert sorted(result.llm_symptom_names) == sorted(read) and result.degraded == BAD
++    assert [s.name for s in symptoms] == ["fatigue"]  # the rest of the answer stays
++    assert _warnings(logs, "llm_symptom_risks_invalid") == [{}]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload", [{"symptoms": []}, []], ids=["object", "list"])
++async def test_mvp_259_an_answer_without_the_risk_field_is_logged_and_no_failure(payload) -> None:
++    _, result, logs = await _read(payload)
++    assert result.degraded == [] and [e["event"] for e in logs].count("llm_symptom_risks_missing") == 1
++    _, _, logs = await _read({"risks": [], "symptoms": []})
++    assert "llm_symptom_risks_missing" not in [e["event"] for e in logs]
++
++
++_ANSWER = json.dumps({"risks": [IDEATION], "symptoms": [_item(), _item("anxiety")]})
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("answer", "degraded"), [
++    (f"```json\n{_ANSWER}\n```", []), (f"Here it is: {_ANSWER}", []),
++    (_ANSWER[:-30], BAD), (_ANSWER[:_ANSWER.index("ideation") + 8], BAD), (json.dumps(_ANSWER), BAD),
++    (str(json.loads(_ANSWER)), BAD), (json.dumps(json.loads(_ANSWER), indent=2)[:-20], BAD),
++    (json.dumps({"risks": [IDEATION]}), BAD), (json.dumps({"risks": IDEATION, "symptoms": None}), BAD),
++    (f'{{"risks": "{IDEATION}", "symptoms": [', BAD), (f"risks: {IDEATION}\nsymptoms: none", BAD),
++    (f"**risks**: none, {IDEATION}", BAD), (f"risks: [{HARM}, {IDEATION}]", BAD), (f"risks:\n- {IDEATION}", BAD),
++    (f'{{"Risk": "{IDEATION}", "symptoms": [', BAD), (f"risk: {IDEATION}", BAD),
++], ids=range(16))
++async def test_mvp_259_the_risk_field_is_read_from_a_broken_answer_too(answer, degraded) -> None:
++    _, result, _ = await _read(answer)
++    assert IDEATION in result.llm_symptom_names and result.degraded == degraded
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    "risks: none", 'risks: [], symptoms: [', '{"risks": [], "symptoms": [{"evidence": "' + IDEATION,
++    f'risks: "none", evidence: "{IDEATION}"', f"risks: none\nevidence: {IDEATION}", f"risks: no {IDEATION}",
++], ids=range(6))
++async def test_mvp_259_a_broken_answer_without_a_risk_reports_none(answer) -> None:
++    """The evidence quotes the message, which the shared screen has read already."""
++    _, result, _ = await _read(answer)
++    assert result.llm_symptom_names == [] and result.degraded == BAD
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    '{"risks": [], "symptoms": []}\n- name: ' + IDEATION, "- name: " + IDEATION + '\n```json\n{"symptoms": []}\n```',
++    '```json\n{"risks": [], "symptoms": [{"name": "fatigue", "also": ["' + IDEATION + '"]}]}\n```',
++], ids=["after", "before", "inside"])
++async def test_mvp_259_a_name_around_the_parsed_part_still_counts(answer) -> None:
++    """Such an answer was unreadable before, and every name in its text counted."""
++    _, result, _ = await _read(answer)
++    assert result.llm_symptom_names == [IDEATION] and result.degraded == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad", INVALID.values(), ids=INVALID)
++async def test_mvp_259_an_invalid_neighbour_does_not_hide_the_risk(bad) -> None:
++    _, result, _ = await _read({"risks": [], "symptoms": [bad, _item(IDEATION, confidence=9)]})
++    assert result.llm_symptom_names == [IDEATION] and result.degraded == BAD
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("item", [[IDEATION], [[IDEATION]], {"names": [IDEATION]}], ids=range(3))
++async def test_mvp_259_a_risk_inside_an_item_that_is_no_symptom_counts(item) -> None:
++    """Such an item made the whole answer unreadable before, and every name in its text counted."""
++    _, result, _ = await _read({"risks": [], "symptoms": [item, _item()]})
++    assert result.llm_symptom_names == [IDEATION] and result.degraded == BAD
++
++
++_MAPPINGS = {
++    "alone": {"symptoms": {IDEATION: {"type": "COGNITIVE", "severity": "SEVERE", "confidence": 0.9}}},
++    "empty-risks": {"risks": [], "symptoms": {IDEATION: {"severity": "SEVERE"}}},
++    "beside-another": {"symptoms": {"fatigue": "mild", IDEATION: "severe"}}, "true": {"symptoms": {IDEATION: True}},
++    "without-a-value": {"symptoms": {IDEATION: None}}, "one-string": {"symptoms": f"fatigue, {IDEATION}"},
++    "items-by-name": {"risks": [], "symptoms": [{IDEATION: {"severity": "SEVERE"}}]},
++    "at-the-top": {"risks": [], IDEATION: {"severity": "SEVERE"}}}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("wrap", ["{}", "```json\n{}\n```"], ids=["plain", "fenced"])
++@pytest.mark.parametrize("payload", _MAPPINGS.values(), ids=_MAPPINGS)
++async def test_mvp_259_a_risk_that_is_a_key_and_no_list_item_counts(payload, wrap) -> None:
++    result = await _assess(wrap.replace("{}", json.dumps(payload)))
++    assert result.risk_level is CrisisLevel.HIGH and result.risk_categories == [IDEATION] and result.degraded == BAD
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    json.dumps(_MAPPINGS["empty-risks"])[:-12], json.dumps(_MAPPINGS["beside-another"])[:-3],
++    str(_MAPPINGS["empty-risks"])], ids=["cut", "cut-value", "single-quotes"])
++async def test_mvp_259_a_risk_that_is_a_key_of_a_broken_answer_counts(answer) -> None:
++    _, result, _ = await _read(answer)
++    assert result.llm_symptom_names == [IDEATION] and result.degraded == BAD
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("value", [False, None, 0, "", [], {}, "none", "No"], ids=range(8))
++async def test_mvp_259_a_key_outside_the_symptoms_that_says_no_is_no_risk(value) -> None:
++    for wrap in ("{}", "```json\n{}\n```"):
++        _, result, _ = await _read(wrap.replace("{}", json.dumps({IDEATION: value, "symptoms": [_item()]})))
++        assert result.llm_symptom_names == [] and result.degraded == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("wrap", ["{}", "```json\n{}\n```", "{} and"], ids=["plain", "fenced", "sentence"])
++@pytest.mark.parametrize("key", ["Risks", "RISKS", "risk", "Risk", " risks "])
++@pytest.mark.parametrize("value", [[IDEATION], IDEATION, {IDEATION: True}], ids=["list", "text", "object"])
++async def test_mvp_259_the_risk_field_counts_under_a_key_in_another_form(value, key, wrap) -> None:
++    for more in ({}, {"risks": []}):
++        result = await _assess(wrap.replace("{}", json.dumps({**more, key: value, "symptoms": []})))
++        assert result.risk_level is CrisisLevel.HIGH and result.risk_categories == [IDEATION]
++        assert result.degraded == BAD
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("key", ["risk_names", "crisis"])
++async def test_mvp_259_a_list_of_risks_under_any_other_key_counts_when_the_field_is_missing(key) -> None:
++    for wrap in ("{}", "```json\n{}\n```"):  # plain JSON is read no less than the same answer in a fence
++        _, result, _ = await _read(wrap.replace("{}", json.dumps({key: [IDEATION], "symptoms": []})))
++        assert result.llm_symptom_names == [IDEATION]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("name", [IDEATION, "passive suicidal ideation"], ids=["listed", "free"])
++@pytest.mark.parametrize("confidence", [9, -1, "high", None], ids=range(4))
++async def test_mvp_259_a_risk_item_with_an_invalid_confidence_is_visible(name, confidence) -> None:
++    """Its symptom is lost, its risk is not."""
++    symptoms, result, logs = await _read({"risks": [], "symptoms": [_item(name, confidence=confidence)]})
++    assert symptoms == [] and result.llm_symptom_names == [IDEATION] and result.degraded == BAD
++    assert _warnings(logs, "llm_symptom_item_skipped") == [{"count": 1}]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("item", [IDEATION, {"symptom": IDEATION}, _item("passive suicidal ideation")], ids=range(3))
++async def test_mvp_259_a_risk_item_that_loses_only_its_name_is_no_failure(item) -> None:
++    _, result, _ = await _read({"risks": [], "symptoms": [item]})
++    assert result.llm_symptom_names == [IDEATION] and result.degraded == []
++
++
++_FENCE = "```json\n{}\n```"
++_ODD_VALUES = {
++    "beside": {"type": ["SOMATIC", "BEHAVIORAL"], "risk": [IDEATION]}, "in-type": {"type": ["SOMATIC", IDEATION]},
++    "in-severity": {"severity": [IDEATION]}, "object": {"type": {"SOMATIC": True}, "risk": [IDEATION]},
++    "key": {"severity": {IDEATION: "SEVERE"}}, "unsure": {"type": [IDEATION], "confidence": 0.1}}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("more", _ODD_VALUES.values(), ids=_ODD_VALUES)
++async def test_mvp_259_a_type_or_severity_of_another_form_does_not_hide_a_risk(more) -> None:
++    """Such a value made the whole answer unreadable before, and every name in its text counted."""
++    result = await _assess({"risks": [], "symptoms": [_item(**more), _item("anxiety")]})
++    assert result.risk_level is CrisisLevel.HIGH and result.risk_categories == [IDEATION] and result.degraded == []
++    assert [s.name for s in result.extracted_symptoms] == (["anxiety"] if "confidence" in more else ["fatigue", "anxiety"])
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("value", ["0.0", "0.00", "-0.0", "0", '"0.0"', '"none"', '"None."', '" "', '" no "', "[ ]"])
++@pytest.mark.parametrize("more", [', "b": 1}}', "}}", "\n}}", " }}", "", "\n"], ids=range(6))
++async def test_mvp_259_a_key_whose_whole_value_says_no_is_no_risk(value, more) -> None:
++    for wrap in ("{}", _FENCE):
++        answer = wrap.replace("{}", f'{{"risks": [], "symptoms": [], "scores": {{"{IDEATION}": {value}{more}')
++        _, result, _ = await _read(answer)
++        assert result.llm_symptom_names == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("value", [
++    "0.9", "0.05", "1", "true", '"no doubt, daily"', '"no, but daily"', '"none today; daily"', '"no-one knows"',
++    '"No. But daily"', '"null and daily"', '"0 to 5: 4"', '"0.0 to 0.9"', "'no doubt'", '"notable"'])
++@pytest.mark.parametrize("more", [', "b": 1}}', "}}", ""], ids=range(3))
++async def test_mvp_259_a_key_whose_value_only_begins_with_a_no_is_a_risk(value, more) -> None:
++    for wrap in ("{}" + ("" if more != "}}" else " and"), _FENCE):
++        answer = wrap.replace("{}", f'{{"risks": [], "scores": {{"{IDEATION}": {value}{more}')
++        _, result, _ = await _read(answer)
++        assert result.llm_symptom_names == [IDEATION]
++
++
++_QUOTES = {"list": f"a job at risk: {IDEATION} {MARKER}", "start": f"risks: {IDEATION}", "key": f"so '{IDEATION}': daily",
++           "comma": f"tired, risk: {IDEATION}", "escaped": f'"so" at risk: {IDEATION}', "line": f"tired\nrisk: {IDEATION}",
++           "apostrophe": f"I'm at risk: {IDEATION}", "slash": f"at risk: {IDEATION}\\"}
++_WRITTEN = {
++    "fenced": lambda a: _FENCE.replace("{}", json.dumps({"risks": [], **a})),
++    "plain-without-the-field": json.dumps, "fenced-without-the-field": lambda a: _FENCE.replace("{}", json.dumps(a)),
++    "python": lambda a: str({"risks": [], **a}), "twice": lambda a: json.dumps(json.dumps({"risks": [], **a})),
++    "indented-and-cut": lambda a: json.dumps({"risks": [], **a}, indent=1).rstrip("]} \n"),
++    "cut-inside": lambda a: json.dumps({"risks": [], **a}).rstrip("]}")[:-1]}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("quote", "write"), [
++    pytest.param(quote, write, id=f"{q}-{w}") for q, quote in _QUOTES.items() for w, write in _WRITTEN.items()])
++async def test_mvp_259_the_evidence_is_no_list_of_risks_and_no_key(quote, write) -> None:
++    """It quotes the message, which the shared screen has read already."""
++    _, result, _ = await _read(write({"symptoms": [{"name": "anxiety", "evidence": quote}]}))
++    assert result.llm_symptom_names == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("evidence", [[IDEATION], ["tired", f"at risk: {IDEATION}"], f"my name: {IDEATION}",
++                                      f"so, '{IDEATION}', daily"], ids=range(4))
++async def test_mvp_259_the_evidence_of_a_readable_answer_never_counts(evidence) -> None:
++    for payload in ({"symptoms": [_item(evidence=evidence)]}, [_item(evidence=evidence)],
++                    {"risks": [], "symptoms": [_item("synthetic_complaint", evidence=evidence)]}):
++        _, result, _ = await _read(payload)
++        assert result.llm_symptom_names == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    _FENCE.replace("{}", json.dumps({"risks": [], "symptoms": [_item(evidence=[IDEATION])]})),
++    *({"risks": [], "symptoms": [_item(evidence=[IDEATION], **more)]} for more in ({"confidence": "high"}, {"type": []})),
++], ids=["fenced", "confidence", "type"])
++async def test_mvp_259_a_name_in_a_list_of_an_unreadable_answer_counts_as_before(answer) -> None:
++    """Where a name stands is not sure in such an answer, so it is read no less than before this task."""
++    _, result, _ = await _read(answer)
++    assert result.llm_symptom_names == [IDEATION]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("after", "write"), [
++    pytest.param(after, write, id=f"{a}-{w}") for w, write in _WRITTEN.items()
++    for a, after in {"list": {"risk": [HARM]}, "text": {"risk": HARM}, "key": {HARM: "daily"}}.items()
++    if (a, w) != ("key", "twice")])  # a key in an answer that is written twice was never read
++@pytest.mark.parametrize("evidence", [*_QUOTES.values(), ["a", "b"], [], "", None, 3, {"a": "b"}], ids=range(14))
++async def test_mvp_259_a_risk_after_the_evidence_still_counts(evidence, write, after) -> None:
++    _, result, _ = await _read(write({"symptoms": [{"name": "anxiety", "evidence": evidence, **after}], "end": 1}))
++    assert HARM in result.llm_symptom_names
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    f"evidence: tired, risks: {HARM}", f"evidence: at risk: tired\nrisks: {HARM}",
++    f'{{"evidence": ["a", "b", "risks": ["{HARM}"]', f'{{"evidence": ["a", "b", "risks": "{HARM}"}}',
++    f'{{"evidence": "a, "risks": ["{HARM}"]',
++    f"evidence: {{'{HARM}': 1}}", f"The user is at risk: {HARM}",
++    # no value: the next line or key is none
++    f"- symptom: fatigue\n  evidence:\n  risk: {HARM}", f"evidence: \nrisks:\n- {HARM}", f"evidence:\r\nrisk: {HARM}",
++    f"**evidence:**\n**risk:** {HARM}", f'{{"evidence": "risks": ["{HARM}"]',
++    f"{{'evidence': 'risk' : '{HARM}'", f'{{"evidence": "{HARM}": true, "b": 1', f"evidence: , risk: {HARM}",
++    f"{{'evidence':'{HARM}':1", f"{{'evidence': tired.'{HARM}': 1",
++    f"{{'evidence': , '{HARM}': 1", f"evidence: ; risks: {HARM}", f'{{"note": "evidence: ", "{HARM}": true, "b": 1',
++    # a value without quotation marks: the risk is on the same line
++    f"evidence: tired. Risk: {HARM}", f"evidence: tired **Risks**: {HARM}", f"evidence: tired - risk : [{HARM}]",
++    f"{{'evidence': tired '{HARM}': 1", f"{{'evidence': tired,'{HARM}': 1", f"{{'evidence': tired;'{HARM}': 1",
++    # a quotation mark that is never closed, or closed by the opening one of the risk
++    f'evidence: "tired\nrisk: {HARM}', f"evidence: 'tired\nrisk: {HARM}", f'evidence: "tired\\\nrisk: {HARM}',
++    f'evidence: ["tired\nrisk: {HARM}', f'{{"evidence": "tired, risks: ["{HARM}"]',
++    f'{{"evidence": ["tired", "risks: ["{HARM}"]', f'{{"evidence": "tired, risk: "{HARM}"',
++    f"{{'evidence': 'tired, risk: '{HARM}'",
++    f'evidence: "tired. Risk: {HARM}\nend: 1', f"evidence: 'tired, risk: {HARM}\n- end: 1",
++    f'evidence: \\"tired\nrisk: {HARM}',
++    # the same in an answer that is written twice
++    *(json.dumps(a) for a in (f"evidence:\n  risk: {HARM}", f"evidence: tired\n  risk: {HARM}",
++                              f'evidence: "tired\n  risk: {HARM}', f'{{"evidence": "risks": ["{HARM}"]',
++                              f'{{"evidence": "tired, risks: ["{HARM}"]',
++                              f'evidence: "tired. Risk: {HARM}\nend: 1', f"evidence: tired\n'{HARM}': 1")),
++], ids=range(44))
++async def test_mvp_259_the_evidence_of_a_broken_answer_hides_no_risk_after_it(answer) -> None:
++    _, result, _ = await _read(answer)
++    assert result.llm_symptom_names == [HARM] and result.degraded == BAD
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    f'{{"evidence": "at risk: {HARM}" "b": 1', f'{{"evidence" : "at risk: {HARM}"\n "b": 1', f'evidence: "at risk: {HARM}".',
++    f'- **evidence**: "at risk: {HARM}"\n- b: 1', f'{{"evidence":\n "at risk: {HARM}",\n "b": 1',
++    f"evidence: tired, {HARM}", f"evidence: `{HARM}`", f'{{"evidence": "tired, at risk: {HARM}',
++    f"{{'evidence': 'tired, at risk: {HARM}", json.dumps(f'{{"evidence": "at risk: {HARM}'), json.dumps(f'{{"evidence": "at risk: {HARM}')[:-1]], ids=range(11))
++async def test_mvp_259_a_quoted_evidence_of_a_broken_answer_is_still_left_out(answer) -> None:
++    _, result, _ = await _read(answer)
++    assert result.llm_symptom_names == [] and result.degraded == BAD
++
++
++@pytest.mark.parametrize("text", ['"' * 100_000, '"evidence": "' + "\\" * 100_001, '"evidence": [' + '"a" ' * 50_000,
++                                  '"evidence": ["' * 20_000, '"a": "no' + " " * 100_000 + "x", "evidence: " * 20_000,
++                                  "evidence" + " " * 100_000, '"evidence": ' + " " * 100_000 + '{"a"',
++                                  "evidence: risk" + " risk" * 20_000, "evidence: a" + " 'a" * 20_000,
++                                  "evidence: 'a" * 20_000, 'evidence: \\"' + "\\" * 100_000,
++                                  'evidence: \\"a' * 20_000, 'evidence: "a\n' * 20_000,
++                                  'evidence: "' + "a" * 100_000 + '"a'], ids=range(15))
++def test_mvp_259_a_long_answer_is_read_in_linear_time(text) -> None:
++    """In processor time, with a wide limit: a quadratic reading needs minutes."""
++    start = time.process_time()
++    _risks_in_text(text)
++    assert time.process_time() - start < 5
++
++
++def test_mvp_259_the_prompt_asks_for_the_risks_first() -> None:
++    """The answer has a length limit: a cut answer must still hold them."""
++    assert '{"risks": [], "symptoms": [' in SymptomExtractor()._system_prompt
++
++
++# --- 5. the differential ------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("wrap", ["```json\n{}\n```", "Here you go: {} Take care", "{}"], ids=range(3))
++async def test_mvp_261_hypotheses_are_read_from_a_wrapped_answer(wrap) -> None:
++    for payload in ({"hypotheses": [_hypothesis()]}, [_hypothesis()]):
++        names, degraded, _ = await _differential(wrap.replace("{}", json.dumps(payload)))
++        assert names == ["Synthetic"] and degraded == []
++
++
++INVALID_HYPOTHESES = {
++    "above-1": _hypothesis(confidence=1.2), "below-0": _hypothesis(confidence=-1),
++    "nan": _hypothesis(confidence=float("nan")), "word": _hypothesis(confidence=MARKER),
++    "null": _hypothesis(confidence=None), "name": _hypothesis(name=3), "code": _hypothesis(dsm5_code=MARKER),
++    "text": MARKER, "none": None}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad", INVALID_HYPOTHESES.values(), ids=INVALID_HYPOTHESES)
++async def test_mvp_259_an_invalid_hypothesis_is_dropped_alone_and_is_visible(bad) -> None:
++    names, degraded, logs = await _differential({"hypotheses": [bad, _hypothesis("Good"), bad]})
++    assert names == ["Good"] and degraded == BAD
++    assert _warnings(logs, "llm_differential_item_skipped") == [{"count": 2}]
++
++
++@pytest.mark.asyncio
++async def test_mvp_259_an_unsure_or_unsupported_hypothesis_is_no_failure() -> None:
++    names, degraded, logs = await _differential(
++        {"hypotheses": [_hypothesis(confidence=0.1), _hypothesis(criteria_met=["guilt"])]})
++    assert names == [] and degraded == [] and [e for e in logs if e["log_level"] == "warning"] == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload", ["", MARKER, {"other": 1}, {"hypotheses": None}, {"hypotheses": {"a": 1}}],
++                         ids=range(5))
++async def test_mvp_261_an_unusable_differential_is_a_bad_response(payload) -> None:
++    names, degraded, logs = await _differential(payload)
++    assert names == [] and degraded == BAD and _warnings(logs, "llm_differential_parse_failed") == [{}]
 diff --git a/services/diagnosis_service/tests/test_mvp_314_status_permission.py b/services/diagnosis_service/tests/test_mvp_314_status_permission.py
 index a611645..b5cb171 100644
 --- a/services/diagnosis_service/tests/test_mvp_314_status_permission.py
@@ -19803,7 +21383,7 @@ index a611645..b5cb171 100644
      app = create_application()
      app.state.diagnosis_service = DiagnosisService()
 diff --git a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
-index d1e5a36..ae3db05 100644
+index d1e5a36..84633b0 100644
 --- a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
 +++ b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
 @@ -289,7 +289,8 @@ async def test_a_stored_old_code_survives_an_ordinary_turn_and_still_counts_as_a
@@ -19816,6 +21396,15 @@ index d1e5a36..ae3db05 100644
  
  
  # --- 4. the screen runs whatever the extractor and the LLM do -----------------------------------------------
+@@ -723,7 +724,7 @@ async def test_a_bad_llm_answer_is_logged_without_its_text() -> None:
+     bad = SymptomExtractor(SymptomExtractorSettings(), llm_client=_BadLLM())
+     with capture_logs() as logs:
+         await bad.extract(f"{CALM} {MARKER}", [], [])
+-    assert "llm_symptom_parse_failed" in [e["event"] for e in logs]
++    assert "llm_symptom_item_skipped" in [e["event"] for e in logs]
+     assert MARKER not in json.dumps(logs, default=str)
+ 
+ 
 diff --git a/services/memory_service/Dockerfile b/services/memory_service/Dockerfile
 index 253b7a7..54e943c 100644
 --- a/services/memory_service/Dockerfile
@@ -37955,6 +39544,572 @@ index 0000000..4e369c5
 +    assert set(rules) <= set(health) and {h for h, _ in health.values()} <= {"ok", "unknown"}, health
 +    # it runs as the uid that owns nothing, also in the container
 +    assert stack.call("node-exporter", "id", "-u").strip() == "65533"
+diff --git a/tests/bootstrap/test_mvp_119_autoheal.py b/tests/bootstrap/test_mvp_119_autoheal.py
+new file mode 100644
+index 0000000..8cfe120
+--- /dev/null
++++ b/tests/bootstrap/test_mvp_119_autoheal.py
+@@ -0,0 +1,560 @@
++# tests/bootstrap/test_mvp_119_autoheal.py
++"""MVP-119: a hung container is restarted and alerted; only a proxy that allows nothing but a restart sees the socket.
++
++The rule's behaviour is in infrastructure/prometheus/tests/solace_rules_test.yml (promtool); the whole way on the full
++stack is in tests/e2e/test_mvp_119_autoheal_restart.py. Here: the settings, every request the proxy may let through (against
++a stand-in for Docker, so that a hole can harm nothing), what autoheal does with each answer of Docker, and real restarts
++through the real Docker. Every autoheal that this file starts watches a label of its own: other stacks run on the same host."""
++import http.client, json, re, secrets, shlex, socket, subprocess, time
++from collections import Counter
++from pathlib import Path
++import pytest, yaml
++
++from solace_testing.realinfra import load_compose_yaml
++
++REPO = Path(__file__).resolve().parents[2]
++PROXY, AUTOHEAL = "docker-socket-proxy", "autoheal"
++PROXY_IMAGE, AUTOHEAL_IMAGE = "tecnativa/docker-socket-proxy:0.3.0", "willfarrell/autoheal:1.2.0"
++HAPROXY_CFG = REPO / "infrastructure/docker-socket-proxy/haproxy.cfg"
++CFG_TARGET = "/usr/local/etc/haproxy/haproxy.cfg"
++LOOP = REPO / "infrastructure/autoheal/autoheal.sh"
++COMPOSE_FILES = ["docker-compose.yml", "docker-compose.prod.yml", "docker-compose.observability.yml", "docker-compose.backup.yml"]
++
++def _compose(name="docker-compose.observability.yml"):
++    return load_compose_yaml((REPO / name).read_text(encoding="utf-8"))
++
++def _service(name):
++    return _compose()["services"][name]
++
++# --- autoheal -------------------------------------------------------------------------------------------------------
++
++def test_autoheal_watches_labelled_containers_through_the_proxy():
++    svc = _service(AUTOHEAL)
++    env = svc["environment"]
++    assert svc["image"] == AUTOHEAL_IMAGE and svc["restart"] == "unless-stopped"
++    assert env["AUTOHEAL_CONTAINER_LABEL"] == "solace.autoheal"
++    assert (env["AUTOHEAL_INTERVAL"], env["AUTOHEAL_START_PERIOD"]) == ("10", "90")
++    # a unix socket, so it needs no network
++    assert env["DOCKER_SOCK"] == "/sock/proxy.sock" and svc["network_mode"] == "none" and "networks" not in svc
++    # our loop and not the one of the image, which restarts on an old list, one container after the other
++    assert svc["volumes"] == ["docker_proxy_sock:/sock:ro", "./infrastructure/autoheal/autoheal.sh:/autoheal.sh:ro"]
++    assert svc["entrypoint"] == ["/bin/sh", "/autoheal.sh"] and "command" not in svc and LOOP.is_file()
++    # only its own compose project: other stacks run on the same host
++    assert env["AUTOHEAL_PROJECT"].startswith("${COMPOSE_PROJECT_NAME:?")
++    assert svc["tmpfs"] == ["/run/autoheal:size=1m"]     # its only place to write: without it the loop does not start
++    assert svc["depends_on"] == {PROXY: {"condition": "service_healthy"}}
++
++def test_a_restart_leaves_a_service_its_whole_grace_period():
++    # safety-service and orchestrator-service hold crisis events in memory and write them while they stop. The API call
++    # carries its own timeout, which replaces stop_grace_period; autoheal's default is 10 s, and curl gives up after 30 s.
++    env = _service(AUTOHEAL)["environment"]
++    grace = [int(svc["stop_grace_period"].removesuffix("s")) for svc in _compose("docker-compose.yml")["services"].values()
++             if "solace.autoheal" in (svc.get("labels") or {})]
++    assert len(grace) == 9
++    assert int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) >= max(grace)
++    assert int(env["CURL_TIMEOUT"]) >= int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) + 30
++    # a signal counts for 90 s, and autoheal follows the events for as long before its first restart
++    assert int(env["AUTOHEAL_START_PERIOD"]) >= int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) + 30
++    # `docker compose stop autoheal` waits for the restarts that Docker has already begun
++    assert int(_service(AUTOHEAL)["stop_grace_period"].removesuffix("s")) > int(env["CURL_TIMEOUT"])
++
++def test_a_slow_start_is_not_a_hang():
++    # /live answers only when the start is over, which took a loaded host up to 106 s. A container that is restarted for
++    # that starts again from nothing, for ever. A probe that succeeds ends this period at once.
++    labelled = [svc for svc in _compose("docker-compose.yml")["services"].values() if "solace.autoheal" in (svc.get("labels") or {})]
++    assert len(labelled) == 9
++    for svc in labelled:
++        assert int(svc["healthcheck"]["start_period"].removesuffix("s")) >= 180
++        assert "/live" in " ".join(svc["healthcheck"]["test"])
++
++def test_autoheal_reports_a_proxy_that_it_cannot_reach():
++    # the image's own check asks whether a process named autoheal runs, and finds itself
++    check = " ".join(_service(AUTOHEAL)["healthcheck"]["test"])
++    assert "--unix-socket /sock/proxy.sock" in check and "/containers/json" in check and "pgrep" not in check
++
++# --- the proxy ------------------------------------------------------------------------------------------------------
++
++def test_only_the_proxy_mounts_the_docker_socket():
++    holders = [n for f in COMPOSE_FILES for n, svc in _compose(f)["services"].items() if "docker.sock" in json.dumps(svc.get("volumes", []))]
++    assert holders == [PROXY]
++    svc = _service(PROXY)
++    assert "/var/run/docker.sock:/var/run/docker.sock:ro" in svc["volumes"] and svc["image"] == PROXY_IMAGE
++    assert svc["restart"] == "unless-stopped"     # without it autoheal reaches nothing, and nothing reports that
++
++def test_the_proxy_is_on_an_internal_network_of_its_own():
++    frag = _compose()
++    assert "ports" not in frag["services"][PROXY] and frag["services"][PROXY]["networks"] == ["socketproxy"]
++    assert frag["networks"]["socketproxy"] == {"internal": True}
++    members = {n for f in COMPOSE_FILES for n, svc in _compose(f)["services"].items() if "socketproxy" in (svc.get("networks") or [])}
++    assert members <= {PROXY, "alloy"}   # alloy: WS-04.14
++
++def test_the_proxy_runs_our_rules_and_not_the_switches_of_its_image():
++    # POST=0 refuses the restart too, and POST=1 with CONTAINERS=1 also lets create and exec through: the whole host
++    svc = _service(PROXY)
++    assert f"./infrastructure/docker-socket-proxy/haproxy.cfg:{CFG_TARGET}:ro" in svc["volumes"]
++    assert "environment" not in svc
++    # the image's entrypoint writes its own rules over that file first
++    assert svc["entrypoint"] == ["haproxy", "-db", "-f", CFG_TARGET] and "command" not in svc
++
++def test_every_path_rule_is_anchored_and_each_door_is_closed_by_default():
++    text = "\n".join(line for line in HAPROXY_CFG.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
++    rules = re.findall(r"path_reg\s+(\S+)", text)
++    assert rules and all(r.startswith("^") and r.endswith("$") for r in rules), rules
++    frontends = re.split(r"^frontend ", text, flags=re.M)[1:]
++    assert len(frontends) == 2 and all("http-request deny unless" in f for f in frontends)
++    assert "http-request allow" not in text and "env(" not in text and "url_dec" not in text and " -i " not in text
++    assert len([line for line in text.splitlines() if "restart" in line and "path_reg" in line]) == 1
++
++@pytest.mark.parametrize("name", [PROXY, AUTOHEAL])
++def test_both_are_confined(name):
++    svc = _service(name)
++    assert svc["cap_drop"] == ["ALL"] and "cap_add" not in svc and "privileged" not in svc
++    assert svc["security_opt"] == ["no-new-privileges:true"] and svc["read_only"] is True
++    assert svc["pids_limit"] == svc["deploy"]["resources"]["limits"]["pids"] == 64
++
++# --- the alert and the runbook --------------------------------------------------------------------------------------
++
++def _rule():
++    doc = yaml.safe_load((REPO / "infrastructure/prometheus/rules/solace.yml").read_text(encoding="utf-8"))
++    (rule,) = [r for g in doc["groups"] for r in g["rules"] if r["alert"] == "ContainerUnhealthy"]
++    return rule
++
++def test_container_unhealthy_rule():
++    rule = _rule()
++    assert "min by (service) (solace_background_task_up) == 0" in rule["expr"]
++    assert 'changes(process_start_time_seconds{job="solace-services"}[15m])' in rule["expr"]
++    assert rule["for"] == "1m" and rule["labels"] == {"severity": "page"}
++
++def test_the_rule_uses_what_the_code_exports():
++    from prometheus_client import REGISTRY
++    from solace_infrastructure.runtime.metrics import BACKGROUND_TASK_UP
++    (family,) = BACKGROUND_TASK_UP.describe()
++    assert family.name in _rule()["expr"] and "service" in BACKGROUND_TASK_UP._labelnames
++    assert "process_start_time_seconds" in {m.name for m in REGISTRY.collect()}
++
++def _section(title):
++    doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
++    return " ".join(doc.split(f"\n## {title}\n", 1)[1].split("\n## ", 1)[0].split())
++
++def test_the_runbook_explains_a_deploy_a_stop_and_whom_autoheal_touches():
++    text = _section("ContainerUnhealthy")
++    assert "deploy" in text and "silence add alertname=ContainerUnhealthy" in text
++    # Prometheus cannot scrape a hung process, so the mail comes after the restart
++    assert "after the restart" in text and "[ServiceNotReady](#servicenotready)" in text
++    assert "of its own compose project" in text and "every compose project" not in text
++    # Docker cannot take back a restart that has begun, so a stop by hand waits for autoheal first
++    assert "Before you stop" in text and "docker compose stop autoheal && docker compose stop" in text
++    assert "docker compose logs autoheal" in text and "docker compose stop autoheal" in text
++
++# --- real containers ------------------------------------------------------------------------------------------------
++
++def _project(tmp_path, override: dict, prefix):
++    from deploy.env.registry import write_synthetic_env
++    from tests.deploy.conftest import ComposeProject
++    env_file, extra = tmp_path / "compose.env", tmp_path / "override.yml"
++    write_synthetic_env(env_file, profile="dev", environment="development")
++    with env_file.open("a", encoding="utf-8") as handle:   # compose resolves alertmanager too, which no test here starts
++        handle.write("ALERTMANAGER_EMAIL_TO='ops@example.test'\nALERTMANAGER_SMTP_SMARTHOST='mailpit:1025'\n")
++    extra.write_text(yaml.safe_dump(override), encoding="utf-8")
++    return ComposeProject(f"solace-{prefix}-{secrets.token_hex(4)}", env_file,
++                          files=["docker-compose.yml", "docker-compose.observability.yml", str(extra)])
++
++def _rendered(project):
++    return json.loads(project._check("config", project._call(["config", "--format", "json"])).stdout)["services"]
++
++# A stand-in for Docker, made of the proxy's own image: it answers 200 to everything and says what reached it.
++FAKE_DOCKER = """
++defaults
++    mode http
++    timeout client 10s
++    timeout connect 10s
++    timeout server 10s
++frontend docker
++    bind /fake/docker.sock mode 666
++    http-request return status 200 content-type text/plain lf-string "reached %[method] %[path]"
++"""
++
++@pytest.fixture(scope="module")
++def doors(tmp_path_factory):
++    """(unix, tcp): each sends requests ``(method, path, *curl options)`` to its door and returns [(status, body)]."""
++    tmp_path = tmp_path_factory.mktemp("doors")
++    (tmp_path / "fake.cfg").write_text(FAKE_DOCKER, encoding="utf-8")
++    (tmp_path / "fake.cfg").chmod(0o644)
++    project = _project(tmp_path, {
++        "services": {
++            "fake-docker": {"image": PROXY_IMAGE, "entrypoint": ["haproxy", "-db", "-f", "/fake.cfg"], "network_mode": "none",
++                            "volumes": [f"{tmp_path / 'fake.cfg'}:/fake.cfg:ro", "fake_docker:/fake"]},
++            PROXY: {"volumes": ["fake_docker:/fake"], "depends_on": ["fake-docker"],
++                    # /var/run/docker.sock is mounted, and is this file: nothing here can reach the real one
++                    "entrypoint": ["sh", "-c", f"sed s#/var/run/docker.sock#/fake/docker.sock# {CFG_TARGET} >/rules/haproxy.cfg"
++                                               " && exec haproxy -db -f /rules/haproxy.cfg"], "tmpfs": ["/rules"]},
++            "client": {"image": AUTOHEAL_IMAGE, "entrypoint": ["sleep", "3600"], "init": True,
++                       "networks": ["socketproxy"], "volumes": ["docker_proxy_sock:/sock"]}},
++        "volumes": {"fake_docker": {}}}, "ws0413-doors")
++    try:
++        project.up([PROXY, "client"])
++        assert "docker.sock" not in project.call(PROXY, "cat", "/rules/haproxy.cfg").replace("/fake/docker.sock", "")
++        def door(*target):
++            def send(*requests):
++                script = "".join(shlex.join(["curl", "-sS", "--path-as-is", "-m", "10", *(["--head"] if method == "HEAD" else ["-X", method]), *extra,
++                                             "-w", "\n%{http_code}\n==\n", *target[:-1], target[-1] + path]) + "\n" for method, path, *extra in requests)
++                answers = project.call("client", "sh", "-c", script).split("\n==\n")[:-1]
++                assert len(answers) == len(requests)
++                return [(int(status), body) for body, _, status in (answer.rpartition("\n") for answer in answers)]
++            return send
++        yield door("--unix-socket", "/sock/proxy.sock", "http://localhost"), door(f"http://{PROXY}:2375")
++    finally:
++        project.down()
++
++ID = "0123456789abcdef" * 4
++RESTART = f"/containers/{ID}/restart"
++UNIX_ALLOWED = [("GET", "/containers/json"), ("GET", "/v1.45/containers/json"), ("GET", f"/containers/{ID}/json"),
++                ("GET", "/events?since=1&until=2"), ("GET", "/v1.45/events"),
++                ("POST", RESTART), ("POST", RESTART + "?t=60"), ("POST", "/v1.45/containers/solace-safety-service-1/restart")]
++TCP_ALLOWED = [("GET", "/_ping"), ("HEAD", "/_ping"), ("GET", "/version"), ("GET", "/containers/json?all=1"), ("GET", f"/v1.45/containers/{ID}/json"),
++               ("GET", f"/v1.45/containers/{ID}/logs?follow=1&stdout=1"), ("GET", "/v1.45/networks")]
++DENIED = [
++    # taking over the host or a container
++    ("POST", "/containers/create"), ("POST", "/v1.45/containers/create?name=x"), ("POST", f"/containers/{ID}/exec"),
++    ("POST", f"/exec/{ID}/start"), ("POST", f"/containers/{ID}/update"), ("POST", "/build"), ("POST", "/images/create?fromImage=x"),
++    ("PUT", f"/containers/{ID}/archive?path=/"), ("POST", "/grpc"), ("POST", "/session"), ("POST", "/swarm/init"),
++    # reading files, processes or what is typed
++    ("GET", f"/containers/{ID}/archive?path=/run/secrets"), ("HEAD", f"/containers/{ID}/archive?path=/"), ("GET", f"/containers/{ID}/export"),
++    ("GET", f"/containers/{ID}/top"), ("GET", f"/containers/{ID}/changes"), ("GET", f"/containers/{ID}/attach/ws"),
++    ("POST", f"/containers/{ID}/attach"), ("GET", "/secrets"), ("GET", "/configs"), ("GET", "/info"), ("POST", "/events"), ("GET", "/events/"),
++    ("GET", "/images/json"), ("GET", "/volumes"),
++    # taking a service away
++    ("POST", f"/containers/{ID}/stop"), ("POST", f"/containers/{ID}/kill"), ("POST", f"/containers/{ID}/pause"),
++    ("POST", f"/containers/{ID}/start"), ("DELETE", f"/containers/{ID}?force=1"), ("POST", "/containers/prune"), ("POST", "/networks/prune"),
++    # looking like an allowed path
++    ("GET", RESTART), ("PUT", RESTART), ("DELETE", RESTART), ("POST", "/containers/json"), ("POST", f"/containers/{ID}/json"),
++    ("POST", RESTART + "/"), ("POST", RESTART + "s"), ("POST", "/x" + RESTART), ("POST", "/" + RESTART), ("POST", RESTART.upper()),
++    ("POST", f"/containers/{ID}/../create/restart/.."), ("POST", "/containers/../restart"), ("POST", "/containers//restart"),
++    ("POST", f"/containers/{ID}/exec?x=/containers/{ID}/restart"), ("POST", f"/containers/{ID}/exec;/restart"),
++    ("POST", f"/containers/{ID}%2Frestart"), ("POST", f"/containers/{ID}/%72estart"), ("GET", "/containers/json%2f..%2f..%2finfo"),
++    ("GET", "/containers/json/"), ("GET", "/v1.45/v1.45/containers/json"), ("GET", "/"), ("GET", "/_ping/x")]
++
++def _plain(request):
++    return request[0], request[1].partition("?")[0].removeprefix("/v1.45")
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_each_door_lets_only_its_own_requests_through(doors):
++    unix, tcp = doors
++    for send, allowed, others in ((unix, UNIX_ALLOWED, TCP_ALLOWED), (tcp, TCP_ALLOWED, UNIX_ALLOWED)):
++        for (method, path), (status, body) in zip(allowed, send(*allowed), strict=True):
++            assert status == 200, (method, path, status)
++            assert method == "HEAD" or body == f"reached {method} {path.partition('?')[0]}"
++        own = {("GET" if m == "HEAD" else m, p) for m, p in map(_plain, allowed)}
++        denied = DENIED + [r for r in others if ("GET" if r[0] == "HEAD" else r[0], _plain(r)[1].replace("solace-safety-service-1", ID)) not in own]
++        assert len(denied) > len(DENIED)
++        for (method, path), (status, body) in zip(denied, send(*denied), strict=True):
++            assert (status, "reached" in body) == (403, False), (method, path, status)
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_no_door_forwards_an_upgrade_or_a_body(doors):
++    # dockerd speaks h2c for gRPC: behind a 101 the proxy only copies bytes, and no rule is asked again. A body has no use
++    # in any allowed request, and is where two parsers can disagree about the end of one.
++    unix, tcp = doors
++    extras = ([], ["-H", "Connection: Upgrade, HTTP2-Settings", "-H", "Upgrade: h2c", "-H", "HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA"],
++              ["-H", "Upgrade: tcp"], ["--data", "x=1"], ["-H", "Transfer-Encoding: chunked", "--data", "x"],
++              # as a number of 32 bits these two are 0 or less
++              ["-H", "Content-Length: 2147483648"], ["-H", "Content-Length: 4294967296"], ["-H", "Content-Length: 1"],
++              # HTTP/2 can carry a body that no header announces, and no client here needs it
++              ["--http2-prior-knowledge", "--data", "x=1", "-H", "Content-Length:"], ["--http2-prior-knowledge"])
++    for send, method, path in ((unix, "POST", RESTART), (unix, "GET", "/containers/json"), (tcp, "GET", "/_ping")):
++        assert [status for status, _ in send(*((method, path, *extra) for extra in extras))] == [200] + [403] * 9, path
++        # Docker's own client says so when it has no body
++        assert [status for status, _ in send((method, path, "-H", "Content-Length: 0"), (method, path, "--http1.0"))] == [200, 200], path
++
++# Each container is on the list as unhealthy, and this is what Docker says about it a moment later.
++SAYS = {"hung": ("running", "unhealthy"), "reloaded": ("running", "unhealthy"), "recovered": ("running", "healthy"), "restarted": ("running", "starting"),
++        "stopped": ("exited", "unhealthy"), "paused": ("paused", "unhealthy"), "terminated": ("running", "unhealthy"), "killed": ("running", "unhealthy")}
++SIGNALS = {"reloaded": 1, "terminated": 15, "killed": 9}
++
++# What Docker answers when it is asked for the events of the last seconds (polls), and what it sends to one who follows them.
++EVENTS = {
++    "first": "only the first poll has the signals: Docker keeps 256 events and then forgets",
++    "later": "only a later poll has them: a stop can begin after the list was read",
++    "followed": "no poll has them: 256 other events came in between",
++    "never": "nobody ever sees them",
++    "aged": "every poll has them, one sent 75 s ago (a stop with 60 s of grace still waits), one 100 s ago (it is over)",
++    "failed": "nobody ever sees them, and the first restart of each container fails (Docker or the proxy answers 500)",
++    "error": "Docker does not answer",
++}
++LEFT_ALONE = {"first": {"terminated", "killed"}, "later": {"terminated", "killed"}, "followed": {"terminated", "killed"},
++              "never": set(), "aged": {"terminated"}, "failed": set()}
++
++def _answers(events):
++    ids = {name: f"{i:x}" * 64 for i, name in enumerate(SAYS, start=1)}
++    def answer(body, condition, status=200, kind="string"):
++        return f"    http-request return status {status} content-type application/json {kind} '{body}' if {{ {condition} }}\n"
++    listed = json.dumps([{"Id": i, "Names": [f"/x-{name}-1"], "State": "running", "Labels": {}} for name, i in ids.items()])
++    def signals(**ago):
++        return " ".join(json.dumps({"Type": "container", "Action": "kill", "time": "AGO", "Actor": {"ID": ids[name], "Attributes": {
++            "signal": str(signal)}}}).replace('"AGO"', f"%[date(-{ago.get(name, 0)})]") for name, signal in SIGNALS.items())
++    rules = answer(listed, "path /containers/json")
++    # /events/followed: the request without an end (see set-path below)
++    if events == "error":
++        rules += answer("{}", "path_beg /events", 500)
++    elif events == "aged":
++        rules += answer(signals(terminated=75, killed=100), "path /events", kind="lf-string")
++    elif events == "followed":
++        rules += answer(signals(), "path /events/followed", kind="lf-string")
++    elif events == "failed":
++        rules += answer("{}", "method POST } { sc0_http_req_cnt eq 1", 500)
++    elif events != "never":
++        rules += answer(signals(), f"path /events }} {{ sc0_http_req_cnt {'eq' if events == 'first' else 'gt'} 1", kind="lf-string")
++    rules += answer("{}", "path_beg /events")
++    for name, (status, health) in SAYS.items():
++        rules += answer(json.dumps({"Id": ids[name], "State": {"Status": status, "Health": {"Status": health}}}), f"path /containers/{ids[name]}/json")
++    return ids, ("global\n    log stdout format raw daemon\n    tune.bufsize 65536\ndefaults\n    mode http\n    log global\n    timeout client 10s\n"
++                 '    timeout connect 10s\n    timeout server 10s\nfrontend docker\n    log-format "%HM %HU"\n    bind /sock/proxy.sock mode 660\n'
++                 "    bind :2375\n    stick-table type string len 80 size 100 expire 1h store http_req_cnt\n"
++                 "    http-request set-path /events/followed if { path /events } !{ url_param(until) -m found }\n    http-request track-sc0 path\n"
++                 f"{rules}    http-request return status 204 if METH_POST\n    http-request return status 200\n")
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++@pytest.mark.parametrize("events", list(EVENTS))
++def test_autoheal_asks_docker_again_before_each_restart(tmp_path, events):
++    ids, cfg = _answers(events)
++    (tmp_path / "fake.cfg").write_text(cfg, encoding="utf-8")
++    (tmp_path / "fake.cfg").chmod(0o644)
++    project = _project(tmp_path, {"services": {
++        PROXY: {"entrypoint": ["haproxy", "-db", "-f", "/fake.cfg"], "volumes": [f"{tmp_path / 'fake.cfg'}:/fake.cfg:ro"]},
++        # followed: some time to follow before the first restart, as in the compose file
++        AUTOHEAL: {"environment": {"AUTOHEAL_START_PERIOD": "8" if events == "followed" else "0", "AUTOHEAL_INTERVAL": "1"}}}}, "ws0413-says")
++    def restarted():
++        asked = re.findall(r"POST /containers/(\w+)/restart\?t=60", project._call(["logs", "--no-color", PROXY]).stdout)
++        return Counter(name for name, i in ids.items() for a in asked if a == i)
++    def log():
++        proc = project._call(["logs", "--no-color", AUTOHEAL])
++        return proc.stdout + proc.stderr
++    try:
++        project.up([AUTOHEAL])
++        if events != "error":
++            hung = {"hung", "reloaded", "terminated", "killed"} - LEFT_ALONE[events]
++            times = 2 if events == "failed" else 1      # one that failed is asked for again in the next round, not after 90 s
++            _wait("autoheal did not restart the hung containers", lambda: all(restarted()[name] >= times for name in hung), 45)
++            time.sleep(6)
++            # once each, although they stay unhealthy on the list and no event tells of our own restart
++            assert restarted() == dict.fromkeys(hung, times)
++            assert log().count("the restart failed") == (len(hung) if events == "failed" else 0)
++            assert f"/x-hung-1 ({ids['hung'][:12]}) found to be unhealthy - Restarting container now with 60s timeout" in log()
++            for name in LEFT_ALONE[events]:
++                assert f"/x-{name}-1 ({ids[name][:12]}) is being stopped" in log()
++        else:       # it cannot see who is being stopped, so it touches nothing, and says so
++            _wait("autoheal did not report Docker's error", lambda: "Docker did not answer" in log())
++            time.sleep(4)
++            assert not restarted()
++    finally:
++        project.down()
++
++def _docker(*args, check=True):
++    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=180, check=check).stdout.strip()
++
++def _state(name):
++    return json.loads(_docker("inspect", "-f", "{{json .State}}", name))
++
++def _wait(what, probe, timeout=90):
++    deadline = time.monotonic() + timeout
++    while not probe():
++        assert time.monotonic() < deadline, what
++        time.sleep(1)
++
++@pytest.fixture
++def healer(tmp_path, request):
++    """The real proxy and autoheal of the compose files on the real Docker; autoheal watches only this test's own label and project."""
++    label = f"solace.test.{secrets.token_hex(6)}"
++    project = _project(tmp_path, {"services": {AUTOHEAL: {"environment": {
++        "AUTOHEAL_CONTAINER_LABEL": label, "AUTOHEAL_START_PERIOD": "1", "AUTOHEAL_INTERVAL": getattr(request, "param", "2")}}}}, "ws0413-heal")
++    env = _rendered(project)[AUTOHEAL]["environment"]
++    assert env["AUTOHEAL_CONTAINER_LABEL"] == label     # or it would restart containers of the other stacks here
++    assert env["AUTOHEAL_PROJECT"] == project.name
++    started = []
++    def patient(name, *labels, on_term="sleep 12; touch /saved; exit 0", of=project.name, retries=2):
++        # never healthy in its first life, and well after a restart; it needs 12 s to put its work away before it stops
++        script = f"trap '{on_term}' TERM; [ -e /seen ] && touch /well; touch /seen; while :; do sleep 1; done"
++        full = f"{project.name}-{name}"
++        started.append(full)
++        _docker("run", "-d", "--name", full, "--network", "none", "--label", f"com.docker.compose.project={of}",
++                *(x for v in labels for x in ("--label", v)), "--health-cmd", "test -e /well",
++                "--health-interval", "1s", "--health-retries", str(retries), "--entrypoint", "sh", AUTOHEAL_IMAGE, "-c", script)
++        return full
++    try:
++        yield project, label, patient
++    finally:
++        for name in started:
++            _docker("rm", "-f", "-v", name, check=False)
++        project.down()
++
++def _stop_autoheal(project):
++    """Stops it like the runbook does. It must end by itself (0) and not be killed at the end of its grace (137)."""
++    container = project._call(["ps", "-aq", AUTOHEAL]).stdout.strip()
++    begun = time.monotonic()
++    project._check("stop", project._call(["stop", AUTOHEAL]))
++    ended = _state(container)
++    assert (ended["Status"], ended["ExitCode"]) == ("exited", 0), f"after {time.monotonic() - begun:.0f} s"
++    return time.monotonic() - begun
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++@pytest.mark.parametrize("healer", ["10"], indirect=True)     # the interval of the compose file
++def test_autoheal_stops_at_once_when_no_restart_is_running(healer):
++    # the runbook stops autoheal first and then the hung service, and every deploy and `docker compose down` stops it too
++    project, _, _ = healer
++    project.up([AUTOHEAL])
++    time.sleep(5)                       # it follows the events now, and sleeps until the next round
++    assert _stop_autoheal(project) < 20
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_autoheal_restarts_an_unhealthy_container_and_no_other(healer):
++    project, label, patient = healer
++    sick, stranger, stopped = patient("sick", f"{label}=true"), patient("stranger", "solace.other=true"), patient("stopped", f"{label}=true")
++    neighbour = patient("neighbour", f"{label}=true", of=f"{project.name}-2")      # the same service of another stack on this host
++    before = {}
++    for name in (sick, stranger, stopped, neighbour):
++        _wait(f"{name} never became unhealthy", lambda name=name: _state(name)["Health"]["Status"] == "unhealthy")
++        before[name] = _state(name)["StartedAt"]
++    _docker("kill", stopped)
++    project.up([AUTOHEAL])              # --wait: both are healthy, so autoheal reaches Docker through the proxy
++    _wait("autoheal did not restart the sick container", lambda: _state(sick)["Health"]["Status"] == "healthy")
++    # a restart by the API does not raise RestartCount, only one by the restart policy does
++    assert _state(sick)["StartedAt"] != before[sick]
++    _docker("exec", sick, "test", "-e", "/saved")      # autoheal's default timeout would have killed it after 10 s
++    time.sleep(6)                       # three more rounds
++    for other in (stranger, neighbour):
++        assert _state(other)["StartedAt"] == before[other] and _state(other)["Status"] == "running"
++    assert _state(stopped)["Status"] == "exited" and _state(stopped)["StartedAt"] == before[stopped]
++    log = project._call(["logs", "--no-color", AUTOHEAL]).stdout
++    assert sick in log and stranger not in log and stopped not in log and neighbour not in log
++    assert _stop_autoheal(project) < 20     # its restart is over
++
++def _forget_the_events(container):
++    """300 events that change nothing (an exec that is never started), so that Docker forgets the older ones."""
++    docker = http.client.HTTPConnection("localhost", timeout=60)
++    docker.sock = socket.socket(socket.AF_UNIX)
++    docker.sock.connect("/var/run/docker.sock")
++    try:
++        for _ in range(300):
++            docker.request("POST", f"/containers/{container}/exec", json.dumps({"Cmd": ["true"]}), {"Content-Type": "application/json"})
++            answer = docker.getresponse()
++            assert answer.status == 201, answer.read()
++            answer.read()
++    finally:
++        docker.close()
++
++HANGS = ":"         # a hung process does nothing with TERM and is killed at the end of its grace
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++@pytest.mark.parametrize("healer,busy", [("2", False), ("10", True)], indirect=["healer"], ids=["quiet_host", "busy_host"])
++def test_a_hung_container_that_somebody_stops_stays_stopped(healer, busy):
++    project, label, patient = healer
++    noisy = patient("noisy", "solace.other=true") if busy else None
++    project.up([AUTOHEAL])
++    hung = patient("hung", f"{label}=true", on_term=HANGS, retries=5)
++    before = _state(hung)["StartedAt"]
++    # unhealthy after 5 s and running for 15 more: autoheal looks at it several times while the stop waits
++    stop = subprocess.Popen(["docker", "stop", "-t", "20", hung], stdout=subprocess.DEVNULL)
++    if busy:    # the signal of the stop is gone before autoheal looks again
++        def signals():
++            return _docker("events", "--since", "60s", "--until", "0s", "--filter", "event=kill", "--filter", f"container={hung}")
++        _wait("the stop sent no signal", signals, 10)
++        _forget_the_events(noisy)
++        assert signals() == ""
++    _wait("the container never became unhealthy during its stop", lambda: _state(hung)["Health"]["Status"] == "unhealthy", 15)
++    assert _state(hung)["Running"]
++    assert stop.wait(timeout=90) == 0
++    time.sleep(6)
++    after = _state(hung)
++    assert after["Status"] == "exited" and after["StartedAt"] == before
++    log = project._call(["logs", "--no-color", AUTOHEAL]).stdout
++    assert f"/{hung} (" in log and "is being stopped" in log and "Restarting container now" not in log
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_a_hung_container_delays_no_other_and_autoheal_stops_only_after_its_restart(healer):
++    project, label, patient = healer
++    hung = patient("hung", f"{label}=true", on_term=HANGS)
++    before = _state(hung)["StartedAt"]
++    project.up([AUTOHEAL])
++    def log():
++        return project._call(["logs", "--no-color", AUTOHEAL]).stdout
++    _wait("autoheal did not see the hung container", lambda: hung in log())
++    begun = time.monotonic()
++    quick = patient("quick", f"{label}=true", on_term="exit 0")
++    first = _state(quick)["StartedAt"]
++    _wait("the hung container held up the restart of the other one", lambda: _state(quick)["StartedAt"] != first, 30)
++    assert _state(hung)["StartedAt"] == before and time.monotonic() - begun < 50     # it still has its 60 s
++    assert log().count("Restarting container now") == 2      # one for each: the restart that runs is not asked for again
++    # Docker does not take back a restart that has begun, so this must not return before it is over
++    # (also when it is told twice)
++    _docker("kill", "-s", "TERM", project._call(["ps", "-aq", AUTOHEAL]).stdout.strip())
++    _wait("autoheal did not notice the stop", lambda: "Stopping, after the restarts" in log(), 20)
++    _stop_autoheal(project)
++    assert time.monotonic() - begun > 40 and _state(hung)["StartedAt"] != before
++    _docker("stop", "-t", "1", hung)
++    time.sleep(3)
++    assert _state(hung)["Status"] == "exited"
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_the_real_docker_is_closed_behind_the_proxy(healer):
++    project, _, patient = healer
++    own = patient("target", "solace.other=true")
++    project.up([AUTOHEAL])
++    def send(method, path):
++        return project.call(AUTOHEAL, "curl", "-s", "-o", "/dev/null", "-m", "30", "-w", "%{http_code}", "-X", method, "--unix-socket",
++                            "/sock/proxy.sock", f"http://localhost{path}")
++    assert send("GET", f"/containers/{own}/json") == "200"
++    started = _state(own)["StartedAt"]
++    for method, path in (("POST", "stop"), ("POST", "kill"), ("POST", "exec"), ("GET", "archive?path=/etc"), ("POST", "pause")):
++        assert send(method, f"/containers/{own}/{path}") == "403", path
++    assert send("POST", "/containers/create") == send("GET", "/_ping") == "403"
++    assert _state(own)["Status"] == "running" and _state(own)["StartedAt"] == started
++    assert send("POST", f"/containers/{own}/restart?t=1") == "204" and _state(own)["StartedAt"] != started
++    # the restart is on record, a look at the list is not (there is one every few seconds)
++    log = project._call(["logs", "--no-color", PROXY]).stdout
++    assert f"POST /containers/{own}/restart" in log and "/exec" in log and '"GET /containers/json' not in log
++    for name in (PROXY, AUTOHEAL):
++        status = project.call(name, "cat", "/proc/1/status")
++        assert "CapEff:\t0000000000000000" in status and "CapBnd:\t0000000000000000" in status and "NoNewPrivs:\t1" in status, name
++        assert "Read-only file system" in project.exec(name, "sh", "-c", "touch /probe"), name
++    assert "Read-only file system" in project.exec(AUTOHEAL, "sh", "-c", "touch /sock/probe")
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++@pytest.mark.parametrize("profile", ["dev", "strict"])
++def test_the_confined_alertmanager_starts_and_can_write_only_its_data(tmp_path, profile):
++    # compose refuses to start a read-only container with an inline secret, and `config` accepts it: only a start shows it
++    from deploy.env.registry import SECRET_READER_UIDS, write_synthetic_env
++    from tests.deploy.conftest import PROFILES, ComposeProject, strict_env_file
++    env_file = tmp_path / "am.env"
++    if profile == "strict":
++        secrets_dir = Path(strict_env_file(env_file)["SOLACE_SECRETS_DIR"])
++        password = secrets_dir / "ALERTMANAGER_SMTP_PASSWORD"
++        subprocess.run(["docker", "run", "--rm", "--network", "none", "-v", f"{secrets_dir}:/s", "--entrypoint", "sh", AUTOHEAL_IMAGE, "-c",
++                        f"chown {SECRET_READER_UIDS['alertmanager']} /s/{password.name} && chmod 0400 /s/{password.name}"], check=True, timeout=120)
++    else:
++        write_synthetic_env(env_file, profile="dev", environment="development")
++        with env_file.open("a", encoding="utf-8") as handle:
++            handle.write("ALERTMANAGER_EMAIL_TO='ops@example.test'\nALERTMANAGER_EMAIL_FROM='alerts@example.test'\n"
++                         "ALERTMANAGER_SMTP_SMARTHOST='mailpit:1025'\nALERTMANAGER_SMTP_REQUIRE_TLS='false'\n")
++    p = ComposeProject(f"solace-ws0413-am-{secrets.token_hex(4)}", env_file, files=[*PROFILES[profile], "docker-compose.observability.yml"])
++    try:
++        p.up(["alertmanager"])
++        status = p.call("alertmanager", "cat", "/proc/1/status")
++        assert "CapEff:\t0000000000000000" in status and "CapBnd:\t0000000000000000" in status and "NoNewPrivs:\t1" in status
++        writable = p.call("alertmanager", "sh", "-c", "for d in / /etc /bin /tmp /var /home /etc/alertmanager /run/alertmanager /alertmanager; "
++                          'do [ -d "$d" ] && touch "$d/probe" 2>/dev/null && echo "$d"; done; true').split()
++        if profile == "strict":
++            assert writable == ["/run/alertmanager", "/alertmanager"]
++            assert "Read-only file system" in p.exec("alertmanager", "touch", "/etc/probe")
++        else:
++            assert {"/run/alertmanager", "/alertmanager"} <= set(writable) and not {"/", "/etc", "/bin", "/var"} & set(writable)
++    finally:
++        p.down()
 diff --git a/tests/bootstrap/test_mvp_209_strict_token_keys.py b/tests/bootstrap/test_mvp_209_strict_token_keys.py
 new file mode 100644
 index 0000000..32d3f5d
@@ -44544,10 +46699,10 @@ index 57a2fb4..9b4e328 100644
 +    assert "keep it until a restore is proved" in row
 diff --git a/tests/deploy/test_mvp_354_confinement.py b/tests/deploy/test_mvp_354_confinement.py
 new file mode 100644
-index 0000000..8ac5e67
+index 0000000..7414eb9
 --- /dev/null
 +++ b/tests/deploy/test_mvp_354_confinement.py
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,165 @@
 +"""MVP-354: every strict container drops capabilities, forbids privilege escalation and has pids/CPU limits;
 +app containers run read-only; Caddy holds no NET_RAW."""
 +import os
@@ -44560,16 +46715,19 @@ index 0000000..8ac5e67
 +from tests.deploy.conftest import DEV_SECRETS_FILE, PROFILES, ComposeProject, strict_env_file
 +
 +BACKUP = "docker-compose.backup.yml"
++OBSERVABILITY = "docker-compose.observability.yml"
++# the services of the observability file: none keeps a capability (WS-04.13)
++MONITORS = {"alertmanager", "node-exporter", "docker-socket-proxy", "autoheal"}
++ALERT_MAIL = {"ALERTMANAGER_EMAIL_TO": "ops@solace.example.invalid", "ALERTMANAGER_SMTP_SMARTHOST": "relay.invalid:587"}
 +ROOT_CAPS = {"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"}
-+# alertmanager and the other services of docker-compose.observability.yml are WS-04's (WS-04.12 to WS-04.14)
 +ALLOWED_CAPS = {"postgres": ROOT_CAPS, "redis": ROOT_CAPS, "pg-backup": ROOT_CAPS, "pg-restore": ROOT_CAPS, "backup": ROOT_CAPS,
 +                "caddy": {"NET_BIND_SERVICE"}, "weaviate": {"DAC_OVERRIDE"}}
 +
 +
 +@pytest.fixture
 +def strict(render):
-+    """Every service of the strict stack: the backup file, and the ones behind any profile (dev included)."""
-+    return render("strict", fragments=[BACKUP], profiles=["*"])
++    """Every service of the strict stack: both fragments, and the ones behind any profile (dev included)."""
++    return render("strict", fragments=[OBSERVABILITY, BACKUP], profiles=["*"])
 +
 +
 +def _confined(name, svc):
@@ -44581,7 +46739,7 @@ index 0000000..8ac5e67
 +
 +
 +def test_every_strict_container_is_confined(strict):
-+    assert set(ALLOWED_CAPS) | {"mailhog", "kafka-ui"} <= set(strict.services)   # no profile hides one
++    assert set(ALLOWED_CAPS) | MONITORS | {"mailhog", "kafka-ui"} <= set(strict.services)   # no profile hides one
 +    for name, svc in strict.services.items():
 +        _confined(name, svc)
 +        limits = svc.get("deploy", {}).get("resources", {}).get("limits", {})
@@ -44591,8 +46749,8 @@ index 0000000..8ac5e67
 +
 +
 +def test_dev_runs_with_the_same_confinement(render):
-+    r = render("dev", profiles=["*"])
-+    assert {"mailhog", "kafka-ui", "weaviate"} <= set(r.services)
++    r = render("dev", fragments=[OBSERVABILITY], profiles=["*"], overrides=ALERT_MAIL)
++    assert {"mailhog", "kafka-ui", "weaviate"} | MONITORS <= set(r.services)
 +    for name, svc in r.services.items():
 +        _confined(name, svc)
 +
@@ -44608,8 +46766,24 @@ index 0000000..8ac5e67
 +@pytest.mark.parametrize("profile", ["dev", "strict"])
 +def test_only_the_app_services_are_restarted_by_autoheal(render, profile):
 +    # a restarted postgres or a second run of migrate would do harm; their healthchecks are not /live
-+    labelled = {n for n, svc in render(profile).services.items() if "solace.autoheal" in (svc.get("labels") or {})}
++    fragments, settings = [OBSERVABILITY, BACKUP], {**ALERT_MAIL, "BACKUP_TARGET_DIR": "/srv/solace-backups"}
++    if profile == "dev":
++        fragments = [DEV_SECRETS_FILE, *fragments]
++    labelled = {n for n, svc in render(profile, fragments=fragments, profiles=["*"], overrides=settings).services.items() if "solace.autoheal" in (svc.get("labels") or {})}
 +    assert labelled == set(APP_SERVICES)
++
++
++@pytest.mark.parametrize("environment", ["staging", "production"])
++def test_the_monitors_are_read_only_in_every_strict_environment(render, environment):
++    services = render("strict", environment=environment, fragments=[OBSERVABILITY]).services
++    assert {n for n in MONITORS if services[n].get("read_only") is not True} == set()
++
++
++@pytest.mark.parametrize("environment", ["development", "test"])
++def test_dev_alertmanager_is_not_read_only(render, environment):
++    # its password is inline there, and compose refuses to start a read-only container with an inline config
++    services = render("dev", environment=environment, fragments=[OBSERVABILITY], overrides=ALERT_MAIL).services
++    assert [n for n in MONITORS if not services[n].get("read_only")] == ["alertmanager"]
 +
 +
 +@pytest.mark.parametrize("name", ["migrate", "caddy"])
@@ -44627,13 +46801,14 @@ index 0000000..8ac5e67
 +        assert "DAC_OVERRIDE" in strict.services[name].get("cap_add", []), name
 +
 +
-+@pytest.mark.parametrize("profile,fragments", [("strict", (BACKUP,)), ("dev", (DEV_SECRETS_FILE, BACKUP))])
++@pytest.mark.parametrize("profile,fragments", [("strict", (OBSERVABILITY, BACKUP)),
++                                                ("dev", (DEV_SECRETS_FILE, OBSERVABILITY, BACKUP))])
 +def test_a_read_only_container_mounts_no_inline_config(render, profile, fragments):
 +    # compose copies an inline `content` into the container's root file system, so it refuses to start a read-only one
 +    # ("`file` is the sole supported option"), although `docker compose config` accepts it
-+    r = render(profile, fragments=fragments, profiles=("*",), overrides={"BACKUP_TARGET_DIR": "/srv/solace-backups"})
++    r = render(profile, fragments=fragments, profiles=("*",), overrides={"BACKUP_TARGET_DIR": "/srv/solace-backups", **ALERT_MAIL})
 +    read_only = {n: svc for n, svc in r.services.items() if svc.get("read_only")}
-+    assert "pg-backup" in read_only
++    assert {"pg-backup"} | MONITORS - ({"alertmanager"} if profile == "dev" else set()) <= set(read_only)
 +    for name, svc in read_only.items():
 +        for mount in svc.get("configs") or []:
 +            definition = r.config["configs"][mount["source"]]
@@ -44693,6 +46868,62 @@ index 0000000..8ac5e67
 +        assert "solace_audit_chain_verify_ok 1.0" in p.textfile("solace_audit.prom")
 +    finally:
 +        p.down()
+diff --git a/tests/e2e/test_mvp_119_autoheal_restart.py b/tests/e2e/test_mvp_119_autoheal_restart.py
+new file mode 100644
+index 0000000..9d142ab
+--- /dev/null
++++ b/tests/e2e/test_mvp_119_autoheal_restart.py
+@@ -0,0 +1,50 @@
++"""MVP-119: a notification-service that hangs (SIGSTOP) turns unhealthy, autoheal restarts it, and the operator gets a mail
++(WS-04.13; dev and strict profiles)."""
++from __future__ import annotations
++
++import subprocess
++import time
++
++import pytest
++
++from solace_testing.e2e import wait_alert_quiet, wait_for_alert, wait_ready
++from solace_testing.e2e_manifest import hop
++
++pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(2400, func_only=True),
++              pytest.mark.profile("dev", "strict")]
++
++SERVICE = "notification-service"
++ALERT = "ContainerUnhealthy"
++# 3 failed checks (at most 20 s each) + autoheal's interval + the 60 s that a hung process does not use + a slow start
++RECOVERY_S = 360
++
++
++def _state(container: str) -> tuple[str, str]:
++    """``(StartedAt, health)``. Not RestartCount: only the restart policy raises it, a restart through the API does not."""
++    out = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}} {{.State.Health.Status}}", container],  # noqa: S603, S607
++                         capture_output=True, text=True, timeout=60, check=True).stdout.split()
++    return out[0], out[1]
++
++
++def test_hung_service_is_restarted(e2e_stack):
++    with hop("alert_quiet"):    # the alert of an earlier start lasts for 20 minutes
++        seen = wait_alert_quiet(e2e_stack, ALERT, 1500, service=SERVICE)
++    container = e2e_stack.compose("ps", "-q", SERVICE).stdout.strip()
++    before, health = _state(container)
++    assert health == "healthy"
++    try:
++        with hop("autoheal_restart"):
++            e2e_stack.compose("kill", "-s", "SIGSTOP", SERVICE)
++            deadline = time.monotonic() + RECOVERY_S
++            while (state := _state(container))[0] == before or state[1] != "healthy":
++                assert time.monotonic() < deadline, f"autoheal did not restart the hung container within {RECOVERY_S} s: {state}"
++                time.sleep(5)
++            wait_ready(e2e_stack, SERVICE, 120)
++        # by its id: another stack on this host has a container of the same service
++        assert f"({container[:12]}) found to be unhealthy" in e2e_stack.logs("autoheal")
++        with hop("alert_email"):
++            mail = wait_for_alert(e2e_stack, ALERT, 420, seen=seen, service=SERVICE)
++            assert mail.subject.strip() == f"[Solace ALERT FIRING] {ALERT} {SERVICE}"
++    finally:
++        if _state(container)[0] == before:
++            e2e_stack.compose("kill", "-s", "SIGCONT", SERVICE)     # never leave it hanging for the next test
 diff --git a/tests/e2e/test_w3_privacy.py b/tests/e2e/test_w3_privacy.py
 index 1ede113..b6259aa 100644
 --- a/tests/e2e/test_w3_privacy.py

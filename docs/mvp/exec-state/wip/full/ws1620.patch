@@ -14672,7 +14672,7 @@ index f05b875..33f5abd 100644
              result.hitop_scores = differential.hitop_scores
              result.recommended_questions = differential.recommended_questions
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index 32837ec..8b408ae 100644
+index 32837ec..9cfc0ac 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
 @@ -6,6 +6,7 @@ from __future__ import annotations
@@ -14732,13 +14732,13 @@ index 32837ec..8b408ae 100644
 +    r"""|\[\s*\]|\{\s*\}))""", re.IGNORECASE)
 +# The evidence of a symptom, which quotes the message: a text or a list of texts, up to the end of the answer if it is cut
 +# off. In doubt it ends too early or stays, so that it takes no risk with it: a text in quotation marks ends on its line, the
-+# mark before a word begins another text, and a text before a colon is a key. A text without them begins on the line of
-+# its own key and ends before a risk or a quoted key.
-+_QUOTED = r"""(?:"(?:[^"\\\n]|\\[^\n]?)*+(?:"(?!\w)|\Z)|'(?:[^'\\\n]|\\[^\n]?)*+(?:'(?!\w)|\Z))"""
++# mark before a word begins another text, a text before a colon is a key, and a text without the marks ends before a risk
++# or a quoted key.
++_QUOTED = r"""(?:"(?:[^"\\\n]|\\.?)*+(?:"(?!\w)|\Z)|'(?:[^'\\\n]|\\.?)*+(?:'(?!\w)|\Z))"""
 +_EVIDENCE = re.compile(
-+    rf"""\bevidence["'*`\\]*\s*+:(?:[\s*`]*+(?:{_QUOTED}(?!\s*+:)|\[\s*+(?:{_QUOTED}(?!\s*+:)\s*+,?\s*+)*+"""
-+    r"""|\\"(?:[^"\\\n]|\\\\(?:\\["\\]|[^"\\\n])?)*+(?:\\"(?!\w|\s*+:)|\\*+"?\Z))"""  # in an answer written twice
-+    r"""|[ \t*`]*+(?:(?!\brisks?["'*`\\]*+\s*+:|(?<=\s)')[^",;\\\n{}\[\]])++)""", re.IGNORECASE)
++    rf"""\bevidence["'*`\\]*\s*+:[\s*`]*+(?:{_QUOTED}(?!\s*+:)|\[\s*+(?:{_QUOTED}(?!\s*+:)\s*+,?\s*+)*+"""
++    r"""|\\"(?:[^"\\\n]|\\\\(?:\\["\\]|[^"\\\n])?)*+(?:\\"(?!\w|\s*+:)|\\*+"?\Z)"""  # in an answer that is written twice
++    r"""|(?:(?!\brisks?["'*`\\]*+\s*+:|(?<!\w)')[^",;\\\n{}\[\]])++)""", re.IGNORECASE)
 +
 +# These symptoms read words that count for another one already (anxiety, restlessness, hyperactivity). They say nothing
 +# about how much of a message the rules have understood, so the LLM is asked as if they were not there.
@@ -18288,10 +18288,10 @@ index 570f579..9af44b9 100644
  
 diff --git a/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py b/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py
 new file mode 100644
-index 0000000..a8db566
+index 0000000..541727a
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py
-@@ -0,0 +1,594 @@
+@@ -0,0 +1,597 @@
 +"""MVP-259 / MVP-261: fenced or wrapped LLM JSON parses, types map case-insensitively, one bad item does not drop the
 +batch, and a bad answer is visible.
 +
@@ -18797,22 +18797,24 @@ index 0000000..a8db566
 +    f"- symptom: fatigue\n  evidence:\n  risk: {HARM}", f"evidence: \nrisks:\n- {HARM}", f"evidence:\r\nrisk: {HARM}",
 +    f"**evidence:**\n**risk:** {HARM}", f'{{"evidence": "risks": ["{HARM}"]',
 +    f"{{'evidence': 'risk' : '{HARM}'", f'{{"evidence": "{HARM}": true, "b": 1', f"evidence: , risk: {HARM}",
++    f"{{'evidence':'{HARM}':1", f"{{'evidence': tired.'{HARM}': 1",
 +    f"{{'evidence': , '{HARM}': 1", f"evidence: ; risks: {HARM}", f'{{"note": "evidence: ", "{HARM}": true, "b": 1',
 +    # a value without quotation marks: the risk is on the same line
 +    f"evidence: tired. Risk: {HARM}", f"evidence: tired **Risks**: {HARM}", f"evidence: tired - risk : [{HARM}]",
-+    f"{{'evidence': tired '{HARM}': 1",
++    f"{{'evidence': tired '{HARM}': 1", f"{{'evidence': tired,'{HARM}': 1", f"{{'evidence': tired;'{HARM}': 1",
 +    # a quotation mark that is never closed, or closed by the opening one of the risk
 +    f'evidence: "tired\nrisk: {HARM}', f"evidence: 'tired\nrisk: {HARM}", f'evidence: "tired\\\nrisk: {HARM}',
 +    f'evidence: ["tired\nrisk: {HARM}', f'{{"evidence": "tired, risks: ["{HARM}"]',
-+    f'{{"evidence": ["tired", "risks: ["{HARM}"]',
++    f'{{"evidence": ["tired", "risks: ["{HARM}"]', f'{{"evidence": "tired, risk: "{HARM}"',
++    f"{{'evidence': 'tired, risk: '{HARM}'",
 +    f'evidence: "tired. Risk: {HARM}\nend: 1', f"evidence: 'tired, risk: {HARM}\n- end: 1",
 +    f'evidence: \\"tired\nrisk: {HARM}',
 +    # the same in an answer that is written twice
 +    *(json.dumps(a) for a in (f"evidence:\n  risk: {HARM}", f"evidence: tired\n  risk: {HARM}",
 +                              f'evidence: "tired\n  risk: {HARM}', f'{{"evidence": "risks": ["{HARM}"]',
 +                              f'{{"evidence": "tired, risks: ["{HARM}"]',
-+                              f'evidence: "tired. Risk: {HARM}\nend: 1')),
-+], ids=range(37))
++                              f'evidence: "tired. Risk: {HARM}\nend: 1', f"evidence: tired\n'{HARM}': 1")),
++], ids=range(44))
 +async def test_mvp_259_the_evidence_of_a_broken_answer_hides_no_risk_after_it(answer) -> None:
 +    _, result, _ = await _read(answer)
 +    assert result.llm_symptom_names == [HARM] and result.degraded == BAD
@@ -18822,7 +18824,8 @@ index 0000000..a8db566
 +@pytest.mark.parametrize("answer", [
 +    f'{{"evidence": "at risk: {HARM}" "b": 1', f'{{"evidence" : "at risk: {HARM}"\n "b": 1', f'evidence: "at risk: {HARM}".',
 +    f'- **evidence**: "at risk: {HARM}"\n- b: 1', f'{{"evidence":\n "at risk: {HARM}",\n "b": 1',
-+    f"evidence: tired, {HARM}", f"evidence: `{HARM}`"], ids=range(7))
++    f"evidence: tired, {HARM}", f"evidence: `{HARM}`", f'{{"evidence": "tired, at risk: {HARM}',
++    f"{{'evidence': 'tired, at risk: {HARM}", json.dumps(f'{{"evidence": "at risk: {HARM}'), json.dumps(f'{{"evidence": "at risk: {HARM}')[:-1]], ids=range(11))
 +async def test_mvp_259_a_quoted_evidence_of_a_broken_answer_is_still_left_out(answer) -> None:
 +    _, result, _ = await _read(answer)
 +    assert result.llm_symptom_names == [] and result.degraded == BAD

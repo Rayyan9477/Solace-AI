@@ -2242,14 +2242,18 @@ index 7698952..0000000
 -}
 \ No newline at end of file
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index a8d7ec5..de07502 100644
+index a8d7ec5..f98ffb5 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
-@@ -33,7 +33,7 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
+@@ -31,9 +31,9 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
+ 
+ | Variable | Meaning |
  |---|---|
- | `ALERTMANAGER_EMAIL_TO` | The operations mailbox. Required. A person must watch it at all hours. |
- | `ALERTMANAGER_EMAIL_FROM` | The sender. Required by the container, although the env contract does not enforce it. |
+-| `ALERTMANAGER_EMAIL_TO` | The operations mailbox. Required. A person must watch it at all hours. |
+-| `ALERTMANAGER_EMAIL_FROM` | The sender. Required by the container, although the env contract does not enforce it. |
 -| `ALERTMANAGER_SMTP_SMARTHOST` | The relay, as `host:port`. Required. Port 587 uses STARTTLS, port 465 uses TLS from the start. |
++| `ALERTMANAGER_EMAIL_TO` | The operations mailbox. Required. A person must watch it at all hours. Write `name@host` or `Name <name@host>`, and put a comma between several, never a semicolon. |
++| `ALERTMANAGER_EMAIL_FROM` | The sender. Required by the container, although the env contract does not enforce it. One address, in the same form. The container refuses both variables in any other form (exit 64), because Alertmanager would drop every mail; put double quotes around a name with special characters. |
 +| `ALERTMANAGER_SMTP_SMARTHOST` | The relay, as `host:port` (an IPv6 address in brackets). Required; the container refuses anything else (exit 64), but it cannot see a mistyped name. Port 587 uses STARTTLS, port 465 uses TLS from the start. The container refuses port 2465 (exit 64): Alertmanager cannot speak TLS from the start there, so use 587, 2587 or 465, also when the crisis mails use 2465. |
  | `ALERTMANAGER_SMTP_USERNAME` | The relay login. Set it only together with the password file below; empty means no login. |
  | `ALERTMANAGER_SMTP_REQUIRE_TLS` | `true` (default) or `false`. `false` turns TLS off and is only for a local mail sink: the container refuses it for any host that is not a plain compose service name or `localhost`, and together with a login. |
@@ -2373,7 +2377,7 @@ index 78cddb7..868a441 100644
  
  The roles keep the password of the first start, so change them in the database too. On the host, after the render and with
 diff --git a/infrastructure/alertmanager/render-config.sh b/infrastructure/alertmanager/render-config.sh
-index 1e1c5e4..4b7ce7c 100644
+index 1e1c5e4..73b8f0c 100644
 --- a/infrastructure/alertmanager/render-config.sh
 +++ b/infrastructure/alertmanager/render-config.sh
 @@ -7,8 +7,9 @@
@@ -2383,23 +2387,44 @@ index 1e1c5e4..4b7ce7c 100644
 -# without a password, a password file it cannot read, a TLS flag that is neither true nor false) or would leave the
 -# host in clear text (TLS switched off for a relay that is not a local sink, or together with a login).
 +# without a password, a password file it cannot read, a TLS flag that is neither true nor false, a sender or recipient
-+# without a mail address, a relay that is no host:port, or port 2465) or would leave the host in clear text (TLS
++# that Alertmanager cannot read as mail addresses, more than one sender, a relay that is no host:port, or port 2465) or would leave the host in clear text (TLS
 +# switched off for a relay that is not a local sink, or together with a login).
  #
  # This script handles the SMTP password: never add `set -x`, never print a value, and keep messages to variable
  # names only. POSIX sh (busybox in the image), LF line endings.
-@@ -57,9 +58,39 @@ for _name in ALERTMANAGER_EMAIL_TO ALERTMANAGER_SMTP_SMARTHOST ALERTMANAGER_EMAI
+@@ -43,6 +44,16 @@ if [ -n "${ALERTMANAGER_SMTP_PASSWORD_FILE+set}" ]; then
+     ALERTMANAGER_SMTP_PASSWORD=${_value%"$_nl"}
+ fi
+ 
++# What Alertmanager can read as mail addresses, as extended regular expressions: x@y or Name <x@y>, each with (notes).
++# Stricter than its parser of today, never laxer.
++# A name with one of "(),:;<>@[]\=" in it needs double quotes ("=" could start an encoded word in an unknown charset).
++# No "{" anywhere: Alertmanager expands templates in both values. An address is ASCII only.
++_atom='[A-Za-z0-9!#$%&*+/=?^_`|~'"'"'-]+'
++_addr="$_atom(\\.$_atom)*@[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*"
++_word='([^] "(),:;<>@\\{=[]+|"([^"\\{]|\\[^{])*")'
++_note='( *\([^"():<>\\{=]*\))*'
++_mailbox="($_addr|($_word$_note *)*< *$_addr>)$_note"
++
+ for _name in ALERTMANAGER_EMAIL_TO ALERTMANAGER_SMTP_SMARTHOST ALERTMANAGER_EMAIL_FROM \
+     ALERTMANAGER_SMTP_USERNAME ALERTMANAGER_SMTP_PASSWORD; do
+     eval "_value=\${${_name}:-}"
+@@ -57,8 +68,41 @@ for _name in ALERTMANAGER_EMAIL_TO ALERTMANAGER_SMTP_SMARTHOST ALERTMANAGER_EMAI
          *[![:space:]]*) ;;
          *) _fail "${_name} must be set" ;;
      esac
 +    # Alertmanager reads the addresses only when it sends, and then drops the mail
-+    case "$_name $_value" in
-+        "ALERTMANAGER_SMTP_SMARTHOST "* | *[![:space:]]@[![:space:]]*) ;;
-+        *) _fail "${_name} must hold a mail address" ;;
++    case "$_name" in
++        ALERTMANAGER_EMAIL_TO) _form="[ ,]*$_mailbox( *,[ ,]*$_mailbox)*[ ,]*" ;;
++        ALERTMANAGER_EMAIL_FROM) _form=" *$_mailbox *" ;;
++        *) continue ;;
 +    esac
++    printf '%s\n' "$_value" | LC_ALL=C grep -Eqx -e "$_form" ||
++        _fail "${_name} must hold a mail address (name@host or Name <name@host>); only ALERTMANAGER_EMAIL_TO takes several, with a comma between them"
  done
- unset _name _value
- 
+-unset _name _value
++unset _name _value _form _atom _addr _word _note _mailbox
++
 +# Alertmanager speaks implicit TLS on the port written "465" and on no other, so on Amazon SES's second one, 2465, it
 +# waits for a clear-text greeting that never comes and no mail ever leaves. A port in any other spelling ("0465",
 +# a trailing space) misses that rule too. With an empty or malformed host, or a port above 65535, it turns healthy
@@ -2424,10 +2449,9 @@ index 1e1c5e4..4b7ce7c 100644
 +esac
 +[ "$_port" -le 65535 ] || _fail "$_no_relay"
 +unset _host _port _no_relay
-+
+ 
  _tls=${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}
  case "$_tls" in
-     true | false) ;;
 diff --git a/scripts/ci/build_images.py b/scripts/ci/build_images.py
 index 7f05684..5f147a9 100644
 --- a/scripts/ci/build_images.py
@@ -6469,10 +6493,10 @@ index a3cbe1c..12171a5 100644
  
      return _dependency
 diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
-index 8220314..d885c70 100644
+index 8220314..97cfffd 100644
 --- a/tests/bootstrap/test_mvp_036_alert_rules.py
 +++ b/tests/bootstrap/test_mvp_036_alert_rules.py
-@@ -412,3 +412,84 @@ def test_a_login_without_a_password_names_the_file_the_value_belongs_in():
+@@ -412,3 +412,109 @@ def test_a_login_without_a_password_names_the_file_the_value_belongs_in():
      # strict ignores ALERTMANAGER_SMTP_PASSWORD in the env file, so "must be set" alone sends the operator back there
      out = _alertmanager(LOGIN, f": >{PASSWORD_FILE}; RENDER_ONLY=1 {RENDER}")
      assert out.returncode == 64 and "the file ALERTMANAGER_SMTP_PASSWORD in SOLACE_SECRETS_DIR" in out.stderr, out.stderr
@@ -6531,20 +6555,46 @@ index 8220314..d885c70 100644
 +
 +@pytest.mark.integration
 +@pytest.mark.realinfra
-+@pytest.mark.parametrize("value", ["ops", "ops@", "@example.test", "Ops ops.example.test"])
++@pytest.mark.parametrize("value", [
++    "ops", "ops@", "@example.test", "Ops ops.example.test",
++    "ops@example.test; second@example.test", "ops@example.test;", "ops@example.test second@example.test",
++    "Ops ops@example.test", "Ops (prod): <ops@example.test>", "Ops (prod: eu) <ops@example.test>", "Ops <ops@example.test",
++    "Ops <ops>", "<ops@example.test> Ops", "ops@example.test>", '"Ops <ops@example.test>', '"ops@example.test"',
++    "'ops@example.test'", "ops@@example.test", "ops.@example.test", "ops@example..test", "ops@example.test.",
++    "ops@example.test, Night", "mailto:ops@example.test", "{{ .Ops }} <ops@example.test>",
++    '"{{ .Ops }}" <ops@example.test>', "=?koi8-r?q?Ops?= <ops@example.test>", "ops@ex\u00e4mple.test", "ops@example.test\u00a0"])
 +@pytest.mark.parametrize("name", ["ALERTMANAGER_EMAIL_TO", "ALERTMANAGER_EMAIL_FROM"])
 +def test_render_refuses_a_value_that_holds_no_mail_address(name, value):
 +    """Alertmanager reads the addresses only when it sends, so it was healthy and dropped every mail."""
 +    out = _alertmanager({**VALID_ENV, name: value}, f"RENDER_ONLY=1 {RENDER}; code=$?; ls /run/alertmanager; exit $code")
 +    assert out.returncode == 64, out.stdout + out.stderr
 +    assert f"{name} must hold a mail address" in out.stderr and out.stdout == ""
++    assert "example.test" not in out.stderr and "Ops" not in out.stderr
 +
 +
 +@pytest.mark.integration
 +@pytest.mark.realinfra
-+def test_render_keeps_a_named_sender_and_a_list_of_recipients():
-+    env = {**VALID_ENV, "ALERTMANAGER_EMAIL_FROM": "Solace <alerts@example.test>",
-+           "ALERTMANAGER_EMAIL_TO": "Ops <ops@example.test>, second@example.test"}
++@pytest.mark.parametrize("value", ["a@example.test, b@example.test", "Solace <a@example.test>, b@example.test"])
++def test_render_refuses_two_senders(value):
++    """Alertmanager wants exactly one ``from`` address, and says so only when it sends."""
++    out = _alertmanager({**VALID_ENV, "ALERTMANAGER_EMAIL_FROM": value},
++                        f"RENDER_ONLY=1 {RENDER}; code=$?; ls /run/alertmanager; exit $code")
++    assert out.returncode == 64, out.stdout + out.stderr
++    assert "ALERTMANAGER_EMAIL_FROM must hold a mail address" in out.stderr and out.stdout == ""
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++@pytest.mark.parametrize(("sender", "recipients"), [
++    ("Solace <alerts@example.test>", "Ops <ops@example.test>, second@example.test"),
++    ("Solace Alerts <alerts@example.test>", "ops@example.test,second@example.test"),
++    ("<alerts@example.test>", " Dr. J. Doe-Smith <o.ps+night@ops_1.example.test> , O'Neil <o'neil@example.test>, ops@localhost,"),
++    ('"Solace; (prod), \\"eu\\"" <alerts@example.test>', '"Ops: night, day" <ops@example.test>, "" <second@example.test>'),
++    ("S\u00f8lace & Co | #1 <alerts@example.test>", "ops@example.test , , second@example.test"),
++    ("Solace (prod) <alerts@example.test>", "ops@example.test (night), Ops (prod) EU <second@example.test>"),
++], ids=["named", "plain", "atoms", "quoted", "special", "comment"])
++def test_render_keeps_a_named_sender_and_a_list_of_recipients(sender, recipients):
++    env = {**VALID_ENV, "ALERTMANAGER_EMAIL_FROM": sender, "ALERTMANAGER_EMAIL_TO": recipients}
 +    out = _alertmanager(env, f"RENDER_ONLY=1 {RENDER} && cat {CONFIG}")
 +    assert out.returncode == 0, out.stderr
 +    cfg = yaml.safe_load(out.stdout)
@@ -6556,7 +6606,6 @@ index 8220314..d885c70 100644
 +    text = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
 +    row = next(line for line in text.splitlines() if line.startswith("| `ALERTMANAGER_SMTP_SMARTHOST`"))
 +    assert "2465" in row and "587" in row and "465" in row and "refuse" in row
-+
 diff --git a/tests/build/test_ws12_f4_compiled_lexicon_image.py b/tests/build/test_ws12_f4_compiled_lexicon_image.py
 new file mode 100644
 index 0000000..9cd6020
@@ -7373,7 +7422,7 @@ index 0000000..5cb0522
 +    if (_ROOT / ".git").exists():
 +        assert subprocess.run(["git", "ls-files", "--", name], cwd=_ROOT, capture_output=True, text=True, check=True).stdout == ""
 diff --git a/tests/deploy/test_mvp_250_caddy_edge.py b/tests/deploy/test_mvp_250_caddy_edge.py
-index 9e14f0b..e8a2e94 100644
+index 9e14f0b..f68ebb9 100644
 --- a/tests/deploy/test_mvp_250_caddy_edge.py
 +++ b/tests/deploy/test_mvp_250_caddy_edge.py
 @@ -1,7 +1,11 @@
@@ -7409,7 +7458,7 @@ index 9e14f0b..e8a2e94 100644
  
  # --- WS-03.5 additions ------------------------------------------------------------------------------
  import secrets  # noqa: E402,I001  (below the brief's verbatim block)
-@@ -333,4 +341,272 @@ def test_caddy_validate_accepts_the_caddyfile(sites):
+@@ -333,4 +341,278 @@ def test_caddy_validate_accepts_the_caddyfile(sites):
      proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",  # noqa: S603
                            timeout=300, check=False)
      assert proc.returncode == 0, proc.stderr[-2000:]
@@ -7523,13 +7572,20 @@ index 9e14f0b..e8a2e94 100644
 +            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
 +        return answer
 +
-+    def logs_with(self, text: str) -> str:
-+        """The log, once ``text`` is in it: the line of a broken connection comes after the client has gone."""
-+        deadline = time.monotonic() + 30
-+        while text not in (log := self.logs()) and time.monotonic() < deadline:
-+            time.sleep(0.5)
-+        assert text in log
-+        return log
++    def leave_downloads(self) -> str:
++        """Leave a download halfway until the log says that a write to the client failed, and return the log. When
++        Caddy notices first that the client has gone, it logs ``reading: context canceled``, which names nobody."""
++        ending, errors = "aborting with incomplete response", []
++        for attempt in range(1, 21):
++            assert self.abort(self.http, _DOWNLOAD).startswith(b"HTTP/1.1 200")
++            deadline = time.monotonic() + 30   # the line comes after the client has gone
++            while len(errors) < attempt and time.monotonic() < deadline:
++                time.sleep(0.2)
++                log = self.logs()
++                errors = [json.loads(line)["error"] for line in log.splitlines() if ending in line]
++            if any(error.startswith("writing: write tcp ") for error in errors):
++                return log
++        pytest.fail(f"no write to the client failed in 20 downloads: {errors}")
 +
 +    def logs(self) -> str:
 +        done = _docker("logs", self.name)
@@ -7608,8 +7664,7 @@ index 9e14f0b..e8a2e94 100644
 +    edge.abort(edge.https, b"GET / HTTP/1.1\r\n\r\n")   # no TLS: the handshake fails
 +    with socket.create_connection(("127.0.0.1", edge.https), timeout=60) as sock, pytest.raises(ssl.SSLError):
 +        edge.tls.wrap_socket(sock, server_hostname="other.example.test")   # a name the edge has no certificate for
-+    edge.abort(edge.http, _DOWNLOAD)
-+    log = edge.logs_with("aborting with incomplete response")
++    log = edge.leave_downloads()
 +    assert '"level":"debug"' in log and "upstream roundtrip" in log and "matched certificate in cache" in log
 +    assert "no certificate matching TLS ClientHello" in log
 +    _assert_nothing_secret(log, edge.client)
@@ -7622,10 +7677,10 @@ index 9e14f0b..e8a2e94 100644
 +    edge.echo(["user-service"], 8001)
 +    edge.start(dead=("orchestrator-service", "notification-service"))
 +    assert edge.request("GET", "auth.localhost", "/live")[2]["X-Seen-Client"] == edge.client
-+    assert edge.abort(edge.http, _DOWNLOAD).startswith(b"HTTP/1.1 200")
-+    log = edge.logs_with("aborting with incomplete response")
-+    (line,) = [json.loads(x) for x in log.splitlines() if "aborting with incomplete response" in x]
-+    assert line["error"].startswith("writing: write tcp ")   # the cause stays readable
++    log = edge.leave_downloads()
++    errors = [json.loads(line).get("error", "") for line in log.splitlines()]
++    broken = [error for error in errors if error.startswith("writing: write tcp ")]   # the cause stays readable
++    assert broken and all("->peer:" in error for error in broken), errors
 +    _assert_nothing_secret(log, edge.client)
 +
 +

@@ -128,7 +128,7 @@ index 2976282..7b8c919 100644
  - **Tools** (cross-platform, in `docs/mvp/exec-state/tools/`):
 diff --git a/deploy/backup/Dockerfile b/deploy/backup/Dockerfile
 new file mode 100644
-index 0000000..b5b5ca2
+index 0000000..16496d5
 --- /dev/null
 +++ b/deploy/backup/Dockerfile
 @@ -0,0 +1,19 @@
@@ -140,7 +140,7 @@ index 0000000..b5b5ca2
 +# The base is the image of the postgres service, so that pg_basebackup and the server that replays the WAL are the same
 +# version. It holds no key and no address: docker-compose.backup.yml gives it both. Runbook: docs/runbooks/backup-restore.md.
 +# Pinned by digest: the value of POSTGRES_IMAGE in scripts/db/images.py, which docker-compose.yml also runs.
-+ARG POSTGRES_IMAGE=postgres:16-alpine@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229
++ARG POSTGRES_IMAGE=postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
 +FROM ${POSTGRES_IMAGE}
 +# a local test base may already hold both
 +RUN command -v gpg && command -v aws || apk add --no-cache gnupg aws-cli
@@ -3452,7 +3452,7 @@ index 8a01396..2b2a3bc 100644
      file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/DATABASE_URL
    REDIS_PASSWORD: !override
 diff --git a/docker-compose.yml b/docker-compose.yml
-index 32361ea..00d6ad9 100644
+index 32361ea..d9313f6 100644
 --- a/docker-compose.yml
 +++ b/docker-compose.yml
 @@ -42,17 +42,41 @@
@@ -3529,7 +3529,7 @@ index 32361ea..00d6ad9 100644
 -    image: postgres:16-alpine
 +    <<: *hardening
 +    cap_add: *root-capabilities
-+    image: postgres:16-alpine@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229
++    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
      # The wrapper hands init-db its two passwords, read as root (init-db runs as the postgres user, which
      # cannot read a 0640 file). TLS stays off here: no server.crt is mounted.
      entrypoint: ["sh", "/usr/local/bin/solace-pg-entrypoint.sh"]
@@ -11431,6 +11431,28 @@ index 35dd2f6..456234a 100644
      results: list[tuple[str, str]] = []
      for p in paths:
          target = Path(p) if Path(p).is_absolute() else ROOT / p
+diff --git a/scripts/db/images.py b/scripts/db/images.py
+index dec5505..a3999f3 100644
+--- a/scripts/db/images.py
++++ b/scripts/db/images.py
+@@ -4,13 +4,16 @@
+ files (WS-03.17) and the backup image. It is pinned by digest, so a moved tag cannot change what runs.
+ To bump it, pull the new tag and paste the digest printed by
+ ``docker image inspect --format "{{index .RepoDigests 0}}" postgres:16-alpine``.
++The digest is repeated in docker-compose.yml, deploy/backup/Dockerfile and the cloud build stand-in
++(source-policy.json, backup-base/Dockerfile): tests/deploy/test_mvp_355_image_pins.py is red until all follow.
++It is 16.16 (ruling of 2026-12-26, D-16); never go back behind a security release.
+ """
+ from __future__ import annotations
+ 
+ from typing import Final
+ 
+ POSTGRES_IMAGE: Final[str] = (
+-    "postgres:16-alpine@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229"
++    "postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93"
+ )
+ 
+ __all__ = ["POSTGRES_IMAGE"]
 diff --git a/scripts/db/pg_tls_entrypoint.sh b/scripts/db/pg_tls_entrypoint.sh
 index ae9166c..76fa79e 100644
 --- a/scripts/db/pg_tls_entrypoint.sh
@@ -37534,7 +37556,7 @@ index 183f6fc..cdd76a3 100644
      assert one == two and (tmp_path / "one.sum").read_text() == (tmp_path / "two.sum").read_text()
  
 diff --git a/tests/deploy/test_mvp_349_dev_secrets.py b/tests/deploy/test_mvp_349_dev_secrets.py
-index 2bb1b39..1c72d99 100644
+index 2bb1b39..8eb2169 100644
 --- a/tests/deploy/test_mvp_349_dev_secrets.py
 +++ b/tests/deploy/test_mvp_349_dev_secrets.py
 @@ -9,6 +9,7 @@ import re
@@ -37545,7 +37567,7 @@ index 2bb1b39..1c72d99 100644
  
  import pytest
  import yaml
-@@ -16,11 +17,16 @@ import yaml
+@@ -16,42 +17,53 @@ import yaml
  from deploy.env.registry import (
      APP_SERVICES,
      DEV_BLANK_SECRETS,
@@ -37562,7 +37584,9 @@ index 2bb1b39..1c72d99 100644
      secret_values_for_render,
      sources,
  )
-@@ -29,29 +35,34 @@ from tests.deploy.test_env_contract import _ComposeLoader
++from scripts.db.images import POSTGRES_IMAGE
+ from tests.deploy.conftest import REPO, _scrubbed_env
+ from tests.deploy.test_env_contract import _ComposeLoader
  
  DEV_SECRETS = "docker-compose.secrets.yml"
  OBSERVABILITY = "docker-compose.observability.yml"
@@ -37603,7 +37627,7 @@ index 2bb1b39..1c72d99 100644
  
  
  def _raw(name):
-@@ -65,7 +76,7 @@ def _secret_rows(registry, profile):
+@@ -65,7 +77,7 @@ def _secret_rows(registry, profile):
  # --- compose: strict has no fallback, dev keeps its documented defaults -------------------------------------------
  
  
@@ -37612,7 +37636,7 @@ index 2bb1b39..1c72d99 100644
  def test_only_the_dev_compose_file_holds_a_working_secret(registry, name):
      text = (REPO / name).read_text(encoding="utf-8")
      for source in sources([v for v in registry if v.secret]):
-@@ -82,7 +93,7 @@ def test_every_secret_is_one_file_of_the_secrets_directory(registry, name, profi
+@@ -82,7 +94,7 @@ def test_every_secret_is_one_file_of_the_secrets_directory(registry, name, profi
  
  
  def test_a_strict_secret_is_never_inline_content(render, registry):
@@ -37621,7 +37645,7 @@ index 2bb1b39..1c72d99 100644
      names = set(sources(_secret_rows(registry, "strict")))
      assert names <= set(strict)
      assert [n for n in sorted(names) if set(strict[n]) != {"name", "file"}] == []
-@@ -90,8 +101,8 @@ def test_a_strict_secret_is_never_inline_content(render, registry):
+@@ -90,8 +102,8 @@ def test_a_strict_secret_is_never_inline_content(render, registry):
  
  def test_strict_ignores_a_secret_left_in_the_env_file(render, registry):
      # an operator's old .env.prod still holds values: strict must read the files, not that line
@@ -37632,7 +37656,7 @@ index 2bb1b39..1c72d99 100644
      assert "from-the-env-file" not in str(r.config)
  
  
-@@ -140,18 +151,20 @@ def test_each_container_mounts_exactly_its_secrets(stack, registry):
+@@ -140,18 +152,20 @@ def test_each_container_mounts_exactly_its_secrets(stack, registry):
      for v in _secret_rows(registry, profile):
          for svc in v.services:
              assert svc in r.services, (svc, v.name)
@@ -37657,7 +37681,7 @@ index 2bb1b39..1c72d99 100644
      for name, svc in r.services.items():
          assert not {"LLM_PORTKEY_API_KEY", "LLM_ANTHROPIC_API_KEY"} & set(r.secret_mounts(name)), name
          assert not {"LLM_PORTKEY_API_KEY_FILE", "LLM_ANTHROPIC_API_KEY_FILE"} & set(svc.get("environment") or {}), name
-@@ -197,11 +210,13 @@ def _dockerfile(service):
+@@ -197,11 +211,13 @@ def _dockerfile(service):
  
  def _start(r, service, directory, change=None):
      """Run the service's own strict gate on the host, in front of ``echo started``, with one file changed."""
@@ -37674,7 +37698,7 @@ index 2bb1b39..1c72d99 100644
      env = {k: v.replace("/run/secrets", here) for k, v in r.services[service]["environment"].items() if v is not None}
      return subprocess.run(["sh", str(script), "echo", "started"], env=env | {"PATH": os.environ["PATH"]},  # noqa: S603, S607
                            capture_output=True, text=True, timeout=30, check=False)
-@@ -231,7 +246,7 @@ def test_strict_refuses_an_empty_file_of_every_required_secret(render, registry,
+@@ -231,7 +247,7 @@ def test_strict_refuses_an_empty_file_of_every_required_secret(render, registry,
          for empty in ("", "\n", " \t\r\n"):
              proc = _start(r, service, tmp_path, {source: empty})
              assert proc.returncode != 0 and "started" not in proc.stdout, (source, empty)
@@ -37683,7 +37707,7 @@ index 2bb1b39..1c72d99 100644
              assert not [n for n, v in r.secret_files.items() if len(v) >= 8 and v in proc.stderr], source
  
  
-@@ -260,7 +275,8 @@ def test_the_registry_names_the_files_an_operator_supplies(registry):
+@@ -260,7 +276,8 @@ def test_the_registry_names_the_files_an_operator_supplies(registry):
  def test_env_example_lists_no_derived_secret_and_says_where_strict_reads(registry):
      text = (REPO / ".env.example").read_text(encoding="utf-8")
      listed = {line.split("=", 1)[0] for line in text.splitlines() if "=" in line and not line.startswith("#")}
@@ -37693,7 +37717,7 @@ index 2bb1b39..1c72d99 100644
      header = " ".join(text.split("\n\n", 1)[0].replace("#", " ").split())
      assert "never reads a secret from an env file: each one is the file of that name in SOLACE_SECRETS_DIR" in header
  
-@@ -280,17 +296,24 @@ def test_env_example_never_asks_for_a_strict_secret_as_a_line(registry):
+@@ -280,17 +297,24 @@ def test_env_example_never_asks_for_a_strict_secret_as_a_line(registry):
      assert "the file ALERTMANAGER_SMTP_PASSWORD" in comments["ALERTMANAGER_SMTP_USERNAME"]
  
  
@@ -37723,7 +37747,7 @@ index 2bb1b39..1c72d99 100644
      with pytest.raises(RegistryError, match="REDIS_URL.*REDIS_PASSWORD") as caught:
          derive_secrets(registry, values)
      assert "m-pw" not in str(caught.value)
-@@ -358,7 +381,7 @@ def _read(directory):
+@@ -358,7 +382,7 @@ def _read(directory):
  def test_generator_writes_every_secret_and_two_runs_differ(tmp_path, registry):
      names = _generate(tmp_path / "a")
      first = _read(tmp_path / "a")
@@ -37732,7 +37756,7 @@ index 2bb1b39..1c72d99 100644
      blank = {n for n, v in first.items() if not v}
      assert blank == OPTIONAL | DEV_BLANK_SECRETS
      _generate(tmp_path / "b")
-@@ -687,7 +710,7 @@ def test_an_empty_secret_file_stops_the_container(generated_project, service, so
+@@ -687,7 +711,7 @@ def test_an_empty_secret_file_stops_the_container(generated_project, service, so
      # a strict render can no longer see an empty value, so the container that needs it must refuse it
      generated_project._profiles.add("vector")   # so that down() also removes weaviate's volume
      (generated_project.secrets_dir / source).write_text("", encoding="utf-8")
@@ -37741,7 +37765,16 @@ index 2bb1b39..1c72d99 100644
  
  
  @pytest.mark.integration
-@@ -752,7 +775,7 @@ def test_the_strict_gate_runs_behind_the_images_entrypoint(render, tmp_path, emp
+@@ -704,7 +728,7 @@ def test_the_postgres_wrapper_refuses_a_password_file_it_cannot_use(tmp_path, na
+         del env[name]
+     cmd = ["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh", "-v", f"{tmp_path / 'pw'}:/pw:ro",
+            "-v", f"{REPO / 'scripts/db/pg_tls_entrypoint.sh'}:/wrapper.sh:ro", "--tmpfs", "/var/lib/postgresql/data",
+-           *(a for k, v in env.items() for a in ("-e", f"{k}={v}")), "postgres:16-alpine", "/wrapper.sh", "postgres"]
++           *(a for k, v in env.items() for a in ("-e", f"{k}={v}")), POSTGRES_IMAGE, "/wrapper.sh", "postgres"]
+     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)  # noqa: S603
+     assert proc.returncode == 1 and f"{name}_FILE {message}" in proc.stderr, proc.stderr[-500:]
+     assert "synthetic" not in proc.stdout + proc.stderr
+@@ -752,7 +776,7 @@ def test_the_strict_gate_runs_behind_the_images_entrypoint(render, tmp_path, emp
      for source, target in r.secret_mounts("notification-service").items():
          if source not in TLS_FILES:
              (tmp_path / target.lstrip("/").removeprefix("run/")).write_text("" if source == empty else r.secret_files[source], encoding="utf-8")
@@ -38780,10 +38813,10 @@ index 0000000..8ac5e67
 +        p.down()
 diff --git a/tests/deploy/test_mvp_355_image_pins.py b/tests/deploy/test_mvp_355_image_pins.py
 new file mode 100644
-index 0000000..ea1965e
+index 0000000..d7e28fc
 --- /dev/null
 +++ b/tests/deploy/test_mvp_355_image_pins.py
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,179 @@
 +"""MVP-355 (compose half, WS-03.17): every third-party image is pinned by digest, built images are tagged
 +solace/<service>:${SOLACE_IMAGE_TAG}, and postgres everywhere is the WS-02 POSTGRES_IMAGE."""
 +from __future__ import annotations
@@ -38845,6 +38878,17 @@ index 0000000..ea1965e
 +    assert re.findall(r"^FROM (\S+)", dockerfile, re.M) == ["${POSTGRES_IMAGE}"]
 +
 +
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_postgres_has_the_security_releases():
++    """D-16 (ruling of 2026-12-26): the pin may not go back behind 16.16, whatever its tag says."""
++    # S603/S607: a docker argv list (no shell) over the reference of scripts/db/images.py
++    out = subprocess.run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "postgres",  # noqa: S603, S607
++                          POSTGRES_IMAGE, "--version"], capture_output=True, text=True, timeout=900)
++    version = re.search(r"\(PostgreSQL\) 16\.(\d+)", out.stdout)
++    assert version and int(version[1]) >= 16, (out.stdout, out.stderr[-500:])
++
++
 +def test_the_cloud_build_stand_in_replaces_the_pinned_base():
 +    """BuildKit's source policy matches a reference literally, digest included (local test builds only)."""
 +    policy = REPO / "docs/mvp/exec-state/tools/cloud/images/source-policy.json"
@@ -38861,8 +38905,6 @@ index 0000000..ea1965e
 +        {"postgres:16-alpine", "redis:7-alpine", "confluentinc/cp-kafka:7.5.0"},
 +    "tests/solace_testing/test_mvp_039_e2e_helpers.py":
 +        {"postgres:16-alpine", "redis:7-alpine", "confluentinc/cp-kafka:7.5.0"},
-+    # not a file of WS-03.17: its one floating postgres tag waits for the controller; take the entry out with it
-+    "tests/deploy/test_mvp_349_dev_secrets.py": {"postgres:16-alpine"},
 +}
 +
 +

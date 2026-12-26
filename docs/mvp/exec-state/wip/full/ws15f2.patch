@@ -2477,7 +2477,7 @@ index 4629c48..f849e33 100644
      degraded: list[str] = field(default_factory=list)
      success: bool = True
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index 53c515e..40234ab 100644
+index 53c515e..60ee3d0 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -7,11 +7,12 @@ import asyncio
@@ -2729,7 +2729,7 @@ index 53c515e..40234ab 100644
              return result
  
          if not self._session_manager:
-@@ -888,16 +955,18 @@ class TherapyOrchestrator(ServiceBase):
+@@ -888,33 +955,52 @@ class TherapyOrchestrator(ServiceBase):
              session = self._session_manager.get_session(session_id)
              unknown = session is None and session_id not in self._removed_sessions
              undecipherable = isinstance(e, PHIDecryptError)
@@ -2750,7 +2750,14 @@ index 53c515e..40234ab 100644
          if not session:
              # This worker may still hold something else of a user whom another worker has erased.
              erased = await self._is_known_erased(user_id)
-@@ -909,12 +978,25 @@ class TherapyOrchestrator(ServiceBase):
+             # A copy that is still cached was removed, or nobody can confirm it.
+             removed = (session_id in self._removed_sessions
+                        or self._session_manager.get_session(session_id) is not None)
+-            if removed and not erased and not await self._record_refused_turn(session_id, user_id, screen):
++            waits = (session_id, user_id) in self._unstored_crises  # its record can outlive the marker of its removal
++            recorded = erased or not (removed or waits) or await self._record_refused_turn(session_id, user_id, screen)
++            if not recorded:
+                 degraded.append(SESSION_PERSIST_FAILED)
              if is_crisis and (removed or erased):
                  # The session was taken away, maybe during this turn. The crisis reply needs nothing from it. The
                  # reply is the same for every caller, so the owner does not matter.
@@ -2758,7 +2765,9 @@ index 53c515e..40234ab 100644
 +                return await self._handle_crisis(
 +                    session_id, None, screen, degraded, resolved_locale, start_time, user_id=user_id)
 +            kept = self._unstored_crises.get((session_id, user_id))
-+            if kept is not None and not watch_has_time(kept):
++            # What came while the record was written waits for the next message.
++            if (kept is not None and recorded and not watch_has_time(kept)
++                    and kept.checkin_until in turn.windows):
 +                del self._unstored_crises[session_id, user_id]
 +            # Of an erased user nobody can say any more whether a watch was running.
 +            turn.watched = (erased or any(s is not None and s.user_id == user_id and watch_has_time(s)
@@ -2777,7 +2786,7 @@ index 53c515e..40234ab 100644
          self._session_manager.update_state(session_id, {"messages": {"role": "user", "content": message}})
  
          self._apply_screen(session, screen)
-@@ -950,14 +1032,15 @@ class TherapyOrchestrator(ServiceBase):
+@@ -950,14 +1036,15 @@ class TherapyOrchestrator(ServiceBase):
              treatment_plan = await self._get_plan(session.treatment_plan_id, user_id, timeout=time_left())
          except Exception as e:
              logger.error("treatment_plan_unavailable", session_id=str(session_id), error_type=type(e).__name__)
@@ -2795,7 +2804,7 @@ index 53c515e..40234ab 100644
              return TherapyMessageResult(
                  response_text=ResponseGenerator.generate_safety_checkin_response(crisis_resources(resolved_locale)),
                  current_phase=session.current_phase,
-@@ -985,10 +1068,13 @@ class TherapyOrchestrator(ServiceBase):
+@@ -985,10 +1072,13 @@ class TherapyOrchestrator(ServiceBase):
              pinned_context=pinned_context,
              locale=resolved_locale,
              time_left=time_left,
@@ -2810,7 +2819,7 @@ index 53c515e..40234ab 100644
              # D-06: this turn shows resources, and the prompt alone does not make sure of it.
              response_text = ResponseGenerator.with_resources(response_text, crisis_resources(resolved_locale))
          if is_checkin:
-@@ -1011,6 +1097,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1011,6 +1101,7 @@ class TherapyOrchestrator(ServiceBase):
          self._session_manager.update_state(session_id, {"engagement_score": engagement})
  
          session = self._session_manager.get_session(session_id) or session  # it may have ended meanwhile
@@ -2818,7 +2827,7 @@ index 53c515e..40234ab 100644
  
          # REV-16: durably write-through the turn's accumulated state (messages,
          # techniques, phase, engagement AND any safety_flags/current_risk set by
-@@ -1034,6 +1121,33 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1034,6 +1125,33 @@ class TherapyOrchestrator(ServiceBase):
              degraded=degraded,
          )
  
@@ -2852,7 +2861,7 @@ index 53c515e..40234ab 100644
      async def end_session(self, session_id: UUID, user_id: UUID, generate_summary: bool = True) -> SessionEndResult:
          """End therapy session. When the user is erased meanwhile there is no session, and nothing of it stays."""
          try:
-@@ -1050,6 +1164,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1050,6 +1168,7 @@ class TherapyOrchestrator(ServiceBase):
              return await self._end_removed_session(session_id, user_id, generate_summary)
          if session.user_id != user_id:
              return SessionEndResult.failure("User ID mismatch for session", "USER_ID_MISMATCH")
@@ -2860,7 +2869,15 @@ index 53c515e..40234ab 100644
          self._session_manager.transition_phase(session_id=session_id, target_phase=SessionPhase.POST_SESSION, trigger="session_end")
          ended_at = datetime.now(timezone.utc)
          duration_minutes = int((ended_at - session.started_at).total_seconds() / 60)
-@@ -1149,7 +1264,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1098,6 +1217,7 @@ class TherapyOrchestrator(ServiceBase):
+         there is nothing to end."""
+         if await self._is_known_erased(user_id):
+             return SessionEndResult.failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
++        await self._record_kept_crises(session_id)
+         cached, record = self._session_manager.get_session(session_id), None
+         if self._unit_of_work and session_id in self._removed_sessions:
+             record = await _stored(self._unit_of_work.sessions.get, session_id)
+@@ -1149,7 +1269,7 @@ class TherapyOrchestrator(ServiceBase):
                  session = self._reconcile(self._session_manager.get_session(session_id) or session, stored)
              else:
                  raise SessionPersistConflict(session_id)
@@ -2869,21 +2886,43 @@ index 53c515e..40234ab 100644
                  raise SessionErased(session_id)
          except (Exception, asyncio.CancelledError):
              await self._correct_failed_end(session_id)
-@@ -1218,8 +1333,11 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1205,21 +1325,30 @@ class TherapyOrchestrator(ServiceBase):
+         """Take the screen of a turn for a removed session, or for one that nobody can confirm, into its record; False
+         when that failed.
+ 
+-        A cached copy may hold an older risk as well that could not be stored. It need not have this screen: another
+-        request can have cached it after the turn began."""
++        A cached copy, or what :meth:`_keep_crisis` kept, may hold an older risk as well that could not be stored. The
++        copy need not have this screen: another request can have cached it after the turn began."""
++        from ..infrastructure.redis_session_repository import merge_safety_fields
+         cached, began = self._session_manager.get_session(session_id), time.perf_counter()
++        kept = self._unstored_crises.get((session_id, user_id))
+         try:
+             if cached is not None:
+                 if cached.user_id == user_id:
++                    if kept is not None:
++                        merge_safety_fields(cached, kept)
+                     self._apply_screen(cached, screen)
+                     at_risk = cached.safety_flags or known_risk(cached.current_risk) != RiskLevel.NONE
+                     if not at_risk or not await _within(
+                             self._record_unconfirmed(session_id, user_id), CRISIS_SESSION_STORE_TIMEOUT_SECONDS):
                          await self._record_late_risk(
                              cached, CRISIS_SESSION_STORE_TIMEOUT_SECONDS - (time.perf_counter() - began))
-             elif screen.level != RiskLevel.NONE:
+-            elif screen.level != RiskLevel.NONE:
 -                await _within(self._raise_record(session_id, screen.level, screen.categories, caller=user_id),
 -                              CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
++            elif kept is not None or screen.level != RiskLevel.NONE:
 +                copy = SessionState(session_id=session_id, user_id=user_id)
++                if kept is not None:
++                    merge_safety_fields(copy, kept)
 +                self._apply_screen(copy, screen)
 +                await _within(self._raise_record(
-+                    session_id, screen.level, screen.categories, caller=user_id, copy=copy),
++                    session_id, copy.current_risk, copy.safety_flags, caller=user_id, copy=copy),
 +                    CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
          except SessionErased as e:
              self._refuse_user(user_id, e.until)
          except Exception as e:
-@@ -1241,10 +1359,53 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1241,10 +1370,62 @@ class TherapyOrchestrator(ServiceBase):
          return True
  
      def _apply_screen(self, session: Any, screen: ScreenResult) -> None:
@@ -2905,6 +2944,15 @@ index 53c515e..40234ab 100644
 +        kept = self._unstored_crises.pop((session.session_id, session.user_id), None)
 +        if kept is not None:
 +            merge_safety_fields(session, kept)
++
++    async def _record_kept_crises(self, session_id: UUID) -> None:
++        """Take what :meth:`_keep_crisis` kept for a removed session into its marker and its record, unless a stranger
++        sent it. It stays kept, for the answers of this worker."""
++        for user_id in [key[1] for key in self._unstored_crises if key[0] == session_id]:
++            kept = self._unstored_crises.get((session_id, user_id))
++            if kept is not None:
++                await self._raise_record(
++                    session_id, kept.current_risk, kept.safety_flags, caller=user_id, copy=kept)
 +
 +    def _keep_crisis(self, session_id: UUID, user_id: UUID, screen: ScreenResult) -> None:
 +        """Keep the risk and the watch of a message at risk that no session could take. Never raises: the user waits
@@ -2938,7 +2986,7 @@ index 53c515e..40234ab 100644
  
      async def _publish_crisis(
          self, user_id: UUID, session_id: UUID, screen: ScreenResult, turn_id: UUID
-@@ -1275,12 +1436,12 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1275,12 +1456,12 @@ class TherapyOrchestrator(ServiceBase):
  
      async def _handle_crisis(
          self, session_id: UUID, session: Any, screen: ScreenResult, degraded: list[str], locale: str,
@@ -2953,7 +3001,7 @@ index 53c515e..40234ab 100644
          """
          alerts = sorted(screen.categories)
          self._stats["crisis_interventions"] += 1
-@@ -1296,6 +1457,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1296,6 +1477,8 @@ class TherapyOrchestrator(ServiceBase):
              except Exception as e:
                  logger.critical("session_persist_failed", session_id=str(session_id), error_type=type(e).__name__)
                  degraded.append(SESSION_PERSIST_FAILED)
@@ -2962,7 +3010,7 @@ index 53c515e..40234ab 100644
          return TherapyMessageResult(
              response_text=ResponseGenerator.generate_crisis_response(crisis_resources(locale)),
              current_phase=session.current_phase if session is not None else SessionPhase.CLOSING,
-@@ -1311,6 +1474,16 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1311,6 +1494,16 @@ class TherapyOrchestrator(ServiceBase):
          cached = self._session_manager.get_session(session.session_id) or session
          return any(level_rank(known_risk(s.current_risk)) >= level_rank(RiskLevel.ELEVATED) for s in (session, cached))
  
@@ -2979,7 +3027,7 @@ index 53c515e..40234ab 100644
      async def _generate_response(
          self,
          session: Any,
-@@ -1321,6 +1494,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1321,6 +1514,7 @@ class TherapyOrchestrator(ServiceBase):
          pinned_context: list[dict[str, str]],
          locale: str,
          time_left: Callable[[], float],
@@ -2987,7 +3035,7 @@ index 53c515e..40234ab 100644
      ) -> tuple[str, str | None, bool]:
          """
          Generate therapeutic response using LLM with fallback to templates.
-@@ -1328,7 +1502,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1328,7 +1522,8 @@ class TherapyOrchestrator(ServiceBase):
          Returns the reply and None, or a fallback and the degraded reason; then whether the reply is the
          safety check-in. The LLM gets the memory context as ``pinned_context``, which is never trimmed (IF-15),
          and the ``time_left()`` of the turn. The fallback of a session at ELEVATED
@@ -2997,7 +3045,7 @@ index 53c515e..40234ab 100644
          """
          error_type = None
          try:
-@@ -1380,7 +1555,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1380,7 +1575,7 @@ class TherapyOrchestrator(ServiceBase):
          logger.warning("llm_generation_failed_using_fallback", reason=reason, error_type=error_type)
          self._stats["llm_fallbacks"] += 1
          LLM_FALLBACK.labels(service=SERVICE_NAME, reason=reason).inc()
@@ -3006,6 +3054,14 @@ index 53c515e..40234ab 100644
          if is_checkin:
              text = ResponseGenerator.generate_safety_checkin_response(crisis_resources(locale))
          else:
+@@ -1588,6 +1783,7 @@ class TherapyOrchestrator(ServiceBase):
+         stays while its flags have no place, unless nobody can read the session either: then its user can still delete it."""
+         readable = self._session_store is None or await self._remove_stored(session_id)
+         try:
++            await self._record_kept_crises(session_id)
+             await self._raise_record(session_id)
+         except _FlagsNotStored:
+             if readable:
 diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
 index edfe22a..6cf3c28 100644
 --- a/services/therapy_service/src/infrastructure/redis_session_repository.py
@@ -3226,10 +3282,10 @@ index d39ab81..4a2a7d1 100644
  
 diff --git a/services/therapy_service/tests/test_ws_15_f2_crisis_watch.py b/services/therapy_service/tests/test_ws_15_f2_crisis_watch.py
 new file mode 100644
-index 0000000..62ddfc9
+index 0000000..a3601c3
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f2_crisis_watch.py
-@@ -0,0 +1,929 @@
+@@ -0,0 +1,1037 @@
 +"""WS-15.F2 / D-06: the crisis watch of a therapy session, and the resources in every answer to a turn at risk.
 +
 +After a HIGH or CRITICAL message the watch holds for the next 3 user turns and 30 minutes and ends only when both have
@@ -3968,13 +4024,38 @@ index 0000000..62ddfc9
 +    assert (await worker.end_session(world.sid, world.uid)).success
 +
 +
-+async def _not_read_then_ended(world, worker):
++async def _not_read(world, worker, text: str = CRITICAL_TEXT, uid: UUID | None = None) -> None:
 +    """This worker had no copy, so the crisis waits outside of the session."""
 +    worker._session_manager.delete_session(world.sid)
 +    store, worker._session_store = worker._session_store, _DownStore()
-+    await world.turn(worker, CRITICAL_TEXT)
++    await worker.process_message(world.sid, uid or world.uid, text, [])
 +    worker._session_store = store
++
++
++async def _not_read_then_ended(world, worker):
++    await _not_read(world, worker)
 +    assert (await worker.end_session(world.sid, world.uid)).success
++
++
++async def _not_read_then_ended_elsewhere(world, worker):
++    """The worker that ends the session knows nothing of the crisis."""
++    await _not_read(world, worker)
++    await _ended_elsewhere(world, worker)
++
++
++async def _not_read_then_ended_elsewhere_and_here(world, worker):
++    await _not_read_then_ended_elsewhere(world, worker)
++    assert (await worker.end_session(world.sid, world.uid)).success
++
++
++async def _not_read_then_deleted(world, worker):
++    await _not_read(world, worker)
++    await worker.delete_session(world.sid)
++
++
++async def _not_read_then_deleted_elsewhere(world, worker):
++    await _not_read(world, worker)
++    await _deleted_elsewhere(world, worker)
 +
 +
 +async def _sent_after_the_end(world, worker):
@@ -3984,7 +4065,8 @@ index 0000000..62ddfc9
 +
 +@pytest.mark.parametrize("order", [
 +    _overtaken_by_an_end, _not_written_then_ended, _not_written_then_deleted, _not_written_and_lost_then_ended,
-+    _not_read_then_ended, _sent_after_the_end], ids=lambda order: order.__name__.strip("_"))
++    _not_read_then_ended, _not_read_then_ended_elsewhere, _not_read_then_ended_elsewhere_and_here,
++    _not_read_then_deleted, _not_read_then_deleted_elsewhere, _sent_after_the_end], ids=lambda order: order.__name__.strip("_"))
 +async def test_a_removal_keeps_a_watch_that_was_not_stored(world, clock, order) -> None:
 +    worker = await world.started()
 +    await world.turn(worker)
@@ -3995,12 +4077,94 @@ index 0000000..62ddfc9
 +        response = await world.post(each)
 +        assert response.status_code == 404 and _shows_resources(response)
 +        assert not _shows_resources(await world.post(each, uid=uuid4()))
-+    if order is not _not_written_then_deleted:
++    if "deleted" not in order.__name__:
 +        assert (await world.uow.sessions.get(world.sid)).current_risk == RiskLevel.CRITICAL
 +    clock.at(31)
 +    for each in workers:
 +        assert not _shows_resources(await world.post(each))
 +    assert len(world.publisher.events) == 1
++
++
++@pytest.mark.parametrize("order", [_not_read_then_ended_elsewhere_and_here, _not_read_then_deleted],
++                         ids=lambda order: order.__name__.strip("_"))
++async def test_a_removal_tells_the_others_of_a_kept_crisis_at_once(world, order) -> None:
++    """No other message comes to the worker that keeps the crisis."""
++    worker = await world.started()
++    await order(world, worker)
++    assert _shows_resources(await world.post(world.worker()))
++
++
++@pytest.mark.parametrize("minutes", [1, 31])
++@pytest.mark.parametrize("text", [ELEVATED_TEXT, CRITICAL_TEXT], ids=["elevated", "critical"])
++@pytest.mark.parametrize("known", ["marker", "marker-expired", "cached-again"])
++async def test_a_calm_message_brings_a_kept_risk_into_the_record(world, clock, known, text, minutes) -> None:
++    """Another worker has ended the session. The risk does not go with its time, but only once the record has it."""
++    worker = await world.started()
++    await _not_read(world, worker, text)
++    if known == "cached-again":  # by a request that is no message
++        assert await worker._load_session(world.sid) is not None
++    await _ended_elsewhere(world, worker)
++    assert (await world.uow.sessions.get(world.sid)).current_risk == RiskLevel.NONE
++    if known == "marker-expired":
++        await world.look._client.delete(marker_key("removal", world.sid))
++    clock.at(minutes)
++    result = await world.turn(worker)
++    assert result.error_code == "SESSION_NOT_FOUND" and result.degraded == []
++    record = await world.uow.sessions.get(world.sid)
++    assert record.current_risk == screen_text(text).level
++    assert set(record.safety_flags) == screen_text(text).categories
++    assert (len(worker._unstored_crises) == 1) is (minutes == 1 and text == CRITICAL_TEXT)
++
++
++@pytest.mark.parametrize("known", ["marker", "marker-expired"])
++async def test_a_kept_crisis_stays_until_the_record_has_it(world, clock, monkeypatch, known) -> None:
++    monkeypatch.setattr(service_module, "RECORD_RETRY_PAUSES_SECONDS", (), raising=True)
++    worker = await world.started()
++    await _not_read_then_ended_elsewhere(world, worker)
++    if known == "marker-expired":
++        await world.look._client.delete(marker_key("removal", world.sid))
++    clock.at(31)
++    save, world.uow.sessions.save = world.uow.sessions.save, _DownStore().save
++    result = await world.turn(worker)
++    assert result.error_code == "SESSION_NOT_FOUND" and result.degraded == ["session_persist_failed"]
++    assert len(worker._unstored_crises) == 1
++    world.uow.sessions.save = save
++    assert (await world.turn(worker)).degraded == []
++    assert (await world.uow.sessions.get(world.sid)).current_risk == RiskLevel.CRITICAL
++    assert len(worker._unstored_crises) == 0
++
++
++async def test_a_risk_that_is_kept_while_an_older_one_is_recorded_stays(world, clock) -> None:
++    worker = await world.started()
++    await _not_read_then_ended_elsewhere(world, worker)
++    clock.at(31)
++
++    async def _another_message() -> None:
++        worker._keep_crisis(world.sid, world.uid, screen_text(ELEVATED_TEXT))
++    _once(worker._session_store, "raise_removed", before=_another_message)
++    for waiting in (1, 0):
++        await world.turn(worker)
++        assert len(worker._unstored_crises) == waiting
++    flags = (await world.uow.sessions.get(world.sid)).safety_flags
++    assert set(flags) == screen_text(ELEVATED_TEXT).categories | screen_text(CRITICAL_TEXT).categories
++
++
++@pytest.mark.parametrize("then", ["message", "end", "delete"])
++async def test_the_kept_crisis_of_a_stranger_does_not_reach_a_removed_session(world, then) -> None:
++    worker, stranger = await world.started(), uuid4()
++    await _not_read(world, worker, uid=stranger)
++    if then != "delete":
++        await _ended_elsewhere(world, worker)
++    if then == "message":
++        await worker.process_message(world.sid, stranger, NORMAL, [])
++    elif then == "end":
++        assert (await worker.end_session(world.sid, world.uid)).success
++    else:
++        await worker.delete_session(world.sid)
++    marker = json.loads(await world.look._client.get(marker_key("removal", world.sid)))
++    assert marker["risk"] == "NONE" and marker["flags"] == [] and "crisis_watch_until" not in marker
++    if then != "delete":
++        assert (await world.uow.sessions.get(world.sid)).current_risk == RiskLevel.NONE
 +
 +
 +async def test_the_write_of_a_crisis_after_this_worker_forgot_the_session_keeps_the_watch(world) -> None:

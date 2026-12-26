@@ -7865,6 +7865,35 @@ index a812cac..31da60e 100644
  async def _acquire(pool: Any, seconds: float) -> Any:
      """Acquire within ``seconds``, without giving up a connection that is being opened, see ``_leave``."""
      loop = asyncio.get_running_loop()
+diff --git a/src/solace_infrastructure/database/connection_manager.py b/src/solace_infrastructure/database/connection_manager.py
+index e3bb41e..6770694 100644
+--- a/src/solace_infrastructure/database/connection_manager.py
++++ b/src/solace_infrastructure/database/connection_manager.py
+@@ -72,6 +72,7 @@ from ..postgres import (
+     _is_strict_environment,
+     _reset_rls_user,
+ )
++from ..silent_connections import watched_pool_options
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -449,6 +450,7 @@ class ConnectionPoolManager:
+                         max_cached_statement_lifetime=config.settings.max_cached_statement_lifetime,
+                         init=cls._init_connection,
+                         ssl=ssl_context,
++                        **watched_pool_options(config.settings.get_dsn(), ssl_context),
+                     ),
+                     timeout=30.0,
+                 )
+@@ -502,6 +504,8 @@ class ConnectionPoolManager:
+         Raises:
+             DatabaseError: No connection was obtained within ``timeout``. A ``TimeoutError`` raised after that
+                 (by the caller's block, the RLS statements or the release) propagates unchanged.
++            asyncpg.ConnectionDoesNotExistError: The connection went silent during a statement, which may have been
++                executed (:mod:`solace_infrastructure.silent_connections`).
+ 
+         Example:
+             async with ConnectionPoolManager.acquire() as conn:
 diff --git a/src/solace_infrastructure/gdpr/consumer.py b/src/solace_infrastructure/gdpr/consumer.py
 index f729b3b..9b446dc 100644
 --- a/src/solace_infrastructure/gdpr/consumer.py
@@ -7992,6 +8021,317 @@ index f729b3b..9b446dc 100644
              failed.extend(sorted(exc.failed))
          try:
              stores[EVENT_TABLES] = await budget.run(erase_user_events(user_id))
+diff --git a/src/solace_infrastructure/postgres.py b/src/solace_infrastructure/postgres.py
+index ea822ef..d900df0 100644
+--- a/src/solace_infrastructure/postgres.py
++++ b/src/solace_infrastructure/postgres.py
+@@ -25,6 +25,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
+ from solace_common.exceptions import DatabaseError
+ from solace_common.utils import ValidationUtils
+ 
++from .silent_connections import watched_pool_options
++
+ logger = structlog.get_logger(__name__)
+ T = TypeVar("T")
+ 
+@@ -163,6 +165,8 @@ def _is_local_host(host: str | None) -> bool:
+ # --- RLS user GUC (MVP-058) ---------------------------------------------------------------------------------------
+ _SET_RLS_USER_SQL: Final = "SELECT set_config('app.current_user_id', $1, false)"
+ _RESET_RLS_USER_SQL: Final = "SELECT set_config('app.current_user_id', '', false)"
++# The caller has its result by then and waits for nothing but this (WS-06.F4).
++RLS_RESET_TIMEOUT_SECONDS = 5.0
+ 
+ 
+ def _terminate_connection(conn: Any) -> None:
+@@ -176,12 +180,14 @@ def _terminate_connection(conn: Any) -> None:
+ async def _reset_rls_user(conn: Any) -> None:
+     """Clear ``app.current_user_id`` before ``conn`` goes back to its pool.
+ 
+-    A connection whose reset fails would carry the last user's id to its next borrower, so it is terminated
+-    instead of being handed back. An ordinary failure never fails the request (the WARNING names the error class
+-    only); a cancellation is re-raised after the connection is terminated.
++    A connection whose reset fails, or is not answered within ``RLS_RESET_TIMEOUT_SECONDS``, would carry the last
++    user's id to its next borrower, so it is terminated instead of being handed back. An ordinary failure never fails
++    the request (the WARNING names the error class only); a cancellation is re-raised after the connection is
++    terminated.
+     """
+     try:
+-        await conn.execute(_RESET_RLS_USER_SQL)
++        async with asyncio.timeout(RLS_RESET_TIMEOUT_SECONDS):
++            await conn.execute(_RESET_RLS_USER_SQL)
+     except BaseException as exc:
+         _terminate_connection(conn)
+         logger.warning("rls_guc_reset_failed", error=type(exc).__name__, action="connection_terminated")
+@@ -409,6 +415,7 @@ class PostgresClient:
+                     max_cached_statement_lifetime=self._settings.max_cached_statement_lifetime,
+                     ssl=ssl_context,
+                     init=self._init_connection,
++                    **watched_pool_options(self._settings.get_dsn(), ssl_context),
+                 )
+                 await check_new_pool_role(pool)  # strict only; closes the pool before raising
+                 self._pool = pool
+diff --git a/src/solace_infrastructure/silent_connections.py b/src/solace_infrastructure/silent_connections.py
+new file mode 100644
+index 0000000..b4cba31
+--- /dev/null
++++ b/src/solace_infrastructure/silent_connections.py
+@@ -0,0 +1,256 @@
++"""Finds and closes database connections that went silent (WS-06.F4).
++
++After a failover, a frozen host or a dropped route nothing answers on a pooled connection, and nobody closes it. asyncpg
++then holds its caller for ``command_timeout``, and without any limit once a statement was cancelled. A short limit on
++statements would also cut off the slow ones (an erasure, an export, a wait for a lock), so a statement that is not
++answered in time only makes the pool ask, on connections of its own:
++
++1. Does the host of the connection answer at all?
++2. What does the server do for the connection? One that works on the statement is slow, and stays. One that is gone, or
++   that waits for us while we wait for it, will never answer.
++
++A silent connection is closed. Its statement fails with ``asyncpg.ConnectionDoesNotExistError``, as when the server
++closes a connection, and the pool opens another one. When nobody can tell, the statement goes on until its
++``command_timeout``: the server cannot be asked (no login, a pooler between), or it is stuck in the middle of a large
++result, which looks the same on a slow network.
++
++:func:`watched_pool_options` gives a pool such connections, also to those who use the pool without
++``ConnectionPoolManager``. Not watched, because no service uses them: COPY, cursors and explicitly prepared statements.
++"""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import functools
++import ssl
++import struct
++from collections.abc import Callable, Coroutine, Iterable
++from typing import Any, ClassVar, Final
++
++import asyncpg
++import structlog
++from asyncpg.transaction import Transaction
++
++logger = structlog.get_logger(__name__)
++
++# A caller on a silent connection gets its error after about 8 s when the server no longer knows the connection, 12 s
++# when only the route was dropped, and 14 s when the host does not answer.
++ANSWER_DUE_SECONDS = 8.0
++HOST_ANSWER_SECONDS = 6.0
++# Between two looks. An answer that is under way for so long is as good as lost. The first statement of its kind takes
++# two answers, so a database that is late with every one of them is not cut off.
++LOOK_AGAIN_SECONDS = 4.0
++# To log in and look twice. A server that takes longer is alive, and is asked again.
++ACTIVITY_SECONDS = 20.0
++# How long the answer to a cancelled statement may take. Its caller waits for it: the connection must be free, or
++# closed, before the ROLLBACK, the reset of the RLS user and the release, which would all wait for it without a limit.
++CANCEL_ANSWER_SECONDS = 3.0
++# For the reset when a connection comes back to the pool, unless the borrower gave a limit.
++RELEASE_SECONDS = 10.0
++CLOSE_SECONDS = 5.0
++# For the login of a new connection; asyncpg waits 60 s. It takes about five answers.
++CONNECT_SECONDS = 15.0
++
++_SSL_REQUEST: Final = struct.pack("!II", 8, 80877103)  # every server answers it with one byte, before any login
++_ACTIVITY_SQL: Final = """
++SELECT pid, wait_event, state_change, pid = pg_backend_pid() AS mine
++FROM pg_catalog.pg_stat_activity WHERE pid = ANY($1::int[]) OR pid = pg_backend_pid()
++"""
++
++
++def watched_pool_options(dsn: str, ssl_context: ssl.SSLContext | None) -> dict[str, Any]:
++    """Arguments for ``asyncpg.create_pool``, for one pool that connects with ``dsn`` and ``ssl_context``."""
++    watch = _Watch(dsn, ssl_context)
++    return {
++        "connection_class": type("WatchedConnection", (_WatchedConnection,), {"__slots__": (), "_watch": watch}),
++        "timeout": CONNECT_SECONDS,
++    }
++
++
++def _statement(name: str) -> Callable[..., Coroutine[Any, Any, Any]]:
++    """The method ``name`` of an asyncpg connection, watched."""
++    method = getattr(asyncpg.Connection, name)
++
++    @functools.wraps(method)
++    async def watched(self: _WatchedConnection, *args: Any, **kwargs: Any) -> Any:
++        return await self._answered(method(self, *args, **kwargs))
++
++    return watched
++
++
++class _WatchedConnection(asyncpg.Connection):
++    __slots__ = ()
++    _watch: ClassVar[_Watch]
++
++    execute = _statement("execute")
++    executemany = _statement("executemany")
++    fetch = _statement("fetch")
++    fetchmany = _statement("fetchmany")
++    fetchrow = _statement("fetchrow")
++    fetchval = _statement("fetchval")
++    set_type_codec = _statement("set_type_codec")  # queries the server, when a pool opens a connection
++
++    @property
++    def peer(self) -> Any:
++        return self._transport.get_extra_info("peername")
++
++    async def _answered(self, statement: Coroutine[Any, Any, Any]) -> Any:
++        token = object()
++        timer = self._loop.call_later(ANSWER_DUE_SECONDS, self._watch.is_late, token, self)
++        try:
++            return await statement
++        except (TimeoutError, asyncio.CancelledError):
++            await self._wait_for_cancelled_statement()
++            raise
++        finally:
++            timer.cancel()
++            self._watch.is_done(token)
++
++    async def _wait_for_cancelled_statement(self) -> None:
++        if self.is_closed() or not self._protocol._is_cancelling():
++            return
++        try:
++            async with asyncio.timeout(CANCEL_ANSWER_SECONDS):
++                await self._protocol._wait_for_cancellation()
++        except BaseException as exc:
++            self.drop("cancelled_statement_not_answered", exc)
++            if not isinstance(exc, Exception):  # cancelled once more
++                raise
++
++    def drop(self, reason: str, exc: BaseException | None = None) -> None:
++        logger.warning("database_connection_dropped", reason=reason, error_type=type(exc).__name__ if exc else None)
++        self.terminate()
++
++    def transaction(
++        self, *, isolation: str | None = None, readonly: bool = False, deferrable: bool = False
++    ) -> _Transaction:
++        self._check_open()
++        return _Transaction(self, isolation, readonly, deferrable)
++
++    async def reset(self, *, timeout: float | None = None) -> None:
++        """The pool resets every connection that comes back. The work of the borrower is done by then, or has failed
++        with an error of its own, so a reset that fails closes the connection, and is only logged."""
++        try:
++            await super().reset(timeout=RELEASE_SECONDS if timeout is None else timeout)
++        except Exception as exc:
++            self.drop("reset_failed", exc)
++
++    async def close(self, *, timeout: float | None = None) -> None:
++        """asyncpg waits for a cancelled statement without a limit, also when it was given one."""
++        limit = CLOSE_SECONDS if timeout is None else timeout
++        try:
++            async with asyncio.timeout(limit):
++                await super().close(timeout=limit)
++        except TimeoutError as exc:
++            self._transport.abort()  # asyncpg does not when it was still waiting
++            self.drop("close_not_answered", exc)
++
++
++class _Transaction(Transaction):
++    """A transaction whose block failed keeps that error when its connection is closed: it is rolled back then."""
++
++    async def __aexit__(self, extype: Any, ex: Any, tb: Any) -> None:
++        try:
++            await super().__aexit__(extype, ex, tb)
++        except Exception:
++            if ex is None or not self._connection.is_closed():
++                raise
++
++
++class _Watch:
++    """Asks about the late statements of one pool, for all of them at once."""
++
++    def __init__(self, dsn: str, ssl_context: ssl.SSLContext | None) -> None:
++        self._dsn, self._ssl = dsn, ssl_context
++        self._late: dict[object, _WatchedConnection] = {}
++        self._task: asyncio.Task[None] | None = None
++
++    def is_late(self, token: object, conn: _WatchedConnection) -> None:
++        self._late[token] = conn
++        if self._task is None:
++            self._task = asyncio.get_running_loop().create_task(self._run())
++
++    def is_done(self, token: object) -> None:
++        if self._late.pop(token, None) is not None and not self._late and self._task is not None:
++            self._task.cancel()
++            self._task = None
++
++    async def _run(self) -> None:
++        try:
++            while self._late:
++                asked = set(self._late)
++                try:
++                    await self._look()
++                except Exception as exc:  # the server is there, but does not tell
++                    logger.warning("silent_connection_check_failed", error_type=type(exc).__name__)
++                if self._late.keys() <= asked:
++                    await asyncio.sleep(LOOK_AGAIN_SECONDS)
++        finally:
++            if self._task is asyncio.current_task():
++                self._task = None
++
++    def _drop(self, tokens: Iterable[object], reason: str) -> None:
++        for token in tokens:
++            if conn := self._late.pop(token, None):
++                conn.drop(reason)
++
++    async def _look(self) -> None:
++        hosts = list({conn.peer for conn in self._late.values()})
++        answers = await asyncio.gather(*map(_host_answers, hosts))
++        dead = {host for host, answered in zip(hosts, answers, strict=True) if not answered}
++        self._drop([token for token, conn in self._late.items() if conn.peer in dead], "host_does_not_answer")
++        if not self._late:
++            return
++        async with asyncio.timeout(ACTIVITY_SECONDS):
++            probe = await asyncpg.connect(self._dsn, ssl=self._ssl, statement_cache_size=0)
++            try:
++                await self._compare(probe)
++            finally:
++                probe.terminate()
++
++    async def _compare(self, probe: asyncpg.Connection) -> None:
++        # The name of the host can lead to another server by now, which knows nothing about the old connections.
++        peer = probe._transport.get_extra_info("peername")
++        pids = {token: conn.get_server_pid() for token, conn in self._late.items()
++                if conn.peer == peer and not conn.is_closed()}
++        before = await self._activity(probe, pids.values())
++        if before is None:
++            return
++        self._drop([token for token, pid in pids.items() if pid not in before], "unknown_to_the_server")
++        waiting = {token: pid for token, pid in pids.items() if token in self._late and _waits_for_us(before[pid])}
++        if not waiting:
++            return
++        await asyncio.sleep(LOOK_AGAIN_SECONDS)
++        after = await self._activity(probe, waiting.values()) or {}
++        # The same row means that the server heard nothing from us in between.
++        self._drop([token for token, pid in waiting.items() if after.get(pid) == before[pid]], "server_waits_for_us")
++
++    async def _activity(self, probe: asyncpg.Connection, pids: Iterable[int]) -> dict[int, asyncpg.Record] | None:
++        """What the server does for each of ``pids``; None behind a pooler, whose ids are not those of the server."""
++        rows = {row["pid"]: row for row in await probe.fetch(_ACTIVITY_SQL, list(pids))}
++        mine = rows.get(probe.get_server_pid())
++        return rows if mine is not None and mine["mine"] else None
++
++
++def _waits_for_us(row: asyncpg.Record) -> bool:
++    """Between two statements, and between the steps of one. Without ``track_activities`` there is no time."""
++    return row["wait_event"] == "ClientRead" and row["state_change"] is not None
++
++
++async def _host_answers(peer: Any) -> bool:
++    """Whether a server answers at ``peer``, the address that a connection leads to. A unix socket always does."""
++    if not isinstance(peer, tuple):
++        return True
++    with contextlib.suppress(TimeoutError):
++        async with asyncio.timeout(HOST_ANSWER_SECONDS):
++            while True:
++                with contextlib.suppress(OSError):
++                    reader, writer = await asyncio.open_connection(*peer[:2])
++                    try:
++                        writer.write(_SSL_REQUEST)
++                        if await reader.read(1):
++                            return True
++                    finally:
++                        writer.close()
++                await asyncio.sleep(HOST_ANSWER_SECONDS / 10)
++    return False
 diff --git a/src/solace_security/audit_runtime.py b/src/solace_security/audit_runtime.py
 index a3cbe1c..12171a5 100644
 --- a/src/solace_security/audit_runtime.py
@@ -9100,6 +9440,469 @@ index 0000000..082d090
 +    await _send_crisis(e2e_stack, newcomer, within=3.0)
 +    with hop("clinician_page"):
 +        await _assert_paged_once(e2e_stack, newcomer, second, deadline=time.monotonic() + PAGE_WITHIN_S)
+diff --git a/tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py b/tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py
+new file mode 100644
+index 0000000..eb17483
+--- /dev/null
++++ b/tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py
+@@ -0,0 +1,457 @@
++"""WS-06.F4 on real PostgreSQL: a call on a shared pool ends although its connection went silent, and a statement that is
++only slow is not cut off.
++
++The connections go through the proxy of WS-06.F1: it drops everything on the open ones, or only the answers, and keeps
++accepting new ones. ``delay`` makes every answer late; with an hour of it the host accepts connections and never answers.
++"""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import importlib.util
++import time
++from collections.abc import AsyncIterator, Awaitable, Callable
++from pathlib import Path
++from typing import Any
++from urllib.parse import unquote, urlsplit
++from uuid import uuid4
++
++import asyncpg
++import pytest
++
++from services.safety_service.src.domain.escalation import PostgresEscalationRepository
++from solace_common.exceptions import DatabaseError
++from solace_common.request_context import acting_as_user
++from solace_infrastructure import postgres, silent_connections
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager as CPM
++from solace_infrastructure.postgres import PostgresClient, PostgresSettings
++from solace_security.authorization import PostgresSubjectAccessChecker
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++USER = "06f40000-0000-4000-8000-000000000001"
++WHO = "SELECT current_setting('app.current_user_id', true)"
++PID = "SELECT pg_backend_pid()"
++HOUR = 3600.0
++
++
++def _proxy_of_ws06_f1() -> type:
++    """By path: this directory is no package."""
++    path = Path(__file__).with_name("test_ws06_f1_silent_connection_pg.py")
++    spec = importlib.util.spec_from_file_location("_ws06_f4_ws06_f1", path)
++    assert spec is not None and spec.loader is not None
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module._Proxy
++
++
++_Proxy = _proxy_of_ws06_f1()
++
++
++def _settings(dsn: str, size: int, **more: Any) -> PostgresSettings:
++    url = urlsplit(dsn)
++    return PostgresSettings(_env_file=None, host=url.hostname, port=url.port, database=url.path[1:],
++                            user=unquote(url.username), password=unquote(url.password), ssl_mode="disable",
++                            min_pool_size=size, max_pool_size=size, **more)
++
++
++class _Shared:
++    """A pool of ``ConnectionPoolManager`` behind a proxy of its own."""
++
++    def __init__(self, name: str, proxy: Any, pool: asyncpg.Pool) -> None:
++        self.name, self.proxy, self.pool = name, proxy, pool
++
++    def acquire(self) -> Any:
++        return CPM.acquire(self.name)
++
++    def transaction(self) -> Any:
++        return CPM.transaction(self.name)
++
++    def silence(self, **how: Any) -> None:
++        self.proxy.silence_open_connections(**how)
++
++    async def pid(self) -> int:
++        async with self.acquire() as conn:
++            return await conn.fetchval(PID)
++
++
++@contextlib.asynccontextmanager
++async def _shared(pg: Any, *, size: int = 1, **settings: Any) -> AsyncIterator[_Shared]:
++    name = f"ws06f4_{uuid4().hex[:8]}"
++    async with _Proxy(pg.dsn_app) as proxy:
++        await CPM.register_pool(name, _settings(proxy.dsn, size, **settings))
++        try:
++            pool = await CPM.get_pool(name)
++            yield _Shared(name, proxy, pool)
++        finally:
++            for registry in (CPM._pools, CPM._pool_configs, CPM._locks):
++                registry.pop(name, None)
++            pool.terminate()
++
++
++@pytest.fixture(autouse=True)
++async def _no_task_left_behind() -> AsyncIterator[None]:
++    """A call that hangs fails its own test only."""
++    before = asyncio.all_tasks()
++    yield
++    for _ in range(20):
++        if left := asyncio.all_tasks() - before - {asyncio.current_task()}:
++            for task in left:
++                task.cancel()
++            await asyncio.wait(left, timeout=0.02)
++
++
++@pytest.fixture
++def short_limits(monkeypatch: pytest.MonkeyPatch) -> None:
++    for name, seconds in (("ANSWER_DUE_SECONDS", 0.8), ("HOST_ANSWER_SECONDS", 0.6), ("LOOK_AGAIN_SECONDS", 0.4),
++                          ("CANCEL_ANSWER_SECONDS", 0.5), ("RELEASE_SECONDS", 1.0), ("CLOSE_SECONDS", 0.5)):
++        monkeypatch.setattr(silent_connections, name, seconds)
++    monkeypatch.setattr(postgres, "RLS_RESET_TIMEOUT_SECONDS", 1.0)
++
++
++async def _within(call: Awaitable[Any], seconds: float) -> Any:
++    """The result or the error of ``call``; it fails when that hangs."""
++    task = asyncio.ensure_future(call)
++    done, _ = await asyncio.wait({task}, timeout=seconds)
++    assert done, f"still waiting after {seconds} s"
++    return task.result()
++
++
++# --- with the limits of production: every kind of path, each on a connection of its own -------------------------------
++
++
++async def _read(it: _Shared) -> None:
++    it.silence()
++    async with it.acquire() as conn:
++        await conn.fetchval("SELECT 1")
++
++
++async def _read_as_user(it: _Shared) -> None:
++    with acting_as_user(USER):
++        await _read(it)
++
++
++async def _read_whose_answer_is_lost(it: _Shared) -> None:
++    it.silence(answers_only=True)
++    async with it.acquire() as conn:
++        await conn.fetchval("SELECT 1 + $1::int", 1)
++
++
++async def _write(it: _Shared) -> None:
++    with acting_as_user(USER):
++        async with it.transaction() as conn:
++            it.silence()
++            await conn.execute("SELECT 1")
++
++
++async def _commit(it: _Shared) -> None:
++    async with it.transaction() as conn:
++        await conn.execute("SELECT 1")
++        it.silence()
++
++
++async def _reset_of_the_user(it: _Shared) -> None:
++    with acting_as_user(USER):
++        async with it.acquire() as conn:
++            assert await conn.fetchval("SELECT 1") == 1
++            it.silence()
++
++
++async def _release(it: _Shared) -> None:
++    async with it.acquire() as conn:
++        assert await conn.fetchval("SELECT 1") == 1
++        it.silence()
++
++
++async def _timeout(it: _Shared) -> None:
++    with acting_as_user(USER):
++        async with it.acquire() as conn:
++            it.silence()
++            async with asyncio.timeout(1):
++                await conn.fetchval("SELECT 1")
++
++
++async def _timeout_around_a_write(it: _Shared) -> None:
++    async with asyncio.timeout(1), it.transaction() as conn:
++        it.silence()
++        await conn.execute("SELECT 1")
++
++
++async def _cancelled(it: _Shared, path: Callable[[_Shared], Awaitable[None]]) -> None:
++    call = asyncio.ensure_future(path(it))
++    await asyncio.sleep(1)
++    call.cancel()
++    await call
++
++
++async def _cancelled_read(it: _Shared) -> None:
++    await _cancelled(it, _read)
++
++
++async def _cancelled_write(it: _Shared) -> None:
++    await _cancelled(it, _write)
++
++
++async def _pool_itself(it: _Shared) -> None:
++    it.silence()
++    await it.pool.fetchval("SELECT 1")
++
++
++async def _pool_itself_timeout(it: _Shared) -> None:
++    async with asyncio.timeout(1):
++        await _pool_itself(it)
++
++
++async def _pool_itself_release(it: _Shared) -> None:
++    async with it.pool.acquire() as conn:
++        assert await conn.fetchval("SELECT 1") == 1
++        it.silence()
++
++
++async def _escalation_read(it: _Shared) -> None:
++    it.silence()
++    await PostgresEscalationRepository(it.pool).get_escalation(uuid4())
++
++
++async def _escalation_erasure(it: _Shared) -> None:
++    it.silence()
++    await PostgresEscalationRepository(it.pool).delete_user_data(uuid4())
++
++
++async def _access_check(it: _Shared) -> None:
++    it.silence()
++    await PostgresSubjectAccessChecker(it.pool).is_assigned(USER, USER)
++
++
++async def _client(it: _Shared) -> None:
++    (await it.pool.acquire()).terminate()  # only the connection of the client goes silent
++    client = PostgresClient(_settings(it.proxy.dsn, 1))
++    await client.connect()
++    it.silence()
++    try:
++        await client.fetch_one("SELECT 1")
++    finally:
++        client._pool.terminate()
++
++
++async def _opening(it: _Shared) -> None:
++    (await it.pool.acquire()).terminate()
++    it.proxy.delay = HOUR
++    await it.pid()
++
++
++async def _pool_itself_opening(it: _Shared) -> None:
++    (await it.pool.acquire()).terminate()
++    it.proxy.delay = HOUR
++    await it.pool.fetchval("SELECT 1")
++
++
++async def _host_that_stays_silent(it: _Shared) -> None:
++    it.proxy.delay = HOUR
++    await _read(it)
++
++
++LOST = asyncpg.ConnectionDoesNotExistError
++PATHS: dict[Callable[[_Shared], Awaitable[None]], type[BaseException] | None] = {
++    _read: LOST, _read_as_user: LOST, _read_whose_answer_is_lost: LOST, _write: LOST, _commit: LOST,
++    _reset_of_the_user: None, _release: None, _timeout: TimeoutError, _timeout_around_a_write: TimeoutError,
++    _cancelled_read: asyncio.CancelledError, _cancelled_write: asyncio.CancelledError,
++    _pool_itself: LOST, _pool_itself_timeout: TimeoutError, _pool_itself_release: None,
++    _escalation_read: LOST, _escalation_erasure: LOST, _access_check: LOST, _client: DatabaseError,
++    _opening: DatabaseError, _pool_itself_opening: TimeoutError, _host_that_stays_silent: LOST,
++}
++
++
++async def test_every_path_ends_within_20_seconds_and_the_pool_works_again(pg_migrated):
++    async def run(path: Callable[[_Shared], Awaitable[None]]) -> tuple[type[BaseException] | None | str, float, bool]:
++        async with _shared(pg_migrated) as it:
++            began = time.monotonic()
++            call = asyncio.ensure_future(path(it))
++            done, _ = await asyncio.wait({call}, timeout=20)
++            took = time.monotonic() - began
++            if not done:
++                return "still waiting", took, False
++            error = asyncio.CancelledError if call.cancelled() else type(call.exception()) if call.exception() else None
++            it.proxy.delay = 0.0
++            works = await _within(it.pool.fetchval(WHO), 5) in (None, "")
++            return error, took, works
++
++    results = dict(zip(PATHS, await asyncio.gather(*map(run, PATHS)), strict=True))
++    print("\n".join(f"{path.__name__:30} {took:5.1f} s  {error}" for path, (error, took, _) in results.items()))
++    assert {p.__name__: (error, works) for p, (error, _, works) in results.items()} == {
++        p.__name__: (error, True) for p, error in PATHS.items()}
++
++
++async def test_a_statement_of_25_seconds_is_answered(pg_migrated):
++    """Three times as long as an answer may take before somebody asks the server about it."""
++    async with _shared(pg_migrated) as it:
++        pid = await it.pid()
++        async with it.acquire() as conn:
++            assert await conn.fetchval("SELECT 7 FROM pg_sleep(25)") == 7
++        assert await it.pid() == pid
++
++
++# --- slow is not silent -----------------------------------------------------------------------------------------------
++
++
++async def test_a_slow_write_keeps_its_connection_and_is_committed(pg_migrated, short_limits):
++    async with _shared(pg_migrated) as it:
++        pid = await it.pid()
++        async with it.transaction() as conn:
++            await conn.execute("CREATE TEMP TABLE kept (n int)")
++            await conn.execute("SELECT pg_sleep(3)")
++            await conn.executemany("INSERT INTO kept SELECT $1::int FROM pg_sleep(0.5)", [(n,) for n in range(6)])
++        async with it.acquire() as conn:
++            assert await conn.fetchval("SELECT count(*) FROM kept") == 6
++            assert await conn.fetchval(PID) == pid
++
++
++@pytest.mark.parametrize("statement", ["SELECT count(*) FROM escalations", "SELECT count(*) + $1::int FROM escalations"])
++async def test_a_statement_that_waits_for_a_lock_is_not_cut_off(pg_migrated, short_limits, statement):
++    """The second one waits while it is prepared, before the server has a plan."""
++    owner = await asyncpg.connect(pg_migrated.dsn_superuser)
++    try:
++        async with _shared(pg_migrated) as it:
++            pid = await it.pid()
++            transaction = owner.transaction()
++            await transaction.start()
++            await owner.execute("LOCK TABLE escalations IN ACCESS EXCLUSIVE MODE")
++            waiting = asyncio.create_task(it.pool.fetchval(statement, *([0] if "$1" in statement else [])))
++            await asyncio.sleep(3)
++            assert not waiting.done()
++            await transaction.rollback()
++            assert await _within(waiting, 5) >= 0
++            assert await it.pid() == pid
++    finally:
++        await owner.close()
++
++
++async def test_a_database_that_is_late_with_every_answer_is_not_cut_off(pg_migrated, short_limits):
++    """0.35 s for each answer: the first statement of its kind takes two, and the login of a check at least four."""
++    async with _shared(pg_migrated) as it:
++        pid = await it.pid()
++        it.proxy.delay = 0.35
++        with acting_as_user(USER):
++            async with it.acquire() as conn:
++                assert await conn.fetchval("SELECT 5 + $1::int FROM pg_sleep(2)", 1) == 6
++        it.proxy.delay = 0.0
++        assert await it.pid() == pid
++
++
++async def test_a_slow_statement_goes_on_when_the_server_cannot_be_asked(pg_migrated, short_limits):
++    """The check cannot log in: the server is there, but nobody knows what it does. ``command_timeout`` still holds."""
++    async with _Proxy(pg_migrated.dsn_app) as proxy:
++        wrong = proxy.dsn.replace("solace_app:", "solace_nobody:")
++        async with asyncpg.create_pool(proxy.dsn, min_size=1, max_size=1, command_timeout=4,
++                                       **silent_connections.watched_pool_options(wrong, None)) as pool:
++            assert await _within(pool.fetchval("SELECT 7 FROM pg_sleep(2.5)"), 4) == 7
++            proxy.silence_open_connections()
++            with pytest.raises(TimeoutError):
++                await _within(pool.fetchval("SELECT 1"), 6)
++            assert await _within(pool.fetchval("SELECT 1"), 2) == 1
++
++
++async def test_a_cancelled_statement_on_a_healthy_connection_keeps_it(pg_migrated, short_limits):
++    async with _shared(pg_migrated) as it:
++        pid = await it.pid()
++        for _ in range(3):
++            with pytest.raises(TimeoutError), acting_as_user(USER):
++                async with asyncio.timeout(0.2), it.transaction() as conn:
++                    await conn.execute("SELECT pg_sleep(30)")
++        async with it.acquire() as conn:
++            assert (await conn.fetchval(PID), await conn.fetchval(WHO)) == (pid, "")
++
++
++# --- the RLS user -----------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize(("reset", "kept"), [("healthy", True), ("slow", True), ("silent", False)])
++async def test_the_user_never_reaches_the_next_borrower(pg_migrated, short_limits, reset, kept):
++    async with _shared(pg_migrated) as it:
++        began = time.monotonic()
++
++        async def borrow() -> int:
++            with acting_as_user(USER):
++                async with it.acquire() as conn:
++                    pid = await conn.fetchval(PID)
++                    assert await conn.fetchval(WHO) == USER
++                    if reset == "slow":
++                        it.proxy.delay = 0.6
++                    elif reset == "silent":
++                        it.silence()
++            return pid
++
++        pid = await _within(borrow(), 4)
++        assert reset != "slow" or time.monotonic() - began > 0.6
++        it.proxy.delay = 0.0
++        async with it.acquire() as conn:
++            assert await conn.fetchval(WHO) in (None, "")
++            assert (await conn.fetchval(PID) == pid) is kept
++
++
++# --- what the caller sees ---------------------------------------------------------------------------------------------
++
++
++async def test_the_error_of_the_caller_survives_a_rollback_that_is_not_answered(pg_migrated, short_limits):
++    async def write() -> None:
++        async with it.transaction() as conn:
++            await conn.execute("SELECT 1")
++            it.silence()
++            raise ValueError("of the caller")
++
++    async with _shared(pg_migrated) as it:
++        with pytest.raises(ValueError, match="of the caller"):
++            await _within(write(), 5)
++        assert await _within(it.pid(), 2)
++
++
++async def test_a_backend_that_is_gone_is_noticed(pg_migrated, short_limits):
++    """The state after a failover: the new server does not know the old session."""
++    async with _shared(pg_migrated) as it:
++        pid = await it.pid()
++        call = asyncio.create_task(it.pool.fetchval("SELECT 1 FROM pg_sleep(60)"))
++        await asyncio.sleep(0.3)
++        it.silence()
++        await pg_migrated.superuser_fetch("SELECT pg_terminate_backend($1)", pid)
++        with pytest.raises(LOST):
++            await _within(call, 3)
++        assert await _within(it.pid(), 2) != pid
++
++
++async def test_after_ten_silent_connections_the_pool_has_ten_that_work(pg_migrated, short_limits):
++    async def query() -> int:
++        with acting_as_user(USER):
++            async with it.acquire() as conn:
++                pid = await conn.fetchval(PID)
++                await conn.execute("SELECT pg_sleep(0.2)")
++                return pid
++
++    async with _shared(pg_migrated, size=10) as it:
++        before = set(await asyncio.gather(*(query() for _ in range(10))))
++        assert len(before) == 10
++        it.silence()
++        lost = await _within(asyncio.gather(*(query() for _ in range(10)), return_exceptions=True), 5)
++        assert [type(e) for e in lost] == [LOST] * 10
++        after = set(await _within(asyncio.gather(*(query() for _ in range(10))), 5))
++        assert len(after) == 10 and not after & before
++        assert (it.pool.get_size(), it.pool.get_idle_size()) == (10, 10)
++        assert {await conn.fetchval(WHO) for conn in [await it.pool.acquire() for _ in range(10)]} <= {None, ""}
++
++
++async def test_a_connection_that_goes_silent_while_it_is_opened_does_not_hold_up_the_caller(pg_migrated, short_limits):
++    """After the login, when the pool sets up the codecs: asyncpg waits to close such a connection without a limit."""
++    async with _shared(pg_migrated) as it:
++        (await it.pool.acquire()).terminate()
++        it.proxy.silent_after = b"server_version"
++        with pytest.raises(DatabaseError):
++            await _within(CPM.acquire(it.name, timeout=0.5).__aenter__(), 3)
++        assert it.proxy.silent_after is None
++        assert await _within(it.pid(), 3)
++
++
++async def test_a_pool_with_silent_connections_can_be_closed(pg_migrated, short_limits):
++    async with _shared(pg_migrated, size=3) as it:
++        it.silence()
++        with pytest.raises(TimeoutError):
++            await _within(it.pool.fetchval("SELECT 1", timeout=0.2), 3)
++        await _within(CPM.close_pool(it.name), 3)
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py
 new file mode 100644
 index 0000000..881f63d
@@ -9775,6 +10578,180 @@ index b24c3fd..3f4b285 100644
  
  
  @pytest.fixture
+diff --git a/tests/solace_infrastructure/test_ws06_f4_silent_connections.py b/tests/solace_infrastructure/test_ws06_f4_silent_connections.py
+new file mode 100644
+index 0000000..8a3cd5b
+--- /dev/null
++++ b/tests/solace_infrastructure/test_ws06_f4_silent_connections.py
+@@ -0,0 +1,168 @@
++"""WS-06.F4 without a database: every shared pool is watched, and the pieces the real PostgreSQL cannot be made to show.
++
++The behaviour is tested in ``tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py``.
++"""
++from __future__ import annotations
++
++import asyncio
++from types import SimpleNamespace
++from typing import Any
++
++import asyncpg
++import pytest
++
++from solace_common.request_context import acting_as_user
++from solace_infrastructure import postgres, silent_connections
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager as CPM
++from solace_infrastructure.postgres import PostgresClient, PostgresSettings
++
++SETTINGS = {"_env_file": None, "host": "db.internal", "password": "synthetic-pw-06f4"}
++
++
++@pytest.fixture
++def created(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
++    calls: list[dict[str, Any]] = []
++
++    async def create_pool(**kwargs: Any) -> Any:
++        calls.append(kwargs)
++        return SimpleNamespace()
++
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    monkeypatch.setattr(asyncpg, "create_pool", create_pool)
++    return calls
++
++
++async def test_both_kinds_of_shared_pool_open_watched_connections(created):
++    await CPM.register_pool("ws06f4", PostgresSettings(**SETTINGS))
++    try:
++        await CPM.get_pool("ws06f4")
++    finally:
++        for registry in (CPM._pools, CPM._pool_configs, CPM._locks):
++            registry.pop("ws06f4", None)
++    await PostgresClient(PostgresSettings(**SETTINGS)).connect()
++    assert len(created) == 2
++    for options in created:
++        assert issubclass(options["connection_class"], silent_connections._WatchedConnection)
++        assert options["timeout"] == silent_connections.CONNECT_SECONDS
++        assert options["connection_class"]._watch._dsn == options["dsn"]
++    # Two pools can lead to two servers, so each has a watch of its own.
++    assert created[0]["connection_class"]._watch is not created[1]["connection_class"]._watch
++
++
++def test_a_caller_gets_its_error_within_20_seconds():
++    limits = silent_connections
++    assert limits.ANSWER_DUE_SECONDS + limits.HOST_ANSWER_SECONDS <= 20
++    assert limits.ANSWER_DUE_SECONDS + 2 * limits.LOOK_AGAIN_SECONDS <= 20
++    assert limits.RELEASE_SECONDS + limits.CANCEL_ANSWER_SECONDS <= 20
++    assert postgres.RLS_RESET_TIMEOUT_SECONDS + limits.CANCEL_ANSWER_SECONDS <= 20
++    assert limits.CONNECT_SECONDS <= 20
++
++
++async def test_a_reset_of_the_user_that_is_not_answered_closes_the_connection(monkeypatch):
++    class Conn:
++        terminated = False
++
++        async def execute(self, sql: str, *args: Any) -> None:
++            if not args:
++                await asyncio.Event().wait()
++
++        def terminate(self) -> None:
++            self.terminated = True
++
++    monkeypatch.setattr(postgres, "RLS_RESET_TIMEOUT_SECONDS", 0.05)
++    conn = Conn()
++    with acting_as_user("06f40000-0000-4000-8000-000000000002"):
++        async with asyncio.timeout(2):
++            await postgres._reset_rls_user(conn)
++    assert conn.terminated
++
++
++class _FailsToEnd:
++    """A connection whose COMMIT or ROLLBACK fails, and which may be closed by that."""
++
++    _top_xact, _pool_release_ctr = None, 0
++    _protocol = SimpleNamespace(is_in_transaction=lambda: False)
++
++    def __init__(self, *, closes: bool) -> None:
++        self._closes, self._closed = closes, False
++
++    def is_closed(self) -> bool:
++        return self._closed
++
++    async def execute(self, sql: str) -> None:
++        if not sql.startswith("BEGIN"):
++            self._closed = self._closes
++            raise RuntimeError(f"of the {sql.rstrip(';').lower()}")
++
++
++@pytest.mark.parametrize(("closes", "seen"), [(True, "of the caller"), (False, "of the rollback")])
++async def test_a_failed_rollback_hides_the_error_of_the_block_only_while_the_connection_lives(closes, seen):
++    """On a living connection the work may not be undone (a savepoint, for one), so the caller must hear of it."""
++
++    async def block() -> None:
++        async with silent_connections._Transaction(_FailsToEnd(closes=closes), None, False, False):
++            raise ValueError("of the caller")
++
++    with pytest.raises((ValueError, RuntimeError), match=seen):
++        await block()
++
++
++async def test_a_failed_commit_is_always_an_error():
++    with pytest.raises(RuntimeError, match="of the commit"):
++        async with silent_connections._Transaction(_FailsToEnd(closes=True), None, False, False):
++            pass
++
++
++def _row(pid: int, wait_event: str | None, since: object, mine: bool = False) -> dict[str, Any]:
++    return {"pid": pid, "wait_event": wait_event, "state_change": since, "mine": mine}
++
++
++class _Probe:
++    """Answers the looks in turn, as a server where this login has the pid 1."""
++
++    def __init__(self, *looks: list[dict[str, Any]], peer: tuple[str, int] = ("10.0.0.1", 5432)) -> None:
++        self._looks = list(looks)
++        self._transport = SimpleNamespace(get_extra_info=lambda _: peer)
++
++    def get_server_pid(self) -> int:
++        return 1
++
++    async def fetch(self, sql: str, pids: list[int]) -> list[dict[str, Any]]:
++        return self._looks.pop(0)
++
++
++class _Late:
++    peer = ("10.0.0.1", 5432)
++    dropped: str | None = None
++
++    def get_server_pid(self) -> int:
++        return 42
++
++    def is_closed(self) -> bool:
++        return False
++
++    def drop(self, reason: str) -> None:
++        self.dropped = reason
++
++
++ME = _row(1, None, "now", mine=True)
++
++
++@pytest.mark.parametrize(("probe", "dropped"), [
++    (_Probe([ME]), "unknown_to_the_server"),
++    (_Probe([ME, _row(42, "ClientRead", "t1")], [ME, _row(42, "ClientRead", "t1")]), "server_waits_for_us"),
++    (_Probe([ME, _row(42, "ClientRead", "t1")], [ME, _row(42, "ClientRead", "t2")]), None),  # a next step arrived
++    (_Probe([ME, _row(42, "ClientRead", "t1")], [ME, _row(42, None, "t1")]), None),
++    (_Probe([ME, _row(42, "DataFileRead", "t1")]), None),
++    (_Probe([ME, _row(42, None, None)]), None),  # this login may not see what the other one does
++    (_Probe([ME, _row(42, "ClientRead", None)]), None),  # track_activities is off
++    (_Probe([_row(7, None, "now", mine=True)]), None),  # a pooler: our id is not that of the server
++    (_Probe([ME], peer=("10.0.0.2", 5432)), None),  # another server, which cannot know the connection
++])
++async def test_only_a_connection_that_cannot_answer_is_dropped(monkeypatch, probe, dropped):
++    monkeypatch.setattr(silent_connections, "LOOK_AGAIN_SECONDS", 0.0)
++    watch, conn = silent_connections._Watch("postgresql://db.internal", None), _Late()
++    watch._late[object()] = conn
++    await watch._compare(probe)
++    assert conn.dropped == dropped
++    assert len(watch._late) == (dropped is None)
 diff --git a/tests/solace_infrastructure/test_ws13_f6_failed_erasure_audit.py b/tests/solace_infrastructure/test_ws13_f6_failed_erasure_audit.py
 new file mode 100644
 index 0000000..8af6b07

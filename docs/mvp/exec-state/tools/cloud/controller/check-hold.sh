@@ -8,7 +8,7 @@ export TC_MAX_TRIES=360 L=$W/$N O=/tmp/claude-0/s/817651089420/scratchpad/check-
 cd /home/user/Solace-AI; bad=0; base=$(git -C $L rev-parse HEAD)
 for f in $(git diff --name-only $base $TREE | grep -v '^docs/mvp'); do
   [ "$(git hash-object $L/$f 2>/dev/null || echo gone)" = "$(git rev-parse -q --verify $TREE:$f || echo gone)" ] || { echo "DIFF $f"; bad=1; }; done
-one(){ i=$1; shift; r=""; case "$*" in *tests/realinfra*|*tests/migrations*|*tests/deploy*|*test_mvp_036_alert*) r="SOLACE_REQUIRE_REALINFRA=1";; esac
+one(){ i=$1; shift; r=""; case "$*" in *tests/bootstrap*|*tests/realinfra*|*tests/migrations*|*tests/deploy*|*test_mvp_036_alert*) r="SOLACE_REQUIRE_REALINFRA=1";; esac
   cd $L; env $r PYTHONPATH="$L:$L/src" .venv/bin/python -m pytest $* -o addopts= -p no:logging -p no:cacheprovider -q --tb=line > $O/$i.log 2>&1; c=$?
   echo "$c $(echo $* | cut -c1-70): $(tail -1 $O/$i.log | sed 's/, [0-9]* warnings.*//')"; }
 # tests/deploy builds images: in the cloud VM that needs the build shim.
