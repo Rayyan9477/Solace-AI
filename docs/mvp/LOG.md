@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-26 (22:26 UTC): W4 tree `w4fix` at `9f71d21`; big strict live run has one failure with its cause open
+- At 22:26 UTC (tracker): 276 of 334 done; 54 held in review; 3 in progress; 1 not started. 198 files in `exec-state/pending/`.
+- Pushed on the session branch: `1568902` (21:22 UTC) and `db116d0` (22:24 UTC; HEAD).
+- Joined into the W4 tree (`w4fix`, head `9f71d21`): WS-17.16, WS-11.F5, WS-16.21, WS-16.22. Merge tests: 0 failed (WS-16.21 and WS-16.22: 9047 + 43 + 187 passed).
+- Big W4 live run (strict, commit `ac2abcf`): boot 61 passed, logs 1, chat 29, enterprise 9; faults 13 passed and 1 failed: `test_orchestrator_and_safety_detecting_the_same_message_page_once`. The clinician was paged once, but the episode had only the orchestrator as its source, not the safety service. Cause open; two repeats with full container logs are queued. Restart, autoheal and self parts still run.
+- The W4 landing waits for that cause, the word list, and the second part of the test round.
+- Running: WS-12.F5 closing round 2 (word list); WS-15.20; WS-01.11 (code half); WS-03.15 (docs half). Not started: WS-15.F4 (after WS-15.20). WS-12.13 waits for the owner.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-26 (20:21 UTC): W4 tree `w4fix` (`4472ad4`) holds every regular W4 task; W5 tasks joined; word list and WS-11.F5 closing
 - At 20:21 UTC (tracker): 276 of 334 done; 51 held in review; 4 in progress; 3 not started. 198 files in `exec-state/pending/`.
 - Pushed since 16:04: `bff475d`, `8ab41ab`, `7fe8bdb`, `fbd044b`, and `84d0589` (20:20 UTC; HEAD).

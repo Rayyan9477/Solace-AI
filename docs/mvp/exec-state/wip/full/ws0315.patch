@@ -13114,10 +13114,10 @@ index d5d0796..c5969be 100644
  
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
 new file mode 100644
-index 0000000..f9dda2a
+index 0000000..3cbe377
 --- /dev/null
 +++ b/docs/runbooks/deploy.md
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,183 @@
 +# Deploy runbook
 +
 +The order of work on a strict host (staging or production): bring-up, upgrade, rollback, teardown and the release gate.
@@ -13197,7 +13197,15 @@ index 0000000..f9dda2a
 +     && mv /opt/solace /opt/solace.failed && mv /opt/solace.old /opt/solace
 +   ```
 +
-+   Then go on with step 2, with a new tag.
++   Then go on with step 2, with a new tag. **The corrected release must still contain every migration that an earlier start
++   applied, unchanged.** The database already has it (the first command of the rollback shows the last one); without the file the
++   `migrate` job stops with `Can't locate revision`, and no service starts. Correct the schema only with a further migration.
++
++   If you give up the correction before you have shipped it, put the directories back first, because the rollback expects them so:
++
++   ```bash
++   test ! -e /opt/solace.old && mv /opt/solace /opt/solace.old && mv /opt/solace.failed /opt/solace
++   ```
 +
 +Set the same `SOLACE_IMAGE_TAG` in every later shell, also after a reboot: without it compose takes the tag `dev`.
 +
@@ -13206,15 +13214,20 @@ index 0000000..f9dda2a
 +Tell the on-call clinical lead first: while the stack is down, nobody is paged for a crisis.
 +
 +1. **Did the release change the database schema?** Migrations are not reversed, and the older release does not start on a newer
-+   schema.
++   schema. Ask the database for its revision, and the older release for the one it needs:
 +
 +   ```bash
-+   diff -rq /opt/solace.old/migrations/versions /opt/solace/migrations/versions
++   cd /opt/solace
++   docker compose exec -T postgres psql -U postgres -d solace -tAc "SELECT version_num FROM alembic_version"
++   grep "^SCHEMA_HEAD" /opt/solace.old/src/solace_infrastructure/database/schema_check.py
 +   ```
 +
-+   No output: leave step 4 out. Otherwise step 4 loses every change since the upgrade, new crisis episodes included. Save the
-+   list of the accounts that were erased since then now, while the database still runs
-+   ([Choose the point](backup-restore.md#choose-the-point)).
++   The same revision in both: leave step 4 out. Do not compare the files in `migrations/versions` instead: after a corrected
++   release they need not show what an earlier start applied. Do not guess either: if Postgres does not answer, get it running first
++   (`docker compose logs postgres` names the cause).
++
++   Two different revisions: do step 4. It loses every change since the upgrade, new crisis episodes included. Save the list of
++   the accounts that were erased since then now, while the database still runs ([Choose the point](backup-restore.md#choose-the-point)).
 +2. Take a backup of the state you are leaving:
 +
 +   ```bash
@@ -61343,10 +61356,10 @@ index 0000000..dc421de
 +        assert "RS256" in text and "AUTH_ACCEPT_LEGACY_HS256=false" in text, text
 diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
 new file mode 100644
-index 0000000..4e2a2f8
+index 0000000..116ddc2
 --- /dev/null
 +++ b/tests/deploy/test_mvp_242_docs_truth.py
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,460 @@
 +"""MVP-242/MVP-308: the README, design summary, bring-up and deploy runbooks and the limitations describe the delivered system.
 +
 +Legacy settings that nothing uses are marked in the env contract, not removed: by the owner's rule nothing is deleted only
@@ -61718,6 +61731,31 @@ index 0000000..4e2a2f8
 +    assert "rm -rf /opt/solace.old && mv /opt/solace /opt/solace.old" in _read("infrastructure/aws-staging/DEPLOY.md")
 +    restore = _flat(_part("Rollback").split("**Only after a schema change:**", 1)[1].split("```", 1)[0])
 +    assert "before the first start of the new release" in restore
++
++
++def test_a_corrected_release_keeps_the_migrations_that_a_start_applied():
++    """The database carries the revision of the first start: a release without that file has no way to go on from it."""
++    correct = _flat(_part("Upgrade").split("To correct the code of a release", 1)[1])
++    assert re.search(r"must still contain every migration that an earlier start applied, unchanged", correct)
++    assert "only with a further migration" in correct and "Can't locate revision" in correct
++    # a rollback finds the release before in /opt/solace.old, also when the correction is given up after the renames
++    assert "test ! -e /opt/solace.old && mv /opt/solace /opt/solace.old && mv /opt/solace.failed /opt/solace" in correct
++
++
++def test_the_rollback_asks_the_database_which_schema_it_has():
++    """A corrected release may lack the migration that the first one applied, and a third shipping deletes the tree that had it."""
++    question = _part("Rollback").split("**Did the release change the database schema?**", 1)[1].split("\n2. ", 1)[0]
++    block, = _blocks(question)
++    assert block[0] == "cd /opt/solace"
++    asked, = (line for line in block if "psql -U postgres -d solace" in line)
++    assert "SELECT version_num FROM alembic_version" in asked
++    expected, = (line for line in block if line.startswith("grep "))
++    pattern, path = re.fullmatch(r'grep "([^"]+)" /opt/solace\.old/(\S+)', expected).groups()
++    shown = [line for line in _read(path).splitlines() if re.search(pattern, line)]
++    assert len(shown) == 1 and shown[0].endswith(f'"{max(f.stem for f in (REPO / "migrations/versions").glob("0*.py"))}"')
++    assert not any(line.startswith("diff ") for line in block)
++    flat = _flat(question)
++    assert re.search(r"same revision[^.]*leave step 4 out", flat) and "Do not guess" in flat
 +
 +
 +def test_the_rollback_restores_to_the_time_before_the_migration():

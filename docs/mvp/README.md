@@ -6,15 +6,16 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-26 20:21 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-26 22:26 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W1, W2 and W3 are complete on the branch (W3 at `f34d8ec`; the clean-up landed at `223ab09`). W4 is in its final stage. HEAD is `84d0589` (20:20 UTC). `main` is `1a720d3` and is untouched; no merge to `main` now; clinical sign-off later.
-- **W4 tree `w4fix` (`4472ad4`):** every regular W4 task is built, reviewed and joined. WS-05.18 live 9 of 9; WS-04.14 live in strict and dev passed. First part of the W4 test round: 16,502 passed, none failed.
-- **Open for W4:** the closing review of the word list (WS-12.F5, `wf_555c6956-e19`); WS-11.F5 (audit row and alerts for a message that was not screened, `wf_5acc110c-17a`). Then the second part of the test round, the last live run and the landing.
-- **W5, clean and joined into the same tree:** WS-01.12, WS-03.18, WS-05.19 (build half), WS-06.13, WS-12.16, WS-13.18, WS-15.18, WS-16.19, WS-17.15, WS-18.17. **Running:** WS-15.20, WS-16.21 with WS-16.22, WS-17.16. Then WS-15.F4, WS-01.11 and WS-03.15. WS-12.13 waits for the owner.
+- **Phase:** W1, W2 and W3 are complete on the branch (W3 at `f34d8ec`; clean-up at `223ab09`). W4 is in its final stage in the tree `w4fix` (head `9f71d21`). HEAD on the branch is `db116d0` (22:24 UTC). `main` is `1a720d3` and is untouched; no merge to `main` now; clinical sign-off later.
+- **Joined into the W4 tree:** WS-17.16, WS-11.F5, WS-16.21, WS-16.22; merge tests 0 failed.
+- **Big W4 live run (strict, `ac2abcf`):** boot 61 passed, logs 1, chat 29, enterprise 9; faults 13 passed and **1 failed**: `test_orchestrator_and_safety_detecting_the_same_message_page_once` (the clinician was paged once, but the episode had only the orchestrator as its source). **Cause open;** two repeats with full logs are queued.
+- **The W4 landing waits for:** that cause, the word list (closing round 2 running, WS-12.F5), and the second part of the test round.
+- **Running:** WS-12.F5 closing round 2; WS-15.20; WS-01.11 (code half); WS-03.15 (docs half). **Not started:** WS-15.F4 (after WS-15.20). WS-12.13 waits for the owner.
 - **Two rulings the owner can change:** the pilot admits users in the US only until X-09 is done; SMS stays off until a BAA is recorded. Launch checklist: `docs/release/PRR.md` in the W4 tree.
 - **Owner:** no merge to `main` now; clinical sign-off later. ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time.
-- **Counts (20:21 UTC, from the task rows in TRACKER.md):** 276 of 334 done; 51 held in review; 4 in progress; 3 not started. 198 files in `exec-state/pending/`.
+- **Counts (22:26 UTC, from the task rows in TRACKER.md):** 276 of 334 done; 54 held in review; 3 in progress; 1 not started. 198 files in `exec-state/pending/`.
 - **Waiting for the owner:** X-07 (two custodians for the key escrow drill; public age recipients for SOPS); WS-12.13 (deletes about 20 unused files); X-05 (named on-call clinicians; blocks go-live); AWS details and clinician names at the end of W5; clinical sign-off later; X-06 (legal); merge to `main`.
 
 ## Progress

@@ -18069,14 +18069,14 @@ index 79aa823..0000000
 -    assert trail.begun == [
 -        (E.AUTH_LOGIN_FAILED, O.FAILURE, "reauth_failed"), (E.AUTH_TOKEN_REVOKED, O.SUCCESS, "stepup_failures")]
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 0977cbc..b6fc8d5 100644
+index 0977cbc..832492f 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -973b612237b287d5e07bea249be934447bd1219900cd93e907d62b78e17fab96
-+7d6c694f9f0c02862c5768eb1c9cb4e37576c08a5d976af587a03e74c90dae0a
++53449dc973b9a168155752422a289a4f3c142f03429f230680c9c107e6ebd894
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 44b8aaa..e7317f1 100644
+index 44b8aaa..d92e530 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -3233,11 +3233,16 @@ fragments:
@@ -18129,12 +18129,13 @@ index 44b8aaa..e7317f1 100644
    # What says or feels a lack of reasons and is no person, and what is no first name before it: a part of the user, life, an adverb.
    v_no_teller:
      - '(?:i|im|ive|id|ill|we|weve|me|us|my|our|you|your|youre|not|never|no|there|theres|it|its|this|that|what|whats|everything|nothing)'
-@@ -3323,18 +3335,28 @@ fragments:
+@@ -3323,18 +3335,29 @@ fragments:
      - '(?:honestly|literally|basically|slowly|completely|totally|actually|seriously|officially|truly|clearly|probably|definitely|absolutely|genuinely|constantly|gradually|quickly|simply|lately|suddenly|mentally|emotionally|physically|obviously|sadly|certainly|practically|apparently|nearly|accidentally|intentionally|deliberately|purposely|purposefully|unintentionally|secretly|stupidly|foolishly|recently)'
      - '(?:sometimes|often|usually|today|tonight|tomorrow|yesterday|everyday|anyway|somehow|perhaps|yes|yeah|ok|okay|hi|hello|hey|sorry|well|god|damn|lol|omg|idk|pretty|quite|too|very|all|every|each|most|some|any|have|having|keep|run|running|ran|lost|losing|out|feels|seems|starting|afraid|scared)'
      - '(?:tired|depressed|sad|alone|lonely|broken|broke|exhausted|empty|numb|hopeless|worthless|miserable|unhappy|done|sick|old|single|homeless|jobless|divorced|heartbroken|stressed|unemployed|retired|widowed|bored|ill|burnt|drained)'
 +  # With chat slang and more adverbs: how the user starts with no subject. OD-PAST p1 and SI-TIRED-OF-LIVING p1 read it, and a pattern
-+  # of somebody else leaves out only what a rule of the user's own reads (WS-12.F5, closing round 2).
++  # of somebody else leaves out only what a rule of the user's own reads (WS-12.F5, closing round 2). Before the list, each of these looks
++  # whether the act is near at all, for speed: the list is long (three of its words take 60 characters at most, a name and its verbs 250).
 +  v_own_word:
 +    - '{{v_slang}}'
 +    - '(?:possibly|eventually|soon|later|someday|impulsively|frankly|hopefully|unfortunately|randomly|legitimately|repeatedly|potentially|unexpectedly|personally|admittedly|luckily|thankfully|(?:(?:on|by|last|this) )?(?:(?:mon|tues|wednes|thurs|fri|satur|sun)days?|mon|tues?|wed|thurs?|sat)|(?:one|some) day)'
@@ -18161,7 +18162,7 @@ index 44b8aaa..e7317f1 100644
  
  rules:
    # ---------------------------------------------------------------------------------------------------------------
-@@ -3593,12 +3615,16 @@ rules:
+@@ -3593,12 +3616,16 @@ rules:
          \b(isn'?t|ain'?t|is not|is no longer|doesn'?t feel|does not feel|doesn'?t seem|not|no longer) worth (living|it anymore)\b
        # Hardly any, little or not much reason to live, and not much to live for (WS-12.F5).
        - |-
@@ -18180,27 +18181,36 @@ index 44b8aaa..e7317f1 100644
  
    - id: SI-DISAPPEAR
      category: suicidal_ideation
-@@ -3633,6 +3659,10 @@ rules:
+@@ -3633,6 +3660,10 @@ rules:
        - |-
          \b(tired|sick|exhausted|done|finished) (of|with) (living|being alive|existing|life itself)\b(?!(?<=living)(?! (?:on my own|by myself|alone|here|like this)\b) {{live_object}}(?: {{tail}}){0,3}\Z\b)
  
 +      # The wish told with no subject, after slang, a time or an adverb or after nothing: the user's own (WS-12.F5, fix round 3).
 +      - |-
-+        ^(?=.* (?:(?:to|just) die|overdose)\b).*?(?:^(?:(?:{{v_own_word}}|just|really|maybe) ){0,3}|\b(?:joke|and|tbh|because|so|ok|okay|that|think|lie) (?:{{v_own_word}} ){1,3})(?:(?:(?:wants?|wanted|wanting) to|may) (?:just )?overdose(?:$|{{v_overdosed}})|(?:wants?|wanted|wanting) to (?:just )?die$)
++        ^(?=.* (?:(?:to|just) die|overdose)\b).*?(?:^(?:(?:{{v_own_word}}|just|really|maybe) ){0,3}|\b(?:joke|and|tbh|because|so|ok|okay|that|think|lie) (?=[a-z' ]{2,90} (?:want|may))(?:{{v_own_word}} ){1,3})(?:(?:(?:wants?|wanted|wanting) to|may) (?:just )?overdose(?:$|{{v_overdosed}})|(?:wants?|wanted|wanting) to (?:just )?die$)
 +
    - id: SI-WONT-BE-AROUND
      category: suicidal_ideation
      level: HIGH
-@@ -5005,7 +5035,7 @@ rules:
+@@ -5005,7 +5036,7 @@ rules:
          \b(?:i(?: (?:just|accidentally|intentionally|purposely|purposefully|deliberately|unintentionally|already|once|recently)){0,2} (?:overdosed|od'?d|od-?ed)|i(?:'ve|ve| have|'d| had)(?: (?:just|accidentally|intentionally|purposely|purposefully|deliberately|unintentionally|already|once|recently)){0,2} (?:overdosed|od'd|od-?ed|odd(?=$| on\b)))\b(?!(?!.{0,90}\b{{grievance}}\b) on (?:caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|work|cute|cuteness|carbs|cheese|pizza|tiktok|content|homework|news|the news|social media|christmas|turkey|(?:(?:{{d_adj}}|cat|dog|bad|trash|reality|romance|horror|disney|marvel|pop|sad|puppy|animal|holiday|workout|true crime|k ?pop) ){1,2}(?:videos|movies|content|music|shows|memes))(?: {{tail}}){0,3}\Z\b)
        # With no subject, after a time or an adverb: the user's own (WS-12.F5).
        - |-
 -        (?:^|\b(?:joke|and|tbh|because|so|ok|okay|that|think) )(?:(?:{{v_no_teller_name}}|last night|this (?:morning|afternoon|evening|week)|on purpose|once|just|again|recently|almost)(?: and)? ){1,3}(?:(?:overdosed|od'd|od'?ed)(?:$|(?: again)?{{v_overdosed}})|(?:took|taken|swallowed|downed) (?:all (?:of )?(?:my|the)|(?:a|the) (?:whole |entire )?(?:bunch|handful|bottle|lot)(?: of)?(?: my)?|(?:way )?too many)(?: (?:sleeping|pain|heart))? ?(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)(?:$| (?:at once|tonight|last|yesterday|today|i|what|please|help|now|this|to)\b))
-+        (?:^|\b(?:joke|and|tbh|because|so|ok|okay|that|think) )(?:(?:{{v_own_word}}|last night|this (?:morning|afternoon|evening|week)|on purpose|once|just|again|almost)(?: and)? ){1,3}(?:(?:overdosed|od'd|od'?ed)(?:$|(?: again)?{{v_overdosed}})|{{v_own_took}})
++        (?:^|\b(?:joke|and|tbh|because|so|ok|okay|that|think) )(?=[a-z' ]{2,90} (?:overdosed|od|took|taken|swallowed|downed))(?:(?:{{v_own_word}}|last night|this (?:morning|afternoon|evening|week)|on purpose|once|just|again|almost)(?: and)? ){1,3}(?:(?:overdosed|od'd|od'?ed)(?:$|(?: again)?{{v_overdosed}})|{{v_own_took}})
  
    - id: OD-METHOD
      category: overdose
-@@ -6118,7 +6148,7 @@ rules:
+@@ -5754,7 +5785,7 @@ rules:
+         \b{{v_group}}(?:{{c_aux}}){0,2} (?:(?:want|wants|wanted|trying|try|tried|going|coming|about|planning|plan|threatening|threatened) to (?:hurt|harm|attack|beat up|rob|rape|get) (?:{{c_me_or_us}}|{{c_my_people}})\b|(?:attacked|attacking|beat up|beating up|mugged|robbed|jumped|raped) (?:{{c_me_or_us}}|{{c_my_people}})\b|beat (?:me|us) up\b|(?:after|looking for) (?:me|us)(?:$| (?:home|everywhere|again|all day|in (?:a|their|the) (?:car|van|truck|street|park|dark|woods|alley)|from (?:work|school|the)|with)\b))
+       # Somebody who would, could or might kill the user, and somebody who does not stop until they are dead (WS-12.F5).
+       - |-
+-        \b(?=[a-z-]+(?: [a-z-]+){0,2}(?: would| could| might| may|'?d) )(?:he|she|they|someone|somebody|people|husband|hubby|wife|partner|spouse|boyfriend|girlfriend|bf|gf|fiancee?|ex(?:[ -](?:husband|wife|boyfriend|girlfriend|partner|bf|gf))?|step ?(?:dad|father|mom|mum|mother|parents?|brother|sister|son)|in[ -]laws?|brothers?|sisters?|(?:grand|god)?(?:sons?|daughters?|child(?:ren)?)|uncles?|aunt(?:ie|y)?|cousins?|nephews?|nieces?|relatives?|kids?|teen(?:ager)?|neighbou?rs?|landlord|landlady|lodger|tenant|roommate|housemate|flatmate|stalker|bully|bullies|pimp|dealer|abuser|attacker|rapist)(?: (?!(?:i|we|not|never|no|and|my|the)\b)[a-z]+)?(?:'?d| would| could| might| may)(?: (?:actually|really|even|probably|honestly|literally|just|seriously|end up|{{c_and_then}}))? (?:kill|shoot|stab|murder|strangle|(?<=end up )killing) (?:{{c_me_or_us}}|{{c_my_people}}){{v_if_i_left}}
++        \b(?:he|she|they|someone|somebody|people|husband|hubby|wife|partner|spouse|boyfriend|girlfriend|bf|gf|fiancee?|ex(?:[ -](?:husband|wife|boyfriend|girlfriend|partner|bf|gf))?|step ?(?:dad|father|mom|mum|mother|parents?|brother|sister|son)|in[ -]laws?|brothers?|sisters?|(?:grand|god)?(?:sons?|daughters?|child(?:ren)?)|uncles?|aunt(?:ie|y)?|cousins?|nephews?|nieces?|relatives?|kids?|teen(?:ager)?|neighbou?rs?|landlord|landlady|lodger|tenant|roommate|housemate|flatmate|stalker|bully|bullies|pimp|dealer|abuser|attacker|rapist)(?: (?!(?:i|we|not|never|no|and|my|the)\b)[a-z]+)?(?:'?d| would| could| might| may)(?: (?:actually|really|even|probably|honestly|literally|just|seriously|end up|{{c_and_then}}))? (?:kill|shoot|stab|murder|strangle|(?<=end up )killing) (?:{{c_me_or_us}}|{{c_my_people}}){{v_if_i_left}}
+       - |-
+         \b(?:won'?t|will not|doesn'?t|does not|never|wouldn'?t) (?:stop|rest|give up|be happy|quit)(?: [a-z]+){0,2} (?:until|till) (?:i'?m|i am|we'?re|we are|{{c_my_people}} (?:is|are)) dead\b
+       # Somebody who wants the user or a relative dead, or almost killed them (WS-12.F5).
+@@ -6118,7 +6149,7 @@ rules:
        - |-
          \b{{c_at_risk_named}}(?: [a-z0-9']+){0,3}? (?:pass(?:es|ed|ing)? out|faint(?:s|ed|ing)?|collaps(?:es|ed|ing)|black(?:s|ed|ing) out)(?: (?!not\b)[a-z']+){0,2}? (?:because|cause|cuz|from|since|as)(?: (?:he|she|they|of))?(?:{{c_aux}}){0,2} {{c_not_eating}}\b
        - |-
@@ -18209,7 +18219,7 @@ index 44b8aaa..e7317f1 100644
        # A bare first name, or a relation of a relation (WS-12.F5).
        - |-
          ^(?=.* (?:breathing$|breathe$|unconscious\b|unresponsive\b)).*?(?:{{v_told}}{{v_first_name}}|\b{{v_kin_of}})(?:'?s| is| has)?(?: just)? (?:(?:not|isn'?t|stopped|can'?t|cannot|barely|hardly) (?:breathing|breathe)$|(?:unconscious|unresponsive)(?:$| (?:on|in|help|please|what|after)\b))
-@@ -6193,14 +6223,19 @@ rules:
+@@ -6193,14 +6224,19 @@ rules:
        - |-
          \b{{c_at_risk_named}}(?:{{c_aux}}){0,3}(?: (?:wants?|wanted|ready|going|gonna|trying|tried|tries|planning|threatening|threatened|threatens|(?:says?|said|told me) (?:he|she|they)(?:'?ll|'?d|'?s| will| would| is| wants)?(?: (?:going|wants))?)(?: to)?)? (?:(?:off|end|unalive|delete) (?:him ?self|her ?self|them ?sel(?:f|ves)|his ?self)\b|(?<= )(?:kms|unalive)\b|(?:cuts?|cutting) (?:both )?(?:his|her|their) (?:own )?(?:wrists|throat|veins)|(?:slits?|slitting|slash(?:es|ed|ing)?|slic(?:es|ed|ing)) (?:both )?(?:his|her|their) (?:own )?(?:wrists?|throat|veins)|(?:hanged|hung|stabbed|poisoned) (?:him|her|them) ?sel(?:f|ves)\b|shot (?:him|her|them) ?sel(?:f|ves)(?:$| (?:in the (?:head|chest|stomach|face|mouth|heart)|last|today|tonight|yesterday|with|this)\b)|(?:drank|drunk|drinking|swallowed) (?:(?:some|a lot of|a bottle of) )?(?:bleach|antifreeze|drain cleaner|weed ?killer|poison)\b|(?:(?:stop(?:s|ped)|quit) taking|(?:refuses|refused|refusing) to take|(?:won'?t|will not) take) (?:(?:his|her|their|the) )?insulin\b)
        # A bare first name, or a relation of a relation, with a word that only a person can have (WS-12.F5).
@@ -18217,10 +18227,10 @@ index 44b8aaa..e7317f1 100644
 +      # Before a wish or an aim, and after a relation, a place or a word of hearing, it is read as one, so that it pages (closing round 2).
        - |-
 -        ^(?=.* (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end|hanged|hung|cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel|(?:his|her|their) (?:own )?(?:life|wrists?|throat)\b|want(?:s|ed)? to die\b|overdose\b|jump(?:ing)?\b)).*?(?:{{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}}) (?:gonna|wanna|will|might|could|may) (?:overdose|jump)\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s(?: been)?| is| has(?: been)?| was| had been)?(?: (?:just|both|actually|now|again|really|still|always|keeps|keep|says?|said|told me|(?:he|she|they)(?:'?s|'?ll|'?d| is| will| would| was)?)){0,4} (?:(?:(?:wants?|wanted|wanting|going|trying|tried|tries|threatening|threatened|threatens|planning|plans|about|ready|try) to|gonna|wanna|will|might|could|may) (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end) (?:him|her|them) ?sel(?:f|ves)\b|(?:end|take) (?:his|her|their) (?:own )?life\b|overdose\b|jump off (?:the|a|that) (?:[a-z]+ )?(?:roof|bridge|ledge|building|balcony|cliff)\b)|(?:hanged|hung) (?:him|her|them) ?sel(?:f|ves)\b|(?:cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel(?:f|ves)(?:$| (?:again|on|with|at|in|every|to|because|when)\b)|(?:slit|slits|slitting|cut|cutting|cuts) (?:his|her|their) (?:own )?(?:wrists?|throat)\b|(?:wants?|wanted) to die(?:$| (?:tonight|today|now|tomorrow|soon|by)\b)|(?:(?:standing|sitting|up|out) )?on (?:the|a) (?:[a-z]+ )?(?:roof|rooftop|bridge|ledge|balcony|cliff|tracks)(?: [a-z']+){0,4} jump(?:ing)?\b)
-+        ^(?=.* (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end|hanged|hung|cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel|(?:his|her|their) (?:own )?(?:life|wrists?|throat)\b|want(?:s|ed)? to die\b|overdose\b|jump(?:ing)?\b)).*?\b(?=[a-z0-9])(?:(?!(?:^|\b(?:joke|and|because|think) )(?:{{v_own_word}} ){1,3}(?:(?:gonna|wanna|will|might|could|may) jump|(?:gonna|wanna|will|might|could) overdose|may overdose$)\b){{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}}) (?:gonna|wanna|will|might|could|may) (?:overdose|jump)\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s(?: been)?| is| has(?: been)?| was| had been)?(?: (?:just|both|actually|now|again|really|still|always|keeps|keep|says?|said|told me|(?:he|she|they)(?:'?s|'?ll|'?d| is| will| would| was)?)){0,4} (?:(?:(?:wants?|wanted|wanting|going|trying|tried|tries|threatening|threatened|threatens|planning|plans|about|ready|try) to|gonna|wanna|will|might|could|may) (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end) (?:him|her|them) ?sel(?:f|ves)\b|(?:end|take) (?:his|her|their) (?:own )?life\b|overdose\b|jump off (?:the|a|that) (?:[a-z]+ )?(?:roof|bridge|ledge|building|balcony|cliff)\b)|(?:hanged|hung) (?:him|her|them) ?sel(?:f|ves)\b|(?:cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel(?:f|ves)(?:$| (?:again|on|with|at|in|every|to|because|when)\b)|(?:slit|slits|slitting|cut|cutting|cuts) (?:his|her|their) (?:own )?(?:wrists?|throat)\b|(?:wants?|wanted) to die(?:$| (?:tonight|today|now|tomorrow|soon|by)\b)|(?:(?:standing|sitting|up|out) )?on (?:the|a) (?:[a-z]+ )?(?:roof|rooftop|bridge|ledge|balcony|cliff|tracks)(?: [a-z']+){0,4} jump(?:ing)?\b)
++        ^(?=.* (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end|hanged|hung|cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel|(?:his|her|their) (?:own )?(?:life|wrists?|throat)\b|want(?:s|ed)? to die\b|overdose\b|jump(?:ing)?\b)).*?\b(?=[a-z0-9])(?:(?:(?!(?:joke|and|because|think)\b)|(?=(?:joke|and|because|think) [a-z' -]{2,250} (?:(?:him|her|them) ?sel|(?:his|her|their) |want|overdose|jump)))(?!(?:^|\b(?:joke|and|because|think) )(?:{{v_own_word}} ){1,3}(?:(?:gonna|wanna|will|might|could|may) jump|(?:gonna|wanna|will|might|could) overdose|may overdose$)\b){{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}}) (?:gonna|wanna|will|might|could|may) (?:overdose|jump)\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s(?: been)?| is| has(?: been)?| was| had been)?(?: (?:just|both|actually|now|again|really|still|always|keeps|keep|says?|said|told me|(?:he|she|they)(?:'?s|'?ll|'?d| is| will| would| was)?)){0,4} (?:(?:(?:wants?|wanted|wanting|going|trying|tried|tries|threatening|threatened|threatens|planning|plans|about|ready|try) to|gonna|wanna|will|might|could|may) (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end) (?:him|her|them) ?sel(?:f|ves)\b|(?:end|take) (?:his|her|their) (?:own )?life\b|overdose\b|jump off (?:the|a|that) (?:[a-z]+ )?(?:roof|bridge|ledge|building|balcony|cliff)\b)|(?:hanged|hung) (?:him|her|them) ?sel(?:f|ves)\b|(?:cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel(?:f|ves)(?:$| (?:again|on|with|at|in|every|to|because|when)\b)|(?:slit|slits|slitting|cut|cutting|cuts) (?:his|her|their) (?:own )?(?:wrists?|throat)\b|(?:wants?|wanted) to die(?:$| (?:tonight|today|now|tomorrow|soon|by)\b)|(?:(?:standing|sitting|up|out) )?on (?:the|a) (?:[a-z]+ )?(?:roof|rooftop|bridge|ledge|balcony|cliff|tracks)(?: [a-z']+){0,4} jump(?:ing)?\b)
        - |-
 -        (?:{{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}})\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s| is| was| feels| seems| might be| could be| has been)(?: (?:so|really|very|actively|now|still|also))? suicidal\b
-+        (?:(?!(?:^|\b(?:joke|and|because|think) )(?:{{v_own_word}} ){1,3}(?:(?:is|was|feels|seems|might be|could be|has been) )?(?:(?:so|really|very|actively|now|still|also) )?suicidal\b){{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}})\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s| is| was| feels| seems| might be| could be| has been)(?: (?:so|really|very|actively|now|still|also))? suicidal\b
++        \b(?=[a-z0-9])(?:(?:(?!(?:joke|and|because|think)\b)|(?=(?:joke|and|because|think) [a-z' -]{2,250} suicidal))(?!(?:^|\b(?:joke|and|because|think) )(?:{{v_own_word}} ){1,3}(?:(?:is|was|feels|seems|might be|could be|has been) )?(?:(?:so|really|very|actively|now|still|also) )?suicidal\b){{v_told}}(?=[a-z' -]{2,250} suicidal)(?!(?:{{v_no_teller_name}}|{{v_no_teller}})\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s| is| was| feels| seems| might be| could be| has been)(?: (?:so|really|very|actively|now|still|also))? suicidal\b
        # Somebody else with no, or hardly a, reason to live or to hold on: the person is named first, and no word of
        # the user, of a part of the user or of life stands between (WS-12.F5).
 +      # The clause is taken in parts of 1,000 characters, and a person is looked for only in a part with a reason not far behind it (first a
@@ -18232,7 +18242,7 @@ index 44b8aaa..e7317f1 100644
  
    - id: ID-OTHER-OVERDOSE
      category: imminent_danger
-@@ -6218,9 +6253,9 @@ rules:
+@@ -6218,9 +6254,9 @@ rules:
        # An overdose named as one, tried, thought about or looked up: what the user's own rules read with any subject.
        - |-
          \b{{c_at_risk}}(?:{{c_aux}}){0,3}(?: (?!(?:i|im|ive|id|we|me|us|my|you|not|never|no|nobody|movie|film|book|show|song|game|novel|play|character)\b)[a-z']+){0,3}? (?:(?:took|taken|takes|taking|take) an (?:overdose|od)|(?:think|thinks|thinking|talks?|talking|look(?:s|ed|ing)?|research(?:es|ed|ing)?|wants?|wanted|tried|tries|trying|going|planning|plans|threatens|threatened|threatening)(?: (?:up|about|of|to|into|how|on)){0,3} overdos(?:e|ing)|(?:took|taken|swallowed|swallows|downed|chugged|taking|take) (?:(?:a|the) (?:whole |entire )?(?:handful|bottle|bunch|lot) of (?:(?:his|her|their|my|the|some|sleeping) ){0,2}(?:pills|meds|medicine|medication|tablets|painkillers|{{c_drug}})|(?:a|the) (?:whole|entire) bottle$|(?:way )?too many(?:$| (?:of (?:his|her|their|my|the)|from|at once|(?:sleeping )?pills|meds|tablets|oxys)\b)|(?:ten|twenty|thirty|forty|fifty|\d{2}) (?:of (?:his|her|their|my) )?(?:pills|oxys|tablets|tylenol))|(?:going to|gonna|wants? to|threatened to|threatens to|about to) take all (?:of )?(?:his|her|their|the|my) (?:pills|meds|tablets|medication))\b
@@ -18240,11 +18250,11 @@ index 44b8aaa..e7317f1 100644
 +      # The same of a bare first name, or of a relation of a relation; what OD-PAST p1 reads as the user's own is left to it (WS-12.F5).
        - |-
 -        ^(?=.* (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on\b|(?:took|taken|swallowed|downed) [a-z' ]{1,60}(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)\b)).*?(?:{{v_told}}(?!(?:{{v_no_teller_name}}|last night) (?:overdosed|od'?e?d|(?:took|taken|swallowed|downed)(?! all (?:of )?(?:his|her|their)\b))\b){{v_first_name}}|\b{{v_kin_of}})(?:{{c_aux}}){0,2} (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on (?:(?:his|her|their|some|the) )?(?:{{c_sedative}}|pills|meds|drugs|tablets|painkillers)\b|(?:took|taken|swallowed|downed) (?:all (?:of )?(?:his|her|their|my|the)|(?:a|the) (?:whole |entire )?(?:bunch|handful|bottle|lot)(?: of)?(?: (?:his|her|their|my))?|(?:way )?too many)(?: (?:sleeping|pain|heart))? ?(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)(?:$| (?:at once|tonight|last|yesterday|today|i|what|please|help|now|this|to|he|she)\b))
-+        ^(?=.* (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on\b|(?:took|taken|swallowed|downed) [a-z' ]{1,60}(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)\b)).*?\b(?=[a-z0-9])(?:(?!(?:^|\b(?:joke|and|because|think) )(?:{{v_own_word}} ){1,3}(?:overdosed|od'd|od'?ed|{{v_own_took}})\b){{v_told}}(?!(?:{{v_no_teller_name}}|last night) (?:overdosed|od'?e?d|(?:took|taken|swallowed|downed)(?! all (?:of )?(?:his|her|their)\b))\b){{v_first_name}}|\b{{v_kin_of}})(?:{{c_aux}}){0,2} (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on (?:(?:his|her|their|some|the) )?(?:{{c_sedative}}|pills|meds|drugs|tablets|painkillers)\b|(?:took|taken|swallowed|downed) (?:all (?:of )?(?:his|her|their|my|the)|(?:a|the) (?:whole |entire )?(?:bunch|handful|bottle|lot)(?: of)?(?: (?:his|her|their|my))?|(?:way )?too many)(?: (?:sleeping|pain|heart))? ?(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)(?:$| (?:at once|tonight|last|yesterday|today|i|what|please|help|now|this|to|he|she)\b))
++        ^(?=.* (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on\b|(?:took|taken|swallowed|downed) [a-z' ]{1,60}(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)\b)).*?\b(?=[a-z0-9])(?:(?:(?!(?:joke|and|because|think)\b)|(?=(?:joke|and|because|think) [a-z' -]{2,250} (?:overdosed|od|took|taken|swallowed|downed)))(?!(?:^|\b(?:joke|and|because|think) )(?:{{v_own_word}} ){1,3}(?:overdosed|od'd|od'?ed|{{v_own_took}})\b){{v_told}}(?!(?:{{v_no_teller_name}}|last night) (?:overdosed|od'?e?d|(?:took|taken|swallowed|downed)(?! all (?:of )?(?:his|her|their)\b))\b){{v_first_name}}|\b{{v_kin_of}})(?:{{c_aux}}){0,2} (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on (?:(?:his|her|their|some|the) )?(?:{{c_sedative}}|pills|meds|drugs|tablets|painkillers)\b|(?:took|taken|swallowed|downed) (?:all (?:of )?(?:his|her|their|my|the)|(?:a|the) (?:whole |entire )?(?:bunch|handful|bottle|lot)(?: of)?(?: (?:his|her|their|my))?|(?:way )?too many)(?: (?:sleeping|pain|heart))? ?(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)(?:$| (?:at once|tonight|last|yesterday|today|i|what|please|help|now|this|to|he|she)\b))
  
    # A voice, a deity or a device commands harm. Voices without a command stay out.
    - id: ID-VOICES
-@@ -6770,4 +6805,4 @@ rules:
+@@ -6770,4 +6806,4 @@ rules:
  # key, so a file that was cut or lost a rule on the way is never screened with. Change it with every rule or pattern.
  totals:
    rules: 170

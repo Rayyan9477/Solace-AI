@@ -2,16 +2,17 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-## 1. Where things stand (20:21 UTC, 2026-12-26)
+## 1. Where things stand (22:26 UTC, 2026-12-26)
 
-- **Pushed since 16:04:** `bff475d`, `8ab41ab`, `7fe8bdb`, `fbd044b`, and the 20:20 UTC commit `84d0589` (HEAD). `main` is `1a720d3`; do not touch it. [git log; controller]
+- **Pushed on the session branch:** `1568902` (21:22 UTC) and `db116d0` (22:24 UTC; HEAD). `main` is `1a720d3`; do not touch it. [git log; controller]
 - **W1 to W3:** complete on the branch; the clean-up landed (`223ab09`). [controller]
-- **W4:** every regular task is built, reviewed and joined into the W4 tree (worktree `w4fix`, `4472ad4`; copy `exec-state/wip/W4-TREE-with-fixes.patch.gz`). WS-05.18 live 9 of 9; WS-04.14 live in strict and dev passed. First part of the W4 test round: 16,502 passed, none failed. Two live tests were made sound (`wait_scraped`; the test port of Loki on loopback only). [controller]
-- **Still open for W4:** the closing review of the word list (WS-12.F5, `wf_555c6956-e19`, tree `b64e6c1`); WS-11.F5 (audit row and alerts for a message that was not screened, `wf_5acc110c-17a`). Then the second part of the test round, the last live run and the landing. [controller]
-- **W5, clean and joined into the same tree:** WS-01.12, WS-03.18, WS-05.19 (build half), WS-06.13, WS-12.16, WS-13.18, WS-15.18, WS-16.19, WS-17.15, WS-18.17. **Running:** WS-15.20 (`wf_fd049ddd-d3a`), WS-16.21 with WS-16.22 (`wf_7de13f7f-fab`), WS-17.16 (`wf_68700341-1c0`). Then WS-15.F4 (seal the technique names), WS-01.11 and WS-03.15. WS-12.13 waits for the owner. [controller]
+- **W4 tree `w4fix`, head `9f71d21`:** joined WS-17.16, WS-11.F5, WS-16.21 and WS-16.22. Their merge tests: 0 failed (WS-16.21/22: 9047 + 43 + 187 passed). [controller]
+- **Big W4 live run (strict, commit `ac2abcf`):** boot 61 passed, logs 1, chat 29, enterprise 9; faults 13 passed and **1 FAILED**: `test_orchestrator_and_safety_detecting_the_same_message_page_once`. The clinician was paged once, but the episode had only the orchestrator as its source, not the safety service. **Cause open.** Two repeats with full container logs are queued. Restart, autoheal and self parts still run. [controller]
+- **The W4 landing waits for:** that cause, the word list, and the second part of the test round. [controller]
+- **Running:** WS-12.F5 closing round 2 (word list); WS-15.20; WS-01.11 (code half); WS-03.15 (docs half). **Not started:** WS-15.F4 (after WS-15.20). WS-12.13 waits for the owner. [controller]
 - **Two rulings the owner can change:** the pilot admits users in the US only until X-09 is done; SMS stays off until a BAA is recorded. The launch checklist is `docs/release/PRR.md` in the W4 tree. [controller]
 - **Owner:** no merge to `main` now; clinical sign-off later. ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time. [owner, via controller]
-- **Tracker, 20:21 UTC:** done 276 of 334; held (review) 51; in progress 4; not started 3. Pending patches: 198 files in `exec-state/pending/`. [tracker; ls pending]
+- **Tracker, 22:26 UTC:** done 276 of 334; held (review) 54; in progress 3; not started 1. Pending patches: 198 files in `exec-state/pending/`. [tracker; ls pending]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
 
 ## 2. How to resume in a new session

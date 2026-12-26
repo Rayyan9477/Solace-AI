@@ -135,7 +135,7 @@ index 0000000..60e7948
 +    schedule:
 +      interval: weekly
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index a51df6f..c925194 100644
+index a51df6f..3c31ee6 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
 @@ -81,6 +81,54 @@ jobs:
@@ -193,14 +193,16 @@ index a51df6f..c925194 100644
    unit:
      name: Unit (${{ matrix.suite }})
      runs-on: ubuntu-latest
-@@ -117,6 +165,51 @@ jobs:
+@@ -117,6 +165,53 @@ jobs:
        - name: Run suite
          run: python scripts/ci/run_suites.py --tier unit --suite "${{ matrix.suite }}"
  
 +  # MVP-243: the unit suites in one job, measured over src/ and services/, held to the thresholds in pyproject.toml.
++  # The slowest tests under tracing are left to the unit job (UNTRACED in run_suites.py).
 +  coverage:
 +    name: Coverage
 +    runs-on: ubuntu-latest
++    timeout-minutes: 300
 +    steps:
 +      - uses: actions/checkout@v4
 +
@@ -245,7 +247,7 @@ index a51df6f..c925194 100644
    realinfra:
      name: Real infrastructure
      runs-on: ubuntu-latest
-@@ -181,6 +274,56 @@ jobs:
+@@ -181,6 +276,56 @@ jobs:
        - name: Build from the repo root and probe
          run: python scripts/ci/build_images.py --image "${{ matrix.image }}" --tag ci --probe
  
@@ -15652,10 +15654,32 @@ index 0000000..10682ee
 +if __name__ == "__main__":
 +    sys.exit(main())
 diff --git a/scripts/ci/run_suites.py b/scripts/ci/run_suites.py
-index 456234a..79e9c33 100644
+index 456234a..94f83a3 100644
 --- a/scripts/ci/run_suites.py
 +++ b/scripts/ci/run_suites.py
-@@ -22,6 +22,38 @@ TIERS = ("unit", "realinfra", "e2e", "clinical", "contract")
+@@ -18,10 +18,61 @@ from scripts.ci.suites import REALINFRA_PATHS, SUITES  # noqa: E402
+ #: The file is used only for exactly this YAML, code and Python, so an old one costs time and changes no result.
+ _COMPILE_LEXICON = ("from solace_clinical import lexicon as x; "
+                     "x.compiled_lexicon_is_current() or x.write_compiled_lexicon()")
++#: MVP-243 Ruling: a --coverage run leaves these out; the unit tier itself runs them (CI's unit job, ci_local's unit
++#: stage). Each does a full load or lint of the shipped lexicon, or screens a very large product of texts, and tracing
++#: makes that over 200 s a test (the first file: more than an hour even without tracing). What they reach in
++#: src/solace_clinical is measured by the rest of tests/clinical, over 90 % of it. Cost if wrong: the total and the
++#: floor read a little too low, never too high. A file, or one test as file::name.
++UNTRACED = (
++    "tests/clinical/test_screen_text_properties.py",
++    "tests/clinical/test_lexicon_closing_rule.py::test_the_statement_ends_after_every_exclusion_of_a_rule_that_pages",
++    "tests/clinical/test_lexicon_closing_rule.py::test_any_word_but_a_listed_one_fills_no_object_of_an_act",
++    "tests/clinical/test_lexicon_closing_rule.py::test_every_exclusion_before_an_act_is_listed",
++    "tests/clinical/test_lexicon_compiled_file.py::test_every_shipped_pattern_is_the_one_of_a_fresh_compile",
++    "tests/clinical/test_lexicon_compiled_file.py::test_the_whole_phrase_set_and_every_witness_screen_the_same",
++    "tests/clinical/test_lexicon_compiled_file.py::test_no_phrase_makes_a_process_compile_a_pattern",
++    "tests/clinical/test_lexicon_compiled_file.py::"
++    "test_a_start_with_the_file_costs_a_few_seconds_of_processor_time_at_most",
++    "tests/clinical/test_lexicon_lint_digest.py::test_the_shipped_lexicon_passes_the_whole_lint_whatever_the_digest_says",
++    "tests/clinical/test_recall_suicide.py::test_an_exclusion_of_a_new_rule_never_holds_after_a_joiner",
++)
+ TIERS = ("unit", "realinfra", "e2e", "clinical", "contract")
  _BASE = ["-o", "addopts=", "-p", "no:logging", "-q"]
  
  
@@ -15666,9 +15690,10 @@ index 456234a..79e9c33 100644
 +    working directory, such as the copy of src/ that a test made and pytest deletes before the report is written.
 +    pytest-cov takes fail_under from pyproject.toml; it is for the combined report, so no single suite is held to it.
 +    """
-+    untraced = [f"--ignore={ROOT / path}" for path in UNTRACED if path.startswith(suite.rstrip("/") + "/")]
-+    return [*untraced, f"--cov={ROOT / 'src'}", f"--cov={ROOT / 'services'}", f"--cov-config={ROOT / 'pyproject.toml'}", "--cov-branch", "--cov-report=",
-+            "--cov-fail-under=0"]
++    untraced = [f"--deselect={one}" if "::" in one else f"--ignore={ROOT / one}"
++                for one in UNTRACED if one.startswith(suite.rstrip("/") + "/")]
++    return [*untraced, f"--cov={ROOT / 'src'}", f"--cov={ROOT / 'services'}",
++            f"--cov-config={ROOT / 'pyproject.toml'}", "--cov-branch", "--cov-report=", "--cov-fail-under=0"]
 +
 +
 +def combine_coverage(data_files: list[Path], outdir: Path, env: dict[str, str]) -> bool:
@@ -15694,7 +15719,7 @@ index 456234a..79e9c33 100644
  def build_command(path: str, tier: str) -> list[str]:
      cmd = [sys.executable, "-m", "pytest", path, *_BASE]
      if tier == "unit":
-@@ -71,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
+@@ -71,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
      ap.add_argument("--require-realinfra", action="store_true")
      ap.add_argument("--strict-paths", action="store_true")
      ap.add_argument("--cwd", default=None)
@@ -15702,13 +15727,13 @@ index 456234a..79e9c33 100644
      ap.add_argument("--list-json", action="store_true")
      ap.add_argument("--dry-run", action="store_true")
      args = ap.parse_args(argv)
-@@ -87,9 +120,15 @@ def main(argv: list[str] | None = None) -> int:
+@@ -87,9 +139,15 @@ def main(argv: list[str] | None = None) -> int:
  
      env = child_env(args.tier, profile=args.profile, require_realinfra=args.require_realinfra)
      cwd = str(Path(args.cwd).resolve()) if args.cwd else str(ROOT)
 -    if args.tier == "unit" and not (args.suite or args.path or args.dry_run):  # the whole tier
 +    if args.tier == "unit" and not args.dry_run and (args.coverage or not (args.suite or args.path)):
-+        # the whole tier, or any --coverage run: a full load takes about 7 minutes under tracing
++        # the whole tier, or any --coverage run: a full load of the lexicon takes minutes under tracing
          # a broken lexicon is for the tests to report, so the answer is not looked at
          subprocess.run([sys.executable, "-c", _COMPILE_LEXICON], env=env, cwd=str(ROOT))
 +    outdir = Path(args.coverage).resolve() if args.coverage and not args.dry_run else None
@@ -15719,7 +15744,7 @@ index 456234a..79e9c33 100644
      results: list[tuple[str, str]] = []
      for p in paths:
          target = Path(p) if Path(p).is_absolute() else ROOT / p
-@@ -105,15 +144,31 @@ def main(argv: list[str] | None = None) -> int:
+@@ -105,15 +163,30 @@ def main(argv: list[str] | None = None) -> int:
              print(" ".join(cmd))
              results.append(("DRY", p))
              continue
@@ -15727,8 +15752,7 @@ index 456234a..79e9c33 100644
 +        suite_env = env
 +        if outdir:
 +            data_file = outdir / f".coverage.{len(data_files)}"
-+            for old in (data_file, *outdir.glob(f"{data_file.name}.*")):  # pytest-cov would take in an earlier run's
-+                old.unlink(missing_ok=True)
++            data_file.unlink(missing_ok=True)
 +            data_files.append(data_file)
 +            cmd += coverage_args(p)
 +            suite_env = {**env, "COVERAGE_FILE": str(data_file)}
@@ -15744,8 +15768,8 @@ index 456234a..79e9c33 100644
      missing = any(s == "MISSING" for s, _ in results)
 -    return 1 if failed or (missing and args.strict_paths) else 0
 +    if outdir:
-+        for path in UNTRACED:
-+            print(f"NOT TRACED {path}: run_suites.py without --coverage runs it")
++        for one in UNTRACED:
++            print(f"NOT TRACED {one}")
 +    if not combined:
 +        print("FAIL coverage report")
 +    # a suite that is not there is missing from the report too, so a --coverage run cannot pass without it
@@ -52326,10 +52350,10 @@ index 0000000..657eb23
 +        assert pin and Version(pin[1]) >= Version("50.0.0"), name
 diff --git a/tests/build/test_mvp_243_coverage_gate.py b/tests/build/test_mvp_243_coverage_gate.py
 new file mode 100644
-index 0000000..3859059
+index 0000000..b885792
 --- /dev/null
 +++ b/tests/build/test_mvp_243_coverage_gate.py
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,328 @@
 +"""MVP-243: services/ is measured and a threshold gates CI, with a floor for safety-critical code."""
 +from __future__ import annotations
 +
@@ -52523,18 +52547,6 @@ index 0000000..3859059
 +    return path
 +
 +
-+def test_mvp_243_data_that_an_interrupted_run_left_is_not_counted(tmp_path: Path) -> None:
-+    out = tmp_path / "out"
-+    out.mkdir()
-+    _data(out / ".coverage.0.host.4711.abc", "src/solace_common/exceptions.py")
-+    suite = _suite(tmp_path, "e", "def test_e():\n    import solace_common.enums\n")
-+    r = _run("--tier", "unit", "--path", str(suite), "--coverage", str(out))
-+    assert r.returncode == 0, r.stdout + r.stderr
-+    files = _files(out)
-+    assert files["src/solace_common/enums.py"]["covered_lines"] > 0
-+    assert files["src/solace_common/exceptions.py"]["covered_lines"] == 0
-+
-+
 +def test_mvp_243_a_suite_that_is_not_there_fails_the_coverage_run(tmp_path: Path) -> None:
 +    suite = _suite(tmp_path, "f", "def test_f():\n    import solace_common.enums\n")
 +    paths = ("--tier", "unit", "--path", str(suite), "--path", str(tmp_path / "renamed"))
@@ -52576,7 +52588,7 @@ index 0000000..3859059
 +    assert run_suites.combine_coverage(files, tmp_path, {}) is expected
 +
 +
-+def test_mvp_243_the_long_property_files_run_in_the_unit_tier_but_not_under_tracing(
++def test_mvp_243_the_slowest_tests_run_in_the_unit_tier_but_not_under_tracing(
 +        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
 +    from scripts.ci import run_suites
 +
@@ -52588,18 +52600,35 @@ index 0000000..3859059
 +
 +    monkeypatch.setattr(run_suites.subprocess, "run", run)
 +    assert run_suites.UNTRACED
-+    for path in run_suites.UNTRACED:
-+        assert (ROOT / path).is_file(), path  # a renamed file would come back into the traced run unseen
++    for one in run_suites.UNTRACED:
++        path, _, test = one.partition("::")
++        # a renamed one would come back into the traced run unseen
++        assert (ROOT / path).is_file() and f"def {test}" in (ROOT / path).read_text(encoding="utf-8"), one
 +        suites = [p for p in run_suites.tier_paths("unit") if path.startswith(p + "/")]
-+        assert len(suites) == 1, path
-+        ignored = f"--ignore={ROOT / path}"
++        assert len(suites) == 1, one
++        left_out = f"--deselect={one}" if test else f"--ignore={ROOT / path}"
 +        for args, expected in (([], False), (["--coverage", str(tmp_path / "out")], True)):
 +            calls.clear()
 +            run_suites.main(["--suite", suites[0], "--suite", "tests/scripts", *args])
-+            clinical, other = (cmd for cmd in calls if "pytest" in cmd)
-+            assert (ignored in clinical) is expected
-+            assert ignored not in other
-+            assert (f"NOT TRACED {path}" in capsys.readouterr().out) is expected
++            own, other = (cmd for cmd in calls if "pytest" in cmd)
++            assert (left_out in own) is expected
++            assert left_out not in other
++            assert (f"NOT TRACED {one}\n" in capsys.readouterr().out) is expected
++
++
++def test_mvp_243_a_test_that_is_left_out_of_the_tracing_is_not_collected() -> None:
++    """The flags of the runner, in a real pytest process: a wrong path or id would only be ignored by pytest."""
++    from scripts.ci import run_suites
++
++    flags = [a for a in run_suites.coverage_args("tests/clinical") if not a.startswith("--cov")]
++    r = subprocess.run([*run_suites.build_command("tests/clinical", "unit"), *flags, "--collect-only"],
++                       capture_output=True, text=True, timeout=300, cwd=str(ROOT),
++                       env=run_suites.child_env("unit", profile=None, require_realinfra=False))
++    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
++    ids = {line.split("[")[0] for line in r.stdout.splitlines() if "::" in line}
++    assert not [i for i in ids if i.startswith(run_suites.UNTRACED)]
++    # the other tests of a file that loses one stay in the traced run
++    assert {one.split("::")[0] for one in run_suites.UNTRACED if "::" in one} <= {i.split("::")[0] for i in ids}
 +
 +
 +def test_mvp_243_the_lexicon_is_compiled_before_any_traced_suite(
