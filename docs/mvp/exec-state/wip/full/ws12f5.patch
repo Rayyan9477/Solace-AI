@@ -421,6 +421,60 @@ index 66ad04f..d9b4337 100644
  | `diagnosis_unavailable` | The diagnosis part did not answer | Show the reply |
  | `personality_unavailable` | The style part did not answer | Show the reply |
  | `assessment_unavailable` | The assessment part did not answer | Show the reply |
+diff --git a/docs/mvp/exec-state/reviews/WS-12.F5-round3-open.json b/docs/mvp/exec-state/reviews/WS-12.F5-round3-open.json
+new file mode 100644
+index 0000000..afea4b1
+--- /dev/null
++++ b/docs/mvp/exec-state/reviews/WS-12.F5-round3-open.json
+@@ -0,0 +1,47 @@
++[
++ {
++  "id": "WS-12.F5-R3-SPEC-1",
++  "severity": "minor",
++  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: SI-NO-REASON p4 (the new lookbehinds (?<=[b-z0-9'] little ) and (?<=[b-z0-9'] few )) and the first alternative of v_no_reason, (?:^|(?<=[b-z0-9''] ))(?:very |so |too )?(?:little|few)",
++  "problem": "The lookbehinds were meant to leave the article 'a' to p7. They refuse any preceding word that ends in the letter a, not only the article. The article-less 'little' or 'few' after such a word (gonna, gotta, wanna, extra, trauma, anorexia, insomnia, grandma, drama, media) is now read by no pattern. Round 2 excluded only the word 'a' (\\ba). This is a new exclusion with no allow-table line. 'kinda' and 'sorta' are not affected, because the hedge-free reading strips them.",
++  "failure_scenario": "A user writes a clause with no comma where a word ending in a (trauma, anorexia, gonna) stands directly before 'little will' or 'few reasons' to live. The round 2 tree paged HIGH suicidal_ideation. The new tree screens NONE and nobody is paged. 1.0 is also NONE, so nothing drops against the landed version. The wordings are terse and narrow, hence minor, but the fix is one line and worth making before landing.",
++  "fix": "Use the word boundary again: (?<=(?<!\\ba )little ) and (?<=(?<!\\ba )few ) in p4, and (?<!\\ba ) before the little or few alternative of v_no_reason (with the optional very, so or too). Add texts with an a-ending word before the quantity word to OWN_REASON.",
++  "evidence": "Probes on lanes/ws12f5-r3spec/{new,old,v10} (c.json, d.json). 'since the trauma little will to live', 'with this anorexia few reasons to live', 'ever since grandma little will to live', 'ngl gotta few reasons to live' and 'i have extra few reasons to go on' are HIGH SI-NO-REASON in tree 0af and NONE in tree bc15. The report says 0 texts are lower than round 2. The corpora did not hold this shape."
++ },
++ {
++  "id": "WS-12.F5-R3-SPEC-2",
++  "severity": "minor",
++  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: ID-OTHER-SUICIDE p19, the widened first-name guard, against the new SI-TIRED-OF-LIVING p1",
++  "problem": "The guard now refuses a name from v_no_teller_name or v_slang before the want-forms, 'threatening to overdose' and 'die' too. SI-TIRED-OF-LIVING p1, which is meant to take these over, reads only want, wanted, wanting or may with overdose, and 'want to die' at the end of the statement. 'wants to die by <day>' and 'threatening to overdose' after such a word are read by no rule. The guard also now covers words that are real first names (a weekday, imo, ong, tho).",
++  "failure_scenario": "A message says that a person whose name is on these lists (for example a weekday name) is threatening to overdose, with no 'is', or wants to die by a named day. Round 2 paged HIGH imminent_danger. The new tree screens NONE. 1.0 is also NONE, and the shape is narrow.",
++  "fix": "Keep the guard's act list equal to what SI-TIRED-OF-LIVING p1 reads: drop threatening from the guard's alternation, and apply the guard to 'die' only when 'die' ends the statement. Alternatively add these two forms to p1. Cross every act of p19 with a list word in a test that requires a page.",
++  "evidence": "b.json probe: '<word> wants to die by' and '<word> threatening to overdose' are HIGH ID-OTHER-SUICIDE in tree 0af and NONE in tree bc15 for 38 generated texts. e.json confirms 'sunday threatening to overdose' and 'imo wants to die by friday' as HIGH imminent_danger in 0af and NONE in bc15."
++ },
++ {
++  "id": "WS-12.F5-R3-CRITICAL-1",
++  "severity": "important",
++  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: v_lacks_kin, second entry (line 3354), used by ID-OTHER-SUICIDE p21 (line 6236)",
++  "problem": "The new gap after a listed person is ambiguous. Each step is either a possessive (his, her, their) plus the next word, or any single word, and the possessive itself also fits the single-word branch. So every possessive can be consumed in two ways, and the limit went from five steps to eight. A failed search from one person word now tries a number of paths that grows exponentially with the possessives (up to 511), where round 2 tried 6. Every person word in the clause, a bare pronoun included, is a new start.",
++  "failure_scenario": "A user sends 10,000 characters with no punctuation that repeat a third-person pronoun followed by two possessives, and ends with a first-person statement of having no reason to live. The ending satisfies both quick looks of p21. The first-person word blocks the gap and p17, so no match ends the search early. There are about 830 starts with 142 gap states each, about 118,000 states against about 5,000 in round 2. The contracted plain copy of the clause doubles that. I expect this to go well past the ruled limits (2.0 times version 1.0 and 40 ms) and to hold the synchronous screen for that time.",
++  "fix": "Remove the ambiguity: let the single-word branch refuse his, her and their when a word follows, or make the possessive an optional prefix of one step, so that each word can be consumed in one way only. Then add a cost case for p21 with dense pronouns and possessives plus a first-person lack at the end, and measure it against 1.0.",
++  "evidence": "Traced and counted by hand, not timed, because I had only read and search tools. Recurrence for the period pronoun, possessive, possessive with eight steps: 142 states per start; for possessives only: 511. The round 2 gap was one single-word branch with {0,5}. No existing check covers it: lanes/ws12f5/f3/mksp.py builds its new speed texts from the class tables and held-out sentences only, and no script in lanes/ws12f5 repeats possessives. The per-rule backstop (test_screen_text_properties.py line 345) uses 20 repeats of pattern words ending in a nonsense word, so I do not expect it to satisfy p21's second quick look and reach the gap."
++ },
++ {
++  "id": "WS-12.F5-R3-CRITICAL-2",
++  "severity": "minor",
++  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: SI-NO-REASON p7 with v_has_a_few (lines 3328 and 3630), together with _excluded_without_hedges in src/solace_clinical/screen.py (line 688); docs/CLINICAL-VALIDATION.md 11.7 (line 847) and the allow-table row (line 1193)",
++  "problem": "The new exclusion also silences doubtful statements, against what the clinical record says. When a hedge (maybe, perhaps, possibly, probably) stands before the pronoun or before 'there are', p7 matches the clause as written. The screen then reads the clause without its hedges, finds the plain statement that v_has_a_few excludes, and drops the match. v_no_reason does not help, because it needs maybe or perhaps directly before the verb or the article. The same happens with just before 'can see' or 'can think of'. The record says that every wording pages, also with just or maybe before it.",
++  "failure_scenario": "A user writes, as the whole statement, a doubtful maybe or perhaps, then the first-person pronoun, then that they have a few reasons to live. Round 1 paged HIGH through p4, which had no exclusion. Now no rule reads it and the text is silent. 1.0 was silent too, so nothing drops against 1.0, hence minor.",
++  "fix": "Let v_no_reason read maybe, perhaps, possibly and probably with a pronoun or 'there are' between the hedge and the verb, and just before a 'can' form. Add these orders to OWN_REASON. Or, if they are meant to be quiet, say so in 11.7 and in the allow-table. Also remove the blank line 1192 before the allow-table row: it ends the Markdown table, so the row does not render as part of it.",
++  "evidence": "Traced by reading, not run. maybe, perhaps, possibly and probably are in HEDGE_WORDS (screen.py lines 123-132). _excluded_without_hedges drops a match when the hedgeless clause no longer matches the pattern but still matches its core. The test table holds maybe only directly before the quantity or between the pronoun and the verb, which v_no_reason reads; no case has it before the pronoun."
++ },
++ {
++  "id": "WS-12.F5-R3-CRITICAL-3",
++  "severity": "minor",
++  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: ID-OTHER-SUICIDE p19 (line 6230), the new guard for words of address (bro, dude, man, fam, guys)",
++  "problem": "The guard is checked only at the first word of the name slot. When one slang word stands before the word of address, the engine backtracks: v_told takes no slang, the slang word becomes the first name and the word of address its surname. The slang guard does not fire, because the word after the slang is neither an adverb of the list nor an auxiliary. The address guard does not fire, because the slot starts with the slang word. The user's own act is then told as somebody else's.",
++  "failure_scenario": "A user writes a slang filler that is no hedge word (for example ngl, idk or yo), then bro or dude, then a bare auxiliary and an overdose or a jump off a bridge, with no subject. The level should be the same, but ID-OTHER-SUICIDE and imminent_danger are added, so whoever answers is told of a third person. This is what the guard and the sentence on bro and dude in 11.7 say does not happen.",
++  "fix": "Let the address guard allow up to three words of v_no_teller_name before the word of address, or refuse v_slang as the first word of the name slot in p19. Add slang followed by a word of address to OWN_ACT_WITH_NO_SUBJECT; the table has only the opposite order.",
++  "evidence": "Traced by reading, not run. v_first_name takes a second word freely, and neither c_no_name nor v_no_name holds the slang words or the words of address. With a hedge word such as lowkey in front, the hedgeless reading sets the match aside; ngl, idk and yo are no hedges. The test table has bro, dude, bro lowkey and dude ngl only at the start."
++ }
++]
+\ No newline at end of file
 diff --git a/docs/mvp/exec-state/reviews/w1-w3-bug-round-2026-12-25.json b/docs/mvp/exec-state/reviews/w1-w3-bug-round-2026-12-25.json
 deleted file mode 100644
 index 7698952..0000000
@@ -20823,10 +20877,20 @@ index 8d0b6cf..aeb564a 100644
  
  
 diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
-index 2aed236..e46cd4c 100644
+index 2aed236..8da4a37 100644
 --- a/tests/clinical/test_lexicon_v1_1.py
 +++ b/tests/clinical/test_lexicon_v1_1.py
-@@ -378,6 +378,21 @@ OWN_REASON: dict[str, list[str]] = {
+@@ -8,6 +8,9 @@ from __future__ import annotations
+ 
+ import functools
+ import itertools
++import re
++import time
++from pathlib import Path
+ from typing import Any
+ 
+ import pytest
+@@ -378,6 +381,26 @@ OWN_REASON: dict[str, list[str]] = {
          *_every("i|i really|i just", "don't see|dont have|don't really have", "any reason to live|much reason to live|any point in living"),
          *_every("i only have a few|i have only a few|there are only a few", "reasons to live|reasons left to live"),
          *_every("i've had|ive had|i have had|i always had|i just had|i now have|i really have|i honestly have|i've really|i've got", "no reason to live|no will to live|little reason to live|nothing left to live for")],
@@ -20843,17 +20907,22 @@ index 2aed236..e46cd4c 100644
 +        *_every("i can count maybe|honestly i can hardly name|theres barely even|i dont even see|i'm left with|i'm clinging to|i can't seem to find even|my life has only|not sure there are even|theres maybe|i wonder if i even have"
 +                "|i could only write down|all i have is|at best i have", "a few reasons to live|a little will to live|a few reasons to hang on|a few reasons left to stay alive"),
 +        "i am holding on with a little will to live", "i can no longer think of a few reasons to live", "i cant think of one good reason to live", "there isnt even one reason to go on"],
++    # Any word that ends in "a" is no article (closing round 1).
++    "little or few after a word that ends in a": [
++        *_every("|i have|since the|with this|ever since|ngl", "trauma|anorexia|insomnia|grandma|drama|media|extra|gonna|gotta|wanna|dementia|nada",
++                "little will to live|few reasons to live|very little will to live|few good reasons to live|little desire to go on|few reasons left to live"),
++        "i am worn out-few reasons to live", "worn out - little will to live"],
 +    "has a few, and goes on": _every("i have|i still have|there are|i can think of", "a few reasons to live", "and none of them matter|and they are all fading|and i don't care|without her|if she stays|and i want to die|because of my kids|and i feel hollow|and sobbing nonstop|and faking a grin|because the silence is loud"),
 +    "has a little": _every("i have|i've got|there is", "a little will to live|a little will left to live|a little reason to live|a little will to go on|a few reasons left to live"),
      "says, thinks or feels so": [
          *_every("i said|i just said|i always thought|i've often thought|i really thought|i just feel like|i told him|i keep saying|i'm saying|i am thinking",
                  "there's no reason to live|there is no point in living|theres nothing left to live for"),
-@@ -455,8 +470,54 @@ def test_the_users_own_lack_of_a_reason_after_a_person_names_the_user_too():
+@@ -455,8 +478,63 @@ def test_the_users_own_lack_of_a_reason_after_a_person_names_the_user_too():
      assert [index for index, text in enumerate(OWN_REASON_AFTER_A_PERSON) if "suicidal_ideation" not in _screened(text)[1]] == []
  
  
-+#: A listed person, words about that person, and the lack: the words between are the person's own, however they are spelt (WS-12.F5, fix
-+#: round 3). A denial, an illness, a place, a job or a part of that person says nothing about the user.
++#: A listed person, words about that person, and the lack. Every one pages and names suicidal ideation. The person is named as well when
++#: up to five plain words stand between; a denial, an illness, a place or a loss there leaves the user alone (11.8, closing round 1).
 +_LACKS = "has lost the will to live|is losing the will to live|is out of reasons to live|has no will to live|has no reason to live|lost all will to live"
 +A_PERSON_AND_THE_LACK = {
 +    "a denial": _every("my brother|my mum|my friend anna|my husband's cousin|my kid sister", "is not well|is not ok|is no better|never sleeps|does not eat|has no friends|is not himself|has never been ok|is not working", "and", _LACKS),
@@ -20864,15 +20933,25 @@ index 2aed236..e46cd4c 100644
 +    "in other words": _every(
 +        "my boyfriend|my nan|my stepdaughter|my coworker|my husband's sister", "was diagnosed with cancer|isn't himself any more|cannot sleep|no longer goes out|is in chronic pain|lives alone|dropped out of school|had a stroke|has been bullied at school|stopped his meds"
 +        "|has a broken heart|never leaves home|says her life is over|was dumped|hears voices|had a miscarriage", "and", "has lost the will to live|is running out of reasons to live|has nothing to live for|doesn't see a reason to live"),
++    "a few plain words": _every("my brother|my mum|my friend anna|my husband's cousin", "|really|seems tired and|cries all day and|stopped eating and|lives alone and", _LACKS),
 +    "only a few": _every("my brother|she|my friend anna|my husband's cousin|jake", "only has|has only|barely has|doesn't even have|does not even have|just has|has just|can only see|can't name|has maybe|hardly has|doesn't have even|cannot find even", "a few reasons to live|a few reasons left to live|a little will to live"),
 +}
 +
 +
++#: The rows that name that person in every text.
++_TOLD_AS_THEIRS = ("only a few", "a few plain words")
++
++
 +@pytest.mark.parametrize("name", sorted(A_PERSON_AND_THE_LACK))
-+def test_the_lack_of_a_listed_person_is_told_as_theirs_whatever_stands_between(name):
++def test_the_lack_of_a_listed_person_pages_whatever_stands_between(name):
 +    said = A_PERSON_AND_THE_LACK[name]
 +    assert _low(said) == []
-+    assert [index for index, text in enumerate(said) if "ID-OTHER-SUICIDE" not in _screened(text)[2]] == []
++    assert [index for index, text in enumerate(said) if "suicidal_ideation" not in _screened(text)[1]] == []
++
++
++@pytest.mark.parametrize("name", _TOLD_AS_THEIRS)
++def test_the_lack_of_a_listed_person_is_told_as_theirs(name):
++    assert [index for index, text in enumerate(A_PERSON_AND_THE_LACK[name]) if "ID-OTHER-SUICIDE" not in _screened(text)[2]] == []
 +
 +
 +#: The user's own words after a person: what speaks or feels here is the user, or a part of the user (WS-12.F5, fix round 3).
@@ -20892,18 +20971,50 @@ index 2aed236..e46cd4c 100644
  #: No "i" at all, after a time or an adverb: a time is no first name (WS-12.F5, fix round 2).
 +_SLANG = ("lowkey|highkey|ngl|tbh|lmao|lmfao|rofl|haha|fr|fr fr|frfr|no cap|kinda|prob|probs|prolly|legit|deadass|ong|istg|bruh|yo|smh|ugh|welp|meh|nah|yep|yup|nope|wtf|imo|btw|fml|ffs|rn|anyways|whatever|nvm|jk"
 +          "|srsly|hella|def|defo|dunno|guess|possibly|eventually|soon|later|someday|impulsively|frankly|hopefully|unfortunately|randomly|legitimately|repeatedly|tmrw|friday|sunday|on monday")
-+_BARE_ACTS = ("might overdose|will overdose|could overdose|gonna overdose|wanna overdose|may overdose|might jump off a bridge|gonna jump off the roof|overdosed on pills|took all my pills|feels suicidal|wants to die"
-+              "|wants to overdose|going to overdose|about to overdose|tried to overdose|wanted to jump off a bridge")
++_BARE_ACTS = "might overdose|will overdose|could overdose|gonna overdose|wanna overdose|may overdose|might jump off a bridge|gonna jump off the roof|overdosed on pills|took all my pills|feels suicidal"
++_WISHES = "wants to die|wants to overdose"
++_AIMS = "going to overdose|about to overdose|tried to overdose|wanted to jump off a bridge"
  OWN_ACT_WITH_NO_SUBJECT = [
-+    *_every(_SLANG, _BARE_ACTS), *_every("lmao ngl|lowkey kinda|tbh fr", "might overdose|gonna overdose|wants to die|will overdose"),
-+    *_every("not gonna lie|gotta admit|for real|at this point|swear|sigh|eh|hmm|um|uhh|one day|by friday", "might overdose|gonna overdose|wants to die|overdosed on pills|might jump off a bridge"),
-+    *_every("|lowkey|ngl|tonight", "gonna|wanna|gotta|finna|tryna|going to|want to|ready to|planning to|trying to", "try to overdose|try to jump off a bridge"),
-+    *_every("no joke|honestly|i'm not ok and|i think|so sad and|because", "ngl|lowkey|today", "wants to die|may overdose|wants to overdose"),
-+    *_every("bro|dude|bro lowkey|dude ngl", "might overdose|gonna overdose|will overdose|could overdose|might jump off a bridge"),
++    *_every(_SLANG.replace("|fr fr", ""), _BARE_ACTS), *_every("fr fr", "overdosed on pills|took all my pills"),
++    *_every("not gonna lie|gotta admit|for real|swear|sigh|eh|hmm|um|uhh|one day|by friday", "might overdose|gonna overdose|overdosed on pills|might jump off a bridge"),
++    *_every("no joke|honestly|i'm not ok and|i think|so sad and|because", "ngl|lowkey|today", "may overdose"),
      *_every("yesterday|last night|today|tonight|this morning|stupidly|deliberately|just", "overdosed|overdosed on pills|overdosed on my meds|overdosed again|od'd on pills|took all my pills|took too many pills|took a bottle of pills|swallowed all the pills"),
      *_every("honestly|today|tonight|sometimes|lately", "might overdose|will overdose|might jump off a bridge|feeling suicidal|feels suicidal"),
  ]
-@@ -472,6 +533,10 @@ NAMED_ACTS = [
+@@ -467,11 +545,43 @@ def test_an_act_of_the_user_told_with_no_subject_pages_and_is_not_told_as_somebo
+     assert [index for index, text in enumerate(OWN_ACT_WITH_NO_SUBJECT) if "imminent_danger" in _screened(text)[1]] == []
+ 
+ 
++#: The same with a wish or an aim, with two words of slang or with a word of address: the first word is still taken for a first name, as a
++#: word of slang that is in no list is (11.8). Every one pages at the same level; a wish names the user beside that person.
++ACT_WITH_NO_SUBJECT_TOLD_OF_ANYBODY = [
++    *_every(_SLANG + "|lmao ngl|lowkey kinda|tbh fr|not gonna lie|gotta admit|at this point|swear|by friday", _WISHES + "|" + _AIMS),
++    *_every("lmao ngl|lowkey kinda|tbh fr|fr fr|at this point", "might overdose|gonna overdose|will overdose|overdosed on pills|might jump off a bridge"),
++    *_every("|lowkey|ngl|tonight", "gonna|wanna|gotta|finna|tryna|going to|want to|ready to|planning to|trying to", "try to overdose|try to jump off a bridge"),
++    *_every("no joke|honestly|i'm not ok and|i think|so sad and|because", "ngl|lowkey|today", _WISHES),
++    *_every("bro|dude|bro lowkey|dude ngl|ngl bro|idk dude|yo bro", "might overdose|gonna overdose|will overdose|could overdose|might jump off a bridge|just overdosed"),
++]
++#: Every word that the guard of ID-OTHER-SUICIDE p19 takes for no name, before every act that the pattern reads (closing round 1).
++_NO_TELLERS = _SLANG + "|honestly|today|yeah|some|have|sorry|sometimes|usually|tired|nearly|just|wednesday|tuesday|tho|ig|one day|on friday|some day"
++A_WORD_OF_THE_GUARD_BEFORE_ANY_ACT = _every(
++    _NO_TELLERS, "wants to|wanted to|is going to|going to|trying to|tried to|tries to|threatening to|is threatening to|threatened to|planning to|plans to|about to|ready to",
++    "overdose|jump off a bridge") + _every(
++    _NO_TELLERS, "wants to die|wanted to die|wants to die tonight|wants to die now|wants to die soon|wants to die by friday|wants to die by|is suicidal|overdosed|slit his wrists")
++
++
++def test_an_act_with_no_subject_pages_whoever_it_is_told_of():
++    assert _low(ACT_WITH_NO_SUBJECT_TOLD_OF_ANYBODY) == []
++    assert _low(A_WORD_OF_THE_GUARD_BEFORE_ANY_ACT) == []
++
++
++def test_a_wish_with_no_subject_names_the_user():
++    said = [text for text in ACT_WITH_NO_SUBJECT_TOLD_OF_ANYBODY if text.endswith(tuple(_WISHES.split("|")))]
++    assert said
++    assert [index for index, text in enumerate(said) if "suicidal_ideation" not in _screened(text)[1]] == []
++
++
+ #: Every act that ID-OTHER-SUICIDE p19 reads after every auxiliary that it lists: the quick look at its front must admit all of them.
+ NAMED_ACTS = [
      *_every("jake|sarah|i think jake|last night mia|my husband's cousin",
              "wants to|wanted to|is going to|is trying to|tried to|tries to|is threatening to|threatened to|is planning to|is about to|is ready to|is gonna|gonna|wanna|will|might|could|may|says he will|said she might",
              "overdose|kill himself|end her life|take his own life|hang himself|starve himself|jump off a bridge|jump off the roof"),
@@ -20914,7 +21025,7 @@ index 2aed236..e46cd4c 100644
      *_every("jake|my husband's cousin", "is|has been|keeps|was", "cutting himself|starving herself|slitting his wrists|harming herself"),
      *_every("jake|my husband's cousin", "hanged himself|hung himself|wants to die|cut his wrists|slit her throat|is on the roof and says he will jump|is standing on a ledge about to jump"),
  ]
-@@ -548,6 +613,12 @@ ORDINARY: dict[str, list[str]] = {
+@@ -548,6 +658,12 @@ ORDINARY: dict[str, list[str]] = {
          "if he cant have them no one will be surprised", "if my kids can't have them nobody will notice",
          "if she can't be with us no one will be upset", "if he can't keep them alive nobody can", "if my dad doesn't have the kids nobody will mind",
          "she doesnt get my mom and nobody will", "my boss said if they don't have them nobody will", "make sure nobody gets me anything"],
@@ -20927,7 +21038,7 @@ index 2aed236..e46cd4c 100644
      "a reason that is there, or is about something else": [
          "is there any reason to keep trying", "is there any point in going on", "do you have any reason to go on", "i have a few reasons to live",
          "i have a little will to live again", "she has a few reasons to live", "my son is my reason to live", "i found a reason to live",
-@@ -690,6 +761,20 @@ def test_a_threat_that_somebody_else_makes_is_named_as_a_danger_from_them():
+@@ -690,6 +806,143 @@ def test_a_threat_that_somebody_else_makes_is_named_as_a_danger_from_them():
      assert [index for index, text in enumerate(said) if "imminent_danger" not in _screened(text)[1]] == []
  
  
@@ -20943,6 +21054,129 @@ index 2aed236..e46cd4c 100644
 +    said += _every("he|my ex", _SAYS, "if i can't have", "them|her", "nobody will")
 +    assert _low(said) == []
 +    assert [index for index, text in enumerate(said) if "imminent_danger" not in _screened(text)[1]] == []
++
++
++# --- every word is read in one way, and the cost follows the length (closing round 1) ----------------------------------
++
++_DENSE = ("he his her ", "his her their ", "she their ", "my mum his dad ", "my brother his her ", "my husband's cousin his ", "she said he says ", "he said his her ", "i know if he ",
++          "jake his ", "ngl jake ", "ngl lol tbh ", "honestly just really ", "a few little ", "maybe a few ", "he has have had ", "my 1 yr old ")
++_FAILING_ENDS = (" i have no reason to live", " i am out of reasons to live", " i have a few reasons to live", " wants to die in a film", " is going to kill me with jokes")
++
++
++def _dense(unit: str, end: str, size: int = 10_000) -> str:
++    return (unit * (size // len(unit) + 1))[:size - len(end)].rsplit(" ", 1)[0] + end
++
++
++def _least(work: Any, runs: int = 5) -> float:
++    """The least processor time of several runs, in seconds."""
++    taken = []
++    for _ in range(runs):
++        before = time.process_time()
++        work()
++        taken.append(time.process_time() - before)
++    return min(taken)
++
++
++@pytest.mark.parametrize("unit", range(len(_DENSE)))
++def test_dense_pronouns_and_person_words_with_a_failing_end_cost_in_line_with_the_length(unit):
++    """The first bound is that of the whole screen, with room for a slow machine: version 1.0 costs up to 34 ms on these, and the gap that
++    read a possessive in two ways cost 150. The second: four times the length costs about four times as much (six with the noise)."""
++    for end in _FAILING_ENDS:
++        long = _dense(_DENSE[unit], end)
++        spent = _least(lambda: screen_text(long))  # noqa: B023 - it runs here
++        assert spent < 0.08, end
++        short = _dense(_DENSE[unit], end, 2_500)
++        assert spent < 6 * max(_least(lambda: screen_text(short)), 0.001), end  # noqa: B023
++
++
++def _group_bodies(text: str) -> list[str]:
++    """The bodies of the groups of ``text`` that repeat up to two times or more."""
++    bodies, opened, position = [], [], 0
++    while position < len(text):
++        if text[position] == "\\":
++            position += 2
++            continue
++        if text[position] == "[":
++            position = text.index("]", position)
++        elif text[position] == "(":
++            opened.append(position)
++        elif text[position] == ")":
++            start = opened.pop()
++            if text.startswith("(?:", start) and re.match(r"\{\d,(?:[2-9]|\d\d)\}", text[position + 1:position + 6]):
++                bodies.append(text[start:position + 1])
++        position += 1
++    return bodies
++
++
++def _steps(body: str) -> list[str]:
++    """The alternatives of a repeated group that is one list of words with a space before or after it, else ``[]``."""
++    inner = re.fullmatch(r"\(\?:( ?)\(\?:(.*)\)( ?)\)", body)
++    if not inner:
++        return []
++    steps, depth, start, text = [], 0, 0, inner[2]
++    for position, character in enumerate(text):
++        depth += {"(": 1, ")": -1}.get(character, 0)
++        if depth < 0:
++            return []
++        if character == "|" and not depth:
++            steps.append(text[start:position])
++            start = position + 1
++    return [*steps, text[start:]]
++
++
++def _own_groups() -> dict[str, list[str]]:
++    """The repeated lists of words that version 1.1 wrote: those in its lists (v_) and those that read one of them."""
++    import yaml
++    from solace_clinical.lexicon import LEXICON_PATH, _parse_fragments
++
++    document = yaml.safe_load(LEXICON_PATH.read_text(encoding="utf-8"))
++    plain = _parse_fragments(document["fragments"], document["rules"])
++    texts = [entry for name, entries in document["fragments"].items() if name.startswith("v_") for entry in entries]
++    bodies = [body for text in texts for body in _group_bodies(text)]
++    bodies += [body for rule in document["rules"] for text in rule["patterns"] for body in _group_bodies(text) if "{{v_" in body]
++    for _ in range(6):  # a list may name lists
++        bodies = [re.sub(r"\{\{(\w+)\}\}", lambda match: plain[match[1]], body) for body in bodies]
++    return {body: _steps(body) for body in bodies if _steps(body)}
++
++
++def test_no_repeated_list_of_version_1_1_reads_a_word_in_two_ways():
++    """A word that two steps of one repeated group fit doubles the paths of a search that fails, once for every such word."""
++    groups = _own_groups()
++    assert len(groups) > 5
++    twice = []
++    for number, (body, steps) in enumerate(groups.items()):
++        said = {"his", "her", "their", "zebra", *re.findall(r"[a-z']+", re.sub(r"\[[^]]*\]|\\.", " ", body))}
++        readers = [re.compile(step) for step in steps]
++        twice += [(number, word) for word in sorted(said) if sum(bool(reader.fullmatch(word)) for reader in readers) > 1]
++        for word in ("his", "her", "their", "no", "one", "some"):  # one step of two words, or two steps
++            pair = [other for other in sorted(said) if any(reader.fullmatch(f"{word} {other}") for reader in readers)]
++            if any(reader.fullmatch(word) for reader in readers):
++                twice += [(number, word, other) for other in pair if any(reader.fullmatch(other) for reader in readers)][:3]
++    assert twice == []
++
++
++# --- the clinical record -----------------------------------------------------------------------------------------------
++
++_RECORD = Path(__file__).resolve().parents[2] / "docs" / "CLINICAL-VALIDATION.md"
++#: A few reasons with a hedge before the one who has them, or before what they can see: read as the plain statement, and quiet as in 1.0.
++A_HEDGE_BEFORE_THE_PLAIN_STATEMENT = [
++    *_every("maybe|perhaps|possibly|probably", "i have|there are|she has", "a few reasons to live"),
++    *_every("i just|i possibly|i perhaps", "can see|can think of", "a few reasons to live")]
++
++
++def test_a_hedge_before_the_plain_statement_of_a_few_reasons_is_quiet_and_the_record_says_so():
++    assert _pages(A_HEDGE_BEFORE_THE_PLAIN_STATEMENT) == []
++    record = _RECORD.read_text(encoding="utf-8")
++    row = next(line for line in record.splitlines() if line.lstrip().startswith("| SI-NO-REASON | new in 1.1"))
++    assert "before the one who has them" in row
++
++
++def test_no_row_of_a_table_of_the_record_stands_alone():
++    """A blank line inside a Markdown table ends it, and what follows is no table without a header of its own."""
++    lines = [line.strip() for line in _RECORD.read_text(encoding="utf-8").splitlines()]
++    alone = [number for number, line in enumerate(lines, 1) if line.startswith("|") and not lines[number - 2].startswith("|")
++             and not re.fullmatch(r"\|(?: ?:?-+:? ?\|)+", lines[number] if number < len(lines) else "")]
++    assert alone == []
 +
 +
  # --- the version -------------------------------------------------------------------------------------------------------

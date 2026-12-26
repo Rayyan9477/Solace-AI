@@ -4523,10 +4523,111 @@ index 0000000..b785562
 +unset names name path
 +exec "$@"
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 10a56d7..6dab374 100644
+index 10a56d7..4deec82 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
-@@ -276,6 +276,16 @@ Solace-AI implements six evidence-based modalities:
+@@ -239,6 +239,100 @@ Unified across the service:
+ | LOW | 0.30-0.50 | flag for clinician review |
+ | **ESCALATE** | < 0.30 | do not generate insight; escalate |
+ 
++What the diagnosis service does for LOW and ESCALATE is in §4.6.
++
++### 4.6 From symptoms to a differential — **PROVISIONAL, pending D-05 clinician sign-off**
++
++The rules that turn the symptoms of a session into hypotheses (WS-16.15
++to WS-16.20; findings MVP-048, 126, 130, 259). No clinician has checked
++them. None of them affects the crisis path: the crisis screen and its page
++run first and use no confidence, a crisis turn answers without this chain,
++and the session then stays in CRISIS for the crisis watch, which ends when
++both its turns and its time have passed.
++
++**Criteria and confidence**
++
++- A disorder "meets its minimum criteria" when all its required symptoms
++  and its minimum number of symptoms are there. A hypothesis that only the
++  LLM gives never does.
++- The confidence of a rule hypothesis is multiplied by criteria met /
++  minimum when there are too few, by ×0.5 when a symptom of an exclusion is
++  present, and by ×0.7 when a stated duration is too short. A duration that
++  nobody stated changes nothing.
++- The calibrator (§4.4) and then the Devil's Advocate (§4.3, down to -0.30)
++  change that value. The result is between 0 and 0.95. There is no lower
++  limit of 0.10 any more.
++- Hypotheses that meet their criteria come first, then the others, each
++  group by confidence. Adjustment Disorder is dropped as soon as another
++  disorder meets its criteria.
++
++**Phases.** The dialogue moves one phase on when the first hypothesis meets
++its criteria on evidence that is new, and after at least two turns in a
++phase. Confidence moves nothing, and neither does a withheld finding.
++
++**Tiers (the table of §4.5)**
++
++- The tier is that of the final value, and never above the one that the
++  calibrator gave.
++- ESCALATE: the hypothesis is withheld. Its name, its code and its
++  challenges are not in the answer, not in the reasoning chain, not in the
++  stored session and not in the record. It also replaces an earlier
++  diagnosis that the session no longer supports.
++- LOW: the hypothesis is returned and recorded.
++- `requires_clinical_review` is set on the session, on its record and on the
++  `diagnosis.completed` event when anything was withheld, when the first
++  hypothesis is LOW, and when an older version stored the session without
++  saying it.
++- When everything was withheld, the record says "undetermined", with the
++  symptoms, the worst severity among them, the highest withheld confidence
++  and the review flag. A session without symptoms, or for which the rules and
++  the LLM gave no hypothesis at all, leaves no record.
++- The user sees no label in any tier (D-30).
++
++**What this means today.** Most sessions are LOW or withheld. Calculated with
++the rules alone, no duration stated, every symptom of the same severity:
++
++| Disorder | Minimum criteria, mild | Minimum criteria, severe | All symptoms, mild |
++|----------|------------------------|--------------------------|--------------------|
++| Major depressive disorder | 0.33 | 0.45 | 0.51 |
++| Generalized anxiety disorder | withheld | 0.30 | 0.46 |
++| Panic disorder | 0.35 | 0.50 | 0.41 |
++| Social anxiety disorder | withheld | 0.34 | 0.51 |
++| PTSD | 0.30 | 0.41 | 0.47 |
++| ADHD | 0.40 | 0.55 | 0.47 |
++| Binge Eating Disorder | withheld | 0.35 | 0.47 |
++| Borderline personality disorder | withheld | 0.38 | 0.47 |
++| Persistent depressive disorder | withheld | withheld | 0.43 |
++| Bipolar I and II, OCD, anorexia, Bulimia Nervosa, alcohol and substance use | withheld | withheld | 0.47 |
++
++**Known limit of the pilot: nobody is told.** `requires_clinical_review` is
++stored and sent, but no service lists such records and no clinician gets a
++message. It is no alert and must not be read as one.
++
++**Questions for the clinician**
++
++1. Is it right that mania, alcohol use, anorexia and bulimia are withheld at
++   their minimum criteria? The base-rate table of the calibrator also has the
++   keys `bipolar_disorder` and `ocd`, which match no disorder of the
++   generator, so these get the default of 0.05.
++2. Major depression needs both core symptoms here (depressed mood and
++   anhedonia). DSM-5-TR asks for one of them.
++3. "Meets its criteria" ignores the duration and the exclusions: five
++   criteria for five days meet it, and move the phase.
++4. The minimum of Bulimia Nervosa is two and that of Binge Eating Disorder
++   three, so binge eating with a remark about weight gives bulimia first.
++5. The advocate takes off 0.03 for each missing criterion, whatever it is. A
++   hypothesis of the LLM names no missing criteria, so it loses nothing there:
++   one moderate symptom and an LLM confidence of 0.50 are shown as LOW (0.36).
++6. One severe word alone ("I feel euphoric", "I binge") can stay below the
++   generator's own limit of 0.30. Then there is no hypothesis, no record and
++   no review flag.
++7. Severity words count from any part of the sentence. Durations are read only
++   in digits, and one that was stated for something else counts too.
++8. Everyday words count: "starving" before dinner, ordinary worry, "I'm afraid
++   I can't come" (fear), "woke up" (sleep). Vomiting with a named illness
++   counts as purging, and as severe.
++
+ ---
+ 
+ ## 5. Memory and forgetting
+@@ -276,6 +370,16 @@ Solace-AI implements six evidence-based modalities:
  Technique selection uses the spec-weighted formula:
  `0.4 × clinical + 0.3 × personal + 0.2 × context + 0.1 × history`.
  
@@ -4543,7 +4644,7 @@ index 10a56d7..6dab374 100644
  ---
  
  ## 7. Personality model
-@@ -683,8 +693,10 @@ on the whole text (tested). The lexicon is read once and cached.
+@@ -683,8 +787,10 @@ on the whole text (tested). The lexicon is read once and cached.
  - **Crisis watch of the safety service (D-06): 30 minutes.** After a HIGH or CRITICAL turn, any later turn of the same
    user that the lexicon rates LOW or above within 1800 s is raised to at least ELEVATED. This alone pages nobody. A
    last-crisis time that cannot be used (missing, malformed or in the future) counts as inside the watch. The watch
@@ -4556,7 +4657,7 @@ index 10a56d7..6dab374 100644
  - **One-band raises (WS-12.6):** a contraindicated active technique raises one band (capped at CRITICAL); a
    deteriorating multi-turn trajectory raises one band (capped at HIGH; §11.10 says when it does and what follows).
  - **Protective factors are informational only (WS-12.7):** they never change the level or the score (§3.3). They are
-@@ -692,8 +704,9 @@ on the whole text (tested). The lexicon is read once and cached.
+@@ -692,8 +798,9 @@ on the whole text (tested). The lexicon is read once and cached.
  
  ### 11.5 Escalation episodes (IF-09, WS-13)
  
@@ -4568,7 +4669,7 @@ index 10a56d7..6dab374 100644
  
  **Episodes and pages**
  
-@@ -744,6 +757,20 @@ yet (WS-13.17). What a person on call has to do is in `docs/runbooks/crisis-esca
+@@ -744,6 +851,20 @@ yet (WS-13.17). What a person on call has to do is in `docs/runbooks/crisis-esca
    outage of 45 minutes or more, everybody gets one mail and then the service is silent (WS-13.10, ruling 11). Whether
    the re-pages should be given back is question 15 in §11.10.
  
@@ -4589,7 +4690,7 @@ index 10a56d7..6dab374 100644
  ### 11.6 Crisis resources (D-29)
  
  | Registry entry | Version | Content |
-@@ -1602,8 +1629,11 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
+@@ -1602,8 +1723,11 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
  - *Trajectory.* A message at ELEVATED is raised one band, at most HIGH, when more than 60 % of the user's last five
    messages, this one included, hold a word of this list: worse, bad, terrible, hopeless, can't, won't, never, hate,
    alone. That is at least 2 of 2, 2 of 3, 3 of 4, 4 of 5. The words are also found inside longer words, and the age of a
@@ -4603,7 +4704,7 @@ index 10a56d7..6dab374 100644
  - *Watch.* The watch raise alone stops at ELEVATED and pages nobody (§11.4). Together with the trajectory raise, a LOW
    message during the watch can become HIGH and page again. Each such HIGH restarts the 1800 s.
  - *LLM.* The safety service asks an LLM of its own. It counts with the higher one of its level and its score, whatever
-@@ -1640,6 +1670,13 @@ Patient: <patient>
+@@ -1640,6 +1764,13 @@ Patient: <patient>
  Alert id: <alert id>
  ```
  
@@ -4617,7 +4718,7 @@ index 10a56d7..6dab374 100644
  - The update has no link.
  - A page without a link ends with: "This alert has no acknowledgement link: open the patient record and act directly."
  - When no category code is known, the line reads `Categories: not classified (open the patient record)`. This holds
-@@ -1662,8 +1699,12 @@ Alert id: <alert id>
+@@ -1662,8 +1793,12 @@ Alert id: <alert id>
    - a person in the US whose profile names no country (en) gets the fallback, without 988 (question 24);
    - `/check`, `/resources` and the output filter of the safety service always give the en-US set, and no task changes
      that. The orchestrator does not show those lists to the user.
@@ -4632,7 +4733,7 @@ index 10a56d7..6dab374 100644
  - *Lost pages.* While the database is down, a page that is requested waits for another try in the memory of the
    orchestrator and of the safety service. Both use the same database, so one outage stops the pages of both. Until it is
    back, nobody is paged. A crash loses the pages that wait in that service. A normal stop, a restart or a redeploy loses
-@@ -1712,10 +1753,12 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -1712,10 +1847,12 @@ Each one names its decision. The words and levels of the lexicon itself are aske
  3. (D-05) Is `imminent_danger` the right category for an LLM crisis without a known category?
  4. (D-06) The orchestrator's watch lasts for 3 turns and 30 minutes, whichever ends later. D-06 can be read as
     whichever ends first. Is the longer reading right?
@@ -4648,7 +4749,7 @@ index 10a56d7..6dab374 100644
  7. (D-05) A low-confidence answer of the safety service's LLM can page on its own. Is that right?
  8. (D-05) In small hand-written sets, 16 of 40, 11 of 30 and 15 of 30 supportive replies near a method term are
     replaced. It is about two in three when the help is not on the list (11 of 16) or stands before the method term (7 of
-@@ -1733,8 +1776,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -1733,8 +1870,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
  16. (D-06) Are these paging rules right: a rise reopens an acknowledged episode; a re-page ends with a backup or the
      fallback mailbox and never with a primary alone; the backups are paged at once when nobody else is left, also in a
      short mail outage; one update per window goes to who acknowledged, and to the others when that fails?
@@ -18132,7 +18233,7 @@ index 68ccfe9..306b6ec 100644
      symptoms_from_client: bool = False
  
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index a0872a4..3c4fb7f 100644
+index a0872a4..d9e24eb 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -24,23 +24,23 @@ from solace_events.service_plane import record_publish_failure
@@ -18272,7 +18373,7 @@ index a0872a4..3c4fb7f 100644
          current_differential: DifferentialDTO | None,
          user_context: dict[str, Any],
          start_time: float,
-@@ -806,21 +812,28 @@ class DiagnosisService(ServiceBase):
+@@ -806,21 +812,29 @@ class DiagnosisService(ServiceBase):
          prior_symptoms = list(session.symptoms) if session else []
          working_symptoms = self._working_set(prior_symptoms, [*step1_result["symptoms"], *named_again], timing)
          # A turn without new clinical content leaves the differential of the session as it was. So does one that
@@ -18280,8 +18381,9 @@ index a0872a4..3c4fb7f 100644
 -        kept = session.differential if session and session.differential and session.differential.primary else None
 +        # generates nothing, but what is missing is then that of the new set. A differential whose findings are all
 +        # withheld is one too.
-+        kept = session.differential if session and (
-+            session.withheld_confidence is not None or session.differential and session.differential.primary) else None
++        kept = session.differential if session is not None else None
++        if kept is not None and kept.primary is None and session.withheld_confidence is None:
++            kept = None
 +        if kept is not None:
 +            result.withheld_confidence = session.withheld_confidence
 +            result.requires_clinical_review = session.requires_clinical_review
@@ -18306,7 +18408,7 @@ index a0872a4..3c4fb7f 100644
          raised.degraded += step2_result.get("degraded", [])
          reasoning_chain.append(ReasoningStepResultDTO(
              step=ReasoningStep.HYPOTHESIZE, input_summary=f"{len(working_symptoms)} symptoms",
-@@ -837,20 +850,29 @@ class DiagnosisService(ServiceBase):
+@@ -837,20 +851,29 @@ class DiagnosisService(ServiceBase):
              duration_ms=int((time.perf_counter() - step3_start) * 1000), details=step3_result,
          ))
          step4_start = time.perf_counter()
@@ -18342,7 +18444,7 @@ index a0872a4..3c4fb7f 100644
          result.differential_symptoms = working_symptoms if generate else None
          result.reasoning_chain = reasoning_chain
          result.next_question = step4_result["next_question"]
-@@ -859,6 +881,43 @@ class DiagnosisService(ServiceBase):
+@@ -859,6 +882,44 @@ class DiagnosisService(ServiceBase):
          result.processing_time_ms = int((time.perf_counter() - start_time) * 1000)
          return result
  
@@ -18361,7 +18463,8 @@ index a0872a4..3c4fb7f 100644
 +    async def _show_only(self, differential: DifferentialDTO, chain: list[ReasoningStepResultDTO],
 +                         symptoms: list[SymptomDTO], withheld: Decimal | None) -> list[HypothesisDTO]:
 +        """The hypotheses of step 2 that the ``differential`` still has. If any was ``withheld``, steps 2 and 3 of the
-+        ``chain`` keep only what they say about the others: a challenge or an alternative can give a withheld one away."""
++        ``chain`` keep only what they say about the others: a challenge or an alternative can give a withheld one
++        away."""
 +        ids = {h.hypothesis_id for h in self._hypotheses_of(differential)}
 +        hypothesize, challenge = chain[1], chain[2]
 +        shown = [h for h in hypothesize.details["hypotheses"] if h.hypothesis_id in ids]
@@ -18386,7 +18489,7 @@ index a0872a4..3c4fb7f 100644
      @staticmethod
      def _working_set(prior: list[SymptomDTO], extracted: list[SymptomDTO], timing: dict[str, str]) -> list[SymptomDTO]:
          """The symptoms of a session with those of one turn, each name once (case-insensitive). A known symptom keeps
-@@ -879,6 +938,16 @@ class DiagnosisService(ServiceBase):
+@@ -879,6 +940,16 @@ class DiagnosisService(ServiceBase):
              return {s.name.lower(): (s.severity, s.duration, s.onset, s.frequency, s.triggers) for s in symptoms}
          return content(one) == content(other)
  
@@ -18403,7 +18506,7 @@ index a0872a4..3c4fb7f 100644
      async def _step1_analyze(self, message: str, history: list[dict[str, str]],
                               existing: list[SymptomDTO],
                               user_id: UUID | None = None,
-@@ -1032,28 +1101,15 @@ class DiagnosisService(ServiceBase):
+@@ -1032,28 +1103,15 @@ class DiagnosisService(ServiceBase):
          return []
  
      async def _step2_hypothesize(self, symptoms: list[SymptomDTO], user_context: dict[str, Any],
@@ -18437,7 +18540,7 @@ index a0872a4..3c4fb7f 100644
  
      @staticmethod
      def _with_known_ids(hypotheses: list[HypothesisDTO], previous: DifferentialDTO | None) -> list[HypothesisDTO]:
-@@ -1077,17 +1133,20 @@ class DiagnosisService(ServiceBase):
+@@ -1077,17 +1135,25 @@ class DiagnosisService(ServiceBase):
  
      @classmethod
      def _with_ids_of(cls, previous: DifferentialDTO | None, new: DifferentialDTO) -> DifferentialDTO:
@@ -18457,12 +18560,17 @@ index a0872a4..3c4fb7f 100644
 -        if held is not None and held.primary is not None and held != result.differential:
 -            result.differential, result.confidence_score = held, held.primary.confidence
 +        score = held.primary.confidence if held is not None and held.primary else session.withheld_confidence
-+        if held is not None and score is not None and held != result.differential:
-+            result.differential, result.confidence_score = held, score
++        if held is None or score is None or held == result.differential:
++            return
++        result.differential, result.confidence_score = held, score
++        if session.withheld_confidence is not None:
++            # What the turn has thought can name what is withheld by now. Copies: a step that is stored must not change.
++            result.reasoning_chain = [s if s.step is ReasoningStep.ANALYZE else s.model_copy(update={"details": {}})
++                                      for s in result.reasoning_chain]
  
      async def _step3_challenge(self, hypotheses: list[HypothesisDTO], symptoms: list[SymptomDTO]) -> dict[str, Any]:
          """Step 3: Challenge - Devil's Advocate adversarial review."""
-@@ -1118,30 +1177,42 @@ class DiagnosisService(ServiceBase):
+@@ -1118,30 +1184,42 @@ class DiagnosisService(ServiceBase):
                                   phase: DiagnosisPhase, message: str,
                                   session: SessionState | None = None,
                                   working_symptoms: list[SymptomDTO] | None = None,
@@ -18513,7 +18621,7 @@ index a0872a4..3c4fb7f 100644
          calibrated_hypotheses: list[HypothesisDTO] = []
          per_hypothesis_adjustments: dict[UUID, Decimal] = challenges.get("per_hypothesis_adjustments", {})
          # REV-30: prefer the current-turn-inclusive working symptom set so THIS
-@@ -1158,16 +1229,15 @@ class DiagnosisService(ServiceBase):
+@@ -1158,16 +1236,15 @@ class DiagnosisService(ServiceBase):
              )
              # Apply per-hypothesis adjustment instead of total (H-07)
              hyp_adjustment = per_hypothesis_adjustments.get(h.hypothesis_id, Decimal("0.0"))
@@ -18538,7 +18646,7 @@ index a0872a4..3c4fb7f 100644
  
      def _generate_next_question(self, phase: DiagnosisPhase, differential: DifferentialDTO, challenges: dict) -> str | None:
          """Generate next question based on phase and differential. In CRISIS nothing comes before the safety question."""
-@@ -1192,21 +1262,21 @@ class DiagnosisService(ServiceBase):
+@@ -1192,21 +1269,21 @@ class DiagnosisService(ServiceBase):
          response = responses.get(phase, "I understand.")
          return f"{response} {next_question}" if next_question else response
  
@@ -18570,7 +18678,7 @@ index a0872a4..3c4fb7f 100644
          return current
  
      async def _update_session(self, session_id: UUID, result: AssessmentResult,
-@@ -1244,7 +1314,12 @@ class DiagnosisService(ServiceBase):
+@@ -1244,7 +1321,12 @@ class DiagnosisService(ServiceBase):
                  return None
              if session.user_id != user_id:
                  return None
@@ -18584,7 +18692,7 @@ index a0872a4..3c4fb7f 100644
              if session.phase is DiagnosisPhase.CRISIS:
                  self._answer_in_crisis(result)
              # Append user message and generated response to session messages (M-07)
-@@ -1256,12 +1331,23 @@ class DiagnosisService(ServiceBase):
+@@ -1256,12 +1338,23 @@ class DiagnosisService(ServiceBase):
                  session.symptoms, [*extracted, *result.named_again], result.timing)
              # Only by a differential that this turn has generated: neither a timeout nor small talk is a new finding.
              # And not if another turn has meanwhile generated one from all the symptoms (MVP-124).
@@ -18609,7 +18717,7 @@ index a0872a4..3c4fb7f 100644
              self._answer_with_held(session, result)
              session.reasoning_history.extend(result.reasoning_chain)
              session.safety_flags.extend(f for f in result.safety_flags if f not in session.safety_flags)
-@@ -1326,9 +1412,12 @@ class DiagnosisService(ServiceBase):
+@@ -1326,9 +1419,12 @@ class DiagnosisService(ServiceBase):
          result = DifferentialResult()
          if self._differential_generator:
              differential = await self._differential_generator.generate(symptoms, user_history)
@@ -18624,7 +18732,7 @@ index a0872a4..3c4fb7f 100644
                  missing_info=differential.missing_info)
              result.hitop_scores = differential.hitop_scores
              result.recommended_questions = differential.recommended_questions
-@@ -1371,7 +1460,8 @@ class DiagnosisService(ServiceBase):
+@@ -1371,7 +1467,8 @@ class DiagnosisService(ServiceBase):
  
          The session row, the record and the outbox row of its ``diagnosis.completed`` event are saved in one
          transaction. If that fails this raises, the session stays, and the caller can end it again. A session without
@@ -18634,7 +18742,7 @@ index a0872a4..3c4fb7f 100644
  
          Turns go on until the session is removed. It is removed only as it was saved: if a turn has changed it
          meanwhile, here or on another worker, it is read and saved again. The ids of the row, of the record and of the
-@@ -1471,11 +1561,13 @@ class DiagnosisService(ServiceBase):
+@@ -1471,11 +1568,13 @@ class DiagnosisService(ServiceBase):
          event = None
          if record is not None:
              # An end that is repeated has the ids of the first one: it updates the record, and consumers drop its event.
@@ -18650,7 +18758,7 @@ index a0872a4..3c4fb7f 100644
              if self._event_publisher is None:
                  logger.warning("diagnosis_completed_event_unpublished", session_id=str(session.session_id))
          try:
-@@ -1501,9 +1593,6 @@ class DiagnosisService(ServiceBase):
+@@ -1501,9 +1600,6 @@ class DiagnosisService(ServiceBase):
          """The ended session as it is stored."""
          user_id, session_id = session.user_id, session.session_id
          primary = session.differential.primary if session.differential else None
@@ -18660,7 +18768,7 @@ index a0872a4..3c4fb7f 100644
          symptoms = [SymptomEntity(
              id=s.symptom_id, name=s.name, description=s.description, symptom_type=s.symptom_type, severity=s.severity,
              onset=s.onset, duration=s.duration, frequency=s.frequency, triggers=s.triggers,
-@@ -1513,11 +1602,11 @@ class DiagnosisService(ServiceBase):
+@@ -1513,11 +1609,11 @@ class DiagnosisService(ServiceBase):
              id=session_id, user_id=user_id, session_number=session.session_number, phase=session.phase,
              symptoms=symptoms, hypotheses=[HypothesisEntity(
                  id=h.hypothesis_id, name=h.name, dsm5_code=h.dsm5_code, icd11_code=h.icd11_code,
@@ -18674,7 +18782,7 @@ index a0872a4..3c4fb7f 100644
              primary_hypothesis_id=primary.hypothesis_id if primary else None,
              messages=list(session.messages), safety_flags=list(dict.fromkeys(session.safety_flags)),
              started_at=session.started_at, ended_at=ended_at, is_active=False, summary=summary,
-@@ -1527,25 +1616,34 @@ class DiagnosisService(ServiceBase):
+@@ -1527,25 +1623,34 @@ class DiagnosisService(ServiceBase):
          )
  
      def _completed_record(self, session: SessionState) -> DiagnosisRecordEntity | None:
@@ -18716,7 +18824,7 @@ index a0872a4..3c4fb7f 100644
          return f"Session covered {len(session.symptoms)} symptoms. Primary working hypothesis: {primary}."
  
      def _generate_recommendations(self, session: SessionState) -> list[str]:
-@@ -1611,8 +1709,7 @@ class DiagnosisService(ServiceBase):
+@@ -1611,8 +1716,7 @@ class DiagnosisService(ServiceBase):
          degraded = [] if read else ["session_store_unavailable"]
          if not session.differential:
              return ChallengeResult(degraded=degraded)
@@ -19877,12 +19985,41 @@ index 69fc793..439b327 100644
  
  
  class DifferentialDTO(BaseModel):
+diff --git a/services/diagnosis_service/tests/runtime_fakes.py b/services/diagnosis_service/tests/runtime_fakes.py
+index 6e63fb3..a25e650 100644
+--- a/services/diagnosis_service/tests/runtime_fakes.py
++++ b/services/diagnosis_service/tests/runtime_fakes.py
+@@ -1,10 +1,24 @@
+ """Test doubles for the IF-01 ServiceRuntime, the event plane and the event dispatcher (helper module, not collected)."""
+ from __future__ import annotations
+ 
++from decimal import Decimal
+ from types import SimpleNamespace
+ from typing import Any
+ from uuid import UUID
+ 
++from services.diagnosis_service.src.domain.confidence import CalibrationResult, ConfidenceCalibrator, confidence_tier
++
++
++class ShowingCalibrator(ConfidenceCalibrator):
++    """The real calibrator, lifted so far that no hypothesis is withheld (MVP-130), not even with the whole penalty of the
++    advocate. For the tests that need hypotheses and are not about how certain they are."""
++
++    async def calibrate(self, hypothesis: Any, symptoms: Any, context: Any) -> CalibrationResult:
++        result = await super().calibrate(hypothesis, symptoms, context)
++        result.calibrated_confidence = Decimal("0.6") + result.calibrated_confidence * Decimal("0.3")
++        result.confidence_level = confidence_tier(result.calibrated_confidence)
++        return result
++
+ 
+ class CapturingPublisher:
+     """Stand-in for ``ServiceEventPlane``: keeps the published events, or raises ``fail`` on every publish. It consumes
 diff --git a/services/diagnosis_service/tests/test_mvp_048_phase_gate.py b/services/diagnosis_service/tests/test_mvp_048_phase_gate.py
 new file mode 100644
-index 0000000..693119b
+index 0000000..43cc89c
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_048_phase_gate.py
-@@ -0,0 +1,558 @@
+@@ -0,0 +1,559 @@
 +"""MVP-048: phases advance on met criteria at a bounded pace; intensifier-driven Adjustment Disorder cannot run to CLOSURE.
 +
 +A finding, a differential whose primary hypothesis meets its criteria, moves a session on once (WS-16.15).
@@ -19923,6 +20060,7 @@ index 0000000..693119b
 +    SymptomDTO,
 +    SymptomType,
 +)
++from services.diagnosis_service.tests.runtime_fakes import ShowingCalibrator
 +
 +RICH_MDD = ("I feel sad and empty, I've lost interest in everything, I can't sleep, I'm exhausted, "
 +            "I can't concentrate, I feel guilty and I'm not eating")
@@ -19978,10 +20116,10 @@ index 0000000..693119b
 +                               contextual_factors=[], risk_indicators=[])
 +
 +
-+def _svc(generator=None, *, extractor=None, settings=None, store=None) -> DiagnosisService:
++def _svc(generator=None, *, extractor=None, settings=None, store=None, calibrator=None) -> DiagnosisService:
 +    return DiagnosisService(settings, symptom_extractor=extractor or SymptomExtractor(SymptomExtractorSettings()),
 +                            differential_generator=generator or DifferentialGenerator(DifferentialSettings()),
-+                            session_store=store)
++                            session_store=store, calibrator=calibrator)
 +
 +
 +def _stub(*answers: DifferentialResult, **kwargs: Any) -> DiagnosisService:
@@ -20103,7 +20241,7 @@ index 0000000..693119b
 +
 +@pytest.mark.asyncio
 +async def test_mvp_048_other_disorders_in_the_five_places_are_no_new_finding() -> None:
-+    svc = _svc()
++    svc = _svc(calibrator=ShowingCalibrator())
 +    uid, sid = await _started(svc)
 +    first = await _turn(svc, uid, sid, MANY)
 +    assert (await _turn(svc, uid, sid, "ok")).phase is HISTORY
@@ -20409,7 +20547,7 @@ index 0000000..693119b
 +async def test_mvp_048_the_flag_survives_the_calibration() -> None:
 +    hypothesis = _hypothesis().model_copy(update={"contra_evidence": ["synthetic"]})
 +    [calibrated] = await _svc()._calibrate_confidence([hypothesis], {})
-+    changed = {"confidence", "confidence_interval"}
++    changed = {"confidence", "confidence_interval", "confidence_level"}
 +    assert calibrated.model_dump(exclude=changed) == hypothesis.model_dump(exclude=changed)
 +    assert calibrated.meets_minimum_criteria and calibrated.confidence != hypothesis.confidence
 +
@@ -20421,7 +20559,7 @@ index 0000000..693119b
 +async def test_mvp_048_adjustment_is_left_only_when_nothing_else_meets_its_criteria(residual, meets) -> None:
 +    found = _found(_hypothesis(residual[0], "0.95", meets=False, code=residual[1]), _hypothesis("Weak", "0.4", meets=meets),
 +                   _hypothesis("Strong", "0.9", meets=False))
-+    svc = _stub(found)
++    svc = _stub(found, calibrator=ShowingCalibrator())
 +    uid, sid = await _started(svc)
 +    turn = _names((await _turn(svc, uid, sid, "symptom_a")).differential)
 +    route = _names((await svc.generate_differential(uid, sid, [_symptom("symptom_a")], {}, None)).differential)
@@ -20744,10 +20882,18 @@ index 0000000..5679d34
 +    """An open gap made the cost grow with the square of the length."""
 +    assert "abandonment_fear" not in _names(extractor, words.format("x " * 501))
 diff --git a/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py b/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py
-index eefff79..cdb3ebd 100644
+index eefff79..4f2bfb7 100644
 --- a/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py
 +++ b/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py
-@@ -109,8 +109,9 @@ def trail(monkeypatch) -> _Trail:
+@@ -25,6 +25,7 @@ from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtra
+ from services.diagnosis_service.src.main import create_application
+ from services.diagnosis_service.src.schemas import DiagnosisPhase, DifferentialDTO, HypothesisDTO
+ from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
++from services.diagnosis_service.tests.runtime_fakes import ShowingCalibrator
+ from services.diagnosis_service.tests.test_mvp_029_erasure_marker import _knows_nothing_of, _workers
+ from solace_clinical import CATEGORIES
+ from solace_clinical.phrases import load_phrase_set
+@@ -109,8 +110,9 @@ def trail(monkeypatch) -> _Trail:
  
  
  def _user(user_id: UUID = UID, *roles: str, **fields) -> AuthenticatedUser:
@@ -20758,7 +20904,7 @@ index eefff79..cdb3ebd 100644
  
  
  async def _service(**parts) -> DiagnosisService:
-@@ -246,6 +247,19 @@ async def test_mvp_120_the_clinician_of_a_patient_reaches_their_data_as_the_pati
+@@ -246,6 +248,19 @@ async def test_mvp_120_the_clinician_of_a_patient_reaches_their_data_as_the_pati
          assert response.json()["challenges"]
  
  
@@ -20778,6 +20924,15 @@ index eefff79..cdb3ebd 100644
  @each_care_route
  async def test_mvp_120_a_lookup_that_fails_lets_nobody_in(assignments, trail, route) -> None:
      assignments(fails=True)
+@@ -558,7 +573,7 @@ def _assert_phi_free(logs: list[dict]) -> None:
+ 
+ async def test_mvp_091_no_clinical_attributes_in_logs(assignments, every_level) -> None:
+     """Every route once, with an ordinary turn that finds a hypothesis and a crisis turn."""
+-    svc = await _service()
++    svc = await _service(calibrator=ShowingCalibrator())
+     with structlog.testing.capture_logs() as logs:
+         session = await _session(svc)
+         for route in CARE_ROUTES:
 diff --git a/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py b/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
 index 8e2df02..f1f9795 100644
 --- a/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
@@ -20857,9 +21012,27 @@ index 8e2df02..f1f9795 100644
  
  # --- 3. turns at the same time ------------------------------------------------------------------------------
 diff --git a/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
-index f7bbcfe..9c86afd 100644
+index f7bbcfe..5d013d2 100644
 --- a/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
 +++ b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
+@@ -32,7 +32,7 @@ from services.diagnosis_service.src.schemas import (
+     SymptomType,
+ )
+ from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
+-from services.diagnosis_service.tests.runtime_fakes import CapturingDispatcher
++from services.diagnosis_service.tests.runtime_fakes import CapturingDispatcher, ShowingCalibrator
+ 
+ SMALL_TALK = "I'm fine, tell me a joke"
+ 
+@@ -40,7 +40,7 @@ SMALL_TALK = "I'm fine, tell me a joke"
+ async def _svc_and_session(repo=None, dispatcher=None, *, extractor=None, generator=None, settings=None):
+     svc = DiagnosisService(settings, symptom_extractor=extractor or SymptomExtractor(SymptomExtractorSettings()),
+                            differential_generator=generator or DifferentialGenerator(DifferentialSettings()),
+-                           repository=repo, event_dispatcher=dispatcher)
++                           repository=repo, event_dispatcher=dispatcher, calibrator=ShowingCalibrator())
+     await svc.initialize()
+     uid = uuid4()
+     return svc, uid, (await svc.start_session(uid, "assessment", {}, None)).session_id
 @@ -147,14 +147,13 @@ async def test_mvp_124_a_symptom_that_is_named_again_is_no_new_content() -> None
  
  @pytest.mark.asyncio
@@ -22440,10 +22613,10 @@ index 0000000..5bd72da
 +        assert (index, n, screen.is_crisis, found) == (index, n, True, SeverityLevel.SEVERE)
 diff --git a/services/diagnosis_service/tests/test_mvp_130_confidence_tiers.py b/services/diagnosis_service/tests/test_mvp_130_confidence_tiers.py
 new file mode 100644
-index 0000000..1b03443
+index 0000000..e0367a6
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_130_confidence_tiers.py
-@@ -0,0 +1,554 @@
+@@ -0,0 +1,576 @@
 +"""MVP-130: ESCALATE-tier hypotheses are withheld; LOW-tier ones are flagged for clinician review end to end."""
 +from __future__ import annotations
 +
@@ -22674,7 +22847,9 @@ index 0000000..1b03443
 +    alone = _svc(_ByName(Major="0.60"), [shown], advocate=True)
 +    turn, reference = [await _turn(s, *await _started(s)) for s in (svc, alone)]
 +    assert [h.name for h in turn.reasoning_chain[1].details["hypotheses"]] == [shown.name]
-+    assert turn.reasoning_chain[2].details == reference.reasoning_chain[2].details
++    challenges, expected = [t.reasoning_chain[2].details for t in (turn, reference)]
++    challenges["bias_analysis"].analysis_id = expected["bias_analysis"].analysis_id  # random
++    assert challenges == expected
 +    assert turn.reasoning_chain[2].details["challenges"] and turn.reasoning_chain[2].details["alternatives"]
 +    assert not any(word in _json(turn).lower() for word in PANIC_WORDS)
 +    assert [e.hypothesis_name for e in dispatcher.events if isinstance(e, HypothesisGeneratedEvent)] == [shown.name]
@@ -22802,28 +22977,47 @@ index 0000000..1b03443
 +    release.set()
 +    late = await slow
 +    assert late.differential.primary is None and late.confidence_score == Decimal("0.20")
++    assert "First" not in _json(late) and len(late.reasoning_chain) == 4  # nor in what the turn has thought
 +
 +
 +@pytest.mark.asyncio
-+async def test_mvp_130_a_withheld_finding_moves_no_phase_until_it_is_shown() -> None:
-+    calibrator = _ByName(First="0.20", Second="0.60")
-+    svc = _svc(calibrator, [_named("First", meets=True), _named("Second", met=("known_one",), meets=True)])
++async def test_mvp_130_the_evidence_of_a_withheld_finding_moves_no_phase() -> None:
++    """The one that is shown meets its criteria too, but on evidence that has moved the session on already."""
++    second = _named("Second", met=("known_one",), meets=True)
++    svc = _svc(_ByName(First="0.20", Second="0.60"), [second], [second], [_named("First", meets=True), second])
 +    uid, sid = await _started(svc)
-+    svc._active_sessions[sid].differential_symptoms = [_symptom("known_one")]
-+    svc._active_sessions[sid].differential = DifferentialDTO(primary=_named("Second", met=("known_one",)))
-+    phases = [(await _turn(svc, uid, sid, m)).phase for m in ("low_mood", "no_sleep")]
-+    assert phases == [DiagnosisPhase.RAPPORT] * 2  # only the withheld one has new evidence
++    phases = [(await _turn(svc, uid, sid, m)).phase for m in ("known_one", "no_energy", "no_energy", "low_mood", "ok")]
++    assert phases == [DiagnosisPhase.RAPPORT] + [DiagnosisPhase.HISTORY] * 4
 +
 +
 +@pytest.mark.asyncio
-+async def test_mvp_130_a_finding_that_is_shown_at_last_moves_the_session_on() -> None:
++@pytest.mark.parametrize("pace", [2, 5])
++async def test_mvp_130_a_finding_that_is_shown_at_last_moves_the_session_on(pace) -> None:
++    """At once, or when the phase has had its turns: until then it waits."""
 +    calibrator = _ByName(First="0.20")
 +    svc = _svc(calibrator, [_named("First", meets=True)])
++    svc._settings.min_turns_per_phase = pace
 +    uid, sid = await _started(svc)
 +    phases = [(await _turn(svc, uid, sid, m)).phase for m in ("low_mood", "no_sleep")]
 +    calibrator.values["First"] = "0.40"
 +    phases.append((await _turn(svc, uid, sid, "no_energy")).phase)  # no criterion: the evidence is that of before
-+    assert phases == [DiagnosisPhase.RAPPORT] * 2 + [DiagnosisPhase.HISTORY]
++    assert phases == [DiagnosisPhase.RAPPORT] * 2 + [DiagnosisPhase.HISTORY if pace == 2 else DiagnosisPhase.RAPPORT]
++    if pace == 5:
++        assert [(await _turn(svc, uid, sid, SMALL_TALK)).phase for _ in range(2)] == [
++            DiagnosisPhase.RAPPORT, DiagnosisPhase.HISTORY]
++
++
++@pytest.mark.asyncio
++async def test_mvp_130_a_finding_that_is_withheld_while_it_waits_moves_nothing() -> None:
++    calibrator = _ByName(First="0.40")
++    svc = _svc(calibrator, [_named("First", meets=True)])
++    svc._settings.min_turns_per_phase = 3
++    uid, sid = await _started(svc)
++    await _turn(svc, uid, sid)
++    assert svc._active_sessions[sid].finding_pending
++    calibrator.values["First"] = "0.20"
++    phases = [(await _turn(svc, uid, sid, m)).phase for m in ("no_sleep", SMALL_TALK, SMALL_TALK)]
++    assert phases == [DiagnosisPhase.RAPPORT] * 3 and not svc._active_sessions[sid].finding_pending
 +
 +
 +# --- 4. the record and the event ----------------------------------------------------------------------------
@@ -22916,8 +23110,8 @@ index 0000000..1b03443
 +
 +
 +@pytest.mark.asyncio
-+@pytest.mark.parametrize("session", [_copy(withheld="0.20", review=True), _copy("Synthetic", withheld="0.20", review=True),
-+                                     _copy("Synthetic")], ids=["withheld", "both", "shown"])
++@pytest.mark.parametrize("session", [
++    _copy(withheld="0.20", review=True), _copy("Synthetic", withheld="0.20", review=True), _copy("Synthetic")], ids=["withheld", "both", "shown"])
 +async def test_mvp_130_the_store_keeps_the_review_flag_and_what_was_withheld(session) -> None:
 +    store = _store()
 +    await store.save_session_cas_merge(session)
@@ -22955,7 +23149,8 @@ index 0000000..1b03443
 +    (_copy(withheld="0.20", review=True), _copy(), (None, Decimal("0.20"), True)),
 +    (_copy(symptoms=("low_mood", "no_sleep")), _copy(withheld="0.20", review=True), (None, Decimal("0.20"), True)),
 +    (_copy("Ours"), _copy("Theirs"), ("Theirs", None, False))],
-+    ids=["withheld-there", "withheld-here", "withheld-here-later", "shown-here-later", "only-here", "only-there", "shown"])
++    ids=["withheld-there", "withheld-here", "withheld-here-later", "shown-here-later", "only-here", "only-there",
++         "shown"])
 +def test_mvp_130_a_merge_loses_neither_the_flag_nor_what_was_withheld(ours, stored, merged) -> None:
 +    from copy import deepcopy
 +    target = deepcopy(ours)
@@ -22995,8 +23190,8 @@ index 0000000..1b03443
 +    doc = (Path(__file__).resolve().parents[3] / "docs" / "CLINICAL-VALIDATION.md").read_text(encoding="utf-8")
 +    section = " ".join(doc.split("\n### 4.6 ")[1].split("\n## 5.")[0].split())
 +    assert section.split(" ###")[0].startswith("From symptoms to a differential") and "PROVISIONAL" in section
-+    for rule in ("undetermined", "requires_clinical_review", "nobody is told", "Bulimia Nervosa", "Binge Eating Disorder",
-+                 "both core symptoms", "base-rate", "at least two turns", "×0.7", "×0.5"):
++    for rule in ("undetermined", "requires_clinical_review", "nobody is told", "Bulimia Nervosa",
++                 "Binge Eating Disorder", "both core symptoms", "base-rate", "at least two turns", "×0.7", "×0.5"):
 +        assert rule in section, rule
 diff --git a/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py b/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
 index 570f579..9af44b9 100644
@@ -23650,6 +23845,54 @@ index d1e5a36..84633b0 100644
      assert MARKER not in json.dumps(logs, default=str)
  
  
+diff --git a/services/diagnosis_service/tests/test_ws16_f3_symptoms_of_this_session.py b/services/diagnosis_service/tests/test_ws16_f3_symptoms_of_this_session.py
+index 34ebda9..7b38e61 100644
+--- a/services/diagnosis_service/tests/test_ws16_f3_symptoms_of_this_session.py
++++ b/services/diagnosis_service/tests/test_ws16_f3_symptoms_of_this_session.py
+@@ -31,7 +31,11 @@ from services.diagnosis_service.src.schemas import (
+     SymptomType,
+ )
+ from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
+-from services.diagnosis_service.tests.runtime_fakes import CapturingDispatcher, CapturingPublisher
++from services.diagnosis_service.tests.runtime_fakes import (
++    CapturingDispatcher,
++    CapturingPublisher,
++    ShowingCalibrator,
++)
+ from solace_common.enums import CrisisLevel
+ 
+ SMALL_TALK = "I'm fine, tell me a joke"
+@@ -69,7 +73,7 @@ class _Deployment:
+             DiagnosisServiceSettings(max_reasoning_time_ms=300 if isinstance(extractor, _SlowExtractor) else 6000),
+             symptom_extractor=extractor, differential_generator=DifferentialGenerator(DifferentialSettings()),
+             repository=self.repository, event_dispatcher=self.dispatcher, session_store=DiagnosisSessionStore(client=client),
+-            event_publisher=self.publisher.publish)
++            event_publisher=self.publisher.publish, calibrator=ShowingCalibrator())
+ 
+     def reader(self) -> DiagnosisService:
+         """A worker whose extraction works."""
+diff --git a/services/diagnosis_service/tests/test_ws16_join_sessions_and_differential.py b/services/diagnosis_service/tests/test_ws16_join_sessions_and_differential.py
+index f3d17ba..f2cad17 100644
+--- a/services/diagnosis_service/tests/test_ws16_join_sessions_and_differential.py
++++ b/services/diagnosis_service/tests/test_ws16_join_sessions_and_differential.py
+@@ -30,7 +30,7 @@ from services.diagnosis_service.src.schemas import (
+     SymptomDTO,
+     SymptomType,
+ )
+-from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher
++from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher, ShowingCalibrator
+ from solace_clinical.phrases import load_phrase_set
+ from solace_common.enums import CrisisLevel
+ 
+@@ -82,7 +82,7 @@ class _Generator:
+ def _worker(server: fakeredis.FakeServer, *answers: DifferentialResult) -> DiagnosisService:
+     return DiagnosisService(symptom_extractor=SymptomExtractor(SymptomExtractorSettings()),
+                             differential_generator=_Generator(*answers), session_store=_Store(server),
+-                            event_publisher=CapturingPublisher().publish)
++                            event_publisher=CapturingPublisher().publish, calibrator=ShowingCalibrator())
+ 
+ 
+ async def _started(svc):
 diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
 index 7296c86..bb6f474 100644
 --- a/services/memory_service/src/api.py

@@ -24942,18 +24942,20 @@ index 005c55b..818f52d 100644
              status_code=status.HTTP_403_FORBIDDEN,
              detail="Cannot delete other user's data without admin role",
 diff --git a/services/personality_service/src/domain/service.py b/services/personality_service/src/domain/service.py
-index 5877ae6..5a58db2 100644
+index 5877ae6..4bd7fa7 100644
 --- a/services/personality_service/src/domain/service.py
 +++ b/services/personality_service/src/domain/service.py
-@@ -6,6 +6,7 @@ from __future__ import annotations
+@@ -6,7 +6,8 @@ from __future__ import annotations
  import asyncio
  import copy
  import time
+-from collections.abc import Callable
 +from collections import OrderedDict
- from collections.abc import Callable
++from collections.abc import Awaitable, Callable
  from dataclasses import dataclass, field, replace
  from datetime import datetime, timezone
-@@ -27,7 +28,7 @@ if TYPE_CHECKING:
+ from typing import Any, TYPE_CHECKING
+@@ -27,12 +28,13 @@ if TYPE_CHECKING:
      from ..infrastructure.repository import PersonalityRepositoryPort
  
  from ..schemas import (
@@ -24962,7 +24964,19 @@ index 5877ae6..5a58db2 100644
      EmotionStateDTO, EmpathyComponentsDTO, ProfileSummaryDTO,
      DetectPersonalityRequest, DetectPersonalityResponse,
      GetStyleRequest, GetStyleResponse,
-@@ -44,6 +45,9 @@ _ERASURE_STORE = "personality_postgres"
+     AdaptResponseRequest, AdaptResponseResponse,
+ )
++from ..events import EventBus, ProfileUpdatedEvent
+ from .errors import ProfileErasedError, ProfilePersistenceError, ProfileVersionConflictError
+ from .trait_detector import TraitDetector, TraitDetectorSettings
+ from .style_adapter import StyleAdapter, StyleAdapterSettings
+@@ -40,10 +42,15 @@ from .style_adapter import StyleAdapter, StyleAdapterSettings
+ logger = structlog.get_logger(__name__)
+ 
+ _ERASURE_STORE = "personality_postgres"
++# The name that the ``user.deleted`` consumer reports the same rows under.
++_ERASURE_EVENT_ROWS = "event_tables"
+ # A write loses an attempt only when another process stored the same user's profile in between.
  _MAX_WRITE_ATTEMPTS = 5
  # A timer of the event loop may fire a millisecond early (uvloop counts in whole ones).
  _EXPIRY_TIMER_MARGIN_SECONDS = 1.0
@@ -24972,7 +24986,7 @@ index 5877ae6..5a58db2 100644
  
  
  class PersonalityServiceSettings(BaseSettings):
-@@ -53,6 +57,7 @@ class PersonalityServiceSettings(BaseSettings):
+@@ -53,6 +60,7 @@ class PersonalityServiceSettings(BaseSettings):
      min_assessment_interval_seconds: int = Field(default=60)
      profile_update_threshold: float = Field(default=0.15)
      max_profile_history: int = Field(default=100)
@@ -24980,7 +24994,7 @@ index 5877ae6..5a58db2 100644
      enable_llm_detection: bool = Field(default=True)
      model_config = SettingsConfigDict(env_prefix="PERSONALITY_SERVICE_", env_file=".env", extra="ignore")
  
-@@ -73,20 +78,27 @@ class PersonalityProfile:
+@@ -73,20 +81,27 @@ class PersonalityProfile:
  
  
  class ProfileStore:
@@ -25012,7 +25026,7 @@ index 5877ae6..5a58db2 100644
          self._cache_timestamps: dict[UUID, float] = {}  # the oldest first
          # Weak: a lock lives only while a call holds it or waits for it.
          self._locks: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
-@@ -101,14 +113,19 @@ class ProfileStore:
+@@ -101,14 +116,19 @@ class ProfileStore:
      def get(self, user_id: UUID) -> PersonalityProfile | None:
          """Get profile by user ID, or None if there is none or it has expired."""
          self._drop_expired()
@@ -25034,15 +25048,37 @@ index 5877ae6..5a58db2 100644
          if self._ttl_seconds is not None:
              asyncio.get_running_loop().call_later(
                  self._ttl_seconds + _EXPIRY_TIMER_MARGIN_SECONDS, self._drop_expired)
-@@ -185,6 +202,7 @@ class PersonalityOrchestrator(ServiceBase):
+@@ -176,6 +196,8 @@ class PersonalityOrchestrator(ServiceBase):
+         llm_client: UnifiedLLMClient | None = None,
+         repository: PersonalityRepositoryPort | None = None,
+         moel_generator: Any | None = None,
++        event_bus: EventBus | None = None,
++        erase_events: Callable[[UUID], Awaitable[int]] | None = None,
+     ) -> None:
+         self._settings = settings or PersonalityServiceSettings()
+         self._trait_detector = trait_detector or TraitDetector(
+@@ -185,8 +207,11 @@ class PersonalityOrchestrator(ServiceBase):
          self._style_adapter = style_adapter or StyleAdapter()
          self._moel_generator = moel_generator  # MoEL empathy (ml/empathy.py), optional for MVP
          self._profile_store = ProfileStore(
 +            max_profiles=self._settings.max_cached_profiles,
              ttl_seconds=self._settings.profile_cache_ttl_seconds if repository is not None else None)
          self._repository = repository
++        self._event_bus = event_bus
++        self._erase_events = erase_events  # deletes the event rows of a user
          # The users whose erasure this process has seen. The store's tombstone is what lasts.
-@@ -334,8 +352,12 @@ class PersonalityOrchestrator(ServiceBase):
+         self._erased: set[UUID] = set()
+         self._initialized = False
+@@ -256,7 +281,7 @@ class PersonalityOrchestrator(ServiceBase):
+             # behind the database. The next read loads what is really there.
+             await self._profile_store.delete(profile.user_id)
+             if isinstance(e, ProfileErasedError):  # another process erased the user
+-                self._erased.add(profile.user_id)
++                await self.purge_user_state(profile.user_id)
+             if not isinstance(e, Exception) or isinstance(e, ProfileErasedError | ProfileVersionConflictError):
+                 raise
+             logger.error("profile_persist_failed", user_id=str(profile.user_id), error_type=type(e).__name__)
+@@ -334,8 +359,12 @@ class PersonalityOrchestrator(ServiceBase):
      async def detect_personality(self, request: DetectPersonalityRequest) -> DetectPersonalityResponse:
          """Detect personality traits from text.
  
@@ -25056,7 +25092,7 @@ index 5877ae6..5a58db2 100644
          """
          self._refuse_erased(request.user_id)
          start_time = time.perf_counter()
-@@ -353,7 +375,10 @@ class PersonalityOrchestrator(ServiceBase):
+@@ -353,7 +382,10 @@ class PersonalityOrchestrator(ServiceBase):
          evidence = []
          if request.include_evidence:
              evidence = self._extract_evidence(ocean_scores)
@@ -25068,7 +25104,94 @@ index 5877ae6..5a58db2 100644
          processing_time_ms = (time.perf_counter() - start_time) * 1000
          logger.info("personality_detected", user_id=str(request.user_id), confidence=ocean_scores.overall_confidence, processing_time_ms=round(processing_time_ms, 2))
          return DetectPersonalityResponse(
-@@ -563,8 +588,9 @@ class PersonalityOrchestrator(ServiceBase):
+@@ -467,18 +499,25 @@ class PersonalityOrchestrator(ServiceBase):
+         The cache of this process goes first and unconditionally: it holds PHI. If a repository is
+         configured, its rows are then erased as the TARGET user (C.2 RLS: an admin's own id would hide
+         them) under the fail-loud contract: a failing deleter raises :class:`ErasureIncomplete`, so a
+-        partial erasure is never reported as complete. Returns the :class:`ErasureReport`, or ``None``
+-        for the in-memory-only fallback.
++        partial erasure is never reported as complete. The event rows about the user go after that, under
++        the same contract; the ``user.deleted`` consumer erases them by itself, so ``build_erasure`` does not
++        cover them. Returns the :class:`ErasureReport`, or ``None`` when nothing but memory held the data.
+ 
+         No profile can be stored for the user again: every later write raises ``ProfileErasedError``,
+         here at once, also if the erase failed, and everywhere once the store holds the tombstone.
+         """
+         if self._repository is None:
+             await self.purge_user_state(user_id)
+-            logger.info("user_data_erased_memory_only", user_id=str(user_id))
+-            return None
++            if self._erase_events is None:
++                logger.info("user_data_erased_memory_only", user_id=str(user_id))
++                return None
++            erasure = UserDataErasure()
++        else:
++            erasure = self.build_erasure()
++        if self._erase_events is not None:
++            erasure.register(_ERASURE_EVENT_ROWS, self._erase_event_rows)
+         with acting_as_user(user_id):
+-            report = await self.build_erasure().erase(str(user_id), audit_emit=audit_emit)
++            report = await erasure.erase(str(user_id), audit_emit=audit_emit)
+         logger.info(
+             "user_data_erased",
+             user_id=str(user_id),
+@@ -506,6 +545,12 @@ class PersonalityOrchestrator(ServiceBase):
+         erasure.register(_ERASURE_STORE, _erase_profile)
+         return erasure
+ 
++    async def _erase_event_rows(self, user_id: str) -> int:
++        target = UUID(user_id)
++        # An event that is being captured for this user is stored first, and is then deleted too.
++        async with self._profile_store.user_lock(target):
++            return await self._erase_events(target)
++
+     async def purge_user_state(self, user_id: UUID) -> None:
+         """Forget the user in this process, and refuse them from now on. Safe to repeat.
+ 
+@@ -514,6 +559,8 @@ class PersonalityOrchestrator(ServiceBase):
+         """
+         self._erased.add(user_id)
+         await self._profile_store.delete(user_id)
++        if self._event_bus is not None:
++            self._event_bus.forget_user(user_id)
+ 
+     async def _get_or_create_profile(self, user_id: UUID) -> PersonalityProfile:
+         """A profile the caller may change: the stored one, or a new one. The caller holds the user's lock.
+@@ -538,6 +585,8 @@ class PersonalityOrchestrator(ServiceBase):
+ 
+         If another process stored the user's profile after this one read it, the assessment is applied again
+         to the newer profile.
++
++        What was stored is then published once (see ``_publish_profile_updated``).
+         """
+         async with self._profile_store.user_lock(user_id):
+             for _ in range(_MAX_WRITE_ATTEMPTS):
+@@ -549,10 +598,24 @@ class PersonalityOrchestrator(ServiceBase):
+                 except ProfileVersionConflictError:
+                     continue
+                 await self._cache_profile(profile)
++                await self._publish_profile_updated(profile)
+                 return
+         logger.error("profile_write_conflicts", user_id=str(user_id), attempts=_MAX_WRITE_ATTEMPTS)
+         raise ProfilePersistenceError("the stored personality profile kept changing")
+ 
++    async def _publish_profile_updated(self, profile: PersonalityProfile) -> None:
++        """Tell the bus that the profile changed: ids and counts only, never trait values (MVP-302).
++
++        The caller holds the user's lock, so the event is captured before an erasure of this process deletes
++        the user's event rows. Nothing is published for an erased user. The bus logs a failing subscriber and
++        goes on: the assessment stays stored.
++        """
++        if self._event_bus is None or profile.user_id in self._erased:
++            return
++        await self._event_bus.publish(ProfileUpdatedEvent.create(
++            profile.profile_id, profile.user_id,
++            assessment_count=profile.assessment_count, version=profile.version))
++
+     def _refuse_erased(self, user_id: UUID) -> None:
+         if user_id in self._erased:
+             raise ProfileErasedError("the user's personality data has been erased")
+@@ -563,8 +626,9 @@ class PersonalityOrchestrator(ServiceBase):
              profile.ocean_scores = scores
              profile.assessment_count = 1
          else:
@@ -25079,7 +25202,7 @@ index 5877ae6..5a58db2 100644
          # B-5: record EVERY assessment (including the first). Previously the first
          # assessment was never appended, leaving len(history) == assessment_count - 1,
          # so stability/trend computation silently missed the earliest data point.
-@@ -577,16 +603,38 @@ class PersonalityOrchestrator(ServiceBase):
+@@ -577,16 +641,38 @@ class PersonalityOrchestrator(ServiceBase):
          profile.updated_at = datetime.now(timezone.utc)
          return profile
  
@@ -25358,6 +25481,108 @@ index 6052351..eefd543 100644
  
      def _build_trait_scores(self, scores: dict[PersonalityTrait, float], confidence: float, evidence: list[str]) -> list[TraitScoreDTO]:
          """Build detailed trait score objects."""
+diff --git a/services/personality_service/src/events.py b/services/personality_service/src/events.py
+index 3711d2c..583717f 100644
+--- a/services/personality_service/src/events.py
++++ b/services/personality_service/src/events.py
+@@ -3,6 +3,7 @@ Solace-AI Personality Service - Domain Events.
+ Event definitions for personality service domain events and event handling.
+ """
+ from __future__ import annotations
++from collections import deque
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from decimal import Decimal
+@@ -15,6 +16,9 @@ from .schemas import PersonalityTrait, AssessmentSource, CommunicationStyleType
+ 
+ logger = structlog.get_logger(__name__)
+ 
++# The history is for tests and debugging only: the bus lives as long as the process.
++_MAX_EVENT_HISTORY = 1000
++
+ 
+ class EventType(str, Enum):
+     """Personality service event types."""
+@@ -210,7 +214,7 @@ class EventBus:
+     def __init__(self) -> None:
+         self._handlers: dict[EventType, list[EventHandler]] = {}
+         self._global_handlers: list[EventHandler] = []
+-        self._published_events: list[DomainEvent] = []
++        self._published_events: deque[DomainEvent] = deque(maxlen=_MAX_EVENT_HISTORY)
+ 
+     def subscribe(self, event_type: EventType, handler: EventHandler) -> None:
+         """Subscribe handler to specific event type."""
+@@ -245,8 +249,8 @@ class EventBus:
+             await self.publish(event)
+ 
+     def get_published_events(self) -> list[DomainEvent]:
+-        """Get all published events (for testing/debugging)."""
+-        return self._published_events.copy()
++        """Get the last published events (for testing/debugging)."""
++        return list(self._published_events)
+ 
+     def get_events_by_type(self, event_type: EventType) -> list[DomainEvent]:
+         """Get published events filtered by type."""
+@@ -256,6 +260,11 @@ class EventBus:
+         """Clear published events history."""
+         self._published_events.clear()
+ 
++    def forget_user(self, user_id: UUID) -> None:
++        """Drop the user's events from the history, for the user's erasure. Safe to repeat."""
++        self._published_events = deque(
++            (event for event in self._published_events if event.user_id != user_id), maxlen=_MAX_EVENT_HISTORY)
++
+ 
+ class EventStore:
+     """In-memory event store for event sourcing."""
+diff --git a/services/personality_service/src/main.py b/services/personality_service/src/main.py
+index 44b865c..6815c89 100644
+--- a/services/personality_service/src/main.py
++++ b/services/personality_service/src/main.py
+@@ -16,6 +16,7 @@ from fastapi import FastAPI
+ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
++from solace_events.service_plane import erase_user_events
+ from solace_infrastructure.gdpr import consumer as erasure_consumer
+ from solace_infrastructure.runtime import (
+     ServiceRuntime,
+@@ -95,6 +96,7 @@ def build_personality_orchestrator(
+     settings: PersonalityServiceAppSettings,
+     *,
+     llm_client: UnifiedLLMClient | None,
++    event_bus: EventBus | None = None,
+ ) -> PersonalityOrchestrator:
+     """Compose the orchestrator on the runtime's Postgres pool and PHI codec (the only composition seam).
+ 
+@@ -129,6 +131,9 @@ def build_personality_orchestrator(
+         style_adapter=StyleAdapter(),
+         llm_client=llm_client,
+         repository=repository,
++        event_bus=event_bus,
++        # Without the runtime's plane (development only) the bridge makes one for the events.
++        erase_events=erase_user_events if runtime.event_plane is not None or settings.events_enabled else None,
+     )
+ 
+ 
+@@ -162,7 +167,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+             )
+         llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
+         await llm_client.initialize()
+-        orchestrator = build_personality_orchestrator(runtime, settings, llm_client=llm_client)
++        event_bus = EventBus()
++        orchestrator = build_personality_orchestrator(runtime, settings, llm_client=llm_client, event_bus=event_bus)
+         await orchestrator.initialize()
+         runtime.register_shutdown("personality_llm_client", llm_client.shutdown)
+         runtime.register_shutdown("personality_orchestrator", orchestrator.shutdown)
+@@ -184,7 +190,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         app.state.personality_orchestrator = orchestrator
+         app.state.llm_client = llm_client
+ 
+-        event_bus = EventBus()
+         app.state.event_bus = event_bus
+         if settings.events_enabled:
+             from .infrastructure.event_bridge import initialize_event_bridge, shutdown_event_bridge
 diff --git a/services/personality_service/src/ml/roberta_model.py b/services/personality_service/src/ml/roberta_model.py
 index 1faadbe..0d55ed2 100644
 --- a/services/personality_service/src/ml/roberta_model.py
@@ -26127,6 +26352,368 @@ index 0000000..8d6aa2d
 +    stored = await repo.get_profile_by_user(user_id)
 +    stored.updated_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
 +    assert (await _orch(repo).get_profile(user_id)).last_updated == datetime(2026, 1, 1, tzinfo=timezone.utc)
+diff --git a/services/personality_service/tests/test_mvp_302_profile_events.py b/services/personality_service/tests/test_mvp_302_profile_events.py
+new file mode 100644
+index 0000000..d5b8ae2
+--- /dev/null
++++ b/services/personality_service/tests/test_mvp_302_profile_events.py
+@@ -0,0 +1,356 @@
++"""MVP-302: profile updates reach the bus, with ids and counts only (WS-18.17)."""
++from __future__ import annotations
++
++import asyncio
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++import solace_events.schemas as canonical
++from fastapi.testclient import TestClient
++
++from services.personality_service.src import main as personality_main
++from services.personality_service.src.domain.errors import (
++    ProfileErasedError,
++    ProfilePersistenceError,
++    ProfileVersionConflictError,
++)
++from services.personality_service.src.domain.service import PersonalityOrchestrator, PersonalityServiceSettings
++from services.personality_service.src.events import (
++    DomainEvent,
++    EventBus,
++    EventType,
++    ProfileUpdatedEvent,
++    to_kafka_event,
++)
++from services.personality_service.src.infrastructure import event_bridge
++from services.personality_service.src.schemas import AssessmentSource, DetectPersonalityRequest, OceanScoresDTO
++from services.personality_service.tests.fixtures import InMemoryPersonalityRepository
++from solace_common.request_context import get_current_user_id
++from solace_events import service_plane
++from solace_events.publisher import InMemoryOutboxStore
++from solace_infrastructure.gdpr import ErasureIncomplete
++
++LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
++             "relax with friends and talk about the new ideas we discovered together")
++SCORES = OceanScoresDTO(openness=0.9, conscientiousness=0.6, extraversion=0.5, agreeableness=0.8, neuroticism=0.4,
++                        overall_confidence=0.7)
++TRAITS = ("openness", "conscientiousness", "extraversion", "agreeableness", "neuroticism")
++
++
++class _FailingRepo(InMemoryPersonalityRepository):
++    async def save_profile(self, profile) -> None:
++        raise RuntimeError("DB connection lost")
++
++
++class _ConflictingOnceRepo(InMemoryPersonalityRepository):
++    conflicts = 1
++
++    async def save_profile(self, profile) -> None:
++        if self.conflicts:
++            self.conflicts -= 1
++            raise ProfileVersionConflictError("synthetic conflict")
++        await super().save_profile(profile)
++
++
++def _orch(bus, repo=None, erase_events=None) -> PersonalityOrchestrator:
++    more = {} if erase_events is None else {"erase_events": erase_events}
++    return PersonalityOrchestrator(settings=PersonalityServiceSettings(enable_llm_detection=False),
++                                   llm_client=None, repository=repo, event_bus=bus, **more)
++
++
++def _detect(user_id, text=LONG_TEXT) -> DetectPersonalityRequest:
++    return DetectPersonalityRequest(user_id=user_id, text=text)
++
++
++async def test_mvp_302_detect_publishes_profile_updated_without_scores() -> None:
++    bus = EventBus()
++    user_id = uuid4()
++    await _orch(bus).detect_personality(_detect(user_id))
++    events = bus.get_events_by_type(EventType.PROFILE_UPDATED)
++    assert len(events) == 1 and events[0].user_id == user_id
++    assert set(events[0].payload) == {"assessment_count", "version"}
++    kafka = to_kafka_event(events[0])
++    assert isinstance(kafka, canonical.PersonalityProfileUpdatedEvent) and kafka.assessment_count == 1
++    assert not set(TRAITS) & set(kafka.model_dump())
++    assert [event.event_type for event in bus.get_published_events()] == [EventType.PROFILE_UPDATED]
++
++
++async def test_mvp_302_submitted_scores_publish_the_stored_counts() -> None:
++    bus, repo, user_id = EventBus(), InMemoryPersonalityRepository(), uuid4()
++    orch = _orch(bus, repo)
++    for _ in range(2):
++        await orch.update_profile_from_scores(user_id, SCORES, AssessmentSource.LLM_ZERO_SHOT)
++    stored = await repo.get_profile_by_user(user_id)
++    first, second = bus.get_published_events()
++    assert first.payload["assessment_count"] == 1
++    assert second.payload == {"assessment_count": 2, "version": stored.version}
++    assert second.aggregate_id == stored.profile_id and second.user_id == user_id
++
++
++async def test_mvp_302_a_write_conflict_publishes_once() -> None:
++    bus = EventBus()
++    await _orch(bus, _ConflictingOnceRepo()).detect_personality(_detect(uuid4()))
++    assert len(bus.get_published_events()) == 1
++
++
++async def test_mvp_302_failed_persist_publishes_nothing() -> None:
++    bus = EventBus()
++    with pytest.raises(ProfilePersistenceError):
++        await _orch(bus, _FailingRepo()).detect_personality(_detect(uuid4()))
++    assert bus.get_published_events() == []
++
++
++async def test_mvp_302_a_detection_without_evidence_publishes_nothing() -> None:
++    bus = EventBus()
++    await _orch(bus).detect_personality(_detect(uuid4(), "the weather is fine"))
++    assert bus.get_published_events() == []
++
++
++async def test_mvp_302_an_erased_user_publishes_nothing() -> None:
++    bus, user_id = EventBus(), uuid4()
++    orch = _orch(bus)
++    await orch.purge_user_state(user_id)
++    with pytest.raises(ProfileErasedError):
++        await orch.detect_personality(_detect(user_id))
++    assert bus.get_published_events() == []
++
++
++async def test_mvp_302_an_erasure_during_the_write_publishes_nothing() -> None:
++    class _ErasedWhileSavingRepo(InMemoryPersonalityRepository):
++        async def save_profile(self, profile) -> None:
++            await super().save_profile(profile)
++            await orch.purge_user_state(profile.user_id)
++
++    bus = EventBus()
++    orch = _orch(bus, _ErasedWhileSavingRepo())
++    await orch.update_profile_from_scores(uuid4(), SCORES, AssessmentSource.LLM_ZERO_SHOT)
++    assert bus.get_published_events() == []
++
++
++async def test_mvp_302_purge_forgets_the_events_of_that_user_only() -> None:
++    bus, erased, kept = EventBus(), uuid4(), uuid4()
++    orch = _orch(bus)
++    await orch.detect_personality(_detect(erased))
++    await orch.detect_personality(_detect(kept))
++    await orch.purge_user_state(erased)
++    await orch.purge_user_state(erased)  # safe to repeat
++    assert [event.user_id for event in bus.get_published_events()] == [kept]
++
++
++async def test_mvp_302_the_bus_history_is_bounded() -> None:
++    bus = EventBus()
++    events = [DomainEvent(user_id=uuid4()) for _ in range(1001)]
++    await bus.publish_batch(events)
++    history = bus.get_published_events()
++    assert isinstance(history, list) and history == events[1:]
++    bus.forget_user(events[-1].user_id)
++    await bus.publish_batch(events)
++    assert bus.get_published_events() == events[1:]  # an erasure does not lift the bound
++
++
++async def test_mvp_302_a_failing_subscriber_does_not_fail_the_stored_assessment() -> None:
++    async def fail(event) -> None:
++        raise RuntimeError("synthetic subscriber failure")
++
++    bus, repo, user_id = EventBus(), InMemoryPersonalityRepository(), uuid4()
++    bus.subscribe_all(fail)
++    await _orch(bus, repo).detect_personality(_detect(user_id))
++    assert (await repo.get_profile_by_user(user_id)).assessment_count == 1
++
++
++async def test_mvp_302_an_erasure_beside_the_publish_removes_the_captured_event(monkeypatch) -> None:
++    """The event is captured under the user's lock, so the erasure of the event rows comes after it."""
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    monkeypatch.delenv("EVENTS_ENABLED", raising=False)
++    monkeypatch.setattr(service_plane, "_planes", {})
++    monkeypatch.setattr(event_bridge, "_bridge", None)
++    capturing, release = asyncio.Event(), asyncio.Event()
++    captured = []
++    save = InMemoryOutboxStore.save
++
++    async def slow_save(self, record, *, conn=None):
++        capturing.set()
++        await release.wait()
++        captured.append(record)
++        return await save(self, record, conn=conn)
++
++    monkeypatch.setattr(InMemoryOutboxStore, "save", slow_save)
++    bus, user_id = EventBus(), uuid4()
++    orch = _orch(bus, InMemoryPersonalityRepository())
++    await event_bridge.initialize_event_bridge(event_bus=bus, use_mock=True, postgres_pool=None)
++    try:
++        detection = asyncio.create_task(orch.detect_personality(_detect(user_id)))
++        await asyncio.wait_for(capturing.wait(), 2)
++
++        async def erase() -> int:
++            await orch.build_erasure().erase(str(user_id))
++            return await service_plane.erase_user_events(user_id)
++
++        erasure = asyncio.create_task(erase())
++        done, _ = await asyncio.wait({erasure}, timeout=0.2)
++        assert not done
++        release.set()
++        await detection
++        assert await erasure == 1
++    finally:
++        release.set()
++        await event_bridge.shutdown_event_bridge()
++    [record] = captured
++    assert (record.event_type, record.aggregate_id) == ("personality.profile.updated", user_id)
++    assert bus.get_published_events() == []
++
++
++def test_mvp_302_composition_hands_the_bus_to_the_orchestrator() -> None:
++    bus = EventBus()
++    runtime = SimpleNamespace(pg_pool=None, phi_codec=None, redis=None, event_plane=None)
++    orch = personality_main.build_personality_orchestrator(runtime, personality_main.SETTINGS, llm_client=None,
++                                                           event_bus=bus)
++    assert orch._event_bus is bus
++
++
++@pytest.mark.parametrize(("runtime_plane", "events_enabled", "erases"), [
++    (True, True, True), (True, False, True),
++    (False, True, True),  # the bridge then makes the plane itself (development only)
++    (False, False, False)])
++def test_mvp_302_composition_erases_the_event_rows_wherever_a_plane_runs(runtime_plane, events_enabled, erases) -> None:
++    runtime = SimpleNamespace(pg_pool=None, phi_codec=None, redis=None,
++                              event_plane=object() if runtime_plane else None)
++    settings = personality_main.SETTINGS.model_copy(update={"events_enabled": events_enabled})
++    orch = personality_main.build_personality_orchestrator(runtime, settings, llm_client=None)
++    assert orch._erase_events is (service_plane.erase_user_events if erases else None)
++
++
++def test_mvp_302_the_lifespan_publishes_on_the_bus_that_is_bridged(monkeypatch, tmp_path) -> None:
++    """From the running app to the outbox row, and away again with the user's own erasure."""
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setenv("EVENTS_ENABLED", "false")  # the runtime's plane then needs no broker
++    monkeypatch.setattr(service_plane, "_planes", {})
++    monkeypatch.setattr(event_bridge, "_bridge", None)
++    monkeypatch.setattr(personality_main, "SETTINGS",
++                        personality_main.SETTINGS.model_copy(update={"events_enabled": True}))
++    user_id = uuid4()
++    with TestClient(personality_main.app) as client:
++        state = personality_main.app.state
++        orch = state.personality_orchestrator
++        assert orch._event_bus is state.event_bus
++        records = state.runtime.event_plane._outbox_store._records
++        client.portal.call(orch.update_profile_from_scores, user_id, SCORES, AssessmentSource.LLM_ZERO_SHOT)
++        assert [(row.event_type, row.aggregate_id) for row in records.values()] == [
++            ("personality.profile.updated", user_id)]
++        client.portal.call(orch.delete_user_data, user_id)
++        assert records == {}
++
++
++async def test_mvp_302_forget_user_leaves_events_without_that_user() -> None:
++    bus, user_id = EventBus(), uuid4()
++    other = DomainEvent()
++    await bus.publish_batch([ProfileUpdatedEvent.create(uuid4(), user_id, assessment_count=1, version=2), other])
++    bus.forget_user(user_id)
++    assert bus.get_published_events() == [other]
++
++
++# ------------------------------------------------------------------ the service's own erasure (DELETE /user/{user_id})
++
++
++@pytest.fixture
++async def bridged_bus(monkeypatch):
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    monkeypatch.delenv("EVENTS_ENABLED", raising=False)
++    monkeypatch.setattr(service_plane, "_planes", {})
++    monkeypatch.setattr(event_bridge, "_bridge", None)
++    bus = EventBus()
++    await event_bridge.initialize_event_bridge(event_bus=bus, use_mock=True, postgres_pool=None)
++    yield bus
++    await event_bridge.shutdown_event_bridge()
++
++
++def _users_with_rows() -> list:
++    records = service_plane.get_service_event_plane("personality-service")._outbox_store._records
++    return [row.aggregate_id for row in records.values()]
++
++
++@pytest.mark.parametrize("repo", [InMemoryPersonalityRepository, None])
++async def test_mvp_302_the_direct_erasure_removes_the_event_rows_of_that_user_only(bridged_bus, repo) -> None:
++    acting = []
++
++    async def erase_events(user_id) -> int:
++        acting.append(get_current_user_id())
++        return await service_plane.erase_user_events(user_id)
++
++    orch = _orch(bridged_bus, repo and repo(), erase_events)
++    erased, kept = uuid4(), uuid4()
++    for user_id in (erased, kept):
++        await orch.detect_personality(_detect(user_id))
++    assert _users_with_rows() == [erased, kept]
++    report = await orch.delete_user_data(erased)
++    assert _users_with_rows() == [kept]
++    assert report.deleted == ({"personality_postgres": 1} if repo else {}) | {"event_tables": 1}
++    assert acting == [str(erased)]
++
++
++@pytest.mark.parametrize("repo", [InMemoryPersonalityRepository, None])
++async def test_mvp_302_the_direct_erasure_waits_for_an_event_that_is_being_captured(
++        monkeypatch, bridged_bus, repo) -> None:
++    capturing, release = asyncio.Event(), asyncio.Event()
++    save = InMemoryOutboxStore.save
++
++    async def slow_save(self, record, *, conn=None):
++        capturing.set()
++        await release.wait()
++        return await save(self, record, conn=conn)
++
++    monkeypatch.setattr(InMemoryOutboxStore, "save", slow_save)
++    orch, user_id = _orch(bridged_bus, repo and repo(), service_plane.erase_user_events), uuid4()
++    detection = asyncio.create_task(orch.detect_personality(_detect(user_id)))
++    await asyncio.wait_for(capturing.wait(), 2)
++    erasure = asyncio.create_task(orch.delete_user_data(user_id))
++    done, _ = await asyncio.wait({erasure}, timeout=0.2)
++    release.set()
++    await detection
++    assert not done and (await erasure).deleted["event_tables"] == 1
++    assert _users_with_rows() == [] and bridged_bus.get_published_events() == []
++
++
++@pytest.mark.parametrize("repo", [InMemoryPersonalityRepository, None])
++async def test_mvp_302_event_rows_that_stay_make_the_direct_erasure_incomplete(repo) -> None:
++    async def fail(user_id) -> int:
++        raise RuntimeError("synthetic event store failure")
++
++    store, user_id = repo and repo(), uuid4()
++    orch = _orch(EventBus(), store, fail)
++    await orch.detect_personality(_detect(user_id))
++    with pytest.raises(ErasureIncomplete) as failure:
++        await orch.delete_user_data(user_id)
++    assert set(failure.value.failed) == {"event_tables"}
++    assert store is None or await store.get_profile_by_user(user_id) is None
++
++
++async def test_mvp_302_a_failed_profile_erase_still_removes_the_event_rows(bridged_bus) -> None:
++    class _EraseFailsRepo(InMemoryPersonalityRepository):
++        async def delete_user_data(self, user_id) -> int:
++            raise RuntimeError("synthetic store failure")
++
++    orch, user_id = _orch(bridged_bus, _EraseFailsRepo(), service_plane.erase_user_events), uuid4()
++    await orch.detect_personality(_detect(user_id))
++    with pytest.raises(ErasureIncomplete) as failure:
++        await orch.delete_user_data(user_id)
++    assert set(failure.value.failed) == {"personality_postgres"} and _users_with_rows() == []
++
++
++async def test_mvp_302_the_account_deletion_keeps_its_own_event_erasure() -> None:
++    """The ``user.deleted`` consumer erases the event rows itself, under the same store name."""
++    orch = _orch(EventBus(), InMemoryPersonalityRepository(), service_plane.erase_user_events)
++    assert orch.build_erasure().store_names == ("personality_postgres",)
++
++
++async def test_mvp_302_a_tombstone_of_another_process_forgets_the_users_events() -> None:
++    bus, repo = EventBus(), InMemoryPersonalityRepository()
++    here, elsewhere = _orch(bus, repo), _orch(EventBus(), repo)
++    erased, kept = uuid4(), uuid4()
++    for user_id in (erased, kept):
++        await here.detect_personality(_detect(user_id))
++    await elsewhere.delete_user_data(erased)
++    with pytest.raises(ProfileErasedError):
++        await here.detect_personality(_detect(erased))
++    assert [event.user_id for event in bus.get_published_events()] == [kept]
 diff --git a/services/personality_service/tests/test_mvp_304_persist_before_cache.py b/services/personality_service/tests/test_mvp_304_persist_before_cache.py
 index d879fa0..16d06f4 100644
 --- a/services/personality_service/tests/test_mvp_304_persist_before_cache.py
@@ -39196,6 +39783,59 @@ index 79aa823..962a01a 100644
 +    assert (await request.send()).status_code == 503
 +    assert time.monotonic() - started < _ONE_WAIT
 +    assert [row[:2] for row in trail.begun] == [(request.row[0], O.ERROR)]
+diff --git a/src/solace_events/consumer.py b/src/solace_events/consumer.py
+index 7c92e07..1cefb6c 100644
+--- a/src/solace_events/consumer.py
++++ b/src/solace_events/consumer.py
+@@ -176,29 +176,34 @@ class OffsetTracker:
+     ) -> int | None:
+         """Mark offset as processed, return committable offset if available.
+ 
+-        Walks contiguous processed offsets from the lowest tracked to find the
+-        highest safe commit point.
++        Walks contiguous processed offsets from the last commit point (the lowest tracked offset before the first
++        commit), never past one still pending. Processed offsets below the commit point are dropped (MVP-265).
+         """
+         async with self._lock:
+             key = (topic, partition)
+             if key not in self._pending:
+                 return None
+-            self._pending[key].discard(offset)
+-            self._processed[key].add(offset)
+-            if not self._pending[key]:
++            pending = self._pending[key]
++            processed = self._processed[key]
++            pending.discard(offset)
++            if not pending:
+                 committable = self._max_offset.get(key, offset) + 1
+-                self._offsets[key] = committable
++                self._offsets[key] = self._min_offset[key] = committable
++                processed.clear()
+                 return committable
+-            # Walk contiguous processed offsets from the start
+-            processed = self._processed[key]
+-            cursor = self._min_offset[key]
++            start = self._offsets.get(key, self._min_offset[key])
++            if offset >= start:  # a redelivery below the commit point is already covered by it
++                processed.add(offset)
++            cursor = start
+             while cursor in processed:
+                 cursor += 1
+-            prev_committed = self._offsets.get(key, self._min_offset[key])
+-            if cursor > prev_committed:
+-                self._offsets[key] = cursor
+-                return cursor
+-            return None
++            # A redelivered offset is pending again, possibly below ``start``.
++            cursor = min(cursor, min(pending))
++            if cursor <= start:
++                return None
++            processed.difference_update(range(start, cursor))
++            self._offsets[key] = self._min_offset[key] = cursor
++            return cursor
+ 
+     async def get_committed(self, topic: str, partition: int) -> int | None:
+         """Get last committed offset for partition."""
 diff --git a/src/solace_infrastructure/runtime/bootstrap.py b/src/solace_infrastructure/runtime/bootstrap.py
 index 9876c9a..588ff32 100644
 --- a/src/solace_infrastructure/runtime/bootstrap.py
@@ -42507,6 +43147,41 @@ index 0000000..657eb23
 +    for name in ("requirements.lock", "requirements-dev.lock"):
 +        pin = re.search(r"^cryptography==([0-9.]+)", (ROOT / name).read_text(encoding="utf-8"), re.M)
 +        assert pin and Version(pin[1]) >= Version("50.0.0"), name
+diff --git a/tests/build/test_mvp_269_topic_registry.py b/tests/build/test_mvp_269_topic_registry.py
+new file mode 100644
+index 0000000..554959c
+--- /dev/null
++++ b/tests/build/test_mvp_269_topic_registry.py
+@@ -0,0 +1,29 @@
++"""MVP-269 (Kafka part): there is one topic registry, it carries the D-24 retention, and no broker creates topics itself."""
++from __future__ import annotations
++
++import pytest
++
++from solace_events.config import TOPIC_CONFIGS, SolaceTopic
++from solace_infrastructure.kafka.topics import TopicManager
++from tests.deploy.conftest import registry, render  # noqa: F401  # the merged compose files, as compose reads them
++
++SEVEN_DAYS_MS = 7 * 24 * 3600 * 1000
++
++
++def test_mvp_269_registry_carries_d24_retention() -> None:
++    assert set(TOPIC_CONFIGS) == set(SolaceTopic)
++    assert TOPIC_CONFIGS[SolaceTopic.SAFETY].retention_ms == SEVEN_DAYS_MS
++    assert TOPIC_CONFIGS[SolaceTopic.USERS].retention_ms == SEVEN_DAYS_MS
++
++
++def test_mvp_269_the_older_registry_holds_the_same_topics() -> None:
++    manager = TopicManager()
++    manager.register_solace_topics()
++    older = {name: (topic.partitions, topic.retention_ms) for name, topic in manager.get_registered_topics().items()}
++    assert older == {topic.name: (topic.partitions, topic.retention_ms) for topic in TOPIC_CONFIGS.values()}
++
++
++@pytest.mark.parametrize("profile", ["dev", "strict"])
++def test_mvp_269_the_broker_creates_no_topic_itself(render, profile) -> None:  # noqa: F811
++    broker = render(profile).services["kafka"]["environment"]
++    assert broker["KAFKA_AUTO_CREATE_TOPICS_ENABLE"] == "false"
 diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
 index efe31a8..24adb9a 100644
 --- a/tests/clinical/test_ws12_f2_clinical_record.py
@@ -52144,6 +52819,109 @@ index 0000000..0d7132c
 +    checked = importlib.import_module(sys.argv[1]).app
 +    own = [getattr(importlib.import_module(name.partition(":")[0]), name.partition(":")[2]) for name in sys.argv[2:]]
 +    print(_MARK + json.dumps(inspect_app(checked, own)))
+diff --git a/tests/solace_events/test_mvp_265_offset_tracker_pruning.py b/tests/solace_events/test_mvp_265_offset_tracker_pruning.py
+new file mode 100644
+index 0000000..1d4b2a8
+--- /dev/null
++++ b/tests/solace_events/test_mvp_265_offset_tracker_pruning.py
+@@ -0,0 +1,97 @@
++"""MVP-265: ``OffsetTracker`` keeps only the offsets it still needs, and pruning never moves a commit too far."""
++from __future__ import annotations
++
++import random
++
++from solace_events.consumer import OffsetTracker
++
++
++async def _commit_first_ten(tracker: OffsetTracker) -> None:
++    for off in range(10):
++        await tracker.track_received("t", 0, off)
++        await tracker.mark_processed("t", 0, off)
++    assert await tracker.get_committed("t", 0) == 10
++
++
++async def test_mvp_265_processed_offsets_are_pruned() -> None:
++    tracker = OffsetTracker()
++    for off in range(10_000):
++        await tracker.track_received("solace.assessments", 0, off)
++        await tracker.mark_processed("solace.assessments", 0, off)
++    assert len(tracker._processed[("solace.assessments", 0)]) <= 1
++    assert await tracker.get_committed("solace.assessments", 0) == 10_000
++
++
++async def test_mvp_265_out_of_order_commit_still_correct_after_pruning() -> None:
++    tracker = OffsetTracker()
++    for off in (1, 2, 3):
++        await tracker.track_received("t", 0, off)
++    assert await tracker.mark_processed("t", 0, 2) is None
++    assert await tracker.mark_processed("t", 0, 1) == 3
++    assert await tracker.mark_processed("t", 0, 3) == 4
++    assert len(tracker._processed[("t", 0)]) <= 1
++
++
++async def test_mvp_265_pruned_while_messages_stay_in_flight() -> None:
++    """A busy partition never drains: the walk itself must prune, not only the drained case."""
++    tracker = OffsetTracker()
++    await tracker.track_received("t", 0, 0)
++    for off in range(1, 1_000):
++        await tracker.track_received("t", 0, off)
++        assert await tracker.mark_processed("t", 0, off - 1) == off
++        assert len(tracker._processed[("t", 0)]) == 0
++
++
++async def test_mvp_265_redelivery_below_pruned_point_is_not_committed_past() -> None:
++    tracker = OffsetTracker()
++    await _commit_first_ten(tracker)
++    for off in (10, 11):
++        await tracker.track_received("t", 0, off)
++    await tracker.track_received("t", 0, 5)  # redelivered, not processed yet
++    assert await tracker.mark_processed("t", 0, 10) is None  # 5 is still unprocessed
++    assert await tracker.get_committed("t", 0) == 10
++    assert await tracker.mark_processed("t", 0, 5) == 11
++
++
++async def test_mvp_265_redelivery_below_pruned_point_does_not_pin_the_commit() -> None:
++    tracker = OffsetTracker()
++    await _commit_first_ten(tracker)
++    for off in (10, 11):
++        await tracker.track_received("t", 0, off)
++    await tracker.track_received("t", 0, 5)
++    assert await tracker.mark_processed("t", 0, 5) is None
++    assert await tracker.mark_processed("t", 0, 10) == 11
++    assert len(tracker._processed[("t", 0)]) == 0
++
++
++async def test_mvp_265_commit_never_passes_an_unprocessed_offset() -> None:
++    """Random receive, finish and redeliver order. The commit only rises and never passes work in flight."""
++    rng = random.Random(265)  # noqa: S311 (a fixed seed, not a secret)
++    tracker = OffsetTracker()
++    pending: set[int] = set()
++    next_offset = 0
++    committed = 0
++    for _ in range(20_000):
++        roll = rng.random()
++        if roll < 0.45 or not pending:
++            offset, next_offset = next_offset, next_offset + 1
++            pending.add(offset)
++            await tracker.track_received("t", 0, offset)
++        elif roll < 0.50:
++            offset = rng.randrange(max(0, next_offset - 30), next_offset)
++            pending.add(offset)
++            await tracker.track_received("t", 0, offset)
++        else:
++            offset = rng.choice(sorted(pending))
++            pending.discard(offset)
++            result = await tracker.mark_processed("t", 0, offset)
++            if result is not None:
++                assert result >= committed
++                # A redelivery of an offset that was already committed does not take the commit back.
++                assert all(result <= off or off < committed for off in pending)
++                committed = result
++            assert len(tracker._processed[("t", 0)]) <= next_offset - committed
++    for offset in sorted(pending):
++        await tracker.mark_processed("t", 0, offset)
++    assert await tracker.get_committed("t", 0) == next_offset
++    assert not tracker._processed[("t", 0)]
 diff --git a/tests/solace_security/test_mvp_055_codec_adoption.py b/tests/solace_security/test_mvp_055_codec_adoption.py
 index 099e330..05c634d 100644
 --- a/tests/solace_security/test_mvp_055_codec_adoption.py
