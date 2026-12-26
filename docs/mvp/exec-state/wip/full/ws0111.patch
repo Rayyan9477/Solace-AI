@@ -15451,10 +15451,10 @@ index 0804a0b..c593409 100644
      ("realinfra", [*RUN, "--tier", "realinfra", "--require-realinfra"]),
 diff --git a/scripts/ci/coverage_gate.py b/scripts/ci/coverage_gate.py
 new file mode 100644
-index 0000000..e0c8eac
+index 0000000..b2cdfe6
 --- /dev/null
 +++ b/scripts/ci/coverage_gate.py
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,95 @@
 +"""MVP-243: fail when the measured coverage is below the total threshold or a safety-critical floor. Stdlib only.
 +
 +The thresholds are in pyproject.toml ([tool.coverage.report] fail_under and [tool.solace.coverage_floors]). The report
@@ -15470,6 +15470,8 @@ index 0000000..e0c8eac
 +from pathlib import Path
 +
 +ROOT = Path(__file__).resolve().parents[2]
++#: [tool.coverage.run] source. Another file in the report, such as a copy that a test made, would count in the total.
++MEASURED = ("src/", "services/")
 +
 +
 +def _shown(percent: float) -> float:
@@ -15505,6 +15507,10 @@ index 0000000..e0c8eac
 +        problems.append("total: not in the report")
 +    elif total < fail_under:
 +        problems.append(f"total {_shown(total)} < {float(fail_under)}")
++    foreign = [name for name in report.get("files", {}) if not name.replace("\\", "/").startswith(MEASURED)]
++    if foreign:
++        problems.append(f"{len(foreign)} file{'s' * (len(foreign) > 1)} outside src/ and services/ in the report, "
++                        f"first {foreign[0]}")
 +    if not floors:
 +        problems.append("no coverage floor is configured")
 +    for directory, floor in floors.items():
@@ -15646,24 +15652,27 @@ index 0000000..10682ee
 +if __name__ == "__main__":
 +    sys.exit(main())
 diff --git a/scripts/ci/run_suites.py b/scripts/ci/run_suites.py
-index 456234a..a1f2e8a 100644
+index 456234a..79e9c33 100644
 --- a/scripts/ci/run_suites.py
 +++ b/scripts/ci/run_suites.py
-@@ -22,6 +22,32 @@ TIERS = ("unit", "realinfra", "e2e", "clinical", "contract")
+@@ -22,6 +22,38 @@ TIERS = ("unit", "realinfra", "e2e", "clinical", "contract")
  _BASE = ["-o", "addopts=", "-p", "no:logging", "-q"]
  
  
-+def coverage_args() -> list[str]:
-+    """pytest-cov for one suite of a --coverage run: data only, over the source of pyproject.toml.
++def coverage_args(suite: str) -> list[str]:
++    """pytest-cov for one suite of a --coverage run: data only, over src/ and services/ of this tree.
 +
-+    pytest-cov takes fail_under from that file too; it is for the combined report, so no single suite is held to it.
++    The two are absolute: every Python that a test starts gets them too, and would find a relative one in its own
++    working directory, such as the copy of src/ that a test made and pytest deletes before the report is written.
++    pytest-cov takes fail_under from pyproject.toml; it is for the combined report, so no single suite is held to it.
 +    """
-+    return ["--cov", f"--cov-config={ROOT / 'pyproject.toml'}", "--cov-branch", "--cov-report=",
++    untraced = [f"--ignore={ROOT / path}" for path in UNTRACED if path.startswith(suite.rstrip("/") + "/")]
++    return [*untraced, f"--cov={ROOT / 'src'}", f"--cov={ROOT / 'services'}", f"--cov-config={ROOT / 'pyproject.toml'}", "--cov-branch", "--cov-report=",
 +            "--cov-fail-under=0"]
 +
 +
 +def combine_coverage(data_files: list[Path], outdir: Path, env: dict[str, str]) -> bool:
-+    """Combine exactly this run's data files into OUTDIR/coverage.json."""
++    """Combine exactly this run's data files into OUTDIR/coverage.json. False when any of them is not in it."""
 +    env = {k: v for k, v in env.items() if not k.startswith("COV_CORE_")}
 +    env["COVERAGE_FILE"] = str(outdir / ".coverage")
 +    have = [str(f) for f in data_files if f.is_file()]
@@ -15676,13 +15685,16 @@ index 456234a..a1f2e8a 100644
 +    for cmd in (["combine", *have], ["json", "--fail-under=0", "-o", str(outdir / "coverage.json")]):
 +        if subprocess.run(coverage + cmd, env=env, cwd=str(ROOT)).returncode:
 +            return False
-+    return len(have) == len(data_files)
++    left = [f for f in have if Path(f).exists()]  # coverage removes what it used and only warns about the rest
++    for f in left:
++        print(f"coverage data not used: {f}")
++    return len(have) == len(data_files) and not left
 +
 +
  def build_command(path: str, tier: str) -> list[str]:
      cmd = [sys.executable, "-m", "pytest", path, *_BASE]
      if tier == "unit":
-@@ -71,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
+@@ -71,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
      ap.add_argument("--require-realinfra", action="store_true")
      ap.add_argument("--strict-paths", action="store_true")
      ap.add_argument("--cwd", default=None)
@@ -15690,8 +15702,13 @@ index 456234a..a1f2e8a 100644
      ap.add_argument("--list-json", action="store_true")
      ap.add_argument("--dry-run", action="store_true")
      args = ap.parse_args(argv)
-@@ -90,6 +117,11 @@ def main(argv: list[str] | None = None) -> int:
-     if args.tier == "unit" and not (args.suite or args.path or args.dry_run):  # the whole tier
+@@ -87,9 +120,15 @@ def main(argv: list[str] | None = None) -> int:
+ 
+     env = child_env(args.tier, profile=args.profile, require_realinfra=args.require_realinfra)
+     cwd = str(Path(args.cwd).resolve()) if args.cwd else str(ROOT)
+-    if args.tier == "unit" and not (args.suite or args.path or args.dry_run):  # the whole tier
++    if args.tier == "unit" and not args.dry_run and (args.coverage or not (args.suite or args.path)):
++        # the whole tier, or any --coverage run: a full load takes about 7 minutes under tracing
          # a broken lexicon is for the tests to report, so the answer is not looked at
          subprocess.run([sys.executable, "-c", _COMPILE_LEXICON], env=env, cwd=str(ROOT))
 +    outdir = Path(args.coverage).resolve() if args.coverage and not args.dry_run else None
@@ -15702,7 +15719,7 @@ index 456234a..a1f2e8a 100644
      results: list[tuple[str, str]] = []
      for p in paths:
          target = Path(p) if Path(p).is_absolute() else ROOT / p
-@@ -105,15 +137,26 @@ def main(argv: list[str] | None = None) -> int:
+@@ -105,15 +144,31 @@ def main(argv: list[str] | None = None) -> int:
              print(" ".join(cmd))
              results.append(("DRY", p))
              continue
@@ -15710,9 +15727,10 @@ index 456234a..a1f2e8a 100644
 +        suite_env = env
 +        if outdir:
 +            data_file = outdir / f".coverage.{len(data_files)}"
-+            data_file.unlink(missing_ok=True)
++            for old in (data_file, *outdir.glob(f"{data_file.name}.*")):  # pytest-cov would take in an earlier run's
++                old.unlink(missing_ok=True)
 +            data_files.append(data_file)
-+            cmd += coverage_args()
++            cmd += coverage_args(p)
 +            suite_env = {**env, "COVERAGE_FILE": str(data_file)}
 +        rc = subprocess.run(cmd, env=suite_env, cwd=cwd).returncode
          results.append(("PASS" if rc in (0, 5) else "FAIL", p))
@@ -15725,9 +15743,13 @@ index 456234a..a1f2e8a 100644
      failed = any(s == "FAIL" for s, _ in results)
      missing = any(s == "MISSING" for s, _ in results)
 -    return 1 if failed or (missing and args.strict_paths) else 0
++    if outdir:
++        for path in UNTRACED:
++            print(f"NOT TRACED {path}: run_suites.py without --coverage runs it")
 +    if not combined:
 +        print("FAIL coverage report")
-+    return 1 if failed or not combined or (missing and args.strict_paths) else 0
++    # a suite that is not there is missing from the report too, so a --coverage run cannot pass without it
++    return 1 if failed or not combined or (missing and (args.strict_paths or outdir)) else 0
  
  
  if __name__ == "__main__":
@@ -52304,10 +52326,10 @@ index 0000000..657eb23
 +        assert pin and Version(pin[1]) >= Version("50.0.0"), name
 diff --git a/tests/build/test_mvp_243_coverage_gate.py b/tests/build/test_mvp_243_coverage_gate.py
 new file mode 100644
-index 0000000..7f997b1
+index 0000000..3859059
 --- /dev/null
 +++ b/tests/build/test_mvp_243_coverage_gate.py
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,323 @@
 +"""MVP-243: services/ is measured and a threshold gates CI, with a floor for safety-critical code."""
 +from __future__ import annotations
 +
@@ -52320,6 +52342,7 @@ index 0000000..7f997b1
 +import tomllib
 +from pathlib import Path
 +
++import pytest
 +import yaml
 +
 +ROOT = Path(__file__).resolve().parents[2]
@@ -52390,6 +52413,16 @@ index 0000000..7f997b1
 +    assert "total: not in the report" in check({"files": {}}, 70.0, floors)
 +
 +
++def test_mvp_243_a_file_outside_the_measured_source_fails_the_gate() -> None:
++    from scripts.ci.coverage_gate import check
++
++    floors = {"services/safety_service/src": 80.0}
++    for foreign in ("/tmp/copy/src/solace_clinical/screen.py", "C:\\copy\\src\\a.py", "../src/a.py", "scripts/ci/suites.py"):
++        report = _report(75.0, 90.0)
++        report["files"][foreign] = _file(10, 10, 0, 0)
++        assert check(report, 70.0, floors) == [f"1 file outside src/ and services/ in the report, first {foreign}"]
++
++
 +def _gate(report: Path, pyproject: Path) -> subprocess.CompletedProcess:
 +    return subprocess.run([sys.executable, str(GATE), "--report", str(report), "--pyproject", str(pyproject)],
 +                          capture_output=True, text=True, timeout=60)
@@ -52453,6 +52486,138 @@ index 0000000..7f997b1
 +    assert (tmp_path / "out" / "coverage.json").is_file()
 +
 +
++def _files(out: Path) -> dict:
++    report = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
++    return {k.replace("\\", "/"): v["summary"] for k, v in report["files"].items()}
++
++
++def test_mvp_243_a_package_copied_by_a_test_is_not_measured(tmp_path: Path) -> None:
++    """Two clinical tests run children on a copy of src/ that pytest has deleted by the time of the report."""
++    suite = _suite(tmp_path, "d", f"""
++import os, shutil, subprocess, sys
++
++def _child(cwd, pythonpath, module):
++    subprocess.run([sys.executable, "-c", f"import {{module}}"], cwd=cwd, check=True,
++                   env={{**os.environ, "PYTHONPATH": str(pythonpath)}})
++
++def test_d(tmp_path):
++    shutil.copytree({str(ROOT / "src" / "solace_common")!r}, tmp_path / "src" / "solace_common")
++    _child(tmp_path, tmp_path / "src", "solace_common.enums")
++    _child(tmp_path, {str(ROOT / "src")!r}, "solace_common.exceptions")
++    shutil.rmtree(tmp_path / "src")
++""")
++    out = tmp_path / "out"
++    r = _run("--tier", "unit", "--path", str(suite), "--coverage", str(out))
++    assert r.returncode == 0, r.stdout + r.stderr
++    files = _files(out)
++    assert [k for k in files if not k.startswith(("src/", "services/"))] == []
++    assert files["src/solace_common/exceptions.py"]["covered_lines"] > 0  # the child is measured, wherever it runs
++
++
++def _data(path: Path, source: str) -> Path:
++    from coverage import CoverageData
++
++    data = CoverageData(str(path))
++    data.add_arcs({str(ROOT / source): {(-1, 1), (1, -1)}})
++    data.write()
++    return path
++
++
++def test_mvp_243_data_that_an_interrupted_run_left_is_not_counted(tmp_path: Path) -> None:
++    out = tmp_path / "out"
++    out.mkdir()
++    _data(out / ".coverage.0.host.4711.abc", "src/solace_common/exceptions.py")
++    suite = _suite(tmp_path, "e", "def test_e():\n    import solace_common.enums\n")
++    r = _run("--tier", "unit", "--path", str(suite), "--coverage", str(out))
++    assert r.returncode == 0, r.stdout + r.stderr
++    files = _files(out)
++    assert files["src/solace_common/enums.py"]["covered_lines"] > 0
++    assert files["src/solace_common/exceptions.py"]["covered_lines"] == 0
++
++
++def test_mvp_243_a_suite_that_is_not_there_fails_the_coverage_run(tmp_path: Path) -> None:
++    suite = _suite(tmp_path, "f", "def test_f():\n    import solace_common.enums\n")
++    paths = ("--tier", "unit", "--path", str(suite), "--path", str(tmp_path / "renamed"))
++    r = _run(*paths, "--coverage", str(tmp_path / "out"))
++    assert r.returncode == 1, r.stdout + r.stderr
++    assert f"MISSING {tmp_path / 'renamed'}" in r.stdout
++    assert _run(*paths).returncode == 0  # without --coverage only --strict-paths asks for it
++
++
++def test_mvp_243_data_that_cannot_be_used_fails_the_combine(tmp_path: Path, capfd: pytest.CaptureFixture) -> None:
++    from scripts.ci.run_suites import combine_coverage
++
++    good = _data(tmp_path / ".coverage.0", "src/solace_common/enums.py")
++    junk = tmp_path / ".coverage.1"
++    junk.write_text("not a database", encoding="utf-8")
++    assert combine_coverage([good, junk], tmp_path, dict(os.environ)) is False
++    assert f"coverage data not used: {junk}" in capfd.readouterr().out
++    # two suites with the same data are no failure: coverage uses one and removes both
++    same = [_data(tmp_path / f".coverage.{n}", "src/solace_common/enums.py") for n in (2, 3)]
++    assert combine_coverage(same, tmp_path, dict(os.environ)) is True
++
++
++@pytest.mark.parametrize(("absent", "failing", "expected"), [
++    (False, None, True), (True, None, False), (False, "combine", False), (False, "json", False)])
++def test_mvp_243_combine_needs_every_data_file_and_both_commands(
++        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absent: bool, failing: str | None, expected: bool) -> None:
++    from scripts.ci import run_suites
++
++    def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess:
++        if cmd[3] == "combine":
++            for used in cmd[4:]:
++                Path(used).unlink()
++        return subprocess.CompletedProcess(cmd, int(cmd[3] == failing))
++
++    monkeypatch.setattr(run_suites.subprocess, "run", run)
++    files = [tmp_path / ".coverage.0", tmp_path / ".coverage.1"]
++    for f in files[:1] if absent else files:
++        f.touch()
++    assert run_suites.combine_coverage(files, tmp_path, {}) is expected
++
++
++def test_mvp_243_the_long_property_files_run_in_the_unit_tier_but_not_under_tracing(
++        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
++    from scripts.ci import run_suites
++
++    calls: list[list[str]] = []
++
++    def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess:
++        calls.append(cmd)
++        return subprocess.CompletedProcess(cmd, 0)
++
++    monkeypatch.setattr(run_suites.subprocess, "run", run)
++    assert run_suites.UNTRACED
++    for path in run_suites.UNTRACED:
++        assert (ROOT / path).is_file(), path  # a renamed file would come back into the traced run unseen
++        suites = [p for p in run_suites.tier_paths("unit") if path.startswith(p + "/")]
++        assert len(suites) == 1, path
++        ignored = f"--ignore={ROOT / path}"
++        for args, expected in (([], False), (["--coverage", str(tmp_path / "out")], True)):
++            calls.clear()
++            run_suites.main(["--suite", suites[0], "--suite", "tests/scripts", *args])
++            clinical, other = (cmd for cmd in calls if "pytest" in cmd)
++            assert (ignored in clinical) is expected
++            assert ignored not in other
++            assert (f"NOT TRACED {path}" in capsys.readouterr().out) is expected
++
++
++def test_mvp_243_the_lexicon_is_compiled_before_any_traced_suite(
++        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    """A full load takes about 13 times as long under tracing (32 s of processor time, 411 s), in every process."""
++    from scripts.ci import run_suites
++
++    calls: list[list[str]] = []
++
++    def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess:
++        calls.append(cmd)
++        return subprocess.CompletedProcess(cmd, 0)
++
++    monkeypatch.setattr(run_suites.subprocess, "run", run)
++    run_suites.main(["--suite", "tests/scripts", "--coverage", str(tmp_path / "out")])
++    assert "write_compiled_lexicon" in calls[0][-1] and "pytest" in calls[1]
++
++
 +def test_mvp_243_no_data_leaves_no_old_report_for_the_gate(tmp_path: Path) -> None:
 +    out = tmp_path / "out"
 +    out.mkdir()
@@ -52483,6 +52648,7 @@ index 0000000..7f997b1
 +    assert "run_suites.py --tier unit --coverage build/coverage" in runs
 +    assert "coverage_gate.py --report build/coverage/coverage.json" in runs
 +    assert "if" not in job and not job.get("continue-on-error")
++    assert 0 < job["timeout-minutes"] <= 360  # GitHub's own limit would end the job without a word on the gate
 +    # the tests need the same throwaway secrets as in the unit job
 +    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
 +    secrets = [s["run"] for s in jobs["unit"]["steps"] if s.get("name") == "Generate throwaway test secrets"]

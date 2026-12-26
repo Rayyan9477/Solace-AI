@@ -441,10 +441,10 @@ index d2fb9e6..d8e5a5f 100644
  	$(PYTHON) scripts/ci/clean_checkout.py --tree $(TREE) --require-registry-match
  
 diff --git a/README.md b/README.md
-index 0b4547f..58851b0 100644
+index 0b4547f..30ba642 100644
 --- a/README.md
 +++ b/README.md
-@@ -1,262 +1,105 @@
+@@ -1,262 +1,108 @@
 -# 🌟 Solace-AI: Advanced Mental Health AI Companion Backend
 +# Solace-AI
  
@@ -658,13 +658,14 @@ index 0b4547f..58851b0 100644
 -source .venv/bin/activate  # On Windows: .venv\Scripts\Activate.ps1
 -uv pip sync --require-hashes requirements-dev.lock
 -```
--
++Settings are listed in [`.env.example`](.env.example), which is rendered from
++[`deploy/env/env-contract.yaml`](deploy/env/env-contract.yaml); do not edit it by hand.
+ 
 -Copy the development environment template:
 -```bash
 -cp .env.example .env
 -```
-+Settings are listed in [`.env.example`](.env.example), which is rendered from
-+[`deploy/env/env-contract.yaml`](deploy/env/env-contract.yaml); do not edit it by hand.
++## Tests
  
 -The stack boots on public, dev-only secrets. Optional: to use your own instead, do this once before section 3
 -(see [`docs/runbooks/secrets.md`](docs/runbooks/secrets.md)):
@@ -684,17 +685,16 @@ index 0b4547f..58851b0 100644
 -```bash
 -docker compose up -d
 -```
-+## Tests
++One process for each suite, at most four at a time:
  
 -Apply database migrations:
--```bash
+ ```bash
 -make migrate
 -# or: python -m scripts.db.migrate upgrade head
 -```
-+One process for each suite, at most four at a time:
- 
+-
 -Verify service health:
- ```bash
+-```bash
 -curl http://localhost:8000/health  # Orchestrator
 -curl http://localhost:8001/health  # User Service
 -curl http://localhost:8002/health  # Safety Service
@@ -763,7 +763,9 @@ index 0b4547f..58851b0 100644
 -- **[System Design Blueprint](system-design/README.md)**: In-depth technical specifications and Mermaid diagrams for all 5 core modules.
 -- **[Staging Bring-Up Runbook](docs/STAGING-BRINGUP.md)**: Instructions for deploying strict single-host staging and production stacks.
 -- **[MVP Remediation Hub](docs/mvp/README.md)**: Tracking hub for the MVP program, including decisions ([DECISIONS.md](docs/mvp/DECISIONS.md)), task tracker ([TRACKER.md](docs/mvp/TRACKER.md)), and open items ([OPEN-ITEMS.md](docs/mvp/OPEN-ITEMS.md)).
--
++The container tests of `tests/deploy`, `tests/bootstrap` and `tests/solace_testing` are in no tier: run each of these directories with the
++command for a single file and `SOLACE_REQUIRE_REALINFRA=1` in front of it.
+ 
 ----
 +## Where to read
  
@@ -5483,7 +5485,7 @@ index 10a56d7..899c56b 100644
  19. (D-05) The bare keyword of case index 1 in `test_rev25_reconcile.py` is HIGH and no longer CRITICAL, the test id
      `rope-chair` no longer pages, and a `clinical_negative` word alone no longer pages. Is each of these right?
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 7a0adad..3f7f449 100644
+index 7a0adad..95ee85a 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
 @@ -1,11 +1,12 @@
@@ -5528,7 +5530,7 @@ index 7a0adad..3f7f449 100644
  
  ### 2.2 No mobile / web frontend in this repo
  
-@@ -95,16 +96,92 @@ REST + WebSocket API documented in
+@@ -95,16 +96,93 @@ REST + WebSocket API documented in
  Google OAuth ships in MVP. Apple Sign In requires an Apple Developer
  Program enrollment ($99/yr) the team chose to defer.
  
@@ -5619,14 +5621,42 @@ index 7a0adad..3f7f449 100644
 -demo phase; not a production posture for many concurrent users.
 +Staging is one AWS host from `infrastructure/aws-staging/solace-staging.yaml`,
 +running the whole stack with docker compose. No Kubernetes, no second zone, no
-+failover. Losing the host means a new host, a render of the secrets and a
-+restore of the database (targets: at most 15 minutes of changes lost, service
++failover. Losing the host means a new host and a render of the secrets. The
++database is on a data volume of its own, which outlives the instance; when that is
++lost too, it means a restore (targets: at most 15 minutes of changes lost, service
 +back within 4 hours, D-09). Nothing has run on AWS yet
 +([release/PRR.md](release/PRR.md)).
  
  ### 3.2 Secrets: SOPS + age files, no central secret service (D-07)
  
-@@ -132,47 +209,66 @@ What remains:
+@@ -119,112 +197,166 @@ What remains:
+   empty, and no container starts until an operator supplies the key and renders
+   again. The crisis path is down until then.
+ - **Every container can reach the instance role.** IMDSv2 runs with hop limit 2,
+-  because the LLM services call Bedrock with that role. The role may only invoke the
+-  chosen Bedrock models, use Session Manager and reach its artifact paths.
++  because the LLM services call Bedrock with that role. The role may invoke the
++  chosen Bedrock models, use Session Manager, read the code archives, write the
++  results of the release gate and send host metrics. It may also **list, read and add
++  backups** in the backup bucket, through its KMS key. So a service that is broken into
++  can download every database backup and add objects to the place that a restore reads.
++  The backups are encrypted with `BACKUP_ENCRYPTION_KEY`, which that service does not
++  have, and the role can not delete a backup or shorten its lock.
+ - **Plaintext on the operator's workstation.** `sops edit` keeps the decrypted file in
+   a temporary file while the editor is open. The commands of the runbook avoid it.
+ - **No access log.** Nobody records who decrypted a file. Whoever has the key can read
+   every secret of that environment, and every earlier version of the file.
+-- **Four values cannot be rotated** without losing search or stored user data: the
+-  search-hash salt and the three user-service keys. The runbook lists them.
++- **One value cannot be rotated:** `ENCRYPTION_SEARCH_HASH_SALT`. With a new one no
++  stored email would be found again, so nobody could log in.
++- **Three keys of user-service protect no stored data:** nothing reads
++  `FERNET_FIELD_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY` (their removal waits for
++  WS-12.13), and `FERNET_TOKEN_KEY` must only be there at the start. A leak of one
++  exposes no record. Do not replace them without need all the same: a restore of an
++  older backup then asks for the old value.
+ 
+ ### 3.3 No mTLS between services
  
  Service-to-service auth uses bearer tokens (`solace_security.service_auth`)
  over plain HTTP within the docker network. Caddy-terminated TLS
@@ -5713,23 +5743,39 @@ index 7a0adad..3f7f449 100644
 +- **Redis, Kafka and Weaviate are not backed up.** On a new host Redis has forgotten
 +  every revoked token, so the runbook rotates the signing key after a restore. Events
 +  in Kafka are sent again from the outbox; Weaviate holds copies.
-+- **Without S3 the backups are on the host.** The AWS staging host has one volume, so
-+  there the backups are on the same disk as the database until WS-03.11 makes the
-+  bucket. The copy to S3 is tested with a stand-in for the AWS CLI only.
-+- **An erased account stays in the encrypted backups for up to 35 days** (D-24). A
-+  restore to an earlier time brings it back; a person has to erase it again.
-+- **Without `BACKUP_ENCRYPTION_KEY` no backup can be read.** Until WS-03.10 its only
-+  copies are the SOPS file and its history.
++- **Without the bucket the backups go with the host.** On the AWS staging host the
++  database is on the data volume and the local copy of the backups on the root disk.
++  On another host both are on the same disk unless `BACKUP_TARGET_DIR` is on a volume
++  of its own. The template also makes a backup bucket, but nothing is copied to it
++  before `BACKUP_S3_URI` and `BACKUP_KMS_KEY_ID` are in the settings file, with a
++  shorter `BACKUP_RETENTION_DAYS` (DEPLOY.md 6.1). The copy to a real bucket is not
++  proved: it is tested with a stand-in for the AWS CLI only, and the stack does not
++  exist yet (X-01).
++- **An erased account stays in the encrypted backups** for up to 35 days on the host and
++  about 37 days in the bucket, because S3 rounds each step up (D-24). A restore to an
++  earlier time brings it back; a person has to erase it again.
++- **Without `BACKUP_ENCRYPTION_KEY` no backup can be read.** The escrow for it is built
++  ([Escrow](runbooks/secrets.md#escrow)), but the escrow list is empty until the owner
++  names the two custodians (X-07). Until then the SOPS file and its history are the only
++  copies, and nothing can be shipped to the AWS host.
 +- **Nobody is alerted when the monthly drill is skipped.**
  
  ---
  
-@@ -184,17 +280,20 @@ Jaeger tracing samples every request to make the clinician demo
- visually rich. Production deployment with real users should drop
- sampling to 1-5% to control storage cost.
+ ## 4. Observability
+ 
+-### 4.1 Sampling at 100% (demo only)
++### 4.1 No traces
+ 
+-Jaeger tracing samples every request to make the clinician demo
+-visually rich. Production deployment with real users should drop
+-sampling to 1-5% to control storage cost.
++Jaeger runs in the stack, but no service sends it anything: compose gives no
++service the address of the collector. Follow a request by its correlation id in
++the logs.
  
 -### 4.2 No Loki / Tempo log aggregation
-+### 4.2 Logs: Loki on the same host, no tracing store to rely on
++### 4.2 Logs: Loki on the same host
  
 -Logs go to Docker JSON files with rotation (10 MB × 3 per service).
 -No centralised log search. Use `docker logs <service>` or an SSH
@@ -5752,42 +5798,69 @@ index 7a0adad..3f7f449 100644
  
  ---
  
-@@ -207,24 +306,19 @@ regression run because each test bootstraps a real Kafka client
- against `localhost:9092`. Run them in a docker-compose-up environment
- or with a `KAFKA_BOOTSTRAP_SERVERS` override.
+ ## 5. Test coverage gaps
+ 
+-### 5.1 Kafka integration tests require live broker
++### 5.1 The tests with real infrastructure need Docker
+ 
+-`tests/solace_infrastructure/kafka/*` is excluded from the standard
+-regression run because each test bootstraps a real Kafka client
+-against `localhost:9092`. Run them in a docker-compose-up environment
+-or with a `KAFKA_BOOTSTRAP_SERVERS` override.
++The standard run (`run_suites.py --tier unit`), with the tests of the Kafka code
++in `tests/solace_infrastructure`, needs no broker and no database. The tests that
++start containers are in other places:
  
 -### 5.2 Pre-existing test flakes
-+### 5.2 Known failing and quarantined tests
++- `tests/realinfra`, `tests/migrations`, `tests/build`, `tests/solace_testing`
++  and `tests/e2e` run them when Docker is there, and skip them without it. Four
++  TLS cases of `tests/migrations/test_mvp_010_tls_real_pg.py` are not skipped:
++  without Docker they fail.
++- `tests/deploy` and `tests/bootstrap` skip theirs also with Docker, unless
++  `SOLACE_RUN_DOCKER_TESTS=1` or `SOLACE_REQUIRE_REALINFRA=1` is set. Among them
++  are the restore of a real Postgres and the tests of the alert rules.
  
 -Three pre-existing test failures persist from before Sprint 0,
 -unrelated to Sprints 1-8:
-+Listed by name in `CLAUDE.md` and the ledger, so that a new failure is not
-+taken for an old one. `TestSafetyPlan::test_days_until_review` of
-+safety_service is still marked as an expected failure. The release gate counts
-+an expected failure as a failure, so it has to be fixed before the gate can
-+pass.
++`run_suites.py --tier realinfra`, which CI uses, runs only `tests/realinfra`,
++`tests/migrations` and `tests/build`. The release gate runs every suite. With
++`SOLACE_REQUIRE_REALINFRA=1` a test fails when Docker is missing, so a run that
++must prove something sets it.
  
 -- `services/safety_service/tests/test_api.py::TestSafetyCheckEndpoint::test_safety_check_crisis_content`
 -- `services/safety_service/tests/test_api.py::TestResourcesEndpoint::test_get_crisis_resources`
 -- `services/safety_service/tests/test_entities.py::TestSafetyPlan::test_days_until_review`
-+### 5.3 No test against a deployed host
++### 5.2 Quarantined and known failing tests
  
 -These are tracked in `docs/BUG-BACKLOG.md` with `DISC-` IDs and will
 -be closed in a post-MVP polish sprint.
--
++Two tests are marked as expected failures:
+ 
 -### 5.3 No E2E HTTPS test against the deployed VPS
--
++- `services/safety_service/tests/test_entities.py`,
++  `TestSafetyPlan::test_days_until_review`
++- `services/therapy_service/tests/test_main.py`,
++  `TestMiddleware::test_request_tracking_headers`
+ 
 -The Sprint 8 plan includes a manual verification checklist
 -(`docs/MVP-RETROSPECTIVE.md`) but does not yet have an automated
 -suite that hits the live HTTPS URL. Planned for the deploy-day
 -checklist.
++Their marker calls them flaky, but both fail when they run alone. The release gate
++runs them as if they had no marker, so both have to be fixed before it can pass.
++Other known failures are entries of the ledger
++(`docs/mvp/exec-state/ledger/progress.md`); `CLAUDE.md` names only the baseline
++that a new failure is compared with.
++
++### 5.3 No test against a deployed host
++
 +The end-to-end suites run on local Docker. No automated suite has hit a
 +deployed HTTPS address: no host exists yet. The release gate on the AWS host
 +([deploy runbook](runbooks/deploy.md)) has never run.
  
  ---
  
-@@ -234,20 +328,20 @@ checklist.
+@@ -234,20 +366,20 @@ checklist.
  
  The seed data generator creates synthetic personas plus clinically-
  realistic vignettes derived from published case studies. No real
@@ -5817,7 +5890,16 @@ index 7a0adad..3f7f449 100644
  
  ---
  
-@@ -268,26 +362,18 @@ These are tracked in the backlog but do not block the demo.
+@@ -258,7 +390,7 @@ contracted for the service.
+ | Hyphenated project dir name `Solace-AI/` breaks `mypy --explicit-package-bases` | repo root | rename is a multi-tooling change, scoped post-MVP |
+ | Pre-existing `E701` ruff violations in `severity.py` | `services/diagnosis_service/src/domain/severity.py` | one-line `if x: return y` patterns, cosmetic only |
+ | Pre-existing `B017 pytest.raises(Exception)` | `services/safety_service/tests/test_value_objects.py` | replace with specific exception in polish sprint |
+-| Pre-existing `B904` raise-from in `escalation.py:154` | safety_service | minor, single line |
++| Pre-existing `B904` raise-from | `keyword_detector.py`, `pattern_matcher.py` and `sentiment_analyzer.py` in `services/safety_service/src/ml` | minor, one line each |
+ 
+ These are tracked in the backlog but do not block the demo.
+ 
+@@ -268,26 +400,18 @@ These are tracked in the backlog but do not block the demo.
  
  To prevent confusion:
  
@@ -5855,7 +5937,7 @@ index 7a0adad..3f7f449 100644
  
  ---
  
-@@ -298,6 +384,7 @@ To prevent confusion:
+@@ -298,6 +422,7 @@ To prevent confusion:
  > `REV-` appendix in [BUG-BACKLOG.md](BUG-BACKLOG.md)) found that two
  > §8 "NOT limitations" claims above no longer hold in code. They are
  > corrected here rather than edited in place, to preserve the record.
@@ -13032,10 +13114,10 @@ index d5d0796..c5969be 100644
  
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
 new file mode 100644
-index 0000000..5f60fc8
+index 0000000..f9dda2a
 --- /dev/null
 +++ b/docs/runbooks/deploy.md
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,170 @@
 +# Deploy runbook
 +
 +The order of work on a strict host (staging or production): bring-up, upgrade, rollback, teardown and the release gate.
@@ -13056,6 +13138,10 @@ index 0000000..5f60fc8
 +export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
 +```
 +
++**Start every block with its `cd /opt/solace`, also when the prompt already says so.** An upgrade and a rollback rename that
++directory. A shell that was in it stays in the renamed one (`/opt/solace.old`), and compose there builds the old code and starts
++a second, empty project next to the live one.
++
 +## Bring-up
 +
 +1. The stack of the host: DEPLOY.md sections 0 to 4.
@@ -13067,40 +13153,114 @@ index 0000000..5f60fc8
 +## Upgrade
 +
 +Give every release its own image tag, so that the images of the release before stay on the host. `SOLACE_IMAGE_TAG` is
-+read by compose only; write down the tag that runs now before you change it (`docker compose images`).
++read by compose only. While the services are recreated nobody is paged, so tell the on-call clinical lead first.
 +
-+1. Before anything changes, take a base backup with the release that runs now: `docker compose run --rm backup backup-now`.
-+2. Ship the new code (DEPLOY.md section 5): the release before stays in `/opt/solace.old`. Render the secrets again if the
-+   secrets file changed (DEPLOY.md 6.3).
-+3. In `/opt/solace`, with the two exports above:
++1. Before anything changes, take a base backup with the release that runs now. Write its tag down; the first command shows it
++   (`dev` when none was ever set).
 +
 +   ```bash
++   cd /opt/solace
++   docker compose images
++   export SOLACE_IMAGE_TAG=<PRESENT_TAG>
++   docker compose run --rm backup backup-now
++   ```
++
++2. Ship the new code (DEPLOY.md section 5): the release before stays in `/opt/solace.old`. Render the secrets again if the
++   secrets file changed (DEPLOY.md 6.2 and 6.3).
++3. Your shell may still be in `/opt/solace.old`, so begin with the `cd`:
++
++   ```bash
++   cd /opt/solace
 +   export SOLACE_IMAGE_TAG=<NEW_TAG>
++   docker compose config | head -1
++   ```
++
++   It must print `name: solace`. With anything else stop, and look at `pwd -P`. Then build and start in the same shell:
++
++   ```bash
++   cd /opt/solace
 +   docker compose build
++   date -u +%Y-%m-%dT%H:%M:%SZ      # write down the time of the first start: a rollback of the database goes back to it
 +   docker compose up -d --force-recreate
 +   docker compose ps -a
 +   ```
++
++   The start applies the migrations. The time from before it is the one value that a rollback after a schema change needs.
++   **When you repeat the start, keep the time of the first one**, also with a corrected release: from then on the migration is in the
++   database, and a restore to a later time applies it again.
++
++   To correct the code of a release that does not start, do this before you ship again. Shipping replaces `/opt/solace.old`, and
++   without this step the faulty release would take the place of the one that a rollback needs:
++
++   ```bash
++   test -d /opt/solace.old && rm -rf /opt/solace.failed \
++     && mv /opt/solace /opt/solace.failed && mv /opt/solace.old /opt/solace
++   ```
++
++   Then go on with step 2, with a new tag.
 +
 +Set the same `SOLACE_IMAGE_TAG` in every later shell, also after a reboot: without it compose takes the tag `dev`.
 +
 +## Rollback
 +
-+1. Take a backup of the state you are leaving: `docker compose run --rm backup backup-now`.
-+2. Stop, and put the release before back. Never remove the volumes: they hold the database.
++Tell the on-call clinical lead first: while the stack is down, nobody is paged for a crisis.
++
++1. **Did the release change the database schema?** Migrations are not reversed, and the older release does not start on a newer
++   schema.
 +
 +   ```bash
-+   docker compose down
-+   mv /opt/solace /opt/solace.failed && mv /opt/solace.old /opt/solace
-+   cd /opt/solace
-+   export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>
-+   docker compose up -d --force-recreate
-+   docker compose ps -a
++   diff -rq /opt/solace.old/migrations/versions /opt/solace/migrations/versions
 +   ```
 +
-+3. **A release that changed the database schema cannot simply be undone.** Migrations are not reversed, and the older
-+   release does not start on a newer schema. Restore the database to the base backup from before the upgrade
-+   ([backup and restore](backup-restore.md), its checks before the services start again included). The changes after that
-+   backup are lost.
++   No output: leave step 4 out. Otherwise step 4 loses every change since the upgrade, new crisis episodes included. Save the
++   list of the accounts that were erased since then now, while the database still runs
++   ([Choose the point](backup-restore.md#choose-the-point)).
++2. Take a backup of the state you are leaving:
++
++   ```bash
++   cd /opt/solace
++   export SOLACE_IMAGE_TAG=<NEW_TAG>
++   docker compose run --rm backup backup-now
++   ```
++
++3. Stop, and put the release before back. Never remove the volumes: they hold the database.
++
++   ```bash
++   cd /opt/solace
++   docker compose down
++   test -d /opt/solace.old && rm -rf /opt/solace.failed \
++     && mv /opt/solace /opt/solace.failed && mv /opt/solace.old /opt/solace \
++     && cp -a /opt/solace.failed/deploy/secrets/. /opt/solace/deploy/secrets/
++   ```
++
++   The last command keeps the newer encrypted secrets. **Never render the older file**, also not after a later reboot: it brings back
++   values that you may have revoked, and passwords that the database no longer has. The rendered secrets in `/run/secrets` are
++   still those of the newer file, so nothing has to be rendered now.
++4. **Only after a schema change:** restore the database to the time before the first start of the new release, which you wrote
++   down in the upgrade. The time of a repeated start is too late.
++
++   ```bash
++   cd /opt/solace
++   export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>
++   docker compose stop
++   docker compose run --rm pg-restore --wipe --target-time <TIME_BEFORE_THE_START>
++   ```
++
++   Without `--target-time` the restore goes on to the last change, also with `--backup-id`, and so applies the migration again.
++   Then go through [Before the services start again](backup-restore.md#before-the-services-start-again): old crisis events, erased
++   accounts, database passwords, revoked tokens. If the restore refuses, the same page explains its message.
++5. Start the older release:
++
++   ```bash
++   cd /opt/solace
++   export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>
++   docker compose config | head -1      # name: solace
++   docker compose up -d --force-recreate
++   docker compose ps -a
++   docker compose run --rm backup status
++   ```
++
++   After a restore, `status` fails until the agent has made a new base backup. Repeat it until it exits 0.
 +
 +These steps have not been rehearsed on a host (open in the [readiness review](../release/PRR.md)).
 +
@@ -61183,10 +61343,10 @@ index 0000000..dc421de
 +        assert "RS256" in text and "AUTH_ACCEPT_LEGACY_HS256=false" in text, text
 diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
 new file mode 100644
-index 0000000..56dbee5
+index 0000000..4e2a2f8
 --- /dev/null
 +++ b/tests/deploy/test_mvp_242_docs_truth.py
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,435 @@
 +"""MVP-242/MVP-308: the README, design summary, bring-up and deploy runbooks and the limitations describe the delivered system.
 +
 +Legacy settings that nothing uses are marked in the env contract, not removed: by the owner's rule nothing is deleted only
@@ -61199,6 +61359,7 @@ index 0000000..56dbee5
 +import yaml
 +
 +from deploy.env.env_readers import collect_env_readers
++from scripts.ci.suites import REALINFRA_PATHS, SUITES
 +from tests.deploy.conftest import REPO
 +
 +DOCS = ["README.md", "docs/SYSTEM-DESIGN-SUMMARY.md", "docs/STAGING-BRINGUP.md", "docs/KNOWN-LIMITATIONS.md",
@@ -61263,7 +61424,7 @@ index 0000000..56dbee5
 +    assert "migrate" in text and "localhost:5432" not in text
 +    assert not re.search(r"for p in 8000 8001", text)
 +    assert "docker compose ps" in text and re.search(r"docker compose exec \S+ python -c", text)
-+    assert "curl" not in text or "/ready\" ||" not in text
++    assert "curl " not in text      # no probe of a port that strict does not publish
 +
 +
 +def test_bringup_says_how_an_outside_monitor_and_strict_behave():
@@ -61373,6 +61534,121 @@ index 0000000..56dbee5
 +    assert "Portkey gateway, anthropic" not in text and "in all 8 services" not in _section(text, "## 8.")
 +
 +
++@pytest.mark.parametrize("doc", DOCS)
++def test_no_document_waits_for_a_task_that_is_done(doc):
++    for task in re.findall(r"\buntil (WS-\d+\.\w+)", _flat(_read(doc)), re.I):
++        assert not (REPO / f"docs/mvp/exec-state/reports/{task}-report.md").exists(), task
++
++
++def test_limitations_say_what_the_role_of_the_host_can_reach(cfn_template):
++    statements = [s for r in cfn_template["Resources"].values() if r["Type"] == "AWS::IAM::RolePolicy"
++                  for s in r["Properties"]["PolicyDocument"]["Statement"] if s["Effect"] == "Allow"]
++    granted = {a for s in statements for a in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])
++               if "BackupBucket" in str(s["Resource"]) or a.startswith("cloudwatch:")}
++    # another right on the backups or on the metrics needs another sentence here
++    assert granted == {"s3:PutObject", "s3:GetObject", "s3:ListBucket", "cloudwatch:PutMetricData"}
++    text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 3.2")
++    role = text.split("**Every container can reach the instance role.**", 1)[1].split("- **", 1)[0]
++    for needle in ("list, read and add", "backup bucket", "`BACKUP_ENCRYPTION_KEY`", "not delete", "metrics"):
++        assert needle in role, needle
++
++
++def test_limitations_describe_the_backups_of_the_host_that_the_template_makes(cfn_template):
++    resources = cfn_template["Resources"]
++    assert {"DataVolume", "BackupBucket", "BackupKmsKey"} <= set(resources)
++    rule, = resources["BackupBucket"]["Properties"]["LifecycleConfiguration"]["Rules"]
++    # 35 days and one more; S3 rounds each step up, so about 37 (DEPLOY.md 6.1)
++    assert rule["ExpirationInDays"] + rule["NoncurrentVersionExpiration"]["NoncurrentDays"] == 36
++    text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 3.8")
++    assert "one volume" not in text
++    for needle in ("data volume", "root disk", "`BACKUP_S3_URI`", "not proved", "about 37 days"):
++        assert needle in text, needle
++    recipients = re.findall(r"^age1", _read("deploy/secrets/escrow-recipients.txt"), re.M)
++    assert recipients or ("escrow list is empty" in text and "X-07" in text)
++
++
++def test_limitations_name_only_the_value_that_stored_data_needs_as_fixed(registry):
++    text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 3.2")
++    assert {"FERNET_FIELD_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY"} <= {v.name for v in registry if v.notes.startswith(UNUSED)}
++    # the only cipher of FERNET_TOKEN_KEY is the token service, and nothing asks that service for a token
++    sources = {p.name: p.read_text(encoding="utf-8") for p in (REPO / "services/user-service/src").rglob("*.py")}
++    makers = re.findall(r"def (generate_\w+)", sources.pop("token_service.py"))
++    assert makers and not [m for m in makers if any(f"token_service.{m}(" in s for s in sources.values())]
++    assert "Four values" not in text and "three user-service keys" not in text
++    fixed, others = text.split("cannot be rotated", 1)[1].split("no stored", 1)
++    assert "`ENCRYPTION_SEARCH_HASH_SALT`" in fixed
++    for name in ("FERNET_TOKEN_KEY", "FERNET_FIELD_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY"):
++        assert f"`{name}`" in others and name not in fixed.rsplit(". ", 1)[0], name
++
++
++def test_limitations_say_that_no_trace_arrives():
++    text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 4.1")
++    compose = "".join(p.read_text(encoding="utf-8") for p in REPO.glob("docker-compose*.yml"))
++    assert not re.search(r"TELEMETRY_OTLP_ENDPOINT|OTEL_EXPORTER_OTLP_ENDPOINT", compose)
++    assert "samples every request" not in text and "no service sends" in text
++
++
++def _quarantined():
++    """Every test with an xfail marker, as (file, name). A string that holds such code does not count."""
++    for root in ("services", "tests"):
++        for file in (REPO / root).rglob("test_*.py"):
++            for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
++                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and any(
++                        "mark.xfail" in ast.unparse(d) for d in node.decorator_list):
++                    yield file.relative_to(REPO).as_posix(), node.name
++
++
++def test_limitations_name_every_quarantined_test():
++    text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 5.2")
++    found = sorted(_quarantined())
++    assert found
++    for file, name in found:
++        assert file in text and name in text, (file, name)
++    assert "isted by name in `CLAUDE.md`" not in text and "ledger/progress.md" in text
++
++
++def _container_suites():
++    """The suites with a test marked realinfra or e2e, as the directory below tests/ or services/."""
++    for root in ("services", "tests"):
++        for file in (REPO / root).rglob("test_*.py"):
++            for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
++                marks = node.decorator_list if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) else (
++                    [node.value] if isinstance(node, ast.Assign) and "pytestmark" in ast.unparse(node.targets[0]) else [])
++                if any(re.search(r"mark\.(realinfra|e2e)\b", ast.unparse(m)) for m in marks):
++                    yield "/".join(file.relative_to(REPO).parts[:2])
++
++
++def test_limitations_say_which_tests_need_a_broker():
++    text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 5.1")
++    assert "tests/solace_infrastructure" in {s.path for s in SUITES}
++    assert "excluded" not in text and "localhost:9092" not in text and "SOLACE_REQUIRE_REALINFRA=1" in text
++    found = set(_container_suites())
++    assert set(REALINFRA_PATHS) | {"tests/deploy", "tests/bootstrap"} <= found
++    for path in sorted(found):
++        assert f"`{path}`" in text, path
++
++
++def test_limitations_say_which_container_tests_wait_for_a_variable():
++    """Docker alone does not start them, and the realinfra tier leaves them out: nobody may take them for covered."""
++    text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 5.1")
++    waiting = {p.parent.relative_to(REPO).as_posix() for p in (REPO / "tests").glob("*/conftest.py")
++               if "SOLACE_RUN_DOCKER_TESTS" in p.read_text(encoding="utf-8")}
++    assert waiting == {"tests/bootstrap", "tests/deploy"} and not waiting & set(REALINFRA_PATHS)
++    sentence, = (s for s in re.split(r"(?<=[.:]) ", text) if "`SOLACE_RUN_DOCKER_TESTS=1`" in s)
++    for needle in (*waiting, "SOLACE_REQUIRE_REALINFRA=1", "with Docker"):
++        assert needle in sentence, needle
++    assert re.search(r"`run_suites.py --tier realinfra`[^:]*, runs only `tests/realinfra`, `tests/migrations` and `tests/build`", text)
++    readme = _section(_read("README.md"), "\n## Tests")
++    assert re.search(r"`tests/deploy`, `tests/bootstrap` and `tests/solace_testing` are in no tier[^.]*`SOLACE_REQUIRE_REALINFRA=1`", readme)
++
++
++def test_limitations_name_the_container_tests_that_fail_without_docker():
++    text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 5.1")
++    file = "tests/migrations/test_mvp_010_tls_real_pg.py"
++    assert (REPO / file).is_file()
++    assert re.search(rf"[Ff]our TLS cases[^.]*`{re.escape(file)}`[^.]*\bfail\b", text)
++
++
 +def test_deploy_runbook_puts_the_release_gate_on_the_aws_host():
 +    text = _read("docs/runbooks/deploy.md")
 +    assert "MedCodex-Local" in text and "solace-staging-deployer-policy.json" in text
@@ -61391,17 +61667,88 @@ index 0000000..56dbee5
 +    upgrade = text.split("\n## Upgrade", 1)[1].split("\n## ", 1)[0]
 +    assert upgrade.index("backup backup-now") < upgrade.index("docker compose up -d --force-recreate")
 +    # a removed volume is a removed database
-+    assert not re.search(r"down\s+(-v|--volumes)", "\n".join(re.findall(r"^```bash\n(.*?)^```$", text, re.M | re.S)))
++    assert not re.search(r"down\s+(-v|--volumes)", "\n".join(re.findall(r"^ *```bash\n(.*?)^ *```$", text, re.M | re.S)))
 +
 +
-+@pytest.mark.parametrize("doc", DOCS + ["infrastructure/aws-staging/DEPLOY.md", "docs/runbooks/secrets.md"])
++def _part(title):
++    return _read("docs/runbooks/deploy.md").split(f"\n## {title}", 1)[1].split("\n## ", 1)[0]
++
++
++def _blocks(text):
++    return [[line.strip() for line in block.splitlines() if line.strip()]
++            for block in re.findall(r"^ *```bash\n(.*?)^ *```$", text, re.M | re.S)]
++
++
++def test_every_compose_block_goes_to_the_directory_of_the_release_that_runs():
++    """Shipping renames /opt/solace. A shell that was in it stays in the renamed one, and compose there names another project."""
++    text = _read("docs/runbooks/deploy.md")
++    blocks = [b for b in _blocks(text) if any(line.startswith("docker compose") for line in b)]
++    assert len(blocks) >= 5
++    for block in blocks:
++        here = False
++        for line in block:
++            if line == "cd /opt/solace":
++                here = True
++            elif "mv /opt/solace" in line:
++                here = False
++            assert here or not line.startswith("docker compose"), (line, block)
++    # a command in the running text would run in whatever directory the shell is in
++    assert not re.search(r"`docker compose (run|up|build|stop)\b", text)
++    before_the_build = _part("Upgrade").split("docker compose build", 1)[0]
++    for needle in ("docker compose config | head -1", "must print `name: solace`", "/opt/solace.old"):
++        assert needle in before_the_build, needle
++
++
++def test_the_upgrade_notes_the_time_that_a_restore_needs():
++    upgrade, = (b for b in _blocks(_part("Upgrade")) if "docker compose build" in b)
++    time, = (i for i, line in enumerate(upgrade) if line.startswith("date -u +%Y-%m-%dT%H:%M:%SZ"))
++    assert upgrade.index("docker compose build") < time < upgrade.index("docker compose up -d --force-recreate")
++    text = _part("Upgrade")
++    assert text.index("backup backup-now") < text.index("date -u +")
++    assert "--target-time YYYY-MM-DDTHH:MM:SSZ" in _read("deploy/backup/solace-restore.sh")
++
++
++def test_a_repeated_start_keeps_the_time_and_the_release_that_a_rollback_needs():
++    """The first start applies the migration. A later time lies after it, and a second shipping replaces the release before."""
++    upgrade = _part("Upgrade")
++    after = _flat(upgrade.split("docker compose up -d --force-recreate", 1)[1])
++    assert re.search(r"repeat[^.]*keep the time of the first one", after)
++    again, = (b for b in _blocks(upgrade) if any("mv /opt/solace.old /opt/solace" in line for line in b))
++    assert "test -d /opt/solace.old" in again[0] and "before you ship" in after
++    assert "rm -rf /opt/solace.old && mv /opt/solace /opt/solace.old" in _read("infrastructure/aws-staging/DEPLOY.md")
++    restore = _flat(_part("Rollback").split("**Only after a schema change:**", 1)[1].split("```", 1)[0])
++    assert "before the first start of the new release" in restore
++
++
++def test_the_rollback_restores_to_the_time_before_the_migration():
++    text = _part("Rollback")
++    restore, = (b for b in _blocks(text) if any("pg-restore" in line for line in b))
++    run, = (i for i, line in enumerate(restore) if line.startswith("docker compose run --rm pg-restore --wipe --target-time "))
++    assert restore.index("docker compose stop") < run
++    flat = _flat(text)
++    assert re.search(r"[Ww]ithout `--target-time`[^.]*`--backup-id`[^.]*migration again", flat)
++    assert "on-call clinical lead first" in flat and "nobody is paged" in flat
++    assert "backup-restore.md#before-the-services-start-again" in text and "backup-restore.md#choose-the-point" in text
++    # the older release starts only after the database fits it
++    assert text.index("pg-restore --wipe") < text.index("docker compose up -d --force-recreate")
++    assert "migrations/versions" in text and (REPO / "migrations/versions").is_dir()
++
++
++def test_the_rollback_keeps_the_newer_secrets():
++    text = _part("Rollback")
++    copy = "cp -a /opt/solace.failed/deploy/secrets/. /opt/solace/deploy/secrets/"
++    assert copy in text and "ever render the older file" in _flat(text)
++    assert text.index("mv /opt/solace.old /opt/solace") < text.index(copy) < text.index("docker compose up -d --force-recreate")
++
++
++@pytest.mark.parametrize("doc", [*DOCS, "infrastructure/aws-staging/DEPLOY.md", "docs/runbooks/secrets.md"])
 +def test_docs_name_the_secrets_mechanism_in_use(doc):
 +    assert not re.search(r"aws secretsmanager|get-secret-value|ssm get-parameter", _read(doc), re.I), doc
 +    if doc in ("docs/STAGING-BRINGUP.md", "infrastructure/aws-staging/DEPLOY.md"):
 +        assert "sops" in _read(doc).lower(), doc
 +
 +
-+@pytest.mark.parametrize("doc", DOCS + [OVERVIEW, "system-design/README.md"])
++@pytest.mark.parametrize("doc", [*DOCS, OVERVIEW, "system-design/README.md"])
 +def test_relative_links_resolve(doc):
 +    base = (REPO / doc).parent
 +    for target in re.findall(r"\]\(([^)#:]+)(?:#[^)]*)?\)", _read(doc)):
