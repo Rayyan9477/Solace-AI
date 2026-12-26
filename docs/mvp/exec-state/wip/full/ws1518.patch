@@ -52869,6 +52869,42 @@ index 262f4f2..bd04309 100644
      set_current_user_id(str(clinician))
      assert await _themes_seen(patient) == []  # MVP-141: as the caller, RLS hides an assigned patient's rows
      with pytest.raises(HTTPException) as exc:
+diff --git a/tests/realinfra/therapy-service/test_mvp_097_erasure_all_stores.py b/tests/realinfra/therapy-service/test_mvp_097_erasure_all_stores.py
+index 292f692..d334ddb 100644
+--- a/tests/realinfra/therapy-service/test_mvp_097_erasure_all_stores.py
++++ b/tests/realinfra/therapy-service/test_mvp_097_erasure_all_stores.py
+@@ -279,14 +279,15 @@ async def test_mvp_198_a_request_that_waits_for_its_transaction_writes_nothing_a
+     here, there = _worker(client, phi_codec), _worker(client, phi_codec)
+     with acting_as_user(str(user)):
+         sid = (await here.start_session(user, uuid4(), {})).session_id
+-        repo = here._unit_of_work.sessions if call == "end" else here._unit_of_work.treatment_plans
+-        save, meanwhile = repo.save, [there.erase_user_data]
++        repo, name = ((here._unit_of_work.sessions, "save") if call == "end"
++                      else (here._unit_of_work.treatment_plans, "add"))
++        save, meanwhile = getattr(repo, name), [there.erase_user_data]
+ 
+         async def _save(row):
+             while meanwhile:
+                 await meanwhile.pop()(user)
+             return await save(row)
+-        repo.save = _save
++        setattr(repo, name, _save)
+         result = await (here.end_session(sid, user) if call == "end" else here.start_session(user, uuid4(), {}))
+         assert (result.success, result.error_code) == (
+             False, "SESSION_NOT_FOUND" if call == "end" else "TREATMENT_PLAN_NOT_FOUND")
+diff --git a/tests/realinfra/therapy-service/test_mvp_193_plan_ownership_pg.py b/tests/realinfra/therapy-service/test_mvp_193_plan_ownership_pg.py
+index d76966a..a3fb4f1 100644
+--- a/tests/realinfra/therapy-service/test_mvp_193_plan_ownership_pg.py
++++ b/tests/realinfra/therapy-service/test_mvp_193_plan_ownership_pg.py
+@@ -124,7 +124,7 @@ async def test_mvp_193_a_second_taken_id_gives_the_caller_a_plan_of_their_own(pg
+     assert {start.treatment_plan_id for start in starts} == {row["id"]} and row["id"] not in taken
+ 
+ 
+-@pytest.mark.parametrize("call", ["save", "get"])
++@pytest.mark.parametrize("call", ["add", "get"])
+ async def test_mvp_193_a_start_overtaken_by_the_erasure_leaves_no_session(pg_migrated, phi_codec, monkeypatch, call) -> None:
+     """A session on the deleted plan could never be ended: its record would fail its foreign key on every try."""
+     user, plan_id = await _insert_user(pg_migrated.dsn_superuser), uuid4()
 diff --git a/tests/realinfra/therapy-service/test_mvp_204_plan_roundtrip_pg.py b/tests/realinfra/therapy-service/test_mvp_204_plan_roundtrip_pg.py
 new file mode 100644
 index 0000000..81c1f2f

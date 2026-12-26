@@ -429,9 +429,9 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-17.3) handoffs.md line 83 (from WS-17.2): only its RLS part for therapeutic_events is covered here; do not tick the whole line.
 - [x] (from WS-15.12) WS-15.15 (W3): treatment_planner.py and technique_selector.py still log the diagnosis; not touched.
 - [ ] (from WS-15.12) WS-15.17: add the exposure rule that also covers an 'unspecified' diagnosis.
-- [ ] (from WS-15.12) WS-15.18 (W5, proposed owner; its brief does not mention this, so it must be added): make severity optional in the treatment-plan response, or mark severity and modality as unassessed. Derive nothing clinical from a default, and make the planner-off path use the severity, PHQ-9 score and modality the caller supplied (it ignores them today). The treatment_plans.severity column (NOT NULL today) and postgres_repository.py:326 (an empty value reads back as MODERATE) must follow.
+- [x] (from WS-15.12) WS-15.18 (W5, proposed owner; its brief does not mention this, so it must be added): make severity optional in the treatment-plan response, or mark severity and modality as unassessed. Derive nothing clinical from a default, and make the planner-off path use the severity, PHQ-9 score and modality the caller supplied (it ignores them today). The treatment_plans.severity column (NOT NULL today) and postgres_repository.py:326 (an empty value reads back as MODERATE) must follow.
 - [ ] (from WS-15.12) Register: add WS-15.18 to the MVP-202 row, which lists only WS-15.12.
-- [ ] (from WS-15.12) Unowned therapy defects: the severity_session_multiplier keys never match the enum values. With the planner on, start_session raises AttributeError for severity None and ValueError for an unknown severity or modality string.
+- [x] (from WS-15.12) Unowned therapy defects: the severity_session_multiplier keys never match the enum values. With the planner on, start_session raises AttributeError for severity None and ValueError for an unknown severity or modality string.
 - [x] (from WS-09.10) WS-09.11 and every later writer: no INSERT ... ON CONFLICT on audit_events, because the table has an UPDATE rule.
 - [x] (from WS-09.10) WS-09.11: request_id and correlation_id are VARCHAR(128); cut them at 128, not 64.
 - [ ] (from WS-09.10) Later audit tests in tests/realinfra: write rows with dummy hashes only to a private database (pg_migrated.create_database), or they break the chain in the shared one.
@@ -493,7 +493,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-18.5) Orchestrator (IF-11 consumers): /style and /adapt can now answer 503 where they gave a default style before; treat it as personality_unavailable.
 - [ ] (from WS-17.6) W172-REP-1 (handoffs.md line 83): the WS-17.6 part is done; WS-17.11 remains, so do not tick the whole line.
 - [ ] (from WS-17.6) WS-17.5 and WS-17.6 land together. This closes the WS-17.5 concern that reads return envelopes.
-- [ ] (from WS-17.6) WS-17.9 and WS-17.15: get_session_records includes archived rows, get_user_records does not. Wrap every new repository read in _durable_read(<source>).
+- [x] (from WS-17.6) WS-17.9 and WS-17.15: get_session_records includes archived rows, get_user_records does not. Wrap every new repository read in _durable_read(<source>).
 - [x] (from WS-17.6) WS-17.10: the shared HybridSearchEngine now also holds text loaded from the store; replace it before real users.
 - [x] (from WS-17.6) Owner of api.py and schemas.py (WS-17.12 touches them): bound session_limit (a negative one is now a 503) and time_range_hours (a huge one is a 500, an OverflowError).
 - [ ] (from WS-17.6) No owner: after a restart /profile counts at most session_limit sessions, and its first session date is that of the oldest one read.
@@ -675,10 +675,10 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-17.7) WS-17.9: crisis_categories is a sorted list, empty for a legacy keyword hit. Crisis facts are is_safety_critical rows with no role in their metadata, so get_safety_critical_categories must not require one.
 - [ ] (from WS-17.7) WS-17.16: permanent and safety-critical records are never evicted, so a user can grow their own cache without limit through /store.
 - [ ] (from WS-17.7) Next owner of postgres_repo.py: letting store_user_fact accept is_safety_critical would remove the extra branch in _consolidate.
-- [ ] (from WS-17.7) WS-17.15 (already changes the summary and postgres_repo.py): store the crisis mark of a session summary, and apply it in _summary_to_memory_record and in the min_importance check of retrieve_memories.
+- [x] (from WS-17.7) WS-17.15 (already changes the summary and postgres_repo.py): store the crisis mark of a session summary, and apply it in _summary_to_memory_record and in the min_importance check of retrieve_memories.
 - [ ] (from WS-17.7) WS-17.9: crisis_source can also be screen_error, with empty categories. Such a record was not screened, so do not present it as a known crisis.
 - [ ] (from WS-17.7) Owner of the alert rules (controller to name): alert on the error event crisis_screen_failed.
-- [ ] (from WS-17.7) WS-17.15: when it changes the form of the summary, keep _SUMMARY_LABELS in service.py in step. Until then the whole text is screened (over-retention), and the label test fails if the pipeline's labels are no longer cut.
+- [x] (from WS-17.7) WS-17.15: when it changes the form of the summary, keep _SUMMARY_LABELS in service.py in step. Until then the whole text is screened (over-retention), and the label test fails if the pipeline's labels are no longer cut.
 - [ ] (from WS-02.8) Whoever wires services/safety_service/src/db/contraindication_db.py (own 2/10 pool, not started today) must use the default pool, or the connection budget breaks.
 - [x] (from WS-02.8) WS-09.10 / WS-04.10: PostgresAuditStore (src/solace_security/audit.py) opens a private 2-10 pool, unused today; use the default pool when wiring it.
 - [ ] (from WS-02.8) On the merge, re-run the W1 suites, because every service uses this code.
@@ -766,7 +766,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-10.14) WS-11.9: write active_treatment = None when the therapy session ends or is gone.
 - [ ] (from WS-17.9) Closed: the WS-17.9 hand-offs from WS-17.6, WS-17.7 and WS-17.8. For WS-17.F1 nothing was needed, because /context does not read Redis.
 - [ ] (from WS-17.9) W172-REP-1: the WS-17.9 part is done; WS-17.11 remains, so do not tick the whole line.
-- [ ] (from WS-17.9) WS-17.15: when a summary gets its crisis mark, decide whether a marked summary is left out of the context.
+- [x] (from WS-17.9) WS-17.15: when a summary gets its crisis mark, decide whether a marked summary is left out of the context.
 - [ ] (from WS-17.9) WS-11 (chat path) and WS-16.F2: never run a crisis screen or keyword match over assembled_context. It now holds crisis category codes, so every later turn would look like a crisis. Nothing in the orchestrator does so today, by reading the code.
 - [ ] (from WS-17.9) Owner of the crisis_screen_failed alert: records that could not be screened have to be screened again, because the crisis history leaves them out.
 - [ ] (from WS-17.9) WS-17.12 or the owner of the chat path: decide who may send role 'assistant' or 'system' to /session/message.
@@ -1305,7 +1305,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-15.14) WS-15.13: a plan save that is on its way while the erasure deletes can still leave the new plan's row behind. The start now fails, but the row stays and the next start uses it.
 - [x] (from WS-15.14) WS-15.13: the check in start_session knows only the erasures of its own process. When another worker erases the user during a start, the session is still bound to the deleted plan: normal turns get 409 TREATMENT_PLAN_NOT_FOUND, every end answers 500 on the foreign key, and the session stays in the session store until its TTL. This replaces the round 1 hand-off.
 - [x] (from WS-16.8) WS-16.13: check the tombstone inside save_completed_session, so that an end cannot commit after the erasure of its user. The delete of records before sessions, with the right count, is done.
-- [ ] (from WS-16.8) WS-16.19: set requires_clinical_review in DiagnosisService._completed_record; confidence_level is written already. New session fields go into _session_to_dict and _dict_to_session and are then encrypted.
+- [x] (from WS-16.8) WS-16.19: set requires_clinical_review in DiagnosisService._completed_record; confidence_level is written already. New session fields go into _session_to_dict and _dict_to_session and are then encrypted.
 - [ ] (from WS-16.8) WS-15.9 (therapy, same store contract): a message limit needs the number of dropped entries in the blob, or merges bring old turns back.
 - [x] (from WS-16.8) Owner of clinician access to /history: the API lets a clinician ask for a patient, but RLS returns no rows, so the history is empty (unchanged).
 - [ ] (from WS-16.8) First writer of diagnosis_hypotheses: its two code columns are still VARCHAR(20) and in clear text.
@@ -1460,11 +1460,11 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-04.12) WS-05.17 and WS-05.18: BackupStale fires 5 minutes after the metric is aged. In dev it and WalArchiveStale always fire.
 - [ ] (from WS-04.12) Owner of infrastructure/alertmanager/alertmanager.yml.tmpl: the comment on the labels in a mail lacks mountpoint and reason.
 - [ ] (from WS-04.12) To tick: 583 (as replaced by 588), 588, 915, 951, 1031, 1427. 1028 belongs to WS-08 and nothing here depends on it.
-- [ ] (from WS-16.15) WS-16.19: ranked() and without_residual() run before anything is withheld, and _calibrate_confidence now keeps every field. The rules of both tasks go into section 4.6; both reports have a list for the clinician, including the minimums of Bulimia Nervosa and Binge Eating Disorder.
+- [x] (from WS-16.15) WS-16.19: ranked() and without_residual() run before anything is withheld, and _calibrate_confidence now keeps every field. The rules of both tasks go into section 4.6; both reports have a list for the clinician, including the minimums of Bulimia Nervosa and Binge Eating Disorder.
 - [ ] (from WS-16.15) Tick: the timing test of test_mvp_129 (best of up to three rounds, same bound, also for its sister test).
 - [ ] (from WS-16.15) Tick: the _NOT_DENIABLE note of WS-16.17 (no new entry needed; tested).
 - [ ] (from WS-16.15) Tick: criteria_missing of LLM hypotheses from WS-16.10 (answered by the ranking).
-- [ ] (from WS-16.15) WS-16.19: a hypothesis that meets its minimum criteria now stays in the differential below 0.30 and can be the primary one; the withholding rule must expect it.
+- [x] (from WS-16.15) WS-16.19: a hypothesis that meets its minimum criteria now stays in the differential below 0.30 and can be the primary one; the withholding rule must expect it.
 - [x] (from WS-13.F5) Tick handoffs.md lines 1220 and 1223: PUT /users/me and PUT /users/me/preferences now have access audit rows.
 - [ ] (from WS-13.F5) user-service owner: decide whether refused admin changes (on-call, assignments) need a DENIED row.
 - [ ] (from WS-13.F5) WS-12.15 and WS-07.10 lanes: this patch touches services/safety_service/src/api.py (four routes and their first handler line) and services/user-service/src/api_auth.py (register and verify-email).
@@ -1493,8 +1493,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-12.15) Tick handoffs.md 1010 (its WS-12.15 half) and 1025. Of 1343 everything is done except the test entry below.
 - [ ] (from WS-12.15) 1343, still open, because the files are not declared here: add "risk state": ("safety_user_risk_state",) to SEEDED_TABLES in tests/e2e/test_w3_privacy.py, and "safety_user_risk_state": ("safety-service", "user") to STORES in tests/solace_testing/test_mvp_039_w3_privacy_suite.py. The first file needs the full stack to prove.
 - [ ] (from WS-12.15) Owner of WS-08.15 to 08.18: test_mvp_055_codec_adoption.py is red on this tree. mfa.py and infrastructure/mfa_repository.py seal without being listed in ADOPTERS, and mfa_repository.py and password_reset.py insert without being listed in ADOPTERS or CLEAR_STORES.
-- [ ] (from WS-12.15) WS-12.16: _user_risk_history now holds _UserRisk objects (.state is the RiskState). Evict them together with _recent_turns, and never set is_erased on an eviction. The purge count in the wiring test is now 4.
-- [ ] (from WS-12.15) WS-12.16: evict _unsaved_risks together with _user_risk_history, or better, do not evict a user who is in it.
+- [x] (from WS-12.15) WS-12.16: _user_risk_history now holds _UserRisk objects (.state is the RiskState). Evict them together with _recent_turns, and never set is_erased on an eviction. The purge count in the wiring test is now 4.
+- [x] (from WS-12.15) WS-12.16: evict _unsaved_risks together with _user_risk_history, or better, do not evict a user who is in it.
 - [ ] (from WS-12.15) The hand-offs of the first report stay as they are: 1343 (the two undeclared e2e privacy test entries) and the unlisted user-service modules in test_mvp_055_codec_adoption.py.
 - [x] (from WS-18.16) 839 and 842 are closed by this task (size bound added; locks not dropped by hand; sweep and timer kept; eviction goes through _drop; _cache_timestamps stays in save order).
 - [ ] (from WS-12.F4) WS-02, WS-03, WS-05 deployment check: after a deploy, read the logs of orchestrator, safety, therapy, diagnosis and memory for crisis_lexicon_loaded with compiled=used. crisis_lexicon_loaded_in_full means a slow start and names the reason.

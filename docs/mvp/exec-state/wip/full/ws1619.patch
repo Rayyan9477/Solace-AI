@@ -22795,10 +22795,10 @@ index 0000000..5bd72da
 +        assert (index, n, screen.is_crisis, found) == (index, n, True, SeverityLevel.SEVERE)
 diff --git a/services/diagnosis_service/tests/test_mvp_130_confidence_tiers.py b/services/diagnosis_service/tests/test_mvp_130_confidence_tiers.py
 new file mode 100644
-index 0000000..b469321
+index 0000000..88085e7
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_130_confidence_tiers.py
-@@ -0,0 +1,997 @@
+@@ -0,0 +1,1006 @@
 +"""MVP-130: ESCALATE-tier hypotheses are withheld; LOW-tier ones are flagged for clinician review end to end."""
 +from __future__ import annotations
 +
@@ -23687,13 +23687,22 @@ index 0000000..b469321
 +
 +
 +@pytest.mark.parametrize("new_symptom", [False, True])
-+def test_mvp_130_of_two_findings_that_differ_the_one_with_more_symptoms_stands(new_symptom) -> None:
-+    """Neither shows only what the other shows. The session does not say which names were withheld (4.6)."""
-+    target, committed = _finding(("First",), "0.12", onset="in May"), _finding(("Second",), "0.25", duration="3 days")
++@pytest.mark.parametrize(("ours", "theirs", "withheld"), [
++    # Neither shows only what the other shows. The session does not say which names were withheld (4.6).
++    (("First",), ("Second",), ("0.12", "0.25")), (("First",), ("First",), ("0.12", "0.25")),
++    # Nothing was withheld, so there is nothing to bring back.
++    (("First",), ("First", "Second"), (None, None)), (("First", "Second"), ("First",), (None, None))])
++def test_mvp_130_else_the_stored_finding_stands_unless_ours_has_a_new_symptom(
++        ours, theirs, withheld, new_symptom) -> None:
++    target = _finding(ours, withheld[0], onset="in May")
++    committed = _finding(theirs, withheld[1], duration="3 days")
 +    if new_symptom:
 +        target.symptoms = target.differential_symptoms = [*target.symptoms, _symptom("no_sleep")]
 +    merge_concurrent_turns(target, committed)
-+    assert _state(target) == (("First", Decimal("0.12"), True) if new_symptom else ("Second", Decimal("0.25"), True))
++    names, value = (ours, withheld[0]) if new_symptom else (theirs, withheld[1])
++    assert [h.name for h in DiagnosisService._hypotheses_of(target.differential)] == list(names)
++    assert target.withheld_confidence == (None if value is None else Decimal(value))
++    assert target.requires_clinical_review
 +
 +
 +async def _overlapping(first: tuple[str, Any], second: tuple[str, Any], calibrator: _ByName, *answers):

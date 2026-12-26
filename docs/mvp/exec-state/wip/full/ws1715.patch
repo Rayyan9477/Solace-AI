@@ -22912,7 +22912,7 @@ index 7269265..7074311 100644
      def _triple_to_dict(self, triple: MemoryTriple) -> dict[str, Any]:
          """Convert triple to dictionary."""
 diff --git a/services/memory_service/src/domain/service.py b/services/memory_service/src/domain/service.py
-index d4802d7..0553127 100644
+index d4802d7..886a3e4 100644
 --- a/services/memory_service/src/domain/service.py
 +++ b/services/memory_service/src/domain/service.py
 @@ -29,6 +29,7 @@ from .models import (
@@ -23064,7 +23064,7 @@ index d4802d7..0553127 100644
          if self._context_assembler:
              turns = await self._stored_session_turns(user_id, session_id, self._context_assembler.max_recent_messages)
              previous_summary, facts = await self._context_background(user_id, session_id)
-@@ -463,6 +505,74 @@ class MemoryService(ServiceBase):
+@@ -463,6 +505,73 @@ class MemoryService(ServiceBase):
              assembly_time_ms=assembly_time_ms,
          )
  
@@ -23120,7 +23120,6 @@ index d4802d7..0553127 100644
 +                    result = await self._consolidate(
 +                        user_id, found.session_id, extract_facts=not found.has_summary, generate_summary=True,
 +                        update_knowledge_graph=not found.has_summary, apply_decay=False, automatic=True)
-+                    self._looked_at.pop((user_id, found.session_id), None)
 +                    self._looked_at[user_id, found.session_id] = found
 +                    while len(self._looked_at) > _SESSIONS_LOOKED_AT:
 +                        del self._looked_at[next(iter(self._looked_at))]
@@ -23139,7 +23138,7 @@ index d4802d7..0553127 100644
      @staticmethod
      def _session_turns(tier: dict[UUID, list[MemoryRecord]], user_id: UUID,
                         session_id: UUID | None) -> list[MemoryRecord]:
-@@ -701,10 +811,11 @@ class MemoryService(ServiceBase):
+@@ -701,10 +810,11 @@ class MemoryService(ServiceBase):
                            apply_decay: bool) -> ConsolidationResult:
          """Trigger memory consolidation pipeline.
  
@@ -23154,7 +23153,7 @@ index d4802d7..0553127 100644
          already written. Does nothing when the user was erased before it could begin.
          """
          self._require_session_owner(user_id, session_id)
-@@ -717,10 +828,17 @@ class MemoryService(ServiceBase):
+@@ -717,10 +827,17 @@ class MemoryService(ServiceBase):
  
      async def _consolidate(self, user_id: UUID, session_id: UUID, extract_facts: bool,
                             generate_summary: bool, update_knowledge_graph: bool,
@@ -23175,7 +23174,7 @@ index d4802d7..0553127 100644
          result = await self._consolidation_pipeline.consolidate(
              user_id=user_id, session_id=session_id, records=session_records,
              extract_facts=extract_facts, generate_summary=generate_summary,
-@@ -738,22 +856,31 @@ class MemoryService(ServiceBase):
+@@ -738,22 +855,31 @@ class MemoryService(ServiceBase):
                  content=result.summary_generated, content_type="session_summary",
                  retention_category=_SUMMARY_RETENTION, importance_score=_SUMMARY_IMPORTANCE,
              )
@@ -23214,7 +23213,7 @@ index d4802d7..0553127 100644
                      })
          fact_records = []
          for fact in result.extracted_facts:
-@@ -762,10 +889,13 @@ class MemoryService(ServiceBase):
+@@ -762,10 +888,13 @@ class MemoryService(ServiceBase):
                  content_type="fact", retention_category=fact.get("retention", "long_term"),
                  importance_score=Decimal(str(fact.get("importance", 0.7))), metadata=fact.get("metadata", {}),
              )
@@ -23230,7 +23229,7 @@ index d4802d7..0553127 100644
                  fact_record.metadata.update(category=fact.get("fact_type", "general"),
                                              source_session_id=str(session_id))
              # Persist fact to postgres; store_user_fact cannot mark a row safety-critical
-@@ -789,6 +919,8 @@ class MemoryService(ServiceBase):
+@@ -789,6 +918,8 @@ class MemoryService(ServiceBase):
              self._tier_4_episodic.setdefault(user_id, []).append(summary_record)
          if fact_records:
              self._tier_5_semantic.setdefault(user_id, []).extend(fact_records)
@@ -23239,7 +23238,7 @@ index d4802d7..0553127 100644
          consolidation_time_ms = int((time.perf_counter() - start_time) * 1000)
          logger.info("consolidation_completed", user_id=str(user_id), session_id=str(session_id),
                      facts=result.facts_extracted, time_ms=consolidation_time_ms)
-@@ -799,6 +931,17 @@ class MemoryService(ServiceBase):
+@@ -799,6 +930,17 @@ class MemoryService(ServiceBase):
              consolidation_time_ms=consolidation_time_ms,
          )
  
@@ -23257,7 +23256,7 @@ index d4802d7..0553127 100644
      async def get_user_profile(self, user_id: UUID, include_knowledge_graph: bool,
                                 include_session_history: bool, session_limit: int) -> UserProfileResult:
          """Get user profile from memory.
-@@ -892,6 +1035,9 @@ class MemoryService(ServiceBase):
+@@ -892,6 +1034,9 @@ class MemoryService(ServiceBase):
          for held in (self._tier_1_input, self._tier_2_working, self._tier_3_session, self._tier_4_episodic,
                       self._tier_5_semantic, self._user_profiles, self._user_session_counts):
              held.pop(user_id, None)
@@ -23267,7 +23266,7 @@ index d4802d7..0553127 100644
          for session_id, session in list(self._active_sessions.items()):
              if session.user_id == user_id:
                  del self._active_sessions[session_id]
-@@ -966,11 +1112,17 @@ class MemoryService(ServiceBase):
+@@ -966,11 +1111,17 @@ class MemoryService(ServiceBase):
  
      @staticmethod
      def _summary_to_memory_record(row: dict[str, Any]) -> MemoryRecord:
@@ -23447,10 +23446,10 @@ index 9c714b1..5c31c0d 100644
  
 diff --git a/services/memory_service/tests/test_mvp_142_previous_session_consolidation.py b/services/memory_service/tests/test_mvp_142_previous_session_consolidation.py
 new file mode 100644
-index 0000000..740aa64
+index 0000000..cd9a42d
 --- /dev/null
 +++ b/services/memory_service/tests/test_mvp_142_previous_session_consolidation.py
-@@ -0,0 +1,923 @@
+@@ -0,0 +1,926 @@
 +"""MVP-142/MVP-148: sessions are consolidated and summaries flag crisis (WS-17.15).
 +
 +Crisis phrases come from the shared synthetic set by category and place, and the assertions compare
@@ -23575,6 +23574,8 @@ index 0000000..740aa64
 +            crisis, newest, turns = found.get(session, (False, row["created_at"], 0))
 +            found[session] = crisis or row["is_safety_critical"], max(newest, row["created_at"]), turns + 1
 +        seen = {(s.session_id, s.turns, s.newest) for s in looked_at}
++        # Nothing of another user goes into the call
++        assert {s.session_id for s in looked_at} <= {row["session_id"] for row in self.rows if row["user_id"] == user_id}
 +        found = {s: (crisis, newest, turns) for s, (crisis, newest, turns) in found.items()
 +                 if (s, turns, newest) not in seen}
 +        if not found:
@@ -24010,6 +24011,7 @@ index 0000000..740aa64
 +    await _context(service, user_id, uuid4())
 +    await _context(service, other, uuid4())
 +    assert len(service._looked_at) == 3
++    assert (other, repo.session_reads[-1][0]) in service._looked_at  # the oldest one is dropped
 +    await service.delete_user_data(user_id)
 +    assert {user for user, _ in service._looked_at} == {other}
 +
