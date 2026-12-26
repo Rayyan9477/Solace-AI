@@ -6,17 +6,17 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-26 02:45 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-26 03:47 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W1, W2 and W3 are complete on the branch (W3 at `f34d8ec`). HEAD is `9b96f57`. `main` is `1a720d3` and is untouched; no merge to `main` now; clinical sign-off later.
-- **Owner order (23:20 UTC, 25 Dec):** audit fixes and follow-ups of W1 to W3; then the testing round and the bug round; then W4. ETA given: about 21:00 Pakistan time on 26 December for this part; W4 on 27 December.
-- **Clean-up joined and tested in `w3bug` (`3228d9d`):** WS-04.F4, WS-12.F4, WS-13.F4, WS-13.F6, WS-13.F7, WS-14.F5, WS-16.F3, WS-06.F3, and the live restart and power-cut suite `tests/e2e/test_w3_restart.py` (2 passed live).
-- **Bug round (W1 to W3):** 36 findings, 21 real, 7 important. Five of seven important fixed. **Open:** ops-1 (WS-03.F4, in review) and clinical-2 (WS-15.F3, after WS-15.F2).
-- **Counts (02:45 UTC, from the task rows in TRACKER.md):** 276 of 334 done; 36 held in review; 1 in progress; 21 not started. 197 files in `exec-state/pending/`.
-- **Running:** WS-15.F2, WS-10.F2, WS-14.F6 (in review); WS-12.F5 and WS-06.F4 (building). **W4/W5 held into `w4b`:** WS-04.13, WS-16.20. WS-03.17 on its last round.
-- **Next:** WS-15.F3; all joins through `w123/qmerge.sh`; the testing round (full regression, all of `tests/realinfra`, all of `tests/e2e` in strict); land on the branch; then W4.
+- **Phase:** W1, W2 and W3 are complete on the branch (W3 at `f34d8ec`). HEAD is `0e3affa` (pushed 03:46 UTC). `main` is `1a720d3` and is untouched; no merge to `main` now; clinical sign-off later.
+- **Owner order (23:20 UTC, 25 Dec):** clean-up of W1 to W3 first; then the testing round and the bug round; then W4. No new W4 or W5 lane until then. ETA: about 21:00 Pakistan time on 26 December for this part; W4 on 27 December.
+- **Clean-up (joined and tested in `w3bug`, now `c9d74ba`):** WS-15.F2, WS-14.F6, WS-03.F4, WS-10.F2 added. One known red there until WS-04.F5 is merged (`test_mvp_072_client_contract`).
+- **Bug round (W1 to W3):** 36 findings, 21 real, 7 important. Six of seven fixed. **Open:** clinical-2 (WS-15.F3, building).
+- **Counts (03:47 UTC, from the task rows in TRACKER.md):** 276 of 334 done; 36 held in review; 1 in progress; 21 not started. 197 files in `exec-state/pending/`.
+- **Running for W1 to W3:** WS-15.F3; WS-12.F5; WS-06.F4 (fix round 1); WS-04.F5 (alarm for failed therapy turns at risk, outbox clock); WS-13.F8 (pages before notices, alert-path clocks, double counts).
+- **W4:** WS-03.17 is clean with PostgreSQL 16.16; its hold check runs.
+- **Next:** finish the clean-up and the open bug (clinical-2); merge WS-04.F5; the testing round (full regression, all of `tests/realinfra`, all of `tests/e2e` in strict); then W4.
 - **Waiting for the owner:** X-07 (two custodians for the key escrow drill; public age recipients for SOPS); WS-12.13 (deletes about 20 unused files); X-05 (named on-call clinicians; blocks go-live); AWS details and clinician names at the end of W5; clinical sign-off later; X-06 (legal); merge to `main`.
-- **Container restart at 17:31 UTC (25 Dec):** nothing lost. After a restart: `service docker start`, then `echo 262144 > /sys/fs/cgroup/cpu/docker/cpu.shares`.
 
 ## Progress
 

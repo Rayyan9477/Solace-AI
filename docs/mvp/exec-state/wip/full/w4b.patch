@@ -221,10 +221,10 @@ index 24bf524..b2e63ff 100644
  }
 diff --git a/deploy/backup/Dockerfile b/deploy/backup/Dockerfile
 new file mode 100644
-index 0000000..3dfd100
+index 0000000..16496d5
 --- /dev/null
 +++ b/deploy/backup/Dockerfile
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,19 @@
 +# syntax=docker/dockerfile:1.7
 +# solace/pg-backup: the backup agent, the restore and the backup commands (MVP-037, WS-03.9, WS-03.16).
 +#
@@ -232,7 +232,9 @@ index 0000000..3dfd100
 +#
 +# The base is the image of the postgres service, so that pg_basebackup and the server that replays the WAL are the same
 +# version. It holds no key and no address: docker-compose.backup.yml gives it both. Runbook: docs/runbooks/backup-restore.md.
-+FROM postgres:16-alpine
++# Pinned by digest: the value of POSTGRES_IMAGE in scripts/db/images.py, which docker-compose.yml also runs.
++ARG POSTGRES_IMAGE=postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
++FROM ${POSTGRES_IMAGE}
 +# a local test base may already hold both
 +RUN command -v gpg && command -v aws || apk add --no-cache gnupg aws-cli
 +COPY deploy/backup/solace-backup.sh /usr/local/bin/solace-backup
@@ -2969,10 +2971,10 @@ index 0000000..4f610e1
 +  postgres-ca.crt:
 +    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/postgres-ca.crt
 diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
-index ba81af3..91fc6c7 100644
+index ba81af3..85a21fa 100644
 --- a/docker-compose.observability.yml
 +++ b/docker-compose.observability.yml
-@@ -1,16 +1,38 @@
+@@ -1,17 +1,39 @@
 -# Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml.
 +# Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml, and
 +# node-exporter for the disks of the host, the backups and the nightly audit check (MVP-044, WS-04.12). And autoheal,
@@ -2999,6 +3001,7 @@ index ba81af3..91fc6c7 100644
 +
  services:
    alertmanager:
+-    image: prom/alertmanager:v0.27.0
 +    <<: *hardening
 +    # read_only: true in staging and production. Not in dev, where the password is inline in docker-compose.yml: compose
 +    # does not start a read-only container with an inline config. Any other ENVIRONMENT has no such file and is refused.
@@ -3011,15 +3014,16 @@ index ba81af3..91fc6c7 100644
 +          cpus: "0.5"
 +          memory: 256M
 +          pids: 256
-     image: prom/alertmanager:v0.27.0
++    image: prom/alertmanager:v0.27.0@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5
      # renders the config from the environment, refuses an unusable one (exit 64), then execs alertmanager
      entrypoint: ["/bin/sh", "/etc/alertmanager-src/render-config.sh"]
+     environment:
 @@ -47,5 +69,140 @@ services:
          max-size: "10m"
          max-file: "3"
  
 +  node-exporter:
-+    image: prom/node-exporter:v1.8.2
++    image: prom/node-exporter:v1.8.2@sha256:4032c6d5bfd752342c3e631c2f1de93ba6b86c41db6b167b9a35372c139e7706
 +    # The proc and sys of the host, or it would list the mounts of its own container.
 +    command:
 +      - --path.rootfs=/host
@@ -3060,7 +3064,7 @@ index ba81af3..91fc6c7 100644
 +
 +  # The only container with the Docker socket. Our rules, not the switches of the image, decide what passes: see the file.
 +  docker-socket-proxy:
-+    image: tecnativa/docker-socket-proxy:0.3.0
++    image: tecnativa/docker-socket-proxy:0.3.0@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
 +    <<: *hardening
 +    read_only: true
 +    pids_limit: 64
@@ -3096,7 +3100,7 @@ index ba81af3..91fc6c7 100644
 +  # Restarts a container of this project with the label solace.autoheal: "true" (the nine app services) that Docker calls
 +  # unhealthy. Our loop, not the one of the image: see the file.
 +  autoheal:
-+    image: willfarrell/autoheal:1.2.0
++    image: willfarrell/autoheal:1.2.0@sha256:31f580ef0279eaced5b38d631b08c474d70d8403c1c2fdd6ddcf2e879d5f3f7c
 +    entrypoint: ["/bin/sh", "/autoheal.sh"]
 +    <<: *hardening
 +    read_only: true
@@ -3676,7 +3680,7 @@ index 87b181b..4423e0f 100644
    NOTIFICATION_FALLBACK_ONCALL_EMAIL: fallback-oncall@test.invalid
    NOTIFICATION_ACK_BASE_URL: http://api.e2e.invalid
 diff --git a/docker-compose.yml b/docker-compose.yml
-index 32361ea..dfd538b 100644
+index 32361ea..6bdd6f1 100644
 --- a/docker-compose.yml
 +++ b/docker-compose.yml
 @@ -42,17 +42,41 @@
@@ -3764,9 +3768,10 @@ index 32361ea..dfd538b 100644
    # =============================================================================
  
    postgres:
+-    image: postgres:16-alpine
 +    <<: *hardening
 +    cap_add: *root-capabilities
-     image: postgres:16-alpine
++    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
      # The wrapper hands init-db its two passwords, read as root (init-db runs as the postgres user, which
      # cannot read a 0640 file). TLS stays off here: no server.crt is mounted.
      entrypoint: ["sh", "/usr/local/bin/solace-pg-entrypoint.sh"]
@@ -3798,67 +3803,87 @@ index 32361ea..dfd538b 100644
      build:
        context: .
        dockerfile: docker/migrate.Dockerfile
-@@ -226,6 +271,11 @@ services:
+@@ -226,7 +271,12 @@ services:
        - data
  
    redis:
+-    image: redis:7-alpine
 +    <<: *hardening
 +    cap_add: *root-capabilities
 +    # /tmp/redis.conf holds the password. On the container's own disk it would also outlive a restart, and with the kernel
 +    # setting fs.protected_regular (systemd's default) root cannot write the redis user's file in /tmp again.
 +    tmpfs: ["/tmp"]
-     image: redis:7-alpine
++    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
      environment:
        REDIS_PASSWORD_FILE: *redis-password-file
-@@ -255,6 +305,7 @@ services:
+     configs: [*s-redis]
+@@ -255,7 +305,8 @@ services:
        - data
  
    zookeeper:
+-    image: confluentinc/cp-zookeeper:7.5.0
 +    <<: *hardening
-     image: confluentinc/cp-zookeeper:7.5.0
++    image: confluentinc/cp-zookeeper:7.5.0@sha256:02f6c042bb9a7844382fc4cedc513a44585d8a5acae873fb9e510e3ca9dcabc6
      environment:
        ZOOKEEPER_CLIENT_PORT: 2181
-@@ -276,6 +327,7 @@ services:
+       ZOOKEEPER_TICK_TIME: 2000
+@@ -276,7 +327,8 @@ services:
        - data
  
    kafka:
+-    image: confluentinc/cp-kafka:7.5.0
 +    <<: *hardening
-     image: confluentinc/cp-kafka:7.5.0
++    image: confluentinc/cp-kafka:7.5.0@sha256:fbbb6fa11b258a88b83f54d4f0bddfcffbf2279f99d66a843486e3da7bdfbf41
      depends_on:
        zookeeper:
-@@ -316,6 +368,8 @@ services:
+         condition: service_healthy
+@@ -316,11 +368,13 @@ services:
        - data
  
    weaviate:
+-    # REV-11: 1.22.4 predates the gRPC API that weaviate-client 4.10 requires. Bumped to
+-    # a 1.26.x server (gRPC on :50051) and the gRPC port is now exposed.
 +    <<: *hardening
 +    cap_add: [DAC_OVERRIDE]   # it runs as root and reads WEAVIATE_API_KEY, in strict a 0400 file of memory-service's uid
-     # REV-11: 1.22.4 predates the gRPC API that weaviate-client 4.10 requires. Bumped to
-     # a 1.26.x server (gRPC on :50051) and the gRPC port is now exposed.
++    # REV-11: the client needs the gRPC API (:50051, exposed below), and the locked weaviate-client 4.19.2 needs a server
++    # of 1.27.0 or newer.
      # D-04: opt-in (docker compose --profile vector ...). Weaviate writes are off by default
-@@ -360,6 +414,7 @@ services:
+     # (WEAVIATE_ENABLED=false) and retrieval stays keyword/BM25, so nothing on the chat path waits for it.
+-    image: semitechnologies/weaviate:1.26.1
++    image: semitechnologies/weaviate:1.27.27@sha256:a790724759d7f52bc4c390a952035e657b318ecafcb0ad68b9187006799d8a25
+     profiles: ["vector"]
+     environment:
+       QUERY_DEFAULTS_LIMIT: 25
+@@ -360,7 +414,8 @@ services:
    # =============================================================================
  
    jaeger:
+-    image: jaegertracing/all-in-one:1.51
 +    <<: *hardening
-     image: jaegertracing/all-in-one:1.51
++    image: jaegertracing/all-in-one:1.51@sha256:cb0749c3f455fc19f490ada07b5de5c3611dca62280d86f321cdc4eb09b0ed57
      environment:
        COLLECTOR_OTLP_ENABLED: "true"
-@@ -373,6 +428,7 @@ services:
+     ports:
+@@ -373,7 +428,8 @@ services:
        - monitoring
  
    prometheus:
+-    image: prom/prometheus:v2.47.0
 +    <<: *hardening
-     image: prom/prometheus:v2.47.0
++    image: prom/prometheus:v2.47.0@sha256:c5dd3503828713c4949ae1bccd1d8d69f382c33d441954674a6b78ebe69c3331
      command:
        - '--config.file=/etc/prometheus/prometheus.yml'
-@@ -393,6 +449,7 @@ services:
+       - '--storage.tsdb.path=/prometheus'
+@@ -393,7 +449,8 @@ services:
        - data
  
    grafana:
+-    image: grafana/grafana:10.1.0
 +    <<: *hardening
-     image: grafana/grafana:10.1.0
++    image: grafana/grafana:10.1.0@sha256:047c1c5aa6fef257b6c2516f95c8fcd9f28707c201c6413dd78328b6cbedff6f
      environment:
        # MVP-040: no committed admin password; the strict overlay refuses an empty one. __FILE is Grafana's own.
+       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
 @@ -429,6 +486,7 @@ services:
        USER_SERVICE_JWT_SECRET_KEY_FILE: *auth-key-file
        USER_SERVICE_FIELD_ENCRYPTION_KEY_FILE: /run/secrets/USER_SERVICE_FIELD_ENCRYPTION_KEY
@@ -3987,32 +4012,38 @@ index 32361ea..dfd538b 100644
      ports:
        - "127.0.0.1:8009:8009"
      depends_on:
-@@ -843,6 +924,9 @@ services:
+@@ -843,7 +924,10 @@ services:
    # publishes 80/443 and pins the sites to api.<DOMAIN> and auth.<DOMAIN> (automatic HTTPS).
    # Caddy gets only its own variables, and its one secret, BASIC_AUTH_HASH, as a file.
    caddy:
+-    image: caddy:2.8-alpine
 +    <<: *hardening
 +    cap_add: [NET_BIND_SERVICE]   # 80 and 443; no NET_RAW
 +    tmpfs: ["/tmp"]
-     image: caddy:2.8-alpine
++    image: caddy:2.8-alpine@sha256:af32e97399febea808609119bb21544d0265c58a02836576e32a2d082c262c17
      environment:
        DOMAIN: ${DOMAIN:-localhost}
-@@ -879,6 +963,7 @@ services:
+       CADDY_ADMIN_EMAIL: ${CADDY_ADMIN_EMAIL:-dev-ops@example.invalid}
+@@ -879,7 +963,8 @@ services:
    # DEV-ONLY debug UIs. Guarded behind the "dev" profile so they are NOT started in
    # production (REV-11). Start locally with: docker compose --profile dev up -d
    mailhog:
+-    image: mailhog/mailhog:v1.0.1
 +    <<: *hardening
-     image: mailhog/mailhog:v1.0.1
++    image: mailhog/mailhog:v1.0.1@sha256:8d76a3d4ffa32a3661311944007a415332c4bb855657f4f6c57996405c009bea
      profiles: ["dev"]
      ports:
-@@ -890,6 +975,7 @@ services:
+       - "127.0.0.1:1025:1025"   # SMTP
+@@ -890,7 +975,8 @@ services:
  
    # Kafka UI for development (dev profile only)
    kafka-ui:
+-    image: provectuslabs/kafka-ui:v0.7.2   # pinned, never :latest (MVP-045)
 +    <<: *hardening
-     image: provectuslabs/kafka-ui:v0.7.2   # pinned, never :latest (MVP-045)
++    image: provectuslabs/kafka-ui:v0.7.2@sha256:8f2ff02d64b0a7a2b71b6b3b3148b85f66d00ec20ad40c30bdcd415d46d31818   # pinned, never :latest (MVP-045)
      profiles: ["dev"]
      environment:
+       KAFKA_CLUSTERS_0_NAME: solace-local
 @@ -934,8 +1020,36 @@ configs:
      content: "${FERNET_FIELD_KEY:-3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=}\n"
    USER_SERVICE_FIELD_ENCRYPTION_KEY:
@@ -13496,6 +13527,28 @@ index 35dd2f6..456234a 100644
      results: list[tuple[str, str]] = []
      for p in paths:
          target = Path(p) if Path(p).is_absolute() else ROOT / p
+diff --git a/scripts/db/images.py b/scripts/db/images.py
+index dec5505..a3999f3 100644
+--- a/scripts/db/images.py
++++ b/scripts/db/images.py
+@@ -4,13 +4,16 @@
+ files (WS-03.17) and the backup image. It is pinned by digest, so a moved tag cannot change what runs.
+ To bump it, pull the new tag and paste the digest printed by
+ ``docker image inspect --format "{{index .RepoDigests 0}}" postgres:16-alpine``.
++The digest is repeated in docker-compose.yml, deploy/backup/Dockerfile and the cloud build stand-in
++(source-policy.json, backup-base/Dockerfile): tests/deploy/test_mvp_355_image_pins.py is red until all follow.
++It is 16.16 (ruling of 2026-12-26, D-16); never go back behind a security release.
+ """
+ from __future__ import annotations
+ 
+ from typing import Final
+ 
+ POSTGRES_IMAGE: Final[str] = (
+-    "postgres:16-alpine@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229"
++    "postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93"
+ )
+ 
+ __all__ = ["POSTGRES_IMAGE"]
 diff --git a/scripts/db/pg_tls_entrypoint.sh b/scripts/db/pg_tls_entrypoint.sh
 index ae9166c..76fa79e 100644
 --- a/scripts/db/pg_tls_entrypoint.sh
@@ -39209,10 +39262,20 @@ index aa0d627..e7f7274 100644
      reset_phi_codec()
      reset_audit_runtime()
 diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
-index 8220314..2804ab8 100644
+index 8220314..6eef062 100644
 --- a/tests/bootstrap/test_mvp_036_alert_rules.py
 +++ b/tests/bootstrap/test_mvp_036_alert_rules.py
-@@ -24,7 +24,8 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total",
+@@ -9,6 +9,9 @@ from pathlib import Path
+ import pytest, yaml
+ 
+ REPO = Path(__file__).resolve().parents[2]
++# the references of the compose files, so that a test runs what compose runs
++ALERTMANAGER_IMAGE = "prom/alertmanager:v0.27.0@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5"
++PROMETHEUS_IMAGE = "prom/prometheus:v2.47.0@sha256:c5dd3503828713c4949ae1bccd1d8d69f382c33d441954674a6b78ebe69c3331"
+ RULES = REPO / "infrastructure/prometheus/rules/solace.yml"
+ RULE_TESTS = REPO / "infrastructure/prometheus/tests/solace_rules_test.yml"
+ ALERTMANAGER_DIR = REPO / "infrastructure/alertmanager"
+@@ -24,7 +27,8 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total",
  CRISIS_PATH = {"CrisisAlertDeliveryFailed", "CrisisOutboxBacklog", "NotificationConsumerLag", "CrisisConsumerStalled", "DLQUnresolved",
                 "CrisisAlertsUnacknowledged", "CrisisEventPublishFailures", "CrisisMetricMissing"}
  HEALTHCHECK = ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/healthy"]
@@ -39222,7 +39285,7 @@ index 8220314..2804ab8 100644
  
  def _all_rules():
      return [r for g in yaml.safe_load(RULES.read_text(encoding="utf-8"))["groups"] for r in g["rules"]]
-@@ -109,7 +110,8 @@ def test_annotations_never_template_user_data():
+@@ -109,7 +113,8 @@ def test_annotations_never_template_user_data():
  def test_annotations_template_only_infrastructure_labels():
      for rule in _all_rules():
          used = set(re.findall(r"\$labels\.(\w+)", yaml.safe_dump(rule["annotations"], width=10_000)))
@@ -39232,7 +39295,7 @@ index 8220314..2804ab8 100644
  
  def test_every_alert_has_a_runbook_section():
      doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8").lower()
-@@ -153,9 +155,9 @@ def test_the_runbook_gives_the_whole_time_in_which_a_new_failure_can_go_unmailed
+@@ -153,9 +158,9 @@ def test_the_runbook_gives_the_whole_time_in_which_a_new_failure_can_go_unmailed
      # a failure during a mail outage has no such bound
      assert "mail outage" in texts["Work on an alert"] and "mail outage" in texts["CrisisAlertDeliveryFailed"]
  
@@ -39244,12 +39307,69 @@ index 8220314..2804ab8 100644
      # without them `up` interpolates another .env and `docker compose ps alertmanager` answers "no such service"
      doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
      exports = dict(re.findall(r"^export (COMPOSE_\w+)=(\S+)$", doc, flags=re.M))
+@@ -197,7 +202,7 @@ def test_fragment_adds_alertmanager_without_redefining_base_services():
+     frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
+     base = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
+     am = frag["services"]["alertmanager"]
+-    assert am["image"] == "prom/alertmanager:v0.27.0" and "ports" not in am
++    assert am["image"] == ALERTMANAGER_IMAGE and "ports" not in am
+     for name, svc in frag["services"].items():
+         if name in base["services"]:
+             assert "image" not in svc and "build" not in svc, name
+@@ -236,7 +241,7 @@ def test_render_script_has_unix_line_endings():
+ @pytest.mark.realinfra
+ def test_promtool_rule_unit_tests_pass():
+     out = subprocess.run(["docker", "run", "--rm", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
+-                          "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "test", "rules", "/etc/prometheus/tests/solace_rules_test.yml"],
++                          "--entrypoint", "promtool", PROMETHEUS_IMAGE, "test", "rules", "/etc/prometheus/tests/solace_rules_test.yml"],
+                          capture_output=True, text=True, timeout=180)
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
+@@ -255,7 +260,7 @@ def _alertmanager(env, script):
+     args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
+     for name, value in env.items():
+         args += ["-e", f"{name}={value}"]
+-    return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
++    return subprocess.run([*args, "--entrypoint", "/bin/sh", ALERTMANAGER_IMAGE, "-c", script],
+                           capture_output=True, text=True, timeout=180)
+ 
+ @pytest.mark.integration
+@@ -273,7 +278,7 @@ def test_alertmanager_starts_again_after_a_restart_of_its_container():
+     name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
+     docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
+     docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
+-            "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "/etc/alertmanager-src/render-config.sh"], check=True)
++            "--entrypoint", "/bin/sh", ALERTMANAGER_IMAGE, "/etc/alertmanager-src/render-config.sh"], check=True)
+     try:
+         for start in ("first", "second", "third"):
+             if start != "first":
+diff --git a/tests/bootstrap/test_mvp_036_prometheus_scrape.py b/tests/bootstrap/test_mvp_036_prometheus_scrape.py
+index d66a511..257b79d 100644
+--- a/tests/bootstrap/test_mvp_036_prometheus_scrape.py
++++ b/tests/bootstrap/test_mvp_036_prometheus_scrape.py
+@@ -5,6 +5,8 @@ from pathlib import Path
+ import pytest, yaml
+ 
+ REPO = Path(__file__).resolve().parents[2]
++# the references of the compose files, so that a test runs what compose runs
++PROMETHEUS_IMAGE = "prom/prometheus:v2.47.0@sha256:c5dd3503828713c4949ae1bccd1d8d69f382c33d441954674a6b78ebe69c3331"
+ EXPECTED = {"orchestrator-service:8000": "orchestrator-service", "user-service:8001": "user-service",
+             "safety-service:8002": "safety-service", "notification-service:8003": "notification-service",
+             "diagnosis-service:8004": "diagnosis-service", "memory-service:8005": "memory-service",
+@@ -30,6 +32,6 @@ def test_no_dead_jobs():
+ @pytest.mark.realinfra
+ def test_promtool_accepts_the_config():
+     out = subprocess.run(["docker", "run", "--rm", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
+-                          "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "check", "config", "/etc/prometheus/prometheus.yml"],
++                          "--entrypoint", "promtool", PROMETHEUS_IMAGE, "check", "config", "/etc/prometheus/prometheus.yml"],
+                          capture_output=True, text=True, timeout=180)
+     assert out.returncode == 0, out.stdout + out.stderr
 diff --git a/tests/bootstrap/test_mvp_044_host_backup_alerts.py b/tests/bootstrap/test_mvp_044_host_backup_alerts.py
 new file mode 100644
-index 0000000..4e369c5
+index 0000000..e33683e
 --- /dev/null
 +++ b/tests/bootstrap/test_mvp_044_host_backup_alerts.py
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,296 @@
 +# tests/bootstrap/test_mvp_044_host_backup_alerts.py
 +"""MVP-036/MVP-044: host disk, backup freshness and audit integrity page the operator (WS-04.12).
 +
@@ -39260,8 +39380,10 @@ index 0000000..4e369c5
 +import pytest, yaml
 +
 +REPO = Path(__file__).resolve().parents[2]
++# the references of the compose files, so that a test runs what compose runs
++PROMETHEUS_IMAGE = "prom/prometheus:v2.47.0@sha256:c5dd3503828713c4949ae1bccd1d8d69f382c33d441954674a6b78ebe69c3331"
 +RUNBOOK = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
-+EXPORTER_IMAGE = "prom/node-exporter:v1.8.2"
++EXPORTER_IMAGE = "prom/node-exporter:v1.8.2@sha256:4032c6d5bfd752342c3e631c2f1de93ba6b86c41db6b167b9a35372c139e7706"
 +TEXTFILES = "solace_textfile_metrics"
 +AUDIT_FILE = "solace_audit.prom"      # the name that the nightly `verify --textfile` job writes (WS-03.11)
 +
@@ -39432,7 +39554,7 @@ index 0000000..4e369c5
 +@pytest.mark.realinfra
 +def test_promtool_rule_unit_tests_pass():
 +    out = subprocess.run(["docker", "run", "--rm", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
-+                          "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "test", "rules", "/etc/prometheus/tests/solace_rules_test.yml"],
++                          "--entrypoint", "promtool", PROMETHEUS_IMAGE, "test", "rules", "/etc/prometheus/tests/solace_rules_test.yml"],
 +                         capture_output=True, text=True, timeout=180)
 +    assert out.returncode == 0, out.stdout + out.stderr
 +
@@ -39457,7 +39579,7 @@ index 0000000..4e369c5
 +    (tmp_path / "day.yml").write_text(yaml.safe_dump(case, width=100_000), encoding="utf-8")
 +    tmp_path.chmod(0o755)
 +    out = subprocess.run(["docker", "run", "--rm", "--user", "0", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
-+                          "-v", f"{tmp_path}:/day:ro", "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "test", "rules", "/day/day.yml"],
++                          "-v", f"{tmp_path}:/day:ro", "--entrypoint", "promtool", PROMETHEUS_IMAGE, "test", "rules", "/day/day.yml"],
 +                         capture_output=True, text=True, timeout=180)
 +    assert out.returncode == 0, out.stdout + out.stderr
 +
@@ -39483,7 +39605,7 @@ index 0000000..4e369c5
 +    (tmp_path / "weeks.yml").write_text(yaml.safe_dump(case, width=100_000), encoding="utf-8")
 +    tmp_path.chmod(0o755)
 +    out = subprocess.run(["docker", "run", "--rm", "--user", "0", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
-+                          "-v", f"{tmp_path}:/weeks:ro", "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "test", "rules", "/weeks/weeks.yml"],
++                          "-v", f"{tmp_path}:/weeks:ro", "--entrypoint", "promtool", PROMETHEUS_IMAGE, "test", "rules", "/weeks/weeks.yml"],
 +                         capture_output=True, text=True, timeout=180)
 +    assert out.returncode == 0, out.stdout + out.stderr
 +
@@ -39546,10 +39668,10 @@ index 0000000..4e369c5
 +    assert stack.call("node-exporter", "id", "-u").strip() == "65533"
 diff --git a/tests/bootstrap/test_mvp_119_autoheal.py b/tests/bootstrap/test_mvp_119_autoheal.py
 new file mode 100644
-index 0000000..8cfe120
+index 0000000..434a041
 --- /dev/null
 +++ b/tests/bootstrap/test_mvp_119_autoheal.py
-@@ -0,0 +1,560 @@
+@@ -0,0 +1,563 @@
 +# tests/bootstrap/test_mvp_119_autoheal.py
 +"""MVP-119: a hung container is restarted and alerted; only a proxy that allows nothing but a restart sees the socket.
 +
@@ -39566,7 +39688,10 @@ index 0000000..8cfe120
 +
 +REPO = Path(__file__).resolve().parents[2]
 +PROXY, AUTOHEAL = "docker-socket-proxy", "autoheal"
-+PROXY_IMAGE, AUTOHEAL_IMAGE = "tecnativa/docker-socket-proxy:0.3.0", "willfarrell/autoheal:1.2.0"
++PROXY_IMAGE = (
++    "tecnativa/docker-socket-proxy:0.3.0@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2")
++AUTOHEAL_IMAGE = (
++    "willfarrell/autoheal:1.2.0@sha256:31f580ef0279eaced5b38d631b08c474d70d8403c1c2fdd6ddcf2e879d5f3f7c")
 +HAPROXY_CFG = REPO / "infrastructure/docker-socket-proxy/haproxy.cfg"
 +CFG_TARGET = "/usr/local/etc/haproxy/haproxy.cfg"
 +LOOP = REPO / "infrastructure/autoheal/autoheal.sh"
@@ -41151,10 +41276,10 @@ index b716953..dd406ab 100644
      "diagnosis-service": {"diagnosis_postgres", "diagnosis_redis_session"},
      "memory-service": {"memory_postgres", "memory_redis"},
 diff --git a/tests/deploy/conftest.py b/tests/deploy/conftest.py
-index c68df2f..476e16c 100644
+index c68df2f..5c9e7a4 100644
 --- a/tests/deploy/conftest.py
 +++ b/tests/deploy/conftest.py
-@@ -8,9 +8,10 @@ import yaml
+@@ -8,9 +8,11 @@ import yaml
  # shadows this repository's ``tests`` namespace package; register this conftest under its repo
  # module path so test modules can ``from tests.deploy.conftest import REPO``.
  sys.modules.setdefault("tests.deploy.conftest", sys.modules[__name__])
@@ -41163,10 +41288,11 @@ index c68df2f..476e16c 100644
  from deploy.env.compose_render import (PASSTHROUGH_ENV, container_environment, format_env_file, render_compose_config,
                                         secret_mounts)
 +from deploy.key_ids import KEY_IDS_FILE, key_ids, key_ids_text, write_key_ids
++from scripts.db.images import POSTGRES_IMAGE
  
  REPO = Path(__file__).resolve().parents[2]
  PROFILES = {"dev": ["docker-compose.yml"], "strict": ["docker-compose.yml", "docker-compose.prod.yml"]}
-@@ -79,9 +80,12 @@ def render(registry, tmp_path_factory):
+@@ -79,9 +81,12 @@ def render(registry, tmp_path_factory):
                  files = {k: v for k, v in secret_values_for_render(registry, profile, values=env).items() if k not in drop or not v}
              env_file = {k: v for k, v in env.items() if k not in files} | (env_only or {})
              workdir = Path(tempfile.mkdtemp(dir=tmp_path_factory.getbasetemp()))
@@ -41179,7 +41305,7 @@ index c68df2f..476e16c 100644
              cache[key] = Rendered(config, env | files, files)
          return cache[key]
      return _render
-@@ -194,18 +198,21 @@ class ComposeProject:
+@@ -194,18 +199,21 @@ class ComposeProject:
      # seconds run() waits for the CLI after removing its one-off container, before it kills it
      run_stop_grace: float = 60
  
@@ -41206,7 +41332,7 @@ index c68df2f..476e16c 100644
          with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
              # S603: a docker argv list (no shell) built from the test code's own arguments
              proc = subprocess.Popen(cmd, cwd=REPO, env=_scrubbed_env(), stdin=subprocess.DEVNULL,  # noqa: S603
-@@ -218,7 +225,8 @@ class ComposeProject:
+@@ -218,7 +226,8 @@ class ComposeProject:
              except BaseException:  # e.g. KeyboardInterrupt: never leave the one-off or the CLI running
                  self._stop_run(proc, service, grace=5)
                  raise
@@ -41216,7 +41342,7 @@ index c68df2f..476e16c 100644
  
      def _stop_run(self, proc, service: str, *, grace: float) -> str:
          """Stop an unfinished ``run``: remove its one-off container, then reap the CLI with bounded waits.
-@@ -273,6 +281,63 @@ class ComposeProject:
+@@ -273,6 +282,63 @@ class ComposeProject:
               "-U", "postgres", "-d", "solace", "-c", query], timeout=120))
          return json.loads(proc.stdout, object_pairs_hook=_row)
  
@@ -41275,12 +41401,12 @@ index c68df2f..476e16c 100644
 +        """One file of the ``solace_textfile_metrics`` volume, read by a throwaway container as nobody (node-exporter)."""
 +        return self._docker_run(f"reading {name}", [
 +            "run", "--rm", "--network", "none", "--user", "65534", "--entrypoint", "cat", "-v",
-+            f"{self.name}_solace_textfile_metrics:/textfile:ro", "postgres:16-alpine", f"/textfile/{name}"]).stdout
++            f"{self.name}_solace_textfile_metrics:/textfile:ro", POSTGRES_IMAGE, f"/textfile/{name}"]).stdout
 +
      def _labelled(self, listing, *filters) -> list:
          """IDs from a docker listing (``["ps", "-a"]``, ``["volume", "ls"]``, ...) of this project's objects."""
          args = [self._docker or "docker", *listing, "-q", "--filter", f"label={PROJECT_LABEL}={self.name}"]
-@@ -310,7 +375,8 @@ class ComposeProject:
+@@ -310,7 +376,8 @@ class ComposeProject:
      def down(self) -> None:
          """``down -v --remove-orphans``; anything still labelled with the project is then force-removed
          and reported, so a failed teardown fails the test instead of leaking resources."""
@@ -41290,7 +41416,7 @@ index c68df2f..476e16c 100644
          left = self.leftovers()
          for kind, removal in (("containers", ["rm", "-f", "-v"]), ("volumes", ["volume", "rm", "-f"]),
                                ("networks", ["network", "rm"])):
-@@ -341,10 +407,11 @@ def compose_project(tmp_path):
+@@ -341,10 +408,11 @@ def compose_project(tmp_path):
  
  @pytest.fixture
  def generated_project(tmp_path):
@@ -41304,7 +41430,16 @@ index c68df2f..476e16c 100644
      gid = next(p.stat().st_gid for p in secrets_dir.iterdir() if p.name == "REDIS_PASSWORD")
      env_file = _dev_env_file(tmp_path, SOLACE_SECRETS_DIR=secrets_dir.as_posix(), SOLACE_SECRETS_GID=str(gid))
      project = ComposeProject(f"solace-deploytest-{secrets.token_hex(4)}", env_file,
-@@ -428,6 +495,7 @@ def strict_env_file(path: Path) -> dict:
+@@ -356,7 +424,7 @@ def generated_project(tmp_path):
+ 
+ # --- caddy_adapt: the Caddyfile adapted to JSON by the pinned Caddy image (real infra, WS-03.5) -----
+ 
+-CADDY_IMAGE = "caddy:2.8-alpine"
++CADDY_IMAGE = "caddy:2.8-alpine@sha256:af32e97399febea808609119bb21544d0265c58a02836576e32a2d082c262c17"
+ 
+ @pytest.fixture
+ def caddy_adapt():
+@@ -428,6 +496,7 @@ def strict_env_file(path: Path) -> dict:
      for name, value in files.items():
          (secrets_dir / name).write_text(value, encoding="utf-8")
          (secrets_dir / name).chmod(0o644)
@@ -41913,10 +42048,10 @@ index 0000000..d56ac1c
 +    assert p.run("backup", "age-metric", "soon", check=False).returncode == 64
 diff --git a/tests/deploy/test_mvp_037_backup_restore.py b/tests/deploy/test_mvp_037_backup_restore.py
 new file mode 100644
-index 0000000..8156495
+index 0000000..477ab91
 --- /dev/null
 +++ b/tests/deploy/test_mvp_037_backup_restore.py
-@@ -0,0 +1,465 @@
+@@ -0,0 +1,469 @@
 +"""MVP-037: Postgres is backed up continuously and encrypted off the data volume; a destroyed volume is restored
 +to the last archived transaction within the RTO, and the backup holds no plaintext."""
 +import json
@@ -41924,11 +42059,13 @@ index 0000000..8156495
 +import secrets
 +import threading
 +import time
++from string import Template
 +
 +import pytest
 +import yaml
 +
 +from deploy.env.compose_render import ComposeRenderError
++from scripts.db.images import POSTGRES_IMAGE
 +from tests.deploy.conftest import PROFILES, REPO, ComposeProject, strict_env_file
 +
 +BACKUP = "docker-compose.backup.yml"
@@ -42010,7 +42147,9 @@ index 0000000..8156495
 +
 +def test_the_image_is_the_base_services_postgres(render):
 +    dockerfile = (REPO / "deploy/backup/Dockerfile").read_text(encoding="utf-8")
-+    assert re.findall(r"^FROM (\S+)", dockerfile, re.M) == [render("strict").services["postgres"]["image"]]
++    args = dict(re.findall(r"^ARG (\w+)=(\S+)$", dockerfile, re.M))   # the base is a build argument with a default
++    bases = [Template(ref).substitute(args) for ref in re.findall(r"^FROM (\S+)", dockerfile, re.M)]
++    assert bases == [render("strict").services["postgres"]["image"]]
 +    r = render("strict", fragments=[BACKUP], profiles=["restore", "ops"])
 +    assert {r.services[n]["image"] for n in ("pg-backup", "pg-restore", "backup")} == {"solace/pg-backup:dev"}
 +
@@ -42079,7 +42218,7 @@ index 0000000..8156495
 +    assert p.textfile("solace_backup.prom").count("solace_backup_last_success_timestamp_seconds") == 2
 +    # neither the restore nor the agent leaves plaintext in its working volume
 +    left = p._docker_run("listing", ["run", "--rm", "--network", "none", "--entrypoint", "ls", "-v", f"{p.name}_pg_wal_restore:/r",
-+                                     "-v", f"{p.name}_pg_backup_work:/w", "postgres:16-alpine", "-A", "/r", "/w"]).stdout
++                                     "-v", f"{p.name}_pg_backup_work:/w", POSTGRES_IMAGE, "-A", "/r", "/w"]).stdout
 +    assert left.split() == ["/r:", "/w:"]
 +
 +
@@ -45604,7 +45743,7 @@ index 183f6fc..cdd76a3 100644
      assert one == two and (tmp_path / "one.sum").read_text() == (tmp_path / "two.sum").read_text()
  
 diff --git a/tests/deploy/test_mvp_349_dev_secrets.py b/tests/deploy/test_mvp_349_dev_secrets.py
-index 2bb1b39..1c72d99 100644
+index 2bb1b39..8eb2169 100644
 --- a/tests/deploy/test_mvp_349_dev_secrets.py
 +++ b/tests/deploy/test_mvp_349_dev_secrets.py
 @@ -9,6 +9,7 @@ import re
@@ -45615,7 +45754,7 @@ index 2bb1b39..1c72d99 100644
  
  import pytest
  import yaml
-@@ -16,11 +17,16 @@ import yaml
+@@ -16,42 +17,53 @@ import yaml
  from deploy.env.registry import (
      APP_SERVICES,
      DEV_BLANK_SECRETS,
@@ -45632,7 +45771,9 @@ index 2bb1b39..1c72d99 100644
      secret_values_for_render,
      sources,
  )
-@@ -29,29 +35,34 @@ from tests.deploy.test_env_contract import _ComposeLoader
++from scripts.db.images import POSTGRES_IMAGE
+ from tests.deploy.conftest import REPO, _scrubbed_env
+ from tests.deploy.test_env_contract import _ComposeLoader
  
  DEV_SECRETS = "docker-compose.secrets.yml"
  OBSERVABILITY = "docker-compose.observability.yml"
@@ -45673,7 +45814,7 @@ index 2bb1b39..1c72d99 100644
  
  
  def _raw(name):
-@@ -65,7 +76,7 @@ def _secret_rows(registry, profile):
+@@ -65,7 +77,7 @@ def _secret_rows(registry, profile):
  # --- compose: strict has no fallback, dev keeps its documented defaults -------------------------------------------
  
  
@@ -45682,7 +45823,7 @@ index 2bb1b39..1c72d99 100644
  def test_only_the_dev_compose_file_holds_a_working_secret(registry, name):
      text = (REPO / name).read_text(encoding="utf-8")
      for source in sources([v for v in registry if v.secret]):
-@@ -82,7 +93,7 @@ def test_every_secret_is_one_file_of_the_secrets_directory(registry, name, profi
+@@ -82,7 +94,7 @@ def test_every_secret_is_one_file_of_the_secrets_directory(registry, name, profi
  
  
  def test_a_strict_secret_is_never_inline_content(render, registry):
@@ -45691,7 +45832,7 @@ index 2bb1b39..1c72d99 100644
      names = set(sources(_secret_rows(registry, "strict")))
      assert names <= set(strict)
      assert [n for n in sorted(names) if set(strict[n]) != {"name", "file"}] == []
-@@ -90,8 +101,8 @@ def test_a_strict_secret_is_never_inline_content(render, registry):
+@@ -90,8 +102,8 @@ def test_a_strict_secret_is_never_inline_content(render, registry):
  
  def test_strict_ignores_a_secret_left_in_the_env_file(render, registry):
      # an operator's old .env.prod still holds values: strict must read the files, not that line
@@ -45702,7 +45843,7 @@ index 2bb1b39..1c72d99 100644
      assert "from-the-env-file" not in str(r.config)
  
  
-@@ -140,18 +151,20 @@ def test_each_container_mounts_exactly_its_secrets(stack, registry):
+@@ -140,18 +152,20 @@ def test_each_container_mounts_exactly_its_secrets(stack, registry):
      for v in _secret_rows(registry, profile):
          for svc in v.services:
              assert svc in r.services, (svc, v.name)
@@ -45727,7 +45868,7 @@ index 2bb1b39..1c72d99 100644
      for name, svc in r.services.items():
          assert not {"LLM_PORTKEY_API_KEY", "LLM_ANTHROPIC_API_KEY"} & set(r.secret_mounts(name)), name
          assert not {"LLM_PORTKEY_API_KEY_FILE", "LLM_ANTHROPIC_API_KEY_FILE"} & set(svc.get("environment") or {}), name
-@@ -197,11 +210,13 @@ def _dockerfile(service):
+@@ -197,11 +211,13 @@ def _dockerfile(service):
  
  def _start(r, service, directory, change=None):
      """Run the service's own strict gate on the host, in front of ``echo started``, with one file changed."""
@@ -45744,7 +45885,7 @@ index 2bb1b39..1c72d99 100644
      env = {k: v.replace("/run/secrets", here) for k, v in r.services[service]["environment"].items() if v is not None}
      return subprocess.run(["sh", str(script), "echo", "started"], env=env | {"PATH": os.environ["PATH"]},  # noqa: S603, S607
                            capture_output=True, text=True, timeout=30, check=False)
-@@ -231,7 +246,7 @@ def test_strict_refuses_an_empty_file_of_every_required_secret(render, registry,
+@@ -231,7 +247,7 @@ def test_strict_refuses_an_empty_file_of_every_required_secret(render, registry,
          for empty in ("", "\n", " \t\r\n"):
              proc = _start(r, service, tmp_path, {source: empty})
              assert proc.returncode != 0 and "started" not in proc.stdout, (source, empty)
@@ -45753,7 +45894,7 @@ index 2bb1b39..1c72d99 100644
              assert not [n for n, v in r.secret_files.items() if len(v) >= 8 and v in proc.stderr], source
  
  
-@@ -260,7 +275,8 @@ def test_the_registry_names_the_files_an_operator_supplies(registry):
+@@ -260,7 +276,8 @@ def test_the_registry_names_the_files_an_operator_supplies(registry):
  def test_env_example_lists_no_derived_secret_and_says_where_strict_reads(registry):
      text = (REPO / ".env.example").read_text(encoding="utf-8")
      listed = {line.split("=", 1)[0] for line in text.splitlines() if "=" in line and not line.startswith("#")}
@@ -45763,7 +45904,7 @@ index 2bb1b39..1c72d99 100644
      header = " ".join(text.split("\n\n", 1)[0].replace("#", " ").split())
      assert "never reads a secret from an env file: each one is the file of that name in SOLACE_SECRETS_DIR" in header
  
-@@ -280,17 +296,24 @@ def test_env_example_never_asks_for_a_strict_secret_as_a_line(registry):
+@@ -280,17 +297,24 @@ def test_env_example_never_asks_for_a_strict_secret_as_a_line(registry):
      assert "the file ALERTMANAGER_SMTP_PASSWORD" in comments["ALERTMANAGER_SMTP_USERNAME"]
  
  
@@ -45793,7 +45934,7 @@ index 2bb1b39..1c72d99 100644
      with pytest.raises(RegistryError, match="REDIS_URL.*REDIS_PASSWORD") as caught:
          derive_secrets(registry, values)
      assert "m-pw" not in str(caught.value)
-@@ -358,7 +381,7 @@ def _read(directory):
+@@ -358,7 +382,7 @@ def _read(directory):
  def test_generator_writes_every_secret_and_two_runs_differ(tmp_path, registry):
      names = _generate(tmp_path / "a")
      first = _read(tmp_path / "a")
@@ -45802,7 +45943,7 @@ index 2bb1b39..1c72d99 100644
      blank = {n for n, v in first.items() if not v}
      assert blank == OPTIONAL | DEV_BLANK_SECRETS
      _generate(tmp_path / "b")
-@@ -687,7 +710,7 @@ def test_an_empty_secret_file_stops_the_container(generated_project, service, so
+@@ -687,7 +711,7 @@ def test_an_empty_secret_file_stops_the_container(generated_project, service, so
      # a strict render can no longer see an empty value, so the container that needs it must refuse it
      generated_project._profiles.add("vector")   # so that down() also removes weaviate's volume
      (generated_project.secrets_dir / source).write_text("", encoding="utf-8")
@@ -45811,7 +45952,16 @@ index 2bb1b39..1c72d99 100644
  
  
  @pytest.mark.integration
-@@ -752,7 +775,7 @@ def test_the_strict_gate_runs_behind_the_images_entrypoint(render, tmp_path, emp
+@@ -704,7 +728,7 @@ def test_the_postgres_wrapper_refuses_a_password_file_it_cannot_use(tmp_path, na
+         del env[name]
+     cmd = ["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh", "-v", f"{tmp_path / 'pw'}:/pw:ro",
+            "-v", f"{REPO / 'scripts/db/pg_tls_entrypoint.sh'}:/wrapper.sh:ro", "--tmpfs", "/var/lib/postgresql/data",
+-           *(a for k, v in env.items() for a in ("-e", f"{k}={v}")), "postgres:16-alpine", "/wrapper.sh", "postgres"]
++           *(a for k, v in env.items() for a in ("-e", f"{k}={v}")), POSTGRES_IMAGE, "/wrapper.sh", "postgres"]
+     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)  # noqa: S603
+     assert proc.returncode == 1 and f"{name}_FILE {message}" in proc.stderr, proc.stderr[-500:]
+     assert "synthetic" not in proc.stdout + proc.stderr
+@@ -752,7 +776,7 @@ def test_the_strict_gate_runs_behind_the_images_entrypoint(render, tmp_path, emp
      for source, target in r.secret_mounts("notification-service").items():
          if source not in TLS_FILES:
              (tmp_path / target.lstrip("/").removeprefix("run/")).write_text("" if source == empty else r.secret_files[source], encoding="utf-8")
@@ -46699,10 +46849,10 @@ index 57a2fb4..9b4e328 100644
 +    assert "keep it until a restore is proved" in row
 diff --git a/tests/deploy/test_mvp_354_confinement.py b/tests/deploy/test_mvp_354_confinement.py
 new file mode 100644
-index 0000000..7414eb9
+index 0000000..975eb4f
 --- /dev/null
 +++ b/tests/deploy/test_mvp_354_confinement.py
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,166 @@
 +"""MVP-354: every strict container drops capabilities, forbids privilege escalation and has pids/CPU limits;
 +app containers run read-only; Caddy holds no NET_RAW."""
 +import os
@@ -46841,6 +46991,7 @@ index 0000000..7414eb9
 +@pytest.mark.e2e
 +def test_a_confined_strict_service_boots_and_writes_the_audit_metric(tmp_path):
 +    from deploy.env.registry import load_registry, secret_file_owner
++    from deploy.key_ids import KEY_IDS_FILE
 +    from scripts.db import gen_certs
 +    (tmp_path / "backup-target").mkdir()
 +    strict_env_file(tmp_path / "strict.env")
@@ -46848,7 +46999,7 @@ index 0000000..7414eb9
 +    assert gen_certs.main(["--out", str(secrets_dir), "--san", "postgres"]) == 0
 +    if hasattr(os, "geteuid") and os.geteuid() == 0:   # as deploy.render_secrets leaves them on a strict host
 +        for path in (path for path in secrets_dir.iterdir() if path.suffix not in (".crt", ".key")):
-+            uid = secret_file_owner(load_registry(), path.name)
++            uid = 0 if path.name == KEY_IDS_FILE else secret_file_owner(load_registry(), path.name)
 +            os.chown(path, uid, uid)
 +            path.chmod(0o400)
 +    p = ComposeProject(f"solace-deploytest-{secrets.token_hex(4)}", tmp_path / "strict.env", files=PROFILES["strict"],
@@ -46868,6 +47019,191 @@ index 0000000..7414eb9
 +        assert "solace_audit_chain_verify_ok 1.0" in p.textfile("solace_audit.prom")
 +    finally:
 +        p.down()
+diff --git a/tests/deploy/test_mvp_355_image_pins.py b/tests/deploy/test_mvp_355_image_pins.py
+new file mode 100644
+index 0000000..d7e28fc
+--- /dev/null
++++ b/tests/deploy/test_mvp_355_image_pins.py
+@@ -0,0 +1,179 @@
++"""MVP-355 (compose half, WS-03.17): every third-party image is pinned by digest, built images are tagged
++solace/<service>:${SOLACE_IMAGE_TAG}, and postgres everywhere is the WS-02 POSTGRES_IMAGE."""
++from __future__ import annotations
++
++import ast
++import json
++import re
++import subprocess
++from pathlib import Path
++
++import pytest
++
++from scripts.db.images import POSTGRES_IMAGE
++from solace_testing.realinfra import load_compose_yaml
++from tests.deploy.conftest import DEV_SECRETS_FILE, REPO
++
++# a glob, so that a later compose file cannot bring in a floating tag unseen
++FILES = tuple(sorted(p.relative_to(REPO).as_posix()
++                     for pattern in ("docker-compose*.y*ml", "infrastructure/test/compose/*.y*ml")
++                     for p in REPO.glob(pattern)))
++TEST_OVERLAY = "docker-compose.test.yml"   # test only: it builds its test doubles and pins mailpit by digest alone
++PINNED = re.compile(r"^[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
++DIGEST_ONLY = re.compile(r"^[a-z0-9./_-]+@sha256:[0-9a-f]{64}$")
++
++
++def _services(name):
++    return load_compose_yaml((REPO / name).read_text(encoding="utf-8")).get("services", {}) or {}
++
++
++def test_every_image_is_digest_pinned_or_built_here():
++    assert {"docker-compose.yml", "docker-compose.prod.yml", "docker-compose.observability.yml",
++            "docker-compose.backup.yml", TEST_OVERLAY} <= set(FILES)
++    built = {spec["image"] for f in FILES for spec in _services(f).values() if "build" in spec and spec.get("image")}
++    offenders = []
++    for f in FILES:
++        services = _services(f)
++        for svc, spec in services.items():
++            image = (spec or {}).get("image")
++            if "build" in (spec or {}):
++                # services that share one build (pg-restore with pg-backup) share its tag
++                names = [s for s, other in services.items() if other.get("build") == spec["build"]]
++                ok = image in {f"solace/{s}:${{SOLACE_IMAGE_TAG:-dev}}" for s in names}
++                ok = ok or (image is None and f == TEST_OVERLAY)
++            elif image and image.startswith("solace/"):
++                ok = image in built
++            else:
++                ok = image is None or bool(PINNED.match(image))
++                ok = ok or (f == TEST_OVERLAY and bool(DIGEST_ONLY.match(image)))
++            if not ok:
++                offenders.append(f"{f}:{svc}={image}")
++    assert offenders == []
++
++
++def test_postgres_is_the_platform_image():
++    assert _services("docker-compose.yml")["postgres"]["image"] == POSTGRES_IMAGE
++    assert _services("docker-compose.prod.yml").get("postgres", {}).get("image", POSTGRES_IMAGE) == POSTGRES_IMAGE
++    dockerfile = (REPO / "deploy/backup/Dockerfile").read_text(encoding="utf-8")
++    assert re.findall(r"^ARG POSTGRES_IMAGE=(\S+)$", dockerfile, re.M) == [POSTGRES_IMAGE]
++    assert re.findall(r"^FROM (\S+)", dockerfile, re.M) == ["${POSTGRES_IMAGE}"]
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_postgres_has_the_security_releases():
++    """D-16 (ruling of 2026-12-26): the pin may not go back behind 16.16, whatever its tag says."""
++    # S603/S607: a docker argv list (no shell) over the reference of scripts/db/images.py
++    out = subprocess.run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "postgres",  # noqa: S603, S607
++                          POSTGRES_IMAGE, "--version"], capture_output=True, text=True, timeout=900)
++    version = re.search(r"\(PostgreSQL\) 16\.(\d+)", out.stdout)
++    assert version and int(version[1]) >= 16, (out.stdout, out.stderr[-500:])
++
++
++def test_the_cloud_build_stand_in_replaces_the_pinned_base():
++    """BuildKit's source policy matches a reference literally, digest included (local test builds only)."""
++    policy = REPO / "docs/mvp/exec-state/tools/cloud/images/source-policy.json"
++    selectors = {r["selector"]["identifier"] for r in json.loads(policy.read_text(encoding="utf-8"))["rules"]}
++    assert f"docker-image://docker.io/library/{POSTGRES_IMAGE}" in selectors
++    stand_in = (policy.parent / "backup-base/Dockerfile").read_text(encoding="utf-8")
++    assert re.findall(r"^FROM (\S+)", stand_in, re.M)[-1] == POSTGRES_IMAGE
++
++
++# the only references that may differ from compose, per file, so that nothing else in these files is hidden
++EXEMPT = {
++    # inline compose text that these files parse; nothing is started from it
++    "tests/realinfra/realinfra-harness-e2e/test_mvp_039_component_fixtures.py":
++        {"postgres:16-alpine", "redis:7-alpine", "confluentinc/cp-kafka:7.5.0"},
++    "tests/solace_testing/test_mvp_039_e2e_helpers.py":
++        {"postgres:16-alpine", "redis:7-alpine", "confluentinc/cp-kafka:7.5.0"},
++}
++
++
++def _image_of(ref, images):
++    """The name in ``images`` that this string refers to, or None when it is not an image reference."""
++    found = re.fullmatch(r"([a-z0-9./_-]+?)(?::([A-Za-z0-9._-]+))?(@sha256:[0-9a-f]{64})?", ref)
++    if not found or found[1] == ref or found[1] not in images:
++        return None
++    name, tag, digest = found.groups()
++    # host:port of a service; a tag that is only a major version (16, 7) is far below any port in use
++    if "/" not in name and not digest and tag.isdecimal() and int(tag) >= 80:
++        return None
++    return name
++
++
++# name and suffix apart, so that the scan below does not read these cases as copies
++@pytest.mark.parametrize("name,suffix,is_image", [
++    ("redis", ":6379", False), ("postgres", ":5432", False), ("caddy", ":80", False), ("caddy", ":443", False),
++    ("redis", ":16379", False), ("redis", "", False), ("redis", ":6379/0", False), ("other", ":7-alpine", False),
++    ("postgres", ":16", True), ("redis", ":7", True), ("caddy", ":2", True), ("postgres", ":latest", True),
++    ("postgres", ":16-alpine", True), ("redis", ":7.2", True), ("prom/prometheus", ":9090", True),
++    ("redis", "@sha256:" + "0" * 64, True), ("redis", ":6379@sha256:" + "0" * 64, True)])
++def test_a_service_address_is_not_an_image_reference(name, suffix, is_image):
++    """postgres, redis and caddy are also host names on the compose network."""
++    assert _image_of(name + suffix, {"postgres", "redis", "caddy", "prom/prometheus"}) == (name if is_image else None)
++
++
++def test_the_tests_run_the_images_that_compose_runs():
++    """A reference copied into a test follows a bump: no old digest and no floating tag of an image of compose."""
++    deployed = {}
++    for f in FILES:
++        for spec in _services(f).values():
++            image = (spec or {}).get("image") or ""
++            if PINNED.match(image):
++                deployed.setdefault(image.partition("@")[0].rpartition(":")[0], set()).add(image)
++    assert {"postgres", "prom/prometheus", "prom/alertmanager", "prom/node-exporter", "caddy"} <= set(deployed)
++    copies, offenders = set(), []
++    for path in sorted((REPO / "tests").rglob("*.py")):
++        name = path.relative_to(REPO).as_posix()
++        text = path.read_text(encoding="utf-8")
++        # this file: EXEMPT repeats the references of other files
++        exempt = set().union(*EXEMPT.values()) if path == Path(__file__) else EXEMPT.get(name, set())
++        if not any(f"{image}:" in text or f"{image}@" in text for image in deployed):
++            continue
++        for node in ast.walk(ast.parse(text)):
++            ref = node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
++            image = _image_of(ref, deployed)
++            if image is None:
++                continue
++            copies.add(image)
++            if ref not in deployed[image] | exempt:
++                offenders.append(f"{name}:{node.lineno}={ref}")
++    assert offenders == [] and {"prom/prometheus", "caddy"} <= copies
++
++
++def test_weaviate_is_new_enough_for_the_locked_client():
++    """weaviate-client 4.19.2 refuses a server older than 1.27.0 (strict memory-service would not start)."""
++    image = _services("docker-compose.yml")["weaviate"]["image"]
++    version = re.match(r"^semitechnologies/weaviate:(\d+)\.(\d+)\.(\d+)@", image)
++    assert version and tuple(map(int, version.groups())) >= (1, 27, 0), image
++
++
++def _rendered(render, profile):
++    fragments = ["docker-compose.observability.yml", "docker-compose.backup.yml"]
++    if profile == "dev":
++        fragments.insert(0, DEV_SECRETS_FILE)
++    # these have no default on purpose (WS-04.7, WS-03.9), and the dev registry rows leave them out; nothing is mounted
++    required = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_SMTP_SMARTHOST": "smtp.example.test:587",
++                "BACKUP_TARGET_DIR": "/nonexistent-backup-target"}
++    # every profile: vector, restore, ops, and dev (mailhog, kafka-ui)
++    return render(profile, fragments=fragments, profiles=["*"], overrides=required).services
++
++
++@pytest.mark.parametrize("profile", ["dev", "strict"])
++def test_rendered_images_have_no_floating_tag(render, profile):
++    services = _rendered(render, profile)
++    assert {"weaviate", "pg-restore", "backup"} <= set(services) and (profile != "dev" or {"mailhog", "kafka-ui"} <= set(services))
++    assert [f"{s}={d.get('image')}" for s, d in services.items()
++            if not (d.get("image", "").startswith("solace/") or PINNED.match(d.get("image", "")))] == []
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_every_pinned_reference_pulls(render):
++    refs = sorted({d["image"] for prof in ("dev", "strict") for d in _rendered(render, prof).values()
++                   if PINNED.match(d.get("image", ""))})
++    assert refs
++    for ref in refs:
++        # S603/S607: a docker argv list (no shell) over references read from the compose files
++        out = subprocess.run(["docker", "pull", "-q", ref], capture_output=True, text=True, timeout=900)  # noqa: S603, S607
++        assert out.returncode == 0, (ref, out.stderr[-500:])
 diff --git a/tests/e2e/test_mvp_119_autoheal_restart.py b/tests/e2e/test_mvp_119_autoheal_restart.py
 new file mode 100644
 index 0000000..9d142ab

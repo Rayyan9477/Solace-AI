@@ -4,7 +4,7 @@
 set -eu
 R=/home/user/Solace-AI; S=/tmp/claude-0/s/817651089420/scratchpad/w123; W=/tmp/claude-0/s/817651089420/scratchpad/wt
 T=$R/docs/mvp/exec-state/tools/cloud/controller; P=$R/docs/mvp/exec-state/wip; mkdir -p "$T" "$P"
-for f in task-lane3.js task-lane-w2b.js task-lane-w3.js fix-lane.js check-hold.sh hold.sh land.sh lane-tree.sh save-state.sh record.py lane.py peek.py ready.py audit-held.py lanes.txt shard/shardplug.py shard/clinical.sh; do cp "$S/$f" "$T/"; done
+for f in follow.sh errsum.py round.py round.sh qmerge.sh live.sh task-lane3.js task-lane-w2b.js task-lane-w3.js fix-lane.js check-hold.sh hold.sh land.sh lane-tree.sh save-state.sh record.py lane.py peek.py ready.py audit-held.py lanes.txt shard/shardplug.py shard/clinical.sh; do cp "$S/$f" "$T/"; done
 find "$P" -maxdepth 1 -name 'WS-*.patch' -delete
 { echo "# Unfinished lanes, saved $(date -u +'%Y-%m-%d %H:%M') UTC"; echo
   echo "Each patch applies on the base commit named here plus the held patches of its stack (docs/mvp/exec-state/pending/), oldest first."; echo

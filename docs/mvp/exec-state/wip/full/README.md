@@ -1,33 +1,33 @@
-# Self-contained patches, saved 2026-12-26 03:46 UTC
+# Self-contained patches, saved 2026-12-26 04:48 UTC
 
 Restore: `git worktree add --detach <dir> <base>`, then `git apply --index --binary <patch>` in it. No other patch is needed.
 
 | Worktree | Base (on the pushed branch) | Lines |
 |---|---|---|
-| w4b | 9b96f5798 | 51795 |
-| ws12f4 | 9b96f5798 | 24149 |
-| ws0710 | 9b96f5798 | 36208 |
-| ws1215 | 9b96f5798 | 36543 |
-| ws1615 | 9b96f5798 | 35682 |
-| ws0314 | 9b96f5798 | 29066 |
-| ws0313 | 9b96f5798 | 34686 |
-| ws1316 | 9b96f5798 | 34405 |
-| ws13f5 | 9b96f5798 | 32170 |
-| ws11f4 | 9b96f5798 | 31877 |
-| w3e2e | 9b96f5798 | 4041 |
-| ws0412 | 9b96f5798 | 35138 |
-| ws0310 | 9b96f5798 | 36655 |
-| ws0709 | 9b96f5798 | 35999 |
-| ws0413 | 9b96f5798 | 39450 |
-| ws1519 | 9b96f5798 | 39342 |
-| ws1816 | 9b96f5798 | 38758 |
-| ws0517 | 9b96f5798 | 44624 |
-| ws0312 | 9b96f5798 | 43401 |
-| ws13f6 | 9b96f5798 | 7748 |
-| ws0311 | 9b96f5798 | 44890 |
-| ws0317 | 9b96f5798 | 42834 |
-| ws1317 | 9b96f5798 | 45167 |
-| ws1620 | 9b96f5798 | 44635 |
+| w4b | 0e3affa95 | 52131 |
+| ws12f4 | 0e3affa95 | 24149 |
+| ws0710 | 0e3affa95 | 36208 |
+| ws1215 | 0e3affa95 | 36543 |
+| ws1615 | 0e3affa95 | 35682 |
+| ws0314 | 0e3affa95 | 29066 |
+| ws0313 | 0e3affa95 | 34686 |
+| ws1316 | 0e3affa95 | 34405 |
+| ws13f5 | 0e3affa95 | 32170 |
+| ws11f4 | 0e3affa95 | 31877 |
+| w3e2e | 0e3affa95 | 4041 |
+| ws0412 | 0e3affa95 | 35138 |
+| ws0310 | 0e3affa95 | 36655 |
+| ws0709 | 0e3affa95 | 35999 |
+| ws0413 | 0e3affa95 | 39450 |
+| ws1519 | 0e3affa95 | 39342 |
+| ws1816 | 0e3affa95 | 38758 |
+| ws0517 | 0e3affa95 | 44624 |
+| ws0312 | 0e3affa95 | 43401 |
+| ws13f6 | 0e3affa95 | 7748 |
+| ws0311 | 0e3affa95 | 44890 |
+| ws0317 | 0e3affa95 | 42834 |
+| ws1317 | 0e3affa95 | 45167 |
+| ws1620 | 0e3affa95 | 44635 |
 | == |  | 0 |
 | owner |  | 0 |
 | order |  | 0 |
@@ -52,19 +52,20 @@ Restore: `git worktree add --detach <dir> <base>`, then `git apply --index --bin
 | until |  | 0 |
 | then |  | 0 |
 | == |  | 0 |
-| ws06f3 | 9b96f5798 | 5940 |
-| ws15f2 | 9b96f5798 | 5675 |
-| ws13f4 | 9b96f5798 | 4257 |
-| ws12f5 | 9b96f5798 | 7609 |
-| w3fu | 9b96f5798 | 3723 |
-| w3fu | 9b96f5798 | 3723 |
-| ws13f7 | 9b96f5798 | 9586 |
-| ws14f5 | 9b96f5798 | 9201 |
-| ws03f4 | 9b96f5798 | 8438 |
-| ws10f2 | 9b96f5798 | 8666 |
-| ws16f3 | 9b96f5798 | 8361 |
-| ws15f3 | 9b96f5798 | 17423 |
-| ws14f6 | 9b96f5798 | 13351 |
-| ws06f4 | 9b96f5798 | 11093 |
-| ws04f5 | 9b96f5798 | 17271 |
-| ws13f8 | 9b96f5798 | 20878 |
+| ws06f3 | 0e3affa95 | 5940 |
+| ws15f2 | 0e3affa95 | 5675 |
+| ws13f4 | 0e3affa95 | 4257 |
+| ws12f5 | 0e3affa95 | 7746 |
+| w3fu | 0e3affa95 | 3723 |
+| w3fu | 0e3affa95 | 3723 |
+| ws13f7 | 0e3affa95 | 9586 |
+| ws14f5 | 0e3affa95 | 9201 |
+| ws03f4 | 0e3affa95 | 8438 |
+| ws10f2 | 0e3affa95 | 8666 |
+| ws16f3 | 0e3affa95 | 8361 |
+| ws15f3 | 0e3affa95 | 17902 |
+| ws14f6 | 0e3affa95 | 13351 |
+| ws06f4 | 0e3affa95 | 11279 |
+| ws04f5 | 0e3affa95 | 17327 |
+| ws13f8 | 0e3affa95 | 21079 |
+| ws03f5 | 0e3affa95 | 20114 |

@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-26 (03:47 UTC): clean-up joined in `w3bug` (now `c9d74ba`); six of seven important bugs fixed; WS-04.F5 and WS-13.F8 running
+- At 03:47 UTC (tracker): 276 of 334 done; 36 held in review; 1 in progress; 21 not started. 197 files in `exec-state/pending/`. Pushed `9b96f57` (02:44 UTC) and `0e3affa` (03:46 UTC).
+- Joined and tested in `w3bug` (now `c9d74ba`; safety copy `exec-state/wip/W3-FIXES-joined.patch`): WS-15.F2, WS-14.F6, WS-03.F4, WS-10.F2. One known red until WS-04.F5 is merged: `test_mvp_072_client_contract` (the degraded table misses `therapy_turn_failed`; the line is in `ws04f5`).
+- Bug round: six of seven important fixed; ops-1 is done with WS-03.F4. Open: clinical-2 (WS-15.F3, `wf_ace0dcdb-ddf`, building).
+- Running: WS-15.F3; WS-12.F5 (`wf_b2ec8f42-c50`); WS-06.F4 (`wf_452e8c64-684`, fix round 1); WS-04.F5 (`wf_3913d48c-ee0`); WS-13.F8 (`wf_7f7ca702-3d8`). Briefs for the last two are in `briefs/`.
+- W4: WS-03.17 is clean with PostgreSQL 16.16 (ruling in the ledger and under D-16); its hold check runs. No new W4 or W5 lanes until the clean-up and the testing round are done.
+- Lessons: `qmerge.sh` sources `activate.sh` when a group needs containers; a merge also runs the contract tests of every service that shows a changed code.
+- ETA unchanged: about 21:00 Pakistan time on 26 December; W4 on the 27th.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-26 (02:45 UTC): clean-up of W1 to W3 joined and tested in `w3bug`; five of seven important bugs fixed
 - At 02:45 UTC (tracker): 276 of 334 done; 36 held in review; 1 in progress; 21 not started. 197 files in `exec-state/pending/`. HEAD `9b96f57`.
 - Clean-up joined and tested in `w3bug` (`3228d9d`): WS-04.F4, WS-12.F4, WS-13.F4, WS-13.F6, WS-13.F7, WS-14.F5, WS-16.F3, WS-06.F3, and the new live suite `tests/e2e/test_w3_restart.py` (restart and power cut of the whole stack: 2 passed live; it fails with the old Alertmanager mount, as it must). Safety copy: `exec-state/wip/W3-FIXES-joined.patch`.

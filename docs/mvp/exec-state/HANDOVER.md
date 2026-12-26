@@ -2,16 +2,16 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-## 1. Where things stand (02:45 UTC, 2026-12-26)
+## 1. Where things stand (03:47 UTC, 2026-12-26)
 
-- **Owner order (23:20 UTC, 25 Dec):** audit fixes and follow-ups of W1 to W3 first; then the testing round and the bug round on W1 to W3; then W4. No merge to `main` now; clinical sign-off later. ETA given: about 21:00 Pakistan time on 26 December for this part; W4 on 27 December. [owner, via controller]
-- **Branch:** `claude/sleepy-bell-1va8qc`; HEAD is `9b96f57` ("W1 to W3 clean-up: five of seven important bugs"). `main` is `1a720d3`; do not touch it. [git log; controller]
-- **Clean-up joined and tested in `w3bug` (`3228d9d`):** WS-04.F4, WS-12.F4, WS-13.F4, WS-13.F6, WS-13.F7, WS-14.F5, WS-16.F3, WS-06.F3, and the new live suite `tests/e2e/test_w3_restart.py` (restart and power cut of the whole stack: 2 passed live; it fails with the old Alertmanager mount, as it must). Safety copy: `exec-state/wip/W3-FIXES-joined.patch`. [controller]
-- **Bug round (W1 to W3):** 36 findings, 21 real, 7 important. Five of the seven important are fixed (crisis-1, events-1, hand2-566, identity-1, clinical-1). **Open:** ops-1 (WS-03.F4, in review) and clinical-2 (WS-15.F3, starts after WS-15.F2). [controller]
-- **Tracker, 02:45 UTC:** done 276 of 334; held (review) 36; in progress 1; not started 21. Pending patches: 197 files in `exec-state/pending/`. [tracker; ls pending]
-- **Running:** WS-15.F2 (`wf_af658ec0-cfc`, review); WS-10.F2 (`wf_5d79359f-444`, review); WS-14.F6 (`wf_01b8e34d-308`, review); WS-12.F5 (`wf_b2ec8f42-c50`, building); WS-06.F4 (`wf_452e8c64-684`, building). [controller]
-- **W4/W5, held and joined into `w4b`:** WS-04.13, WS-16.20. WS-03.17 is on its last round (`wf_600a9dca-f1b`), with the ruling to pin PostgreSQL 16.16. [controller]
-- **Merges into `w3bug`** go through `w123/qmerge.sh`, one after the other, then tests. Lesson: a fix lane runs the whole real-infrastructure folder of each service it touches. [controller]
+- **Owner order (23:20 UTC, 25 Dec):** audit fixes and follow-ups of W1 to W3 first; then the testing round and the bug round on W1 to W3; then W4. No merge to `main` now; clinical sign-off later. No new W4 or W5 lane until the clean-up and the testing round are done. ETA unchanged: about 21:00 Pakistan time on 26 December for this part; W4 on 27 December. [owner, via controller]
+- **Branch:** `claude/sleepy-bell-1va8qc`; HEAD is `0e3affa` (03:46 UTC). Pushed: `9b96f57` (02:44 UTC) and `0e3affa`. `main` is `1a720d3`; do not touch it. [git log; controller]
+- **Joined and tested in `w3bug` (now `c9d74ba`; safety copy `exec-state/wip/W3-FIXES-joined.patch`):** WS-15.F2, WS-14.F6, WS-03.F4, WS-10.F2. **One known red there** until WS-04.F5 is merged: `test_mvp_072_client_contract` (the degraded table misses `therapy_turn_failed`; the line is in worktree `ws04f5`). [controller]
+- **Bug round (W1 to W3):** 36 findings, 21 real, 7 important. Six of seven important fixed (ops-1 is done with WS-03.F4). **Open:** clinical-2 (WS-15.F3, `wf_ace0dcdb-ddf`, building). [controller]
+- **Tracker, 03:47 UTC:** done 276 of 334; held (review) 36; in progress 1; not started 21. Pending patches: 197 files in `exec-state/pending/`. [tracker; ls pending]
+- **Running for W1 to W3:** WS-15.F3 (`wf_ace0dcdb-ddf`); WS-12.F5 (`wf_b2ec8f42-c50`, building); WS-06.F4 (`wf_452e8c64-684`, fix round 1 after one important finding); WS-04.F5 (`wf_3913d48c-ee0`: alarm for failed therapy turns at risk, outbox clock, doc lines); WS-13.F8 (`wf_7f7ca702-3d8`: pages before notices, clocks in the alert path, double counts). Briefs for the last two are in `briefs/`. [controller]
+- **W4:** WS-03.17 is clean with PostgreSQL 16.16 (ruling in the ledger and under D-16); its hold check runs. [controller]
+- **Merges:** `w123/qmerge.sh` sources `activate.sh` when a group needs containers. A merge also runs the contract tests of every service that shows a changed code. [controller]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
 
 ## 2. How to resume in a new session

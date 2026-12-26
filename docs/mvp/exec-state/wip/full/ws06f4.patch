@@ -8072,10 +8072,10 @@ index ea822ef..d900df0 100644
                  self._pool = pool
 diff --git a/src/solace_infrastructure/silent_connections.py b/src/solace_infrastructure/silent_connections.py
 new file mode 100644
-index 0000000..94f9b1c
+index 0000000..199a689
 --- /dev/null
 +++ b/src/solace_infrastructure/silent_connections.py
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,291 @@
 +"""Finds and closes database connections that went silent (WS-06.F4).
 +
 +After a failover, a frozen host or a dropped route nothing answers on a pooled connection, and nobody closes it. asyncpg
@@ -8090,7 +8090,8 @@ index 0000000..94f9b1c
 +A silent connection is closed. Its statement fails with ``asyncpg.ConnectionDoesNotExistError``, as when the server
 +closes a connection, and the pool opens another one. When nobody can tell, the statement goes on until its
 +``command_timeout``: the server cannot be asked (no login, a pooler between), or it is stuck in the middle of a large
-+result, which looks the same on a slow network.
++result, which looks the same on a slow network. A large statement that is still on its way to the server is seen by what
++is left of it here, so one that only something between us and the server holds back is taken for silent.
 +
 +:func:`watched_pool_options` gives a pool such connections, also to those who use the pool without
 +``ConnectionPoolManager``. Not watched, because no service uses them: COPY, cursors and explicitly prepared statements.
@@ -8102,12 +8103,19 @@ index 0000000..94f9b1c
 +import functools
 +import ssl
 +import struct
++import sys
 +from collections.abc import Callable, Coroutine, Iterable
 +from typing import Any, ClassVar, Final
 +
 +import asyncpg
 +import structlog
 +from asyncpg.transaction import Transaction
++
++try:
++    from fcntl import ioctl
++    from termios import TIOCOUTQ
++except ImportError:  # Windows
++    ioctl = TIOCOUTQ = None
 +
 +logger = structlog.get_logger(__name__)
 +
@@ -8123,7 +8131,8 @@ index 0000000..94f9b1c
 +# How long the answer to a cancelled statement may take. Its caller waits for it: the connection must be free, or
 +# closed, before the ROLLBACK, the reset of the RLS user and the release, which would all wait for it without a limit.
 +CANCEL_ANSWER_SECONDS = 3.0
-+# For the reset when a connection comes back to the pool, unless the borrower gave a limit.
++# For the reset, or the goodbye, when a connection comes back to the pool. A borrower may give a shorter one, but not a
++# longer one: asyncpg takes the time that they would have waited for a connection.
 +RELEASE_SECONDS = 10.0
 +CLOSE_SECONDS = 5.0
 +# For the login of a new connection; asyncpg waits 60 s. It takes about five answers.
@@ -8157,8 +8166,12 @@ index 0000000..94f9b1c
 +
 +
 +class _WatchedConnection(asyncpg.Connection):
-+    __slots__ = ()
++    __slots__ = ("_in_reset",)
 +    _watch: ClassVar[_Watch]
++
++    def __init__(self, *args: Any, **kwargs: Any) -> None:
++        super().__init__(*args, **kwargs)
++        self._in_reset = False
 +
 +    execute = _statement("execute")
 +    executemany = _statement("executemany")
@@ -8171,6 +8184,16 @@ index 0000000..94f9b1c
 +    @property
 +    def peer(self) -> Any:
 +        return self._transport.get_extra_info("peername")
++
++    def unsent(self) -> tuple[int, int]:
++        """Bytes that have not arrived at the host: in this process, and in the kernel. Each alone can stand still for a
++        while. Windows does not tell about the kernel, so a large statement on a slow way can be cut off there."""
++        in_kernel = 0
++        if ioctl is not None:
++            with contextlib.suppress(OSError, ValueError):  # closed
++                answer = ioctl(self._transport.get_extra_info("socket").fileno(), TIOCOUTQ, bytes(4))
++                in_kernel = int.from_bytes(answer, sys.byteorder)
++        return self._transport.get_write_buffer_size(), in_kernel
 +
 +    async def _answered(self, statement: Coroutine[Any, Any, Any]) -> Any:
 +        token = object()
@@ -8208,15 +8231,27 @@ index 0000000..94f9b1c
 +    async def reset(self, *, timeout: float | None = None) -> None:
 +        """The pool resets every connection that comes back. The work of the borrower is done by then, or has failed
 +        with an error of its own, so a reset that fails closes the connection, and is only logged."""
++        self._in_reset = True
 +        try:
-+            await super().reset(timeout=RELEASE_SECONDS if timeout is None else timeout)
++            await super().reset(timeout=RELEASE_SECONDS if timeout is None else min(timeout, RELEASE_SECONDS))
 +        except Exception as exc:
 +            self.drop("reset_failed", exc)
++        finally:
++            self._in_reset = False
++            if self.is_closed():
++                self._cleanup()
++
++    def _cleanup(self) -> None:
++        """Gives the place in the pool back when the connection is closed, whoever closed it. The release goes on after
++        the reset, with the connection that has the place by then. So the place stays taken until the reset is over;
++        otherwise that is the connection of the next borrower, which is handed out twice, with user and transaction."""
++        if not self._in_reset:
++            super()._cleanup()
 +
 +    async def close(self, *, timeout: float | None = None) -> None:
 +        """Says goodbye and waits for the server to hang up, which a silent one never does."""
 +        try:
-+            await super().close(timeout=CLOSE_SECONDS if timeout is None else timeout)
++            await super().close(timeout=CLOSE_SECONDS if timeout is None else min(timeout, RELEASE_SECONDS))
 +        except TimeoutError as exc:
 +            self.drop("close_not_answered", exc)
 +
@@ -8295,10 +8330,13 @@ index 0000000..94f9b1c
 +        waiting = {token: pid for token, pid in pids.items() if token in self._late and _waits_for_us(before[pid])}
 +        if not waiting:
 +            return
++        unsent = {token: self._late[token].unsent() for token in waiting}
 +        await asyncio.sleep(LOOK_AGAIN_SECONDS)
 +        after = await self._activity(probe, waiting.values()) or {}
-+        # The same row means that the server heard nothing from us in between.
-+        self._drop([token for token, pid in waiting.items() if after.get(pid) == before[pid]], "server_waits_for_us")
++        # The same row means that the server got no whole message from us in between. A large one can still be on its
++        # way, and then less of it is left here.
++        self._drop([token for token, pid in waiting.items() if after.get(pid) == before[pid]
++                    and token in self._late and self._late[token].unsent() == unsent[token]], "server_waits_for_us")
 +
 +    async def _activity(self, probe: asyncpg.Connection, pids: Iterable[int]) -> dict[int, asyncpg.Record] | None:
 +        """What the server does for each of ``pids``; None behind a pooler, whose ids are not those of the server."""
@@ -9439,10 +9477,10 @@ index 0000000..082d090
 +        await _assert_paged_once(e2e_stack, newcomer, second, deadline=time.monotonic() + PAGE_WITHIN_S)
 diff --git a/tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py b/tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py
 new file mode 100644
-index 0000000..e8227a1
+index 0000000..3b2a207
 --- /dev/null
 +++ b/tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,607 @@
 +"""WS-06.F4 on real PostgreSQL: a call on a shared pool ends although its connection went silent, and a statement that is
 +only slow is not cut off.
 +
@@ -9454,6 +9492,7 @@ index 0000000..e8227a1
 +import asyncio
 +import contextlib
 +import importlib.util
++import socket
 +import time
 +from collections.abc import AsyncIterator, Awaitable, Callable
 +from decimal import Decimal
@@ -9741,6 +9780,80 @@ index 0000000..e8227a1
 +        assert await it.pid() == pid
 +
 +
++async def _silent_release(pg: Any, *, lost_after: float | None, hold: float) -> dict[str, Any]:
++    """A silent connection comes back to a pool of one while two others wait for it. The second one is a user in a
++    transaction, for ``hold`` seconds. ``lost_after`` seconds the network closes the silent connection."""
++    seen: dict[str, Any] = {}
++    order: list[str] = []
++
++    async def first() -> None:
++        async with it.acquire() as conn:
++            assert await conn.fetchval("SELECT 1") == 1
++            it.silence()
++            ends = list(it.proxy._writers)
++            if lost_after is not None:
++                asyncio.get_running_loop().call_later(lost_after, lambda: [end.transport.abort() for end in ends])
++
++    async def second() -> None:
++        look = f"SELECT pg_backend_pid(), pg_current_xact_id()::text, ({WHO})"
++        with acting_as_user(USER):
++            async with CPM.acquire(it.name, timeout=30) as conn, conn.transaction():
++                until = time.monotonic() + hold
++                looks = {tuple(await conn.fetchrow(look))}
++                while time.monotonic() < until:
++                    await asyncio.sleep(0.2)
++                    looks.add(tuple(await conn.fetchrow(look)))
++                order.append("second is done")
++        seen["second"] = [who for _, _, who in looks]  # one backend and one transaction all along
++
++    async def third() -> None:
++        async with CPM.acquire(it.name, timeout=45) as conn:
++            order.append("third begins")
++            seen["third"] = (await conn.fetchval(WHO) or "", conn.is_in_transaction())
++
++    async with _shared(pg) as it:
++        calls = []
++        for call in (first, second, third):
++            calls.append(asyncio.ensure_future(call()))
++            await asyncio.sleep(0.2)
++        await asyncio.wait(calls, timeout=20 + hold)
++        seen["errors"] = [repr(call.exception()) if call.done() else "still waiting" for call in calls
++                          if not call.done() or call.exception()]
++        seen["order"] = order
++        seen["idle"] = it.pool.get_idle_size()
++    return seen
++
++
++async def test_a_silent_release_never_takes_the_connection_of_the_next_borrower(pg_migrated):
++    """asyncpg goes on with its release when the reset is over, on whatever connection has the place in the pool then.
++    With the limits of production, whose order decides it: the reset ends after 10 s, the wait for its answer after 13."""
++    cases = {"found by the pool": {"lost_after": None, "hold": 4}, "a short borrower": {"lost_after": None, "hold": 0},
++             "lost during the reset": {"lost_after": 5, "hold": 9},
++             "lost in the wait for its answer": {"lost_after": 11, "hold": 4},
++             "lost in that wait, a short borrower": {"lost_after": 11, "hold": 0}}
++    results = dict(zip(cases, await asyncio.gather(*(_silent_release(pg_migrated, **how) for how in cases.values())),
++                       strict=True))
++    assert results == {case: {"errors": [], "order": ["second is done", "third begins"], "second": [USER],
++                              "third": ("", False), "idle": 1} for case in cases}
++
++
++@pytest.mark.parametrize("max_queries", [50_000, 1], ids=["reset", "worn out, so closed"])
++async def test_a_long_wait_for_a_connection_is_no_limit_for_its_release(pg_migrated, short_limits, max_queries):
++    """asyncpg takes the timeout of ``acquire`` for the release too. The check cannot log in here, so it does not help."""
++    async with _Proxy(pg_migrated.dsn_app) as proxy:
++        wrong = proxy.dsn.replace("solace_app:", "solace_nobody:")
++        async with asyncpg.create_pool(proxy.dsn, min_size=1, max_size=1, max_queries=max_queries,
++                                       **silent_connections.watched_pool_options(wrong, None)) as pool:
++
++            async def borrow() -> None:
++                async with pool.acquire(timeout=30) as conn:
++                    assert await conn.fetchval("SELECT 1") == 1
++                    proxy.silence_open_connections()
++
++            await _within(borrow(), 3)
++            assert await _within(pool.fetchval("SELECT 1"), 2) == 1
++
++
 +# --- slow is not silent -----------------------------------------------------------------------------------------------
 +
 +
@@ -9810,6 +9923,60 @@ index 0000000..e8227a1
 +                    await conn.execute("SELECT pg_sleep(30)")
 +        async with it.acquire() as conn:
 +            assert (await conn.fetchval(PID), await conn.fetchval(WHO)) == (pid, "")
++
++
++@contextlib.asynccontextmanager
++async def _thin_link(dsn: str, bytes_per_second: int) -> AsyncIterator[str]:
++    """The DSN of a way to the server that loses nothing, but takes its time with what we send."""
++    url = urlsplit(dsn)
++    pumps: set[asyncio.Task[None]] = set()
++
++    async def pump(source: asyncio.StreamReader, target: asyncio.StreamWriter, pause: float) -> None:
++        with contextlib.suppress(ConnectionError):
++            while data := await source.read(4096):
++                target.write(data)
++                await target.drain()
++                await asyncio.sleep(len(data) * pause)
++        target.close()
++
++    async def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
++        there_reader, there_writer = await asyncio.open_connection(url.hostname, url.port)
++        pumps.add(asyncio.create_task(pump(reader, there_writer, 1 / bytes_per_second)))
++        pumps.add(asyncio.create_task(pump(there_reader, writer, 0)))
++
++    listener = socket.create_server(("127.0.0.1", 0))
++    listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)  # what waits here counts as arrived, so it is little
++    server = await asyncio.start_server(accept, sock=listener, limit=4096)
++    try:
++        yield dsn.replace(f"{url.hostname}:{url.port}", f"127.0.0.1:{listener.getsockname()[1]}")
++    finally:
++        server.close()
++        for task in pumps:
++            task.cancel()
++        await asyncio.gather(*pumps, return_exceptions=True)
++
++
++@pytest.mark.parametrize(("size", "rate"), [(6_000_000, 2_000_000), (400_000, 130_000)],
++                         ids=["in the process", "in the kernel"])
++async def test_a_large_statement_that_is_still_on_its_way_is_not_cut_off(pg_migrated, short_limits, size, rate):
++    """The server waits for the end of it all the time, as for a connection that went silent."""
++    async with _thin_link(pg_migrated.dsn_app, rate) as dsn:
++        async with asyncpg.create_pool(dsn, min_size=1, max_size=1, command_timeout=30,
++                                       **silent_connections.watched_pool_options(dsn, None)) as pool:
++            pid = await pool.fetchval(PID)
++            began = time.monotonic()
++            assert await pool.fetchval("SELECT length($1::text)", "x" * size) == size
++            assert time.monotonic() - began > 2.5
++            assert await pool.fetchval(PID) == pid
++
++
++async def test_a_large_statement_on_a_silent_connection_ends(pg_migrated, short_limits):
++    """Most of it never leaves this process."""
++    async with _shared(pg_migrated) as it:
++        it.silence()
++        with pytest.raises(LOST):
++            await _within(it.pool.fetchval("SELECT length($1::text)", "x" * 20_000_000), 4)
++        assert await _within(it.pid(), 2)
 +
 +
 +# --- the RLS user -----------------------------------------------------------------------------------------------------
@@ -10598,10 +10765,10 @@ index b24c3fd..3f4b285 100644
  @pytest.fixture
 diff --git a/tests/solace_infrastructure/test_ws06_f4_silent_connections.py b/tests/solace_infrastructure/test_ws06_f4_silent_connections.py
 new file mode 100644
-index 0000000..8a3cd5b
+index 0000000..4787dc2
 --- /dev/null
 +++ b/tests/solace_infrastructure/test_ws06_f4_silent_connections.py
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,187 @@
 +"""WS-06.F4 without a database: every shared pool is watched, and the pieces the real PostgreSQL cannot be made to show.
 +
 +The behaviour is tested in ``tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py``.
@@ -10739,6 +10906,12 @@ index 0000000..8a3cd5b
 +    peer = ("10.0.0.1", 5432)
 +    dropped: str | None = None
 +
++    def __init__(self, *unsent: tuple[int, int]) -> None:
++        self._unsent = list(unsent)
++
++    def unsent(self) -> tuple[int, int]:
++        return self._unsent.pop(0) if self._unsent else (0, 0)
++
 +    def get_server_pid(self) -> int:
 +        return 42
 +
@@ -10770,6 +10943,19 @@ index 0000000..8a3cd5b
 +    await watch._compare(probe)
 +    assert conn.dropped == dropped
 +    assert len(watch._late) == (dropped is None)
++
++
++@pytest.mark.parametrize(("unsent", "dropped"), [
++    ([(900, 50), (400, 50)], None),
++    ([(0, 50), (0, 20)], None),
++    ([(900, 50), (900, 50)], "server_waits_for_us"),
++])
++async def test_a_statement_that_is_still_being_sent_is_no_silence(monkeypatch, unsent, dropped):
++    monkeypatch.setattr(silent_connections, "LOOK_AGAIN_SECONDS", 0.0)
++    watch, conn = silent_connections._Watch("postgresql://db.internal", None), _Late(*unsent)
++    watch._late[object()] = conn
++    await watch._compare(_Probe(*[[ME, _row(42, "ClientRead", "t1")]] * 2))
++    assert conn.dropped == dropped
 diff --git a/tests/solace_infrastructure/test_ws13_f6_failed_erasure_audit.py b/tests/solace_infrastructure/test_ws13_f6_failed_erasure_audit.py
 new file mode 100644
 index 0000000..8af6b07

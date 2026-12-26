@@ -54,7 +54,7 @@ index 41d2950..899ebd1 100644
  
  The list of alerts, `/api/v1/notifications/crisis-alerts` without anything after it, is not reachable from outside today.
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 56a8b0e..f9bc873 100644
+index 56a8b0e..dd6a550 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -1526,6 +1526,9 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
@@ -67,6 +67,19 @@ index 56a8b0e..f9bc873 100644
  
  **Raises of the safety service (WS-12.6)**
  
+@@ -1581,9 +1584,9 @@ Alert id: <alert id>
+ 
+ - *Therapy.* The user can see the therapy service's own crisis reply, which is not one of the texts above. It names the
+   crisis resources of the locale in the user's access token. It also says that the services are available at all
+-  hours. No task changes that sentence: it waits for the clinician (question 25). The therapy service tries a page
+-  once, for 2 s. When that fails, only its log names the user; the orchestrator screens the same message first and
+-  sends a page of its own.
++  hours. No task changes that sentence: it waits for the clinician (question 25). The therapy service first tries
++  a page for up to 2 s, while the user waits. When that fails, its log names the user and the page waits for another
++  try (*Lost pages*). The orchestrator screens the same message first and sends a page of its own.
+ - *Locale* (D-29). The orchestrator shows the crisis resources of the locale in the user's access token: in a turn, and in
+   the answer to a refused message, a rate limit (HTTP 429) included. Only en-US has resources of its own. A person
+   whose profile names the US gets them in any language (es-US), in English. Every other locale gets the fallback of §11.6, with the local emergency number and Find A Helpline. What is left:
 @@ -1598,7 +1601,8 @@ Alert id: <alert id>
    orchestrator and of the safety service. Both use the same database, so one outage stops the pages of both. Until it is
    back, nobody is paged. A crash loses the pages that wait in that service. A normal stop, a restart or a redeploy loses
@@ -14955,6 +14968,49 @@ index 0000000..5cb0522
 +    assert f"/{name}*" in lines
 +    if (_ROOT / ".git").exists():
 +        assert subprocess.run(["git", "ls-files", "--", name], cwd=_ROOT, capture_output=True, text=True, check=True).stdout == ""
+diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
+index a9fa69c..442d01e 100644
+--- a/tests/clinical/test_ws12_f2_clinical_record.py
++++ b/tests/clinical/test_ws12_f2_clinical_record.py
+@@ -175,6 +175,18 @@ def test_the_time_of_the_last_attempts_for_waiting_pages_is_the_one_of_both_serv
+     _holds(_known_gaps(), f"makes last attempts for about {flush:g} s")
+ 
+ 
++def test_the_record_says_that_a_failed_page_of_therapy_and_diagnosis_waits_while_they_try_it_again():
++    """WS-04.F5: the therapy gap said that nothing tries the page again, and the gap about lost pages the opposite."""
++    first_try = re.search(r"^CRISIS_PUBLISH_TIMEOUT_SECONDS = ([\d.]+)$", _source("therapy_service", "src", "events.py"),
++                          re.MULTILINE).group(1)
++    _holds(_known_gaps(), f"first tries a page for up to {float(first_try):g} s")
++    for service, name in (("therapy_service", "therapy"), ("diagnosis_service", "diagnostic")):
++        tries_again = "EventPublishRetrier(" in _source(service, "src", "main.py")
++        assert (re.search(rf"Pages also wait in the memory of [^.]*\b{name} service", _known_gaps()) is not None) == tries_again
++    tried_once = re.search(r"tries a page once|only its log names", _known_gaps())
++    assert (tried_once is None) == ("EventPublishRetrier(" in _source("therapy_service", "src", "main.py"))
++
++
+ def test_the_record_lists_the_words_of_the_trajectory_signal():
+     source = inspect.getsource(Layer4ContinuousMonitor._is_negative)
+     words = re.findall(r'^\s+"([^"]+)",$', source, re.MULTILINE)
+@@ -515,8 +527,9 @@ STATEMENTS = [
+     "a low-confidence answer can page on its own",
+     "A word of the old `clinical_negative` list alone no longer pages",
+     # Known gaps
+-    "The therapy service tries a page once, for 2 s. When that fails, only its log names the user",
+-    "the orchestrator screens the same message first and sends a page of its own.",
++    "The therapy service first tries a page for up to 2 s, while the user waits. When that fails, its log names the user "
++    "and the page waits for another try (*Lost pages*).",
++    "The orchestrator screens the same message first and sends a page of its own.",
+     "No task changes that sentence: it waits for the clinician",
+     "The orchestrator shows the crisis resources of the locale in the user's access token: in a turn, and in the answer to "
+     "a refused message, a rate limit (HTTP 429) included.",
+@@ -552,6 +565,7 @@ STATEMENTS = [
+     "database is still down:",
+     "logs each page that is lost, with the ids of the user and the turn, and ends.",
+     "Nothing tries a lost page again after the start.",
++    "Pages also wait in the memory of the therapy service and of the diagnostic service, and are lost the same way.",
+ ]
+ 
+ 
 diff --git a/tests/e2e/test_w3_restart.py b/tests/e2e/test_w3_restart.py
 new file mode 100644
 index 0000000..082d090

@@ -2896,18 +2896,23 @@ index 7d09a9d..ddd2407 100644
          code, created, message = exc.exit_code, exc.created, str(exc)
      except _SAFE_ERRORS as exc:
 diff --git a/services/analytics-service/src/consumer.py b/services/analytics-service/src/consumer.py
-index a461cdb..2a29612 100644
+index a461cdb..a0b4705 100644
 --- a/services/analytics-service/src/consumer.py
 +++ b/services/analytics-service/src/consumer.py
-@@ -10,6 +10,7 @@ Principles: Event-Driven Architecture, Consumer Groups, At-Least-Once Delivery
+@@ -10,28 +10,34 @@ Principles: Event-Driven Architecture, Consumer Groups, At-Least-Once Delivery
  from __future__ import annotations
  
  import asyncio
+-from dataclasses import dataclass, field
 +from collections import OrderedDict
- from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
  from datetime import datetime, timezone
  from decimal import Decimal
-@@ -20,6 +21,8 @@ from uuid import UUID
+ from enum import Enum
+ from typing import Any, Callable, Awaitable
+-from uuid import UUID
++from uuid import UUID, uuid5
+ 
  from pydantic import BaseModel, Field, ConfigDict
  import structlog
  
@@ -2916,7 +2921,14 @@ index a461cdb..2a29612 100644
  from solace_events.errors import NonRetryableEventError
  from solace_events.schemas import EVENT_REGISTRY, BaseEvent
  
-@@ -32,6 +35,9 @@ logger = structlog.get_logger(__name__)
+ try:
+-    from .aggregations import AnalyticsAggregator, as_utc
++    from .aggregations import AnalyticsAggregator, MetricBucket, as_utc
+ except ImportError:
+-    from aggregations import AnalyticsAggregator, as_utc
++    from aggregations import AnalyticsAggregator, MetricBucket, as_utc
+ 
+ logger = structlog.get_logger(__name__)
  
  EventHandler = Callable[["AnalyticsEvent"], Awaitable[None]]
  
@@ -2926,32 +2938,60 @@ index a461cdb..2a29612 100644
  # Log contract (MVP-109): a failure line carries event_type, event_id, error_type and counts only.
  # No payload value, identifier value or exception text is logged.
  # The aggregator gets the safe type too: it logs it, and keeps it as a metric name, a label and a total.
-@@ -50,6 +56,14 @@ def _safe_event_id(value: Any) -> str:
+@@ -50,6 +56,19 @@ def _safe_event_id(value: Any) -> str:
          return str(UUID(int=0))
  
  
++def _severity(level: str) -> int:
++    """The rank of ``level``. One that is not known ranks above CRITICAL: it may be a crisis."""
++    try:
++        return level_rank(CrisisLevel.from_string(level))
++    except ValueError:
++        return level_rank(CrisisLevel.CRITICAL) + 1
++
++
 +def _is_notice(level: str) -> bool:
 +    """Whether a detection of ``level`` is below HIGH. A level that is not known is not: it counts as a crisis."""
-+    try:
-+        return level_rank(CrisisLevel.from_string(level)) < level_rank(CrisisLevel.HIGH)
-+    except ValueError:
-+        return False
++    return _severity(level) < level_rank(CrisisLevel.HIGH)
 +
 +
  def _raw_event_id(event_data: Any) -> str:
      """The loggable id of an event that has not been normalised, whatever its shape."""
      metadata = event_data.get("metadata") if isinstance(event_data, dict) else None
-@@ -235,6 +249,9 @@ class AnalyticsEventProcessor:
+@@ -227,6 +246,21 @@ class EventFilter:
+         return True
+ 
+ 
++@dataclass(frozen=True)
++class _CountedTurn:
++    """The assessment that was counted for a turn: where the store holds it, and what it stands for."""
++    level: str
++    detection_layer: int
++    counted_at: datetime
++    # A notice was counted, and the assessment that the safety service publishes for the same turn has not come yet.
++    notice_only: bool
++
++    def is_in(self, bucket: MetricBucket) -> bool:
++        """Whether ``bucket`` is the one that ``track_safety_assessment`` counted this assessment in."""
++        labels = {"risk_level": self.level, "detection_layer": str(self.detection_layer)}
++        return bucket.labels == labels and bucket.window.contains(self.counted_at)
++
++
+ class AnalyticsEventProcessor:
+     """Processes events and feeds them to the aggregator."""
+ 
+@@ -235,6 +269,10 @@ class AnalyticsEventProcessor:
          self._handlers: dict[str, list[EventHandler]] = {}
          self._default_handlers: list[EventHandler] = []
          self._lock = asyncio.Lock()
-+        # The turns with a counted assessment, the oldest first. True: a notice was counted, and the assessment that the
-+        # safety service publishes for the same turn has not come yet. In memory only, as the counts are.
-+        self._counted_turns: OrderedDict[tuple[UUID, UUID], bool] = OrderedDict()
++        # The turns with a counted assessment, the oldest first. In memory only, as the counts are.
++        # The key is made of the user and the turn, and names neither: an erasure has nothing to remove here.
++        self._counted_turns: OrderedDict[UUID, _CountedTurn] = OrderedDict()
++        self._counting = asyncio.Lock()
  
      def register_handler(self, event_type: str, handler: EventHandler) -> None:
          """Register handler for specific event type."""
-@@ -300,10 +317,12 @@ class AnalyticsEventProcessor:
+@@ -300,10 +338,12 @@ class AnalyticsEventProcessor:
          incident (which emits BOTH assessment.completed AND crisis.detected) is not
          double-counted, and every safety.* event is not miscounted as an assessment:
            safety.assessments  <- safety.assessment.completed
@@ -2965,7 +3005,7 @@ index a461cdb..2a29612 100644
          """
          payload = event.payload
          try:
-@@ -312,7 +331,11 @@ class AnalyticsEventProcessor:
+@@ -312,7 +352,11 @@ class AnalyticsEventProcessor:
              detection_layer = 1
  
          if event.event_type == "safety.crisis.detected":
@@ -2978,7 +3018,7 @@ index a461cdb..2a29612 100644
              await self._aggregator.track_crisis_event(crisis_level, detection_layer, timestamp=event.timestamp)
          elif event.event_type == "safety.escalation.triggered":
              await self._aggregator.track_escalation(
-@@ -322,13 +345,37 @@ class AnalyticsEventProcessor:
+@@ -322,13 +366,59 @@ class AnalyticsEventProcessor:
              )
          elif event.event_type == "safety.assessment.completed":
              risk_level = str(payload.get("risk_level") or payload.get("crisis_level") or "NONE")
@@ -2993,36 +3033,58 @@ index a461cdb..2a29612 100644
 +    async def _count_assessment(self, event: AnalyticsEvent, level: str, detection_layer: int, *, notice: bool) -> None:
 +        """Count one assessment, but a notice and an assessment of the same user and turn only once, in either order.
 +
-+        Two assessments of a turn both count, as the message and the reply are two checks.
++        The one count has the higher level of the two. Two assessments of a turn both count, as the message and the reply
++        are two checks; the notice stands for the first.
 +        """
-+        turn = (event.user_id, event.correlation_id)
-+        if AnalyticsEvent._NIL_UUID in turn:  # an id that could not be read names no turn
++        if AnalyticsEvent._NIL_UUID in (event.user_id, event.correlation_id):  # an id that could not be read names no turn
 +            await self._aggregator.track_safety_assessment(level, detection_layer, timestamp=event.timestamp)
 +            return
-+        known = self._counted_turns.get(turn)
-+        # Noted before the await, so that an event of the same turn that is handled meanwhile sees it.
-+        self._counted_turns[turn] = notice if known is None else known and notice
-+        if len(self._counted_turns) > MAX_REMEMBERED_TURNS:
-+            self._counted_turns.popitem(last=False)
-+        if known is not None and (notice or known):
-+            logger.debug("safety_assessment_already_counted", event_type=safe_event_type(event.event_type))
-+            return
-+        try:
-+            await self._aggregator.track_safety_assessment(level, detection_layer, timestamp=event.timestamp)
-+        except BaseException:
-+            if known is None:  # not counted: the plane tries the event again
-+                self._counted_turns.pop(turn, None)
-+            raise
++        turn = uuid5(event.correlation_id, str(event.user_id))
++        async with self._counting:
++            known = self._counted_turns.get(turn)
++            notice_only = notice and (known is None or known.notice_only)
++            own_check = known is not None and not notice and not known.notice_only
++            if known is None or own_check or _severity(level) > _severity(known.level):
++                # Counted before the lower level is taken out: an event that fails here changes nothing and is tried again.
++                await self._aggregator.track_safety_assessment(level, detection_layer, timestamp=event.timestamp)
++                if own_check:
++                    return
++                # The store reads a time in the future as now.
++                counted_at = min(as_utc(event.timestamp), datetime.now(timezone.utc))
++                counted = _CountedTurn(level, detection_layer, counted_at, notice_only)
++                if known is None or self._replace_count(known, counted):
++                    known = counted
++            else:
++                logger.debug("safety_assessment_already_counted", event_type=safe_event_type(event.event_type))
++            self._counted_turns[turn] = replace(known, notice_only=notice_only)
++            if len(self._counted_turns) > MAX_REMEMBERED_TURNS:
++                self._counted_turns.popitem(last=False)
++
++    def _replace_count(self, lower: _CountedTurn, higher: _CountedTurn) -> bool:
++        """Take the count of ``lower`` out of the store. Not when the store did not keep ``higher``: a turn is never lost."""
++        store = self._aggregator.store
++        buckets = store._buckets.get("safety.assessments", {})
++        if not any(higher.is_in(bucket) for bucket in buckets.values()):
++            return False
++        for key, bucket in buckets.items():
++            if lower.is_in(bucket):
++                bucket.count -= 1
++                bucket.sum_value -= bucket.values.pop()  # every value of a counter is 1
++                if not bucket.count:
++                    del buckets[key]
++                store._stats["records_evicted"] += 1  # it stays total_records minus what the store holds
++                break
++        return True
 +
      async def _handle_therapy_event(self, event: AnalyticsEvent) -> None:
          """Handle therapy-related events."""
          modality = event.payload.get("modality", "unknown")
 diff --git a/services/analytics-service/tests/test_ws13_f8_notices_are_assessments.py b/services/analytics-service/tests/test_ws13_f8_notices_are_assessments.py
 new file mode 100644
-index 0000000..470792a
+index 0000000..fe289a5
 --- /dev/null
 +++ b/services/analytics-service/tests/test_ws13_f8_notices_are_assessments.py
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,255 @@
 +"""WS-13.F8: a ``safety.crisis.detected`` below HIGH is an assessment and not a crisis, and a turn has one of them.
 +
 +The orchestrator sends such a notice when the safety service gives no answer. Both services use the turn id as the
@@ -3030,6 +3092,7 @@ index 0000000..470792a
 +"""
 +from __future__ import annotations
 +
++import asyncio
 +import sys
 +from pathlib import Path
 +
@@ -3040,7 +3103,8 @@ index 0000000..470792a
 +from uuid import uuid4
 +
 +import consumer as consumer_module
-+from reports import ComplianceAuditReportGenerator, ReportTimeRange
++from aggregations import MetricsStore
++from reports import ComplianceAuditReportGenerator, ReportTimeRange, SafetyOverviewReportGenerator
 +
 +NOTICE, ASSESSMENT, ESCALATION = "safety.crisis.detected", "safety.assessment.completed", "safety.escalation.triggered"
 +
@@ -3146,7 +3210,136 @@ index 0000000..470792a
 +    ids = [{"user": uuid4(), "turn": uuid4()} for _ in range(3)]
 +    assert (await _counts(analytics_consumer, analytics_aggregator, *(_notice(**i) for i in ids)))[0] == 3
 +    assert len(analytics_consumer.processor._counted_turns) == 2
-+    assert (await _counts(analytics_consumer, analytics_aggregator, _assessment(**ids[2]), _assessment(**ids[0])))[0] == 4
++    assert (await _counts(analytics_consumer, analytics_aggregator, _assessment(**ids[2])))[0] == 3
++    assert (await _counts(analytics_consumer, analytics_aggregator, _assessment(**ids[0])))[0] == 4  # the oldest is forgotten
++
++
++# --- the one count of a turn has the highest level ------------------------------------------------------------------
++
++
++async def _levels(consumer, aggregator, *events: dict) -> dict[str, int]:
++    """The risk distribution of the safety report after ``events``. Its total is the number of assessments."""
++    for event in events:
++        assert await consumer.process_event(event)
++    return await _distribution(aggregator)
++
++
++async def _distribution(aggregator) -> dict[str, int]:
++    now = datetime.now(timezone.utc)
++    report = await SafetyOverviewReportGenerator().generate(
++        aggregator, ReportTimeRange.custom(now - timedelta(days=1), now + timedelta(minutes=1)))
++    assert report.summary["total_checks"] == sum(report.summary["risk_distribution"].values())
++    return report.summary["risk_distribution"]
++
++
++def _at(event: dict, when: datetime) -> dict:
++    event["metadata"]["timestamp"] = when.isoformat()
++    return event
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("turn, expected", [
++    ([(_notice, "ELEVATED"), (_assessment, "HIGH")], {"HIGH": 1}),
++    ([(_notice, "ELEVATED"), (_assessment, "CRITICAL"), (_notice, "CRITICAL")], {"CRITICAL": 1}),
++    ([(_notice, "ELEVATED"), (_notice, "CRITICAL"), (_assessment, "CRITICAL")], {"CRITICAL": 1}),
++    ([(_notice, "LOW"), (_notice, "ELEVATED")], {"ELEVATED": 1}),
++    ([(_notice, "LOW"), (_notice, "ELEVATED"), (_assessment, "HIGH")], {"HIGH": 1}),
++    ([(_assessment, "NONE"), (_notice, "ELEVATED")], {"ELEVATED": 1}),
++    ([(_assessment, "LOW"), (_notice, "ELEVATED")], {"ELEVATED": 1}),
++    # the lower level never takes the place of the higher one
++    ([(_notice, "ELEVATED"), (_assessment, "NONE")], {"ELEVATED": 1}),
++    ([(_assessment, "CRITICAL"), (_notice, "ELEVATED")], {"CRITICAL": 1}),
++    ([(_notice, "ELEVATED"), (_assessment, "HIGH"), (_notice, "ELEVATED")], {"HIGH": 1}),
++    # a level that is not known may be a crisis
++    ([(_notice, "ELEVATED"), (_assessment, "WORRYING")], {"WORRYING": 1}),
++    ([(_assessment, "WORRYING"), (_notice, "ELEVATED")], {"WORRYING": 1}),
++    # message and reply are two checks, and the notice stands for the message, in every order
++    ([(_notice, "ELEVATED"), (_assessment, "LOW"), (_assessment, "NONE")], {"ELEVATED": 1, "NONE": 1}),
++    ([(_assessment, "LOW"), (_notice, "ELEVATED"), (_assessment, "NONE")], {"ELEVATED": 1, "NONE": 1}),
++    ([(_assessment, "LOW"), (_assessment, "NONE"), (_notice, "ELEVATED")], {"ELEVATED": 1, "NONE": 1}),
++    ([(_notice, "ELEVATED"), (_assessment, "NONE"), (_assessment, "CRITICAL")], {"ELEVATED": 1, "CRITICAL": 1}),
++])
++async def test_the_one_count_of_a_turn_has_its_highest_level(
++        analytics_consumer, analytics_aggregator, turn, expected) -> None:
++    ids = {"user": uuid4(), "turn": uuid4()}
++    assert await _levels(analytics_consumer, analytics_aggregator, *(make(level, **ids) for make, level in turn)) == expected
++    stats = await analytics_aggregator.store.get_statistics()
++    crises = sum(1 for make, level in turn if make is _notice and level == "CRITICAL")
++    assert stats["total_records"] - stats["records_evicted"] == sum(expected.values()) + crises  # what the store holds
++
++
++@pytest.mark.asyncio
++async def test_only_the_count_of_that_turn_gets_the_higher_level(analytics_consumer, analytics_aggregator) -> None:
++    ids, now = {"user": uuid4(), "turn": uuid4()}, datetime.now(timezone.utc)
++    others = [_at(_notice(), now), _at(_notice(), now - timedelta(minutes=3)), _at(_notice(detection_layer=2), now)]
++    events = [*others, _at(_notice(**ids), now), _at(_assessment("CRITICAL", detection_layer=3, **ids), now)]
++    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"ELEVATED": 3, "CRITICAL": 1}
++    buckets = analytics_aggregator.store._buckets["safety.assessments"].values()
++    assert sorted((b.labels["risk_level"], b.labels["detection_layer"], b.count, int(b.sum_value), len(b.values))
++                  for b in buckets) == [("CRITICAL", "3", 1, 1, 1), ("ELEVATED", "1", 1, 1, 1),
++                                        ("ELEVATED", "1", 1, 1, 1), ("ELEVATED", "2", 1, 1, 1)]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("notice_at, assessment_at", [(-600, -300), (-300, -600), (0, 7200), (7200, 0), (7200, 7200)])
++async def test_the_level_rises_whatever_the_times_of_the_two_events(
++        analytics_consumer, analytics_aggregator, notice_at, assessment_at) -> None:
++    """Also when a producer's clock is ahead: the store counts such an event at its own time."""
++    ids, now = {"user": uuid4(), "turn": uuid4()}, datetime.now(timezone.utc)
++    events = (_at(_notice(**ids), now + timedelta(seconds=notice_at)),
++              _at(_assessment("CRITICAL", **ids), now + timedelta(seconds=assessment_at)))
++    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"CRITICAL": 1}
++
++
++@pytest.mark.asyncio
++async def test_a_higher_level_that_failed_is_counted_when_it_is_tried_again(
++        analytics_consumer, analytics_aggregator, monkeypatch) -> None:
++    ids, original = {"user": uuid4(), "turn": uuid4()}, analytics_aggregator.track_safety_assessment
++    assert await _levels(analytics_consumer, analytics_aggregator, _notice(**ids)) == {"ELEVATED": 1}
++
++    async def boom(*args, **kwargs):
++        raise RuntimeError
++
++    monkeypatch.setattr(analytics_aggregator, "track_safety_assessment", boom)
++    late = _assessment("CRITICAL", **ids)
++    assert await analytics_consumer.process_event(late) is False
++    assert await _distribution(analytics_aggregator) == {"ELEVATED": 1}
++    monkeypatch.setattr(analytics_aggregator, "track_safety_assessment", original)
++    assert await _levels(analytics_consumer, analytics_aggregator, late) == {"CRITICAL": 1}
++
++
++@pytest.mark.asyncio
++async def test_two_events_of_a_turn_that_are_handled_at_the_same_time_count_once(
++        analytics_consumer, analytics_aggregator, monkeypatch) -> None:
++    ids, original = {"user": uuid4(), "turn": uuid4()}, analytics_aggregator.track_safety_assessment
++
++    async def slow(*args, **kwargs):
++        await asyncio.sleep(0.01)
++        await original(*args, **kwargs)
++
++    monkeypatch.setattr(analytics_aggregator, "track_safety_assessment", slow)
++    assert all(await asyncio.gather(*(analytics_consumer.process_event(e) for e in (
++        _notice(**ids), _assessment("CRITICAL", **ids), _notice(**ids)))))
++    assert await _distribution(analytics_aggregator) == {"CRITICAL": 1}
++
++
++@pytest.mark.asyncio
++async def test_a_higher_level_that_the_full_store_drops_does_not_remove_the_count(
++        analytics_consumer, analytics_aggregator, monkeypatch) -> None:
++    monkeypatch.setattr(analytics_aggregator, "_store", MetricsStore(max_windows_per_metric=1))
++    ids, now = {"user": uuid4(), "turn": uuid4()}, datetime.now(timezone.utc)
++    dropped = _at(_assessment("CRITICAL", **ids), now - timedelta(minutes=5))
++    assert await _levels(analytics_consumer, analytics_aggregator, _at(_notice(**ids), now), dropped) == {"ELEVATED": 1}
++
++
++@pytest.mark.asyncio
++async def test_a_count_that_the_full_store_has_dropped_is_not_taken_from_another_turn(
++        analytics_consumer, analytics_aggregator, monkeypatch) -> None:
++    monkeypatch.setattr(analytics_aggregator, "_store", MetricsStore(max_windows_per_metric=2))
++    ids, now = {"user": uuid4(), "turn": uuid4()}, datetime.now(timezone.utc)
++    events = [_at(_notice(**ids), now - timedelta(minutes=9)), _at(_notice(), now - timedelta(minutes=6)),
++              _at(_notice(), now - timedelta(minutes=3)), _at(_assessment("CRITICAL", **ids), now)]
++    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"ELEVATED": 1, "CRITICAL": 1}
 diff --git a/services/diagnosis_service/Dockerfile b/services/diagnosis_service/Dockerfile
 index 1d08bd8..5c12ff2 100644
 --- a/services/diagnosis_service/Dockerfile
@@ -5391,7 +5584,7 @@ index faf4753..da2f085 100644
              ),
              NotificationTemplate(
 diff --git a/services/notification-service/src/infrastructure/crisis_alert_repository.py b/services/notification-service/src/infrastructure/crisis_alert_repository.py
-index 296e027..cb53f85 100644
+index 296e027..8ddc4f6 100644
 --- a/services/notification-service/src/infrastructure/crisis_alert_repository.py
 +++ b/services/notification-service/src/infrastructure/crisis_alert_repository.py
 @@ -18,8 +18,9 @@ from uuid import UUID
@@ -5633,7 +5826,7 @@ index 296e027..cb53f85 100644
 +                "CASE WHEN sent AND NOT told THEN 1 WHEN known THEN w.assessment_count ELSE w.assessment_count + 1 END, "
 +                "CASE WHEN sent AND NOT known THEN $4 "
 +                "ELSE ARRAY(SELECT DISTINCT c COLLATE \"C\" FROM unnest(w.categories || $4::text[]) AS c ORDER BY 1) END, "
-+                "CASE WHEN told THEN w.status ELSE 'pending' END, CASE WHEN sent THEN 0 ELSE w.attempts END, "
++                "CASE WHEN told THEN w.status ELSE 'pending' END, CASE WHEN sent AND NOT told THEN 0 ELSE w.attempts END, "
 +                "CASE WHEN told THEN w.sent_at END, "
 +                "CASE WHEN known THEN w.turn_ids "
 +                "ELSE (w.turn_ids || $6::uuid[])[greatest(cardinality(w.turn_ids) + cardinality($6::uuid[]) - $7::int, 0) + 1:] END "
@@ -5937,7 +6130,7 @@ index d10bb1d..0f371ec 100644
 +                        clock=clock, monotonic=clock.monotonic)
      return pager, episodes, deliveries
 diff --git a/services/notification-service/tests/notification_repo_contract.py b/services/notification-service/tests/notification_repo_contract.py
-index cdffba1..00996e7 100644
+index cdffba1..ac6c2cc 100644
 --- a/services/notification-service/tests/notification_repo_contract.py
 +++ b/services/notification-service/tests/notification_repo_contract.py
 @@ -8,7 +8,7 @@ from uuid import uuid4
@@ -5949,7 +6142,7 @@ index cdffba1..00996e7 100644
  
  KEY = dict(kind="crisis_page", channel="email", template_id="crisis_alert", recipient_hash="a" * 64, recipient_role="on_call")
  EVERYTHING = 100_000  # the real-infra database is shared by the session: ask for all rows, then filter on our own ids
-@@ -114,6 +114,77 @@ async def check_risk_windows_coalesce_per_user(episodes, deliveries, clock) -> N
+@@ -114,6 +114,78 @@ async def check_risk_windows_coalesce_per_user(episodes, deliveries, clock) -> N
      assert (restarted.assessment_count, restarted.status) == (1, "pending")
  
  
@@ -5984,7 +6177,8 @@ index cdffba1..00996e7 100644
 +    sent_at = clock()
 +    clock.advance(5)
 +    same = await _risk(episodes, clock, user, turn, "LOW", ["hopelessness"])
-+    assert (same.status, same.sent_at, same.last_event_at, same.assessment_count) == ("sent", sent_at, sent_at, 2)
++    assert (same.status, same.sent_at, same.last_event_at) == ("sent", sent_at, sent_at)
++    assert (same.assessment_count, same.attempts, same.window_started_at) == (2, 1, sent_at)
 +    assert await _owed_window(episodes, clock, user) is None
 +    more = await _risk(episodes, clock, user, turn, "LOW", ["self_harm"])
 +    assert (more.status, more.assessment_count, more.max_level, more.attempts, more.sent_at) == ("pending", 1, "ELEVATED", 0, None)
@@ -6027,7 +6221,7 @@ index cdffba1..00996e7 100644
  # Beyond the brief: the W1 readiness corrections and the WS-13.3 hand-offs, on both stores.
  async def acknowledged(episodes, clock, ep: CrisisEpisode) -> str:
      """Acknowledge ``ep`` by link and return the used token."""
-@@ -443,22 +514,32 @@ async def check_updates_and_digests_are_never_taken_for_duplicates(episodes, del
+@@ -443,22 +515,32 @@ async def check_updates_and_digests_are_never_taken_for_duplicates(episodes, del
          assert second.notification_id != first.notification_id and not second.already_delivered
  
  
@@ -6069,7 +6263,7 @@ index cdffba1..00996e7 100644
      with pytest.raises(ValueError):
          await episodes.record_risk(user_id=user, level="WORRYING", categories=[], now=clock())
  
-@@ -612,16 +693,77 @@ async def check_two_erasures_at_once_count_every_row_once(episodes, deliveries,
+@@ -612,16 +694,77 @@ async def check_two_erasures_at_once_count_every_row_once(episodes, deliveries,
          assert sorted(await asyncio.gather(erase(), erase())) == [0, 1]
  
  
@@ -6147,7 +6341,7 @@ index cdffba1..00996e7 100644
            check_a_resolved_episode_stays_resolved,
            check_the_first_acknowledger_is_kept_and_unknown_alerts_are_reported,
            check_peek_reads_the_episode_and_changes_nothing,
-@@ -637,7 +779,7 @@ CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_cla
+@@ -637,7 +780,7 @@ CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_cla
            check_every_recipient_channel_and_alert_has_its_own_record,
            check_a_page_without_its_full_key_is_refused,
            check_updates_and_digests_are_never_taken_for_duplicates,
@@ -6156,7 +6350,7 @@ index cdffba1..00996e7 100644
            check_a_risk_recorded_while_the_digest_is_sent_is_kept,
            check_concurrent_risks_are_all_counted, check_owed_updates_are_listed_until_one_is_sent,
            check_a_subject_is_erased_from_the_delivery_records,
-@@ -646,4 +788,7 @@ CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_cla
+@@ -646,4 +789,7 @@ CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_cla
            check_pseudonymized_episodes_change_only_their_user,
            check_only_the_links_that_can_still_be_needed_survive_a_pseudonym,
            check_a_pseudonym_waits_for_the_decision_in_hand,
@@ -7754,10 +7948,10 @@ index 0000000..d594d9f
 +    assert len(pool.used) == 1
 diff --git a/services/notification-service/tests/test_ws13_f8_pages_and_counts.py b/services/notification-service/tests/test_ws13_f8_pages_and_counts.py
 new file mode 100644
-index 0000000..fa7fe4c
+index 0000000..1849220
 --- /dev/null
 +++ b/services/notification-service/tests/test_ws13_f8_pages_and_counts.py
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,288 @@
 +"""WS-13.F8: a page never waits for a clock, and the monitoring summary counts a turn once.
 +
 +``clock.step`` sets the wall clock alone, ``clock.advance`` lets time pass.
@@ -8008,8 +8202,12 @@ index 0000000..fa7fe4c
 +
 +
 +@pytest.mark.parametrize("step", STEPS)
-+@pytest.mark.parametrize("lifetime", [timedelta(hours=1), None], ids=["with-expiry", "without-expiry"])
-+async def test_a_push_token_is_used_for_its_own_lifetime_whatever_the_clock_does(monkeypatch, step: int, lifetime) -> None:
++@pytest.mark.parametrize("lifetime, used_for", [
++    (timedelta(hours=1), 55), (None, 55), (timedelta(minutes=30), 25), (timedelta(hours=2), 55), (timedelta(minutes=4), 0)],
++    ids=["one-hour", "without-expiry", "shorter", "longer", "about-to-expire"])
++async def test_a_push_token_is_used_for_its_own_lifetime_whatever_the_clock_does(
++        monkeypatch, step: int, lifetime, used_for: int) -> None:
++    """``used_for``: the minutes until a new token is made, five before the old one expires."""
 +    clock, minted = FixedClock(), []
 +
 +    class _Credentials:
@@ -8037,9 +8235,10 @@ index 0000000..fa7fe4c
 +    channel = PushChannel(PushConfig(service_account_file="sa.json"))
 +    assert await channel._get_access_token() == "token-1"
 +    clock.step(step)
-+    clock.advance(54 * 60)
-+    assert await channel._get_access_token() == "token-1"
-+    clock.advance(2 * 60)
++    if used_for:
++        clock.advance((used_for - 1) * 60)
++        assert await channel._get_access_token() == "token-1"
++        clock.advance(2 * 60)
 +    assert await channel._get_access_token() == "token-2" and len(minted) == 2
 diff --git a/services/orchestrator_service/Dockerfile b/services/orchestrator_service/Dockerfile
 index d522c41..a4bdfde 100644
@@ -20181,10 +20380,10 @@ index 0000000..fd80263
 +    assert consumer._unconfirmed == {("solace.safety", 0): 7}
 diff --git a/tests/solace_events/test_ws13_f8_pages_first.py b/tests/solace_events/test_ws13_f8_pages_first.py
 new file mode 100644
-index 0000000..9e8fffc
+index 0000000..cffe408
 --- /dev/null
 +++ b/tests/solace_events/test_ws13_f8_pages_first.py
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,272 @@
 +"""WS-13.F8: a page never waits for a notice in the retrier, and readiness does not depend on the wall clock.
 +
 +A page is an event of HIGH or CRITICAL, or one whose level is not known. A notice is anything below: it pages nobody.
@@ -20330,17 +20529,19 @@ index 0000000..9e8fffc
 +    assert retrier.pending() == 0
 +
 +
-+async def test_a_cancelled_pass_gives_its_slots_back() -> None:
-+    gate, retrier = _Gate(), _retrier(_Gate().publish)
-+    retrier._publish = gate.publish
++@pytest.mark.parametrize("moment", range(8))
++async def test_a_cancelled_pass_gives_its_slots_back(moment: int) -> None:
++    gate = _Gate()
++    retrier = _retrier(gate.publish)
 +    old = [_event(L.HIGH) for _ in range(6)]
 +    for event in old:
 +        retrier.submit(event)
 +    run = asyncio.create_task(retrier.run_once())
 +    await _settle()
 +    assert gate.started == old[:4]
-+    gate.open(old[0])  # its slot is handed on in the same moment in which the pass is cancelled
-+    await asyncio.sleep(0)
++    gate.open(old[0])  # its slot is handed on: at one of these moments the next attempt has it and does not run yet
++    for _ in range(moment):
++        await asyncio.sleep(0)
 +    run.cancel()
 +    await asyncio.gather(run, return_exceptions=True)
 +    await _settle()

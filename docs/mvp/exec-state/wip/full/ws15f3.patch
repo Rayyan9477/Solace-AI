@@ -7277,7 +7277,7 @@ index 4629c48..f849e33 100644
      degraded: list[str] = field(default_factory=list)
      success: bool = True
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index 53c515e..ecc3537 100644
+index 53c515e..65bc74e 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -7,11 +7,12 @@ import asyncio
@@ -7362,7 +7362,33 @@ index 53c515e..ecc3537 100644
  # A copy whose session is not in Redis goes on for so long after its last write: the key may have expired, or Redis may
  # have lost it. After that nobody can tell any more that another worker has removed the session, because the marker of
  # the removal expires (REMOVED_MARKER_TTL_SECONDS). The gap is for two clocks and a slow turn. No turn uses the copy
-@@ -182,12 +205,37 @@ def known_risk(level: Any) -> RiskLevel:
+@@ -112,6 +135,14 @@ def _bounded_call_ended(task: asyncio.Task[Any]) -> None:
+         task.exception()  # retrieved, so that asyncio does not log the error of a given-up call with its text
+ 
+ 
++def _keep_running(call: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
++    """Start ``call`` as a task of its own, which also goes on when its caller has no more time."""
++    task = asyncio.create_task(call)
++    _bounded_calls.add(task)
++    task.add_done_callback(_bounded_call_ended)
++    return task
++
++
+ async def _within(call: Coroutine[Any, Any, Any], timeout: float) -> Any:
+     """Await ``call`` for at most ``timeout`` seconds, then raise ``TimeoutError``. Without time it never starts.
+ 
+@@ -121,9 +152,7 @@ async def _within(call: Coroutine[Any, Any, Any], timeout: float) -> Any:
+     if timeout <= 0:
+         call.close()
+         raise TimeoutError
+-    task = asyncio.create_task(call)
+-    _bounded_calls.add(task)
+-    task.add_done_callback(_bounded_call_ended)
++    task = _keep_running(call)
+     try:
+         await asyncio.wait({task}, timeout=timeout)
+         if not task.done() or task.cancelled():
+@@ -182,12 +211,37 @@ def known_risk(level: Any) -> RiskLevel:
          return RiskLevel.HIGH
  
  
@@ -7401,7 +7427,7 @@ index 53c515e..ecc3537 100644
      """Put ``value`` last in ``entries``, and drop the first ones above ``limit``."""
      entries[key] = value
      entries.move_to_end(key)
-@@ -229,7 +277,9 @@ class TherapyOrchestratorSettings(BaseSettings):
+@@ -229,7 +283,9 @@ class TherapyOrchestratorSettings(BaseSettings):
      """Therapy orchestrator configuration."""
      max_processing_time_ms: int = Field(default=7000)
      enable_homework_assignment: bool = Field(default=True)
@@ -7412,7 +7438,7 @@ index 53c515e..ecc3537 100644
      enable_outcome_tracking: bool = Field(default=True)
      # Enable context assembly from Memory Service
      enable_context_assembly: bool = Field(default=True)
-@@ -260,6 +310,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -260,6 +316,7 @@ class TherapyOrchestrator(ServiceBase):
          user_data_erasure: "UserDataErasure | None" = None,
          session_store: Any = None,
          crisis_publisher: "Callable[[BaseEvent], Awaitable[UUID]] | None" = None,
@@ -7420,7 +7446,7 @@ index 53c515e..ecc3537 100644
          erase_events: Callable[[UUID], Awaitable[int]] | None = None,
      ) -> None:
          self._settings = settings or TherapyOrchestratorSettings()
-@@ -275,12 +326,15 @@ class TherapyOrchestrator(ServiceBase):
+@@ -275,12 +332,15 @@ class TherapyOrchestrator(ServiceBase):
          self._user_data_erasure = user_data_erasure
          self._session_store = session_store  # REV-16 durable Redis store (optional)
          self._crisis_publisher = crisis_publisher  # the event plane's publish: pages a clinician
@@ -7436,7 +7462,7 @@ index 53c515e..ecc3537 100644
          self._initialized = False
          self._stats = {
              "sessions_started": 0,
-@@ -403,6 +457,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -403,6 +463,7 @@ class TherapyOrchestrator(ServiceBase):
              self._session_manager.put_session(durable)
              return durable
          merge_safety_fields(session, durable)
@@ -7444,7 +7470,7 @@ index 53c515e..ecc3537 100644
          return session
  
      async def _persist_session(self, session, *, crisis: bool = False, timeout: float | None = None) -> bool:
-@@ -453,6 +508,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -453,6 +514,7 @@ class TherapyOrchestrator(ServiceBase):
          if session.session_id in self._removed_sessions:
              raise SessionRemoved(session.session_id)
          if self._session_store is None:
@@ -7452,7 +7478,7 @@ index 53c515e..ecc3537 100644
              return
          await self._session_store.save_session_cas_merge(session)
  
-@@ -522,6 +578,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -522,6 +584,8 @@ class TherapyOrchestrator(ServiceBase):
              self._session_manager.purge_user(user_id, before)
          for plan_id in [pid for pid, plan in self._treatment_plans.items() if plan.user_id == user_id]:
              del self._treatment_plans[plan_id]
@@ -7461,7 +7487,7 @@ index 53c515e..ecc3537 100644
          for part in (self._treatment_planner, self._homework_manager, self._technique_selector,
                       self._progress_tracker, self._event_bus):
              if part is not None:
-@@ -551,12 +609,13 @@ class TherapyOrchestrator(ServiceBase):
+@@ -551,12 +615,13 @@ class TherapyOrchestrator(ServiceBase):
          self._mark_removed(session.session_id)
          cached = self._session_manager.get_session(session.session_id) or session
          if any(s.safety_flags or known_risk(s.current_risk) != RiskLevel.NONE for s in (session, cached)):
@@ -7477,7 +7503,7 @@ index 53c515e..ecc3537 100644
      ) -> bool:
          """:meth:`_raise_record_once`, a few times more when a call breaks: another writer can have finished between its
          read and its write, so the record can be too low until the look after the write has succeeded.
-@@ -565,7 +624,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -565,7 +630,8 @@ class TherapyOrchestrator(ServiceBase):
          began = time.perf_counter()
          for pause in RECORD_RETRY_PAUSES_SECONDS:
              try:
@@ -7487,7 +7513,7 @@ index 53c515e..ecc3537 100644
              except _FlagsNotStored:  # another try reads no more
                  raise
              except Exception as e:
-@@ -573,7 +633,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -573,7 +639,7 @@ class TherapyOrchestrator(ServiceBase):
                      raise
                  logger.warning("session_record_retry", session_id=str(session_id), error_type=type(e).__name__)
                  await asyncio.sleep(pause)
@@ -7496,7 +7522,7 @@ index 53c515e..ecc3537 100644
  
      async def _correct_failed_end(self, session_id: UUID) -> None:
          """An end has failed, maybe after a write of its record that has lowered the risk; never raises.
-@@ -588,7 +648,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -588,7 +654,8 @@ class TherapyOrchestrator(ServiceBase):
                  logger.error("session_record_not_corrected", session_id=str(session_id), error_type=type(e).__name__)
  
      async def _raise_record_once(
@@ -7506,7 +7532,7 @@ index 53c515e..ecc3537 100644
      ) -> bool:
          """Raise the record of a session to ``risk`` and ``flags`` and to those of the cached copy; never create a
          record, and never write one after an erasure. False when the session was erased, or its user.
-@@ -596,7 +657,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -596,7 +663,8 @@ class TherapyOrchestrator(ServiceBase):
          Several workers can write the record at the same time, and the last write wins. So each of them first raises
          the marker in Redis to what it knows, then reads the record, and repeats this after its write until the record
          has all that the marker holds. Without ``removed`` there may be no marker, and no Redis either. A ``caller``
@@ -7516,7 +7542,7 @@ index 53c515e..ecc3537 100644
          from ..infrastructure.redis_session_repository import max_risk
          if caller is not None:
              owner = await self._session_store.is_owner(session_id, caller) if self._session_store is not None else None
-@@ -611,7 +673,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -611,7 +679,8 @@ class TherapyOrchestrator(ServiceBase):
                  risk, flags = max_risk(risk, cached.current_risk), [*flags, *cached.safety_flags]
              risk, flags = known_risk(risk), [flag for flag in dict.fromkeys(flags) if flag in CATEGORIES]
              if removed and self._session_store is not None:
@@ -7526,7 +7552,7 @@ index 53c515e..ecc3537 100644
                  if marked is None:
                      return False
                  risk, flags = marked
-@@ -740,6 +803,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -740,6 +809,7 @@ class TherapyOrchestrator(ServiceBase):
              self._forget_refused(user_id)
  
      async def _start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
@@ -7534,7 +7560,7 @@ index 53c515e..ecc3537 100644
          self._stats["sessions_started"] += 1
          start_time = time.perf_counter()
          if not self._session_manager:
-@@ -772,12 +836,18 @@ class TherapyOrchestrator(ServiceBase):
+@@ -772,12 +842,18 @@ class TherapyOrchestrator(ServiceBase):
                      treatment_plan = await self._store_new_plan(treatment_plan, entity, treatment_plan_id, began)
                  except SessionErased as e:
                      self._refuse_user(user_id, e.until)
@@ -7554,7 +7580,7 @@ index 53c515e..ecc3537 100644
          if treatment_plan.plan_id != treatment_plan_id:
              logger.warning("treatment_plan_id_taken", session_id=str(session_id))
          initial_message = ResponseGenerator.generate_initial_message(session.session_number, treatment_plan)
-@@ -833,18 +903,28 @@ class TherapyOrchestrator(ServiceBase):
+@@ -833,18 +909,28 @@ class TherapyOrchestrator(ServiceBase):
  
          Returns:
              TherapyMessageResult with response and state updates. A turn whose user is erased meanwhile is still
@@ -7586,7 +7612,7 @@ index 53c515e..ecc3537 100644
      ) -> TherapyMessageResult:
          self._stats["messages_processed"] += 1
          start_time = time.perf_counter()
-@@ -858,22 +938,27 @@ class TherapyOrchestrator(ServiceBase):
+@@ -858,22 +944,27 @@ class TherapyOrchestrator(ServiceBase):
          def time_left() -> float:
              return deadline - reserve - time.perf_counter()
  
@@ -7618,7 +7644,7 @@ index 53c515e..ecc3537 100644
              return result
  
          if not self._session_manager:
-@@ -888,16 +973,18 @@ class TherapyOrchestrator(ServiceBase):
+@@ -888,16 +979,18 @@ class TherapyOrchestrator(ServiceBase):
              session = self._session_manager.get_session(session_id)
              unknown = session is None and session_id not in self._removed_sessions
              undecipherable = isinstance(e, PHIDecryptError)
@@ -7639,7 +7665,7 @@ index 53c515e..ecc3537 100644
          if not session:
              # This worker may still hold something else of a user whom another worker has erased.
              erased = await self._is_known_erased(user_id)
-@@ -909,17 +996,41 @@ class TherapyOrchestrator(ServiceBase):
+@@ -909,17 +1002,38 @@ class TherapyOrchestrator(ServiceBase):
              if is_crisis and (removed or erased):
                  # The session was taken away, maybe during this turn. The crisis reply needs nothing from it. The
                  # reply is the same for every caller, so the owner does not matter.
@@ -7659,20 +7685,18 @@ index 53c515e..ecc3537 100644
              return failure("User ID mismatch for session", "USER_ID_MISMATCH")
  
 +        self._take_unstored_crisis(session)
-+        turn.watched = watch_runs(session)
++        screen = self._screen_session(session, turn)  # before an end: the caller may not get as far as to send it again
 +        # A crisis is answered at once, in the session that is there: it is in use again.
 +        if not is_crisis and SESSION_STORE_UNAVAILABLE not in degraded and self._is_idle(session):
 +            if await self._end_idle_session(session_id, user_id, timeout=min(IDLE_END_SECONDS, time_left())):
 +                # The caller starts the next session, which has the risk and the watch, and sends the message again.
 +                return failure(f"Session {session_id} has ended after a pause", "SESSION_NOT_FOUND")
 +            session = self._session_manager.get_session(session_id) or session
-+            turn.watched = watch_runs(session)
++            screen = self._screen_session(session, turn)
 +        turn.windows |= {session.crisis_watch_until, session.checkin_until}
-+        if turn.watched and screen.level == RiskLevel.LOW:
-+            screen = turn.screen = replace(screen, level=RiskLevel.ELEVATED)  # D-06: the lowered threshold
          self._session_manager.update_state(session_id, {"messages": {"role": "user", "content": message}})
  
-         self._apply_screen(session, screen)
+-        self._apply_screen(session, screen)
          if is_crisis:
              return await self._handle_crisis(session_id, session, screen, degraded, resolved_locale, start_time)
 +        if session.current_phase == SessionPhase.POST_SESSION or (
@@ -7682,7 +7706,7 @@ index 53c515e..ecc3537 100644
          # Store the screened turn now: what follows can end the turn early, or wait while a
          # concurrent request replaces the cached session, and either would lose the risk.
          if not await self._persist_session(session, timeout=time_left()):
-@@ -950,14 +1061,15 @@ class TherapyOrchestrator(ServiceBase):
+@@ -950,14 +1064,15 @@ class TherapyOrchestrator(ServiceBase):
              treatment_plan = await self._get_plan(session.treatment_plan_id, user_id, timeout=time_left())
          except Exception as e:
              logger.error("treatment_plan_unavailable", session_id=str(session_id), error_type=type(e).__name__)
@@ -7700,7 +7724,7 @@ index 53c515e..ecc3537 100644
              return TherapyMessageResult(
                  response_text=ResponseGenerator.generate_safety_checkin_response(crisis_resources(resolved_locale)),
                  current_phase=session.current_phase,
-@@ -985,10 +1097,13 @@ class TherapyOrchestrator(ServiceBase):
+@@ -985,10 +1100,13 @@ class TherapyOrchestrator(ServiceBase):
              pinned_context=pinned_context,
              locale=resolved_locale,
              time_left=time_left,
@@ -7715,7 +7739,7 @@ index 53c515e..ecc3537 100644
              # D-06: this turn shows resources, and the prompt alone does not make sure of it.
              response_text = ResponseGenerator.with_resources(response_text, crisis_resources(resolved_locale))
          if is_checkin:
-@@ -1011,6 +1126,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1011,6 +1129,7 @@ class TherapyOrchestrator(ServiceBase):
          self._session_manager.update_state(session_id, {"engagement_score": engagement})
  
          session = self._session_manager.get_session(session_id) or session  # it may have ended meanwhile
@@ -7723,7 +7747,7 @@ index 53c515e..ecc3537 100644
  
          # REV-16: durably write-through the turn's accumulated state (messages,
          # techniques, phase, engagement AND any safety_flags/current_risk set by
-@@ -1034,6 +1150,33 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1034,6 +1153,33 @@ class TherapyOrchestrator(ServiceBase):
              degraded=degraded,
          )
  
@@ -7757,7 +7781,7 @@ index 53c515e..ecc3537 100644
      async def end_session(self, session_id: UUID, user_id: UUID, generate_summary: bool = True) -> SessionEndResult:
          """End therapy session. When the user is erased meanwhile there is no session, and nothing of it stays."""
          try:
-@@ -1041,7 +1184,94 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1041,7 +1187,106 @@ class TherapyOrchestrator(ServiceBase):
          finally:
              self._forget_refused(user_id)
  
@@ -7792,31 +7816,42 @@ index 53c515e..ecc3537 100644
 +        logger.info("therapy_idle_session_ended", session_id=str(session_id))
 +        return True
 +
-+    async def _hand_on_risk(self, session: SessionState) -> None:
++    async def _hand_on_risk(self, session: SessionState, *, timeout: float | None = None) -> None:
 +        """Bring the risk, the flags, the crisis watch and the time of the check-in of a session that ends without its
 +        user into the one that the next start takes (:meth:`_take_handed_on`); it is made here when there is none.
 +
 +        It lies in the store like any other session: encrypted, for as long, and gone with an erasure. Raises when it
-+        cannot be stored."""
++        cannot be stored, also within ``timeout`` seconds; then the next start on this worker still finds it."""
 +        from ..infrastructure.redis_session_repository import merge_safety_fields
 +        if known_risk(session.current_risk) == RiskLevel.NONE and not session.safety_flags:
 +            return
-+        waiting = next((s for s in await self._handed_on_sessions(session.user_id)
++        began, look = time.perf_counter(), self._handed_on_sessions(session.user_id)
++        try:
++            handed_on = await (look if timeout is None else _within(look, timeout / 2))
++        except TimeoutError:
++            handed_on = []
++        waiting = next((s for s in handed_on
 +                        if s.current_phase == SessionPhase.PRE_SESSION and s.session_id != session.session_id), None)
 +        if waiting is None:
 +            _, waiting = self._session_manager.create_session(session.user_id, session.treatment_plan_id, {})
 +        merge_safety_fields(waiting, session)
-+        if not await self._persist_session(waiting):
++        left = None if timeout is None else timeout - (time.perf_counter() - began)
++        if not await self._persist_session(waiting, timeout=left):
 +            raise RuntimeError("the risk of an idle session could not be handed on")
 +
 +    async def _handed_on_sessions(self, user_id: UUID) -> list[SessionState]:
 +        """The user's sessions that have a risk and no message: only :meth:`_hand_on_risk` makes one. Most wait for
 +        their start; the answer of a start can also have been lost, and the next start must still find the risk.
 +
-+        Never raises: a start goes on with what this worker has when the store does not answer."""
++        Never raises: a start goes on with what this worker has when the store does not answer. Another worker may have
++        started such a session, or ended it, so it comes as a copy that does not wait: only its risk may be used."""
 +        def is_handed_on(session: SessionState | None) -> bool:
 +            return (session is not None and session.user_id == user_id and not session.messages
-+                    and (known_risk(session.current_risk) != RiskLevel.NONE or bool(session.safety_flags)))
++                    and (known_risk(session.current_risk) != RiskLevel.NONE or bool(session.safety_flags))
++                    and not self._is_removed(session))
++
++        def unconfirmed(session: SessionState) -> SessionState:
++            return replace(session, current_phase=SessionPhase.OPENING)
 +
 +        known = self._session_manager.get_user_sessions(user_id)
 +        if self._session_store is not None:
@@ -7825,7 +7860,7 @@ index 53c515e..ecc3537 100644
 +                    self._session_store.get_active_sessions(user_id), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
 +            except Exception as e:
 +                logger.error("therapy_handed_on_risk_not_read", error_type=type(e).__name__)
-+                return [session for session in known if is_handed_on(session)]
++                return [unconfirmed(session) for session in known if is_handed_on(session)]
 +        found = []
 +        for session_id in dict.fromkeys(s.session_id for s in known if is_handed_on(s)):
 +            try:
@@ -7833,6 +7868,7 @@ index 53c515e..ecc3537 100644
 +            except Exception as e:
 +                logger.error("therapy_handed_on_risk_not_read", error_type=type(e).__name__)
 +                session = self._session_manager.get_session(session_id)
++                session = session and unconfirmed(session)
 +            if is_handed_on(session):
 +                found.append(session)
 +        return found
@@ -7853,7 +7889,7 @@ index 53c515e..ecc3537 100644
          self._stats["sessions_ended"] += 1
          if not self._session_manager:
              return SessionEndResult.failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
-@@ -1050,8 +1280,9 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1050,23 +1295,15 @@ class TherapyOrchestrator(ServiceBase):
              return await self._end_removed_session(session_id, user_id, generate_summary)
          if session.user_id != user_id:
              return SessionEndResult.failure("User ID mismatch for session", "USER_ID_MISMATCH")
@@ -7863,17 +7899,98 @@ index 53c515e..ecc3537 100644
 +        ended_at = session.updated_at if idle else datetime.now(timezone.utc)
          duration_minutes = int((ended_at - session.started_at).total_seconds() / 60)
  
-         # Publish session ended event before deleting session
-@@ -1075,6 +1306,8 @@ class TherapyOrchestrator(ServiceBase):
+-        # Publish session ended event before deleting session
+-        if self._event_bus:
+-            from ..events import SessionEndedEvent
+-            techniques_count = len(session.techniques_used) if hasattr(session, 'techniques_used') else 0
+-            skills_practiced = session.skills_practiced if hasattr(session, 'skills_practiced') else []
+-            event = SessionEndedEvent.create(
+-                session_id=session_id,
+-                user_id=user_id,
+-                duration_minutes=duration_minutes,
+-                techniques_count=techniques_count,
+-                skills_practiced=skills_practiced,
+-            )
+-            await self._publish(event)  # the check below sees an erasure that came meanwhile
++        # Publish session ended event before deleting session. An idle one goes on when its end fails, so its event
++        # comes after the removal (:meth:`_follow_idle_end`).
++        if not idle:
++            await self._publish_ended(session, ended_at)  # the check below sees an erasure that came meanwhile
+ 
+         try:
+             if self._unit_of_work:
+@@ -1074,7 +1311,7 @@ class TherapyOrchestrator(ServiceBase):
+             if self._is_removed(session):
                  # Erased, deleted or ended by another request meanwhile: a record would bring it back.
                  return await self._end_removed_session(session_id, user_id, generate_summary)
-             session = await self._record_and_remove(session, ended_at, generate_summary)
-+            if idle:
-+                await self._hand_on_risk(session)  # once more: a turn during the end can have raised it
+-            session = await self._record_and_remove(session, ended_at, generate_summary)
++            session = await self._record_and_remove(session, ended_at, generate_summary, idle=idle)
          except SessionErased as e:
              self._refuse_user(user_id, e.until)
              return SessionEndResult.failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
-@@ -1149,7 +1382,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1089,6 +1326,28 @@ class TherapyOrchestrator(ServiceBase):
+             duration_minutes=duration_minutes, recommendations=ResponseGenerator.generate_recommendations(session),
+             session_number=session.session_number)
+ 
++    async def _publish_ended(self, session: SessionState, ended_at: datetime) -> None:
++        """Publish the event of the end of ``session``."""
++        if self._event_bus:
++            from ..events import SessionEndedEvent
++            await self._publish(SessionEndedEvent.create(
++                session_id=session.session_id,
++                user_id=session.user_id,
++                duration_minutes=int((ended_at - session.started_at).total_seconds() / 60),
++                techniques_count=len(session.techniques_used),
++                skills_practiced=session.skills_practiced,
++            ))
++
++    async def _follow_idle_end(self, session: SessionState, ended_at: datetime) -> None:
++        """What follows once a session that nobody asked to end is gone: its event, and its risk once more, because a
++        turn during the end can have raised it."""
++        published = _keep_running(self._publish_ended(session, ended_at))
++        try:
++            await self._hand_on_risk(session)
++        finally:
++            await published
++            self._forget_refused(session.user_id)  # the request may be over
++
+     async def _end_removed_session(
+         self, session_id: UUID, user_id: UUID, generate_summary: bool
+     ) -> SessionEndResult:
+@@ -1124,14 +1383,23 @@ class TherapyOrchestrator(ServiceBase):
+                                 recommendations=ResponseGenerator.generate_recommendations(session),
+                                 session_number=session.session_number)
+ 
+-    async def _record_and_remove(self, session: Any, ended_at: datetime, generate_summary: bool) -> Any:
++    async def _record_and_remove(
++        self, session: Any, ended_at: datetime, generate_summary: bool, *, idle: bool = False
++    ) -> Any:
+         """Record the session, then remove it from the store, unless a turn was stored in between: then again.
+ 
+         So the record has the risk of the last stored turn before the session goes. When this fails, or other turns
+         overtake every try, the session stays live. Returns the session as it was removed; ``SessionErased`` when its
+-        user was erased meanwhile."""
++        user was erased meanwhile. The removal of an ``idle`` session is followed by :meth:`_follow_idle_end`, once and
++        whatever breaks after it."""
+         from ..infrastructure.redis_session_repository import SessionPersistConflict
+-        session_id, record = session.session_id, None
++        session_id, record, following = session.session_id, None, None
++
++        def follow() -> asyncio.Task[Any] | None:
++            if not idle or session_id in self._removed_sessions:  # another request was the first
++                return None
++            return _keep_running(self._follow_idle_end(session, ended_at))
++
+         if self._unit_of_work:
+             # An end that failed can have recorded a risk that the store does not have.
+             record = await _stored(self._unit_of_work.sessions.get, session_id)
+@@ -1145,16 +1413,22 @@ class TherapyOrchestrator(ServiceBase):
+                 stored = await _stored(
+                     self._session_store.remove_session, session_id, stored.version, written_at=stored.updated_at)
+                 if stored is None:
++                    following = follow()
++                    self._mark_removed(session_id)
+                     break
                  session = self._reconcile(self._session_manager.get_session(session_id) or session, stored)
              else:
                  raise SessionPersistConflict(session_id)
@@ -7882,7 +7999,22 @@ index 53c515e..ecc3537 100644
                  raise SessionErased(session_id)
          except (Exception, asyncio.CancelledError):
              await self._correct_failed_end(session_id)
-@@ -1218,8 +1451,11 @@ class TherapyOrchestrator(ServiceBase):
+             raise
++        if self._session_store is None:
++            following = follow()
+         self._forget(session_id)
++        if following is not None:
++            await asyncio.shield(following)
+         return session
+ 
+     async def _save_record(
+@@ -1213,13 +1487,15 @@ class TherapyOrchestrator(ServiceBase):
+                 if cached.user_id == user_id:
+                     self._apply_screen(cached, screen)
+                     at_risk = cached.safety_flags or known_risk(cached.current_risk) != RiskLevel.NONE
+-                    if not at_risk or not await _within(
+-                            self._record_unconfirmed(session_id, user_id), CRISIS_SESSION_STORE_TIMEOUT_SECONDS):
++                    if not at_risk or not await self._record_unconfirmed(session_id, user_id):
                          await self._record_late_risk(
                              cached, CRISIS_SESSION_STORE_TIMEOUT_SECONDS - (time.perf_counter() - began))
              elif screen.level != RiskLevel.NONE:
@@ -7896,12 +8028,50 @@ index 53c515e..ecc3537 100644
          except SessionErased as e:
              self._refuse_user(user_id, e.until)
          except Exception as e:
-@@ -1238,13 +1474,57 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1231,20 +1507,90 @@ class TherapyOrchestrator(ServiceBase):
+         """End a session that nobody can confirm, as of its last use, if it has no record yet; whether that was so.
+ 
+         Only for a copy with a risk. Without one nothing is kept: its user may have deleted the session on another
+-        worker, so long ago that no marker says so."""
+-        copy = await self._unrecorded_copy(session_id, user_id)
+-        if copy is None:
++        worker, so long ago that no marker says so. The next session has the risk before anything else, also when nobody
++        can say whether there is a record: the caller starts it whatever fails here, and never asks for this one again.
++        All of it takes ``CRISIS_SESSION_STORE_TIMEOUT_SECONDS`` at most, and no step can use up the time of the next."""
++        copy = self._session_manager.get_session(session_id)
++        if copy is None or self._is_removed(copy):
+             return False
++        ends = time.perf_counter() + CRISIS_SESSION_STORE_TIMEOUT_SECONDS
++
++        def time_left() -> float:
++            return ends - time.perf_counter()
++
++        unread = None
++        try:
++            if await _within(self._unrecorded_copy(session_id, user_id), time_left() / 2) is None:
++                return False
++        except Exception as e:
++            unread = e
++        await self._hand_on_risk(copy, timeout=time_left() / 2)
++        if unread is not None:
++            raise unread
++        await _within(self._end_unconfirmed(copy), time_left())
++        return True
++
++    async def _end_unconfirmed(self, copy: SessionState) -> None:
          if self._unit_of_work:
              await self._store_missing_plan(copy)
-         await self._record_and_remove(copy, copy.updated_at, True)
-+        await self._hand_on_risk(copy)
-         return True
+-        await self._record_and_remove(copy, copy.updated_at, True)
+-        return True
++        await self._record_and_remove(copy, copy.updated_at, True, idle=True)
++
++    def _screen_session(self, session: SessionState, turn: _Turn) -> ScreenResult:
++        """Record the screen of ``turn`` on its session. In the crisis watch LOW counts as ELEVATED (D-06)."""
++        turn.watched = watch_runs(session)
++        if turn.watched and turn.screen.level == RiskLevel.LOW:
++            turn.screen = replace(turn.screen, level=RiskLevel.ELEVATED)
++        self._apply_screen(session, turn.screen)
++        return turn.screen
  
      def _apply_screen(self, session: Any, screen: ScreenResult) -> None:
 -        """Record the screen on the session: the risk only goes up, and the flags are category codes."""
@@ -7955,7 +8125,7 @@ index 53c515e..ecc3537 100644
  
      async def _publish_crisis(
          self, user_id: UUID, session_id: UUID, screen: ScreenResult, turn_id: UUID
-@@ -1269,18 +1549,18 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1269,18 +1615,18 @@ class TherapyOrchestrator(ServiceBase):
              record_publish_failure(SERVICE_NAME)
              log_lost_crisis_event(type(e).__name__, user_id=user_id, session_id=session_id, turn_id=turn_id)
              return [CRISIS_EVENT_PUBLISH_FAILED]
@@ -7977,7 +8147,7 @@ index 53c515e..ecc3537 100644
          """
          alerts = sorted(screen.categories)
          self._stats["crisis_interventions"] += 1
-@@ -1296,6 +1576,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1296,6 +1642,8 @@ class TherapyOrchestrator(ServiceBase):
              except Exception as e:
                  logger.critical("session_persist_failed", session_id=str(session_id), error_type=type(e).__name__)
                  degraded.append(SESSION_PERSIST_FAILED)
@@ -7986,7 +8156,7 @@ index 53c515e..ecc3537 100644
          return TherapyMessageResult(
              response_text=ResponseGenerator.generate_crisis_response(crisis_resources(locale)),
              current_phase=session.current_phase if session is not None else SessionPhase.CLOSING,
-@@ -1311,6 +1593,16 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1311,6 +1659,16 @@ class TherapyOrchestrator(ServiceBase):
          cached = self._session_manager.get_session(session.session_id) or session
          return any(level_rank(known_risk(s.current_risk)) >= level_rank(RiskLevel.ELEVATED) for s in (session, cached))
  
@@ -8003,7 +8173,7 @@ index 53c515e..ecc3537 100644
      async def _generate_response(
          self,
          session: Any,
-@@ -1321,6 +1613,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1321,6 +1679,7 @@ class TherapyOrchestrator(ServiceBase):
          pinned_context: list[dict[str, str]],
          locale: str,
          time_left: Callable[[], float],
@@ -8011,7 +8181,7 @@ index 53c515e..ecc3537 100644
      ) -> tuple[str, str | None, bool]:
          """
          Generate therapeutic response using LLM with fallback to templates.
-@@ -1328,7 +1621,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1328,7 +1687,8 @@ class TherapyOrchestrator(ServiceBase):
          Returns the reply and None, or a fallback and the degraded reason; then whether the reply is the
          safety check-in. The LLM gets the memory context as ``pinned_context``, which is never trimmed (IF-15),
          and the ``time_left()`` of the turn. The fallback of a session at ELEVATED
@@ -8021,7 +8191,7 @@ index 53c515e..ecc3537 100644
          """
          error_type = None
          try:
-@@ -1380,7 +1674,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1380,7 +1740,7 @@ class TherapyOrchestrator(ServiceBase):
          logger.warning("llm_generation_failed_using_fallback", reason=reason, error_type=error_type)
          self._stats["llm_fallbacks"] += 1
          LLM_FALLBACK.labels(service=SERVICE_NAME, reason=reason).inc()
@@ -8030,7 +8200,7 @@ index 53c515e..ecc3537 100644
          if is_checkin:
              text = ResponseGenerator.generate_safety_checkin_response(crisis_resources(locale))
          else:
-@@ -1413,15 +1707,21 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1413,15 +1773,21 @@ class TherapyOrchestrator(ServiceBase):
          if not self._session_manager:
              return
          message_count = len(session.messages)
@@ -9667,10 +9837,10 @@ index 0000000..62ddfc9
 +    assert french["resources"] == crisis_resources("fr-FR") != crisis_resources("en-US")
 diff --git a/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py b/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
 new file mode 100644
-index 0000000..6c4ccc4
+index 0000000..c289c53
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
-@@ -0,0 +1,634 @@
+@@ -0,0 +1,943 @@
 +"""WS-15.F3: a therapy session ends and begins again as people really talk.
 +
 +A session in CLOSING goes back to WORKING when its user goes on. After a pause of ``session_timeout_minutes`` it is ended
@@ -9682,6 +9852,7 @@ index 0000000..6c4ccc4
 +import asyncio
 +import itertools
 +import time
++from dataclasses import replace
 +from datetime import UTC, datetime, timedelta
 +from uuid import uuid4
 +
@@ -9707,6 +9878,9 @@ index 0000000..6c4ccc4
 +    NORMAL,
 +)
 +from services.therapy_service.tests.test_mvp_192_removed_sessions import _once
++from services.therapy_service.tests.test_mvp_198_erasure_across_workers import (
++    _World as _ErasableWorld,
++)
 +from services.therapy_service.tests.test_mvp_201_crisis_reply_integrity import HIGH_MESSAGE
 +from services.therapy_service.tests.test_ws_15_f2_crisis_watch import _lists
 +from services.therapy_service.tests.test_ws_15_f2_crisis_watch import _World as _Workers
@@ -10242,6 +10416,7 @@ index 0000000..6c4ccc4
 +        assert result.success is True and result.response_text.startswith("a reply")
 +        assert result.current_phase != SessionPhase.POST_SESSION  # the orchestrator would forget the session
 +        assert _lists(result.response_text) is bool(before)
++        assert _ended(worker) == []  # it is still in use
 +    stored = await world.stored()
 +    assert stored is not None and stored.current_risk == (RiskLevel.CRITICAL if before else RiskLevel.NONE)
 +    await asyncio.sleep(0.1)
@@ -10305,6 +10480,310 @@ index 0000000..6c4ccc4
 +    await world.pause(61)
 +    result = await worker.process_message(world.sid, uuid4(), NORMAL, [])
 +    assert result.error_code == "USER_ID_MISMATCH" and await world.stored() is not None and _ended(worker) == []
++
++
++# ---- Fix round 1: one event for each session that has ended, and none for one that goes on ----
++
++async def _down(*args, **kwargs):
++    raise ConnectionError("synthetic")
++
++
++async def _hangs(*args, **kwargs):
++    await asyncio.sleep(60)
++
++
++async def test_an_end_that_fails_again_and_again_sends_one_event_in_all(world, monkeypatch) -> None:
++    worker = await world.started()
++    with monkeypatch.context() as patch:
++        patch.setattr(worker._session_store, "remove_session", _down)
++        for _ in range(3):
++            await world.pause(61)
++            assert (await world.turn(worker)).success is True
++        assert _ended(worker) == []
++    await world.pause(61)
++    old = world.sid
++    await world.returns(worker)
++    assert [event.aggregate_id for event in _ended(worker)] == [old]
++
++
++@pytest.mark.parametrize("text", [None, CRITICAL_TEXT], ids=["calm", "critical"])
++async def test_an_end_that_breaks_after_the_removal_still_sends_its_event(world, monkeypatch, text) -> None:
++    """The session is gone, so the caller starts the next one. Also a crisis of the last moment is in that one."""
++    here, there = await world.started(), world.worker()
++    await world.turn(there)
++    await world.pause(61)
++
++    async def _crisis() -> None:
++        await world.turn(there, text)
++    if text:
++        _once(here._session_store, "remove_session", before=_crisis)
++    old = world.sid
++    with monkeypatch.context() as patch:
++        patch.setattr(here._session_store, "raise_removed", _down)
++        lost = await world.turn(here)
++        assert lost.error_code == "SESSION_NOT_FOUND"
++    assert [event.aggregate_id for event in _ended(here)] == [old]
++    await world.again(world.worker())
++    assert (await world.stored()).current_risk == (RiskLevel.CRITICAL if text else RiskLevel.NONE)
++
++
++async def test_a_slow_bridge_does_not_cost_the_event_of_an_end(world, monkeypatch) -> None:
++    worker, sent = await world.started(), []
++
++    async def _bridge(event) -> None:
++        await asyncio.sleep(0.4)
++        sent.append(event.event_type)
++    worker._event_bus.subscribe_all(_bridge)
++    await world.pause(61)
++    monkeypatch.setattr(service_module, "IDLE_END_SECONDS", 0.2)
++    assert (await world.turn(worker)).error_code == "SESSION_NOT_FOUND"
++    await asyncio.sleep(0.5)
++    assert sent == [EventType.SESSION_ENDED]
++
++
++async def test_without_a_store_an_idle_end_has_its_event_and_hands_on_the_risk() -> None:
++    orch, uid = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                                    llm_client=AnsweringLLM(), event_bus=EventBus()), uuid4()
++    sid = (await orch.start_session(uid, uuid4(), {})).session_id
++    await orch.process_message(sid, uid, CRITICAL_TEXT, [])
++    _shift(orch._session_manager.get_session(sid), timedelta(minutes=61))
++    assert (await orch.process_message(sid, uid, NORMAL, [])).error_code == "SESSION_NOT_FOUND"
++    assert [event.aggregate_id for event in _ended(orch)] == [sid]
++    fresh = (await orch.start_session(uid, uuid4(), {})).session_id
++    assert orch._session_manager.get_session(fresh).current_risk == RiskLevel.CRITICAL
++
++
++@pytest.mark.parametrize("both_remove", [False, True])
++async def test_two_messages_at_once_after_a_pause_end_the_session_once(world, monkeypatch, both_remove) -> None:
++    worker = await world.started()
++    await world.pause(61)
++    if both_remove:
++        both, remove = asyncio.Barrier(2), worker._session_store.remove_session
++
++        async def _together(*args, **kwargs):
++            await both.wait()
++            return await remove(*args, **kwargs)
++        monkeypatch.setattr(worker._session_store, "remove_session", _together)
++    results = await asyncio.gather(world.turn(worker), world.turn(worker))
++    assert [r.error_code for r in results] == ["SESSION_NOT_FOUND"] * 2 and len(_ended(worker)) == 1
++
++
++@pytest.mark.parametrize("when", ["before", "after"])
++async def test_an_erasure_during_the_end_leaves_nothing_of_the_user(when) -> None:
++    world = _ErasableWorld()  # its stores refuse the rows of an erased user, as the real ones do
++    here, there = world.worker(), world.worker()
++    sid = await world.session(here)
++    await here.process_message(sid, world.uid, CRITICAL_TEXT, [])
++    stored = await world.look.get_session(sid)
++    _shift(stored, timedelta(minutes=61))
++    await world.look._client.set(world.look._session_key(sid), world.look._seal(stored))
++    here._session_manager.put_session(stored)
++
++    async def _erase() -> None:
++        await world.erase(there)
++        _once(here._session_store, "get_active_sessions", before=lambda: asyncio.sleep(0.05))  # it outlasts the request
++    _once(here._session_store, "remove_session", **{when: _erase})
++    result = await here.process_message(sid, world.uid, NORMAL, [])
++    assert result.error_code == "SESSION_NOT_FOUND"
++    await asyncio.sleep(0.2)
++    assert await world.left() == [] == here._session_manager.get_user_sessions(world.uid)
++    assert [e for e in here._event_bus.get_published_events() if e.user_id == world.uid] == []
++
++
++# ---- Fix round 1: the message that ends the session is not lost with it ----
++
++@pytest.mark.parametrize("who", ["same", "other"])
++async def test_a_message_at_risk_that_ends_a_session_is_in_its_record_and_in_the_next_one(world, who) -> None:
++    """The caller may not get as far as to send it again."""
++    first = await world.started()
++    await world.turn(first)
++    await world.pause(61)
++    worker, old = first if who == "same" else world.worker(), world.sid
++    assert (await world.turn(worker, ELEVATED_TEXT)).error_code == "SESSION_NOT_FOUND"
++    known = (RiskLevel.ELEVATED, sorted(screen_text(ELEVATED_TEXT).categories))
++    record = await world.uow.sessions.get(old)
++    assert (record.current_risk, record.safety_flags) == known
++    await world.again(world.worker())
++    fresh = await world.stored()
++    assert (fresh.current_risk, fresh.safety_flags) == known
++    assert fresh.checkin_turns_left == 3 and fresh.checkin_until > datetime.now(UTC) + timedelta(minutes=29)
++
++
++async def test_a_low_message_in_the_watch_starts_the_checkin_of_the_next_session(world, monkeypatch) -> None:
++    """D-06: in the watch it counts as ELEVATED, also when it is the message that ends the session."""
++    await world.turn(await world.started(), CRITICAL_TEXT)
++    await world.pause(61)
++    screen = replace(screen_text(NORMAL), level=RiskLevel.LOW)
++    monkeypatch.setattr(service_module, "screen_text", lambda text: screen)
++    lost = await world.turn(world.worker())
++    assert (lost.error_code, lost.risk_level) == ("SESSION_NOT_FOUND", RiskLevel.ELEVATED)
++    await world.again(world.worker())
++    assert (await world.stored()).checkin_until > datetime.now(UTC) + timedelta(minutes=29)
++
++
++# ---- Fix round 1: a session that only a worker knows goes after its risk has a place, as any other ----
++
++async def _only_known_here(world):
++    """A session with a crisis, 25 hours old, of which only the copy of this worker is left."""
++    worker = await world.started()
++    await world.turn(worker, CRITICAL_TEXT)
++    await world.pause(25 * 60)
++    await world.look._client.flushall()
++    return worker
++
++
++@pytest.mark.parametrize("starts", ["same", "other"])
++@pytest.mark.parametrize(("call", "how"), [("get", _down), ("get", _hangs), ("save", _down), ("save", _hangs)],
++                         ids=["read-fails", "read-hangs", "write-fails", "write-hangs"])
++async def test_a_record_that_fails_does_not_cost_the_next_session_the_risk(
++        world, monkeypatch, call, how, starts) -> None:
++    worker = await _only_known_here(world)
++    copy = worker._session_manager.get_session(world.sid)
++    _once(world.uow.sessions, call, before=how)
++    began = time.perf_counter()
++    lost = await world.turn(worker)
++    assert time.perf_counter() - began < 3
++    assert lost.error_code == "SESSION_NOT_FOUND" and lost.degraded == ["session_persist_failed"]
++    assert worker._session_manager.get_session(world.sid) is copy and _ended(worker) == []
++    await world.again(worker if starts == "same" else world.worker())
++    fresh = await world.stored()
++    assert (fresh.current_risk, fresh.safety_flags) == (RiskLevel.CRITICAL, copy.safety_flags)
++    assert fresh.crisis_watch_turns_left == 3 and _lists((await world.turn(world.worker())).response_text)
++
++
++@pytest.mark.parametrize("broken", ["write-fails", "write-hangs", "all-hangs"])
++async def test_such_a_session_stays_until_its_risk_has_a_place(world, monkeypatch, broken) -> None:
++    worker = await _only_known_here(world)
++    old = world.sid
++    monkeypatch.setattr(service_module, "CRISIS_SESSION_STORE_TIMEOUT_SECONDS", 0.4)
++    with monkeypatch.context() as patch:
++        patch.setattr(worker._session_store, "save_session_cas_merge", _down if broken == "write-fails" else _hangs)
++        if broken == "all-hangs":
++            patch.setattr(worker._session_store, "get_active_sessions", _hangs)
++        lost = await world.turn(worker)
++    assert lost.error_code == "SESSION_NOT_FOUND" and lost.degraded == ["session_persist_failed"]
++    assert worker._session_manager.get_session(old).current_risk == RiskLevel.CRITICAL
++    assert await world.uow.sessions.get(old) is None and not await world.look.is_removed(old)
++    await world.again(worker)
++    assert (await world.stored()).current_risk == RiskLevel.CRITICAL and watch_runs(
++        await world.stored()) is True
++
++
++async def test_such_a_session_sends_its_event_as_well(world) -> None:
++    worker = await _only_known_here(world)
++    old = world.sid
++    await world.returns(worker)
++    record = await world.uow.sessions.get(old)
++    [event] = _ended(worker)
++    assert event.aggregate_id == old
++    assert event.payload["duration_minutes"] == int((record.ended_at - record.started_at).total_seconds() / 60)
++
++
++async def test_a_crisis_on_such_a_session_waits_no_longer_than_before(world, monkeypatch) -> None:
++    worker = await _only_known_here(world)
++    monkeypatch.setattr(service_module, "CRISIS_SESSION_STORE_TIMEOUT_SECONDS", 0.6)
++    for owner, name in ((world.uow.sessions, "get"), (worker._session_store, "get_active_sessions"),
++                        (worker._session_store, "save_session_cas_merge")):
++        monkeypatch.setattr(owner, name, _hangs)
++    began = time.perf_counter()
++    assert await worker._record_refused_turn(world.sid, world.uid, screen_text(CRITICAL_TEXT)) is False
++    assert time.perf_counter() - began < 1.2
++
++
++# ---- Fix round 1: a waiting session belongs to one start only ----
++
++async def _used_elsewhere(world, *, ended: bool = False):
++    """``here`` has ended a session at risk. ``there`` has started the waiting one, and its user has talked in it."""
++    here, there = await world.started(), world.worker()
++    await world.turn(here, CRITICAL_TEXT)
++    await world.pause(61)
++    await world.turn(here)
++    await world.again(there)
++    for _ in range(4):
++        await world.turn(there)
++    if ended:
++        assert (await there.end_session(world.sid, world.uid)).success is True
++        await world.look._client.flushall()  # hours later also the marker is gone
++    [copy] = [s for s in here._session_manager.get_user_sessions(world.uid) if s.session_id == world.sid]
++    assert copy.current_phase == SessionPhase.PRE_SESSION and copy.messages == []
++    return here
++
++
++def _break_the_look(worker, how: str) -> None:
++    if how == "list-fails":
++        _once(worker._session_store, "get_active_sessions", before=_down)
++    else:
++        _once(worker._session_store, "get_session", before=_down)
++
++
++@pytest.mark.parametrize("ended", [False, True], ids=["in-use", "ended"])
++@pytest.mark.parametrize("how", ["list-fails", "one-read-fails"])
++async def test_a_start_that_cannot_look_takes_no_session_of_another_worker(world, how, ended) -> None:
++    here = await _used_elsewhere(world, ended=ended)
++    used, before = world.sid, await world.stored()
++    record = await world.uow.sessions.get(used)
++    _break_the_look(here, how)
++    await world.again(here)  # another id than the one in use
++    fresh = await world.stored()
++    assert fresh.current_risk == RiskLevel.CRITICAL and fresh.current_phase == SessionPhase.OPENING
++    assert await world.stored(used) == before and await world.uow.sessions.get(used) == record
++    if not ended:
++        assert len(before.messages) == 4
++
++
++@pytest.mark.parametrize("how", ["list-fails", "one-read-fails"])
++async def test_an_end_that_cannot_look_writes_into_no_session_of_another_worker(world, how) -> None:
++    here = await _used_elsewhere(world)
++    used, before = world.sid, await world.stored()
++    second = SessionState(user_id=world.uid, treatment_plan_id=before.treatment_plan_id,
++                          current_risk=RiskLevel.HIGH, messages=[{"role": "user", "content": NORMAL}])
++    _break_the_look(here, how)
++    await here._hand_on_risk(second)
++    assert await world.stored(used) == before
++    [waiting] = [s for s in await world.look.get_active_sessions(world.uid) if s.session_id != used]
++    assert (waiting.current_phase, waiting.current_risk) == (SessionPhase.PRE_SESSION, RiskLevel.HIGH)
++
++
++async def test_a_waiting_session_that_was_removed_meanwhile_is_not_taken(world) -> None:
++    """This worker removes it while a start reads it."""
++    worker = await world.started()
++    await world.turn(worker, CRITICAL_TEXT)
++    await world.pause(61)
++    await world.turn(worker)
++    [waiting] = await world.look.get_active_sessions(world.uid)
++
++    async def _remove() -> None:
++        await worker.delete_session(waiting.session_id)
++    _once(worker._session_store, "get_session", after=_remove)
++    started = await worker.start_session(world.uid, uuid4(), {})
++    assert started.success and started.session_id != waiting.session_id
++
++
++# ---- Fix round 1: a pause of more than a day, when the store keeps a session for longer than that ----
++
++async def _expire(world, minutes: float) -> None:
++    """:meth:`_World.pause`, in which also the keys of the sessions grow older, and go."""
++    await world.pause(minutes)
++    client = world.look._client
++    for key in await client.keys(f"{world.look._settings.key_prefix}*"):
++        left = await client.pttl(key) - int(minutes * 60_000)
++        await (client.pexpire(key, left) if left > 0 else client.delete(key))
++
++
++@pytest.mark.parametrize("text", [None, CRITICAL_TEXT], ids=["calm", "critical"])
++@pytest.mark.parametrize("who", ["same", "restarted"])
++@pytest.mark.parametrize("hours", [25, 7 * 24 + 1])
++async def test_with_a_longer_lifetime_a_session_is_ended_after_days_too(world, monkeypatch, text, who, hours) -> None:
++    """The lifetime itself is a setting of the store, THERAPY_SESSION_STORE_SESSION_TTL: still 24 hours."""
++    monkeypatch.setenv("THERAPY_SESSION_STORE_SESSION_TTL", str(14 * 86400))
++    worker = await world.started()
++    await world.turn(worker, text or NORMAL)
++    await _expire(world, hours * 60)
++    worker, old = worker if who == "same" else world.worker(), world.sid
++    result = await world.returns(worker)
++    risk = RiskLevel.CRITICAL if text else RiskLevel.NONE
++    assert (await world.uow.sessions.get(old)).current_risk == risk == (await world.stored()).current_risk
++    assert _lists(result.response_text) is bool(text) and [e.aggregate_id for e in _ended(worker)] == [old]
 diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
 index c5d103f..66808e8 100644
 --- a/services/user-service/src/api.py

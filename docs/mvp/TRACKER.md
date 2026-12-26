@@ -13,7 +13,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 21 | 1 | 36 | 0 | 276 | 0 | 0 | 334 |
+| Tasks | 21 | 0 | 37 | 0 | 276 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
@@ -417,7 +417,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-05.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0517-restore-drill-driver-and-the-restore-drill-acceptance-test) | Restore-drill driver and the restore-drill acceptance test | high | security-critical | Opus | yes | - | MVP-039 | `review` | built and reviewed clean, tree 40d3063; held patch until W4 barrier |
 | [WS-01.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-01-build-deps-ci.md#task-ws-0113-lint-the-staging-cloudformation-template-in-make-ci-local-and-ci) | Lint the staging CloudFormation template in make ci-local and CI | high | standard | Sonnet | no | WS-01.10, WS-03.11 | MVP-043, MVP-044 | `todo` |  |
 | [WS-03.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0312-caddy-request-size-and-timeout-limits-no-false-rate-limit-claim) | Caddy request-size and timeout limits; no false rate-limit claim | medium | security-critical | Opus | yes | - | MVP-115 | `review` | built and reviewed clean, tree 42a9746; held patch until W4 barrier |
-| [WS-03.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0317-third-party-images-pinned-by-digest-the-postgres-image-equal-to-postgres_image) | Third-party images pinned by digest, the postgres image equal to POSTGRES_IMAGE | medium | standard | Sonnet | yes | WS-03.14, WS-03.16 | MVP-355 | `in-progress` | early lane 2026-12-25 |
+| [WS-03.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0317-third-party-images-pinned-by-digest-the-postgres-image-equal-to-postgres_image) | Third-party images pinned by digest, the postgres image equal to POSTGRES_IMAGE | medium | standard | Sonnet | yes | WS-03.14, WS-03.16 | MVP-355 | `review` | built and reviewed clean, tree 0ac6996; held patch until W4 barrier |
 | [WS-04.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-0414-log-shipping-to-loki-with-retention) | Log shipping to Loki with retention | medium | security-critical | Opus | yes | WS-04.13 | MVP-114 | `todo` |  |
 | [WS-05.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0518-w4-enterprise-acceptance-mfa-password-reset-alert-firing-rs256-only-and-per-service-keys-written-red) | W4 enterprise acceptance: MFA, password reset, alert firing, RS256-only and per-service keys, written red | high | security-critical | Opus | yes | WS-05.17 | MVP-039 | `todo` |  |
 | [WS-07.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-0711-require_mfa_for_roles-and-mfa-in-clinician-subject-scoping) | require_mfa_for_roles and MFA in clinician subject scoping | blocker | security-critical | Opus | no | - | MVP-344 | `review` | built and reviewed clean, tree b7ee0a7; held patch until the W3 barrier (W4; with or after 08.16) |

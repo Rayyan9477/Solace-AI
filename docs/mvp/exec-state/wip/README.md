@@ -1,10 +1,10 @@
-# Unfinished lanes, saved 2026-12-26 03:46 UTC
+# Unfinished lanes, saved 2026-12-26 04:48 UTC
 
 Each patch applies on the base commit named here plus the held patches of its stack (docs/mvp/exec-state/pending/), oldest first.
 
 | Task | Workflow | Run | Worktree | When it is done | Patch | Base commit | Stack below it (oldest first) |
 |---|---|---|---|---|---|---|---|
-| W4 and W5 base (landed W1 to W3 + every held patch) | - | - | w4b | the base for new lanes; W4 lands from it | W4.patch (13073 bytes) | 8de81c3 | WS-16.20 |
+| W4 and W5 base (landed W1 to W3 + every held patch) | - | - | w4b | the base for new lanes; W4 lands from it | W4.patch (0 bytes) | 273ccad | none |
 | WS-12.F4 (fast load of the word list, W4) | w03m8hbcj | wf_75d56fd3-b25 | ws12f4 | held; joined into w4b | WS-12.F4.patch (0 bytes) | b9f4198 | WS-12.F4 |
 | WS-07.10 with WS-08.19 (RS256 only, W4) | wmxz3yg3f | wf_80e6cd3f-1b5 | ws0710 | held; joined into w4b; strict live run started | WS-07.10.patch (0 bytes) | 34c56e8 | WS-07.10 |
 | WS-12.15 (durable risk history, W5) | wzcxx2lng | wf_0e0e31e3-d8c | ws1215 | held; joined into w4b | WS-12.15.patch (0 bytes) | 34c56e8 | WS-12.15 |
@@ -25,6 +25,6 @@ Each patch applies on the base commit named here plus the held patches of its st
 | WS-03.12 (limits at the edge, W4) | wkh33hmfw | wf_2aa6a108-c4f | ws0312 | held; joined into w4b; live: chat turn, batch of 10, WebSocket over 40 s | WS-03.12.patch (0 bytes) | f79f88a | WS-03.12 |
 | WS-13.F6 (last small audit gaps) | wgl6icvtl | wf_476c1473-0ed | ws13f6 | clean; in w3bug; then branch and w4b | WS-13.F6.patch (205877 bytes) | a5bf19d | none |
 | WS-03.11 (AWS host template, W4) | wjo2560nm | wf_bd1eb03b-1ee | ws0311 | held; joined into w4b | WS-03.11.patch (0 bytes) | 20c2a42 | WS-03.11 |
-| WS-03.17 (pinned images, W4) | whdh26fqe | wf_600a9dca-f1b | ws0317 | clean (tree 0ac6996); hold check queued | WS-03.17.patch (52874 bytes) | 4ab0894 | none |
+| WS-03.17 (pinned images, W4) | whdh26fqe | wf_600a9dca-f1b | ws0317 | held; joined into w4b (5230d4c) with the images of WS-04.13 pinned | WS-03.17.patch (1597 bytes) | 4ab0894 | WS-03.17 |
 | WS-13.17 (crisis SMS, off by default, W5) | w72iitbgl | wf_7fe7f3dc-d90 | ws1317 | held; joined into w4b | WS-13.17.patch (0 bytes) | e7cb744 | WS-13.17 |
 | WS-16.20 (robust reading of LLM symptoms, W5) | wbv47l75u | wf_21b4b8e0-207 | ws1620 | held; joined into w4b | WS-16.20.patch (0 bytes) | e7cb744 | WS-16.20 |
