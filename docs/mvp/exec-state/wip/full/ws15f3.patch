@@ -7277,7 +7277,7 @@ index 4629c48..f849e33 100644
      degraded: list[str] = field(default_factory=list)
      success: bool = True
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index 53c515e..5227ccf 100644
+index 53c515e..3944993 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -7,11 +7,12 @@ import asyncio
@@ -8266,12 +8266,13 @@ index 53c515e..5227ccf 100644
      def _create_homework_assignment(self, technique: TechniqueDTO, session: Any) -> HomeworkDTO | None:
          """Create homework assignment from technique, using HomeworkManager when available."""
          if not technique.requires_homework:
-@@ -1582,10 +1975,11 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1582,10 +1975,12 @@ class TherapyOrchestrator(ServiceBase):
          return self._technique_selector.get_techniques_by_modality(modality)
  
      async def delete_session(self, session_id: UUID) -> None:
 -        """Delete session data. An end that failed can have left a record: that gets the last risk of the session.
-+        """Delete session data, and send nothing more of it. An end that failed can have left a record: that gets the last risk of the session.
++        """Delete session data, and send nothing more of it. An end that failed can have left a record: that gets the
++        last risk of the session.
  
          As in an end, the record has it before the session goes, and a turn in between starts the removal again. A session
          stays while its flags have no place, unless nobody can read the session either: then its user can still delete it."""
@@ -9892,10 +9893,10 @@ index 0000000..62ddfc9
 +    assert french["resources"] == crisis_resources("fr-FR") != crisis_resources("en-US")
 diff --git a/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py b/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
 new file mode 100644
-index 0000000..789850c
+index 0000000..0705349
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
-@@ -0,0 +1,1083 @@
+@@ -0,0 +1,1121 @@
 +"""WS-15.F3: a therapy session ends and begins again as people really talk.
 +
 +A session in CLOSING goes back to WORKING when its user goes on. After a pause of ``session_timeout_minutes`` it is ended
@@ -10886,7 +10887,7 @@ index 0000000..789850c
 +    await world.pause(61)
 +    old, ended_at = world.sid, (await world.stored()).updated_at
 +    monkeypatch.setattr(service_module, "IDLE_END_SECONDS", 0.2)
-+    monkeypatch.setattr(service_module, "CRISIS_SESSION_STORE_TIMEOUT_SECONDS", 0.3)
++    monkeypatch.setattr(service_module, "CRISIS_SESSION_STORE_TIMEOUT_SECONDS", 0.25)
 +
 +    async def _stall() -> None:
 +        if look != "answers":
@@ -10896,6 +10897,7 @@ index 0000000..789850c
 +    result = await world.turn(worker)
 +    assert result.success is True and _lists(result.response_text) is bool(text)  # the end costs no reply
 +    await asyncio.sleep(0.5)
++    assert [t for t in service_module._bounded_calls if t.get_loop() is asyncio.get_running_loop()] == []
 +    await world.returns(worker)
 +    await asyncio.sleep(0.1)
 +    [event] = _ended(worker)
@@ -10905,16 +10907,52 @@ index 0000000..789850c
 +    assert (await world.stored()).current_risk == record.current_risk == (RiskLevel.CRITICAL if text else RiskLevel.NONE)
 +
 +
-+async def test_a_removal_whose_reply_is_lost_ends_the_session_at_once(world) -> None:
++@pytest.mark.parametrize("seconds", [0, 0.2])
++async def test_a_removal_whose_reply_is_lost_ends_the_session_at_once(world, seconds) -> None:
 +    """The connection breaks after the removal: the session is gone, so the caller has to start the next one."""
 +    worker = await world.started()
 +    await world.pause(61)
 +    old = world.sid
++    _once(worker._session_store, "is_removed", before=lambda: asyncio.sleep(seconds))
 +    _lose_the_reply(worker, _down)
 +    assert (await world.turn(worker)).error_code == "SESSION_NOT_FOUND"
 +    await world.again(worker)
 +    assert (await world.turn(worker)).success is True
 +    assert [event.aggregate_id for event in _ended(worker)] == [old]
++
++
++async def test_the_look_for_a_removal_does_not_cost_the_correction_of_the_record(world, monkeypatch) -> None:
++    worker, corrected = await world.started(), []
++    await world.pause(61)
++    real = worker._raise_record
++
++    async def _raise(*args, **kwargs):
++        corrected.append(await real(*args, **kwargs))
++        return corrected[-1]
++    monkeypatch.setattr(worker, "_raise_record", _raise)
++    monkeypatch.setattr(service_module, "IDLE_END_SECONDS", 0.3)
++    _once(worker._session_store, "remove_session", before=_down)
++    _once(worker._session_store, "is_removed", before=_hangs)
++    assert (await world.turn(worker)).success is True
++    assert corrected == [True]
++
++
++async def test_a_second_message_that_is_late_with_its_removal_sends_no_second_event(world, monkeypatch) -> None:
++    """Both have found the session after a pause. One has ended it before the other one gets as far as its removal."""
++    worker, removed = await world.started(), asyncio.Event()
++    await world.pause(61)
++
++    async def _gone() -> None:
++        removed.set()
++    _once(worker._session_store, "remove_session", after=_gone)
++
++    async def _late() -> None:
++        await removed.wait()
++        await asyncio.sleep(0.05)
++    _once(world.uow.sessions, "save", before=_late)
++    results = await asyncio.gather(world.turn(worker), world.turn(worker))
++    await asyncio.sleep(0.1)
++    assert [r.error_code for r in results] == ["SESSION_NOT_FOUND"] * 2 and len(_ended(worker)) == 1
 +
 +
 +@pytest.mark.parametrize("how", [_down, _hangs], ids=["fails", "hangs"])
@@ -10973,12 +11011,13 @@ index 0000000..789850c
 +        for name in ("remove_session", "save_session_cas_merge"):
 +            patch.setattr(worker._session_store, name, _down)
 +        assert (await worker.process_message(sid, world.uid, NORMAL, [])).success is True
++    held = [value for value in vars(worker).values() if isinstance(value, dict) and value is not worker._erased_users]
++    assert any(str(world.uid) in repr(value) for value in held)
 +    await world.erase(worker)
++    assert not any(str(world.uid) in repr(value) for value in held)
 +    assert (await worker.process_message(sid, world.uid, NORMAL, [])).error_code == "SESSION_NOT_FOUND"
 +    await asyncio.sleep(0.1)
 +    assert _ended(worker) == [] and await world.left() == []
-+    assert not any(str(world.uid) in repr(value) for value in vars(worker).values() if isinstance(value, dict)
-+                   and value is not worker._erased_users)
 diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
 index c5d103f..66808e8 100644
 --- a/services/user-service/src/api.py

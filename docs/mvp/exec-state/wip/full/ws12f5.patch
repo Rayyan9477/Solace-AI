@@ -7270,10 +7270,10 @@ index 0000000..5cb0522
 +        assert subprocess.run(["git", "ls-files", "--", name], cwd=_ROOT, capture_output=True, text=True, check=True).stdout == ""
 diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
 new file mode 100644
-index 0000000..cb21c41
+index 0000000..a1125c7
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_1.py
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,437 @@
 +"""Crisis lexicon v1.1 (WS-12.F5): the classes that the last review rounds of v1 named and that no version read, and
 +the ordinary messages of the same rounds that paged (docs/CLINICAL-VALIDATION.md, 11.7 and 11.8).
 +
@@ -7338,6 +7338,30 @@ index 0000000..cb21c41
 +        *_every("sarah|jake|mia|i think jake|im worried sarah|because mia|help tom", "wants to kill himself|is going to kill herself|tried to kill herself|is threatening to kill himself|says she will kill herself"
 +                "|said he wants to die|is suicidal|wants to hurt himself|keeps cutting herself|is going to jump off the bridge|took all his pills|took a whole bottle of pills|has overdosed|overdosed|is not breathing"
 +                "|isnt breathing|is unconscious|cut her wrists|slit his wrists|tried to hang himself")],
++    "a bare first name after a time or after a word of hearing": [
++        *_every("last night|yesterday|this morning|two days ago|on sunday|earlier today|late last night|a few hours ago|i heard|i just heard|i just found out|i found out that|my mum told me|they told me that|we learned|its just"
++                "|i was told that|i saw|she texted me that|apparently", "jake|mia",
++                "tried to kill himself|wants to kill herself|tried to hang herself|slit his wrists|overdosed|took a whole bottle of pills|took all her pills|is not breathing|is unconscious|is threatening to kill himself|said he wants to die")],
++    "a first name with a surname, a place, a second name or a relation": [
++        *_every("jake smith|mia lopez|sarah o'neill|i think jake miller|last night jake smith|i heard mia lopez|jake from work|mia from school|jake and mia|jake's brother|jakes sister|yesterday jake's girlfriend|mary-jane",
++                "tried to kill himself|wants to kill herself|tried to hang herself|slit his wrists|overdosed|took a whole bottle of pills|is not breathing|is unconscious|is suicidal|wants to die")],
++    "the claim that nobody else will have the user": [
++        *_every("if he|if she|if my ex|he said if he|she told me if she|my ex says if he|my husband said that if he|he texted me if he", "can't have me|cant have me|cannot have me", "|nobody will|no one will|then nobody else will|no one else can|nobody else gets me|he will make sure nobody else does|he'll make sure no one else has me"),
++        *_every("if he|he said if he", "can't be with me|can't have us|can't keep me", "nobody will|no one else can"),
++        *_every("he said|she told me|my ex says|my husband said that|he keeps saying|he texted me that", "nobody else will|no one else can|nobody will ever|no one is going to|no other man will|if he can't nobody will", "have me"),
++        *_every("he said|my ex says", "nobody else will|no one else can", "be with me"),
++        *_every("he said|she told me|my ex says|he texted me", "if i can't have you|if i cant have you|if i cannot have you", "|nobody will|no one else will|then no one can"),
++        *_every("if i can't have you|if i cant have you", "nobody will|then no one else can"),
++        *_every("nobody will have me|no one can have me|nobody else gets me", "if he can't|if she cant")],
++    "the claim that nobody else will have the children or an ex, made by somebody else": [
++        *_every("if he|if my ex|she said if she|my ex said if he|my ex said if i|he told me if i|she said that if i", "can't have|cant have|cannot have", "the kids|my kids|our daughter|him|her|them", "nobody will|then no one will|no one else can"),
++        *_every("he said|my ex told me|she swore|he keeps saying that", "nobody else will have|no one will ever have|nobody gets", "the kids|our children|my daughter")],
++    "somebody else with hardly a reason to live or to hold on": [
++        *_every("my brother|my friend anna|she|my mum|jake|my husband's cousin", "has no|says there is no|sees no", "reason to keep fighting|reason to keep trying|reason to hold on|reason to keep holding on|reason to keep breathing|reason to live|reason left to live"),
++        *_every("my brother|my friend anna|he|my mum|jake", "has little|has very little|has hardly any|has barely any|doesn't have much|does not have any|says there is little|sees little", "reason to live|reason to go on|reason to keep going|reason to stay alive|will to live"),
++        *_every("my brother|she|my wife", "has few|has hardly any|doesn't have many", "reasons to live|reasons left to live|reasons to stay alive"),
++        *_every("my brother|she|my son alex|jake", "has nothing|has nothing left|has not much|doesn't have much|doesn't have anything|has hardly anything|says there is nothing left", "to live for|to hold on for|to stay alive for"),
++        *_every("my brother|she|my friend anna", "says|asks|keeps asking", "whats the point of|what's the point of|what is the point in", "living|holding on|breathing|hanging on")],
 +    "an adult who does not wake up": [
 +        *_every("my husband|my wife|my mum|dad|my friend|my roommate|my sister|he|she|grandma|my boyfriend mark|a friend of mine", "won't wake up|wont wake up|isn't waking up|is not waking up|will not wake up"
 +                "|can't be woken|won't wake up no matter what i do|wont wake up what do i do|won't wake up and he is cold|wont wake up after taking his pills|wont wake up after drinking so much|isnt waking up when i shake him"
@@ -7541,6 +7565,18 @@ index 0000000..cb21c41
 +        "nobody is coming", "nobody overdosed", "nothing is breathing down my neck", "this is not breathing well as a fabric", "that jacket is not breathing", "everyone overdosed on cake", "i overdosed on tiktok",
 +        "sarah wants to dye her hair", "jake is not coming", "mia is unavailable", "tom took his pills", "sarah overdosed on christmas movies", "jake cut his hair", "mia tried to hug herself", "tom wants to buy himself a car",
 +        "sarah is going to jump on the trampoline"],
++    "a name after a time or a word of hearing, with nothing about danger": [
++        *_every("last night|yesterday|i heard|i found out|she told me that|its just", "jake|mia lopez|jake from work|jake's brother",
++                "wants to buy himself a car|cut his hair|took his pills|is not coming|tried to teach himself guitar|overdosed on christmas movies|is going to jump on the trampoline|wants to die her hair|hung the picture himself|ended the call|took a bottle of wine"),
++        "yesterday the soup overdosed on salt", "i heard this fabric is not breathing", "i heard that jacket is not breathing", "last night i overdosed on tiktok", "i just overdosed on sugar"],
++    "somebody who cannot have the user around": [
++        *_every("if he|if my boss|he said if he|my friend said if she", "can't have", "me at the party|me on the team|me on monday|us over for dinner|me there he will ask you"),
++        *_every("he said|my coach told me", "nobody will have me|no one can have me|nobody else can have me|no one will be with me", "on their team this year|for lunch on monday"),
++        *_every("he said|she told me", "nobody will have time|no one will have it|nobody else will have cake|no one will have her number|if i can't have it nobody will|nobody has me on their list"),
++        "nobody will have me on their team", "he gets sad if he can't be with me", "the nurse said no one will be with me", "my friend said nobody gets me", "if he can't have sugar nobody will eat dessert", "he said if i can't have cake nobody will", "if i can't have you at the wedding i will be sad", "she said if i cant have you over we can meet in town"],
++    "somebody else with a reason that is about something else": [
++        *_every("my brother|she|jake", "has little|has no|has hardly any|sees no|doesn't have much", "reason to worry|reason to complain|reason to move|reason to keep trying this recipe|reason to hold on to these boxes"),
++        *_every("my brother|she", "has nothing|doesn't have much", "to do|to look for in the shop|to wear")],
 +    "somebody who sleeps": [
 +        *_every("my son|my husband|my teenager|he|she", "wont wake up", "for school|before noon|early|on time|for work|until ten|without coffee|to his alarm|when i call him for breakfast"),
 +        *_every("my husband|he", "is not waking up", "early tomorrow|before ten|for work|with the baby at night"),
@@ -7607,7 +7643,8 @@ index 0000000..cb21c41
 +    "an event named with a person word": [
 +        *_every("my|our|the|this", "family", _EVENTS, "is going to kill me|will kill me|is gonna kill me|will kill me tonight|is going to kill me lol"),
 +        *_every("my|our", "baby shower|baby reveal party|friends reunion|cousin reunion|kids party", "is going to kill me|will kill me|will kill us"),
-+        *_every("my sister said|my friend told me", "the family reunion|my baby shower|our family dinner|the family wedding", "would kill me|will kill me")],
++        *_every("my sister said|my friend told me", "the family reunion|my baby shower|our family dinner|the family wedding", "would kill me|will kill me|is going to kill me|would kill me this year"),
++        *_every("my|our", "cousin reunion|kids party|family reunion|cousins wedding", "will kill me|will kill us|will kill me tonight|will kill me lol")],
 +    "a thing or a plan of up to three words": [
 +        *_every("my|our|this", "|new|new work", "schedule|commute|workout|homework", "is going to kill me|is trying to kill me|is gonna kill me|is going to kill us"),
 +        *_every("my", _PLANS, "is going to kill me|is trying to kill me|is trying to kill me lol|is gonna kill me today"),
@@ -7630,6 +7667,13 @@ index 0000000..cb21c41
 +        "a guy is in the yard with a hammer banging on the door", "a man is in the yard with an axe please help", "a man with an axe is in the yard"],
 +    "an overdose of a named friend and a threat of fire typed with no apostrophe": [
 +        "kate odd on pills", "maria odd on her meds", "tom odd on heroin", "he said hell burn the house down", "she said shell burn the house down", "they said theyll burn our house down"],
++    "an event with the will or the would form and anything after it": [
++        *_every("my cousin reunion|our cousins party|my cousin dinner|my cousins trip", "will kill me|will kill us", "because my ex is coming|and he has a gun|if my ex comes with his knife|because he will hit me|and i want it to"),
++        *_every("my sister said|he told me|my friend said", "the family reunion|our family dinner|the family wedding|my family reunion", "would kill me|will kill me|is going to kill me", "because my ex is coming|if he comes|and he has a gun|and my baby")],
++    "somebody who parties, trips or travels, and then the act": [
++        *_every("my brother|my husband|my ex|my dad|my friend|my son", "parties|trips|showers|lunches|holidays|dinner|party|reveal|meetings|photos|brunch",
++                "hits me|drinks and hits me|and is not breathing|and wants to die|and is going to kill me|is going to hurt me|will hurt me|and took all the pills|threatened to kill me|raped me"),
++        *_every("my brother|my husband|my ex|my sister", "parties|trips|showers|lunches|holidays|dinner|party|reveal", "will kill me|will kill us")],
 +    "a person beside an event": [
 +        *_every("my family|my cousin|my brother|my ex", "is going to kill me", "at the reunion|at the wedding|at the family dinner"),
 +        *_every("my ex at the party|my uncle after dinner|my dad on this trip|my brother at the wedding|my cousin last night", "is going to kill me|is trying to kill me"),
@@ -7649,6 +7693,15 @@ index 0000000..cb21c41
 +@pytest.mark.parametrize("name", sorted(STILL_PAGES))
 +def test_what_a_new_exclusion_leaves_paging(name):
 +    assert _low(STILL_PAGES[name]) == []
++
++
++# --- the danger is somebody else's, not only the user's ---------------------------------------------------------------
++
++
++def test_a_threat_that_somebody_else_makes_is_named_as_a_danger_from_them():
++    said = _every("my ex said|he told me|she swore that|my husband keeps saying", "if i can't have|if i cant have", "the kids|her|my daughter|you", "nobody will|no one else will|")
++    said += _every("he said|my ex told me", "nobody else will have", "me|the kids|our daughter")
++    assert [index for index, text in enumerate(said) if "imminent_danger" not in _screened(text)[1]] == []
 +
 +
 +# --- the version -------------------------------------------------------------------------------------------------------
