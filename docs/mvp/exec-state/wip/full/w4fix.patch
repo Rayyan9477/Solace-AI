@@ -5005,12 +5005,14 @@ index f1a38ab..8b2ccc6 100644
 +one before it. Staging and production always sign with RS256. `{"keys": []}` means a development environment that signs with a shared
 +secret.
 diff --git a/docs/api/orchestrator.md b/docs/api/orchestrator.md
-index d9b4337..66ad04f 100644
+index d9b4337..330e108 100644
 --- a/docs/api/orchestrator.md
 +++ b/docs/api/orchestrator.md
-@@ -282,6 +282,7 @@ for your logs and support. New codes can appear: ignore the ones that you do not
+@@ -281,7 +281,9 @@ for your logs and support. New codes can appear: ignore the ones that you do not
+ | `safety_service_unavailable` | The second safety check did not answer. The first one ran | Show the reply |
  | `llm_unavailable` | The language model did not answer. The reply is simpler | Show the reply |
  | `llm_timeout` | The language model was too slow | Show the reply |
++| `llm_bad_response` | The answer of the language model could not be read. The reply is simpler | Show the reply |
  | `therapy_unavailable` | The therapy part did not answer | Show the reply |
 +| `therapy_turn_failed` | The therapy part failed on a message at risk. The reply is a safe one with the crisis resources | Show the reply and, if set, `crisis` |
  | `diagnosis_unavailable` | The diagnosis part did not answer | Show the reply |
@@ -10261,7 +10263,7 @@ index 7698952..0000000
 -}
 \ No newline at end of file
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index a8d7ec5..ff8f5f1 100644
+index a8d7ec5..12bbdf1 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -5,18 +5,18 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
@@ -10321,10 +10323,10 @@ index a8d7ec5..ff8f5f1 100644
  2. Kafka: `docker compose ps kafka` and its log. If it is healthy, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
  3. The log of the service since the first failure: is the event still in the outbox, waiting for the next attempt, or was it dropped?
  4. Watch `CrisisOutboxBacklog`: a lasting broker outage raises that alert next.
-+5. The database: `docker compose ps postgres`. The service must write the event to its outbox before Kafka can get it. **Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down.** They hold the crisis events that they could not store in memory only, try again, and lose them when they stop. Bring the database back first.
-+6. After a database outage, search the logs of both services since its start, before you recreate a container (that deletes its log):
-+   - `safety_crisis_record_lost`, `safety_crisis_record_retry_full`, `orchestrator_crisis_publish_retry_abandoned` and `orchestrator_crisis_publish_retry_full`: each line is a crisis that was not recorded or not sent, so perhaps nobody was paged for it. Tell the on-call clinical lead at once, by phone; the line has the turn and the user id.
-+   - **Finding none of these lines does not prove that nobody was missed.** A service writes them only when it stops in order or its queue is full. If one of the two services was killed (out of memory, `docker kill`, a crash of the host) or you do not know how it stopped, treat every `safety_crisis_record_failed` and `orchestrator_crisis_event_publish_failed` line since the start of the outage as possibly not paged. Look for its `correlation_id` in the column `correlation_ids` of the table `crisis_alerts`. If it is not there, phone the on-call clinical lead as above.
++5. The database: `docker compose ps postgres`. The service must write the event to its outbox before Kafka can get it. **Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down, nor therapy-service or diagnosis-service.** They hold the crisis events that they could not store in memory only, try again, and lose them when they stop. Bring the database back first.
++6. After a database outage, search the logs of these four services since its start, before you recreate a container (that deletes its log):
++   - `safety_crisis_record_lost`, `safety_crisis_record_retry_full`, `orchestrator_crisis_publish_retry_abandoned` and `orchestrator_crisis_publish_retry_full`, and in therapy-service and diagnosis-service `therapy_crisis_publish_retry_abandoned`, `therapy_crisis_publish_retry_full`, `diagnosis_crisis_publish_retry_abandoned` and `diagnosis_crisis_publish_retry_full`: each line is a crisis that was not recorded or not sent, so perhaps nobody was paged for it. Tell the on-call clinical lead at once, by phone; the line has the turn and the user id.
++   - **Finding none of these lines does not prove that nobody was missed.** A service writes them only when it stops in order or its queue is full. If one of these services was killed (out of memory, `docker kill`, a crash of the host) or you do not know how it stopped, treat every `safety_crisis_record_failed`, `orchestrator_crisis_event_publish_failed`, `therapy_crisis_event_publish_failed` and `diagnosis_crisis_event_publish_failed` line since the start of the outage as possibly not paged. Look for its `correlation_id` in the column `correlation_ids` of the table `crisis_alerts`. If it is not there, phone the on-call clinical lead as above.
  
  **Escalate** to the on-call clinical lead if the service is safety-service or orchestrator-service, and step 1 still names it 10 minutes after the first mail or step 3 shows a dropped event. Tell the owner of the service otherwise.
  
@@ -10994,7 +10996,7 @@ index 83f3589..c5969be 100644
  The three numbers are clinical decisions (D-06). They are fixed in `docker-compose.yml`, not in the env file. Change them only after the clinical lead agrees, then restart notification-service.
  
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index 78cddb7..4b8d659 100644
+index 78cddb7..c5f8317 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
 @@ -8,6 +8,9 @@ re-keys them for staging and production (D-07, IF-22, MVP-348, MVP-349).
@@ -11277,7 +11279,7 @@ index 78cddb7..4b8d659 100644
  | `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | There is no way to keep the old value next to the new one: search or stored user data would be lost. After a compromise the owner decides. |
  
  The PHI master key. `OLD_ID` is the current `ENCRYPTION_KEY_ID` of the settings file (`k1` when it is not set):
-@@ -267,8 +411,57 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
+@@ -267,8 +411,59 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
  
  Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
  
@@ -11309,9 +11311,10 @@ index 78cddb7..4b8d659 100644
 +retire_audit_key "$FILE" && new_value AUDIT_HMAC_KEY
 +```
 +
-+Then finish as for every rotation (above): `--check`, checkpoint, shipment, render, and recreate **all services in one
-+rollout** with `docker compose up -d --force-recreate`; a service left out keeps signing with the old key. On the host,
-+check the whole trail; the answer must be `"ok": true`:
++Then finish as for every rotation (above): `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3
++and 4), checkpoint, shipment, render, and recreate **all services in one rollout** with
++`docker compose up -d --force-recreate`; a service left out keeps signing with the old key. On the host, check the whole
++trail; the answer must be `"ok": true`:
 +
 +```bash
 +docker compose exec -T user-service /app/docker/entrypoint.sh python -m solace_security.audit_runtime verify
@@ -11322,7 +11325,8 @@ index 78cddb7..4b8d659 100644
 +**If the retired list is forgotten**, nothing refuses to start and nothing is lost, but the trail no longer verifies: the
 +command answers `"ok": false` with the reason `unknown_key` at the first older row, checks no row after it, and
 +`user-service` logs `audit_chain_verify_failed`. There is no alert for it, so run the command after every rotation. Put the
-+old key back from the history copy that you made before the change, then render and recreate again:
++old key back from the history copy that you made before the change, then finish as above once more, with a new escrow
++bundle: the last one lacks the old key.
 +
 +```bash
 +OLD_FILE=deploy/secrets/history/staging/20260101T000000Z.sops.yaml   # the copy from before the change
@@ -11336,7 +11340,7 @@ index 78cddb7..4b8d659 100644
  
  ### Database passwords
  
-@@ -297,13 +490,20 @@ docker compose up -d --force-recreate
+@@ -297,13 +492,20 @@ docker compose up -d --force-recreate
  ### Re-key after a compromise
  
  When a private key may have leaked, whoever has it can read every value of that file and of its history. So replace the
@@ -11360,7 +11364,7 @@ index 78cddb7..4b8d659 100644
  ```bash
  FILE=deploy/secrets/staging.sops.yaml
  sops --config deploy/secrets/.sops.yaml updatekeys --yes "$FILE"
-@@ -311,15 +511,18 @@ export SOPS_AGE_KEY_FILE=/keys/staging-2.agekey
+@@ -311,15 +513,18 @@ export SOPS_AGE_KEY_FILE=/keys/staging-2.agekey
  sops rotate -i "$FILE"
  ```
  
@@ -15678,7 +15682,7 @@ index 6383c65..3f6ae15 100644
 -CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8009", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
 +CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8009", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
 diff --git a/services/analytics-service/src/aggregations.py b/services/analytics-service/src/aggregations.py
-index 5f0847a..1b47c95 100644
+index 5f0847a..b465d43 100644
 --- a/services/analytics-service/src/aggregations.py
 +++ b/services/analytics-service/src/aggregations.py
 @@ -30,6 +30,9 @@ T = TypeVar("T")
@@ -15843,7 +15847,7 @@ index 5f0847a..1b47c95 100644
          return {
              **self._stats,
              "buckets_by_metric": {k: len(v) for k, v in self._buckets.items()},
-@@ -434,18 +475,117 @@ class MetricsStore:
+@@ -434,18 +475,139 @@ class MetricsStore:
          """Check if bucket labels match filter."""
          return all(bucket_labels.get(k) == v for k, v in filter_labels.items())
  
@@ -15930,6 +15934,28 @@ index 5f0847a..1b47c95 100644
 +            del self._label_sets[metric_name][labels_key]
 +        return bucket
 +
++    def stored_labels(self, metric_name: str, labels: dict[str, str]) -> dict[str, str]:
++        """The labels that a record just made with ``labels`` is counted under: its own, or "other" for all of them."""
++        own = self._labels_key(labels) in self._label_sets.get(metric_name, {})
++        return labels if own else dict.fromkeys(labels, _OTHER_LABEL)
++
++    def find_bucket(self, metric_name: str, labels: dict[str, str], at: datetime) -> str | None:
++        """The key of the bucket that counts the records of this time under these stored labels, minute or hour."""
++        keys = self._label_sets.get(metric_name, {}).get(self._labels_key(labels), ())
++        return next((key for key in keys if self._buckets[metric_name][key].window.contains(at)), None)
++
++    def remove_count(self, metric_name: str, labels: dict[str, str], at: datetime) -> None:
++        """Take one count of a counter out again. Nothing happens when its window has already left the store."""
++        key = self.find_bucket(metric_name, labels, at)
++        if key is None:
++            return
++        bucket = self._buckets[metric_name][key]
++        bucket.count -= 1
++        bucket.sum_value -= 1  # every value of a counter is 1
++        if not bucket.count:
++            self._remove_bucket(metric_name, key)
++        self._stats["records_evicted"] += 1  # it stays total_records minus what the store holds
++
 +    def _compact(self, metric_name: str, now: datetime) -> None:
 +        """Expire windows past retention and fold old minute windows into hour windows.
 +
@@ -15970,7 +15996,7 @@ index 5f0847a..1b47c95 100644
  
  
  class AnalyticsAggregator:
-@@ -516,7 +656,7 @@ class AnalyticsAggregator:
+@@ -516,7 +678,7 @@ class AnalyticsAggregator:
          logger.info("crisis_event_tracked", crisis_level=crisis_level, detection_layer=detection_layer)
  
      async def track_escalation(
@@ -15979,7 +16005,7 @@ index 5f0847a..1b47c95 100644
      ) -> None:
          """Count one triggered escalation (canonical: safety.escalation.triggered).
  
-@@ -525,11 +665,19 @@ class AnalyticsAggregator:
+@@ -525,11 +687,19 @@ class AnalyticsAggregator:
          endpoint — so the compliance report's escalation_rate reflects real clinician
          alerts, NOT the crisis event's requires_escalation *recommendation* (which would
          both under-count direct escalations and over-count when auto-escalation is off).
@@ -16000,7 +16026,7 @@ index 5f0847a..1b47c95 100644
      async def track_therapy_event(
          self,
          modality: str,
-@@ -537,7 +685,7 @@ class AnalyticsAggregator:
+@@ -537,7 +707,7 @@ class AnalyticsAggregator:
          engagement_score: Decimal | None,
          timestamp: datetime | None = None,
      ) -> None:
@@ -16009,7 +16035,7 @@ index 5f0847a..1b47c95 100644
          labels = {"modality": modality, "technique": technique}
          await self._store.record_counter("therapy.interventions", labels=labels, timestamp=timestamp)
  
-@@ -564,7 +712,7 @@ class AnalyticsAggregator:
+@@ -564,7 +734,7 @@ class AnalyticsAggregator:
          )
  
      async def get_event_summary(self) -> dict[str, int]:
@@ -16018,7 +16044,7 @@ index 5f0847a..1b47c95 100644
          async with self._lock:
              return dict(self._event_counts)
  
-@@ -589,5 +737,8 @@ class AnalyticsAggregator:
+@@ -589,5 +759,8 @@ class AnalyticsAggregator:
              "safety_checks_last_hour": sum(m.count for m in safety_metrics),
              "crisis_events_last_24h": sum(m.count for m in crisis_metrics),
              "event_totals": await self.get_event_summary(),
@@ -16162,10 +16188,10 @@ index c1190d0..b7a272c 100644
      current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
      aggregator: AnalyticsAggregator = Depends(get_aggregator),
 diff --git a/services/analytics-service/src/consumer.py b/services/analytics-service/src/consumer.py
-index a461cdb..5e6ee8b 100644
+index a461cdb..9af8be0 100644
 --- a/services/analytics-service/src/consumer.py
 +++ b/services/analytics-service/src/consumer.py
-@@ -10,28 +10,34 @@ Principles: Event-Driven Architecture, Consumer Groups, At-Least-Once Delivery
+@@ -10,16 +10,19 @@ Principles: Event-Driven Architecture, Consumer Groups, At-Least-Once Delivery
  from __future__ import annotations
  
  import asyncio
@@ -16187,14 +16213,7 @@ index a461cdb..5e6ee8b 100644
  from solace_events.errors import NonRetryableEventError
  from solace_events.schemas import EVENT_REGISTRY, BaseEvent
  
- try:
--    from .aggregations import AnalyticsAggregator, as_utc
-+    from .aggregations import AnalyticsAggregator, MetricBucket, as_utc
- except ImportError:
--    from aggregations import AnalyticsAggregator, as_utc
-+    from aggregations import AnalyticsAggregator, MetricBucket, as_utc
- 
- logger = structlog.get_logger(__name__)
+@@ -32,6 +35,9 @@ logger = structlog.get_logger(__name__)
  
  EventHandler = Callable[["AnalyticsEvent"], Awaitable[None]]
  
@@ -16224,7 +16243,7 @@ index a461cdb..5e6ee8b 100644
  def _raw_event_id(event_data: Any) -> str:
      """The loggable id of an event that has not been normalised, whatever its shape."""
      metadata = event_data.get("metadata") if isinstance(event_data, dict) else None
-@@ -227,6 +246,21 @@ class EventFilter:
+@@ -227,6 +246,16 @@ class EventFilter:
          return True
  
  
@@ -16232,21 +16251,16 @@ index a461cdb..5e6ee8b 100644
 +class _CountedTurn:
 +    """The assessment that was counted for a turn: where the store holds it, and what it stands for."""
 +    level: str
-+    detection_layer: int
++    labels: dict[str, str]
 +    counted_at: datetime
 +    # A notice was counted, and the assessment that the safety service publishes for the same turn has not come yet.
 +    notice_only: bool
-+
-+    def is_in(self, bucket: MetricBucket) -> bool:
-+        """Whether ``bucket`` is the one that ``track_safety_assessment`` counted this assessment in."""
-+        labels = {"risk_level": self.level, "detection_layer": str(self.detection_layer)}
-+        return bucket.labels == labels and bucket.window.contains(self.counted_at)
 +
 +
  class AnalyticsEventProcessor:
      """Processes events and feeds them to the aggregator."""
  
-@@ -235,6 +269,11 @@ class AnalyticsEventProcessor:
+@@ -235,6 +264,11 @@ class AnalyticsEventProcessor:
          self._handlers: dict[str, list[EventHandler]] = {}
          self._default_handlers: list[EventHandler] = []
          self._lock = asyncio.Lock()
@@ -16258,7 +16272,7 @@ index a461cdb..5e6ee8b 100644
  
      def register_handler(self, event_type: str, handler: EventHandler) -> None:
          """Register handler for specific event type."""
-@@ -300,10 +339,12 @@ class AnalyticsEventProcessor:
+@@ -300,10 +334,12 @@ class AnalyticsEventProcessor:
          incident (which emits BOTH assessment.completed AND crisis.detected) is not
          double-counted, and every safety.* event is not miscounted as an assessment:
            safety.assessments  <- safety.assessment.completed
@@ -16272,7 +16286,7 @@ index a461cdb..5e6ee8b 100644
          """
          payload = event.payload
          try:
-@@ -312,25 +353,82 @@ class AnalyticsEventProcessor:
+@@ -312,25 +348,76 @@ class AnalyticsEventProcessor:
              detection_layer = 1
  
          if event.event_type == "safety.crisis.detected":
@@ -16322,7 +16336,9 @@ index a461cdb..5e6ee8b 100644
 +                    return
 +                # The store reads a time in the future as now.
 +                counted_at = min(as_utc(event.timestamp), datetime.now(timezone.utc))
-+                counted = _CountedTurn(level, detection_layer, counted_at, notice_only)
++                labels = self._aggregator.store.stored_labels(
++                    "safety.assessments", {"risk_level": level, "detection_layer": str(detection_layer)})
++                counted = _CountedTurn(level, labels, counted_at, notice_only)
 +                if known is None or self._replace_count(known, counted):
 +                    known = counted
 +            else:
@@ -16334,17 +16350,9 @@ index a461cdb..5e6ee8b 100644
 +    def _replace_count(self, lower: _CountedTurn, higher: _CountedTurn) -> bool:
 +        """Take the count of ``lower`` out of the store. Not when the store did not keep ``higher``: a turn is never lost."""
 +        store = self._aggregator.store
-+        buckets = store._buckets.get("safety.assessments", {})
-+        if not any(higher.is_in(bucket) for bucket in buckets.values()):
++        if store.find_bucket("safety.assessments", higher.labels, higher.counted_at) is None:
 +            return False
-+        for key, bucket in buckets.items():
-+            if lower.is_in(bucket):
-+                bucket.count -= 1
-+                bucket.sum_value -= bucket.values.pop()  # every value of a counter is 1
-+                if not bucket.count:
-+                    del buckets[key]
-+                store._stats["records_evicted"] += 1  # it stays total_records minus what the store holds
-+                break
++        store.remove_count("safety.assessments", lower.labels, lower.counted_at)
 +        return True
 +
      async def _handle_therapy_event(self, event: AnalyticsEvent) -> None:
@@ -16359,7 +16367,7 @@ index a461cdb..5e6ee8b 100644
          modality = event.payload.get("modality", "unknown")
          technique = event.payload.get("technique", "unknown")
          engagement = event.payload.get("user_engagement_score")
-@@ -434,8 +532,12 @@ class AnalyticsConsumer:
+@@ -434,8 +521,12 @@ class AnalyticsConsumer:
          self._consume_task = asyncio.create_task(self.consume_loop())
  
      async def stop(self) -> None:
@@ -16373,7 +16381,7 @@ index a461cdb..5e6ee8b 100644
          if self._batch:
              await self._process_batch()
          logger.info("analytics_consumer_stopped", metrics=self._metrics.to_dict())
-@@ -518,9 +620,15 @@ class AnalyticsConsumer:
+@@ -518,9 +609,15 @@ class AnalyticsConsumer:
                      self._event_queue.get(),
                      timeout=self._config.batch_timeout_ms / 1000,
                  )
@@ -16392,7 +16400,7 @@ index a461cdb..5e6ee8b 100644
                      self._batch.append(event)
  
                  if len(self._batch) >= self._config.batch_size:
-@@ -540,20 +648,24 @@ class AnalyticsConsumer:
+@@ -540,20 +637,24 @@ class AnalyticsConsumer:
          if not self._batch:
              return
  
@@ -16421,7 +16429,7 @@ index a461cdb..5e6ee8b 100644
              except Exception as e:
                  self._metrics.record_failure()
                  failed += 1
-@@ -562,7 +674,7 @@ class AnalyticsConsumer:
+@@ -562,7 +663,7 @@ class AnalyticsConsumer:
          total_time = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
          logger.info(
              "batch_processed",
@@ -17727,10 +17735,10 @@ index 0000000..bddb378
 +    assert _section(report, _THROUGHPUT) == {}
 diff --git a/services/analytics-service/tests/test_ws13_f8_notices_are_assessments.py b/services/analytics-service/tests/test_ws13_f8_notices_are_assessments.py
 new file mode 100644
-index 0000000..73206f5
+index 0000000..414a174
 --- /dev/null
 +++ b/services/analytics-service/tests/test_ws13_f8_notices_are_assessments.py
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,292 @@
 +"""WS-13.F8: a ``safety.crisis.detected`` below HIGH is an assessment and not a crisis, and a turn has one of them.
 +
 +The orchestrator sends such a notice when the safety service gives no answer. Both services use the turn id as the
@@ -17921,9 +17929,9 @@ index 0000000..73206f5
 +    events = [*others, _at(_notice(**ids), now), _at(_assessment("CRITICAL", detection_layer=3, **ids), now)]
 +    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"ELEVATED": 3, "CRITICAL": 1}
 +    buckets = analytics_aggregator.store._buckets["safety.assessments"].values()
-+    assert sorted((b.labels["risk_level"], b.labels["detection_layer"], b.count, int(b.sum_value), len(b.values))
-+                  for b in buckets) == [("CRITICAL", "3", 1, 1, 1), ("ELEVATED", "1", 1, 1, 1),
-+                                        ("ELEVATED", "1", 1, 1, 1), ("ELEVATED", "2", 1, 1, 1)]
++    assert sorted((b.labels["risk_level"], b.labels["detection_layer"], b.count, int(b.sum_value))
++                  for b in buckets) == [("CRITICAL", "3", 1, 1), ("ELEVATED", "1", 1, 1),
++                                        ("ELEVATED", "1", 1, 1), ("ELEVATED", "2", 1, 1)]
 +
 +
 +@pytest.mark.asyncio
@@ -17972,22 +17980,57 @@ index 0000000..73206f5
 +@pytest.mark.asyncio
 +async def test_a_higher_level_that_the_full_store_drops_does_not_remove_the_count(
 +        analytics_consumer, analytics_aggregator, monkeypatch) -> None:
++    """The cap holds for each label set (WS-18.18), so another turn fills the place of the higher level."""
 +    monkeypatch.setattr(analytics_aggregator, "_store", MetricsStore(max_windows_per_metric=1))
 +    ids, now = {"user": uuid4(), "turn": uuid4()}, datetime.now(timezone.utc)
-+    events = (_at(_notice("LOW", **ids), now), _at(_assessment("CRITICAL", **ids), now - timedelta(minutes=5)))
-+    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"LOW": 1}
++    events = (_at(_assessment("CRITICAL"), now), _at(_notice("LOW", **ids), now),
++              _at(_assessment("CRITICAL", **ids), now - timedelta(minutes=5)))
++    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"CRITICAL": 1, "LOW": 1}
 +    # the turn is remembered with the level that is counted, so a later event can still raise it
-+    assert await _levels(analytics_consumer, analytics_aggregator, _at(_notice(**ids), now)) == {"ELEVATED": 1}
++    assert await _levels(analytics_consumer, analytics_aggregator, _at(_notice(**ids), now)) == {
++        "CRITICAL": 1, "ELEVATED": 1}
 +
 +
 +@pytest.mark.asyncio
 +async def test_a_count_that_the_full_store_has_dropped_is_not_taken_from_another_turn(
 +        analytics_consumer, analytics_aggregator, monkeypatch) -> None:
++    """The two windows that the cap keeps for ELEVATED (for each label set, WS-18.18) are the other two turns."""
 +    monkeypatch.setattr(analytics_aggregator, "_store", MetricsStore(max_windows_per_metric=2))
 +    ids, now = {"user": uuid4(), "turn": uuid4()}, datetime.now(timezone.utc)
 +    events = [_at(_notice(**ids), now - timedelta(minutes=9)), _at(_notice(), now - timedelta(minutes=6)),
 +              _at(_notice(), now - timedelta(minutes=3)), _at(_assessment("CRITICAL", **ids), now)]
-+    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"ELEVATED": 1, "CRITICAL": 1}
++    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"ELEVATED": 2, "CRITICAL": 1}
++
++
++@pytest.mark.asyncio
++async def test_the_level_rises_after_the_minutes_were_folded_into_an_hour(analytics_consumer, analytics_aggregator) -> None:
++    ids, store, now = {"user": uuid4(), "turn": uuid4()}, analytics_aggregator.store, datetime.now(timezone.utc)
++    await _levels(analytics_consumer, analytics_aggregator, _at(_notice(**ids), now), _at(_notice(), now))
++    store._compact("safety.assessments", now + timedelta(hours=4))
++    assert {b.window.window_type.value for b in store._buckets["safety.assessments"].values()} == {"hour"}
++    late = _at(_assessment("CRITICAL", **ids), now)
++    assert await _levels(analytics_consumer, analytics_aggregator, late) == {"ELEVATED": 1, "CRITICAL": 1}
++
++
++@pytest.mark.asyncio
++async def test_a_turn_counts_once_when_its_level_is_counted_as_other(
++        analytics_consumer, analytics_aggregator, monkeypatch) -> None:
++    monkeypatch.setattr(analytics_aggregator, "_store", MetricsStore(max_label_sets_per_metric=1))
++    ids = {"user": uuid4(), "turn": uuid4()}
++    events = (_notice("LOW"), _notice("LOW", **ids), _notice(**ids))
++    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"LOW": 1, "other": 1}
++    assert await _levels(analytics_consumer, analytics_aggregator, _assessment("CRITICAL", **ids)) == {"LOW": 1, "other": 1}
++    stats = await analytics_aggregator.store.get_statistics()
++    assert stats["total_records"] - stats["records_evicted"] == 2
++
++
++@pytest.mark.asyncio
++async def test_a_level_without_counts_gives_its_place_in_the_store_back(
++        analytics_consumer, analytics_aggregator, monkeypatch) -> None:
++    monkeypatch.setattr(analytics_aggregator, "_store", MetricsStore(max_label_sets_per_metric=2))
++    ids = {"user": uuid4(), "turn": uuid4()}
++    events = (_notice("LOW", **ids), _assessment("CRITICAL", **ids), _notice())
++    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"CRITICAL": 1, "ELEVATED": 1}
 diff --git a/services/diagnosis_service/Dockerfile b/services/diagnosis_service/Dockerfile
 index 1d08bd8..b6e09a6 100644
 --- a/services/diagnosis_service/Dockerfile
@@ -43589,10 +43632,10 @@ index dcb603c..f02ca7f 100644
          # Not an HTTPException: that would nest the code under "detail", and the pager's contract has it at the
          # top level, where a missing route's 404 cannot be mistaken for it.
 diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
-index f1c3493..01a615e 100644
+index f1c3493..641ad94 100644
 --- a/services/user-service/src/main.py
 +++ b/services/user-service/src/main.py
-@@ -21,15 +21,17 @@ from __future__ import annotations
+@@ -21,15 +21,18 @@ from __future__ import annotations
  import asyncio
  import os
  from collections.abc import AsyncIterator
@@ -43606,12 +43649,13 @@ index f1c3493..01a615e 100644
 +import httpx
  import structlog
  
++from solace_common.peer_http import peer_limits
  from solace_events.service_plane import erase_user_events
 +from solace_infrastructure.gdpr.consumer import watch_late_consumer
  from solace_infrastructure.runtime import (
      ServiceRuntimeSpec,
      StartupDependencyError,
-@@ -46,6 +48,7 @@ from .identity_wiring import _is_strict, start_identity, stop_identity
+@@ -46,6 +49,7 @@ from .identity_wiring import _is_strict, start_identity, stop_identity
  from .infrastructure.jwt_service import JWTService, TokenBlacklist
  from .infrastructure.password_service import PasswordService
  from .infrastructure.token_service import TokenService, create_token_service
@@ -43619,7 +43663,7 @@ index f1c3493..01a615e 100644
  from .infrastructure.postgres_repository import PostgresAccountTokenRepository, PostgresErasureRequestRepository
  from .infrastructure.repository import (
      RepositoryFactory,
-@@ -58,7 +61,7 @@ from .infrastructure.repository import (
+@@ -58,7 +62,7 @@ from .infrastructure.repository import (
  from .domain.consent import ConsentPolicySettings
  from .domain.erasure import ERASURE_REPEAT_TASK, ERASURE_TRACKER_GROUP, repeat_erasures_forever
  from .domain.service import ServiceIntegrationSettings, UserService
@@ -43628,18 +43672,7 @@ index f1c3493..01a615e 100644
  
  logger = structlog.get_logger(__name__)
  
-@@ -87,6 +90,10 @@ async def _event_bridge_unavailable() -> tuple[bool, str]:
-     return False, "unavailable"
- 
- 
-+# uvicorn, which serves notification-service, closes an idle connection after 5 s. A mail that met the close would be lost.
-+_MAIL_KEEPALIVE_SECONDS = 3.0
-+
-+
- class ServiceState:
-     """Container for service dependencies following Clean Architecture."""
- 
-@@ -114,6 +121,7 @@ class ServiceState:
+@@ -114,6 +118,7 @@ class ServiceState:
          self.session_revoker: SessionRevoker | None = None
          self.rotation_store: RefreshRotationStore | None = None
          self.step_up_guard: StepUpGuard | None = None
@@ -43647,7 +43680,7 @@ index f1c3493..01a615e 100644
          self.auth_service: AuthenticationService | None = None
  
          # OAuth (REV-22) — inert unless Google OAuth is configured. When
-@@ -127,6 +135,14 @@ class ServiceState:
+@@ -127,6 +132,14 @@ class ServiceState:
          self.oauth_jwks_cache: Any = None
          self.oauth_account_repository: Any = None  # set with Google off too: the links are erased with the account
  
@@ -43662,7 +43695,7 @@ index f1c3493..01a615e 100644
          # State tracking
          self.initialized: bool = False
          self.start_time: datetime = datetime.now(timezone.utc)
-@@ -150,6 +166,8 @@ class ServiceState:
+@@ -150,6 +163,8 @@ class ServiceState:
              **self._stats,
              **user_service_stats,
              **session_stats,
@@ -43671,14 +43704,13 @@ index f1c3493..01a615e 100644
              "uptime_seconds": (datetime.now(timezone.utc) - self.start_time).total_seconds(),
          }
  
-@@ -246,6 +264,15 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+@@ -246,6 +261,14 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
      preferences_repository = repository_factory.get_preferences_repository()
      consent_repository = repository_factory.get_consent_repository()
  
 +    # One client for every mail, built before the first request. Building one makes a TLS context, which holds all other requests
 +    # up for some 10 ms. Only an address with an account gets a mail, so that would tell a stranger which one has (MVP-099).
-+    mail_client = httpx.AsyncClient(
-+        timeout=integration_settings.request_timeout, limits=httpx.Limits(keepalive_expiry=_MAIL_KEEPALIVE_SECONDS))
++    mail_client = httpx.AsyncClient(timeout=integration_settings.request_timeout, limits=peer_limits())
 +    runtime.register_shutdown("mail_client", mail_client.aclose)
 +
 +    def shared_mail_client() -> nullcontext[httpx.AsyncClient]:
@@ -43687,7 +43719,7 @@ index f1c3493..01a615e 100644
      # --- 4. Domain Layer ---
      user_service = UserService(
          user_repository=user_repository,
-@@ -257,10 +284,13 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+@@ -257,10 +280,13 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
          lockout_duration_minutes=settings.security.lockout_duration_minutes,
          verification_token_expiry_hours=settings.service.email_verification_expiry_hours,
          account_token_repository=PostgresAccountTokenRepository(),
@@ -43701,7 +43733,7 @@ index f1c3493..01a615e 100644
          strict=_is_strict(SPEC.environment),
          consent_policy=ConsentPolicySettings(),  # an invalid document version refuses the start
      )
-@@ -272,6 +302,10 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+@@ -272,6 +298,10 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
      state.preferences_repository = preferences_repository
      state.consent_repository = consent_repository
      state.user_service = user_service
@@ -43712,7 +43744,7 @@ index f1c3493..01a615e 100644
  
      state.initialized = True
      app.state.service = state
-@@ -329,6 +363,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+@@ -329,6 +359,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
              runtime.event_plane.subscribe(
                  "solace.users", ["user.erasure.completed"], state.user_service.handle_erasure_completed,
                  group_id=ERASURE_TRACKER_GROUP)
@@ -56526,18 +56558,21 @@ index d66a511..257b79d 100644
      assert out.returncode == 0, out.stdout + out.stderr
 diff --git a/tests/bootstrap/test_mvp_044_host_backup_alerts.py b/tests/bootstrap/test_mvp_044_host_backup_alerts.py
 new file mode 100644
-index 0000000..e33683e
+index 0000000..f7c311d
 --- /dev/null
 +++ b/tests/bootstrap/test_mvp_044_host_backup_alerts.py
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,325 @@
 +# tests/bootstrap/test_mvp_044_host_backup_alerts.py
 +"""MVP-036/MVP-044: host disk, backup freshness and audit integrity page the operator (WS-04.12).
 +
 +The behaviour of each rule is in infrastructure/prometheus/tests/solace_rules_test.yml (promtool). Here: that the rules
 +exist and read metrics that somebody writes, that node-exporter sees the host but no secret, and one live scrape."""
-+import json, re, secrets, subprocess, time
++import asyncio, json, re, secrets, subprocess, time
 +from pathlib import Path
-+import pytest, yaml
++from uuid import uuid4
++import pytest, structlog, yaml
++from solace_events.publish_retry import EventPublishRetrier
++from solace_events.schemas import CrisisDetectedEvent, EventMetadata
 +
 +REPO = Path(__file__).resolve().parents[2]
 +# the references of the compose files, so that a test runs what compose runs
@@ -56679,18 +56714,44 @@ index 0000000..e33683e
 +    assert "docker compose exec -T user-service /app/docker/entrypoint.sh python -m solace_security.audit_runtime verify" in text
 +    assert "exec -T user-service python" not in RUNBOOK
 +
++def _crisis():
++    return CrisisDetectedEvent(user_id=uuid4(), session_id=uuid4(), crisis_level="HIGH", trigger_indicators=["imminent_danger"],
++                               detection_layer=1, confidence="0.9", escalation_action="human_escalation",
++                               metadata=EventMetadata(correlation_id=uuid4(), source_service="synthetic-service"))
++
++def _lines_of_the_retrier(module):
++    """What the shared retrier (WS-06.F3) logs under the prefix that ``module`` gives it: a full queue, then a stop."""
++    async def down(event):
++        raise ConnectionError
++
++    async def lose_two():
++        retrier = EventPublishRetrier(down, service_name="synthetic-service", log_prefix=prefix, max_pending=1)
++        retrier.submit(_crisis())
++        assert retrier.submit(_crisis()) is False
++        await retrier.flush()
++
++    prefix, = re.findall(r'log_prefix="(\w+)"', (REPO / module).read_text(encoding="utf-8"))
++    with structlog.testing.capture_logs() as logs:
++        asyncio.run(lose_two())
++    return {entry["event"] for entry in logs if entry["log_level"] == "critical"}
++
 +def test_the_runbook_keeps_the_crisis_services_up_while_the_database_is_down():
 +    # handoffs 915: what they could not store yet is in their memory only
 +    text = " ".join(_section("CrisisEventPublishFailures").split())
 +    assert "Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down" in text
++    assert "nor therapy-service or diagnosis-service" in text
 +    # the first two of each service are losses that it noticed; the third is the only trace of a queue that died with a
 +    # killed container, so finding none of the first two proves nothing
++    for service, module in {"orchestrator": "orchestrator_service/src/events.py", "therapy": "therapy_service/src/main.py",
++                            "diagnosis": "diagnosis_service/src/main.py"}.items():
++        lost = {f"{service}_crisis_publish_retry_abandoned", f"{service}_crisis_publish_retry_full"}
++        assert _lines_of_the_retrier(f"services/{module}") == lost and all(f"`{line}`" in text for line in lost)
 +    safety, orchestrator = "services/safety_service/src/domain/service.py", "services/orchestrator_service/src/events.py"
 +    from_code = {"safety_crisis_record_lost": safety, "safety_crisis_record_retry_full": safety,
 +                 "safety_crisis_record_failed": safety,
-+                 "orchestrator_crisis_publish_retry_abandoned": orchestrator,
-+                 "orchestrator_crisis_publish_retry_full": orchestrator,
-+                 "orchestrator_crisis_event_publish_failed": orchestrator}
++                 "orchestrator_crisis_event_publish_failed": orchestrator,
++                 "therapy_crisis_event_publish_failed": "services/therapy_service/src/events.py",
++                 "diagnosis_crisis_event_publish_failed": "services/diagnosis_service/src/domain/service.py"}
 +    for line, module in from_code.items():
 +        assert f"`{line}`" in text and f'"{line}"' in (REPO / module).read_text(encoding="utf-8"), line
 +    assert "killed" in text and "possibly not paged" in text and "`crisis_alerts`" in text
@@ -63124,7 +63185,7 @@ index 0000000..dc421de
 +    for text in (note, generate_dev_env.__doc__):
 +        assert "RS256" in text and "AUTH_ACCEPT_LEGACY_HS256=false" in text, text
 diff --git a/tests/deploy/test_mvp_250_caddy_edge.py b/tests/deploy/test_mvp_250_caddy_edge.py
-index 9e14f0b..ba7e433 100644
+index 9e14f0b..0bc988a 100644
 --- a/tests/deploy/test_mvp_250_caddy_edge.py
 +++ b/tests/deploy/test_mvp_250_caddy_edge.py
 @@ -1,7 +1,11 @@
@@ -63169,7 +63230,7 @@ index 9e14f0b..ba7e433 100644
      env, domain = caddy["environment"], render("strict").env["DOMAIN"]
      assert env["CADDY_AUTH_SITE"] == f"auth.{domain}"
      assert not env["CADDY_API_SITE"].startswith("http")   # automatic HTTPS applies only to a plain host
-@@ -333,4 +341,278 @@ def test_caddy_validate_accepts_the_caddyfile(sites):
+@@ -333,4 +341,279 @@ def test_caddy_validate_accepts_the_caddyfile(sites):
      proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",  # noqa: S603
                            timeout=300, check=False)
      assert proc.returncode == 0, proc.stderr[-2000:]
@@ -63179,7 +63240,8 @@ index 9e14f0b..ba7e433 100644
 +
 +# --- WS-03.F4: the edge keeps secrets out of its log and its own credentials away from the upstreams ---------------
 +
-+GRAFANA_IMAGE = "grafana/grafana:10.1.0"
++# the reference of docker-compose.yml
++GRAFANA_IMAGE = "grafana/grafana:10.1.0@sha256:047c1c5aa6fef257b6c2516f95c8fcd9f28707c201c6413dd78328b6cbedff6f"
 +EDGE_PASSWORD = "synthetic-edge-password"
 +_EDGE_BASIC = "Basic " + base64.b64encode(f"admin:{EDGE_PASSWORD}".encode()).decode()
 +
@@ -63451,7 +63513,7 @@ index 9e14f0b..ba7e433 100644
 +    status, body, _ = edge.request("GET", "grafana.localhost", "/api/user", {**browser, "Cookie": session})
 +    assert status == 200 and json.loads(body)["login"] == "admin", body
 diff --git a/tests/deploy/test_mvp_348_secrets_store.py b/tests/deploy/test_mvp_348_secrets_store.py
-index 183f6fc..c827642 100644
+index 183f6fc..ea5b13c 100644
 --- a/tests/deploy/test_mvp_348_secrets_store.py
 +++ b/tests/deploy/test_mvp_348_secrets_store.py
 @@ -1,6 +1,7 @@
@@ -63653,7 +63715,7 @@ index 183f6fc..c827642 100644
          new_key, switch, *after, f"{decrypt} > /work/third.json",
          f"if SOPS_AGE_KEY_FILE=/keys/staging.agekey {decrypt} >/dev/null 2>&1; then exit 9; fi",
          "python -m deploy.render_secrets --check --env staging --sops-file /work/secrets/staging.sops.yaml",
-@@ -724,28 +761,86 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
+@@ -724,28 +761,94 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
      ])
      res = sops_tools(script, work=tmp_path)
      assert res.returncode == 0, res.stderr[-3000:]
@@ -63705,14 +63767,18 @@ index 183f6fc..c827642 100644
 +    assert "nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`" not in text
 +    section = " ".join(re.split(r"\n#{2,3} ", text.split("\n### Rotate the audit key\n", 1)[1], maxsplit=1)[0].split())
 +    for needle in ("AUDIT_HMAC_RETIRED_KEYS_JSON", "--force-recreate", "audit_runtime verify", "/app/docker/entrypoint.sh",
-+                   "unknown_key", "audit_chain_verify_failed", "no alert", "6 years", "--expect-tip"):
++                   "unknown_key", "audit_chain_verify_failed", "no alert", "6 years", "--expect-tip",
++                   "new escrow bundle for each custodian"):   # both values are key material (WS-03.10)
 +        assert needle in section, needle
 +
 +
 +@pytest.mark.integration
 +@pytest.mark.realinfra
 +def test_the_audit_key_blocks_of_the_runbook_keep_the_old_rows_verifiable(sops_tools, tmp_path, registry):
-+    """The operator's blocks as they stand: a rotation, a second run for a forgotten list, and what each leaves."""
++    """The operator's blocks as they stand: a rotation, a second run for a forgotten list, and what each leaves.
++
++    The file is encrypted to a custodian too, as on every strict host (WS-03.10), and stays so.
++    """
 +    rotate, verify, recover = (b.replace("deploy/secrets/", "/work/secrets/") for b in _blocks(RUNBOOK, "Rotate the audit key"))
 +    assert "audit_runtime verify" in verify   # it needs the running stack, so it is not run here
 +    new_value = re.search(r"^new_value\(\) \{.*?^\}$", _blocks(RUNBOOK, "Rotate a secret")[1], re.M | re.S).group(0)
@@ -63725,12 +63791,16 @@ index 183f6fc..c827642 100644
 +    script = "\n".join([
 +        "set -eu", "trap 'chmod -R a+rwX /work' EXIT",
 +        "age-keygen -o /work/key.txt 2>/dev/null && chmod 0400 /work/key.txt",
-+        'sops --encrypt --age "$(age-keygen -y /work/key.txt)" /work/plain.yaml > /work/secrets/staging.sops.yaml',
++        "age-keygen -o /work/escrow.txt 2>/dev/null && chmod 0400 /work/escrow.txt",
++        "age-keygen -y /work/escrow.txt > /work/secrets/escrow-recipients.txt",
++        'AGE="$(age-keygen -y /work/key.txt),$(cat /work/secrets/escrow-recipients.txt)"',
++        r"""printf 'creation_rules:\n  - path_regex: staging\n    age: %s\n' "$AGE" > /work/secrets/.sops.yaml""",
++        'sops --encrypt --age "$AGE" /work/plain.yaml > /work/secrets/staging.sops.yaml',
 +        "export SOPS_AGE_KEY_FILE=/work/key.txt", "FILE=/work/secrets/staging.sops.yaml",
 +        f"cp $FILE {old_copy}", new_value, rotate, f"{decrypt} > /work/rotated.json",
 +        # the list was forgotten: a new key without it
 +        "printf '%s' '\"[]\"' | sops set --value-stdin $FILE '[\"AUDIT_HMAC_RETIRED_KEYS_JSON\"]'",
-+        recover, recover, f"{decrypt} > /work/recovered.json",
++        recover, recover, f"SOPS_AGE_KEY_FILE=/work/escrow.txt {decrypt} > /work/recovered.json",
 +        "python -m deploy.render_secrets --check --env staging --sops-file $FILE",
 +    ])
 +    res = sops_tools(script, work=tmp_path)
@@ -63750,7 +63820,7 @@ index 183f6fc..c827642 100644
  @pytest.mark.integration
  @pytest.mark.realinfra
  def test_the_host_render_of_the_deploy_runbook_leaves_a_complete_directory(sops_tools, tmp_path, registry):
-@@ -766,7 +861,7 @@ def test_the_host_render_of_the_deploy_runbook_leaves_a_complete_directory(sops_
+@@ -766,7 +869,7 @@ def test_the_host_render_of_the_deploy_runbook_leaves_a_complete_directory(sops_
      assert res.returncode == 0, res.stderr[-2000:]
      one, two = ((tmp_path / f"{n}.txt").read_text(encoding="utf-8") for n in ("one", "two"))
      modes = {Path(n).name: (mode, uid) for n, mode, uid in (line.split() for line in one.splitlines())}
@@ -65223,10 +65293,10 @@ index 0000000..d7e28fc
 +        assert out.returncode == 0, (ref, out.stderr[-500:])
 diff --git a/tests/deploy/test_ws03f5_edge_keepalive.py b/tests/deploy/test_ws03f5_edge_keepalive.py
 new file mode 100644
-index 0000000..66cc6f1
+index 0000000..f8d9ea4
 --- /dev/null
 +++ b/tests/deploy/test_ws03f5_edge_keepalive.py
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,149 @@
 +"""WS-03.F5: the edge closes an idle upstream connection (60 s) before the application server would (75 s).
 +
 +The real-infrastructure test runs the repo Caddyfile in the pinned Caddy image in front of the orchestrator image,
@@ -65248,11 +65318,12 @@ index 0000000..66cc6f1
 +import pytest
 +from websockets.sync.client import connect
 +
++from tests.deploy.conftest import CADDY_IMAGE
++
 +REPO = Path(__file__).resolve().parents[2]
 +CADDYFILE = (REPO / "Caddyfile").read_text(encoding="utf-8")
 +APP_UPSTREAMS = ("orchestrator-service:8000", "user-service:8001", "notification-service:8003")
 +EDGE_IDLE_SECONDS = 60
-+CADDY_IMAGE = "caddy:2.8-alpine"
 +SITE_ENV = {"CADDY_API_SITE": "http://api.localhost:8088", "CADDY_AUTH_SITE": "http://auth.localhost:8088",
 +            "DOMAIN": "localhost", "CADDY_ADMIN_EMAIL": "dev-ops@example.invalid",
 +            "BASIC_AUTH_HASH": "$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG"}
@@ -68625,10 +68696,43 @@ index 0000000..f39fb6b
 +    assert {t: await _rows_of(pg_migrated, t, users.a) for t in TABLES} == dict.fromkeys(TABLES, 0)
 +    assert {t: await _rows_of(pg_migrated, t, users.b) for t in TABLES} == dict.fromkeys(TABLES, 1)
 diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py b/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
-index f83816d..362deef 100644
+index f83816d..1e8f7d6 100644
 --- a/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
 +++ b/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
-@@ -165,6 +165,7 @@ async def test_mvp_347_the_life_of_an_account_on_postgres_is_one_verifiable_stor
+@@ -113,12 +113,29 @@ async def test_mvp_347_parallel_guessing_on_postgres_is_one_lockout_and_a_failed
+         pushed_out = [r for r in await rows() if r["event_type"] == "auth_token_revoked"]
+         assert [(r["resource_id"], r["details"]["reason_code"]) for r in pushed_out] == [
+             (claims(first["access_token"])["sid"], "session_limit")]
+-        answers = await asyncio.gather(
+-            *(c.post(LOGIN, json={"email": email, "password": WRONG}) for _ in range(8)))
++        # Every guess has read the open account before the first one is counted, or a late one is the last case below.
++        verify, all_read = state.password_service.verify_password_async, asyncio.Barrier(8)
++
++        async def verify_together(*args):
++            async with asyncio.timeout(30):
++                await all_read.wait()
++            return await verify(*args)
++
++        with monkeypatch.context() as patch:
++            patch.setattr(state.password_service, "verify_password_async", verify_together)
++            answers = await asyncio.gather(
++                *(c.post(LOGIN, json={"email": email, "password": WRONG}) for _ in range(8)))
+         assert {r.status_code for r in answers} == {401}
++        found = await rows()
++        assert found_of(found, "auth_lockout") == [("failure", "bad_password")]
++        assert found_of(found, "auth_login_failed")[1:] == [("failure", "bad_password")] * 7
++        locked = await users.get_by_email(email)
++        assert locked.is_locked() and locked.login_attempts == 5
++        # A guess that finds the account locked is refused for that, and its password is not checked (WS-08.14).
++        assert (await c.post(LOGIN, json={"email": email, "password": WRONG})).status_code == 401
+     found = await rows()
+     assert found_of(found, "auth_lockout") == [("failure", "bad_password")]
+-    assert found_of(found, "auth_login_failed")[1:] == [("failure", "bad_password")] * 7
++    assert found_of(found, "auth_login_failed")[8:] == [("denied", "account_unavailable")]
+     assert (await audit_runtime.verify_chain()).ok is True
+ 
+ 
+@@ -165,6 +182,7 @@ async def test_mvp_347_the_life_of_an_account_on_postgres_is_one_verifiable_stor
          ("auth_login_failed", "denied", "account_unavailable"),
          ("account_deleted", "success", None),
          ("account_deleted", "success", None),
