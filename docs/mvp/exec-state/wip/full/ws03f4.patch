@@ -2242,7 +2242,7 @@ index 7698952..0000000
 -}
 \ No newline at end of file
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index a8d7ec5..f98ffb5 100644
+index a8d7ec5..19bcc17 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -31,9 +31,9 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
@@ -2252,8 +2252,8 @@ index a8d7ec5..f98ffb5 100644
 -| `ALERTMANAGER_EMAIL_TO` | The operations mailbox. Required. A person must watch it at all hours. |
 -| `ALERTMANAGER_EMAIL_FROM` | The sender. Required by the container, although the env contract does not enforce it. |
 -| `ALERTMANAGER_SMTP_SMARTHOST` | The relay, as `host:port`. Required. Port 587 uses STARTTLS, port 465 uses TLS from the start. |
-+| `ALERTMANAGER_EMAIL_TO` | The operations mailbox. Required. A person must watch it at all hours. Write `name@host` or `Name <name@host>`, and put a comma between several, never a semicolon. |
-+| `ALERTMANAGER_EMAIL_FROM` | The sender. Required by the container, although the env contract does not enforce it. One address, in the same form. The container refuses both variables in any other form (exit 64), because Alertmanager would drop every mail; put double quotes around a name with special characters. |
++| `ALERTMANAGER_EMAIL_TO` | The operations mailbox. Required. A person must watch it at all hours. Write `name@host` or `Name <name@host>`, and put a comma between several, never a semicolon. Names must be plain ASCII, without accents. |
++| `ALERTMANAGER_EMAIL_FROM` | The sender. Required by the container, although the env contract does not enforce it. One address, in the same form, the name in plain ASCII too. The container refuses both variables in any other form (exit 64), because Alertmanager would drop every mail, or encode the address together with a non-ASCII name so that a relay can refuse it; put double quotes around a name with special characters. |
 +| `ALERTMANAGER_SMTP_SMARTHOST` | The relay, as `host:port` (an IPv6 address in brackets). Required; the container refuses anything else (exit 64), but it cannot see a mistyped name. Port 587 uses STARTTLS, port 465 uses TLS from the start. The container refuses port 2465 (exit 64): Alertmanager cannot speak TLS from the start there, so use 587, 2587 or 465, also when the crisis mails use 2465. |
  | `ALERTMANAGER_SMTP_USERNAME` | The relay login. Set it only together with the password file below; empty means no login. |
  | `ALERTMANAGER_SMTP_REQUIRE_TLS` | `true` (default) or `false`. `false` turns TLS off and is only for a local mail sink: the container refuses it for any host that is not a plain compose service name or `localhost`, and together with a login. |
@@ -2377,29 +2377,30 @@ index 78cddb7..868a441 100644
  
  The roles keep the password of the first start, so change them in the database too. On the host, after the render and with
 diff --git a/infrastructure/alertmanager/render-config.sh b/infrastructure/alertmanager/render-config.sh
-index 1e1c5e4..73b8f0c 100644
+index 1e1c5e4..330ed82 100644
 --- a/infrastructure/alertmanager/render-config.sh
 +++ b/infrastructure/alertmanager/render-config.sh
-@@ -7,8 +7,9 @@
+@@ -7,8 +7,10 @@
  # password) or, without that name, from ALERTMANAGER_SMTP_PASSWORD.
  #
  # It exits 64 and names the variable when the mails could never be sent (no recipient, relay or sender, a login
 -# without a password, a password file it cannot read, a TLS flag that is neither true nor false) or would leave the
 -# host in clear text (TLS switched off for a relay that is not a local sink, or together with a login).
 +# without a password, a password file it cannot read, a TLS flag that is neither true nor false, a sender or recipient
-+# that Alertmanager cannot read as mail addresses, more than one sender, a relay that is no host:port, or port 2465) or would leave the host in clear text (TLS
-+# switched off for a relay that is not a local sink, or together with a login).
++# that Alertmanager cannot read as mail addresses or that is not plain ASCII, more than one sender, a relay that is no
++# host:port, or port 2465) or would leave the host in clear text (TLS switched off for a relay that is not a local
++# sink, or together with a login).
  #
  # This script handles the SMTP password: never add `set -x`, never print a value, and keep messages to variable
  # names only. POSIX sh (busybox in the image), LF line endings.
-@@ -43,6 +44,16 @@ if [ -n "${ALERTMANAGER_SMTP_PASSWORD_FILE+set}" ]; then
+@@ -43,6 +45,16 @@ if [ -n "${ALERTMANAGER_SMTP_PASSWORD_FILE+set}" ]; then
      ALERTMANAGER_SMTP_PASSWORD=${_value%"$_nl"}
  fi
  
 +# What Alertmanager can read as mail addresses, as extended regular expressions: x@y or Name <x@y>, each with (notes).
 +# Stricter than its parser of today, never laxer.
 +# A name with one of "(),:;<>@[]\=" in it needs double quotes ("=" could start an encoded word in an unknown charset).
-+# No "{" anywhere: Alertmanager expands templates in both values. An address is ASCII only.
++# No "{" anywhere: Alertmanager expands templates in both values.
 +_atom='[A-Za-z0-9!#$%&*+/=?^_`|~'"'"'-]+'
 +_addr="$_atom(\\.$_atom)*@[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*"
 +_word='([^] "(),:;<>@\\{=[]+|"([^"\\{]|\\[^{])*")'
@@ -2409,7 +2410,7 @@ index 1e1c5e4..73b8f0c 100644
  for _name in ALERTMANAGER_EMAIL_TO ALERTMANAGER_SMTP_SMARTHOST ALERTMANAGER_EMAIL_FROM \
      ALERTMANAGER_SMTP_USERNAME ALERTMANAGER_SMTP_PASSWORD; do
      eval "_value=\${${_name}:-}"
-@@ -57,8 +68,41 @@ for _name in ALERTMANAGER_EMAIL_TO ALERTMANAGER_SMTP_SMARTHOST ALERTMANAGER_EMAI
+@@ -57,8 +69,46 @@ for _name in ALERTMANAGER_EMAIL_TO ALERTMANAGER_SMTP_SMARTHOST ALERTMANAGER_EMAI
          *[![:space:]]*) ;;
          *) _fail "${_name} must be set" ;;
      esac
@@ -2419,6 +2420,11 @@ index 1e1c5e4..73b8f0c 100644
 +        ALERTMANAGER_EMAIL_FROM) _form=" *$_mailbox *" ;;
 +        *) continue ;;
 +    esac
++    # One character outside ASCII, even in a name or a note, and it encodes the whole From or To header, the address
++    # included; a relay that checks headers then finds no address and refuses every mail.
++    if printf '%s\n' "$_value" | LC_ALL=C grep -q '[^ -~]'; then
++        _fail "${_name} must hold a mail address in plain ASCII, names and notes too"
++    fi
 +    printf '%s\n' "$_value" | LC_ALL=C grep -Eqx -e "$_form" ||
 +        _fail "${_name} must hold a mail address (name@host or Name <name@host>); only ALERTMANAGER_EMAIL_TO takes several, with a comma between them"
  done
@@ -6493,10 +6499,10 @@ index a3cbe1c..12171a5 100644
  
      return _dependency
 diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
-index 8220314..97cfffd 100644
+index 8220314..c6d89c9 100644
 --- a/tests/bootstrap/test_mvp_036_alert_rules.py
 +++ b/tests/bootstrap/test_mvp_036_alert_rules.py
-@@ -412,3 +412,109 @@ def test_a_login_without_a_password_names_the_file_the_value_belongs_in():
+@@ -412,3 +412,140 @@ def test_a_login_without_a_password_names_the_file_the_value_belongs_in():
      # strict ignores ALERTMANAGER_SMTP_PASSWORD in the env file, so "must be set" alone sends the operator back there
      out = _alertmanager(LOGIN, f": >{PASSWORD_FILE}; RENDER_ONLY=1 {RENDER}")
      assert out.returncode == 64 and "the file ALERTMANAGER_SMTP_PASSWORD in SOLACE_SECRETS_DIR" in out.stderr, out.stderr
@@ -6574,6 +6580,30 @@ index 8220314..97cfffd 100644
 +
 +@pytest.mark.integration
 +@pytest.mark.realinfra
++@pytest.mark.parametrize("value", [
++    "S\u00f8lace & Co | #1 <ops@example.test>", '"Ops Z\u00fcrich" <ops@example.test>', "ops@example.test (n\u00f6te)",
++    "Ops (n\u00f6te) EU <ops@example.test>", "Ops\u00a0EU <ops@example.test>", "Ops \u2013 EU <ops@example.test>",
++    "\u904b\u7528 <ops@example.test>", "Ops \U0001f6a8 <ops@example.test>"],
++    ids=["name", "quoted", "note", "note-in-name", "no-break-space", "dash", "cjk", "astral"])
++@pytest.mark.parametrize("name", ["ALERTMANAGER_EMAIL_TO", "ALERTMANAGER_EMAIL_FROM"])
++def test_render_refuses_a_name_or_note_that_is_not_plain_ascii(name, value):
++    """Alertmanager encodes the whole header then, address included, and a relay can refuse a mail without an address."""
++    out = _alertmanager({**VALID_ENV, name: value}, f"RENDER_ONLY=1 {RENDER}; code=$?; ls /run/alertmanager; exit $code")
++    assert out.returncode == 64, out.stdout + out.stderr
++    assert name in out.stderr and "plain ASCII" in out.stderr and out.stdout == ""
++    assert "example.test" not in out.stderr and "Ops" not in out.stderr
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_render_refuses_one_recipient_of_several_that_is_not_plain_ascii():
++    out = _alertmanager({**VALID_ENV, "ALERTMANAGER_EMAIL_TO": "ops@example.test, Z\u00fcrich <second@example.test>"},
++                        f"RENDER_ONLY=1 {RENDER}; code=$?; ls /run/alertmanager; exit $code")
++    assert out.returncode == 64 and "plain ASCII" in out.stderr and out.stdout == "", out.stdout + out.stderr
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
 +@pytest.mark.parametrize("value", ["a@example.test, b@example.test", "Solace <a@example.test>, b@example.test"])
 +def test_render_refuses_two_senders(value):
 +    """Alertmanager wants exactly one ``from`` address, and says so only when it sends."""
@@ -6590,7 +6620,7 @@ index 8220314..97cfffd 100644
 +    ("Solace Alerts <alerts@example.test>", "ops@example.test,second@example.test"),
 +    ("<alerts@example.test>", " Dr. J. Doe-Smith <o.ps+night@ops_1.example.test> , O'Neil <o'neil@example.test>, ops@localhost,"),
 +    ('"Solace; (prod), \\"eu\\"" <alerts@example.test>', '"Ops: night, day" <ops@example.test>, "" <second@example.test>'),
-+    ("S\u00f8lace & Co | #1 <alerts@example.test>", "ops@example.test , , second@example.test"),
++    ("Solace & Co | #1 <alerts@example.test>", "ops@example.test , , second@example.test"),
 +    ("Solace (prod) <alerts@example.test>", "ops@example.test (night), Ops (prod) EU <second@example.test>"),
 +], ids=["named", "plain", "atoms", "quoted", "special", "comment"])
 +def test_render_keeps_a_named_sender_and_a_list_of_recipients(sender, recipients):
@@ -6606,6 +6636,13 @@ index 8220314..97cfffd 100644
 +    text = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
 +    row = next(line for line in text.splitlines() if line.startswith("| `ALERTMANAGER_SMTP_SMARTHOST`"))
 +    assert "2465" in row and "587" in row and "465" in row and "refuse" in row
++
++
++def test_the_alerting_runbook_says_that_mail_names_must_be_plain_ascii():
++    text = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
++    for name in ("ALERTMANAGER_EMAIL_TO", "ALERTMANAGER_EMAIL_FROM"):
++        row = next(line for line in text.splitlines() if line.startswith(f"| `{name}`"))
++        assert "plain ASCII" in row, name
 diff --git a/tests/build/test_ws12_f4_compiled_lexicon_image.py b/tests/build/test_ws12_f4_compiled_lexicon_image.py
 new file mode 100644
 index 0000000..9cd6020

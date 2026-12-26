@@ -11,6 +11,14 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-26 (02:45 UTC): clean-up of W1 to W3 joined and tested in `w3bug`; five of seven important bugs fixed
+- At 02:45 UTC (tracker): 276 of 334 done; 36 held in review; 1 in progress; 21 not started. 197 files in `exec-state/pending/`. HEAD `9b96f57`.
+- Clean-up joined and tested in `w3bug` (`3228d9d`): WS-04.F4, WS-12.F4, WS-13.F4, WS-13.F6, WS-13.F7, WS-14.F5, WS-16.F3, WS-06.F3, and the new live suite `tests/e2e/test_w3_restart.py` (restart and power cut of the whole stack: 2 passed live; it fails with the old Alertmanager mount, as it must). Safety copy: `exec-state/wip/W3-FIXES-joined.patch`.
+- Bug round (W1 to W3): 36 findings, 21 real, 7 important. Five of seven important fixed (crisis-1, events-1, hand2-566, identity-1, clinical-1). Open: ops-1 (WS-03.F4, in review) and clinical-2 (WS-15.F3, after WS-15.F2).
+- Running: WS-15.F2, WS-10.F2, WS-14.F6 (review); WS-12.F5 and WS-06.F4 (building). W4/W5 held into `w4b`: WS-04.13 and WS-16.20. WS-03.17 on its last round (`wf_600a9dca-f1b`), with the ruling to pin PostgreSQL 16.16.
+- Merges into `w3bug` go through `w123/qmerge.sh`, one after the other, then tests. Lesson: a fix lane runs the whole real-infrastructure folder of each service it touches.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-26 (00:41 UTC): bug round of W1 to W3 done; fix lanes and follow-ups running; HEAD 1169c81
 - At 00:41 UTC (tracker): 276 of 334 done; 34 held in review; 3 in progress; 21 not started. 195 files in `exec-state/pending/`. Next save 01:42 UTC.
 - HEAD `1169c81` ("follow-ups and bug round of W1 to W3").

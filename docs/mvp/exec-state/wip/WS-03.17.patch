@@ -146,19 +146,19 @@ index 444cf84..d9313f6 100644
        KAFKA_CLUSTERS_0_NAME: solace-local
 diff --git a/docs/mvp/exec-state/reports/WS-03.17-report.md b/docs/mvp/exec-state/reports/WS-03.17-report.md
 new file mode 100644
-index 0000000..bf7c690
+index 0000000..237ec9f
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.17-report.md
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,205 @@
 +# WS-03.17 report: third-party images pinned by digest (parts A and B)
 +
-+Status: DONE_WITH_CONCERNS. Base tree `c775535112d763fd27b61651164f4885a15cda42`, head tree `2a60db0c0387314efc0f18792352f51e0aaf0c4e`.
++Status: DONE_WITH_CONCERNS; Postgres is 16.16 since "Closing round 1", which replaces what earlier rounds say about it. Base tree `c775535112d763fd27b61651164f4885a15cda42`, head tree `2a60db0c0387314efc0f18792352f51e0aaf0c4e`.
 +
 +## Pins (registry digest, `docker buildx imagetools inspect`; equal to local RepoDigests where the image was present)
 +
 +| name:tag | digest |
 +|---|---|
-+| postgres:16-alpine (= `POSTGRES_IMAGE`) | sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229 |
++| postgres:16-alpine (= `POSTGRES_IMAGE`), 16.16 | sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93 |
 +| redis:7-alpine | sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe |
 +| confluentinc/cp-zookeeper:7.5.0 | sha256:02f6c042bb9a7844382fc4cedc513a44585d8a5acae873fb9e510e3ca9dcabc6 |
 +| confluentinc/cp-kafka:7.5.0 | sha256:fbbb6fa11b258a88b83f54d4f0bddfcffbf2279f99d66a843486e3da7bdfbf41 |
@@ -223,7 +223,7 @@ index 0000000..bf7c690
 +1. Weaviate 1.26.1 to 1.27.27, the last 1.27 patch - the locked client needs 1.27.0 or newer (handoffs:877, accepted in the readiness note) - a later client bump needs a later server; existing volumes cannot be assumed to downgrade.
 +2. Services that share one build (pg-restore with pg-backup) share its tag; pg-restore keeps `build` - removing it would change what `run pg-restore` does - a stale tag rule, one test line.
 +3. The test overlay may pin by digest without a tag (mailpit) and build without `image` - test only, already immutable - none for production.
-+4. Postgres stays at `POSTGRES_IMAGE` (16.14), older than today's `16-alpine` tag (16.16, sha256:e7642ac3...) - no ruling moves it - the security fixes of 16.15 and 16.16 are missed until a bump. The controller has to rule on this: see "Fix round 1", CRITICAL-1.
++4. Superseded: `POSTGRES_IMAGE` is 16.16, by the controller ruling of 2026-12-26 (see "Closing round 1"). Rounds 1 to 3 describe the 16.14 pin that came before.
 +
 +## Not verified / controller must do
 +
@@ -235,10 +235,9 @@ index 0000000..bf7c690
 +
 +## Concerns and hand-offs
 +
-+- WS-03.17 follow-up: bump `POSTGRES_IMAGE` to the current 16.x digest (needs a ruling), with `ARG`, source policy and the two compose lines.
 +- WS-04.13, WS-04.14: any new compose image must be `name:tag@sha256:`, or the new test fails at the barrier. Loki and Alloy are not resolved yet.
 +- Weaviate sends telemetry by default; `DISABLE_TELEMETRY=true` is worth adding (not an image line, so not done).
-+- One test still starts a helper from the floating `postgres:16-alpine` tag (test_mvp_349, see "Fix round 2"); `infrastructure/test/fake-llm` has an unpinned `FROM`.
++- `infrastructure/test/fake-llm` has an unpinned `FROM`.
 +- Updating a pinned image now means editing the compose file and the matching test constant.
 +- The shared local image `solace-local/backup-base:16-alpine` was rebuilt during this task and then restored to the old recipe; other lanes' `activate.sh` rebuilds it from their own tree.
 +
@@ -328,6 +327,34 @@ index 0000000..bf7c690
 +Regression on this tree (unit tier, one process at a time): tests/deploy 957 passed, 74 skipped; tests/bootstrap 698 passed, 37 skipped; tests/scripts 294 passed, 27 skipped; tests/build lint gate and import roots 18 passed. The same numbers as round 2. `tests/build/test_mvp_113_images.py` does not exist.
 +
 +Not verified: the official PostgreSQL release notes (www.postgresql.org is refused here); no full stack; the 13 references were not pulled again.
++
++## Closing round 1
++
++Status: both findings closed. Head tree: see `snapshots.log`, label `WS-03.17:close1-head`. Rule: controller ruling of 2026-12-26, `POSTGRES_IMAGE` is `postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93` (16.16) everywhere (D-16). No other version moved.
++
++**R0-CRITICAL-1, closed.** The digest moved in `scripts/db/images.py`, `docker-compose.yml`, `deploy/backup/Dockerfile`, and in `source-policy.json` and `backup-base/Dockerfile` of `tools/cloud/images/`. The table and ruling 4 above are corrected. `activate.sh` was sourced again: `solace-local/backup-base:16-alpine` is at 16.16, and so is the `solace/pg-backup:dev` built on it.
++
++**R0-CRITICAL-2, closed.** `test_mvp_349_dev_secrets.py` starts `POSTGRES_IMAGE`. Its entry is out of `EXEMPT` (called `HANDED_OFF` in round 1).
++
++New: `test_postgres_has_the_security_releases` (real infra) asks the pinned image for its version and refuses anything below 16.16. The other tests only prove that the five places agree, so they would pass if all five went back together.
++
++No test was weakened. The only pinned old behaviour was the exemption of test_mvp_349, which is removed.
++
++RED (tests changed, old pin): 2 failed, `test_postgres_has_the_security_releases` and `test_the_tests_run_the_images_that_compose_runs`; 23 passed.
++
++Mutations on a copy (clean copy 25 passed, without the pull case): the old digest in any one of the five files fails (3 cases for `images.py`, 1 for each other file); in all five together, the version case fails; the floating tag back in test_mvp_349 fails the scan.
++
++GREEN, `SOLACE_REQUIRE_REALINFRA=1`, on 16.16:
++- test_mvp_355: 26 passed, including the pull of the 13 references
++- test_mvp_349, the 9 wrapper cases: 9 passed
++- test_mvp_037: 19 passed in 22 minutes, with all 10 real cases
++- tests/migrations: 143 passed
++
++Regression (unit tier): tests/deploy 957 passed, 75 skipped (one more: the new real-infra case); tests/scripts 294 passed, 27 skipped; tests/build lint gate and import roots 18 passed.
++
++Not verified: no full stack; the real `apk add gnupg aws-cli` on the 16.16 Alpine base (stand-in used); the official PostgreSQL release notes. The upgrade of a 16.14 volume is evidence of round 1, not repeated.
++
++For the controller: `docs/superpowers/plans/2026-10-18-mvp-remediation/WS-02-data-platform-schema.md` and the WS-02.1 report still show the old digest, as history. `images.py` was the source of truth for them, so they were left as they are.
 diff --git a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile b/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile
 index f72d073..779fdbc 100644
 --- a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile

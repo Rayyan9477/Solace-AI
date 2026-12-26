@@ -4169,10 +4169,10 @@ index 0215c9e..dc743d2 100644
          """The agents for a progress update. ``max_parallel_agents`` cuts the end, so EMOTION stands before CHAT."""
 diff --git a/services/orchestrator_service/tests/test_ws10_f2_clocks_switches_notice.py b/services/orchestrator_service/tests/test_ws10_f2_clocks_switches_notice.py
 new file mode 100644
-index 0000000..be2da85
+index 0000000..c0ce921
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws10_f2_clocks_switches_notice.py
-@@ -0,0 +1,439 @@
+@@ -0,0 +1,464 @@
 +"""WS-10.F2: the monitoring notice of an unanswered safety check, the breaker's clock and the agent switches."""
 +from __future__ import annotations
 +
@@ -4458,14 +4458,15 @@ index 0000000..be2da85
 +    builder = _builder(monkeypatch, plane, None)
 +    await _leave_during_the_check(builder, LOW_TEXT)    # a thread that never had one
 +    assert plane.events == []
++    now = builder._clock()
++    builder._clock = lambda: now
 +    builder._safety_client = FakeSafety("ok", level=CrisisLevel.HIGH)
 +    await _run(builder, CALM_TEXT)
 +    builder._safety_client = FakeSafety("ok")
 +    for _ in range(gb.CRISIS_WATCH_TURNS):
 +        await _run(builder, CALM_TEXT)
-+    now = builder._clock()
 +    builder._clock = lambda: now + timedelta(minutes=gb.CRISIS_WATCH_MINUTES)
-+    await _leave_during_the_check(builder, LOW_TEXT)    # its watch is over
++    await _leave_during_the_check(builder, LOW_TEXT)    # its watch ends now
 +    assert [e.crisis_level for e in plane.events] == [CrisisLevel.HIGH]
 +
 +
@@ -4476,6 +4477,30 @@ index 0000000..be2da85
 +    await _run(builder, CALM_TEXT)
 +    now = builder._clock()
 +    builder._clock = lambda: now + timedelta(minutes=gb.CRISIS_WATCH_MINUTES)
++    await _leave_during_the_check(builder, LOW_TEXT)
++    assert [e.crisis_level for e in plane.events] == [CrisisLevel.HIGH, CrisisLevel.ELEVATED]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("stored", [True, False])
++async def test_a_client_that_leaves_in_a_watch_whose_turns_are_used_up_does_not_lose_the_notice(monkeypatch, stored):
++    plane = FakePlane()
++    builder = _builder(monkeypatch, plane, FakeSafety("ok", level=CrisisLevel.HIGH))
++    if not stored:
++        builder._checkpointer = builder._compiled = None
++    now = builder._clock()
++    builder._clock = lambda: now
++    await _run(builder, CALM_TEXT)                      # HIGH: starts the thread's crisis watch
++    builder._safety_client = FakeSafety("ok")
++    for _ in range(gb.CRISIS_WATCH_TURNS):
++        await _run(builder, CALM_TEXT)
++    key = builder._key(USER, "t-f2")
++    if stored:
++        watch = (await builder.get_compiled_graph().aget_state(gb.checkpoint_config(key))).values["crisis_watch"]
++    else:
++        watch = builder._unsaved_watches[key]
++    assert watch["turns_remaining"] == 0
++    builder._clock = lambda: now + timedelta(minutes=gb.CRISIS_WATCH_MINUTES, seconds=-1)
 +    await _leave_during_the_check(builder, LOW_TEXT)
 +    assert [e.crisis_level for e in plane.events] == [CrisisLevel.HIGH, CrisisLevel.ELEVATED]
 +

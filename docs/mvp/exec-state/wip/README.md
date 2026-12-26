@@ -1,4 +1,4 @@
-# Unfinished lanes, saved 2026-12-26 02:44 UTC
+# Unfinished lanes, saved 2026-12-26 03:46 UTC
 
 Each patch applies on the base commit named here plus the held patches of its stack (docs/mvp/exec-state/pending/), oldest first.
 
@@ -25,6 +25,6 @@ Each patch applies on the base commit named here plus the held patches of its st
 | WS-03.12 (limits at the edge, W4) | wkh33hmfw | wf_2aa6a108-c4f | ws0312 | held; joined into w4b; live: chat turn, batch of 10, WebSocket over 40 s | WS-03.12.patch (0 bytes) | f79f88a | WS-03.12 |
 | WS-13.F6 (last small audit gaps) | wgl6icvtl | wf_476c1473-0ed | ws13f6 | clean; in w3bug; then branch and w4b | WS-13.F6.patch (205877 bytes) | a5bf19d | none |
 | WS-03.11 (AWS host template, W4) | wjo2560nm | wf_bd1eb03b-1ee | ws0311 | held; joined into w4b | WS-03.11.patch (0 bytes) | 20c2a42 | WS-03.11 |
-| WS-03.17 (pinned images, W4) | whdh26fqe | wf_600a9dca-f1b | ws0317 | last round with the ruling for Postgres 16.16; hold, W4 | WS-03.17.patch (50599 bytes) | 4ab0894 | none |
+| WS-03.17 (pinned images, W4) | whdh26fqe | wf_600a9dca-f1b | ws0317 | clean (tree 0ac6996); hold check queued | WS-03.17.patch (52874 bytes) | 4ab0894 | none |
 | WS-13.17 (crisis SMS, off by default, W5) | w72iitbgl | wf_7fe7f3dc-d90 | ws1317 | held; joined into w4b | WS-13.17.patch (0 bytes) | e7cb744 | WS-13.17 |
 | WS-16.20 (robust reading of LLM symptoms, W5) | wbv47l75u | wf_21b4b8e0-207 | ws1620 | held; joined into w4b | WS-16.20.patch (0 bytes) | e7cb744 | WS-16.20 |

@@ -8072,10 +8072,10 @@ index ea822ef..d900df0 100644
                  self._pool = pool
 diff --git a/src/solace_infrastructure/silent_connections.py b/src/solace_infrastructure/silent_connections.py
 new file mode 100644
-index 0000000..b4cba31
+index 0000000..94f9b1c
 --- /dev/null
 +++ b/src/solace_infrastructure/silent_connections.py
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,253 @@
 +"""Finds and closes database connections that went silent (WS-06.F4).
 +
 +After a failover, a frozen host or a dropped route nothing answers on a pooled connection, and nobody closes it. asyncpg
@@ -8214,13 +8214,10 @@ index 0000000..b4cba31
 +            self.drop("reset_failed", exc)
 +
 +    async def close(self, *, timeout: float | None = None) -> None:
-+        """asyncpg waits for a cancelled statement without a limit, also when it was given one."""
-+        limit = CLOSE_SECONDS if timeout is None else timeout
++        """Says goodbye and waits for the server to hang up, which a silent one never does."""
 +        try:
-+            async with asyncio.timeout(limit):
-+                await super().close(timeout=limit)
++            await super().close(timeout=CLOSE_SECONDS if timeout is None else timeout)
 +        except TimeoutError as exc:
-+            self._transport.abort()  # asyncpg does not when it was still waiting
 +            self.drop("close_not_answered", exc)
 +
 +
@@ -9442,10 +9439,10 @@ index 0000000..082d090
 +        await _assert_paged_once(e2e_stack, newcomer, second, deadline=time.monotonic() + PAGE_WITHIN_S)
 diff --git a/tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py b/tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py
 new file mode 100644
-index 0000000..eb17483
+index 0000000..e8227a1
 --- /dev/null
 +++ b/tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,478 @@
 +"""WS-06.F4 on real PostgreSQL: a call on a shared pool ends although its connection went silent, and a statement that is
 +only slow is not cut off.
 +
@@ -9459,6 +9456,7 @@ index 0000000..eb17483
 +import importlib.util
 +import time
 +from collections.abc import AsyncIterator, Awaitable, Callable
++from decimal import Decimal
 +from pathlib import Path
 +from typing import Any
 +from urllib.parse import unquote, urlsplit
@@ -9470,6 +9468,10 @@ index 0000000..eb17483
 +from services.safety_service.src.domain.escalation import PostgresEscalationRepository
 +from solace_common.exceptions import DatabaseError
 +from solace_common.request_context import acting_as_user
++from solace_events.errors import EventPublishError
++from solace_events.postgres_stores import PostgresOutboxStore
++from solace_events.publisher import EventPublisher, MockKafkaProducerAdapter
++from solace_events.schemas import CrisisDetectedEvent, CrisisLevel
 +from solace_infrastructure import postgres, silent_connections
 +from solace_infrastructure.database.connection_manager import ConnectionPoolManager as CPM
 +from solace_infrastructure.postgres import PostgresClient, PostgresSettings
@@ -9864,6 +9866,22 @@ index 0000000..eb17483
 +        with pytest.raises(LOST):
 +            await _within(call, 3)
 +        assert await _within(it.pid(), 2) != pid
++
++
++async def test_a_publish_on_a_silent_connection_of_a_shared_pool_fails_as_a_publish(pg_migrated, short_limits):
++    """The event stores have limits of their own; here the pool is first, so they see a closed connection."""
++    event = CrisisDetectedEvent(user_id=uuid4(), session_id=uuid4(), crisis_level=CrisisLevel.CRITICAL,
++                                trigger_indicators=["synthetic_indicator"], detection_layer=1,
++                                confidence=Decimal("0.9"), escalation_action="page_on_call")
++    async with _shared(pg_migrated) as it:
++        store = PostgresOutboxStore(it.pool, source_service=f"svc-06f4-{uuid4().hex[:8]}")
++        publisher = EventPublisher(MockKafkaProducerAdapter(), store)
++        await publisher.start()
++        it.silence()
++        with pytest.raises(EventPublishError):
++            await _within(publisher.publish(event, "test.ws06f4"), 5)
++        await _within(publisher.publish(event, "test.ws06f4"), 5)
++        assert await publisher.flush_outbox() == 1
 +
 +
 +async def test_after_ten_silent_connections_the_pool_has_ten_that_work(pg_migrated, short_limits):

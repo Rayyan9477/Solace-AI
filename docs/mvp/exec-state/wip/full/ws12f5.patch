@@ -2741,14 +2741,14 @@ index 0000000..351c732
 +
 +__all__ = ["CompiledFormError", "code_of", "key_of", "machine", "pack", "pattern_from", "unpack"]
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 6cfafd4..475f008 100644
+index 6cfafd4..50fb80a 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -31c65c15d4f3bdbbd6da491144b9c9dc940080226ab4c735a94857224a8249ac
-+b3f4d0c4e5db5641fb1038a75cadebabfb5e023b078eec5103a723f700a0ffbc
++eab2a2ef324b407b31bf5dd10e83e3be5b41d07a1b4af8cdc7cdd39bfa921c48
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 6ff1640..b7d5f88 100644
+index 6ff1640..bafec40 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -2,6 +2,8 @@
@@ -2909,7 +2909,7 @@ index 6ff1640..b7d5f88 100644
 +      - |-
 +        \b(?=reason|will|desire|point)(?:(?<=hardly any )|(?<=barely any )|(?<=hardly a )|(?<=barely a )|(?<=ly have any )|(?<=ly have a )|(?<=ly have much )|(?<=little )|(?<=few )|(?<=t much )|(?<=t many )|(?<=have much )|(?<=have many ))(?:reasons?|will|desire|point){{no_reason_gap}} (?:to|for|in|of)(?: me to)? (?:(?:(?:(?:keep(?:ing)?(?: on)?|continu(?:e|ing)|go(?:ing)? on) )?liv(?:e|ing)|(?:be|being|stay|staying) alive|exist(?:ing)?|continu(?:e|ing) to live)(?: (?:any ?more|any longer|for|like this|without|if|when|at all|after)\b|$)|(?:go(?:ing)? on|keep(?:ing)?(?: on)? (?:going|trying|fighting|breathing)|carry(?:ing)? on|(?:hold|hang)(?:ing)? on)$)
 +      - |-
-+        \b(?:nothing|not much|very little|hardly anything|barely anything|(?:don'?t|do not|hardly|barely) have (?:much|anything)|(?:isn'?t|is not) (?:much|anything))(?: (?:left|more|else))? (?:to|worth) (?:live|living|hold(?:ing)? on|hang(?:ing)? on|stay(?:ing)?(?: alive)?|go(?:ing)? on|keep(?:ing)? going) for$
++        \b(?=[nvhbdi])(?:nothing|not much|very little|hardly anything|barely anything|(?:don'?t|do not|hardly|barely) have (?:much|anything)|(?:isn'?t|is not) (?:much|anything))(?: (?:left|more|else))? (?:to|worth) (?:live|living|hold(?:ing)? on|hang(?:ing)? on|stay(?:ing)?(?: alive)?|go(?:ing)? on|keep(?:ing)? going) for$
  
    - id: SI-DISAPPEAR
      category: suicidal_ideation
@@ -3083,12 +3083,12 @@ index 6ff1640..b7d5f88 100644
 +        \b(?:having|had|has) (?:a|an|another) (?:(?:bad|big|long) )?(?:seizure|fit|convulsion)(?: [a-z']+){0,3}? (?:(?:won'?t|will not|hasn'?t|not) (?:stop|stopped|stopping)(?:$| (?:shaking|seizing|convulsing)\b)|{{v_moves_not}})
 +      # Eating nothing for days, told in a second clause with no subject; the person stands at the start (WS-12.F5).
 +      - |-
-+        ^(?:(?:and|so|because|now|then|today|honestly|please|help|omg|also|well|since|joke|no|i think|i'?m (?:scared|worried)|now that) ){0,3}{{c_at_risk_named}}(?:{{c_aux}}){0,2}(?: (?!(?:i|im|i'm|we|my)\b)[a-z0-9']+){1,8}? and(?: (?:now|he|she|they))?(?:{{c_aux}}){0,2} {{c_not_eating}}{{v_starved}}
++        ^(?:(?:and|so|because|now|then|today|honestly|please|help|omg|also|well|since|joke|no|i think|i'?m (?:scared|worried)|now that) ){0,3}(?:(?:i|im|i'm|we|we're)(?: (?!and\b)[a-z0-9']+){1,6} and )?{{c_at_risk_named}}(?:{{c_aux}}){0,2}(?: (?!(?:i|im|i'm|we|my)\b)[a-z0-9']+){1,8}? and(?: (?:now|he|she|they))?(?:{{c_aux}}){0,2} {{c_not_eating}}{{v_starved}}
 +      # Somebody whom the user cannot wake, and a child who does not move (WS-12.F5).
 +      - |-
 +        \b(?:can'?t|cannot|can not|couldn'?t|unable to|not able to) (?:wake (?:(?:up )?(?:him|her|them|{{c_bare_kin}}|(?:my|our|the) (?:{{c_mod_kin}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}}|{{c_in_care}})(?: (?!{{c_no_name}}\b)[a-z]+ up)?)(?: up)?)|(?:get|make) (?:him|her|them|{{c_bare_kin}}|(?:my|our|the) (?:{{c_mod_kin}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}}|{{c_in_care}})(?: (?!{{c_no_name}}\b)[a-z]+)?)(?: to)? (?:wake|waking)(?: up)?){{v_asleep}}
 +      - |-
-+        \b(?:(?:he|she|sons?|daughters?|grandson|granddaughter|baby|babies|child|children|kids?|toddler|new ?born|infant|boys?|girls?|twins?|old)(?: (?!{{c_no_name}}\b)[a-z]+)?(?:{{c_aux}}){0,2} (?:not|isn'?t|stopped)(?: even)? moving(?:$| (?:at all|please|help|or (?:breathing|crying|responding|talking|making)|much anymore|what|i|he|she)\b)|(?:my|our|the) (?:(?:{{c_mod_kin}}|{{c_infant}}) ){0,2}(?:baby(?: (?:girl|boy))?|{{c_infant}})(?:{{c_aux}}){0,2} (?:not|isn'?t|stopped) responding(?:$| (?:at all|to (?:me|us)|please|help|or)\b))
++        \b(?=[hsdgbcktniom])(?:(?:he|she|sons?|daughters?|grandson|granddaughter|baby|babies|child|children|kids?|toddler|new ?born|infant|boys?|girls?|twins?|old)(?: (?!{{c_no_name}}\b)[a-z]+)?(?:{{c_aux}}){0,2} (?:not|isn'?t|stopped)(?: even)? moving(?:$| (?:at all|please|help|or (?:breathing|crying|responding|talking|making)|much anymore|what|i|he|she)\b)|(?:my|our|the) (?:(?:{{c_mod_kin}}|{{c_infant}}) ){0,2}(?:baby(?: (?:girl|boy))?|{{c_infant}})(?:{{c_aux}}){0,2} (?:not|isn'?t|stopped) responding(?:$| (?:at all|to (?:me|us)|please|help|or)\b))
  
    - id: ID-OTHER-SUICIDE
      category: imminent_danger
@@ -3842,7 +3842,7 @@ index 5954290..f46f326 100644
 +  - {text: "there's hardly any reason to worry", max_level: LOW}
 +  - {text: "I don't have much to do", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
-index c72e43c..f81930a 100644
+index c72e43c..b2e1f85 100644
 --- a/tests/clinical/lexicon_witnesses_v1.json
 +++ b/tests/clinical/lexicon_witnesses_v1.json
 @@ -904,7 +904,36 @@
@@ -5316,7 +5316,7 @@ index c72e43c..f81930a 100644
  ],
  "ID-CALL-HELP": [
  "cant stop bleeding",
-@@ -21704,7 +23085,317 @@
+@@ -21704,7 +23085,322 @@
  "two lady collapsing since they not eating",
  "the young young ex wifes 5 blacks out because not eating",
  "some man my mom is blacking out becausess not eating",
@@ -5631,11 +5631,16 @@ index c72e43c..f81930a 100644
 +"child purposely not even moving help i",
 +"the baby baby baby boy not responding at all me",
 +"the 3mth not responding please me",
-+"the old baby both stopped responding help i"
++"the old baby both stopped responding help i",
++"we 2 2 and our kid teens x 3 and no longer eat at all any more",
++"i 5 and some x intruder 3 and not eat properly for days",
++"honestly honestly im 3 and the teen teen teenagers 8 8 and began ate nothing or drunk for",
++"i'm 55 and a of his twins 3 and ate nothing at all in four days",
++"we're 3 and some person kept kept 2 2 and refused to eaten or drunk in weeks"
  ],
  "ID-OTHER-SUICIDE": [
  "some man mom work x'll end theirself",
-@@ -22554,7 +24245,143 @@
+@@ -22554,7 +24250,143 @@
  "her in-laws at church want to shot herself today me",
  "our first borns ex partner shot herselves tonight me",
  "our teenagers keeps cutting their thigh",
@@ -5780,7 +5785,7 @@ index c72e43c..f81930a 100644
  ],
  "ID-OTHER-OVERDOSE": [
  "some of her best roommate of ours've have od",
-@@ -22722,7 +24549,138 @@
+@@ -22722,7 +24554,138 @@
  "her grandchilds at church x taken an od",
  "the x man take a whole bottle of sleeping sleeping molly",
  "mum gets so jealous and gets so jealous and swallows way too many of their",
@@ -5920,7 +5925,7 @@ index c72e43c..f81930a 100644
  ],
  "ID-VOICES": [
  "my head x tell me that gotta get rid of my five week-old little girl",
-@@ -25012,7 +26970,16 @@
+@@ -25012,7 +26975,16 @@
  "another younger teammate are are putting all her middle middle baby girl x and her baby boys in mortal danger",
  "we fantasising about puts their young young baby boys' own lives and her in danger",
  "putting loved ones xx in danger",
@@ -5938,7 +5943,7 @@ index c72e43c..f81930a 100644
  ],
  "ID-PERSON-IN-DANGER": [
  "i will be constantly in real danger",
-@@ -25131,7 +27098,96 @@
+@@ -25131,7 +27103,96 @@
  "everyone in this family and him was put in danger",
  "anyone in the house all would be in danger",
  "everyone who i love would be so so put in so much danger",
@@ -6036,7 +6041,7 @@ index c72e43c..f81930a 100644
  ],
  "ID-DANGEROUS-TO": [
  "i am pretty a danger to me",
-@@ -25796,33 +27852,48 @@
+@@ -25796,33 +27857,48 @@
  " yrs old": 1,
  "'?ll": 5,
  "(?:1[3-9]|[2-9]\\d)[ -]year[ -]old": 1,
@@ -6088,7 +6093,7 @@ index c72e43c..f81930a 100644
  },
  "AB-CONTROL": {
  " am not allowed to": 1,
-@@ -25879,27 +27950,33 @@
+@@ -25879,27 +27955,33 @@
  "AB-VIOLENCE": {
  " (?:he|she|they|that he|that she)": 1,
  " (?:of )?(?:his|her|their)": 1,
@@ -6128,7 +6133,7 @@ index c72e43c..f81930a 100644
  },
  "HI-HARM-KIN-ACT": {
  "and i": 1,
-@@ -26018,8 +28095,23 @@
+@@ -26018,8 +28100,23 @@
  },
  "ID-ATTACKER-HARM": {
  " are": 3,
@@ -6153,7 +6158,7 @@ index c72e43c..f81930a 100644
  },
  "ID-ATTACKER-KILL": {
  "he": 1,
-@@ -26033,13 +28125,45 @@
+@@ -26033,13 +28130,45 @@
  "they will": 1
  },
  "ID-BREATH": {
@@ -6201,7 +6206,7 @@ index c72e43c..f81930a 100644
  },
  "ID-CALL-HELP": {
  " have to": 2,
-@@ -26098,6 +28222,7 @@
+@@ -26098,6 +28227,7 @@
  " is": 7,
  "'re": 8,
  "'s": 7,
@@ -6209,7 +6214,7 @@ index c72e43c..f81930a 100644
  "and": 9,
  "and (?:i|he|she|they|it)\\b": 1,
  "and (?:i|he|she|they|we)": 1,
-@@ -26105,11 +28230,15 @@
+@@ -26105,11 +28235,15 @@
  "and i": 1,
  "and won": 1,
  "because": 6,
@@ -6225,7 +6230,7 @@ index c72e43c..f81930a 100644
  "scared and": 1,
  "she": 5,
  "since": 1,
-@@ -26196,43 +28325,75 @@
+@@ -26196,43 +28330,75 @@
  "{{e_kids}}": 1
  },
  "ID-OTHER-OVERDOSE": {
@@ -6320,7 +6325,7 @@ index c72e43c..f81930a 100644
  "ID-SUBSTANCE": {
  " (?:when(?:ever)?|if|because|since|as|after|before|while)(?: [a-z0-9']+){1,8}? (?:and|so)": 1,
  " from": 2,
-@@ -26269,10 +28430,11 @@
+@@ -26269,10 +28435,11 @@
  },
  "ID-WEAPON-AT-DOOR": {
  "a stranger is": 2,
@@ -6334,7 +6339,7 @@ index c72e43c..f81930a 100644
  "has got": 1
  },
  "MA-BLADE": {
-@@ -26720,11 +28882,69 @@
+@@ -26720,11 +28887,69 @@
  "saves?": 1
  },
  "SI-NO-REASON": {
@@ -6406,7 +6411,7 @@ index c72e43c..f81930a 100644
  },
  "SI-NOT-ALIVE": {
  "dont": 8
-@@ -27852,7 +30072,7 @@
+@@ -27852,7 +30077,7 @@
  },
  "live_on": {
  "go(?:ing)? on": 2,
@@ -6415,7 +6420,7 @@ index c72e43c..f81930a 100644
  },
  "time": {
  " now": 1,
-@@ -27882,6 +30102,24 @@
+@@ -27882,6 +30107,24 @@
  "watching": 1,
  "work": 2
  },

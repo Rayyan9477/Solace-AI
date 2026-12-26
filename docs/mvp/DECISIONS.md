@@ -336,6 +336,7 @@ Counts: Decided (default): 16; Decided (changed from default): 6; Default accept
 | 2026-10-19 | Decided (default): Accepted as the default. | owner |
 | 2026-11-02 | As built (security bumps within D-16; controller Rulings WS-01.F1 and WS-01.F2): pip-audit found 92 advisories in the tested pins. F1 fixed 60 with same-major bumps and accepted 32 with reasons, each expiring by 2027-01-31 (`scripts/ci/accepted_vulns.yaml`). | controller |
 | 2026-11-03 | As built (WS-01.F2), fixing the checkpoint-path advisories, including deserialization/RCE. The full regression stayed at baseline. New pins:<br>- langgraph 1.0.10<br>- langgraph-checkpoint 4.1.1 (major)<br>- langgraph-checkpoint-postgres 3.1.1<br>- langchain-core 1.3.3<br>- pydantic-settings 2.14.2<br>- fastapi 0.133.0<br>- starlette 1.3.1 (major)<br>- prometheus-fastapi-instrumentator 8.0.0<br><br>9 runtime advisories remain accepted, with reasons:<br>- aiosmtplib (WS-13.7)<br>- cryptography (WS-01.10)<br>- langchain-anthropic<br>- the checkpoint-postgres PostgresStore issue (unused)<br>- langgraph-sdk | controller |
+| 2026-12-26 | PostgreSQL pinned at 16.16 (security releases), controller ruling for WS-03.17; every image task checks for a newer 16.x first | controller |
 
 ### D-17
 
