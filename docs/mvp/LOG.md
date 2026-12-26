@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-26 (07:56 UTC): all seven important bugs fixed and joined in `w3bug` (now `030df88`); testing round prepared
+- At 07:56 UTC (tracker): 276 of 334 done; 37 held in review; 0 in progress; 21 not started. 198 files in `exec-state/pending/`. Pushed `bc1eba5`, `c341297`, `6c5726f`, `8808e0e` (07:55 UTC; HEAD).
+- All seven important bugs of the bug round are fixed and joined (clinical-2 with WS-15.F3). Joined and tested in `w3bug` (now `030df88`; safety copy `exec-state/wip/W3-FIXES-joined.patch`): WS-04.F5, WS-13.F8, WS-06.F4, WS-15.F3. The known red (`test_mvp_072_client_contract`) is green again.
+- Ruling (controller): a therapy session lives 14 days in the encrypted Redis store instead of 24 hours. The privacy text for users and the clinician must say so (hand-off written).
+- Open for W1 to W3: WS-12.F5 (word list v1.1; `wf_b2ec8f42-c50`; fix round 1 after four important findings) and WS-03.F5 (no request lost on idle connections; `wf_ad797a4e-41b`; re-review).
+- Live runs in strict: the first, on `c9d74ba`, gave 114 of 115 (one registration got a 502 from the edge; cause open; not seen in three repeats). The second, on `030df88`: boot 56, chat 29, crisis 14, faults 14 passed so far; restart and dev boot running.
+- Testing round prepared: `controller/round.sh` and `round.py` (734 test files in 52 groups, each exactly once); `live.sh` records all container logs. It starts when the two open tasks are joined; then the landing, then W4.
+- W4: WS-03.17 held and joined into `w4b`. No new W4 or W5 lanes before the clean-up is landed. ETA told to the owner: about 21:00 Pakistan time on 26 December, depending on the word list.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-26 (03:47 UTC): clean-up joined in `w3bug` (now `c9d74ba`); six of seven important bugs fixed; WS-04.F5 and WS-13.F8 running
 - At 03:47 UTC (tracker): 276 of 334 done; 36 held in review; 1 in progress; 21 not started. 197 files in `exec-state/pending/`. Pushed `9b96f57` (02:44 UTC) and `0e3affa` (03:46 UTC).
 - Joined and tested in `w3bug` (now `c9d74ba`; safety copy `exec-state/wip/W3-FIXES-joined.patch`): WS-15.F2, WS-14.F6, WS-03.F4, WS-10.F2. One known red until WS-04.F5 is merged: `test_mvp_072_client_contract` (the degraded table misses `therapy_turn_failed`; the line is in `ws04f5`).

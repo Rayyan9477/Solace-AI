@@ -27,11 +27,16 @@ index 5743373..46eb098 100644
  .Python
  /build/
 diff --git a/Caddyfile b/Caddyfile
-index 24bf524..1ac03fe 100644
+index 24bf524..4dddbbb 100644
 --- a/Caddyfile
 +++ b/Caddyfile
-@@ -24,12 +24,42 @@
+@@ -22,14 +22,47 @@
+ #   - /ready and /health are never routed either (owner ruling, WS-03.F1): their bodies
+ #     name the dependencies and show outages; /live stays routed for uptime monitors;
  #   - a path with a decoded control character is refused (400) before the proxy;
++#   - the edge closes an idle upstream connection after 60 s, before the application servers do (75 s,
++#     --timeout-keep-alive): a request that meets the server's close gets a 502. A keepalive line alone leaves
++#     2 idle connections per upstream, so each block keeps Caddy's 32 too (WS-03.F5);
  #   - X-Forwarded-For: Caddy trusts no incoming XFF (no trusted_proxies) and appends exactly
  #     one hop, so the apps run with TRUSTED_PROXY_HOPS=1 in strict (D-26);
 -#   - no access log: request lines can carry identifiers.
@@ -74,7 +79,40 @@ index 24bf524..1ac03fe 100644
  }
  
  # Paths the edge never forwards: metrics, API docs, status, readiness and health reports and
-@@ -116,14 +146,18 @@ grafana.{$DOMAIN} {
+@@ -73,6 +106,10 @@
+                 health_passes 1
+                 lb_try_duration 10s
+                 lb_try_interval 250ms
++                transport http {
++                    keepalive 60s
++                    keepalive_idle_conns_per_host 32
++                }
+             }
+         }
+     }
+@@ -87,6 +124,10 @@
+             health_passes 1
+             lb_try_duration 10s
+             lb_try_interval 250ms
++            transport http {
++                keepalive 60s
++                keepalive_idle_conns_per_host 32
++            }
+         }
+     }
+ }
+@@ -107,6 +148,10 @@
+             health_passes 1
+             lb_try_duration 10s
+             lb_try_interval 250ms
++            transport http {
++                keepalive 60s
++                keepalive_idle_conns_per_host 32
++            }
+         }
+     }
+ }
+@@ -116,14 +161,18 @@ grafana.{$DOMAIN} {
      basic_auth {
          admin {$BASIC_AUTH_HASH}
      }
@@ -108,6 +146,91 @@ index 6d787fd..6571757 100644
    - {name: THERAPY_SESSION_STORE_MAX_MESSAGES, services: [therapy-service], format: int, dev_default: "50", strict_default: "50", group: clinical}
    - {name: THERAPY_ORCHESTRATOR_MAX_PROCESSING_TIME_MS, services: [therapy-service], format: int, dev_default: "7000", strict_default: "7000", group: clinical, notes: below ORCHESTRATOR_AGENT_TIMEOUT_SECONDS}
    - {name: THERAPY_ORCHESTRATOR_CONTEXT_ASSEMBLY_TIMEOUT_MS, services: [therapy-service], format: int, dev_default: "1500", strict_default: "1500", group: clinical}
+diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
+index 4fb1515..36d602d 100644
+--- a/docker-compose.prod.yml
++++ b/docker-compose.prod.yml
+@@ -163,7 +163,7 @@ services:
+   orchestrator-service:
+     ports: !reset []  # Only reachable via Caddy
+     # the empty-secret check, then the CMD of the image
+-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--ws-max-size", "16384"]
++    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75", "--ws-max-size", "16384"]
+     environment:
+       <<: [*app-strict-env, *llm-strict-env]
+       BEDROCK_ENDPOINT_URL: !reset null
+@@ -191,7 +191,7 @@ services:
+ 
+   user-service:
+     ports: !reset []
+-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+     environment:
+       <<: *app-strict-env
+       USER_SERVICE_ENV: ${ENVIRONMENT:?ENVIRONMENT must be set}
+@@ -212,7 +212,7 @@ services:
+ 
+   safety-service:
+     ports: !reset []
+-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.safety_service.src.main:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.safety_service.src.main:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+     environment:
+       <<: [*app-strict-env, *llm-strict-env]
+       BEDROCK_ENDPOINT_URL: !reset null
+@@ -232,7 +232,7 @@ services:
+ 
+   diagnosis-service:
+     ports: !reset []
+-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.diagnosis_service.src.main:app", "--host", "0.0.0.0", "--port", "8004", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.diagnosis_service.src.main:app", "--host", "0.0.0.0", "--port", "8004", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+     environment:
+       <<: [*app-strict-env, *llm-strict-env]
+       BEDROCK_ENDPOINT_URL: !reset null
+@@ -251,7 +251,7 @@ services:
+ 
+   therapy-service:
+     ports: !reset []
+-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.therapy_service.src.main:app", "--host", "0.0.0.0", "--port", "8006", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.therapy_service.src.main:app", "--host", "0.0.0.0", "--port", "8006", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+     environment:
+       <<: [*app-strict-env, *llm-strict-env]
+       BEDROCK_ENDPOINT_URL: !reset null
+@@ -270,7 +270,7 @@ services:
+ 
+   memory-service:
+     ports: !reset []
+-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.memory_service.src.main:app", "--host", "0.0.0.0", "--port", "8005", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.memory_service.src.main:app", "--host", "0.0.0.0", "--port", "8005", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+     environment:
+       <<: *app-strict-env
+       # P1-9: the memory runtime gate (MemoryServiceAppSettings.environment) follows ENVIRONMENT
+@@ -285,7 +285,7 @@ services:
+ 
+   personality-service:
+     ports: !reset []
+-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.personality_service.src.main:app", "--host", "0.0.0.0", "--port", "8007", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.personality_service.src.main:app", "--host", "0.0.0.0", "--port", "8007", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+     environment:
+       <<: [*app-strict-env, *llm-strict-env]
+       BEDROCK_ENDPOINT_URL: !reset null
+@@ -305,7 +305,7 @@ services:
+ 
+   notification-service:
+     ports: !reset []
+-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8003", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8003", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+     environment:
+       <<: *app-strict-env
+       # P1-9: the notification runtime gate (ServiceConfig.env) follows ENVIRONMENT so the
+@@ -331,7 +331,7 @@ services:
+ 
+   analytics-service:
+     ports: !reset []
+-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8009", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8009", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+     environment:
+       <<: *app-strict-env
+       # P1-9: the analytics runtime gate (ServiceConfig.env) follows ENVIRONMENT so docs/CORS
 diff --git a/docker-compose.yml b/docker-compose.yml
 index 32361ea..5dc5579 100644
 --- a/docker-compose.yml
@@ -1102,6 +1225,16 @@ index 7d09a9d..ddd2407 100644
      except ProvisionCliError as exc:
          code, created, message = exc.exit_code, exc.created, str(exc)
      except _SAFE_ERRORS as exc:
+diff --git a/services/analytics-service/Dockerfile b/services/analytics-service/Dockerfile
+index 6383c65..3f6ae15 100644
+--- a/services/analytics-service/Dockerfile
++++ b/services/analytics-service/Dockerfile
+@@ -30,4 +30,4 @@ USER appuser
+ EXPOSE 8009
+ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+-CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8009", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8009", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
 diff --git a/services/analytics-service/src/consumer.py b/services/analytics-service/src/consumer.py
 index a461cdb..30054ca 100644
 --- a/services/analytics-service/src/consumer.py
@@ -1551,7 +1684,7 @@ index 0000000..73206f5
 +              _at(_notice(), now - timedelta(minutes=3)), _at(_assessment("CRITICAL", **ids), now)]
 +    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"ELEVATED": 1, "CRITICAL": 1}
 diff --git a/services/diagnosis_service/Dockerfile b/services/diagnosis_service/Dockerfile
-index 1d08bd8..5c12ff2 100644
+index 1d08bd8..b6e09a6 100644
 --- a/services/diagnosis_service/Dockerfile
 +++ b/services/diagnosis_service/Dockerfile
 @@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
@@ -1574,6 +1707,12 @@ index 1d08bd8..5c12ff2 100644
  COPY services/__init__.py ./services/__init__.py
  COPY services/shared/ ./services/shared/
  COPY infrastructure/__init__.py ./infrastructure/__init__.py
+@@ -28,4 +34,4 @@ USER appuser
+ EXPOSE 8004
+ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+-CMD ["python", "-m", "uvicorn", "services.diagnosis_service.src.main:app", "--host", "0.0.0.0", "--port", "8004", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++CMD ["python", "-m", "uvicorn", "services.diagnosis_service.src.main:app", "--host", "0.0.0.0", "--port", "8004", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
 diff --git a/services/diagnosis_service/src/domain/models.py b/services/diagnosis_service/src/domain/models.py
 index ce50142..68ccfe9 100644
 --- a/services/diagnosis_service/src/domain/models.py
@@ -2164,7 +2303,7 @@ index 0000000..34ebda9
 +    await _turn(all_workers.reader(), uid, sid, "I can't sleep", _old())
 +    assert [s.name for s in (await all_workers.stored(sid)).symptoms] == ["sleep_disturbance"]
 diff --git a/services/memory_service/Dockerfile b/services/memory_service/Dockerfile
-index 253b7a7..54e943c 100644
+index 253b7a7..01d9191 100644
 --- a/services/memory_service/Dockerfile
 +++ b/services/memory_service/Dockerfile
 @@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
@@ -2187,6 +2326,12 @@ index 253b7a7..54e943c 100644
  COPY services/__init__.py ./services/__init__.py
  COPY services/shared/ ./services/shared/
  COPY infrastructure/__init__.py ./infrastructure/__init__.py
+@@ -28,4 +34,4 @@ USER appuser
+ EXPOSE 8005
+ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+-CMD ["python", "-m", "uvicorn", "services.memory_service.src.main:app", "--host", "0.0.0.0", "--port", "8005", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++CMD ["python", "-m", "uvicorn", "services.memory_service.src.main:app", "--host", "0.0.0.0", "--port", "8005", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
 diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
 index edba7f3..7296c86 100644
 --- a/services/memory_service/src/api.py
@@ -2798,6 +2943,16 @@ index 0000000..cba64bd
 +    service = MemoryService(SETTINGS, redis_cache=_Redis())
 +    service._store_to_tier(stored, "tier_3_session")
 +    assert await _found(service, user_id, a) == [stored]
+diff --git a/services/notification-service/Dockerfile b/services/notification-service/Dockerfile
+index 8cabe86..9350917 100644
+--- a/services/notification-service/Dockerfile
++++ b/services/notification-service/Dockerfile
+@@ -29,4 +29,4 @@ USER appuser
+ EXPOSE 8003
+ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+-CMD ["python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8003", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++CMD ["python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8003", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
 diff --git a/services/notification-service/src/api.py b/services/notification-service/src/api.py
 index b0c4c05..c6753d6 100644
 --- a/services/notification-service/src/api.py
@@ -6451,7 +6606,7 @@ index 0000000..1849220
 +        clock.advance(2 * 60)
 +    assert await channel._get_access_token() == "token-2" and len(minted) == 2
 diff --git a/services/orchestrator_service/Dockerfile b/services/orchestrator_service/Dockerfile
-index d522c41..a4bdfde 100644
+index d522c41..5984e55 100644
 --- a/services/orchestrator_service/Dockerfile
 +++ b/services/orchestrator_service/Dockerfile
 @@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
@@ -6474,6 +6629,12 @@ index d522c41..a4bdfde 100644
  COPY services/__init__.py ./services/__init__.py
  COPY services/shared/ ./services/shared/
  COPY infrastructure/__init__.py ./infrastructure/__init__.py
+@@ -28,4 +34,4 @@ USER appuser
+ EXPOSE 8000
+ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+-CMD ["python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--ws-max-size", "16384"]
++CMD ["python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75", "--ws-max-size", "16384"]
 diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
 index 3658279..382da9f 100644
 --- a/services/orchestrator_service/src/agents/therapy_agent.py
@@ -6722,7 +6883,7 @@ index 3d8e0f9..b349b38 100644
  
  SyncHandler = Callable[[OrchestratorEvent], None]
 diff --git a/services/orchestrator_service/src/infrastructure/clients.py b/services/orchestrator_service/src/infrastructure/clients.py
-index b70e182..7ed95dc 100644
+index b70e182..6a6e6c3 100644
 --- a/services/orchestrator_service/src/infrastructure/clients.py
 +++ b/services/orchestrator_service/src/infrastructure/clients.py
 @@ -13,6 +13,7 @@ from enum import Enum
@@ -6733,7 +6894,24 @@ index b70e182..7ed95dc 100644
  from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
  from urllib.parse import urlsplit
  from uuid import UUID
-@@ -158,7 +159,7 @@ class CircuitBreaker:
+@@ -24,6 +25,7 @@ import httpx
+ from prometheus_client import Counter
+ from pydantic import Field, ValidationError
+ from pydantic_settings import BaseSettings, SettingsConfigDict
++from solace_common.peer_http import peer_limits
+ from solace_infrastructure.runtime import StartupDependencyError, is_strict_environment
+ from solace_infrastructure.runtime.metrics import _metric
+ from solace_security.service_auth import service_auth_headers
+@@ -50,8 +52,6 @@ _PEER_URL_FIELDS = (
+ AGENT_NODE_SECONDS = 10.0
+ # The last call of a node ends this much before the node, so that its timeout counts for the circuit breaker.
+ _NODE_MARGIN_SECONDS = 0.1
+-# uvicorn closes an idle connection after 5 s. A POST that meets the close would fail, and is not sent again.
+-_KEEPALIVE_SECONDS = 3.0
+ 
+ 
+ _HOST_NAME = re.compile(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*")
+@@ -158,7 +158,7 @@ class CircuitBreaker:
          self._recovery_timeout = recovery_timeout
          self._state = CircuitState.CLOSED
          self._failure_count = 0
@@ -6742,7 +6920,7 @@ index b70e182..7ed95dc 100644
          self._probing = False
          self._lock = asyncio.Lock()
  
-@@ -179,7 +180,7 @@ class CircuitBreaker:
+@@ -179,7 +179,7 @@ class CircuitBreaker:
          async with self._lock:
              self._failure_count += 1
              self._probing = False
@@ -6751,7 +6929,7 @@ index b70e182..7ed95dc 100644
              if self._failure_count >= self._failure_threshold:
                  self._state = CircuitState.OPEN
                  logger.warning("circuit_breaker_opened", failures=self._failure_count)
-@@ -195,9 +196,8 @@ class CircuitBreaker:
+@@ -195,9 +195,8 @@ class CircuitBreaker:
          HALF_OPEN admits one request at a time, the probe. Whoever made it records its result or releases it.
          """
          async with self._lock:
@@ -6763,6 +6941,44 @@ index b70e182..7ed95dc 100644
                      self._state = CircuitState.HALF_OPEN
                      self._probing = False
                      logger.info("circuit_breaker_half_open")
+@@ -235,6 +234,7 @@ class BaseServiceClient:
+                 timeout=httpx.Timeout(self._config.timeout_seconds),
+                 headers={"Content-Type": "application/json"},
+                 verify=verify,
++                limits=peer_limits(),
+             )
+         return self._client
+ 
+@@ -470,7 +470,7 @@ class AgentHttpClient:
+             base_url=base_url,
+             timeout=None,  # noqa: S113 - _call limits the whole attempt; httpx would limit each step of it
+             transport=transport,
+-            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=_KEEPALIVE_SECONDS),
++            limits=peer_limits(),
+             cookies=CookieJar(DefaultCookiePolicy(allowed_domains=())),  # none: the pool serves every user
+         )
+ 
+diff --git a/services/orchestrator_service/src/langgraph/crisis_screen.py b/services/orchestrator_service/src/langgraph/crisis_screen.py
+index 5b6f123..28a357b 100644
+--- a/services/orchestrator_service/src/langgraph/crisis_screen.py
++++ b/services/orchestrator_service/src/langgraph/crisis_screen.py
+@@ -25,6 +25,7 @@ from solace_clinical import (
+     screen_text,
+ )
+ from solace_common.enums import CrisisLevel
++from solace_common.peer_http import peer_limits
+ from solace_security.service_auth import service_auth_headers
+ 
+ from ..events import session_uuid
+@@ -319,7 +320,7 @@ class SafetyCheckClient:
+     ) -> None:
+         self._url = base_url.rstrip("/") + _SAFETY_CHECK_PATH
+         self._timeout = timeout_seconds
+-        self._http = httpx.AsyncClient(timeout=timeout_seconds, transport=transport)
++        self._http = httpx.AsyncClient(timeout=timeout_seconds, transport=transport, limits=peer_limits())
+ 
+     async def check(self, *, user_id: str, session_id: str, turn_id: UUID, content: str, channel: str) -> RemoteCheck:
+         """
 diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
 index f3ed68b..8b0634e 100644
 --- a/services/orchestrator_service/src/langgraph/graph_builder.py
@@ -6979,6 +7195,27 @@ index 0215c9e..dc743d2 100644
  
      def _progress_agents(self, has_active_treatment: bool, deteriorating: bool) -> list[AgentType]:
          """The agents for a progress update. ``max_parallel_agents`` cuts the end, so EMOTION stands before CHAT."""
+diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
+index 1436da2..acf7e34 100644
+--- a/services/orchestrator_service/src/main.py
++++ b/services/orchestrator_service/src/main.py
+@@ -27,6 +27,7 @@ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ from services.shared.infrastructure.llm_client import LLMClientSettings, UnifiedLLMClient
++from solace_common.peer_http import peer_limits
+ from solace_infrastructure.gdpr.consumer import (
+     erasure_group_id,
+     register_user_erasure_consumer,
+@@ -192,7 +193,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         app.state.event_bridge = event_bridge
+         runtime.register_shutdown("event_bridge", event_bridge.stop)
+ 
+-        peer_http = httpx.AsyncClient(timeout=PEER_CHECK_TIMEOUT_SECONDS)
++        peer_http = httpx.AsyncClient(timeout=PEER_CHECK_TIMEOUT_SECONDS, limits=peer_limits())
+         runtime.register_shutdown("peer_http", peer_http.aclose)
+         register_orchestrator_readiness(
+             runtime,
 diff --git a/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py b/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py
 index 4bd0a78..c69aa54 100644
 --- a/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py
@@ -7587,8 +7824,18 @@ index 0000000..027a4e7
 +    reply = update["agent_results"][0]["response_content"]
 +    assert all(resource["contact"] in reply for resource in crisis_resources("en-US"))
 +    assert update.get("safety_flags", {}).get("risk_level") != CrisisLevel.CRITICAL.value  # a calm message
+diff --git a/services/personality_service/Dockerfile b/services/personality_service/Dockerfile
+index f317b62..4cefe62 100644
+--- a/services/personality_service/Dockerfile
++++ b/services/personality_service/Dockerfile
+@@ -28,4 +28,4 @@ USER appuser
+ EXPOSE 8007
+ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+-CMD ["python", "-m", "uvicorn", "services.personality_service.src.main:app", "--host", "0.0.0.0", "--port", "8007", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++CMD ["python", "-m", "uvicorn", "services.personality_service.src.main:app", "--host", "0.0.0.0", "--port", "8007", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
 diff --git a/services/safety_service/Dockerfile b/services/safety_service/Dockerfile
-index 61337b7..7e754af 100644
+index 61337b7..6be00ad 100644
 --- a/services/safety_service/Dockerfile
 +++ b/services/safety_service/Dockerfile
 @@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
@@ -7611,6 +7858,12 @@ index 61337b7..7e754af 100644
  COPY services/__init__.py ./services/__init__.py
  COPY services/shared/ ./services/shared/
  COPY infrastructure/__init__.py ./infrastructure/__init__.py
+@@ -28,4 +34,4 @@ USER appuser
+ EXPOSE 8002
+ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+-CMD ["python", "-m", "uvicorn", "services.safety_service.src.main:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++CMD ["python", "-m", "uvicorn", "services.safety_service.src.main:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
 diff --git a/services/safety_service/src/domain/crisis_detector.py b/services/safety_service/src/domain/crisis_detector.py
 index cceb253..6515245 100644
 --- a/services/safety_service/src/domain/crisis_detector.py
@@ -7782,7 +8035,7 @@ index 0000000..25762c4
 +        result = await service.detect_crisis(uuid4(), "synthetic", user_risk_history=history)
 +        assert (asked.pop(), result.crisis_level) == (watched, L.ELEVATED if watched else L.LOW)
 diff --git a/services/therapy_service/Dockerfile b/services/therapy_service/Dockerfile
-index a1942ce..691b6e5 100644
+index a1942ce..156601e 100644
 --- a/services/therapy_service/Dockerfile
 +++ b/services/therapy_service/Dockerfile
 @@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
@@ -7805,6 +8058,12 @@ index a1942ce..691b6e5 100644
  COPY services/__init__.py ./services/__init__.py
  COPY services/shared/ ./services/shared/
  COPY infrastructure/__init__.py ./infrastructure/__init__.py
+@@ -28,4 +34,4 @@ USER appuser
+ EXPOSE 8006
+ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+-CMD ["python", "-m", "uvicorn", "services.therapy_service.src.main:app", "--host", "0.0.0.0", "--port", "8006", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++CMD ["python", "-m", "uvicorn", "services.therapy_service.src.main:app", "--host", "0.0.0.0", "--port", "8006", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
 diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
 index cb0967d..839939f 100644
 --- a/services/therapy_service/src/api.py
@@ -11868,6 +12127,16 @@ index 0000000..3e0e0b1
 +    assert (await worker.process_message(sid, world.uid, NORMAL, [])).error_code == "SESSION_NOT_FOUND"
 +    await asyncio.sleep(0.1)
 +    assert _ended(worker) == [] and await world.left() == []
+diff --git a/services/user-service/Dockerfile b/services/user-service/Dockerfile
+index b874fb5..0b9b8f8 100644
+--- a/services/user-service/Dockerfile
++++ b/services/user-service/Dockerfile
+@@ -30,4 +30,4 @@ USER appuser
+ EXPOSE 8001
+ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+-CMD ["python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
++CMD ["python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
 diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
 index c5d103f..66808e8 100644
 --- a/services/user-service/src/api.py
@@ -16301,6 +16570,26 @@ index ff47a30..49e3014 100644
                  continue
              return True
      return False
+diff --git a/src/solace_common/peer_http.py b/src/solace_common/peer_http.py
+new file mode 100644
+index 0000000..dff89c1
+--- /dev/null
++++ b/src/solace_common/peer_http.py
+@@ -0,0 +1,14 @@
++"""The connection limits of an HTTP client that lives longer than one call (WS-03.F5)."""
++from __future__ import annotations
++
++import httpx
++
++# A POST that meets the close of an idle connection fails, and is not sent again. So a client closes first: before
++# our servers (75 s, ``--timeout-keep-alive``) and before uvicorn's default of 5 s, which a peer of a rolling deploy
++# still runs with.
++CLIENT_KEEPALIVE_SECONDS = 3.0
++
++
++def peer_limits() -> httpx.Limits:
++    """httpx's own connection limits, with the shorter keep-alive."""
++    return httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=CLIENT_KEEPALIVE_SECONDS)
 diff --git a/src/solace_events/__init__.py b/src/solace_events/__init__.py
 index a951186..8b52df3 100644
 --- a/src/solace_events/__init__.py
@@ -17644,10 +17933,18 @@ index a3cbe1c..12171a5 100644
  
      return _dependency
 diff --git a/src/solace_security/service_auth.py b/src/solace_security/service_auth.py
-index 94114d8..c85d38b 100644
+index 94114d8..10d81ac 100644
 --- a/src/solace_security/service_auth.py
 +++ b/src/solace_security/service_auth.py
-@@ -188,6 +188,7 @@ class ServiceCredentials:
+@@ -18,6 +18,7 @@ import structlog
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
++from solace_common.peer_http import peer_limits
+ from solace_common.request_context import get_correlation_headers
+ 
+ from .auth import AuthSettings, InMemoryTokenBlacklist, JWTManager, TokenType
+@@ -188,6 +189,7 @@ class ServiceCredentials:
      expires_at: datetime
      permissions: list[str] = field(default_factory=list)
      refresh_threshold_seconds: int = 300
@@ -17655,7 +17952,7 @@ index 94114d8..c85d38b 100644
  
      @property
      def is_expired(self) -> bool:
-@@ -195,9 +196,14 @@ class ServiceCredentials:
+@@ -195,9 +197,14 @@ class ServiceCredentials:
  
      @property
      def should_refresh(self) -> bool:
@@ -17673,7 +17970,7 @@ index 94114d8..c85d38b 100644
  
  
  @dataclass
-@@ -314,7 +320,8 @@ class ServiceTokenManager:
+@@ -314,7 +321,8 @@ class ServiceTokenManager:
              # An obo token never outlives OBO_TOKEN_TTL_SECONDS, whatever was asked for.
              obo_max_minutes = OBO_TOKEN_TTL_SECONDS // 60
              expire_mins = min(expire_minutes or obo_max_minutes, obo_max_minutes)
@@ -17683,7 +17980,7 @@ index 94114d8..c85d38b 100644
  
          # Create the token
          token = jwt_manager.create_service_token(
-@@ -335,6 +342,7 @@ class ServiceTokenManager:
+@@ -335,6 +343,7 @@ class ServiceTokenManager:
              expires_at=expires_at,
              permissions=all_permissions,
              refresh_threshold_seconds=refresh_threshold,
@@ -17691,6 +17988,14 @@ index 94114d8..c85d38b 100644
          )
  
          if obo_sub is not None:
+@@ -510,6 +519,7 @@ class ServiceAuthenticatedClient:
+             self._client = httpx.AsyncClient(
+                 base_url=self._base_url,
+                 timeout=httpx.Timeout(self._timeout),
++                limits=peer_limits(),
+             )
+         return self._client
+ 
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
 index 7a6ac62..535441e 100644
 --- a/src/solace_testing/e2e.py
@@ -17916,6 +18221,356 @@ index 8220314..f0db8a0 100644
 +    for name in ("ALERTMANAGER_EMAIL_TO", "ALERTMANAGER_EMAIL_FROM"):
 +        row = next(line for line in text.splitlines() if line.startswith(f"| `{name}`"))
 +        assert "plain ASCII" in row, name
+diff --git a/tests/build/keepalive_probe_app.py b/tests/build/keepalive_probe_app.py
+new file mode 100644
+index 0000000..c04c043
+--- /dev/null
++++ b/tests/build/keepalive_probe_app.py
+@@ -0,0 +1,19 @@
++"""WS-03.F5 probe app (not a test module): every POST is answered with a small JSON body.
++
++`test_ws03f5_keepalive.py` serves it with a real uvicorn to time an idle keep-alive connection.
++"""
++from __future__ import annotations
++
++from fastapi import FastAPI
++
++app = FastAPI()
++
++
++@app.get("/live")
++def live() -> dict:
++    return {"ok": True}
++
++
++@app.post("/{path:path}")
++def accept(path: str) -> dict:
++    return {"ok": True}
+diff --git a/tests/build/test_ws03f5_keepalive.py b/tests/build/test_ws03f5_keepalive.py
+new file mode 100644
+index 0000000..de71d36
+--- /dev/null
++++ b/tests/build/test_ws03f5_keepalive.py
+@@ -0,0 +1,319 @@
++"""WS-03.F5: no request is lost because an idle connection closes.
++
++A POST that meets the close of its connection fails, and is not sent again. So each hop closes from the side that
++would send the next request: clients after 3 s, the edge after 60 s (tests/deploy), the servers after 75 s.
++"""
++from __future__ import annotations
++
++import ast
++import asyncio
++import contextlib
++import http.client
++import signal
++import socket
++import subprocess
++import sys
++import time
++from pathlib import Path
++from uuid import uuid4
++
++import httpx
++import pytest
++import yaml
++
++from scripts.ci import dockerfiles
++
++ROOT = Path(__file__).resolve().parents[2]
++FLAG, SERVER_SECONDS = "--timeout-keep-alive", 75
++UVICORN_DEFAULT_SECONDS = 5   # what a peer of a rolling deploy still runs with
++FROZEN = {"config_service"}   # D-19: not built into any profile
++SERVICE_DOCKERFILES = sorted(p for p in ROOT.glob("services/*/Dockerfile") if p.parent.name not in FROZEN)
++COMPOSE_FILES = sorted([*ROOT.glob("docker-compose*.yml"), *ROOT.glob("infrastructure/test/compose/*.yml")])
++
++
++# --- the flags of the images and of the commands that repeat them ----------------------------------------------------
++
++def _keepalive_of(argv: list[str]) -> str | None:
++    return argv[argv.index(FLAG) + 1] if FLAG in argv[:-1] else None
++
++
++@pytest.mark.parametrize("dockerfile", SERVICE_DOCKERFILES, ids=lambda p: p.parent.name)
++def test_ws03f5_every_service_image_keeps_idle_connections_for_75s(dockerfile: Path) -> None:
++    cmd = dockerfiles.parse(dockerfile).cmd
++    assert cmd[:3] == ["python", "-m", "uvicorn"]
++    assert _keepalive_of(cmd) == str(SERVER_SECONDS)
++
++
++class _ComposeLoader(yaml.SafeLoader):
++    """Compose's own tags (``!reset``, ``!override``) read as plain values."""
++
++
++_ComposeLoader.add_multi_constructor("!", lambda loader, suffix, node: None)
++
++
++def _compose_services(path: Path) -> dict:
++    return (yaml.load(path.read_text(encoding="utf-8"), _ComposeLoader) or {}).get("services") or {}  # noqa: S506
++
++
++def _uvicorn_commands() -> list[tuple[str, str, list[str]]]:
++    found = []
++    for path in COMPOSE_FILES:
++        for name, service in _compose_services(path).items():
++            for key in ("command", "entrypoint"):
++                value = (service or {}).get(key)
++                argv = value.split() if isinstance(value, str) else [str(v) for v in value or []]
++                if any("uvicorn" in a for a in argv):
++                    found.append((path.name, name, argv))
++    return found
++
++
++def _image_cmd(service: str) -> list[str]:
++    dockerfile = _compose_services(ROOT / "docker-compose.yml")[service]["build"]["dockerfile"]
++    return dockerfiles.parse(ROOT / dockerfile).cmd
++
++
++def test_ws03f5_a_compose_command_that_starts_uvicorn_is_its_image_command() -> None:
++    commands = _uvicorn_commands()
++    assert len(commands) >= len(SERVICE_DOCKERFILES), "the strict commands of the prod overlay were not found"
++    for file, service, argv in commands:
++        image = _image_cmd(service)
++        assert argv[argv.index("python"):] == image, f"{file}: {service} differs from its image"
++        assert _keepalive_of(argv) == str(SERVER_SECONDS), f"{file}: {service}"
++
++
++def test_ws03f5_no_connection_limit_counts_the_idle_connections() -> None:
++    """uvicorn's --limit-concurrency counts idle keep-alive connections: with 75 s they would answer 503."""
++    argvs = [dockerfiles.parse(p).cmd for p in SERVICE_DOCKERFILES] + [argv for _, _, argv in _uvicorn_commands()]
++    assert not [a for argv in argvs for a in argv if a.startswith("--limit-concurrency")]
++    assert not [p.name for p in COMPOSE_FILES if "UVICORN_LIMIT_CONCURRENCY" in p.read_text(encoding="utf-8")]
++
++
++# --- the clients -----------------------------------------------------------------------------------------------------
++
++def test_ws03f5_each_hop_closes_before_the_next_one() -> None:
++    from solace_common.peer_http import CLIENT_KEEPALIVE_SECONDS, peer_limits
++
++    edge_seconds = 60
++    assert CLIENT_KEEPALIVE_SECONDS < UVICORN_DEFAULT_SECONDS < edge_seconds < SERVER_SECONDS
++    limits = peer_limits()
++    assert limits.keepalive_expiry == CLIENT_KEEPALIVE_SECONDS
++    # httpx.Limits() alone has no connection limit: the client's own defaults stay
++    assert (limits.max_connections, limits.max_keepalive_connections) == (100, 20)
++
++
++# Long-lived clients that do not take the peer limits, and why.
++NOT_A_PEER_CLIENT = {
++    "services/notification-service/src/domain/channels.py": "external SMS and push providers, not a uvicorn peer",
++    "infrastructure/api_gateway/kong_config.py": "Kong admin API, not a uvicorn peer; no MVP service uses it",
++    "services/user-service/src/oauth.py": "Google; the factory's client is closed after one use",
++    "services/user-service/src/domain/service.py": "the factory's client is used in one `async with`",
++}
++
++
++def _long_lived_clients(path: Path) -> list[int]:
++    """Lines that make an httpx client outside a ``with``, without ``limits=peer_limits()``."""
++    tree = ast.parse(path.read_text(encoding="utf-8"))
++    scoped = {id(item.context_expr) for node in ast.walk(tree) if isinstance(node, ast.With | ast.AsyncWith)
++              for item in node.items}
++    lines = []
++    for node in ast.walk(tree):
++        if not isinstance(node, ast.Call) or id(node) in scoped:
++            continue
++        if ast.unparse(node.func) not in ("httpx.AsyncClient", "httpx.Client", "AsyncClient"):
++            continue
++        limits = next((k.value for k in node.keywords if k.arg == "limits"), None)
++        if limits is None or ast.unparse(limits) != "peer_limits()":
++            lines.append(node.lineno)
++    return lines
++
++
++def test_ws03f5_every_long_lived_client_takes_the_peer_limits() -> None:
++    sources = [p for base in ("src", "services", "infrastructure") for p in (ROOT / base).rglob("*.py")
++               if "tests" not in p.parts and "solace_testing" not in p.parts]
++    offenders = {rel: lines for p in sources if (rel := p.relative_to(ROOT).as_posix()) not in NOT_A_PEER_CLIENT
++                 and (lines := _long_lived_clients(p))}
++    assert offenders == {}
++
++
++# --- a real uvicorn and the real client classes ----------------------------------------------------------------------
++
++DELAY = 0.25   # each direction of the link, so that a request can cross the server's close on the way
++PAUSE = UVICORN_DEFAULT_SECONDS - DELAY   # idle time at the client: the request arrives after a 5 s server closed
++
++
++def _free_port() -> int:
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++@contextlib.contextmanager
++def _uvicorn(*flags: str):
++    port = _free_port()
++    proc = subprocess.Popen(  # noqa: S603 - this interpreter, and the flags of our own Dockerfile
++        [sys.executable, "-m", "uvicorn", "keepalive_probe_app:app", "--app-dir", str(Path(__file__).parent),
++         "--host", "127.0.0.1", "--port", str(port), *flags], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++    try:
++        deadline = time.monotonic() + 60
++        while True:
++            try:
++                httpx.get(f"http://127.0.0.1:{port}/live", timeout=1, trust_env=False).raise_for_status()
++                break
++            except httpx.HTTPError:
++                assert proc.poll() is None and time.monotonic() < deadline, "uvicorn did not start"
++                time.sleep(0.1)
++        yield port, proc
++    finally:
++        proc.kill()
++        proc.communicate(timeout=15)
++
++
++def _image_flags() -> list[str]:
++    return dockerfiles.uvicorn_flags(dockerfiles.parse(ROOT / "services/orchestrator_service/Dockerfile"))
++
++
++@contextlib.asynccontextmanager
++async def _slow_link(port: int):
++    """A TCP relay to ``port`` that delivers every byte, and the close, ``DELAY`` seconds late."""
++    tasks: set[asyncio.Task] = set()
++
++    async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
++        queue: asyncio.Queue = asyncio.Queue()
++
++        async def read() -> None:
++            data = b"-"
++            while data:
++                try:
++                    data = await reader.read(65536)
++                except OSError:
++                    data = b""
++                queue.put_nowait((asyncio.get_running_loop().time() + DELAY, data))
++
++        async def write() -> None:
++            while True:
++                due, data = await queue.get()
++                await asyncio.sleep(max(0.0, due - asyncio.get_running_loop().time()))
++                if not data:
++                    writer.close()
++                    return
++                writer.write(data)
++
++        await asyncio.gather(read(), write())
++
++    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
++        tasks.add(asyncio.current_task())
++        up_reader, up_writer = await asyncio.open_connection("127.0.0.1", port)
++        await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
++
++    server = await asyncio.start_server(serve, "127.0.0.1", 0)
++    try:
++        yield f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
++    finally:
++        server.close()
++        for task in tasks:
++            task.cancel()
++        await asyncio.gather(*tasks, return_exceptions=True)
++
++
++async def _twice(send) -> str:
++    """Two POSTs with ``PAUSE`` between them: "ok", or what the second one failed with."""
++    await send()
++    await asyncio.sleep(PAUSE)
++    try:
++        await send()
++    except httpx.TransportError as e:
++        return type(e).__name__
++    return "ok"
++
++
++async def test_ws03f5_the_link_reproduces_the_lost_post() -> None:
++    """The control of the two tests below: httpx's own 5 s against uvicorn's own 5 s loses the request."""
++    with _uvicorn("--no-access-log") as (port, _):
++        async with _slow_link(port) as url, httpx.AsyncClient(base_url=url, trust_env=False) as client:
++            async def send() -> None:
++                (await client.post("/x", json={})).raise_for_status()
++
++            assert await _twice(send) == "RemoteProtocolError"
++
++
++async def test_ws03f5_the_image_flags_keep_a_client_with_5s_expiry_safe() -> None:
++    with _uvicorn(*_image_flags()) as (port, _):
++        async with _slow_link(port) as url, httpx.AsyncClient(base_url=url, trust_env=False) as client:
++            async def send() -> None:
++                (await client.post("/x", json={})).raise_for_status()
++
++            assert await _twice(send) == "ok"
++
++
++class _Tokens:
++    def get_or_create_token(self, *args):
++        return type("Credentials", (), {"token": "synthetic"})()
++
++
++async def test_ws03f5_the_client_classes_lose_nothing_against_a_5s_server(monkeypatch) -> None:
++    """A rolling deploy: the peer still closes idle connections after uvicorn's default."""
++    from services.orchestrator_service.src.infrastructure import clients
++    from services.orchestrator_service.src.langgraph import crisis_screen
++    from solace_security.service_auth import ServiceAuthenticatedClient
++
++    async def no_auth(*args, **kwargs) -> dict:
++        return {}
++
++    monkeypatch.setattr(clients, "service_auth_headers", no_auth)
++    monkeypatch.setattr(crisis_screen, "service_auth_headers", no_auth)
++
++    with _uvicorn("--no-access-log") as (port, _):
++        async with _slow_link(port) as url:
++            base = clients.BaseServiceClient(clients.ClientConfig(base_url=url, max_retries=0))
++            agent = clients.AgentHttpClient(service="therapy-service", base_url=url, timeout_seconds=30)
++            screen = crisis_screen.SafetyCheckClient(url, timeout_seconds=30)
++            authed = ServiceAuthenticatedClient("orchestrator-service", _Tokens(), base_url=url)
++
++            async def by_base() -> None:
++                answer = await base.post("/x", {})
++                if not answer.success:
++                    raise httpx.RemoteProtocolError(answer.error or "failed")
++
++            async def by_agent() -> None:
++                (await agent.post_json("/x", {}, user_id=None)).raise_for_status()
++
++            async def by_screen() -> None:
++                check = await screen.check(user_id=str(uuid4()), session_id=str(uuid4()), turn_id=uuid4(),
++                                           content="synthetic", channel="chat")
++                # the probe answers without a level, which reads as "error" after a delivered request
++                if reasons.pop() != "unreadable_level":
++                    raise httpx.RemoteProtocolError(check.status)
++
++            reasons: list[str] = []
++            monkeypatch.setattr(screen, "_failed", lambda status, reason, turn_id: (
++                reasons.append(reason), crisis_screen.failed_check(status))[1])
++
++            async def by_authed() -> None:
++                (await authed.post("/x", json={})).raise_for_status()
++
++            names = ("BaseServiceClient", "AgentHttpClient", "SafetyCheckClient", "ServiceAuthenticatedClient")
++            try:
++                results = await asyncio.gather(*(_twice(f) for f in (by_base, by_agent, by_screen, by_authed)))
++            finally:
++                for close in (base.close, agent.aclose, screen.aclose, authed.close):
++                    await close()
++    assert dict(zip(names, results, strict=True)) == dict.fromkeys(names, "ok")
++
++
++# --- shutdown --------------------------------------------------------------------------------------------------------
++
++def test_ws03f5_sigterm_ends_the_server_at_once_with_idle_connections_open() -> None:
++    with _uvicorn(*_image_flags()) as (port, proc):
++        connections = [http.client.HTTPConnection("127.0.0.1", port, timeout=10) for _ in range(20)]
++        try:
++            for conn in connections:
++                conn.request("GET", "/live")
++                assert conn.getresponse().read()
++            started = time.monotonic()
++            proc.send_signal(signal.SIGTERM)
++            proc.wait(timeout=15)
++            assert time.monotonic() - started < 10
++            assert all(conn.sock.recv(1) == b"" for conn in connections)   # the server closed every idle one
++        finally:
++            for conn in connections:
++                conn.close()
 diff --git a/tests/build/test_ws12_f4_compiled_lexicon_image.py b/tests/build/test_ws12_f4_compiled_lexicon_image.py
 new file mode 100644
 index 0000000..9cd6020
@@ -18799,6 +19454,52 @@ index a9fa69c..efe31a8 100644
  ]
  
  
+diff --git a/tests/deploy/keepalive_probe/f5_probe_app.py b/tests/deploy/keepalive_probe/f5_probe_app.py
+new file mode 100644
+index 0000000..2b128c8
+--- /dev/null
++++ b/tests/deploy/keepalive_probe/f5_probe_app.py
+@@ -0,0 +1,40 @@
++"""WS-03.F5 probe app, served inside a service image with that image's own uvicorn flags (not a test module)."""
++from __future__ import annotations
++
++import asyncio
++
++from fastapi import FastAPI, WebSocket, WebSocketDisconnect
++from fastapi.responses import StreamingResponse
++
++app = FastAPI()
++
++
++@app.get("/live")
++def live() -> dict:
++    return {"ok": True}
++
++
++@app.get("/slow")
++async def slow(seconds: float = 1.0) -> dict:
++    await asyncio.sleep(seconds)
++    return {"ok": True}
++
++
++@app.get("/stream")
++async def stream() -> StreamingResponse:
++    async def parts():
++        for i in range(4):
++            yield f"part-{i};"
++            await asyncio.sleep(2)
++
++    return StreamingResponse(parts(), media_type="text/event-stream")
++
++
++@app.websocket("/ws")
++async def echo(ws: WebSocket) -> None:
++    await ws.accept()
++    try:
++        while True:
++            await ws.send_text(await ws.receive_text())
++    except WebSocketDisconnect:
++        return
 diff --git a/tests/deploy/test_mvp_042_notification_env.py b/tests/deploy/test_mvp_042_notification_env.py
 index 887ab8a..bae6df7 100644
 --- a/tests/deploy/test_mvp_042_notification_env.py
@@ -19199,6 +19900,160 @@ index 183f6fc..06d32ce 100644
  @pytest.mark.integration
  @pytest.mark.realinfra
  def test_the_host_render_of_the_deploy_runbook_leaves_a_complete_directory(sops_tools, tmp_path, registry):
+diff --git a/tests/deploy/test_ws03f5_edge_keepalive.py b/tests/deploy/test_ws03f5_edge_keepalive.py
+new file mode 100644
+index 0000000..66cc6f1
+--- /dev/null
++++ b/tests/deploy/test_ws03f5_edge_keepalive.py
+@@ -0,0 +1,148 @@
++"""WS-03.F5: the edge closes an idle upstream connection (60 s) before the application server would (75 s).
++
++The real-infrastructure test runs the repo Caddyfile in the pinned Caddy image in front of the orchestrator image,
++which serves a probe app with the image's own command, so with its own uvicorn flags.
++"""
++from __future__ import annotations
++
++import http.client
++import json
++import re
++import secrets
++import shutil
++import socket
++import subprocess
++import time
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++
++import pytest
++from websockets.sync.client import connect
++
++REPO = Path(__file__).resolve().parents[2]
++CADDYFILE = (REPO / "Caddyfile").read_text(encoding="utf-8")
++APP_UPSTREAMS = ("orchestrator-service:8000", "user-service:8001", "notification-service:8003")
++EDGE_IDLE_SECONDS = 60
++CADDY_IMAGE = "caddy:2.8-alpine"
++SITE_ENV = {"CADDY_API_SITE": "http://api.localhost:8088", "CADDY_AUTH_SITE": "http://auth.localhost:8088",
++            "DOMAIN": "localhost", "CADDY_ADMIN_EMAIL": "dev-ops@example.invalid",
++            "BASIC_AUTH_HASH": "$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG"}
++
++
++def test_ws03f5_every_application_upstream_is_closed_by_the_edge_first() -> None:
++    proxied = re.findall(r"reverse_proxy\s+(\S+-service:\d+)", CADDYFILE)
++    assert sorted(proxied) == sorted(APP_UPSTREAMS)
++    for upstream in APP_UPSTREAMS:
++        block = re.search(rf"reverse_proxy {re.escape(upstream)} \{{(.*?)\n(\s*)\}}\n\s*\}}", CADDYFILE, re.S).group(1)
++        assert re.search(rf"transport http \{{[^}}]*\bkeepalive {EDGE_IDLE_SECONDS}s\b", block), upstream
++
++
++def _walk(node):
++    if isinstance(node, dict):
++        yield node
++        for value in node.values():
++            yield from _walk(value)
++    elif isinstance(node, list):
++        for value in node:
++            yield from _walk(value)
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_ws03f5_the_adapted_edge_closes_idle_upstream_connections_after_60s(caddy_adapt) -> None:
++    proxies = [n for n in _walk(caddy_adapt(SITE_ENV)) if n.get("handler") == "reverse_proxy"]
++    pools = {u["dial"]: p.get("transport", {}).get("keep_alive", {})
++             for p in proxies for u in p["upstreams"] if "-service" in u["dial"]}
++    # a ``keepalive`` line alone leaves Go's 2 idle connections per host, not Caddy's 32 of an unset transport
++    wanted = {"idle_timeout": EDGE_IDLE_SECONDS * 1_000_000_000, "max_idle_conns_per_host": 32}
++    assert pools == dict.fromkeys(APP_UPSTREAMS, wanted), json.dumps(pools)
++
++
++def _docker(*args: str, check: bool = True, timeout: int = 300) -> subprocess.CompletedProcess:
++    # S603: a docker argv list (no shell) built from the test code's own arguments
++    return subprocess.run([shutil.which("docker") or "docker", *args], capture_output=True, text=True,  # noqa: S603
++                          encoding="utf-8", errors="replace", timeout=timeout, check=check, cwd=REPO)
++
++
++@pytest.fixture
++def edge_and_service(tmp_path: Path):
++    """(server container, published edge port). Removes what it started and the image tag that it built."""
++    name = f"ws03f5-{secrets.token_hex(4)}"
++    server, caddy, tag = f"{name}-server", f"{name}-caddy", f"solace-{name}:test"
++    try:
++        build = _docker("build", "-q", "-f", "services/orchestrator_service/Dockerfile", "-t", tag, ".",
++                        check=False, timeout=1800)
++        assert build.returncode == 0, build.stderr[-2000:]
++        command = json.loads(_docker("image", "inspect", tag, "-f", "{{json .Config.Cmd}}").stdout)
++        app = command.index("services.orchestrator_service.src.main:app")
++        command[app:app + 1] = ["f5_probe_app:app", "--app-dir", "/probe"]
++        _docker("network", "create", name)
++        probe = REPO / "tests/deploy/keepalive_probe"
++        _docker("run", "-d", "--name", server, "--network", name, "--network-alias", "orchestrator-service",
++                "-v", f"{probe.as_posix()}:/probe:ro", tag, *command)
++        env = [o for k, v in SITE_ENV.items() for o in ("-e", f"{k}={v}")]
++        _docker("run", "-d", "--name", caddy, "--network", name, "-p", "127.0.0.1::8088",
++                "-v", f"{(REPO / 'Caddyfile').as_posix()}:/etc/caddy/Caddyfile:ro", *env,
++                "--add-host", "user-service:127.0.0.1", "--add-host", "notification-service:127.0.0.1", CADDY_IMAGE)
++        port = int(_docker("port", caddy, "8088/tcp").stdout.split(":")[-1])
++        deadline = time.monotonic() + 90
++        while True:
++            try:
++                if _get(port, "/live")[0] == 200:
++                    break
++            except OSError:
++                pass
++            assert time.monotonic() < deadline, _docker("logs", server, check=False).stderr[-2000:]
++            time.sleep(1)
++        yield server, port
++    finally:
++        _docker("rm", "-f", "-v", caddy, server, check=False)
++        _docker("network", "rm", name, check=False)
++        _docker("rmi", tag, check=False)
++
++
++def _get(port: int, path: str) -> tuple[int, str]:
++    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
++    try:
++        conn.request("GET", path, headers={"Host": "api.localhost"})
++        response = conn.getresponse()
++        return response.status, response.read().decode()
++    finally:
++        conn.close()
++
++
++def _open_from_the_edge(server: str) -> int:
++    """Established connections to the server's port that come from another host (not its own health check)."""
++    rows = [line.split() for line in _docker("exec", server, "cat", "/proc/net/tcp").stdout.splitlines()[1:]]
++    return sum(r[1].endswith(":1F40") and r[3] == "01" and not r[2].startswith("0100007F") for r in rows)
++
++
++def _burst(port: int, count: int = 6) -> None:
++    """``count`` requests at once, so that the edge opens as many connections and keeps them."""
++    with ThreadPoolExecutor(count) as pool:
++        assert [s for s, _ in pool.map(lambda _: _get(port, "/slow?seconds=1"), range(count))] == [200] * count
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_ws03f5_the_edge_closes_first_and_the_service_stops_with_idle_connections(edge_and_service) -> None:
++    server, port = edge_and_service
++    sock = socket.create_connection(("127.0.0.1", port), timeout=30)
++    with connect("ws://api.localhost:8088/ws", sock=sock, proxy=None, open_timeout=30) as ws:
++        _burst(port)
++        idle_since = time.monotonic()
++        assert _get(port, "/stream") == (200, "part-0;part-1;part-2;part-3;")   # a long, streamed answer
++        time.sleep(max(0.0, idle_since + 12 - time.monotonic()))
++        assert _open_from_the_edge(server) >= 5, "the server closed idle connections before the edge did"
++        # past the edge's 60 s, before the server's 75 s; the connection of the health probes stays in use
++        time.sleep(max(0.0, idle_since + EDGE_IDLE_SECONDS + 8 - time.monotonic()))
++        assert _open_from_the_edge(server) <= 2, "the edge kept idle connections past 60 s"
++        ws.send("still-open")
++        assert ws.recv(timeout=10) == "still-open"
++
++    _burst(port)
++    assert _open_from_the_edge(server) >= 5
++    started = time.monotonic()
++    _docker("stop", "-t", "60", server)
++    assert time.monotonic() - started < 15
++    assert _docker("inspect", server, "-f", "{{.State.ExitCode}}").stdout.strip() != "137"   # not killed
 diff --git a/tests/e2e/test_w3_restart.py b/tests/e2e/test_w3_restart.py
 new file mode 100644
 index 0000000..082d090
@@ -21317,6 +22172,19 @@ index 0000000..3f152e2
 +    assert await _within(env.digest.send_due(), 15) == 0
 +    assert await env.direct.due_risk_windows(now=env.clock(), window_seconds=0) == []
 +    assert [m.address for m in env.notifier.sent] == [PRIMARY.email] * 3
+diff --git a/tests/security/test_config_secrets_hardening.py b/tests/security/test_config_secrets_hardening.py
+index 188f89f..168ecb0 100644
+--- a/tests/security/test_config_secrets_hardening.py
++++ b/tests/security/test_config_secrets_hardening.py
+@@ -403,7 +403,7 @@ def _mutant(setting: str) -> str:
+         (_SAFETY_DOCKERFILE, "USER appuser\n", "ENV LOG_LEVEL debug\nUSER appuser\n", "LOG_LEVEL"),
+         (_SAFETY_DOCKERFILE, "USER appuser\n", "ARG FLAG=1\nENV SAFETY_DEBUG=${FLAG}\nUSER appuser\n", "SAFETY_DEBUG"),
+         (_SAFETY_DOCKERFILE, '"--log-level", "warning"', '"--log-level", "debug"', "--log-level debug"),
+-        (_SAFETY_DOCKERFILE, '"--proxy-headers"]', '"--proxy-headers", "--reload"]', "--reload"),
++        (_SAFETY_DOCKERFILE, '"--proxy-headers"', '"--proxy-headers", "--reload"', "--reload"),
+         (_SAFETY_DOCKERFILE, "USER appuser\n",
+          "ENV LEVEL=debug\nUSER appuser\nCMD uvicorn x --log-level $LEVEL\n", "--log-level debug"),
+         (_SAFETY_DOCKERFILE, 'ENTRYPOINT ["/app/docker/entrypoint.sh"]',
 diff --git a/tests/solace_events/test_mvp_054_erasure_and_retention.py b/tests/solace_events/test_mvp_054_erasure_and_retention.py
 index 6257a9f..6141acf 100644
 --- a/tests/solace_events/test_mvp_054_erasure_and_retention.py

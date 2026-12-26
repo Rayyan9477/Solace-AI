@@ -2,16 +2,17 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-## 1. Where things stand (03:47 UTC, 2026-12-26)
+## 1. Where things stand (07:56 UTC, 2026-12-26)
 
-- **Owner order (23:20 UTC, 25 Dec):** audit fixes and follow-ups of W1 to W3 first; then the testing round and the bug round on W1 to W3; then W4. No merge to `main` now; clinical sign-off later. No new W4 or W5 lane until the clean-up and the testing round are done. ETA unchanged: about 21:00 Pakistan time on 26 December for this part; W4 on 27 December. [owner, via controller]
-- **Branch:** `claude/sleepy-bell-1va8qc`; HEAD is `0e3affa` (03:46 UTC). Pushed: `9b96f57` (02:44 UTC) and `0e3affa`. `main` is `1a720d3`; do not touch it. [git log; controller]
-- **Joined and tested in `w3bug` (now `c9d74ba`; safety copy `exec-state/wip/W3-FIXES-joined.patch`):** WS-15.F2, WS-14.F6, WS-03.F4, WS-10.F2. **One known red there** until WS-04.F5 is merged: `test_mvp_072_client_contract` (the degraded table misses `therapy_turn_failed`; the line is in worktree `ws04f5`). [controller]
-- **Bug round (W1 to W3):** 36 findings, 21 real, 7 important. Six of seven important fixed (ops-1 is done with WS-03.F4). **Open:** clinical-2 (WS-15.F3, `wf_ace0dcdb-ddf`, building). [controller]
-- **Tracker, 03:47 UTC:** done 276 of 334; held (review) 36; in progress 1; not started 21. Pending patches: 197 files in `exec-state/pending/`. [tracker; ls pending]
-- **Running for W1 to W3:** WS-15.F3 (`wf_ace0dcdb-ddf`); WS-12.F5 (`wf_b2ec8f42-c50`, building); WS-06.F4 (`wf_452e8c64-684`, fix round 1 after one important finding); WS-04.F5 (`wf_3913d48c-ee0`: alarm for failed therapy turns at risk, outbox clock, doc lines); WS-13.F8 (`wf_7f7ca702-3d8`: pages before notices, clocks in the alert path, double counts). Briefs for the last two are in `briefs/`. [controller]
-- **W4:** WS-03.17 is clean with PostgreSQL 16.16 (ruling in the ledger and under D-16); its hold check runs. [controller]
-- **Merges:** `w123/qmerge.sh` sources `activate.sh` when a group needs containers. A merge also runs the contract tests of every service that shows a changed code. [controller]
+- **Owner order (23:20 UTC, 25 Dec):** clean-up of W1 to W3 first; then the testing round and the bug round; then W4. No merge to `main` now; clinical sign-off later. No new W4 or W5 lane until the clean-up is landed. ETA told to the owner: about 21:00 Pakistan time on 26 December, depending on the word list; W4 on 27 December. [owner, via controller]
+- **Branch:** `claude/sleepy-bell-1va8qc`. Pushed 07:55 UTC: `bc1eba5`, `c341297`, `6c5726f`, `8808e0e` (HEAD). `main` is `1a720d3`; do not touch it. [git log; controller]
+- **All seven important bugs of the bug round are fixed and joined** (clinical-2 with WS-15.F3). Joined and tested in `w3bug` (now `030df88`; safety copy `exec-state/wip/W3-FIXES-joined.patch`): WS-04.F5, WS-13.F8, WS-06.F4, WS-15.F3. The known red (`test_mvp_072_client_contract`) is green again. [controller]
+- **Ruling (controller):** a therapy session lives 14 days in the encrypted Redis store instead of 24 hours. It must be named in the privacy text for users and to the clinician (hand-off written). [controller]
+- **Open for W1 to W3:** WS-12.F5 (word list v1.1; `wf_b2ec8f42-c50`; fix round 1 after four important findings) and WS-03.F5 (no request lost on idle connections; `wf_ad797a4e-41b`; re-review). [controller]
+- **Live runs in strict:** the first, on `c9d74ba`, gave 114 of 115: one registration got a 502 from the edge; the cause is open and it was not seen again in three repeats. The second, on `030df88`: boot 56, chat 29, crisis 14, faults 14 passed so far; restart and the dev boot still running. [controller]
+- **Testing round prepared:** `controller/round.sh` and `round.py` (734 test files in 52 groups, each exactly once); `live.sh` records all container logs. It starts when the two open tasks are joined; then the landing on the branch; then W4. [controller]
+- **W4:** WS-03.17 is held and joined into `w4b`. No new W4 or W5 lanes before the clean-up is landed. [controller]
+- **Tracker, 07:56 UTC:** done 276 of 334; held (review) 37; not started 21. Pending patches: 198 files in `exec-state/pending/`. [tracker; ls pending]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
 
 ## 2. How to resume in a new session
