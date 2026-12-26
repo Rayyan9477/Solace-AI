@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.20-report.md b/docs/mvp/exec-state/reports/WS-16.20-report.md
 new file mode 100644
-index 0000000..5d1488d
+index 0000000..c6dd09e
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.20-report.md
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,92 @@
 +# WS-16.20 report: LLM output parses robustly, and its failures are visible (MVP-259, MVP-261)
 +
 +Status: DONE. Base tree `2003f5c609b1fc01590e65d039c53787243257a3`; the head tree is in the lane's answer.
@@ -75,6 +75,27 @@ index 0000000..5d1488d
 +8. An answer without the `risks` field has its text read too - the model may use another key - cost if wrong: a rare false page for a risk name in a list of its own.
 +
 +Still not read, as before this task: a risk under an unknown key of a plain, otherwise valid answer that also has an exact `risks` field.
++
++## Fix round 2
++
++All three findings are closed. Changed: `symptom_extractor.py` and `test_mvp_259_llm_parsing.py`.
++
++- **CRITICAL-1 (a list or an object as `type` or `severity`):** the symptom is kept, and the text of the answer is read too, for any item, also an unsure one. The claim of round 1 ("0 answers read less") was wrong for this shape; the generator did not have it.
++- **CRITICAL-2 (value of a key):** the whole value is judged. `0`, `0.0`, `-0.0`, false, null, none and no (in quotes, with a point or a space too) say no only when the closing quotation mark, a comma, a bracket, the line or the answer ends right after them. Any longer value counts.
++- **CRITICAL-3 (evidence):** the evidence (one text or a list, cut off or not, in either kind of quotation marks) is taken out before the patterns for the risk list and for keys run. For the rest of the class: when the answer is readable and only lacks the `risks` field or has a name off the list, its evidence is not read by the name pattern either. An answer that the old code could not read still has all of its text read by the name pattern, so nothing is read less than in the base.
++
++RED on the code of round 1: `115 failed, 585 passed, 15 skipped` (the skipped ones were combinations of parameters that do not apply; they are no longer generated). GREEN: `704 passed`, none skipped (four cases came after that RED: three pin what was read before, one is for a mutation that survived).
++
++Regression: `services/diagnosis_service/tests`: `8615 passed`. `tests/integration/test_diagnosis_vignette.py`: `4 passed`. `tests/alignment`: `17 passed`. `tests/contracts`: `137 passed`. Conformance `-k diagnosis`: `2 passed`. Lint gate and import roots: `18 passed`.
++
++- 60,000 random answers, now with evidence, scores, nested risks, and lists or objects as type and severity. Against the base: 0 read less, 12,465 read more, no listed symptom lost. Against round 1: 823 read more, 2,328 read less; a script checked that each of these names stood only in the evidence, under a key that says no, or as plain text under a key that is not read. One was left for a check by hand: its values are `{}`, null and 0.0.
++- 18 mutations on a copy: 17 caught at once, the survivor (a list of evidence without its closing bracket) got a case that fails on it.
++
++Proposed ruling:
++
++9. The evidence never adds a risk through the new patterns - it quotes the message, which the shared screen reads - cost if wrong: a risk that the model writes only inside the evidence of an otherwise calm answer is not read, as before this task.
++
++Still possible: a false page for another free text of the answer (not `evidence`) that holds the word "risk" with a colon and then a risk name, when the answer is not plain JSON or lacks the `risks` field. The prompt asks for no such text.
 diff --git a/services/diagnosis_service/src/domain/differential.py b/services/diagnosis_service/src/domain/differential.py
 index 6920311..92762c5 100644
 --- a/services/diagnosis_service/src/domain/differential.py
@@ -209,7 +230,7 @@ index 6920311..92762c5 100644
      def _calculate_match_confidence(self, symptom_names: set[str], symptoms: list[SymptomDTO], disorder: str,
                                       criteria: dict[str, Any]) -> tuple[float, dict[str, Any]]:
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index c536c7e..7f789e4 100644
+index c536c7e..8b408ae 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
 @@ -29,14 +29,17 @@ logger = structlog.get_logger(__name__)
@@ -247,7 +268,7 @@ index c536c7e..7f789e4 100644
  
  # The keys under which an answer gives the name of a symptom.
  _NAME_KEYS = ("name", "symptom", "symptom_name")
-@@ -54,6 +59,20 @@ _NAME_KEYS = ("name", "symptom", "symptom_name")
+@@ -54,6 +59,23 @@ _NAME_KEYS = ("name", "symptom", "symptom_name")
  _NAME_IN_TEXT = re.compile(
      rf"""\b(?:{'|'.join(_NAME_KEYS)})["'*`\\]*\s*:[\s*`\\]*(?:"([^"\\\n]*)|'([^'\\\n]*)|([^"',}}\]\n]+))"""
      r"""|[\[,]\s*["']([^"'\n]*)(?:["']\s*(?=[,\]])|\Z)""", re.IGNORECASE)
@@ -260,15 +281,18 @@ index c536c7e..7f789e4 100644
 +    rf"""["']([^"'\\\n]+)["']\s*:(?!\s*(?:(["'])\s*(?:{_SAYS_NO}\s*)?\2|["']?{_SAYS_NO}\s*\Z|{_SAYS_NO}(?:\s*[,}}\]]|[ \t]*\n)"""
 +    r"""|\[\s*\]|\{\s*\}))""", re.IGNORECASE)
 +# The evidence of a symptom, which quotes the message: a text or a list of texts, up to the end of the answer if it is cut
-+# off. In doubt it ends too early, so that it takes no risk with it.
-+_QUOTED = r"""(?:"(?:[^"\\]|\\.?)*+(?:"|\Z)|'(?:[^'\\]|\\.?)*+(?:'|\Z))"""
++# off. In doubt it ends too early or stays, so that it takes no risk with it: a text in quotation marks ends on its line, the
++# mark before a word begins another text, and a text before a colon is a key. A text without them begins on the line of
++# its own key and ends before a risk or a quoted key.
++_QUOTED = r"""(?:"(?:[^"\\\n]|\\[^\n]?)*+(?:"(?!\w)|\Z)|'(?:[^'\\\n]|\\[^\n]?)*+(?:'(?!\w)|\Z))"""
 +_EVIDENCE = re.compile(
-+    rf"""\bevidence["'*`\\]*\s*+:[\s*`]*+(?:{_QUOTED}|\[\s*+(?:{_QUOTED}(?!\s*+:)\s*+,?\s*+)*+|\\+"[^"]*+"""
-+    r"""|[^\s"'\[{\\][^",;\n{}\[\]]*+)""", re.IGNORECASE | re.DOTALL)
++    rf"""\bevidence["'*`\\]*\s*+:(?:[\s*`]*+(?:{_QUOTED}(?!\s*+:)|\[\s*+(?:{_QUOTED}(?!\s*+:)\s*+,?\s*+)*+"""
++    r"""|\\"(?:[^"\\\n]|\\\\(?:\\["\\]|[^"\\\n])?)*+(?:\\"(?!\w|\s*+:)|\\*+"?\Z))"""  # in an answer written twice
++    r"""|[ \t*`]*+(?:(?!\brisks?["'*`\\]*+\s*+:|(?<=\s)')[^",;\\\n{}\[\]])++)""", re.IGNORECASE)
  
  # These symptoms read words that count for another one already (anxiety, restlessness, hyperactivity). They say nothing
  # about how much of a message the rules have understood, so the LLM is asked as if they were not there.
-@@ -249,10 +268,74 @@ def _risks_of(item: object) -> list[str]:
+@@ -249,10 +271,74 @@ def _risks_of(item: object) -> list[str]:
      return [risk for name in names for risk in reported_risk_names(name)]
  
  
@@ -347,7 +371,7 @@ index c536c7e..7f789e4 100644
  
  
  class SymptomExtractorSettings(BaseSettings):
-@@ -295,6 +378,8 @@ class SymptomExtractor:
+@@ -295,6 +381,8 @@ class SymptomExtractor:
          self._severity_indicators = [(re.compile(rf"\b{re.escape(indicator)}\b"), severity)
                                       for indicator, severity in self._build_severity_indicators().items()]
          self._risk_patterns = self._build_risk_patterns()
@@ -356,7 +380,7 @@ index c536c7e..7f789e4 100644
          self._symptom_word = re.compile("|".join(p for c in self._symptom_patterns.values() for p in c["patterns"]))
          self._stats = {"extractions": 0, "symptoms_found": 0, "risks_detected": 0}
  
-@@ -678,56 +763,89 @@ class SymptomExtractor:
+@@ -678,56 +766,89 @@ class SymptomExtractor:
      ) -> list[SymptomDTO]:
          """Use LLM to extract symptoms when regex finds few. The risk that it reports, its failure, and the symptoms
          that the caller knows already, go to ``result``."""
@@ -644,10 +668,10 @@ index 48b95a8..eb06b3c 100644
  @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py b/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py
 new file mode 100644
-index 0000000..72fe44a
+index 0000000..a8db566
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,594 @@
 +"""MVP-259 / MVP-261: fenced or wrapped LLM JSON parses, types map case-insensitively, one bad item does not drop the
 +batch, and a bad answer is visible.
 +
@@ -1104,8 +1128,7 @@ index 0000000..72fe44a
 +
 +@pytest.mark.asyncio
 +@pytest.mark.parametrize(("quote", "write"), [
-+    pytest.param(quote, write, id=f"{q}-{w}") for q, quote in _QUOTES.items() for w, write in _WRITTEN.items()
-+    if (q, w) != ("escaped", "twice")])  # an escaped quotation mark ends the evidence there: in doubt a risk counts
++    pytest.param(quote, write, id=f"{q}-{w}") for q, quote in _QUOTES.items() for w, write in _WRITTEN.items()])
 +async def test_mvp_259_the_evidence_is_no_list_of_risks_and_no_key(quote, write) -> None:
 +    """It quotes the message, which the shared screen has read already."""
 +    _, result, _ = await _read(write({"symptoms": [{"name": "anxiety", "evidence": quote}]}))
@@ -1123,6 +1146,17 @@ index 0000000..72fe44a
 +
 +
 +@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    _FENCE.replace("{}", json.dumps({"risks": [], "symptoms": [_item(evidence=[IDEATION])]})),
++    *({"risks": [], "symptoms": [_item(evidence=[IDEATION], **more)]} for more in ({"confidence": "high"}, {"type": []})),
++], ids=["fenced", "confidence", "type"])
++async def test_mvp_259_a_name_in_a_list_of_an_unreadable_answer_counts_as_before(answer) -> None:
++    """Where a name stands is not sure in such an answer, so it is read no less than before this task."""
++    _, result, _ = await _read(answer)
++    assert result.llm_symptom_names == [IDEATION]
++
++
++@pytest.mark.asyncio
 +@pytest.mark.parametrize(("after", "write"), [
 +    pytest.param(after, write, id=f"{a}-{w}") for w, write in _WRITTEN.items()
 +    for a, after in {"list": {"risk": [HARM]}, "text": {"risk": HARM}, "key": {HARM: "daily"}}.items()
@@ -1136,16 +1170,51 @@ index 0000000..72fe44a
 +@pytest.mark.asyncio
 +@pytest.mark.parametrize("answer", [
 +    f"evidence: tired, risks: {HARM}", f"evidence: at risk: tired\nrisks: {HARM}",
-+    f'{{"evidence": ["a", "b", "risks": ["{HARM}"]', f'{{"evidence": "a, "risks": ["{HARM}"]',
-+    f"evidence: {{'{HARM}': 1}}", f"The user is at risk: {HARM}"], ids=range(6))
++    f'{{"evidence": ["a", "b", "risks": ["{HARM}"]', f'{{"evidence": ["a", "b", "risks": "{HARM}"}}',
++    f'{{"evidence": "a, "risks": ["{HARM}"]',
++    f"evidence: {{'{HARM}': 1}}", f"The user is at risk: {HARM}",
++    # no value: the next line or key is none
++    f"- symptom: fatigue\n  evidence:\n  risk: {HARM}", f"evidence: \nrisks:\n- {HARM}", f"evidence:\r\nrisk: {HARM}",
++    f"**evidence:**\n**risk:** {HARM}", f'{{"evidence": "risks": ["{HARM}"]',
++    f"{{'evidence': 'risk' : '{HARM}'", f'{{"evidence": "{HARM}": true, "b": 1', f"evidence: , risk: {HARM}",
++    f"{{'evidence': , '{HARM}': 1", f"evidence: ; risks: {HARM}", f'{{"note": "evidence: ", "{HARM}": true, "b": 1',
++    # a value without quotation marks: the risk is on the same line
++    f"evidence: tired. Risk: {HARM}", f"evidence: tired **Risks**: {HARM}", f"evidence: tired - risk : [{HARM}]",
++    f"{{'evidence': tired '{HARM}': 1",
++    # a quotation mark that is never closed, or closed by the opening one of the risk
++    f'evidence: "tired\nrisk: {HARM}', f"evidence: 'tired\nrisk: {HARM}", f'evidence: "tired\\\nrisk: {HARM}',
++    f'evidence: ["tired\nrisk: {HARM}', f'{{"evidence": "tired, risks: ["{HARM}"]',
++    f'{{"evidence": ["tired", "risks: ["{HARM}"]',
++    f'evidence: "tired. Risk: {HARM}\nend: 1', f"evidence: 'tired, risk: {HARM}\n- end: 1",
++    f'evidence: \\"tired\nrisk: {HARM}',
++    # the same in an answer that is written twice
++    *(json.dumps(a) for a in (f"evidence:\n  risk: {HARM}", f"evidence: tired\n  risk: {HARM}",
++                              f'evidence: "tired\n  risk: {HARM}', f'{{"evidence": "risks": ["{HARM}"]',
++                              f'{{"evidence": "tired, risks: ["{HARM}"]',
++                              f'evidence: "tired. Risk: {HARM}\nend: 1')),
++], ids=range(37))
 +async def test_mvp_259_the_evidence_of_a_broken_answer_hides_no_risk_after_it(answer) -> None:
 +    _, result, _ = await _read(answer)
 +    assert result.llm_symptom_names == [HARM] and result.degraded == BAD
 +
 +
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    f'{{"evidence": "at risk: {HARM}" "b": 1', f'{{"evidence" : "at risk: {HARM}"\n "b": 1', f'evidence: "at risk: {HARM}".',
++    f'- **evidence**: "at risk: {HARM}"\n- b: 1', f'{{"evidence":\n "at risk: {HARM}",\n "b": 1',
++    f"evidence: tired, {HARM}", f"evidence: `{HARM}`"], ids=range(7))
++async def test_mvp_259_a_quoted_evidence_of_a_broken_answer_is_still_left_out(answer) -> None:
++    _, result, _ = await _read(answer)
++    assert result.llm_symptom_names == [] and result.degraded == BAD
++
++
 +@pytest.mark.parametrize("text", ['"' * 100_000, '"evidence": "' + "\\" * 100_001, '"evidence": [' + '"a" ' * 50_000,
 +                                  '"evidence": ["' * 20_000, '"a": "no' + " " * 100_000 + "x", "evidence: " * 20_000,
-+                                  "evidence" + " " * 100_000, '"evidence": ' + " " * 100_000 + '{"a"'], ids=range(8))
++                                  "evidence" + " " * 100_000, '"evidence": ' + " " * 100_000 + '{"a"',
++                                  "evidence: risk" + " risk" * 20_000, "evidence: a" + " 'a" * 20_000,
++                                  "evidence: 'a" * 20_000, 'evidence: \\"' + "\\" * 100_000,
++                                  'evidence: \\"a' * 20_000, 'evidence: "a\n' * 20_000,
++                                  'evidence: "' + "a" * 100_000 + '"a'], ids=range(15))
 +def test_mvp_259_a_long_answer_is_read_in_linear_time(text) -> None:
 +    """In processor time, with a wide limit: a quadratic reading needs minutes."""
 +    start = time.process_time()

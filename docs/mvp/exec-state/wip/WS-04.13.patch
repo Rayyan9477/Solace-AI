@@ -222,10 +222,10 @@ index 0000000..37c256d
 +    read_only: false
 diff --git a/docs/mvp/exec-state/reports/WS-04.13-report.md b/docs/mvp/exec-state/reports/WS-04.13-report.md
 new file mode 100644
-index 0000000..da9ee38
+index 0000000..7a77acc
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-04.13-report.md
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,236 @@
 +# WS-04.13: autoheal behind a restricted socket proxy, and ContainerUnhealthy (MVP-119)
 +
 +Base tree `b537299be1f00cd3468d5eb46186e73e7375b6ab`. Head: checkpoint "WS-04.13:head". No git writes.
@@ -420,6 +420,48 @@ index 0000000..da9ee38
 +
 +Not run in this round: `tests/solace_testing`, `tests/scripts` (nothing of them changed). Still no full stack: the four runs in the list
 +"Not verified: the controller's runs" stay open, each in dev and strict, `test_mvp_119_autoheal_restart.py` first.
++
++## Fix round 3
++
++Two findings, both closed. No git writes. Changed: `infrastructure/autoheal/autoheal.sh`, `docs/runbooks/alerting.md`, `tests/bootstrap/test_mvp_119_autoheal.py`.
++
++| Finding | Fix |
++|---|---|
++| SPEC-1 | Our own restarts are no longer among the stop signals. Each has a file in `/run/autoheal/asked`, which the restart itself removes when it fails, so autoheal asks again in the next round (10 s). If Docker had already sent the signal of the stop, that signal still holds for 90 s. Our own restart has its own log line ("we asked for its restart already") |
++| CRITICAL-1 | The script waits for its restarts by process id, not with a bare `wait`, and ends with 0. The runbook sentence is true again and now says "at once if there is none" |
++| CRITICAL-1, same class (found here) | A second TERM while a restart was running ended autoheal at once, and the service came back after the stop. Signals are now ignored once the stop has begun |
++
++RED (real Docker, the script of fix round 2):
++
++    asks_docker_again [failed]                 no second request within 45 s (the first POST of each container answers 500)
++    stops_at_once_when_no_restart_is_running   after 132 s: ('exited', 137) == ('exited', 0)
++    delays_no_other (now told to stop twice)   after 5 s: ('exited', 143) == ('exited', 0)
++
++The first run of `[failed]` was red because of a mistake in the config of the stand-in; the line above is from the run after I corrected that.
++
++GREEN: all of `test_mvp_119_autoheal.py`, Docker on, 30 cases (in the run of `tests/bootstrap` below). `test_autoheal_restarts_an_unhealthy_container_and_no_other`
++also stops autoheal after a restart that is over.
++
++Mutations on a copy, 5 of 5 found: own restart not remembered, the file of a failed one kept, no wait at the end, a bare `wait`, a second signal not ignored.
++
++### Rulings (proposed)
++
++14. A failed restart is tried again in the next round, without a longer back-off - a hung crisis service must not wait, and it was so before fix round 2 -
++    if Docker refuses for hours, one request and two log lines every 10 s for each hung service.
++15. Our own restart is remembered for `CURL_TIMEOUT` + 10 s (130 s, was 90 s) - it can run for 120 s, and a second one beside it would restart the fresh
++    container - a service that hangs again within 130 s of the request waits up to 40 s longer; its health check needs about that long anyway.
++
++### Regression, and what is not verified
++
++    tests/bootstrap, Docker on                 765 passed
++    test_mvp_038_lint_gate, test_import_roots  18 passed
++    test_mvp_354_confinement.py, Docker on     17 passed
++    tests/deploy, Docker cases skipped         811 passed, 69 skipped
++    test_mvp_119_autoheal_restart.py           collected only
++
++Not run in this round: `tests/solace_testing`, `tests/scripts` (nothing of them changed). Not tried by hand: a real Docker that refuses a restart (only the
++stand-in does). Still no full stack: the four runs in the list "Not verified: the controller's runs" stay open, each in dev and strict,
++`test_mvp_119_autoheal_restart.py` first.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index b46c40f..8ce8872 100644
 --- a/docs/runbooks/alerting.md

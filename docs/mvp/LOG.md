@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-26 (00:41 UTC): bug round of W1 to W3 done; fix lanes and follow-ups running; HEAD 1169c81
+- At 00:41 UTC (tracker): 276 of 334 done; 34 held in review; 3 in progress; 21 not started. 195 files in `exec-state/pending/`. Next save 01:42 UTC.
+- HEAD `1169c81` ("follow-ups and bug round of W1 to W3").
+- Bug round of W1 to W3 done (`wf_23990543-f52`, `reviews/w1-w3-bug-round-2026-12-25.json`): 36 findings, 21 real, 7 important. 1,335 unticked hand-offs checked against the code; 559 ticked now.
+- Fix lanes (base `w3bug` = `w3fu` + WS-13.F6 + WS-13.F4; land on the branch, then into `w4b`): WS-13.F7 (`wf_8262c3c1-ee7`), WS-14.F5 (`wf_0d04699e-1ff`), WS-03.F4 (`wf_6cd3c706-723`), WS-16.F3 (`wf_36f11d6c-cc9`), WS-10.F2 (`wf_5d79359f-444`). WS-15.F3 starts after WS-15.F2.
+- Follow-ups: WS-13.F4 clean and merged into `w3bug`; WS-13.F6 approved (last minor point); WS-06.F3, WS-15.F2 and WS-12.F5 running.
+- Held and joined into `w4b`: WS-03.11, WS-05.17, WS-03.12 (W4), WS-13.17 (W5). Still running: WS-04.13, WS-03.17, WS-16.20.
+- ETA given to the owner: about 21:00 Pakistan time on 26 December for the fixes and the testing round; W4 on 27 December.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-25 (23:20 UTC): owner changes the order: audit fixes and follow-ups, then testing and bug rounds, then W4
 - At 23:14 UTC (tracker): 276 of 334 done (W0 65, W1 70, W2 77, W3 64 complete at `f34d8ec`); 30 held in review; 7 in progress; 21 not started. 191 files in `exec-state/pending/`.
 - Owner order (23:20 UTC): the audit fixes (WS-13.F6) and the follow-ups of W1 to W3 first; then a testing round and a bug-finding round on W1 to W3; then W4. No merge to `main` now; clinical sign-off later. No new W4 or W5 lane starts until then; the running lanes may finish.

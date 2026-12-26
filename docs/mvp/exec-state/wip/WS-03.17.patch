@@ -146,10 +146,10 @@ index 444cf84..00d6ad9 100644
        KAFKA_CLUSTERS_0_NAME: solace-local
 diff --git a/docs/mvp/exec-state/reports/WS-03.17-report.md b/docs/mvp/exec-state/reports/WS-03.17-report.md
 new file mode 100644
-index 0000000..52b701b
+index 0000000..6b37e3e
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.17-report.md
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,161 @@
 +# WS-03.17 report: third-party images pinned by digest (parts A and B)
 +
 +Status: DONE_WITH_CONCERNS. Base tree `c775535112d763fd27b61651164f4885a15cda42`, head tree `2a60db0c0387314efc0f18792352f51e0aaf0c4e`.
@@ -267,9 +267,50 @@ index 0000000..52b701b
 +
 +GREEN, `SOLACE_REQUIRE_REALINFRA=1`, on this tree: test_mvp_037 real cases 10 passed.
 +
-+@@REG@@
++Regression (unit tier, one process at a time): tests/deploy 940 passed, 74 skipped; tests/bootstrap 698 passed, 37 skipped; tests/scripts 294 passed, 27 skipped; tests/build lint gate and import roots 18 passed. `test_mvp_113_images.py` does not exist; the compose case is in test_mvp_355 (7 passed, 1 skipped).
 +
 +Not verified in this round: the pull of the 13 references was not repeated (no pin changed); no full stack; official PostgreSQL release notes.
++
++## Fix round 2
++
++Head tree: see `snapshots.log`, label `WS-03.17:fix2-head`. Files: `tests/deploy/test_mvp_355_image_pins.py`, this report. No pin changed.
++
++**R1-SPEC-1 and R1-CRITICAL-1 (one defect), closed.** The guard read `redis:6379` as an image. Now a bare name (no `/`, no digest) with a numeric suffix of 80 or more is a service address. The two proposed rules were not taken as they are: "all digits" would let the floating tags `postgres:16` and `redis:7` pass, and "4 or 5 digits" still trips on `caddy:80` and `caddy:443`.
++- RED, `test_a_service_address_is_not_an_image_reference` (17 cases) on the old rule: 5 failed (`redis:6379`, `postgres:5432`, `caddy:80`, `caddy:443`, `redis:16379`). GREEN: all pass.
++- On a copy: a new test file with the addresses passes; one with `redis:7` and `postgres:16` gives 2 offenders.
++
++**Same finding, the exemptions, closed.** `COMPOSE_TEXT` and `HANDED_OFF` left whole files out, so they hid every other reference there. `EXEMPT` now names the exact references per file. On a copy, `prom/prometheus:v2.46.0` added to test_mvp_349 is an offender; with the whole-file exemption it passed.
++
++**R0-CRITICAL-2, OPEN in one file.** `conftest.py` and test_mvp_037 were closed in round 1. test_mvp_349 is still not a declared file, and nothing of mine breaks it. The change is below. It replaces the instruction about `HANDED_OFF` in "Fix round 1".
++
++**R0-CRITICAL-1, OPEN: the controller has to rule before the pilot.** I agree with the finding. No ledger entry moves the version, the dispatch says never to move one without a ruling, and `scripts/db/images.py` is not a declared file. Changing only my four files would split the pin (test_mvp_355 goes red). Proposed text:
++
++> Ruling: `POSTGRES_IMAGE` moves from 16.14 to 16.16 (`sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93`) - 16.14 lacks the fixes of the 2026-11-12 security release, reported to include code execution by an ordinary login role, which would bypass row level security - cost if wrong: one digest back in five files. If deferred: 16.14 stays, and the bump is a gate before the pilot.
++
++The two changes, from the repository root:
++
++```bash
++OLD=16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229
++NEW=e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
++I=docs/mvp/exec-state/tools/cloud/images
++# the bump
++sed -i "s/$OLD/$NEW/" scripts/db/images.py docker-compose.yml deploy/backup/Dockerfile $I/source-policy.json $I/backup-base/Dockerfile
++# test_mvp_349 on the platform image, and its exemption out
++sed -i -e 's/^from tests\.deploy\.conftest import REPO, _scrubbed_env$/from scripts.db.images import POSTGRES_IMAGE\n&/' \
++  -e 's/"postgres:16-alpine", "\/wrapper\.sh"/POSTGRES_IMAGE, "\/wrapper.sh"/' tests/deploy/test_mvp_349_dev_secrets.py
++sed -i -e '/^    # not a file of WS-03\.17: /d' -e '/^    "tests\/deploy\/test_mvp_349_dev_secrets\.py": {/d' tests/deploy/test_mvp_355_image_pins.py
++```
++
++Then correct the postgres row of the table above and run `. docs/mvp/exec-state/tools/cloud/images/activate.sh` again, so that the stand-in base is rebuilt.
++
++Both changes were run on a copy with exactly these commands:
++- test_mvp_355 passed (without the render and pull cases); with only `images.py` bumped, 2 cases failed.
++- On 16.16 with `SOLACE_REQUIRE_REALINFRA=1`: all 10 real cases of test_mvp_037 and the 9 wrapper cases of test_mvp_349, 19 passed in 26 minutes. This closes the gap of round 1 (3 of 10). The stand-in base had a private tag for this run.
++- `docker buildx imagetools inspect postgres:16-alpine` still returns this digest. tests/migrations (143 passed) and the volume upgrade are evidence of round 1, not repeated.
++
++@@REG@@
++
++Not verified: the official PostgreSQL release notes (www.postgresql.org is refused here); the pull of the 13 references was not repeated; no full stack. The images built for the copy are removed.
 diff --git a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile b/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile
 index f72d073..a510e64 100644
 --- a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile
@@ -471,10 +512,10 @@ index 8156495..477ab91 100644
  
 diff --git a/tests/deploy/test_mvp_355_image_pins.py b/tests/deploy/test_mvp_355_image_pins.py
 new file mode 100644
-index 0000000..e096a32
+index 0000000..ea1965e
 --- /dev/null
 +++ b/tests/deploy/test_mvp_355_image_pins.py
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,170 @@
 +"""MVP-355 (compose half, WS-03.17): every third-party image is pinned by digest, built images are tagged
 +solace/<service>:${SOLACE_IMAGE_TAG}, and postgres everywhere is the WS-02 POSTGRES_IMAGE."""
 +from __future__ import annotations
@@ -483,6 +524,7 @@ index 0000000..e096a32
 +import json
 +import re
 +import subprocess
++from pathlib import Path
 +
 +import pytest
 +
@@ -544,11 +586,40 @@ index 0000000..e096a32
 +    assert re.findall(r"^FROM (\S+)", stand_in, re.M)[-1] == POSTGRES_IMAGE
 +
 +
-+# inline compose text that these files parse; nothing is started from it
-+COMPOSE_TEXT = {"tests/realinfra/realinfra-harness-e2e/test_mvp_039_component_fixtures.py",
-+                "tests/solace_testing/test_mvp_039_e2e_helpers.py"}
-+# not a file of WS-03.17: its one floating postgres tag waits for the controller; take the entry out with it
-+HANDED_OFF = {"tests/deploy/test_mvp_349_dev_secrets.py"}
++# the only references that may differ from compose, per file, so that nothing else in these files is hidden
++EXEMPT = {
++    # inline compose text that these files parse; nothing is started from it
++    "tests/realinfra/realinfra-harness-e2e/test_mvp_039_component_fixtures.py":
++        {"postgres:16-alpine", "redis:7-alpine", "confluentinc/cp-kafka:7.5.0"},
++    "tests/solace_testing/test_mvp_039_e2e_helpers.py":
++        {"postgres:16-alpine", "redis:7-alpine", "confluentinc/cp-kafka:7.5.0"},
++    # not a file of WS-03.17: its one floating postgres tag waits for the controller; take the entry out with it
++    "tests/deploy/test_mvp_349_dev_secrets.py": {"postgres:16-alpine"},
++}
++
++
++def _image_of(ref, images):
++    """The name in ``images`` that this string refers to, or None when it is not an image reference."""
++    found = re.fullmatch(r"([a-z0-9./_-]+?)(?::([A-Za-z0-9._-]+))?(@sha256:[0-9a-f]{64})?", ref)
++    if not found or found[1] == ref or found[1] not in images:
++        return None
++    name, tag, digest = found.groups()
++    # host:port of a service; a tag that is only a major version (16, 7) is far below any port in use
++    if "/" not in name and not digest and tag.isdecimal() and int(tag) >= 80:
++        return None
++    return name
++
++
++# name and suffix apart, so that the scan below does not read these cases as copies
++@pytest.mark.parametrize("name,suffix,is_image", [
++    ("redis", ":6379", False), ("postgres", ":5432", False), ("caddy", ":80", False), ("caddy", ":443", False),
++    ("redis", ":16379", False), ("redis", "", False), ("redis", ":6379/0", False), ("other", ":7-alpine", False),
++    ("postgres", ":16", True), ("redis", ":7", True), ("caddy", ":2", True), ("postgres", ":latest", True),
++    ("postgres", ":16-alpine", True), ("redis", ":7.2", True), ("prom/prometheus", ":9090", True),
++    ("redis", "@sha256:" + "0" * 64, True), ("redis", ":6379@sha256:" + "0" * 64, True)])
++def test_a_service_address_is_not_an_image_reference(name, suffix, is_image):
++    """postgres, redis and caddy are also host names on the compose network."""
++    assert _image_of(name + suffix, {"postgres", "redis", "caddy", "prom/prometheus"}) == (name if is_image else None)
 +
 +
 +def test_the_tests_run_the_images_that_compose_runs():
@@ -564,15 +635,17 @@ index 0000000..e096a32
 +    for path in sorted((REPO / "tests").rglob("*.py")):
 +        name = path.relative_to(REPO).as_posix()
 +        text = path.read_text(encoding="utf-8")
-+        if name in COMPOSE_TEXT | HANDED_OFF or not any(f"{image}:" in text or f"{image}@" in text for image in deployed):
++        # this file: EXEMPT repeats the references of other files
++        exempt = set().union(*EXEMPT.values()) if path == Path(__file__) else EXEMPT.get(name, set())
++        if not any(f"{image}:" in text or f"{image}@" in text for image in deployed):
 +            continue
 +        for node in ast.walk(ast.parse(text)):
 +            ref = node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
-+            found = re.fullmatch(r"([a-z0-9./_-]+?)(?::[A-Za-z0-9._-]+)?(?:@sha256:[0-9a-f]{64})?", ref)
-+            if not found or found[1] == ref or found[1] not in deployed:
++            image = _image_of(ref, deployed)
++            if image is None:
 +                continue
-+            copies.add(found[1])
-+            if ref not in deployed[found[1]]:
++            copies.add(image)
++            if ref not in deployed[image] | exempt:
 +                offenders.append(f"{name}:{node.lineno}={ref}")
 +    assert offenders == [] and {"prom/prometheus", "caddy"} <= copies
 +

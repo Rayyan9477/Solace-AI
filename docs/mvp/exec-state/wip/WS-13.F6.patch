@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-13.F6-report.md b/docs/mvp/exec-state/reports/WS-13.F6-report.md
 new file mode 100644
-index 0000000..65f110f
+index 0000000..677b1e9
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-13.F6-report.md
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,209 @@
 +# WS-13.F6 report: the last small gaps of the audit trail
 +
 +Status: DONE_WITH_CONCERNS. Base tree `e3180826943c66930267bbcff63916099b522640`; the head tree is in `snapshots.log` under `WS-13.F6:head`.
@@ -209,7 +209,8 @@ index 0000000..65f110f
 +
 +Mutations on a copy (removed): 12, all killed.
 +
-+Regression, one process at a time, after the last source change: @@REG@@
++Regression, one process at a time, after the last source change: user-service 2190 passed; notification-service 1129 passed, 1 skipped; memory_service 2577; tests/solace_infrastructure 1027;
++tests/solace_security 5451; tests/scripts 290 passed, 27 skipped; lint gate and import roots 18.
 +
 +Not verified: a refused insert, or a change that lands after the look, on real PostgreSQL (the errors are raised by the test; `test_mvp_105_provision_cli_pg.py` was not run).
 diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md

@@ -2,16 +2,15 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-## 1. Where things stand (23:20 UTC, 2026-12-25)
+## 1. Where things stand (00:41 UTC, 2026-12-26)
 
-- **Owner order (23:20 UTC):** first the audit fixes (WS-13.F6) and the follow-ups of W1 to W3; then a testing round and a bug-finding round on W1 to W3; then W4. No merge to `main` now; clinical sign-off later. No new W4 or W5 lane starts until then; the lanes that run may finish. [owner, via controller]
-- **W1, W2 and W3 are complete on the branch** (W3 at `f34d8ec`, identical to the tested tree). Tracker, 23:14 UTC: done 276 of 334 (W0 65, W1 70, W2 77, W3 64); held (review) 30; in progress 7; not started 21. Pending patches: 191 files in `exec-state/pending/`. [tracker; ls pending]
-- **Last save on GitHub:** `d9b1df7` (22:36 UTC); next save 23:38 UTC. `main` is `1a720d3`; do not touch it. [controller]
-- **WS-04.F4 (done, found by the drill of WS-05.17):** Alertmanager did not start again after a restart of its container, so no alert mail was sent after a crash or reboot. Fixed test first, in the main checkout; it goes out with the 23:38 UTC save and is also in `w4b`. [controller]
-- **Follow-up tree `w3fu`** (`d9b1df7` plus WS-04.F4 and WS-12.F4). All of these land on the branch: WS-06.F3 (`wf_03feef29-ee9`, `ws06f3`); WS-15.F2 (formerly WS-15.F1; `wf_af658ec0-cfc`, `ws15f2`); WS-13.F4 (`wf_7aa17ae0-374`, `ws13f4`); WS-12.F5 word list v1.1 (`wf_b2ec8f42-c50`, `ws12f5`); WS-12.F4 faster start (lands with them); WS-13.F6 in review (`wf_476c1473-0ed`, `ws13f6`). [controller]
-- **Bug-finding round:** `wf_23990543-f52`, read only, on `w3fu`. After it: the fixes, then the testing round: full regression, all of `tests/e2e` in strict, and a restart of every container. [controller]
-- **WS-05.17** (restore drill, W4) is reviewed clean; its hold check is later. [controller]
-- **Owner:** clinical sign-off later. Weekly usage is no longer a limit. Full speed without compromise on quality. Clinician names and AWS details come at the end of W5. [owner, via controller]
+- **Owner order (23:20 UTC, 25 Dec):** audit fixes and the follow-ups of W1 to W3 first; then the testing round and the bug round on W1 to W3; then W4. No merge to `main` now; clinical sign-off later. ETA given to the owner: about 21:00 Pakistan time on 26 December for this part; W4 on 27 December. [owner, via controller]
+- **Branch:** `claude/sleepy-bell-1va8qc`; HEAD is `1169c81` ("follow-ups and bug round of W1 to W3"). `main` is `1a720d3`; do not touch it. The next save is at 01:42 UTC. [git log; controller]
+- **W1, W2 and W3 are complete on the branch** (W3 at `f34d8ec`). Tracker, 00:41 UTC: done 276 of 334; held (review) 34; in progress 3; not started 21. Pending patches: 195 files in `exec-state/pending/`. [tracker; ls pending]
+- **Bug round of W1 to W3 done** (`reviews/w1-w3-bug-round-2026-12-25.json`, `wf_23990543-f52`): 36 findings, 21 real, 7 important. 1,335 unticked hand-offs were checked against the code; 559 are ticked now. [controller]
+- **Fix lanes** (base worktree `w3bug` = `w3fu` + WS-13.F6 + WS-13.F4; all land on the branch, then merge into `w4b`): WS-13.F7 (`wf_8262c3c1-ee7`, `ws13f7`); WS-14.F5 (`wf_0d04699e-1ff`, `ws14f5`); WS-03.F4 (`wf_6cd3c706-723`, `ws03f4`); WS-16.F3 (`wf_36f11d6c-cc9`, `ws16f3`); WS-10.F2 (`wf_5d79359f-444`, `ws10f2`). WS-15.F3 starts after WS-15.F2 (brief written). [controller]
+- **Follow-ups:** WS-13.F4 is clean and merged into `w3bug`. WS-13.F6 is approved (last minor point). WS-06.F3 (`wf_03feef29-ee9`), WS-15.F2 (`wf_af658ec0-cfc`) and WS-12.F5 (`wf_b2ec8f42-c50`) are running. [controller]
+- **Held and joined into `w4b`:** WS-03.11, WS-05.17, WS-03.12 (W4); WS-13.17 (W5). Still running from before: WS-04.13 (`wf_7c653b87-cc0`), WS-03.17 (`wf_b32b36b7-79b`), WS-16.20 (`wf_21b4b8e0-207`). [controller]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
 
 ## 2. How to resume in a new session
@@ -42,13 +41,11 @@ The live list is `docs/mvp/exec-state/tools/cloud/controller/lanes.txt`. Lanes s
 
 ## 5. Next steps (in the owner's order)
 
-1. The 23:38 UTC save (controller): WS-04.F4 and the held work.
-2. The audit fixes and follow-ups on `w3fu`: WS-13.F6 (audit minor findings), WS-06.F3, WS-15.F2, WS-13.F4, WS-12.F5, WS-12.F4. All land on the branch.
-3. The bug-finding round `wf_23990543-f52` on W1 to W3; then the fixes.
-4. The testing round: full regression; all of `tests/e2e` in strict; a restart of every container.
-5. Then W4: WS-01.10, WS-01.13, WS-04.14 and WS-05.18 (not started), the held W4 lanes, then one more strict live pass of `w4b`, then the W4 landing. WS-05.17 hold check.
-6. **Before staging:** the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md` (after WS-03.10). The owner names the two custodians (X-07) for the key escrow drill.
-7. Before the pilot: WS-08.F1 (lost second factor) must be landed; WS-07.11 is the second factor for staff. Before launch: seal `skills_practiced` (`ledger/handoffs.md`).
+1. Merge all fixes into `w3bug`; land them on the branch; merge into `w4b`.
+2. The testing round: full regression; all of `tests/e2e` in strict; a restart of every container.
+3. Then W4: the held W4 lanes, WS-01.10, WS-01.13, WS-04.14 and WS-05.18 (not started), one more strict live pass of `w4b`, the W4 landing.
+4. Before staging: the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md` (after WS-03.10). The owner names the two custodians (X-07) for the key escrow drill.
+5. Before the pilot: WS-08.F1 (lost second factor) must be landed; WS-07.11 is the second factor for staff. Before launch: seal `skills_practiced` (`ledger/handoffs.md`).
 
 ## 6. Waiting for the owner (other work continues)
 
