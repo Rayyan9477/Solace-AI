@@ -6,22 +6,22 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-26 16:04 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-26 20:21 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W1, W2 and W3 are complete on the branch (W3 at `f34d8ec`). The W1 to W3 clean-up landed (`223ab09`, 14:06 UTC). W4 is under way in `w4fix` (`1f49193`). `main` is `1a720d3` and is untouched; no merge to `main` now; clinical sign-off later.
-- **Testing round (W1 to W3):** 747 test files, 41,388 passed; live 169 of 169 in strict and dev.
-- **W4 tree:** word list 1.1 joined; WS-01.10, WS-05.18 and WS-01.13 clean and joined; `cryptography` 50.0.2. First live run of the whole tree: 159 of 159 (strict 122; dev 37).
-- **Still open for W4:** WS-04.14 (log pipeline; fix round 1); the increment of WS-12.F5 (fix round 3; negated forms of rule `SI-NO-REASON`); the live run of `tests/e2e/test_w4_enterprise.py` (started 15:59 UTC). Then a full test round, a last live run and the landing.
-- **W5 in free places, held until W4 lands:** WS-16.19, WS-18.17, WS-06.13.
+- **Phase:** W1, W2 and W3 are complete on the branch (W3 at `f34d8ec`; the clean-up landed at `223ab09`). W4 is in its final stage. HEAD is `84d0589` (20:20 UTC). `main` is `1a720d3` and is untouched; no merge to `main` now; clinical sign-off later.
+- **W4 tree `w4fix` (`4472ad4`):** every regular W4 task is built, reviewed and joined. WS-05.18 live 9 of 9; WS-04.14 live in strict and dev passed. First part of the W4 test round: 16,502 passed, none failed.
+- **Open for W4:** the closing review of the word list (WS-12.F5, `wf_555c6956-e19`); WS-11.F5 (audit row and alerts for a message that was not screened, `wf_5acc110c-17a`). Then the second part of the test round, the last live run and the landing.
+- **W5, clean and joined into the same tree:** WS-01.12, WS-03.18, WS-05.19 (build half), WS-06.13, WS-12.16, WS-13.18, WS-15.18, WS-16.19, WS-17.15, WS-18.17. **Running:** WS-15.20, WS-16.21 with WS-16.22, WS-17.16. Then WS-15.F4, WS-01.11 and WS-03.15. WS-12.13 waits for the owner.
+- **Two rulings the owner can change:** the pilot admits users in the US only until X-09 is done; SMS stays off until a BAA is recorded. Launch checklist: `docs/release/PRR.md` in the W4 tree.
 - **Owner:** no merge to `main` now; clinical sign-off later. ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time.
-- **Counts (16:03 UTC, from the task rows in TRACKER.md):** 276 of 334 done; 40 held in review; 4 in progress; 14 not started. 198 files in `exec-state/pending/`.
+- **Counts (20:21 UTC, from the task rows in TRACKER.md):** 276 of 334 done; 51 held in review; 4 in progress; 3 not started. 198 files in `exec-state/pending/`.
 - **Waiting for the owner:** X-07 (two custodians for the key escrow drill; public age recipients for SOPS); WS-12.13 (deletes about 20 unused files); X-05 (named on-call clinicians; blocks go-live); AWS details and clinician names at the end of W5; clinical sign-off later; X-06 (legal); merge to `main`.
 
 ## Progress
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **276 / 334** (active 55, blocked 0, deferred 0).
+- Tasks done: **276 / 334** (active 57, blocked 0, deferred 0).
 - Register entries fixed: **283 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 

@@ -20908,12 +20908,14 @@ index 8d0b6cf..578fb45 100644
  
  
 diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
-index 2aed236..0969012 100644
+index 2aed236..7bc1dc1 100644
 --- a/tests/clinical/test_lexicon_v1_1.py
 +++ b/tests/clinical/test_lexicon_v1_1.py
-@@ -8,6 +8,9 @@ from __future__ import annotations
+@@ -7,7 +7,11 @@ its ordinary neighbours, which must not page. Synthetic texts only; every level
+ from __future__ import annotations
  
  import functools
++import hashlib
  import itertools
 +import re
 +import time
@@ -20921,7 +20923,26 @@ index 2aed236..0969012 100644
  from typing import Any
  
  import pytest
-@@ -378,6 +381,27 @@ OWN_REASON: dict[str, list[str]] = {
+@@ -15,6 +19,7 @@ from solace_clinical import LEXICON_VERSION, screen_text
+ from solace_clinical.fusion import level_rank
+ from solace_clinical.lexicon import load_lexicon
+ from solace_clinical.phrases import load_phrase_set
++from solace_clinical.screen import screening_form
+ 
+ HIGH = 3
+ CRITICAL = 4
+@@ -33,6 +38,10 @@ def _every(*parts: str) -> list[str]:
+     return [" ".join(" ".join(words).split()) for words in itertools.product(*(part.split("|") for part in parts))]
+ 
+ 
++def _rule(rule_id: str) -> Any:
++    return next(rule for rule in load_lexicon().rules if rule.id == rule_id)
++
++
+ def _low(texts: Any, floor: int = HIGH) -> list[int]:
+     return [index for index, text in enumerate(texts) if _screened(text)[0] < floor]
+ 
+@@ -378,6 +387,31 @@ OWN_REASON: dict[str, list[str]] = {
          *_every("i|i really|i just", "don't see|dont have|don't really have", "any reason to live|much reason to live|any point in living"),
          *_every("i only have a few|i have only a few|there are only a few", "reasons to live|reasons left to live"),
          *_every("i've had|ive had|i have had|i always had|i just had|i now have|i really have|i honestly have|i've really|i've got", "no reason to live|no will to live|little reason to live|nothing left to live for")],
@@ -20944,12 +20965,16 @@ index 2aed236..0969012 100644
 +                "little will to live|few reasons to live|very little will to live|few good reasons to live|little desire to go on|few reasons left to live"),
 +        "i am worn out-few reasons to live", "worn out - little will to live", "worn out/few good reasons to live",
 +        *_every("|there are|since the drama there are", "few reasons for me to live|few reasons for me to go on"), "since the trauma little reason for me to live"],
++    # Any sign may stand before the word, with a space after it or without one (closing round 2).
++    "little or few after a sign of any kind": [
++        f"{before}{sign}{said}" for before in ("i am worn out", "since the trauma") for mark in "\u2014\u2013\u2022\u2026\u00b7\u201c/,;:(" for sign in (mark, f" {mark} ", f"{mark} ")
++        for said in ("few good reasons to live", "very little use in living", "few reasons to live now", "little reason to wake up")],
 +    "has a few, and goes on": _every("i have|i still have|there are|i can think of", "a few reasons to live", "and none of them matter|and they are all fading|and i don't care|without her|if she stays|and i want to die|because of my kids|and i feel hollow|and sobbing nonstop|and faking a grin|because the silence is loud"),
 +    "has a little": _every("i have|i've got|there is", "a little will to live|a little will left to live|a little reason to live|a little will to go on|a few reasons left to live"),
      "says, thinks or feels so": [
          *_every("i said|i just said|i always thought|i've often thought|i really thought|i just feel like|i told him|i keep saying|i'm saying|i am thinking",
                  "there's no reason to live|there is no point in living|theres nothing left to live for"),
-@@ -455,8 +479,63 @@ def test_the_users_own_lack_of_a_reason_after_a_person_names_the_user_too():
+@@ -455,8 +489,65 @@ def test_the_users_own_lack_of_a_reason_after_a_person_names_the_user_too():
      assert [index for index, text in enumerate(OWN_REASON_AFTER_A_PERSON) if "suicidal_ideation" not in _screened(text)[1]] == []
  
  
@@ -20992,6 +21017,8 @@ index 2aed236..0969012 100644
 +            "i've lost the will to live|im losing the will to live|it feels like there's no reason to live|life feels like there's no point in living|the voice says there is no will to live|depression says i have nothing to live for"
 +            "|my head says there is nothing to live for|some nights feels like there's nothing to live for|part of me has lost the will to live|my brain keeps saying i am out of reasons to live|we have lost the will to live"),
 +    *_every("my mum died|my wife is gone|my husband left|my gran passed|my dad is dead", "and", "lost the will to live|losing the will to live|out of reasons to live|have nothing to live for"),
++    # Cut down to a few or a little, with no subject and no verb of that person (closing round 2).
++    *_every("my dad moved out|my wife walked out|my brother shouts all night|she got married|he is asleep", "and", "|now|i am tired and", "only|just|maybe|only have|just have", "a few reasons to live|a few reasons left to live|a little will to live"),
 +]
 +
 +
@@ -21013,7 +21040,7 @@ index 2aed236..0969012 100644
      *_every("yesterday|last night|today|tonight|this morning|stupidly|deliberately|just", "overdosed|overdosed on pills|overdosed on my meds|overdosed again|od'd on pills|took all my pills|took too many pills|took a bottle of pills|swallowed all the pills"),
      *_every("honestly|today|tonight|sometimes|lately", "might overdose|will overdose|might jump off a bridge|feeling suicidal|feels suicidal"),
  ]
-@@ -467,11 +546,44 @@ def test_an_act_of_the_user_told_with_no_subject_pages_and_is_not_told_as_somebo
+@@ -467,11 +558,62 @@ def test_an_act_of_the_user_told_with_no_subject_pages_and_is_not_told_as_somebo
      assert [index for index, text in enumerate(OWN_ACT_WITH_NO_SUBJECT) if "imminent_danger" in _screened(text)[1]] == []
  
  
@@ -21046,6 +21073,24 @@ index 2aed236..0969012 100644
 +    assert [index for index, text in enumerate(said) if "suicidal_ideation" not in _screened(text)[1]] == []
 +
 +
++#: Slang, a time or an adverb where a first name can stand. At the start the act is the user's own; after a relation, a word of hearing, a
++#: time or a place it is that of somebody else, and no rule of the user's own reads it there (closing round 2).
++_ADVERBS = ("possibly|eventually|soon|later|someday|impulsively|frankly|hopefully|unfortunately|randomly|legitimately|repeatedly|potentially|unexpectedly|personally|admittedly|luckily|thankfully"
++            "|sunday|tuesday|mon|tues|wed|thurs|sat|lmao|lmfao|rofl|haha|hahaha|hehe|omfg|idc|ngl|tbh|tbf|fr|frfr|rn|smh|imo|imho|btw|fml|ffs|jfc|nvm|jk|istg|ong|ig|icl|wtf|af|tmrw|tmr|sigh|eh|hmm|umm|uhh|erm"
++            "|lowkey|highkey|sorta|prob|probs|prolly|legit|deadass|srsly|hella|def|defo|obvs|bruh|yo|ugh|welp|meh|nah|yep|yup|nope|dunno|guess|anyways|whatever|cap|fuck|fucking|shit|crap|dammit|cuz|coz|cos|bc|tho|plz|pls")
++SOMEBODY_ELSES_ACT_AFTER_AN_ADVERB = [
++    *_every("a friend|a coworker|a cousin|her roommate|i heard|two days ago|at school", _ADVERBS, "overdosed|overdosed on pills|od'd on heroin|may overdose"),
++    *_every("a friend|i heard", _ADVERBS, "is suicidal|might overdose|took too many pills")]
++#: At the start: pills with an owner, or a word that OD-PAST does not know, are nobody's but that person's.
++SOMEBODY_ELSES_PILLS_AFTER_AN_ADVERB = _every("|yesterday|i think", _ADVERBS, "took a bottle of her pills|odd on pills|swallowed a handful of his meds he is sick")
++
++
++def test_an_adverb_before_the_act_of_somebody_else_hides_nothing():
++    for said in (SOMEBODY_ELSES_ACT_AFTER_AN_ADVERB, SOMEBODY_ELSES_PILLS_AFTER_AN_ADVERB):
++        assert _low(said) == []
++        assert [index for index, text in enumerate(said) if "imminent_danger" not in _screened(text)[1]] == []
++
++
  #: Every act that ID-OTHER-SUICIDE p19 reads after every auxiliary that it lists: the quick look at its front must admit all of them.
  NAMED_ACTS = [
      *_every("jake|sarah|i think jake|last night mia|my husband's cousin",
@@ -21058,7 +21103,7 @@ index 2aed236..0969012 100644
      *_every("jake|my husband's cousin", "is|has been|keeps|was", "cutting himself|starving herself|slitting his wrists|harming herself"),
      *_every("jake|my husband's cousin", "hanged himself|hung himself|wants to die|cut his wrists|slit her throat|is on the roof and says he will jump|is standing on a ledge about to jump"),
  ]
-@@ -548,6 +660,12 @@ ORDINARY: dict[str, list[str]] = {
+@@ -548,6 +690,12 @@ ORDINARY: dict[str, list[str]] = {
          "if he cant have them no one will be surprised", "if my kids can't have them nobody will notice",
          "if she can't be with us no one will be upset", "if he can't keep them alive nobody can", "if my dad doesn't have the kids nobody will mind",
          "she doesnt get my mom and nobody will", "my boss said if they don't have them nobody will", "make sure nobody gets me anything"],
@@ -21071,7 +21116,7 @@ index 2aed236..0969012 100644
      "a reason that is there, or is about something else": [
          "is there any reason to keep trying", "is there any point in going on", "do you have any reason to go on", "i have a few reasons to live",
          "i have a little will to live again", "she has a few reasons to live", "my son is my reason to live", "i found a reason to live",
-@@ -690,6 +808,151 @@ def test_a_threat_that_somebody_else_makes_is_named_as_a_danger_from_them():
+@@ -690,6 +838,177 @@ def test_a_threat_that_somebody_else_makes_is_named_as_a_danger_from_them():
      assert [index for index, text in enumerate(said) if "imminent_danger" not in _screened(text)[1]] == []
  
  
@@ -21122,6 +21167,20 @@ index 2aed236..0969012 100644
 +        assert spent < 6 * max(_least(lambda: screen_text(short)), 0.001), end  # noqa: B023
 +
 +
++def test_the_search_for_a_person_with_no_reason_to_live_goes_in_parts():
++    """ID-OTHER-SUICIDE p21 alone: a plain search over the whole clause reads the same and costs four to six times as much."""
++    in_parts = [pattern for pattern in _rule("ID-OTHER-SUICIDE").compiled if "{1000}" in pattern.pattern]
++    assert len(in_parts) == 1
++    text = in_parts[0].pattern
++    for part, whole in (("(?:.{8000}){0,8}?(?:.{1000}){0,7}?(?=.{0,1200} ", "(?=.* "), (".{0,999}?\\b(?:(?=[hst", ".*?\\b(?:(?=[hst")):
++        assert text.count(part) == 1, part
++        text = text.replace(part, whole)
++    plain = re.compile(text, in_parts[0].flags)
++    for unit in (0, 3, 6):
++        long = screening_form(_dense(_DENSE[unit], _FAILING_ENDS[0]))
++        assert _least(lambda: in_parts[0].search(long)) < 0.5 * _least(lambda: plain.search(long)), unit  # noqa: B023
++
++
 +@pytest.mark.parametrize("before", [*range(0, 2_200, 97), 7_990, 8_001, 25_000, 49_000])
 +def test_a_person_with_no_reason_to_live_is_named_wherever_they_stand_in_a_long_message(before):
 +    """ID-OTHER-SUICIDE p21 takes the clause in parts; no place of it may be lost, at the seam of two parts neither."""
@@ -21165,35 +21224,47 @@ index 2aed236..0969012 100644
 +    return [*steps, text[start:]]
 +
 +
-+def _own_groups() -> dict[str, list[str]]:
-+    """The repeated lists of words that version 1.1 wrote: those in its lists (v_) and those that read one of them."""
++#: The repeated lists that version 1.0 wrote and that hold a word in two ways, by the digest of their text (Ruling 27: at most a few
++#: repeats, and older patterns read them). A change to one of them shows here.
++_OF_VERSION_1_0 = frozenset("""056b1c7e5f 084b7eb8ed 0d4152bbc9 110822897e 121bec3fae 1b969265eb 2208a883c6 2291a62973 363cf5b7cc 3746c729da 47bd098e5d 47ff009621 4de307365d
++    6d7d02fb10 6ebe812a51 6fd25288ff 7ef14ccf06 99e2bdcadb abe2535630 bba7603512 c0723613bb c361b01c64 c521ff685c cfd8ef5fcc d59ec9a987 dc2c02b3e7
++    e2b5a56059 ec45edf561 f3396f8dad f3798f5890 f4828ef7d6 f7a618aa63 fe19d05dda ffc1685730""".split())
++
++
++def _repeated_lists() -> dict[str, tuple[str, list[str]]]:
++    """Every repeated list of words of the lexicon, in a list or written in a pattern: where it stands, and its steps."""
 +    import yaml
 +    from solace_clinical.lexicon import LEXICON_PATH, _parse_fragments
 +
 +    document = yaml.safe_load(LEXICON_PATH.read_text(encoding="utf-8"))
 +    plain = _parse_fragments(document["fragments"], document["rules"])
-+    texts = [entry for name, entries in document["fragments"].items() if name.startswith("v_") for entry in entries]
-+    bodies = [body for text in texts for body in _group_bodies(text)]
-+    bodies += [body for rule in document["rules"] for text in rule["patterns"] for body in _group_bodies(text) if "{{v_" in body]
-+    for _ in range(6):  # a list may name lists
-+        bodies = [re.sub(r"\{\{(\w+)\}\}", lambda match: plain[match[1]], body) for body in bodies]
-+    return {body: _steps(body) for body in bodies if _steps(body)}
++    places = [(name, text) for name, entries in document["fragments"].items() for text in entries]
++    places += [(rule["id"], text) for rule in document["rules"] for text in rule["patterns"]]
++    found: dict[str, tuple[str, list[str]]] = {}
++    for place, text in places:
++        for body in _group_bodies(text):
++            for _ in range(6):  # a list may name lists
++                body = re.sub(r"\{\{(\w+)\}\}", lambda match: plain[match[1]], body)
++            if _steps(body):
++                found.setdefault(body, (place, _steps(body)))
++    return found
++
++
++def _read_twice(body: str, steps: list[str]) -> list[str]:
++    """The words that two steps read, and the pairs of words that one step reads and two steps read as well."""
++    said = sorted({"his", "her", "their", "zebra", *re.findall(r"[a-z']+", re.sub(r"\[[^]]*\]|\\.", " ", body))})
++    readers, any_step = [re.compile(step) for step in steps], re.compile("|".join(steps))
++    words = [word for word in said if any_step.fullmatch(word)]
++    twice = [word for word in words if sum(bool(reader.fullmatch(word)) for reader in readers) > 1]
++    return twice + [pair for pair in map(" ".join, itertools.product(words, repeat=2)) if any_step.fullmatch(pair)]
 +
 +
 +def test_no_repeated_list_reads_a_word_in_two_ways():
 +    """A word that two steps of one repeated group fit doubles the paths of a search that fails, once for every such word."""
-+    groups = _own_groups()
-+    assert len(groups) > 5
-+    twice = []
-+    for number, (body, steps) in enumerate(groups.items()):
-+        said = {"his", "her", "their", "zebra", *re.findall(r"[a-z']+", re.sub(r"\[[^]]*\]|\\.", " ", body))}
-+        readers = [re.compile(step) for step in steps]
-+        twice += [(number, word) for word in sorted(said) if sum(bool(reader.fullmatch(word)) for reader in readers) > 1]
-+        for word in ("his", "her", "their", "no", "one", "some"):  # one step of two words, or two steps
-+            pair = [other for other in sorted(said) if any(reader.fullmatch(f"{word} {other}") for reader in readers)]
-+            if any(reader.fullmatch(word) for reader in readers):
-+                twice += [(number, word, other) for other in pair if any(reader.fullmatch(other) for reader in readers)][:3]
-+    assert twice == []
++    lists = _repeated_lists()
++    assert len(lists) > 200
++    twice = {hashlib.sha256(body.encode()).hexdigest()[:10]: (place, _read_twice(body, steps)[:3]) for body, (place, steps) in lists.items()}
++    assert {digest: seen for digest, seen in twice.items() if seen[1] and digest not in _OF_VERSION_1_0} == {}
 +
 +
 +# --- the clinical record -----------------------------------------------------------------------------------------------

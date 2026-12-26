@@ -2,16 +2,16 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-## 1. Where things stand (16:04 UTC, 2026-12-26)
+## 1. Where things stand (20:21 UTC, 2026-12-26)
 
-- **Pushed:** `223ab09` (14:06 UTC: the W1 to W3 clean-up landed) and `5a36946` (15:10 UTC; HEAD). The next commit is at about 16:12 UTC. `main` is `1a720d3`; do not touch it. [controller]
-- **Clean-up of W1 to W3:** landed on the branch (`223ab09`). Testing round evidence (14:05 UTC): 747 test files, 41,388 passed; live 169 of 169 in strict and dev. [controller]
-- **Owner order:** the clean-up and the testing round on W1 to W3 are done; W4 is under way; no merge to `main` now; clinical sign-off later. ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time. [owner, via controller]
-- **W4 tree `w4fix` (now `1f49193`;** copy `exec-state/wip/W4-TREE-with-fixes.patch.gz`): word list 1.1 joined; WS-01.10, WS-05.18 and WS-01.13 clean and joined; `cryptography` 50.0.2; one live audit test of W3 that a join had lost is back. First live run of the whole tree: 159 of 159 (strict 122 with the audit journey and autoheal; dev 37). [controller]
-- **Still open for W4:** WS-04.14 (log pipeline; fix round 1, `wf_34424172-146`); the increment of WS-12.F5 (fix round 3, `wf_b2ec8f42-c50`; one important finding: negated forms of rule `SI-NO-REASON`); the live run of `tests/e2e/test_w4_enterprise.py` (started 15:59 UTC). Then a full test round, a last live run and the landing. [controller]
-- **W5 in free places, held until W4 has landed:** WS-16.19 (`wf_812714c6-ffc`), WS-18.17 (`wf_e32a5c1a-06d`), WS-06.13 (`wf_e4b90767-c68`). [controller]
-- **Test environment:** the W4 tree needs its own environment (`requirements-dev.lock` of the W4 tree, `cryptography` 50.0.2). The shared `.venv` is synced to it at the W4 landing. [controller]
-- **Tracker, 16:03 UTC:** done 276 of 334; held (review) 40; in progress 4; not started 14. Pending patches: 198 files in `exec-state/pending/`. [tracker; ls pending]
+- **Pushed since 16:04:** `bff475d`, `8ab41ab`, `7fe8bdb`, `fbd044b`, and the 20:20 UTC commit `84d0589` (HEAD). `main` is `1a720d3`; do not touch it. [git log; controller]
+- **W1 to W3:** complete on the branch; the clean-up landed (`223ab09`). [controller]
+- **W4:** every regular task is built, reviewed and joined into the W4 tree (worktree `w4fix`, `4472ad4`; copy `exec-state/wip/W4-TREE-with-fixes.patch.gz`). WS-05.18 live 9 of 9; WS-04.14 live in strict and dev passed. First part of the W4 test round: 16,502 passed, none failed. Two live tests were made sound (`wait_scraped`; the test port of Loki on loopback only). [controller]
+- **Still open for W4:** the closing review of the word list (WS-12.F5, `wf_555c6956-e19`, tree `b64e6c1`); WS-11.F5 (audit row and alerts for a message that was not screened, `wf_5acc110c-17a`). Then the second part of the test round, the last live run and the landing. [controller]
+- **W5, clean and joined into the same tree:** WS-01.12, WS-03.18, WS-05.19 (build half), WS-06.13, WS-12.16, WS-13.18, WS-15.18, WS-16.19, WS-17.15, WS-18.17. **Running:** WS-15.20 (`wf_fd049ddd-d3a`), WS-16.21 with WS-16.22 (`wf_7de13f7f-fab`), WS-17.16 (`wf_68700341-1c0`). Then WS-15.F4 (seal the technique names), WS-01.11 and WS-03.15. WS-12.13 waits for the owner. [controller]
+- **Two rulings the owner can change:** the pilot admits users in the US only until X-09 is done; SMS stays off until a BAA is recorded. The launch checklist is `docs/release/PRR.md` in the W4 tree. [controller]
+- **Owner:** no merge to `main` now; clinical sign-off later. ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time. [owner, via controller]
+- **Tracker, 20:21 UTC:** done 276 of 334; held (review) 51; in progress 4; not started 3. Pending patches: 198 files in `exec-state/pending/`. [tracker; ls pending]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
 
 ## 2. How to resume in a new session

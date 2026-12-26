@@ -10582,7 +10582,7 @@ index 0000000..781f499
 +
 +- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and X-07 (D-25, D-31) - it has never run - the release is unproven on the real host.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index c9dc910..1026028 100644
+index c9dc910..ac1f846 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -5,18 +5,19 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
@@ -10898,14 +10898,14 @@ index c9dc910..1026028 100644
 +2. The audit trail names the person. Put in the two times:
 +
 +   ```bash
-+   docker compose exec postgres psql -U postgres -d solace -c "SELECT occurred_at, subject_user_id, details->>'reason_code' AS reason, details->>'count' AS messages, request_id FROM audit_events WHERE event_type = 'phi_write' AND writer_service = 'orchestrator-service' AND details->>'reason_code' IN ('not_screened_no_place', 'not_screened_failed') AND occurred_at BETWEEN timestamptz '<time of the first line>' - interval '2 minutes' AND timestamptz '<time of the last line>' + interval '5 minutes' ORDER BY occurred_at"
++   docker compose exec postgres psql -U postgres -d solace -c "SELECT occurred_at, subject_user_id, details->>'reason_code' AS reason, details->>'count' AS requests, request_id FROM audit_events WHERE event_type = 'phi_write' AND writer_service = 'orchestrator-service' AND details->>'reason_code' IN ('not_screened_no_place', 'not_screened_failed') AND occurred_at BETWEEN timestamptz '<time of the first line>' - interval '2 minutes' AND timestamptz '<time of the last line>' + interval '5 minutes' ORDER BY occurred_at"
 +   ```
 +
-+   `subject_user_id` is the person. A user has at most one row a minute for each reason, and `messages` says how many messages it stands for: the lines of a flood have fewer rows, and only one of them has the `request_id` of its line. The row for the rest of a flood comes up to a minute after them, so ask again two minutes after the last line.
++   `subject_user_id` is the person. A user has at most one row a minute for each reason, and `requests` says how many refused requests it stands for, not how many messages: a batch is one request and can hold up to 10. The lines of a flood have fewer rows, and only one of them has the `request_id` of its line. The row for the rest of a flood comes up to a minute after them, so ask again two minutes after the last line.
 +3. No row for a line? Then either the trail could not be written: `audit_write_failed` at the same time ([AuditWriteFailures](#auditwritefailures)). Or, for `rate_limit_refused_message_not_screened`, the time was over before the service knew who the caller was. Look for other requests of the same client ([From a line to a person](#from-a-line-to-a-person)), or list who was chatting just before: `{service="safety-service"} |= "safety_check_requested"` for the 10 minutes before the line. The user ids with the most lines are the likely ones. Say that they are a guess.
 +4. The message is not kept anywhere. Give the clinical lead the user ids and the time: [From a user id to help](#from-a-user-id-to-help). `not_screened_no_place` (in the log `too_many_screens`) is a flood; `not_screened_failed` is a fault of the screen itself, for the platform owner.
 +
-+The reason `not_screened_no_message` in the same table is another case, for which no mail comes: a refused request whose body was too large, too slow or cut off, or held no message.
++The reason `not_screened_no_message` in the same table is another case, for which no mail comes: a request to the chat whose body could not be read or held no message. Above the rate limit that is also a body that was too large or too slow; below it, one that is no JSON (422 or 400), that was cut off, or that has no message (422). `status_code` in `details` is the answer. A body that says that it is over 1 MiB gets a 413 below the rate limit before the service knows who sent it: it leaves no row and no line of this kind.
 +
 +**Escalate** to the on-call clinical lead at once: a person in danger may be waiting and nobody was told.
 +
@@ -10919,10 +10919,10 @@ index c9dc910..1026028 100644
 +2. The audit trail names the person. Put in the two times:
 +
 +   ```bash
-+   docker compose exec postgres psql -U postgres -d solace -c "SELECT occurred_at, subject_user_id, details->>'reason_code' AS reason, details->>'count' AS messages, request_id FROM audit_events WHERE event_type = 'phi_write' AND writer_service = 'orchestrator-service' AND details->>'reason_code' IN ('not_paged', 'not_screened_failed') AND occurred_at BETWEEN timestamptz '<time of the first line>' - interval '2 minutes' AND timestamptz '<time of the last line>' + interval '5 minutes' ORDER BY occurred_at"
++   docker compose exec postgres psql -U postgres -d solace -c "SELECT occurred_at, subject_user_id, details->>'reason_code' AS reason, details->>'count' AS failures, request_id FROM audit_events WHERE event_type = 'phi_write' AND writer_service = 'orchestrator-service' AND details->>'reason_code' IN ('not_paged', 'not_screened_failed') AND occurred_at BETWEEN timestamptz '<time of the first line>' - interval '2 minutes' AND timestamptz '<time of the last line>' + interval '5 minutes' ORDER BY occurred_at"
 +   ```
 +
-+   `subject_user_id` is the person. A user has at most one row a minute for each reason, and `messages` says how many messages it stands for. `not_paged` means that the message was screened and its page failed, also when it called for none.
++   `subject_user_id` is the person. A user has at most one row a minute for each reason, and `failures` says how many failed searches and pages it stands for. One can be for a whole batch, which holds up to 10 messages. `not_paged` means that the message was screened and its page failed, also when it called for none.
 +3. `orchestrator_refused_message_screen_failed` has no such row. Take its `request_id` and go [from the line to the person](#from-a-line-to-a-person): the trail has a row when the user was shown the crisis resources.
 +4. The message is not kept anywhere. Give the clinical lead the user ids and the time: [From a user id to help](#from-a-user-id-to-help).
 +
@@ -10934,14 +10934,14 @@ index c9dc910..1026028 100644
 +
 +**First checks**
 +
-+1. Find the line: `{service=~".+"} |= "chat_refused_messages_left_at_stop"` ([Finding logs](#finding-logs)). The line holds `tasks` and nothing else: no user, no turn and no request. Nothing leads from it to a person; the time of the line does. `tasks` counts pieces of work. One message can have three, and a socket that was closing is one too, so there can be fewer messages.
++1. Find the line: `{service=~".+"} |= "chat_refused_messages_left_at_stop"` ([Finding logs](#finding-logs)). The line holds `tasks` and nothing else: no user, no turn and no request. Nothing leads from it to a person; the time of the line does. `tasks` counts pieces of work. One message can have three, and a socket that was closing is one too, so `tasks` is no number of messages.
 +2. The audit trail names each person. Put in the time of the line, twice:
 +
 +   ```bash
-+   docker compose exec postgres psql -U postgres -d solace -c "SELECT occurred_at, subject_user_id, details->>'reason_code' AS reason, details->>'count' AS messages, request_id FROM audit_events WHERE event_type = 'phi_write' AND writer_service = 'orchestrator-service' AND details->>'reason_code' IN ('not_screened_stopped') AND occurred_at BETWEEN timestamptz '<time of the first line>' - interval '2 minutes' AND timestamptz '<time of the last line>' + interval '5 minutes' ORDER BY occurred_at"
++   docker compose exec postgres psql -U postgres -d solace -c "SELECT occurred_at, subject_user_id, details->>'reason_code' AS reason, details->>'count' AS requests, request_id FROM audit_events WHERE event_type = 'phi_write' AND writer_service = 'orchestrator-service' AND details->>'reason_code' IN ('not_screened_stopped') AND occurred_at BETWEEN timestamptz '<time of the first line>' - interval '2 minutes' AND timestamptz '<time of the last line>' + interval '5 minutes' ORDER BY occurred_at"
 +   ```
 +
-+   There is one row for each user (`subject_user_id`), and `messages` says how many of their messages were left. No row at all means that no message was left, or that the trail could not be written: look for `audit_write_failed` at the same time.
++   There is one row for each user (`subject_user_id`), and `requests` says how many of their requests were left, not how many messages: a batch is one request and can hold up to 10. How many messages they were is not stored, so tell the clinical lead "at least". No row at all means that no message was left, or that the trail could not be written: look for `audit_write_failed` at the same time.
 +3. Nothing in the trail, but `audit_write_failed` in the log? List who was chatting in the 10 minutes before the stop: `{service="safety-service"} |= "safety_check_requested"`. Say that these are a guess.
 +4. Give the clinical lead the user ids and the time of the stop: [From a user id to help](#from-a-user-id-to-help). The messages are not kept anywhere.
 +
@@ -27280,7 +27280,7 @@ index 1afa6ec..0596a06 100644
  
  async def test_a_level_that_is_not_the_current_one_records_nobody(h) -> None:
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
-index 2a2fcce..5534ab5 100644
+index 2a2fcce..dfb9f5d 100644
 --- a/services/orchestrator_service/src/api.py
 +++ b/services/orchestrator_service/src/api.py
 @@ -14,13 +14,14 @@ from collections import Counter, deque
@@ -27299,7 +27299,17 @@ index 2a2fcce..5534ab5 100644
  from fastapi import (
      APIRouter,
      BackgroundTasks,
-@@ -78,7 +79,7 @@ from solace_security import audit_runtime
+@@ -38,7 +39,8 @@ from fastapi.exceptions import RequestValidationError
+ from fastapi.responses import JSONResponse
+ from fastapi.routing import APIRoute
+ from pydantic import BaseModel, Field, field_validator
+-from starlette.requests import HTTPConnection
++from starlette.exceptions import HTTPException as StarletteHTTPException
++from starlette.requests import ClientDisconnect, HTTPConnection
+ from starlette.websockets import WebSocketState
+ import structlog
+ 
+@@ -78,10 +80,11 @@ from solace_security import audit_runtime
  from solace_security.audit import AuditEventType, AuditOutcome
  
  # Authentication dependencies from shared security library
@@ -27308,7 +27318,11 @@ index 2a2fcce..5534ab5 100644
  from solace_security.middleware import (
      AuthenticatedUser,
      AuthenticatedService,
-@@ -101,6 +102,17 @@ THREAD_REGISTRY_UNAVAILABLE = "thread_registry_unavailable"
++    _bearer_scheme,
+     get_current_user,
+     get_current_user_optional,
+     get_current_service,
+@@ -101,6 +104,17 @@ THREAD_REGISTRY_UNAVAILABLE = "thread_registry_unavailable"
  THREAD_NOT_FOUND = "THREAD_NOT_FOUND"
  HISTORY_UNAVAILABLE = "HISTORY_UNAVAILABLE"
  RATE_LIMIT_EXCEEDED = "RATE_LIMIT_EXCEEDED"
@@ -27326,7 +27340,7 @@ index 2a2fcce..5534ab5 100644
  # How many audit rows of refused messages may wait to be written, over all users: some megabytes of memory.
  MAX_WAITING_REFUSED_ROWS = 2000
  # How long a message waits for the registry to say whose thread it names.
-@@ -160,6 +172,10 @@ _LARGE_FRAME = 65_536
+@@ -160,6 +174,10 @@ _LARGE_FRAME = 65_536
  _refused_screens = ThreadPoolExecutor(max_workers=1, thread_name_prefix="refused-screen")
  # Work that outlives its request. asyncio itself keeps only a weak reference to a task.
  _background: set[asyncio.Task[Any]] = set()
@@ -27337,8 +27351,33 @@ index 2a2fcce..5534ab5 100644
  # The same for calls of the thread registry. No page depends on one, so a stop does not wait for them.
  _registry_calls: set[asyncio.Task[Any]] = set()
  # And for the turns that are written to memory, of REST and of open and ended sockets.
-@@ -202,14 +218,16 @@ class _MessageRoute(APIRoute):
+@@ -189,27 +207,41 @@ class _MessageRoute(APIRoute):
+ 
+     Only the routes that depend on ``_message_sender`` do this; the others behave like an ordinary route. The answer
+     is the application's own 422 with a ``crisis`` key. A body in which no message is found gets the 422 without it.
++    So does one that is no JSON, and one that FastAPI cannot decode at all gets its 400: nothing is screened then, and
++    the row in the audit trail says whose it was.
+     """
+ 
+     def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+         handle = super().get_route_handler()
++        takes_messages = any(needed.dependency is _message_sender for needed in self.dependencies)
+ 
+         async def screened(request: Request) -> Response:
+             try:
+                 return await handle(request)
++            except StarletteHTTPException as exc:
++                # FastAPI's own, not ours: no dependency has run yet, and none answers 400.
++                if takes_messages and exc.status_code == status.HTTP_400_BAD_REQUEST:
++                    # The client of a body that was cut off has left, or gets a 413 instead.
++                    cut_off = isinstance(exc.__cause__, ClientDisconnect)
++                    await _note_unread_body(request, None if cut_off else exc.status_code)
++                raise
+             except RequestValidationError as exc:
+                 sender = getattr(request.state, "message_sender", None)
                  if sender is None:  # no such route, or the body was no JSON
++                    if takes_messages:
++                        await _note_unread_body(request, status.HTTP_422_UNPROCESSABLE_CONTENT)
                      raise
                  messages = _sent_messages(exc.body)
 +                user, graph_builder, answer_by = sender
@@ -27356,7 +27395,24 @@ index 2a2fcce..5534ab5 100644
                      trail.shown_crisis(VALIDATION_ERROR_CODE, answer.status_code)
                      trail.write()
                  content = {**json.loads(answer.body), "crisis": crisis.to_dict() if crisis else None}
-@@ -509,6 +527,15 @@ def _in_background(work: Coroutine[Any, Any, Any], tasks: set[asyncio.Task[Any]]
+@@ -329,6 +361,16 @@ def _message_sender(
+     request.state.message_sender = (current_user, graph_builder, received_at + CRISIS_ANSWER_SECONDS)
+ 
+ 
++async def _note_unread_body(request: Request, status_code: int | None) -> None:
++    """A row for the sender of a body that could not be read. FastAPI refuses it before it asks who that is."""
++    try:
++        user = await get_current_user(request, await _bearer_scheme(request))
++    except HTTPException:  # nobody to name
++        return
++    logger.warning("chat_refused_body_not_screened", reason="no_message_found")
++    _AuditTrail(user, request.method, _route_of(request)).missed(NOT_SCREENED_NO_MESSAGE, status_code)
++
++
+ def get_memory_writer(request: Request) -> MemoryTurnWriter | None:
+     """Dependency to get the writer of turns to memory from app state."""
+     return getattr(request.app.state, "memory_writer", None)
+@@ -509,6 +551,15 @@ def _in_background(work: Coroutine[Any, Any, Any], tasks: set[asyncio.Task[Any]]
      return task
  
  
@@ -27372,7 +27428,7 @@ index 2a2fcce..5534ab5 100644
  def _background_ended(tasks: set[asyncio.Task[Any]], task: asyncio.Task[Any]) -> None:
      tasks.discard(task)
      if not task.cancelled():
-@@ -533,8 +560,8 @@ async def _crisis_of_refused(
+@@ -533,8 +584,8 @@ async def _crisis_of_refused(
      ``locale`` is the raw claim of the user's token (D-29), here and below: it is resolved where resources are chosen. A
      call without it would show US numbers in every country, so a test looks for one.
      """
@@ -27383,7 +27439,7 @@ index 2a2fcce..5534ab5 100644
  
  
  async def _page_refused(
-@@ -554,12 +581,13 @@ async def _page_refused(
+@@ -554,12 +605,13 @@ async def _page_refused(
          except Exception as e:  # logged here: when the client has left, nobody reads the outcome
              logger.critical("orchestrator_refused_message_not_paged", error_type=type(e).__name__,
                              turn_id=str(turn_id) if turn_id else None)
@@ -27399,7 +27455,7 @@ index 2a2fcce..5534ab5 100644
      await asyncio.wait({page}, timeout=max(0.0, answer_by - _now()))
      return page.result() if page.done() else _local_crisis(message, locale=locale)
  
-@@ -581,6 +609,7 @@ async def _page(
+@@ -581,6 +633,7 @@ async def _page(
          )
      except Exception as e:
          logger.critical("orchestrator_refused_message_not_paged", error_type=type(e).__name__, turn_id=str(turn_id))
@@ -27407,7 +27463,7 @@ index 2a2fcce..5534ab5 100644
          return _local_crisis(message, locale=locale)
  
  
-@@ -745,7 +774,7 @@ def _paged_when_left(
+@@ -745,7 +798,7 @@ def _paged_when_left(
      except asyncio.CancelledError:
          if waiting:
              left = [(sent.message, sent.session_id) for sent in waiting.values()]
@@ -27416,7 +27472,16 @@ index 2a2fcce..5534ab5 100644
          raise
  
  
-@@ -916,6 +945,60 @@ class _RefusedRows:
+@@ -835,7 +888,7 @@ class _AuditRow:
+     # Of the answer. A socket has none.
+     status_code: int | None = None
+     codes: Sequence[str] = ()
+-    # How many messages the request has, or its answer shows.
++    # How many messages the request has, or its answer shows. Of a ``missed`` one: how many times that happened.
+     count: int | None = None
+     # Of a message or a socket that got no turn: it is written through ``_refused_rows``.
+     refusal: bool = False
+@@ -916,6 +969,60 @@ class _RefusedRows:
  _refused_rows = _RefusedRows(MAX_WAITING_REFUSED_ROWS)
  
  
@@ -27477,7 +27542,7 @@ index 2a2fcce..5534ab5 100644
  class _AuditTrail:
      """
      The rows of one request or socket in the audit trail (IF-14): one for each read of a history, each turn, each replay
-@@ -924,22 +1007,29 @@ class _AuditTrail:
+@@ -924,22 +1031,29 @@ class _AuditTrail:
      Whoever is known and is shown a crisis object leaves exactly one row for that message: that of its turn, or of the
      refusal of its user or thread, or else ``shown_crisis``. A message that shows none, and gets none of these, has no
      row. A caller who was never known has none either.
@@ -27509,7 +27574,7 @@ index 2a2fcce..5534ab5 100644
      def foreign_thread(self, thread_id: str | None, status_code: int | None = None, *,
                         count: int | None = None) -> _AuditRow:
          """A message or a socket for a thread that is not the caller's."""
-@@ -960,6 +1050,22 @@ class _AuditTrail:
+@@ -960,6 +1074,23 @@ class _AuditTrail:
          """
          self.add(AuditEventType.PHI_WRITE, CHAT_TURN, own=True, refusal=True).refused(code, status_code)
  
@@ -27521,7 +27586,8 @@ index 2a2fcce..5534ab5 100644
 +        """
 +        Nobody has screened a message, or its page has failed, for ``reason``: the row says whose it was.
 +
-+        For each critical log line about it, which does not. It is written at once, and nobody waits for it.
++        For each critical log line about it, which does not. It is written at once, and nobody waits for it. ``count`` is
++        the number of requests, or of pages that failed, and not of messages: a batch is one request with up to 10.
 +        ``_MissedRows`` bounds their number.
 +        """
 +        self.has_missed = True
@@ -27532,7 +27598,7 @@ index 2a2fcce..5534ab5 100644
      def broke_off(self, error: BaseException) -> None:
          """The request ends with ``error``: a row that has no status yet gets this one's."""
          for row in self._rows:
-@@ -970,7 +1076,7 @@ class _AuditTrail:
+@@ -970,7 +1101,7 @@ class _AuditTrail:
          rows, self._rows = self._rows, []
          for row in rows:
              if row.refusal:
@@ -27541,7 +27607,7 @@ index 2a2fcce..5534ab5 100644
              else:
                  self._start(row)
  
-@@ -1004,6 +1110,32 @@ class _AuditTrail:
+@@ -1004,6 +1135,34 @@ class _AuditTrail:
          ), _audit_rows)
  
  
@@ -27555,26 +27621,28 @@ index 2a2fcce..5534ab5 100644
 +
 +def note_messages_left_at_stop() -> None:
 +    """
-+    A row for each user whose message is still worked on in ``_background``, with the number of their messages.
++    A row for each user whose message is still worked on in ``_background``, with the number of their requests: a batch or a
++    frame is one, however many messages it has.
 +
 +    ``finish_audit_rows`` waits for the rows. It runs after the closer that calls this.
 +    """
++    # The requests of each user.
 +    left: dict[str, dict[str | None, tuple[_AuditTrail, Context]]] = {}
 +    for task in _background:
 +        if trail := _senders.get(task):
 +            context = task.get_context().copy()
-+            # Several tasks can work on one message. They have the ids of its request.
++            # Several tasks can work on one request. They have its ids.
 +            request_id = context.run(structlog.contextvars.get_contextvars).get("request_id")
 +            left.setdefault(trail.user_id, {})[request_id] = (trail, context)
-+    for messages in left.values():
-+        trail, context = next(iter(messages.values()))
-+        context.run(partial(trail.missed, NOT_SCREENED_STOPPED, count=len(messages)))
++    for requests in left.values():
++        trail, context = next(iter(requests.values()))
++        context.run(partial(trail.missed, NOT_SCREENED_STOPPED, count=len(requests)))
 +
 +
  def _route_of(connection: HTTPConnection) -> str:
      return getattr(connection.scope.get("route"), "path", "__unmatched__")
  
-@@ -1013,6 +1145,7 @@ async def _audit_trail(
+@@ -1013,6 +1172,7 @@ async def _audit_trail(
  ) -> AsyncIterator[_AuditTrail]:
      """The rows of one request, written once its answer is sent, or when it has none: its data may have been used."""
      trail = _AuditTrail(current_user, request.method, _route_of(request))
@@ -27582,7 +27650,7 @@ index 2a2fcce..5534ab5 100644
      try:
          yield trail
      except BaseException as e:
-@@ -1029,6 +1162,7 @@ async def _history_row(trail: _AuditTrail = Depends(_audit_trail)) -> _AuditRow:
+@@ -1029,6 +1189,7 @@ async def _history_row(trail: _AuditTrail = Depends(_audit_trail)) -> _AuditRow:
  
  async def finish_audit_rows() -> None:
      """At shutdown: give the rows that are still written, or wait for it, a moment. One that is lost is reported."""
@@ -27590,7 +27658,7 @@ index 2a2fcce..5534ab5 100644
      if _audit_rows:
          await asyncio.wait(set(_audit_rows), timeout=AUDIT_STOP_SECONDS)
  
-@@ -1479,8 +1613,8 @@ async def _ws_answer(
+@@ -1479,8 +1640,8 @@ async def _ws_answer(
      except asyncio.CancelledError:
          if texts:
              sent = [(text, session_id) for text in texts]
@@ -27601,7 +27669,7 @@ index 2a2fcce..5534ab5 100644
          raise
      if not valid:
          raise _WsTokenExpiredError(await alert(AUTH_EXPIRED))
-@@ -1834,6 +1968,7 @@ async def websocket_chat_endpoint(
+@@ -1834,6 +1995,7 @@ async def websocket_chat_endpoint(
      # MVP-356: one for the connection, so that its frames can be found together. The runtime's when it bound one.
      correlation_id = structlog.contextvars.get_contextvars().get("correlation_id") or mint_id()
      trail = _AuditTrail(user, "WS", _route_of(websocket), correlation_id=correlation_id)
@@ -27609,7 +27677,7 @@ index 2a2fcce..5534ab5 100644
      asked = _WsCloseRequest()
      try:
          admitted = not limiter or await limiter.register(user_id, connection_id, closer=asked)
-@@ -2105,8 +2240,8 @@ async def process_batch_messages(
+@@ -2105,8 +2267,8 @@ async def process_batch_messages(
  
          # The slots are given in the order in which the tasks start. A refused message needs none.
          calls = {
@@ -27798,10 +27866,10 @@ index a5a3b49..127fb7f 100644
      """Every message is calm, and the crisis lexicon is not loaded, which takes 10 to 15 CPU seconds."""
 diff --git a/services/orchestrator_service/tests/test_ws11_f5_missed_message_rows.py b/services/orchestrator_service/tests/test_ws11_f5_missed_message_rows.py
 new file mode 100644
-index 0000000..1ce0495
+index 0000000..4c03336
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f5_missed_message_rows.py
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,519 @@
 +"""WS-11.F5: whoever is paged for a refused message that was not screened finds its user in the audit trail.
 +
 +The log lines name nobody, so each of them has a row. The real application with the runtime's limiter and real tokens; only
@@ -27897,6 +27965,11 @@ index 0000000..1ce0495
 +async def _send(app, manager, path=CHAT, body=None, user=USER, **more):
 +    async with _client(app) as client:
 +        return await client.post(path, **({"json": body} if body is not None else more), headers=_bearer(manager, user))
++
++
++async def _post_json(app, path, content, headers):
++    async with _client(app) as client:
++        return await client.post(path, content=content, headers={**headers, "Content-Type": "application/json"})
 +
 +
 +def _named(logs):
@@ -28064,6 +28137,42 @@ index 0000000..1ce0495
 +        assert _is_of(await store.row(), USER, "not_screened_no_message", 422)
 +
 +
++@pytest.mark.parametrize("path", [CHAT, BATCH])
++@pytest.mark.parametrize("content, status_code", [
++    (b'{"message": "' + CRISIS_TEXT.encode() + b'\n"}', 422),  # a raw line break
++    (b'[{"message": "She said "' + CRISIS_TEXT.encode() + b'""}]', 422),
++    (b'{"message": "caf\xe9 ' + CRISIS_TEXT.encode() + b'"}', 400),
++    (b"[" * 200_000, 400),
++], ids=["line break", "quote", "not UTF-8", "too deep"])
++async def test_a_body_that_is_no_json_leaves_a_row_below_the_limit_too(edge, jwt_manager, store, path, content, status_code):
++    """FastAPI refuses it before it asks who sent it."""
++    with capture_logs() as logs:
++        answer = await _post_json(edge(used=0), path, content, _bearer(jwt_manager))
++    assert answer.status_code == status_code and CRISIS_TEXT not in answer.text and CRISIS_TEXT not in repr(logs)
++    [line] = [entry for entry in logs if entry["event"] == "chat_refused_body_not_screened"]
++    assert line["log_level"] == "warning" and USER not in repr(line)
++    row = await store.row()
++    assert _is_of(row, USER, "not_screened_no_message", status_code, action=f"POST {path}")
++    assert row.request_id == answer.headers["X-Request-ID"]
++
++
++async def test_a_body_that_is_cut_off_at_the_size_limit_leaves_a_row(edge, jwt_manager, store):
++    """Sent without a length, so that the route has begun to read it. The client gets a 413 that the route does not see."""
++    async def chunks():
++        for _ in range(20):
++            yield b"x" * 65_536
++    answer = await _post_json(edge(used=0), CHAT, chunks(), _bearer(jwt_manager))
++    assert answer.status_code == 413 and _is_of(await store.row(), USER, "not_screened_no_message", None)
++
++
++async def test_a_body_that_is_no_json_names_nobody_when_no_message_or_no_user_is_known(edge, jwt_manager, store):
++    app, broken = edge(used=0), b'{"message": '
++    for headers in ({}, {"Authorization": "Bearer forged"}):
++        assert (await _post_json(app, CHAT, broken, headers)).status_code == 422
++    assert (await _post_json(app, f"{BASE}/sessions", broken, _bearer(jwt_manager))).status_code == 422
++    assert await store.rows() == []
++
++
 +async def test_a_socket_whose_text_could_not_be_searched_leaves_a_row(store, monkeypatch):
 +    async def broken(*args):
 +        raise RuntimeError(CRISIS_TEXT)
@@ -28134,6 +28243,92 @@ index 0000000..1ce0495
 +    await _until(lambda: not api._background)
 +
 +
++# In each of the next ones only one task still works on the message. Its place in the code has to know the user.
++
++
++async def test_a_stop_names_the_user_of_a_large_body_that_waits_for_its_turn(edge, jwt_manager, store, monkeypatch):
++    """The normal state in a flood: nothing has looked into the message yet."""
++    ended = asyncio.Event()
++
++    async def wait(self, size):
++        await ended.wait()
++    monkeypatch.setattr(main._LargeBodyPace, "wait_for_turn", wait)
++    monkeypatch.setattr(main, "CRISIS_ANSWER_SECONDS", 0.1)
++    app = edge()
++    app.state.graph_builder = FakeBuilder()  # for the page after the test
++    answer = await _send(app, jwt_manager, CHAT, LONG)
++    assert _is_refused(answer)
++    await _stop(monkeypatch)
++    row = await store.row()
++    assert _is_of(row, USER, "not_screened_stopped", None) and row.request_id == answer.headers["X-Request-ID"]
++    ended.set()
++    await _until(lambda: not api._background)
++
++
++@pytest.mark.parametrize("cut_in", ["the checks of the frame", "the search"])
++async def test_a_stop_names_the_user_of_a_socket_that_was_cut_off(store, monkeypatch, hanging_screen, cut_in):
++    admitting = asyncio.Event()
++
++    async def admit(self, *, message):
++        admitting.set()
++        return await asyncio.Event().wait() if cut_in != "the search" else "ok"
++    monkeypatch.setattr(api.SocketLimits, "admit", admit)
++    manager = SimpleNamespace(validate_access_token_async=AsyncMock(return_value=token_ok(USER)))
++    monkeypatch.setattr("solace_security.middleware._get_jwt_manager", lambda: manager)
++    wire = Wire(make_app(FakeBuilder()), "s1")
++    wire.say(json.dumps({"type": "chat.message", "content": [CRISIS_TEXT, CALM_TEXT]}))
++    await wire.hear(1)
++    await admitting.wait()
++    if cut_in == "the search":
++        await _until(lambda: any(task in api._senders for task in api._background))
++    wire.handler.cancel()
++    await asyncio.wait({wire.handler})
++    await _stop(monkeypatch)
++    row = await store.row()
++    assert _is_of(row, USER, "not_screened_stopped", None, action=f"WS {BASE}/ws/{{session_id}}")
++    assert row.request_id and row.correlation_id
++    hanging_screen.set()
++    await _until(lambda: not api._background)
++
++
++class NoEnd(FakeBuilder):
++    """Its turns do not end."""
++
++    async def run_turn(self, **kw):
++        self.turns.append(kw["message"])
++        await asyncio.Event().wait()
++
++
++async def test_a_stop_names_the_user_who_left_a_batch_with_messages_that_waited(store, monkeypatch, hanging_screen):
++    builder = NoEnd()
++    async with _client(_route_app(builder)) as client:
++        request = asyncio.create_task(client.post(BATCH, json=[{"message": CALM_TEXT}] * 4))
++        await _until(lambda: len(builder.turns) == 2)  # the other two wait
++        request.cancel()
++        await asyncio.wait({request})
++    await _stop(monkeypatch)
++    rows = [row for row in await store.rows() if row.details.get("reason_code") == "not_screened_stopped"]
++    assert len(rows) == 1 and _is_of(rows[0], USER, "not_screened_stopped", None, action=f"POST {BATCH}")
++    hanging_screen.set()
++    await _until(lambda: not api._background)
++
++
++async def test_a_stop_names_the_user_of_a_batch_turn_that_went_on_after_its_answer(store, monkeypatch):
++    """The turn of a crisis message: it is what would have paged."""
++    monkeypatch.setattr(api, "CRISIS_ANSWER_SECONDS", 0.1)
++    monkeypatch.setattr(api, "BATCH_CRISIS_TURN_SECONDS", 0.0)
++    monkeypatch.setattr(api, "BATCH_ANSWER_GRACE_SECONDS", 0.05)
++    async with _client(_route_app(NoEnd())) as client:
++        answer = await client.post(BATCH, json=[{"message": CRISIS_TEXT}])
++    assert answer.status_code == 200 and answer.json()[0]["degraded"] == ["turn_timeout"]
++    [turn] = api._background
++    await _stop(monkeypatch)
++    rows = [row for row in await store.rows() if row.details.get("reason_code") == "not_screened_stopped"]
++    assert len(rows) == 1 and _is_of(rows[0], USER, "not_screened_stopped", None, action=f"POST {BATCH}")
++    turn.cancel()
++    await asyncio.wait({turn})
++
++
 +async def test_a_stop_with_nothing_left_of_a_message_writes_no_row(store, monkeypatch):
 +    """The clean-up of a socket is no message."""
 +    await _stop(monkeypatch)
@@ -28196,10 +28391,10 @@ index 0000000..1ce0495
 +    assert _is_of(await store.row(), USER, "not_screened_failed", None, action="UNKNOWN __unmatched__")
 diff --git a/services/orchestrator_service/tests/test_ws11_f5_missed_rows_clock.py b/services/orchestrator_service/tests/test_ws11_f5_missed_rows_clock.py
 new file mode 100644
-index 0000000..7ec8b72
+index 0000000..02e184f
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f5_missed_rows_clock.py
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,84 @@
 +"""WS-11.F5 on the clock of the event loop: a row a minute at most, and no 429 that waits for one."""
 +# ruff: noqa: F811 - the fixtures of another test module are imported, and are arguments here
 +from __future__ import annotations
@@ -28282,7 +28477,8 @@ index 0000000..7ec8b72
 +    asked = len(store.records)
 +    setattr(store, trouble, True)
 +    after, slower = in_virtual_time(work)
-+    assert after == before and seconds < 0.05 and slower < 0.05 and 1 <= asked <= len(store.records)
++    assert after == before and seconds < 0.05 and slower < 0.05
++    assert 1 <= asked < len(store.records)  # the second run has asked the store too
 diff --git a/services/personality_service/src/api.py b/services/personality_service/src/api.py
 index 005c55b..818f52d 100644
 --- a/services/personality_service/src/api.py
@@ -45277,10 +45473,10 @@ index 0000000..8756c43
 +    assert stack.call("node-exporter", "id", "-u").strip() == "65533"
 diff --git a/tests/bootstrap/test_mvp_114_log_shipping.py b/tests/bootstrap/test_mvp_114_log_shipping.py
 new file mode 100644
-index 0000000..d8aa68b
+index 0000000..4d2cbd3
 --- /dev/null
 +++ b/tests/bootstrap/test_mvp_114_log_shipping.py
-@@ -0,0 +1,809 @@
+@@ -0,0 +1,836 @@
 +"""MVP-114: container logs are shipped off the json-file driver with retention, through the restricted proxy.
 +
 +The log alerts (Loki ruler) are here too: nothing else watches the CRITICAL lines that no metric counts. The real tests at
@@ -45552,19 +45748,34 @@ index 0000000..d8aa68b
 +    return first.value
 +
 +
++CRITICAL = ("critical", "fatal")
++# A readiness check and its result have an attribute `critical` too. It is read there, and never called.
++READINESS = {"result", "entry", "c"}
++
++
 +def _critical_attributes(node):
-+    """Each `<logger>.critical` in ``node``. A readiness check has an attribute of this name too."""
-+    return [part for part in ast.walk(node) if isinstance(part, ast.Attribute) and part.attr in ("critical", "fatal")
-+            and ast.unparse(part.value).lower().endswith(("log", "logger"))]
++    """Each `.critical` in ``node``, whatever it is an attribute of: a logger can have any name, or come from a call."""
++    return [part for part in ast.walk(node) if isinstance(part, ast.Attribute) and part.attr in CRITICAL
++            and isinstance(part.ctx, ast.Load) and ast.unparse(part.value) not in READINESS]
++
++
++def _critical_by_level(call):
++    """Whether ``call`` is `getattr(logger, "critical")` or `logger.log(logging.CRITICAL, ...)`."""
++    words = [part.value for part in call.args if isinstance(part, ast.Constant)]
++    if isinstance(call.func, ast.Name):
++        return call.func.id == "getattr" and bool({*words} & {*CRITICAL})
++    return isinstance(call.func, ast.Attribute) and call.func.attr in ("log", "alog") and bool(call.args) and (
++        words[:1] == [50] or ast.unparse(call.args[0]) in ("logging.CRITICAL", "logging.FATAL", "CRITICAL", "FATAL"))
 +
 +
 +def _critical_events(source):
 +    """
-+    The event of every line that ``source`` writes at CRITICAL: `logger.critical(...)`, `(logger.critical if x else
++    The event of every line that ``source`` writes at CRITICAL: `<any logger>.critical(...)`, `(logger.critical if x else
 +    logger.error)(...)`, and `log = logger.critical if x else ...` with a call of `log` in the same function.
 +    """
 +    tree = ast.parse(source)
-+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and _critical_attributes(n.func)]
++    every = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
++    calls = [n for n in every if _critical_attributes(n.func) or isinstance(n.func, ast.Attribute) and n.func.attr in CRITICAL]
 +    seen = [n.func for n in calls]
 +    for scope in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)):
 +        named = [n for n in ast.walk(scope) if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
@@ -45573,6 +45784,7 @@ index 0000000..d8aa68b
 +        calls += [n for n in ast.walk(scope) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in names]
 +        seen += [n.value for n in named]
 +    unseen = {id(n) for n in _critical_attributes(tree)} - {id(part) for found in seen for part in ast.walk(found)}
++    unseen |= {id(n) for n in every if _critical_by_level(n)}
 +    assert not unseen, "a use of .critical that this search does not know: teach it, or no alert is asked for"
 +    return {_event_of(call) for call in calls}
 +
@@ -45582,7 +45794,7 @@ index 0000000..d8aa68b
 +    for path in (p for root in ("services", "src", "infrastructure") for p in (REPO / root).rglob("*.py")
 +                 if "tests" not in p.parts):
 +        source = path.read_text(encoding="utf-8")
-+        if re.search(r"\.(critical|fatal)\b", source):
++        if re.search(r"critical|fatal|\ba?log\(", source, re.I):
 +            events |= _critical_events(source)
 +    # The retrier has one name for each service that pages.
 +    prefixes = set(re.findall(r'log_prefix="(\w+)"', _code()))
@@ -45599,10 +45811,21 @@ index 0000000..d8aa68b
 +    write = logger.critical if x else logger.warning
 +    write("four", z=1)
 +    logger.error("five")
++    logger.bind(turn_id=x).critical("six")
++    structlog.get_logger().critical("seven")
++    bound = structlog.get_logger("a").bind(turn_id=x)
++    bound.critical("eight")
++    get_logger(__name__).bind(y=x).fatal("nine")
++    log = logger.bind(y=x).critical if x else bound.error
++    log("ten")
++    result.critical("eleven")
++    return [r for r in x if result.critical and entry.critical]
 +"""
-+    assert _critical_events(source) == {"one", "two", "*_three", "four"}
-+    with pytest.raises(AssertionError, match="teach it"):
-+        _critical_events("write(logger.critical)")
++    assert _critical_events(source) == {"one", "two", "*_three", "four", "six", "seven", "eight", "nine", "ten", "eleven"}
++    for other in ("write(logger.critical)", "write(logger.bind(x=1).critical)", "write(bound.critical)",
++                  "getattr(logger, 'critical')('a')", "logger.log(logging.CRITICAL, 'a')", "bound.log(50, 'a')"):
++        with pytest.raises(AssertionError, match="teach it"):
++            _critical_events(other)
 +    with pytest.raises(AssertionError, match="write the event name"):
 +        _critical_events("logger.critical(name)")
 +
@@ -56880,10 +57103,10 @@ index 2024e96..b2e085e 100644
  def _look(db, *argv: str, **env: str) -> subprocess.CompletedProcess[str]:
 diff --git a/tests/realinfra/orchestrator-graph-crisis/test_ws11_f5_missed_message_rows_pg.py b/tests/realinfra/orchestrator-graph-crisis/test_ws11_f5_missed_message_rows_pg.py
 new file mode 100644
-index 0000000..88e39d0
+index 0000000..673e62c
 --- /dev/null
 +++ b/tests/realinfra/orchestrator-graph-crisis/test_ws11_f5_missed_message_rows_pg.py
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,162 @@
 +"""WS-11.F5 on real PostgreSQL: the queries of docs/runbooks/alerting.md find the user of a refused message that was not
 +screened, or whose page failed. The log lines name nobody, so there is no other way to them."""
 +# ruff: noqa: F811 - the fixtures of another test module are imported, and are arguments here
@@ -56958,8 +57181,9 @@ index 0000000..88e39d0
 +        await conn.close()
 +
 +
-+def _facts(rows):
-+    return sorted((str(row["subject_user_id"]), row["reason"], row["messages"]) for row in rows)
++def _facts(rows, counted="requests"):
++    """``counted`` is what the runbook calls the count: a batch is one request, and no number of messages is stored."""
++    return sorted((str(row["subject_user_id"]), row["reason"], row[counted]) for row in rows)
 +
 +
 +async def _send(app, manager, path, body, user=USER):
@@ -57044,7 +57268,7 @@ index 0000000..88e39d0
 +    answer = await _send(app, jwt_manager, CHAT, {"message": CRISIS_TEXT})
 +    await api.finish_audit_rows()
 +    [row] = await _find(db, "RefusedMessageNotPaged", datetime.now(UTC))
-+    assert _facts([row]) == [(USER, "not_paged", "1")] and row["request_id"] == answer.headers["X-Request-ID"]
++    assert _facts([row], "failures") == [(USER, "not_paged", "1")] and row["request_id"] == answer.headers["X-Request-ID"]
 diff --git a/tests/realinfra/safety-detection-lexicon/test_mvp_041_safety_rls.py b/tests/realinfra/safety-detection-lexicon/test_mvp_041_safety_rls.py
 index 97c6ef1..ea46c23 100644
 --- a/tests/realinfra/safety-detection-lexicon/test_mvp_041_safety_rls.py

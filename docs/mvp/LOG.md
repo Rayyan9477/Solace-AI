@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-26 (20:21 UTC): W4 tree `w4fix` (`4472ad4`) holds every regular W4 task; W5 tasks joined; word list and WS-11.F5 closing
+- At 20:21 UTC (tracker): 276 of 334 done; 51 held in review; 4 in progress; 3 not started. 198 files in `exec-state/pending/`.
+- Pushed since 16:04: `bff475d`, `8ab41ab`, `7fe8bdb`, `fbd044b`, and `84d0589` (20:20 UTC; HEAD).
+- W4: every regular task is built, reviewed and joined into `w4fix` (`4472ad4`; copy `wip/W4-TREE-with-fixes.patch.gz`). WS-05.18 live 9 of 9; WS-04.14 live in strict and dev passed. First part of the W4 test round: 16,502 passed, none failed. Two live tests made sound (`wait_scraped`; the test port of Loki on loopback only).
+- Open for W4: the closing review of the word list (WS-12.F5, `wf_555c6956-e19`, tree `b64e6c1`); WS-11.F5 (audit row and alerts for a message that was not screened, `wf_5acc110c-17a`). Then the second part of the test round, the last live run and the landing.
+- W5, clean and joined into the same tree: WS-01.12, WS-03.18, WS-05.19 (build half), WS-06.13, WS-12.16, WS-13.18, WS-15.18, WS-16.19, WS-17.15, WS-18.17. Running: WS-15.20 (`wf_fd049ddd-d3a`), WS-16.21 with WS-16.22 (`wf_7de13f7f-fab`), WS-17.16 (`wf_68700341-1c0`). Then WS-15.F4 (seal the technique names), WS-01.11 and WS-03.15; WS-12.13 waits for the owner.
+- Two rulings the owner can change: the pilot admits users in the US only until X-09 is done; SMS stays off until a BAA is recorded. The launch checklist is `docs/release/PRR.md` in the W4 tree.
+- ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-26 (16:04 UTC): W1 to W3 clean-up landed (`223ab09`); W4 tree `w4fix` at `1f49193`; first W4 live run 159 of 159
 - At 16:03 UTC (tracker): 276 of 334 done; 40 held in review; 4 in progress; 14 not started. 198 files in `exec-state/pending/`. Pushed `223ab09` (14:06 UTC) and `5a36946` (15:10 UTC; HEAD). The next commit is at about 16:12 UTC.
 - W1 to W3 clean-up landed on the branch (`223ab09`). Testing round: 747 test files, 41,388 passed; live 169 of 169 in strict and dev.
