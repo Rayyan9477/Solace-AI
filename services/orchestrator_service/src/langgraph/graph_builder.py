@@ -502,12 +502,15 @@ CRISIS_WATCH_MINUTES = 30
 # IF-06 label of a level that the graph raised without saying who detected it.
 _GRAPH_DETECTION_LAYER = 3
 _GRAPH_CONFIDENCE = 0.6
+# ``remote_check`` of a turn that the safety service did not answer, so it noted nothing for the monitoring summary.
+_UNANSWERED_CHECKS = frozenset({"timeout", "error", "unauthorized"})
 _BOOKKEEPING_AGENTS = frozenset({AgentType.SUPERVISOR.value, AgentType.AGGREGATOR.value, AgentType.MEMORY.value})
 # At shutdown, how long a first publish may still run before the last attempt (4 s of the closer's 5) begins.
 _LAST_PUBLISH_SECONDS = 0.5
 # How long a reply may wait for a watch that the graph did not store.
 _WATCH_SAVE_SECONDS = 0.5
 # How long the write of such a watch, or of a shown reply, may hold the thread; less than a crisis turn waits for it.
+# Also how long the read of a watch may take after the client left.
 _WATCH_WRITE_SECONDS = 2.0
 # At shutdown, how long the closer (5 s) waits for the watches and the shown replies that are not stored yet.
 _LAST_WATCH_SAVE_SECONDS = 4.0
@@ -547,6 +550,8 @@ class _TurnPage:
     started_at: float = 0.0
     # None for a message that has no turn on a thread.
     watch: _TurnWatch | None = None
+    # The turn was noted for the monitoring summary, because no answer of the safety service does it.
+    noted: bool = False
     # The publish of ``level``; None when it could not even be started.
     publish: asyncio.Task[CrisisPublishOutcome] | None = None
     # Is told of each risk that the turn finds, as soon as it does; ``told`` is the highest so far.
@@ -728,7 +733,7 @@ class OrchestratorGraphBuilder:
         # The tasks that store a shown reply that the graph did not write, each with the watch of its turn.
         self._reply_saves: dict[asyncio.Task[None], _TurnWatch] = {}
         # A running task needs a strong reference: a page may outlive its turn, and so may a step that was given up.
-        self._publishes: set[asyncio.Task[CrisisPublishOutcome]] = set()
+        self._publishes: set[asyncio.Task[CrisisPublishOutcome | None]] = set()
         self._steps: set[asyncio.Task[Any]] = set()
 
     @classmethod
@@ -1225,8 +1230,14 @@ class OrchestratorGraphBuilder:
                 deadline,
             )
         except asyncio.CancelledError:
-            # The client left while the safety service was asked: what the message itself says still pages.
-            self._page_screen(page, fuse_screen(screen_local(message), None))
+            # The client left while the safety service was asked: what the message itself says still pages, or is noted.
+            screen = fuse_screen(screen_local(message), None)
+            self._page_screen(page, screen)
+            # LOW counts as ELEVATED in a crisis watch, which this turn has not read yet.
+            low = screen.level == CrisisLevel.LOW
+            self._note_unanswered(page, CrisisLevel.ELEVATED if low else screen.level, screen.categories,
+                                  detection_layer=screen.detection_layer, confidence=screen.confidence,
+                                  only_in_watch=low)
             raise
         except _StepTimeoutError:
             logger.error("orchestrator_ingress_check_failed", error_type="TimeoutError")
@@ -1324,6 +1335,27 @@ class OrchestratorGraphBuilder:
         # A message that was sent before the crisis is not one of the turns after it.
         left = max(0, turns - 1) if watch.entered_at >= started_at else turns
         watch.value = self._unsaved_watches[watch.key] = {**stored, "turns_remaining": left}
+
+    async def _watch_runs(self, key: str) -> bool:
+        """
+        Whether the thread's crisis watch runs, for a turn that ends before it has the thread: it counts no turn.
+
+        As in a turn, a watch that cannot be read, or that is damaged, counts as one that runs. Never raises.
+        """
+        stored = self._unsaved_watches.get(key)
+        try:
+            if stored is None and self._checkpointer is not None:
+                read = self.get_compiled_graph().aget_state(checkpoint_config(key))
+                state = await self._step(read, asyncio.get_running_loop().time() + _WATCH_WRITE_SECONDS)
+                # A crisis does not wait for the thread, so its watch may have started during the read.
+                stored = self._unsaved_watches.get(key) or state.values.get("crisis_watch")
+            if stored is None:
+                return False
+            _, until, turns = _read_watch(stored)
+        except Exception as e:
+            logger.error("orchestrator_crisis_watch_unreadable", error_type=type(e).__name__)
+            return True
+        return turns > 0 or self._clock() < until
 
     def _watch_until(self, watch: _TurnWatch) -> datetime | None:
         if watch.value is not None:
@@ -1507,11 +1539,13 @@ class OrchestratorGraphBuilder:
     def _page_flags(self, page: _TurnPage, flags: dict[str, Any]) -> None:
         layer, confidence = flags.get("detection_layer"), flags.get("confidence")
         level, categories = CrisisLevel(flags["risk_level"]), _known_categories(flags)
-        self._send_page(
-            page, level, categories,
-            detection_layer=layer if isinstance(layer, int) and layer else _GRAPH_DETECTION_LAYER,
-            confidence=confidence if isinstance(confidence, int | float) and confidence else _GRAPH_CONFIDENCE,
-        )
+        layer = layer if isinstance(layer, int) and layer else _GRAPH_DETECTION_LAYER
+        confidence = confidence if isinstance(confidence, int | float) and confidence else _GRAPH_CONFIDENCE
+        self._send_page(page, level, categories, detection_layer=layer, confidence=confidence)
+        # A crisis watch counts a message without any finding as ELEVATED too: that has a footer, and nothing to note.
+        found = bool(categories or flags.get("signal_source"))
+        if found and flags.get("remote_check") in _UNANSWERED_CHECKS:
+            self._note_unanswered(page, level, categories, detection_layer=layer, confidence=confidence)
         self._tell_risk(page, level, categories)
 
     @staticmethod
@@ -1558,7 +1592,50 @@ class OrchestratorGraphBuilder:
         self._publishes.add(page.publish)
         page.publish.add_done_callback(partial(self._publish_ended, event))
 
-    def _publish_ended(self, event: CrisisDetectedEvent, task: asyncio.Task[CrisisPublishOutcome]) -> None:
+    def _note_unanswered(
+        self, page: _TurnPage, level: CrisisLevel, categories: Iterable[str], *, detection_layer: int,
+        confidence: float, only_in_watch: bool = False,
+    ) -> None:
+        """
+        Start to publish an ELEVATED level of a turn whose safety check gave no answer, once per turn.
+
+        ``only_in_watch``: not when the thread has no crisis watch, which is read first.
+
+        It pages nobody: notification-service adds it to the user's monitoring summary. The safety service does this
+        for every check that it answers, so a second note would count the message twice. It is no crisis of the turn:
+        no watch, no metric, and the reply does not wait for it. Never raises.
+        """
+        if level != CrisisLevel.ELEVATED or page.noted:
+            return
+        page.noted = True
+        categories, ids = frozenset(categories), {"turn_id": str(page.turn_id), "user_id": str(page.user_id)}
+        if self._event_plane is None:
+            logger.error("orchestrator_monitoring_notice_not_published", reason="no_event_plane", **ids)
+            return
+        try:
+            event = build_crisis_detected_event(
+                user_id=page.user_id, session_id=page.session_id, turn_id=page.turn_id, level=level,
+                categories=categories, detection_layer=detection_layer, confidence=confidence,
+            ).model_copy(update={
+                "escalation_action": "monitoring_digest", "requires_human_review": False,
+                # The builder says ``imminent_danger`` for a page without a category, which is not true here.
+                "trigger_indicators": sorted(categories),
+            })
+        except Exception as e:
+            logger.error("orchestrator_monitoring_notice_build_failed", error_type=type(e).__name__, **ids)
+            return
+        publish = asyncio.create_task(self._publish_notice(page, event, only_in_watch=only_in_watch))
+        self._publishes.add(publish)
+        publish.add_done_callback(partial(self._publish_ended, event))
+
+    async def _publish_notice(
+        self, page: _TurnPage, event: CrisisDetectedEvent, *, only_in_watch: bool
+    ) -> CrisisPublishOutcome | None:
+        if only_in_watch and page.watch is not None and not await self._watch_runs(page.watch.key):
+            return None
+        return await publish_crisis_event(self._event_plane, event, retrier=self._publish_retrier)
+
+    def _publish_ended(self, event: CrisisDetectedEvent, task: asyncio.Task[CrisisPublishOutcome | None]) -> None:
         """``publish_crisis_event`` logs its outcome and queues a failure itself, unless it never got to run."""
         self._publishes.discard(task)
         if task.cancelled() or task.exception() is not None:

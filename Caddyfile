@@ -22,14 +22,47 @@
 #   - /ready and /health are never routed either (owner ruling, WS-03.F1): their bodies
 #     name the dependencies and show outages; /live stays routed for uptime monitors;
 #   - a path with a decoded control character is refused (400) before the proxy;
+#   - the edge closes an idle upstream connection after 60 s, before the application servers do (75 s,
+#     --timeout-keep-alive): a request that meets the server's close gets a 502. A keepalive line alone leaves
+#     2 idle connections per upstream, so each block keeps Caddy's 32 too (WS-03.F5);
 #   - X-Forwarded-For: Caddy trusts no incoming XFF (no trusted_proxies) and appends exactly
 #     one hop, so the apps run with TRUSTED_PROXY_HOPS=1 in strict (D-26);
-#   - no access log: request lines can carry identifiers.
+#   - no access log: request lines can carry identifiers. Error lines go to the default logger, which drops the
+#     request's URI, headers and client address: they carry tokens (acknowledgement link, OAuth code, the bearer
+#     subprotocol of the WebSocket), and Caddy itself redacts only Authorization and cookies (WS-03.F4);
+#   - the dashboards' basic-auth header stops here: Grafana counted it as a failed login of its own admin and
+#     locked the account (WS-03.F4).
 
 {
     email {$CADDY_ADMIN_EMAIL}
     # Use staging issuer first to validate setup without hitting rate limits:
     # acme_ca https://acme-staging-v02.api.letsencrypt.org/directory
+
+    # Every logger, at every level. The fields without `request>` are those of the debug lines, of the ACME
+    # challenge and the admin API; `data` is the TLS hello and `http` the whole config with the dashboards' hash.
+    log default {
+        # debug only: its messages name the client, and Caddy cannot filter a message
+        exclude http.stdlib
+        format filter {
+            wrap json
+            fields {
+                request>uri delete
+                request>headers delete
+                request>remote_ip delete
+                request>client_ip delete
+                uri delete
+                headers delete
+                remote_ip delete
+                remote_addr delete
+                remote delete
+                user_agent delete
+                data delete
+                http delete
+                # "write tcp <edge>-><client>: broken pipe" of an answer that the client left
+                error regexp `->\S+:` `->peer:`
+            }
+        }
+    }
 }
 
 # Paths the edge never forwards: metrics, API docs, status, readiness and health reports and
@@ -73,6 +106,10 @@
                 health_passes 1
                 lb_try_duration 10s
                 lb_try_interval 250ms
+                transport http {
+                    keepalive 60s
+                    keepalive_idle_conns_per_host 32
+                }
             }
         }
     }
@@ -87,6 +124,10 @@
             health_passes 1
             lb_try_duration 10s
             lb_try_interval 250ms
+            transport http {
+                keepalive 60s
+                keepalive_idle_conns_per_host 32
+            }
         }
     }
 }
@@ -107,6 +148,10 @@
             health_passes 1
             lb_try_duration 10s
             lb_try_interval 250ms
+            transport http {
+                keepalive 60s
+                keepalive_idle_conns_per_host 32
+            }
         }
     }
 }
@@ -116,14 +161,18 @@ grafana.{$DOMAIN} {
     basic_auth {
         admin {$BASIC_AUTH_HASH}
     }
-    reverse_proxy grafana:3000
+    reverse_proxy grafana:3000 {
+        header_up -Authorization
+    }
 }
 
 jaeger.{$DOMAIN} {
     basic_auth {
         admin {$BASIC_AUTH_HASH}
     }
-    reverse_proxy jaeger:16686
+    reverse_proxy jaeger:16686 {
+        header_up -Authorization
+    }
 }
 
 # ---- Default (apex) -------------------------------------------------------

@@ -411,6 +411,9 @@ class _SubscribingPlane(_Plane):
     def subscribe(self, *args, **kwargs) -> None:
         return None
 
+    def long_running_tasks(self) -> dict:
+        return {}
+
 
 @pytest.mark.asyncio
 async def test_ws14_f3_the_service_runs_the_repeats_in_the_background(monkeypatch: pytest.MonkeyPatch) -> None:

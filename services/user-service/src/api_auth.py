@@ -13,6 +13,7 @@ Architecture Layer: Presentation
 """
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
@@ -31,6 +32,7 @@ from solace_security.audit import AuditEventType, AuditOutcome
 
 from .domain.entities import User, normalize_email, normalize_locale
 from .domain.service import UserService
+from .domain.value_objects import clean_display_name
 from .infrastructure.jwt_service import (
     REAUTH_TOKEN_TTL_SECONDS,
     IdentityBackendUnavailable,
@@ -48,6 +50,7 @@ from .infrastructure.jwt_service import (
 from .infrastructure.password_service import PasswordService
 from .infrastructure.repository import UserRepository
 from .auth import (
+    CANCELLED,
     REFRESH_GRACE_SECONDS,
     RefreshRotationStore,
     SessionManager,
@@ -55,7 +58,10 @@ from .auth import (
     StepUpGuard,
     audit_auth_event,
     audit_login_refused,
+    audit_together,
+    audit_unanswered,
     audit_wrong_password,
+    audited_refresh,
     audited_sign_in,
     issue_token_pair,
     open_session,
@@ -189,8 +195,9 @@ async def _end_session(
         await session_revoker.revoke_session(session_id, reason=reason)
         outcome = AuditOutcome.SUCCESS
     finally:
-        await audit_auth_event(AuditEventType.AUTH_TOKEN_REVOKED, outcome=outcome, action=action, user_id=user_id,
-                               reason_code=reason, session_id=session_id)
+        await audit_together(audit_auth_event(
+            AuditEventType.AUTH_TOKEN_REVOKED, outcome=outcome, action=action, user_id=user_id, reason_code=reason,
+            session_id=session_id))
 
 
 async def _refuse_reused_token(session_revoker: SessionRevoker, session_id: UUID, user_id: UUID) -> HTTPException:
@@ -395,11 +402,8 @@ class RegisterRequest(BaseModel):
     @field_validator("display_name")
     @classmethod
     def validate_display_name(cls, v: str) -> str:
-        """Remove the space around the name; something has to be left."""
-        v = v.strip()
-        if not v:
-            raise ValueError("Display name must not be blank")
-        return v
+        """Remove the space around the name, and refuse what is no name."""
+        return clean_display_name(v)
 
     @field_validator("timezone")
     @classmethod
@@ -556,7 +560,9 @@ async def register(
 
     if not result.success or not result.user:
         logger.error("registration_unavailable", error_code=result.error_code or "UNKNOWN_ERROR")
-        await _audit_account_event(AuditOutcome.ERROR, action=_REGISTER, reason_code="registration_unavailable")
+        # After CREATE_FAILED the result names an account that may be stored all the same (WS-14.F6).
+        await _audit_account_event(
+            AuditOutcome.ERROR, action=_REGISTER, reason_code="registration_unavailable", user_id=result.user_id)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"code": "REGISTRATION_UNAVAILABLE", "message": "Registration is unavailable, try again later"},
@@ -680,6 +686,7 @@ async def login(
 
         # Create session
         with identity_backend_or_503("login", user_id=user.user_id):
+            sign_in.session_begun = True
             session = await open_session(
                 session_manager, user,
                 action=_LOGIN,
@@ -696,6 +703,7 @@ async def login(
                 await session_manager.revoke_session(session.session_id)
             except Exception as e:
                 logger.error("login_session_revoke_failed", user_id=str(user.user_id), error_type=type(e).__name__)
+            sign_in.row_begun = True
             await audit_login_refused("account_unavailable", action=_LOGIN, user_id=user.user_id)
             raise _invalid_credentials()
 
@@ -787,53 +795,60 @@ async def refresh_token(
         logger.warning("token_refresh_denied_missing_claim", user_id=str(payload.user_id))
         raise _invalid_token()
 
-    try:
-        with identity_backend_or_503("refresh", user_id=payload.user_id):
-            with identity_backend("session_check"):
-                session = await session_manager.get_session(session_id)
-            if session is None:
-                raise await _refuse_ended_session(session_revoker, session_id, payload.user_id)
+    async with audited_refresh(payload.user_id, action=_REFRESH) as refresh:
+        try:
+            with identity_backend_or_503("refresh", user_id=payload.user_id):
+                with identity_backend("session_check"):
+                    session = await session_manager.get_session(session_id)
+                if session is None:
+                    raise await _refuse_ended_session(session_revoker, session_id, payload.user_id)
 
-            # The token's own claims are no fallback: they can be as old as the refresh token's lifetime.
-            with identity_backend("account_read"):
-                user = await user_repository.get_by_id(payload.user_id)
-            can_refresh, reason = user.can_refresh() if user else (False, "Account not found")
-            if not can_refresh and (reason != _VERIFICATION_REQUIRED or in_strict_environment()):
-                logger.warning("token_refresh_denied_account_unavailable", user_id=str(payload.user_id), reason=reason)
-                await _end_session(
-                    session_revoker, session_id, payload.user_id, reason="account_unavailable", action=_REFRESH)
-                raise _account_unavailable()
+                # The token's own claims are no fallback: they can be as old as the refresh token's lifetime.
+                with identity_backend("account_read"):
+                    user = await user_repository.get_by_id(payload.user_id)
+                can_refresh, reason = user.can_refresh() if user else (False, "Account not found")
+                if not can_refresh and (reason != _VERIFICATION_REQUIRED or in_strict_environment()):
+                    logger.warning(
+                        "token_refresh_denied_account_unavailable", user_id=str(payload.user_id), reason=reason)
+                    await _end_session(
+                        session_revoker, session_id, payload.user_id, reason="account_unavailable", action=_REFRESH)
+                    raise _account_unavailable()
 
-            # A logout or a password change since the check above has ended the session; it must stay ended.
-            with identity_backend("session_extend"):
-                extended = await session_manager.update_activity(session_id)
-            if not extended:
-                raise await _refuse_ended_session(session_revoker, session_id, payload.user_id)
+                # A logout or a password change since the check above has ended the session; it must stay ended.
+                refresh.extended = True
+                with identity_backend("session_extend"):
+                    extended = await session_manager.update_activity(session_id)
+                if not extended:
+                    refresh.extended = False
+                    raise await _refuse_ended_session(session_revoker, session_id, payload.user_id)
 
-            # This token can be the first of two copies: a retry mints the second up to one grace later. The use is
-            # remembered until that one is dead too; the second grace covers a slow request. No copy outlives the session.
-            ends_at = session_manager.ends_at(session)
-            with identity_backend("refresh_rotation"):
-                outcome = await rotation_store.consume(
-                    payload.jti,
-                    expires_at=min(payload.expires_at + timedelta(seconds=2 * REFRESH_GRACE_SECONDS), ends_at),
-                    child_jti=str(uuid4()),
-                )
-    except TokenExpiredError as e:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=token_error_message(e))
+                # This token can be the first of two copies: a retry mints the second up to one grace later. The use is
+                # remembered until that one is dead too; the second grace covers a slow request. No copy outlives the
+                # session.
+                ends_at = session_manager.ends_at(session)
+                refresh.token_used = True
+                with identity_backend("refresh_rotation"):
+                    outcome = await rotation_store.consume(
+                        payload.jti,
+                        expires_at=min(payload.expires_at + timedelta(seconds=2 * REFRESH_GRACE_SECONDS), ends_at),
+                        child_jti=str(uuid4()),
+                    )
+        except TokenExpiredError as e:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=token_error_message(e))
 
-    if outcome.kind == "reuse":
-        raise await _refuse_reused_token(session_revoker, session_id, payload.user_id)
+        if outcome.kind == "reuse":
+            refresh.extended = refresh.token_used = False  # the end of the session has its own row
+            raise await _refuse_reused_token(session_revoker, session_id, payload.user_id)
 
-    # Generate new token pair
-    token_pair = await issue_token_pair(
-        jwt_service, user_service, user,
-        session_id=session_id,
-        amr=payload.amr,
-        mfa=payload.mfa,
-        refresh_jti=outcome.child_jti,
-        not_after=ends_at,
-    )
+        # Generate new token pair
+        token_pair = await issue_token_pair(
+            jwt_service, user_service, user,
+            session_id=session_id,
+            amr=payload.amr,
+            mfa=payload.mfa,
+            refresh_jti=outcome.child_jti,
+            not_after=ends_at,
+        )
 
     # Increment stats
     request.app.state.service.increment_stat("token_refreshes")
@@ -918,11 +933,13 @@ async def reauth(
                         ended = AuditOutcome.ERROR
                     raise
                 finally:  # the password was wrong, whatever became of the count
-                    await audit_login_refused("reauth_failed", action=_REAUTH, user_id=user_id, session_id=session_id)
+                    rows = [audit_login_refused(
+                        "reauth_failed", action=_REAUTH, user_id=user_id, session_id=session_id)]
                     if ended is not None:
-                        await audit_auth_event(
+                        rows.append(audit_auth_event(
                             AuditEventType.AUTH_TOKEN_REVOKED, outcome=ended, action=_REAUTH, user_id=user_id,
-                            reason_code="stepup_failures", session_id=session_id)
+                            reason_code="stepup_failures", session_id=session_id))
+                    await audit_together(*rows)
                 if ended is not None:
                     logger.warning("reauth_session_ended", user_id=str(user_id), session_id=str(session_id))
                     raise HTTPException(
@@ -981,10 +998,19 @@ async def logout(
                 except Exception as e:
                     logger.warning("logout_token_blacklist_failed", error_type=type(e).__name__)
         finally:  # after a failure the token may not be able to repeat the logout
-            await audit_auth_event(AuditEventType.AUTH_LOGOUT, outcome=outcome, action=_LOGOUT,
-                                   user_id=current_user.user_id, session_id=current_user.session_id)
+            await audit_together(audit_auth_event(
+                AuditEventType.AUTH_LOGOUT, outcome=outcome, action=_LOGOUT, user_id=current_user.user_id,
+                session_id=current_user.session_id))
     logger.info("user_logged_out", user_id=str(current_user.user_id))
     return None
+
+
+def _as_uuid(value: Any) -> UUID | None:
+    """The id in a claim of a token, or None for what is none."""
+    try:
+        return UUID(value)
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
 async def _audit_revoked_token(claims: dict[str, Any], outcome: AuditOutcome) -> None:
@@ -992,15 +1018,9 @@ async def _audit_revoked_token(claims: dict[str, Any], outcome: AuditOutcome) ->
     if claims.get("exp", 0) <= time.time():
         return
 
-    def as_uuid(value: Any) -> UUID | None:
-        try:
-            return UUID(value)
-        except (TypeError, ValueError, AttributeError):
-            return None
-
     await audit_auth_event(
         AuditEventType.AUTH_TOKEN_REVOKED, outcome=outcome, action=_REVOKE_TOKEN,
-        user_id=as_uuid(claims.get("sub")), reason_code="user_revoke", session_id=as_uuid(claims.get("sid")))
+        user_id=_as_uuid(claims.get("sub")), reason_code="user_revoke", session_id=_as_uuid(claims.get("sid")))
 
 
 @router.post(
@@ -1026,6 +1046,12 @@ async def revoke_token(
                 await jwt_service.revoke_token(token)
             except IdentityBackendUnavailable:
                 await _audit_revoked_token(jwt_service.decode_token_unsafe(token) or {}, AuditOutcome.ERROR)
+                raise
+            except asyncio.CancelledError:
+                # revoke_token waits for nothing but the store, so the token was verified and may be revoked (WS-14.F6).
+                claims = jwt_service.decode_token_unsafe(token) or {}
+                await audit_unanswered(AuditEventType.AUTH_TOKEN_REVOKED, action=_REVOKE_TOKEN,
+                                       user_id=_as_uuid(claims.get("sub")), reason_code=CANCELLED)
                 raise
     except (TokenExpiredError, TokenInvalidError) as e:
         # W142-SEC-1: no app-level token-error handler exists (IF-01), so map it here.
@@ -1094,10 +1120,10 @@ async def change_password(
                 current_user.user_id, reason="password_change", caller=current_user.session_id,
             )
     finally:  # the password is changed, whatever became of the sessions
-        await audit_auth_event(AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.SUCCESS,
-                               action=_CHANGE_PASSWORD, user_id=current_user.user_id,
-                               reason_code=None if result.success else "already_changed",
-                               session_id=current_user.session_id)
+        await audit_together(audit_auth_event(
+            AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.SUCCESS, action=_CHANGE_PASSWORD,
+            user_id=current_user.user_id, reason_code=None if result.success else "already_changed",
+            session_id=current_user.session_id))
 
     # Increment stats
     request.app.state.service.increment_stat("password_changes")

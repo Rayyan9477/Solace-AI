@@ -31,7 +31,8 @@ def _drive(monkeypatch, *, service_env: str, bare_env: str, use_mock: bool = Tru
 
     async def _components(runtime, settings):
         return SimpleNamespace(
-            orchestrator=object(), llm_client=object(), event_bus=object(), session_store=None
+            orchestrator=object(), llm_client=object(), event_bus=object(), session_store=None,
+            crisis_retrier=None,
         )
 
     async def _bridge(**kwargs):

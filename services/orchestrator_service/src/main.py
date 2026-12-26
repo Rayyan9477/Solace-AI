@@ -27,6 +27,7 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from services.shared.infrastructure.llm_client import LLMClientSettings, UnifiedLLMClient
+from solace_common.peer_http import peer_limits
 from solace_infrastructure.gdpr.consumer import (
     erasure_group_id,
     register_user_erasure_consumer,
@@ -192,7 +193,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.event_bridge = event_bridge
         runtime.register_shutdown("event_bridge", event_bridge.stop)
 
-        peer_http = httpx.AsyncClient(timeout=PEER_CHECK_TIMEOUT_SECONDS)
+        peer_http = httpx.AsyncClient(timeout=PEER_CHECK_TIMEOUT_SECONDS, limits=peer_limits())
         runtime.register_shutdown("peer_http", peer_http.aclose)
         register_orchestrator_readiness(
             runtime,

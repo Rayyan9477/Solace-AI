@@ -131,6 +131,8 @@ class AssessmentResult:
     named_again: list[SymptomDTO] = field(default_factory=list)  # known to client and session, and in the message
     # What this turn has generated its differential from. None: the differential is the one that the session had.
     differential_symptoms: list[SymptomDTO] | None = None
+    # The turn has no extraction: ``extracted_symptoms`` is the client's list, which may come from another session.
+    symptoms_from_client: bool = False
 
 
 @dataclass

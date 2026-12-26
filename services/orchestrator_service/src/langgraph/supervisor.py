@@ -454,6 +454,9 @@ class AgentRouter:
         AgentType.AGGREGATOR: 3,   # P3 — support
     }
 
+    # The agents whose answer can be the reply. DIAGNOSIS and PERSONALITY only add to a turn.
+    REPLYING_AGENTS = frozenset({AgentType.THERAPY, AgentType.CHAT, AgentType.EMOTION, AgentType.ASSESSMENT})
+
     def __init__(self, settings: SupervisorSettings) -> None:
         self._settings = settings
 
@@ -490,7 +493,7 @@ class AgentRouter:
                 "P2+P3 emotional support - therapy and emotion agents with personality adaptation"
             ),
             IntentType.SYMPTOM_DISCUSSION: (
-                [AgentType.DIAGNOSIS, AgentType.THERAPY] if self._settings.enable_diagnosis_agent else [AgentType.CHAT],
+                self._clinical_agents(AgentType.DIAGNOSIS, AgentType.THERAPY),
                 "P2 symptom discussion - diagnosis assessment with therapy support"
             ),
             IntentType.TREATMENT_INQUIRY: (
@@ -510,7 +513,7 @@ class AgentRouter:
                 "P2+P3 coping strategy - therapy agent for evidence-based techniques"
             ),
             IntentType.PSYCHOEDUCATION: (
-                [AgentType.THERAPY, AgentType.DIAGNOSIS],
+                self._clinical_agents(AgentType.THERAPY, AgentType.DIAGNOSIS),
                 "P2 psychoeducation - combined clinical education"
             ),
             IntentType.SESSION_MANAGEMENT: (
@@ -523,11 +526,26 @@ class AgentRouter:
             ),
         }
         agents, reason = agent_mapping.get(intent, ([AgentType.CHAT], "P3 default routing to chat agent"))
-        if self._settings.enable_personality_adaptation and AgentType.PERSONALITY not in agents:
+        if not self._settings.enable_personality_adaptation:
+            agents = [agent for agent in agents if agent != AgentType.PERSONALITY]
+        elif AgentType.PERSONALITY not in agents:
             if len(agents) < self._settings.max_parallel_agents:
                 agents = agents + [AgentType.PERSONALITY]
-        agents = self._sort_by_priority(agents)
-        return agents[:self._settings.max_parallel_agents], reason
+        return self._within_limit(self._sort_by_priority(agents)), reason
+
+    def _clinical_agents(self, *agents: AgentType) -> list[AgentType]:
+        """Those of DIAGNOSIS and THERAPY that are switched on. Without THERAPY, CHAT gives the reply."""
+        enabled = {AgentType.DIAGNOSIS: self._settings.enable_diagnosis_agent,
+                   AgentType.THERAPY: self._settings.enable_therapy_agent}
+        selected = [agent for agent in agents if enabled[agent]]
+        return selected if AgentType.THERAPY in selected else [*selected, AgentType.CHAT]
+
+    def _within_limit(self, agents: list[AgentType]) -> list[AgentType]:
+        """The first ``max_parallel_agents``; the last place goes to an agent that replies when none of them does."""
+        kept = agents[:self._settings.max_parallel_agents]
+        if self.REPLYING_AGENTS.isdisjoint(kept):
+            kept[-1:] = [agent for agent in agents if agent in self.REPLYING_AGENTS][:1]
+        return kept
 
     def _progress_agents(self, has_active_treatment: bool, deteriorating: bool) -> list[AgentType]:
         """The agents for a progress update. ``max_parallel_agents`` cuts the end, so EMOTION stands before CHAT."""

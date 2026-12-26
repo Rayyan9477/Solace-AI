@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from src.domain.episodes import AckOutcome, CrisisEpisode
+from src.domain.episodes import MAX_REMEMBERED_TURNS, AckOutcome, CrisisEpisode
 
 KEY = dict(kind="crisis_page", channel="email", template_id="crisis_alert", recipient_hash="a" * 64, recipient_role="on_call")
 EVERYTHING = 100_000  # the real-infra database is shared by the session: ask for all rows, then filter on our own ids
@@ -112,6 +112,78 @@ async def check_risk_windows_coalesce_per_user(episodes, deliveries, clock) -> N
     await episodes.mark_risk_sent(user, now=clock())
     restarted = await episodes.record_risk(user_id=user, level="ELEVATED", categories=[], now=clock())
     assert (restarted.assessment_count, restarted.status) == (1, "pending")
+
+
+async def _risk(episodes, clock, user, turn, level="ELEVATED", categories=()):
+    return await episodes.record_risk(user_id=user, level=level, categories=list(categories), now=clock(), correlation_id=turn)
+
+
+async def _owed_window(episodes, clock, user):
+    listed = await episodes.due_risk_windows(now=clock() + timedelta(days=9), window_seconds=0, limit=EVERYTHING)
+    return next((w for w in listed if w.user_id == user), None)
+
+
+async def check_a_turn_counts_once_in_its_window(episodes, deliveries, clock) -> None:
+    """WS-13.F8: a repeated turn adds its categories and a higher level, never an assessment."""
+    user, other, turn = uuid4(), uuid4(), uuid4()
+    await _risk(episodes, clock, user, turn, "LOW", ["hopelessness"])
+    await _risk(episodes, clock, user, turn, "ELEVATED", ["means_access"])
+    window = await _risk(episodes, clock, user, turn, "LOW")
+    assert (window.assessment_count, window.max_level, window.categories) == (1, "ELEVATED", ["hopelessness", "means_access"])
+    assert (await _risk(episodes, clock, user, uuid4())).assessment_count == 2
+    assert (await _risk(episodes, clock, user, None)).assessment_count == 3
+    assert (await _risk(episodes, clock, user, None)).assessment_count == 4      # no id is never a known one
+    assert (await _risk(episodes, clock, other, turn)).assessment_count == 1    # the ids belong to one user
+
+
+async def check_a_turn_of_the_sent_window_opens_no_other_one(episodes, deliveries, clock) -> None:
+    user, turn = uuid4(), uuid4()
+    await _risk(episodes, clock, user, turn, "ELEVATED", ["hopelessness"])
+    await _risk(episodes, clock, user, uuid4(), "ELEVATED", ["means_access"])
+    await episodes.mark_risk_failed_attempt(user)
+    await episodes.mark_risk_sent(user, now=clock())
+    sent_at = clock()
+    clock.advance(5)
+    same = await _risk(episodes, clock, user, turn, "LOW", ["hopelessness"])
+    assert (same.status, same.sent_at, same.last_event_at) == ("sent", sent_at, sent_at)
+    assert (same.assessment_count, same.attempts, same.window_started_at) == (2, 1, sent_at)
+    assert await _owed_window(episodes, clock, user) is None
+    more = await _risk(episodes, clock, user, turn, "LOW", ["self_harm"])
+    assert (more.status, more.assessment_count, more.max_level, more.attempts, more.sent_at) == ("pending", 1, "ELEVATED", 0, None)
+    assert (more.categories, more.window_started_at) == (["hopelessness", "means_access", "self_harm"], clock())
+    await episodes.mark_risk_sent(user, now=clock())
+    fresh = await _risk(episodes, clock, user, uuid4(), "LOW", [])
+    assert (fresh.assessment_count, fresh.max_level, fresh.categories) == (1, "LOW", [])
+    late = await _risk(episodes, clock, user, turn, "ELEVATED", ["hopelessness"])  # it belongs to the window before
+    assert (late.assessment_count, late.max_level, late.categories) == (1, "ELEVATED", ["hopelessness"])
+
+
+async def check_the_turns_of_a_user_are_remembered_up_to_a_limit(episodes, deliveries, clock) -> None:
+    user, turns = uuid4(), [uuid4() for _ in range(MAX_REMEMBERED_TURNS + 1)]
+    for turn in turns:
+        window = await _risk(episodes, clock, user, turn)
+    assert (window.turn_ids, window.assessment_count) == (turns[1:], len(turns))
+    assert (await _risk(episodes, clock, user, turns[1])).assessment_count == len(turns)
+    assert (await _risk(episodes, clock, user, turns[0])).assessment_count == len(turns) + 1  # forgotten: counts twice
+
+
+async def check_a_summary_that_is_out_of_date_leaves_the_window_open(episodes, deliveries, clock) -> None:
+    """A repeated turn changes the level or the categories and not the count."""
+    for level, categories in (("ELEVATED", []), ("LOW", ["means_access"])):
+        user, turn = uuid4(), uuid4()
+        mailed = await _risk(episodes, clock, user, turn, "LOW")
+        await _risk(episodes, clock, user, turn, level, categories)
+        for window, still_owed in ((mailed, True), (await _owed_window(episodes, clock, user), False)):
+            await episodes.mark_risk_sent(user, now=clock(), assessment_count=window.assessment_count,
+                                          max_level=window.max_level, categories=window.categories)
+            assert (await _owed_window(episodes, clock, user) is not None) is still_owed
+
+
+async def check_concurrent_events_of_one_turn_count_once(episodes, deliveries, clock) -> None:
+    user, turn = uuid4(), uuid4()
+    await asyncio.gather(*(_risk(episodes, clock, user, turn, "ELEVATED", [c]) for c in "abcde"))
+    window = await _owed_window(episodes, clock, user)
+    assert (window.assessment_count, window.categories, window.turn_ids) == (1, ["a", "b", "c", "d", "e"], [turn])
 
 
 # Beyond the brief: the W1 readiness corrections and the WS-13.3 hand-offs, on both stores.
@@ -443,22 +515,32 @@ async def check_updates_and_digests_are_never_taken_for_duplicates(episodes, del
         assert second.notification_id != first.notification_id and not second.already_delivered
 
 
-async def check_a_failed_risk_digest_is_retried_until_the_budget_ends(episodes, deliveries, clock) -> None:
-    user = uuid4()
-    await episodes.record_risk(user_id=user, level="HIGH", categories=["means_access"], now=clock())
-    first = await episodes.mark_risk_failed_attempt(user, max_attempts=2)
+async def check_a_failed_risk_digest_stays_owed_and_keeps_what_it_holds(episodes, deliveries, clock) -> None:
+    """WS-13.F7: no number of failures ends a window, and an assessment after them joins it."""
+    user, started = uuid4(), clock()
+    async def due() -> list:
+        listed = await episodes.due_risk_windows(now=clock(), window_seconds=0, limit=EVERYTHING)
+        return [w for w in listed if w.user_id == user]
+    await episodes.record_risk(user_id=user, level="HIGH", categories=["means_access"], now=started)
+    first = await episodes.mark_risk_failed_attempt(user)
     assert (first.attempts, first.status) == (1, "pending")
     lower = await episodes.record_risk(user_id=user, level="ELEVATED", categories=["hopelessness", "means_access"], now=clock())
     assert (lower.max_level, lower.categories, lower.attempts) == ("HIGH", ["hopelessness", "means_access"], 1)
-    last = await episodes.mark_risk_failed_attempt(user, max_attempts=2)
-    assert (last.attempts, last.status) == (2, "failed")
-    assert user not in {w.user_id for w in await episodes.due_risk_windows(now=clock(), window_seconds=0, limit=EVERYTHING)}
+    for _ in range(20):
+        last = await episodes.mark_risk_failed_attempt(user)
+    assert (last.attempts, last.status) == (21, "pending") and await due() == [last]
+    clock.advance(5)
+    joined = await episodes.record_risk(user_id=user, level="ELEVATED", categories=[], now=clock())
+    assert (joined.max_level, joined.categories, joined.attempts, joined.status) == ("HIGH", ["hopelessness", "means_access"], 21, "pending")
+    assert (joined.assessment_count, joined.window_started_at, joined.sent_at) == (3, started, None)
+    await episodes.mark_risk_sent(user, now=clock(), assessment_count=3)
+    assert await due() == []
     clock.advance(5)
     fresh = await episodes.record_risk(user_id=user, level="ELEVATED", categories=[], now=clock())
     assert (fresh.max_level, fresh.categories, fresh.attempts, fresh.status) == ("ELEVATED", [], 0, "pending")
-    assert (fresh.window_started_at, fresh.sent_at) == (clock(), None)
+    assert (fresh.assessment_count, fresh.window_started_at, fresh.sent_at) == (1, clock(), None)
     with pytest.raises(LookupError):
-        await episodes.mark_risk_failed_attempt(uuid4(), max_attempts=2)
+        await episodes.mark_risk_failed_attempt(uuid4())
     with pytest.raises(ValueError):
         await episodes.record_risk(user_id=user, level="WORRYING", categories=[], now=clock())
 
@@ -612,16 +694,77 @@ async def check_two_erasures_at_once_count_every_row_once(episodes, deliveries, 
         assert sorted(await asyncio.gather(erase(), erase())) == [0, 1]
 
 
+async def check_an_acknowledgement_by_id_at_another_level_acknowledges_nothing(episodes, deliveries, clock) -> None:
+    ep, clinician = await open_episode(episodes, clock, level="HIGH"), uuid4()
+    unrisen = await episodes.get(ep.alert_id)
+    higher = await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=clock(), shown_level="CRITICAL")
+    assert (higher.outcome, await episodes.get(ep.alert_id)) == (AckOutcome.EXPIRED, unrisen)
+    # What was refused, as it was under the lock: the caller needs no second read.
+    assert (higher.alert_id, higher.user_id, higher.max_level) == (ep.alert_id, ep.user_id, "HIGH")
+    await raise_level(episodes, clock, ep)
+    before = await episodes.get(ep.alert_id)
+    refused = await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=clock(), shown_level="HIGH")
+    assert (refused.outcome, await episodes.get(ep.alert_id)) == (AckOutcome.EXPIRED, before)
+    assert (refused.alert_id, refused.user_id, refused.max_level) == (ep.alert_id, ep.user_id, "CRITICAL")
+    done = await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=clock(), shown_level="CRITICAL")
+    assert done.outcome == AckOutcome.ACKNOWLEDGED
+    late = await episodes.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock(), shown_level="HIGH")
+    assert late.outcome == AckOutcome.ALREADY_ACKNOWLEDGED  # nothing is left to refuse
+
+
+async def check_who_signs_in_after_a_link_is_recorded_once(episodes, deliveries, clock) -> None:
+    """WS-13.F7: the link knows nobody. Only the name is added: no new time, page, level or status."""
+    ep, first = await open_episode(episodes, clock), uuid4()
+    await acknowledged(episodes, clock, ep)
+    before, acked_at = await episodes.get(ep.alert_id), clock()
+    clock.advance(60)
+    done = await episodes.acknowledge(ep.alert_id, clinician_id=first, now=clock(), shown_level="CRITICAL")
+    assert (done.outcome, done.alert_id, done.at) == (AckOutcome.ACKNOWLEDGED, ep.alert_id, acked_at)
+    named = await episodes.get(ep.alert_id)
+    assert named == replace(before, acknowledged_by=first)
+    for clinician in (first, uuid4()):
+        again = await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=clock())
+        assert (again.outcome, again.at) == (AckOutcome.ALREADY_ACKNOWLEDGED, acked_at)
+    assert await episodes.get(ep.alert_id) == named
+
+
+async def check_two_who_sign_in_after_a_link_at_once_leave_one_name(episodes, deliveries, clock) -> None:
+    ep, both = await open_episode(episodes, clock), [uuid4(), uuid4()]
+    await acknowledged(episodes, clock, ep)
+    results = await asyncio.gather(*(episodes.acknowledge(ep.alert_id, clinician_id=c, now=clock()) for c in both))
+    outcomes = [r.outcome for r in results]
+    assert sorted(outcomes) == [AckOutcome.ACKNOWLEDGED, AckOutcome.ALREADY_ACKNOWLEDGED]
+    assert (await episodes.get(ep.alert_id)).acknowledged_by == both[outcomes.index(AckOutcome.ACKNOWLEDGED)]
+
+
+async def check_who_signs_in_after_a_link_must_have_seen_the_level(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock, level="HIGH")
+    await raise_level(episodes, clock, ep)
+    await acknowledged(episodes, clock, ep)
+    before = await episodes.get(ep.alert_id)
+    refused = await episodes.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock(), shown_level="HIGH")
+    assert (refused.outcome, await episodes.get(ep.alert_id)) == (AckOutcome.EXPIRED, before)
+    await episodes.resolve(ep.alert_id, clinician_id=uuid4(), now=clock())
+    late = await episodes.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock(), shown_level="CRITICAL")
+    assert late.outcome == AckOutcome.ALREADY_RESOLVED and (await episodes.get(ep.alert_id)).acknowledged_by is None
+
+
 CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_claims_share_one_record,
           check_ack_token_is_one_time, check_expired_and_unknown_tokens_change_nothing, check_claim_repage_wins_once,
           check_ack_before_claim_blocks_the_repage, check_due_for_repage_respects_interval_and_budget,
           check_correlation_lookup_and_latest, check_risk_windows_coalesce_per_user,
+          check_a_turn_counts_once_in_its_window,
+          check_a_turn_of_the_sent_window_opens_no_other_one,
+          check_the_turns_of_a_user_are_remembered_up_to_a_limit,
+          check_a_summary_that_is_out_of_date_leaves_the_window_open,
+          check_concurrent_events_of_one_turn_count_once,
           check_an_acknowledgement_between_find_and_save_survives,
           check_save_writes_only_the_decision,
           check_a_rise_reopens_an_acknowledged_episode,
           check_a_requested_page_restarts_the_repage_clock,
           check_a_used_link_cannot_acknowledge_a_later_rise,
           check_a_confirmation_of_a_lower_level_acknowledges_nothing,
+          check_an_acknowledgement_by_id_at_another_level_acknowledges_nothing,
           check_a_resolved_episode_stays_resolved,
           check_the_first_acknowledger_is_kept_and_unknown_alerts_are_reported,
           check_peek_reads_the_episode_and_changes_nothing,
@@ -637,7 +780,7 @@ CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_cla
           check_every_recipient_channel_and_alert_has_its_own_record,
           check_a_page_without_its_full_key_is_refused,
           check_updates_and_digests_are_never_taken_for_duplicates,
-          check_a_failed_risk_digest_is_retried_until_the_budget_ends,
+          check_a_failed_risk_digest_stays_owed_and_keeps_what_it_holds,
           check_a_risk_recorded_while_the_digest_is_sent_is_kept,
           check_concurrent_risks_are_all_counted, check_owed_updates_are_listed_until_one_is_sent,
           check_a_subject_is_erased_from_the_delivery_records,
@@ -646,4 +789,7 @@ CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_cla
           check_pseudonymized_episodes_change_only_their_user,
           check_only_the_links_that_can_still_be_needed_survive_a_pseudonym,
           check_a_pseudonym_waits_for_the_decision_in_hand,
-          check_two_erasures_at_once_count_every_row_once]
+          check_two_erasures_at_once_count_every_row_once,
+          check_who_signs_in_after_a_link_is_recorded_once,
+          check_two_who_sign_in_after_a_link_at_once_leave_one_name,
+          check_who_signs_in_after_a_link_must_have_seen_the_level]

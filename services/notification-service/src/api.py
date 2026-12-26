@@ -9,17 +9,19 @@ Principles: REST, Input Validation, Structured Responses
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated, Any, Literal, Optional
 from urllib.parse import parse_qs
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, Request, status, Depends
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status, Depends
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 import structlog
+from solace_common.enums import CrisisLevel
 
 try:
     from solace_security.audit import AuditEventType, AuditOutcome
@@ -94,6 +96,7 @@ except ImportError:
     class AuditOutcome(str, Enum):
         SUCCESS = "success"
         DENIED = "denied"
+        ERROR = "error"
 
     async def audit(event_type, **fields):
         logger.error("audit_not_installed", event_type=event_type.value)
@@ -532,6 +535,13 @@ class CrisisAlertList(BaseModel):
     alerts: list[CrisisAlertInfo]
 
 
+class AcknowledgeRequest(BaseModel):
+    """What the clinician saw. An unknown field is refused, so that a misspelt ``level`` is never left out unseen."""
+    model_config = ConfigDict(extra="forbid")
+
+    level: CrisisLevel = Field(default=None, description="The level of the alert as it was shown. Clients should send it.")
+
+
 def _crisis_alerts(request: Request) -> CrisisAlertRepository:
     """The episode store the lifespan composed on ``app.state``.
 
@@ -562,16 +572,34 @@ def _log_acknowledged(alert_id: UUID, via: Literal["link", "api"]) -> None:
 
 
 async def _audit_change(action: Literal["acknowledge", "resolve"], alert_id: UUID, *, actor_id: str,
-                        actor_type: Literal["user", "system"], subject: UUID | None) -> None:
-    """One audit row (IF-14) for a change that was made. Ids only: the link itself is never written."""
+                        actor_type: Literal["user", "system"], subject: UUID | None, confirmed: bool = True) -> None:
+    """One audit row (IF-14) for a change that was made. Ids only: the link itself is never written.
+
+    A change that is not ``confirmed`` may have been made. Its row is a write and not an acknowledgement, so that the
+    count of those stays right.
+    """
     await audit(
-        AuditEventType.CRISIS_ALERT_ACKNOWLEDGED, actor_id=actor_id, actor_type=actor_type, action=action,
-        outcome=AuditOutcome.SUCCESS, resource_type="crisis_alert", resource_id=str(alert_id),
-        subject_user_id=None if subject is None else str(subject))
+        AuditEventType.CRISIS_ALERT_ACKNOWLEDGED if confirmed else AuditEventType.PHI_WRITE,
+        actor_id=actor_id, actor_type=actor_type, action=action,
+        outcome=AuditOutcome.SUCCESS if confirmed else AuditOutcome.ERROR, resource_type="crisis_alert",
+        resource_id=str(alert_id), subject_user_id=None if subject is None else str(subject),
+        **({} if confirmed else {"details": {"reason_code": "change_unconfirmed"}}))
+
+
+@asynccontextmanager
+async def _audited_if_unconfirmed(row: Callable[[], Awaitable[None]]) -> AsyncIterator[None]:
+    """Around the store call of a change, and nothing else: when it raises, or the request is cancelled in it, the change
+    may be stored and no later request tells so. ``row`` is then written, before the error goes on and for a second at
+    most (WS-13.F6)."""
+    try:
+        yield
+    except BaseException:
+        await bounded(row())
+        raise
 
 
 async def _audit_clinician_change(action: Literal["acknowledge", "resolve"], alert_id: UUID, *, clinician_id: UUID,
-                                  alerts: CrisisAlertRepository) -> None:
+                                  alerts: CrisisAlertRepository, confirmed: bool = True) -> None:
     """As ``_audit_change``, for a route that knows only the alert. Without an answer the row names no patient."""
     subject = None
     try:
@@ -580,7 +608,8 @@ async def _audit_clinician_change(action: Literal["acknowledge", "resolve"], ale
         subject = episode.user_id if episode is not None else None
     except Exception as exc:
         logger.warning("crisis_alert_audit_subject_unknown", alert_ref=str(alert_id)[:8], error_type=type(exc).__name__)
-    await _audit_change(action, alert_id, actor_id=str(clinician_id), actor_type="user", subject=subject)
+    await _audit_change(action, alert_id, actor_id=str(clinician_id), actor_type="user", subject=subject,
+                        confirmed=confirmed)
 
 
 def _audit_actor(caller: AuthenticatedUser) -> tuple[dict[str, str], dict[str, str]]:
@@ -596,20 +625,24 @@ def _audit_actor(caller: AuthenticatedUser) -> tuple[dict[str, str], dict[str, s
 async def _audit_refusal(
     request: Request, caller: AuthenticatedUser = Depends(get_current_user),
 ) -> AsyncIterator[None]:
-    """Dependency: a 403 leaves a DENIED row, before the answer and for a second at most. It must come first.
+    """Dependency: a refusal leaves a DENIED row, before the answer and for a second at most. It must come first.
+
+    Refusals are a 403 and a confirmed level that is not the current one; only the latter names the patient.
 
     It is a write and not an acknowledgement, so that the count of those stays right. What was done has its own row.
     """
     try:
         yield
     except HTTPException as exc:
-        if exc.status_code == status.HTTP_403_FORBIDDEN:
+        subject = getattr(request.state, "level_refused_for", None)
+        if exc.status_code == status.HTTP_403_FORBIDDEN or subject is not None:
             route = request.scope["route"].path
             actor, acting_for = _audit_actor(caller)
             await bounded(audit(
                 AuditEventType.PHI_WRITE, **actor, action=f"{request.method} {route}",
                 outcome=AuditOutcome.DENIED, resource_type="crisis_alert",
-                resource_id=route_uuid(request.path_params.get("alert_id")), subject_user_id=None,
+                resource_id=route_uuid(request.path_params.get("alert_id")),
+                subject_user_id=None if subject is None else str(subject),
                 details={"method": request.method, "route": route, "status_code": exc.status_code, **acting_for}))
         raise
 
@@ -719,7 +752,10 @@ async def acknowledge_by_link(token: str, request: Request) -> HTMLResponse:
         if episode is None:
             return _link_not_valid()
         shown_level = _shown_level(await request.body(), episode)
-        result = await alerts.acknowledge_with_token(token, now=now, shown_level=shown_level)
+        async with _audited_if_unconfirmed(lambda: _audit_change(
+                "acknowledge", episode.alert_id, actor_id="ack_link", actor_type="system", subject=episode.user_id,
+                confirmed=False)):
+            result = await alerts.acknowledge_with_token(token, now=now, shown_level=shown_level)
         if result.outcome in (AckOutcome.EXPIRED, AckOutcome.INVALID):
             # A link that still opens was refused only because of the level.
             episode = await alerts.peek_ack_token(token, now=now)
@@ -755,13 +791,30 @@ async def list_crisis_alerts(
 
 @crisis_router.post("/{alert_id}/acknowledge", dependencies=[Depends(_audit_refusal)])
 async def acknowledge_crisis_alert(
+    request: Request,
+    response: Response,
     alert_id: UUID,
+    body: AcknowledgeRequest | None = None,
     clinician_id: UUID = Depends(_clinician_id),
     alerts: CrisisAlertRepository = Depends(_crisis_alerts),
     now: datetime = Depends(_now),
 ) -> dict[str, Any]:
-    """Acknowledge an alert by id. Requires clinician or admin role."""
-    result = await alerts.acknowledge(alert_id, clinician_id=clinician_id, now=now)
+    """Acknowledge an alert by id. Requires clinician or admin role.
+
+    Clients should send ``level``, the level that was shown. When the alert is open at another level, nothing is
+    acknowledged and the answer is 409 ``ALERT_LEVEL_CHANGED`` with the current level. Without ``level`` the alert is
+    acknowledged at whatever level it has, and the ``X-Advice`` header of the answer asks for it.
+
+    An alert that was acknowledged by link names nobody. The first clinician who acknowledges it here is recorded, which
+    gives the access to the patient (D-21); ``acknowledged_at`` stays the time of the link.
+    """
+    shown_level = None if body is None or body.level is None else body.level.value
+    async with _audited_if_unconfirmed(lambda: _audit_clinician_change(
+            "acknowledge", alert_id, clinician_id=clinician_id, alerts=alerts, confirmed=False)):
+        result = await alerts.acknowledge(alert_id, clinician_id=clinician_id, now=now, shown_level=shown_level)
+    if result.outcome is AckOutcome.EXPIRED:
+        request.state.level_refused_for = result.user_id
+        raise HTTPException(status.HTTP_409_CONFLICT, {"code": "ALERT_LEVEL_CHANGED", "level": result.max_level})
     if result.outcome is AckOutcome.NOT_FOUND:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
     if result.outcome is AckOutcome.ALREADY_RESOLVED:
@@ -769,6 +822,8 @@ async def acknowledge_crisis_alert(
     if result.outcome is AckOutcome.ACKNOWLEDGED:
         _log_acknowledged(alert_id, "api")
         await bounded(_audit_clinician_change("acknowledge", alert_id, clinician_id=clinician_id, alerts=alerts))
+    if shown_level is None:
+        response.headers["X-Advice"] = "Send 'level', the level that was shown, so that a later rise is not acknowledged unseen."
     return {"alert_id": alert_id, "status": "acknowledged", "acknowledged_at": result.at}
 
 
@@ -780,7 +835,9 @@ async def resolve_crisis_alert(
     now: datetime = Depends(_now),
 ) -> dict[str, Any]:
     """Resolve an alert by id. Requires clinician or admin role."""
-    result = await alerts.resolve(alert_id, clinician_id=clinician_id, now=now)
+    async with _audited_if_unconfirmed(lambda: _audit_clinician_change(
+            "resolve", alert_id, clinician_id=clinician_id, alerts=alerts, confirmed=False)):
+        result = await alerts.resolve(alert_id, clinician_id=clinician_id, now=now)
     if result.outcome is AckOutcome.NOT_FOUND:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
     if result.outcome is AckOutcome.RESOLVED:

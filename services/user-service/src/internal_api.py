@@ -6,10 +6,11 @@ whose service is granted ``service:read:oncall``; a user token never reaches a h
 """
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from dataclasses import asdict
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -25,9 +26,44 @@ from solace_security.service_auth import ServicePermission
 from .api_deps import get_user_service
 from .domain.service import UserService
 
+async def _audit_care_team(service: AuthenticatedService, user_id: str, outcome: AuditOutcome, status_code: int) -> None:
+    """The row of one request of ``service`` for the care team of a patient."""
+    await audit_runtime.audit(
+        AuditEventType.PHI_READ,
+        actor_id=service.service_name,
+        actor_type="service",
+        action="GET /api/v1/internal/users/{user_id}/care-team",
+        outcome=outcome,
+        resource_type="care_team",
+        subject_user_id=user_id,
+        details={"status_code": status_code},
+    )
+
+
+async def _audit_unanswered(
+    request: Request, service: AuthenticatedService = Depends(get_current_service),
+) -> AsyncIterator[None]:
+    """Dependency: a request for a patient's care team that was refused, or that failed, leaves a row as well (WS-13.F6).
+
+    It must come before the permission check. An answer has its row from ``get_care_team``, in the background; an error
+    waits for this one a second at most, which leaves the pager most of its 3 s.
+    """
+    try:
+        yield
+    except BaseException as exc:
+        # None for the on-call roster, and for an id that the route refuses.
+        patient = audit_runtime.route_uuid(request.path_params.get("user_id"))
+        refused = isinstance(exc, HTTPException) and exc.status_code == status.HTTP_403_FORBIDDEN
+        if patient is not None and not getattr(request.state, "care_team_row_begun", False):
+            await audit_runtime.bounded(_audit_care_team(
+                service, patient, AuditOutcome.DENIED if refused else AuditOutcome.ERROR,
+                exc.status_code if isinstance(exc, HTTPException) else status.HTTP_500_INTERNAL_SERVER_ERROR))
+        raise
+
+
 internal_router = APIRouter(
     tags=["Internal"],
-    dependencies=[Depends(require_service_permission(ServicePermission.READ_ONCALL_ROSTER.value))],
+    dependencies=[Depends(_audit_unanswered), Depends(require_service_permission(ServicePermission.READ_ONCALL_ROSTER.value))],
 )
 
 
@@ -70,24 +106,22 @@ async def get_on_call_roster(user_service: UserService = Depends(get_user_servic
 )
 async def get_care_team(
     user_id: UUID,
+    request: Request,
     background_tasks: BackgroundTasks,
     service: AuthenticatedService = Depends(get_current_service),
     user_service: UserService = Depends(get_user_service),
 ) -> CareTeamResponse | JSONResponse:
     """A patient's care team. A failed read of the clinicians is a 5xx, never an empty list."""
     team = await user_service.get_care_team(user_id)
+
+    async def write_row() -> None:
+        request.state.care_team_row_begun = True
+        await _audit_care_team(
+            service, str(user_id), AuditOutcome.DENIED if team is None else AuditOutcome.SUCCESS,
+            status.HTTP_404_NOT_FOUND if team is None else status.HTTP_200_OK)
+
     # Written after the answer was sent: the pager gives up after 3 s, and must never wait for the audit trail.
-    background_tasks.add_task(
-        audit_runtime.audit,
-        AuditEventType.PHI_READ,
-        actor_id=service.service_name,
-        actor_type="service",
-        action="GET /api/v1/internal/users/{user_id}/care-team",
-        outcome=AuditOutcome.DENIED if team is None else AuditOutcome.SUCCESS,
-        resource_type="care_team",
-        subject_user_id=str(user_id),
-        details={"status_code": status.HTTP_404_NOT_FOUND if team is None else status.HTTP_200_OK},
-    )
+    background_tasks.add_task(write_row)
     if team is None:
         # Not an HTTPException: that would nest the code under "detail", and the pager's contract has it at the
         # top level, where a missing route's 404 cannot be mistaken for it.

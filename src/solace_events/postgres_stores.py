@@ -80,6 +80,9 @@ _SOURCE_SERVICE_MAX_LENGTH = 64
 STORE_ACQUIRE_TIMEOUT_SECONDS = 10.0
 STORE_QUERY_TIMEOUT_SECONDS = 12.0
 STORE_RELEASE_TIMEOUT_SECONDS = 3.0
+# WS-13.F7: the server ends a transaction that waits this long for its next statement. It learns only after hours that a
+# route was dropped, and until then a transaction of ``bounded_transaction`` would keep its locks from the next attempt.
+_IDLE_TRANSACTION_TIMEOUT_SECONDS = 3
 # asyncpg applies its own limits first; the call goes on without it this long after them.
 _ASYNCPG_GRACE_SECONDS = 0.5
 # MVP-353: a read for the metrics waits less for a connection: the next sample is due soon.
@@ -160,6 +163,33 @@ async def _connection(pool: Any, *, acquire_seconds: float | None = None) -> Asy
         if not _cancel_requested():
             # ``wait`` never cancels the release, whatever happens to the caller.
             await asyncio.wait({release}, timeout=STORE_RELEASE_TIMEOUT_SECONDS + _ASYNCPG_GRACE_SECONDS)
+
+
+# For the repositories of the services, so that no call of theirs hangs on a silent connection either (WS-13.F7).
+bounded_connection = _connection
+
+
+@contextlib.asynccontextmanager
+async def bounded_transaction(pool: Any) -> AsyncIterator[Any]:
+    """A connection of ``pool`` in a transaction: committed when the block ends, rolled back when it raises.
+
+    The limits are those of ``bounded_connection``. The one for a statement holds for the whole block with its commit,
+    so do nothing in it but database work; when it passed during the commit, the transaction may be stored. The rollback
+    has a limit of its own. A call that hangs on a silent connection therefore ends within about 19 s.
+    """
+    async with _connection(pool) as conn:
+        transaction = conn.transaction()
+        await transaction.start()
+        try:
+            await conn.execute(
+                f"SET LOCAL idle_in_transaction_session_timeout = '{_IDLE_TRANSACTION_TIMEOUT_SECONDS}s'")
+            yield conn
+        except BaseException:
+            with contextlib.suppress(Exception):  # the error of the caller counts, and the release closes a bad one
+                async with asyncio.timeout(STORE_RELEASE_TIMEOUT_SECONDS):
+                    await transaction.rollback()
+            raise
+        await transaction.commit()
 
 
 async def _acquire(pool: Any, seconds: float) -> Any:
@@ -404,6 +434,11 @@ class PostgresOutboxStore:
         record owned by another service, or by a blank or whitespace-padded owner, raises
         ``OutboxOwnershipError`` and nothing is written. This is the store's only insert path.
 
+        ``created_at`` is the database's clock at the insert, not ``record.created_at``: the due order and the backlog
+        age are read by that clock (WS-04.F5). ``clock_timestamp()``, because ``now()`` is the start of the transaction,
+        the same for every event that one transaction writes, and their order would be left to chance. The time of the
+        event is in the payload and stays.
+
         ``dead_letter_id`` is checked in the same statement, which locks the dead letter: an erasure that runs at the
         same time either deletes it first, and nothing is written, or waits, and then finds this row in the outbox.
         """
@@ -425,17 +460,17 @@ class PostgresOutboxStore:
         args: tuple[Any, ...] = (
             record.id, self._source_service, record.event_id, record.event_type,
             record.event_payload, record.aggregate_id, record.topic, record.partition_key,
-            record.created_at, record.published_at, record.status.value,
+            record.published_at, record.status.value,
             record.retry_count, record.last_error, record.next_retry_at,
         )
         if dead_letter_id is None:
-            sql += """VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            sql += """VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, clock_timestamp(), $9, $10, $11, $12, $13)
                  ON CONFLICT (id) DO NOTHING"""
         else:
             sql += """SELECT $1::uuid, $2::text, $3::uuid, $4::text, $5::jsonb, $6::uuid, $7::text, $8::text,
-                        $9::timestamptz, $10::timestamptz, $11::text, $12::int, $13::text, $14::timestamptz
+                        clock_timestamp(), $9::timestamptz, $10::text, $11::int, $12::text, $13::timestamptz
                  FROM event_dead_letter
-                 WHERE id = $15 AND NOT resolved AND consumer_group = 'outbox:' || $2::text
+                 WHERE id = $14 AND NOT resolved AND consumer_group = 'outbox:' || $2::text
                  FOR UPDATE"""
             args = (*args, dead_letter_id)
         if conn is not None:
@@ -559,11 +594,11 @@ class PostgresOutboxStore:
         async with _connection(self._pool) as conn:
             result = await conn.execute(
                 """UPDATE event_outbox
-                   SET status = 'PUBLISHED', published_at = $2,
+                   SET status = 'PUBLISHED', published_at = now(),
                        claimed_at = NULL, claim_token = NULL
                    WHERE id = $1 AND status = 'PUBLISHING'
-                     AND ($3::uuid IS NULL OR claim_token = $3)""",
-                record_id, datetime.now(timezone.utc), claim_token,
+                     AND ($2::uuid IS NULL OR claim_token = $2)""",
+                record_id, claim_token,
             )
             marked = _affected_rows(result) > 0
             if not marked:
@@ -577,20 +612,23 @@ class PostgresOutboxStore:
         record_id: UUID,
         next_retry_at: datetime | None = None,
         *,
+        delay_seconds: float | None = None,
         claim_token: UUID | None = None,
     ) -> bool:
-        """Release a claimed record back to PENDING, optionally after a backoff.
+        """Release a claimed record back to PENDING, optionally after a backoff (see ``OutboxStore``).
 
         Returns False, and changes nothing, if the claim is no longer owned (MVP-264).
         """
+        if next_retry_at is not None and delay_seconds is not None:
+            raise ValueError("next_retry_at or delay_seconds, not both")
         async with _connection(self._pool) as conn:
             result = await conn.execute(
                 """UPDATE event_outbox
                    SET status = 'PENDING', claimed_at = NULL, claim_token = NULL,
-                       next_retry_at = $2
+                       next_retry_at = COALESCE($2::timestamptz, now() + make_interval(secs => $4::float8))
                    WHERE id = $1 AND status = 'PUBLISHING'
                      AND ($3::uuid IS NULL OR claim_token = $3)""",
-                record_id, next_retry_at, claim_token,
+                record_id, next_retry_at, claim_token, delay_seconds,
             )
             return _affected_rows(result) > 0
 
@@ -813,16 +851,18 @@ class PostgresDLQStore:
         A malformed message has no ``original_event`` (SQL NULL) and is kept by ``raw_payload`` (BYTEA) and its
         Kafka coordinates; the event columns are NULL when the message never validated.
         """
+        delay = record.retry_in_seconds
+        next_retry_at = "$16" if delay is None else "now() + make_interval(secs => $16::float8)"
         async with _connection(self._pool) as conn:
             await conn.execute(
-                """INSERT INTO event_dead_letter
+                f"""INSERT INTO event_dead_letter
                    (id, original_topic, dlq_topic, original_event, event_type,
                     event_id, user_id, consumer_group, error_message, error_type,
                     stack_trace, retry_count, first_failure_at, last_failure_at,
                     dlq_entry_at, next_retry_at, is_retriable, resolved, resolution_notes,
                     raw_payload, kafka_partition, kafka_offset, redrive_count, resolved_at)
                    VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10,
-                           $11, $12, $13, $14, $15, $16, $17, $18, $19,
+                           $11, $12, $13, $14, $15, {next_retry_at}, $17, $18, $19,
                            $20, $21, $22, $23, $24)
                    ON CONFLICT (id) DO UPDATE SET
                        retry_count = EXCLUDED.retry_count,
@@ -833,14 +873,14 @@ class PostgresDLQStore:
                        error_message = EXCLUDED.error_message,
                        resolved = EXCLUDED.resolved,
                        resolved_at = EXCLUDED.resolved_at,
-                       resolution_notes = EXCLUDED.resolution_notes""",
+                       resolution_notes = EXCLUDED.resolution_notes""",  # noqa: S608 - two constants
                 record.id, record.original_topic, record.dlq_topic,
                 record.original_event,
                 record.event_type, record.event_id, record.user_id,
                 record.consumer_group, record.error_message, record.error_type,
                 record.stack_trace, record.retry_count,
                 record.first_failure_at, record.last_failure_at, record.dlq_entry_at,
-                record.next_retry_at, record.is_retriable, record.resolved,
+                record.next_retry_at if delay is None else delay, record.is_retriable, record.resolved,
                 record.resolution_notes,
                 record.raw_payload, record.kafka_partition, record.kafka_offset,
                 record.redrive_count, record.resolved_at,
@@ -970,7 +1010,7 @@ class PostgresDLQStore:
         self,
         record_id: UUID,
         error_message: str,
-        next_retry_at: datetime | None,
+        delay_seconds: float | None,
         park: bool,
         *,
         resolution_notes: str | None = None,
@@ -983,11 +1023,12 @@ class PostgresDLQStore:
                    SET redrive_count = redrive_count + 1, error_message = $2,
                        last_failure_at = now(), is_retriable = NOT $4::boolean,
                        next_retry_at = CASE
-                           WHEN $6::timestamptz IS NULL OR next_retry_at = $6 THEN $3::timestamptz
+                           WHEN $6::timestamptz IS NULL OR next_retry_at = $6
+                               THEN now() + make_interval(secs => $3::float8)
                            ELSE next_retry_at END,
                        resolution_notes = COALESCE($5, resolution_notes)
                    WHERE id = $1 AND NOT resolved AND is_retriable""",
-                record_id, error_message, None if park else next_retry_at, park, resolution_notes,
+                record_id, error_message, None if park else delay_seconds, park, resolution_notes,
                 lease_ends_at,
             )
 
@@ -1107,9 +1148,9 @@ class PostgresDLQStore:
 # has a table with a ``user_id`` under the name ``request``.
 # No ``user.deleted`` of the user is still to be sent, or was sent less than $1 ago. One that the broker refuses is FAILED
 # after some minutes, and the reaper sends it again from its dead letter for as long as that is unresolved.
-# The service writes published_at and next_retry_at by its own clock. A time that is too far ahead of the database's comes
-# from a clock that was wrong, and holds nothing up: 5 minutes of difference are allowed, and a dead letter also waits
-# for up to an hour between two tries.
+# The stores write published_at and next_retry_at by the clock of the database (WS-06.F3); a row from before that has them
+# by the clock of its service. A time that is too far ahead comes from a clock that was wrong, and holds nothing up:
+# 5 minutes of difference are allowed, and a dead letter also waits for up to an hour between two tries.
 LAST_EVENT_SENT_SQL = """
     NOT EXISTS (
         SELECT 1 FROM public.event_outbox AS event

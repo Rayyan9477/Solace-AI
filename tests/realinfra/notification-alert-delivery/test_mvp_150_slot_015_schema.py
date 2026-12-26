@@ -118,7 +118,8 @@ EXPECTED_COLUMNS = {  # name: (type, NOT NULL, default)
         "user_id": ("uuid", True, None), "window_started_at": (TZ, True, None), "last_event_at": (TZ, True, None),
         "max_level": (LEVEL, True, None), "assessment_count": ("integer", True, "1"),
         "categories": ("text[]", True, NO_ITEMS), "status": (LEVEL, True, "'pending'::character varying"),
-        "attempts": ("integer", True, "0"), "sent_at": (TZ, False, None)},
+        "attempts": ("integer", True, "0"), "sent_at": (TZ, False, None),
+        "turn_ids": ("uuid[]", True, "'{}'::uuid[]")},
 }
 NOTIFICATION_COLUMNS = {
     "user_id": ("uuid", False, None), "title": ("character varying(200)", False, None), "body": ("text", False, None),

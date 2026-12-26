@@ -40,7 +40,8 @@ from .provider_sessions import (
 logger = structlog.get_logger(__name__)
 
 _THERAPY_SERVICE = "therapy-service"
-# SESSION_NOT_FOUND, and TREATMENT_PLAN_NOT_FOUND after a restart of the provider: only a new session helps.
+# SESSION_NOT_FOUND, also when the provider has just ended the session after a long pause (WS-15.F3), and
+# TREATMENT_PLAN_NOT_FOUND after a restart of the provider: only a new session helps.
 _SESSION_LOST_STATUSES = (404, 409)
 
 

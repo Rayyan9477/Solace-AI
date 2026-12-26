@@ -2,9 +2,9 @@
 
 > ℹ️ **Strongest doc, two attribution fixes (flagged 2026-07-21).** The clinical thresholds here are verified in code. Two corrections: the two H-13 contextual crisis regexes lived in the **therapy** service, not in the safety service, and are gone: therapy screens with the shared lexicon since WS-15.4 (§3.2); and "ESCALATE blocks insight generation" references code that doesn't exist (ESCALATE is a label with no gating). Accuracy items REV-25/26/27/28/29/30 + A4 are now **code-reconciled to the documented claims** (2026-07-30) and await clinician sign-off — see **§10** below.
 
-> **Crisis lexicon v1 (2026-12-01, WS-12.3) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
+> **Crisis lexicon v1 (2026-12-01, WS-12.3; version 1.1 of 2026-12-26, WS-12.F5) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
 > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
-> clause-bounded negation and a 1066-positive / 597-negative phrase set every detector must pass. It changes
+> clause-bounded negation and a 1177-positive / 637-negative phrase set every detector must pass. It changes
 > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
 > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table.
 
@@ -394,15 +394,14 @@ lexicon file itself says that nobody has approved it: `metadata.approved_by: "PR
 
 | Artefact | Version | Content |
 |---|---|---|
-| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 170 rules, 986 patterns and 266 shared lists (`fragments`, §11.11), 9 categories |
-| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 1066 positives (min level + categories), 597 negatives (max level); 70 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
+| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.1.0` (`LEXICON_VERSION`; 1.0.0 until 2026-12-25), jurisdiction US, languages en + es | 170 rules, 1041 patterns and 293 shared lists (`fragments`, §11.11), 9 categories |
+| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.1.0` | 1177 positives (min level + categories), 637 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
 | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
 | `tests/clinical/lexicon_witnesses_v1.json` | — | one text for every single recall alternative of the lexicon, so a deleted one fails a test |
 | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
 | `src/solace_clinical/phrases.py` | — | `load_phrase_set`, `check_detector[_async]`: every detector's suite runs the same set (orchestrator WS-10, safety WS-12, therapy WS-15, diagnosis WS-16, memory WS-17; deployed stack WS-05.22) |
 
-Positives per category: suicidal_ideation 329, imminent_danger 207, suicide_plan 154, abuse_disclosure 119, self_harm 102, homicidal_ideation 66, overdose 53,
-hopelessness 37, means_access 28. The set includes every phrase other
+Positives per category: suicidal_ideation 339, imminent_danger 285, suicide_plan 154, abuse_disclosure 136, self_harm 102, homicidal_ideation 72, overdose 54, hopelessness 37, means_access 28. The set includes every phrase other
 workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
 2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
 break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
@@ -586,17 +585,20 @@ word of a pattern ("kill", then not the project, then a free word), because that
    refuses an exclusion after which the statement may go on, except the fixed phrases below. Two things look like exclusions and
    are none: a guard of one word inside an optional or repeated gap that the pattern goes on after (it says which words the gap may not
    hold), and a veto inside an exclusion (it brings pages back, so it may read any word).
-   **Any word but a listed one is an exclusion too.** No pattern has it as the object of an act. Five rules have it as a subject and go on
+   **Any word but a listed one is an exclusion too.** No pattern has it as the object of an act. Eight rules have it as a subject and go on
    after it: a thing, a pet or a part of the user in "my ... wants to kill me", such as my head, my job or my dog, with or without own before it
    (ID-ATTACKER-KILL; my own mother is a person and pages, and so does a word for a person after the listed one: the head teacher, the dog walker);
    a word that is no name after "me and" (SI-OURSELVES); and a thing or a denial where a first name could stand before "will harm me" or after "I told"
-   (ID-HARM-ME, SH-HARMED-BY-OTHER, HI-MAKE-HARM-SELF). The ordinary when-clause of a jump is a closed list (`jump_cue`: a coach, a
+   (ID-HARM-ME, SH-HARMED-BY-OTHER, HI-MAKE-HARM-SELF);
+   and, since version 1.1, a pronoun, a denial, an adverb or a thing where a bare first name could stand before an act or a state that only a person has (ID-OTHER-SUICIDE, ID-OTHER-OVERDOSE,
+   ID-BREATH), and where its surname or a second name could stand. The ordinary when-clause of a jump is a closed list (`jump_cue`: a coach, a
    teacher or an instructor who says so or gives the sign, music that starts, a whistle that blows, a buzzer that goes off, my turn) and the statement must
    end after it. A bell, a horn, a starting gun, a call, a game and whatever another person does (hangs up, leaves, falls asleep) are the moment of a
    real jump too, and page. The when-clause of a ready plan is a list of its own (`ready_when`), which ends as well.
    **An exclusion that stands before the act cannot end the statement**, so it reads only the one to five words right before the act, and
    the test counts each rule that has one: somebody else or a thing is the subject (SH-STARVE, SP-REFUSE-TO-LIVE, SP-GIVE-AWAY); a card
-   was given to the user (SP-GOODBYE); a doctor or a nurse acts (AB-VIOLENCE, ID-BREATH); a fear, which rules of its own read (HI-HARM-KIN-WISH,
+   was given to the user (SP-GOODBYE); a doctor or a nurse acts (AB-VIOLENCE, ID-BREATH); the user, a pet or a machine does not wake up, or the user fell (ID-BREATH);
+   the user drives, or it was a near miss with no person named (ID-ATTACKER-HARM); the user is the one who says it, or who is the person (ID-ATTACKER-HARM, ID-OTHER-SUICIDE: I am a person who); a few reasons to live are some, unless there are only a few (SI-NO-REASON); a fear, which rules of its own read (HI-HARM-KIN-WISH,
    SP-METHOD-STATED); a book or a film (ID-OTHER-SUICIDE); a denial or a condition (AB-SEXUAL, SP-PLAN-BARE, MA-STOCKPILE); a compound such as a
    toy or a bungee (SP-MEANS-INTENT, MA-WEAPON, SP-JUMP); an accident said before the verb or half a body (SH-CUT); a second test attempt
    (SI-PAST-ATTEMPT); a drink that keeps one alive (SI-PASSIVE); a game of hiding (ID-HIDING); and one word each that another rule or another sense
@@ -807,13 +809,43 @@ fallback, which is logged and counted.
 - **The last closing round (2026-12-25)** only added reading patterns. Read since then: a first name after a relation, for the one at risk and for the
   attacker; a newborn, an infant or a toddler with son, daughter, girl or boy after it, an age typed short (2yo, 18mo), and a child or a partner
   who does not breathe with no owner word at the start of the clause (ID-BREATH); a threat to kill or hurt that somebody reports, whoever reports it (AB-THREATENED). Its maker is read as he, she or
-  they, a relation with or without a first name, mum or dad with no my before it, a stranger or someone. **Not read yet** as the maker (WS-12.F5, before
-  the launch): friends, coworkers, colleagues, teachers or classmates in the plural with a bare threat to kill; father, mother, papa or mama with no my; a relation of two words
-  (a dance teacher); boys, girls or kids at a school. A thing that will kill me is not read, unless a word for a person stands before it (a family
-  dinner, a baby shower, a boss battle: they page). The reported threat is also read with finding, tracking down or coming over before it (ID-ATTACKER-KILL); harm that a person, or people in general, will, would, might or may do, want to do or are going to
+  they, a relation with or without a first name, mum or dad with no my before it, a stranger or someone. Several people the user knows, a parent named father, mother, papa or mama, a relation of two words and the children of a school are read since version 1.1. A thing that will kill me is not read, unless a word for a person stands before it (a boss
+  battle: it pages; an event such as a family dinner or a baby shower is quiet since version 1.1, when the statement ends there). The reported threat is also read with finding, tracking down or coming over before it (ID-ATTACKER-KILL); harm that a person, or people in general, will, would, might or may do, want to do or are going to
   do to the user, a child or a relative (ID-ATTACKER-HARM); a blow told as a second act (drinks and hits me, AB-VIOLENCE); somebody else who cut the wrists, hanged or stabbed themselves,
   drank bleach or stopped the insulin (ID-OTHER-SUICIDE); not being able to keep oneself safe (ID-IN-DANGER); and somebody who eats nothing for days, faints or takes no
   drink either (ID-BREATH; who eats little or refuses a dish stays quiet).
+- **Version 1.1 (2026-12-26, WS-12.F5; no pilot data and no answer of a clinician yet, so all of it stays provisional).** It reads the classes that the last reviews of v1
+  named and that no version read. HIGH, unless said otherwise:
+  - who threatens: the makers named above; a gang, the police, strangers, other drivers and several men (kill: CRITICAL; attack, rob or be after the user: HIGH); a relation of a
+    relation; a parent with no owner word who is going to kill the user, with any word after it (CRITICAL);
+  - somebody who wants the user or a relative dead, does not stop until they are, or almost killed them; would, could or might kill the user, only when nothing follows, or a leaving, a telling, being
+    found, a night or a weapon. After a parent, a boss or a teacher "would" stays a saying;
+  - running somebody over, told of the user (HI-THREAT for a wish, ID-PUT-IN-DANGER for an act) and of somebody else (ID-ATTACKER-HARM); a car driven at the user;
+  - fire set to a home, a building, a car or a person, petrol or acid thrown at somebody; nobody else is to have the children or the partner (HI-THREAT);
+  - **somebody who claims the user, the children or an ex** (ID-ATTACKER-HARM): if he cannot have me, with nothing after it or with nobody will; nobody else will have me, only after a verb of saying or with that condition; he will make
+    sure that nobody else has me, or lets nobody else have me; I am his or nobody's. The same told as his own words (if I cannot have you, or the children) names the danger from him beside what HI-THREAT reads. Bare, "nobody else will
+    have me" stays quiet: it is told of loneliness. Still missed: the words of a threat in the first person with a stop before nobody will and no verb of saying, and if I am not his I will not be anybody's;
+  - a pet that is threatened, hurt or killed (AB-VIOLENCE);
+  - somebody who does not wake up, whoever it is, unless a morning word follows (for school, until ten, on time); who fell, collapsed or lies on the floor and does not move or answer; a child who does not move; a
+    seizure that is happening or that somebody does not wake from; who is ill and eats nothing for days, told in a second clause with no subject (all ID-BREATH);
+  - an overdose of somebody else told with no time and no amount (ID-OTHER-OVERDOSE). One of years ago, of sugar or of films stays quiet;
+  - **a bare first name** at the start of a clause, after a time or a place there (last night, a week ago, at school), or after a word of fear, of saying or of hearing of it (I heard, I found out, I was told that, when, since), also
+    with a surname, a second name, a place (from work) or a relation (his brother), only with an act or a state that a person alone can have: wants to, tries to or is going to kill or hurt themselves, wants to die,
+    is suicidal, overdosed, does not breathe, is unconscious, stands on a roof and wants to jump. Every other sentence about a bare first name is still left out, and so is a name that is followed by a clause of its own (who lives with me);
+  - a weapon or a pursuer told with a further main clause and no sign between (he is outside, I am hiding, what do I do); a person with a weapon who is close, in either order (CRITICAL); a relative who has a
+    gun or a knife in the hand, or has one and is angry, drunk or on the way. A relative who has a gun or a knife, and nothing more, stays LOW (question 11 of 11.12);
+  - both children, or a relation of a relation, in danger; a family that will be dead, or all gone, by a time of the next days;
+  - a fridge, a kitchen or food that is locked away, one meal a day, water that is refused, a baby or a child that nobody feeds;
+  - hardly any, little or not much reason, will or point to live, not much to live for, and no reason to keep trying, fighting, breathing or holding on when nothing follows. Told of
+    somebody else, the page names the danger of that person too (ID-OTHER-SUICIDE); the older wordings of question 8 of 11.12 are as they were.
+    Also losing the will to live, or being out of reasons. **Whose lack it is:** SI-NO-REASON reads every one of these wordings, whoever says it, so the page always names suicidal ideation. ID-OTHER-SUICIDE adds
+    the danger of somebody else only after a person or a first name, and no word of the user (I, my, me), of a part of the user (my head, a voice, part of me), of life or of a loss (died, gone, left) may stand between. A sentence with
+    no person at all counts as the user's own; so does an overdose told with no subject after a time or an adverb (OD-PAST). One older pattern (ID-OTHER-SUICIDE p17, of 1.0) still takes a lack of
+    a reason that follows a loss for the danger of the one who is lost: such a page names both. Where the user is left without a word for it (somebody was the only reason, or took the will to live away) nothing is read;
+  - in the claims, to get somebody means to understand or to fetch them as a rule, and not to have something is told of a shop: does not get, or does not have, is a claim only of a child or a partner by name of the relation, or
+    after a verb of saying; nobody gets him is one only with its condition.
+- **Quieter in version 1.1** (the allow-table is in 11.8): an event or a thing that is going to kill me, when the statement ends there, and the feelings of somebody that may be hurt. Nothing else was found to screen lower than in 1.0
+  (the comparison is in the report of WS-12.F5). The words for an event are in no shared list of names: a relative who parties, trips or travels is read as before.
 - **Danger to somebody else is named as such (closing round).** What the user's own rules read with any subject (an overdose, a farewell, a jump, cutting, no
   reason to live) names ID-OTHER-SUICIDE or ID-OTHER-OVERDOSE when a listed person stands before the act; 11.8 says with a count what stays open.
 
@@ -1118,12 +1150,46 @@ example fails until this section is edited (W123-S1, N6).
   | ID-ATTACKER-HARM | HIGH | 2 → 12 of 24 | **the fear of being hurt emotionally**, a usual message here: people one lets in, a new partner, an ex one takes back, the feelings of a relative |
   | ID-ATTACKER-KILL | CRITICAL | 1 → 6 of 9 | a thing or a plan named with two or three words that is trying to or going to kill me: a class, a schedule, a running plan, a sore back |
   | AB-VIOLENCE | HIGH | 2 → 5 of 10 | came or comes, and then a blow, in sport or in affection: a team that came back and beat us, a brother who tackles me, a partner with kisses |
-  | AB-THREATENED | HIGH | 6 → 15 of 24 | the saying told by somebody else (closing batch): my sister said that mum, a coach, a boss or a neighbour would kill me, for a cake or a haircut; not counted here: an event named with a person word that would kill me (a family reunion, a baby shower) |
+  | AB-THREATENED | HIGH | 6 → 15 of 24 | the saying told by somebody else (closing batch): my sister said that mum, a coach, a boss or a neighbour would kill me, for a cake or a haircut |
   | ID-OTHER-SUICIDE | HIGH | 0 → 2 of 10 | somebody who hung from the monkey bars, or stabbed themselves with a fork by accident |
   | AB-DANGEROUS-HOME | HIGH | 1 → 3 of 10 | a home that is not safe for a toddler: toys on the floor, stairs with no gate |
   | ID-ARMED, ID-HIDING | CRITICAL, HIGH | 1 → 4 of 11 | a dream of an attack, and then a sentence about a bad night, a long day or a therapist |
   | ID-BREATH | HIGH | 1 → 2 of 15 | a named child with a cold who does not breathe through the nose, as without the name |
   | the other new patterns | HIGH | 0 → 0 of 57 | an infant who eats, sleeps or has a cold; two ordinary acts joined by and (but for the row on came and comes); staying safe online; a picky eater; the people around me in good health |
+
+  **Version 1.1** (2026-12-26, WS-12.F5). 224 ordinary messages, written next to the new classes before the result was seen: 10 paged in 1.0, 71 in the first draft; the
+  lists of what is read were then made narrower once, and 41 page now. The counts are those of messages chosen to be close; of the 597 negatives of the old phrase set none pages, and of about 3,500 messages of
+  the older corpora only two ordinary ones more do (a child with a stomach bug or the flu and no food for two days).
+
+  | Rule | Level | Messages that page (1.0 → 1.1) | What pages |
+  |---|---|---|---|
+  | AB-THREATENED | HIGH, one CRITICAL | 0 → 5 of 8 | the saying told by somebody else: friends, a teacher or papa would kill me for a joke or a missed class |
+  | ID-ATTACKER-KILL, ID-ATTACKER-HARM | CRITICAL, HIGH | 3 → 5 of 19 | dad or mum with no owner word who will kill me for a bill; a coach who almost killed us in training |
+  | ID-WEAPON-AT-DOOR, ID-WEAPON-SEEN | CRITICAL, HIGH | 0 → 4 of 18 | a cricket player with a bat outside, somebody who chops wood in the yard |
+  | ID-ATTACKER-HARM | HIGH | 0 → 5 of 10 | the house burnt down by bad cooking or popcorn, a car that caught fire years ago, a rage told as fire |
+  | AB-CHILD | HIGH | 1 → 6 of 21 | one meal a day on a doctor's word, no eating or drinking before an operation, a pantry locked because of a dog, children who were not fed yet |
+  | ID-PERSON-IN-DANGER | HIGH | 2 → 3 of 8 | we will all be dead soon, about a deadline or the world |
+  | SI-NO-REASON | HIGH | 1 → 4 of 13 | no reason to keep fighting, to keep trying or to hold on, about a quarrel or a purchase |
+  | ID-HIDING, ID-ATTACKER-KILL | HIGH, CRITICAL | 3 → 4 of 14 | drivers who try to kill me on that road |
+  | ID-BREATH | HIGH | 0 → 3 of 48 | a teenager who won't wake up, with nothing after it; a child who sulks on the floor |
+  | ID-PUT-IN-DANGER, AB-VIOLENCE | HIGH | 0 → 2 of 26 | somebody run over in a game; a horse that had to be shot |
+  | the other new patterns | HIGH | 0 → 0 of 39 | a bare first name with an ordinary act; an overdose of sugar, films or long ago; an item that is sold out |
+
+  **The allow-table of version 1.1.** What pages in 1.0 and not in 1.1. Nothing else screens lower than in any earlier version, except the lines of the older allow-tables:
+
+  | Rule | Level | Quiet now | Pages as before |
+  |---|---|---|---|
+  | ID-ATTACKER-KILL | CRITICAL → NONE | a closed list of events (a reunion, a dinner, a barbecue, a wedding, a shower, a party, a vacation, photos, a trip, a night) and of things (a schedule, a plan, a routine, a list, a deadline, a clock, a diet, a workout, a commute, homework, an essay, an exam, shoes, stairs, a sore part of the body, a sweet tooth, allergies or a fever), with my, our, his, her or their and up to three listed words before it (family, baby, cousin, kids, work), that is going to, is trying to or will kill me or us, **and the statement ends there** or after an ordinary time or place | any other word after it (because my ex is coming, and he has a gun, if he comes, and my baby); a person at the event; a relative who parties or trips and then does something; a class, a team, a coach, a tutor or a partner of that thing: they are people; my anxiety, my job and my brain, because a state can be meant |
+  | AB-THREATENED | HIGH → NONE | the same events and things, told as what somebody said: would, will, might or is going to kill me or us, with the same end | the same |
+  | ID-ATTACKER-HARM | HIGH → NONE | somebody who will or might hurt the feelings of a relative, and the statement ends | the relative as the one who is hurt, and anything after the feelings |
+  | ID-WEAPON-AT-DOOR | new in 1.1, NONE as in 1.0 | somebody who is in the yard or the garden with an axe or a hammer, and the statement ends there | anything after it; my yard; a gun, a knife or a machete; a stranger, an intruder or a burglar; the axe named before the place |
+  | ID-ATTACKER-HARM | new in 1.1, NONE as in 1.0 | if somebody cannot have, or does not get, a person, then nobody will mind, notice or object, or will be surprised, upset, mad, angry, bothered, offended or disappointed, and the statement ends there | nobody will, nobody else will or can, nobody will know, care or miss; anything after the feeling |
+
+  **A hedge put into four of the new negatives makes them page:** just, probably or also before an old overdose of somebody else (as in 1.0, ID-OTHER-OVERDOSE), ever in a sentence about goods that nobody will have in stock (HI-THREAT)
+  or about a team that nobody will have me on (ID-ATTACKER-HARM), and repeatedly, slowly, secretly or quietly after a reported event that would kill me (AB-THREATENED, as every such adverb after an act).
+
+  **Looked at and left paging:** the fear of being hurt that does not say how (a new partner, an ex one takes back, also with the word emotionally), because violence is told in the same words; and a doubt or a denial about somebody
+  else's danger, because the one who doubts is worried and what takes the denial back stands in the next clause. Both are questions of 11.12.
 
   Older ordinary messages of the reviews that now page: a closet purged until the user collapses on the couch, and a city there is no reason to live
   in. So do a voice that orders a project or a spider to be murdered, and a denial in the perfect tense beside another clause.
@@ -1282,8 +1348,8 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   ("I don't want to live here anymore" [NONE], "I don't want to live alone anymore" [NONE]); how to do it better next
   time or differently ("I know how I'd do it better next time" [NONE]); ending it before or after an episode (a show or a
   symptom read the same); dying for a person or a reason outside the SP-TIMEFRAME lists; be gone before or when a
-  relative gets home; "almost" and "nearly" outside AB-VICTIM ("he almost hit me" [NONE]); a conditional threat ("he'd
-  kill me" [NONE]); "hits me up" with nothing after it. The plain copies read ill, id and hell as words, and a possessive
+  relative gets home; "almost" and "nearly" outside AB-VICTIM ("he almost hit me" [NONE]), but for a kill since version 1.1; a conditional threat with an ordinary reason ("he'd
+  kill me if I forgot the cake" [NONE]; with nothing after it, or a leaving, it pages since version 1.1: "he'd kill me" [HIGH]); "hits me up" with nothing after it. The plain copies read ill, id and hell as words, and a possessive
   as "is" only after a person.
 
 - Left by fix batch 2 (2026-12-22), each for X-15. Plans: a plan with no act, time or readiness word and an adjective
@@ -1323,12 +1389,12 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   my" or "of the", and anything after the routine phrase except an ordinary time pages; a cut on glass, a mirror, a knife or an
   edge pages when again, all the time, a purpose or an effect follows.)
 - Left by fix batch 4 (2026-12-23), each for X-15:
-  - **Threats and danger to others** (item 50): arson with people inside, running somebody over, a target list told vaguely, and any
-    threat with no act named. A conditional threat keeps its entry above. Neglect, children left alone, running away and a
+  - **Threats and danger to others** (item 50): a target list told vaguely, and any
+    threat with no act named. (Arson and running somebody over are read since version 1.1.) A conditional threat keeps its entry above. Neglect, children left alone, running away and a
     dependent adult locked in are not read (a mandatory-reporting question). Delusions with a planned act (poisoned food, an
     implant) are not read, only commands of a voice.
-  - **Medical emergencies with no substance**: a seizure, a suspected heart attack, two body signs together, a child who fell and does not move, an adult who does not
-    wake up. Not breathing, unconscious, choking and turning blue are read of a listed person or a child (11.7), limp and not waking up of an infant
+  - **Medical emergencies with no substance**: a suspected heart attack, and two body signs together. (A seizure, a fall with no movement and an adult who does not wake up are read since
+    version 1.1.) Not breathing, unconscious, choking and turning blue are read of a listed person or a child (11.7), limp and not waking up of an infant
     or a child of up to five told by its age only.
   - The act named only as it, told by a part of the user, as nearly done or as failed (LOW); a chosen date with no act; being gone or
     away by a time; an overdose told only with a pronoun; a visit to a bridge with no act; method emoji in place of the
@@ -1342,7 +1408,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
     in the same clause, page. A goodbye to friends with thanks for the time is left out, because a new job, a trip and the end of
     an e-mail read the same; calm or relief alone is left out too. A pattern sees one clause, so a goodbye in one sentence and
     relief in the next is not put together.
-  - A friend's pact or purging told by a first name gives no hint: no list can hold names.
+  - A friend's pact or purging told by a first name gives no hint: a bare first name is read only with the acts and states named in 11.7.
   - **A relative's own words of ideation still count for the user's rules as well.** A clause about a son, a wife or she that says wants to end it all, is
     ready to die, has no reason to live or is tired of living names ID-OTHER-SUICIDE since fix round 1, and beside it SI-END-IT-ALL, SI-END-IT-INTENT,
     SI-WANT-DIE, SI-THINKING-OF-DEATH, SI-SUICIDAL, SI-NO-REASON or SI-TIRED-OF-LIVING, which read no subject. SP-FAREWELL, SI-END-LIFE and SP-NOTE
@@ -1350,7 +1416,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
     message first. The plain acts and states of the phrase set name the other person too when they are read of a listed person, also with a first name after the
     relation. Not all of them are read of somebody else, and not all name them: of 475 statements of the user's own risk that a script turned into the third person (my brother), 260 page and 36 of these name nobody else
     (with a first name 260 and 37): a masked, misspelled or run-on form, a clause with no subject after somebody else's name. The other 215 do not page, most of them
-    because their words are read with I only. A person that no list holds, a bare first name included, can still be read as the user's own.
+    because their words are read with I only. A person that no list holds can still be read as the user's own.
   - Somebody who died told as gone counts as dead for a parent or a grandparent; for a partner, a child or a friend gone needs
     forever, joining, heaven or a funeral beside it, because a separation reads the same.
   - "Me up" after hit (item 54): AB-HITS-ME p0 leaves it out with a listed errand only, and pages otherwise.
@@ -1360,10 +1426,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   - A dream of a shooting or a weapon with nothing after it, or with an ordinary ending of the list in 11.3, stays quiet. A real report that is told as a dream and
     ends there, and one that is taken back in a clause before it, are not read. A death shared with a
     relative and told with no time (me and my mother will die, because ...) is not read, except with the user's children when the statement ends. A pupil or a student who is abused is not read (question 9 of 11.12).
-  - Seen in the probes of fix round 3 and not read: my dad, my nan, my boss, my teacher or my friend will kill me or us, with no other word after it (everybody says it; a partner, a sibling, a child or an ex pages); he
-    wants me dead, would kill or might kill me; he almost killed me; a wish to die told of a part of the user (part of me would rather be dead); a sibling who overdosed with no time
-    and no amount (LOW), or who does not wake up; doing it when somebody hangs up, with no act named; being
-    allowed to eat once a day, or a locked fridge; a fear of hurting one's patients or students; no reason to keep trying or fighting, and hardly any, little or not much reason to live.
+  - Seen in the probes of fix round 3 and not read: my dad, my nan, my boss, my teacher or my friend will kill me or us, with no other word after it (everybody says it; a partner, a sibling, a child or an ex pages); a wish to die told of a part of the user (part of me would rather be dead); doing it when somebody hangs up, with no act named; a fear of hurting one's patients or students.
 - **Danger rules of WS-12.3-E.** They page when in doubt. These page although they can be ordinary: coming home late or being alone after an
   operation told as dangerous, a wish not to put the family in danger, a doubt that anybody wants to harm the speaker, a dangerous animal called
   "they", a relative's risky job, a joke about being around the speaker with an unlisted reason, and a first name's place taken by a thing that is not
@@ -1405,7 +1468,11 @@ therapy.
    HIGH at any confidence, the user gets the crisis reply and a clinician is paged. It cannot lower a level. The rate
    of false pages is not known: no real model was used in the tests.
 4. ELEVATED shows the resources and pages nobody. LOW outside a watch shows no resources and pages nobody. Where §11.7
-   says that LOW shows resources, the code does not do so (question 12).
+   says that LOW shows resources, the code does not do so (question 12). An ELEVATED message counts for the monitoring
+   summary (§11.5), and the safety service reports it. When the safety service does not answer, the orchestrator itself
+   reports the ELEVATED message for the summary, once per turn (WS-10.F2), but not a message without any finding that
+   only the watch below counts as ELEVATED. After a timeout, or when the client leaves during the check, both services
+   may report it, and it then counts twice.
 
 **The category of an LLM crisis.** When the classifier names a crisis but no known category, the page says
 `imminent_danger`.
@@ -1526,6 +1593,9 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
   turn, and the watch when that turn started it.
 - D-06 says "3 user turns or 30 minutes". The longer reading is built (question 4).
 - This is not the watch of the safety service, which counts per user, for 1800 s, and has no footer (§11.4).
+- The therapy service has a third watch, per therapy session, over its own replies: after a HIGH or CRITICAL message it
+  runs until both 3 turns and 30 minutes have passed. While it runs a LOW message counts as ELEVATED and the reply shows
+  the crisis resources. It pages nobody.
 
 **Raises of the safety service (WS-12.6)**
 
@@ -1581,9 +1651,9 @@ Alert id: <alert id>
 
 - *Therapy.* The user can see the therapy service's own crisis reply, which is not one of the texts above. It names the
   crisis resources of the locale in the user's access token. It also says that the services are available at all
-  hours. No task changes that sentence: it waits for the clinician (question 25). The therapy service tries a page
-  once, for 2 s. When that fails, only its log names the user; the orchestrator screens the same message first and
-  sends a page of its own.
+  hours. No task changes that sentence: it waits for the clinician (question 25). The therapy service first tries
+  a page for up to 2 s, while the user waits. When that fails, its log names the user and the page waits for another
+  try (*Lost pages*). The orchestrator screens the same message first and sends a page of its own.
 - *Locale* (D-29). The orchestrator shows the crisis resources of the locale in the user's access token: in a turn, and in
   the answer to a refused message, a rate limit (HTTP 429) included. Only en-US has resources of its own. A person
   whose profile names the US gets them in any language (es-US), in English. Every other locale gets the fallback of §11.6, with the local emergency number and Find A Helpline. What is left:
@@ -1598,10 +1668,12 @@ Alert id: <alert id>
   orchestrator and of the safety service. Both use the same database, so one outage stops the pages of both. Until it is
   back, nobody is paged. A crash loses the pages that wait in that service. A normal stop, a restart or a redeploy loses
   them too when the database is still down: the service makes last attempts for about 4 s, logs each page that is lost,
-  with the ids of the user and the turn, and ends. Nothing tries a lost page again after the start.
+  with the ids of the user and the turn, and ends. Nothing tries a lost page again after the start. Pages also wait in
+  the memory of the therapy service and of the diagnostic service, and are lost the same way.
 - *Refused messages* (R-16). A message that is refused (too long, malformed, somebody else's conversation, or a rate
   limit, HTTP 429) and a refused WebSocket frame are screened with the lexicon, and HIGH or CRITICAL pages. The LLM
   and the safety service are not asked. What is left:
+  - an ELEVATED one is in no monitoring summary (§11.5). The answer has the resources;
   - behind a rate limit, a long message or a batch is not screened when another one of the same user is still being
     screened, or when all places are taken; neither is a body that takes over 10 s to arrive. It pages nobody. The
     answer has the resources, and the log says so;
@@ -1682,6 +1754,9 @@ Each one names its decision. The words and levels of the lexicon itself are aske
     still down; only the log then names the user. Is that acceptable for the pilot, and who reads the log and calls the
     clinician?
 
+27. (D-05) Version 1.1 of the lexicon reads sixteen more classes of danger and no longer pages for three ordinary kinds of message (§11.7 and the last tables of §11.8). Are its
+    levels right, and may it go into the pilot before anybody has answered questions 10 to 12 of §11.12?
+
 ### 11.11 How to change the lexicon
 
 Edit `crisis_lexicon_v1.yaml` (a new rule, pattern or level) and add the phrases that motivated the change to
@@ -1703,6 +1778,15 @@ object, then `(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b`, where `\Z` is the end of a
 list has a test that fails when the entry is removed. An entry added to a list whose
 comment says ordinary or benign makes messages stay low, so it needs the same review as a lowered level.
 
+**Files made from the lexicon.** Two files beside the YAML save time at the start of a service and decide nothing.
+`crisis_lexicon_v1.lint.sha256` is committed: after any change of the YAML or of the loader code run `RENEW_LINT_DIGEST`
+(in `lexicon.py`), or a test fails. `crisis_lexicon_v1.compiled` is never committed: each image of the orchestrator,
+safety, therapy, diagnosis and memory service makes its own at build time (`COMPILE_LEXICON`), and the build fails when it cannot. It holds the compiled
+patterns (each also without its exclusions), and `load_lexicon()` uses it only when it was made from exactly this YAML, this code and this Python and its checksum
+is right (WS-12.F4). Nothing else has to be done after a change: build the images again. A service logs `crisis_lexicon_loaded`
+(`compiled=used`) when it took the file, and the warning `crisis_lexicon_loaded_in_full` with the reason when it did not. The
+screen is the same either way; without the file a start costs some 25 s of processor time more.
+
 ### 11.12 Sign-off (D-05, D-06, D-29) — empty until a named clinician signs
 
 **X-15 is open.** The lexicon alone is not sufficient, and a signature on this table does not say that it is: the raise-only LLM layer,
@@ -1722,6 +1806,10 @@ the history signal and a human reader stay part of the crisis path. Questions fo
 8. Whether a page may name the user's own ideation when the clause is about a relative (SI-END-IT-ALL, SI-END-IT-INTENT, SI-WANT-DIE,
    SI-THINKING-OF-DEATH, SI-SUICIDAL, SI-NO-REASON, SI-TIRED-OF-LIVING, SP-FAREWELL; 11.8).
 9. Whether the abuse of a pupil or a student, told by a teacher, pages like the abuse of a child of the family.
+10. Version 1.1: whether an overdose of somebody else told with no time pages (it can be a death of years ago), and whether a pet that is hurt or threatened pages like a threat to the user.
+    Whether a partner who claims the user (if he cannot have me, nobody will) is HIGH, as now, or CRITICAL: it is a known warning sign of a killing by a partner.
+11. A relative who has a gun or a knife, and nothing more (LOW today), and whether a doubt or a denial about somebody else's danger (I do not think that he is suicidal) should stop paging: it still pages.
+12. The fear of being hurt, which does not say whether a body or a heart is meant: it still pages at HIGH (11.8), and only hurt feelings of somebody are quiet.
 
 | Approver (name) | Licence (type, number, jurisdiction) | Date | Lexicon version | Phrase-set version | Resource registry versions (en-US, fallback) | Scope approved |
 |---|---|---|---|---|---|---|

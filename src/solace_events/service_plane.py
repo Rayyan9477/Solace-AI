@@ -11,7 +11,6 @@ import os
 import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
-from datetime import UTC, datetime
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -227,8 +226,8 @@ class _ConsumerGroup:
             return "not running"
         if not self._consuming:
             return "not connected"
-        polled_at = self.consumer.metrics.last_poll_at
-        if polled_at is None or (datetime.now(UTC) - polled_at).total_seconds() > CONSUMER_POLL_MAX_AGE_SECONDS:
+        polled_at = self.consumer.metrics.last_poll_monotonic
+        if polled_at is None or time.monotonic() - polled_at > CONSUMER_POLL_MAX_AGE_SECONDS:
             return "not polling"
         # A poll of a broker that is gone just answers with no messages (CR-2).
         if self.consumer.broker_silent_seconds() > BROKER_SILENT_NOT_READY_SECONDS:

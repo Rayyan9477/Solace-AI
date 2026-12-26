@@ -65,8 +65,10 @@ async def test_mvp_103_the_latest_decision_wins_and_an_unknown_patient_is_none(u
 
     async def _decide(user_id, granted, at, consent_type=vo.ConsentType.CRISIS_CONTACT) -> None:
         with acting_as_user(user_id):
-            await svc._consent_repo.save(vo.ConsentRecord(consent_id=uuid4(), user_id=user_id, granted=granted,
-                                                          consent_type=consent_type, version="1.0", granted_at=at))
+            stored = await svc._consent_repo.save(vo.ConsentRecord(
+                consent_id=uuid4(), user_id=user_id, granted=granted, consent_type=consent_type, version="1.0"))
+        # The store sets the time itself (WS-14.F5), so the one of this case is written past it.
+        await superuser_conn.execute("UPDATE consent_records SET granted_at = $2 WHERE id = $1", stored.consent_id, at)
 
     async def _granted(user_id) -> bool:
         return (await svc.get_care_team(user_id)).crisis_contact_consent

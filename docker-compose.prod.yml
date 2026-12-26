@@ -163,7 +163,7 @@ services:
   orchestrator-service:
     ports: !reset []  # Only reachable via Caddy
     # the empty-secret check, then the CMD of the image
-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--ws-max-size", "16384"]
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75", "--ws-max-size", "16384"]
     environment:
       <<: [*app-strict-env, *llm-strict-env]
       BEDROCK_ENDPOINT_URL: !reset null
@@ -191,7 +191,7 @@ services:
 
   user-service:
     ports: !reset []
-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
     environment:
       <<: *app-strict-env
       USER_SERVICE_ENV: ${ENVIRONMENT:?ENVIRONMENT must be set}
@@ -212,7 +212,7 @@ services:
 
   safety-service:
     ports: !reset []
-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.safety_service.src.main:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.safety_service.src.main:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
     environment:
       <<: [*app-strict-env, *llm-strict-env]
       BEDROCK_ENDPOINT_URL: !reset null
@@ -232,7 +232,7 @@ services:
 
   diagnosis-service:
     ports: !reset []
-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.diagnosis_service.src.main:app", "--host", "0.0.0.0", "--port", "8004", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.diagnosis_service.src.main:app", "--host", "0.0.0.0", "--port", "8004", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
     environment:
       <<: [*app-strict-env, *llm-strict-env]
       BEDROCK_ENDPOINT_URL: !reset null
@@ -251,7 +251,7 @@ services:
 
   therapy-service:
     ports: !reset []
-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.therapy_service.src.main:app", "--host", "0.0.0.0", "--port", "8006", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.therapy_service.src.main:app", "--host", "0.0.0.0", "--port", "8006", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
     environment:
       <<: [*app-strict-env, *llm-strict-env]
       BEDROCK_ENDPOINT_URL: !reset null
@@ -270,7 +270,7 @@ services:
 
   memory-service:
     ports: !reset []
-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.memory_service.src.main:app", "--host", "0.0.0.0", "--port", "8005", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.memory_service.src.main:app", "--host", "0.0.0.0", "--port", "8005", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
     environment:
       <<: *app-strict-env
       # P1-9: the memory runtime gate (MemoryServiceAppSettings.environment) follows ENVIRONMENT
@@ -285,7 +285,7 @@ services:
 
   personality-service:
     ports: !reset []
-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.personality_service.src.main:app", "--host", "0.0.0.0", "--port", "8007", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.personality_service.src.main:app", "--host", "0.0.0.0", "--port", "8007", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
     environment:
       <<: [*app-strict-env, *llm-strict-env]
       BEDROCK_ENDPOINT_URL: !reset null
@@ -305,7 +305,7 @@ services:
 
   notification-service:
     ports: !reset []
-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8003", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8003", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
     environment:
       <<: *app-strict-env
       # P1-9: the notification runtime gate (ServiceConfig.env) follows ENVIRONMENT so the
@@ -331,7 +331,7 @@ services:
 
   analytics-service:
     ports: !reset []
-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8009", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8009", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
     environment:
       <<: *app-strict-env
       # P1-9: the analytics runtime gate (ServiceConfig.env) follows ENVIRONMENT so docs/CORS

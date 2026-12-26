@@ -465,13 +465,13 @@ class UserPreferencesRepository(ABC):
     @abstractmethod
     async def save(self, preferences: UserPreferences) -> UserPreferences:
         """
-        Save user preferences.
+        Store the first preferences of a user. If there are any already, they stay as they are.
 
         Args:
             preferences: Preferences entity to save
 
         Returns:
-            Saved preferences
+            The stored preferences
 
         Raises:
             EntityNotFoundError: If the user does not exist or is deleted
@@ -492,15 +492,21 @@ class UserPreferencesRepository(ABC):
         pass
 
     @abstractmethod
-    async def update(self, preferences: UserPreferences) -> UserPreferences:
+    async def update(self, user_id: UUID, changes: Mapping[str, Any]) -> UserPreferences:
         """
-        Update existing preferences.
+        Write the given fields of existing preferences and no other (WS-14.F5). It takes no entity: a caller cannot
+        hand over a field it only read, so it cannot undo a change that another request made since that read.
 
         Args:
-            preferences: Preferences entity with updates
+            user_id: User identifier
+            changes: The new values by field name, already validated by the caller
 
         Returns:
-            Updated preferences
+            The stored preferences
+
+        Raises:
+            EntityNotFoundError: If the user has no preferences
+            ValueError: If a name is not a field that can change
         """
         pass
 
@@ -531,11 +537,14 @@ class ConsentRepository(ABC):
         """
         Save a consent record.
 
+        The store sets ``granted_at``, by which every reader orders the records: later than every record of this user and
+        type that is stored already (WS-14.F5). The time that ``consent`` brings is not used.
+
         Args:
             consent: Consent record to save
 
         Returns:
-            Saved consent record
+            The stored consent record, with its time
 
         Raises:
             EntityNotFoundError: If the user does not exist or is deleted
@@ -551,7 +560,7 @@ class ConsentRepository(ABC):
             user_id: User identifier
 
         Returns:
-            List of consent records, ordered by timestamp
+            List of consent records, ordered by timestamp; of two with the same one the revocation comes last
         """
         pass
 

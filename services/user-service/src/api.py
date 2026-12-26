@@ -11,9 +11,10 @@ Principles: Clean API Design, Dependency Injection, DTOs
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
-from typing import Literal
+from functools import partial
+from typing import Literal, TypeVar
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -28,7 +29,7 @@ from solace_security.middleware import AuthenticatedUser, authorize_subject, req
 from solace_security.middleware import get_current_user as get_principal
 
 from .domain.entities import UserPreferences, normalize_locale
-from .domain.value_objects import ConsentType, PasswordPolicy
+from .domain.value_objects import ConsentType, PasswordPolicy, clean_display_name
 from .domain.service import CLINICIAN_NOT_ACTIVE, UpdateUserResult, UserService
 from .auth import SessionRevoker, audit_auth_event, audit_login_refused
 from .infrastructure.jwt_service import TokenPayload
@@ -46,11 +47,13 @@ from .api_deps import (  # noqa: F401
     get_user_repository,
     get_user_service,
     request_ip,
+    request_user_agent,
     user_to_response,
 )
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
+R = TypeVar("R")
 
 _ACCOUNT_SETUP = "POST /api/v1/users/account-setup"  # the ``action`` of its audit rows (MVP-347)
 
@@ -72,7 +75,12 @@ class UpdateProfileRequest(BaseModel):
     def _canonical_locale(cls, value: str | None) -> str | None:
         return None if value is None else normalize_locale(value)
 
-    # These rules are for new input only. The User entity is built from every stored row, so it must
+    @field_validator("display_name")
+    @classmethod
+    def _a_name(cls, value: str | None) -> str | None:
+        return None if value is None else clean_display_name(value)
+
+    # These rules, and the one for the name, are for new input only. The User entity is built from every stored row, so it must
     # not refuse a value that was stored before them. No message quotes the value.
     @field_validator("avatar_url")
     @classmethod
@@ -211,16 +219,42 @@ async def _audit_change(
     *,
     actor_id: str,
     resource_type: str,
-    resource_id: UUID,
+    resource_id: UUID | None,
     subject_user_id: UUID,
     details: dict[str, str | bool],
+    unconfirmed: str | None = None,
 ) -> None:
-    """Write the audit row of a stored change that a user made. A slow trail holds the answer back a second at most."""
+    """Write the audit row of a stored change that a user made. A slow trail holds the answer back a second at most.
+
+    ``unconfirmed`` is the reason code of a change that may be stored, although the store did not say so (WS-13.F6).
+    """
     await audit_runtime.bounded(audit_runtime.audit(
-        event_type, actor_id=actor_id, actor_type="user", action=action, outcome=AuditOutcome.SUCCESS,
-        resource_type=resource_type, resource_id=str(resource_id), subject_user_id=str(subject_user_id),
-        details=details,
+        event_type, actor_id=actor_id, actor_type="user", action=action,
+        outcome=AuditOutcome.SUCCESS if unconfirmed is None else AuditOutcome.ERROR,
+        resource_type=resource_type, resource_id=None if resource_id is None else str(resource_id),
+        subject_user_id=str(subject_user_id),
+        details=details if unconfirmed is None else {**details, "reason_code": unconfirmed},
     ))
+
+
+async def _or_audit(
+    change: Awaitable[R], row: Callable[[], Awaitable[None]], *, unconfirmed: Callable[[R], bool] = lambda _result: False,
+) -> R:
+    """The result of ``change``. ``row`` is written first when the change may be stored without an answer: the call
+    raised, the request was cancelled in it, or its result is ``unconfirmed``. Nothing later would tell (WS-13.F6)."""
+    try:
+        result = await change
+    except BaseException:
+        await row()
+        raise
+    if unconfirmed(result):
+        await row()
+    return result
+
+
+def _on_call_unconfirmed(result: UpdateUserResult) -> bool:
+    """Whether the store failed. The other errors say that nothing was changed."""
+    return result.error_code == "UPDATE_FAILED"
 
 
 async def _audit_refusal(
@@ -474,14 +508,20 @@ async def record_consent(
             detail=f"Invalid consent type: {request_data.consent_type}. Valid types: {[t.value for t in ConsentType]}",
         )
 
-    result = await user_service.record_consent(
+    # Without the version, which is the caller's own text when a consent is revoked.
+    unconfirmed = partial(
+        _audit_change, AuditEventType.CONSENT_CHANGED, "POST /api/v1/users/me/consent",
+        actor_id=str(current_user.user_id), resource_type="consent_record", resource_id=None,
+        subject_user_id=current_user.user_id, unconfirmed="consent_unconfirmed",
+        details={"consent_type": consent_type.value, "granted": request_data.granted})
+    result = await _or_audit(user_service.record_consent(
         user_id=current_user.user_id,
         consent_type=consent_type,
         granted=request_data.granted,
         version=request_data.version,
         ip_address=request_ip(request),
-        user_agent=request.headers.get("user-agent"),
-    )
+        user_agent=request_user_agent(request),
+    ), unconfirmed, unconfirmed=lambda result: result.unconfirmed)
 
     if not result.success or not result.consent:
         message = "Consent could not be recorded"
@@ -672,18 +712,20 @@ async def set_on_call_status(
     user_service: UserService = Depends(get_user_service),
 ) -> None:
     """Set a clinician's on-call status as a primary (admin only; there is no self-service, D-13)."""
-    _raise_on_call_error(await user_service.set_on_call_status(user_id, request.is_on_call))
+    row = partial(
+        _audit_change, AuditEventType.ADMIN_ONCALL_CHANGED, "PUT /api/v1/users/{user_id}/on-call", actor_id=admin.user_id,
+        resource_type="clinician", resource_id=user_id, subject_user_id=user_id,
+        details={"on_call": request.is_on_call, "backup": False})
+    _raise_on_call_error(await _or_audit(
+        user_service.set_on_call_status(user_id, request.is_on_call),
+        partial(row, unconfirmed="on_call_unconfirmed"), unconfirmed=_on_call_unconfirmed))
     logger.info(
         "on_call_status_updated",
         user_id=str(user_id),
         is_on_call=request.is_on_call,
         admin_id=admin.user_id,
     )
-    await _audit_change(
-        AuditEventType.ADMIN_ONCALL_CHANGED, "PUT /api/v1/users/{user_id}/on-call", actor_id=admin.user_id,
-        resource_type="clinician", resource_id=user_id, subject_user_id=user_id,
-        details={"on_call": request.is_on_call, "backup": False},
-    )
+    await row()
 
 
 @router.put(
@@ -699,7 +741,13 @@ async def set_clinician_on_call(
     user_service: UserService = Depends(get_user_service),
 ) -> None:
     """Set a clinician's on-call and backup flags (admin only, MVP-105). Going off call clears the backup flag."""
-    _raise_on_call_error(await user_service.set_on_call_status(user_id, request.on_call, backup=request.backup))
+    row = partial(
+        _audit_change, AuditEventType.ADMIN_ONCALL_CHANGED, "PUT /api/v1/admin/clinicians/{user_id}/on-call",
+        actor_id=admin.user_id, resource_type="clinician", resource_id=user_id, subject_user_id=user_id,
+        details={"on_call": request.on_call, "backup": request.on_call and request.backup})
+    _raise_on_call_error(await _or_audit(
+        user_service.set_on_call_status(user_id, request.on_call, backup=request.backup),
+        partial(row, unconfirmed="on_call_unconfirmed"), unconfirmed=_on_call_unconfirmed))
     logger.info(
         "on_call_status_updated",
         user_id=str(user_id),
@@ -707,11 +755,7 @@ async def set_clinician_on_call(
         backup=request.on_call and request.backup,
         admin_id=admin.user_id,
     )
-    await _audit_change(
-        AuditEventType.ADMIN_ONCALL_CHANGED, "PUT /api/v1/admin/clinicians/{user_id}/on-call", actor_id=admin.user_id,
-        resource_type="clinician", resource_id=user_id, subject_user_id=user_id,
-        details={"on_call": request.on_call, "backup": request.on_call and request.backup},
-    )
+    await row()
 
 
 @router.post(
@@ -727,20 +771,20 @@ async def create_assignment(
     user_service: UserService = Depends(get_user_service),
 ) -> AssignmentResponse:
     """Assign a patient to a clinician (admin only, MVP-105)."""
-    result = await user_service.assign_patient(
+    row = partial(
+        _audit_change, AuditEventType.ADMIN_ASSIGNMENT_CHANGED, "POST /api/v1/admin/assignments", actor_id=admin.user_id,
+        resource_type="clinician", resource_id=request.clinician_id, subject_user_id=request.user_id,
+        details={"role": "clinician"})
+    result = await _or_audit(user_service.assign_patient(
         request.clinician_id, request.user_id, requesting_user_id=UUID(admin.user_id), requesting_role="admin",
-    )
+    ), partial(row, unconfirmed="assignment_unconfirmed"))
     if not result.success:
         codes = {"NOT_FOUND": status.HTTP_404_NOT_FOUND, "CLINICIAN_NOT_ACTIVE": status.HTTP_400_BAD_REQUEST}
         raise HTTPException(
             status_code=codes.get(result.error_code or "", status.HTTP_500_INTERNAL_SERVER_ERROR),
             detail=_error_detail(result.error_code, "Assignment failed"),
         )
-    await _audit_change(
-        AuditEventType.ADMIN_ASSIGNMENT_CHANGED, "POST /api/v1/admin/assignments", actor_id=admin.user_id,
-        resource_type="clinician", resource_id=request.clinician_id, subject_user_id=request.user_id,
-        details={"role": "clinician"},
-    )
+    await row()
     return AssignmentResponse(clinician_id=request.clinician_id, user_id=request.user_id)
 
 

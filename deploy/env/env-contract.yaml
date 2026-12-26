@@ -424,7 +424,7 @@ variables:
   - {name: SAFETY_SERVICE_MAX_TRACKED_USERS, services: [safety-service], format: int, dev_default: "10000", strict_default: "10000", group: clinical, notes: WS-12.16}
   - {name: SAFETY_SERVICE_STATE_TTL_SECONDS, services: [safety-service], format: int, dev_default: "86400", strict_default: "86400", group: clinical, notes: WS-12.16}
   - {name: SAFETY_ML_EXTRAS_ENABLED, services: [safety-service], profiles: [], format: bool, group: clinical, notes: "development only (WS-12.18); never set in compose, retired with WS-12.13"}
-  - {name: THERAPY_SESSION_STORE_SESSION_TTL, services: [therapy-service], format: int, dev_default: "86400", strict_default: "86400", group: clinical, notes: seconds}
+  - {name: THERAPY_SESSION_STORE_SESSION_TTL, services: [therapy-service], format: int, dev_default: "1209600", strict_default: "1209600", group: clinical, notes: seconds}
   - {name: THERAPY_SESSION_STORE_MAX_MESSAGES, services: [therapy-service], format: int, dev_default: "50", strict_default: "50", group: clinical}
   - {name: THERAPY_ORCHESTRATOR_MAX_PROCESSING_TIME_MS, services: [therapy-service], format: int, dev_default: "7000", strict_default: "7000", group: clinical, notes: below ORCHESTRATOR_AGENT_TIMEOUT_SECONDS}
   - {name: THERAPY_ORCHESTRATOR_CONTEXT_ASSEMBLY_TIMEOUT_MS, services: [therapy-service], format: int, dev_default: "1500", strict_default: "1500", group: clinical}

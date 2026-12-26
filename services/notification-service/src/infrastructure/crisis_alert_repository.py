@@ -18,8 +18,9 @@ from uuid import UUID
 
 from solace_clinical.fusion import level_rank
 from solace_common.enums import CrisisLevel
+from solace_events.postgres_stores import bounded_connection, bounded_transaction
 
-from ..domain.episodes import AckOutcome, AckResult, CrisisEpisode, RiskWindow, hash_ack_token
+from ..domain.episodes import MAX_REMEMBERED_TURNS, AckOutcome, AckResult, CrisisEpisode, RiskWindow, hash_ack_token
 from .delivery_repository import require_recipient_hash
 
 _EPISODE_LEVELS = frozenset({"HIGH", "CRITICAL"})
@@ -42,8 +43,27 @@ def _closed(episode: CrisisEpisode) -> AckResult | None:
     return None
 
 
+@dataclass(frozen=True, kw_only=True)
+class LevelRefused(AckResult):
+    """An acknowledgement by id at another level: whose alert it is and the current level, as read under the lock."""
+
+    user_id: UUID
+    max_level: str
+
+
+def _refused(episode: CrisisEpisode) -> LevelRefused:
+    return LevelRefused(outcome=AckOutcome.EXPIRED, alert_id=episode.alert_id, user_id=episode.user_id,
+                        max_level=episode.max_level)
+
+
+def _by_nobody(episode: CrisisEpisode) -> bool:
+    """Acknowledged by link, which does not say by whom: a clinician who signs in can still be recorded (WS-13.F7)."""
+    return episode.status == "acknowledged" and episode.acknowledged_by is None
+
+
 def _risen(episode: CrisisEpisode, shown_level: str | None) -> bool:
-    return shown_level is not None and level_rank(episode.max_level) > level_rank(shown_level)
+    """Whether the confirmed level is not the current one. Levels only rise, so any other one counts as risen past."""
+    return shown_level is not None and level_rank(episode.max_level) != level_rank(shown_level)
 
 
 class CrisisAlertRepository(Protocol):
@@ -105,7 +125,14 @@ class CrisisAlertRepository(Protocol):
         """
         ...
 
-    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult: ...
+    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime,
+                          shown_level: str | None = None) -> AckResult:
+        """Acknowledge by id. An open episode at another level than ``shown_level`` answers ``LevelRefused``.
+
+        So does one that was acknowledged by link and that nobody has claimed yet. At the right level ``clinician_id``
+        is added to it and the answer is ``ACKNOWLEDGED`` with the time of the link, which stays; nothing else changes.
+        """
+        ...
 
     async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult: ...
 
@@ -139,22 +166,35 @@ class CrisisAlertRepository(Protocol):
 
     async def count_open(self) -> int: ...
 
-    async def record_risk(self, *, user_id: UUID, level: str, categories: Sequence[str], now: datetime) -> RiskWindow:
-        """Add one assessment to the user's pending window, or start a new one after it was sent or given up."""
+    async def record_risk(self, *, user_id: UUID, level: str, categories: Sequence[str], now: datetime,
+                          correlation_id: UUID | None = None) -> RiskWindow:
+        """Add one assessment to the user's window, or start a new one after it was sent.
+
+        A turn (``correlation_id``) counts once per user: its next event adds only a higher level and its categories. When
+        the summary with the turn is already sent, an event that adds nothing changes nothing, and one that adds something
+        opens a new window, which holds all that the last one said. Without an id every call counts. Only the last
+        ``MAX_REMEMBERED_TURNS`` turns are known.
+        """
         ...
 
-    async def due_risk_windows(self, *, now: datetime, window_seconds: int, limit: int = 50) -> list[RiskWindow]: ...
+    async def due_risk_windows(self, *, now: datetime, window_seconds: int, limit: int = 50) -> list[RiskWindow]:
+        """The windows that are over and were not sent, the oldest first.
+
+        A window with the status ``failed`` is one of them: versions before WS-13.F7 gave it up after ten attempts.
+        """
+        ...
 
     async def has_risk_window(self, user_id: UUID, *, started_at: datetime) -> bool:
         """False when the window that started then was deleted, or replaced by a later one."""
         ...
 
-    async def mark_risk_sent(self, user_id: UUID, *, now: datetime, assessment_count: int | None = None) -> None:
-        """Close the window. Pass the count that was reported: when more arrived meanwhile, the window stays pending."""
+    async def mark_risk_sent(self, user_id: UUID, *, now: datetime, assessment_count: int | None = None,
+                             max_level: str | None = None, categories: Sequence[str] | None = None) -> None:
+        """Close the window. Pass what was reported: when it has changed meanwhile, the window stays pending."""
         ...
 
-    async def mark_risk_failed_attempt(self, user_id: UUID, *, max_attempts: int) -> RiskWindow:
-        """Count one failed attempt; the window is ``failed`` at ``max_attempts``. ``LookupError`` without a window."""
+    async def mark_risk_failed_attempt(self, user_id: UUID) -> RiskWindow:
+        """Count one failed attempt; the window stays owed. ``LookupError`` without a window."""
         ...
 
     async def delete_risk_window(self, user_id: UUID) -> int:
@@ -187,14 +227,18 @@ def _episode(row: Any) -> CrisisEpisode | None:
 
 
 class PostgresCrisisAlertRepository:
-    """``crisis_alerts``, ``crisis_alert_ack_tokens`` and ``risk_alert_windows`` as ``solace_app``."""
+    """``crisis_alerts``, ``crisis_alert_ack_tokens`` and ``risk_alert_windows`` as ``solace_app``.
+
+    Every call ends in a bounded time, with ``TimeoutError`` when its connection went silent (WS-13.F7). The next call
+    gets another connection. A change that ended so may be stored, as after any lost answer.
+    """
 
     def __init__(self, pool: Any) -> None:
         self._pool = pool
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[Any]:
-        async with self._pool.acquire() as conn, conn.transaction():
+        async with bounded_transaction(self._pool) as conn:
             yield conn
 
     async def lock_user(self, tx: Any, user_id: UUID) -> None:
@@ -227,25 +271,25 @@ class PostgresCrisisAlertRepository:
             raise LookupError("the crisis episode to save does not exist")
 
     async def get(self, alert_id: UUID) -> CrisisEpisode | None:
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             return _episode(await conn.fetchrow(_SELECT_EPISODE + " WHERE alert_id = $1", alert_id))
 
     async def mark_page_complete(self, alert_id: UUID, *, page_seq: int, paged_at: datetime) -> None:
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             await conn.execute("UPDATE crisis_alerts SET page_count = GREATEST(page_count, $2), "
                                "last_paged_at = GREATEST(last_paged_at, $3) WHERE alert_id = $1", alert_id, page_seq, paged_at)
 
     async def issue_ack_token(self, alert_id: UUID, *, recipient_hash: str, now: datetime, ttl_seconds: int) -> str:
         require_recipient_hash(recipient_hash)
         raw = secrets.token_urlsafe(32)
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             await conn.execute("INSERT INTO crisis_alert_ack_tokens (token_hash, alert_id, recipient_hash, issued_at, expires_at) "
                                "VALUES ($1, $2, $3, $4, $5)",
                                hash_ack_token(raw), alert_id, recipient_hash, now, now + timedelta(seconds=ttl_seconds))
         return raw
 
     async def peek_ack_token(self, raw: str, *, now: datetime) -> CrisisEpisode | None:
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             return _episode(await conn.fetchrow(
                 _SELECT_EPISODE + " JOIN crisis_alert_ack_tokens t USING (alert_id) "
                 "WHERE t.token_hash = $1 AND t.expires_at > $2 AND (t.used_at IS NULL OR status <> 'open')",
@@ -253,7 +297,7 @@ class PostgresCrisisAlertRepository:
 
     async def acknowledge_with_token(self, raw: str, *, now: datetime, shown_level: str | None = None) -> AckResult:
         token_hash = hash_ack_token(raw)
-        async with self._pool.acquire() as conn, conn.transaction():
+        async with bounded_transaction(self._pool) as conn:
             token = await conn.fetchrow("SELECT alert_id, expires_at FROM crisis_alert_ack_tokens WHERE token_hash = $1",
                                         token_hash)
             if token is None:
@@ -274,16 +318,23 @@ class PostgresCrisisAlertRepository:
                 return AckResult(AckOutcome.EXPIRED)
             return await self._acknowledge(conn, episode.alert_id, clinician_id=None, token_hash=token_hash, now=now)
 
-    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult:
-        async with self._pool.acquire() as conn, conn.transaction():
+    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime,
+                          shown_level: str | None = None) -> AckResult:
+        async with bounded_transaction(self._pool) as conn:
             episode = await self._lock_episode(conn, alert_id)
             if episode is None:
                 return AckResult(AckOutcome.NOT_FOUND)
-            return _closed(episode) or await self._acknowledge(
-                conn, alert_id, clinician_id=clinician_id, token_hash=None, now=now)
+            if not (nameless := _by_nobody(episode)) and (closed := _closed(episode)) is not None:
+                return closed
+            if _risen(episode, shown_level):
+                return _refused(episode)
+            if nameless:
+                await conn.execute("UPDATE crisis_alerts SET acknowledged_by = $2 WHERE alert_id = $1", alert_id, clinician_id)
+                return AckResult(AckOutcome.ACKNOWLEDGED, alert_id, episode.acknowledged_at)
+            return await self._acknowledge(conn, alert_id, clinician_id=clinician_id, token_hash=None, now=now)
 
     async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult:
-        async with self._pool.acquire() as conn, conn.transaction():
+        async with bounded_transaction(self._pool) as conn:
             episode = await self._lock_episode(conn, alert_id)
             if episode is None:
                 return AckResult(AckOutcome.NOT_FOUND)
@@ -323,72 +374,83 @@ class PostgresCrisisAlertRepository:
                                     max_repages, now - timedelta(seconds=after_seconds))
 
     async def _episodes(self, where: str, *args: Any) -> list[CrisisEpisode]:
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             return [CrisisEpisode(**dict(row)) for row in await conn.fetch(_SELECT_EPISODE + where, *args)]
 
     async def claim_repage(self, alert_id: UUID, *, expected_repage_count: int, now: datetime) -> CrisisEpisode | None:
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             return _episode(await conn.fetchrow(
                 "UPDATE crisis_alerts SET repage_count = repage_count + 1, pages_requested = pages_requested + 1, "  # noqa: S608 - dataclass names
                 "last_paged_at = $3 WHERE alert_id = $1 AND status = 'open' AND repage_count = $2" + _RETURNING_EPISODE,
                 alert_id, expected_repage_count, now))
 
     async def mark_update_sent(self, alert_id: UUID, *, now: datetime) -> None:
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             await conn.execute("UPDATE crisis_alerts SET last_update_sent_at = $2 WHERE alert_id = $1", alert_id, now)
 
     async def count_open(self) -> int:
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             return await conn.fetchval("SELECT count(*) FROM crisis_alerts WHERE status = 'open'")
 
-    async def record_risk(self, *, user_id: UUID, level: str, categories: Sequence[str], now: datetime) -> RiskWindow:
+    async def record_risk(self, *, user_id: UUID, level: str, categories: Sequence[str], now: datetime,
+                          correlation_id: UUID | None = None) -> RiskWindow:
         level_rank(level)  # an unknown level raises ValueError here, and would sort as NULL in the statement
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             row = await conn.fetchrow(
                 "INSERT INTO risk_alert_windows AS w (user_id, window_started_at, last_event_at, max_level, assessment_count, "  # noqa: S608 - as above
-                "categories) VALUES ($1, $2, $2, $3, 1, $4) ON CONFLICT (user_id) DO UPDATE SET "
-                "last_event_at = $2, status = 'pending', sent_at = NULL, "
-                "window_started_at = CASE WHEN w.status = 'pending' THEN w.window_started_at ELSE $2 END, "
-                "attempts = CASE WHEN w.status = 'pending' THEN w.attempts ELSE 0 END, "
-                "assessment_count = CASE WHEN w.status = 'pending' THEN w.assessment_count + 1 ELSE 1 END, "
-                "max_level = CASE WHEN w.status = 'pending' AND array_position($5::text[], w.max_level::text) "
-                "> array_position($5::text[], $3::text) THEN w.max_level ELSE $3 END, "
-                "categories = CASE WHEN w.status = 'pending' "
-                "THEN ARRAY(SELECT DISTINCT c COLLATE \"C\" FROM unnest(w.categories || $4::text[]) AS c ORDER BY 1) ELSE $4 END"
+                "categories, turn_ids) VALUES ($1, $2, $2, $3, 1, $4, $6) ON CONFLICT (user_id) DO UPDATE SET "
+                "(window_started_at, last_event_at, max_level, assessment_count, categories, status, attempts, sent_at, turn_ids) = "
+                "(SELECT CASE WHEN sent AND NOT told THEN $2 ELSE w.window_started_at END, "
+                "CASE WHEN told THEN w.last_event_at ELSE $2 END, "
+                "CASE WHEN higher OR (sent AND NOT known) THEN $3 ELSE w.max_level END, "
+                "CASE WHEN sent AND NOT told THEN 1 WHEN known THEN w.assessment_count ELSE w.assessment_count + 1 END, "
+                "CASE WHEN sent AND NOT known THEN $4 "
+                "ELSE ARRAY(SELECT DISTINCT c COLLATE \"C\" FROM unnest(w.categories || $4::text[]) AS c ORDER BY 1) END, "
+                "CASE WHEN told THEN w.status ELSE 'pending' END, CASE WHEN sent AND NOT told THEN 0 ELSE w.attempts END, "
+                "CASE WHEN told THEN w.sent_at END, "
+                "CASE WHEN known THEN w.turn_ids "
+                "ELSE (w.turn_ids || $6::uuid[])[greatest(cardinality(w.turn_ids) + cardinality($6::uuid[]) - $7::int, 0) + 1:] END "
+                # ``told``: the summary that is already out says all of this.
+                "FROM (SELECT *, sent AND known AND NOT higher AND $4::text[] <@ w.categories AS told "
+                "FROM (SELECT w.status = 'sent' AS sent, w.turn_ids && $6::uuid[] AS known, "
+                "array_position($5::text[], $3::text) > array_position($5::text[], w.max_level::text) AS higher) AS seen) AS seen)"
                 + _RETURNING_WINDOW,
-                user_id, now, level, sorted(set(categories)), _LEVELS)
+                user_id, now, level, sorted(set(categories)), _LEVELS, [correlation_id] if correlation_id else [],
+                MAX_REMEMBERED_TURNS)
         return RiskWindow(**dict(row))
 
     async def due_risk_windows(self, *, now: datetime, window_seconds: int, limit: int = 50) -> list[RiskWindow]:
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             rows = await conn.fetch(
-                _SELECT_WINDOW + " WHERE status = 'pending' AND window_started_at <= $1 ORDER BY window_started_at, user_id LIMIT $2",
+                _SELECT_WINDOW + " WHERE status <> 'sent' AND window_started_at <= $1 ORDER BY window_started_at, user_id LIMIT $2",
                 now - timedelta(seconds=window_seconds), limit)
         return [RiskWindow(**dict(row)) for row in rows]
 
     async def has_risk_window(self, user_id: UUID, *, started_at: datetime) -> bool:
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             return await conn.fetchval("SELECT EXISTS (SELECT 1 FROM risk_alert_windows WHERE user_id = $1 "
                                        "AND window_started_at = $2)", user_id, started_at)
 
-    async def mark_risk_sent(self, user_id: UUID, *, now: datetime, assessment_count: int | None = None) -> None:
-        async with self._pool.acquire() as conn:
+    async def mark_risk_sent(self, user_id: UUID, *, now: datetime, assessment_count: int | None = None,
+                             max_level: str | None = None, categories: Sequence[str] | None = None) -> None:
+        async with bounded_connection(self._pool) as conn:
             await conn.execute("UPDATE risk_alert_windows SET status = 'sent', sent_at = $2 WHERE user_id = $1 "
-                               "AND status = 'pending' AND assessment_count = COALESCE($3, assessment_count)",
-                               user_id, now, assessment_count)
+                               "AND status <> 'sent' AND assessment_count = COALESCE($3, assessment_count) "
+                               "AND max_level = COALESCE($4, max_level) AND categories = COALESCE($5::text[], categories)",
+                               user_id, now, assessment_count, max_level, None if categories is None else sorted(categories))
 
-    async def mark_risk_failed_attempt(self, user_id: UUID, *, max_attempts: int) -> RiskWindow:
-        async with self._pool.acquire() as conn:
+    async def mark_risk_failed_attempt(self, user_id: UUID) -> RiskWindow:
+        async with bounded_connection(self._pool) as conn:
             row = await conn.fetchrow(
                 "UPDATE risk_alert_windows SET attempts = attempts + 1, "  # noqa: S608 - as above
-                "status = CASE WHEN status = 'pending' AND attempts + 1 >= $2 THEN 'failed' ELSE status END "
-                "WHERE user_id = $1" + _RETURNING_WINDOW, user_id, max_attempts)
+                "status = CASE WHEN status = 'failed' THEN 'pending' ELSE status END "
+                "WHERE user_id = $1" + _RETURNING_WINDOW, user_id)
         if row is None:
             raise LookupError("no risk window for this user")
         return RiskWindow(**dict(row))
 
     async def delete_risk_window(self, user_id: UUID) -> int:
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             deleted = await conn.execute("DELETE FROM risk_alert_windows WHERE user_id = $1", user_id)
         return int(deleted.split()[-1])
 
@@ -414,6 +476,10 @@ class _Token:
 def _copy(episode: CrisisEpisode) -> CrisisEpisode:
     return replace(episode, correlation_ids=list(episode.correlation_ids), sources=list(episode.sources),
                    categories=list(episode.categories))
+
+
+def _copy_window(window: RiskWindow) -> RiskWindow:
+    return replace(window, categories=list(window.categories), turn_ids=list(window.turn_ids))
 
 
 def _event_order(episode: CrisisEpisode) -> tuple[datetime, datetime]:
@@ -522,12 +588,17 @@ class InMemoryCrisisAlertRepository:
             token.used_at = now
             return self._acknowledge(episode, clinician_id=None, now=now)
 
-    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult:
+    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime,
+                          shown_level: str | None = None) -> AckResult:
         async with self._lock:
             episode = self._episodes.get(alert_id)
             if episode is None:
                 return AckResult(AckOutcome.NOT_FOUND)
-            return _closed(episode) or self._acknowledge(episode, clinician_id=clinician_id, now=now)
+            if not (nameless := _by_nobody(episode)) and (closed := _closed(episode)) is not None:
+                return closed
+            if _risen(episode, shown_level):
+                return _refused(episode)
+            return self._acknowledge(episode, clinician_id=clinician_id, now=episode.acknowledged_at if nameless else now)
 
     def _acknowledge(self, episode: CrisisEpisode, *, clinician_id: UUID | None, now: datetime) -> AckResult:
         self._episodes[episode.alert_id] = replace(episode, status="acknowledged", acknowledged_by=clinician_id,
@@ -593,40 +664,49 @@ class InMemoryCrisisAlertRepository:
         return len(changed)
 
     # Risk windows: no method below yields, so each one is atomic without the lock.
-    async def record_risk(self, *, user_id: UUID, level: str, categories: Sequence[str], now: datetime) -> RiskWindow:
+    async def record_risk(self, *, user_id: UUID, level: str, categories: Sequence[str], now: datetime,
+                          correlation_id: UUID | None = None) -> RiskWindow:
         level_rank(level)
-        window = self._windows.get(user_id)
-        if window is None or window.status != "pending":
-            window = RiskWindow(user_id, now, now, level, 1, sorted(set(categories)))
+        window, turn_ids = self._windows.get(user_id), [] if correlation_id is None else [correlation_id]
+        known = window is not None and correlation_id in window.turn_ids
+        if window is not None and not known:
+            turn_ids = [*window.turn_ids, *turn_ids][-MAX_REMEMBERED_TURNS:]
+        if window is None or (window.status == "sent" and not known):
+            window = RiskWindow(user_id, now, now, level, 1, sorted(set(categories)), turn_ids=turn_ids)
         else:
-            window = replace(window, last_event_at=now, assessment_count=window.assessment_count + 1,
-                             max_level=max(window.max_level, level, key=level_rank),
+            joined = replace(window, max_level=max(window.max_level, level, key=level_rank),
                              categories=sorted({*window.categories, *categories}))
+            if window.status != "sent":
+                window = replace(joined, last_event_at=now, assessment_count=window.assessment_count + (not known),
+                                 turn_ids=window.turn_ids if known else turn_ids)
+            elif joined != window:
+                window = replace(joined, window_started_at=now, last_event_at=now, assessment_count=1, status="pending",
+                                 attempts=0, sent_at=None)
         self._windows[user_id] = window
-        return replace(window, categories=list(window.categories))
+        return _copy_window(window)
 
     async def due_risk_windows(self, *, now: datetime, window_seconds: int, limit: int = 50) -> list[RiskWindow]:
         before = now - timedelta(seconds=window_seconds)
         found = [w for w in self._windows.values() if w.status == "pending" and w.window_started_at <= before]
-        return [replace(w, categories=list(w.categories)) for w in sorted(found, key=lambda w: w.window_started_at)[:limit]]
+        return [_copy_window(w) for w in sorted(found, key=lambda w: w.window_started_at)[:limit]]
 
     async def has_risk_window(self, user_id: UUID, *, started_at: datetime) -> bool:
         window = self._windows.get(user_id)
         return window is not None and window.window_started_at == started_at
 
-    async def mark_risk_sent(self, user_id: UUID, *, now: datetime, assessment_count: int | None = None) -> None:
+    async def mark_risk_sent(self, user_id: UUID, *, now: datetime, assessment_count: int | None = None,
+                             max_level: str | None = None, categories: Sequence[str] | None = None) -> None:
         window = self._windows.get(user_id)
-        if window is not None and window.status == "pending" and assessment_count in (None, window.assessment_count):
+        if (window is not None and window.status == "pending" and assessment_count in (None, window.assessment_count)
+                and max_level in (None, window.max_level) and (categories is None or sorted(categories) == window.categories)):
             self._windows[user_id] = replace(window, status="sent", sent_at=now)
 
-    async def mark_risk_failed_attempt(self, user_id: UUID, *, max_attempts: int) -> RiskWindow:
+    async def mark_risk_failed_attempt(self, user_id: UUID) -> RiskWindow:
         window = self._windows.get(user_id)
         if window is None:
             raise LookupError("no risk window for this user")
-        attempts = window.attempts + 1
-        failed = window.status == "pending" and attempts >= max_attempts
-        self._windows[user_id] = window = replace(window, attempts=attempts, status="failed" if failed else window.status)
-        return replace(window, categories=list(window.categories))
+        self._windows[user_id] = window = replace(window, attempts=window.attempts + 1)
+        return _copy_window(window)
 
     async def delete_risk_window(self, user_id: UUID) -> int:
         return 0 if self._windows.pop(user_id, None) is None else 1

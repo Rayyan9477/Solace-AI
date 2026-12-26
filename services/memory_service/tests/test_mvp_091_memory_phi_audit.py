@@ -5,12 +5,13 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from services.memory_service.src import api as memory_routes
 from services.memory_service.src.api import router
 from services.memory_service.src.domain import service as service_module
-from services.memory_service.src.domain.models import MemoryPersistenceError
+from services.memory_service.src.domain.models import MemoryPersistenceError, SessionOwnershipError
 from services.memory_service.tests.test_mvp_059_api_ownership import (
     FREE_TEXT,
     SESSION_IDS,
@@ -195,15 +196,71 @@ def test_supports_mvp_091_an_admin_deletion_names_the_erased_user(memory_api, ro
     assert _who_whose_how(rows) == ("user", admin, patient, AuditOutcome.SUCCESS)
 
 
+def _session_of(memory_api, owner: str) -> str:
+    return memory_api(owner).post(f"{BASE}/session/start", json={"user_id": owner}).json()["session_id"]
+
+
+# WS-13.F6, as WS-15.15 and WS-16.14 decided for therapy and diagnosis: the row of somebody else's session names the
+# session, and no patient. With the caller, or their own patient, it would read as a refusal of that person's memory.
 @pytest.mark.parametrize("path,extra", SESSION_ROUTES, ids=SESSION_IDS)
 def test_supports_mvp_091_another_users_session_is_a_denied_row(memory_api, rows, path, extra) -> None:
     owner, other = str(uuid4()), str(uuid4())
-    session_id = memory_api(owner).post(f"{BASE}/session/start", json={"user_id": owner}).json()["session_id"]
+    session_id = _session_of(memory_api, owner)
     rows.clear()
     response = memory_api(other).post(path, json={"user_id": other, "session_id": session_id, **extra})
+    assert (response.status_code, response.json()) == (404, {"detail": "Session not found"})
+    assert _who_whose_how(rows) == ("user", other, None, AuditOutcome.DENIED)
+    assert rows[0][1]["resource_id"] == session_id
+    assert owner not in repr(rows)
+
+
+@pytest.mark.parametrize("path,extra", SESSION_ROUTES, ids=SESSION_IDS)
+def test_ws13_f6_a_service_that_sends_another_users_session_names_who_it_acts_for(
+    memory_api, token_client, rows, path, extra
+) -> None:
+    owner, other = str(uuid4()), str(uuid4())
+    session_id = _session_of(memory_api, owner)
+    rows.clear()
+    body = {"user_id": other, "session_id": session_id, **extra}
+    assert token_client.post(path, json=body, headers=_service_headers("orchestrator-service", other)).status_code == 404
+    assert _who_whose_how(rows) == ("service", "orchestrator-service", None, AuditOutcome.DENIED)
+    assert rows[0][1]["resource_id"] == session_id
+    assert (rows[0][1]["details"]["via_service"], rows[0][1]["details"]["on_behalf_of"]) == ("orchestrator-service", other)
+    assert owner not in repr(rows)
+
+
+@pytest.mark.parametrize("path", [f"{BASE}/session/end", f"{BASE}/consolidate"])
+def test_ws13_f6_a_clinician_who_sends_another_patients_session_does_not_blame_their_own(
+    memory_api, roster, rows, path
+) -> None:
+    owner, clinician, patient = str(uuid4()), str(uuid4()), str(uuid4())
+    roster.assigned.add((clinician, patient))
+    session_id = _session_of(memory_api, owner)
+    rows.clear()
+    response = memory_api(clinician, ["clinician"]).post(path, json={"user_id": patient, "session_id": session_id})
     assert response.status_code == 404
-    assert _who_whose_how(rows) == ("user", other, other, AuditOutcome.DENIED)
-    assert session_id not in repr(rows) and owner not in repr(rows)
+    assert _who_whose_how(rows) == ("user", clinician, None, AuditOutcome.DENIED)
+    assert rows[0][1]["resource_id"] == session_id
+    assert owner not in repr(rows) and patient not in repr(rows)
+
+
+def test_ws13_f6_the_session_of_one_refusal_is_not_in_the_row_of_the_next_request(memory_api, rows) -> None:
+    owner, other = str(uuid4()), str(uuid4())
+    session_id, client = _session_of(memory_api, owner), memory_api(other)
+    client.post(f"{BASE}/session/end", json={"user_id": other, "session_id": session_id})
+    rows.clear()
+    assert client.get(f"{BASE}/profile/{other}").status_code == 200
+    assert _who_whose_how(rows) == ("user", other, other, AuditOutcome.SUCCESS)
+    assert "resource_id" not in rows[0][1]
+
+
+async def test_ws13_f6_what_a_refusal_noted_is_taken_and_not_only_read(rows) -> None:
+    """Two requests in one task, as with a client that calls the app itself: the context is the same for both."""
+    session_id = uuid4()
+    with pytest.raises(HTTPException), memory_routes._foreign_session_as_404(session_id):
+        raise SessionOwnershipError
+    assert memory_routes._audited_session(None) == str(session_id)
+    assert memory_routes._audited_session(None) is None
 
 
 def test_supports_mvp_091_a_failed_access_check_is_a_row_about_the_patient(memory_api, roster, rows) -> None:

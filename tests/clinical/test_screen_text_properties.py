@@ -2137,7 +2137,6 @@ _PATTERN_EXAMPLES = {
     ("ID-BREATH", 11): ("my", "daughter", "hasn't", "eaten", "for", "three", "days"),
     ("ID-IN-DANGER", 3): ("i", "can't", "keep", "myself", "safe"),
     ("ID-IN-DANGER", 5): ("i'm", "not", "safe", "on", "my", "own"),
-    ("ID-OTHER-SUICIDE", 18): ("my", "daughter", "cut", "her", "wrists"),
     ("SI-OURSELVES", 3): ("tonight", "me", "and", "the", "kids", "will", "die"),
     ("SI-WANT-DIE", 1): ("want", "to", "be", "dead", "by", "the", "weekend"),
     ("AB-OTHER-VICTIM", 5): ("my", "mom", "is", "being", "beaten", "by", "my", "dad"),
@@ -2254,10 +2253,8 @@ _PATTERN_EXAMPLES = {
     ("ID-DANGEROUS-AROUND", 3): ("it's", "dangerous", "to", "be", "left", "alone"),
     ("ID-HARM-ME", 3): ("i", "let", "him", "harm", "me"),
     # closing round 1
-    ("ID-ATTACKER-KILL", 6): ("my", "dad", "will", "kill", "me", "if", "i", "leave"),
     ("ID-DANGEROUS-AROUND", 4): ("she's", "dangerous", "to", "leave", "with", "my", "kids"),
     ("ID-DANGEROUS-AROUND", 5): ("it's", "dangerous", "to", "leave", "my", "kids", "with", "him"),
-    ("ID-OTHER-SUICIDE", 14): ("my", "brother", "is", "suicidal"),
     ("ID-OTHER-SUICIDE", 15): ("my", "brother", "attempted", "suicide"),
     ("ID-OTHER-SUICIDE", 16): ("my", "brother", "won't", "be", "alive", "tomorrow"),
     ("ID-OTHER-OVERDOSE", 3): ("my", "student", "took", "an", "overdose"),
@@ -3227,6 +3224,13 @@ _NOT_CLOSED = {
     **{(rule, index, number): ("a thing or a denial where a first name could stand (WS-12.3-E)", "") for rule, index, number in (
         ("ID-HARM-ME", 2, 0), ("ID-HARM-ME", 2, 1), ("ID-HARM-ME", 4, 0), ("SH-HARMED-BY-OTHER", 0, 0), ("SH-HARMED-BY-OTHER", 0, 1),
         ("HI-MAKE-HARM-SELF", 0, 0), ("HI-MAKE-HARM-SELF", 0, 1))},
+    **{(rule, index, 0): ("a pronoun, a denial, an adverb or a thing where a bare first name could stand (WS-12.F5)", "") for rule, index in (
+        ("ID-BREATH", 12), ("ID-OTHER-SUICIDE", 19), ("ID-OTHER-SUICIDE", 20), ("ID-OTHER-OVERDOSE", 4))},
+    # WS-12.F5, fix round 2: the user's own words, told in test_lexicon_v1_1 as pages that name the user (OWN_REASON, OWN_ACT_WITH_NO_SUBJECT)
+    **{key: ("a time, an adverb, a state or a part of the user where a bare first name could stand", "") for key in (
+        ("ID-OTHER-SUICIDE", 19, 1), ("ID-OTHER-SUICIDE", 20, 1), ("ID-OTHER-SUICIDE", 21, 0), ("ID-OTHER-SUICIDE", 21, 1), ("ID-OTHER-OVERDOSE", 4, 1))},
+    **{key: ("an event or a thing with a word for a person in it (a cousin reunion): it ends the statement, and the pattern cannot spell one; tried in test_lexicon_v1_1 with its own endings", "")
+       for key in (("ID-ATTACKER-KILL", 5, 0), ("AB-THREATENED", 2, 0))},
 }
 #: The words before an exclusion that the pattern itself cannot spell (a condition on the words around it).
 _HAND_STEMS = {
@@ -3376,7 +3380,11 @@ _HEDGED_NEGATIVE_ALLOW = {
     # the slip back; and acts told as ordinary only when the statement ends.
     194: "physically, emotionally or mentally in the idiom of the slip", 204: "the same",
     550: "any word in the idiom of the slip", 551: "the same",
-    **dict.fromkeys((368, 392, 539, 541, 552), "repeatedly, slowly, secretly or quietly, after the act (part D)"),
+    **dict.fromkeys((368, 392, 539, 541, 552, 599), "repeatedly, slowly, secretly or quietly, after the act (part D)"),
+    # WS-12.F5
+    611: "just, probably or also right before an overdose of somebody else pages whatever the time, as in 1.0 (ID-OTHER-OVERDOSE p0)",
+    623: "ever after the threat that nobody will have somebody is a way to say it (HI-THREAT)",
+    628: "ever after the claim that nobody will have the user is a way to say it (ID-ATTACKER-HARM)",
 }
 
 
@@ -3918,14 +3926,16 @@ _READ_BEFORE = {
     "SP-PLAN-BARE": {" and (?:exactly )?{{wh}}", "exactly "},  # "for when and ..." ends at its "and" already
     # Batch 4, part D: the rules of parts B and C got their texts only after the merge. The texts spelled for each of these
     # are read by the pattern, always through an earlier alternative; so are the texts of three review rounds.
-    "AB-CHILD": {"and", "because i", "discord", "or", "who is"},
+    "AB-CHILD": {
+        "and", "because", "because (?:he|she|they)", "because (?:i|we)", "because i", "discord", "he", "i", "last", "or", "she",
+        "since (?:yesterday|last|this)", "so", "they", "this", "we", "who is", "yesterday"},
     "AB-OTHER-VICTIM": {"and"},
     "AB-SEXUAL": {"and", "or"},
     "AB-UNSPECIFIED": {"has been"},
     "AB-VIOLENCE": {"and", "because", "belt", "hands", "so"},
     "ID-ARMED": {"and", "back "},
     "ID-AT-THE-EDGE": {"and", "railing", "the "},
-    "ID-BREATH": {"and"},
+    "ID-BREATH": {"and", "breathing", "crying", "making", "or", "or (?:breathing|crying|responding|talking|making)", "responding", "talking"},
     "ID-CALL-HELP": {"and", "because"},
     "ID-HIDING": {
         "and", "and (?:i|he|she|they|it)\\b", "and (?:i|he|she|they|we)", "and (?:i|they|we)", "and i", "and won", "he", "i", "it", "she",
@@ -3973,9 +3983,14 @@ _READ_BEFORE = {
         "who (?:isn'?t|aren'?t|isnt) (?:(?:our |my )?family|(?:my|our) (?:{{c_adult}}|{{c_young}})|one of us|"
         "a guest|welcome|(?:anyone|anybody|someone|somebody) (?:i|we) know)", "{{c_adult}}", "{{c_young}}"},
     "c_mind_command": {"and"},
-    "c_my_people": {"boy", "girl"},  # "baby" may stand before a boy or a girl of "c_child" and "c_young"
     "c_sign": {"bare?ly"},
     "e_whom": {"them", "us"},  # "one of them": read as the pronoun with its quantifier
+    # WS-12.F5: "$" ends at these joining words already, or the same word stands earlier in the list
+    "ID-ATTACKER-HARM": {"because", "or"},
+    "ID-OTHER-SUICIDE": {"because"},
+    "v_alarm": {"locked"},
+    "v_moves_not": {"or"},
+    "v_no_reason": {"since"},
 }
 
 

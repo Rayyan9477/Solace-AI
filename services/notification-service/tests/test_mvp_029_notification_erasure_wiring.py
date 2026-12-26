@@ -81,7 +81,7 @@ class _Env:
         self.clock, self.notifier, self.roster = FixedClock(), FakeNotifier(), FakeRoster(on_call=[C1, BACKUP])
         self.pager, self.episodes, self.deliveries = make_pager(roster=self.roster, notifier=self.notifier, clock=self.clock)
         self.digest = RiskDigest(episodes=self.episodes, deliveries=self.deliveries, roster=self.roster, notifier=self.notifier,
-                                 settings=self.pager.settings, clock=self.clock)
+                                 settings=self.pager.settings, clock=self.clock, monotonic=self.clock.monotonic)
 
     async def erase(self, user: UUID):
         return await build_notification_erasure(deliveries=self.deliveries, episodes=self.episodes, pseudonym=_pseudonym,

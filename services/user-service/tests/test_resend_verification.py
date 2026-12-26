@@ -40,7 +40,7 @@ async def test_resend_by_email_regenerates_and_sends_for_unverified(monkeypatch)
 
     sent: list[tuple[str, str]] = []
 
-    async def _fake_send(email, display_name, token, *, user_id):  # noqa: ANN001
+    async def _fake_send(email, token, *, user_id):  # noqa: ANN001
         assert user_id == user.user_id
         sent.append((email, token))
         return True

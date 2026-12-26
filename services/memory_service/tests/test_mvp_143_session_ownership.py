@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
@@ -285,7 +286,7 @@ class _FakeRedis:
         self.held[working_memory.session_id] = working_memory
 
     async def get_working_memory(self, _user_id, session_id):
-        return self.held.get(session_id)
+        return self.held.get(session_id, SimpleNamespace(items=[]))
 
     async def set_session_state(self, _state) -> None:
         pass

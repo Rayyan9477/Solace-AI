@@ -74,6 +74,9 @@ _Clinician = TypeVar("_Clinician", User, ClinicianContact)
 # The encrypted columns of ``users``. ``encryption_key_id`` names the one key that all of them are under.
 USER_PII_FIELDS = ("email", "display_name", "phone_number", "bio")
 
+# What a user can change in ``user_preferences``: the only names that ``update`` puts into its statement.
+PREFERENCE_COLUMNS = frozenset(UserPreferences.model_fields) - {"user_id", "created_at", "updated_at"}
+
 
 def email_search_hash(email: str, codec: PHICodec) -> str:
     """The blind index of an address, ``users.email_hash``: the same for every spelling of its case."""
@@ -155,6 +158,8 @@ USABLE_STATUSES = [AccountStatus.ACTIVE.value, AccountStatus.PENDING_VERIFICATIO
 # alone does not wait for an erasure (its KEY SHARE lock is compatible with the update that anonymises), and that row
 # stays, so the insert would succeed and leave the erased user a row that nothing deletes. With the lock it is either
 # finished before the erasure, which then finds the row, or it waits, sees the deletion and inserts nothing (MVP-029).
+# A row that is there already stays as it is and is returned: the defaults of a first use must not replace a choice that
+# another request stored a moment before (WS-14.F5).
 PREFERENCES_INSERT_SQL = """
     INSERT INTO {schema}.user_preferences (
         id, user_id, notification_email, notification_sms, notification_push,
@@ -166,22 +171,7 @@ PREFERENCES_INSERT_SQL = """
     SELECT $1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
     FROM {schema}.users WHERE id = $2 AND deleted_at IS NULL
     FOR SHARE
-    ON CONFLICT (user_id) DO UPDATE SET
-        notification_email = EXCLUDED.notification_email,
-        notification_sms = EXCLUDED.notification_sms,
-        notification_push = EXCLUDED.notification_push,
-        notification_channels = EXCLUDED.notification_channels,
-        session_reminders = EXCLUDED.session_reminders,
-        progress_updates = EXCLUDED.progress_updates,
-        marketing_emails = EXCLUDED.marketing_emails,
-        data_sharing_research = EXCLUDED.data_sharing_research,
-        data_sharing_improvement = EXCLUDED.data_sharing_improvement,
-        theme = EXCLUDED.theme,
-        language = EXCLUDED.language,
-        accessibility_high_contrast = EXCLUDED.accessibility_high_contrast,
-        accessibility_large_text = EXCLUDED.accessibility_large_text,
-        accessibility_screen_reader = EXCLUDED.accessibility_screen_reader,
-        updated_at = EXCLUDED.updated_at
+    ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id
     RETURNING *
 """
 
@@ -718,7 +708,7 @@ class PostgresUserPreferencesRepository(UserPreferencesRepository):
         return ConnectionPoolManager.acquire(self._pool_name)
 
     async def save(self, preferences: UserPreferences) -> UserPreferences:
-        """Save user preferences to PostgreSQL."""
+        """Store the first preferences of a user in PostgreSQL; existing ones stay."""
         async with self._acquire() as conn:
             row = await conn.fetchrow(
                 PREFERENCES_INSERT_SQL.format(schema=self._schema),
@@ -727,7 +717,7 @@ class PostgresUserPreferencesRepository(UserPreferencesRepository):
             if row is None:
                 raise EntityNotFoundError("User", preferences.user_id)
             logger.debug("preferences_saved_postgres", user_id=str(preferences.user_id))
-            return preferences
+            return self._row_to_entity(dict(row))
 
     async def get_by_user_id(self, user_id: UUID) -> UserPreferences | None:
         """Get preferences for a user from PostgreSQL."""
@@ -738,51 +728,17 @@ class PostgresUserPreferencesRepository(UserPreferencesRepository):
                 return None
             return self._row_to_entity(dict(row))
 
-    async def update(self, preferences: UserPreferences) -> UserPreferences:
-        """Update existing preferences in PostgreSQL."""
-        query = f"""
-            UPDATE {self._table} SET
-                notification_email = $2,
-                notification_sms = $3,
-                notification_push = $4,
-                notification_channels = $5,
-                session_reminders = $6,
-                progress_updates = $7,
-                marketing_emails = $8,
-                data_sharing_research = $9,
-                data_sharing_improvement = $10,
-                theme = $11,
-                language = $12,
-                accessibility_high_contrast = $13,
-                accessibility_large_text = $14,
-                accessibility_screen_reader = $15,
-                updated_at = $16
-            WHERE user_id = $1
-            RETURNING *
-        """
+    async def update(self, user_id: UUID, changes: Mapping[str, Any]) -> UserPreferences:
+        """Write the given preference columns in PostgreSQL."""
+        if not PREFERENCE_COLUMNS >= changes.keys():
+            raise ValueError("Not a preference that can change")
+        assignments = "".join(f", {name} = ${n}" for n, name in enumerate(changes, start=2))
+        query = f"UPDATE {self._table} SET updated_at = now(){assignments} WHERE user_id = $1 RETURNING *"
         async with self._acquire() as conn:
-            row = await conn.fetchrow(
-                query,
-                preferences.user_id,
-                preferences.notification_email,
-                preferences.notification_sms,
-                preferences.notification_push,
-                preferences.notification_channels,
-                preferences.session_reminders,
-                preferences.progress_updates,
-                preferences.marketing_emails,
-                preferences.data_sharing_research,
-                preferences.data_sharing_improvement,
-                preferences.theme,
-                preferences.language,
-                preferences.accessibility_high_contrast,
-                preferences.accessibility_large_text,
-                preferences.accessibility_screen_reader,
-                preferences.updated_at,
-            )
+            row = await conn.fetchrow(query, user_id, *changes.values())
             if row is None:
-                raise EntityNotFoundError("UserPreferences", preferences.user_id)
-            logger.debug("preferences_updated_postgres", user_id=str(preferences.user_id))
+                raise EntityNotFoundError("UserPreferences", user_id)
+            logger.debug("preferences_updated_postgres", user_id=str(user_id))
             return self._row_to_entity(dict(row))
 
     async def delete(self, user_id: UUID) -> bool:
@@ -845,13 +801,21 @@ class PostgresConsentRepository(ConsentRepository):
         return ConnectionPoolManager.acquire(self._pool_name)
 
     async def save(self, consent: ConsentRecord) -> ConsentRecord:
-        """Save a consent record to PostgreSQL."""
+        """Save a consent record to PostgreSQL.
+
+        The database sets the time, and never one that a stored record of this user and type has reached already: with a
+        clock that was ahead or set back, a withdrawal would else count as older than the grant it ends (WS-14.F5).
+        """
         query = f"""
             INSERT INTO {self._table} (
                 id, user_id, consent_type, granted, granted_at,
                 ip_address, user_agent, created_at, updated_at, document_version, expires_at
             )
-            SELECT $1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11
+            SELECT $1, $2::uuid, $3::varchar, $4,
+                GREATEST(clock_timestamp(), (
+                    SELECT max(granted_at) + interval '1 microsecond' FROM {self._table}
+                    WHERE user_id = $2 AND consent_type = $3)),
+                $5, $6, now(), now(), $7, $8
             FROM {self._schema}.users WHERE id = $2 AND deleted_at IS NULL
             FOR SHARE
             RETURNING *
@@ -863,11 +827,8 @@ class PostgresConsentRepository(ConsentRepository):
                 consent.user_id,
                 consent.consent_type.value,
                 consent.granted,
-                consent.granted_at,
                 consent.ip_address,
                 consent.user_agent,
-                consent.granted_at,
-                consent.granted_at,
                 consent.version,
                 consent.expires_at,
             )
@@ -878,14 +839,14 @@ class PostgresConsentRepository(ConsentRepository):
                 user_id=str(consent.user_id),
                 consent_type=consent.consent_type.value,
             )
-            return consent
+            return self._row_to_entity(dict(row))
 
     async def get_by_user_id(self, user_id: UUID) -> list[ConsentRecord]:
         """Get all consent records for a user from PostgreSQL."""
         query = f"""
             SELECT * FROM {self._table}
             WHERE user_id = $1
-            ORDER BY granted_at ASC
+            ORDER BY granted_at ASC, granted DESC
         """
         async with self._acquire() as conn:
             rows = await conn.fetch(query, user_id)

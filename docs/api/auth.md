@@ -103,12 +103,13 @@ Answer: `202`, for a new address and for a known one. It does not wait for any e
 - There is no user ID in the answer. Log in after the verification and read `sub`.
 - The address is stored in lower case, an international domain in its ASCII form. Reserved domains such as `.test`, and letters
   outside ASCII before the `@`, are a 422.
-- Email to an address at an international domain is not delivered yet, so such an account gets no link and cannot be verified. Ask
-  for another address when the domain has letters outside ASCII or a part that starts with `xn--`.
+- `display_name` is one line of plain text in any script: no line breaks, control characters, `<` or `>`, and no
+  link: `://`, `www.`, or a host with a port, path, query or fragment. A name that shows nothing is blank. The verification
+  email does not show it.
 
 | Status | Code | Meaning |
 |---|---|---|
-| 422 | `VALIDATION_ERROR` | Invalid address, weak password, blank name, invalid locale or time zone |
+| 422 | `VALIDATION_ERROR` | Invalid address, weak password, a name that is blank or not plain text, invalid locale or time zone |
 | 503 | `REGISTRATION_UNAVAILABLE` | The account could not be stored. Try again later |
 
 Limit: 10 a minute.

@@ -10,12 +10,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
-from time import monotonic
 from typing import Any, Awaitable, Callable, Literal, Union
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 import structlog
-from solace_clinical import CATEGORIES, level_rank
+from solace_clinical import CATEGORIES
 from solace_common.enums import CrisisLevel
+from solace_events.publish_retry import EventPublishRetrier, event_ids, publish_within
 from solace_events.schemas import (
     CrisisDetectedEvent as KafkaCrisisDetected,
     ErrorOccurredEvent as KafkaErrorOccurred,
@@ -25,7 +25,7 @@ from solace_events.schemas import (
     SessionEndedEvent as KafkaSessionEnded,
     SessionStartedEvent as KafkaSessionStarted,
 )
-from solace_events.service_plane import ServiceEventPlane, record_publish_failure
+from solace_events.service_plane import ServiceEventPlane
 
 logger = structlog.get_logger(__name__)
 
@@ -328,54 +328,8 @@ class CrisisPublishOutcome:
     error_code: str | None
 
 
-def _turn_ids(event: KafkaCrisisDetected) -> dict[str, str]:
-    """The log fields with which an operator finds the turn and the user."""
-    return {
-        "event_id": str(event.metadata.event_id),
-        "correlation_id": str(event.metadata.correlation_id),
-        "user_id": str(event.user_id),
-        "session_id": str(event.session_id),
-    }
-
-
 # How long the first publish may take before the retrier gets the page; the same as the default of a retry.
 _FIRST_PUBLISH_TIMEOUT_SECONDS = 10.0
-
-# The running publishes, also those that were given up and still clean up: a task needs a strong reference.
-_publishes: set[asyncio.Task[UUID]] = set()
-
-
-def _publish_ended(task: asyncio.Task[UUID]) -> None:
-    _publishes.discard(task)
-    if not task.cancelled():
-        task.exception()  # retrieved, so that asyncio does not log the error of a given-up publish with its text
-
-
-async def _publish_within(plane: ServiceEventPlane, event: KafkaCrisisDetected, timeout_seconds: float) -> str | None:
-    """Publish ``event``; return None, or the type name of the error.
-
-    At the timeout, or when the caller is cancelled, the publish is cancelled, counted as a failure and left behind.
-    Its clean-up is not awaited: on a silent database connection that takes until TCP gives up, about 15 minutes, and
-    the pool does not get the connection back before that.
-    """
-    async def publish() -> UUID:
-        return await plane.publish(event)
-
-    task = asyncio.create_task(publish())
-    _publishes.add(task)
-    task.add_done_callback(_publish_ended)
-    try:
-        await asyncio.wait({task}, timeout=timeout_seconds)
-    finally:
-        if task.cancelled() or not task.done():
-            task.cancel()
-            record_publish_failure(SERVICE_NAME)  # the plane counts only the errors that it raises
-    if not task.done():
-        return TimeoutError.__name__
-    if task.cancelled():
-        return asyncio.CancelledError.__name__
-    error = task.exception()
-    return None if error is None else type(error).__name__
 
 
 async def publish_crisis_event(
@@ -389,139 +343,25 @@ async def publish_crisis_event(
     """
     error_type: str | None = asyncio.CancelledError.__name__
     try:
-        error_type = await _publish_within(plane, event, _FIRST_PUBLISH_TIMEOUT_SECONDS)
+        error_type = await publish_within(
+            lambda crisis: plane.publish(crisis), event, _FIRST_PUBLISH_TIMEOUT_SECONDS, service_name=SERVICE_NAME)
     finally:
         if error_type is not None:
-            logger.critical("orchestrator_crisis_event_publish_failed", error_type=error_type, **_turn_ids(event))
+            logger.critical("orchestrator_crisis_event_publish_failed", error_type=error_type, **event_ids(event))
             if retrier is not None:
                 retrier.submit(event)
     if error_type is not None:
         return CrisisPublishOutcome(status="failed", event_id=None, error_code=error_type)
-    logger.info("orchestrator_crisis_event_emitted", **_turn_ids(event))
+    logger.info("orchestrator_crisis_event_emitted", **event_ids(event))
     return CrisisPublishOutcome(status="published", event_id=event.metadata.event_id, error_code=None)
 
 
-@dataclass
-class _PendingPublish:
-    """A crisis event that waits for its next attempt, on the monotonic clock."""
-    event: KafkaCrisisDetected
-    next_attempt_at: float
-    backoff: float
-    attempt: asyncio.Task[bool] | None = None  # the last one of run_once
+class CrisisPublishRetrier(EventPublishRetrier):
+    """The shared retrier (``solace_events.publish_retry``) on ``plane``, with the names of this service."""
 
-
-class CrisisPublishRetrier:
-    """Publishes the crisis events whose first publish failed again, until the outbox takes them (crisis-review F2).
-
-    One entry per turn, in memory only: call ``flush`` before the event plane stops. Every attempt sends the same
-    event object, so a late duplicate has the ``event_id`` that the consumer already knows. ``record_publish_failure``
-    counts an attempt that is given up; the plane counts one that fails.
-    """
-
-    # Limits the running attempts, not the connections: an attempt that is given up leaves its slot at once, but on a
-    # silent connection it keeps that connection. When every pooled connection is silent, the attempts use up the pool,
-    # and the pages wait until TCP gives up (about 15 minutes), until WS-06.F1 bounds the release in the outbox store.
-    _MAX_CONCURRENT_ATTEMPTS = 4
-
-    def __init__(
-        self,
-        plane: ServiceEventPlane,
-        *,
-        max_pending: int = 10_000,
-        base_backoff_seconds: float = 1.0,
-        max_backoff_seconds: float = 60.0,
-        attempt_timeout_seconds: float = 10.0,
-    ) -> None:
-        self._plane = plane
-        self._max_pending = max_pending
-        self._base_backoff = base_backoff_seconds
-        self._max_backoff = max_backoff_seconds
-        self._attempt_timeout = attempt_timeout_seconds
-        self._pending: dict[UUID, _PendingPublish] = {}
-        self._slots = asyncio.Semaphore(self._MAX_CONCURRENT_ATTEMPTS)
-
-    def submit(self, event: KafkaCrisisDetected) -> bool:
-        """Queue ``event``, due at once. False when the queue is full and the event was not taken.
-
-        A turn has one entry, which keeps the higher level: a raise replaces it, anything else adds nothing.
-        """
-        turn_id = event.metadata.correlation_id
-        known = self._pending.get(turn_id)
-        if known is not None and level_rank(event.crisis_level) <= level_rank(known.event.crisis_level):
-            return True
-        if known is None and len(self._pending) >= self._max_pending:
-            logger.critical("orchestrator_crisis_publish_retry_full", pending=len(self._pending), **_turn_ids(event))
-            return False
-        self._pending[turn_id] = _PendingPublish(event, monotonic(), min(self._base_backoff, self._max_backoff))
-        return True
-
-    def pending(self) -> int:
-        """How many turns still wait for their page to be captured."""
-        return len(self._pending)
-
-    async def run_once(self) -> int:
-        """Attempt every due entry once, but none that is being attempted already; return how many were published."""
-        now = monotonic()
-        due = [entry for entry in self._pending.values()
-               if entry.next_attempt_at <= now and (entry.attempt is None or entry.attempt.done())]
-        for entry in due:
-            entry.attempt = asyncio.create_task(self._attempt_in_slot(entry))
-        return sum(await asyncio.gather(*(entry.attempt for entry in due)))
-
-    async def run(self, *, interval_seconds: float = 1.0) -> None:
-        """Start a ``run_once`` at every interval until cancelled. None waits for the slow attempts of another."""
-        passes: set[asyncio.Task[None]] = set()
-        try:
-            while True:
-                started = asyncio.create_task(self._run_pass())
-                passes.add(started)
-                started.add_done_callback(passes.discard)
-                await asyncio.sleep(interval_seconds)
-        finally:
-            unfinished = list(passes)
-            for task in unfinished:
-                task.cancel()
-            await asyncio.gather(*unfinished, return_exceptions=True)
-
-    async def _run_pass(self) -> None:
-        try:
-            await self.run_once()
-        except Exception as e:
-            logger.critical("orchestrator_crisis_publish_retry_error", error_type=type(e).__name__)
-
-    async def flush(self, *, timeout_seconds: float = 4.0) -> int:
-        """A last attempt at every entry, due or not, for shutdown; return how many are still pending.
-
-        The attempts run all at once, and none takes longer than ``timeout_seconds``. What is pending after that is
-        lost with the process, so each entry is logged with its turn and user, also when this call is cancelled. The
-        default timeout is within the 5 seconds that the runtime gives a shutdown closer.
-        """
-        limit = min(timeout_seconds, self._attempt_timeout)
-        try:
-            await asyncio.gather(*(self._attempt(entry, limit) for entry in list(self._pending.values())))
-        finally:
-            for entry in self._pending.values():
-                logger.critical("orchestrator_crisis_publish_retry_abandoned", **_turn_ids(entry.event))
-        return self.pending()
-
-    async def _attempt_in_slot(self, entry: _PendingPublish) -> bool:
-        async with self._slots:
-            if self._pending.get(entry.event.metadata.correlation_id) is not entry:
-                return False  # replaced by a higher level, or published by flush, while it waited
-            return await self._attempt(entry, self._attempt_timeout)
-
-    async def _attempt(self, entry: _PendingPublish, timeout_seconds: float) -> bool:
-        error_type = await _publish_within(self._plane, entry.event, timeout_seconds)
-        if error_type is not None:
-            entry.next_attempt_at = monotonic() + entry.backoff
-            entry.backoff = min(entry.backoff * 2, self._max_backoff)
-            logger.error("orchestrator_crisis_publish_retry_failed", error_type=error_type, **_turn_ids(entry.event))
-            return False
-        turn_id = entry.event.metadata.correlation_id
-        if self._pending.get(turn_id) is entry:  # a higher level may have replaced it during the attempt
-            del self._pending[turn_id]
-        logger.info("orchestrator_crisis_event_emitted", retried=True, **_turn_ids(entry.event))
-        return True
+    def __init__(self, plane: ServiceEventPlane, **limits: Any) -> None:
+        super().__init__(lambda event: plane.publish(event), service_name=SERVICE_NAME,
+                         log_prefix="orchestrator_crisis", **limits)
 
 
 SyncHandler = Callable[[OrchestratorEvent], None]

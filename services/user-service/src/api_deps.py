@@ -73,6 +73,7 @@ def in_strict_environment() -> bool:
 
 # The width of the ``ip_address`` columns: the longest text of an IPv6 address.
 _MAX_IP_LENGTH = 45
+_MAX_USER_AGENT_LENGTH = 500  # of ConsentRecord.user_agent
 
 
 def request_ip(request: Request) -> str | None:
@@ -83,6 +84,12 @@ def request_ip(request: Request) -> str | None:
     """
     address = client_ip(request)
     return None if address == "unknown" or len(address) > _MAX_IP_LENGTH else address
+
+
+def request_user_agent(request: Request) -> str | None:
+    """The caller's browser for a consent record: the start of the header, which can have any length (WS-14.F5)."""
+    agent = request.headers.get("user-agent")
+    return None if agent is None else agent[:_MAX_USER_AGENT_LENGTH]
 
 
 def token_error_message(error: JWTError) -> str:

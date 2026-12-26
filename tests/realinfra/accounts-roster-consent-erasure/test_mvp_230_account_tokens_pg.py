@@ -78,7 +78,7 @@ async def test_mvp_230_signup_then_verify_activates_the_account(us, cpm_default,
         integration_settings=svc_mod.ServiceIntegrationSettings(notification_service_url="http://127.0.0.1:9"))
     sent: list[str] = []
 
-    async def _capture(email, display_name, token, *, user_id):
+    async def _capture(email, token, *, user_id):
         sent.append(token)
         return True
 

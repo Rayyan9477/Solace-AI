@@ -56,7 +56,7 @@ def _subscribed():
     """The service's own subscription, on a plane with a mock broker."""
     pager, episodes, notifier, _, _, clock = _harness()
     digest = RiskDigest(episodes=episodes, deliveries=pager._deliveries, roster=pager._roster, notifier=notifier,
-                        settings=pager.settings, clock=clock)
+                        settings=pager.settings, clock=clock, monotonic=clock.monotonic)
     plane = ServiceEventPlane("notification-service-test", pool=None, strict=False, use_mock=True)
     register_safety_handlers(plane, pager=pager, digest=digest)
     return plane, episodes, notifier

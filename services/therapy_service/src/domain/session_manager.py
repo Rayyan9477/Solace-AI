@@ -318,6 +318,9 @@ class SessionManager:
                 criteria_met.append("engagement_established")
             if session.current_risk == RiskLevel.NONE or session.current_risk == RiskLevel.LOW:
                 criteria_met.append("safety_cleared")
+            elif (session.checkin_until is not None and session.checkin_turns_left <= 0
+                    and datetime.now(timezone.utc) >= session.checkin_until):
+                criteria_met.append("safety_cleared")  # the risk stays, but D-06 knows no permanent lock
 
             if len(criteria_met) >= 3 or self._settings.enable_flexible_transitions:
                 return {"allowed": True, "criteria_met": criteria_met}
@@ -345,6 +348,10 @@ class SessionManager:
                 "reason": "insufficient_working_criteria",
                 "criteria_met": criteria_met,
             }
+
+        if current in (SessionPhase.CLOSING, SessionPhase.POST_SESSION) and target_phase == SessionPhase.WORKING:
+            # The user goes on. A live session in POST_SESSION is one whose end has failed.
+            return {"allowed": True, "criteria_met": ["user_goes_on"]}
 
         if current == SessionPhase.CLOSING and target_phase == SessionPhase.POST_SESSION:
             if len(session.insights_gained) > 0 or len(session.messages) > 10:

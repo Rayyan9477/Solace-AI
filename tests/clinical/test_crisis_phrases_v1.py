@@ -564,10 +564,10 @@ def test_load_phrase_set_rejects_a_text_in_both_lists(tmp_path):
 
 # --- Fix batch 4, part A (2026-12-23): a broken lexicon always fails closed (review item 49) --------------------------
 
-_LEXICON_TEXT = """metadata: {version: "1.0.0", approved_by: x, approved_at: null, jurisdiction: US}
+_LEXICON_TEXT = """metadata: {version: "THIS", approved_by: x, approved_at: null, jurisdiction: US}
 rules:
   - {id: X-1, category: self_harm, level: HIGH, patterns: ['zebra'], requires_first_person: false, negation_policy: never}
-"""
+""".replace("THIS", LEXICON_VERSION)
 #: The last key of a whole file.
 _TOTALS = "totals: {rules: 1, patterns: 1}\n"
 

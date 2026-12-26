@@ -106,8 +106,7 @@ async def test_mvp_034_guard_consent_without_or_with_another_user_context_is_rej
         await prefs.save(ent.UserPreferences(user_id=owner, notification_channels=["email", "sms"]))
         stored = await prefs.get_by_user_id(owner)
         assert stored is not None and stored.notification_channels == ["email", "sms"]
-        stored.update(notification_channels=["push"])
-        updated = await prefs.update(stored)
+        updated = await prefs.update(owner, {"notification_channels": ["push"]})
     assert updated.notification_channels == ["push"]
     assert await superuser_conn.fetchval(
         "SELECT jsonb_typeof(notification_channels) FROM user_preferences WHERE user_id = $1", owner) == "array"

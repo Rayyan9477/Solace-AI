@@ -472,8 +472,8 @@ async def test_mvp_124_a_set_that_yields_nothing_is_judged_once() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mvp_124_symptoms_of_a_turn_that_timed_out_reach_the_next_differential() -> None:
-    """Such a turn keeps the symptoms that the client lists, but it has generated nothing."""
+async def test_mvp_124_a_listed_symptom_of_a_turn_that_timed_out_counts_once_the_user_names_it() -> None:
+    """Such a turn takes nothing from the client's list (WS-16.F3), which may come from another session."""
     generator = _Generator()
     svc, uid, sid = await _svc_and_session(
         generator=generator, settings=DiagnosisServiceSettings(max_reasoning_time_ms=300))
@@ -482,7 +482,8 @@ async def test_mvp_124_symptoms_of_a_turn_that_timed_out_reach_the_next_differen
     late = await _turn(svc, uid, sid, "I can't sleep", existing=[_symptom("fatigue")])
     assert late.degraded == ["reasoning_timeout"]
     generator.release = None
-    await _turn(svc, uid, sid, SMALL_TALK)
+    assert [s.name for s in svc._active_sessions[sid].symptoms] == ["depressed_mood"]
+    await _turn(svc, uid, sid, "I am so tired", existing=[_symptom("fatigue")])
     assert [s.name for s in generator.calls[-1]] == ["depressed_mood", "fatigue"]
 
 

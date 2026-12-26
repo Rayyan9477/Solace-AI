@@ -5,7 +5,7 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
 - Subject: `[Solace ALERT FIRING] <alert name> <service>`, or `[Solace ALERT RESOLVED] ...`.
 - Alerts with `path="crisis"` watch the way from a detected crisis to a clinician. While they fire, the mail repeats every hour. Every other alert repeats every four hours.
 - `RESOLVED` means that the condition is gone from the metrics. It does not mean that a person was helped. It comes late on purpose: 1 hour after the last failure for the alerts that count failures, 5 minutes after the backlog, lag and dead-letter alerts clear, and about 2 minutes after an acknowledgement.
-- The four alerts that count failures ([CrisisAlertDeliveryFailed](#crisisalertdeliveryfailed), [CrisisEventPublishFailures](#crisiseventpublishfailures), [RateLimitBackendErrors](#ratelimitbackenderrors), [TokenRevocationCheckErrors](#tokenrevocationcheckerrors)) come in two parts. **A `FIRING` mail alone does not mean that they still fail.** Read [Is it still happening](#is-it-still-happening).
+- The six alerts that count failures ([CrisisAlertDeliveryFailed](#crisisalertdeliveryfailed), [CrisisEventPublishFailures](#crisiseventpublishfailures), [RateLimitBackendErrors](#ratelimitbackenderrors), [TokenRevocationCheckErrors](#tokenrevocationcheckerrors), [MonitoringAlertDeliveryFailed](#monitoringalertdeliveryfailed), [TherapyTurnsFailedAtRisk](#therapyturnsfailedatrisk)) come in two parts. **A `FIRING` mail alone does not mean that they still fail.** Read [Is it still happening](#is-it-still-happening).
 - A mail holds service, consumer group, topic, channel and metric names only. Never paste user ids, addresses or message text into a reply, a ticket or a silence comment.
 
 **A crisis alert means that a person in danger may be waiting for a clinician who does not know.** Tell the on-call clinical lead first, then look for the cause.
@@ -31,9 +31,9 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
 
 | Variable | Meaning |
 |---|---|
-| `ALERTMANAGER_EMAIL_TO` | The operations mailbox. Required. A person must watch it at all hours. |
-| `ALERTMANAGER_EMAIL_FROM` | The sender. Required by the container, although the env contract does not enforce it. |
-| `ALERTMANAGER_SMTP_SMARTHOST` | The relay, as `host:port`. Required. Port 587 uses STARTTLS, port 465 uses TLS from the start. |
+| `ALERTMANAGER_EMAIL_TO` | The operations mailbox. Required. A person must watch it at all hours. Write `name@host` or `Name <name@host>`, and put a comma between several, never a semicolon. Names must be plain ASCII, without accents. |
+| `ALERTMANAGER_EMAIL_FROM` | The sender. Required by the container, although the env contract does not enforce it. One address, in the same form, the name in plain ASCII too. The container refuses both variables in any other form (exit 64), because Alertmanager would drop every mail, or encode the address together with a non-ASCII name so that a relay can refuse it; put double quotes around a name with special characters. |
+| `ALERTMANAGER_SMTP_SMARTHOST` | The relay, as `host:port` (an IPv6 address in brackets). Required; the container refuses anything else (exit 64), but it cannot see a mistyped name. Port 587 uses STARTTLS, port 465 uses TLS from the start. The container refuses port 2465 (exit 64): Alertmanager cannot speak TLS from the start there, so use 587, 2587 or 465, also when the crisis mails use 2465. |
 | `ALERTMANAGER_SMTP_USERNAME` | The relay login. Set it only together with the password file below; empty means no login. |
 | `ALERTMANAGER_SMTP_REQUIRE_TLS` | `true` (default) or `false`. `false` turns TLS off and is only for a local mail sink: the container refuses it for any host that is not a plain compose service name or `localhost`, and together with a login. |
 
@@ -208,6 +208,21 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
 
 **Escalate** to the on-call clinical lead if the service is safety-service or orchestrator-service, and step 1 still names it 10 minutes after the first mail or step 3 shows a dropped event. Tell the owner of the service otherwise.
 
+## TherapyTurnsFailedAtRisk
+
+**Meaning.** Within about the last hour, therapy-service failed at least one turn of a person at risk (the message was at ELEVATED or above, or the conversation was in a crisis watch) with an unexpected error. These people got the safe fallback reply with the crisis resources, not a therapy answer. The request answered HTTP 200, so no other alert sees it. For a message at HIGH or CRITICAL the service still sends the page. Metric: `solace_therapy_failed_turns_total{level}`.
+
+**First checks**
+
+1. [Is it still happening](#is-it-still-happening)? Query `ALERTS{alertname="TherapyTurnsFailedAtRisk",failing="now"}`: an empty answer means no failure in the last 5 minutes. Do step 2 in both cases.
+2. `docker compose logs --since 75m therapy-service`: `therapy_turn_failed` names the `error_type` and the session. Look also for `therapy_crisis_event_publish_failed`, `therapy_crisis_event_unpublished` and `therapy_crisis_not_kept`: then a page or the record of a crisis may be missing.
+3. How many, and at which levels: `sum by (level) (solace_therapy_failed_turns_total)`. It starts again from 0 when therapy-service restarts. A `CRITICAL` or `HIGH` count means that people in crisis got the fallback: check that their pages arrived and were acknowledged.
+4. Is it every turn or a few? Check `ServiceNotReady`, Redis, Postgres and the last deploy of therapy-service. If it began with a deploy, roll it back.
+
+**It is over** when step 1 is empty and therapy turns are answered again: an empty answer alone can also mean that nobody at risk wrote.
+
+**Escalate** to the on-call clinical lead at once if step 3 shows `HIGH` or `CRITICAL`, and to the therapy service owner in every case. If step 1 still names the service 10 minutes after the first mail, the service answers people at risk with the fallback: tell the clinical lead.
+
 ## CrisisMetricMissing
 
 **Meaning.** For 10 minutes no service has exported the metric named in the `metric` label of the mail, so the rule that needs it is blind. No other alert reports the problem that rule watches.
@@ -263,3 +278,20 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
 3. Was a session revoked for a security reason (stolen device, password reset) before or during the failures? [Is it still happening](#is-it-still-happening) shows how to find when they were. List those accounts for the security owner.
 
 **Escalate** to the security owner at once if step 3 finds a session, also when the failures have stopped. Otherwise tell the platform owner if step 1 still names a service 10 minutes after the first mail.
+
+## MonitoringAlertDeliveryFailed
+
+**Meaning.** Within about the last hour, notification-service had a risk monitoring summary to send and no clinician and no fallback mailbox accepted it. A summary is about a patient whose risk was assessed as elevated but not as a crisis. Nobody is paged for that, so this mail is the only notice a clinician gets. **Nothing is lost:** the service keeps the summary, adds new assessments to it and tries it again, first after a minute and then with growing pauses of up to an hour, until somebody has it. Metric: `solace_monitoring_alert_delivery_total{outcome="failed"}`.
+
+**First checks**
+
+1. [Is it still happening](#is-it-still-happening)? Query `ALERTS{alertname="MonitoringAlertDeliveryFailed",failing="now"}`: an empty answer means no failure in the last 5 minutes. A summary can still be owed then, because the pauses are longer than that. Step 4 shows it.
+2. Does [CrisisAlertDeliveryFailed](#crisisalertdeliveryfailed) fire too? Then crisis pages fail as well: work on that alert first. The cause is usually the same.
+3. `docker compose logs --since 75m notification-service`: `risk_alert_delivery_failed` names the error types. `NoRecipient` means that no clinician is on call and no fallback mailbox is set. For the others check the relay as for [CrisisAlertDeliveryFailed](#crisisalertdeliveryfailed).
+4. How many summaries are owed, and since when? The query names no patient. The number falls to 0 within about an hour after the cause is gone, and at once after a restart of notification-service.
+
+   ```bash
+   docker compose exec postgres psql -U postgres -d solace -c "SELECT count(*), min(window_started_at) FROM risk_alert_windows WHERE status <> 'sent' AND window_started_at < now() - interval '20 minutes'"
+   ```
+
+**Escalate** to the on-call clinical lead if step 4 still shows a summary that is more than 2 hours old: they decide who looks after these patients until the mail works. Otherwise tell the notification owner.

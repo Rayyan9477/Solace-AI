@@ -103,6 +103,8 @@ class ConsumerMetrics:
     # The last poll that raised nothing. The loop survives poll errors, so a live loop task alone does not show that
     # the consumer still reads (WS-06.8 readiness).
     last_poll_at: datetime | None = None
+    # The same poll on the monotonic clock: how old it is must not depend on a wall clock that is set (WS-13.F8).
+    last_poll_monotonic: float | None = None
 
     def record_success(self, processing_time_ms: int) -> None:
         """Record successful processing."""
@@ -734,7 +736,7 @@ class EventConsumer:
         self._topics: list[str] = []
         self._loop_task: asyncio.Task[None] | None = None
         self._poll_task: asyncio.Task[list[tuple[str, int, int, Any]]] | None = None
-        self._last_commit = datetime.now(timezone.utc)
+        self._last_commit = time.monotonic()
         self._dead_letter_handler: DeadLetterCallback | None = None
 
     @property
@@ -857,6 +859,7 @@ class EventConsumer:
                 timeout_ms=_BUSY_POLL_TIMEOUT_MS if self._workers else _POLL_TIMEOUT_MS
             )
             self._metrics.last_poll_at = datetime.now(timezone.utc)
+            self._metrics.last_poll_monotonic = time.monotonic()
             return messages
         except asyncio.CancelledError:
             if _cancel_requested():
@@ -1223,8 +1226,8 @@ class EventConsumer:
 
     async def _maybe_commit_periodic(self) -> None:
         """Every ``commit_interval_ms``, commit what a cut-off commit left unconfirmed."""
-        now = datetime.now(timezone.utc)
-        elapsed = (now - self._last_commit).total_seconds() * 1000
+        now = time.monotonic()
+        elapsed = (now - self._last_commit) * 1000
         if elapsed >= self._commit_interval_ms:
             self._last_commit = now
             await self._commit_offsets()

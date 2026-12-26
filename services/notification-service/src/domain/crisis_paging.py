@@ -219,6 +219,7 @@ class CrisisPager:
         notifier: Notifier,
         settings: AlertSettings,
         clock: Callable[[], datetime] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._episodes = episodes
         self._deliveries = deliveries
@@ -226,8 +227,10 @@ class CrisisPager:
         self._notifier = notifier
         self._settings = settings
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._monotonic = monotonic
         self._in_flight: set[tuple[UUID, int]] = set()
-        self._last_tried: dict[tuple[UUID, int], datetime] = {}
+        self._last_tried: dict[tuple[UUID, int], float] = {}  # monotonic: a set clock must not hold up a page (WS-13.F8)
+        self._fast_until: dict[tuple[UUID, int], float] = {}  # monotonic, from the first try of this process
         self._updated: dict[UUID, dict[str, datetime]] = {}  # per episode, when each recipient hash got an update
         self._audit_window_start = float("-inf")  # monotonic
         self._audit_waited = 0.0  # seconds in this window, by every sweep and detection together
@@ -295,11 +298,12 @@ class CrisisPager:
                 logger.error("crisis_page_sweep_failed", error_type=type(exc).__name__)
         if complete:
             self._last_tried = {key: at for key, at in self._last_tried.items() if key in waiting}
+            self._fast_until = {key: at for key, at in self._fast_until.items() if key in waiting or key in self._in_flight}
             alive = {alert_id for alert_id, _ in (*waiting, *self._in_flight)}
             self._updated = {alert_id: sent for alert_id, sent in self._updated.items() if alert_id in alive}
         now = self._clock()
         due = [key for key, episode in waiting.items() if self._retry_due(key, episode, now)]
-        due.sort(key=lambda key: self._last_tried.get(key, _NEVER))
+        due.sort(key=lambda key: self._last_tried.get(key, float("-inf")))
         slots = asyncio.Semaphore(MAX_CONCURRENT_RETRIES)
         pages = await asyncio.gather(*(
             self._retry(key, waiting[key].ref, slots, stopping) for key in due if key[1] != _UPDATE))
@@ -399,9 +403,17 @@ class CrisisPager:
 
     def _retry_due(self, key: tuple[UUID, int], episode: CrisisEpisode, now: datetime) -> bool:
         requested_at = episode.last_event_at if key[1] == _UPDATE else episode.last_paged_at or episode.opened_at
-        if now - requested_at < timedelta(seconds=FAST_RETRY_PERIOD_SECONDS):
+        elapsed = self._monotonic()
+        # The stored time looks old when the clock was set forward, so this process also knows when it began.
+        if (now - requested_at < timedelta(seconds=FAST_RETRY_PERIOD_SECONDS)
+                or elapsed < self._fast_until.get(key, float("-inf"))):
             return True
-        return now - self._last_tried.get(key, _NEVER) >= timedelta(seconds=SLOW_RETRY_INTERVAL_SECONDS)
+        return elapsed - self._last_tried.get(key, float("-inf")) >= SLOW_RETRY_INTERVAL_SECONDS
+
+    def _note_try(self, key: tuple[UUID, int], *, retry: bool) -> None:
+        self._last_tried[key] = self._monotonic()
+        if not retry:
+            self._fast_until[key] = self._last_tried[key] + FAST_RETRY_PERIOD_SECONDS
 
     async def _retry(self, key: tuple[UUID, int], alert_ref: str, slots: asyncio.Semaphore,
                      stopping: Callable[[], bool], *, stop_at: float | None = None) -> bool:
@@ -447,7 +459,7 @@ class CrisisPager:
 
     async def _deliver_page(self, episode: CrisisEpisode, *, without_codes: str, retry: bool = False) -> _Result:
         """One pass of page ``pages_requested``: the primary tier, and when no clinician has it, everybody else."""
-        self._last_tried[episode.alert_id, episode.pages_requested] = self._clock()
+        self._note_try((episode.alert_id, episode.pages_requested), retry=retry)
         people = await self._look_up(episode.user_id)
         first = self._first_tier(episode, people)
         second = self._everybody_else(people.on_call, people.backups, first, retry=retry)
@@ -475,7 +487,7 @@ class CrisisPager:
         A retry follows a pass that reached nobody, perhaps in an outage that used up every re-page. It also goes to the
         primary tier, but they do not complete it: this can be the last mail to the backups and the fallback mailbox.
         """
-        self._last_tried[episode.alert_id, episode.pages_requested] = self._clock()
+        self._note_try((episode.alert_id, episode.pages_requested), retry=retry)
         people = await self._look_up(episode.user_id)
         fallback = self._fallback()
         mail = _Mail(episode, episode.pages_requested, _content(episode, people.team, NOT_CLASSIFIED),
@@ -527,7 +539,7 @@ class CrisisPager:
         Who acknowledged comes first, or the primary tier when that is unknown; when none of them gets it, everybody
         else. An update that reached no clinician is not marked as sent, so the sweep and the next detection try again.
         """
-        self._last_tried[episode.alert_id, _UPDATE] = self._clock()
+        self._note_try((episode.alert_id, _UPDATE), retry=retry)
         people = await self._look_up(episode.user_id)
         first = _once(people.named(episode.acknowledged_by) or people.primary)
         second = self._everybody_else([*people.primary, *people.on_call], people.backups, first, retry=retry)

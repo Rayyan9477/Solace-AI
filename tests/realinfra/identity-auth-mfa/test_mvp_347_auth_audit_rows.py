@@ -165,6 +165,7 @@ async def test_mvp_347_the_life_of_an_account_on_postgres_is_one_verifiable_stor
         ("auth_login_failed", "denied", "account_unavailable"),
         ("account_deleted", "success", None),
         ("account_deleted", "success", None),
+        ("security_event", "success", "account_created"),  # the first Google sign-in makes the account (WS-13.F6)
         ("auth_oauth_login", "success", None),
         ("auth_logout", "success", None),
     ]

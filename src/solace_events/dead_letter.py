@@ -158,6 +158,9 @@ class DeadLetterRecord(BaseModel):
     resolution_notes: str | None = Field(default=None)
     # Set only on the records ``claim_redrivable`` returns: until when the caller holds them. Not stored.
     lease_ends_at: datetime | None = Field(default=None, exclude=True)
+    # For ``save`` alone: the store makes the record due so many seconds from now by its own clock, with which it also
+    # finds the due ones, whatever ``next_retry_at`` says (WS-06.F3). Not stored.
+    retry_in_seconds: float | None = Field(default=None, exclude=True)
 
     model_config = ConfigDict(frozen=False)
 
@@ -280,14 +283,15 @@ class DLQStore(Protocol):
         self,
         record_id: UUID,
         error_message: str,
-        next_retry_at: datetime | None,
+        delay_seconds: float | None,
         park: bool,
         *,
         resolution_notes: str | None = None,
         lease_ends_at: datetime | None = None,
     ) -> None:
-        """Count a failed redrive in ``redrive_count`` and make the record due at ``next_retry_at``.
+        """Count a failed redrive in ``redrive_count`` and make the record due ``delay_seconds`` from now.
 
+        The store adds the delay to its own clock: the clock of the caller can be wrong (WS-06.F3). None is due at once.
         ``park`` ends its redrives instead (``is_retriable=False``): it stays unresolved, and so
         alertable, and ``resolution_notes`` says why. A record that is resolved or already parked
         is left alone: the caller's lease ran out and another reaper settled it. With ``lease_ends_at``
@@ -346,6 +350,9 @@ class DeadLetterStore:
     async def save(self, record: DeadLetterRecord) -> None:
         """Save DLQ record."""
         async with self._lock:
+            if record.retry_in_seconds is not None:
+                record.next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=record.retry_in_seconds)
+                record.retry_in_seconds = None  # this store keeps the object, and a second save must not start it again
             self._records[record.id] = record
             if record.dlq_topic not in self._by_topic:
                 self._by_topic[record.dlq_topic] = []
@@ -437,7 +444,7 @@ class DeadLetterStore:
         self,
         record_id: UUID,
         error_message: str,
-        next_retry_at: datetime | None,
+        delay_seconds: float | None,
         park: bool,
         *,
         resolution_notes: str | None = None,
@@ -452,7 +459,8 @@ class DeadLetterStore:
             record.error_message = error_message
             record.last_failure_at = datetime.now(timezone.utc)
             if lease_ends_at in (None, record.next_retry_at):
-                record.next_retry_at = None if park else next_retry_at
+                record.next_retry_at = None if park or delay_seconds is None else (
+                    datetime.now(timezone.utc) + timedelta(seconds=delay_seconds))
             record.is_retriable = not park
             record.resolution_notes = resolution_notes or record.resolution_notes
 

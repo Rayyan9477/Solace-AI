@@ -97,6 +97,8 @@ def _full_session(**values) -> SessionState:
         "homework_assigned": [HomeworkDTO(homework_id=uuid4(), title=MARK, description=MARK, technique_id=uuid4())],
         "messages": [{"role": "user", "content": MARK}], "phase_history": [{"trigger": MARK}],
         "current_risk": RiskLevel.HIGH, "safety_flags": ["self_harm"], "engagement_score": 0.5, "session_rating": 4.0,
+        "crisis_watch_turns_left": 2, "crisis_watch_until": datetime(2026, 1, 1, 12, 30, tzinfo=UTC),
+        "checkin_turns_left": 1, "checkin_until": datetime(2026, 1, 1, 12, 45, tzinfo=UTC),
         **values})
 
 

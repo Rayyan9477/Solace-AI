@@ -9,8 +9,10 @@ Principles: Template Method Pattern, Factory Pattern, Immutability
 """
 from __future__ import annotations
 
+import unicodedata
 from datetime import datetime, timezone
 from enum import Enum
+from itertools import groupby
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -98,9 +100,34 @@ class RenderedTemplate(BaseModel):
     rendered_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
+# The marks that turn the order of the text after them.
+_ORDER_MARKS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+# Letters and symbols that show nothing: the Hangul fillers, the blank braille pattern and the empty note head.
+_BLANK = frozenset("\u115f\u1160\u2800\u3164\uffa0\U0001d159")
+# How many characters without a place of their own may follow each other. The flag of a region needs six.
+_LONGEST_UNSEEN_RUN = 6
+
+
+def _has_a_place(c: str) -> bool:
+    """Whether a reader sees ``c`` by itself: no format character, no accent or variation selector, no filler."""
+    return unicodedata.category(c) not in {"Cf", "Mn", "Me"} and c not in _BLANK
+
+
 def _one_line(value: Any) -> str:
-    """Collapse line breaks, control and formatting characters: a value can never start another labelled line."""
-    return " ".join("".join(c if c.isprintable() else " " for c in str(value)).split())
+    """Collapse line breaks, control characters and order marks: a value can never start another labelled line.
+
+    Other invisible characters stay, as in the name rule of user-service: Persian and Sinhala names and emoji are written
+    with them. More of them than any script needs go, and so does a word of nothing else: a page cuts a long name, and
+    they would push out the part that can be read.
+    """
+    shown = "".join(c if c.isprintable() or (unicodedata.category(c) == "Cf" and c not in _ORDER_MARKS) else " "
+                    for c in str(value))
+    words = []
+    for word in shown.split():
+        runs = [(seen, "".join(run)) for seen, run in groupby(word, _has_a_place)]
+        if any(seen for seen, _ in runs):
+            words.append("".join(run for seen, run in runs if seen or len(run) <= _LONGEST_UNSEEN_RUN))
+    return " ".join(words)
 
 
 class TemplateEngine:
@@ -113,8 +140,9 @@ class TemplateEngine:
     def __init__(self) -> None:
         # StrictUndefined: strict mode - fail on undefined vars
         self._text_env = Environment(loader=BaseLoader(), autoescape=False, undefined=StrictUndefined)
-        self._text_env.filters["one_line"] = _one_line
         self._html_env = Environment(loader=BaseLoader(), autoescape=True, undefined=StrictUndefined)
+        for env in (self._text_env, self._html_env):  # the HTML one escapes the result of a filter as well
+            env.filters["one_line"] = _one_line
         logger.info("template_engine_initialized")
 
     def render(
@@ -211,8 +239,8 @@ class TemplateRegistry:
                 name="Email Verification",
                 description="Email verification link notification",
                 subject_template="Verify your Solace-AI account",
-                body_template="Hi {{ display_name }},\n\nPlease verify your email by clicking: {{ verification_link }}\n\nThis link expires in {{ expiry_hours }} hours.\n\nBest,\nSolace-AI Team",
-                html_template="<p>Hi {{ display_name }},</p><p>Please <a href=\"{{ verification_link }}\">verify your email</a>.</p><p>This link expires in {{ expiry_hours }} hours.</p>",
+                body_template="Hi {{ display_name | one_line }},\n\nPlease verify your email by clicking: {{ verification_link }}\n\nThis link expires in {{ expiry_hours }} hours.\n\nBest,\nSolace-AI Team",
+                html_template="<p>Hi {{ display_name | one_line }},</p><p>Please <a href=\"{{ verification_link }}\">verify your email</a>.</p><p>This link expires in {{ expiry_hours }} hours.</p>",
                 required_variables=["display_name", "verification_link", "expiry_hours"],
             ),
             NotificationTemplate(
@@ -220,17 +248,17 @@ class TemplateRegistry:
                 name="Password Reset",
                 description="Password reset link notification",
                 subject_template="Reset your Solace-AI password",
-                body_template="Hi {{ display_name }},\n\nReset your password: {{ reset_link }}\n\nThis link expires in {{ expiry_minutes }} minutes.\n\nIf you didn't request this, ignore this email.\n\nBest,\nSolace-AI Team",
-                html_template="<p>Hi {{ display_name }},</p><p><a href=\"{{ reset_link }}\">Reset your password</a>.</p><p>Expires in {{ expiry_minutes }} minutes.</p>",
+                body_template="Hi {{ display_name | one_line }},\n\nReset your password: {{ reset_link }}\n\nThis link expires in {{ expiry_minutes }} minutes.\n\nIf you didn't request this, ignore this email.\n\nBest,\nSolace-AI Team",
+                html_template="<p>Hi {{ display_name | one_line }},</p><p><a href=\"{{ reset_link }}\">Reset your password</a>.</p><p>Expires in {{ expiry_minutes }} minutes.</p>",
                 required_variables=["display_name", "reset_link", "expiry_minutes"],
             ),
             NotificationTemplate(
                 template_type=TemplateType.WELCOME,
                 name="Welcome",
                 description="Welcome notification for new users",
-                subject_template="Welcome to Solace-AI, {{ display_name }}!",
-                body_template="Hi {{ display_name }},\n\nWelcome to Solace-AI! We're here to support your mental health journey.\n\nGet started: {{ getting_started_link }}\n\nBest,\nSolace-AI Team",
-                html_template="<p>Hi {{ display_name }},</p><p>Welcome to Solace-AI!</p><p><a href=\"{{ getting_started_link }}\">Get started</a></p>",
+                subject_template="Welcome to Solace-AI, {{ display_name | one_line }}!",
+                body_template="Hi {{ display_name | one_line }},\n\nWelcome to Solace-AI! We're here to support your mental health journey.\n\nGet started: {{ getting_started_link }}\n\nBest,\nSolace-AI Team",
+                html_template="<p>Hi {{ display_name | one_line }},</p><p>Welcome to Solace-AI!</p><p><a href=\"{{ getting_started_link }}\">Get started</a></p>",
                 required_variables=["display_name", "getting_started_link"],
             ),
             NotificationTemplate(
@@ -238,7 +266,7 @@ class TemplateRegistry:
                 name="Account Locked",
                 description="Account locked due to failed login attempts",
                 subject_template="Your Solace-AI account has been locked",
-                body_template="Hi {{ display_name }},\n\nYour account was locked after {{ attempt_count }} failed login attempts.\n\nUnlock: {{ unlock_link }}\n\nIf this wasn't you, contact support.\n\nBest,\nSolace-AI Team",
+                body_template="Hi {{ display_name | one_line }},\n\nYour account was locked after {{ attempt_count }} failed login attempts.\n\nUnlock: {{ unlock_link }}\n\nIf this wasn't you, contact support.\n\nBest,\nSolace-AI Team",
                 required_variables=["display_name", "attempt_count", "unlock_link"],
             ),
             NotificationTemplate(
@@ -246,24 +274,24 @@ class TemplateRegistry:
                 name="Account Exists",
                 description="Notice to the owner of an address that somebody tried to register again",
                 subject_template="You already have a Solace-AI account",
-                body_template="Hi {{ display_name }},\n\nSomeone tried to create a Solace-AI account with this email address. You already have one, and nothing has changed.\n\nLog in: {{ login_link }}\n\nIf this wasn't you, ignore this email.\n\nBest,\nSolace-AI Team",
-                html_template="<p>Hi {{ display_name }},</p><p>Someone tried to create a Solace-AI account with this email address. You already have one, and nothing has changed.</p><p><a href=\"{{ login_link }}\">Log in</a>.</p><p>If this wasn't you, ignore this email.</p>",
+                body_template="Hi {{ display_name | one_line }},\n\nSomeone tried to create a Solace-AI account with this email address. You already have one, and nothing has changed.\n\nLog in: {{ login_link }}\n\nIf this wasn't you, ignore this email.\n\nBest,\nSolace-AI Team",
+                html_template="<p>Hi {{ display_name | one_line }},</p><p>Someone tried to create a Solace-AI account with this email address. You already have one, and nothing has changed.</p><p><a href=\"{{ login_link }}\">Log in</a>.</p><p>If this wasn't you, ignore this email.</p>",
                 required_variables=["display_name", "login_link"],
             ),
             NotificationTemplate(
                 template_type=TemplateType.CLINICIAN_ALERT,
                 name="Clinician Alert",
                 description="Alert notification for clinicians",
-                subject_template="[{{ severity }}] Patient Alert: {{ patient_name }}",
-                body_template="Alert for patient {{ patient_name }} (ID: {{ patient_id }})\n\nSeverity: {{ severity }}\nType: {{ alert_type }}\nDetails: {{ alert_details }}\n\nReview: {{ dashboard_link }}",
+                subject_template="[{{ severity }}] Patient Alert: {{ patient_name | one_line }}",
+                body_template="Alert for patient {{ patient_name | one_line }} (ID: {{ patient_id }})\n\nSeverity: {{ severity }}\nType: {{ alert_type }}\nDetails: {{ alert_details }}\n\nReview: {{ dashboard_link }}",
                 required_variables=["severity", "patient_name", "patient_id", "alert_type", "alert_details", "dashboard_link"],
             ),
             NotificationTemplate(
                 template_type=TemplateType.CRISIS_ESCALATION,
                 name="Crisis Escalation",
                 description="Crisis escalation notification",
-                subject_template="URGENT: Crisis Escalation - {{ patient_name }}",
-                body_template="URGENT CRISIS ESCALATION\n\nPatient: {{ patient_name }} (ID: {{ patient_id }})\nRisk Level: {{ risk_level }}\nAssessment: {{ assessment_summary }}\n\nImmediate action required.\n\nDashboard: {{ dashboard_link }}",
+                subject_template="URGENT: Crisis Escalation - {{ patient_name | one_line }}",
+                body_template="URGENT CRISIS ESCALATION\n\nPatient: {{ patient_name | one_line }} (ID: {{ patient_id }})\nRisk Level: {{ risk_level }}\nAssessment: {{ assessment_summary }}\n\nImmediate action required.\n\nDashboard: {{ dashboard_link }}",
                 required_variables=["patient_name", "patient_id", "risk_level", "assessment_summary", "dashboard_link"],
             ),
             NotificationTemplate(
@@ -271,7 +299,7 @@ class TemplateRegistry:
                 name="Appointment Reminder",
                 description="Appointment reminder notification",
                 subject_template="Reminder: Your Solace-AI session on {{ appointment_date }}",
-                body_template="Hi {{ display_name }},\n\nReminder: You have a session scheduled for {{ appointment_date }} at {{ appointment_time }}.\n\nJoin: {{ session_link }}\n\nBest,\nSolace-AI Team",
+                body_template="Hi {{ display_name | one_line }},\n\nReminder: You have a session scheduled for {{ appointment_date }} at {{ appointment_time }}.\n\nJoin: {{ session_link }}\n\nBest,\nSolace-AI Team",
                 required_variables=["display_name", "appointment_date", "appointment_time", "session_link"],
             ),
             NotificationTemplate(
@@ -279,7 +307,7 @@ class TemplateRegistry:
                 name="Session Summary",
                 description="Post-session summary notification",
                 subject_template="Your Solace-AI session summary - {{ session_date }}",
-                body_template="Hi {{ display_name }},\n\nHere's your session summary from {{ session_date }}:\n\n{{ summary_content }}\n\nView full report: {{ report_link }}\n\nBest,\nSolace-AI Team",
+                body_template="Hi {{ display_name | one_line }},\n\nHere's your session summary from {{ session_date }}:\n\n{{ summary_content }}\n\nView full report: {{ report_link }}\n\nBest,\nSolace-AI Team",
                 required_variables=["display_name", "session_date", "summary_content", "report_link"],
             ),
             NotificationTemplate(
@@ -287,7 +315,7 @@ class TemplateRegistry:
                 name="Consent Request",
                 description="Request for consent notification",
                 subject_template="Consent required: {{ consent_type }}",
-                body_template="Hi {{ display_name }},\n\nWe need your consent for: {{ consent_type }}\n\nDetails: {{ consent_description }}\n\nReview and respond: {{ consent_link }}\n\nBest,\nSolace-AI Team",
+                body_template="Hi {{ display_name | one_line }},\n\nWe need your consent for: {{ consent_type }}\n\nDetails: {{ consent_description }}\n\nReview and respond: {{ consent_link }}\n\nBest,\nSolace-AI Team",
                 required_variables=["display_name", "consent_type", "consent_description", "consent_link"],
             ),
             NotificationTemplate(

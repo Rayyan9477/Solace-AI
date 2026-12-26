@@ -69,6 +69,19 @@ class _KeyDown(MockKafkaProducerAdapter):
         await super().send(topic, key, value)
 
 
+@pytest.fixture(autouse=True)
+def _rows_keep_the_age_the_setup_gave_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The store dates a row by its own clock (WS-04.F5); the rows these tests seed have an age of their own."""
+    save = InMemoryOutboxStore.save
+
+    async def seed(self: InMemoryOutboxStore, record: OutboxRecord, **kwargs: Any) -> None:
+        since = record.created_at
+        await save(self, record, **kwargs)
+        record.created_at = since
+
+    monkeypatch.setattr(InMemoryOutboxStore, "save", seed)
+
+
 def _row(clock: type[_Clock], key: str, *, age: float = 0, retries: int = 0) -> OutboxRecord:
     since = clock.now() - timedelta(seconds=age)
     return OutboxRecord(event_id=uuid4(), event_type="test.event", event_payload={"k": "v"}, aggregate_id=uuid4(),

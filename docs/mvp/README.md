@@ -6,17 +6,15 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-26 07:56 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-26 14:05 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W1, W2 and W3 are complete on the branch (W3 at `f34d8ec`). Clean-up of W1 to W3 is in progress. HEAD is `8808e0e` (pushed 07:55 UTC). `main` is `1a720d3` and is untouched; no merge to `main` now; clinical sign-off later.
-- **Owner order (23:20 UTC, 25 Dec):** clean-up first; then the testing round and the bug round; then W4. No new W4 or W5 lane until the clean-up is landed. ETA: about 21:00 Pakistan time on 26 December, depending on the word list; W4 on 27 December.
-- **Bug round (W1 to W3):** all seven important bugs fixed and joined (clinical-2 with WS-15.F3). Joined and tested in `w3bug` (`030df88`): WS-04.F5, WS-13.F8, WS-06.F4, WS-15.F3.
-- **Ruling:** a therapy session lives 14 days in the encrypted Redis store instead of 24 hours; the privacy text for users and the clinician must say so.
-- **Open:** WS-12.F5 (word list v1.1; fix round 1) and WS-03.F5 (no request lost on idle connections; re-review).
-- **Live runs in strict:** first 114 of 115 (one registration got a 502 from the edge; cause open; not seen in three repeats); second on `030df88`: boot 56, chat 29, crisis 14, faults 14 passed so far.
-- **Testing round prepared:** `controller/round.sh` and `round.py` (734 test files in 52 groups); `live.sh` records all container logs. It starts when the two open tasks are joined, then the landing on the branch, then W4.
-- **Counts (07:56 UTC, from the task rows in TRACKER.md):** 276 of 334 done; 37 held in review; 0 in progress; 21 not started. 198 files in `exec-state/pending/`.
-- **W4:** WS-03.17 held and joined into `w4b`.
+- **Phase:** W1, W2 and W3 are complete on the branch (W3 at `f34d8ec`). The clean-up of W1 to W3 is complete and goes into the commit of 14:06 UTC (HEAD `1dcc028` at 14:03 UTC). `main` is `1a720d3` and is untouched; no merge to `main` now; clinical sign-off later.
+- **Clean-up contents:** all audit rows; the follow-ups WS-03.F4, 03.F5, 04.F4, 04.F5, 06.F3, 06.F4, 10.F2, 12.F4, 13.F4, 13.F6, 13.F7, 13.F8, 14.F5, 14.F6, 15.F2, 15.F3, 16.F3; all seven important bugs of the bug round; the live restart suite; word list 1.1 (WS-12.F5).
+- **Testing round:** 747 test files, 41,388 passed; every group with the word list 44,316 passed (17 wall-clock cases on the overloaded machine, passed twice alone). **Final live run 169 of 169** (strict: boot 56, chat 29, crisis 14, phrase recall 1, negative phrases 3, faults 14, restart 2, selftest 13; dev: boot 25, chat 12).
+- **Open, not blocking:** three minor findings of WS-12.F5 (round 3 before W4); a rare 502 at the edge seen once (cause open); the limit on roster lookups under a storm of pages.
+- **W4 next:** worktree `w4fix` (`077638b`) = the held W4 and W5 tasks plus the clean-up, without word list 1.1; tested (56,731 passed). Not started in W4: WS-01.10, WS-01.13, WS-04.14, WS-05.18. Then the W4 live pass and the landing.
+- **Owner:** no merge to `main` now; clinical sign-off later. ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time.
+- **Counts (14:03 UTC, from the task rows in TRACKER.md):** 276 of 334 done; 37 held in review; 0 in progress; 21 not started. 198 files in `exec-state/pending/`.
 - **Waiting for the owner:** X-07 (two custodians for the key escrow drill; public age recipients for SOPS); WS-12.13 (deletes about 20 unused files); X-05 (named on-call clinicians; blocks go-live); AWS details and clinician names at the end of W5; clinical sign-off later; X-06 (legal); merge to `main`.
 
 ## Progress

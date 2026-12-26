@@ -140,6 +140,19 @@ async def _topics(kafka: Any) -> list[str]:
         await admin.close()
 
 
+@pytest.fixture(autouse=True)
+def _rows_keep_the_age_the_setup_gave_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The store dates a row by the database's clock (WS-04.F5); the rows these tests seed have an age of their own."""
+    save = PostgresOutboxStore.save
+
+    async def seed(self: PostgresOutboxStore, record: OutboxRecord, **kwargs: Any) -> None:
+        await save(self, record, **kwargs)
+        async with self._pool.acquire() as conn:
+            await conn.execute("UPDATE event_outbox SET created_at = $2 WHERE id = $1", record.id, record.created_at)
+
+    monkeypatch.setattr(PostgresOutboxStore, "save", seed)
+
+
 async def test_mvp_353_pending_stats_reads_only_the_unsent_rows_of_its_own_service(pg_migrated):
     tag = uuid4().hex[:6]
     mine, other = (PostgresOutboxStore(pg_migrated.app_pool, source_service=f"svc-353-{n}-{tag}") for n in "ab")

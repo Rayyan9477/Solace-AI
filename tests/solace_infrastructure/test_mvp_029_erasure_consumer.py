@@ -75,6 +75,12 @@ def audits(monkeypatch):
     return calls
 
 
+def _stopped_half_way(audits) -> bool:
+    """One row, which says that the attempt did not finish (WS-13.F6): never one of success."""
+    [(_, kw)] = audits
+    return kw["outcome"] is AuditOutcome.PARTIAL and kw["details"]["reason_code"] == "erasure_incomplete"
+
+
 def _deleted(uid, req):
     return UserDeletedKafkaEvent(user_id=uid, reason="user_request",
                                  metadata=EventMetadata(correlation_id=req, source_service="user-service"))
@@ -122,7 +128,7 @@ async def test_mvp_029_incomplete_erasure_is_retryable_and_reports_nothing(audit
         await plane.subs[0]["handler"](_deleted(uid, uuid4()))
     assert "therapy_sessions" in str(exc.value)
     assert str(uid) not in str(exc.value) and "alice" not in str(exc.value)
-    assert plane.published == [] and audits == []
+    assert plane.published == [] and _stopped_half_way(audits)
 
 
 async def test_mvp_029_a_service_with_no_stores_dead_letters(audits) -> None:
@@ -256,7 +262,7 @@ async def test_mvp_029_failing_event_rows_or_caches_are_retryable_and_report_not
     assert SECRET not in str(exc.value) and str(uid) not in str(exc.value)
     assert exc.value.__cause__ is None and exc.value.__context__ is None
     assert SECRET not in repr(logs)
-    assert plane.published == [] and audits == [] and get_current_user_id() is None
+    assert plane.published == [] and _stopped_half_way(audits) and get_current_user_id() is None
 
 
 async def test_mvp_029_one_store_that_is_down_does_not_keep_the_event_rows_and_caches(audits, monkeypatch) -> None:
@@ -364,7 +370,7 @@ async def test_mvp_029_a_part_that_hangs_is_named_and_does_not_keep_the_others(
     assert str(exc.value) == f"erasure incomplete in memory-service: {', '.join(named)}"
     lines = [entry for entry in logs if entry["event"] == "erasure_store_failed"]
     assert [(line["store"], line["error_type"]) for line in lines] == [(name, "TimeoutError") for name in named]
-    assert plane.published == [] and audits == [] and get_current_user_id() is None
+    assert plane.published == [] and _stopped_half_way(audits) and get_current_user_id() is None
 
 
 @pytest.fixture

@@ -50,7 +50,7 @@ DEFAULT_CLAIM_STALE_SECONDS = 120.0
 # whose broker outage lasts longer goes to the DLQ, and is sent again only when the DLQ
 # reaper (``DLQReaper``) re-drives it. This budget alone does not survive a longer outage.
 DEFAULT_MAX_RETRIES = 10
-# Backoff base/cap for a failed outbox send. next_retry_at = now + base * 2**(n-1),
+# Backoff base/cap for a failed outbox send. next_retry_at = the store's now + base * 2**(n-1),
 # capped at DEFAULT_RETRY_MAX_SECONDS, so a flapping producer does not re-attempt
 # the same record on every tight poll and burn the retry budget in one loop. The cap
 # is also the longest an event waits for its next attempt once the broker is back.
@@ -136,6 +136,7 @@ class OutboxRecord(BaseModel):
     aggregate_id: UUID
     topic: str
     partition_key: str
+    # When the row was stored: the store sets it at the insert (WS-04.F5). The time of the event is in the payload.
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     published_at: datetime | None = Field(default=None)
     status: OutboxStatus = Field(default=OutboxStatus.PENDING)
@@ -265,12 +266,15 @@ class OutboxStore(Protocol):
         record_id: UUID,
         next_retry_at: datetime | None = None,
         *,
+        delay_seconds: float | None = None,
         claim_token: UUID | None = None,
     ) -> bool:
         """Release a claimed record back to PENDING. False if the claim is no longer owned.
 
-        ``next_retry_at`` (when given) delays the next claim to enforce backoff;
-        None makes it immediately claimable again.
+        ``delay_seconds`` (when given) delays the next claim to enforce backoff. The store adds it to its own clock,
+        with which it also compares the time at the claim: the clock of the caller can be wrong (WS-06.F3).
+        ``next_retry_at`` is only for giving a claim back with the time that the store had. With neither, the
+        record is immediately claimable again; with both, this raises ``ValueError``.
         """
         ...
 
@@ -409,6 +413,9 @@ class InMemoryOutboxStore:
     ) -> None:
         """Save outbox record, stamping an unset ``source_service`` with this store's.
 
+        ``created_at`` is set to the time of this store's clock, as the Postgres store takes it from the database
+        (WS-04.F5); a record saved again keeps the first one.
+
         Refuses ``conn``: a record kept in memory would survive the caller's rollback. ``dead_letter_id``: see
         ``OutboxStore``.
         """
@@ -423,6 +430,8 @@ class InMemoryOutboxStore:
         async with self._lock:
             if record.source_service is None:
                 record.source_service = self._source_service
+            stored = self._records.get(record.id)
+            record.created_at = datetime.now(timezone.utc) if stored is None else stored.created_at
             self._records[record.id] = record
             logger.debug("Outbox record saved", record_id=str(record.id))
 
@@ -534,9 +543,14 @@ class InMemoryOutboxStore:
         record_id: UUID,
         next_retry_at: datetime | None = None,
         *,
+        delay_seconds: float | None = None,
         claim_token: UUID | None = None,
     ) -> bool:
         """Release a claimed record back to PENDING, optionally after a backoff."""
+        if next_retry_at is not None and delay_seconds is not None:
+            raise ValueError("next_retry_at or delay_seconds, not both")
+        if delay_seconds is not None:
+            next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
         async with self._lock:
             record = self._owned(record_id, claim_token)
             if record is None:
@@ -1439,10 +1453,7 @@ class EventPublisher:
         delay = compute_backoff_seconds(
             retry_count, self._retry_base_seconds, self._retry_max_seconds
         )
-        next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
-        await self._outbox_store.reset_to_pending(
-            record.id, next_retry_at=next_retry_at, claim_token=token
-        )
+        await self._outbox_store.reset_to_pending(record.id, delay_seconds=delay, claim_token=token)
         logger.warning(
             "outbox_publish_failed_will_retry",
             record_id=str(record.id),
@@ -1458,7 +1469,7 @@ class EventPublisher:
 
         Returns whether the DLQ now holds the event; raises only when the flush is cancelled.
 
-        The DLQ record is marked retriable with a ``next_retry_at``, in the group
+        The DLQ record is marked retriable, due after a backoff, in the group
         ``outbox:<source_service>``, so the DLQ reaper of the owning service (``DLQReaper``
         with that ``outbox_group``) puts it back into the outbox, and it remains a
         durable, alertable record of the failed event. If no DLQ store is wired we
@@ -1492,7 +1503,7 @@ class EventPublisher:
                 error_type=type(error).__name__,
                 retry_count=retry_count,
                 is_retriable=True,
-                next_retry_at=datetime.now(timezone.utc) + timedelta(seconds=delay),
+                retry_in_seconds=delay,
             )
             await self._dlq_store.save(dlq_record)
             logger.error(

@@ -15,8 +15,8 @@ from uuid import UUID, uuid4
 import structlog
 from solace_clinical import CATEGORIES, level_rank
 from solace_common.enums import CrisisLevel
+from solace_events.publish_retry import EventPublishRetrier, publish_within
 from solace_events.schemas import BaseEvent, CrisisDetectedEvent, EventMetadata
-from solace_events.service_plane import record_publish_failure
 
 logger = structlog.get_logger(__name__)
 
@@ -285,64 +285,61 @@ def build_crisis_detected_event(
 # A published crisis event waits this long for the outbox; the user waits for the crisis reply meanwhile.
 CRISIS_PUBLISH_TIMEOUT_SECONDS = 2.0
 
-# The running publishes, also those that were given up and still clean up: a task needs a strong reference.
-_publishes: set[asyncio.Task[Any]] = set()
+# The first tries that still run, also of turns that nobody waits for: a task needs a strong reference.
+_captures: set[asyncio.Task[bool]] = set()
+# At a stop, how long a first try may still run before the last attempts (4 s of the 5 of the closer) begin.
+_LAST_CAPTURE_SECONDS = 0.5
 
 
-def _start(work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
-    task = asyncio.create_task(work)
-    _publishes.add(task)
-    task.add_done_callback(_ended)
-    return task
-
-
-def _ended(task: asyncio.Task[Any]) -> None:
-    _publishes.discard(task)
+def _capture_ended(task: asyncio.Task[bool]) -> None:
+    _captures.discard(task)
     if not task.cancelled():
-        task.exception()  # retrieved, so that asyncio does not log the error of a given-up publish with its text
+        task.exception()  # retrieved, so that asyncio does not log it with its text
 
 
 async def publish_crisis_event(
-    publish: Callable[[BaseEvent], Awaitable[UUID]], event: CrisisDetectedEvent
+    publish: Callable[[BaseEvent], Awaitable[UUID]], event: CrisisDetectedEvent, *,
+    retrier: EventPublishRetrier | None = None,
 ) -> bool:
-    """Capture ``event`` in the outbox. False when that failed or took too long; it is then logged CRITICAL.
+    """Capture ``event`` in the outbox. False when the first try failed or took too long: it is then logged CRITICAL, and
+    ``retrier`` goes on with the same event.
 
     Never goes through the ``EventBus``, which swallows a failure. A caller that is cancelled does not take the
-    publish with it: nothing else would send the page.
+    publish with it.
     """
-    return await asyncio.shield(_start(_capture(publish, event)))
+    task = asyncio.create_task(_capture(publish, event, retrier))
+    _captures.add(task)
+    task.add_done_callback(_capture_ended)
+    return await asyncio.shield(task)
 
 
-async def _capture(publish: Callable[[BaseEvent], Awaitable[UUID]], event: CrisisDetectedEvent) -> bool:
-    """One bounded publish.
-
-    At the timeout the publish is cancelled and left behind. ``asyncio.wait_for`` would wait for its clean-up, which
-    on a silent database connection can take minutes, and the user would get no reply.
-    """
-    async def attempt() -> UUID:
-        return await publish(event)
-
+async def _capture(publish: Callable[[BaseEvent], Awaitable[UUID]], event: CrisisDetectedEvent,
+                   retrier: EventPublishRetrier | None) -> bool:
     error_type: str | None = asyncio.CancelledError.__name__
-    task = _start(attempt())
     try:
-        await asyncio.wait({task}, timeout=CRISIS_PUBLISH_TIMEOUT_SECONDS)
-        if not task.done():
-            error_type = TimeoutError.__name__
-        elif not task.cancelled():
-            error = task.exception()
-            error_type = None if error is None else type(error).__name__
+        error_type = await publish_within(publish, event, CRISIS_PUBLISH_TIMEOUT_SECONDS, service_name=SERVICE_NAME)
     finally:
-        if task.cancelled() or not task.done():
-            task.cancel()
-            record_publish_failure(SERVICE_NAME)  # the plane counts only the errors that it raises
         if error_type is not None:
             log_lost_crisis_event(error_type, user_id=event.user_id, session_id=event.session_id,
                                   turn_id=event.metadata.correlation_id)
+            if retrier is not None:
+                retrier.submit(event)
     return error_type is None
 
 
+async def finish_crisis_events(retrier: EventPublishRetrier) -> None:
+    """At a stop: give the running first tries a moment, then every page that still waits its last attempt."""
+    if _captures:
+        _, late = await asyncio.wait(set(_captures), timeout=_LAST_CAPTURE_SECONDS)
+        for task in late:
+            task.cancel()  # hands its event to the retrier
+        if late:
+            await asyncio.wait(late)
+    await retrier.flush()
+
+
 def log_lost_crisis_event(error_type: str, *, user_id: UUID, session_id: UUID | None, turn_id: UUID) -> None:
-    """The one trace of a page that was not sent: what an operator needs to find the user and the turn."""
+    """The trace of a page that was not sent at once: what an operator needs to find the user and the turn."""
     logger.critical("therapy_crisis_event_publish_failed", error_type=error_type, correlation_id=str(turn_id),
                     user_id=str(user_id), session_id=str(session_id))
 

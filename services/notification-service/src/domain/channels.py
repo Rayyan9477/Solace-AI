@@ -10,6 +10,7 @@ Principles: Strategy Pattern, Dependency Inversion, Async I/O
 from __future__ import annotations
 
 import asyncio
+import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone, timedelta
 from enum import Enum
@@ -480,7 +481,7 @@ class PushChannel(NotificationChannel):
         super().__init__(config)
         self._push_config = config
         self._access_token: str | None = None
-        self._token_expiry: datetime | None = None
+        self._token_expiry: float | None = None  # monotonic: a set clock neither ends nor prolongs a token
         self._client: httpx.AsyncClient | None = None
         self._token_lock = asyncio.Lock()
 
@@ -502,13 +503,13 @@ class PushChannel(NotificationChannel):
         """
         # Check if we have a valid cached token (fast path, no lock)
         if self._access_token and self._token_expiry:
-            if datetime.now(timezone.utc) < self._token_expiry:
+            if time.monotonic() < self._token_expiry:
                 return self._access_token
 
         async with self._token_lock:
             # Double-check after acquiring lock
             if self._access_token and self._token_expiry:
-                if datetime.now(timezone.utc) < self._token_expiry:
+                if time.monotonic() < self._token_expiry:
                     return self._access_token
 
             if not self._push_config.service_account_file:
@@ -530,12 +531,11 @@ class PushChannel(NotificationChannel):
                 credentials.refresh(Request())
 
                 self._access_token = credentials.token
-                # Set expiry to 5 minutes before actual expiry for safety margin
-                if credentials.expiry:
-                    self._token_expiry = credentials.expiry.replace(tzinfo=timezone.utc) - timedelta(minutes=5)
-                else:
-                    # Default 55 minute expiry (FCM tokens last 1 hour)
-                    self._token_expiry = datetime.now(timezone.utc) + timedelta(minutes=55)
+                lifetime = timedelta(hours=1)  # of an FCM token
+                if credentials.expiry:  # google-auth counts it from the wall clock of a moment ago
+                    lifetime = min(lifetime, credentials.expiry.replace(tzinfo=timezone.utc) - datetime.now(timezone.utc))
+                # 5 minutes before the actual expiry for safety margin
+                self._token_expiry = time.monotonic() + (lifetime - timedelta(minutes=5)).total_seconds()
 
                 return self._access_token
 

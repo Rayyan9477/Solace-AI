@@ -15,9 +15,10 @@ Not exported by the package, which the domain layers import: this module pulls i
 """
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterable
+import asyncio
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 from uuid import UUID
 
 import structlog
@@ -57,6 +58,7 @@ CACHES = "caches"
 ERASE_BUDGET_SECONDS = 20.0
 REPORT_BUDGET_SECONDS = 4.0
 
+T = TypeVar("T")
 PurgeCaches = Callable[[UUID], Awaitable[None]]
 
 _MAX_AUDIT_TEXT = 128  # the audit trail redacts a longer value
@@ -77,7 +79,8 @@ async def handle_user_deleted(
 ) -> UserErasureCompletedKafkaEvent | None:
     """Erase the user of a ``user.deleted`` event and report it; returns the report, or None for another event.
 
-    The report counts what this attempt erased: 0 for what an earlier one already did.
+    The report counts what this attempt erased: 0 for what an earlier one already did. So an attempt that fails or is
+    cancelled writes an audit row of its own, with the stores that it emptied: no later one can (WS-13.F6).
 
     Raises:
         RetryableEventError: a part failed or hung, or the report was not captured. The text goes into the dead
@@ -92,22 +95,32 @@ async def handle_user_deleted(
         log.error("user_erasure_has_no_stores")
         raise NonRetryableEventError(f"{service_name} registered no store to erase")
 
-    stores, failed = await _erase_all(event.user_id, erasure, purge_caches)
+    async def audit_row(outcome: AuditOutcome, stores: Mapping[str, int], **reason: str) -> None:
+        await audit_runtime.audit(
+            AuditEventType.ACCOUNT_ERASED_IN_SERVICE,
+            actor_id=service_name,
+            actor_type="service",
+            action="erase_user_data",
+            outcome=outcome,
+            resource_type="user_data",
+            subject_user_id=str(event.user_id),
+            details={"service": service_name, "stores": _audit_text(stores), "count": sum(stores.values()),
+                     "erasure_request_id": str(request_id), **reason},
+        )
+
+    parts = [*erasure.store_names, EVENT_TABLES, *([CACHES] if purge_caches is not None else [])]
+    budget = _NotingBudget(ERASE_BUDGET_SECONDS, parts)
+    try:
+        stores, failed = await _erase_all(event.user_id, erasure, purge_caches, budget)
+    except asyncio.CancelledError:  # by a stop of the service, which must not wait long; the row is written without this
+        await audit_runtime.bounded(audit_row(_unfinished(budget.erased), budget.erased, reason_code="cancelled"))
+        raise
     if failed:
         log.warning("user_erasure_incomplete", failed_stores=failed)
+        await audit_row(_unfinished(stores), stores, reason_code="erasure_incomplete")
         raise RetryableEventError(f"erasure incomplete in {service_name}: {', '.join(failed)}")
 
-    await audit_runtime.audit(
-        AuditEventType.ACCOUNT_ERASED_IN_SERVICE,
-        actor_id=service_name,
-        actor_type="service",
-        action="erase_user_data",
-        outcome=AuditOutcome.SUCCESS,
-        resource_type="user_data",
-        subject_user_id=str(event.user_id),
-        details={"service": service_name, "stores": _audit_text(stores), "count": sum(stores.values()),
-                 "erasure_request_id": str(request_id)},
-    )
+    await audit_row(AuditOutcome.SUCCESS, stores)
     completed = UserErasureCompletedKafkaEvent(
         user_id=event.user_id,
         service_name=service_name,
@@ -128,8 +141,32 @@ async def handle_user_deleted(
     return completed
 
 
+class _NotingBudget(ErasureBudget):
+    """A budget that notes the rows of each store as it is emptied: a cancelled erasure returns no report.
+
+    ``parts`` are the names of the parts in the order in which they run.
+    """
+
+    def __init__(self, seconds: float, parts: list[str]) -> None:
+        super().__init__(seconds, parts=len(parts))
+        self._names = iter(parts)
+        self.erased: dict[str, int] = {}
+
+    async def run(self, part: Awaitable[T]) -> T:
+        name = next(self._names)
+        result = await super().run(part)
+        if isinstance(result, int):  # the caches have no rows
+            self.erased[name] = result
+        return result
+
+
+def _unfinished(stores: Mapping[str, int]) -> AuditOutcome:
+    """The outcome of an attempt that stopped half way, with the stores that it emptied."""
+    return AuditOutcome.PARTIAL if stores else AuditOutcome.ERROR
+
+
 async def _erase_all(
-    user_id: UUID, erasure: UserDataErasure, purge_caches: PurgeCaches | None
+    user_id: UUID, erasure: UserDataErasure, purge_caches: PurgeCaches | None, budget: ErasureBudget
 ) -> tuple[dict[str, int], list[str]]:
     """Erase every part as the user: the counts, and the names of the parts that failed.
 
@@ -138,11 +175,11 @@ async def _erase_all(
     """
     stores: dict[str, int] = {}
     failed: list[str] = []
-    budget = ErasureBudget(ERASE_BUDGET_SECONDS, parts=len(erasure.store_names) + 1 + (purge_caches is not None))
     with acting_as_user(user_id):
         try:
             stores.update((await erasure.erase(str(user_id), budget=budget)).deleted)
         except ErasureIncomplete as exc:  # it logged each store
+            stores.update(exc.report.deleted)
             failed.extend(sorted(exc.failed))
         try:
             stores[EVENT_TABLES] = await budget.run(erase_user_events(user_id))

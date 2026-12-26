@@ -53,6 +53,12 @@ _SUMMARY_RETENTION = "long_term"
 # Known facts in a context
 _CONTEXT_FACTS = 10
 
+# Turns in the working memory: of a user in the process, of a session in Redis
+_WORKING_TURNS = 20
+
+# How long a message waits for the working memory in Redis before it leaves the stored turns as they are
+_WORKING_READ_SECONDS = 1.0
+
 # Metadata that only the service writes, and only on crisis content
 _CRISIS_METADATA_KEYS = frozenset({"crisis_categories", "lexicon_version", "crisis_source"})
 
@@ -360,6 +366,9 @@ class MemoryService(ServiceBase):
                                 content_type="message",
                                 importance_score=Decimal(str(item.get("importance", 0.5))),
                                 metadata={"role": item.get("role", "user")},
+                                # An entry from before WS-16.F3 has no date
+                                **({"created_at": datetime.fromisoformat(item["created_at"])}
+                                   if "created_at" in item else {}),
                             )
                             if record.importance_score >= min_importance:
                                 all_records.append(record)
@@ -398,7 +407,8 @@ class MemoryService(ServiceBase):
             # Relevance decides here, not importance: safety records would come first for every query
             all_records = self._semantic_filter(all_records, query)
         else:
-            all_records = sorted(all_records, key=lambda r: (r.importance_score, r.created_at), reverse=True)
+            all_records = sorted(self._each_once(all_records), key=lambda r: (r.importance_score, r.created_at),
+                                 reverse=True)
         all_records = all_records[:limit]
         retrieval_time_ms = int((time.perf_counter() - start_time) * 1000)
         return RetrieveMemoryResult(
@@ -521,7 +531,7 @@ class MemoryService(ServiceBase):
                 if current:
                     session.session_type, session.metadata = session_type, initial_context
                 self._active_sessions[session.session_id] = session
-                self._tier_2_working[user_id] = []
+                self._tier_2_working.setdefault(user_id, [])  # the user's other sessions keep their turns
                 self._tier_3_session.setdefault(user_id, [])
             self._load_user_profile(user_id)
         logger.info("session_started", user_id=str(user_id), session_id=str(session.session_id),
@@ -631,17 +641,14 @@ class MemoryService(ServiceBase):
             if self._redis:
                 try:
                     from ..infrastructure.redis_cache import CachedWorkingMemory, CachedSessionState
-                    # T2: cache working memory items to Redis
-                    working_items = [
-                        {"record_id": str(r.record_id), "content": r.content,
-                         "role": r.metadata.get("role", "user"), "importance": float(r.importance_score)}
-                        for r in self._tier_2_working.get(user_id, [])
-                    ]
-                    wm = CachedWorkingMemory(
-                        user_id=user_id, session_id=session_id,
-                        items=working_items, total_tokens=len(working_items) * 50,
-                    )
-                    await self._redis.set_working_memory(wm)
+                    # T2: cache the working memory items of this session to Redis
+                    working_items = await self._working_items(user_id, session_id)
+                    if working_items is not None:
+                        wm = CachedWorkingMemory(
+                            user_id=user_id, session_id=session_id,
+                            items=working_items, total_tokens=len(working_items) * 50,
+                        )
+                        await self._redis.set_working_memory(wm)
                     # T3: update session state in Redis
                     if session:
                         session_state = CachedSessionState(
@@ -658,6 +665,36 @@ class MemoryService(ServiceBase):
             message_id=record.record_id, stored_to_tier="tier_3_session",
             working_memory_updated=True, storage_time_ms=storage_time_ms,
         )
+
+    async def _working_items(self, user_id: UUID, session_id: UUID) -> list[dict[str, Any]] | None:
+        """The newest turns of the session for Redis: those stored there, also by another worker or before a
+        restart, and those of this process. None when Redis does not answer in time or with an error: nothing is
+        then written.
+
+        A stored list that does not decrypt is replaced, as a message has always done. A stored turn without a date
+        is dropped: it is from before WS-16.F3, when a list had the turns of the user's other sessions too.
+        """
+        stored = None
+        try:
+            async with asyncio.timeout(_WORKING_READ_SECONDS):
+                stored = await self._redis.get_working_memory(user_id, session_id)
+                # The cache returns None for a failed read too: only Redis can say that nothing is stored
+                if stored is None and await self._redis._client.exists(
+                        self._redis._key("working", str(user_id), str(session_id))):
+                    logger.warning("working_memory_not_updated", error_type="ReadFailed")
+                    return None
+        except PHIDecryptError as exc:
+            logger.warning("working_memory_not_read", error_type=type(exc).__name__)
+        except Exception as exc:
+            logger.warning("working_memory_not_updated", error_type=type(exc).__name__)
+            return None
+        items = {item["record_id"]: item for item in (stored.items if stored else []) if "created_at" in item}
+        for r in self._session_turns(self._tier_2_working, user_id, session_id):
+            items[str(r.record_id)] = {
+                "record_id": str(r.record_id), "content": r.content, "role": r.metadata.get("role", "user"),
+                "importance": float(r.importance_score), "created_at": r.created_at.isoformat()}
+        # Every date is in UTC, so its text sorts like the date
+        return sorted(items.values(), key=lambda item: item["created_at"])[-_WORKING_TURNS:]
 
     async def consolidate(self, user_id: UUID, session_id: UUID, extract_facts: bool,
                           generate_summary: bool, update_knowledge_graph: bool,
@@ -952,13 +989,18 @@ class MemoryService(ServiceBase):
             return None
 
     @staticmethod
+    def _each_once(records: list[MemoryRecord]) -> list[MemoryRecord]:
+        """The records without the copies: one can be in two tiers. The deeper tier has the full copy, as Redis
+        keeps no safety flag."""
+        return list({r.record_id: r for r in sorted(records, key=lambda r: r.tier)}.values())
+
+    @staticmethod
     def _semantic_filter(records: list[MemoryRecord], query: str) -> list[MemoryRecord]:
         """The caller's records that match the query, each once: the best match first, then the newest.
 
         They are ranked with BM25; only when that finds nothing does a substring match decide.
         """
-        # A record can be in two tiers. The deeper tier has the full copy: Redis keeps no safety flag
-        by_id = {r.record_id: r for r in sorted(records, key=lambda r: r.tier)}
+        by_id = {r.record_id: r for r in MemoryService._each_once(records)}
         scores: dict[UUID, float] = {}
         try:
             scores = dict(rank_bm25([(r.record_id, r.content) for r in by_id.values()], query, limit=len(by_id)))
@@ -1000,7 +1042,7 @@ class MemoryService(ServiceBase):
         """Update working memory with new record."""
         working = self._tier_2_working.setdefault(user_id, [])
         working.append(record)
-        while len(working) > 20:
+        while len(working) > _WORKING_TURNS:
             working.pop(0)
 
     def _enforce_tier_limit(self, records: list[MemoryRecord]) -> None:

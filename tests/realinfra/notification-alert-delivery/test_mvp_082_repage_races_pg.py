@@ -38,7 +38,7 @@ class Replicas:
         self.episodes = PostgresCrisisAlertRepository(pool)
         self.pagers = [CrisisPager(episodes=PostgresCrisisAlertRepository(pool), deliveries=PostgresDeliveryRepository(pool),
                                    roster=FakeRoster(on_call=[C1, C3]), notifier=self.notifier, settings=settings,
-                                   clock=self.clock) for _ in range(2)]
+                                   clock=self.clock, monotonic=self.clock.monotonic) for _ in range(2)]
         self.opened: list = []
 
     async def page_one(self):

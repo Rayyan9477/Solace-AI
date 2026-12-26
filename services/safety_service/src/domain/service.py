@@ -48,6 +48,7 @@ from ..events import (
     SafetyEventPublisher,
 )
 from .crisis_detector import (
+    LAST_CRISIS_MONOTONIC,
     CrisisDetector,
     CrisisDetectorSettings,
     CrisisLevel,
@@ -556,7 +557,8 @@ class SafetyService(ServiceBase):
         detection_result = await self._crisis_detector.detect(
             content=content,
             conversation_history=conversation_history or [],
-            user_risk_history=user_risk_history or {},
+            # The caller's history: a monotonic time in it is not of this process.
+            user_risk_history={k: v for k, v in (user_risk_history or {}).items() if k != LAST_CRISIS_MONOTONIC},
         )
         detection_time_ms = int((time.perf_counter() - start_time) * 1000)
         return CrisisDetectionResult(
@@ -1028,6 +1030,7 @@ class SafetyService(ServiceBase):
             self._user_risk_history[user_id]["recent_escalation"] = True
             self._user_risk_history[user_id]["last_crisis_level"] = detection.crisis_level.value
             self._user_risk_history[user_id]["last_crisis_time"] = datetime.now(UTC).isoformat()
+            self._user_risk_history[user_id][LAST_CRISIS_MONOTONIC] = monotonic()
 
     def _identify_protective_factors(self, content: str, context: dict[str, Any]) -> list[dict[str, Any]]:
         """Protective factors as evidence for the clinician. They never change the level or the score (MVP-176, D-05)."""

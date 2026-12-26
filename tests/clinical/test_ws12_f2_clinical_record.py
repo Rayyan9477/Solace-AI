@@ -175,6 +175,18 @@ def test_the_time_of_the_last_attempts_for_waiting_pages_is_the_one_of_both_serv
     _holds(_known_gaps(), f"makes last attempts for about {flush:g} s")
 
 
+def test_the_record_says_that_a_failed_page_of_therapy_and_diagnosis_waits_while_they_try_it_again():
+    """WS-04.F5: the therapy gap said that nothing tries the page again, and the gap about lost pages the opposite."""
+    first_try = re.search(r"^CRISIS_PUBLISH_TIMEOUT_SECONDS = ([\d.]+)$", _source("therapy_service", "src", "events.py"),
+                          re.MULTILINE).group(1)
+    _holds(_known_gaps(), f"first tries a page for up to {float(first_try):g} s")
+    for service, name in (("therapy_service", "therapy"), ("diagnosis_service", "diagnostic")):
+        tries_again = "EventPublishRetrier(" in _source(service, "src", "main.py")
+        assert (re.search(rf"Pages also wait in the memory of [^.]*\b{name} service", _known_gaps()) is not None) == tries_again
+    tried_once = re.search(r"tries a page once|only its log names", _known_gaps())
+    assert (tried_once is None) == ("EventPublishRetrier(" in _source("therapy_service", "src", "main.py"))
+
+
 def test_the_record_lists_the_words_of_the_trajectory_signal():
     source = inspect.getsource(Layer4ContinuousMonitor._is_negative)
     words = re.findall(r'^\s+"([^"]+)",$', source, re.MULTILINE)
@@ -312,6 +324,24 @@ def test_the_record_says_that_nobody_sees_the_protective_factors_while_nothing_c
     places = (_section("3.3"), _section("11.4"), next(t for t in _questions().values() if "protective" in t))
     assert {"no page, update or summary shows them yet" in _flat(text) for text in places} == {not shown}
     assert "reported to clinicians" not in _flat(DOC)
+
+
+def test_the_record_says_who_notes_an_elevated_message_when_the_safety_service_does_not_answer():
+    """WS-10.F2: the monitoring summary of 11.5 does not depend on the safety service."""
+    notes = "_note_unanswered" in inspect.getsource(OrchestratorGraphBuilder._page_flags)
+    said = "When the safety service does not answer, the orchestrator itself reports the ELEVATED message for the summary"
+    assert (said in _flat(_section("11.10")).replace("**", "")) == notes
+    # A refused message is screened by the lexicon alone, and only HIGH and CRITICAL are reported.
+    refused = "_note_unanswered" in inspect.getsource(OrchestratorGraphBuilder.crisis_for_refused_message)
+    assert ("an ELEVATED one is in no monitoring summary" in _known_gaps()) == (not refused)
+
+
+def test_the_record_names_every_case_in_which_an_elevated_message_counts_twice():
+    """WS-10.F2: the safety service may finish a check that the orchestrator no longer waits for."""
+    screen = inspect.getsource(OrchestratorGraphBuilder._screen)
+    left = "_note_unanswered" in screen.split("CancelledError:")[1].split("except ")[0]
+    said = "After a timeout, or when the client leaves during the check, both services may report it, and it then counts"
+    assert (said in _flat(_section("11.10"))) == left
 
 
 def test_the_therapy_gap_about_all_hours_waits_for_the_clinician():
@@ -515,8 +545,9 @@ STATEMENTS = [
     "a low-confidence answer can page on its own",
     "A word of the old `clinical_negative` list alone no longer pages",
     # Known gaps
-    "The therapy service tries a page once, for 2 s. When that fails, only its log names the user",
-    "the orchestrator screens the same message first and sends a page of its own.",
+    "The therapy service first tries a page for up to 2 s, while the user waits. When that fails, its log names the user "
+    "and the page waits for another try (*Lost pages*).",
+    "The orchestrator screens the same message first and sends a page of its own.",
     "No task changes that sentence: it waits for the clinician",
     "The orchestrator shows the crisis resources of the locale in the user's access token: in a turn, and in the answer to "
     "a refused message, a rate limit (HTTP 429) included.",
@@ -552,6 +583,7 @@ STATEMENTS = [
     "database is still down:",
     "logs each page that is lost, with the ids of the user and the turn, and ends.",
     "Nothing tries a lost page again after the start.",
+    "Pages also wait in the memory of the therapy service and of the diagnostic service, and are lost the same way.",
 ]
 
 

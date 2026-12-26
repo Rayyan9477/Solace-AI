@@ -1,6 +1,7 @@
 """MVP-107 / MVP-328: user-service runs on the IF-01 runtime; strict boots never fall back to in-memory identity stores."""
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import pathlib
 from datetime import datetime, timezone
@@ -153,6 +154,9 @@ class _FakePlane:
     def subscribe(self, topic, event_types, handler, *, group_id, max_attempts=5) -> None:
         self.subscriptions.append((topic, list(event_types), handler, group_id))
 
+    def long_running_tasks(self) -> dict:
+        return {}
+
 
 @pytest.mark.asyncio
 async def test_mvp_029_strict_without_an_event_plane_refuses_to_start(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -202,6 +206,35 @@ async def test_mvp_029_a_real_event_plane_accepts_the_trackers_subscription(monk
         _bridge_starts(monkeypatch)
         async with main.lifespan(FastAPI()):
             assert plane.consumer_groups() == ("solace-group-erasure-user-service",)
+    finally:
+        await shutdown_service_event_plane("user-service")
+
+
+@pytest.mark.asyncio
+async def test_ws06_f3_live_sees_a_dead_erasure_tracker_and_the_stop_drains_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tracker subscribes after the runtime registered the tasks of the plane, so the service registers it."""
+    from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane
+    from solace_infrastructure.runtime.bootstrap import ServiceRuntime, stop_service_runtime
+    from src.domain.erasure import ERASURE_REPEAT_TASK
+
+    name = "consumer:solace-group-erasure-user-service"
+    plane = await start_service_event_plane("user-service", pool=None, strict=False, use_mock=True)
+    try:
+        runtime = ServiceRuntime(dataclasses.replace(main.SPEC, environment="development"))
+        runtime.event_plane = plane
+        _lifespan_on_fake_runtime(monkeypatch, runtime, ConnectionError("not used"))
+        _bridge_starts(monkeypatch)
+        async with main.lifespan(FastAPI()):
+            assert runtime.dead_background_task() is None
+            task = plane.long_running_tasks()[name]
+            task.cancel()
+            await asyncio.wait({task})
+            assert runtime.dead_background_task() == name
+            # Closers run in reverse: the repeats, which publish, end before the drain, and the handler in hand ends in
+            # the drain, before its task is cancelled.
+            steps = [step for step, _ in runtime._shutdown_closers]
+            assert steps.index(name) < steps.index("event_plane_drain") < steps.index(ERASURE_REPEAT_TASK)
+        await stop_service_runtime(runtime)
     finally:
         await shutdown_service_event_plane("user-service")
 

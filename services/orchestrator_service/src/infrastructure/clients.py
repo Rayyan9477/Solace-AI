@@ -13,6 +13,7 @@ from enum import Enum
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from socket import inet_aton
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -24,6 +25,7 @@ import httpx
 from prometheus_client import Counter
 from pydantic import Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from solace_common.peer_http import peer_limits
 from solace_infrastructure.runtime import StartupDependencyError, is_strict_environment
 from solace_infrastructure.runtime.metrics import _metric
 from solace_security.service_auth import service_auth_headers
@@ -50,8 +52,6 @@ _PEER_URL_FIELDS = (
 AGENT_NODE_SECONDS = 10.0
 # The last call of a node ends this much before the node, so that its timeout counts for the circuit breaker.
 _NODE_MARGIN_SECONDS = 0.1
-# uvicorn closes an idle connection after 5 s. A POST that meets the close would fail, and is not sent again.
-_KEEPALIVE_SECONDS = 3.0
 
 
 _HOST_NAME = re.compile(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*")
@@ -158,7 +158,7 @@ class CircuitBreaker:
         self._recovery_timeout = recovery_timeout
         self._state = CircuitState.CLOSED
         self._failure_count = 0
-        self._last_failure_time: datetime | None = None
+        self._last_failure_time: float | None = None  # monotonic: a step of the system clock must not hold calls back
         self._probing = False
         self._lock = asyncio.Lock()
 
@@ -179,7 +179,7 @@ class CircuitBreaker:
         async with self._lock:
             self._failure_count += 1
             self._probing = False
-            self._last_failure_time = datetime.now(timezone.utc)
+            self._last_failure_time = monotonic()
             if self._failure_count >= self._failure_threshold:
                 self._state = CircuitState.OPEN
                 logger.warning("circuit_breaker_opened", failures=self._failure_count)
@@ -195,9 +195,8 @@ class CircuitBreaker:
         HALF_OPEN admits one request at a time, the probe. Whoever made it records its result or releases it.
         """
         async with self._lock:
-            if self._state == CircuitState.OPEN and self._last_failure_time:
-                elapsed = (datetime.now(timezone.utc) - self._last_failure_time).total_seconds()
-                if elapsed >= self._recovery_timeout:
+            if self._state == CircuitState.OPEN and self._last_failure_time is not None:
+                if monotonic() - self._last_failure_time >= self._recovery_timeout:
                     self._state = CircuitState.HALF_OPEN
                     self._probing = False
                     logger.info("circuit_breaker_half_open")
@@ -235,6 +234,7 @@ class BaseServiceClient:
                 timeout=httpx.Timeout(self._config.timeout_seconds),
                 headers={"Content-Type": "application/json"},
                 verify=verify,
+                limits=peer_limits(),
             )
         return self._client
 
@@ -470,7 +470,7 @@ class AgentHttpClient:
             base_url=base_url,
             timeout=None,  # noqa: S113 - _call limits the whole attempt; httpx would limit each step of it
             transport=transport,
-            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=_KEEPALIVE_SECONDS),
+            limits=peer_limits(),
             cookies=CookieJar(DefaultCookiePolicy(allowed_domains=())),  # none: the pool serves every user
         )
 

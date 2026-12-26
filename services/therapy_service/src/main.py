@@ -11,6 +11,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import structlog
@@ -19,6 +20,7 @@ from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from solace_clinical import screen_text
+from solace_events.publish_retry import EventPublishRetrier
 from solace_events.service_plane import erase_user_events
 from solace_infrastructure.gdpr.consumer import (
     erasure_group_id,
@@ -35,7 +37,7 @@ from solace_infrastructure.runtime import (
 )
 
 from .domain.service import TherapyOrchestrator
-from .events import EventBus
+from .events import EventBus, finish_crisis_events
 from .infrastructure.redis_session_repository import RedisSessionRepository
 
 logger = structlog.get_logger(__name__)
@@ -102,6 +104,7 @@ class TherapyComponents:
     session_store: RedisSessionRepository | None
     unit_of_work: Any
     user_data_erasure: Any | None
+    crisis_retrier: EventPublishRetrier | None  # started by the lifespan
 
 
 async def build_therapy_components(
@@ -198,6 +201,10 @@ async def build_therapy_components(
     else:
         logger.warning("therapy_user_data_erasure_unavailable")
 
+    crisis_retrier = None
+    if runtime.event_plane is not None:
+        crisis_retrier = EventPublishRetrier(
+            runtime.event_plane.publish, service_name=SPEC.service_name, log_prefix="therapy_crisis")
     orchestrator = TherapyOrchestrator(
         settings=TherapyOrchestratorSettings(),
         technique_selector=TechniqueSelector(TechniqueSelectorSettings()),
@@ -214,6 +221,7 @@ async def build_therapy_components(
         # (the orchestrator then keeps sessions in memory and /ready reports not ready).
         session_store=session_store,
         crisis_publisher=runtime.event_plane.publish if runtime.event_plane is not None else None,
+        crisis_retrier=crisis_retrier,
         erase_events=erase_user_events if runtime.event_plane is not None else None,
     )
     await orchestrator.initialize()
@@ -249,6 +257,7 @@ async def build_therapy_components(
         session_store=session_store,
         unit_of_work=unit_of_work,
         user_data_erasure=user_data_erasure,
+        crisis_retrier=crisis_retrier,
     )
 
 
@@ -273,6 +282,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.llm_client = components.llm_client
         app.state.event_bus = components.event_bus
         app.state.session_store = components.session_store
+        if (retrier := components.crisis_retrier) is not None:
+            # Closers run in reverse order, and registering a task also registers its cancellation. So the task ends
+            # first, then the pages that still wait get their last attempt, and the event plane stops after that.
+            runtime.register_shutdown("crisis_publish_flush", partial(finish_crisis_events, retrier))
+            runtime.register_background_task("crisis_publish_retry", asyncio.create_task(retrier.run()))
 
         if settings.events_enabled:
             from solace_events.config import KafkaSettings

@@ -13,6 +13,8 @@ from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from uuid import uuid4
 from unittest.mock import AsyncMock, MagicMock, patch
+from typing import Any
+
 import pytest
 
 from solace_events.publisher import (
@@ -110,6 +112,19 @@ class TestOutboxRecord:
                 partition_key="key",
                 retry_count=-1,
             )
+
+
+@pytest.fixture(autouse=True)
+def _rows_keep_the_age_the_setup_gave_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The store dates a row by its own clock (WS-04.F5); the rows these tests seed have an age of their own."""
+    save = InMemoryOutboxStore.save
+
+    async def seed(self: InMemoryOutboxStore, record: OutboxRecord, **kwargs: Any) -> None:
+        since = record.created_at
+        await save(self, record, **kwargs)
+        record.created_at = since
+
+    monkeypatch.setattr(InMemoryOutboxStore, "save", seed)
 
 
 class TestInMemoryOutboxStore:

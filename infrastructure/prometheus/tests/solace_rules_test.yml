@@ -589,3 +589,248 @@ tests:
       # a full hour after the last failure, not after the first
       - {eval_time: 1h30m, alertname: TokenRevocationCheckErrors, exp_alerts: [*revocation_user_held]}
       - {eval_time: 1h37m, alertname: TokenRevocationCheckErrors, exp_alerts: []}
+
+  # --- MonitoringAlertDeliveryFailed -------------------------------------------------------------------------
+  - name: a monitoring summary that nobody got fires for the service, on an existing counter and on one born at 1
+    interval: 15s
+    input_series:
+      - series: 'solace_monitoring_alert_delivery_total{job="solace-services",instance="notification-service:8003",service="notification-service",outcome="failed"}'
+        values: '0x40 1x300'
+      - series: 'solace_monitoring_alert_delivery_total{job="solace-services",instance="notification-service:8003",service="notification-service",outcome="delivered"}'
+        values: '0+1x340'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: MonitoringAlertDeliveryFailed, exp_alerts: []}
+      - eval_time: 11m
+        alertname: MonitoringAlertDeliveryFailed
+        exp_alerts:
+          - &summary_held
+            exp_labels: {severity: page, service: notification-service}
+            exp_annotations:
+              summary: "notification-service could not deliver a risk monitoring summary to any clinician"
+              runbook_url: docs/runbooks/alerting.md#monitoringalertdeliveryfailed
+          - &summary_now
+            exp_labels: {severity: page, service: notification-service, failing: now}
+            exp_annotations:
+              summary: "notification-service could not deliver a risk monitoring summary to any clinician in the last 5 minutes"
+              runbook_url: docs/runbooks/alerting.md#monitoringalertdeliveryfailed
+      - {eval_time: 1h10m, alertname: MonitoringAlertDeliveryFailed, exp_alerts: [*summary_held]}
+      - {eval_time: 1h17m, alertname: MonitoringAlertDeliveryFailed, exp_alerts: []}
+
+  # After a start the first sample can already be 1: increase() is 0 then.
+  - name: MonitoringAlertDeliveryFailed, a counter born at 1 fires and summaries that arrive do not
+    interval: 15s
+    input_series:
+      - series: 'solace_monitoring_alert_delivery_total{service="notification-service",outcome="failed"}'
+        values: '_x40 1x100'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: MonitoringAlertDeliveryFailed, exp_alerts: []}
+      - {eval_time: 11m, alertname: MonitoringAlertDeliveryFailed, exp_alerts: [*summary_held, *summary_now]}
+  - name: MonitoringAlertDeliveryFailed, delivered summaries never fire
+    interval: 15s
+    input_series:
+      - series: 'solace_monitoring_alert_delivery_total{service="notification-service",outcome="delivered"}'
+        values: '_x40 1+1x100'
+    alert_rule_test:
+      - {eval_time: 11m, alertname: MonitoringAlertDeliveryFailed, exp_alerts: []}
+
+  # The service tries an owed summary at least every hour (one sweep of 60 s later at most). Between two tries the alert
+  # must not end, and each failed try must show again.
+  - name: MonitoringAlertDeliveryFailed fires without a gap while tries fail once an hour, and ends after the last one
+    interval: 15s
+    input_series:
+      - series: 'solace_monitoring_alert_delivery_total{service="notification-service",outcome="failed"}'
+        values: '0x40 1x243 2x243 3x400'
+    alert_rule_test:
+      - {eval_time: 11m, alertname: MonitoringAlertDeliveryFailed, exp_alerts: [*summary_held, *summary_now]}
+      - {eval_time: 1h10m45s, alertname: MonitoringAlertDeliveryFailed, exp_alerts: [*summary_held]}
+      - {eval_time: 1h13m, alertname: MonitoringAlertDeliveryFailed, exp_alerts: [*summary_held, *summary_now]}
+      - {eval_time: 2h11m45s, alertname: MonitoringAlertDeliveryFailed, exp_alerts: [*summary_held]}
+      - {eval_time: 2h14m, alertname: MonitoringAlertDeliveryFailed, exp_alerts: [*summary_held, *summary_now]}
+      - {eval_time: 3h20m, alertname: MonitoringAlertDeliveryFailed, exp_alerts: []}
+
+  # --- TherapyTurnsFailedAtRisk (WS-04.F5) --------------------------------------------------------------------
+  # therapy-service has the series of every level at 0 from its start
+  - name: no failed turn at risk, and a restart of the service without one, are quiet
+    interval: 15s
+    input_series:
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="NONE"}'
+        values: '0x40 stale _x3 0x300'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="LOW"}'
+        values: '0x40 stale _x3 0x300'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="ELEVATED"}'
+        values: '0x40 stale _x3 0x300'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="HIGH"}'
+        values: '0x40 stale _x3 0x300'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="CRITICAL"}'
+        values: '0x40 stale _x3 0x300'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+      - {eval_time: 16m30s, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+      - {eval_time: 40m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+
+  - name: the first failed turn at NONE fires at once, and resolves an hour later
+    interval: 15s
+    input_series:
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="NONE"}'
+        values: '0x40 1x300'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="LOW"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="ELEVATED"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="HIGH"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="CRITICAL"}'
+        values: '0x340'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+      - eval_time: 11m
+        alertname: TherapyTurnsFailedAtRisk
+        exp_alerts:
+          - &therapy_held
+            exp_labels: {severity: page, path: crisis, service: therapy-service}
+            exp_annotations:
+              summary: "therapy-service failed a turn at risk and sent the safety reply instead of a therapy answer"
+              runbook_url: docs/runbooks/alerting.md#therapyturnsfailedatrisk
+          - &therapy_now
+            exp_labels: {severity: page, path: crisis, service: therapy-service, failing: now}
+            exp_annotations:
+              summary: "therapy-service failed a turn at risk in the last 5 minutes and sent the safety reply"
+              runbook_url: docs/runbooks/alerting.md#therapyturnsfailedatrisk
+      - {eval_time: 15m15s, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held]}
+      - {eval_time: 1h10m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held]}
+      - {eval_time: 1h17m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+
+  - name: the first failed turn at LOW fires at once, and resolves an hour later
+    interval: 15s
+    input_series:
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="LOW"}'
+        values: '0x40 1x300'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="NONE"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="ELEVATED"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="HIGH"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="CRITICAL"}'
+        values: '0x340'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+      - eval_time: 11m
+        alertname: TherapyTurnsFailedAtRisk
+        exp_alerts:
+          - *therapy_held
+          - *therapy_now
+      - {eval_time: 15m15s, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held]}
+      - {eval_time: 1h10m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held]}
+      - {eval_time: 1h17m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+
+  - name: the first failed turn at ELEVATED fires at once, and resolves an hour later
+    interval: 15s
+    input_series:
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="ELEVATED"}'
+        values: '0x40 1x300'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="NONE"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="LOW"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="HIGH"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="CRITICAL"}'
+        values: '0x340'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+      - eval_time: 11m
+        alertname: TherapyTurnsFailedAtRisk
+        exp_alerts:
+          - *therapy_held
+          - *therapy_now
+      - {eval_time: 15m15s, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held]}
+      - {eval_time: 1h10m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held]}
+      - {eval_time: 1h17m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+
+  - name: the first failed turn at HIGH fires at once, and resolves an hour later
+    interval: 15s
+    input_series:
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="HIGH"}'
+        values: '0x40 1x300'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="NONE"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="LOW"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="ELEVATED"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="CRITICAL"}'
+        values: '0x340'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+      - eval_time: 11m
+        alertname: TherapyTurnsFailedAtRisk
+        exp_alerts:
+          - *therapy_held
+          - *therapy_now
+      - {eval_time: 15m15s, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held]}
+      - {eval_time: 1h10m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held]}
+      - {eval_time: 1h17m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+
+  - name: the first failed turn at CRITICAL fires at once, and resolves an hour later
+    interval: 15s
+    input_series:
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="CRITICAL"}'
+        values: '0x40 1x300'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="NONE"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="LOW"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="ELEVATED"}'
+        values: '0x340'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="HIGH"}'
+        values: '0x340'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+      - eval_time: 11m
+        alertname: TherapyTurnsFailedAtRisk
+        exp_alerts:
+          - *therapy_held
+          - *therapy_now
+      - {eval_time: 15m15s, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held]}
+      - {eval_time: 1h10m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held]}
+      - {eval_time: 1h17m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+
+  - name: failed turns at several levels are one page, not one for each
+    interval: 15s
+    input_series:
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="NONE"}'
+        values: '0x40 1+1x20'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="LOW"}'
+        values: '0x40 1+1x20'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="ELEVATED"}'
+        values: '0x40 1+1x20'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="HIGH"}'
+        values: '0x40 1+1x20'
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="CRITICAL"}'
+        values: '0x40 1+1x20'
+    alert_rule_test:
+      - {eval_time: 11m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held, *therapy_now]}
+
+  # the failure at 10m15s, the restart at 15m30s, the next failure at 21m45s
+  - name: a restart does not hide a failed turn, raises none of its own, and the next failure after it is seen
+    interval: 15s
+    input_series:
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="HIGH"}'
+        values: '0x40 1x20 stale _x3 0x20 1x300'
+    alert_rule_test:
+      - {eval_time: 11m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held, *therapy_now]}
+      - {eval_time: 17m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held]}
+      - {eval_time: 21m30s, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held]}
+      - {eval_time: 22m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held, *therapy_now]}
+      - {eval_time: 1h20m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held]}
+      - {eval_time: 1h28m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+
+  - name: a turn that fails before the first scrape of a process is seen too
+    interval: 15s
+    input_series:
+      - series: 'solace_therapy_failed_turns_total{service="therapy-service",level="ELEVATED"}'
+        values: '_x40 1x60'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
+      - {eval_time: 10m30s, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held, *therapy_now]}

@@ -15,19 +15,20 @@ class Image:
     port: int | None
     probes: tuple[str, ...] = ()
     merged_src: bool = False
+    screens: bool = False  # it screens messages, so it carries the compiled crisis lexicon (WS-12.F4)
 
 
 IMAGES: tuple[Image, ...] = (
     Image("orchestrator-service", "services/orchestrator_service/Dockerfile",
-          "services.orchestrator_service.src.main", 8000, (_RATE_LIMITING,)),
+          "services.orchestrator_service.src.main", 8000, (_RATE_LIMITING,), screens=True),
     Image("safety-service", "services/safety_service/Dockerfile",
-          "services.safety_service.src.main", 8002),
+          "services.safety_service.src.main", 8002, screens=True),
     Image("therapy-service", "services/therapy_service/Dockerfile",
-          "services.therapy_service.src.main", 8006),
+          "services.therapy_service.src.main", 8006, screens=True),
     Image("diagnosis-service", "services/diagnosis_service/Dockerfile",
-          "services.diagnosis_service.src.main", 8004),
+          "services.diagnosis_service.src.main", 8004, screens=True),
     Image("memory-service", "services/memory_service/Dockerfile",
-          "services.memory_service.src.main", 8005),
+          "services.memory_service.src.main", 8005, screens=True),
     Image("personality-service", "services/personality_service/Dockerfile",
           "services.personality_service.src.main", 8007),
     Image("user-service", "services/user-service/Dockerfile",

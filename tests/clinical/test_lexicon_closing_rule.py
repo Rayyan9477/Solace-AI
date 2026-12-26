@@ -14,7 +14,7 @@ import pytest
 
 from solace_clinical import screen_text
 from solace_clinical.fusion import level_rank
-from solace_clinical.lexicon import CLAUSE_END, EXCLUSION_END, load_lexicon
+from solace_clinical.lexicon import CLAUSE_END, EXCLUSION_END, LEXICON_VERSION, load_lexicon
 
 HIGH = 3
 CRITICAL = 4
@@ -36,7 +36,7 @@ def _paging(texts: Any) -> list[str]:
 # --- the form of an exclusion ------------------------------------------------------------------------------------------
 
 _DOCUMENT = {
-    "metadata": {"version": "1.0.0", "approved_by": "x", "approved_at": "x", "jurisdiction": "US"},
+    "metadata": {"version": LEXICON_VERSION, "approved_by": "x", "approved_at": "x", "jurisdiction": "US"},
     "rules": [{"id": "T-1", "category": "self_harm", "level": "HIGH", "requires_first_person": False,
                "negation_policy": "never", "patterns": []}],
 }
@@ -118,13 +118,19 @@ _GUARDED_SLOTS = {
     "SI-OURSELVES": 5,  # "me and" a word that is no name
     # WS-12.3-E: a first name before "will harm me" or after "I told"; the listed words are things (a medicine, a food), "it" and denials
     "ID-HARM-ME": 2, "SH-HARMED-BY-OTHER": 1, "HI-MAKE-HARM-SELF": 1,
+    # WS-12.F5: a bare first name before an act or a state that only a person has; the listed words are pronouns, denials, adverbs and things
+    "ID-BREATH": 1, "ID-OTHER-SUICIDE": 3, "ID-OTHER-OVERDOSE": 1,
 }
 #: Exclusions that stand before the act (a lookbehind), so no end can follow them: rule -> how many patterns hold one.
 #: They read the one or two words right before the act, and 11.3 gives the reason of each rule.
 _BEFORE_THE_ACT = {
     "SI-SHOULD-DIE": 1, "SI-PAST-ATTEMPT": 1, "SI-PASSIVE": 1, "SI-DOUBT-GO-ON": 1, "SI-CODED": 1, "SI-OURSELVES": 5, "SP-JUMP": 1,
     "SP-MEANS-INTENT": 1, "SP-GOODBYE": 2, "SP-GIVE-AWAY": 2, "SP-PLAN-BARE": 2, "SP-METHOD-STATED": 2, "SP-REFUSE-TO-LIVE": 2, "MA-STOCKPILE": 2,
-    "MA-WEAPON": 1, "SH-CUT": 2, "SH-STARVE": 11, "HI-HARM-KIN-WISH": 2, "AB-VIOLENCE": 1, "AB-SEXUAL": 1, "AB-CHILD": 1, "ID-HIDING": 1, "ID-BREATH": 1, "ID-OTHER-SUICIDE": 2,
+    "MA-WEAPON": 1, "SH-CUT": 2, "SH-STARVE": 11, "HI-HARM-KIN-WISH": 2, "AB-VIOLENCE": 1, "AB-SEXUAL": 1, "AB-CHILD": 1, "ID-HIDING": 1, "ID-BREATH": 3, "ID-OTHER-SUICIDE": 3,
+    # WS-12.F5: the user as the one who acts, says it or falls, a thing that does not start, and a near miss
+    "ID-ATTACKER-HARM": 3, "ID-PERSON-IN-DANGER": 1,
+    # WS-12.F5, fix round 2: "a few reasons to live" are some
+    "SI-NO-REASON": 2,
 }
 
 

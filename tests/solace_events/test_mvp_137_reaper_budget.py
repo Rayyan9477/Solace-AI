@@ -217,7 +217,7 @@ async def test_mvp_137_a_lost_lease_leaves_the_lease_of_the_new_owner():
     assert len(await store.claim_redrivable([GROUP], 2, 60.0)) == 2
     await store.release_redrivable(lost)
     assert await store.claim_redrivable([GROUP], 2, 60.0) == []
-    await store.record_redrive_failure(retried.id, "late", datetime.now(UTC), False, lease_ends_at=lost[1].lease_ends_at)
+    await store.record_redrive_failure(retried.id, "late", 0.0, False, lease_ends_at=lost[1].lease_ends_at)
     assert await store.claim_redrivable([GROUP], 2, 60.0) == []
     assert (await store.get(retried.id)).redrive_count == 1  # the attempt still counts against the budget
 
@@ -240,7 +240,7 @@ async def test_mvp_137_a_late_failure_does_not_reopen_a_settled_row():
     await store.mark_resolved(done.id, "redriven")
     await store.record_redrive_failure(parked.id, "x", None, True, resolution_notes="redrive budget spent")
     for r in late:
-        await store.record_redrive_failure(r.id, "late", datetime.now(UTC), False)
+        await store.record_redrive_failure(r.id, "late", 0.0, False)
         await store.release_redrivable([r])
     assert store._records[done.id].redrive_count == 0 and store._records[done.id].resolved
     assert store._records[parked.id].is_retriable is False

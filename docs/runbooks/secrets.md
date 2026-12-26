@@ -248,7 +248,7 @@ new_jwt_key staging-2
 | `AUTH_PRIVATE_KEY_PEM` | `new_jwt_key` | With RS256 only. In `/etc/solace/staging.env` set `AUTH_ACTIVE_KID` to the new id and add the new public key to `AUTH_PUBLIC_KEYS_JSON`; take the old id out when the old tokens have expired. **After a compromise take it out at once**: while it is there, whoever has the old key can sign in as any user. Every user then has to log in again. |
 | `POSTGRES_PASSWORD`, `POSTGRES_MIGRATOR_PASSWORD`, `POSTGRES_SUPERUSER_PASSWORD` | `new_value` | Also change the database: [Database passwords](#database-passwords). |
 | `ENCRYPTION_MASTER_KEY`, `ENCRYPTION_RETIRED_KEYS_JSON` | the block below | Old records stay readable through `ENCRYPTION_RETIRED_KEYS_JSON`. Never drop an old key while a record or a backup needs it. |
-| `AUDIT_HMAC_KEY`, `AUDIT_HMAC_RETIRED_KEYS_JSON` | not before WS-09.11 | Until then nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`, and older audit rows would no longer verify. |
+| `AUDIT_HMAC_KEY`, `AUDIT_HMAC_RETIRED_KEYS_JSON` | [Rotate the audit key](#rotate-the-audit-key) | Older audit rows stay verifiable through `AUDIT_HMAC_RETIRED_KEYS_JSON`. **Never change the key without it**, and do not use `new_value` alone. |
 | `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | There is no way to keep the old value next to the new one: search or stored user data would be lost. After a compromise the owner decides. |
 
 The PHI master key. `OLD_ID` is the current `ENCRYPTION_KEY_ID` of the settings file (`k1` when it is not set):
@@ -269,6 +269,53 @@ Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.e
 
 Finish every rotation with `--check`, a new checkpoint, a new shipment, a render and `docker compose up -d --force-recreate` with all of the
 stack's files (DEPLOY.md, sections 5 and 6). Check that every service is healthy, then revoke the old value.
+
+### Rotate the audit key
+
+Every audit row carries the id of the key that signed it. The new key signs from now on, and the old one goes into
+`AUDIT_HMAC_RETIRED_KEYS_JSON`, where it only verifies. In the shell of [Rotate a secret](#rotate-a-secret), with
+`FILE`, the history copy and `new_value` from there. First note the `tip_seq` and `tip_hash` of a verify run (below).
+
+```bash
+retire_audit_key() {   # $1: the file whose AUDIT_HMAC_KEY goes into the retired list of $FILE
+  python -c 'import json, subprocess, sys
+source, target = sys.argv[1:]
+def values(path):
+    return json.loads(subprocess.check_output(["sops", "decrypt", "--output-type", "json", path]))
+old = values(source)["AUDIT_HMAC_KEY"]
+retired = json.loads(values(target).get("AUDIT_HMAC_RETIRED_KEYS_JSON") or "[]")
+if old not in retired:
+    retired.append(old)
+subprocess.run(["sops", "set", "--value-stdin", target, json.dumps(["AUDIT_HMAC_RETIRED_KEYS_JSON"])],
+               input=json.dumps(json.dumps(retired)), text=True, check=True)' "$1" "$FILE"
+}
+retire_audit_key "$FILE" && new_value AUDIT_HMAC_KEY
+```
+
+Then finish as for every rotation (above): `--check`, checkpoint, shipment, render, and recreate **all services in one
+rollout** with `docker compose up -d --force-recreate`; a service left out keeps signing with the old key. On the host,
+check the whole trail; the answer must be `"ok": true`:
+
+```bash
+docker compose exec -T user-service /app/docker/entrypoint.sh python -m solace_security.audit_runtime verify
+```
+
+Add `--expect-tip SEQ:HASH` with the values that you noted before: it fails when that row was removed or changed.
+
+**If the retired list is forgotten**, nothing refuses to start and nothing is lost, but the trail no longer verifies: the
+command answers `"ok": false` with the reason `unknown_key` at the first older row, checks no row after it, and
+`user-service` logs `audit_chain_verify_failed`. There is no alert for it, so run the command after every rotation. Put the
+old key back from the history copy that you made before the change, then render and recreate again:
+
+```bash
+OLD_FILE=deploy/secrets/history/staging/20260101T000000Z.sops.yaml   # the copy from before the change
+retire_audit_key "$OLD_FILE"
+```
+
+**When an old key may be dropped:** only when no row that it signed is left in `audit_events` or in a backup that could be
+restored. The trail is append-only and kept for 6 years, so keep every retired key for that long. Do not shorten the list
+after a compromise either. A leaked key still verifies the rows of its time: whoever has it and can write to the database
+can add rows that pass, so treat a row signed with it after the rollout as forged.
 
 ### Database passwords
 

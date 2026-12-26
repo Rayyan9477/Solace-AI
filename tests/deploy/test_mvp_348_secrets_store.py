@@ -38,6 +38,7 @@ from deploy.render_secrets import (
     main,
     render,
 )
+from solace_security.audit_runtime import AuditKeyring
 from solace_security.keys import KeyManager, _normalize_pem
 from tests.deploy.conftest import REPO, _scrubbed_env
 
@@ -744,6 +745,56 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools, 
     assert all(v not in shown for doc in (first, second) for v in doc.values()) and "AGE-SECRET-KEY" not in shown
     history = list((tmp_path / "secrets/history/staging").iterdir())
     assert history and all(re.fullmatch(r"\d{8}T\d{6}Z\.sops\.yaml", p.name) for p in history)
+
+
+def test_the_runbook_rotates_the_audit_key_with_the_retired_list():
+    """WS-03.F4: the services read the retired list since WS-09.11, so a leaked audit key can be replaced."""
+    text = RUNBOOK.read_text(encoding="utf-8")
+    row = next(line for line in text.splitlines() if line.startswith("| `AUDIT_HMAC_KEY`"))
+    assert "not before" not in row and "(#rotate-the-audit-key)" in row
+    assert "nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`" not in text
+    section = " ".join(re.split(r"\n#{2,3} ", text.split("\n### Rotate the audit key\n", 1)[1], maxsplit=1)[0].split())
+    for needle in ("AUDIT_HMAC_RETIRED_KEYS_JSON", "--force-recreate", "audit_runtime verify", "/app/docker/entrypoint.sh",
+                   "unknown_key", "audit_chain_verify_failed", "no alert", "6 years", "--expect-tip"):
+        assert needle in section, needle
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_the_audit_key_blocks_of_the_runbook_keep_the_old_rows_verifiable(sops_tools, tmp_path, registry):
+    """The operator's blocks as they stand: a rotation, a second run for a forgotten list, and what each leaves."""
+    rotate, verify, recover = (b.replace("deploy/secrets/", "/work/secrets/") for b in _blocks(RUNBOOK, "Rotate the audit key"))
+    assert "audit_runtime verify" in verify   # it needs the running stack, so it is not run here
+    new_value = re.search(r"^new_value\(\) \{.*?^\}$", _blocks(RUNBOOK, "Rotate a secret")[1], re.M | re.S).group(0)
+    given = secret_values_for_render(registry, "strict")
+    (tmp_path / "secrets/history/staging").mkdir(parents=True)
+    (tmp_path / "plain.yaml").write_text(yaml.safe_dump({k: given[k] for k in _store()}), encoding="utf-8")
+    decrypt = "sops --decrypt --output-type json /work/secrets/staging.sops.yaml"
+    old_copy = "/work/secrets/history/staging/20260101T000000Z.sops.yaml"
+    assert "/work/secrets/history/staging/20260101T000000Z.sops.yaml" in recover
+    script = "\n".join([
+        "set -eu", "trap 'chmod -R a+rwX /work' EXIT",
+        "age-keygen -o /work/key.txt 2>/dev/null && chmod 0400 /work/key.txt",
+        'sops --encrypt --age "$(age-keygen -y /work/key.txt)" /work/plain.yaml > /work/secrets/staging.sops.yaml',
+        "export SOPS_AGE_KEY_FILE=/work/key.txt", "FILE=/work/secrets/staging.sops.yaml",
+        f"cp $FILE {old_copy}", new_value, rotate, f"{decrypt} > /work/rotated.json",
+        # the list was forgotten: a new key without it
+        "printf '%s' '\"[]\"' | sops set --value-stdin $FILE '[\"AUDIT_HMAC_RETIRED_KEYS_JSON\"]'",
+        recover, recover, f"{decrypt} > /work/recovered.json",
+        "python -m deploy.render_secrets --check --env staging --sops-file $FILE",
+    ])
+    res = sops_tools(script, work=tmp_path)
+    assert res.returncode == 0, res.stderr[-3000:]
+    old = given["AUDIT_HMAC_KEY"]
+    rotated, recovered = (json.loads((tmp_path / f"{n}.json").read_text(encoding="utf-8")) for n in ("rotated", "recovered"))
+    assert rotated["AUDIT_HMAC_KEY"] != old and recovered["AUDIT_HMAC_KEY"] == rotated["AUDIT_HMAC_KEY"]
+    for values in (rotated, recovered):
+        assert json.loads(values["AUDIT_HMAC_RETIRED_KEYS_JSON"]) == [old]   # once, however often it is run
+    assert {k for k in rotated if rotated[k] != given.get(k, "")} <= {"AUDIT_HMAC_KEY", "AUDIT_HMAC_RETIRED_KEYS_JSON"}
+    keyring = AuditKeyring.from_keys(recovered["AUDIT_HMAC_KEY"], [old])
+    assert keyring.key_for(AuditKeyring.key_id_for(old)) == old.encode()
+    shown = res.stdout + res.stderr
+    assert old not in shown and rotated["AUDIT_HMAC_KEY"] not in shown
 
 
 @pytest.mark.integration

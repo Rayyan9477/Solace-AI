@@ -14,6 +14,10 @@ if str(ROOT) not in sys.path:
 
 from scripts.ci.suites import REALINFRA_PATHS, SUITES  # noqa: E402
 
+#: WS-12.F4: without the compiled crisis lexicon every process that screens spends some 20 s of processor time on it.
+#: The file is used only for exactly this YAML, code and Python, so an old one costs time and changes no result.
+_COMPILE_LEXICON = ("from solace_clinical import lexicon as x; "
+                    "x.compiled_lexicon_is_current() or x.write_compiled_lexicon()")
 TIERS = ("unit", "realinfra", "e2e", "clinical", "contract")
 _BASE = ["-o", "addopts=", "-p", "no:logging", "-q"]
 
@@ -83,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
 
     env = child_env(args.tier, profile=args.profile, require_realinfra=args.require_realinfra)
     cwd = str(Path(args.cwd).resolve()) if args.cwd else str(ROOT)
+    if args.tier == "unit" and not (args.suite or args.path or args.dry_run):  # the whole tier
+        # a broken lexicon is for the tests to report, so the answer is not looked at
+        subprocess.run([sys.executable, "-c", _COMPILE_LEXICON], env=env, cwd=str(ROOT))
     results: list[tuple[str, str]] = []
     for p in paths:
         target = Path(p) if Path(p).is_absolute() else ROOT / p

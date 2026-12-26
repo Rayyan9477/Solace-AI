@@ -328,3 +328,17 @@ class TestSteppedCareAndOutcomes:
         recs = planner.get_stepped_care_recommendations(SteppedCareLevel.INTENSIVE_REFERRAL)
         assert recs.get("referral_required") is True
         assert recs["human_involvement"] == "required"
+
+
+@pytest.mark.parametrize(("severity", "weeks"), [
+    (SeverityLevel.MINIMAL, 6), (SeverityLevel.MILD, 9), (SeverityLevel.MODERATE, 12),
+    (SeverityLevel.MODERATELY_SEVERE, 15), (SeverityLevel.SEVERE, 18),
+])
+def test_the_duration_of_a_plan_follows_the_severity(severity, weeks) -> None:
+    """WS-15.F3 (hand2-434): the multipliers had lower-case keys, so every plan was made for 12 weeks."""
+    plan = TreatmentPlanner().create_plan(uuid4(), "unspecified", severity, TherapyModality.CBT)
+    assert round((plan.target_completion - plan.created_at).total_seconds() / 604800) == weeks
+
+
+def test_every_severity_has_a_multiplier() -> None:
+    assert set(TreatmentPlannerSettings().severity_session_multiplier) == {level.value for level in SeverityLevel}

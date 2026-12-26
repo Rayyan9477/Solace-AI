@@ -14,7 +14,7 @@ session state to this store on every mutation and reads-through on a cache miss
      check under Redis ``WATCH`` → ``MULTI/EXEC``), and ``save_session_cas_merge``
      which, on a conflict, reloads the committed state, MERGES the load-bearing
      safety fields (:func:`merge_safety_fields` — union ``safety_flags``, monotonic
-     ``current_risk``) and retries (a key that is gone is re-created, MVP-192) — so a
+     ``current_risk``, the newest crisis watch) and retries (a key that is gone is re-created, MVP-192) — so a
      concurrent write can never clobber a ``safety_flags``/``current_risk`` escalation
      (the clinically load-bearing race);
      a removal (:meth:`RedisSessionRepository.remove_session`) leaves a marker that every write
@@ -42,7 +42,7 @@ Principles: Repository Pattern, Dependency Inversion
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -57,7 +57,7 @@ from solace_infrastructure.runtime import is_strict_environment
 from solace_security.phi_codec import PHICodec, PHIDecryptError
 
 from ..domain.models import SessionState
-from ..domain.service import known_risk
+from ..domain.service import CRISIS_WINDOWS, known_risk, watch_has_time
 from ..domain.session_manager import SessionErased, SessionRemoved, SessionRepository, erasure_lock_end
 from ..schemas import (
     HomeworkDTO,
@@ -89,7 +89,8 @@ def marker_key(kind: str, entity_id: UUID) -> str:
 
 class RedisSessionRepositorySettings(BaseSettings):
     """Session store tuning. The connection comes from the runtime's ``REDIS_URL`` client."""
-    session_ttl: int = Field(default=86400)
+    # Longer than the pauses of a weekly user: the first message after one ends the session properly (WS-15.F3).
+    session_ttl: int = Field(default=14 * 86400)
     key_prefix: str = Field(default="solace:therapy:")
     # The rules of the phases count up to 11 messages (``SessionManager.validate_transition``).
     max_messages: int = Field(default=50, ge=11)
@@ -131,11 +132,25 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
         "phase_history": session.phase_history,
         "current_risk": session.current_risk.value,
         "safety_flags": session.safety_flags,
+        "crisis_watch_turns_left": session.crisis_watch_turns_left,
+        "crisis_watch_until": session.crisis_watch_until.isoformat() if session.crisis_watch_until else None,
+        "checkin_turns_left": session.checkin_turns_left,
+        "checkin_until": session.checkin_until.isoformat() if session.checkin_until else None,
         "engagement_score": session.engagement_score,
         "session_rating": session.session_rating,
         "version": session.version,
         "updated_at": session.updated_at.isoformat(),
     }
+
+
+def _windows_of(data: dict[str, Any]) -> dict[str, Any]:
+    """The crisis watch and the time of the check-in in a stored value. One of an older version has neither."""
+    fields: dict[str, Any] = {}
+    for name in CRISIS_WINDOWS:
+        until = data.get(f"{name}_until")
+        fields[f"{name}_turns_left"] = data.get(f"{name}_turns_left", 0)
+        fields[f"{name}_until"] = datetime.fromisoformat(until) if until else None
+    return fields
 
 
 def _dict_to_session(data: dict[str, Any]) -> SessionState:
@@ -158,6 +173,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
         phase_history=data.get("phase_history", []),
         current_risk=known_risk(data.get("current_risk")),
         safety_flags=data.get("safety_flags", []),
+        **_windows_of(data),
         engagement_score=data.get("engagement_score", 0.0),
         session_rating=data.get("session_rating"),
         version=data.get("version", 0),
@@ -190,6 +206,7 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
     """Merge the clinically load-bearing fields of ``committed`` INTO ``target`` so a
     concurrent update can never LOSE a safety escalation (REV-16): ``safety_flags``
     becomes a union and ``current_risk`` is taken as the higher (never downgraded).
+    The newest crisis watch of the two stays, and the newest time of the check-in.
 
     Used on a CAS conflict where ``target`` carries the caller's in-flight change and
     ``committed`` is the state another worker just persisted — after the merge,
@@ -199,6 +216,23 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
         if flag not in target.safety_flags:
             target.safety_flags.append(flag)
     target.current_risk = max_risk(target.current_risk, committed.current_risk)
+    for name in CRISIS_WINDOWS:
+        _merge_window(target, committed, name)
+
+
+def _merge_window(target: SessionState, committed: SessionState, name: str) -> None:
+    """Bring a newer watch of ``committed`` into ``target``. Each watch has its own end; None is older than any.
+
+    Two copies of the same watch: each has counted real turns down from the same number, so the smaller count is the
+    better one and still ends no watch early. An old copy cannot bring back a watch that has ended."""
+    never = datetime.min.replace(tzinfo=timezone.utc)
+    turns_left, until = f"{name}_turns_left", f"{name}_until"
+    ours, theirs = getattr(target, until) or never, getattr(committed, until) or never
+    if theirs > ours:
+        setattr(target, until, theirs)
+        setattr(target, turns_left, getattr(committed, turns_left))
+    elif theirs == ours:
+        setattr(target, turns_left, min(getattr(target, turns_left), getattr(committed, turns_left)))
 
 
 def _owner(session_id: UUID, user_id: Any) -> str:
@@ -211,11 +245,18 @@ def _lock_end(marker: str | None) -> datetime | None:
     return datetime.fromisoformat(marker) if marker else None
 
 
-def _marker_value(risk: Any, flags: Iterable[str], known: str | None = None, owner: str | None = None) -> str:
-    """The value of the marker ``known``, raised to ``risk`` and ``flags``; only category codes, never the user's words."""
+def _marker_value(
+    risk: Any, flags: Iterable[str], known: str | None = None, owner: str | None = None,
+    copies: Iterable[SessionState] = (),
+) -> str:
+    """The value of the marker ``known``, raised to ``risk`` and ``flags``; only category codes, never the user's words.
+    With the latest end of a crisis watch that it or one of the ``copies`` of the session has."""
     marked = json.loads(known) if known else {"risk": RiskLevel.NONE.value, "flags": [], "owner": owner}
+    ends = [s.crisis_watch_until for s in (SessionState(**_windows_of(marked)), *copies) if s.crisis_watch_until]
     return json.dumps({
         **marked,
+        "owner": marked["owner"] or owner,
+        **({"crisis_watch_until": max(ends).isoformat()} if ends else {}),
         "risk": max_risk(marked["risk"], risk).value,
         "flags": marked["flags"] + [f for f in dict.fromkeys(flags) if f in CATEGORIES and f not in marked["flags"]],
     })
@@ -392,7 +433,8 @@ class RedisSessionRepository(SessionRepository):
                     return False
                 if committed:
                     merge_safety_fields(session, SessionState(
-                        current_risk=committed.get("current_risk"), safety_flags=committed.get("safety_flags", [])))
+                        current_risk=committed.get("current_risk"), safety_flags=committed.get("safety_flags", []),
+                        **_windows_of(committed)))
                 saved = replace(session, version=base_version + 1, updated_at=datetime.now(timezone.utc))
                 payload, sent = self._seal(saved), len(session.messages)
                 pipe.multi()
@@ -490,9 +532,9 @@ class RedisSessionRepository(SessionRepository):
         stored copy is not the write that the caller has read (``expected_version``, and ``written_at``, its
         ``updated_at``: a re-created key starts its versions again), that copy is returned and nothing changes.
         Without ``expected_version`` any copy is removed, also one that cannot be read, which counts as HIGH; with it
-        such a copy raises ``PHIDecryptError``. The marker holds the risk
-        and the category flags of the removed copy, and tells whose it was (:meth:`is_owner`). Does not roll back the
-        counter."""
+        such a copy raises ``PHIDecryptError``. The marker holds the risk,
+        the category flags and the crisis watch of the removed copy, and tells whose it was (:meth:`is_owner`). Does not
+        roll back the counter."""
         if not self._initialized or self._client is None:
             raise RuntimeError("therapy session redis not initialized; cannot remove a session")
         from redis.exceptions import WatchError
@@ -518,7 +560,8 @@ class RedisSessionRepository(SessionRepository):
                     owner = _owner(session_id, data["user_id"]) if data.get("user_id") else None
                     pipe.multi()
                     if marker != _ERASED:
-                        pipe.set(key, _marker_value(risk, data.get("safety_flags", []), marker, owner),
+                        pipe.set(key, _marker_value(risk, data.get("safety_flags", []), marker, owner,
+                                                    [SessionState(**_windows_of(data))]),
                                  ex=REMOVED_MARKER_TTL_SECONDS)
                     pipe.delete(self._session_key(session_id))
                     if data.get("user_id"):
@@ -541,14 +584,23 @@ class RedisSessionRepository(SessionRepository):
         owner = json.loads(marker)["owner"] if marker else None
         return None if owner is None else owner == _owner(session_id, user_id)
 
+    async def removed_watch_runs(self, session_id: UUID, user_id: UUID) -> bool:
+        """Whether a removed session was the user's and the time of the crisis watch that it had has not passed."""
+        marker = await self._client.get(marker_key("removal", session_id))
+        marked = json.loads(marker) if marker else {}
+        return marked.get("owner") == _owner(session_id, user_id) and watch_has_time(
+            SessionState(**_windows_of(marked)))
+
     async def raise_removed(
-        self, session_id: UUID, risk: RiskLevel, flags: Iterable[str]
+        self, session_id: UUID, risk: RiskLevel, flags: Iterable[str], copies: Sequence[SessionState] = ()
     ) -> tuple[RiskLevel, list[str]] | None:
         """Raise the risk and flags in the marker of a removed session; returns what it holds then.
 
         Every worker that writes the record of the session looks here again after its write, so the record ends
         with the highest risk that any of them knew. ``None`` when the session was erased: its record must not be
-        written. Without a marker (expired) the caller's own values are all that there is."""
+        written. Without a marker (expired) the caller's own values are all that there is. The ``copies`` of the session
+        give the marker a later crisis watch, and its owner if it names none: the stored copy may have been without the
+        one, or have been gone."""
         from redis.exceptions import WatchError
 
         key = marker_key("removal", session_id)
@@ -559,7 +611,8 @@ class RedisSessionRepository(SessionRepository):
                     marker = await pipe.get(key)
                     if marker == _ERASED:
                         return None
-                    value = _marker_value(risk, flags, marker)
+                    owner = _owner(session_id, copies[0].user_id) if copies else None
+                    value = _marker_value(risk, flags, marker, owner, copies)
                     if marker is not None and value != marker:
                         pipe.multi()
                         pipe.set(key, value, xx=True, keepttl=True)  # xx: never a marker without its TTL

@@ -35,6 +35,14 @@ class SessionState:
     phase_history: list[dict[str, Any]] = field(default_factory=list)
     current_risk: RiskLevel = RiskLevel.NONE
     safety_flags: list[str] = field(default_factory=list)
+    # The crisis watch after a HIGH or CRITICAL turn (D-06): it ends when its turns are used up AND its time has passed.
+    # ``crisis_watch_until`` stays after the end: it tells an old copy of the session that this watch is over.
+    crisis_watch_turns_left: int = 0
+    crisis_watch_until: datetime | None = None
+    # The time of the safety check-in: the same after a turn at ELEVATED or above. Without an LLM the reply is that
+    # check-in until its end. A session at risk without ``checkin_until`` counts as inside.
+    checkin_turns_left: int = 0
+    checkin_until: datetime | None = None
     engagement_score: float = 0.0
     session_rating: float | None = None
     # REV-16 durability: optimistic-concurrency version (bumped on each durable
@@ -76,6 +84,8 @@ class TherapyMessageResult:
     # This message's own screen: its level and category codes (solace_clinical.CATEGORIES).
     risk_level: RiskLevel = RiskLevel.NONE
     risk_categories: list[str] = field(default_factory=list)
+    # The turn falls into the crisis watch (D-06), or nobody can say that it does not: a failure shows the resources too.
+    crisis_watch: bool = False
     # Reason codes of what this reply had to do without.
     degraded: list[str] = field(default_factory=list)
     success: bool = True

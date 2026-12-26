@@ -18,6 +18,7 @@ import structlog
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from solace_common.peer_http import peer_limits
 from solace_common.request_context import get_correlation_headers
 
 from .auth import AuthSettings, InMemoryTokenBlacklist, JWTManager, TokenType
@@ -188,6 +189,7 @@ class ServiceCredentials:
     expires_at: datetime
     permissions: list[str] = field(default_factory=list)
     refresh_threshold_seconds: int = 300
+    issued_at: datetime | None = None
 
     @property
     def is_expired(self) -> bool:
@@ -195,9 +197,14 @@ class ServiceCredentials:
 
     @property
     def should_refresh(self) -> bool:
-        """Check if token should be refreshed based on threshold."""
-        remaining = (self.expires_at - datetime.now(UTC)).total_seconds()
-        return remaining < self.refresh_threshold_seconds
+        """Check if token should be refreshed based on threshold.
+
+        A token that was issued in the future is refreshed too: the clock was set back since, and every peer refuses it.
+        """
+        now = datetime.now(UTC)
+        if self.issued_at is not None and now < self.issued_at:
+            return True
+        return (self.expires_at - now).total_seconds() < self.refresh_threshold_seconds
 
 
 @dataclass
@@ -314,7 +321,8 @@ class ServiceTokenManager:
             # An obo token never outlives OBO_TOKEN_TTL_SECONDS, whatever was asked for.
             obo_max_minutes = OBO_TOKEN_TTL_SECONDS // 60
             expire_mins = min(expire_minutes or obo_max_minutes, obo_max_minutes)
-        expires_at = datetime.now(UTC) + timedelta(minutes=expire_mins)
+        issued_at = datetime.now(UTC)
+        expires_at = issued_at + timedelta(minutes=expire_mins)
 
         # Create the token
         token = jwt_manager.create_service_token(
@@ -335,6 +343,7 @@ class ServiceTokenManager:
             expires_at=expires_at,
             permissions=all_permissions,
             refresh_threshold_seconds=refresh_threshold,
+            issued_at=issued_at,
         )
 
         if obo_sub is not None:
@@ -510,6 +519,7 @@ class ServiceAuthenticatedClient:
             self._client = httpx.AsyncClient(
                 base_url=self._base_url,
                 timeout=httpx.Timeout(self._timeout),
+                limits=peer_limits(),
             )
         return self._client
 

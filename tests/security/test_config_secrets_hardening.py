@@ -403,7 +403,7 @@ def _mutant(setting: str) -> str:
         (_SAFETY_DOCKERFILE, "USER appuser\n", "ENV LOG_LEVEL debug\nUSER appuser\n", "LOG_LEVEL"),
         (_SAFETY_DOCKERFILE, "USER appuser\n", "ARG FLAG=1\nENV SAFETY_DEBUG=${FLAG}\nUSER appuser\n", "SAFETY_DEBUG"),
         (_SAFETY_DOCKERFILE, '"--log-level", "warning"', '"--log-level", "debug"', "--log-level debug"),
-        (_SAFETY_DOCKERFILE, '"--proxy-headers"]', '"--proxy-headers", "--reload"]', "--reload"),
+        (_SAFETY_DOCKERFILE, '"--proxy-headers"', '"--proxy-headers", "--reload"', "--reload"),
         (_SAFETY_DOCKERFILE, "USER appuser\n",
          "ENV LEVEL=debug\nUSER appuser\nCMD uvicorn x --log-level $LEVEL\n", "--log-level debug"),
         (_SAFETY_DOCKERFILE, 'ENTRYPOINT ["/app/docker/entrypoint.sh"]',

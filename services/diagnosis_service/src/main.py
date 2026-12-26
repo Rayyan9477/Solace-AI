@@ -21,6 +21,7 @@ from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from solace_clinical.lexicon import load_lexicon
+from solace_events.publish_retry import EventPublishRetrier
 from solace_infrastructure.gdpr.consumer import (
     erasure_group_id,
     register_user_erasure_consumer,
@@ -92,6 +93,7 @@ class DiagnosisComponents:
     llm_client: UnifiedLLMClient
     session_store: DiagnosisSessionStore | None
     repository: DiagnosisRepositoryPort | None
+    crisis_retrier: EventPublishRetrier | None  # started by the lifespan
 
 
 async def build_diagnosis_components(
@@ -152,6 +154,10 @@ async def build_diagnosis_components(
     # REV-01: the dispatcher exists BEFORE the service and is injected, so step events are emitted.
     event_dispatcher = EventDispatcher()
 
+    crisis_retrier = None
+    if runtime.event_plane is not None:
+        crisis_retrier = EventPublishRetrier(
+            runtime.event_plane.publish, service_name=SPEC.service_name, log_prefix="diagnosis_crisis")
     service = DiagnosisService(
         settings=service_settings,
         symptom_extractor=symptom_extractor,
@@ -164,6 +170,7 @@ async def build_diagnosis_components(
         # Crisis and completion events go straight to the outbox: the dispatcher and the bridge would swallow a
         # failure, and a completion event shares the transaction of its record.
         event_publisher=runtime.event_plane.publish if runtime.event_plane is not None else None,
+        crisis_retrier=crisis_retrier,
     )
     await service.initialize()
 
@@ -215,6 +222,7 @@ async def build_diagnosis_components(
         llm_client=llm_client,
         session_store=session_store,
         repository=repository,
+        crisis_retrier=crisis_retrier,
     )
 
 
@@ -229,6 +237,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.llm_client = components.llm_client
         app.state.event_dispatcher = components.event_dispatcher
         app.state.session_store = components.session_store
+        if (retrier := components.crisis_retrier) is not None:
+            # Closers run in reverse order, and registering a task also registers its cancellation. So the open pages
+            # end first ("diagnosis_crisis_pages"), then the task, and then the pages that still wait get their last
+            # attempt. The event plane stops after that.
+            runtime.register_shutdown("crisis_publish_flush", retrier.flush)
+            runtime.register_background_task("crisis_publish_retry", asyncio.create_task(retrier.run()))
 
         if settings.events_enabled:
             from .infrastructure.event_bridge import initialize_event_bridge

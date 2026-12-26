@@ -450,22 +450,25 @@ class InMemoryUserPreferencesRepository(UserPreferencesRepository):
         self._lock = asyncio.Lock()
 
     async def save(self, preferences: UserPreferences) -> UserPreferences:
-        """Save user preferences."""
+        """Store the first preferences of a user; existing ones stay."""
         async with self._lock:
-            self._preferences[preferences.user_id] = preferences
+            stored = self._preferences.setdefault(preferences.user_id, preferences)
             logger.debug("preferences_saved", user_id=str(preferences.user_id))
-            return preferences
+            return stored
 
     async def get_by_user_id(self, user_id: UUID) -> UserPreferences | None:
         """Get preferences for a user."""
         return self._preferences.get(user_id)
 
-    async def update(self, preferences: UserPreferences) -> UserPreferences:
-        """Update existing preferences."""
+    async def update(self, user_id: UUID, changes: Mapping[str, Any]) -> UserPreferences:
+        """Write the given fields of existing preferences."""
         async with self._lock:
-            self._preferences[preferences.user_id] = preferences
-            logger.debug("preferences_updated", user_id=str(preferences.user_id))
-            return preferences
+            stored = self._preferences.get(user_id)
+            if stored is None:
+                raise EntityNotFoundError("UserPreferences", user_id)
+            stored.update(**changes)
+            logger.debug("preferences_updated", user_id=str(user_id))
+            return stored
 
     async def delete(self, user_id: UUID) -> bool:
         """Delete preferences for a user."""
@@ -509,7 +512,7 @@ class InMemoryConsentRepository(ConsentRepository):
         self._lock = asyncio.Lock()
 
     async def save(self, consent: ConsentRecord) -> ConsentRecord:
-        """Save a consent record."""
+        """Save a consent record under the time it brings, so that a test can choose it. Postgres sets the time."""
         async with self._lock:
             if consent.user_id not in self._consents:
                 self._consents[consent.user_id] = []

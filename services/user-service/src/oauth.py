@@ -33,6 +33,8 @@ time; when that is ``None`` they 404, so existing suites and the frontend
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import functools
 import hashlib
 import hmac
@@ -43,7 +45,7 @@ import re
 import secrets
 import time
 from dataclasses import asdict, dataclass
-from typing import Any, Callable, Literal
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
@@ -53,6 +55,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
 from solace_security.audit import AuditEventType, AuditOutcome
+from solace_security.audit_runtime import bounded
 
 from .api import TokenResponse
 from .api_deps import identity_backend_or_503, in_strict_environment, request_ip
@@ -66,7 +69,7 @@ from .auth import (
     open_session,
 )
 from .domain.entities import normalize_email
-from .domain.value_objects import AccountStatus
+from .domain.value_objects import DISPLAY_NAME_MAX_LENGTH, AccountStatus, clean_display_name
 from .infrastructure.jwt_service import identity_backend
 from .infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
 from .infrastructure.oauth_google import (
@@ -113,6 +116,7 @@ _LOGIN_FLOW = "login"
 _LINK_FLOW = "link"
 
 _GOOGLE = "google"  # ``oauth_accounts.provider``
+_SECOND_LOOK_SECONDS = 0.5  # for a change whose store call failed: the person waits for the error
 
 _DEV_REDIRECT_URI = "http://localhost:8001/api/v1/auth/oauth/google/callback"
 _DEV_REDIRECT_ORIGINS = "http://localhost:3000"
@@ -680,7 +684,7 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
             svc.user_repository, getattr(svc, "step_up_guard", None), user_id, action=_LINK)
         raise _invalid_credentials()
 
-    async with audited_sign_in(user_id, action=_LINK) as progress:
+    async with _audited_link(user_id) as progress:
         # The password may have changed while the verify waited for its thread.
         password_hash = await _hash_of_password_now(
             svc.user_repository, svc.password_service, user_id, request_data.password, user.password_hash,
@@ -696,11 +700,15 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
         try:
             with identity_backend_or_503("google_link", user_id=user_id), identity_backend("account_link"):
                 try:
+                    progress.unanswered = "oauth_accounts"
                     await accounts.link(user_id, _GOOGLE, payload["subject"], password_hash=password_hash)
-                    linked = True
+                    linked, progress.unanswered = True, None
                     if _is_unverified(user):
                         # If this fails, the next Google sign-in repairs it: the subject is linked now.
-                        await svc.user_repository.mark_email_verified(user_id)
+                        progress.unanswered = "users"
+                        await _verify_address(svc, user_id, action=_LINK, second_look=True)
+                        progress.unanswered = None
+                        await _audit_account(AuditOutcome.SUCCESS, "email_verified", action=_LINK, user_id=user_id)
                 except OAuthSubjectAlreadyLinked:
                     reason = "oauth_subject_linked"
                     refused = HTTPException(
@@ -719,11 +727,43 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
                 svc, request, user, amr=(_GOOGLE,), operation="google_link", refused=_invalid_credentials,
                 action=_LINK, progress=progress, password_hash=password_hash, reason_code="account_linked",
             )
-        except Exception:
-            if linked:  # for good, although no session began
-                await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.PARTIAL, action=_LINK,
-                                       user_id=user_id, reason_code="account_linked")
+        except BaseException as exc:
+            # The link is for good, although no session began. One that the store neither confirmed nor refused may be: the
+            # call failed, or it was cancelled (WS-13.F6).
+            async def write_row(outcome: AuditOutcome) -> None:
+                await bounded(audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=outcome, action=_LINK,
+                                               user_id=user_id, reason_code="account_linked"))
+
+            async def is_linked() -> bool:
+                return await accounts.get_user_id(_GOOGLE, payload["subject"]) == user_id
+
+            if linked and not getattr(request.state, "sign_in_row_begun", False):
+                await write_row(AuditOutcome.PARTIAL)
+            elif not linked and refused is None:
+                await _audit_unless_absent(exc, is_linked, functools.partial(write_row, AuditOutcome.ERROR))
             raise
+
+
+@dataclass
+class _LinkProgress(SignInProgress):
+    """``unanswered`` is the store of a change that was sent and not confirmed."""
+
+    unanswered: str | None = None
+
+
+@contextlib.asynccontextmanager
+async def _audited_link(user_id: UUID) -> AsyncIterator[_LinkProgress]:
+    """``audited_sign_in`` for the link route: its row also names the store of a change that may still be made (WS-13.F6)."""
+    progress = _LinkProgress()
+    try:
+        yield progress
+    except Exception as exc:
+        if getattr(exc, "status_code", 500) >= 500:
+            await audit_auth_event(
+                AuditEventType.AUTH_LOGIN_FAILED, outcome=AuditOutcome.ERROR, action=_LINK, user_id=user_id,
+                reason_code="session_unavailable", session_id=progress.session_id,
+                extra=None if progress.unanswered is None else {"stores": progress.unanswered})
+        raise
 
 
 async def _take_code(code_store: Any, code: str, *, flow: str, operation: str, action: str) -> dict[str, Any]:
@@ -751,6 +791,7 @@ async def _sign_in(
     """
     user_id = user.user_id
     with identity_backend_or_503(operation, user_id=user_id):
+        progress.session_begun = True
         session = await open_session(
             svc.session_manager, user,
             action=action,
@@ -774,6 +815,7 @@ async def _sign_in(
         except Exception as exc:
             logger.error("login_session_revoke_failed", user_id=str(user_id), error_type=type(exc).__name__)
         if changed:
+            progress.row_begun = True
             await audit_login_refused("account_unavailable", action=action, user_id=user_id)
         raise
 
@@ -789,6 +831,7 @@ async def _sign_in(
         pass
 
     logger.info("google_oauth_login_succeeded", user_id=str(user.user_id))
+    request.state.sign_in_row_begun = progress.row_begun = True
     await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.SUCCESS, action=action, user_id=user_id,
                            reason_code=reason_code, session_id=session.session_id, amr=amr, mfa=False)
     return TokenResponse(
@@ -880,6 +923,13 @@ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResol
     return GoogleResolution("link_required", user_id=existing.user_id)
 
 
+async def _audit_account(outcome: AuditOutcome, reason_code: str, *, action: str, user_id: UUID) -> None:
+    """The row of an account that Google made or of an address that it confirmed, with the codes of a registration and of
+    verify-email (WS-13.F6). Waits for it a second at most: the browser is in the middle of a sign-in."""
+    await bounded(audit_auth_event(
+        AuditEventType.SECURITY_EVENT, outcome=outcome, action=action, user_id=user_id, reason_code=reason_code))
+
+
 def _google_address(identity: GoogleIdentity) -> str:
     """The spelling under which registration stores the address, so that an account with it is found."""
     try:
@@ -902,7 +952,19 @@ async def _linked_account(svc: Any, identity: GoogleIdentity, address: str) -> G
     if user is not None and _is_unverified(user) and user.email == address:
         # The last step of the sign-in that linked it failed.
         user = await _mark_email_verified(svc, user)
+        await _audit_account(AuditOutcome.SUCCESS, "email_verified", action=_CALLBACK, user_id=user_id)
     return GoogleResolution("user", user, user_id)
+
+
+def _google_display_name(identity: GoogleIdentity, address: str) -> str:
+    """The name of a new account: the one of the Google profile, or else the local part of the address (WS-14.F5).
+
+    The person cannot correct it here, so a name that is too long is cut and one that is refused is replaced.
+    """
+    for text in (identity.name or "", address.split("@", 1)[0]):
+        with contextlib.suppress(ValueError):
+            return clean_display_name(text.strip()[:DISPLAY_NAME_MAX_LENGTH])
+    return "Solace user"
 
 
 async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str) -> Any | None:
@@ -910,16 +972,36 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str) 
 
     Account and link are stored together: without the link nobody could use the account, and it would keep the address
     from its owner. It gets a random password that nobody knows: login is via Google.
+
+    The audit row of the account is written at once: a later step can fail, and nobody need come for the code. It says
+    that the address is verified too, which has no row of its own here.
     """
     password_hash = await svc.password_service.hash_password_async(secrets.token_urlsafe(32))
     result = await svc.user_service.create_user(
         email=address,
         password_hash=password_hash,
-        display_name=identity.name or address.split("@", 1)[0],
+        display_name=_google_display_name(identity, address),
         send_verification_email=False,  # Google has proved the address
         external_identity=ExternalIdentity(_GOOGLE, identity.provider_user_id),
     )
-    return await _mark_email_verified(svc, result.user) if result.success else None
+    if result.success:
+        await _audit_account(AuditOutcome.SUCCESS, "account_created", action=_CALLBACK, user_id=result.user.user_id)
+        return await _mark_email_verified(svc, result.user)
+    if result.user_id is not None:  # the insert was begun, and its answer may be all that was lost
+        await _audit_unconfirmed_account(svc, identity, result.user_id)
+    return None
+
+
+async def _audit_unconfirmed_account(svc: Any, identity: GoogleIdentity, user_id: UUID) -> None:
+    """The one row of an account whose insert failed: made when the link leads to it, else an error."""
+    outcome, reason_code = AuditOutcome.ERROR, "registration_unavailable"
+    try:
+        if await svc.oauth_account_repository.get_user_id(_GOOGLE, identity.provider_user_id) == user_id:
+            outcome, reason_code = AuditOutcome.SUCCESS, "account_created"
+    except Exception as exc:  # the caller asks again, and answers for it
+        logger.warning("google_oauth_account_unconfirmed", user_id=str(user_id), error_type=type(exc).__name__)
+    finally:
+        await _audit_account(outcome, reason_code, action=_CALLBACK, user_id=user_id)
 
 
 def _account_not_created() -> HTTPException:
@@ -931,7 +1013,49 @@ def _account_not_created() -> HTTPException:
 async def _mark_email_verified(svc: Any, user: Any) -> Any:
     """The stored user, now verified; 403 if the account was deleted since it was read."""
     try:
-        return await svc.user_repository.mark_email_verified(user.user_id)
+        return await _verify_address(svc, user.user_id, action=_CALLBACK, second_look=False)
     except EntityNotFoundError:
         # Not recreated here: this request overlapped the deletion. A new sign-in creates a new account.
         raise _account_deleted(user.user_id) from None
+
+
+async def _verify_address(svc: Any, user_id: UUID, *, action: str, second_look: bool) -> Any:
+    """The stored user, now verified. Without an answer the address may be verified all the same, and a row says so.
+
+    ``second_look``: no row when the store then says that it is not verified. The callback does without: the database can
+    finish the statement after that look, and its other row names nobody.
+    """
+    async def is_verified() -> bool:
+        current = await svc.user_repository.get_by_id(user_id)
+        return current is None or not _is_unverified(current)  # an account that has ended no longer tells
+
+    try:
+        return await svc.user_repository.mark_email_verified(user_id)
+    except EntityNotFoundError:
+        raise
+    except BaseException as exc:
+        write_row = functools.partial(
+            _audit_account, AuditOutcome.ERROR, "email_verification_unavailable", action=action, user_id=user_id)
+        await (_audit_unless_absent(exc, is_verified, write_row) if second_look else write_row())
+        raise
+
+
+async def _audit_unless_absent(
+    exc: BaseException, is_stored: Callable[[], Awaitable[bool]], write_row: Callable[[], Awaitable[None]],
+) -> None:
+    """The row of a change whose store call ended in ``exc``, unless a second look finds that it was not made.
+
+    No look for a cancelled request. A look that fails, hangs or is cancelled itself leaves the doubt, and so the row.
+    Only for the link route: a change that the database finishes after the look has no row of its own there. The row of the
+    sign-in names the account and the store that did not answer (``_audited_link``).
+    """
+    absent = False
+    try:
+        if not isinstance(exc, asyncio.CancelledError):
+            async with asyncio.timeout(_SECOND_LOOK_SECONDS):
+                absent = not await is_stored()
+    except Exception as error:
+        logger.warning("google_oauth_change_unconfirmed", error_type=type(error).__name__)
+    finally:
+        if not absent:
+            await write_row()

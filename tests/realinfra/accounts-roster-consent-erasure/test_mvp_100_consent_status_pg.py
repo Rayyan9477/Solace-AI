@@ -50,7 +50,8 @@ async def test_mvp_100_the_claim_is_read_without_a_request_context(us, cpm_defau
     assert (status.ok, status.version, status.missing) == (False, "1.0", ("ai_companion_disclosure",))
 
 
-async def test_mvp_100_a_tie_an_expired_and_a_stale_record_are_no_consent(us, cpm_default, seed_user) -> None:
+async def test_mvp_100_a_tie_an_expired_and_a_stale_record_are_no_consent(us, cpm_default, seed_user,
+                                                                          superuser_conn) -> None:
     svc, types = _service(us), us.mod("domain.value_objects")
     consents, now = us.mod("infrastructure.postgres_repository").PostgresConsentRepository(), datetime.now(UTC)
     kind = types.ConsentType.PRIVACY_POLICY
@@ -66,9 +67,12 @@ async def test_mvp_100_a_tie_an_expired_and_a_stale_record_are_no_consent(us, cp
         at = datetime.now(UTC)
         with acting_as_user(owner):
             for fields in records:
-                await consents.save(types.ConsentRecord(**{
+                stored = await consents.save(types.ConsentRecord(**{
                     "consent_id": uuid4(), "user_id": owner, "consent_type": kind, "granted": True, "version": "1.0",
-                    "granted_at": at, **fields}))
+                    **fields}))
+                # The store sets the time itself (WS-14.F5), so the one of this case is written past it.
+                await superuser_conn.execute(
+                    "UPDATE consent_records SET granted_at = $2 WHERE id = $1", stored.consent_id, at)
         assert (await svc.get_consent_status(owner)).missing == ("privacy_policy",), name
 
 

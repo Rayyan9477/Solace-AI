@@ -1,7 +1,11 @@
 # tests/deploy/test_mvp_250_caddy_edge.py
 """MVP-250 (+IF-18 edge rules): health checks probe /live with failure tolerance and retry windows;
 internal paths are never routed; site addresses come from env; Caddy holds only its own variables."""
-import json, re
+import base64, json, re, socket, ssl, struct
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import bcrypt
 import pytest
 from tests.deploy.conftest import REPO
 
@@ -29,7 +33,10 @@ def test_internal_paths_are_blocked_and_no_access_log():
     snippet = re.search(r"\(never_routed\)\s*\{(.*?)\n\}", CADDYFILE, re.S).group(1)
     for path in NEVER:
         assert path in snippet, path
-    assert not re.search(r"^\s*log\b", CADDYFILE, re.M)
+    # no access log in any site. WS-03.F4: the global options block configures the default logger (it removes the
+    # request's URI and headers from error lines), which is no access log
+    sites = re.sub(r"\A(?:[ \t]*(?:#[^\n]*)?\n)*\{\n.*?\n\}\n", "", CADDYFILE, count=1, flags=re.S)
+    assert sites != CADDYFILE and not re.search(r"^\s*log\b", sites, re.M)
 
 def test_caddy_runs_in_both_profiles_with_minimal_env(render):
     dev, strict = render("dev"), render("strict")
@@ -46,6 +53,7 @@ def test_adapted_config_blocks_metrics_before_proxying(caddy_adapt):
     text = json.dumps(cfg)
     assert '"uri": "/live"' in text and '"try_duration"' in text
     assert text.index('"/metrics*"') < text.index('"orchestrator-service:8000"')
+    assert not any("logs" in server for server in cfg["apps"]["http"]["servers"].values())   # no access log
 
 # --- WS-03.5 additions ------------------------------------------------------------------------------
 import secrets  # noqa: E402,I001  (below the brief's verbatim block)
@@ -334,3 +342,277 @@ def test_caddy_validate_accepts_the_caddyfile(sites):
                           timeout=300, check=False)
     assert proc.returncode == 0, proc.stderr[-2000:]
     assert "Valid configuration" in proc.stdout + proc.stderr
+
+# --- WS-03.F4: the edge keeps secrets out of its log and its own credentials away from the upstreams ---------------
+
+GRAFANA_IMAGE = "grafana/grafana:10.1.0"
+EDGE_PASSWORD = "synthetic-edge-password"
+_EDGE_BASIC = "Basic " + base64.b64encode(f"admin:{EDGE_PASSWORD}".encode()).decode()
+
+
+def _docker(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    # S603: a docker argv list (no shell) built from the test code's own arguments
+    return subprocess.run([shutil.which("docker") or "docker", *args], capture_output=True, text=True,  # noqa: S603
+                          encoding="utf-8", errors="replace", timeout=300, check=check)
+
+
+class _Edge:
+    """The repo Caddyfile in the pinned image on a private network: dev API and auth sites, and the dashboard sites of
+    ``grafana.localhost`` and ``jaeger.localhost`` on HTTPS with Caddy's internal CA. Removes what it started."""
+
+    def __init__(self, tmp_path: Path):
+        self.tmp_path = tmp_path
+        self.network = f"ws03f4-{secrets.token_hex(4)}"
+        self.name = f"{self.network}-caddy"
+        self.containers: list = []
+        _docker("network", "create", self.network)
+        # a request through a published port reaches the edge from the gateway: the client address of these tests
+        self.client = _docker("network", "inspect", self.network, "-f", "{{(index .IPAM.Config 0).Gateway}}").stdout.strip()
+
+    def run(self, name: str, image: str, *options: str, command: tuple = ()) -> str:
+        full = name if name == self.name else f"{self.network}-{name}"
+        _docker("run", "-d", "--name", full, "--network", self.network, *options, image, *command)
+        self.containers.append(full)
+        return full
+
+    def echo(self, aliases: list, port: int) -> None:
+        """An upstream that answers with the Authorization header it got, and with secrets in its response headers.
+        /big.bin is a download that no socket buffer holds."""
+        big = self.tmp_path / "big.bin"
+        with big.open("wb") as f:
+            f.truncate(64 * 1024 * 1024)
+        big.chmod(0o644)
+        config = self.tmp_path / f"echo-{port}.Caddyfile"
+        config.write_text("{\n    admin off\n}\n:%d {\n    header Location https://example.test/?code=SYNTHETIC-LOCATION-CODE\n"
+                          '    header X-Session-Token SYNTHETIC-RESPONSE-TOKEN\n    header X-Seen-Client {header.X-Forwarded-For}\n'
+                          '    handle /big.bin {\n        root * /srv\n        file_server\n    }\n'
+                          '    handle {\n        respond "AUTH=[{header.Authorization}]"\n    }\n}\n'
+                          % port, encoding="utf-8")
+        config.chmod(0o644)
+        options = [o for alias in aliases for o in ("--network-alias", alias)]
+        self.run(f"echo-{port}", CADDY_IMAGE, *options, "-v", f"{config.as_posix()}:/etc/caddy/Caddyfile:ro",
+                 "-v", f"{big.as_posix()}:/srv/big.bin:ro")
+
+    def start(self, *, dead: tuple = (), debug: bool = False) -> None:
+        caddyfile = REPO / "Caddyfile"
+        if debug:
+            caddyfile = self.tmp_path / "Caddyfile"
+            text = CADDYFILE.replace("\n{\n", "\n{\n    debug\n", 1)
+            assert text != CADDYFILE
+            caddyfile.write_text(text, encoding="utf-8")
+            caddyfile.chmod(0o644)
+        hashed = bcrypt.hashpw(EDGE_PASSWORD.encode(), bcrypt.gensalt(4)).decode()
+        env = {"CADDY_API_SITE": "http://api.localhost:8088", "CADDY_AUTH_SITE": "http://auth.localhost:8088",
+               "DOMAIN": "localhost", "CADDY_ADMIN_EMAIL": "dev-ops@example.invalid", "BASIC_AUTH_HASH": hashed}
+        options = ["-p", "127.0.0.1::8088", "-p", "127.0.0.1::443", "-v", f"{caddyfile.as_posix()}:/etc/caddy/Caddyfile:ro"]
+        for key, value in env.items():
+            options += ["-e", f"{key}={value}"]
+        for upstream in dead:   # the name resolves and nothing listens: the connection is refused
+            options += ["--add-host", f"{upstream}:127.0.0.1"]
+        self.run(self.name, CADDY_IMAGE, *options)
+        self.http = int(_docker("port", self.name, "8088/tcp").stdout.split(":")[-1])
+        self.https = int(_docker("port", self.name, "443/tcp").stdout.split(":")[-1])
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                _raw_status(self.http, "api.localhost", "/metrics")
+                root = _docker("exec", self.name, "cat", "/data/caddy/pki/authorities/local/root.crt").stdout
+                self.tls = ssl.create_default_context(cadata=root)
+                for site in ("grafana.localhost", "jaeger.localhost"):
+                    self.request("GET", site, "/")   # without credentials: the edge's own 401, no upstream
+                return
+            except (OSError, subprocess.CalledProcessError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(1)
+
+    def request(self, method: str, host: str, path: str, headers: dict | None = None, body: str | None = None) -> tuple:
+        """(status, body, headers) of one request; the dashboard hosts over verified TLS."""
+        if host.startswith(("grafana.", "jaeger.")):
+            conn = http.client.HTTPSConnection(host, self.https, context=self.tls, timeout=60)
+            conn.sock = self.tls.wrap_socket(socket.create_connection(("127.0.0.1", self.https), timeout=60),
+                                             server_hostname=host)
+        else:
+            conn = http.client.HTTPConnection("127.0.0.1", self.http, timeout=60)
+        try:
+            conn.request(method, path, body=body, headers={"Host": host, **(headers or {})})
+            response = conn.getresponse()
+            return response.status, response.read().decode(errors="replace"), response.headers
+        finally:
+            conn.close()
+
+    def abort(self, port: int, data: bytes) -> bytes:
+        """Send ``data``, read the start of the answer and reset the connection."""
+        with socket.create_connection(("127.0.0.1", port), timeout=60) as sock:
+            sock.sendall(data)
+            answer = sock.recv(1024)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        return answer
+
+    def leave_downloads(self) -> str:
+        """Leave a download halfway until the log says that a write to the client failed, and return the log. When
+        Caddy notices first that the client has gone, it logs ``reading: context canceled``, which names nobody."""
+        ending, errors = "aborting with incomplete response", []
+        for attempt in range(1, 21):
+            assert self.abort(self.http, _DOWNLOAD).startswith(b"HTTP/1.1 200")
+            deadline = time.monotonic() + 30   # the line comes after the client has gone
+            while len(errors) < attempt and time.monotonic() < deadline:
+                time.sleep(0.2)
+                log = self.logs()
+                errors = [json.loads(line)["error"] for line in log.splitlines() if ending in line]
+            if any(error.startswith("writing: write tcp ") for error in errors):
+                return log
+        pytest.fail(f"no write to the client failed in 20 downloads: {errors}")
+
+    def logs(self) -> str:
+        done = _docker("logs", self.name)
+        return done.stdout + done.stderr
+
+    def close(self) -> None:
+        for name in self.containers:
+            _docker("rm", "-f", "-v", name, check=False)
+        _docker("network", "rm", self.network, check=False)
+
+
+@pytest.fixture
+def edge(tmp_path):
+    started = _Edge(tmp_path)
+    try:
+        yield started
+    finally:
+        started.close()
+
+
+_UPGRADE = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": "c3ludGhldGljLXdzLWtleQ=="}
+# (host, path, headers): what a chat client, a clinician, Google and an operator send
+_SECRET_REQUESTS = [
+    ("api.localhost", "/api/v1/orchestrator/ws/11111111-1111-1111-1111-111111111111",
+     {**_UPGRADE, "Sec-WebSocket-Protocol": "solace.v1, bearer.SYNTHETIC-ACCESS-TOKEN"}),
+    ("api.localhost", "/api/v1/notifications/crisis-alerts/ack/SYNTHETIC-ACK-TOKEN",
+     {"Referer": "https://example.test/SYNTHETIC-REFERER-TOKEN", "X-Api-Key": "SYNTHETIC-API-KEY"}),
+    ("auth.localhost", "/api/v1/auth/oauth/google/callback?code=SYNTHETIC-CODE&state=SYNTHETIC-STATE",
+     {"Cookie": "session=SYNTHETIC-COOKIE", "Authorization": "Bearer SYNTHETIC-BEARER"}),
+    ("grafana.localhost", "/d/x?auth_token=SYNTHETIC-DASHBOARD-TOKEN", {"Authorization": _EDGE_BASIC}),
+    ("jaeger.localhost", "/search?token=SYNTHETIC-JAEGER-TOKEN", {"Authorization": _EDGE_BASIC}),
+    ("grafana.localhost", "/?k=SYNTHETIC-REFUSED-TOKEN",
+     {"Authorization": "Basic " + base64.b64encode(b"admin:SYNTHETIC-WRONG-PASSWORD").decode()}),
+]
+
+
+# an answer that the client leaves halfway
+_DOWNLOAD = b"GET /big.bin HTTP/1.1\r\nHost: auth.localhost\r\n\r\n"
+_CLIENT_FIELDS = {"uri", "headers", "remote_ip", "client_ip", "remote", "remote_addr", "user_agent"}
+
+
+def _assert_nothing_secret(log: str, client: str) -> None:
+    # "$2" starts a bcrypt hash; the client address counts in every line, also inside a message or an error text
+    for needle in ("SYNTHETIC", EDGE_PASSWORD, _EDGE_BASIC.split()[1], "c3ludGhldGljLXdzLWtleQ", "$2a$", "$2b$", client):
+        assert needle not in log, [line for line in log.splitlines() if needle in line][:3]
+    for line in log.splitlines():
+        entry = json.loads(line) if line.startswith("{") else {}
+        request = entry.get("request", {}) if str(entry.get("logger", "")).startswith("http.") else {}
+        assert not _CLIENT_FIELDS & set(request), entry
+        assert not _CLIENT_FIELDS & set(entry), entry
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_a_dead_upstream_puts_no_token_address_or_header_into_the_edge_log(edge):
+    edge.start(dead=("orchestrator-service", "notification-service", "user-service", "grafana", "jaeger"))
+    with ThreadPoolExecutor(len(_SECRET_REQUESTS)) as pool:   # each waits out lb_try_duration
+        statuses = list(pool.map(lambda r: edge.request("GET", r[0], r[1], r[2])[0], _SECRET_REQUESTS))
+    assert all(s in (502, 503) for s in statuses[:-1]) and statuses[-1] == 401, statuses
+    log = edge.logs()
+    errors = [json.loads(line) for line in log.splitlines() if '"logger":"http.log.error"' in line]
+    assert len(errors) >= 5 and all(e["request"]["method"] == "GET" and e["status"] in (502, 503) for e in errors)
+    _assert_nothing_secret(log, edge.client)
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_the_edge_log_stays_free_of_secrets_at_debug_level(edge):
+    """An operator who adds ``debug`` to find a fault: refused logins, dead upstreams and live round trips."""
+    edge.echo(["user-service", "grafana", "jaeger"], 8001)
+    edge.start(dead=("orchestrator-service", "notification-service"), debug=True)
+    with ThreadPoolExecutor(len(_SECRET_REQUESTS)) as pool:
+        list(pool.map(lambda r: edge.request("GET", r[0], r[1], r[2]), _SECRET_REQUESTS))
+    assert edge.request("GET", "auth.localhost", "/live")[2]["X-Seen-Client"] == edge.client
+    edge.abort(edge.https, b"GET / HTTP/1.1\r\n\r\n")   # no TLS: the handshake fails
+    with socket.create_connection(("127.0.0.1", edge.https), timeout=60) as sock, pytest.raises(ssl.SSLError):
+        edge.tls.wrap_socket(sock, server_hostname="other.example.test")   # a name the edge has no certificate for
+    log = edge.leave_downloads()
+    assert '"level":"debug"' in log and "upstream roundtrip" in log and "matched certificate in cache" in log
+    assert "no certificate matching TLS ClientHello" in log
+    _assert_nothing_secret(log, edge.client)
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_a_client_that_leaves_a_download_is_not_named_in_the_edge_log(edge):
+    """Without ``debug``: the error text of the broken connection held both of its addresses."""
+    edge.echo(["user-service"], 8001)
+    edge.start(dead=("orchestrator-service", "notification-service"))
+    assert edge.request("GET", "auth.localhost", "/live")[2]["X-Seen-Client"] == edge.client
+    log = edge.leave_downloads()
+    errors = [json.loads(line).get("error", "") for line in log.splitlines()]
+    broken = [error for error in errors if error.startswith("writing: write tcp ")]   # the cause stays readable
+    assert broken and all("->peer:" in error for error in broken), errors
+    _assert_nothing_secret(log, edge.client)
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_a_stray_certificate_challenge_does_not_name_its_client_in_the_edge_log(edge):
+    """Strict sites, without ``debug``: anyone can ask for a challenge path, and Caddy warns about an unknown one."""
+    hashed = bcrypt.hashpw(EDGE_PASSWORD.encode(), bcrypt.gensalt(4)).decode()
+    env = {"CADDY_API_SITE": "api.example.test", "CADDY_AUTH_SITE": "auth.example.test", "DOMAIN": "example.test",
+           "CADDY_ADMIN_EMAIL": "dev-ops@example.invalid", "BASIC_AUTH_HASH": hashed}
+    # no network at all, so no certificate is asked for outside
+    _docker("run", "-d", "--name", edge.name, "--network", "none", "-v", f"{(REPO / 'Caddyfile').as_posix()}:/etc/caddy/Caddyfile:ro",
+            *(o for key, value in env.items() for o in ("-e", f"{key}={value}")), CADDY_IMAGE)
+    edge.containers.append(edge.name)
+    warning = "looking up info for HTTP challenge"
+    deadline = time.monotonic() + 60
+    while warning not in edge.logs() and time.monotonic() < deadline:
+        _docker("exec", edge.name, "wget", "-qO-", "-U", "SYNTHETIC-AGENT", "--header", "Host: api.example.test",
+                "http://127.0.0.1/.well-known/acme-challenge/SYNTHETIC-CHALLENGE", check=False)
+        time.sleep(1)
+    lines = [line for line in edge.logs().splitlines() if warning in line]
+    assert lines and json.loads(lines[0])["host"] == "api.example.test"
+    _assert_nothing_secret("\n".join(lines), "127.0.0.1")
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_the_edge_credentials_stop_at_the_edge(edge):
+    edge.echo(["grafana"], 3000)
+    edge.echo(["jaeger"], 16686)
+    edge.start()
+    for host in ("grafana.localhost", "jaeger.localhost"):
+        status, body, _ = edge.request("GET", host, "/", {"Authorization": _EDGE_BASIC})
+        assert (status, body) == (200, "AUTH=[]"), host
+        assert edge.request("GET", host, "/")[0] == 401, host   # the edge still asks
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_an_operator_can_log_in_to_grafana_after_several_page_views(edge):
+    """The edge password differs from Grafana's admin password, as in the runbook: a forwarded one locked ``admin``."""
+    edge.run("grafana", GRAFANA_IMAGE, "--network-alias", "grafana",
+             "-e", "GF_SECURITY_ADMIN_PASSWORD=synthetic-grafana-password")
+    edge.start()
+    browser = {"Authorization": _EDGE_BASIC}   # a browser sends it with every request of the site
+    deadline = time.monotonic() + 120
+    while edge.request("GET", "grafana.localhost", "/api/health", browser)[0] != 200:
+        assert time.monotonic() < deadline, "grafana did not start"
+        time.sleep(2)
+    for _ in range(8):
+        edge.request("GET", "grafana.localhost", "/", browser)
+    status, body, headers = edge.request(
+        "POST", "grafana.localhost", "/login", {**browser, "Content-Type": "application/json"},
+        json.dumps({"user": "admin", "password": "synthetic-grafana-password"}))
+    assert status == 200, body
+    session = "; ".join(c.split(";")[0] for c in headers.get_all("Set-Cookie"))
+    status, body, _ = edge.request("GET", "grafana.localhost", "/api/user", {**browser, "Cookie": session})
+    assert status == 200 and json.loads(body)["login"] == "admin", body

@@ -82,7 +82,10 @@ class TreatmentPlannerSettings(BaseSettings):
     goal_review_interval_days: int = Field(default=14)
     enable_stepped_care: bool = Field(default=True)
     severity_session_multiplier: dict[str, float] = Field(
-        default_factory=lambda: {"minimal": 0.5, "mild": 0.75, "moderate": 1.0, "moderately_severe": 1.25, "severe": 1.5}
+        default_factory=lambda: {
+            SeverityLevel.MINIMAL.value: 0.5, SeverityLevel.MILD.value: 0.75, SeverityLevel.MODERATE.value: 1.0,
+            SeverityLevel.MODERATELY_SEVERE.value: 1.25, SeverityLevel.SEVERE.value: 1.5,
+        }
     )
     model_config = SettingsConfigDict(env_prefix="TREATMENT_PLANNER_", env_file=".env", extra="ignore")
 

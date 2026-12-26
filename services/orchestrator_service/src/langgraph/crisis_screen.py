@@ -25,6 +25,7 @@ from solace_clinical import (
     screen_text,
 )
 from solace_common.enums import CrisisLevel
+from solace_common.peer_http import peer_limits
 from solace_security.service_auth import service_auth_headers
 
 from ..events import session_uuid
@@ -319,7 +320,7 @@ class SafetyCheckClient:
     ) -> None:
         self._url = base_url.rstrip("/") + _SAFETY_CHECK_PATH
         self._timeout = timeout_seconds
-        self._http = httpx.AsyncClient(timeout=timeout_seconds, transport=transport)
+        self._http = httpx.AsyncClient(timeout=timeout_seconds, transport=transport, limits=peer_limits())
 
     async def check(self, *, user_id: str, session_id: str, turn_id: UUID, content: str, channel: str) -> RemoteCheck:
         """

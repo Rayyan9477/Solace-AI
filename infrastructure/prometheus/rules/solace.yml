@@ -193,6 +193,43 @@ groups:
           summary: "A metric that a crisis alert needs is missing, so that alert cannot fire"
           runbook_url: docs/runbooks/alerting.md#crisismetricmissing
 
+      # Since WS-15.F2 a therapy turn at risk that fails unexpectedly answers 200 with the safety reply, so no alert on
+      # HTTP 500 sees it. therapy-service has the series of every level at 0 from its start (WS-04.F5). Summed over the
+      # levels: several failures are one page.
+      - alert: TherapyTurnsFailedAtRisk
+        expr: |
+          sum by (service) (increase(solace_therapy_failed_turns_total[5m])) > 0
+          or
+          sum by (service) (
+            solace_therapy_failed_turns_total
+            unless
+            solace_therapy_failed_turns_total offset 5m
+          ) > 0
+        keep_firing_for: 1h
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} failed a turn at risk and sent the safety reply instead of a therapy answer"
+          runbook_url: docs/runbooks/alerting.md#therapyturnsfailedatrisk
+
+      - alert: TherapyTurnsFailedAtRisk
+        expr: |
+          sum by (service) (increase(solace_therapy_failed_turns_total[5m])) > 0
+          or
+          sum by (service) (
+            solace_therapy_failed_turns_total
+            unless
+            solace_therapy_failed_turns_total offset 5m
+          ) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} failed a turn at risk in the last 5 minutes and sent the safety reply"
+          runbook_url: docs/runbooks/alerting.md#therapyturnsfailedatrisk
+
   - name: solace-services
     rules:
       - alert: ServiceNotReady
@@ -269,3 +306,37 @@ groups:
         annotations:
           summary: "{{ $labels.service }} could not check whether a token is revoked in the last 5 minutes"
           runbook_url: docs/runbooks/alerting.md#tokenrevocationcheckerrors
+
+      # D-06: an ELEVATED assessment pages nobody, so the summary is the only notice a clinician gets. The service
+      # tries an owed one at least once an hour, which is within the hour of keep_firing_for and the 5 minutes before it.
+      - alert: MonitoringAlertDeliveryFailed
+        expr: |
+          sum by (service) (increase(solace_monitoring_alert_delivery_total{outcome="failed"}[5m])) > 0
+          or
+          sum by (service) (
+            solace_monitoring_alert_delivery_total{outcome="failed"}
+            unless
+            solace_monitoring_alert_delivery_total{outcome="failed"} offset 5m
+          ) > 0
+        keep_firing_for: 1h
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }} could not deliver a risk monitoring summary to any clinician"
+          runbook_url: docs/runbooks/alerting.md#monitoringalertdeliveryfailed
+
+      - alert: MonitoringAlertDeliveryFailed
+        expr: |
+          sum by (service) (increase(solace_monitoring_alert_delivery_total{outcome="failed"}[5m])) > 0
+          or
+          sum by (service) (
+            solace_monitoring_alert_delivery_total{outcome="failed"}
+            unless
+            solace_monitoring_alert_delivery_total{outcome="failed"} offset 5m
+          ) > 0
+        labels:
+          severity: page
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} could not deliver a risk monitoring summary to any clinician in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#monitoringalertdeliveryfailed

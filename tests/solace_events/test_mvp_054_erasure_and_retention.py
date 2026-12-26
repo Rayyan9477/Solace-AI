@@ -77,6 +77,19 @@ def _deleted(user_id: UUID) -> UserDeletedKafkaEvent:
     return UserDeletedKafkaEvent(user_id=user_id, reason="user_request")
 
 
+@pytest.fixture(autouse=True)
+def _rows_keep_the_age_the_setup_gave_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The store dates a row by its own clock (WS-04.F5); the rows these tests seed have an age of their own."""
+    save = InMemoryOutboxStore.save
+
+    async def seed(self: InMemoryOutboxStore, record: OutboxRecord, **kwargs: Any) -> None:
+        since = record.created_at
+        await save(self, record, **kwargs)
+        record.created_at = since
+
+    monkeypatch.setattr(InMemoryOutboxStore, "save", seed)
+
+
 def _row(event: Any, status: OutboxStatus = OutboxStatus.PUBLISHED, **fields: Any) -> OutboxRecord:
     return OutboxRecord.from_event(event).model_copy(update={"status": status, **fields})
 

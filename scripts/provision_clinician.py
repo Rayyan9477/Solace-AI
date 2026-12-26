@@ -19,7 +19,7 @@ import asyncio
 import contextlib
 import re
 import sys
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from typing import Any, NoReturn
 from urllib.parse import urlencode
 from uuid import UUID
@@ -156,17 +156,27 @@ def _left_behind(user_id: UUID | None) -> str:
     return f"account {user_id} may have been left behind without a link"
 
 
-async def _audit(event_type: AuditEventType, **fields: Any) -> bool:
+async def _audit(event_type: AuditEventType, *, outcome: AuditOutcome = AuditOutcome.SUCCESS, **fields: Any) -> bool:
     """Write one audit row, which takes 5 s at most, and wait for it also when interrupted; False when it was."""
     write = asyncio.ensure_future(audit_runtime.audit(
         event_type, actor_id="provision_clinician_cli", actor_type="system", action="provision_clinician",
-        outcome=AuditOutcome.SUCCESS, **fields))
+        outcome=outcome, **fields))
     try:
         await asyncio.shield(write)
     except asyncio.CancelledError:
         await asyncio.wait({write})
         return False
     return True
+
+
+async def _audit_left_behind(args: argparse.Namespace, user_id: UUID | None) -> None:
+    """The row of an account that an unfinished run may have left (WS-13.F6); one that was removed again needs none."""
+    if user_id is not None:
+        await _audit(
+            AuditEventType.ADMIN_CLINICIAN_PROVISIONED, outcome=AuditOutcome.ERROR, resource_type="user_account",
+            resource_id=str(user_id), subject_user_id=str(user_id),
+            details={"role": args.role.value, "on_call": args.on_call, "backup": args.backup,
+                     "reason_code": "account_left_behind"})
 
 
 async def provision(args: argparse.Namespace, service: UserService, *, frontend_url: str) -> tuple[UUID, str]:
@@ -186,10 +196,12 @@ async def provision(args: argparse.Namespace, service: UserService, *, frontend_
             on_call=args.on_call, backup=args.backup,
         )
     except ProvisioningCancelled as exc:  # Ctrl-C: asyncio.run cancels this task
+        await _audit_left_behind(args, exc.user_id)
         raise ProvisionCliError(EXIT_ERROR, f"interrupted; {_left_behind(exc.user_id)}") from None
     if result.error_code == "EMAIL_EXISTS":
         raise ProvisionCliError(EXIT_EXISTS, "this email already has an account")
     if not result.success or result.user_id is None or result.setup_token is None:
+        await _audit_left_behind(args, result.user_id)
         raise ProvisionCliError(
             EXIT_ERROR, f"the account could not be created ({result.error_code}); {_left_behind(result.user_id)}")
 
@@ -200,19 +212,22 @@ async def provision(args: argparse.Namespace, service: UserService, *, frontend_
         subject_user_id=str(result.user_id),
         details={"role": args.role.value, "on_call": args.on_call, "backup": args.backup})
     if args.assign is not None:
-        assigned = False
+        assigned, doubt = False, ""
+        assignment = {"resource_type": "clinician", "resource_id": str(result.user_id), "subject_user_id": str(args.assign)}
         try:
             # The operator has no user id of their own; "system" is the role for work outside a request.
             assigned = uninterrupted and (await service.assign_patient(
                 result.user_id, args.assign, requesting_user_id=result.user_id, requesting_role="system")).success
         except (Exception, asyncio.CancelledError) as exc:  # interrupted or not, the link must still be printed
             logger.error("provision_assignment_failed", user_id=str(result.user_id), error_type=type(exc).__name__)
+            doubt = " as far as is known: the store did not answer, and the assignment may exist"
+            await _audit(AuditEventType.ADMIN_ASSIGNMENT_CHANGED, outcome=AuditOutcome.ERROR, **assignment,
+                         details={"role": "clinician", "reason_code": "assignment_unconfirmed"})
         if not assigned:
             raise ProvisionCliError(
-                EXIT_ERROR, "the account was created, but the patient was not assigned; use POST /api/v1/admin/assignments",
-                created=created)
-        await _audit(AuditEventType.ADMIN_ASSIGNMENT_CHANGED, resource_type="clinician",
-                     resource_id=str(result.user_id), subject_user_id=str(args.assign), details={"role": "clinician"})
+                EXIT_ERROR, f"the account was created, but the patient was not assigned{doubt}; "
+                            "use POST /api/v1/admin/assignments", created=created)
+        await _audit(AuditEventType.ADMIN_ASSIGNMENT_CHANGED, **assignment, details={"role": "clinician"})
     return created
 
 
@@ -269,6 +284,20 @@ def _configure_stderr_logging() -> None:
     structlog.configure(logger_factory=structlog.PrintLoggerFactory(sys.stderr))
 
 
+def _on_loop_error(loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+    """A second Ctrl-C ends the loop while ``provision`` still cleans up. Its refusal then reaches nobody, and asyncio
+    would print it with a traceback; ``main`` has the one line for this case."""
+    if not isinstance(context.get("exception"), ProvisionCliError):
+        loop.default_exception_handler(context)
+
+
+def _run_to_the_end(work: Coroutine[Any, Any, tuple[UUID, str]]) -> tuple[UUID, str]:
+    """``asyncio.run`` with the handler above."""
+    with asyncio.Runner() as runner:
+        runner.get_loop().set_exception_handler(_on_loop_error)
+        return runner.run(work)
+
+
 def main(argv: Sequence[str] | None = None, *, service_factory: ServiceFactory | None = None,
          configure_logging: bool = False) -> int:
     """Run the command and return its exit code (``--help`` exits instead)."""
@@ -281,7 +310,7 @@ def main(argv: Sequence[str] | None = None, *, service_factory: ServiceFactory |
         with contextlib.redirect_stdout(sys.stderr):
             if configure_logging:
                 _configure_stderr_logging()
-            created = asyncio.run(_run(args, service_factory or default_service_factory))
+            created = _run_to_the_end(_run(args, service_factory or default_service_factory))
     except ProvisionCliError as exc:
         code, created, message = exc.exit_code, exc.created, str(exc)
     except _SAFE_ERRORS as exc:

@@ -10,27 +10,33 @@ Principles: Event-Driven Architecture, Consumer Groups, At-Least-Once Delivery
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Callable, Awaitable
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from pydantic import BaseModel, Field, ConfigDict
 import structlog
 
+from solace_clinical import level_rank
+from solace_common.enums import CrisisLevel
 from solace_events.errors import NonRetryableEventError
 from solace_events.schemas import EVENT_REGISTRY, BaseEvent
 
 try:
-    from .aggregations import AnalyticsAggregator, as_utc
+    from .aggregations import AnalyticsAggregator, MetricBucket, as_utc
 except ImportError:
-    from aggregations import AnalyticsAggregator, as_utc
+    from aggregations import AnalyticsAggregator, MetricBucket, as_utc
 
 logger = structlog.get_logger(__name__)
 
 EventHandler = Callable[["AnalyticsEvent"], Awaitable[None]]
+
+# How many turns the consumer remembers to count a notice and its assessment once. An older one counts twice.
+MAX_REMEMBERED_TURNS = 10_000
 
 # Log contract (MVP-109): a failure line carries event_type, event_id, error_type and counts only.
 # No payload value, identifier value or exception text is logged.
@@ -48,6 +54,19 @@ def _safe_event_id(value: Any) -> str:
         return str(UUID(str(value)))
     except ValueError:
         return str(UUID(int=0))
+
+
+def _severity(level: str) -> int:
+    """The rank of ``level``. One that is not known ranks above CRITICAL: it may be a crisis."""
+    try:
+        return level_rank(CrisisLevel.from_string(level))
+    except ValueError:
+        return level_rank(CrisisLevel.CRITICAL) + 1
+
+
+def _is_notice(level: str) -> bool:
+    """Whether a detection of ``level`` is below HIGH. A level that is not known is not: it counts as a crisis."""
+    return _severity(level) < level_rank(CrisisLevel.HIGH)
 
 
 def _raw_event_id(event_data: Any) -> str:
@@ -227,6 +246,21 @@ class EventFilter:
         return True
 
 
+@dataclass(frozen=True)
+class _CountedTurn:
+    """The assessment that was counted for a turn: where the store holds it, and what it stands for."""
+    level: str
+    detection_layer: int
+    counted_at: datetime
+    # A notice was counted, and the assessment that the safety service publishes for the same turn has not come yet.
+    notice_only: bool
+
+    def is_in(self, bucket: MetricBucket) -> bool:
+        """Whether ``bucket`` is the one that ``track_safety_assessment`` counted this assessment in."""
+        labels = {"risk_level": self.level, "detection_layer": str(self.detection_layer)}
+        return bucket.labels == labels and bucket.window.contains(self.counted_at)
+
+
 class AnalyticsEventProcessor:
     """Processes events and feeds them to the aggregator."""
 
@@ -235,6 +269,11 @@ class AnalyticsEventProcessor:
         self._handlers: dict[str, list[EventHandler]] = {}
         self._default_handlers: list[EventHandler] = []
         self._lock = asyncio.Lock()
+        # The turns with a counted assessment, the oldest first. In memory only, as the counts are.
+        # The key is made of the user and the turn, and names neither; the entry says what the store says too, a level and a
+        # time. An erasure has nothing to remove here.
+        self._counted_turns: OrderedDict[UUID, _CountedTurn] = OrderedDict()
+        self._counting = asyncio.Lock()
 
     def register_handler(self, event_type: str, handler: EventHandler) -> None:
         """Register handler for specific event type."""
@@ -300,10 +339,12 @@ class AnalyticsEventProcessor:
         incident (which emits BOTH assessment.completed AND crisis.detected) is not
         double-counted, and every safety.* event is not miscounted as an assessment:
           safety.assessments  <- safety.assessment.completed
-          safety.crisis_events <- safety.crisis.detected
+          safety.crisis_events <- safety.crisis.detected of HIGH, CRITICAL or an unknown level
           safety.escalations   <- safety.escalation.triggered (the authoritative "an
                                    escalation was actually triggered" event, emitted by
                                    both auto-escalation and the /escalate endpoint)
+        A safety.crisis.detected below HIGH is a notice: the orchestrator sends it when it got no answer from the safety
+        service. It counts as an assessment, once with the safety.assessment.completed of its turn (WS-13.F8).
         """
         payload = event.payload
         try:
@@ -312,7 +353,11 @@ class AnalyticsEventProcessor:
             detection_layer = 1
 
         if event.event_type == "safety.crisis.detected":
-            crisis_level = str(payload.get("crisis_level") or payload.get("risk_level") or "NONE")
+            level = payload.get("crisis_level") or payload.get("risk_level")
+            if level and _is_notice(str(level)):
+                await self._count_assessment(event, str(level), detection_layer, notice=True)
+                return
+            crisis_level = str(level or "NONE")
             await self._aggregator.track_crisis_event(crisis_level, detection_layer, timestamp=event.timestamp)
         elif event.event_type == "safety.escalation.triggered":
             await self._aggregator.track_escalation(
@@ -322,12 +367,58 @@ class AnalyticsEventProcessor:
             )
         elif event.event_type == "safety.assessment.completed":
             risk_level = str(payload.get("risk_level") or payload.get("crisis_level") or "NONE")
-            await self._aggregator.track_safety_assessment(risk_level, detection_layer, timestamp=event.timestamp)
+            await self._count_assessment(event, risk_level, detection_layer, notice=False)
         else:
             # Other safety.* events (crisis.resolved, incident.*, plan.*,
             # risk.level_changed, ...) are not clinical counters here — ignore them so
             # they don't inflate the assessment count.
             logger.debug("safety_event_not_counted", event_type=safe_event_type(event.event_type))
+
+    async def _count_assessment(self, event: AnalyticsEvent, level: str, detection_layer: int, *, notice: bool) -> None:
+        """Count one assessment, but a notice and an assessment of the same user and turn only once, in either order.
+
+        The one count has the higher level of the two. Two assessments of a turn both count, as the message and the reply
+        are two checks; the notice stands for the first.
+        """
+        if AnalyticsEvent._NIL_UUID in (event.user_id, event.correlation_id):  # an id that could not be read names no turn
+            await self._aggregator.track_safety_assessment(level, detection_layer, timestamp=event.timestamp)
+            return
+        turn = uuid5(event.correlation_id, str(event.user_id))
+        async with self._counting:
+            known = self._counted_turns.get(turn)
+            notice_only = notice and (known is None or known.notice_only)
+            own_check = known is not None and not notice and not known.notice_only
+            if known is None or own_check or _severity(level) > _severity(known.level):
+                # Counted before the lower level is taken out: an event that fails here changes nothing and is tried again.
+                await self._aggregator.track_safety_assessment(level, detection_layer, timestamp=event.timestamp)
+                if own_check:
+                    return
+                # The store reads a time in the future as now.
+                counted_at = min(as_utc(event.timestamp), datetime.now(timezone.utc))
+                counted = _CountedTurn(level, detection_layer, counted_at, notice_only)
+                if known is None or self._replace_count(known, counted):
+                    known = counted
+            else:
+                logger.debug("safety_assessment_already_counted", event_type=safe_event_type(event.event_type))
+            self._counted_turns[turn] = replace(known, notice_only=notice_only)
+            if len(self._counted_turns) > MAX_REMEMBERED_TURNS:
+                self._counted_turns.popitem(last=False)
+
+    def _replace_count(self, lower: _CountedTurn, higher: _CountedTurn) -> bool:
+        """Take the count of ``lower`` out of the store. Not when the store did not keep ``higher``: a turn is never lost."""
+        store = self._aggregator.store
+        buckets = store._buckets.get("safety.assessments", {})
+        if not any(higher.is_in(bucket) for bucket in buckets.values()):
+            return False
+        for key, bucket in buckets.items():
+            if lower.is_in(bucket):
+                bucket.count -= 1
+                bucket.sum_value -= bucket.values.pop()  # every value of a counter is 1
+                if not bucket.count:
+                    del buckets[key]
+                store._stats["records_evicted"] += 1  # it stays total_records minus what the store holds
+                break
+        return True
 
     async def _handle_therapy_event(self, event: AnalyticsEvent) -> None:
         """Handle therapy-related events."""

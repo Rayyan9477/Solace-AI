@@ -91,7 +91,7 @@ def test_every_documented_error_code_of_register_and_login_can_occur():
 def test_the_page_promises_no_more_than_the_service_does():
     register = _section("POST", "/api/v1/auth/register")
     assert "does not wait for any email" in register and "equally fast" not in register
-    assert "not delivered yet" in register  # international domains, until notification-service keeps the ASCII form
+    assert "not delivered" not in register and "xn--" not in register  # notification-service sends to such a domain
     callback = _section("GET", "/api/v1/auth/oauth/google/callback")
     [failed] = [line for line in callback.splitlines() if "`oauth_failed`" in line]
     assert "Start again" in failed and "do not retry" in failed

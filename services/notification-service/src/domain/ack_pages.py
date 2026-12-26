@@ -21,9 +21,14 @@ ACK_RESPONSE_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; form-action 'self'",
 }
 
-_ACKNOWLEDGED = ("Alert acknowledged", "The alert is acknowledged. Open the patient record now.")
+# The link does not say who used it, so it gives no access to the record: that needs an acknowledgement by id.
+_ACKNOWLEDGED = ("Alert acknowledged",
+                 "The alert is acknowledged. This link does not say who you are, so it does not open the patient record. "
+                 "Sign in and acknowledge the alert by its id, which is in the page you got. Then open the record.")
 _ALREADY_ACKNOWLEDGED = ("Alert already acknowledged",
-                         "This alert was already acknowledged. If you are not sure who has taken it over, check with your team.")
+                         "This alert was already acknowledged. If you are not sure who has taken it over, check with your team. "
+                         "If it was you, with a link, and you cannot open the patient record: "
+                         "Sign in and acknowledge the alert by its id, which is in the page you got.")
 _RESOLVED = ("Alert already resolved", "This alert was already resolved. There is nothing left to acknowledge.")
 _REFUSED = ("Link not valid",
             "This link is unknown, has expired or was replaced by a newer page. The alert was not acknowledged. "

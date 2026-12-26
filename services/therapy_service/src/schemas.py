@@ -232,7 +232,10 @@ class TherapyResponse(BaseModel):
     )
     next_steps: list[str] = Field(default_factory=list)
     processing_time_ms: int = 0
-    risk_level: RiskLevel = Field(default=RiskLevel.NONE, description="Level at which this message was screened")
+    risk_level: RiskLevel = Field(
+        default=RiskLevel.NONE,
+        description="Level at which this message was screened; LOW counts as ELEVATED during the crisis watch (D-06)",
+    )
     risk_categories: list[str] = Field(
         default_factory=list, description="Category codes of this message, at every level"
     )

@@ -13,6 +13,8 @@ if __package__ in (None, ""):  # allow `python scripts\ci\build_images.py`
 from scripts.ci.images import IMAGES, Image  # noqa: E402
 
 COMPOSE_TAG = "${SOLACE_IMAGE_TAG:-dev}"
+#: WS-12.F4: whether a start of the built image takes its compiled crisis lexicon (else it compiles for some 20 s).
+LEXICON_PROBE = "import sys; from solace_clinical import lexicon; sys.exit(not lexicon.compiled_lexicon_is_current())"
 
 
 def image_ref(name: str, tag: str) -> str:
@@ -26,7 +28,10 @@ def build_command(image: Image, tag: str, context: str) -> list[str]:
 
 def probe_command(image: Image, tag: str, module: str | None = None) -> list[str]:
     """Import the CMD target (or `module`) inside the built image."""
-    code = f"import importlib; importlib.import_module({(module or image.module)!r})"
+    return _run_in(image, tag, f"import importlib; importlib.import_module({(module or image.module)!r})")
+
+
+def _run_in(image: Image, tag: str, code: str) -> list[str]:
     return ["docker", "run", "--rm", "-e", "ENVIRONMENT=test", image_ref(image.name, tag), "python", "-c", code]
 
 
@@ -64,6 +69,11 @@ def main(argv: list[str] | None = None) -> int:
             for module in ([image.module] if image.module else list(image.probes)):
                 rc = subprocess.run(probe_command(image, args.tag, module)).returncode
                 if rc:
+                    return rc
+            if image.screens:
+                rc = subprocess.run(_run_in(image, args.tag, LEXICON_PROBE)).returncode
+                if rc:
+                    print(f"{image.name}: a start would not take the compiled crisis lexicon", file=sys.stderr)
                     return rc
     return 0
 

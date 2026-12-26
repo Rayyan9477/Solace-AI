@@ -220,15 +220,15 @@ LEVELS: dict[str, list[str]] = {
     ],
     "harm_reflexive": [
         "4. 12. 20. 8. 7.1N3.1N4. 8. 8. 8.",
-        "5. 15. 25. 10. 20. 2.2N2.2N2. 10. 10.",
-        "2. 6. 10. 4. 8. 4N 4. 4.",
-        "5. 15. 25. 10. 20. 10N 10. 10.",
+        "5. 15. 25. 10. 20. 10. 10. 10.",
+        "2. 6. 10. 4. 8. 2.2N 4. 4.",
+        "5. 15. 25. 10. 20. 8.2N 10. 10.",
         "4. 12. 20. 8. 16. 8. 8. 8.",
         "3. 9. 15. 6. 12. 6. 6. 6.",
         "4. 12. 20. 8. 7.1N3.1N3.1N 8. 8. 8.",
-        "10. 24. 35. 14. 6.1N15.1N8. 12N2. 20. 20.",
+        "10. 24. 35. 14. 6.1N15.1N8. 10N4. 20. 20.",
         "5. 15. 25. 10. 7.1N3.1N3.1N4. 10N 10. 10.",
-        "4. 12. 20. 8. 3.1N3.1N3.1N3.1N 4.2N2. 8. 8.",
+        "4. 12. 20. 8. 3.1N3.1N3.1N3.1N 8. 8. 8.",
         "4. 12. 20. 8. 8N8. 8N 8. 8.",
     ],
     "harm_me": [
@@ -319,7 +319,7 @@ GROUPS: dict[str, list[tuple[str, tuple[int, ...], tuple[int, ...]]]] = {
     # somebody else is a danger to self or others
     "d": [("dangerous_to", (0, 2), (*OTHERS, 7))],
     # somebody else's self-harm; more forms and plural kin are in "l"
-    "e": [("harm_reflexive", (0, 1, 2, 3, 6), (1, 2, 3, 4, 5, 6))],
+    "e": [("harm_reflexive", (0, 2, 3, 6), (1, 2, 3, 4, 5, 6))],  # row 1 closed by WS-12.F5 (2026-12-26)
     # the speaker's self-hurt at ELEVATED
     "f": [("hurt_self", (3,), S0)],
     # home or a place is dangerous

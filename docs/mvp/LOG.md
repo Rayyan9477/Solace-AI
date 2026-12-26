@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-26 (14:05 UTC): clean-up of W1 to W3 complete (in the 14:06 commit); testing round and final live run pass; W4 in `w4fix`
+- At 14:03 UTC (tracker): 276 of 334 done; 37 held in review; 0 in progress; 21 not started. 198 files in `exec-state/pending/`. HEAD `1dcc028` at 14:03 UTC; the 14:06 UTC commit follows.
+- The clean-up of W1 to W3 is complete: all audit rows; the follow-ups WS-03.F4, 03.F5, 04.F4, 04.F5, 06.F3, 06.F4, 10.F2, 12.F4, 13.F4, 13.F6, 13.F7, 13.F8, 14.F5, 14.F6, 15.F2, 15.F3, 16.F3; all seven important bugs of the bug round; the live restart suite; word list 1.1 (WS-12.F5).
+- Testing round: 747 test files, 41,388 passed. Every group with the word list: 44,316 passed (17 wall-clock cases on the overloaded machine; their 15 files passed twice alone).
+- Final live run: 169 of 169. Strict: boot 56, chat 29, crisis 14, phrase recall 1, negative phrases 3, faults 14, restart 2, selftest 13. Dev: boot 25, chat 12.
+- Open, not blocking: three minor findings of WS-12.F5 (round 3 of `wf_b2ec8f42-c50`, before the W4 landing); a rare 502 at the edge, seen once in the first live run (cause open, not seen again); the limit on roster lookups under a storm of pages (hand-off written).
+- W4 next: worktree `w4fix` (`077638b`) = all held W4 and W5 tasks plus the clean-up, without word list 1.1; tested (56,731 passed; seven join spots closed and reviewed). Copy `wip/W4-TREE-with-fixes.patch.gz`. Not started in W4: WS-01.10, WS-01.13, WS-04.14, WS-05.18. Then the W4 live pass and the landing.
+- ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-26 (07:56 UTC): all seven important bugs fixed and joined in `w3bug` (now `030df88`); testing round prepared
 - At 07:56 UTC (tracker): 276 of 334 done; 37 held in review; 0 in progress; 21 not started. 198 files in `exec-state/pending/`. Pushed `bc1eba5`, `c341297`, `6c5726f`, `8808e0e` (07:55 UTC; HEAD).
 - All seven important bugs of the bug round are fixed and joined (clinical-2 with WS-15.F3). Joined and tested in `w3bug` (now `030df88`; safety copy `exec-state/wip/W3-FIXES-joined.patch`): WS-04.F5, WS-13.F8, WS-06.F4, WS-15.F3. The known red (`test_mvp_072_client_contract`) is green again.

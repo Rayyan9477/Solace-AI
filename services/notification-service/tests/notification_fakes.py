@@ -20,16 +20,26 @@ START = datetime(2026, 10, 19, 8, 0, tzinfo=UTC)
 
 
 class FixedClock:
-    """A clock that moves only when the test says so: ``clock()`` reads it, ``advance(seconds)`` moves it."""
+    """A clock that moves only when the test says so: ``clock()`` reads it, ``advance(seconds)`` moves it.
+
+    ``monotonic()`` moves with it. ``step(seconds)`` sets the wall clock alone, as an administrator or NTP does.
+    """
 
     def __init__(self, start: datetime = START) -> None:
-        self._now = start
+        self._now, self._elapsed = start, 1000.0
 
     def __call__(self) -> datetime:
         return self._now
 
     def advance(self, seconds: float) -> None:
+        self.step(seconds)
+        self._elapsed += seconds
+
+    def step(self, seconds: float) -> None:
         self._now += timedelta(seconds=seconds)
+
+    def monotonic(self) -> float:
+        return self._elapsed
 
 
 class FakeRoster:
@@ -119,5 +129,5 @@ def make_pager(*, roster: Any, notifier: Any, clock: FixedClock, fallback: str =
                              fallback_oncall_email=fallback, alert_coalesce_seconds=window, repage_after_seconds=900,
                              max_repages=3)
     pager = CrisisPager(episodes=episodes, deliveries=deliveries, roster=roster, notifier=notifier, settings=settings,
-                        clock=clock)
+                        clock=clock, monotonic=clock.monotonic)
     return pager, episodes, deliveries

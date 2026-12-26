@@ -64,7 +64,7 @@ For staff only. The patient apps do not call these:
 | User | `/api/v1/admin/assignments` | POST | Assign a patient to a clinician (admin) |
 | User | `/api/v1/admin/erasure-requests/{request_id}` | GET | State of a deletion (admin) |
 | Notification | `/api/v1/notifications/crisis-alerts/ack/{token}` | GET, POST | Page of the one-time link, without a login |
-| Notification | `/api/v1/notifications/crisis-alerts/{alert_id}/acknowledge` | POST | Acknowledge an alert (clinician, admin) |
+| Notification | `/api/v1/notifications/crisis-alerts/{alert_id}/acknowledge` | POST | Acknowledge an alert (clinician, admin). Send `{"level": ...}`, the level that was shown: 409 `ALERT_LEVEL_CHANGED` if the alert is open at another one |
 | Notification | `/api/v1/notifications/crisis-alerts/{alert_id}/resolve` | POST | Resolve an alert (clinician, admin) |
 
 The list of alerts, `/api/v1/notifications/crisis-alerts` without anything after it, is not reachable from outside today.

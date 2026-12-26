@@ -14,7 +14,7 @@ import structlog
 from solace_clinical import crisis_resources, level_rank
 
 from .domain.models import SessionEndResult, SessionStartResult, TherapyMessageResult
-from .domain.service import TherapyOrchestrator, shown_locale
+from .domain.service import TherapyOrchestrator, screen_therapy_message, shown_locale
 from .infrastructure.redis_session_repository import SessionPersistConflict
 from .schemas import (
     RiskLevel, SessionPhase, TherapyModality, TechniqueDTO, HomeworkDTO,
@@ -62,21 +62,34 @@ def _raise_for_failure(
 ) -> None:
     """Raise the HTTP error of a result that did not succeed; its ``error`` text never leaves the service.
 
-    A failed turn at ELEVATED or above still names the risk and the crisis resources of ``locale`` in ``detail``,
-    and every failed turn says what it did without, such as a page that was not published.
+    A failed turn at ELEVATED or above, or in the crisis watch (D-06), still names its risk and the crisis resources
+    of ``locale`` in ``detail``, and every failed turn says what it did without, such as a page that was not published.
     """
     if result.success:
         return
     code = result.error_code or "INTERNAL_ERROR"
     status_code, text = _FAILURES.get(code, _OTHER_FAILURE)
     detail: dict[str, Any] = {"code": code, "message": text}
-    if isinstance(result, TherapyMessageResult) and level_rank(result.risk_level) >= level_rank(RiskLevel.ELEVATED):
+    if isinstance(result, TherapyMessageResult) and (
+            result.crisis_watch or level_rank(result.risk_level) >= level_rank(RiskLevel.ELEVATED)):
         detail.update(risk_level=result.risk_level.value, risk_categories=result.risk_categories,
                       resources=crisis_resources(locale))
     if isinstance(result, TherapyMessageResult) and result.degraded:
         detail["degraded"] = result.degraded
     logger.warning("therapy_request_failed", error_code=code, status_code=status_code)
     raise HTTPException(status_code=status_code, detail=detail)
+
+
+def _unanswered_message(status_code: int, text: str, message: str, locale: str) -> HTTPException:
+    """The error of a message that the domain gave no result for. At ELEVATED or above it names the risk and the
+    crisis resources of ``locale``, like a failed result. The domain answers such a message itself, so this is the
+    last line."""
+    screen = screen_therapy_message(message)
+    if level_rank(screen.level) < level_rank(RiskLevel.ELEVATED):
+        return HTTPException(status_code=status_code, detail=text)
+    return HTTPException(status_code=status_code, detail={
+        "code": "INTERNAL_ERROR", "message": text, "risk_level": screen.level.value,
+        "risk_categories": sorted(screen.categories), "resources": crisis_resources(locale)})
 
 
 def _session_busy(session_id: UUID) -> HTTPException:
@@ -364,19 +377,15 @@ async def process_message(
         raise
     except ValidationError as e:  # a ValueError, but raised by the service's own models: a server fault
         logger.error("message_processing_error", error_type=type(e).__name__, session_id=str(session_id))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to process therapy message"
-        )
+        raise _unanswered_message(
+            status.HTTP_500_INTERNAL_SERVER_ERROR, "Failed to process therapy message", request.message, locale)
     except ValueError as e:
         logger.warning("message_processing_failed", error_type=type(e).__name__, session_id=str(session_id))
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request")
+        raise _unanswered_message(status.HTTP_400_BAD_REQUEST, "Invalid request", request.message, locale)
     except Exception as e:
         logger.error("message_processing_error", error_type=type(e).__name__, session_id=str(session_id))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to process therapy message"
-        )
+        raise _unanswered_message(
+            status.HTTP_500_INTERNAL_SERVER_ERROR, "Failed to process therapy message", request.message, locale)
 
 
 @router.post("/sessions/{session_id}/end", response_model=SessionSummaryDTO, status_code=status.HTTP_200_OK)

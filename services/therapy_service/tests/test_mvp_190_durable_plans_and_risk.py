@@ -298,7 +298,7 @@ async def test_mvp_192_cas_rebases_when_the_durable_key_is_gone() -> None:
     await store.save_session_cas_merge(session)
     stored = await store.get_session(session.session_id)
     assert stored is not None and stored.version == session.version
-    assert 0 < await client.ttl(store._session_key(session.session_id)) <= 86400
+    assert 0 < await client.ttl(store._session_key(session.session_id)) <= 14 * 86400
 
 
 async def test_mvp_192_a_live_session_is_stored_again_after_its_key_expired() -> None:

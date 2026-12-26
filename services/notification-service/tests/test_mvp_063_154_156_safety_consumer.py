@@ -63,7 +63,7 @@ def _env(notifier, clock=None, roster=None, fallback=FALLBACK):
     clock, roster = clock or FixedClock(), roster or FakeRoster(on_call=[C1])
     pager, episodes, deliveries = make_pager(roster=roster, notifier=notifier, clock=clock, fallback=fallback)
     digest = RiskDigest(episodes=episodes, deliveries=deliveries, roster=roster, notifier=notifier,
-                        settings=pager.settings, clock=clock)
+                        settings=pager.settings, clock=clock, monotonic=clock.monotonic)
     return pager, digest, episodes, clock
 
 
@@ -271,16 +271,20 @@ async def test_mvp_156_risk_alert_failure_is_counted_logged_and_retried() -> Non
     assert await digest.send_due() == 1
 
 
-async def test_mvp_156_risk_alert_gives_up_loudly(monkeypatch) -> None:
-    monkeypatch.setattr(monitoring, "RISK_DIGEST_MAX_ATTEMPTS", 2)
-    pager, digest, episodes, clock = _env(FakeNotifier(reject={C1.email, FALLBACK}))
+async def test_mvp_156_a_risk_alert_that_nobody_gets_is_loud_and_stays_owed(monkeypatch) -> None:
+    """It gave up here until WS-13.F7: see ``test_ws13_f7_digest_outage.py``."""
+    monkeypatch.setattr(monitoring, "RISK_DIGEST_CRITICAL_ATTEMPTS", 2)
+    notifier = FakeNotifier(reject={C1.email, FALLBACK})
+    pager, digest, episodes, clock = _env(notifier)
     await digest.record(user_id=uuid4(), level="ELEVATED", categories=[], correlation_id=uuid4())
     clock.advance(900)
     with structlog.testing.capture_logs() as logs:
         await digest.send_due()
         await digest.send_due()
     assert any(entry["event"] == "risk_alert_undeliverable" and entry["log_level"] == "critical" for entry in logs)
-    assert await digest.send_due() == 0
+    notifier.reject.clear()
+    clock.advance(3600)
+    assert await digest.send_due() == 1
 
 
 async def test_mvp_156_the_digest_says_who_when_how_often_and_why() -> None:
@@ -339,7 +343,7 @@ async def test_mvp_150_every_digest_attempt_is_recorded_without_an_address() -> 
     notifier, user = FakeNotifier(reject={C1.email}), uuid4()
     clock, roster = FixedClock(), FakeRoster(on_call=[C1])
     pager, episodes, deliveries = make_pager(roster=roster, notifier=notifier, clock=clock)
-    digest = RiskDigest(episodes=episodes, deliveries=deliveries, roster=roster, notifier=notifier, settings=pager.settings, clock=clock)
+    digest = RiskDigest(episodes=episodes, deliveries=deliveries, roster=roster, notifier=notifier, settings=pager.settings, clock=clock, monotonic=clock.monotonic)
     await digest.record(user_id=user, level="ELEVATED", categories=[], correlation_id=uuid4())
     clock.advance(900)
     await digest.send_due()

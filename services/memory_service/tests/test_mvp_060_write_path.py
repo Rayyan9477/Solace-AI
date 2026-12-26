@@ -79,6 +79,9 @@ class _RecordingRedis:
     async def set_working_memory(self, working_memory) -> None:
         self.working.append(working_memory)
 
+    async def get_working_memory(self, user_id, session_id):
+        return SimpleNamespace(items=[])
+
     async def set_session_state(self, state) -> None: ...
 
 
@@ -134,6 +137,9 @@ class _GatedStores:
     async def set_working_memory(self, working_memory) -> None:
         if working_memory.items:
             await self._store("set_working_memory", working_memory.user_id)
+
+    async def get_working_memory(self, user_id, session_id):
+        return SimpleNamespace(items=[])
 
     async def set_session_state(self, state) -> None: ...
 

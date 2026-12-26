@@ -25,6 +25,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from solace_common.exceptions import DatabaseError
 from solace_common.utils import ValidationUtils
 
+from .silent_connections import watched_pool_options
+
 logger = structlog.get_logger(__name__)
 T = TypeVar("T")
 
@@ -163,6 +165,8 @@ def _is_local_host(host: str | None) -> bool:
 # --- RLS user GUC (MVP-058) ---------------------------------------------------------------------------------------
 _SET_RLS_USER_SQL: Final = "SELECT set_config('app.current_user_id', $1, false)"
 _RESET_RLS_USER_SQL: Final = "SELECT set_config('app.current_user_id', '', false)"
+# The caller has its result by then and waits for nothing but this (WS-06.F4).
+RLS_RESET_TIMEOUT_SECONDS = 5.0
 
 
 def _terminate_connection(conn: Any) -> None:
@@ -176,12 +180,14 @@ def _terminate_connection(conn: Any) -> None:
 async def _reset_rls_user(conn: Any) -> None:
     """Clear ``app.current_user_id`` before ``conn`` goes back to its pool.
 
-    A connection whose reset fails would carry the last user's id to its next borrower, so it is terminated
-    instead of being handed back. An ordinary failure never fails the request (the WARNING names the error class
-    only); a cancellation is re-raised after the connection is terminated.
+    A connection whose reset fails, or is not answered within ``RLS_RESET_TIMEOUT_SECONDS``, would carry the last
+    user's id to its next borrower, so it is terminated instead of being handed back. An ordinary failure never fails
+    the request (the WARNING names the error class only); a cancellation is re-raised after the connection is
+    terminated.
     """
     try:
-        await conn.execute(_RESET_RLS_USER_SQL)
+        async with asyncio.timeout(RLS_RESET_TIMEOUT_SECONDS):
+            await conn.execute(_RESET_RLS_USER_SQL)
     except BaseException as exc:
         _terminate_connection(conn)
         logger.warning("rls_guc_reset_failed", error=type(exc).__name__, action="connection_terminated")
@@ -409,6 +415,7 @@ class PostgresClient:
                     max_cached_statement_lifetime=self._settings.max_cached_statement_lifetime,
                     ssl=ssl_context,
                     init=self._init_connection,
+                    **watched_pool_options(self._settings.get_dsn(), ssl_context),
                 )
                 await check_new_pool_role(pool)  # strict only; closes the pool before raising
                 self._pool = pool

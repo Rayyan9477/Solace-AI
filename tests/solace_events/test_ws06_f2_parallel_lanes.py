@@ -378,7 +378,7 @@ async def test_ws06_f2_every_retry_waits_for_its_backoff():
             self.scheduled: dict[str, list[tuple[float, float, int]]] = {}  # event: from when, until when, its retries
 
         async def reset_to_pending(self, record_id: UUID, next_retry_at: Any = None, **kwargs: Any) -> bool:
-            until = (next_retry_at - EPOCH).total_seconds() if next_retry_at else 0.0
+            until = _now() + (kwargs.get("delay_seconds") or 0.0)
             if until > _now():  # not a claim that is given back
                 self.scheduled.setdefault(str(record_id), []).append(
                     (_now(), until, self._records[record_id].retry_count))

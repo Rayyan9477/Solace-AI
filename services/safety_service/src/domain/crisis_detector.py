@@ -24,6 +24,9 @@ logger = structlog.get_logger(__name__)
 
 _LEVELS = sorted(CrisisLevel, key=level_rank)
 
+# The key of the monotonic time of the last crisis. Only the service writes it, into its own memory.
+LAST_CRISIS_MONOTONIC = "last_crisis_monotonic"
+
 _RECOMMENDED_ACTIONS = {
     CrisisLevel.NONE: "continue",
     CrisisLevel.LOW: "monitor",
@@ -474,7 +477,8 @@ class CrisisDetector:
         """Whether the last crisis was HIGH or CRITICAL and within ``crisis_watch_seconds`` (MVP-090, D-06).
 
         The history can come from a request body, so a time that cannot be used (missing, malformed or in
-        the future) counts as recent. A time without a zone is UTC.
+        the future) counts as recent. A time without a zone is UTC. The history of the service itself also has the
+        monotonic time, and a clock that is set forward then does not end the watch early (WS-13.F8).
         """
         try:
             last_level = CrisisLevel.from_string(history.get("last_crisis_level"))
@@ -482,6 +486,9 @@ class CrisisDetector:
             return False
         if level_rank(last_level) < level_rank(CrisisLevel.HIGH):
             return False
+        moment = history.get(LAST_CRISIS_MONOTONIC)
+        if moment is not None and time.monotonic() - moment <= self._settings.crisis_watch_seconds:
+            return True
         try:
             last_time = datetime.fromisoformat(history.get("last_crisis_time"))
             if last_time.tzinfo is None:

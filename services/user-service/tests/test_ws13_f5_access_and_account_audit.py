@@ -613,7 +613,8 @@ async def test_a_registration_that_could_not_be_stored_is_an_error(world, monkey
     assert (await world.client.post(REGISTER, json=_registration())).status_code == 503
     [call] = world.spy.calls
     assert (call["outcome"], call["details"]) == (O.ERROR, {"reason_code": "registration_unavailable"})
-    assert _who(call) == ("user", "anonymous", None)
+    # The account that may be stored, although nobody confirmed it (WS-14.F6).
+    assert _who(call) == ("user", call["actor_id"], call["actor_id"]) and UUID(call["actor_id"])
 
 
 def _post(world, path: str, body: dict, send) -> asyncio.Task:

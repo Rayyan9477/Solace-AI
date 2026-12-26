@@ -45,6 +45,19 @@ def _group() -> str:
     return f"g-051-{uuid4().hex[:6]}"
 
 
+@pytest.fixture(autouse=True)
+def _rows_keep_the_age_the_setup_gave_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The store dates a row by the database's clock (WS-04.F5); the rows these tests seed have an age of their own."""
+    save = PostgresOutboxStore.save
+
+    async def seed(self: PostgresOutboxStore, record: OutboxRecord, **kwargs: Any) -> None:
+        await save(self, record, **kwargs)
+        async with self._pool.acquire() as conn:
+            await conn.execute("UPDATE event_outbox SET created_at = $2 WHERE id = $1", record.id, record.created_at)
+
+    monkeypatch.setattr(PostgresOutboxStore, "save", seed)
+
+
 async def test_mvp_051_two_reapers_never_redrive_the_same_row_twice(pg_migrated):
     group = _group()
     store = PostgresDLQStore(pg_migrated.app_pool)
@@ -131,7 +144,7 @@ async def test_mvp_137_a_lost_lease_leaves_the_lease_of_the_new_owner(pg_migrate
     assert len(await store.claim_redrivable([group], 2, 60.0)) == 2
     await store.release_redrivable(lost)
     assert await store.claim_redrivable([group], 2, 60.0) == []
-    await store.record_redrive_failure(retried.id, "late", datetime.now(UTC), False, lease_ends_at=lost[1].lease_ends_at)
+    await store.record_redrive_failure(retried.id, "late", 0.0, False, lease_ends_at=lost[1].lease_ends_at)
     assert await store.claim_redrivable([group], 2, 60.0) == []
     assert (await store.get(retried.id)).redrive_count == 1  # the attempt still counts against the budget
 
@@ -185,7 +198,7 @@ async def test_mvp_137_failures_back_off_and_then_park_on_their_own_budget(pg_mi
     stored = await store.get(rec.id)
     assert (stored.is_retriable, stored.redrive_count, stored.resolved) == (False, 3, False)
     assert (stored.resolution_notes, stored.next_retry_at) == ("redrive budget spent", None)
-    await store.record_redrive_failure(rec.id, "late", datetime.now(UTC), False)  # a reaper that lost its lease
+    await store.record_redrive_failure(rec.id, "late", 0.0, False)  # a reaper that lost its lease
     assert (await store.get(rec.id)).is_retriable is False
 
 

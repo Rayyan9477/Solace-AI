@@ -19,12 +19,17 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total", 
              # D-26 and session revocation: requested by WS-07.7 and WS-07.5
              "RateLimitBackendErrors": "solace_rate_limit_backend_errors_total",
              "TokenRevocationCheckErrors": "solace_token_revocation_check_errors_total",
+             # R-13-4, WS-13.F7: below HIGH the summary is the only notice a clinician gets
+             "MonitoringAlertDeliveryFailed": "solace_monitoring_alert_delivery_total",
+             # WS-04.F5: a turn at risk that failed is an HTTP 200 since WS-15.F2
+             "TherapyTurnsFailedAtRisk": "solace_therapy_failed_turns_total",
              # a renamed or unexported gauge would silence a crisis rule for ever
              "CrisisMetricMissing": "solace_crisis_alerts_unacknowledged"}
 CRISIS_PATH = {"CrisisAlertDeliveryFailed", "CrisisOutboxBacklog", "NotificationConsumerLag", "CrisisConsumerStalled", "DLQUnresolved",
-               "CrisisAlertsUnacknowledged", "CrisisEventPublishFailures", "CrisisMetricMissing"}
+               "CrisisAlertsUnacknowledged", "CrisisEventPublishFailures", "CrisisMetricMissing", "TherapyTurnsFailedAtRisk"}
 HEALTHCHECK = ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/healthy"]
-COUNTER_ALERTS = ("CrisisAlertDeliveryFailed", "CrisisEventPublishFailures", "RateLimitBackendErrors", "TokenRevocationCheckErrors")
+COUNTER_ALERTS = ("CrisisAlertDeliveryFailed", "CrisisEventPublishFailures", "RateLimitBackendErrors", "TokenRevocationCheckErrors",
+                  "MonitoringAlertDeliveryFailed", "TherapyTurnsFailedAtRisk")
 
 def _all_rules():
     return [r for g in yaml.safe_load(RULES.read_text(encoding="utf-8"))["groups"] for r in g["rules"]]
@@ -100,6 +105,14 @@ def test_alertmanager_looks_at_a_group_while_every_failing_now_episode_lasts():
         assert windows == [("5m", ""), ("", "5m")], alert
     # two looks per episode, so that one failed mail does not lose it
     assert max(_group_intervals()) * 2 <= FAILING_NOW - SCRAPE
+
+def test_the_summary_alert_is_held_longer_than_the_longest_pause_between_two_tries():
+    # else it would mail RESOLVED while a clinician still has not got the summary
+    source = (REPO / "services/notification-service/src/domain/monitoring.py").read_text(encoding="utf-8")
+    seconds = {n: int(v) for n, v in re.findall(r"^(RISK_DIGEST_\w+_SECONDS) = (\d+)$", source, flags=re.M)}
+    assert _rules()["MonitoringAlertDeliveryFailed"]["keep_firing_for"] == "1h"
+    # two sweeps: the pause can end just after one of them, and the next takes a moment to fail
+    assert seconds["RISK_DIGEST_MAX_PAUSE_SECONDS"] + 2 * seconds["RISK_DIGEST_SWEEP_SECONDS"] < FAILING_NOW - SCRAPE + 3600
 
 def test_annotations_never_template_user_data():
     for rule in _all_rules():
@@ -412,3 +425,140 @@ def test_a_login_without_a_password_names_the_file_the_value_belongs_in():
     # strict ignores ALERTMANAGER_SMTP_PASSWORD in the env file, so "must be set" alone sends the operator back there
     out = _alertmanager(LOGIN, f": >{PASSWORD_FILE}; RENDER_ONLY=1 {RENDER}")
     assert out.returncode == 64 and "the file ALERTMANAGER_SMTP_PASSWORD in SOLACE_SECRETS_DIR" in out.stderr, out.stderr
+
+# --- WS-03.F4: a relay setting under which no mail would ever leave is refused -------------------------------------
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+@pytest.mark.parametrize("smarthost", ["smtp.example.test:2465", "[2001:db8::1]:2465", "smtp.example.test:02465",
+                                       "smtp.example.test:0465", "smtp.example.test:465 ", "smtp.example.test",
+                                       "smtp.example.test:65536", "smtp.example.test:99999", "smtp.example.test:58777777777777777777777"],
+                         ids=["2465", "ipv6-2465", "zero-2465", "zero-465", "space-465", "no-port", "65536", "99999", "long-port"])
+def test_render_refuses_a_relay_port_alertmanager_cannot_mail_through(smarthost):
+    """Alertmanager speaks implicit TLS on the port "465" only, so on 2465 it waits for a greeting that never comes."""
+    out = _alertmanager({**VALID_ENV, "ALERTMANAGER_SMTP_SMARTHOST": smarthost},
+                        f"RENDER_ONLY=1 {RENDER}; code=$?; ls /run/alertmanager; exit $code")
+    assert out.returncode == 64, out.stdout + out.stderr
+    assert "ALERTMANAGER_SMTP_SMARTHOST" in out.stderr and out.stdout == ""   # named, and nothing was rendered
+    assert "example.test" not in out.stderr and "2001:db8" not in out.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+@pytest.mark.parametrize(("port", "starttls"), [("587", True), ("2587", True), ("25", True), ("465", False)])
+def test_render_keeps_the_ports_alertmanager_can_mail_through(port, starttls):
+    out = _alertmanager({**VALID_ENV, "ALERTMANAGER_SMTP_SMARTHOST": f"smtp.example.test:{port}"},
+                        f"RENDER_ONLY=1 {RENDER} && cat {CONFIG}")
+    assert out.returncode == 0, out.stderr
+    assert yaml.safe_load(out.stdout)["global"]["smtp_require_tls"] is starttls
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+@pytest.mark.parametrize("host", ["", " ", " relay.test", "relay.test ", "relay .test", "[]", "[ ]", "relay..test", ".relay.test",
+                                  "ops@relay.test", "relay.test/x", "relay.test,b.test", "'relay.test'",
+                                  "smtp://relay.test", "relay.test:25", "2001:db8::1", "[2001:db8::1", "[2001:db8::1]x"])
+def test_render_refuses_a_relay_host_that_no_mail_can_reach(host):
+    """Alertmanager turned healthy with most of them, and only its log said that no mail had left."""
+    out = _alertmanager({**VALID_ENV, "ALERTMANAGER_SMTP_SMARTHOST": f"{host}:587"},
+                        f"RENDER_ONLY=1 {RENDER}; code=$?; ls /run/alertmanager; exit $code")
+    assert out.returncode == 64, out.stdout + out.stderr
+    assert "ALERTMANAGER_SMTP_SMARTHOST must be host:port" in out.stderr and out.stdout == ""
+    assert "relay" not in out.stderr and "2001:db8" not in out.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+@pytest.mark.parametrize("smarthost", ["email-smtp.us-east-1.amazonaws.com:587", "relay.test.:587", "relay_1:1025", "192.0.2.10:25",
+                                       "[2001:db8::1]:587", "[fe80::1%eth0]:587", "relay.test:65535"])
+def test_render_keeps_every_relay_address_that_can_work(smarthost):
+    out = _alertmanager({**VALID_ENV, "ALERTMANAGER_SMTP_SMARTHOST": smarthost},
+                        f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG} >/dev/null && cat {CONFIG}")
+    assert out.returncode == 0, out.stderr
+    assert yaml.safe_load(out.stdout)["global"]["smtp_smarthost"] == smarthost
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+@pytest.mark.parametrize("value", [
+    "ops", "ops@", "@example.test", "Ops ops.example.test",
+    "ops@example.test; second@example.test", "ops@example.test;", "ops@example.test second@example.test",
+    "Ops ops@example.test", "Ops (prod): <ops@example.test>", "Ops (prod: eu) <ops@example.test>", "Ops <ops@example.test",
+    "Ops <ops>", "<ops@example.test> Ops", "ops@example.test>", '"Ops <ops@example.test>', '"ops@example.test"',
+    "'ops@example.test'", "ops@@example.test", "ops.@example.test", "ops@example..test", "ops@example.test.",
+    "ops@example.test, Night", "mailto:ops@example.test", "{{ .Ops }} <ops@example.test>",
+    '"{{ .Ops }}" <ops@example.test>', "=?koi8-r?q?Ops?= <ops@example.test>", "ops@ex\u00e4mple.test", "ops@example.test\u00a0"])
+@pytest.mark.parametrize("name", ["ALERTMANAGER_EMAIL_TO", "ALERTMANAGER_EMAIL_FROM"])
+def test_render_refuses_a_value_that_holds_no_mail_address(name, value):
+    """Alertmanager reads the addresses only when it sends, so it was healthy and dropped every mail."""
+    out = _alertmanager({**VALID_ENV, name: value}, f"RENDER_ONLY=1 {RENDER}; code=$?; ls /run/alertmanager; exit $code")
+    assert out.returncode == 64, out.stdout + out.stderr
+    assert f"{name} must hold a mail address" in out.stderr and out.stdout == ""
+    assert "example.test" not in out.stderr and "Ops" not in out.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+@pytest.mark.parametrize("value", [
+    "S\u00f8lace & Co | #1 <ops@example.test>", '"Ops Z\u00fcrich" <ops@example.test>', "ops@example.test (n\u00f6te)",
+    "Ops (n\u00f6te) EU <ops@example.test>", "Ops\u00a0EU <ops@example.test>", "Ops \u2013 EU <ops@example.test>",
+    "\u904b\u7528 <ops@example.test>", "Ops \U0001f6a8 <ops@example.test>"],
+    ids=["name", "quoted", "note", "note-in-name", "no-break-space", "dash", "cjk", "astral"])
+@pytest.mark.parametrize("name", ["ALERTMANAGER_EMAIL_TO", "ALERTMANAGER_EMAIL_FROM"])
+def test_render_refuses_a_name_or_note_that_is_not_plain_ascii(name, value):
+    """Alertmanager encodes the whole header then, address included, and a relay can refuse a mail without an address."""
+    out = _alertmanager({**VALID_ENV, name: value}, f"RENDER_ONLY=1 {RENDER}; code=$?; ls /run/alertmanager; exit $code")
+    assert out.returncode == 64, out.stdout + out.stderr
+    assert name in out.stderr and "plain ASCII" in out.stderr and out.stdout == ""
+    assert "example.test" not in out.stderr and "Ops" not in out.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_render_refuses_one_recipient_of_several_that_is_not_plain_ascii():
+    out = _alertmanager({**VALID_ENV, "ALERTMANAGER_EMAIL_TO": "ops@example.test, Z\u00fcrich <second@example.test>"},
+                        f"RENDER_ONLY=1 {RENDER}; code=$?; ls /run/alertmanager; exit $code")
+    assert out.returncode == 64 and "plain ASCII" in out.stderr and out.stdout == "", out.stdout + out.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+@pytest.mark.parametrize("value", ["a@example.test, b@example.test", "Solace <a@example.test>, b@example.test"])
+def test_render_refuses_two_senders(value):
+    """Alertmanager wants exactly one ``from`` address, and says so only when it sends."""
+    out = _alertmanager({**VALID_ENV, "ALERTMANAGER_EMAIL_FROM": value},
+                        f"RENDER_ONLY=1 {RENDER}; code=$?; ls /run/alertmanager; exit $code")
+    assert out.returncode == 64, out.stdout + out.stderr
+    assert "ALERTMANAGER_EMAIL_FROM must hold a mail address" in out.stderr and out.stdout == ""
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+@pytest.mark.parametrize(("sender", "recipients"), [
+    ("Solace <alerts@example.test>", "Ops <ops@example.test>, second@example.test"),
+    ("Solace Alerts <alerts@example.test>", "ops@example.test,second@example.test"),
+    ("<alerts@example.test>", " Dr. J. Doe-Smith <o.ps+night@ops_1.example.test> , O'Neil <o'neil@example.test>, ops@localhost,"),
+    ('"Solace; (prod), \\"eu\\"" <alerts@example.test>', '"Ops: night, day" <ops@example.test>, "" <second@example.test>'),
+    ("Solace & Co | #1 <alerts@example.test>", "ops@example.test , , second@example.test"),
+    ("Solace (prod) <alerts@example.test>", "ops@example.test (night), Ops (prod) EU <second@example.test>"),
+], ids=["named", "plain", "atoms", "quoted", "special", "comment"])
+def test_render_keeps_a_named_sender_and_a_list_of_recipients(sender, recipients):
+    env = {**VALID_ENV, "ALERTMANAGER_EMAIL_FROM": sender, "ALERTMANAGER_EMAIL_TO": recipients}
+    out = _alertmanager(env, f"RENDER_ONLY=1 {RENDER} && cat {CONFIG}")
+    assert out.returncode == 0, out.stderr
+    cfg = yaml.safe_load(out.stdout)
+    assert cfg["global"]["smtp_from"] == env["ALERTMANAGER_EMAIL_FROM"]
+    assert cfg["receivers"][0]["email_configs"][0]["to"] == env["ALERTMANAGER_EMAIL_TO"]
+
+
+def test_the_alerting_runbook_says_that_port_2465_is_refused():
+    text = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
+    row = next(line for line in text.splitlines() if line.startswith("| `ALERTMANAGER_SMTP_SMARTHOST`"))
+    assert "2465" in row and "587" in row and "465" in row and "refuse" in row
+
+
+def test_the_alerting_runbook_says_that_mail_names_must_be_plain_ascii():
+    text = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
+    for name in ("ALERTMANAGER_EMAIL_TO", "ALERTMANAGER_EMAIL_FROM"):
+        row = next(line for line in text.splitlines() if line.startswith(f"| `{name}`"))
+        assert "plain ASCII" in row, name

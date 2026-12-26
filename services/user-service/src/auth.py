@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
@@ -248,11 +248,34 @@ async def _is_new_lock(user_repository: UserRepository, guard: StepUpGuard | Non
         return True
 
 
+async def audit_together(*rows: Awaitable[None]) -> None:
+    """Begin every row at once and wait for all of them a second at most (WS-14.F6).
+
+    For the rows in a ``finally``, which a cancelled request passes too: a stop that cancelled it closes the store next.
+    """
+    await audit_runtime.bounded(asyncio.gather(*rows))
+
+
+# A request that was cancelled once it had done something (WS-14.F6).
+CANCELLED = "cancelled"
+
+
+async def audit_unanswered(event_type: AuditEventType, *, action: str, user_id: UUID | None, reason_code: str) -> None:
+    """The ERROR row of an act that may be done and has no answer (WS-14.F6). Never raises for the trail.
+
+    It names the account and no session or token. Waits for the row a second at most: a stop may be what cancelled.
+    """
+    await audit_runtime.bounded(audit_auth_event(
+        event_type, outcome=AuditOutcome.ERROR, action=action, user_id=user_id, reason_code=reason_code))
+
+
 @dataclass
 class SignInProgress:
     """How far a sign-in came: the session, once there is one."""
 
     session_id: UUID | None = None
+    session_begun: bool = False  # the session store was asked for a session, so there may be one
+    row_begun: bool = False  # the request has its row; its write goes on when the request is cancelled
 
 
 @asynccontextmanager
@@ -261,14 +284,51 @@ async def audited_sign_in(user_id: UUID, *, action: str) -> AsyncIterator[SignIn
 
     Its answer differs from that of a wrong password, so whoever guesses learns that this one was right. A refusal (an
     error with a status below 500) writes its own row, with its own reason.
+
+    A request that is cancelled once a session was asked for gets one row too, unless it has one (WS-14.F6).
     """
     progress = SignInProgress()
     try:
         yield progress
+    except asyncio.CancelledError:
+        if progress.session_begun and not progress.row_begun:
+            await audit_unanswered(
+                AuditEventType.AUTH_LOGIN_FAILED, action=action, user_id=user_id, reason_code=CANCELLED)
+        raise
     except Exception as e:
         if getattr(e, "status_code", 500) >= 500:
             await audit_login_refused(
                 _SESSION_UNAVAILABLE, action=action, user_id=user_id, session_id=progress.session_id)
+        raise
+
+
+@dataclass
+class RefreshProgress:
+    """What a refresh has done so far. A store that was asked and did not answer may have done it all the same."""
+
+    extended: bool = False  # the session got, or may have got, its full time again
+    token_used: bool = False  # the refresh token is, or may be, used up
+
+
+@asynccontextmanager
+async def audited_refresh(user_id: UUID, *, action: str) -> AsyncIterator[RefreshProgress]:
+    """Around a refresh: one row when it ends half way (WS-14.F6).
+
+    Cancelled once it did something, or failed once its token may be used up. A store that fails before that leaves the
+    token as it was, for the client to send again.
+    """
+    progress = RefreshProgress()
+    try:
+        yield progress
+    except asyncio.CancelledError:
+        if progress.extended or progress.token_used:
+            await audit_unanswered(
+                AuditEventType.AUTH_TOKEN_REFRESHED, action=action, user_id=user_id, reason_code=CANCELLED)
+        raise
+    except Exception as e:
+        if progress.token_used and getattr(e, "status_code", 500) >= 500:
+            await audit_unanswered(
+                AuditEventType.AUTH_TOKEN_REFRESHED, action=action, user_id=user_id, reason_code="refresh_unavailable")
         raise
 
 
@@ -290,9 +350,11 @@ async def open_session(
         outcome = AuditOutcome.SUCCESS
         return session
     finally:
-        for session_id in displaced:
-            await audit_auth_event(AuditEventType.AUTH_TOKEN_REVOKED, outcome=outcome, action=action,
-                                   user_id=user.user_id, reason_code="session_limit", session_id=session_id)
+        if displaced:
+            await audit_together(*(
+                audit_auth_event(AuditEventType.AUTH_TOKEN_REVOKED, outcome=outcome, action=action,
+                                 user_id=user.user_id, reason_code="session_limit", session_id=session_id)
+                for session_id in displaced))
 
 
 # --- Session Models ---

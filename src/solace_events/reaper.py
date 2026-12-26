@@ -13,7 +13,6 @@ import json
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
 import structlog
@@ -307,7 +306,7 @@ class DLQReaper:
             return
         delay = compute_backoff_seconds(redrives, self._backoff_base_seconds, self._backoff_max_seconds)
         await self._call(STORE_CALL_TIMEOUT_SECONDS, self._store.record_redrive_failure,
-                         record.id, message, datetime.now(UTC) + timedelta(seconds=delay), False,
+                         record.id, message, delay, False,
                          lease_ends_at=record.lease_ends_at)
         stats.failed += 1
         logger.error("dlq_redrive_failed", redrives=redrives, retry_in_seconds=delay,

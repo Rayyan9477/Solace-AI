@@ -655,6 +655,13 @@ class Stack:
     def __post_init__(self) -> None:
         self.fault = Faults(self)
 
+    def reattach(self) -> None:
+        """Read the published ports again. Docker gives a container new ones when it starts, so after a stop and a start of
+        the edge, mailpit or fake-llm every later test of the session needs this (WS-05.17)."""
+        fresh = attach_stack(self.config)
+        for name in ("edge_url", "edge_auth_url", "mailpit_api", "fake_llm_control", "mail", "llm"):
+            setattr(self, name, getattr(fresh, name))
+
     def compose(self, *args: str, check: bool = True, timeout: float = COMPOSE_TIMEOUT_S) -> subprocess.CompletedProcess:
         """``docker compose <args>`` for this stack (same project, files and env file as the fixture)."""
         return _compose(self.config, args, check=check, timeout=timeout)
@@ -880,7 +887,8 @@ def wait_ready(stack: Stack, service: str, timeout: float, *, status: int = 200)
         time.sleep(min(READY_POLL_S, left))
 
 
-def _build_stack(config: StackConfig) -> Stack:
+def attach_stack(config: StackConfig) -> Stack:
+    """The :class:`Stack` of a project that is running already."""
     edge = _published(config, "caddy", EDGE_API_PORT)
     auth = _published(config, "caddy", EDGE_AUTH_PORT)
     mail_api = _published(config, "mailpit", MAILPIT_API_PORT)
@@ -901,7 +909,7 @@ def _start(config: StackConfig) -> Stack:
     _compose(config, ["config", "--quiet"], timeout=CONFIG_TIMEOUT_S)  # render errors before any build
     _compose(config, ["up", "-d", "--remove-orphans", *([] if config.reuse else ["--build"])], timeout=UP_TIMEOUT_S)
     _check_migrate(config)
-    stack = _build_stack(config)
+    stack = attach_stack(config)
     stack.not_live = _wait_live(stack, services_allowed_down(config.profile))
     _log.info("e2e_stack_up", project=config.project, profile=config.profile, environment=config.environment,
               edge=stack.edge_url, auth=stack.edge_auth_url, down=sorted(stack.not_live))
@@ -1789,6 +1797,7 @@ __all__ = [
     "StackConfig",
     "TestUser",
     "WsClient",
+    "attach_stack",
     "audit_verify",
     "chat_rest",
     "checkpoint_keys",

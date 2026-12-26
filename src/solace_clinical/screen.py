@@ -36,7 +36,6 @@ raises for any ``str`` input; a broken lexicon file raises ``LexiconError`` (fai
 from __future__ import annotations
 
 import bisect
-import functools
 import itertools
 import re
 import unicodedata
@@ -51,7 +50,6 @@ from .lexicon import (
     Lexicon,
     Rule,
     load_lexicon,
-    without_exclusions,
 )
 from .normalize import SYMBOL_MARK, normalize_text, repaired_form
 
@@ -628,8 +626,9 @@ class _Variant:
         return False
 
 
-#: One pattern to run and the anchors of it that may occur in the text (``None``: run it on the whole text).
-_Candidate = tuple[re.Pattern[str], tuple[str, ...] | None]
+#: One pattern to run, the pattern without its exclusions (``Rule.cores``), and the anchors of it that may occur in the
+#: text (``None``: run it on the whole text).
+_Candidate = tuple[re.Pattern[str], re.Pattern[str] | None, tuple[str, ...] | None]
 
 
 def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) -> list[tuple[Rule, list[_Candidate]]]:
@@ -640,7 +639,8 @@ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) -> 
     that a pattern needs (``Rule.further``) are looked up in the same string, for the patterns that are left.
     """
     if not prefilter:
-        return [(rule, [(pattern, None) for pattern in rule.compiled]) for rule in lexicon.rules]
+        return [(rule, [(pattern, core, None) for pattern, core in zip(rule.compiled, rule.cores, strict=True)])
+                for rule in lexicon.rules]
     words = " ".join({word for variant in variants for line in variant.text.split("\n") for word in line.split(" ")})
     possible = {anchor for word, anchors in lexicon.anchors_by_word.items() if word in words for anchor in anchors}
     looked_up: dict[str, bool] = {}  # many patterns need the same further words
@@ -659,11 +659,11 @@ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) -> 
         if own is not None and possible.isdisjoint(own):
             continue
         patterns: list[_Candidate] = []
-        for pattern, anchors, further in zip(rule.compiled, rule.anchors, rule.further or itertools.repeat(())):
+        for pattern, core, anchors, further in zip(rule.compiled, rule.cores, rule.anchors, rule.further or itertools.repeat(())):
             if not anchors:
-                patterns.append((pattern, None))
+                patterns.append((pattern, core, None))
             elif not possible.isdisjoint(anchors) and all(map(holds_one, further)):
-                patterns.append((pattern, tuple(anchor for anchor in anchors if anchor in possible)))
+                patterns.append((pattern, core, tuple(anchor for anchor in anchors if anchor in possible)))
         if patterns:
             found.append((rule, patterns))
     return found
@@ -685,17 +685,10 @@ def _matches(variant: _Variant, pattern: re.Pattern[str], anchors: tuple[str, ..
             yield from pattern.finditer(text, starts[index], ends[index])
 
 
-@functools.lru_cache(maxsize=1024)
-def _core(pattern: str) -> re.Pattern[str] | None:
-    """What a pattern says without what it excludes (``None``: it excludes nothing)."""
-    core = without_exclusions(pattern)
-    return re.compile(core, re.MULTILINE) if core != pattern else None
-
-
-def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Variant, index: int,
-                             match: re.Match[str]) -> bool:
+def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], core: re.Pattern[str] | None, variant: _Variant,
+                             index: int, match: re.Match[str]) -> bool:
     """Whether ``pattern`` matches clause ``index`` at ``match`` only because a hedge stands inside what it excludes
-    (W123-B1-BEN-2).
+    (W123-B1-BEN-2). ``core`` is what the pattern says without what it excludes (``None``: it excludes nothing).
 
     The clause without its hedges says the same. When the pattern no longer matches it and its words still do, an
     exclusion applies there, so it applies to the clause as written too. This holds for every exclusion, and no list
@@ -707,7 +700,6 @@ def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Var
     limit fails toward paging. In a self-harm or abuse rule an adverb of a deliberate act after the match
     keeps it (item 20).
     """
-    core = _core(pattern.pattern)
     if core is None:
         return False
     key = (pattern, index)
@@ -727,7 +719,7 @@ def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Var
 
 
 def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, negated: set[str]) -> bool:
-    for pattern, anchors in patterns:
+    for pattern, core, anchors in patterns:
         for match in _matches(variant, pattern, anchors):
             index = variant.clause_of(match.start())
             if rule.requires_first_person and not variant.first_person(index):
@@ -735,7 +727,7 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
             if rule.negation_policy == "clause" and (variant.negated(index, match.start()) or variant.denied(index, match)):
                 negated.add(rule.id)
                 continue
-            if _excluded_without_hedges(rule, pattern, variant, index, match):
+            if _excluded_without_hedges(rule, pattern, core, variant, index, match):
                 continue
             return True
     return False

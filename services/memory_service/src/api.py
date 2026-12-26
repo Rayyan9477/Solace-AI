@@ -48,6 +48,9 @@ router = APIRouter(tags=["memory"])
 # Whose memory the running request asked for, as the access check saw it: that is the id the audit names.
 _requested_subject: ContextVar[str | None] = ContextVar("memory_requested_subject", default=None)
 
+# The session of somebody else that the running request named and was refused (WS-13.F6)
+_foreign_session: ContextVar[str | None] = ContextVar("memory_foreign_session", default=None)
+
 
 def _audited_subject(request: Request) -> str | None:
     """The patient of the request, also when it was refused; None when it never named one.
@@ -64,11 +67,18 @@ def _audited_subject(request: Request) -> str | None:
     return route_uuid(request.path_params.get("user_id"))
 
 
+def _audited_session(_request: Request) -> str | None:
+    """The session of somebody else that the request named, else None. Taken, not read, as in ``_audited_subject``."""
+    session_id = _foreign_session.get()
+    _foreign_session.set(None)
+    return session_id
+
+
 # Metadata that only this API writes, on what staff store about a patient
 _STAFF_MARKS = frozenset({"author", "about_session"})
 
 # On every route with a subject, first in its list: a refusal by an earlier dependency would leave no row.
-_AUDITED = [Depends(audit_phi_access("memory", subject=_audited_subject))]
+_AUDITED = [Depends(audit_phi_access("memory", subject=_audited_subject, resource_id=_audited_session))]
 # A read that is sent as a POST: the method alone would record a write.
 _AUDITED_READ = [Depends(audit_phi_access("memory", subject=_audited_subject, event_type=AuditEventType.PHI_READ))]
 
@@ -162,11 +172,17 @@ def _require_service_for_assistant_role(current_user: AuthenticatedUser, role: s
 
 
 @contextmanager
-def _foreign_session_as_404() -> Iterator[None]:
-    """Answer 404 for another user's session: a 403 would confirm that it exists."""
+def _foreign_session_as_404(session_id: UUID) -> Iterator[None]:
+    """Answer 404 for another user's session: a 403 would confirm that it exists.
+
+    Its audit row names the session and no patient (WS-13.F6, as in therapy and diagnosis): with the user of the body it
+    would read as a refusal of that person's own memory. These routes have no user in the path, so None is nobody.
+    """
     try:
         yield
     except SessionOwnershipError:
+        _requested_subject.set(None)
+        _foreign_session.set(str(session_id))
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found") from None
 
 
@@ -301,7 +317,7 @@ async def end_session(
     await _authorize(current_user, request.user_id)
     logger.info("session_end_requested", user_id=str(request.user_id),
                 session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
-    with _store_unavailable_as_503(), _foreign_session_as_404():
+    with _store_unavailable_as_503(), _foreign_session_as_404(request.session_id):
         result = await memory_service.end_session(
             user_id=request.user_id, session_id=request.session_id,
             trigger_consolidation=request.trigger_consolidation,
@@ -329,7 +345,7 @@ async def add_message(
     logger.info("add_message_requested", user_id=str(request.user_id),
                 session_id=str(request.session_id), role=request.role,
                 authenticated_user=str(current_user.user_id))
-    with _store_unavailable_as_503(), _foreign_session_as_404():
+    with _store_unavailable_as_503(), _foreign_session_as_404(request.session_id):
         result = await memory_service.add_message(
             user_id=request.user_id, session_id=request.session_id,
             role=request.role, content=request.content,
@@ -355,7 +371,7 @@ async def trigger_consolidation(
     await _authorize(current_user, request.user_id)
     logger.info("consolidation_requested", user_id=str(request.user_id),
                 session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
-    with _store_unavailable_as_503(), _foreign_session_as_404():
+    with _store_unavailable_as_503(), _foreign_session_as_404(request.session_id):
         result = await memory_service.consolidate(
             user_id=request.user_id, session_id=request.session_id,
             extract_facts=request.extract_facts, generate_summary=request.generate_summary,

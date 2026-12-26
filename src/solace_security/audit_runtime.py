@@ -788,6 +788,16 @@ def _subject_of(request: Request, subject: Callable[[Request], str | None]) -> s
     return route_uuid(named) or named
 
 
+def _resource_of(request: Request, resource_id: Callable[[Request], str | None] | None) -> str | None:
+    """The canonical id of the record that ``resource_id`` names, or None; a text that is no id names nothing."""
+    try:
+        named = None if resource_id is None else resource_id(request)
+    except Exception as exc:
+        logger.warning("audit_resource_unknown", error_type=type(exc).__name__)
+        return None
+    return None if named is None else route_uuid(named)
+
+
 def _check_event_type(event_type: AuditEventType | None) -> None:
     if event_type is not None and not (isinstance(event_type, AuditEventType) and event_type in _PHI_EVENTS):
         raise ValueError("event_type must be PHI_READ, PHI_WRITE or PHI_DELETE")
@@ -807,7 +817,7 @@ class _Access:
 @contextlib.asynccontextmanager
 async def _audited(
     request: Request, response: Response, resource_type: str, event_type: AuditEventType | None,
-    access: Callable[[], _Access],
+    access: Callable[[], _Access], resource_id: Callable[[Request], str | None] | None = None,
 ) -> AsyncIterator[None]:
     """Run the request and write its row; ``access`` is called after the handler."""
     route = request.scope.get("route")
@@ -829,6 +839,7 @@ async def _audited(
             details["via_service"] = who.via_service
             if _uuid_or_none(who.subject_user_id) != who.acting_for:  # else the subject column names the user
                 details["on_behalf_of"] = who.acting_for
+        record = _resource_of(request, resource_id)
         await bounded(audit(
             event_type or _EVENT_BY_METHOD.get(request.method, AuditEventType.PHI_WRITE),
             actor_id=who.actor_id,
@@ -838,12 +849,13 @@ async def _audited(
             resource_type=resource_type,
             subject_user_id=who.subject_user_id,
             details=details,
+            **({} if record is None else {"resource_id": record}),
         ))
 
 
 def audit_phi_access(
     resource_type: str, *, subject: Callable[[Request], str | None] | None = None,
-    event_type: AuditEventType | None = None,
+    event_type: AuditEventType | None = None, resource_id: Callable[[Request], str | None] | None = None,
 ) -> Callable[..., AsyncIterator[None]]:
     """A dependency that writes one audit row for each request to a PHI route.
 
@@ -860,6 +872,10 @@ def audit_phi_access(
 
     ``event_type`` is ``PHI_READ``, ``PHI_WRITE`` or ``PHI_DELETE`` (``ValueError`` for any other value). Without it
     the method decides: GET and HEAD read, DELETE deletes, every other one writes. Set it on a read by POST.
+
+    ``resource_id`` names the record that the request asked for, by an id in any spelling that a route accepts; it runs
+    after the handler too. Pass it where a row without a patient would else not say what was asked for, as for somebody
+    else's session (WS-13.F6). Without it, or when it names no id, the row has no record.
 
     For an on-behalf-of token the actor is the calling service. The detail ``on_behalf_of`` then names the user it acted
     for, unless that user is the subject.
@@ -888,7 +904,7 @@ def audit_phi_access(
                 acting_for=principal.user_id,
             )
 
-        async with _audited(request, response, resource_type, event_type, _access):
+        async with _audited(request, response, resource_type, event_type, _access, resource_id):
             yield
 
     return _dependency

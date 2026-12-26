@@ -18,6 +18,7 @@ from services.orchestrator_service.src.events import (
     to_kafka_event,
 )
 from services.orchestrator_service.src.langgraph.graph_builder import GraphBuilderSettings, OrchestratorGraphBuilder
+from solace_events import publish_retry
 from solace_events.errors import EventPublishError
 from solace_events.schemas import CrisisDetectedEvent
 
@@ -134,7 +135,7 @@ async def _cancel(task, seconds=1.0):
 def given_up(monkeypatch):
     """The services that ``record_publish_failure`` was called for."""
     calls: list[str] = []
-    monkeypatch.setattr(events_module, "record_publish_failure", calls.append)
+    monkeypatch.setattr(publish_retry, "record_publish_failure", calls.append)
     return calls
 
 
@@ -393,7 +394,7 @@ async def test_crisis_review_f2_a_raise_during_an_attempt_is_not_dropped_with_it
 @pytest.mark.asyncio
 async def test_crisis_review_f2_backoff_doubles_up_to_the_cap(monkeypatch):
     clock, attempts = [100.0], []
-    monkeypatch.setattr(events_module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(publish_retry, "monotonic", lambda: clock[0])
 
     class DownPlane(FakePlane):
         async def publish(self, event, *, conn=None):

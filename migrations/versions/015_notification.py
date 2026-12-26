@@ -88,7 +88,8 @@ def upgrade() -> None:
     """)
     op.execute("CREATE INDEX ix_crisis_alert_ack_tokens_alert_id ON crisis_alert_ack_tokens (alert_id)")
 
-    # MVP-156: ELEVATED monitoring is coalesced into one window per user.
+    # MVP-156: ELEVATED monitoring is coalesced into one window per user. turn_ids: the last turns that were counted, so
+    # that the second event of a turn does not count again (WS-13.F8).
     op.execute("""
         CREATE TABLE risk_alert_windows (
             user_id           uuid PRIMARY KEY,
@@ -100,6 +101,7 @@ def upgrade() -> None:
             status            varchar(16) NOT NULL DEFAULT 'pending',
             attempts          int NOT NULL DEFAULT 0,
             sent_at           timestamptz,
+            turn_ids          uuid[] NOT NULL DEFAULT '{}',
             CONSTRAINT ck_risk_alert_windows_status CHECK (status IN ('pending','sent','failed'))
         )
     """)

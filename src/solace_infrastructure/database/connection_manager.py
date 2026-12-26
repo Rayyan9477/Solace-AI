@@ -72,6 +72,7 @@ from ..postgres import (
     _is_strict_environment,
     _reset_rls_user,
 )
+from ..silent_connections import watched_pool_options
 
 logger = structlog.get_logger(__name__)
 
@@ -449,6 +450,7 @@ class ConnectionPoolManager:
                         max_cached_statement_lifetime=config.settings.max_cached_statement_lifetime,
                         init=cls._init_connection,
                         ssl=ssl_context,
+                        **watched_pool_options(config.settings.get_dsn(), ssl_context),
                     ),
                     timeout=30.0,
                 )
@@ -502,6 +504,8 @@ class ConnectionPoolManager:
         Raises:
             DatabaseError: No connection was obtained within ``timeout``. A ``TimeoutError`` raised after that
                 (by the caller's block, the RLS statements or the release) propagates unchanged.
+            asyncpg.ConnectionDoesNotExistError: The connection went silent during a statement, which may have been
+                executed (:mod:`solace_infrastructure.silent_connections`).
 
         Example:
             async with ConnectionPoolManager.acquire() as conn:

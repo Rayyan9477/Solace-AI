@@ -106,6 +106,19 @@ async def test_mvp_136_cancelled_flush_releases_its_rows(pg_migrated, monkeypatc
         assert (row["status"], row["retry_count"], row["claim_token"]) == ("PENDING", 0, None)
 
 
+@pytest.fixture(autouse=True)
+def _rows_keep_the_age_the_setup_gave_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The store dates a row by the database's clock (WS-04.F5); the rows these tests seed have an age of their own."""
+    save = PostgresOutboxStore.save
+
+    async def seed(self: PostgresOutboxStore, record: OutboxRecord, **kwargs: Any) -> None:
+        await save(self, record, **kwargs)
+        async with self._pool.acquire() as conn:
+            await conn.execute("UPDATE event_outbox SET created_at = $2 WHERE id = $1", record.id, record.created_at)
+
+    monkeypatch.setattr(PostgresOutboxStore, "save", seed)
+
+
 def _aged(age: float, *, due_ago: float | None = None, retries: int = 0, topic: str = "solace.test") -> OutboxRecord:
     """A row created ``age`` seconds ago; with ``due_ago``, one that failed and whose backoff ended then."""
     r, now = _outbox_record(), datetime.now(UTC)

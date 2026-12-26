@@ -28,4 +28,4 @@ USER appuser
 EXPOSE 8007
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
 ENTRYPOINT ["/app/docker/entrypoint.sh"]
-CMD ["python", "-m", "uvicorn", "services.personality_service.src.main:app", "--host", "0.0.0.0", "--port", "8007", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
+CMD ["python", "-m", "uvicorn", "services.personality_service.src.main:app", "--host", "0.0.0.0", "--port", "8007", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]

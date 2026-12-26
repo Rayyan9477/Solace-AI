@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from .symptom_extractor import SymptomExtractor
     from .differential import DifferentialGenerator
     from ..infrastructure.repository import DiagnosisRepositoryPort
+    from solace_events.publish_retry import EventPublishRetrier
     from solace_infrastructure.gdpr import ErasureReport, UserDataErasure
 
 logger = structlog.get_logger(__name__)
@@ -140,7 +141,8 @@ class DiagnosisService(ServiceBase):
                  calibrator: ConfidenceCalibrator | None = None,
                  event_dispatcher: EventDispatcher | None = None,
                  session_store: Any = None,
-                 event_publisher: Callable[..., Awaitable[UUID]] | None = None) -> None:
+                 event_publisher: Callable[..., Awaitable[UUID]] | None = None,
+                 crisis_retrier: EventPublishRetrier | None = None) -> None:
         self._settings = settings or DiagnosisServiceSettings()
         self._symptom_extractor = symptom_extractor
         self._differential_generator = differential_generator
@@ -149,6 +151,7 @@ class DiagnosisService(ServiceBase):
         self._calibrator = calibrator or ConfidenceCalibrator()
         self._event_dispatcher = event_dispatcher
         self._event_publisher = event_publisher  # the event plane's publish: a crisis event pages a clinician
+        self._crisis_retrier = crisis_retrier  # goes on with a page whose first publish failed
         self._session_store = session_store  # REV-16 durable Redis live-session store (optional)
         from ..infrastructure.redis_session_repository import DiagnosisSessionRedisSettings
         # How much of a session is kept, in memory as in the store.
@@ -737,6 +740,7 @@ class DiagnosisService(ServiceBase):
         result = self._result_without_reasoning(self._own_session(session_id, user_id), start_time)
         result.phase = current_phase
         result.extracted_symptoms = existing_symptoms
+        result.symptoms_from_client = True
         result.response_text = "I need a moment to think through this more carefully. Could you tell me a bit more?"
         result.confidence_score = Decimal("0.3")
         result.degraded = list(dict.fromkeys([*raised.degraded, reason]))
@@ -787,6 +791,7 @@ class DiagnosisService(ServiceBase):
         step1_result = await self._step1_analyze(message, conversation_history, existing_symptoms,
                                                   user_id=user_id, session_id=session_id, raised=raised)
         timing, named_again = step1_result.pop("timing", {}), step1_result.pop("named_again", [])
+        result.symptoms_from_client = step1_result.pop("failed", False)
         reasoning_chain.append(ReasoningStepResultDTO(
             step=ReasoningStep.ANALYZE, input_summary=f"Message: {len(message)} chars",
             output_summary=f"Extracted {len(step1_result['symptoms'])} symptoms",
@@ -843,6 +848,8 @@ class DiagnosisService(ServiceBase):
         result.phase = self._determine_next_phase(current_phase, step4_result["confidence"],
                                                    safety_flags=raised.screen.flags, kept=kept is not None)
         result.extracted_symptoms, result.timing = step1_result["symptoms"], timing
+        if result.symptoms_from_client:
+            result.extracted_symptoms = existing_symptoms
         result.named_again, result.differential = named_again, step4_result["differential"]
         result.differential_symptoms = working_symptoms if generate else None
         result.reasoning_chain = reasoning_chain
@@ -885,7 +892,8 @@ class DiagnosisService(ServiceBase):
         indicators = before.indicators
         extraction = await self._extract_or_none(message, history, existing, session_id)
         if extraction is None:
-            result = {"symptoms": existing, "temporal": {}, "contextual": []}
+            # The client's list is no finding of this turn: the caller gets it back, the session does not get it.
+            result = {"symptoms": [], "temporal": {}, "contextual": [], "failed": True}
         else:
             # The client's list may come from another session. A symptom of the message that only the client knows, or
             # that got worse, is news of this session; the others only bring their details.
@@ -990,12 +998,13 @@ class DiagnosisService(ServiceBase):
 
     async def _capture_crisis_event(self, user_id: UUID | None, session_id: UUID | None, screen: DiagnosisRiskScreen,
                                     turn_id: UUID) -> list[str]:
-        """One bounded attempt to capture the event in the outbox. Never raises and never fails silently."""
+        """One bounded attempt to capture the event in the outbox. A failed one goes to the retrier, but the turn reports
+        it: the page is not certain. Never raises and never fails silently."""
         publish = self._event_publisher
         if publish is None:
             logger.warning("diagnosis_crisis_event_unpublished", session_id=str(session_id))
             return [CRISIS_EVENT_UNPUBLISHED]
-        counted = False
+        counted, event = False, None
         try:
             event = build_crisis_detected_event(
                 user_id=user_id, session_id=session_id, level=screen.level, categories=screen.categories,
@@ -1013,10 +1022,12 @@ class DiagnosisService(ServiceBase):
         except (Exception, asyncio.CancelledError) as e:
             if not counted:
                 record_publish_failure(SERVICE_NAME)
-            # The one trace of a page that was not sent: what an operator needs to find the user and the turn. Only the
-            # type of the error, whose text may quote the event.
+            # The trace of a page that was not sent at once: what an operator needs to find the user and the turn. Only
+            # the type of the error, whose text may quote the event.
             logger.critical("diagnosis_crisis_event_publish_failed", error_type=type(e).__name__,
                             correlation_id=str(turn_id), user_id=str(user_id), session_id=str(session_id))
+            if event is not None and self._crisis_retrier is not None:
+                self._crisis_retrier.submit(event)
             return [CRISIS_EVENT_PUBLISH_FAILED]
         return []
 
@@ -1206,6 +1217,8 @@ class DiagnosisService(ServiceBase):
 
         ``read`` says whether the store answered. If it did not, a session that is not in memory is not unknown, and
         its crisis is kept for it."""
+        # What the client lists is no symptom of the session: only an extraction of this session makes it one.
+        extracted = [] if result.symptoms_from_client else result.extracted_symptoms
         async with self._session_lock:
             session = self._active_sessions.get(session_id)
             if session is None and crisis and not read and not self._erased_here(user_id):
@@ -1225,7 +1238,7 @@ class DiagnosisService(ServiceBase):
                 log(
                     "diagnosis_update_unknown_session",
                     session_id=str(session_id),
-                    dropped_symptoms=len(result.extracted_symptoms),
+                    dropped_symptoms=len(extracted),
                     dropped_safety_flags=len(result.safety_flags),
                 )
                 return None
@@ -1240,7 +1253,7 @@ class DiagnosisService(ServiceBase):
             if result.response_text:
                 session.messages.append({"role": "assistant", "content": result.response_text})
             session.symptoms = self._working_set(
-                session.symptoms, [*result.extracted_symptoms, *result.named_again], result.timing)
+                session.symptoms, [*extracted, *result.named_again], result.timing)
             # Only by a differential that this turn has generated: neither a timeout nor small talk is a new finding.
             # And not if another turn has meanwhile generated one from all the symptoms (MVP-124).
             if (result.differential_symptoms is not None and result.differential.primary is not None

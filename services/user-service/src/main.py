@@ -30,6 +30,7 @@ from fastapi import APIRouter, FastAPI
 import structlog
 
 from solace_events.service_plane import erase_user_events
+from solace_infrastructure.gdpr.consumer import watch_late_consumer
 from solace_infrastructure.runtime import (
     ServiceRuntimeSpec,
     StartupDependencyError,
@@ -329,6 +330,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             runtime.event_plane.subscribe(
                 "solace.users", ["user.erasure.completed"], state.user_service.handle_erasure_completed,
                 group_id=ERASURE_TRACKER_GROUP)
+            # Before the repeats: this registers a stop of the whole event plane, and closers run in reverse order.
+            watch_late_consumer(runtime, ERASURE_TRACKER_GROUP)
             # Erases what was stored after an erasure (WS-14.F3). It needs no graceful stop: a repeat cut off is made later.
             repeats = state.settings.erasure_repeat
             runtime.register_background_task(ERASURE_REPEAT_TASK, asyncio.create_task(repeat_erasures_forever(

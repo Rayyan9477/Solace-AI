@@ -182,9 +182,12 @@ def test_mvp_105_cli_audits_only_what_was_done(audits, monkeypatch) -> None:
     monkeypatch.setattr(svc._user_repo, "assign_patient_to_clinician", broken)
     rc, out, _ = _run_cli(svc, "--assign", str(patient))
     assert rc == 1 and len(out) == 2
-    assert [t for t, _ in audits] == [AuditEventType.ADMIN_CLINICIAN_PROVISIONED]
+    # The assignment is in doubt, which its row says (WS-13.F6): never that it was done.
+    assert [(t, row["outcome"]) for t, row in audits] == [
+        (AuditEventType.ADMIN_CLINICIAN_PROVISIONED, AuditOutcome.SUCCESS),
+        (AuditEventType.ADMIN_ASSIGNMENT_CHANGED, AuditOutcome.ERROR)]
     assert _run_cli(svc)[0] == 3  # the address is taken now
-    assert len(audits) == 1
+    assert len(audits) == 2
 
 
 @pytest.mark.parametrize("interrupted", [AuditEventType.ADMIN_CLINICIAN_PROVISIONED,

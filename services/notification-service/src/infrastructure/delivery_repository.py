@@ -9,8 +9,15 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, Protocol
 from uuid import UUID, uuid4
+
+import structlog
+
+from solace_events.postgres_stores import bounded_connection, bounded_transaction
+
+logger = structlog.get_logger(__name__)
 
 CRISIS_PAGE = "crisis_page"
 PENDING, DELIVERED, FAILED = "PENDING", "DELIVERED", "FAILED"
@@ -99,6 +106,9 @@ class DeliveryRepository(Protocol):
         """Store one attempt and its result. A record that is ``DELIVERED`` stays so when a late failure arrives.
 
         ``error_code`` and ``external_message_id`` are stored only when they have the shape of a code or an id.
+
+        A mail that arrived and has no record is sent again, so PostgreSQL gets that record a second time, on another
+        connection, when the first try fails. The record of a failure is tried once: the next recipient is waiting.
         """
         ...
 
@@ -116,7 +126,10 @@ class DeliveryRepository(Protocol):
 
 
 class PostgresDeliveryRepository:
-    """``notifications`` and ``delivery_attempts`` (not under row level security, IF-03) as ``solace_app``."""
+    """``notifications`` and ``delivery_attempts`` (not under row level security, IF-03) as ``solace_app``.
+
+    Every call ends in a bounded time, with ``TimeoutError`` when its connection went silent (WS-13.F7).
+    """
 
     def __init__(self, pool: Any) -> None:
         self._pool = pool
@@ -126,7 +139,7 @@ class PostgresDeliveryRepository:
                     subject_user_id: UUID | None = None, title: str | None = None,
                     now: datetime | None = None) -> DeliveryClaim:
         _check_claim(kind, alert_id, page_seq, recipient_hash)
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             created = await conn.fetchval(
                 "INSERT INTO notifications (id, created_at, updated_at, category, title, channel, status, template_id, "
                 "alert_id, page_seq, recipient_hash, recipient_role, subject_user_id, kind) "
@@ -147,9 +160,24 @@ class PostgresDeliveryRepository:
 
     async def record_attempt(self, claim: DeliveryClaim, *, delivered: bool, error_code: str | None, duration_ms: int,
                              now: datetime | None = None, external_message_id: str | None = None) -> None:
-        at, status = now or datetime.now(UTC), DELIVERED if delivered else FAILED
-        message_id = safe_message_id(external_message_id)
-        async with self._pool.acquire() as conn, conn.transaction():
+        # The id of the attempt is chosen here: a first try whose answer was lost may be stored.
+        write = partial(self._write_attempt, uuid4(), claim, delivered=delivered, error_code=safe_error_code(error_code),
+                        duration_ms=duration_ms, at=now or datetime.now(UTC),
+                        message_id=safe_message_id(external_message_id))
+        try:
+            await write()
+        except LookupError:
+            raise
+        except Exception as exc:
+            logger.error("delivery_record_failed", delivered=delivered, error_type=type(exc).__name__)
+            if not delivered:
+                raise
+            await write()
+
+    async def _write_attempt(self, attempt_id: UUID, claim: DeliveryClaim, *, delivered: bool, error_code: str | None,
+                             duration_ms: int, at: datetime, message_id: str | None) -> None:
+        status = DELIVERED if delivered else FAILED
+        async with bounded_transaction(self._pool) as conn:
             channel = await conn.fetchval(
                 "UPDATE notifications SET updated_at = $2, "
                 "status = CASE WHEN status = 'DELIVERED' THEN status ELSE $3 END, "
@@ -161,18 +189,19 @@ class PostgresDeliveryRepository:
                 raise LookupError("no delivery record for this claim")
             await conn.execute(
                 "INSERT INTO delivery_attempts (id, created_at, updated_at, notification_id, channel, attempt_number, status, "
-                "external_message_id, error_code, duration_ms, attempted_at) VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, $9, $2)",
-                uuid4(), at, claim.notification_id, channel, claim.attempt_number, status, message_id,
-                safe_error_code(error_code), duration_ms)
+                "external_message_id, error_code, duration_ms, attempted_at) VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, $9, $2) "
+                "ON CONFLICT (id) DO NOTHING",
+                attempt_id, at, claim.notification_id, channel, claim.attempt_number, status, message_id, error_code,
+                duration_ms)
 
     async def page_status(self, *, alert_id: UUID, page_seq: int) -> dict[tuple[str, str], str]:
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             rows = await conn.fetch("SELECT recipient_hash, channel, status FROM notifications "
                                     "WHERE alert_id = $1 AND page_seq = $2 AND recipient_hash IS NOT NULL", alert_id, page_seq)
         return {(row["recipient_hash"], row["channel"]): row["status"] for row in rows}
 
     async def erase_subject(self, user_id: UUID) -> int:
-        async with self._pool.acquire() as conn:
+        async with bounded_connection(self._pool) as conn:
             # user_id is the account column of slot 001. This service leaves it empty; an older row can have it.
             deleted = await conn.execute("DELETE FROM notifications WHERE subject_user_id = $1 OR user_id = $1", user_id)
         return int(deleted.split()[-1])

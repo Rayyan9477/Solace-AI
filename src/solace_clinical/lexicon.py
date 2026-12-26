@@ -49,6 +49,14 @@ second, independent compile) take most of the time of a load and give the same a
 missing, unreadable or different digest the lint runs in full, with one WARNING. After a change of the YAML or of the
 code run ``RENEW_LINT_DIGEST`` from the repository root: it lints in full and then writes the file, or refuses to when
 the code was changed meanwhile.
+
+The YAML, the checks and the compile of all patterns still cost some twenty seconds of processor time, so an image carries
+the result in the file of ``compiled_lexicon_path`` (WS-12.F4), made in its own build by ``COMPILE_LEXICON``.
+``load_lexicon()`` takes the lexicon from it when it was made from exactly this YAML, this code and this Python
+(``_compiled_key``) and is whole; whatever else is there, or nothing, the load runs in full as described above, with one
+WARNING. Only the maker of the file decides what a pattern means, and it compares what it wrote with a full load. Either
+way nothing of the lexicon is left for the first message: every pattern, with and without its exclusions (``Rule.cores``),
+every word and every anchor is there when the load ends.
 """
 
 from __future__ import annotations
@@ -59,6 +67,7 @@ import gc
 import hashlib
 import importlib
 import io
+import os
 import re
 import sys
 from collections.abc import Iterator, Mapping
@@ -71,11 +80,12 @@ import structlog
 
 from solace_common.enums import CrisisLevel
 
+from .compiled_form import CompiledFormError, code_of, key_of, pack, pattern_from, unpack
 from .fusion import CATEGORIES
 from .normalize import REPAIR_WORDS
 
 #: The lexicon version this code expects; the YAML ``metadata.version`` must equal it.
-LEXICON_VERSION: str = "1.0.0"
+LEXICON_VERSION: str = "1.1.0"
 
 #: The default lexicon file, shipped inside the package (``src/`` is copied into every image).
 LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml")
@@ -83,6 +93,10 @@ LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml"
 #: The one command that renews the digest file of the packaged lexicon (from the repository root).
 RENEW_LINT_DIGEST: str = (
     'PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import renew_lint_digest; renew_lint_digest()"')
+
+#: The one command that makes the compiled file of the packaged lexicon; the image builds run its Python part.
+COMPILE_LEXICON: str = (
+    'PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"')
 
 #: The code of this module as it runs, whatever is saved over its file later (``renew_lint_digest`` compares the two).
 _RUNNING_CODE = sys._getframe().f_code
@@ -235,7 +249,10 @@ _BROKEN: tuple[type[Exception], ...] = (ValueError, TypeError, LookupError, Attr
 
 @dataclass(frozen=True)
 class Rule:
-    """One compiled lexicon rule. ``compiled`` and ``anchors`` are parallel to ``patterns``.
+    """One compiled lexicon rule. ``compiled``, ``cores`` and ``anchors`` are parallel to ``patterns``.
+
+    ``cores[i]`` is what ``compiled[i]`` says without what it excludes (``without_exclusions``), or ``None`` when it excludes
+    nothing. The screen asks for it at a match, so the load makes it: a message in a crisis must not wait for a compile.
 
     ``anchors[i]`` holds literals one of which every match of ``patterns[i]`` contains: the prefilter. ``further[i]`` holds
     more such sets, each cut down to the longest word of its literals: a pattern whose text lacks one of them cannot match
@@ -249,6 +266,7 @@ class Rule:
     requires_first_person: bool
     negation_policy: str
     compiled: tuple[re.Pattern[str], ...]
+    cores: tuple[re.Pattern[str] | None, ...]
     anchors: tuple[tuple[str, ...], ...]
     further: tuple[tuple[tuple[str, ...], ...], ...] = ()
 
@@ -952,7 +970,7 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
         raise _fail(f"rule {rule_id} needs a non-empty list of patterns")
     patterns = [_expand_fragments(pattern, fragments, f"rule {rule_id}") for pattern in patterns]
     sre = _parser()
-    compiled, anchors, further = [], [], []
+    compiled, cores, anchors, further = [], [], [], []
     for pattern in patterns:
         if pattern.replace("\\Z", "") != pattern.lower().replace("\\z", ""):
             raise _fail(f"rule {rule_id} has a pattern with upper-case text; the screening form is lower case")
@@ -962,6 +980,8 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
         try:
             parsed = sre.parse(expanded, re.MULTILINE)
             compiled.append(_compile_parsed(expanded, parsed))
+            core = without_exclusions(expanded)
+            cores.append(re.compile(core, re.MULTILINE) if core != expanded else None)
         except (re.error, *_BROKEN):
             raise _fail(f"rule {rule_id} has a pattern that does not compile") from None
         sets = _literal_sets(parsed, sre)
@@ -975,6 +995,7 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
         requires_first_person=raw["requires_first_person"],
         negation_policy=policy,
         compiled=tuple(compiled),
+        cores=tuple(cores),
         anchors=tuple(anchors),
         further=tuple(further),
     )
@@ -984,13 +1005,7 @@ def _compile_parsed(text: str, parsed: Any) -> re.Pattern[str]:
     """``re.compile(text, re.MULTILINE)`` from the tree that the anchors are read from, so that a load parses a pattern
     once and not twice. The lint compares the two for every pattern."""
     code = importlib.import_module("re._compiler")._code(parsed, int(re.MULTILINE))
-    names = parsed.state.groupdict
-    by_index: list[str | None] = [None] * parsed.state.groups
-    for name, index in names.items():
-        by_index[index] = name
-    found: re.Pattern[str] = importlib.import_module("_sre").compile(
-        text, int(re.MULTILINE) | parsed.state.flags, code, parsed.state.groups - 1, names, tuple(by_index))
-    return found
+    return pattern_from(text, int(re.MULTILINE) | parsed.state.flags, code, parsed.state.groups - 1, parsed.state.groupdict)
 
 
 def _pages(rule: Rule) -> bool:
@@ -1168,13 +1183,167 @@ def _read_lexicon(path: Path) -> tuple[bytes, Lexicon]:
     return data, _build_lexicon(document)
 
 
+#: What ``Lexicon`` works out on its first use; a load asks for it, so that the first message does not have to.
+_WORKED_OUT = ("words", "rules_with_anchors", "anchors_by_word")
+
+
 @functools.lru_cache(maxsize=4)
 def _load(path: str) -> Lexicon:
+    lexicon = _load_compiled(Path(path)) if path == str(LEXICON_PATH) else None
+    if lexicon is None:
+        lexicon = _load_in_full(Path(path))
+    for name in _WORKED_OUT:
+        getattr(lexicon, name)
+    return lexicon
+
+
+def _load_in_full(path: Path) -> Lexicon:
+    """The lexicon of a file, with every check. Raises ``LexiconError``."""
     with _reading_a_file():
-        data, lexicon = _read_lexicon(Path(path))
-        if not _lint_is_proven(Path(path), data, lexicon):
+        data, lexicon = _read_lexicon(path)
+        if not _lint_is_proven(path, data, lexicon):
             _lint_lexicon(lexicon)
         return lexicon
+
+
+def compiled_lexicon_path(path: Path) -> Path:
+    """The compiled file of a lexicon file: beside it. An image build makes it; it is never committed."""
+    return path.with_name(path.stem + ".compiled")
+
+
+def _compiled_code() -> tuple[Path, ...]:
+    """The source files that a lexicon is made by: those of the lint, the names of the categories and the levels, and the
+    format of the compiled file. (The YAML library is in the key by its version.)"""
+    here = Path(__file__).resolve()
+    enums = Path(str(importlib.import_module(CrisisLevel.__module__).__file__)).resolve()
+    return (*_lint_code(), here.with_name("fusion.py"), enums, here.with_name("compiled_form.py"))
+
+
+def _compiled_key(data: bytes) -> str:
+    """What the compiled file is made from: these bytes of the YAML, this code and this Python."""
+    import yaml
+
+    return key_of((data, yaml.__version__.encode(), *(path.read_bytes() for path in _compiled_code())))
+
+
+def _facts_of(lexicon: Lexicon) -> tuple[dict[str, Any], list[list[int]]]:
+    """(all that a lexicon holds but the code of its patterns, that code): what ``_from_facts`` makes it from again."""
+    codes: list[list[int]] = []
+
+    def parts(patterns: tuple[re.Pattern[str] | None, ...]) -> list[list[Any] | None]:
+        kept: list[list[Any] | None] = []
+        for one in patterns:
+            if one is None:
+                kept.append(None)
+                continue
+            codes.append(code_of(one.pattern, int(re.MULTILINE)))
+            kept.append([one.pattern, one.flags, one.groups, dict(one.groupindex), len(codes[-1])])
+        return kept
+
+    rules = [[rule.id, rule.category, rule.level.value, rule.requires_first_person, rule.negation_policy, rule.patterns,
+              rule.anchors, rule.further, parts(rule.cores), parts(rule.compiled)] for rule in lexicon.rules]
+    return {"metadata": dict(lexicon.metadata), "words": sorted(lexicon.words), "rules": rules}, codes
+
+
+def _from_facts(facts: Mapping[str, Any], codes: Any) -> Lexicon:
+    rules = []
+    used = 0
+
+    def made(part: list[Any]) -> re.Pattern[str]:
+        """The next pattern: the codes lie in the order of ``_facts_of``, the cores of a rule before its patterns."""
+        nonlocal used
+        text, flags, groups, names, size = part
+        used += size
+        return pattern_from(text, flags, codes[used - size:used].tolist(), groups, names)
+
+    for rule_id, category, level, first_person, policy, patterns, anchors, further, cores, compiled in facts["rules"]:
+        rules.append(Rule(
+            id=rule_id, category=category, level=CrisisLevel(level), patterns=tuple(patterns),
+            requires_first_person=first_person, negation_policy=policy,
+            cores=tuple(None if part is None else made(part) for part in cores), compiled=tuple(map(made, compiled)),
+            anchors=tuple(map(tuple, anchors)), further=tuple(tuple(map(tuple, sets)) for sets in further)))
+    if used != len(codes):
+        raise CompiledFormError("damaged")
+    lexicon = Lexicon(metadata=MappingProxyType(facts["metadata"]), rules=tuple(rules))
+    vars(lexicon)["words"] = frozenset(facts["words"])  # where ``cached_property`` keeps it
+    return lexicon
+
+
+def _from_compiled(path: Path) -> Lexicon:
+    """The lexicon of the compiled file of ``path``. Whatever is wrong with the file raises."""
+    key = _compiled_key(path.read_bytes())
+    with _without_garbage_collection():
+        return _from_facts(*unpack(compiled_lexicon_path(path).read_bytes(), key))
+
+
+def _load_compiled(path: Path) -> Lexicon | None:
+    """The lexicon from its compiled file, or ``None`` with one WARNING: the caller loads it in full then.
+
+    ``compiled`` in the log entry is ``used`` or says why not, so a deployment test can read how a service started.
+    """
+    file = compiled_lexicon_path(path)
+    log = structlog.get_logger("solace_clinical")
+    try:
+        lexicon = _from_compiled(path)
+    except OSError as exc:  # the file, or one of those that it stands for
+        why = "missing" if isinstance(exc, FileNotFoundError) and not file.exists() else "unreadable"
+    except CompiledFormError as exc:
+        why = str(exc)
+    except Exception:  # an error of any kind in this file must not cost the screen: there is always the full load
+        why = "damaged"
+    else:
+        log.info("crisis_lexicon_loaded", compiled_file=file.name, compiled="used", rules=len(lexicon.rules))
+        return lexicon
+    log.warning("crisis_lexicon_loaded_in_full", compiled_file=file.name, compiled=why, renew=COMPILE_LEXICON)
+    return None
+
+
+def compiled_lexicon_is_current(path: Path = LEXICON_PATH) -> bool:
+    """Whether a load would take the compiled file of ``path``, without making a pattern."""
+    try:
+        unpack(compiled_lexicon_path(path).read_bytes(), _compiled_key(path.read_bytes()))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _is_the_same(one: Lexicon, two: Lexicon) -> bool:
+    """Whether two lexicons screen alike to the last bit: ``==`` of two patterns compares their text, flags and code
+    (``pattern_richcompare`` in ``sre.c``), and the groups and their names are compared here."""
+    def rest(lexicon: Lexicon) -> list[Any]:
+        return [dict(lexicon.metadata), *(getattr(lexicon, name) for name in _WORKED_OUT),
+                [(own.groups, dict(own.groupindex)) for rule in lexicon.rules for own in (*rule.compiled, *rule.cores) if own]]
+    return one.rules == two.rules and rest(one) == rest(two)
+
+
+def write_compiled_lexicon(path: Path = LEXICON_PATH) -> Path:
+    """Load the lexicon file in full, write its compiled file and return where it is. Raises when it cannot be made.
+
+    The file is read back and compared with the full load before it takes its place, and it takes its place whole. As in
+    ``renew_lint_digest``, nothing is written when the code that runs is not the saved one or a file was saved meanwhile.
+    """
+    changed = _fail(f"the lexicon or its code changed while this ran; no compiled file is written. Run it again: {COMPILE_LEXICON}")
+    if compile(_compiled_code()[0].read_bytes(), __file__, "exec", dont_inherit=True) != _RUNNING_CODE:
+        raise changed
+    with _reading_a_file():
+        key = _compiled_key(path.read_bytes())
+    lexicon = _load_in_full(path)
+    with _without_garbage_collection():
+        written = pack(key, *_facts_of(lexicon))
+        same = _is_the_same(_from_facts(*unpack(written, key)), lexicon)
+    if _compiled_key(path.read_bytes()) != key:
+        raise changed
+    if not same:
+        raise _fail("the compiled file would not give the same lexicon; it is not written")
+    file = compiled_lexicon_path(path)
+    unfinished = file.with_name(f"{file.name}.{os.getpid()}")
+    try:
+        unfinished.write_bytes(written)
+        unfinished.chmod(0o644)  # a service does not run as the user who builds its image
+        unfinished.replace(file)
+    finally:
+        unfinished.unlink(missing_ok=True)
+    return file
 
 
 def renew_lint_digest(path: Path = LEXICON_PATH) -> str:
@@ -1208,6 +1377,7 @@ __all__ = [
     "CLAUSE_END",
     "CLAUSE_TAIL_MAX",
     "CLAUSE_TAIL_WORDS",
+    "COMPILE_LEXICON",
     "EXCLUSION_END",
     "LEXICON_PATH",
     "LEXICON_VERSION",
@@ -1220,6 +1390,8 @@ __all__ = [
     "Lexicon",
     "LexiconError",
     "Rule",
+    "compiled_lexicon_is_current",
+    "compiled_lexicon_path",
     "expand_clause_end",
     "lint_digest_path",
     "literal_anchors",
@@ -1227,4 +1399,5 @@ __all__ = [
     "parse_lexicon",
     "renew_lint_digest",
     "without_exclusions",
+    "write_compiled_lexicon",
 ]

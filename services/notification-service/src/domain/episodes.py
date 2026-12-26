@@ -147,9 +147,17 @@ class AckResult:
     at: datetime | None = None
 
 
+# How many counted turns a window remembers. An older one that comes back counts twice.
+MAX_REMEMBERED_TURNS = 200
+
+
 @dataclass
 class RiskWindow:
-    """The coalesced monitoring window of one user. The field names are the ``risk_alert_windows`` column names."""
+    """The coalesced monitoring window of one user. The field names are the ``risk_alert_windows`` column names.
+
+    ``turn_ids`` are the last counted turns, also those of the windows before: the second event of a turn can come when
+    its summary is already out.
+    """
 
     user_id: UUID
     window_started_at: datetime
@@ -160,6 +168,7 @@ class RiskWindow:
     status: str = "pending"
     attempts: int = 0
     sent_at: datetime | None = None
+    turn_ids: list[UUID] = field(default_factory=list)
 
 
 def hash_ack_token(raw: str) -> str:

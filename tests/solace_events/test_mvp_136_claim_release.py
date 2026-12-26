@@ -174,7 +174,9 @@ async def test_mvp_136_one_failed_release_does_not_strand_the_others():
     assert sorted(s.value for s in _statuses(outbox)) == ["PENDING", "PENDING", "PUBLISHING"]
 
 
-async def test_mvp_136_poller_stop_finishes_the_in_flight_flush():
+async def test_mvp_136_poller_stop_finishes_the_in_flight_flush(monkeypatch):
+    # A send of 0.2 s on a busy machine can pass the 0.25 s of a hanging one, which gives the second row back on purpose.
+    monkeypatch.setattr("solace_events.publisher.HELD_UP_AFTER_SECONDS", 5.0)
     outbox, producer = InMemoryOutboxStore(), _SlowProducer()
     pub = await _publisher(producer, outbox, 0)
     poller = OutboxPoller(pub, poll_interval_ms=10)
@@ -358,6 +360,19 @@ class _TopicDownProducer(MockKafkaProducerAdapter):
             self.failed += 1
             raise RuntimeError("topic unavailable")
         await super().send(topic, key, value)
+
+
+@pytest.fixture(autouse=True)
+def _rows_keep_the_age_the_setup_gave_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The store dates a row by its own clock (WS-04.F5); the rows these tests seed have an age of their own."""
+    save = InMemoryOutboxStore.save
+
+    async def seed(self: InMemoryOutboxStore, record: OutboxRecord, **kwargs: Any) -> None:
+        since = record.created_at
+        await save(self, record, **kwargs)
+        record.created_at = since
+
+    monkeypatch.setattr(InMemoryOutboxStore, "save", seed)
 
 
 def _row(topic: str, age_seconds: float, retry_count: int = 0) -> OutboxRecord:

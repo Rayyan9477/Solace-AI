@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlsplit
 from uuid import UUID, uuid4
 
+import asyncpg
 import httpx
 import structlog
 from pydantic import Field
@@ -91,12 +92,23 @@ CLINICIAN_NOT_ACTIVE = "The clinician's account is not active"
 PRIVILEGED_ROLES = frozenset({UserRole.CLINICIAN, UserRole.ADMIN})
 ACCOUNT_SETUP_TTL = timedelta(hours=72)
 
+# After one of these nobody knows how a statement ended. Every other error of the server ended its transaction.
+_NO_ANSWER = (
+    OSError, asyncpg.PostgresConnectionError, asyncpg.AdminShutdownError, asyncpg.CrashShutdownError,
+    asyncpg.InterfaceError,
+)
+
 # The crisis pager gives up on a care-team lookup after 3 s. A consent read that stalls gets this share of it,
 # so the clinicians, already read by then, still arrive.
 CONSENT_READ_TIMEOUT_SECONDS = 1.0
 
 # Why an account was erased, as it is stored, published and logged. The user's own words never are.
 ERASURE_REASONS = frozenset({"user_request", "admin_request"})
+
+
+# "Hi there,": the greeting of a mail that anybody can cause (WS-14.F5). It never carries the stored name: that can be
+# what a stranger typed at registration, and one click on our own verification link does not make it its reader's.
+NEUTRAL_GREETING_NAME = "there"
 
 
 def _is_reachable_host(url: str) -> bool:
@@ -175,9 +187,10 @@ class ServiceIntegrationSettings(BaseSettings):
 
 @dataclass
 class CreateUserResult:
-    """Result of user creation operation."""
+    """Result of user creation operation. ``user_id`` names, after CREATE_FAILED, an account that may be stored all the same."""
     success: bool = False
     user: User | None = None
+    user_id: UUID | None = None
     error: str | None = None
     error_code: str | None = None
 
@@ -250,12 +263,13 @@ class UpdatePreferencesResult:
 
 @dataclass
 class ConsentResult:
-    """Result of consent recording operation."""
+    """Result of consent recording operation. ``unconfirmed``: it failed, and the decision may be stored all the same."""
     success: bool = False
     consent: ConsentRecord | None = None
     error: str | None = None
     error_code: str | None = None
     current_version: str | None = None  # of the document, when the grant was for another one
+    unconfirmed: bool = False
 
 
 # --- Domain Service ---
@@ -378,6 +392,7 @@ class UserService:
         - Initial status is PENDING_VERIFICATION
         - A one-time verification token is issued and emailed once the account is saved
         - A value that no account may hold is CREATE_FAILED, whether or not the address is known (MVP-217)
+        - The caller writes the audit row of the result. One that is cancelled gets none, so that row is written here
 
         Args:
             email: User email (will be normalized)
@@ -396,6 +411,7 @@ class UserService:
         from ..infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
         from ..infrastructure.repository import DuplicateEntityError
 
+        new_id: UUID | None = None
         try:
             if external_identity is not None and self._oauth_accounts is None:
                 raise RuntimeError("there is no store for the link")
@@ -415,6 +431,7 @@ class UserService:
             # written as the new user (MVP-034, MVP-106).
             link = {} if external_identity is None else {
                 "external_identity": external_identity, "oauth_account_repository": self._oauth_accounts}
+            new_id = user.user_id  # set before the insert: a lost reply can follow a commit
             with acting_as_user(user.user_id):
                 saved_user = await self._user_repo.save_with_preferences(
                     user,
@@ -457,12 +474,28 @@ class UserService:
                 error=REGISTRATION_FAILED,
                 error_code="IDENTITY_LINKED",
             )
+        except asyncio.CancelledError:
+            if new_id is not None:
+                await self._audit_cancelled(AuditEventType.SECURITY_EVENT, "create_user", new_id)
+            raise
         except Exception as e:
             logger.error("user_creation_failed", error_type=type(e).__name__)
             return CreateUserResult(
+                user_id=new_id,
                 error=REGISTRATION_FAILED,
                 error_code="CREATE_FAILED",
             )
+
+    @staticmethod
+    async def _audit_cancelled(event_type: AuditEventType, action: str, user_id: UUID | None) -> None:
+        """The row of a change of an account that was cancelled once its store call had begun: it may be stored, and the
+        route, which writes every other row, never hears of it (WS-13.F6). ``user_id`` is None when nobody knows it."""
+        account = None if user_id is None else str(user_id)
+        await audit_runtime.bounded(audit_runtime.audit(
+            event_type, actor_id=account or "anonymous", actor_type="user", action=action, outcome=AuditOutcome.ERROR,
+            resource_type="user_account", resource_id=account, subject_user_id=account,
+            details={"reason_code": "cancelled"},
+        ))
 
     async def provision_privileged_account(
         self,
@@ -497,8 +530,8 @@ class UserService:
             ProvisionResult with the user ID and the raw setup token, or an error
 
         Raises:
-            ProvisioningCancelled: the task was cancelled; removing the new account was tried first
-            asyncio.CancelledError: cancelled again during that removal; the account may still exist
+            ProvisioningCancelled: the task was cancelled; removing the new account was tried first. Cancelled during
+                that removal, also of a failed run, it names the account, which may still exist
         """
         # Imported here: infrastructure.repository imports this package.
         from ..infrastructure.repository import DuplicateEntityError
@@ -509,6 +542,7 @@ class UserService:
             return ProvisionResult(error=PROVISIONING_FAILED, error_code="SERVICE_UNAVAILABLE")
 
         new_id: UUID | None = None
+        saved = False
         try:
             if await self._user_repo.get_by_email(email.lower().strip()):
                 return ProvisionResult(error="Email already registered", error_code="EMAIL_EXISTS")
@@ -529,6 +563,7 @@ class UserService:
                     UserPreferences(user_id=user.user_id),
                     preferences_repository=self._prefs_repo,
                 )
+            saved = True
             token = await self._account_tokens.issue(new_id, "account_setup", ACCOUNT_SETUP_TTL)
             if on_call and not await self._user_repo.set_on_call_flags(new_id, on_call=True, backup=backup):
                 raise RuntimeError("the new account was not found")
@@ -547,21 +582,32 @@ class UserService:
             return ProvisionResult(error="Email already registered", error_code="EMAIL_EXISTS")
         except asyncio.CancelledError:
             logger.warning("privileged_account_provisioning_cancelled")
-            # Not protected: a second Ctrl-C abandons the removal and can leave the account (see the runbook).
-            left = await self._remove_unfinished_account(new_id)
-            raise ProvisioningCancelled(left) from None
+            raise ProvisioningCancelled(await self._remove_unfinished_account(new_id)) from None
         except Exception as e:
             logger.error("privileged_account_provisioning_failed", error_type=type(e).__name__)
-            left = await self._remove_unfinished_account(new_id)
+            no_answer = not saved and isinstance(e, _NO_ANSWER)  # the insert can still be on its way
+            if not saved and not no_answer and isinstance(e, asyncpg.PostgresError):
+                left = None  # the database refused the insert, and with it the whole account
+            else:
+                left = await self._remove_unfinished_account(new_id, may_arrive=no_answer)
             return ProvisionResult(user_id=left, error=PROVISIONING_FAILED, error_code="PROVISION_FAILED")
 
-    async def _remove_unfinished_account(self, user_id: UUID | None) -> UUID | None:
-        """Delete an account whose provisioning did not finish, if there is one; its ID if it could not be deleted."""
+    async def _remove_unfinished_account(self, user_id: UUID | None, *, may_arrive: bool = False) -> UUID | None:
+        """Delete an account whose provisioning did not finish, if there is one; its ID if it could not be deleted.
+
+        ``may_arrive``: also its ID if there is none, because the database can finish the insert after this look.
+
+        Raises:
+            ProvisioningCancelled: Ctrl-C during the removal, which is not protected from it; it names the account,
+                which can be left (see the runbook)
+        """
         if user_id is None:
             return None
         try:
-            await self._user_repo.delete(user_id)
-            return None
+            removed = await self._user_repo.delete(user_id)
+            return user_id if may_arrive and not removed else None
+        except asyncio.CancelledError:
+            raise ProvisioningCancelled(user_id) from None
         except Exception as e:
             logger.error("unfinished_account_not_removed", user_id=str(user_id), error_type=type(e).__name__)
             return user_id
@@ -924,6 +970,7 @@ class UserService:
         Returns:
             PasswordChangeResult indicating success or error
         """
+        begun = False
         try:
             user = await self._user_repo.get_by_id(user_id)
             if not user:
@@ -951,6 +998,7 @@ class UserService:
                 )
 
             # Persist the password, unless the account or its password changed since the read
+            begun = True
             if not await self._user_repo.replace_password_hash(
                 user_id, old_hash=user.password_hash, new_hash=new_password_hash,
             ):
@@ -966,6 +1014,10 @@ class UserService:
 
             return PasswordChangeResult(success=True)
 
+        except asyncio.CancelledError:
+            if begun:
+                await self._audit_cancelled(AuditEventType.AUTH_PASSWORD_CHANGED, "change_password", user_id)
+            raise
         except Exception as e:
             logger.error("password_change_failed", user_id=str(user_id), error_type=type(e).__name__)
             return PasswordChangeResult(
@@ -1005,6 +1057,9 @@ class UserService:
             logger.info("account_setup_completed", user_id=str(user_id))
             return PasswordChangeResult(success=True, user_id=user_id)
 
+        except asyncio.CancelledError:
+            await self._audit_cancelled(AuditEventType.AUTH_PASSWORD_CHANGED, "complete_account_setup", None)
+            raise
         except Exception as e:
             logger.error("account_setup_failed", error_type=type(e).__name__)
             return PasswordChangeResult(error=ACCOUNT_SETUP_FAILED, error_code="CHANGE_FAILED")
@@ -1034,6 +1089,7 @@ class UserService:
             EmailVerificationResult indicating success or error
         """
         verified_id: UUID | None = None
+        begun = False
         invalid_token = EmailVerificationResult(error="Invalid verification token", error_code="INVALID_TOKEN")
         already_verified = EmailVerificationResult(error="Email already verified", error_code="ALREADY_VERIFIED")
         try:
@@ -1048,6 +1104,7 @@ class UserService:
             if self._account_tokens is None:
                 logger.warning("verification_tokens_unavailable")
                 return invalid_token
+            begun = True
             completed = await self._account_tokens.complete_email_verification(
                 token, user_id=user_id, user_repository=self._user_repo,
             )
@@ -1069,6 +1126,10 @@ class UserService:
 
             return EmailVerificationResult(success=True, user_id=verified_id)
 
+        except asyncio.CancelledError:
+            if begun:  # not with the ``user_id`` of the request, which anybody can send
+                await self._audit_cancelled(AuditEventType.SECURITY_EVENT, "verify_email", verified_id)
+            raise
         except Exception as e:
             logger.error("email_verification_failed", user_id=str(user_id), error_type=type(e).__name__)
             return EmailVerificationResult(
@@ -1175,14 +1236,13 @@ class UserService:
             user.user_id, "email_verification", timedelta(hours=self._verification_token_expiry_hours)
         )
         sent = await self._send_verification_email(
-            email=user.email, display_name=user.display_name, token=token, user_id=user.user_id
+            email=user.email, token=token, user_id=user.user_id
         )
         return token, sent
 
     async def _send_verification_email(
         self,
         email: str,
-        display_name: str,
         token: str,
         *,
         user_id: UUID,
@@ -1190,9 +1250,10 @@ class UserService:
         """
         Send verification email via notification service.
 
+        It never names the account: the address is not verified yet, so its reader may know nothing of it.
+
         Args:
             email: Recipient email address
-            display_name: User's display name
             token: Verification token
             user_id: User the token belongs to
 
@@ -1203,7 +1264,7 @@ class UserService:
         verification_link = f"{self._integration_settings.frontend_url.rstrip('/')}/verify-email?{query}"
 
         return await self._send_account_email(email, "email_verification", {
-            "display_name": display_name,
+            "display_name": NEUTRAL_GREETING_NAME,
             "verification_link": verification_link,
             "expiry_hours": self._verification_token_expiry_hours,
         }, log_name="verification_email")
@@ -1212,7 +1273,8 @@ class UserService:
         """
         Tell the owner of an account that somebody tried to register their address again (MVP-217).
 
-        Nothing the caller of register typed goes into the mail: they need not be the owner.
+        Nothing the caller of register typed goes into the mail: they need not be the owner. Nor does the stored name,
+        which an earlier caller can have typed: see ``NEUTRAL_GREETING_NAME``.
 
         Args:
             user: The stored account
@@ -1221,7 +1283,7 @@ class UserService:
             True if the notification service accepted the email, False otherwise
         """
         return await self._send_account_email(user.email, "account_exists", {
-            "display_name": user.display_name,
+            "display_name": NEUTRAL_GREETING_NAME,
             "login_link": f"{self._integration_settings.frontend_url.rstrip('/')}/login",
         }, log_name="account_exists_email")
 
@@ -1333,6 +1395,7 @@ class UserService:
         """
         Update user preferences.
 
+        Only the fields that are given are written, so a change that another request makes at the same moment stays.
         Refused for an account that is deleted or does not exist: see :meth:`_account_exists`.
 
         Args:
@@ -1354,17 +1417,17 @@ class UserService:
             with acting_as_user(user_id):
                 preferences = await self._prefs_repo.get_by_user_id(user_id)
                 if not preferences:
-                    # Create default preferences if not exists
-                    preferences = UserPreferences(user_id=user_id)
-                    await self._prefs_repo.save(preferences)
+                    # Create default preferences if not exists; a row stored meanwhile stays, and comes back.
+                    preferences = await self._prefs_repo.save(UserPreferences(user_id=user_id))
 
-                # Apply updates
+                # Validate the updates using the entity method, and store them as the entity normalizes them
                 filtered_updates = {k: v for k, v in updates.items() if v is not None}
                 if filtered_updates:
                     preferences.update(**filtered_updates)
+                    filtered_updates = {k: getattr(preferences, k) for k in filtered_updates}
 
-                # Persist changes
-                updated_prefs = await self._prefs_repo.update(preferences)
+                # Persist only these fields
+                updated_prefs = await self._prefs_repo.update(user_id, filtered_updates)
 
             logger.info(
                 "preferences_updated",
@@ -1437,6 +1500,7 @@ class UserService:
         - Creates immutable consent record
         - Supports both grant and revoke
         - Includes audit metadata
+        - The store sets the time of the record: later than every earlier decision of the user on that type
         - A required consent is granted at the current document version only; a revocation takes any version
         - A stored change is published as ``user.consent_changed``; if that fails, the record stays
         - Refused for an account that is deleted or does not exist: see :meth:`_account_exists`
@@ -1461,6 +1525,7 @@ class UserService:
         # Imported here: infrastructure.repository imports this package.
         from ..infrastructure.repository import EntityNotFoundError
 
+        begun = False
         try:
             if not await self._account_exists(user_id):
                 return ConsentResult(error="User not found", error_code="USER_NOT_FOUND")
@@ -1479,6 +1544,7 @@ class UserService:
                 user_agent=user_agent,
             )
 
+            begun = True
             saved_consent = await self._consent_repo.save(consent)
 
             logger.info(
@@ -1499,6 +1565,7 @@ class UserService:
             return ConsentResult(
                 error=CONSENT_RECORD_FAILED,
                 error_code="RECORD_FAILED",
+                unconfirmed=begun,
             )
 
     async def _publish_consent_changed(self, consent: ConsentRecord) -> None:

@@ -394,7 +394,7 @@ async def test_mvp_217_create_user_leaves_the_mail_to_its_caller_only_when_told_
 # ------------------------------------------------------------------------------------- the notice to the owner
 
 
-async def test_mvp_217_the_notice_names_the_owner_and_never_the_caller(outbox):
+async def test_mvp_217_the_notice_goes_to_the_owner_and_carries_no_name(outbox):
     app, state = build_identity_app()
     await seed_user(state, email="alice@example.com")
     async with client_for(app) as c:
@@ -404,7 +404,7 @@ async def test_mvp_217_the_notice_names_the_owner_and_never_the_caller(outbox):
     assert request.url.path == "/api/v1/notifications/email" and request.headers["Authorization"] == "Bearer svc-token"
     body = json.loads(request.content)
     assert (body["to_email"], body["template_type"]) == ("alice@example.com", "account_exists")
-    assert body["variables"] == {"display_name": "Test User", "login_link": "https://app.example.test/login"}
+    assert body["variables"] == {"display_name": "there", "login_link": "https://app.example.test/login"}
 
 
 @pytest.mark.parametrize("answer", [503, httpx.ReadTimeout("slow alice@example.com"), RuntimeError("alice@example.com")],

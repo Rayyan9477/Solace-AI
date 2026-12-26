@@ -305,8 +305,7 @@ class TestInMemoryUserPreferencesRepository:
         preferences = UserPreferences(user_id=user_id)
         await repository.save(preferences)
 
-        preferences.theme = "dark"
-        updated = await repository.update(preferences)
+        updated = await repository.update(user_id, {"theme": "dark"})
 
         assert updated.theme == "dark"
 

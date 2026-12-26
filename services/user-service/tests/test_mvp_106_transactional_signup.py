@@ -115,9 +115,9 @@ class _RecordingPrefs(InMemoryUserPreferencesRepository):
         self.contexts.append(("save", get_current_user_id()))
         return await super().save(preferences)
 
-    async def update(self, preferences):
+    async def update(self, user_id, changes):
         self.contexts.append(("update", get_current_user_id()))
-        return await super().update(preferences)
+        return await super().update(user_id, changes)
 
 
 @pytest.mark.asyncio

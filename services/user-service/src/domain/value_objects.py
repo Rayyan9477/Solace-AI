@@ -9,6 +9,8 @@ Principles: Immutability, Value Equality, Self-Validation
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -275,15 +277,54 @@ class EmailAddress(BaseModel):
         return self.value.split("@")[1]
 
 
+DISPLAY_NAME_MAX_LENGTH = 100
+# Line breaks, control characters and halves of a character; and the marks that turn the order of the text after them.
+_NOT_IN_A_NAME = frozenset({"Cc", "Cs", "Zl", "Zp"})
+_ORDER_MARKS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+# What a reader does not see beside the format characters and marks: the Hangul fillers, the blank braille pattern, the
+# empty note head, and the code points that Unicode keeps for invisible characters.
+_BLANK = re.compile("[\u115f\u1160\u2065\u2800\u3164\uffa0\ufff0-\ufff8\U0001d159\U000e0000-\U000e0fff]")
+# Markup, a scheme, ``www.`` or a host with a port, path, query or fragment. A browser reads a backslash as a slash and
+# the ideographic full stop as a dot. A bare ``a.b`` stays allowed: ``J.R.Smith`` is a name.
+_LINK_OR_MARKUP = re.compile(r"[<>]|:[/\\]{2}|www[.\u3002]|\w[.\u3002]\w[\w-]*[.\u3002]?(?::\d|[/\\?#])", re.IGNORECASE)
+
+
+def _as_seen(name: str) -> str:
+    """``name`` for the checks only: wide letters are letters, and no invisible character or accent hides anything."""
+    return "".join(c for c in unicodedata.normalize("NFKD", name)
+                   if unicodedata.category(c) not in {"Cf", "Mn", "Mc", "Me"} and not _BLANK.match(c))
+
+
+def clean_display_name(value: str) -> str:
+    """
+    The one rule for a name that a user or Google gives (WS-14.F5): the name without the space around it.
+
+    Mails and crisis pages show the name, so it is one line of plain text without a link. Names of all scripts pass;
+    some need the invisible joiners. For new input only: an account may hold a name from before the rule.
+
+    Raises:
+        ValueError: the text is no name; the message does not quote it
+    """
+    name = value.strip()
+    if any(unicodedata.category(c) in _NOT_IN_A_NAME or c in _ORDER_MARKS for c in name):
+        raise ValueError("Display name must be one line without control characters")
+    seen = _as_seen(name)
+    if _LINK_OR_MARKUP.search(seen):
+        raise ValueError("Display name must not contain a link, '<' or '>'")
+    if not seen.strip():
+        raise ValueError("Display name cannot be empty")
+    return name
+
+
 class DisplayName(BaseModel):
     """
     Display name value object with validation.
 
     Immutable: Display names are validated and trimmed on creation.
-    Business Rule: Display names must be 1-100 characters.
+    Business Rule: Display names must be 1-100 characters that ``clean_display_name`` accepts.
     """
 
-    value: str = Field(..., min_length=1, max_length=100, description="Display name value")
+    value: str = Field(..., min_length=1, max_length=DISPLAY_NAME_MAX_LENGTH, description="Display name value")
 
     model_config = {"frozen": True}
 
@@ -291,10 +332,7 @@ class DisplayName(BaseModel):
     @classmethod
     def validate_name(cls, v: str) -> str:
         """Validate and trim display name."""
-        trimmed = v.strip()
-        if not trimmed:
-            raise ValueError("Display name cannot be empty")
-        return trimmed
+        return clean_display_name(v)
 
     def __str__(self) -> str:
         return self.value

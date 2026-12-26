@@ -8,6 +8,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
  && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
 COPY docker/entrypoint.sh /build/entrypoint.sh
 RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
+# WS-12.F4: the crisis lexicon compiles for some 20 s, so the image carries the result. No file, no image. The builder
+# stage is the same in the five services that screen, so the step runs once for all of them.
+COPY src/solace_common/ ./src/solace_common/
+COPY src/solace_clinical/ ./src/solace_clinical/
+RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
 
 FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
 RUN groupadd --gid 1000 appuser \
@@ -17,6 +22,7 @@ COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
 WORKDIR /app
 COPY src/ ./src/
+COPY --from=builder /build/src/solace_clinical/crisis_lexicon_v1.compiled ./src/solace_clinical/crisis_lexicon_v1.compiled
 COPY services/__init__.py ./services/__init__.py
 COPY services/shared/ ./services/shared/
 COPY infrastructure/__init__.py ./infrastructure/__init__.py
@@ -28,4 +34,4 @@ USER appuser
 EXPOSE 8002
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
 ENTRYPOINT ["/app/docker/entrypoint.sh"]
-CMD ["python", "-m", "uvicorn", "services.safety_service.src.main:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
+CMD ["python", "-m", "uvicorn", "services.safety_service.src.main:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]

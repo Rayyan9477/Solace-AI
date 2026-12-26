@@ -59,6 +59,7 @@ from .postgres_stores import (
     PostgresIdempotencyStore,
     PostgresOutboxStore,
 )
+from .publish_retry import EventPublishRetrier, publish_within
 from .publisher import (
     AIOKafkaProducerAdapter,
     EventPublisher,
@@ -197,6 +198,9 @@ __all__ = [
     "DLQReaper",
     "ReaperStats",
     "outbox_requeuer",
+    # Retry of a publish that failed
+    "EventPublishRetrier",
+    "publish_within",
     # Service event plane
     "CRISIS_LAG_WATCH",
     "ServiceEventPlane",

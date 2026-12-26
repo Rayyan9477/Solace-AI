@@ -282,6 +282,7 @@ for your logs and support. New codes can appear: ignore the ones that you do not
 | `llm_unavailable` | The language model did not answer. The reply is simpler | Show the reply |
 | `llm_timeout` | The language model was too slow | Show the reply |
 | `therapy_unavailable` | The therapy part did not answer | Show the reply |
+| `therapy_turn_failed` | The therapy part failed on a message at risk. The reply is a safe one with the crisis resources | Show the reply and, if set, `crisis` |
 | `diagnosis_unavailable` | The diagnosis part did not answer | Show the reply |
 | `personality_unavailable` | The style part did not answer | Show the reply |
 | `assessment_unavailable` | The assessment part did not answer | Show the reply |
