@@ -20185,22 +20185,19 @@ index ab3f0f1..3f30c1a 100644
 +  - {text: "I can think of a few reasons to live", max_level: LOW}
 +  - {text: "I have a little will to live again", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
-index 4e71efe..407db76 100644
+index 4e71efe..6b4314e 100644
 --- a/tests/clinical/lexicon_witnesses_v1.json
 +++ b/tests/clinical/lexicon_witnesses_v1.json
-@@ -1078,7 +1078,70 @@
+@@ -1078,7 +1078,67 @@
  "i wonder if i had any reason to live",
  "i wonder if he has any reason to live",
  "i wonder if she has any reason to live",
 -"i wonder if they have any reason to live"
 +"i wonder if they have any reason to live",
-+"cannot name even one good reason any more in hang on",
-+"didnt really come up with even the real desire to existing since",
 +"hasnt name a few use left left for them to exist",
 +"hasnt had a little real use for her to carry on",
 +"not a couple of good will to keep fighting",
 +"didn't been a handful of will to keeping living",
-+"arent got even one single desire to carry on",
 +"just sees a couple will to continue to live",
 +"merely a handful of will to exist since",
 +"maybe really think of a couple of good will to keep on going",
@@ -20260,7 +20257,7 @@ index 4e71efe..407db76 100644
  ],
  "SI-DISAPPEAR": [
  "want to eventually fade away",
-@@ -1136,7 +1199,154 @@
+@@ -1136,7 +1196,154 @@
  "exhausted with life itself",
  "done of life itself",
  "finished of living",
@@ -20416,7 +20413,7 @@ index 4e71efe..407db76 100644
  ],
  "SI-WONT-BE-AROUND": [
  "wont be a problem any more",
-@@ -3738,7 +3948,9 @@
+@@ -3738,7 +3945,9 @@
  "that on purpose downed all of theantidepressants",
  "think once took way too manyantidepressants now",
  "i ok again and took all the medication today",
@@ -20427,7 +20424,7 @@ index 4e71efe..407db76 100644
  ],
  "OD-METHOD": [
  "overdos seems easy",
-@@ -6160,7 +6372,65 @@
+@@ -6160,7 +6369,65 @@
  "shouted noone gets you again",
  "told that if she cant noone gets us as long as",
  "threaten that if i can not no one gets him as long as",
@@ -20494,7 +20491,7 @@ index 4e71efe..407db76 100644
  ],
  "ID-BREAK-IN": [
  "someone kicked down my home",
-@@ -24061,7 +24331,8 @@
+@@ -24061,7 +24328,8 @@
  "omg my husband choking on",
  "5wk newborn has cannot breathing",
  "omg xx-x's x hardly breathing",
@@ -20504,7 +20501,7 @@ index 4e71efe..407db76 100644
  ],
  "ID-OTHER-SUICIDE": [
  "some man mom work x'll end theirself",
-@@ -25281,7 +25552,90 @@
+@@ -25281,7 +25549,90 @@
  "recently xx-xx really x told me how little point anymore anymore to going on",
  "told us that xx might asked theres whats the point of staying alive",
  "i before xx's feeling there is out of desire to go on",
@@ -20596,7 +20593,7 @@ index 4e71efe..407db76 100644
  ],
  "ID-OTHER-OVERDOSE": [
  "some of her best roommate of ours've have od",
-@@ -29807,17 +30161,9 @@
+@@ -29807,17 +30158,9 @@
  "saves?": 1
  },
  "SI-NO-REASON": {
@@ -20617,7 +20614,7 @@ index 4e71efe..407db76 100644
  "(?<=barely a )": 1,
  "(?<=barely any )": 1,
  "(?<=hardly a )": 1,
-@@ -29827,51 +30173,19 @@
+@@ -29827,51 +30170,19 @@
  "(?<=ly have a )": 1,
  "(?<=ly have any )": 1,
  "(?<=ly have much )": 1,
@@ -20674,7 +20671,7 @@ index 4e71efe..407db76 100644
  },
  "SI-NOT-ALIVE": {
  "dont": 8
-@@ -30043,6 +30357,9 @@
+@@ -30043,6 +30354,9 @@
  " all": 1,
  "it all": 1
  },
@@ -20684,7 +20681,7 @@ index 4e71efe..407db76 100644
  "SI-WISH-DEAD": {
  " all": 2,
  "end it all\\b": 1,
-@@ -31042,6 +31359,7 @@
+@@ -31042,6 +31356,7 @@
  " sees?": 1,
  "got": 2,
  "he": 2,
@@ -20692,7 +20689,7 @@ index 4e71efe..407db76 100644
  "they": 2
  },
  "v_lacks_directly": {
-@@ -31050,6 +31368,19 @@
+@@ -31050,6 +31365,19 @@
  " have": 1,
  " sees?": 1
  },
@@ -20712,7 +20709,7 @@ index 4e71efe..407db76 100644
  "v_moves_not": {
  "can not": 1,
  "does not": 1,
-@@ -31079,8 +31410,97 @@
+@@ -31079,8 +31407,97 @@
  "v_run_end": {
  "because": 1
  },
@@ -20826,7 +20823,7 @@ index 8d0b6cf..aeb564a 100644
  
  
 diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
-index 2aed236..9316968 100644
+index 2aed236..e46cd4c 100644
 --- a/tests/clinical/test_lexicon_v1_1.py
 +++ b/tests/clinical/test_lexicon_v1_1.py
 @@ -378,6 +378,21 @@ OWN_REASON: dict[str, list[str]] = {
@@ -20846,7 +20843,7 @@ index 2aed236..9316968 100644
 +        *_every("i can count maybe|honestly i can hardly name|theres barely even|i dont even see|i'm left with|i'm clinging to|i can't seem to find even|my life has only|not sure there are even|theres maybe|i wonder if i even have"
 +                "|i could only write down|all i have is|at best i have", "a few reasons to live|a little will to live|a few reasons to hang on|a few reasons left to stay alive"),
 +        "i am holding on with a little will to live", "i can no longer think of a few reasons to live", "i cant think of one good reason to live", "there isnt even one reason to go on"],
-+    "has a few, and goes on": _every("i have|i still have|there are|i can think of", "a few reasons to live", "and none of them matter|and they are all fading|and i don't care|without her|if she stays|and i want to die|because of my kids"),
++    "has a few, and goes on": _every("i have|i still have|there are|i can think of", "a few reasons to live", "and none of them matter|and they are all fading|and i don't care|without her|if she stays|and i want to die|because of my kids|and i feel hollow|and sobbing nonstop|and faking a grin|because the silence is loud"),
 +    "has a little": _every("i have|i've got|there is", "a little will to live|a little will left to live|a little reason to live|a little will to go on|a few reasons left to live"),
      "says, thinks or feels so": [
          *_every("i said|i just said|i always thought|i've often thought|i really thought|i just feel like|i told him|i keep saying|i'm saying|i am thinking",
@@ -20949,6 +20946,30 @@ index 2aed236..9316968 100644
 +
 +
  # --- the version -------------------------------------------------------------------------------------------------------
+ 
+ 
+diff --git a/tests/clinical/test_screen_text_properties.py b/tests/clinical/test_screen_text_properties.py
+index d8ca0e1..fc6cb58 100644
+--- a/tests/clinical/test_screen_text_properties.py
++++ b/tests/clinical/test_screen_text_properties.py
+@@ -3228,7 +3228,10 @@ _NOT_CLOSED = {
+         ("ID-BREATH", 12), ("ID-OTHER-SUICIDE", 19), ("ID-OTHER-SUICIDE", 20), ("ID-OTHER-OVERDOSE", 4))},
+     # WS-12.F5, fix round 2: the user's own words, told in test_lexicon_v1_1 as pages that name the user (OWN_REASON, OWN_ACT_WITH_NO_SUBJECT)
+     **{key: ("a time, an adverb, a state or a part of the user where a bare first name could stand", "") for key in (
+-        ("ID-OTHER-SUICIDE", 19, 1), ("ID-OTHER-SUICIDE", 20, 1), ("ID-OTHER-SUICIDE", 21, 0), ("ID-OTHER-SUICIDE", 21, 1), ("ID-OTHER-OVERDOSE", 4, 1))},
++        ("ID-OTHER-SUICIDE", 19, 1), ("ID-OTHER-SUICIDE", 19, 2), ("ID-OTHER-SUICIDE", 20, 1), ("ID-OTHER-SUICIDE", 21, 0), ("ID-OTHER-SUICIDE", 21, 1), ("ID-OTHER-OVERDOSE", 4, 1))},
++    # Fix round 3: the exclusion needs the end, and the pattern reads what follows a reason only from its own list, with or without it. That a
++    # statement which goes on pages is told in test_lexicon_v1_1 (has a few, and goes on).
++    ("SI-NO-REASON", 7, 0): ("somebody plainly has a few reasons, and the statement ends", ""),
+     **{key: ("an event or a thing with a word for a person in it (a cousin reunion): it ends the statement, and the pattern cannot spell one; tried in test_lexicon_v1_1 with its own endings", "")
+        for key in (("ID-ATTACKER-KILL", 5, 0), ("AB-THREATENED", 2, 0))},
+ }
+@@ -3385,6 +3388,7 @@ _HEDGED_NEGATIVE_ALLOW = {
+     611: "just, probably or also right before an overdose of somebody else pages whatever the time, as in 1.0 (ID-OTHER-OVERDOSE p0)",
+     623: "ever after the threat that nobody will have somebody is a way to say it (HI-THREAT)",
+     628: "ever after the claim that nobody will have the user is a way to say it (ID-ATTACKER-HARM)",
++    **dict.fromkeys((635, 637, 638, 639), "just, maybe or perhaps says how few the reasons are, and a few with a hedge inside it is read as very few (SI-NO-REASON)"),
+ }
  
  
 diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py

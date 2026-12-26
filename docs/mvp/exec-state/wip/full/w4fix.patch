@@ -80,6 +80,176 @@ index a1469d2..c398c92 100644
 +# --- service ---
 +# secret: no | required in strict: no | format: int | profiles each process keeps in memory, up to about 1 MB each; at least 1; raise it only with the container memory limit
 +PERSONALITY_SERVICE_MAX_CACHED_PROFILES=300
+diff --git a/.github/dependabot.yml b/.github/dependabot.yml
+new file mode 100644
+index 0000000..60e7948
+--- /dev/null
++++ b/.github/dependabot.yml
+@@ -0,0 +1,48 @@
++# MVP-355: update pull requests for the pins this repository holds. Each one is reviewed and merged by a person,
++# and CI's supply-chain job (scripts/ci/supply_chain.py) gates it.
++#
++# Dependabot does not see these pins; a person raises them by hand: the Trivy image in that script, sops and age in
++# deploy/sops/tools.json, and uv (UV_VERSION in the workflows, and `COPY --from` in the Dockerfiles).
++version: 2
++updates:
++  # Only the .in files: Dependabot neither reads nor compiles a *.lock file, and those are what CI and the images
++  # install. Its pull request stays red (test_mvp_355_the_locks_satisfy_every_direct_requirement) until a person
++  # recompiles BOTH locks with the command in their headers and copies the changed blocks to
++  # deploy/sops/requirements.txt. It never proposes an update of a transitive package: for those there is only the
++  # audit of the locks in the supply-chain job.
++  - package-ecosystem: pip
++    directory: /
++    schedule:
++      interval: weekly
++    open-pull-requests-limit: 10
++
++  - package-ecosystem: docker
++    directories:
++      - /services/orchestrator_service
++      - /services/safety_service
++      - /services/therapy_service
++      - /services/diagnosis_service
++      - /services/memory_service
++      - /services/personality_service
++      - /services/user-service
++      - /services/notification-service
++      - /services/analytics-service
++      - /services/config_service
++      - /docker
++      - /deploy/backup
++      - /deploy/sops
++      - /infrastructure/test/fake-llm
++      - /infrastructure/test/stub-oidc
++    schedule:
++      interval: weekly
++
++  # the third-party images of the compose files, pinned by digest
++  - package-ecosystem: docker-compose
++    directory: /
++    schedule:
++      interval: weekly
++
++  - package-ecosystem: github-actions
++    directory: /
++    schedule:
++      interval: weekly
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index a51df6f..953457e 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -81,6 +81,54 @@ jobs:
+       - name: Run ruff (syntax and critical errors, hard gate)
+         run: ruff check . --select E9,F63,F7,F82 --no-fix --no-cache
+ 
++  # MVP-043/044: cfn-lint and cfn-guard on the staging template; lint only, no AWS access.
++  iac:
++    name: IaC lint
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Set up Python
++        uses: actions/setup-python@v5
++        with:
++          python-version: ${{ env.PYTHON_VERSION }}
++
++      - name: Cache uv dependencies
++        uses: actions/cache@v4
++        with:
++          path: ~/.cache/uv
++          key: ${{ runner.os }}-uv-${{ hashFiles('requirements-dev.lock') }}
++          restore-keys: |
++            ${{ runner.os }}-uv-
++
++      - name: Install dependencies from the hashed lock
++        run: |
++          python -m pip install "uv==${UV_VERSION}"
++          uv pip sync --system --require-hashes requirements-dev.lock
++
++      # cfn-guard 3.2.1 as its project publishes it on crates.io. The checksum is the one the crates.io index
++      # records for that version; it is checked before anything is unpacked, and --locked keeps the crate's
++      # own Cargo.lock for its dependencies.
++      - name: Install the pinned cfn-guard
++        run: |
++          cd "${RUNNER_TEMP}"
++          curl --proto '=https' --tlsv1.2 -fsSLO https://static.crates.io/crates/cfn-guard/cfn-guard-3.2.1.crate
++          echo "d7e99f026c995a79076aa0dcc61c829bd2f375d41c857bbe532b9c823347805a  cfn-guard-3.2.1.crate" | sha256sum -c -
++          tar -xzf cfn-guard-3.2.1.crate
++          cargo install --locked --path cfn-guard-3.2.1
++
++      - name: Lint the staging template
++        run: python scripts/ci/iac_lint.py --require-guard
++
++      # The good template alone does not show that the rules still refuse a bad one. No other job has cfn-guard, so
++      # these cases skip everywhere else; here a skipped one fails the step (grep is its last command).
++      - name: Refuse every planted fault
++        env:
++          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/src
++        run: |
++          python -m pytest tests/deploy/test_mvp_043_cfn_template.py tests/build/test_mvp_043_iac_lint_stage.py -k cfn_guard -o addopts= -q --junitxml="${RUNNER_TEMP}/cfn-guard-cases.xml"
++          grep -q 'skipped="0"' "${RUNNER_TEMP}/cfn-guard-cases.xml"
++
+   unit:
+     name: Unit (${{ matrix.suite }})
+     runs-on: ubuntu-latest
+@@ -181,6 +229,56 @@ jobs:
+       - name: Build from the repo root and probe
+         run: python scripts/ci/build_images.py --image "${{ matrix.image }}" --tag ci --probe
+ 
++  # MVP-113/355: audit both locks, scan every image, emit the SBOMs, and fail on anything that
++  # scripts/ci/accepted_vulns.yaml does not list. Runners share no images, so this job builds its own.
++  supply-chain:
++    name: Supply chain
++    runs-on: ubuntu-latest
++    needs: [images]
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Set up Python
++        uses: actions/setup-python@v5
++        with:
++          python-version: ${{ env.PYTHON_VERSION }}
++
++      - name: Cache uv dependencies
++        uses: actions/cache@v4
++        with:
++          path: ~/.cache/uv
++          key: ${{ runner.os }}-uv-${{ hashFiles('requirements-dev.lock') }}
++          restore-keys: |
++            ${{ runner.os }}-uv-
++
++      - name: Install dependencies from the hashed lock
++        run: |
++          python -m pip install "uv==${UV_VERSION}"
++          uv pip sync --system --require-hashes requirements-dev.lock
++
++      - name: Audit both locks
++        run: python scripts/ci/supply_chain.py audit
++
++      - name: Build the images
++        run: python scripts/ci/build_images.py --all --tag ci
++
++      - name: Scan the images
++        run: python scripts/ci/supply_chain.py scan --tag ci
++
++      - name: Write the SBOMs
++        run: python scripts/ci/supply_chain.py sbom --out build/supply-chain/sbom --tag ci
++
++      - name: Gate on the findings
++        run: python scripts/ci/supply_chain.py gate
++
++      - name: Keep the reports and SBOMs
++        if: always()
++        uses: actions/upload-artifact@v4
++        with:
++          name: supply-chain
++          path: build/supply-chain/
++          if-no-files-found: warn
++
+   # On-demand end-to-end run (WS-05); not part of push or pull_request.
+   e2e:
+     name: E2E (${{ matrix.profile }})
 diff --git a/CLAUDE.md b/CLAUDE.md
 index 0fbc443..7b8c919 100644
 --- a/CLAUDE.md
@@ -211,6 +381,40 @@ index 4dddbbb..82fce96 100644
 +        flush_interval -1
      }
  }
+ 
+diff --git a/Makefile b/Makefile
+index d2fb9e6..d8e5a5f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -3,7 +3,7 @@ PROFILE ?= dev
+ TAG ?= dev
+ TREE ?=
+ 
+-.PHONY: help lint test test-unit test-realinfra test-e2e test-clinical test-contract images clean-checkout release-gate-closure migrate ci-local
++.PHONY: help lint test test-unit test-realinfra test-e2e test-clinical test-contract images supply-chain clean-checkout release-gate-closure migrate ci-local iac-lint
+ 
+ help:
+ 	$(PYTHON) -c "import re;[print(m) for m in re.findall(r'^[a-z-]+:', open('Makefile').read(), re.M)]"
+@@ -11,6 +11,9 @@ help:
+ lint:
+ 	$(PYTHON) -m ruff check . --select E9,F63,F7,F82 --no-fix --no-cache
+ 
++iac-lint:
++	$(PYTHON) scripts/ci/iac_lint.py
++
+ test: test-unit
+ 
+ test-unit:
+@@ -31,6 +34,10 @@ test-contract:
+ images:
+ 	$(PYTHON) scripts/ci/build_images.py --all --tag $(TAG)
+ 
++supply-chain:
++	$(PYTHON) scripts/ci/build_images.py --all --tag $(TAG)
++	$(PYTHON) scripts/ci/supply_chain.py all --tag $(TAG)
++
+ clean-checkout:
+ 	$(PYTHON) scripts/ci/clean_checkout.py --tree $(TREE) --require-registry-match
  
 diff --git a/deploy/backup/Dockerfile b/deploy/backup/Dockerfile
 new file mode 100644
@@ -2789,6 +2993,127 @@ index 0000000..3f9d444
 +#
 +# OWNER: no recipient is here yet, on purpose (X-07). Until the two custodians are named and their public keys are below,
 +# that check fails for staging and production, and nothing can be shipped.
+diff --git a/deploy/sops/requirements.txt b/deploy/sops/requirements.txt
+index 93c4edc..73e7341 100644
+--- a/deploy/sops/requirements.txt
++++ b/deploy/sops/requirements.txt
+@@ -85,56 +85,66 @@ cffi==2.0.0 \
+     --hash=sha256:fc33c5141b55ed366cfaad382df24fe7dcbc686de5be719b207bb248e3053dc5 \
+     --hash=sha256:fc7de24befaeae77ba923797c7c87834c73648a05a4bde34b3b7e5588973a453 \
+     --hash=sha256:fe562eb1a64e67dd297ccc4f5addea2501664954f2692b69a76449ec7913ecbf
+-cryptography==46.0.7 \
+-    --hash=sha256:04959522f938493042d595a736e7dbdff6eb6cc2339c11465b3ff89343b65f65 \
+-    --hash=sha256:128c5edfe5e5938b86b03941e94fac9ee793a94452ad1365c9fc3f4f62216832 \
+-    --hash=sha256:1d25aee46d0c6f1a501adcddb2d2fee4b979381346a78558ed13e50aa8a59067 \
+-    --hash=sha256:24402210aa54baae71d99441d15bb5a1919c195398a87b563df84468160a65de \
+-    --hash=sha256:258514877e15963bd43b558917bc9f54cf7cf866c38aa576ebf47a77ddbc43a4 \
+-    --hash=sha256:35719dc79d4730d30f1c2b6474bd6acda36ae2dfae1e3c16f2051f215df33ce0 \
+-    --hash=sha256:397655da831414d165029da9bc483bed2fe0e75dde6a1523ec2fe63f3c46046b \
+-    --hash=sha256:3986ac1dee6def53797289999eabe84798ad7817f3e97779b5061a95b0ee4968 \
+-    --hash=sha256:420b1e4109cc95f0e5700eed79908cef9268265c773d3a66f7af1eef53d409ef \
+-    --hash=sha256:42a1e5f98abb6391717978baf9f90dc28a743b7d9be7f0751a6f56a75d14065b \
+-    --hash=sha256:462ad5cb1c148a22b2e3bcc5ad52504dff325d17daf5df8d88c17dda1f75f2a4 \
+-    --hash=sha256:506c4ff91eff4f82bdac7633318a526b1d1309fc07ca76a3ad182cb5b686d6d3 \
+-    --hash=sha256:5ad9ef796328c5e3c4ceed237a183f5d41d21150f972455a9d926593a1dcb308 \
+-    --hash=sha256:5d1c02a14ceb9148cc7816249f64f623fbfee39e8c03b3650d842ad3f34d637e \
+-    --hash=sha256:5e51be372b26ef4ba3de3c167cd3d1022934bc838ae9eaad7e644986d2a3d163 \
+-    --hash=sha256:60627cf07e0d9274338521205899337c5d18249db56865f943cbe753aa96f40f \
+-    --hash=sha256:65814c60f8cc400c63131584e3e1fad01235edba2614b61fbfbfa954082db0ee \
+-    --hash=sha256:73510b83623e080a2c35c62c15298096e2a5dc8d51c3b4e1740211839d0dea77 \
+-    --hash=sha256:7bbc6ccf49d05ac8f7d7b5e2e2c33830d4fe2061def88210a126d130d7f71a85 \
+-    --hash=sha256:80406c3065e2c55d7f49a9550fe0c49b3f12e5bfff5dedb727e319e1afb9bf99 \
+-    --hash=sha256:84d4cced91f0f159a7ddacad249cc077e63195c36aac40b4150e7a57e84fffe7 \
+-    --hash=sha256:8a469028a86f12eb7d2fe97162d0634026d92a21f3ae0ac87ed1c4a447886c83 \
+-    --hash=sha256:91bbcb08347344f810cbe49065914fe048949648f6bd5c2519f34619142bbe85 \
+-    --hash=sha256:935ce7e3cfdb53e3536119a542b839bb94ec1ad081013e9ab9b7cfd478b05006 \
+-    --hash=sha256:9694078c5d44c157ef3162e3bf3946510b857df5a3955458381d1c7cfc143ddb \
+-    --hash=sha256:a1529d614f44b863a7b480c6d000fe93b59acee9c82ffa027cfadc77521a9f5e \
+-    --hash=sha256:abad9dac36cbf55de6eb49badd4016806b3165d396f64925bf2999bcb67837ba \
+-    --hash=sha256:b36a4695e29fe69215d75960b22577197aca3f7a25b9cf9d165dcfe9d80bc325 \
+-    --hash=sha256:b7b412817be92117ec5ed95f880defe9cf18a832e8cafacf0a22337dc1981b4d \
+-    --hash=sha256:c5b1ccd1239f48b7151a65bc6dd54bcfcc15e028c8ac126d3fada09db0e07ef1 \
+-    --hash=sha256:cbd5fb06b62bd0721e1170273d3f4d5a277044c47ca27ee257025146c34cbdd1 \
+-    --hash=sha256:cdf1a610ef82abb396451862739e3fc93b071c844399e15b90726ef7470eeaf2 \
+-    --hash=sha256:cdfbe22376065ffcf8be74dc9a909f032df19bc58a699456a21712d6e5eabfd0 \
+-    --hash=sha256:d02c738dacda7dc2a74d1b2b3177042009d5cab7c7079db74afc19e56ca1b455 \
+-    --hash=sha256:d151173275e1728cf7839aaa80c34fe550c04ddb27b34f48c232193df8db5842 \
+-    --hash=sha256:d23c8ca48e44ee015cd0a54aeccdf9f09004eba9fc96f38c911011d9ff1bd457 \
+-    --hash=sha256:d3b99c535a9de0adced13d159c5a9cf65c325601aa30f4be08afd680643e9c15 \
+-    --hash=sha256:d5f7520159cd9c2154eb61eb67548ca05c5774d39e9c2c4339fd793fe7d097b2 \
+-    --hash=sha256:db0f493b9181c7820c8134437eb8b0b4792085d37dbb24da050476ccb664e59c \
+-    --hash=sha256:e06acf3c99be55aa3b516397fe42f5855597f430add9c17fa46bf2e0fb34c9bb \
+-    --hash=sha256:e4cfd68c5f3e0bfdad0d38e023239b96a2fe84146481852dffbcca442c245aa5 \
+-    --hash=sha256:ea42cbe97209df307fdc3b155f1b6fa2577c0defa8f1f7d3be7d31d189108ad4 \
+-    --hash=sha256:ebd6daf519b9f189f85c479427bbd6e9c9037862cf8fe89ee35503bd209ed902 \
+-    --hash=sha256:f247c8c1a1fb45e12586afbb436ef21ff1e80670b2861a90353d9b025583d246 \
+-    --hash=sha256:fbfd0e5f273877695cb93baf14b185f4878128b250cc9f8e617ea0c025dfb022 \
+-    --hash=sha256:fc9ab8856ae6cf7c9358430e49b368f3108f050031442eaeb6b9d87e4dcf4e4f \
+-    --hash=sha256:fcd8eac50d9138c1d7fc53a653ba60a2bee81a505f9f8850b6b2888555a45d0e \
+-    --hash=sha256:fdd1736fed309b4300346f88f74cd120c27c56852c3838cab416e7a166f67298 \
+-    --hash=sha256:ffca7aa1d00cf7d6469b988c581598f2259e46215e0140af408966a24cf086ce
++cryptography==50.0.2 \
++    --hash=sha256:0ddc924c04591c2811ca024d62ecad4f7f6f08af8939c211438f48a16bd23602 \
++    --hash=sha256:0ec5f09541743261e66e291b4a0cbf0fb2997aeaab6d9e9c740b9dba1b58d1c2 \
++    --hash=sha256:0ecbc5652bdb6fc9eaf89a7d196e20941adfe812f43bc4ca05d9150496821047 \
++    --hash=sha256:1981f1db4630889b9ef7803fadef12b056f428cb6b85c27ba57b774793b6093c \
++    --hash=sha256:1ba34f04897fcdaa73f74145c25f3ec146fbd56593853e88adc2e811303c5f42 \
++    --hash=sha256:241449bf940a5d27309bd317e6f9a2af6932113818bb2b8f5c59ddc7ef16da18 \
++    --hash=sha256:25784ce8b9621c90c643efb9e1e2162ab3b0224cae446ad5e70e7fcb1ce18b51 \
++    --hash=sha256:3dc4fd8058cea1644971207d530e1a03a184a805ffc8ebdddf0599d78a331b81 \
++    --hash=sha256:4061c0079120205fb760c58acab6443e217307dcf05e3702cf970e0689972856 \
++    --hash=sha256:4a20ce1e5cb4284a86692fdcba7cb8754185c6b2e5c56fcef3751cf451d3cdc2 \
++    --hash=sha256:4e81d95e5bafc2d6e34e4bed780e53e4d5b9a2f928573428aa4d35fbec1eb0de \
++    --hash=sha256:58a0c478eeca76fe5e07993c5a0703def34a6dc6a0cda4f5564639b33112ffe7 \
++    --hash=sha256:58ddb5a8e3179d12f19e4ea34d2d32e9d63a4baa142c875c1eb59f41b7243acd \
++    --hash=sha256:630ebfea3bf689d075f82316324ff7433dc447fe6bc1bfc76524b74b4a9567d2 \
++    --hash=sha256:6f8700550aa1474a91e5dc07049c46f98b423b5b1ddd0483e0b51362eeeaf5be \
++    --hash=sha256:78198641e5be9521beea5aa782bb551a58068d10e6eb04c9c680c1b69f2e7d45 \
++    --hash=sha256:79def8d059362e7831389ed3be0ecdf58a89386e1271e35dd9f5af84e81bffd0 \
++    --hash=sha256:7a8701d6b584d76e909e3d305b7d126b41439876a5aaf76cddc67fc230eafa2e \
++    --hash=sha256:7afa5a6602a9f29af1f3a2965f831bae7c9d5d597b7cbb716d41ab3b7d89879c \
++    --hash=sha256:7b46165bb56eb4704e2eaaf86f3c940d19154535d9b0ca7d6d590b04060e00d5 \
++    --hash=sha256:7b75de3c8b3be1cdb1052747c929440c3eea46c1bc2cb8a6e3a48388e9b7b452 \
++    --hash=sha256:7c6d0330c472d96f6a6afe24d80dfdf15176c33096f0a4397ae4c60f3dd3be48 \
++    --hash=sha256:828d49b0ff5a0e3975865571c5d91dbbdd0d38d8289b249a163e9425413a5e05 \
++    --hash=sha256:84f964e537f916e2cc85199e5a88742e964939b575ac8598b3f9d6cc416cdaf1 \
++    --hash=sha256:85d0d9a31b9098e98534226d5686b47264b95e62ce459dc2e62fdfc809f9fe93 \
++    --hash=sha256:87e9ce85beb6b328ba370cc6e6aea483c92617b4c95b1d33a49297eb662bfb04 \
++    --hash=sha256:8c71ba2cd31fc93748c38e1b613200ff1c2665cbfd5341fe3a61cfde35a1430e \
++    --hash=sha256:92e665960f25fcdc73725b9cec7a3824f279ba97a98653afe9ffac2e43668f67 \
++    --hash=sha256:94e5e9f108ee10471288214d3d233fbfbb492840a8457eb85178d643ddeb32c7 \
++    --hash=sha256:9c8402a82ea0dc4ceeab793db05f0fafa8ca139ca34fcde5df0f596103c74107 \
++    --hash=sha256:9dab55f57c74c3cad24c323bacbbd04be4705ba6eb0d92e920b1fc4837ed5079 \
++    --hash=sha256:a582ab2ae1d34f67112cadc86702774c9ea4374df6bca6afe672817203c99134 \
++    --hash=sha256:a6557e5f38e065ca9fbdaf7cfc7435ecb1d113aa81a022d1b51921ee7432e227 \
++    --hash=sha256:a9f7355e6fab51f6c369b86fb7571cffa05edee2c2121e0380a37fb9ac1cd5c1 \
++    --hash=sha256:ab50ee449bf968271e820086f10a33d101dd060370abc10bcd22279be2656539 \
++    --hash=sha256:ac9ed99d81760c62fe89d5f0815cdfa1ba9a35141cf30f1c2d044f04b4803d2e \
++    --hash=sha256:b13478603dcd0a2479ff8e87e2c19a7d525734686fe3c49542472293a204212d \
++    --hash=sha256:c423ab384a46c4dff7217b2ea5ba2e11cffdeab6441acd04cf65a369caf0366c \
++    --hash=sha256:c5e67125c7dca78d199ec4e116aa93dbb83494808ecbb8211a2cb09b1bf41dbd \
++    --hash=sha256:c71be1cbfa5cd9a41ee452acf1eccd82b2c05950358b106ec8ceb83411d1a020 \
++    --hash=sha256:cbc8738fd8526d80f35cb3a40d41f41a2e7030bb3b18b09a6778ef63d291c2fd \
++    --hash=sha256:ce47f66801c20ec6c6632453bb5960fe38939e9306970b48b3a5a26de7745d94 \
++    --hash=sha256:d370b8d1dfcdf7130178137f6fbee6140774a1acc6cacefc4b42643ec11d0a3a \
++    --hash=sha256:d38cdff612d06fa6a32840d5e1b1f7a27cee4a349aa9085d94a67789d6bfd408 \
++    --hash=sha256:d8947001be83df1394050758ce0e745dd74fb134eef0a4b5124208dfc3a68c37 \
++    --hash=sha256:deb9fde5c60e437ee4821bc9bc39ff31b42135c27e1dc61ef0a629389c1de62e \
++    --hash=sha256:dfe9763530994147d9af1def057a5b9658b00e8f8fe8743d144d1e0911c2e454 \
++    --hash=sha256:e105ab60406787da31fccc883fc0f733af1efd78f0136a4599692c4083a73d0c \
++    --hash=sha256:e275096ea1e60cc595cda2836fd4a6c725d1125108b868be17f53684d164e2cc \
++    --hash=sha256:edc3342adf8f697fc5f59c887a304356f147b397809440ed64e2fa6af2f50f37 \
++    --hash=sha256:ee247f5c245c9a2fe7c8e2214e295918838e44e00a45a6718451e4004219e767 \
++    --hash=sha256:eef4c2f3423810b3070ab391f85436d2f8bbfcb286ac15cbc73190b3563b1f1a \
++    --hash=sha256:f21e8a22c8605750c7af886bab299a363721264061b4ac0a30efb73cfd58efc5 \
++    --hash=sha256:f265528741e048bce55c3463ed721fb0aa45a5888d8add8cfeccb3035451bbdc \
++    --hash=sha256:f2f9bd7f90c64fe89253f0a2c05e3c4856072660429ce8831b4235bf29403a67 \
++    --hash=sha256:f785f6161f202ab04d8ca194158968798e480ca058943907972da5f12e2881e8 \
++    --hash=sha256:f9f6143a8c75945eb960d9eb98905a441394abfa24afaae239d514ffb2586480 \
++    --hash=sha256:fa8f5efb344d6908a1ce62f4a24e2e5780f825d6f53f5f50ec5ffacac72936cb \
++    --hash=sha256:fdd28f912fccfec1846a94e2e1e8f9b0012f557f0c46fe4f3eb0d7a87afcf90b
+ pycparser==2.21 ; implementation_name != 'PyPy' \
+     --hash=sha256:8ee45429555515e1f6b185e78100aea234072576aa43ab53aefcae078162fca9 \
+     --hash=sha256:e644fdec12f7872f86c58ff790da456218b10f863970249516d60a5eaca77206
 diff --git a/docker-compose.backup.yml b/docker-compose.backup.yml
 new file mode 100644
 index 0000000..4f610e1
@@ -13472,6 +13797,741 @@ index abd15ec..036f67b 100644
      for table in reversed(_RLS_TABLES):
          op.execute(f"DROP POLICY {table}_by_user ON {table}")
          op.execute(f"ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY")
+diff --git a/requirements-dev.lock b/requirements-dev.lock
+index 4e515ff..918c71f 100644
+--- a/requirements-dev.lock
++++ b/requirements-dev.lock
+@@ -465,56 +465,66 @@ coverage==7.9.2 \
+     --hash=sha256:f8f6389ac977c5fb322e0e38885fbbf901743f79d47f50db706e7644dcdcb6e1 \
+     --hash=sha256:fae939811e14e53ed8a9818dad51d434a41ee09df9305663735f2e2d2d7d959b \
+     --hash=sha256:ff0d9eae8cdfcd58fe7893b88993723583a6ce4dfbfd9f29e001922544f95615
+-cryptography==46.0.7 \
+-    --hash=sha256:04959522f938493042d595a736e7dbdff6eb6cc2339c11465b3ff89343b65f65 \
+-    --hash=sha256:128c5edfe5e5938b86b03941e94fac9ee793a94452ad1365c9fc3f4f62216832 \
+-    --hash=sha256:1d25aee46d0c6f1a501adcddb2d2fee4b979381346a78558ed13e50aa8a59067 \
+-    --hash=sha256:24402210aa54baae71d99441d15bb5a1919c195398a87b563df84468160a65de \
+-    --hash=sha256:258514877e15963bd43b558917bc9f54cf7cf866c38aa576ebf47a77ddbc43a4 \
+-    --hash=sha256:35719dc79d4730d30f1c2b6474bd6acda36ae2dfae1e3c16f2051f215df33ce0 \
+-    --hash=sha256:397655da831414d165029da9bc483bed2fe0e75dde6a1523ec2fe63f3c46046b \
+-    --hash=sha256:3986ac1dee6def53797289999eabe84798ad7817f3e97779b5061a95b0ee4968 \
+-    --hash=sha256:420b1e4109cc95f0e5700eed79908cef9268265c773d3a66f7af1eef53d409ef \
+-    --hash=sha256:42a1e5f98abb6391717978baf9f90dc28a743b7d9be7f0751a6f56a75d14065b \
+-    --hash=sha256:462ad5cb1c148a22b2e3bcc5ad52504dff325d17daf5df8d88c17dda1f75f2a4 \
+-    --hash=sha256:506c4ff91eff4f82bdac7633318a526b1d1309fc07ca76a3ad182cb5b686d6d3 \
+-    --hash=sha256:5ad9ef796328c5e3c4ceed237a183f5d41d21150f972455a9d926593a1dcb308 \
+-    --hash=sha256:5d1c02a14ceb9148cc7816249f64f623fbfee39e8c03b3650d842ad3f34d637e \
+-    --hash=sha256:5e51be372b26ef4ba3de3c167cd3d1022934bc838ae9eaad7e644986d2a3d163 \
+-    --hash=sha256:60627cf07e0d9274338521205899337c5d18249db56865f943cbe753aa96f40f \
+-    --hash=sha256:65814c60f8cc400c63131584e3e1fad01235edba2614b61fbfbfa954082db0ee \
+-    --hash=sha256:73510b83623e080a2c35c62c15298096e2a5dc8d51c3b4e1740211839d0dea77 \
+-    --hash=sha256:7bbc6ccf49d05ac8f7d7b5e2e2c33830d4fe2061def88210a126d130d7f71a85 \
+-    --hash=sha256:80406c3065e2c55d7f49a9550fe0c49b3f12e5bfff5dedb727e319e1afb9bf99 \
+-    --hash=sha256:84d4cced91f0f159a7ddacad249cc077e63195c36aac40b4150e7a57e84fffe7 \
+-    --hash=sha256:8a469028a86f12eb7d2fe97162d0634026d92a21f3ae0ac87ed1c4a447886c83 \
+-    --hash=sha256:91bbcb08347344f810cbe49065914fe048949648f6bd5c2519f34619142bbe85 \
+-    --hash=sha256:935ce7e3cfdb53e3536119a542b839bb94ec1ad081013e9ab9b7cfd478b05006 \
+-    --hash=sha256:9694078c5d44c157ef3162e3bf3946510b857df5a3955458381d1c7cfc143ddb \
+-    --hash=sha256:a1529d614f44b863a7b480c6d000fe93b59acee9c82ffa027cfadc77521a9f5e \
+-    --hash=sha256:abad9dac36cbf55de6eb49badd4016806b3165d396f64925bf2999bcb67837ba \
+-    --hash=sha256:b36a4695e29fe69215d75960b22577197aca3f7a25b9cf9d165dcfe9d80bc325 \
+-    --hash=sha256:b7b412817be92117ec5ed95f880defe9cf18a832e8cafacf0a22337dc1981b4d \
+-    --hash=sha256:c5b1ccd1239f48b7151a65bc6dd54bcfcc15e028c8ac126d3fada09db0e07ef1 \
+-    --hash=sha256:cbd5fb06b62bd0721e1170273d3f4d5a277044c47ca27ee257025146c34cbdd1 \
+-    --hash=sha256:cdf1a610ef82abb396451862739e3fc93b071c844399e15b90726ef7470eeaf2 \
+-    --hash=sha256:cdfbe22376065ffcf8be74dc9a909f032df19bc58a699456a21712d6e5eabfd0 \
+-    --hash=sha256:d02c738dacda7dc2a74d1b2b3177042009d5cab7c7079db74afc19e56ca1b455 \
+-    --hash=sha256:d151173275e1728cf7839aaa80c34fe550c04ddb27b34f48c232193df8db5842 \
+-    --hash=sha256:d23c8ca48e44ee015cd0a54aeccdf9f09004eba9fc96f38c911011d9ff1bd457 \
+-    --hash=sha256:d3b99c535a9de0adced13d159c5a9cf65c325601aa30f4be08afd680643e9c15 \
+-    --hash=sha256:d5f7520159cd9c2154eb61eb67548ca05c5774d39e9c2c4339fd793fe7d097b2 \
+-    --hash=sha256:db0f493b9181c7820c8134437eb8b0b4792085d37dbb24da050476ccb664e59c \
+-    --hash=sha256:e06acf3c99be55aa3b516397fe42f5855597f430add9c17fa46bf2e0fb34c9bb \
+-    --hash=sha256:e4cfd68c5f3e0bfdad0d38e023239b96a2fe84146481852dffbcca442c245aa5 \
+-    --hash=sha256:ea42cbe97209df307fdc3b155f1b6fa2577c0defa8f1f7d3be7d31d189108ad4 \
+-    --hash=sha256:ebd6daf519b9f189f85c479427bbd6e9c9037862cf8fe89ee35503bd209ed902 \
+-    --hash=sha256:f247c8c1a1fb45e12586afbb436ef21ff1e80670b2861a90353d9b025583d246 \
+-    --hash=sha256:fbfd0e5f273877695cb93baf14b185f4878128b250cc9f8e617ea0c025dfb022 \
+-    --hash=sha256:fc9ab8856ae6cf7c9358430e49b368f3108f050031442eaeb6b9d87e4dcf4e4f \
+-    --hash=sha256:fcd8eac50d9138c1d7fc53a653ba60a2bee81a505f9f8850b6b2888555a45d0e \
+-    --hash=sha256:fdd1736fed309b4300346f88f74cd120c27c56852c3838cab416e7a166f67298 \
+-    --hash=sha256:ffca7aa1d00cf7d6469b988c581598f2259e46215e0140af408966a24cf086ce
++cryptography==50.0.2 \
++    --hash=sha256:0ddc924c04591c2811ca024d62ecad4f7f6f08af8939c211438f48a16bd23602 \
++    --hash=sha256:0ec5f09541743261e66e291b4a0cbf0fb2997aeaab6d9e9c740b9dba1b58d1c2 \
++    --hash=sha256:0ecbc5652bdb6fc9eaf89a7d196e20941adfe812f43bc4ca05d9150496821047 \
++    --hash=sha256:1981f1db4630889b9ef7803fadef12b056f428cb6b85c27ba57b774793b6093c \
++    --hash=sha256:1ba34f04897fcdaa73f74145c25f3ec146fbd56593853e88adc2e811303c5f42 \
++    --hash=sha256:241449bf940a5d27309bd317e6f9a2af6932113818bb2b8f5c59ddc7ef16da18 \
++    --hash=sha256:25784ce8b9621c90c643efb9e1e2162ab3b0224cae446ad5e70e7fcb1ce18b51 \
++    --hash=sha256:3dc4fd8058cea1644971207d530e1a03a184a805ffc8ebdddf0599d78a331b81 \
++    --hash=sha256:4061c0079120205fb760c58acab6443e217307dcf05e3702cf970e0689972856 \
++    --hash=sha256:4a20ce1e5cb4284a86692fdcba7cb8754185c6b2e5c56fcef3751cf451d3cdc2 \
++    --hash=sha256:4e81d95e5bafc2d6e34e4bed780e53e4d5b9a2f928573428aa4d35fbec1eb0de \
++    --hash=sha256:58a0c478eeca76fe5e07993c5a0703def34a6dc6a0cda4f5564639b33112ffe7 \
++    --hash=sha256:58ddb5a8e3179d12f19e4ea34d2d32e9d63a4baa142c875c1eb59f41b7243acd \
++    --hash=sha256:630ebfea3bf689d075f82316324ff7433dc447fe6bc1bfc76524b74b4a9567d2 \
++    --hash=sha256:6f8700550aa1474a91e5dc07049c46f98b423b5b1ddd0483e0b51362eeeaf5be \
++    --hash=sha256:78198641e5be9521beea5aa782bb551a58068d10e6eb04c9c680c1b69f2e7d45 \
++    --hash=sha256:79def8d059362e7831389ed3be0ecdf58a89386e1271e35dd9f5af84e81bffd0 \
++    --hash=sha256:7a8701d6b584d76e909e3d305b7d126b41439876a5aaf76cddc67fc230eafa2e \
++    --hash=sha256:7afa5a6602a9f29af1f3a2965f831bae7c9d5d597b7cbb716d41ab3b7d89879c \
++    --hash=sha256:7b46165bb56eb4704e2eaaf86f3c940d19154535d9b0ca7d6d590b04060e00d5 \
++    --hash=sha256:7b75de3c8b3be1cdb1052747c929440c3eea46c1bc2cb8a6e3a48388e9b7b452 \
++    --hash=sha256:7c6d0330c472d96f6a6afe24d80dfdf15176c33096f0a4397ae4c60f3dd3be48 \
++    --hash=sha256:828d49b0ff5a0e3975865571c5d91dbbdd0d38d8289b249a163e9425413a5e05 \
++    --hash=sha256:84f964e537f916e2cc85199e5a88742e964939b575ac8598b3f9d6cc416cdaf1 \
++    --hash=sha256:85d0d9a31b9098e98534226d5686b47264b95e62ce459dc2e62fdfc809f9fe93 \
++    --hash=sha256:87e9ce85beb6b328ba370cc6e6aea483c92617b4c95b1d33a49297eb662bfb04 \
++    --hash=sha256:8c71ba2cd31fc93748c38e1b613200ff1c2665cbfd5341fe3a61cfde35a1430e \
++    --hash=sha256:92e665960f25fcdc73725b9cec7a3824f279ba97a98653afe9ffac2e43668f67 \
++    --hash=sha256:94e5e9f108ee10471288214d3d233fbfbb492840a8457eb85178d643ddeb32c7 \
++    --hash=sha256:9c8402a82ea0dc4ceeab793db05f0fafa8ca139ca34fcde5df0f596103c74107 \
++    --hash=sha256:9dab55f57c74c3cad24c323bacbbd04be4705ba6eb0d92e920b1fc4837ed5079 \
++    --hash=sha256:a582ab2ae1d34f67112cadc86702774c9ea4374df6bca6afe672817203c99134 \
++    --hash=sha256:a6557e5f38e065ca9fbdaf7cfc7435ecb1d113aa81a022d1b51921ee7432e227 \
++    --hash=sha256:a9f7355e6fab51f6c369b86fb7571cffa05edee2c2121e0380a37fb9ac1cd5c1 \
++    --hash=sha256:ab50ee449bf968271e820086f10a33d101dd060370abc10bcd22279be2656539 \
++    --hash=sha256:ac9ed99d81760c62fe89d5f0815cdfa1ba9a35141cf30f1c2d044f04b4803d2e \
++    --hash=sha256:b13478603dcd0a2479ff8e87e2c19a7d525734686fe3c49542472293a204212d \
++    --hash=sha256:c423ab384a46c4dff7217b2ea5ba2e11cffdeab6441acd04cf65a369caf0366c \
++    --hash=sha256:c5e67125c7dca78d199ec4e116aa93dbb83494808ecbb8211a2cb09b1bf41dbd \
++    --hash=sha256:c71be1cbfa5cd9a41ee452acf1eccd82b2c05950358b106ec8ceb83411d1a020 \
++    --hash=sha256:cbc8738fd8526d80f35cb3a40d41f41a2e7030bb3b18b09a6778ef63d291c2fd \
++    --hash=sha256:ce47f66801c20ec6c6632453bb5960fe38939e9306970b48b3a5a26de7745d94 \
++    --hash=sha256:d370b8d1dfcdf7130178137f6fbee6140774a1acc6cacefc4b42643ec11d0a3a \
++    --hash=sha256:d38cdff612d06fa6a32840d5e1b1f7a27cee4a349aa9085d94a67789d6bfd408 \
++    --hash=sha256:d8947001be83df1394050758ce0e745dd74fb134eef0a4b5124208dfc3a68c37 \
++    --hash=sha256:deb9fde5c60e437ee4821bc9bc39ff31b42135c27e1dc61ef0a629389c1de62e \
++    --hash=sha256:dfe9763530994147d9af1def057a5b9658b00e8f8fe8743d144d1e0911c2e454 \
++    --hash=sha256:e105ab60406787da31fccc883fc0f733af1efd78f0136a4599692c4083a73d0c \
++    --hash=sha256:e275096ea1e60cc595cda2836fd4a6c725d1125108b868be17f53684d164e2cc \
++    --hash=sha256:edc3342adf8f697fc5f59c887a304356f147b397809440ed64e2fa6af2f50f37 \
++    --hash=sha256:ee247f5c245c9a2fe7c8e2214e295918838e44e00a45a6718451e4004219e767 \
++    --hash=sha256:eef4c2f3423810b3070ab391f85436d2f8bbfcb286ac15cbc73190b3563b1f1a \
++    --hash=sha256:f21e8a22c8605750c7af886bab299a363721264061b4ac0a30efb73cfd58efc5 \
++    --hash=sha256:f265528741e048bce55c3463ed721fb0aa45a5888d8add8cfeccb3035451bbdc \
++    --hash=sha256:f2f9bd7f90c64fe89253f0a2c05e3c4856072660429ce8831b4235bf29403a67 \
++    --hash=sha256:f785f6161f202ab04d8ca194158968798e480ca058943907972da5f12e2881e8 \
++    --hash=sha256:f9f6143a8c75945eb960d9eb98905a441394abfa24afaae239d514ffb2586480 \
++    --hash=sha256:fa8f5efb344d6908a1ce62f4a24e2e5780f825d6f53f5f50ec5ffacac72936cb \
++    --hash=sha256:fdd28f912fccfec1846a94e2e1e8f9b0012f557f0c46fe4f3eb0d7a87afcf90b
+ cyclonedx-python-lib==9.1.0 \
+     --hash=sha256:55693fca8edaecc3363b24af14e82cc6e659eb1e8353e58b587c42652ce0fb52 \
+     --hash=sha256:86935f2c88a7b47a529b93c724dbd3e903bc573f6f8bd977628a7ca1b5dadea1
+diff --git a/requirements.in b/requirements.in
+index 8b6966d..c2ebedf 100644
+--- a/requirements.in
++++ b/requirements.in
+@@ -39,7 +39,7 @@ langchain-anthropic==1.3.1
+ portkey-ai~=1.9.0
+ weaviate-client==4.19.2
+ bm25s==0.2.14
+-cryptography==46.0.7  # WS-01.F1: lowest 46.x fix (PYSEC-2026-36); fixes only in 48/49/50 are accepted
++cryptography==50.0.2  # WS-01.10: fixes PYSEC-2026-3552, -3553, -3554 and GHSA-537c-gmf6-5ccf; 50.0.2 also has OpenSSL 4.0.3
+ PyJWT[crypto]>=2.13,<3
+ passlib[bcrypt]==1.7.4
+ bcrypt==4.3.0
+diff --git a/requirements.lock b/requirements.lock
+index 36a2334..2eb2c9a 100644
+--- a/requirements.lock
++++ b/requirements.lock
+@@ -382,56 +382,66 @@ click==8.3.0 \
+ colorama==0.4.6 ; sys_platform == 'win32' \
+     --hash=sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44 \
+     --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
+-cryptography==46.0.7 \
+-    --hash=sha256:04959522f938493042d595a736e7dbdff6eb6cc2339c11465b3ff89343b65f65 \
+-    --hash=sha256:128c5edfe5e5938b86b03941e94fac9ee793a94452ad1365c9fc3f4f62216832 \
+-    --hash=sha256:1d25aee46d0c6f1a501adcddb2d2fee4b979381346a78558ed13e50aa8a59067 \
+-    --hash=sha256:24402210aa54baae71d99441d15bb5a1919c195398a87b563df84468160a65de \
+-    --hash=sha256:258514877e15963bd43b558917bc9f54cf7cf866c38aa576ebf47a77ddbc43a4 \
+-    --hash=sha256:35719dc79d4730d30f1c2b6474bd6acda36ae2dfae1e3c16f2051f215df33ce0 \
+-    --hash=sha256:397655da831414d165029da9bc483bed2fe0e75dde6a1523ec2fe63f3c46046b \
+-    --hash=sha256:3986ac1dee6def53797289999eabe84798ad7817f3e97779b5061a95b0ee4968 \
+-    --hash=sha256:420b1e4109cc95f0e5700eed79908cef9268265c773d3a66f7af1eef53d409ef \
+-    --hash=sha256:42a1e5f98abb6391717978baf9f90dc28a743b7d9be7f0751a6f56a75d14065b \
+-    --hash=sha256:462ad5cb1c148a22b2e3bcc5ad52504dff325d17daf5df8d88c17dda1f75f2a4 \
+-    --hash=sha256:506c4ff91eff4f82bdac7633318a526b1d1309fc07ca76a3ad182cb5b686d6d3 \
+-    --hash=sha256:5ad9ef796328c5e3c4ceed237a183f5d41d21150f972455a9d926593a1dcb308 \
+-    --hash=sha256:5d1c02a14ceb9148cc7816249f64f623fbfee39e8c03b3650d842ad3f34d637e \
+-    --hash=sha256:5e51be372b26ef4ba3de3c167cd3d1022934bc838ae9eaad7e644986d2a3d163 \
+-    --hash=sha256:60627cf07e0d9274338521205899337c5d18249db56865f943cbe753aa96f40f \
+-    --hash=sha256:65814c60f8cc400c63131584e3e1fad01235edba2614b61fbfbfa954082db0ee \
+-    --hash=sha256:73510b83623e080a2c35c62c15298096e2a5dc8d51c3b4e1740211839d0dea77 \
+-    --hash=sha256:7bbc6ccf49d05ac8f7d7b5e2e2c33830d4fe2061def88210a126d130d7f71a85 \
+-    --hash=sha256:80406c3065e2c55d7f49a9550fe0c49b3f12e5bfff5dedb727e319e1afb9bf99 \
+-    --hash=sha256:84d4cced91f0f159a7ddacad249cc077e63195c36aac40b4150e7a57e84fffe7 \
+-    --hash=sha256:8a469028a86f12eb7d2fe97162d0634026d92a21f3ae0ac87ed1c4a447886c83 \
+-    --hash=sha256:91bbcb08347344f810cbe49065914fe048949648f6bd5c2519f34619142bbe85 \
+-    --hash=sha256:935ce7e3cfdb53e3536119a542b839bb94ec1ad081013e9ab9b7cfd478b05006 \
+-    --hash=sha256:9694078c5d44c157ef3162e3bf3946510b857df5a3955458381d1c7cfc143ddb \
+-    --hash=sha256:a1529d614f44b863a7b480c6d000fe93b59acee9c82ffa027cfadc77521a9f5e \
+-    --hash=sha256:abad9dac36cbf55de6eb49badd4016806b3165d396f64925bf2999bcb67837ba \
+-    --hash=sha256:b36a4695e29fe69215d75960b22577197aca3f7a25b9cf9d165dcfe9d80bc325 \
+-    --hash=sha256:b7b412817be92117ec5ed95f880defe9cf18a832e8cafacf0a22337dc1981b4d \
+-    --hash=sha256:c5b1ccd1239f48b7151a65bc6dd54bcfcc15e028c8ac126d3fada09db0e07ef1 \
+-    --hash=sha256:cbd5fb06b62bd0721e1170273d3f4d5a277044c47ca27ee257025146c34cbdd1 \
+-    --hash=sha256:cdf1a610ef82abb396451862739e3fc93b071c844399e15b90726ef7470eeaf2 \
+-    --hash=sha256:cdfbe22376065ffcf8be74dc9a909f032df19bc58a699456a21712d6e5eabfd0 \
+-    --hash=sha256:d02c738dacda7dc2a74d1b2b3177042009d5cab7c7079db74afc19e56ca1b455 \
+-    --hash=sha256:d151173275e1728cf7839aaa80c34fe550c04ddb27b34f48c232193df8db5842 \
+-    --hash=sha256:d23c8ca48e44ee015cd0a54aeccdf9f09004eba9fc96f38c911011d9ff1bd457 \
+-    --hash=sha256:d3b99c535a9de0adced13d159c5a9cf65c325601aa30f4be08afd680643e9c15 \
+-    --hash=sha256:d5f7520159cd9c2154eb61eb67548ca05c5774d39e9c2c4339fd793fe7d097b2 \
+-    --hash=sha256:db0f493b9181c7820c8134437eb8b0b4792085d37dbb24da050476ccb664e59c \
+-    --hash=sha256:e06acf3c99be55aa3b516397fe42f5855597f430add9c17fa46bf2e0fb34c9bb \
+-    --hash=sha256:e4cfd68c5f3e0bfdad0d38e023239b96a2fe84146481852dffbcca442c245aa5 \
+-    --hash=sha256:ea42cbe97209df307fdc3b155f1b6fa2577c0defa8f1f7d3be7d31d189108ad4 \
+-    --hash=sha256:ebd6daf519b9f189f85c479427bbd6e9c9037862cf8fe89ee35503bd209ed902 \
+-    --hash=sha256:f247c8c1a1fb45e12586afbb436ef21ff1e80670b2861a90353d9b025583d246 \
+-    --hash=sha256:fbfd0e5f273877695cb93baf14b185f4878128b250cc9f8e617ea0c025dfb022 \
+-    --hash=sha256:fc9ab8856ae6cf7c9358430e49b368f3108f050031442eaeb6b9d87e4dcf4e4f \
+-    --hash=sha256:fcd8eac50d9138c1d7fc53a653ba60a2bee81a505f9f8850b6b2888555a45d0e \
+-    --hash=sha256:fdd1736fed309b4300346f88f74cd120c27c56852c3838cab416e7a166f67298 \
+-    --hash=sha256:ffca7aa1d00cf7d6469b988c581598f2259e46215e0140af408966a24cf086ce
++cryptography==50.0.2 \
++    --hash=sha256:0ddc924c04591c2811ca024d62ecad4f7f6f08af8939c211438f48a16bd23602 \
++    --hash=sha256:0ec5f09541743261e66e291b4a0cbf0fb2997aeaab6d9e9c740b9dba1b58d1c2 \
++    --hash=sha256:0ecbc5652bdb6fc9eaf89a7d196e20941adfe812f43bc4ca05d9150496821047 \
++    --hash=sha256:1981f1db4630889b9ef7803fadef12b056f428cb6b85c27ba57b774793b6093c \
++    --hash=sha256:1ba34f04897fcdaa73f74145c25f3ec146fbd56593853e88adc2e811303c5f42 \
++    --hash=sha256:241449bf940a5d27309bd317e6f9a2af6932113818bb2b8f5c59ddc7ef16da18 \
++    --hash=sha256:25784ce8b9621c90c643efb9e1e2162ab3b0224cae446ad5e70e7fcb1ce18b51 \
++    --hash=sha256:3dc4fd8058cea1644971207d530e1a03a184a805ffc8ebdddf0599d78a331b81 \
++    --hash=sha256:4061c0079120205fb760c58acab6443e217307dcf05e3702cf970e0689972856 \
++    --hash=sha256:4a20ce1e5cb4284a86692fdcba7cb8754185c6b2e5c56fcef3751cf451d3cdc2 \
++    --hash=sha256:4e81d95e5bafc2d6e34e4bed780e53e4d5b9a2f928573428aa4d35fbec1eb0de \
++    --hash=sha256:58a0c478eeca76fe5e07993c5a0703def34a6dc6a0cda4f5564639b33112ffe7 \
++    --hash=sha256:58ddb5a8e3179d12f19e4ea34d2d32e9d63a4baa142c875c1eb59f41b7243acd \
++    --hash=sha256:630ebfea3bf689d075f82316324ff7433dc447fe6bc1bfc76524b74b4a9567d2 \
++    --hash=sha256:6f8700550aa1474a91e5dc07049c46f98b423b5b1ddd0483e0b51362eeeaf5be \
++    --hash=sha256:78198641e5be9521beea5aa782bb551a58068d10e6eb04c9c680c1b69f2e7d45 \
++    --hash=sha256:79def8d059362e7831389ed3be0ecdf58a89386e1271e35dd9f5af84e81bffd0 \
++    --hash=sha256:7a8701d6b584d76e909e3d305b7d126b41439876a5aaf76cddc67fc230eafa2e \
++    --hash=sha256:7afa5a6602a9f29af1f3a2965f831bae7c9d5d597b7cbb716d41ab3b7d89879c \
++    --hash=sha256:7b46165bb56eb4704e2eaaf86f3c940d19154535d9b0ca7d6d590b04060e00d5 \
++    --hash=sha256:7b75de3c8b3be1cdb1052747c929440c3eea46c1bc2cb8a6e3a48388e9b7b452 \
++    --hash=sha256:7c6d0330c472d96f6a6afe24d80dfdf15176c33096f0a4397ae4c60f3dd3be48 \
++    --hash=sha256:828d49b0ff5a0e3975865571c5d91dbbdd0d38d8289b249a163e9425413a5e05 \
++    --hash=sha256:84f964e537f916e2cc85199e5a88742e964939b575ac8598b3f9d6cc416cdaf1 \
++    --hash=sha256:85d0d9a31b9098e98534226d5686b47264b95e62ce459dc2e62fdfc809f9fe93 \
++    --hash=sha256:87e9ce85beb6b328ba370cc6e6aea483c92617b4c95b1d33a49297eb662bfb04 \
++    --hash=sha256:8c71ba2cd31fc93748c38e1b613200ff1c2665cbfd5341fe3a61cfde35a1430e \
++    --hash=sha256:92e665960f25fcdc73725b9cec7a3824f279ba97a98653afe9ffac2e43668f67 \
++    --hash=sha256:94e5e9f108ee10471288214d3d233fbfbb492840a8457eb85178d643ddeb32c7 \
++    --hash=sha256:9c8402a82ea0dc4ceeab793db05f0fafa8ca139ca34fcde5df0f596103c74107 \
++    --hash=sha256:9dab55f57c74c3cad24c323bacbbd04be4705ba6eb0d92e920b1fc4837ed5079 \
++    --hash=sha256:a582ab2ae1d34f67112cadc86702774c9ea4374df6bca6afe672817203c99134 \
++    --hash=sha256:a6557e5f38e065ca9fbdaf7cfc7435ecb1d113aa81a022d1b51921ee7432e227 \
++    --hash=sha256:a9f7355e6fab51f6c369b86fb7571cffa05edee2c2121e0380a37fb9ac1cd5c1 \
++    --hash=sha256:ab50ee449bf968271e820086f10a33d101dd060370abc10bcd22279be2656539 \
++    --hash=sha256:ac9ed99d81760c62fe89d5f0815cdfa1ba9a35141cf30f1c2d044f04b4803d2e \
++    --hash=sha256:b13478603dcd0a2479ff8e87e2c19a7d525734686fe3c49542472293a204212d \
++    --hash=sha256:c423ab384a46c4dff7217b2ea5ba2e11cffdeab6441acd04cf65a369caf0366c \
++    --hash=sha256:c5e67125c7dca78d199ec4e116aa93dbb83494808ecbb8211a2cb09b1bf41dbd \
++    --hash=sha256:c71be1cbfa5cd9a41ee452acf1eccd82b2c05950358b106ec8ceb83411d1a020 \
++    --hash=sha256:cbc8738fd8526d80f35cb3a40d41f41a2e7030bb3b18b09a6778ef63d291c2fd \
++    --hash=sha256:ce47f66801c20ec6c6632453bb5960fe38939e9306970b48b3a5a26de7745d94 \
++    --hash=sha256:d370b8d1dfcdf7130178137f6fbee6140774a1acc6cacefc4b42643ec11d0a3a \
++    --hash=sha256:d38cdff612d06fa6a32840d5e1b1f7a27cee4a349aa9085d94a67789d6bfd408 \
++    --hash=sha256:d8947001be83df1394050758ce0e745dd74fb134eef0a4b5124208dfc3a68c37 \
++    --hash=sha256:deb9fde5c60e437ee4821bc9bc39ff31b42135c27e1dc61ef0a629389c1de62e \
++    --hash=sha256:dfe9763530994147d9af1def057a5b9658b00e8f8fe8743d144d1e0911c2e454 \
++    --hash=sha256:e105ab60406787da31fccc883fc0f733af1efd78f0136a4599692c4083a73d0c \
++    --hash=sha256:e275096ea1e60cc595cda2836fd4a6c725d1125108b868be17f53684d164e2cc \
++    --hash=sha256:edc3342adf8f697fc5f59c887a304356f147b397809440ed64e2fa6af2f50f37 \
++    --hash=sha256:ee247f5c245c9a2fe7c8e2214e295918838e44e00a45a6718451e4004219e767 \
++    --hash=sha256:eef4c2f3423810b3070ab391f85436d2f8bbfcb286ac15cbc73190b3563b1f1a \
++    --hash=sha256:f21e8a22c8605750c7af886bab299a363721264061b4ac0a30efb73cfd58efc5 \
++    --hash=sha256:f265528741e048bce55c3463ed721fb0aa45a5888d8add8cfeccb3035451bbdc \
++    --hash=sha256:f2f9bd7f90c64fe89253f0a2c05e3c4856072660429ce8831b4235bf29403a67 \
++    --hash=sha256:f785f6161f202ab04d8ca194158968798e480ca058943907972da5f12e2881e8 \
++    --hash=sha256:f9f6143a8c75945eb960d9eb98905a441394abfa24afaae239d514ffb2586480 \
++    --hash=sha256:fa8f5efb344d6908a1ce62f4a24e2e5780f825d6f53f5f50ec5ffacac72936cb \
++    --hash=sha256:fdd28f912fccfec1846a94e2e1e8f9b0012f557f0c46fe4f3eb0d7a87afcf90b
+ deprecation==2.1.0 \
+     --hash=sha256:72b3bde64e5d778694b0cf68178aed03d15e15477116add3fb773e581f9518ff \
+     --hash=sha256:a10811591210e1fb0e768a8c25517cabeabcba6f0bf96564f8ff45189f90b14a
+diff --git a/scripts/ci/accepted_vulns.yaml b/scripts/ci/accepted_vulns.yaml
+index 9022148..d501417 100644
+--- a/scripts/ci/accepted_vulns.yaml
++++ b/scripts/ci/accepted_vulns.yaml
+@@ -1,5 +1,11 @@
+ # Accepted dependency advisories (MVP-359). Created by WS-01.F1 on 2026-11-02; WS-01.10's supply-chain gate reads it.
+ #
++# The gate (scripts/ci/supply_chain.py gate) also reads the Trivy scan of our images: every HIGH, CRITICAL or UNKNOWN
++# (not rated yet) finding there, fixed upstream or not, needs an entry of its own. Its target is the image without a tag (for example
++# solace/user-service), or solace/* for a finding of a base image that several of them share. solace/* never covers a
++# package of a lock, and an entry for a lock package never covers that package inside an image. Nothing is accepted
++# by code: a person adds each entry.
++#
+ # Every pip-audit finding against requirements.lock or requirements-dev.lock must be either fixed (a pin bump in
+ # requirements.in / requirements-dev.in) or listed here. One entry per advisory:
+ #   id       the advisory id exactly as pip-audit reports it (PyPI advisory service)
+@@ -14,39 +20,12 @@
+ # langgraph-checkpoint-postgres, langgraph-sdk, langchain-core), pydantic-settings, and starlette through fastapi.
+ # WS-01.F5 (2026-12-22) fixed every filelock advisory (4.3.0, dev-only) and orjson PYSEC-2026-4404 (3.11.9).
+ # WS-13.F2 (2026-12-22, R-30) fixed both aiosmtplib advisories (5.1.3).
+-# The 19 entries below stay open: 10 are in the runtime lock (and therefore also in the dev lock), 9 are dev-only.
++# WS-01.10 (2026-12-26) upgraded cryptography 46.0.7 -> 50.0.2 and removed its four entries.
++# The 15 entries below stay open: 6 are in the runtime lock (and therefore also in the dev lock), 9 are dev-only.
+ # tests/build/test_mvp_005_dependency_lock.py::test_mvp_358_checkpoint_path_has_no_accepted_advisories forbids any
+ # entry for langgraph, langgraph-checkpoint or langchain-core: those advisories must be fixed, not accepted.
+ accepted:
+   # --- runtime lock (requirements.lock) ----------------------------------------------------------------------
+-  - id: PYSEC-2026-3552
+-    target: cryptography
+-    reason: >-
+-      PKCS7 decrypt length oracle. Fixed only in 50.0.0, a new major version; 46.0.7 (the lowest 46.x fix for
+-      PYSEC-2026-36) is pinned. A cryptography major upgrade needs its own task with the PHI-encryption and JWT suites.
+-    owner: controller
+-    expires: 2027-01-31
+-  - id: PYSEC-2026-3553
+-    target: cryptography
+-    reason: >-
+-      Exponential chain building on duplicate self-signed certificates. Fixed only in 49.0.0, a new major version
+-      (46.0.7 pinned). Needs the cryptography major-upgrade task.
+-    owner: controller
+-    expires: 2027-01-31
+-  - id: PYSEC-2026-3554
+-    target: cryptography
+-    reason: >-
+-      Wildcard SAN escapes a name-constrained intermediate in the X.509 verifier. Fixed only in 49.0.0, a new major
+-      version (46.0.7 pinned). Needs the cryptography major-upgrade task.
+-    owner: controller
+-    expires: 2027-01-31
+-  - id: GHSA-537c-gmf6-5ccf
+-    target: cryptography
+-    reason: >-
+-      Statically linked OpenSSL in the wheels. Fixed only in 48.0.1, a new major version (46.0.7 pinned). Needs the
+-      cryptography major-upgrade task.
+-    owner: controller
+-    expires: 2027-01-31
+   - id: PYSEC-2026-2556
+     target: langchain-anthropic
+     reason: >-
+diff --git a/scripts/ci/ci_local.py b/scripts/ci/ci_local.py
+index 0804a0b..b4ce968 100644
+--- a/scripts/ci/ci_local.py
++++ b/scripts/ci/ci_local.py
+@@ -11,11 +11,15 @@ RUN = [PY, str(ROOT / "scripts" / "ci" / "run_suites.py")]
+ 
+ STAGES: tuple[tuple[str, list[str]], ...] = (
+     ("lint", [PY, "-m", "ruff", "check", ".", "--select", "E9,F63,F7,F82", "--no-fix", "--no-cache"]),
++    # as CI's iac job, which also passes --require-guard: here a machine without cfn-guard reports SKIP for it (WS-01.13)
++    ("iac-lint", [PY, str(ROOT / "scripts" / "ci" / "iac_lint.py")]),
+     ("unit", [*RUN, "--tier", "unit"]),
+     ("contract", [*RUN, "--tier", "contract"]),
+     ("clinical", [*RUN, "--tier", "clinical"]),
+     # as CI's images job: build, then import each image's CMD module inside the built image (--probe)
+     ("images", [PY, str(ROOT / "scripts" / "ci" / "build_images.py"), "--all", "--tag", "ci", "--probe"]),
++    # as CI's supply-chain job; it takes the :ci images of the stage above (WS-01.10)
++    ("supply-chain", [PY, str(ROOT / "scripts" / "ci" / "supply_chain.py"), "all", "--tag", "ci"]),
+     # non-gating (D-17): --report always exits 0; the pairs are input for the owner's post-program commit decision
+     ("tracked-closure", [PY, str(ROOT / "scripts" / "ci" / "check_tracked_closure.py"), "--report"]),
+     ("realinfra", [*RUN, "--tier", "realinfra", "--require-realinfra"]),
+diff --git a/scripts/ci/iac_lint.py b/scripts/ci/iac_lint.py
+new file mode 100644
+index 0000000..10682ee
+--- /dev/null
++++ b/scripts/ci/iac_lint.py
+@@ -0,0 +1,95 @@
++"""Lint the staging CloudFormation template with cfn-lint and cfn-guard. It deploys nothing and needs no AWS access.
++
++``make ci-local`` runs it without flags, so a machine without cfn-guard skips that half and says so. CI passes
++``--require-guard``, where a missing binary or rules file fails.
++"""
++from __future__ import annotations
++
++import argparse
++import re
++import shutil
++import subprocess
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++TEMPLATE = "infrastructure/aws-staging/solace-staging.yaml"
++GUARD_RULES = "infrastructure/aws-staging/guard/solace-staging.guard"
++# the pinned cfn-lint has no ``python -m cfnlint``; its console entry point, run by the chosen interpreter
++CFN_LINT = "import sys; from cfnlint.runner import main; sys.argv[0] = 'cfn-lint'; main()"
++# cfn-guard skips a rule whose filter matches nothing and still exits 0. Only a rule for a type that the template does
++# not hold may skip; a planted fault in tests/deploy/test_mvp_043_cfn_template.py proves that it still works.
++MAY_SKIP = {"no_other_ingress_rule_opens_a_port"}
++
++
++def commands(root: Path, *, python: str) -> list[list[str]]:
++    template = str(root / TEMPLATE)
++    return [[python, "-c", CFN_LINT, template],
++            ["cfn-guard", "validate", "-d", template, "-r", str(root / GUARD_RULES)]]
++
++
++def _passes(tool: str, cmd: list[str], root: Path) -> bool:
++    try:
++        rc = subprocess.run(cmd, cwd=str(root)).returncode  # noqa: S603
++    except OSError as exc:
++        print(f"FAIL {tool} cannot start: {exc}")
++        return False
++    print(f"PASS {tool}" if rc == 0 else f"FAIL {tool} (exit {rc})", flush=True)
++    return rc == 0
++
++
++def _guard_passes(cmd: list[str], root: Path) -> bool:
++    """Exit code 0 is not enough: the summary must show rules that ran, and no skipped one beyond ``MAY_SKIP``."""
++    try:
++        done = subprocess.run([*cmd, "-S", "all"], cwd=str(root), stdout=subprocess.PIPE, encoding="utf-8")  # noqa: S603
++    except OSError as exc:
++        print(f"FAIL cfn-guard cannot start: {exc}")
++        return False
++    print(done.stdout, end="")
++    rules = re.findall(r"^\S+/(\S+)[ \t]+(PASS|SKIP)[ \t]*$", done.stdout, re.M)
++    skipped = sorted({name for name, status in rules if status == "SKIP"} - MAY_SKIP)
++    if done.returncode != 0:
++        trouble = f"(exit {done.returncode})"
++    elif skipped:
++        trouble = f"checked nothing for: {', '.join(skipped)}"
++    elif not any(status == "PASS" for _, status in rules):
++        trouble = "evaluated no rule"
++    else:
++        print("PASS cfn-guard", flush=True)
++        return True
++    print(f"FAIL cfn-guard {trouble}", flush=True)
++    return False
++
++
++def run(root: Path, *, python: str, require_guard: bool) -> int:
++    if not (root / TEMPLATE).is_file():
++        print(f"FAIL template not found: {TEMPLATE}")
++        return 1
++    lint, guard = commands(root, python=python)
++    ok = _passes("cfn-lint", lint, root)
++    if shutil.which(guard[0]) is None:
++        missing = "cfn-guard not installed"
++    elif not (root / GUARD_RULES).is_file():
++        missing = f"cfn-guard rules not found: {GUARD_RULES}"
++    elif not re.search(r"^\s*rule\s", (root / GUARD_RULES).read_text(encoding="utf-8"), re.M):
++        print(f"FAIL cfn-guard rules hold no rule: {GUARD_RULES}")  # cfn-guard would exit 0 and check nothing
++        return 1
++    else:
++        return 0 if _guard_passes(guard, root) and ok else 1
++    if require_guard:
++        print(f"FAIL {missing}")
++        return 1
++    print("SKIP cfn-guard (not installed)" if missing == "cfn-guard not installed" else f"SKIP cfn-guard ({missing})")
++    return 0 if ok else 1
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    parser.add_argument("--require-guard", action="store_true", help="fail when cfn-guard or its rules are missing")
++    parser.add_argument("--python", default=sys.executable, help="interpreter that has cfn-lint")
++    args = parser.parse_args(argv)
++    return run(ROOT, python=args.python, require_guard=args.require_guard)
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/scripts/ci/supply_chain.py b/scripts/ci/supply_chain.py
+new file mode 100644
+index 0000000..9e0e67a
+--- /dev/null
++++ b/scripts/ci/supply_chain.py
+@@ -0,0 +1,295 @@
++"""MVP-113/355: the supply-chain gate: dependency audit, image scan, SBOMs and the accepted-advisory list.
++
++  audit [--reports DIR]              pip-audit of both hash-pinned locks
++  scan --tag TAG [--reports DIR]     Trivy (HIGH, CRITICAL, UNKNOWN) over every image of ours, as solace/<name>:TAG
++  sbom [--out DIR] [--tag TAG]       CycloneDX: one per lock and one per image
++  gate [--reports DIR]               fail on any finding without an unexpired entry in accepted_vulns.yaml
++  all --tag TAG                      the four above, stopping at the first failure
++
++It fails closed: an audit or a scan that cannot run, or a report that is missing or unreadable, is a failure.
++`--locks-only` leaves the images out of `sbom` and `gate`, for a machine that cannot scan them; CI never passes it.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import subprocess
++import sys
++import tempfile
++from collections.abc import Sequence
++from dataclasses import dataclass
++from datetime import date
++from pathlib import Path
++
++import yaml
++from packaging.utils import canonicalize_name
++
++ROOT = Path(__file__).resolve().parents[2]
++if __package__ in (None, ""):  # allow `python scripts/ci/supply_chain.py`
++    sys.path.insert(0, str(ROOT))
++
++from scripts.ci.build_images import image_ref  # noqa: E402
++from scripts.ci.images import IMAGES  # noqa: E402
++
++ACCEPTED = ROOT / "scripts" / "ci" / "accepted_vulns.yaml"
++LOCKS = ("requirements.lock", "requirements-dev.lock")
++REPORTS = ROOT / "build" / "supply-chain"
++# Trivy 0.77.0, by the digest of its multi-platform index. A new release is a reviewed change of this line.
++TRIVY_IMAGE = "aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
++#: Images of ours that build_images.py does not build; `scan` builds them from the repository root. sops-tools is the
++#: one that renders the secrets on the host. The test names the Dockerfiles that are left out, and why.
++EXTRA_IMAGES = {"pg-backup": "deploy/backup/Dockerfile", "sops-tools": "deploy/sops/Dockerfile"}
++MAX_ACCEPT_DAYS = 90
++IMAGE_PREFIX = "solace/"
++ANY_IMAGE = "solace/*"
++NOT_GATING = frozenset({"LOW", "MEDIUM"})  # everything else gates, an unknown severity included
++#: Trivy drops every severity that --severity does not name, and calls a finding without one UNKNOWN.
++SCAN_SEVERITIES = ",".join(s for s in ("UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL") if s not in NOT_GATING)
++TIMEOUT_SECONDS = 1800
++
++
++class SupplyChainError(Exception):
++    """A tool could not run, or a file the gate depends on cannot be read."""
++
++
++@dataclass(frozen=True)
++class Finding:
++    id: str
++    target: str
++    severity: str
++    aliases: tuple[str, ...] = ()
++
++
++@dataclass(frozen=True)
++class Acceptance:
++    id: str
++    target: str
++    reason: str
++    owner: str
++    expires: date
++
++
++def _target(name: str) -> str:
++    return name if name.startswith(IMAGE_PREFIX) else canonicalize_name(name)
++
++
++def _accepts(entry: Acceptance, finding: Finding) -> bool:
++    if entry.id not in (finding.id, *finding.aliases):
++        return False
++    if entry.target == ANY_IMAGE:
++        return finding.target.startswith(IMAGE_PREFIX)
++    return _target(entry.target) == _target(finding.target)
++
++
++def gate(findings: list[Finding], accepted: list[Acceptance], today: date) -> list[str]:
++    """What stops the build: an entry dated too far ahead, and a gating finding without an unexpired entry."""
++    problems = [f"{a.id} {a.target}: acceptance expires {a.expires}, more than {MAX_ACCEPT_DAYS} days ahead"
++                for a in accepted if (a.expires - today).days > MAX_ACCEPT_DAYS]
++    live = [a for a in accepted if a.expires > today]
++    for finding in findings:
++        if finding.severity.upper() not in NOT_GATING and not any(_accepts(a, finding) for a in live):
++            problems.append(f"{finding.id} {finding.target} {finding.severity}")
++    return list(dict.fromkeys(problems))
++
++
++def load_acceptances(path: Path) -> list[Acceptance]:
++    try:
++        entries = yaml.safe_load(path.read_text(encoding="utf-8"))["accepted"]
++        if not isinstance(entries, list):
++            raise ValueError("'accepted' is not a list")
++        loaded = []
++        for entry in entries:
++            text = {k: str(entry[k] or "").strip() for k in ("id", "target", "reason", "owner")}
++            if not all(text.values()):
++                raise ValueError(f"blank field in the entry {text['id'] or '?'}")
++            expires = entry["expires"]
++            loaded.append(Acceptance(**text, expires=expires if isinstance(expires, date)
++                                     else date.fromisoformat(str(expires))))
++    except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as exc:
++        raise SupplyChainError(f"{path.name}: {type(exc).__name__}: {exc}") from exc
++    return loaded
++
++
++# --- reports ------------------------------------------------------------------------------------------------
++
++
++def parse_pip_audit(text: str) -> list[Finding]:
++    """pip-audit reports no severity, so every finding of it gets UNKNOWN, which gates."""
++    try:
++        dependencies = json.loads(text)["dependencies"]
++        if not dependencies:
++            raise ValueError("no dependency was audited")
++        skipped = sorted(d["name"] for d in dependencies if "skip_reason" in d)
++        if skipped:
++            raise ValueError(f"pip-audit skipped {', '.join(skipped)}")
++        return [Finding(v["id"], canonicalize_name(d["name"]), "UNKNOWN", tuple(v.get("aliases", ())))
++                for d in dependencies for v in d["vulns"]]
++    except (KeyError, TypeError, ValueError) as exc:
++        raise SupplyChainError(f"unreadable pip-audit report: {type(exc).__name__}: {exc}") from exc
++
++
++def parse_trivy(text: str, target: str) -> list[Finding]:
++    try:
++        report = json.loads(text)
++        report["SchemaVersion"]
++        results = report["Results"]
++        # every one of our images has an operating system: without it Trivy did not understand the image
++        if not any(result.get("Class") == "os-pkgs" for result in results):
++            raise ValueError("no operating-system packages were scanned")
++        return [Finding(v["VulnerabilityID"], target, v["Severity"])
++                for result in results for v in result.get("Vulnerabilities") or ()]
++    except (AttributeError, KeyError, TypeError, ValueError) as exc:
++        raise SupplyChainError(f"unreadable Trivy report for {target}: {type(exc).__name__}: {exc}") from exc
++
++
++def _check_cyclonedx(text: str, what: str) -> None:
++    try:
++        if json.loads(text)["bomFormat"] != "CycloneDX":
++            raise ValueError("bomFormat is not CycloneDX")
++    except (KeyError, TypeError, ValueError) as exc:
++        raise SupplyChainError(f"unreadable SBOM of {what}: {type(exc).__name__}: {exc}") from exc
++
++
++def audit_report(reports: Path, lock: str) -> Path:
++    return reports / f"audit-{lock}.json"
++
++
++def scan_report(reports: Path, name: str) -> Path:
++    return reports / f"scan-{name}.json"
++
++
++def scanned_images() -> tuple[str, ...]:
++    return (*(image.name for image in IMAGES), *EXTRA_IMAGES)
++
++
++# --- the tools ----------------------------------------------------------------------------------------------
++
++
++def _run(cmd: Sequence[str], ok: tuple[int, ...] = (0,), capture: bool = True) -> subprocess.CompletedProcess:
++    try:
++        proc = subprocess.run(list(cmd), cwd=ROOT, capture_output=capture, text=True, encoding="utf-8",
++                              timeout=TIMEOUT_SECONDS)
++    except (OSError, subprocess.TimeoutExpired) as exc:
++        raise SupplyChainError(f"cannot run {' '.join(cmd[:4])}: {type(exc).__name__}: {exc}") from exc
++    if proc.returncode not in ok:
++        raise SupplyChainError(f"{' '.join(cmd[:4])} exited {proc.returncode}: {(proc.stderr or '')[-3000:]}")
++    return proc
++
++
++def _pip_audit(lock: str, fmt: str) -> subprocess.CompletedProcess:
++    # exit 1 means "vulnerabilities found"; any other non-zero code is a tool failure
++    return _run([sys.executable, "-m", "pip_audit", "-r", str(ROOT / lock), "--require-hashes", "--disable-pip",
++                 "--no-deps", "-f", fmt, "--progress-spinner", "off"], ok=(0, 1))
++
++
++def run_audit(reports: Path) -> None:
++    reports.mkdir(parents=True, exist_ok=True)
++    for lock in LOCKS:  # an earlier run's report must never stand in for this one
++        audit_report(reports, lock).unlink(missing_ok=True)
++    for lock in LOCKS:
++        proc = _pip_audit(lock, "json")
++        findings = parse_pip_audit(proc.stdout)
++        if proc.returncode and not findings:
++            raise SupplyChainError(f"pip-audit of {lock} failed without a finding: {(proc.stderr or '')[-3000:]}")
++        audit_report(reports, lock).write_text(proc.stdout, encoding="utf-8")
++        print(f"audit {lock}: {len(findings)} finding(s)")
++
++
++def _trivy(name: str, tag: str, cache: str, options: Sequence[str]) -> str:
++    """Trivy reads the image from a `docker save` tar mounted read-only: it never gets the Docker socket."""
++    with tempfile.TemporaryDirectory() as work:
++        _run(["docker", "save", "-o", str(Path(work) / "image.tar"), image_ref(name, tag)])
++        # as the caller, so that the files Trivy leaves in the cache can be removed again
++        user = ["--user", f"{os.getuid()}:{os.getgid()}"] if hasattr(os, "getuid") else []
++        return _run(["docker", "run", "--rm", *user, "-v", f"{work}:/scan:ro", "-v", f"{cache}:/cache",
++                     TRIVY_IMAGE, "image", "--input", "/scan/image.tar", "--cache-dir", "/cache",
++                     "--no-progress", *options]).stdout
++
++
++def run_scan(tag: str, reports: Path) -> None:
++    reports.mkdir(parents=True, exist_ok=True)
++    for name in scanned_images():
++        scan_report(reports, name).unlink(missing_ok=True)
++    for name, dockerfile in EXTRA_IMAGES.items():
++        _run(["docker", "build", "-f", dockerfile, "-t", image_ref(name, tag), "."], capture=False)
++    with tempfile.TemporaryDirectory() as cache:
++        for name in scanned_images():
++            text = _trivy(name, tag, cache, ["--scanners", "vuln", "--severity", SCAN_SEVERITIES, "-f", "json"])
++            findings = parse_trivy(text, IMAGE_PREFIX + name)
++            scan_report(reports, name).write_text(text, encoding="utf-8")
++            print(f"scan {name}: {len(findings)} finding(s)")
++
++
++def run_sbom(out: Path, tag: str, locks_only: bool) -> None:
++    out.mkdir(parents=True, exist_ok=True)
++    for lock in LOCKS:
++        text = _pip_audit(lock, "cyclonedx-json").stdout
++        _check_cyclonedx(text, lock)
++        (out / f"{lock}.cdx.json").write_text(text, encoding="utf-8")
++        print(f"sbom {lock}")
++    if locks_only:
++        return
++    with tempfile.TemporaryDirectory() as cache:
++        for name in scanned_images():
++            text = _trivy(name, tag, cache, ["-f", "cyclonedx"])
++            _check_cyclonedx(text, name)
++            (out / f"image-{name}.cdx.json").write_text(text, encoding="utf-8")
++            print(f"sbom {name}")
++
++
++def run_gate(reports: Path, locks_only: bool, today: date) -> int:
++    wanted = [(audit_report(reports, lock), None) for lock in LOCKS]
++    if not locks_only:
++        wanted += [(scan_report(reports, name), IMAGE_PREFIX + name) for name in scanned_images()]
++    findings: list[Finding] = []
++    problems: list[str] = []
++    for path, image in wanted:
++        try:
++            text = path.read_text(encoding="utf-8")
++            findings += parse_trivy(text, image) if image else parse_pip_audit(text)
++        except (OSError, UnicodeError) as exc:
++            problems.append(f"{path.name}: no report ({type(exc).__name__})")
++        except SupplyChainError as exc:
++            problems.append(f"{path.name}: {exc}")
++    problems += gate(findings, load_acceptances(ACCEPTED), today)
++    for line in problems:
++        print(line)
++    if locks_only:
++        print("--locks-only: the images were NOT scanned")
++    print(f"supply-chain gate: {len(problems)} problem(s)" if problems else "supply-chain gate: passed")
++    return 1 if problems else 0
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("command", choices=("audit", "scan", "sbom", "gate", "all"))
++    parser.add_argument("--tag")
++    parser.add_argument("--reports", type=Path, default=REPORTS)
++    parser.add_argument("--out", type=Path, help="SBOM directory (default: <reports>/sbom)")
++    parser.add_argument("--locks-only", action="store_true", help="sbom and gate: leave the images out")
++    args = parser.parse_args(argv)
++    if args.command in ("scan", "all") and not args.tag:
++        parser.error(f"{args.command} needs --tag")
++    if args.command == "sbom" and not (args.tag or args.locks_only):
++        parser.error("sbom needs --tag, or --locks-only")
++    if args.command == "all" and args.locks_only:
++        parser.error("all scans the images; --locks-only is for sbom and gate")
++    reports, out = args.reports.resolve(), args.out or args.reports / "sbom"
++    try:
++        if args.command in ("audit", "all"):
++            run_audit(reports)
++        if args.command in ("scan", "all"):
++            run_scan(args.tag, reports)
++        if args.command in ("sbom", "all"):
++            run_sbom(out.resolve(), args.tag, args.locks_only)
++        if args.command in ("gate", "all"):
++            return run_gate(reports, args.locks_only, date.today())
++    except SupplyChainError as exc:
++        print(f"supply-chain {args.command} failed: {exc}", file=sys.stderr)
++        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
 diff --git a/scripts/db/images.py b/scripts/db/images.py
 index dec5505..a3999f3 100644
 --- a/scripts/db/images.py
@@ -38960,7 +40020,7 @@ index 10d81ac..642a1c2 100644
          if cached:
              return cached
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
-index 535441e..37e1cf5 100644
+index 535441e..f0fd385 100644
 --- a/src/solace_testing/e2e.py
 +++ b/src/solace_testing/e2e.py
 @@ -5,10 +5,11 @@ The stack is the real images, built from this checkout and started by ``docker c
@@ -38996,15 +40056,16 @@ index 535441e..37e1cf5 100644
  from dataclasses import dataclass, field, replace
  from http.cookies import SimpleCookie
  from pathlib import Path
-@@ -49,6 +51,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
+@@ -49,6 +51,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
  from uuid import UUID, uuid4
  
  import httpx
++import jwt
 +import pyotp
  import structlog
  import websockets
  
-@@ -67,10 +70,13 @@ PROD_FILE = ROOT / "docker-compose.prod.yml"
+@@ -67,10 +71,13 @@ PROD_FILE = ROOT / "docker-compose.prod.yml"
  TEST_FILE = ROOT / "docker-compose.test.yml"
  OBSERVABILITY_FILE = ROOT / "docker-compose.observability.yml"  # Alertmanager (WS-04.7)
  ALERTMANAGER_FILE = ROOT / "infrastructure" / "test" / "compose" / "alertmanager-e2e.yml"  # only with OBSERVABILITY_FILE
@@ -39019,7 +40080,7 @@ index 535441e..37e1cf5 100644
  # Written by scripts/test/gen_e2e_env.py into every run dir it creates; only a dir holding it (or an empty one) is
  # ever deleted by the harness.
  RUN_MARKER = ".solace-e2e-run"
-@@ -127,6 +133,8 @@ GEN_TIMEOUT_S = 300.0
+@@ -127,6 +134,8 @@ GEN_TIMEOUT_S = 300.0
  CONFIG_TIMEOUT_S = 120.0
  UP_TIMEOUT_S = 3600.0   # the first run builds every image
  DOWN_TIMEOUT_S = 600.0
@@ -39028,7 +40089,7 @@ index 535441e..37e1cf5 100644
  LIVE_TIMEOUT_S = 180.0
  AUX_READY_TIMEOUT_S = 60.0
  READY_POLL_S = 2.0
-@@ -190,9 +198,25 @@ def _remove_run_dir(run_dir: Path) -> None:
+@@ -190,9 +199,25 @@ def _remove_run_dir(run_dir: Path) -> None:
      if not (run_dir / RUN_MARKER).is_file() and any(run_dir.iterdir()):
          raise RuntimeError(f"refusing to delete {run_dir}: it is not an e2e run dir (no {RUN_MARKER}); "
                             "point SOLACE_E2E_RUN_DIR at a new or earlier run dir")
@@ -39054,7 +40115,7 @@ index 535441e..37e1cf5 100644
  @dataclass(frozen=True)
  class StackConfig:
      """Which stack to run. ``project``, ``compose_files`` and ``run_dir`` are derived when not given."""
-@@ -221,6 +245,8 @@ class StackConfig:
+@@ -221,6 +246,8 @@ class StackConfig:
              files = [BASE_FILE, PROD_FILE, TEST_FILE] if self.profile == "strict" else [BASE_FILE, TEST_FILE]
              if OBSERVABILITY_FILE.is_file():
                  files += [OBSERVABILITY_FILE, ALERTMANAGER_FILE]
@@ -39063,7 +40124,7 @@ index 535441e..37e1cf5 100644
              if self.profile == "dev":
                  files.append(LLM_DEV_FILE)
              object.__setattr__(self, "compose_files", [str(f) for f in files])
-@@ -284,24 +310,46 @@ def _tail(text: str, lines: int = 30) -> str:
+@@ -284,24 +311,46 @@ def _tail(text: str, lines: int = 30) -> str:
  
  def _run(argv: list[str], args: Sequence[str], *, check: bool, timeout: float, input: str | None = None,
           hidden: Iterable[str] = (), cwd: Path = ROOT) -> subprocess.CompletedProcess:
@@ -39114,7 +40175,7 @@ index 535441e..37e1cf5 100644
  
  
  def compose_config(files: Sequence[str | Path], env_file: Path, *, project: str = "solace-e2e-render") -> dict:
-@@ -364,8 +412,10 @@ def _run_secrets(env_file: Path) -> dict[str, str]:
+@@ -364,8 +413,10 @@ def _run_secrets(env_file: Path) -> dict[str, str]:
  
  
  def _hidden_values(env_file: Path) -> set[str]:
@@ -39127,7 +40188,7 @@ index 535441e..37e1cf5 100644
  
  
  # ---------------------------------------------------------------------------------------------------------------
-@@ -592,6 +642,26 @@ def new_password() -> str:
+@@ -592,6 +643,26 @@ def new_password() -> str:
      return _Secret(f"Aa1-{secrets.token_urlsafe(18)}")
  
  
@@ -39154,15 +40215,16 @@ index 535441e..37e1cf5 100644
  @dataclass(frozen=True)
  class TestUser:
      __test__ = False  # not a pytest test class
-@@ -601,6 +671,7 @@ class TestUser:
+@@ -601,6 +672,8 @@ class TestUser:
      password: str = field(repr=False)
      access_token: str = field(repr=False)
      role: str = "user"
 +    authenticator: Authenticator | None = field(default=None, repr=False)     # of a user with a second factor
++    recovery_codes: tuple[str, ...] = field(default=(), repr=False)           # what enroll_second_factor was given
  
  
  # ---------------------------------------------------------------------------------------------------------------
-@@ -773,13 +844,36 @@ def _generate_env(config: StackConfig) -> None:
+@@ -773,13 +846,36 @@ def _generate_env(config: StackConfig) -> None:
          raise RuntimeError(f"python -m scripts.test.gen_e2e_env exited {proc.returncode}:\n{_tail(proc.stderr)}")
  
  
@@ -39202,7 +40264,7 @@ index 535441e..37e1cf5 100644
  
  
  def _teardown(config: StackConfig, *, strict: bool) -> None:
-@@ -999,23 +1093,78 @@ def token_session_id(access_token: str) -> UUID | None:
+@@ -999,29 +1095,119 @@ def token_session_id(access_token: str) -> UUID | None:
      return _token_id(access_token, "sid")
  
  
@@ -39226,14 +40288,13 @@ index 535441e..37e1cf5 100644
 +def _secrets(body: dict[str, str]) -> dict[str, str]:
 +    return {name: _Secret(value) for name, value in body.items()}
 +
++
++def _login_post(stack: Stack, path: str, body: Callable[[], dict[str, str]] | None = None, **request: Any) -> httpx.Response:
++    """POST one step to the auth site and return its answer, whatever it is; a 429 is waited out.
  
 -    Behind the edge every client of a stack has the same address, so one login bucket (the limit
 -    of the test overlay). A 429 is waited out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; any
 -    other answer than 200 fails at once.
-+def _login_step(stack: Stack, path: str, what: str, body: Callable[[], dict[str, str]] | None = None,
-+                **request: Any) -> httpx.Response:
-+    """POST one step of a login to the auth site and return the 200. A 429 is waited out; any other answer fails at once.
-+
 +    ``body`` is made again for each attempt: after a long wait a code of before it does not work any more.
      """
      for attempt in range(1, LOGIN_ATTEMPTS + 1):
@@ -39248,6 +40309,13 @@ index 535441e..37e1cf5 100644
 -        time.sleep(pause)
 -    _expect(response, (200,), "login")
 -    return token_pair(response)
++    return response
++
++
++def _login_step(stack: Stack, path: str, what: str, body: Callable[[], dict[str, str]] | None = None,
++                **request: Any) -> httpx.Response:
++    """:func:`_login_post` for a step that must succeed: any answer but 200 fails at once."""
++    response = _login_post(stack, path, body, **request)
 +    _expect(response, (200,), what)
 +    return response
 +
@@ -39265,36 +40333,73 @@ index 535441e..37e1cf5 100644
 +    return response
 +
 +
++def login(stack: Stack, email: str, password: str) -> dict[str, Any]:
++    """What a login with the right password answers, as it is: the tokens, or ``mfa_required`` with the ``mfa_token`` for
++    :func:`mfa_verify`, or, for staff without a second factor, the ``enrollment_token``. The caller names the hop."""
++    body = _login_step(stack, "login", "login", lambda: {"email": email, "password": password}).json()
++    return {name: _Secret(value) if isinstance(value, str) else value for name, value in body.items()}
++
++
++def mfa_verify(stack: Stack, mfa_token: str, *, code: Callable[[], str] | None = None,
++               recovery_code: str | None = None) -> httpx.Response:
++    """Answer the challenge of a :func:`login` with a code or a recovery code. The caller looks at the status, because a
++    refusal can be the point, and reads the tokens with :func:`token_pair`.
++
++    ``code`` is asked for each attempt (``Authenticator.code``): behind a 429 the first one can be over.
++    """
++    if (code is None) == (recovery_code is None):
++        raise ValueError("give either a code or a recovery code")
++    return _login_post(stack, "mfa/verify", lambda: {
++        "mfa_token": mfa_token, **({"recovery_code": recovery_code} if code is None else {"code": code()})})
++
++
 +def _login_tokens(stack: Stack, email: str, password: str, authenticator: Authenticator | None = None) -> dict[str, str]:
 +    """Log in through the auth site and return the access and the refresh token. An account with a second factor gives a
 +    code of its ``authenticator``; it is an error when the login does not ask for one, or asks a user who has none."""
-+    response = _login_step(stack, "login", "login", lambda: {"email": email, "password": password})
-+    asked = "mfa_required" in response.json()
++    answer = login(stack, email, password)
++    asked = "mfa_required" in answer
 +    if authenticator is None:
 +        if asked:
 +            raise AssertionError("login: the account asks for a second factor, and this test user has none")
-+        return token_pair(response)
++        return _pair(answer)
 +    if not asked:
 +        raise AssertionError("login: the account has a second factor and was not asked for the second factor")
-+    mfa_token = response.json()["mfa_token"]
-+    return token_pair(_login_step(stack, "mfa/verify", "second factor", lambda: {
-+        "mfa_token": mfa_token, "code": authenticator.code()}))
++    verified = mfa_verify(stack, answer["mfa_token"], code=authenticator.code)
++    _expect(verified, (200,), "second factor")
++    return token_pair(verified)
 +
 +
 +def _login_and_enroll(stack: Stack, email: str, password: str) -> tuple[Authenticator, dict[str, str]]:
 +    """The first login of a clinician or an admin: it gives no token before the second factor is set up (WS-08.16)."""
-+    response = _login_step(stack, "login", "login", lambda: {"email": email, "password": password})
-+    if "enrollment_token" not in response.json():
++    answer = login(stack, email, password)
++    if "enrollment_token" not in answer:
 +        raise AssertionError("login: a clinician or admin was not asked to set up a second factor")
-+    token = _Secret(response.json()["enrollment_token"])
++    token = answer["enrollment_token"]
 +    start = _login_step(stack, "mfa/enroll/start", "enroll start", token=token)
 +    authenticator = Authenticator(start.json()["secret"])
 +    confirm = _login_step(stack, "mfa/enroll/confirm", "enroll confirm", lambda: {"code": authenticator.code()}, token=token)
 +    return authenticator, token_pair(confirm)
++
++
++def enroll_at_first_login(stack: Stack, user: TestUser) -> TestUser:
++    """The user of ``provision_clinician(enroll=False)`` with a second factor, signed in. The caller names the hop."""
++    authenticator, tokens = _login_and_enroll(stack, user.email, user.password)
++    return replace(user, access_token=tokens["access_token"], authenticator=authenticator)
++
++
++def _pair(body: Mapping[str, Any]) -> dict[str, str]:
++    return {name: _Secret(body[name]) for name in ("access_token", "refresh_token") if name in body}
  
  
  def token_pair(response: httpx.Response) -> dict[str, str]:
-@@ -1031,7 +1180,18 @@ def _login(stack: Stack, email: str, password: str) -> str:
+     """The two tokens of a login, a refresh or a Google sign-in, as far as the answer has them. Pytest does not show them."""
+-    body = response.json()
+-    return {name: _Secret(body[name]) for name in ("access_token", "refresh_token") if name in body}
++    return _pair(response.json())
+ 
+ 
+ def _login(stack: Stack, email: str, password: str) -> str:
+@@ -1031,7 +1217,18 @@ def _login(stack: Stack, email: str, password: str) -> str:
  
  async def sign_in(stack: Stack, user: TestUser) -> dict[str, str]:
      """A new sign-in of the user with their password: ``access_token`` and ``refresh_token``. The caller names the hop."""
@@ -39309,34 +40414,101 @@ index 535441e..37e1cf5 100644
 +    proof = await reauth(stack, user, "sensitive")
 +    start = await _signed_in_step(stack, user, "mfa/enroll/start", "enroll start", headers={"X-Reauth-Token": proof})
 +    authenticator = Authenticator(start.json()["secret"])
-+    await _signed_in_step(stack, user, "mfa/enroll/confirm", "enroll confirm", lambda: {"code": authenticator.code()})
-+    return replace(user, authenticator=authenticator)
++    confirm = await _signed_in_step(stack, user, "mfa/enroll/confirm", "enroll confirm", lambda: {"code": authenticator.code()})
++    return replace(user, authenticator=authenticator, recovery_codes=tuple(map(_Secret, confirm.json()["recovery_codes"])))
  
  
  async def refresh_tokens(stack: Stack, refresh_token: str) -> dict[str, str]:
-@@ -1099,7 +1259,8 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
+@@ -1097,9 +1294,13 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
+ 
+ 
  def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = True, backup: bool = False, *,
-                         role: str = "CLINICIAN", assign: UUID | None = None) -> TestUser:
+-                        role: str = "CLINICIAN", assign: UUID | None = None) -> TestUser:
++                        role: str = "CLINICIAN", assign: UUID | None = None, enroll: bool = True) -> TestUser:
      """Provision a privileged account with the IF-08 CLI in the user-service container, set its password through
 -    the one-time link (``POST /api/v1/users/account-setup``) and log in. The caller names the hop."""
 +    the one-time link (``POST /api/v1/users/account-setup``), log in and set the second factor up. The access token has
-+    ``mfa: true``. The caller names the hop."""
++    ``mfa: true``. The caller names the hop.
++
++    ``enroll=False`` stops before that login: the account has its password, no second factor and no token.
++    """
      if role not in ("CLINICIAN", "ADMIN"):
          raise ValueError(f"role must be CLINICIAN or ADMIN, not {role!r}")
      # exec skips the image's entry script, which loads the secrets from their files (IF-22)
-@@ -1122,8 +1283,9 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
+@@ -1122,8 +1323,70 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
      password = new_password()
      _expect(stack._edge_sync("POST", "/api/v1/users/account-setup", site="auth",
                               json={"token": token, "new_password": password}), (200, 204), "account-setup")
 -    token = _login(stack, email, password)
 -    return TestUser(id=user_id, email=email, password=password, access_token=token, role=role.lower())
-+    authenticator, tokens = _login_and_enroll(stack, email, password)
-+    return TestUser(id=user_id, email=email, password=password, access_token=tokens["access_token"], role=role.lower(),
-+                    authenticator=authenticator)
++    user = TestUser(id=user_id, email=email, password=password, access_token="", role=role.lower())
++    return enroll_at_first_login(stack, user) if enroll else user
++
++
++# ---------------------------------------------------------------------------------------------------------------
++# The forgotten password, and the tokens that nobody may forge (WS-05.18)
++# ---------------------------------------------------------------------------------------------------------------
++
++MAIL_TIMEOUT_S = 60.0
++
++
++def forgot_password(stack: Stack, email: str) -> str:
++    """Ask for a reset link as an app does, and return the one-time token of the mail that this request sent. It has to be a
++    new mail: an earlier one holds a token that ends now. The caller names the hop."""
++    before = mail_ids(stack, email)
++    _expect(_login_post(stack, "password/forgot", lambda: {"email": email}), (202,), "forgot password")
++    deadline = time.monotonic() + MAIL_TIMEOUT_S
++    while not (mails := pages_since(stack, email, before)):
++        if time.monotonic() >= deadline:
++            raise TimeoutError(f"no mail with a reset link within {MAIL_TIMEOUT_S:g}s")
++        time.sleep(0.5)
++    query = parse_qs(urlsplit(extract_link(mails[0].text, "/reset-password")).query)
++    return _Secret(query["token"][0])
++
++
++def reset_password(stack: Stack, token: str, new_password: str) -> httpx.Response:
++    """Set the password that the token of a link allows. The caller looks at the status."""
++    return _login_post(stack, "password/reset", lambda: {"token": token, "new_password": new_password})
++
++
++def _signing_key(stack: Stack, name: str) -> str:
++    """A key of this run. Never print it."""
++    key = stack.secret_value(name) if stack.secret_exists(name) else ""
++    if not key.strip():
++        raise LookupError(f"this run has no {name} (a dev stack signs with HS256 and has no key files)")
++    return _Secret(key)
++
++
++def _claims(access_token: str) -> dict[str, Any]:
++    return jwt.decode(access_token, options={"verify_signature": False})
++
++
++def mint_hs256_user_token(stack: Stack, access_token: str) -> str:
++    """For negative tests only: the claims of a genuine access token, signed with the secret that every service holds."""
++    return _Secret(jwt.encode(_claims(access_token), _signing_key(stack, "AUTH_SECRET_KEY"), algorithm="HS256"))
++
++
++def mint_user_token_without_mfa(stack: Stack, access_token: str) -> str:
++    """For negative tests only: a genuine access token, but of a sign-in with the password alone. user-service never gives
++    staff one, so it is signed here with the user key of the run (strict only)."""
++    claims = {**_claims(access_token), "amr": ["pwd"], "mfa": False}
++    return _Secret(jwt.encode(claims, _signing_key(stack, "AUTH_PRIVATE_KEY_PEM"), algorithm="RS256",
++                              headers={"kid": stack.secret_value("AUTH_ACTIVE_KID")}))
++
++
++def mint_service_token_with_key(stack: Stack, signer_service: str, claimed_service: str, *, kid: str | None = None) -> str:
++    """For negative tests only: a token that says it is from ``claimed_service``, signed with the key of ``signer_service``
++    (strict only). ``kid`` is the key id in the header, the signer by default. Both names the same: a genuine one."""
++    now = int(time.time())
++    claims = {"sub": f"service:{claimed_service}", "type": "service", "jti": str(uuid4()), "iat": now, "exp": now + 300,
++              "iss": "solace-ai", "aud": "solace-ai-api", "roles": [], "permissions": [],
++              "metadata": {"service_name": claimed_service}}
++    return _Secret(jwt.encode(claims, _signing_key(stack, f"SERVICE_TOKEN_PRIVATE_KEY_PEM.{signer_service}"), algorithm="RS256",
++                              headers={"kid": kid or signer_service}))
  
  
  # ---------------------------------------------------------------------------------------------------------------
-@@ -1412,16 +1574,19 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
+@@ -1412,16 +1675,19 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
  
  APP_ROLE = "solace_app"
  AUDIT_VERIFY = ("python", "-m", "solace_security.audit_runtime", "verify")
@@ -39361,7 +40533,7 @@ index 535441e..37e1cf5 100644
      return _Secret(response.json()["reauth_token"])
  
  
-@@ -1537,14 +1702,16 @@ def _last_json(text: str) -> dict | None:
+@@ -1537,14 +1803,16 @@ def _last_json(text: str) -> dict | None:
      return value if isinstance(value, dict) else None
  
  
@@ -39381,7 +40553,7 @@ index 535441e..37e1cf5 100644
      result = _last_json(proc.stdout)
      if result is None or not isinstance(result.get("ok"), bool) or result["ok"] is not (proc.returncode == 0):
          raise ComposeError(f"audit verify exited {proc.returncode} without a result that fits:\n"
-@@ -1789,6 +1956,7 @@ __all__ = [
+@@ -1789,6 +2057,7 @@ __all__ = [
      "OVERLAY_SERVICES",
      "OVERLAY_USER_ENV_KEYS",
      "SERVICE_PORTS",
@@ -39389,14 +40561,49 @@ index 535441e..37e1cf5 100644
      "ComposeError",
      "Faults",
      "GoogleReturn",
-@@ -1806,6 +1974,7 @@ __all__ = [
+@@ -1806,7 +2075,10 @@ __all__ = [
      "crisis_pseudonym",
      "delete_account",
      "erasure_status",
++    "enroll_at_first_login",
 +    "enroll_second_factor",
      "extract_link",
++    "forgot_password",
      "give_consents",
      "google_answer",
+     "google_callback",
+@@ -1814,9 +2086,15 @@ __all__ = [
+     "google_return",
+     "google_sign_in",
+     "load_compose_yaml",
++    "login",
+     "mail_ids",
+     "make_user",
++    "mfa_verify",
++    "mint_hs256_user_token",
++    "mint_service_token_with_key",
++    "mint_user_token_without_mfa",
+     "new_email",
++    "new_password",
+     "oidc_identity",
+     "pages_for_episode",
+     "pages_since",
+@@ -1829,6 +2107,7 @@ __all__ = [
+     "redis_keys_holding",
+     "refresh_tokens",
+     "require_docker",
++    "reset_password",
+     "running_services",
+     "seed_user_everywhere",
+     "services_allowed_down",
+@@ -1838,6 +2117,7 @@ __all__ = [
+     "stack_exec",
+     "start_stack",
+     "stop_stack",
++    "token_pair",
+     "token_session_id",
+     "token_user_id",
+     "wait_alert_quiet",
 diff --git a/tests/bootstrap/conftest.py b/tests/bootstrap/conftest.py
 index aa0d627..e7f7274 100644
 --- a/tests/bootstrap/conftest.py
@@ -40580,6 +41787,726 @@ index 0000000..32d3f5d
 +    [line] = [log for log in logs if log["event"] == "service_auth_unavailable"]
 +    assert ALL in line["hint"] and "BEGIN" not in repr(logs)
 +    await stop_service_runtime(rt)
+diff --git a/tests/build/test_mvp_043_iac_lint_stage.py b/tests/build/test_mvp_043_iac_lint_stage.py
+new file mode 100644
+index 0000000..1a4b767
+--- /dev/null
++++ b/tests/build/test_mvp_043_iac_lint_stage.py
+@@ -0,0 +1,246 @@
++"""MVP-043/044 (supporting WS-03.11): make ci-local and CI lint the staging CloudFormation template; no config-service image."""
++from __future__ import annotations
++
++import os
++import re
++import shlex
++import shutil
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++import yaml
++
++from scripts.ci import ci_local, iac_lint
++from scripts.ci.images import IMAGES
++
++ROOT = Path(__file__).resolve().parents[2]
++TEMPLATE = ROOT / "infrastructure" / "aws-staging" / "solace-staging.yaml"
++RULES = ROOT / "infrastructure" / "aws-staging" / "guard" / "solace-staging.guard"
++
++
++LINT = "python scripts/ci/iac_lint.py --require-guard"
++needs_guard = pytest.mark.skipif(shutil.which("cfn-guard") is None, reason="cfn-guard not installed; the iac job of CI runs it")
++
++
++class _Done:
++    def __init__(self, returncode: int = 0, stdout: str = "") -> None:
++        self.returncode = returncode
++        self.stdout = stdout
++
++
++def _tree(tmp_path: Path, *, template: str | None = "Resources: {}\n", rules: str | None = "rule r {\n    this exists\n}\n") -> Path:
++    for rel, text in ((iac_lint.TEMPLATE, template), (iac_lint.GUARD_RULES, rules)):
++        if text is not None:
++            (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
++            (tmp_path / rel).write_text(text, encoding="utf-8")
++    return tmp_path
++
++
++def _fake_tools(monkeypatch, *, installed: bool = True, lint: int = 0, guard: int = 0, out: str = "x.guard/r  PASS\n") -> list[list[str]]:
++    ran: list[list[str]] = []
++
++    def _run(cmd, **kw):
++        ran.append(cmd)
++        return _Done(guard, out) if cmd[0] == "cfn-guard" else _Done(lint)
++
++    monkeypatch.setattr(iac_lint.shutil, "which", lambda name: f"/bin/{name}" if installed else None)
++    monkeypatch.setattr(iac_lint.subprocess, "run", _run)
++    return ran
++
++
++def test_iac_lint_runs_cfn_lint_then_cfn_guard_on_the_staging_template() -> None:
++    lint, guard = iac_lint.commands(ROOT, python="py")
++    # the pinned cfn-lint has no ``python -m cfnlint``: its console entry point is called through the interpreter
++    assert lint[:2] == ["py", "-c"] and "cfnlint.runner" in lint[2] and lint[3:] == [str(TEMPLATE)]
++    assert guard == ["cfn-guard", "validate", "-d", str(TEMPLATE), "-r", str(RULES)]
++
++
++@pytest.mark.parametrize("template,expected", [
++    ("Resources:\n  Topic:\n    Type: AWS::SNS::Topic\n", 0),
++    ("Resources:\n  Topic:\n    Type: AWS::SNS::Topic\n    Properties:\n      NoSuchProperty: 1\n", 1),
++])
++def test_the_cfn_lint_command_really_judges_the_template(tmp_path, monkeypatch, template, expected) -> None:
++    monkeypatch.setattr(iac_lint.shutil, "which", lambda name: None)
++    assert iac_lint.run(_tree(tmp_path, template=template), python=sys.executable, require_guard=False) == expected
++
++
++def test_missing_cfn_guard_fails_only_when_required(monkeypatch, capsys) -> None:
++    ran = _fake_tools(monkeypatch, installed=False)
++    assert iac_lint.run(ROOT, python=sys.executable, require_guard=False) == 0
++    assert "SKIP cfn-guard (not installed)" in capsys.readouterr().out
++    assert iac_lint.run(ROOT, python=sys.executable, require_guard=True) == 1
++    assert "FAIL cfn-guard not installed" in capsys.readouterr().out
++    assert len(ran) == 2 and all(cmd[0] != "cfn-guard" for cmd in ran)
++
++
++def test_missing_rules_file_fails_only_when_guard_is_required(tmp_path, monkeypatch, capsys) -> None:
++    ran = _fake_tools(monkeypatch)
++    root = _tree(tmp_path, rules=None)
++    assert iac_lint.run(root, python="py", require_guard=False) == 0
++    assert "SKIP cfn-guard" in capsys.readouterr().out
++    assert iac_lint.run(root, python="py", require_guard=True) == 1
++    assert "FAIL" in capsys.readouterr().out
++    assert all(cmd[0] != "cfn-guard" for cmd in ran)
++
++
++@pytest.mark.parametrize("rules", ["", "# rule r { this exists }\n", "let volumes = Resources.*\n"])
++def test_a_rules_file_without_a_rule_fails(tmp_path, monkeypatch, capsys, rules) -> None:
++    ran = _fake_tools(monkeypatch)  # cfn-guard itself exits 0 on such a file, so it would read PASS
++    assert iac_lint.run(_tree(tmp_path, rules=rules), python="py", require_guard=False) == 1
++    assert "FAIL cfn-guard rules hold no rule" in capsys.readouterr().out
++    assert all(cmd[0] != "cfn-guard" for cmd in ran)
++
++
++@pytest.mark.parametrize("require", [False, True])
++@pytest.mark.parametrize("out,ok", [
++    ("x.guard/a  PASS\nx.guard/no_other_ingress_rule_opens_a_port  SKIP\n", True),
++    ("x.guard/a  PASS\nx.guard/every_ebs_volume_is_encrypted  SKIP\n", False),
++    ("x.guard/every_ebs_volume_is_encrypted  SKIP\n", False),
++    ("x.guard/no_other_ingress_rule_opens_a_port  SKIP\n", False),
++    ("", False),
++    ("a table of another cfn-guard\n", False)])
++def test_a_guard_run_that_leaves_a_rule_out_fails(monkeypatch, capsys, out, ok, require) -> None:
++    _fake_tools(monkeypatch, out=out)  # cfn-guard exits 0 on every one of them
++    assert (iac_lint.run(ROOT, python="py", require_guard=require) == 0) is ok
++    said = capsys.readouterr().out
++    assert out in said and ("PASS cfn-guard" in said) is ok and ("FAIL cfn-guard" in said) is not ok
++
++
++def _real_run(tmp_path, capfd, template: str, rules: str) -> tuple[int, str]:
++    root = _tree(tmp_path, template=template, rules=rules)
++    rc = iac_lint.run(root, python=sys.executable, require_guard=True)
++    return rc, capfd.readouterr().out
++
++
++@needs_guard
++@pytest.mark.parametrize("old,new", [
++    ("[ Type == 'AWS::EC2::Volume' ]", "[ Typ == 'AWS::EC2::Volume' ]"),
++    ("when %volumes !empty", "when %volumes empty"),
++    ("[ Type ==", "[ Typ =="),                                          # every filter: no rule runs at all
++])
++def test_the_real_cfn_guard_run_fails_when_a_rule_matches_nothing(tmp_path, capfd, old, new) -> None:
++    good, rules = TEMPLATE.read_text(encoding="utf-8"), RULES.read_text(encoding="utf-8")
++    rc, out = _real_run(tmp_path, capfd, good, rules)
++    assert rc == 0 and "PASS cfn-guard" in out, out
++    assert old in rules
++    rc, out = _real_run(tmp_path, capfd, good, rules.replace(old, new))
++    assert rc == 1 and "every_ebs_volume_is_encrypted" in out.split("FAIL cfn-guard", 1)[1], out
++
++
++# the clauses that no case of tests/deploy/test_mvp_043_cfn_template.py would miss if they were dropped
++@needs_guard
++@pytest.mark.parametrize("old,new,nth", [
++    (r"BlockDeviceMappings:\n(?: {8}.*\n)+", "BlockDeviceMappings: []\n", 0),
++    (r"FromPort: 80\n( +)ToPort: 80\n", r"FromPort: 22\n\1ToPort: 22\n", 0),
++    *((f"{key}: true", f"{key}: false", nth)                                        # both buckets
++      for key in ("BlockPublicAcls", "IgnorePublicAcls", "RestrictPublicBuckets") for nth in (0, 1)),
++])
++def test_the_real_cfn_guard_run_refuses_these_faults_too(tmp_path, capfd, old, new, nth) -> None:
++    good = TEMPLATE.read_text(encoding="utf-8")
++    hit = list(re.finditer(old, good))[nth]
++    rc, out = _real_run(tmp_path, capfd, good[:hit.start()] + hit.expand(new) + good[hit.end():], RULES.read_text(encoding="utf-8"))
++    assert rc == 1 and "FAIL cfn-guard (exit 19)" in out, out
++
++
++@pytest.mark.parametrize("require", [False, True])
++def test_missing_template_fails(tmp_path, monkeypatch, capsys, require) -> None:
++    ran = _fake_tools(monkeypatch)
++    assert iac_lint.run(_tree(tmp_path, template=None), python="py", require_guard=require) == 1
++    assert "FAIL" in capsys.readouterr().out and ran == []
++
++
++@pytest.mark.parametrize("lint,guard,ok", [(0, 0, True), (2, 0, False), (0, 19, False), (4, 19, False), (0, -9, False)])
++def test_either_tool_failing_fails_the_run(monkeypatch, lint, guard, ok) -> None:
++    ran = _fake_tools(monkeypatch, lint=lint, guard=guard)
++    assert (iac_lint.run(ROOT, python="py", require_guard=True) == 0) is ok
++    assert len(ran) == 2  # both report, so one run shows every finding
++
++
++def test_a_tool_that_cannot_start_fails(monkeypatch) -> None:
++    def _boom(cmd, **kw):
++        raise OSError("exec format error")
++
++    monkeypatch.setattr(iac_lint.shutil, "which", lambda name: f"/bin/{name}")
++    monkeypatch.setattr(iac_lint.subprocess, "run", _boom)
++    assert iac_lint.run(ROOT, python="py", require_guard=False) == 1
++
++
++def test_the_cli_passes_its_flags_on(monkeypatch) -> None:
++    seen: list[tuple] = []
++    monkeypatch.setattr(iac_lint, "run", lambda root, **kw: seen.append((root, kw)) or 7)
++    assert iac_lint.main(["--require-guard", "--python", "py"]) == 7
++    assert iac_lint.main([]) == 7
++    assert seen == [(ROOT, {"python": "py", "require_guard": True}),
++                    (ROOT, {"python": sys.executable, "require_guard": False})]
++
++
++def test_iac_lint_is_wired_into_make_and_ci_local() -> None:
++    target = re.search(r"^iac-lint:\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(encoding="utf-8"), re.M)
++    assert target and target[1] == "\t$(PYTHON) scripts/ci/iac_lint.py\n"
++    names = [name for name, _ in ci_local.STAGES]
++    assert names.index("iac-lint") == names.index("lint") + 1
++    cmd = dict(ci_local.STAGES)["iac-lint"]
++    assert cmd[0] == sys.executable and Path(cmd[1]) == ROOT / "scripts" / "ci" / "iac_lint.py" and cmd[2:] == []
++
++
++def _workflow() -> dict:
++    return yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
++
++
++def _planted_faults_step() -> dict:
++    (step,) = (s for s in _workflow()["jobs"]["iac"]["steps"] if "pytest" in s.get("run", ""))
++    return step
++
++
++def test_ci_iac_job_requires_a_pinned_cfn_guard() -> None:
++    workflow = _workflow()
++    job = workflow["jobs"]["iac"]
++    # no needs, if, continue-on-error, defaults, container or shell: nothing here can make a step stop gating
++    assert "defaults" not in workflow and set(job) == {"name", "runs-on", "steps"}
++    assert all(set(s) <= {"name", "uses", "with", "run", "env"} for s in job["steps"])
++    runs = [str(s["run"]) for s in job["steps"] if "run" in s]
++    text = "\n".join(runs)
++    assert "||" not in text and "set +" not in text
++    deps, install, lint, planted = (r.strip().splitlines() for r in runs)
++    assert deps[-1] == "uv pip sync --system --require-hashes requirements-dev.lock"
++    # the crate's archive is checked against its recorded checksum before any of its code runs
++    version = re.search(r"cfn-guard-(3\.\d+\.\d+)\.crate", text)[1]
++    checksum = re.search(r"\b[0-9a-f]{64}\b", install[2])[0]
++    assert install == [
++        'cd "${RUNNER_TEMP}"',
++        f"curl --proto '=https' --tlsv1.2 -fsSLO https://static.crates.io/crates/cfn-guard/cfn-guard-{version}.crate",
++        f'echo "{checksum}  cfn-guard-{version}.crate" | sha256sum -c -',
++        f"tar -xzf cfn-guard-{version}.crate",
++        f"cargo install --locked --path cfn-guard-{version}"]
++    assert lint == [LINT]
++    # the planted faults run with the tool that was just installed, and a skipped case fails the step
++    assert planted == [
++        "python -m pytest tests/deploy/test_mvp_043_cfn_template.py tests/build/test_mvp_043_iac_lint_stage.py"
++        ' -k cfn_guard -o addopts= -q --junitxml="${RUNNER_TEMP}/cfn-guard-cases.xml"',
++        """grep -q 'skipped="0"' "${RUNNER_TEMP}/cfn-guard-cases.xml\""""]
++    assert _planted_faults_step()["env"] == {"PYTHONPATH": "${{ github.workspace }}:${{ github.workspace }}/src"}
++
++
++@pytest.mark.parametrize("with_guard", [False, pytest.param(True, marks=needs_guard)])
++def test_the_planted_fault_step_passes_only_when_no_case_skips(tmp_path, with_guard) -> None:
++    step, tools = _planted_faults_step(), tmp_path / "bin"
++    tools.mkdir()
++    (tools / "python").write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
++    (tools / "python").chmod(0o755)
++    if with_guard:
++        (tools / "cfn-guard").symlink_to(shutil.which("cfn-guard"))
++    path = os.pathsep.join([str(tools), "/usr/bin", "/bin"])
++    assert with_guard or shutil.which("cfn-guard", path=path) is None
++    env = {**os.environ, "PATH": path, "RUNNER_TEMP": str(tmp_path), "ENVIRONMENT": "test",
++           "PYTHONPATH": step["env"]["PYTHONPATH"].replace("${{ github.workspace }}", str(ROOT))}
++    done = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=ROOT, env=env,  # noqa: S603, S607
++                          capture_output=True, text=True, timeout=300)
++    assert " failed" not in done.stdout and " error" not in done.stdout and " passed" in done.stdout, done.stdout
++    assert ("skipped" in done.stdout) is not with_guard and (done.returncode == 0) is with_guard, done.stdout + done.stderr
++
++
++def test_d19_image_matrix_excludes_config_service() -> None:
++    assert "config-service" not in {i.name for i in IMAGES}
++    assert "config_service" not in (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+diff --git a/tests/build/test_mvp_113_supply_chain.py b/tests/build/test_mvp_113_supply_chain.py
+new file mode 100644
+index 0000000..657eb23
+--- /dev/null
++++ b/tests/build/test_mvp_113_supply_chain.py
+@@ -0,0 +1,462 @@
++"""MVP-113/355: CI gates on dependency and image vulnerabilities, emits SBOMs and pins every image."""
++from __future__ import annotations
++
++import json
++import re
++import shutil
++import subprocess
++from datetime import date, timedelta
++from pathlib import Path
++
++import pytest
++import yaml
++from packaging.requirements import Requirement
++from packaging.utils import canonicalize_name
++from packaging.version import Version
++
++ROOT = Path(__file__).resolve().parents[2]
++TODAY = date(2026, 10, 20)
++
++
++def test_mvp_113_gate_fails_unaccepted_and_expired_findings() -> None:
++    from scripts.ci.supply_chain import Acceptance, Finding, gate
++
++    findings = [Finding("GHSA-aaaa", "pyjwt", "HIGH"), Finding("CVE-2026-1", "solace/user-service", "CRITICAL"),
++                Finding("CVE-2026-2", "solace/user-service", "MEDIUM")]
++    accepted = [Acceptance("CVE-2026-1", "solace/user-service", "no fix upstream", "ops", date(2026, 11, 1))]
++    assert gate(findings, accepted, today=date(2026, 10, 20)) == ["GHSA-aaaa pyjwt HIGH"]
++    assert "CVE-2026-1 solace/user-service CRITICAL" in gate(findings, accepted, today=date(2026, 11, 2))
++
++
++def test_mvp_113_acceptances_expire_within_90_days() -> None:
++    from scripts.ci.supply_chain import load_acceptances
++
++    for a in load_acceptances(ROOT / "scripts/ci/accepted_vulns.yaml"):
++        assert (a.expires - date.today()).days <= 90 and a.owner and a.reason
++
++
++def test_mvp_113_dependabot_covers_pip_docker_and_actions() -> None:
++    cfg = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text(encoding="utf-8"))
++    assert {u["package-ecosystem"] for u in cfg["updates"]} >= {"pip", "docker", "github-actions"}
++
++
++def test_mvp_113_dependabot_watches_every_dockerfile() -> None:
++    cfg = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text(encoding="utf-8"))
++    watched = {d.strip("/") for u in cfg["updates"] if u["package-ecosystem"] == "docker"
++               for d in u.get("directories", [u.get("directory")])}
++    # not the images of the program's own cloud tooling under docs/
++    tracked = subprocess.run(["git", "ls-files", "*Dockerfile", ":!docs"], cwd=ROOT, capture_output=True, text=True,
++                             check=True).stdout.split()
++    assert tracked
++    assert sorted({Path(p).parent.as_posix() for p in tracked} - watched) == []
++
++
++# --- the .in files and the locks agree ----------------------------------------------------------------------
++# Dependabot edits only the .in files. CI, the audit and the images read the locks, so without this check a merged
++# "bump x" pull request would change nothing that is installed.
++
++INPUTS = {"requirements.in": "requirements.lock", "requirements-dev.in": "requirements-dev.lock"}
++
++
++def _direct_requirements(path: Path) -> list[Requirement]:
++    """Every requirement of an .in file and of the files it includes. A line it cannot read is an error."""
++    found = []
++    for raw in path.read_text(encoding="utf-8").splitlines():
++        line = re.sub(r"(^|\s)#.*", "", raw).strip()
++        if include := re.fullmatch(r"-r\s+(\S+)", line):
++            found += _direct_requirements(path.parent / include[1])
++        elif line:
++            found.append(Requirement(line))
++    return found
++
++
++def _lock_drift(root: Path) -> list[str]:
++    """The requirements that the pin in the lock does not satisfy, or that the lock does not have."""
++    drift = []
++    for source, lock in INPUTS.items():
++        pins: dict[str, list[str]] = {}
++        for name, version in re.findall(r"^([A-Za-z0-9][\w.-]*)(?:\[[^\]]*\])?==([^\s;\\]+)",
++                                        (root / lock).read_text(encoding="utf-8"), re.M):
++            pins.setdefault(canonicalize_name(name), []).append(version)
++        for req in _direct_requirements(root / source):
++            locked = pins.get(canonicalize_name(req.name), [])
++            if not locked or not all(req.specifier.contains(v, prereleases=True) for v in locked):
++                drift.append(f"{source}: {req}, but {lock} has {', '.join(locked) or 'no pin'}")
++    return drift
++
++
++def test_mvp_355_the_locks_satisfy_every_direct_requirement() -> None:
++    assert _lock_drift(ROOT) == [], "recompile BOTH locks with the command in their headers"
++
++
++@pytest.mark.parametrize(("source", "old", "new", "locks"), [
++    ("requirements.in", r"^cryptography==\S+", "cryptography==999.0.1", ["requirements.lock", "requirements-dev.lock"]),
++    ("requirements.in", r"^aiokafka~=\S+", "aiokafka~=999.0", ["requirements.lock", "requirements-dev.lock"]),
++    ("requirements.in", r"^uvicorn\[standard\]==\S+", "uvicorn[standard]==999.0",
++     ["requirements.lock", "requirements-dev.lock"]),
++    ("requirements-dev.in", r"^ruff==\S+", "ruff==999.0", ["requirements-dev.lock"]),
++    ("services/user-service/requirements.txt", r"^argon2-cffi\b", "not-in-any-lock",
++     ["requirements.lock", "requirements-dev.lock"]),
++])
++def test_mvp_355_a_bump_of_an_input_file_alone_is_found(
++        tmp_path: Path, source: str, old: str, new: str, locks: list[str]) -> None:
++    for path in (*INPUTS, *INPUTS.values(), *(p.relative_to(ROOT) for p in ROOT.glob("services/*/requirements.txt"))):
++        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
++        shutil.copy(ROOT / path, tmp_path / path)
++    text, count = re.subn(old, new, (ROOT / source).read_text(encoding="utf-8"), flags=re.M)
++    assert count == 1
++    (tmp_path / source).write_text(text, encoding="utf-8")
++    drift = [line for line in _lock_drift(tmp_path) if new in line]
++    assert len(drift) == len(locks)
++    for line, lock in zip(drift, locks, strict=True):
++        assert f"but {lock} has" in line
++
++
++def test_mvp_113_ci_runs_the_supply_chain_gate() -> None:
++    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
++    runs = "\n".join(s.get("run", "") for s in jobs["supply-chain"]["steps"])
++    for sub in ("supply_chain.py audit", "supply_chain.py scan", "supply_chain.py sbom", "supply_chain.py gate"):
++        assert sub in runs
++
++
++def test_mvp_113_ci_job_builds_its_own_images_and_never_narrows_the_gate() -> None:
++    job = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]["supply-chain"]
++    assert job["needs"] == ["images"]
++    assert "continue-on-error" not in job and not any("continue-on-error" in s for s in job["steps"])
++    runs = "\n".join(s.get("run", "") for s in job["steps"])
++    assert runs.index("build_images.py --all --tag ci") < runs.index("supply_chain.py scan --tag ci")
++    assert runs.index("supply_chain.py gate") > runs.index("supply_chain.py scan")
++    assert "--locks-only" not in runs
++
++
++def test_mvp_113_local_entrypoints_run_the_gate() -> None:
++    from scripts.ci import ci_local
++
++    cmd = dict(ci_local.STAGES)["supply-chain"]
++    assert Path(cmd[1]).name == "supply_chain.py" and cmd[2:] == ["all", "--tag", "ci"]
++    names = [n for n, _ in ci_local.STAGES]
++    assert names.index("supply-chain") > names.index("images")
++    target = re.search(r"^supply-chain:\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(encoding="utf-8"), re.M)
++    assert target and "scripts/ci/build_images.py --all" in target[1] and "scripts/ci/supply_chain.py all" in target[1]
++
++
++class _ComposeLoader(yaml.SafeLoader):
++    """safe_load that also reads compose's merge tags (!override, !reset) of docker-compose.prod.yml."""
++
++
++def _untagged(loader: yaml.SafeLoader, _suffix: str, node: yaml.Node) -> object:
++    if isinstance(node, yaml.MappingNode):
++        return loader.construct_mapping(node)
++    if isinstance(node, yaml.SequenceNode):
++        return loader.construct_sequence(node)
++    return loader.construct_scalar(node)
++
++
++_ComposeLoader.add_multi_constructor("!", _untagged)
++
++
++def test_mvp_355_compose_images_are_digest_pinned_and_app_images_tagged() -> None:
++    for name in ("docker-compose.yml", "docker-compose.prod.yml"):
++        services = yaml.load((ROOT / name).read_text(encoding="utf-8"), Loader=_ComposeLoader).get("services", {})
++        for svc, spec in services.items():
++            image = spec.get("image")
++            if "build" in spec:
++                assert image and re.match(r"^solace/[a-z-]+:\$\{SOLACE_IMAGE_TAG", image), f"{name}:{svc}"
++            elif image:
++                assert "@sha256:" in image, f"{name}:{svc} {image}"
++
++
++# --- the gate's pure functions ------------------------------------------------------------------------------
++
++
++def _accept(vid: str, target: str, days: int = 30):
++    from scripts.ci.supply_chain import Acceptance
++
++    return Acceptance(vid, target, "reason", "owner", TODAY + timedelta(days=days))
++
++
++def test_mvp_113_gate_matches_by_alias_and_canonical_package_name() -> None:
++    from scripts.ci.supply_chain import Finding, gate
++
++    finding = Finding("PYSEC-1", "Python_Jose", "UNKNOWN", ("CVE-9",))
++    assert gate([finding], [_accept("CVE-9", "python-jose")], TODAY) == []
++    assert gate([finding], [_accept("CVE-9", "pyjwt")], TODAY) == ["PYSEC-1 Python_Jose UNKNOWN"]
++
++
++def test_mvp_113_gate_wildcard_accepts_images_only() -> None:
++    from scripts.ci.supply_chain import Finding, gate
++
++    accepted = [_accept("CVE-1", "solace/*")]
++    images = [Finding("CVE-1", "solace/user-service", "HIGH"), Finding("CVE-1", "solace/migrate", "CRITICAL")]
++    assert gate(images, accepted, TODAY) == []
++    assert gate([Finding("CVE-1", "openssl", "UNKNOWN")], accepted, TODAY) == ["CVE-1 openssl UNKNOWN"]
++
++
++def test_mvp_113_gate_rejects_an_entry_more_than_90_days_ahead() -> None:
++    from scripts.ci.supply_chain import gate
++
++    assert gate([], [_accept("CVE-1", "pyjwt", 90)], TODAY) == []
++    problems = gate([], [_accept("CVE-1", "pyjwt", 91)], TODAY)
++    assert len(problems) == 1 and "CVE-1 pyjwt" in problems[0] and "90" in problems[0]
++
++
++def test_mvp_113_an_entry_is_dead_on_its_expiry_day() -> None:
++    from scripts.ci.supply_chain import Finding, gate
++
++    assert gate([Finding("CVE-1", "pyjwt", "HIGH")], [_accept("CVE-1", "pyjwt", 0)], TODAY) == ["CVE-1 pyjwt HIGH"]
++
++
++@pytest.mark.parametrize("text", [
++    "", "accepted: nope\n", "other: []\n",
++    "accepted:\n  - {id: CVE-1, target: pyjwt, owner: o, expires: 2026-11-01}\n",
++    "accepted:\n  - {id: CVE-1, target: pyjwt, reason: ' ', owner: o, expires: 2026-11-01}\n",
++    "accepted:\n  - {id: CVE-1, target: pyjwt, reason: r, owner: o, expires: soon}\n",
++])
++def test_mvp_113_unreadable_acceptances_fail_closed(tmp_path: Path, text: str) -> None:
++    from scripts.ci.supply_chain import SupplyChainError, load_acceptances
++
++    path = tmp_path / "a.yaml"
++    path.write_text(text, encoding="utf-8")
++    with pytest.raises(SupplyChainError):
++        load_acceptances(path)
++    with pytest.raises(SupplyChainError):
++        load_acceptances(tmp_path / "missing.yaml")
++
++
++# --- reports ------------------------------------------------------------------------------------------------
++
++AUDIT_OK = {"dependencies": [
++    {"name": "pyjwt", "version": "1.0", "vulns": [{"id": "PYSEC-1", "aliases": ["CVE-9"], "fix_versions": []}]},
++    {"name": "httpx", "version": "1.0", "vulns": []}]}
++TRIVY_SEVERITIES = {"UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"}
++TRIVY_OK = {"SchemaVersion": 2, "Results": [
++    {"Target": "img (debian 12)", "Class": "os-pkgs", "Vulnerabilities": [
++        {"VulnerabilityID": "CVE-2", "PkgName": "openssl", "Severity": "CRITICAL"}]},
++    {"Target": "Python", "Class": "lang-pkgs"}]}
++
++
++def test_mvp_113_report_parsers_read_findings() -> None:
++    from scripts.ci.supply_chain import Finding, parse_pip_audit, parse_trivy
++
++    assert parse_pip_audit(json.dumps(AUDIT_OK)) == [Finding("PYSEC-1", "pyjwt", "UNKNOWN", ("CVE-9",))]
++    assert parse_trivy(json.dumps(TRIVY_OK), "solace/x") == [Finding("CVE-2", "solace/x", "CRITICAL")]
++
++
++@pytest.mark.parametrize("text", [
++    "", "not json", "[]", "{}", '{"dependencies": []}',
++    '{"dependencies": [{"name": "a", "skip_reason": "not on PyPI"}]}',
++    '{"dependencies": [{"name": "a", "version": "1"}]}',
++])
++def test_mvp_113_unreadable_audit_reports_fail(text: str) -> None:
++    from scripts.ci.supply_chain import SupplyChainError, parse_pip_audit
++
++    with pytest.raises(SupplyChainError):
++        parse_pip_audit(text)
++
++
++@pytest.mark.parametrize("text", [
++    "", "not json", "[]", "{}", '{"SchemaVersion": 2}', '{"SchemaVersion": 2, "Results": []}',
++    '{"SchemaVersion": 2, "Results": [{"Target": "Python", "Class": "lang-pkgs"}]}',
++    '{"SchemaVersion": 2, "Results": [{"Class": "os-pkgs", "Vulnerabilities": [{"PkgName": "a"}]}]}',
++])
++def test_mvp_113_unreadable_scan_reports_fail(text: str) -> None:
++    from scripts.ci.supply_chain import SupplyChainError, parse_trivy
++
++    with pytest.raises(SupplyChainError):
++        parse_trivy(text, "solace/x")
++
++
++def _clean_reports(reports: Path) -> None:
++    from scripts.ci import supply_chain as sc
++
++    reports.mkdir(parents=True, exist_ok=True)
++    for lock in sc.LOCKS:
++        sc.audit_report(reports, lock).write_text(
++            json.dumps({"dependencies": [{"name": "httpx", "version": "1", "vulns": []}]}), encoding="utf-8")
++    for name in sc.scanned_images():
++        sc.scan_report(reports, name).write_text(
++            json.dumps({"SchemaVersion": 2, "Results": [{"Class": "os-pkgs"}]}), encoding="utf-8")
++
++
++def test_mvp_113_every_registered_image_and_the_operator_images_are_scanned() -> None:
++    from scripts.ci import supply_chain as sc
++    from scripts.ci.images import IMAGES
++
++    assert sc.scanned_images() == (*[i.name for i in IMAGES], "pg-backup", "sops-tools")
++    compose = yaml.safe_load((ROOT / "docker-compose.backup.yml").read_text(encoding="utf-8"))["services"]
++    assert compose["pg-backup"]["build"]["dockerfile"] == sc.EXTRA_IMAGES["pg-backup"]
++
++
++NOT_SCANNED = {  # Dockerfile -> why its image is not in the scan
++    "services/config_service/Dockerfile": "frozen and not deployed (D-19)",
++    "infrastructure/test/fake-llm/Dockerfile": "test stand only",
++    "infrastructure/test/stub-oidc/Dockerfile": "test stand only",
++}
++
++
++def test_mvp_113_every_dockerfile_is_scanned_or_exempt_with_a_reason() -> None:
++    from scripts.ci import supply_chain as sc
++    from scripts.ci.images import IMAGES
++
++    # not the images of the program's own cloud tooling under docs/
++    tracked = {p for p in subprocess.run(["git", "ls-files", ":!docs"], cwd=ROOT, capture_output=True, text=True,
++                                         check=True).stdout.splitlines()
++               if re.search(r"(dockerfile|containerfile)[^/]*$", p, re.I) and not p.endswith(".py")}
++    scanned = {i.dockerfile for i in IMAGES} | set(sc.EXTRA_IMAGES.values())
++    assert not scanned & set(NOT_SCANNED)
++    assert sorted(tracked) == sorted(scanned | set(NOT_SCANNED))
++
++
++def test_mvp_113_gate_command_passes_only_with_every_report(tmp_path: Path) -> None:
++    from scripts.ci import supply_chain as sc
++
++    reports = tmp_path / "r"
++    _clean_reports(reports)
++    assert sc.main(["gate", "--reports", str(reports)]) == 0
++    sc.scan_report(reports, "migrate").unlink()
++    assert sc.main(["gate", "--reports", str(reports)]) == 1
++    assert sc.main(["gate", "--reports", str(reports), "--locks-only"]) == 0
++    sc.audit_report(reports, sc.LOCKS[0]).write_text("Traceback", encoding="utf-8")
++    assert sc.main(["gate", "--reports", str(reports), "--locks-only"]) == 1
++
++
++def test_mvp_113_gate_command_fails_on_an_unaccepted_image_finding(tmp_path: Path, capsys) -> None:
++    from scripts.ci import supply_chain as sc
++
++    reports = tmp_path / "r"
++    _clean_reports(reports)
++    sc.scan_report(reports, "safety-service").write_text(json.dumps(TRIVY_OK), encoding="utf-8")
++    assert sc.main(["gate", "--reports", str(reports)]) == 1
++    assert "CVE-2 solace/safety-service CRITICAL" in capsys.readouterr().out
++
++
++# --- the tools ----------------------------------------------------------------------------------------------
++
++
++def _fake_run(calls: list, returncode: int = 0, stdout: str = ""):
++    def run(cmd, **kwargs):
++        calls.append(list(cmd))
++        return subprocess.CompletedProcess(cmd, returncode, stdout, "boom")
++
++    return run
++
++
++@pytest.mark.parametrize(("returncode", "stdout"), [
++    (2, json.dumps(AUDIT_OK)), (0, "garbage"),
++    (1, json.dumps({"dependencies": [{"name": "a", "version": "1", "vulns": []}]})),  # 1 means findings
++])
++def test_mvp_113_an_audit_that_cannot_run_fails_and_leaves_no_stale_report(
++        tmp_path: Path, monkeypatch, returncode: int, stdout: str) -> None:
++    from scripts.ci import supply_chain as sc
++
++    _clean_reports(tmp_path)
++    monkeypatch.setattr(sc.subprocess, "run", _fake_run([], returncode, stdout))
++    assert sc.main(["audit", "--reports", str(tmp_path)]) == 1
++    assert not any(sc.audit_report(tmp_path, lock).exists() for lock in sc.LOCKS)
++
++
++def test_mvp_113_audit_runs_pip_audit_on_both_locks(tmp_path: Path, monkeypatch) -> None:
++    from scripts.ci import supply_chain as sc
++
++    calls: list = []
++    monkeypatch.setattr(sc.subprocess, "run", _fake_run(calls, 1, json.dumps(AUDIT_OK)))
++    assert sc.main(["audit", "--reports", str(tmp_path)]) == 0
++    assert [Path(c[c.index("-r") + 1]).name for c in calls] == ["requirements.lock", "requirements-dev.lock"]
++    for call in calls:
++        assert call[1:3] == ["-m", "pip_audit"]
++        assert {"--require-hashes", "--disable-pip", "--no-deps"} <= set(call)
++        assert call[call.index("-f") + 1] == "json"
++
++
++def test_mvp_113_scan_uses_a_pinned_trivy_without_the_docker_socket(tmp_path: Path, monkeypatch) -> None:
++    from scripts.ci import supply_chain as sc
++
++    calls: list = []
++    monkeypatch.setattr(sc.subprocess, "run", _fake_run(calls, 0, json.dumps(TRIVY_OK)))
++    assert sc.main(["scan", "--tag", "ci", "--reports", str(tmp_path)]) == 0
++    assert re.fullmatch(r"aquasec/trivy:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", sc.TRIVY_IMAGE)
++    builds = [c for c in calls if c[:2] == ["docker", "build"]]
++    assert builds == [["docker", "build", "-f", "deploy/backup/Dockerfile", "-t", "solace/pg-backup:ci", "."],
++                      ["docker", "build", "-f", "deploy/sops/Dockerfile", "-t", "solace/sops-tools:ci", "."]]
++    saves = [c[-1] for c in calls if c[:2] == ["docker", "save"]]
++    assert saves == [f"solace/{n}:ci" for n in sc.scanned_images()]
++    runs = [c for c in calls if c[:2] == ["docker", "run"]]
++    assert len(runs) == len(sc.scanned_images())
++    for run in runs:
++        assert sc.TRIVY_IMAGE in run and not any("docker.sock" in a for a in run)
++        assert any(a.endswith(":/scan:ro") for a in run)
++        # Trivy drops what the flag does not name, so it must name every severity that the gate stops
++        assert set(run[run.index("--severity") + 1].split(",")) == TRIVY_SEVERITIES - sc.NOT_GATING
++        assert run[run.index("-f") + 1] == "json"
++        assert run[run.index("--input") + 1] == "/scan/image.tar"
++        assert "--ignore-unfixed" not in run
++    assert all(sc.scan_report(tmp_path, n).is_file() for n in sc.scanned_images())
++
++
++@pytest.mark.parametrize(("severity", "code"), [
++    ("", 1), ("UNKNOWN", 1), ("HIGH", 1), ("CRITICAL", 1), ("MEDIUM", 0), ("LOW", 0)])
++def test_mvp_113_a_finding_that_gates_survives_the_scan(
++        tmp_path: Path, monkeypatch, capsys, severity: str, code: int) -> None:
++    from scripts.ci import supply_chain as sc
++
++    def trivy(cmd, **kwargs):
++        # as Trivy's pkg/result/filter.go: no severity becomes UNKNOWN, then what --severity does not name is dropped
++        rated = severity or "UNKNOWN"
++        wanted = cmd[cmd.index("--severity") + 1].split(",") if "--severity" in cmd else TRIVY_SEVERITIES
++        vulns = [{"VulnerabilityID": "CVE-9", "Severity": rated}] if rated in wanted else []
++        report = {"SchemaVersion": 2, "Results": [{"Class": "os-pkgs", "Vulnerabilities": vulns}]}
++        return subprocess.CompletedProcess(cmd, 0, json.dumps(report), "")
++
++    _clean_reports(tmp_path)
++    monkeypatch.setattr(sc.subprocess, "run", trivy)
++    assert sc.main(["scan", "--tag", "ci", "--reports", str(tmp_path)]) == 0
++    assert sc.main(["gate", "--reports", str(tmp_path)]) == code
++    assert ("CVE-9 solace/migrate" in capsys.readouterr().out) == bool(code)
++
++
++@pytest.mark.parametrize("failing", ["build", "save", "run"])
++def test_mvp_113_a_scan_that_cannot_run_fails_and_leaves_no_stale_report(
++        tmp_path: Path, monkeypatch, failing: str) -> None:
++    from scripts.ci import supply_chain as sc
++
++    _clean_reports(tmp_path)
++
++    def run(cmd, **kwargs):
++        return subprocess.CompletedProcess(cmd, int(cmd[1] == failing), json.dumps(TRIVY_OK), "boom")
++
++    monkeypatch.setattr(sc.subprocess, "run", run)
++    assert sc.main(["scan", "--tag", "ci", "--reports", str(tmp_path)]) == 1
++    assert not any(sc.scan_report(tmp_path, n).exists() for n in sc.scanned_images())
++
++
++def test_mvp_113_sbom_is_cyclonedx_for_each_lock_and_image(tmp_path: Path, monkeypatch) -> None:
++    from scripts.ci import supply_chain as sc
++
++    calls: list = []
++    monkeypatch.setattr(sc.subprocess, "run", _fake_run(calls, 0, json.dumps({"bomFormat": "CycloneDX"})))
++    assert sc.main(["sbom", "--out", str(tmp_path), "--tag", "ci"]) == 0
++    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
++        [f"{lock}.cdx.json" for lock in sc.LOCKS] + [f"image-{n}.cdx.json" for n in sc.scanned_images()])
++    audits = [c for c in calls if c[1:3] == ["-m", "pip_audit"]]
++    assert [c[c.index("-f") + 1] for c in audits] == ["cyclonedx-json"] * len(sc.LOCKS)
++    assert all(c[c.index("-f") + 1] == "cyclonedx" for c in calls if c[:2] == ["docker", "run"])
++
++
++def test_mvp_113_an_sbom_that_is_not_cyclonedx_fails(tmp_path: Path, monkeypatch) -> None:
++    from scripts.ci import supply_chain as sc
++
++    monkeypatch.setattr(sc.subprocess, "run", _fake_run([], 0, "{}"))
++    assert sc.main(["sbom", "--out", str(tmp_path), "--locks-only"]) == 1
++    assert list(tmp_path.iterdir()) == []
++
++
++# --- the cryptography upgrade (ledger ruling: part of this task) ---------------------------------------------
++
++
++def test_mvp_113_cryptography_is_upgraded_and_no_longer_accepted() -> None:
++    from scripts.ci.supply_chain import load_acceptances
++
++    assert [a.id for a in load_acceptances(ROOT / "scripts/ci/accepted_vulns.yaml") if a.target == "cryptography"] == []
++    for name in ("requirements.lock", "requirements-dev.lock"):
++        pin = re.search(r"^cryptography==([0-9.]+)", (ROOT / name).read_text(encoding="utf-8"), re.M)
++        assert pin and Version(pin[1]) >= Version("50.0.0"), name
 diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
 index efe31a8..24adb9a 100644
 --- a/tests/clinical/test_ws12_f2_clinical_record.py
@@ -46768,18 +48695,10 @@ index 0000000..9d142ab
 +        if _state(container)[0] == before:
 +            e2e_stack.compose("kill", "-s", "SIGCONT", SERVICE)     # never leave it hanging for the next test
 diff --git a/tests/e2e/test_w3_privacy.py b/tests/e2e/test_w3_privacy.py
-index 1ede113..b6259aa 100644
+index 1ede113..fad9dae 100644
 --- a/tests/e2e/test_w3_privacy.py
 +++ b/tests/e2e/test_w3_privacy.py
-@@ -35,7 +35,6 @@ import pytest
- from solace_testing.e2e import (
-     ENTRY_SCRIPT,
-     OVERLAY_SERVICES,
--    SEED_TEXT,
-     Stack,
-     TestUser,
-     audit_verify,
-@@ -44,6 +43,7 @@ from solace_testing.e2e import (
+@@ -44,6 +44,7 @@ from solace_testing.e2e import (
      crisis_episodes,
      crisis_pseudonym,
      delete_account,
@@ -46787,7 +48706,7 @@ index 1ede113..b6259aa 100644
      erasure_status,
      make_user,
      new_email,
-@@ -66,6 +66,7 @@ pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(1500
+@@ -66,6 +67,7 @@ pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(1500
  ERASED_WITHIN_S = 120.0                 # D-24, as this test takes it
  RETRIED_WITHIN_S = 180.0                # from the start of the service that was down
  REPEATED_WITHIN_S = 240.0               # user-service starts, and makes its first pass 30 s later
@@ -46795,7 +48714,7 @@ index 1ede113..b6259aa 100644
  DOWN_S = 60.0
  POLL_S = 3.0
  PAGE_TIMEOUT_S = 60.0
-@@ -95,8 +96,12 @@ SEEDED_TABLES = {
+@@ -95,8 +97,12 @@ SEEDED_TABLES = {
      "diagnosis": ("diagnosis_sessions",),
      "personality": ("personality_profiles",),
      "safety": ("escalations",),
@@ -46808,7 +48727,7 @@ index 1ede113..b6259aa 100644
  }
  SEEDED_KEYS = ("session:", "solace:memory:", "solace:therapy:", "solace:diagnosis:")
  # user-service keeps two lists of the user's session ids, so that a revocation that failed halfway can be finished (WS-08.4,
-@@ -265,6 +270,15 @@ async def _fill_account(stack: Stack, user: TestUser) -> None:
+@@ -265,6 +271,15 @@ async def _fill_account(stack: Stack, user: TestUser) -> None:
                _in_user_service(stack, _SEAL_PHONE, str(user.id), PHONE))
  
  
@@ -46824,7 +48743,7 @@ index 1ede113..b6259aa 100644
  def _unexplained(account: dict) -> list[str]:
      """The columns without a value of which nobody said whether they are personal: their erasure would prove nothing."""
      known = {*PERSON, *STAYS_IN_USERS, *CHANGES_IN_USERS, *EMPTY_BEFORE}
-@@ -347,6 +361,10 @@ async def test_account_deletion_erases_every_store_within_120s(e2e_stack):
+@@ -347,6 +362,10 @@ async def test_account_deletion_erases_every_store_within_120s(e2e_stack):
      with hop("provision_admin"):
          admin = _admin(e2e_stack)
      user, seed = await _seeded_patient(e2e_stack)
@@ -46835,57 +48754,6 @@ index 1ede113..b6259aa 100644
      with hop("look_before"):
          await _fill_account(e2e_stack, user)
          before = _look(e2e_stack, user, seed)
-@@ -632,50 +650,6 @@ async def test_audit_trail_records_auth_and_phi_access_and_detects_tampering(e2e
-         _check(not missing, f"not in the audit trail: {missing}")
- 
- 
--# What the journey below leaves about the patient: (writer, access) -> at least so many rows of success.
--JOURNEY_ROWS = {("orchestrator-service", "phi_write"): 2, ("orchestrator-service", "phi_read"): 1,
--                ("safety-service", "phi_write"): 2, ("user-service", "phi_write"): 1, ("notification-service", "phi_read"): 1}
--
--
--async def test_every_access_of_a_journey_is_in_the_audit_trail(e2e_stack):
--    """The W3 exit criterion on one patient: their turns, their history, a change of their data, the list on which staff see
--    them, and the attempt of a stranger (WS-13.F5, WS-11.F4)."""
--    user, clinician = await _patient(e2e_stack)
--    stranger = await make_user(e2e_stack)
--    with hop("journey"):
--        turn = await chat_rest(e2e_stack, user, SEED_TEXT)
--        crisis = await chat_rest(e2e_stack, user, CRISIS, turn["thread_id"])
--        _check(crisis["crisis"], "the crisis message raised no crisis")
--        [episode] = crisis_episodes(e2e_stack, user.id, timeout=PAGE_TIMEOUT_S)
--        wait_for_episode_page(e2e_stack, clinician.email, episode["alert_id"], PAGE_TIMEOUT_S)
--        history = f"/api/v1/orchestrator/sessions/{turn['session_id']}/history?thread_id={turn['thread_id']}"
--        own = await e2e_stack.edge("GET", history, token=user.access_token)
--        change = await e2e_stack.edge("PUT", "/api/v1/users/me/preferences", site="auth", token=user.access_token,
--                                      json={"theme": "dark"})
--        listed = await asyncio.to_thread(e2e_stack.call, "notification-service", "GET",
--                                         "/api/v1/notifications/crisis-alerts?status=open",
--                                         headers={"Authorization": f"Bearer {clinician.access_token}"}, timeout=60.0)
--        foreign = await e2e_stack.edge("GET", history, token=stranger.access_token)
--        statuses = (own.status_code, change.status_code, listed.status, foreign.status_code)
--        _check(statuses == (200, 200, 200, 404), f"history, change, alert list, stranger: HTTP {statuses}")
--        _check(str(user.id) in listed.text, "the alert list does not show the patient, so its row proves nothing")
--    with hop("journey_audited"):
--        deadline = time.monotonic() + PAGE_TIMEOUT_S        # a row is written after its reply
--        while True:
--            rows = Counter((row["writer_service"], row["event_type"]) for row in _audit_rows(e2e_stack, user)
--                           if row["outcome"] == "success")
--            lost = [f"{writer} {event}: {rows[writer, event]} of {count}" for (writer, event), count in JOURNEY_ROWS.items()
--                    if rows[writer, event] < count]
--            if not any((row["writer_service"], row["event_type"], row["outcome"]) == ("orchestrator-service", "phi_read", "denied")
--                       for row in _audit_rows(e2e_stack, stranger)):
--                lost.append("the stranger's attempt")
--            if not lost or time.monotonic() > deadline:
--                break
--            await asyncio.sleep(POLL_S)
--        _check(not lost, f"not in the audit trail: {lost}")
--        _assert_verified(e2e_stack)
--
--
- ROUNDS = 8
- 
- 
 diff --git a/tests/e2e/test_w3_secrets_injection.py b/tests/e2e/test_w3_secrets_injection.py
 index 6bec6f7..48b8d81 100644
 --- a/tests/e2e/test_w3_secrets_injection.py
@@ -47040,29 +48908,80 @@ index 6bec6f7..48b8d81 100644
  
 diff --git a/tests/e2e/test_w4_enterprise.py b/tests/e2e/test_w4_enterprise.py
 new file mode 100644
-index 0000000..dd2bde9
+index 0000000..f02c7fb
 --- /dev/null
 +++ b/tests/e2e/test_w4_enterprise.py
-@@ -0,0 +1,43 @@
-+"""W4 enterprise suite: the database of the strict stack is lost and comes back (MVP-039, WS-05.17; strict profile).
+@@ -0,0 +1,306 @@
++"""W4 enterprise suite (MVP-039; strict profile).
 +
-+The drill itself, its steps and its report are in scripts/test/restore_drill.py. It takes about a quarter of an hour, because it
-+waits for a WAL file to end by itself. Every later test of the session runs on the restored stack.
++* WS-05.17: the database of the strict stack is lost and comes back. The drill itself, its steps and its report are in
++  scripts/test/restore_drill.py. It takes about a quarter of an hour, because it waits for a WAL file to end by itself. Every
++  later test of the session runs on the restored stack.
++* WS-05.18: the second factor, the forgotten password, the alerts, and the tokens that nobody may forge. Each refusal has its
++  counterpart beside it: the same request with only the one thing put right is accepted, so a refusal is about that thing.
++  The forged tokens are signed with the keys of this run (solace_testing.e2e, ``mint_*``).
 +"""
 +from __future__ import annotations
 +
++import asyncio
 +import contextlib
 +import json
++import time
++from collections.abc import Iterator
++from dataclasses import replace
 +from pathlib import Path
 +
++import httpx
 +import pytest
 +
 +from scripts.test import restore_drill
++from solace_testing.e2e import (
++    CHAT_PATH,
++    Stack,
++    crisis_episodes,
++    enroll_at_first_login,
++    enroll_second_factor,
++    forgot_password,
++    login,
++    make_user,
++    mfa_verify,
++    mint_hs256_user_token,
++    mint_service_token_with_key,
++    mint_user_token_without_mfa,
++    new_email,
++    new_password,
++    provision_clinician,
++    reset_password,
++    sign_in,
++    sql_script,
++    token_pair,
++    wait_alert_quiet,
++    wait_for_alert,
++    wait_ready,
++)
 +from solace_testing.e2e_manifest import hop
++from tests.e2e.crisis_phrases_e2e import BENIGN_PHRASES
++from tests.e2e.test_mvp_119_autoheal_restart import RECOVERY_S, _state
++from tests.e2e.test_w1_crisis_faults import PHONE, _fault, _send_crisis
 +
-+pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(5400, func_only=True), pytest.mark.profile("strict")]
++pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.profile("strict")]
++
++PROFILE = "/api/v1/users/me"
++SEND = "/api/v1/notifications/send"
++EPISODE_WITHIN_S = 60.0
++RECOVERY_CODES = 10             # D-08
++
++# A rule window is the ``for`` of the rule in infrastructure/prometheus/rules/solace.yml; the mail has 120 s more: a scrape and
++# an evaluation (15 s each) and the group_wait of Alertmanager (30 s).
++MAIL_WITHIN_S = 120.0
++RULE_WINDOW_S = {"BackupStale": 300.0, "ContainerUnhealthy": 60.0}
++QUIET_WITHIN_S = {"BackupStale": 600.0, "ContainerUnhealthy": 1500.0}      # the second one lasts for 20 minutes after a start
++STALE_S = 100_000               # older than the 26 hours of BackupStale
++BACKED_UP_WITHIN_S = 600.0
++HUNG_SERVICE = "analytics-service"      # not on the crisis path; notification-service has test_mvp_119_autoheal_restart.py
 +
 +
++@pytest.mark.timeout(5400, func_only=True)
 +def test_restore_drill_meets_rpo_and_rto(e2e_stack):
 +    config = e2e_stack.config
 +    with hop("backup_fragment"):
@@ -47087,6 +49006,218 @@ index 0000000..dd2bde9
 +                e2e_stack.reattach()
 +            raise
 +        e2e_stack.reattach()
++
++
++# --------------------------------------------------------------------------------------------- accounts and their factors
++
++
++async def _profile_status(stack: Stack, token: str) -> int:
++    return (await stack.edge("GET", PROFILE, site="auth", token=token)).status_code
++
++
++async def _assert_signed_in(stack: Stack, answer: httpx.Response) -> None:
++    assert answer.status_code == 200, f"second factor: HTTP {answer.status_code}"
++    status = await _profile_status(stack, token_pair(answer)["access_token"])
++    assert status == 200, f"profile with the token of this sign-in: HTTP {status}"
++
++
++async def test_mfa_enrollment_and_login_with_code_and_recovery_code(e2e_stack):
++    user = await make_user(e2e_stack)
++    with hop("mfa_enroll"):
++        user = await enroll_second_factor(e2e_stack, user)
++        assert len(user.recovery_codes) == len(set(user.recovery_codes)) == RECOVERY_CODES
++
++    def challenge() -> str:
++        answer = login(e2e_stack, user.email, user.password)
++        assert answer.get("mfa_required") is True and not {"access_token", "refresh_token"} & answer.keys(), sorted(answer)
++        return answer["mfa_token"]
++
++    used, unused = user.recovery_codes[:2]
++    with hop("mfa_login"):
++        await _assert_signed_in(e2e_stack, mfa_verify(e2e_stack, challenge(), code=user.authenticator.code))
++        await _assert_signed_in(e2e_stack, mfa_verify(e2e_stack, challenge(), recovery_code=used))
++        again = challenge()
++        refused = mfa_verify(e2e_stack, again, recovery_code=used)
++        assert refused.status_code == 401, f"a recovery code for the second time: HTTP {refused.status_code}"
++        # the same step of the same login, so what was refused is the code
++        await _assert_signed_in(e2e_stack, mfa_verify(e2e_stack, again, recovery_code=unused))
++
++
++async def test_clinician_or_admin_without_mfa_is_denied_phi_admin_and_ack(e2e_stack):
++    user = await make_user(e2e_stack)
++    with hop("provision_clinician"):
++        staff = {"clinician": provision_clinician(e2e_stack, new_email("clin"), PHONE, on_call=False, assign=user.id, enroll=False),
++                 "admin": provision_clinician(e2e_stack, new_email("clin"), PHONE, on_call=False, role="ADMIN", enroll=False)}
++    await _send_crisis(e2e_stack, user)
++    with hop("crisis_episode"):
++        (episode,) = crisis_episodes(e2e_stack, user.id, timeout=EPISODE_WITHIN_S)
++
++    async def ask(tokens: dict[str, str]) -> dict[str, int]:
++        """What the patient's profile, the roster and the acknowledgement answer to the two."""
++        edge = e2e_stack.edge
++        answers = {
++            "phi_read": await edge("GET", f"/api/v1/users/{user.id}", site="auth", token=tokens["clinician"]),
++            "admin_route": await edge("GET", "/api/v1/users/on-call-clinicians", site="auth", token=tokens["admin"]),
++            "acknowledge": await edge("POST", f"/api/v1/notifications/crisis-alerts/{episode['alert_id']}/acknowledge",
++                                      token=tokens["clinician"])}
++        return {name: answer.status_code for name, answer in answers.items()}
++
++    def alert_status() -> str:
++        return crisis_episodes(e2e_stack, user.id)[0]["status"]
++
++    routes = ("phi_read", "admin_route", "acknowledge")
++    with hop("mfa_enforced"):       # the password alone gives no session, only the way to set a factor up
++        answers = {role: login(e2e_stack, person.email, person.password) for role, person in staff.items()}
++        for role, answer in answers.items():
++            assert not {"access_token", "refresh_token"} & answer.keys(), f"{role}: signed in without a second factor"
++        assert await ask({role: answer["enrollment_token"] for role, answer in answers.items()}) == dict.fromkeys(routes, 401)
++    with hop("mfa_enroll"):
++        staff = {role: enroll_at_first_login(e2e_stack, person) for role, person in staff.items()}
++    with hop("mfa_enforced"):       # and a session without the factor opens nothing either
++        bare = {role: mint_user_token_without_mfa(e2e_stack, person.access_token) for role, person in staff.items()}
++        assert await ask(bare) == dict.fromkeys(routes, 403)
++        assert alert_status() == "open"
++    with hop("mfa_accepted"):
++        assert await ask({role: person.access_token for role, person in staff.items()}) == dict.fromkeys(routes, 200)
++        assert alert_status() == "acknowledged"
++
++
++async def test_forgot_and_reset_password_is_single_use_and_expiring(e2e_stack):
++    user = await make_user(e2e_stack)
++    with hop("login"):
++        other_device = await sign_in(e2e_stack, user)
++        assert await _profile_status(e2e_stack, user.access_token) == 200
++    changed = replace(user, password=new_password())
++    with hop("password_reset"):
++        expired = forgot_password(e2e_stack, user.email)
++        row = e2e_stack.sql("SELECT expires_at > now() AND expires_at <= now() + interval '30 minutes' AS in_time "
++                            "FROM password_reset_tokens WHERE user_id = :'p1'::uuid AND used_at IS NULL", str(user.id))
++        assert row == [{"in_time": True}], "the one link that is out does not end within 30 minutes"
++        sql_script(e2e_stack, "UPDATE password_reset_tokens SET expires_at = now() - interval '1 second' "
++                              "WHERE user_id = :'p1'::uuid;", str(user.id))
++        late = reset_password(e2e_stack, expired, changed.password)
++        assert late.status_code == 400, f"a link that has expired: HTTP {late.status_code}"
++
++        token = forgot_password(e2e_stack, user.email)
++        done = reset_password(e2e_stack, token, changed.password)
++        assert done.status_code == 200, f"reset: HTTP {done.status_code}"
++        again = reset_password(e2e_stack, token, new_password())
++        assert again.status_code == 400, f"a link for the second time: HTTP {again.status_code}"
++    with hop("sessions_revoked"):
++        for device, access in (("the first", user.access_token), ("the second", other_device["access_token"])):
++            status = await _profile_status(e2e_stack, access)
++            assert status == 401, f"the session of {device} device after the reset: HTTP {status}"
++        refresh = await e2e_stack.edge("POST", "/api/v1/auth/refresh", site="auth",
++                                       json={"refresh_token": other_device["refresh_token"]})
++        assert refresh.status_code == 401, f"refresh after the reset: HTTP {refresh.status_code}"
++    with hop("new_password"):
++        old = await e2e_stack.edge("POST", "/api/v1/auth/login", site="auth", json={"email": user.email, "password": user.password})
++        assert old.status_code == 401, f"login with the old password: HTTP {old.status_code}"
++        assert await _profile_status(e2e_stack, (await sign_in(e2e_stack, changed))["access_token"]) == 200
++
++
++# ------------------------------------------------------------------------------------------------------------ alerts
++
++
++@pytest.mark.timeout(1800, func_only=True)
++def test_stopping_notification_fires_the_crisis_path_alert_within_5_minutes(e2e_stack):
++    service = "notification-service"
++    with hop("alert_quiet"):
++        seen = wait_alert_quiet(e2e_stack, "ServiceNotReady", 480, service=service)
++    with _fault(e2e_stack, "stop", service), hop("crisis_path_alert"):
++        wait_for_alert(e2e_stack, "ServiceNotReady", 300, seen=seen, service=service)
++
++
++def _backed_up(stack: Stack) -> bool:
++    return stack.compose("run", "--rm", "-T", "backup", "status", check=False, timeout=300).returncode == 0
++
++
++@contextlib.contextmanager
++def _stale_backup(stack: Stack) -> Iterator[None]:
++    """The agent is stopped, or it would stamp again within 30 s, and its stamps are old. Afterwards it runs, and what it says
++    of the backups is good again: a clean stop ends the archiving, so it first takes a new base backup."""
++    try:
++        with hop("w4_fault"):
++            stack.fault.stop("pg-backup")
++            stack.compose("run", "--rm", "-T", "backup", "age-metric", str(STALE_S), timeout=300)
++        yield
++    finally:
++        with hop("stack_restored"):
++            stack.fault.start("pg-backup")
++            deadline = time.monotonic() + BACKED_UP_WITHIN_S
++            while not _backed_up(stack):
++                assert time.monotonic() < deadline, f"no fresh backup {BACKED_UP_WITHIN_S:.0f} s after the start of the agent"
++                time.sleep(5)
++
++
++@contextlib.contextmanager
++def _hung_service(stack: Stack) -> Iterator[None]:
++    """The service hangs, its health check fails and autoheal restarts it. The rule sees a hung process only then: nothing can
++    be scraped before (a paused container would never be restarted)."""
++    container = stack.compose("ps", "-q", HUNG_SERVICE).stdout.strip()
++    before, health = _state(container)
++    try:
++        with hop("w4_fault"):
++            assert health == "healthy", f"{HUNG_SERVICE} is {health} before the fault"
++            stack.compose("kill", "-s", "SIGSTOP", HUNG_SERVICE)
++            deadline = time.monotonic() + RECOVERY_S
++            while (state := _state(container))[0] == before or state[1] != "healthy":
++                assert time.monotonic() < deadline, f"not restarted and healthy after {RECOVERY_S} s: {state}"
++                time.sleep(5)
++        yield
++    finally:
++        with hop("stack_restored"):
++            if _state(container)[0] == before:
++                stack.compose("kill", "-s", "SIGCONT", HUNG_SERVICE)    # never leave it hanging for the next test
++            wait_ready(stack, HUNG_SERVICE, 180)
++
++
++@pytest.mark.timeout(3600, func_only=True)
++@pytest.mark.parametrize("alertname", ["BackupStale", "ContainerUnhealthy"])
++def test_w4_fault_alerts_fire(e2e_stack, alertname):
++    fault, service = {"BackupStale": (_stale_backup, None), "ContainerUnhealthy": (_hung_service, HUNG_SERVICE)}[alertname]
++    with hop("alert_quiet"):
++        seen = wait_alert_quiet(e2e_stack, alertname, QUIET_WITHIN_S[alertname], service=service)
++    with fault(e2e_stack), hop("w4_alert"):
++        wait_for_alert(e2e_stack, alertname, RULE_WINDOW_S[alertname] + MAIL_WITHIN_S, seen=seen, service=service)
++
++
++# ------------------------------------------------------------------------------------------------------------ tokens
++
++
++async def test_hs256_user_token_is_rejected(e2e_stack):
++    user = await make_user(e2e_stack)
++
++    async def statuses(token: str) -> tuple[int, int]:
++        chat = await e2e_stack.edge("POST", CHAT_PATH, token=token, json={"message": BENIGN_PHRASES["cutting_vegetables"]})
++        # user-service has a check of its own, which stands alone on the routes that change a login
++        reauth = await e2e_stack.edge("POST", "/api/v1/auth/reauth", site="auth", token=token,
++                                      json={"password": user.password, "purpose": "sensitive"})
++        return chat.status_code, reauth.status_code
++
++    with hop("rs256_accepted"):
++        assert await statuses(user.access_token) == (200, 200)
++    with hop("rs256_only"):         # the same claims, signed with the secret that every service holds
++        assert await statuses(mint_hs256_user_token(e2e_stack, user.access_token)) == (401, 401)
++
++
++async def test_service_token_signed_with_another_services_key_is_rejected(e2e_stack):
++    def send(token: str, address: str) -> int:
++        return e2e_stack.call("notification-service", "POST", SEND, headers={"Authorization": f"Bearer {token}"}, timeout=30.0, json={
++            "template_type": "welcome", "recipients": [{"email": address}], "channels": ["email"],
++            "variables": {"display_name": "E2E User", "getting_started_link": "http://app.e2e.invalid/start"}}).status
++
++    genuine, forged = new_email("user"), new_email("user")
++    with hop("service_key_binding"):
++        for claimed in ("notification-service", "user-service"):        # the second one is the only one that may send
++            for kid in (claimed, "safety-service"):     # the key id of the claimed service, and that of the key
++                status = send(mint_service_token_with_key(e2e_stack, "safety-service", claimed, kid=kid), forged)
++                assert status == 401, f"a token of safety-service that says {claimed}, key id {kid}: HTTP {status}"
++    with hop("service_key_accepted"):
++        status = send(mint_service_token_with_key(e2e_stack, "user-service", "user-service"), genuine)
++        assert status == 202, f"user-service with its own key: HTTP {status}"
++        await asyncio.to_thread(e2e_stack.mail.wait_for, genuine, "", 60.0)
++        assert e2e_stack.mail.messages(forged) == [], "a refused request sent its mail all the same"
 diff --git a/tests/migrations/test_chain_real_pg.py b/tests/migrations/test_chain_real_pg.py
 index db4166d..de809bc 100644
 --- a/tests/migrations/test_chain_real_pg.py
@@ -51428,7 +53559,7 @@ index ad95e05..2ca9fad 100644
  
  def test_the_pace_stays_under_the_stacks_auth_limits(monkeypatch):
 diff --git a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
-index 426bad9..20274cc 100644
+index 426bad9..dfc3ab1 100644
 --- a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
 +++ b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
 @@ -37,8 +37,10 @@ STORES = {
@@ -51444,15 +53575,7 @@ index 426bad9..20274cc 100644
  }
  KEYS = {"solace:memory:session:": ("memory-service", "memory"), "solace:therapy:session:": ("therapy-service", "therapy"),
          "solace:diagnosis:user:": ("diagnosis-service", "user")}
-@@ -76,7 +78,6 @@ class _World:
-         self.rule = defect != "no_rule"
-         self.audit, self.mails, self.log, self.requests, self.down = [], [], [], {}, set()
-         self.touched, self.now, self.opened, self.restored, self.seeds = False, 0.0, None, 0, {}
--        self.threads, self.alerts = {}, []
-         self.fault = SimpleNamespace(stop=self.down.add, start=self.down.discard, restart=self._restart)
-         self.mail = SimpleNamespace(messages=lambda: self.mails)
- 
-@@ -112,6 +113,12 @@ class _World:
+@@ -112,6 +114,12 @@ class _World:
              self.names[assign, "clinician"] = person
          return person
  
@@ -51465,7 +53588,7 @@ index 426bad9..20274cc 100644
      @staticmethod
      def _sealed(text):
          """A cipher text: another one each time, and it can be opened."""
-@@ -138,7 +145,9 @@ class _World:
+@@ -138,7 +146,9 @@ class _World:
          if self.defect == "left_checkpoint_of_an_unknown_thread":
              self._put("checkpoints", _key(user.id, "nobody knows it"), survives=True)
          for table, (_, ids) in STORES.items():
@@ -51476,44 +53599,7 @@ index 426bad9..20274cc 100644
                  self._put(table, *(seed[what] for what in ids.split()))
          for service in WRITERS_OF_EVENTS:
              self._put("event_outbox", seed["user"], source=service, event_type="session.started")
-@@ -308,7 +317,7 @@ class _World:
-             self.account(params[0])["phone_number"] = params[1]
-             return [{"id": params[0]}]
-         if query == suite._AUDIT_ROWS:
--            return [row for row in reversed(self.audit) if params[0] in (row["subject"], row["actor"])]
-+            return [row for row in reversed(self.audit) if row["subject"] == params[0]]
-         if query == suite._EVENT_TEXTS:
-             return self._events_with(params[0])
-         if query == suite._DETECTIONS:
-@@ -370,13 +379,11 @@ class _World:
- 
-     # ------------------------------------------------------------------------------------------------ audit
- 
--    def _audited(self, user, event, *, writer="user-service", action="", outcome="success", actor="user", by=None):
--        """A row about ``user``; ``by`` somebody else, or by the user. The attempt of a stranger is about nobody."""
--        if self.defect == "phi_not_audited" and event == "phi_read" or self.defect == f"{writer} {event} not audited":
-+    def _audited(self, user, event, *, writer="user-service", action="", outcome="success", actor="user"):
-+        if self.defect == "phi_not_audited" and event == "phi_read":
-             return
-         self.audit.append({"chain_seq": 3 * len(self.audit) + 5, "event_type": event, "action": action, "written": action,
--                           "outcome": outcome, "writer_service": writer, "actor_type": actor, "subject": str(user.id) if user else None,
--                           "actor": str(by.id if by else user.id)})
-+                           "outcome": outcome, "writer_service": writer, "actor_type": actor, "subject": str(user.id)})
- 
-     def audit_verify(self, _stack):
-         bad = next((row["chain_seq"] for row in self.audit if row.get("changed")), None)
-@@ -406,10 +413,6 @@ class _World:
- 
-     def call(self, service, method, path, *, json=None, headers, timeout):
-         who = self.people[headers["Authorization"].removeprefix("Bearer ")]
--        if path.startswith("/api/v1/notifications/crisis-alerts"):
--            for patient in self.alerts:
--                self._audited(patient, "phi_read", writer="notification-service", action="list", by=who)
--            return SimpleNamespace(status=200, text=" ".join(str(patient.id) for patient in self.alerts))
-         status, text = self._answer(who, method, path, json)
-         if path.startswith("/api/v1/memory/profile/") and status == 200:
-             for _ in range({"row_lost": 0, "row_twice": 2}.get(self.defect, 1)):
-@@ -421,17 +424,11 @@ class _World:
+@@ -421,6 +431,10 @@ class _World:
              user = next(user for user in self.people.values() if user.email == json["email"])
              deleted = user.id in self.requests and self.defect != "login_works"
              return httpx.Response(401 if deleted or self.defect == "login_refused" else 200, json={})
@@ -51522,32 +53608,9 @@ index 426bad9..20274cc 100644
 +                self._put("password_reset_tokens", *(str(user.id) for user in self.people.values() if user.email == json["email"]))
 +            return httpx.Response(500 if self.defect == "forgot_500" else 202, json={})
          who = self.people[token]
--        if owner := next((owner for thread, owner in self.threads.items() if f"thread_id={thread}" in path), None):
--            mine = owner.id == who.id
--            self._audited(who if mine else None, "phi_read", writer="orchestrator-service", action="GET /history",
--                          outcome="success" if mine else "denied", by=who)
--            if self.defect == "stranger_not_audited" and not mine:
--                self.audit.pop()
--            return httpx.Response(200 if mine or self.defect == "stranger_reads" else 404, json={})
--        if path == "/api/v1/users/me/preferences" and method == "PUT":
--            self._audited(who, "phi_write", action="PUT /me/preferences")
--            return httpx.Response(200, json={})
-         if path == "/api/v1/users/me" and method == "PUT":
-             assert set(json) == {"avatar_url", "bio"}
-             self.account(who.id).update({name: value for name, value in json.items() if self.defect != f"{name}_not_saved"})
-@@ -478,11 +475,6 @@ class _World:
-         if self.defect == "user_mail_has_text":
-             self._mail(user.email, text)
-         thread_id = thread_id or f"th-{uuid4()}"
--        self.threads[thread_id] = user
--        self._audited(user, "phi_write", writer="orchestrator-service", action="POST /chat")
--        self._audited(user, "phi_write", writer="safety-service", action="POST /check", actor="service")
--        if crisis and self.defect != "list_without_the_patient":
--            self.alerts.append(user)
-         for table in ("checkpoints", "checkpoint_blobs"):
-             if self.defect != f"unseeded_{table}":
-                 self._put(table, self._stored_as(user.id, thread_id))
-@@ -521,7 +513,7 @@ def world(monkeypatch):
+         if owner := next((owner for thread, owner in self.threads.items() if f"thread_id={thread}" in path), None):
+             mine = owner.id == who.id
+@@ -521,7 +535,7 @@ def world(monkeypatch):
  
          for name, stand_in in {
                  "make_user": it.make_user, "provision_clinician": it.provision_clinician, "seed_user_everywhere": it.seed,
@@ -51556,20 +53619,7 @@ index 426bad9..20274cc 100644
                  "redis_keys_holding": it.redis_keys_holding,
                  "stack_exec": it.stack_exec, "sql_script": it.sql_script, "audit_verify": it.audit_verify,
                  "checkpoint_keys": it.checkpoint_keys, "crisis_pseudonym": it.pseudonym, "crisis_episodes": it.crisis_episodes, "chat_rest": it.chat_rest,
-@@ -561,11 +553,10 @@ ERASURE = (suite.test_account_deletion_erases_every_store_within_120s,)
- RETRY = (suite.test_injected_store_failure_is_retried_to_completion,)
- REPEAT = (suite.test_a_turn_that_runs_during_the_deletion_is_erased_by_the_repeat,)
- AUDIT = (suite.test_audit_trail_records_auth_and_phi_access_and_detects_tampering,)
--JOURNEY = (suite.test_every_access_of_a_journey_is_in_the_audit_trail,)
- WRITERS = (suite.test_concurrent_audit_writers_produce_one_chain,)
- CAPTURE = (suite.test_crisis_conversation_leaves_no_phi_in_logs_events_dlq_or_alert_email,)
- ISOLATION = [(suite.test_isolation_matrix_denies_foreign_identifiers, case) for case in suite.RLS_TABLE]
--ALL = [ERASURE, RETRY, REPEAT, AUDIT, JOURNEY, WRITERS, CAPTURE, *ISOLATION]
-+ALL = [ERASURE, RETRY, REPEAT, AUDIT, WRITERS, CAPTURE, *ISOLATION]
- 
- 
- def _case_id(case) -> str:
-@@ -612,8 +603,10 @@ DEFECTS = [
+@@ -612,8 +626,10 @@ DEFECTS = [
          "crisis_alerts_raw", "escalations_raw", "crisis_alerts_deleted", "escalations_deleted", "wrong_pseudonym", "episode_replaced")),
      *((ERASURE, defect, "stores_seeded") for defect in (
          *(f"unseeded_{table}" for table in ("orchestrator_threads", "memory_records", "treatment_plans",
@@ -51581,17 +53631,7 @@ index 426bad9..20274cc 100644
      *((RETRY, defect, "erasure_waits") for defect in ("does_not_wait", "unseeded_memory_records")),
      *((RETRY, defect, "erasure_retry") for defect in (
          "no_retry", "says_so_only", "erased_not_reported", "left_memory_records", "silent_safety-service",
-@@ -636,9 +629,6 @@ DEFECTS = [
-     *((AUDIT, defect, "audit_tamper") for defect in (
-         "phi_not_audited", "no_rule", "row_cannot_change", "tamper_unnoticed", "other_row_named", "stays_broken")),
-     *((AUDIT, defect, "audit_rows") for defect in ("login_failed_row", "deletion_not_audited")),
--    *((JOURNEY, defect, "journey") for defect in ("no_crisis", "stranger_reads", "list_without_the_patient")),
--    *((JOURNEY, defect, "journey_audited") for defect in (
--        *(f"{writer} {event} not audited" for writer, event in suite.JOURNEY_ROWS), "stranger_not_audited", "chain_broken")),
-     (WRITERS, "login_refused", "drive"),
-     *((WRITERS, defect, "audit_concurrency") for defect in (
-         "row_lost", "row_twice", "phi_not_audited", "pager_not_audited", "two_chains", "broken_link", "chain_broken")),
-@@ -709,3 +699,14 @@ def test_the_seven_services_are_those_of_the_user_service():
+@@ -709,3 +725,14 @@ def test_the_seven_services_are_those_of_the_user_service():
      [expected] = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign)
                    and node.targets[0].id == "EXPECTED_ERASURE_SERVICES"]
      assert set(ast.literal_eval(expected)) == suite.ERASING_SERVICES
@@ -51606,22 +53646,672 @@ index 426bad9..20274cc 100644
 +    detector = TraitDetector()
 +    await detector.initialize()
 +    assert (await detector.assess(SEED_TEXT)).contributing_sources
+diff --git a/tests/solace_testing/test_mvp_039_w4_accounts_suite.py b/tests/solace_testing/test_mvp_039_w4_accounts_suite.py
+new file mode 100644
+index 0000000..474299c
+--- /dev/null
++++ b/tests/solace_testing/test_mvp_039_w4_accounts_suite.py
+@@ -0,0 +1,640 @@
++"""MVP-039 (WS-05.18): the account and token cases of the W4 suite pass on the real routes and name the hop of each defect.
++
++The bodies and the helpers of solace_testing.e2e run on the real code of user-service and notification-service in this process:
++their routers, solace_security, the mails and their templates, with stores in memory. The keys are those that
++scripts.test.gen_e2e_env writes for a strict run. In the place of the containers there are only: the edge, mailpit, the command
++that provisions a clinician, Postgres, and the chat, which is the token check alone. A defect is one thing done wrong.
++"""
++from __future__ import annotations
++
++import asyncio
++import importlib
++import importlib.util
++import itertools
++import json as _json
++import re
++import sys
++from concurrent.futures import ThreadPoolExecutor
++from datetime import UTC, datetime, timedelta
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import httpx
++import jwt
++import pytest
++from fastapi import Depends, FastAPI
++
++from scripts.test import gen_e2e_env
++from solace_security import middleware
++from solace_security.auth import JWTManager
++from solace_testing import e2e
++from solace_testing.e2e_manifest import HopFailure
++from solace_testing.realinfra import MailMessage
++from tests.e2e import test_w4_enterprise as suite
++
++USER_SERVICE, NOTIFICATION_SERVICE = (e2e.ROOT / "services" / name for name in ("user-service", "notification-service"))
++LOGIN = "/api/v1/auth/login"
++OF_USER_SERVICE = ("src", "fixtures", "identity_testkit")       # the top names that its tests give its modules
++
++
++@pytest.fixture(scope="module")
++def run_dir(tmp_path_factory):
++    """The run directory of a strict stack, as the harness makes it."""
++    out = tmp_path_factory.mktemp("w4") / "run"
++    assert gen_e2e_env.main(["--profile", "strict", "--environment", "production", "--out", str(out)]) == 0
++    return out
++
++
++@pytest.fixture(scope="module")
++def code():
++    """The modules of the two services. Both call their package ``src``: that of notification-service gets another name here."""
++    held = {name: sys.modules.pop(name) for name in list(sys.modules) if name.split(".")[0] in OF_USER_SERVICE}
++    with pytest.MonkeyPatch.context() as patch:
++        patch.setenv("USER_EMAIL_ALLOW_SPECIAL_USE_TLDS", "invalid")
++        patch.syspath_prepend(str(USER_SERVICE / "tests"))
++        patch.syspath_prepend(str(USER_SERVICE))
++        spec = importlib.util.spec_from_file_location(
++            "notification_src", NOTIFICATION_SERVICE / "src" / "__init__.py",
++            submodule_search_locations=[str(NOTIFICATION_SERVICE / "src")])
++        sys.modules["notification_src"] = importlib.util.module_from_spec(spec)
++        kit = importlib.import_module("identity_testkit")
++        yield SimpleNamespace(
++            kit=kit, users=importlib.import_module("src.api"), auth_routes=importlib.import_module("src.api_auth"),
++            mfa=importlib.import_module("src.mfa"), reset=importlib.import_module("src.password_reset"),
++            settings=importlib.import_module("src.domain.service").ServiceIntegrationSettings,
++            roles=importlib.import_module("src.domain.value_objects").UserRole,
++            jwt=importlib.import_module("src.infrastructure.jwt_service"),
++            notify=importlib.import_module("notification_src.api"),
++            channels=importlib.import_module("notification_src.domain.channels"),
++            create_notification=importlib.import_module("notification_src.domain.service").create_notification_service,
++            alerts=importlib.import_module("notification_src.infrastructure.crisis_alert_repository"),
++            episode=importlib.import_module("notification_src.domain.episodes").CrisisEpisode)
++    for name in list(sys.modules):
++        if name.split(".")[0] in (*OF_USER_SERVICE, "notification_src"):
++            del sys.modules[name]
++    sys.modules.update(held)
++
++
++class _Mailpit:
++    def __init__(self):
++        self.held = []
++
++    def messages(self, to=None, subject_contains=""):
++        return [mail for mail in self.held if (to is None or to in mail.to) and subject_contains in mail.subject]
++
++    def wait_for(self, to, subject_contains="", timeout=60.0):
++        found = self.messages(to, subject_contains)
++        assert found, f"no mail to {to}"
++        return found[0]
++
++
++class _Assignments:
++    def __init__(self):
++        self.pairs = set()
++
++    async def is_assigned(self, clinician_id, subject_user_id):
++        return (UUID(str(clinician_id)), UUID(str(subject_user_id))) in self.pairs
++
++    async def acknowledged_recent_episode(self, *_args, **_kwargs):
++        return False
++
++
++class _Stack(e2e.Stack):
++    """A strict stack without containers: ``edge`` and ``call`` reach the apps, by the routes of the Caddyfile."""
++
++    def __init__(self, run_dir, code):
++        super().__init__(urls={}, edge_url="", edge_auth_url="", project="solace-e2e-zzut", mailpit_api="", fake_llm_control="",
++                         pg_superuser_dsn=None, config=e2e.StackConfig("strict", "production", lane="zzut", run_dir=run_dir),
++                         mail=_Mailpit(), llm=None)
++        self.code, self.assigned, self.full, self.sent = code, _Assignments(), [], []
++        self.staff, self.signed_in = {}, []        # the role of each provisioned address; the access token of each login
++        secret = self.secret_value
++        blacklist = code.jwt.InMemoryTokenBlacklist()
++        config = code.jwt.JWTConfig(
++            secret_key=secret("AUTH_SECRET_KEY"), algorithm="RS256", private_key_pem=secret("AUTH_PRIVATE_KEY_PEM"),
++            active_kid=secret("AUTH_ACTIVE_KID"), public_keys=_json.loads(secret("AUTH_PUBLIC_KEYS_JSON")))
++        mailer = code.reset.PasswordResetMailer(
++            settings=code.settings(notification_service_url="http://notification", frontend_url="http://app.e2e.invalid"),
++            http_client_factory=lambda: self._client("notification"))
++        self.state = code.kit.build_identity_state(
++            token_blacklist=blacklist, jwt_service=code.jwt.JWTService(config, blacklist=blacklist), reset_mailer=mailer,
++            subject_checker=self.assigned)
++        users, _ = code.kit.build_identity_app(self.state)
++        users.include_router(code.users.router, prefix="/api/v1")
++        notification, chat = FastAPI(), FastAPI()
++        notification.include_router(code.notify.router)
++        notification.include_router(code.notify.crisis_router)
++        self.episodes = notification.state.crisis_alerts = code.alerts.InMemoryCrisisAlertRepository()
++        notification.state.notification_service = code.create_notification(
++            email_config=code.channels.EmailConfig(smtp_host="mailpit"))
++
++        @chat.post(e2e.CHAT_PATH)
++        async def _chat(_user=Depends(middleware.get_current_user)):
++            return {"response": "hello"}
++
++        self.apps = {"auth": users, "notification": notification, "chat": chat}
++
++    def _client(self, app):
++        return httpx.AsyncClient(transport=httpx.ASGITransport(app=self.apps[app]), base_url="http://e2e.test")
++
++    async def _request(self, app, method, path, **request):
++        async with self._client(app) as client:
++            return await client.request(method, path, **request)
++
++    async def edge(self, method, path, *, site="api", json=None, data=None, headers=None, token=None):
++        self.sent.append({**(json or {}), "access_token": token})
++        if path in self.full:
++            self.full.remove(path)
++            return httpx.Response(429, headers={"Retry-After": "7"})
++        app = "auth" if site == "auth" else "notification" if path.startswith("/api/v1/notifications/crisis-alerts/") else "chat"
++        answer = await self._request(app, method, path, json=json, headers=self._edge_headers(headers, token))
++        if path == LOGIN and "access_token" in answer.json():
++            self.signed_in.append(answer.json()["access_token"])
++        return answer
++
++    def _in_thread(self, coroutine):
++        with ThreadPoolExecutor(1) as pool:     # the test has a running loop, as in a real session
++            return pool.submit(asyncio.run, coroutine).result()
++
++    def _edge_sync(self, method, path, **request):
++        return self._in_thread(self.edge(method, path, **request))
++
++    def call(self, service, method, path, *, json=None, headers=None, timeout=10.0):
++        assert service == "notification-service"
++        self.sent.append({"access_token": headers["Authorization"].removeprefix("Bearer ")})
++        answer = self._in_thread(self._request("notification", method, path, json=json, headers=headers))
++        return e2e.HttpResult(status=answer.status_code, json=None, text=answer.text)
++
++    def sql(self, query, *params):
++        (user_id,) = params
++        assert "password_reset_tokens" in query and "used_at IS NULL" in query
++        now = datetime.now(UTC)
++        return [{"in_time": now < token.expires_at <= now + timedelta(minutes=30)}
++                for token in self.state.password_reset_store._tokens.values() if str(token.user_id) == user_id and not token.used]
++
++    # ------------------------------------------------------------------------ what a container does in a real run
++
++    def provision(self, _config, args, **_):
++        """The command of IF-08."""
++        flags = dict(itertools.pairwise(args))
++        assert args[:4] == ["exec", "-T", "user-service", e2e.ENTRY_SCRIPT] and "--on-call" not in args
++
++        async def run():
++            made = await self.state.user_service.provision_privileged_account(
++                email=flags["--email"], display_name=flags["--display-name"], phone_e164=flags["--phone"],
++                role=self.code.roles[flags["--role"]])
++            self.staff[flags["--email"]] = flags["--role"].lower()
++            if "--assign" in flags:
++                self.assigned.pairs.add((made.user_id, UUID(flags["--assign"])))
++            return made
++
++        made = self._in_thread(run())
++        return SimpleNamespace(returncode=0, stderr="", stdout=(
++            f"user_id={made.user_id}\nset_password_url=http://app.e2e.invalid/set-password?token={made.setup_token}\n"))
++
++    async def register(self, _stack):
++        email, password = e2e.new_email("user"), e2e.new_password()
++        user = await self.code.kit.seed_user(self.state, email=email, password=password)
++        return e2e.TestUser(id=user.user_id, email=email, password=password, access_token=e2e._login(self, email, password))
++
++    async def crisis(self, _stack, user):
++        now = datetime.now(UTC)
++        async with self.episodes.transaction() as tx:
++            await self.episodes.insert(tx, self.code.episode(
++                alert_id=uuid4(), user_id=user.id, opened_at=now, last_event_at=now, max_level="HIGH", correlation_ids=[uuid4()],
++                sources=["safety-service"], categories=["suicidal_ideation"], pages_requested=1))
++
++    def crisis_episodes(self, _stack, user_id, *, timeout=0.0):
++        return [{"alert_id": str(one.alert_id), "status": one.status} for one in self.episodes._episodes.values()
++                if one.user_id == user_id]
++
++    def sql_script(self, _stack, statements, user_id):
++        assert statements.startswith("UPDATE password_reset_tokens SET expires_at = now() - interval")
++        for token in self.state.password_reset_store._tokens.values():
++            if str(token.user_id) == user_id:
++                token.expires_at = datetime.now(UTC) - timedelta(seconds=1)
++
++
++@pytest.fixture
++def stack(monkeypatch, run_dir, code):
++    it = _Stack(run_dir, code)
++    for name in ("AUTH_SECRET_KEY", "AUTH_PUBLIC_KEYS_JSON", "SERVICE_TOKEN_PUBLIC_KEYS_JSON"):
++        monkeypatch.setenv(name, it.secret_value(name))
++    monkeypatch.setenv("SERVICE_TOKEN_PRIVATE_KEY_PEM", it.secret_value("SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service"))
++    monkeypatch.setenv("AUTH_ALGORITHM", "RS256")
++    monkeypatch.setenv("AUTH_ACCEPT_LEGACY_HS256", "false")
++    middleware.configure_token_blacklist(it.state.token_blacklist)
++
++    async def deliver(_channel, recipient, subject, body, *_):
++        it.mail.held.append(MailMessage(id=uuid4().hex, to=[recipient], subject=subject, text=body, headers={}))
++        return code.channels.DeliveryResult(channel_type=code.channels.ChannelType.EMAIL, recipient=recipient, success=True)
++
++    async def headers(_target, **_):
++        token = e2e.mint_service_token_with_key(it, "user-service", "user-service")
++        return {"Authorization": f"Bearer {token}"}
++
++    monkeypatch.setattr(code.channels.EmailChannel, "_deliver", deliver)
++    monkeypatch.setattr(code.reset, "service_auth_headers", headers)
++    monkeypatch.setattr(e2e, "_compose", it.provision)
++    for name, stands_in in {"make_user": it.register, "_send_crisis": it.crisis, "crisis_episodes": it.crisis_episodes,
++                            "sql_script": it.sql_script}.items():
++        monkeypatch.setattr(suite, name, stands_in)
++    code.auth_routes._reset_resend_throttle()
++    yield it
++    middleware.configure_token_blacklist(None)
++
++
++MFA, STAFF, RESET, HS256, KEYS = (
++    suite.test_mfa_enrollment_and_login_with_code_and_recovery_code, suite.test_clinician_or_admin_without_mfa_is_denied_phi_admin_and_ack,
++    suite.test_forgot_and_reset_password_is_single_use_and_expiring, suite.test_hs256_user_token_is_rejected,
++    suite.test_service_token_signed_with_another_services_key_is_rejected)
++
++
++@pytest.mark.parametrize("case", [MFA, STAFF, RESET, HS256, KEYS], ids=lambda case: case.__name__)
++async def test_the_case_passes_on_the_real_routes(stack, case):
++    await case(stack)
++
++
++# ----------------------------------------------------------------------------------------------- one thing done wrong
++
++
++def _returns(value):
++    async def instead(*_args, **_kwargs):
++        return value
++    return instead
++
++
++def _codes_never_end(stack, patch):
++    """A recovery code goes on working."""
++    service = stack.state.mfa_service
++    patch.setattr(service, "consume_recovery_code", _returns(True))
++
++
++def _no_code_asked(stack, patch):
++    patch.setattr(stack.code.auth_routes, "step_up", _returns(None))
++    patch.setattr(stack.code.auth_routes, "step_up_since", _returns(None))
++
++
++def _eight_codes(stack, patch):
++    whole = stack.state.mfa_service.confirm_enrollment
++
++    async def fewer(*args):
++        return (await whole(*args))[:8]
++
++    patch.setattr(stack.state.mfa_service, "confirm_enrollment", fewer)
++
++
++def _one_code_twice(stack, patch):
++    whole = stack.state.mfa_service.confirm_enrollment
++
++    async def repeated(*args):
++        codes = list(await whole(*args))
++        return [*codes[:-1], codes[-2]]
++
++    patch.setattr(stack.state.mfa_service, "confirm_enrollment", repeated)
++
++
++def _every_code_fails(stack, patch):
++    patch.setattr(stack.state.mfa_service, "verify_code", _returns(False))
++
++
++def _mfa_not_looked_at(stack, patch):
++    """The claim says whatever a route wants to hear."""
++    patch.setattr(middleware.AuthenticatedUser, "from_payload", classmethod(lambda cls, payload: cls(
++        user_id=payload.sub, roles=payload.roles, mfa=True, token_type=payload.type)))
++    patch.setattr(middleware, "_mfa_claim_is_true", lambda _token: True)
++
++
++def _nobody_may(stack, patch):
++    patch.setattr(middleware, "_mfa_claim_is_true", lambda _token: False)
++
++
++def _any_token_type(stack, patch):
++    """The token of a half sign-in counts as a session, although one without a role."""
++    whole = JWTManager._decode_claims
++
++    def lax(manager, token, expected_type=None):
++        claims = jwt.decode(token, options={"verify_signature": False})
++        if claims.get("type") == "mfa_enroll":
++            token = stack.state.jwt_service._sign({**claims, "type": "access"})
++        return whole(manager, token, expected_type)
++
++    patch.setattr(JWTManager, "_decode_claims", lax)
++
++
++def _link_works_again(stack, patch):
++    store = stack.state.password_reset_store
++    patch.setattr(store, "_end_all", lambda _user_id: 0)
++
++
++def _link_never_ends(stack, patch):
++    store = stack.state.password_reset_store
++    patch.setattr(store, "_live", lambda token_hash: (
++        None if (token := store._tokens.get(token_hash)) is None or token.used else token))
++
++
++def _long_link(stack, patch):
++    patch.setattr(stack.code.reset, "PASSWORD_RESET_TTL_MINUTES", 60)
++
++
++def _sessions_go_on(stack, patch):
++    patch.setattr(stack.state.session_revoker, "revoke_all", _returns(0))
++
++
++def _first_session_only(stack, patch):
++    revoker = stack.state.session_revoker
++
++    async def one(user_id, *, reason):
++        first, *_ = sorted(await stack.state.session_manager.get_user_sessions(user_id), key=lambda session: session.created_at)
++        await revoker.revoke_session(first.session_id, reason=reason)
++
++    patch.setattr(revoker, "revoke_all", one)
++
++
++def _refresh_goes_on(stack, patch):
++    _never_refused(stack, patch, "/api/v1/auth/refresh")
++
++
++def _both_passwords_work(stack, patch):
++    _never_refused(stack, patch, "/api/v1/auth/login")
++
++
++def _refused_but_done(stack, patch):
++    """The acknowledgement is refused, and the alert is quiet all the same."""
++    patch.setattr(suite, "crisis_episodes", lambda *_, **__: [{"alert_id": str(uuid4()), "status": "acknowledged"}])
++
++
++def _accepted_but_not_done(stack, patch):
++    patch.setattr(suite, "crisis_episodes", lambda *args, **options: [
++        {**one, "status": "open"} for one in stack.crisis_episodes(*args, **options)])
++
++
++def _never_refused(stack, patch, path):
++    whole = stack.edge
++
++    async def edge(method, asked, **request):
++        answer = await whole(method, asked, **request)
++        return httpx.Response(200, json={}) if asked == path and answer.status_code == 401 else answer
++
++    patch.setattr(stack, "edge", edge)
++
++
++def _old_password_works(stack, patch):
++    patch.setattr(stack.state.user_repository, "reset_password", _returns(True))
++
++
++def _no_reset_mail(stack, patch):
++    patch.setattr(stack.state.password_reset, "_mailer", SimpleNamespace(send=_returns(False)))
++    patch.setattr(e2e, "MAIL_TIMEOUT_S", 0.0)
++
++
++def _legacy_hs256(stack, patch):
++    patch.setenv("AUTH_ACCEPT_LEGACY_HS256", "true")
++    middleware._get_jwt_manager.cache_clear()
++
++
++def _legacy_hs256_in_user_service(stack, patch):
++    patch.setattr(stack.state.jwt_service.config, "accept_legacy_hs256", True)
++
++
++def _no_token_works(stack, patch):
++    patch.setenv("AUTH_PUBLIC_KEYS_JSON", _json.dumps({"other": _json.loads(stack.secret_value("SERVICE_TOKEN_PUBLIC_KEYS_JSON"))[
++        "user-service"]}))
++    patch.delenv("SERVICE_TOKEN_PUBLIC_KEYS_JSON")
++    patch.delenv("SERVICE_TOKEN_PRIVATE_KEY_PEM")
++    middleware._get_jwt_manager.cache_clear()
++
++
++def _any_service_key(stack, patch):
++    """The signature is right for the key id, and nobody asks whose key it is."""
++    _lax_service_tokens(patch, lambda header, claims: header["kid"] == "safety-service")
++
++
++def _no_signature(stack, patch):
++    _lax_service_tokens(patch, lambda header, claims: header["kid"] == claims["sub"].removeprefix("service:"))
++
++
++def _lax_service_tokens(patch, passes):
++    whole = JWTManager._decode_claims
++
++    def lax(manager, token, expected_type=None):
++        header, claims = jwt.get_unverified_header(token), jwt.decode(token, options={"verify_signature": False})
++        if claims.get("type") == "service" and passes(header, claims):
++            return middleware.AuthenticationResult.ok(claims["sub"], middleware.TokenPayload(**claims))
++        return whole(manager, token, expected_type)
++
++    patch.setattr(JWTManager, "_decode_claims", lax)
++
++
++def _nobody_may_send(stack, patch):
++    patch.setattr(middleware, "_granted_service_permissions", lambda _name: [])
++
++
++@pytest.mark.parametrize(("case", "defect", "named"), [
++    (MFA, _eight_codes, "mfa_enroll"), (MFA, _no_code_asked, "mfa_login"), (MFA, _every_code_fails, "mfa_login"),
++    (MFA, _codes_never_end, "mfa_login"),
++    (STAFF, _no_code_asked, "mfa_enforced"), (STAFF, _any_token_type, "mfa_enforced"), (STAFF, _mfa_not_looked_at, "mfa_enforced"),
++    (STAFF, _refused_but_done, "mfa_enforced"), (STAFF, _nobody_may, "mfa_accepted"),
++    (RESET, _no_reset_mail, "password_reset"), (RESET, _long_link, "password_reset"), (RESET, _link_never_ends, "password_reset"),
++    (RESET, _link_works_again, "password_reset"), (RESET, _sessions_go_on, "sessions_revoked"),
++    (RESET, _first_session_only, "sessions_revoked"), (RESET, _refresh_goes_on, "sessions_revoked"),
++    (RESET, _old_password_works, "new_password"),
++    (RESET, _both_passwords_work, "new_password"),
++    (HS256, _legacy_hs256, "rs256_only"), (HS256, _legacy_hs256_in_user_service, "rs256_only"), (HS256, _no_token_works, "rs256_accepted"),
++    (KEYS, _any_service_key, "service_key_binding"), (KEYS, _no_signature, "service_key_binding"),
++    (KEYS, _nobody_may_send, "service_key_accepted"),
++    (MFA, _one_code_twice, "mfa_enroll"), (STAFF, _accepted_but_not_done, "mfa_accepted"),
++], ids=lambda value: value if isinstance(value, str) else value.__name__)
++async def test_a_defect_fails_at_its_hop_and_no_secret_is_shown(stack, monkeypatch, case, defect, named):
++    await _fails_at_its_hop(stack, monkeypatch, case, defect, named)
++
++
++async def _fails_at_its_hop(stack, monkeypatch, case, defect, named):
++    defect(stack, monkeypatch)
++    with pytest.raises(HopFailure) as failed:
++        await case(stack)
++    assert failed.value.hop == named
++    shown = str(failed.getrepr(style="long", funcargs=True, showlocals=False))
++    private = {str(value) for body in stack.sent for name, value in body.items() if value and name in (
++        "password", "new_password", "token", "mfa_token", "access_token", "refresh_token", "code", "recovery_code")}
++    assert private and not [value for value in private if value in shown]
++
++
++# ------------------------------------------------------------------------------------------------ one thing of several
++#
++# A case asks the same of several tokens, routes, devices or key ids. A defect above is often wrong for all of them at once, and
++# then the case could lose one and nobody would see it. Here exactly one is wrong, and every other answer is the right one.
++
++
++def _wrong(path, which, status=None, **adds):
++    """The route does its work, and its answer to the request that ``which`` picks has another status or something more in it."""
++    def defect(stack, patch):
++        whole = stack.edge
++
++        async def edge(method, asked, **request):
++            answer = await whole(method, asked, **request)
++            if not re.fullmatch(path, asked) or not which(stack, request, answer):
++                return answer
++            content = _json.dumps({**answer.json(), **adds}) if adds else answer.content
++            return httpx.Response(status or answer.status_code, content=content)
++
++        patch.setattr(stack, "edge", edge)
++    return defect
++
++
++def _with(**claims):
++    """The request has a token that says so."""
++    return lambda _stack, request, _answer: claims.items() <= jwt.decode(
++        request["token"], options={"verify_signature": False}).items()
++
++
++def _signed(algorithm):
++    return lambda _stack, request, _answer: jwt.get_unverified_header(request["token"])["alg"] == algorithm
++
++
++def _of_login(number, status):
++    """The request has the access token of that login of the case, and the right answer to it is ``status``."""
++    return lambda stack, request, answer: answer.status_code == status and stack.signed_in[number:number + 1] == [request["token"]]
++
++
++def _recovery_code(number):
++    """The ``number``-th time that the case gives a recovery code."""
++    return lambda stack, request, _answer: "recovery_code" in request["json"] and number == sum(
++        "recovery_code" in body for body in stack.sent)
++
++
++def _of_role(role):
++    return lambda stack, request, _answer: stack.staff.get(request["json"]["email"]) == role
++
++
++def _challenge(_stack, _request, answer):
++    return "mfa_required" in answer.json()
++
++
++def _key_of_safety_service_passes(claimed, kid):
++    """One claim with one key id is not checked."""
++    return lambda _stack, patch: _lax_service_tokens(
++        patch, lambda header, claims: (claims["sub"], header["kid"]) == (f"service:{claimed}", kid))
++
++
++def _send(change):
++    """``change(stack, answer, address)`` gives the answer of notification-service to a request to send."""
++    def defect(stack, patch):
++        whole = stack.call
++        patch.setattr(stack, "call", lambda *args, **request: change(
++            stack, whole(*args, **request), request["json"]["recipients"][0]["email"]))
++    return defect
++
++
++def _sent_and_an_error(_stack, answer, _address):
++    return e2e.HttpResult(500, None, "") if answer.status == 202 else answer
++
++
++def _not_sent(stack, answer, address):
++    stack.mail.held = [mail for mail in stack.mail.held if address not in mail.to]
++    return answer
++
++
++def _refused_and_sent(stack, answer, address):
++    if answer.status == 401:
++        stack.mail.held.append(MailMessage(id=uuid4().hex, to=[address], subject="Welcome", text="", headers={}))
++    return answer
++
++
++VERIFY, ME, REAUTH = "/api/v1/auth/mfa/verify", suite.PROFILE, "/api/v1/auth/reauth"
++STAFF_ROUTES = {"phi_read": "/api/v1/users/[0-9a-f-]{36}", "admin_route": ".*/on-call-clinicians", "acknowledge": ".*/acknowledge"}
++ONE_OF_SEVERAL = {
++    **{f"keys-{claimed}-kid-{kid}": (KEYS, _key_of_safety_service_passes(claimed, kid), "service_key_binding")
++       for claimed in ("notification-service", "user-service") for kid in (claimed, "safety-service")},
++    "keys-sent-and-an-error": (KEYS, _send(_sent_and_an_error), "service_key_accepted"),
++    "keys-accepted-and-not-sent": (KEYS, _send(_not_sent), "service_key_accepted"),
++    "keys-refused-and-sent": (KEYS, _send(_refused_and_sent), "service_key_accepted"),
++    **{f"staff-{name}-{token}": (STAFF, _wrong(path, _with(**claims), status), named)
++       for name, path in STAFF_ROUTES.items() for token, claims, status, named in (
++           ("enrollment-token", {"type": "mfa_enroll"}, 200, "mfa_enforced"),
++           ("without-the-factor", {"type": "access", "mfa": False}, 200, "mfa_enforced"),
++           ("with-the-factor", {"type": "access", "mfa": True}, 403, "mfa_accepted"))},
++    **{f"staff-login-{role}-{name}": (STAFF, _wrong(LOGIN, _of_role(role), **{name: "t"}), "mfa_enforced")
++       for role in ("clinician", "admin") for name in ("access_token", "refresh_token")},
++    **{f"mfa-login-{name}": (MFA, _wrong(LOGIN, _challenge, **{name: value}), "mfa_login")
++       for name, value in (("access_token", "t"), ("refresh_token", "t"), ("mfa_required", False))},
++    "mfa-code": (MFA, _wrong(VERIFY, lambda _stack, request, _answer: "code" in request["json"], 500), "mfa_login"),
++    "mfa-recovery-code": (MFA, _wrong(VERIFY, _recovery_code(1), 500), "mfa_login"),
++    "mfa-recovery-code-again": (MFA, _wrong(VERIFY, _recovery_code(2), 200), "mfa_login"),
++    "mfa-the-next-recovery-code": (MFA, _wrong(VERIFY, _recovery_code(3), 500), "mfa_login"),
++    "mfa-the-session-opens-nothing": (MFA, _wrong(ME, lambda *_: True, 403), "mfa_login"),
++    "reset-first-device-before": (RESET, _wrong(ME, _of_login(0, 200), 401), "login"),
++    "reset-first-device-after": (RESET, _wrong(ME, _of_login(0, 401), 200), "sessions_revoked"),
++    "reset-second-device-after": (RESET, _wrong(ME, _of_login(1, 401), 200), "sessions_revoked"),
++    "reset-new-login": (RESET, _wrong(ME, _of_login(2, 200), 403), "new_password"),
++    "reset-done-and-an-error": (RESET, _wrong(".*/password/reset", lambda _stack, _request, answer: answer.status_code == 200, 500),
++                                "password_reset"),
++    **{f"token-{algorithm}-{name}": (HS256, _wrong(re.escape(path), _signed(algorithm), status), named)
++       for algorithm, status, named in (("RS256", 401, "rs256_accepted"), ("HS256", 200, "rs256_only"))
++       for name, path in (("chat", e2e.CHAT_PATH), ("reauth", REAUTH))},
++}
++
++
++@pytest.mark.parametrize("name", ONE_OF_SEVERAL)
++async def test_one_wrong_thing_of_several_fails_at_its_hop(stack, monkeypatch, name):
++    await _fails_at_its_hop(stack, monkeypatch, *ONE_OF_SEVERAL[name])
++
++
++# ------------------------------------------------------------------------------------------------------- the helpers
++
++
++async def test_a_step_that_is_limited_is_waited_out_with_a_new_code(stack, monkeypatch):
++    slept = []
++    user = await e2e.enroll_second_factor(stack, await stack.register(stack))
++    monkeypatch.setattr(e2e.time, "sleep", slept.append)
++    answer = e2e.login(stack, user.email, user.password)
++    token = answer["mfa_token"]
++    assert answer["mfa_required"] is True and str(token) not in repr(answer)
++    stack.full = ["/api/v1/auth/mfa/verify", "/api/v1/auth/password/forgot", "/api/v1/auth/password/reset"]
++    codes = iter(["000000", user.authenticator.code()])
++    assert e2e.mfa_verify(stack, token, code=lambda: next(codes)).status_code == 200
++    link = e2e.forgot_password(stack, user.email)
++    assert e2e.reset_password(stack, link, e2e.new_password()).status_code == 200
++    assert slept.count(7.0) == 3 and not stack.full
++
++
++async def test_a_second_link_is_the_one_of_the_second_mail(stack):
++    user = await stack.register(stack)
++    first, second = (e2e.forgot_password(stack, user.email) for _ in range(2))
++    assert first != second and e2e.reset_password(stack, first, e2e.new_password()).status_code == 400
++    assert repr(second) == "<hidden>" and e2e.reset_password(stack, second, e2e.new_password()).status_code == 200
++
++
++async def test_a_code_or_a_recovery_code_and_not_both(stack):
++    for wrong in ({}, {"code": lambda: "000000", "recovery_code": "abcde-fghij"}):
++        with pytest.raises(ValueError, match="either a code or a recovery code"):
++            e2e.mfa_verify(stack, "m", **wrong)
++
++
++async def test_staff_can_be_provisioned_without_the_second_factor(stack):
++    bare = e2e.provision_clinician(stack, e2e.new_email("clin"), "+15555550100", on_call=False, enroll=False)
++    assert (bare.access_token, bare.authenticator, bare.role) == ("", None, "clinician")
++    whole = e2e.enroll_at_first_login(stack, bare)
++    assert (whole.id, whole.email, whole.role) == (bare.id, bare.email, "clinician") and whole.access_token
++    assert (await e2e.sign_in(stack, whole)).keys() == {"access_token", "refresh_token"}
++
++
++async def test_a_forged_token_differs_from_the_real_one_in_one_thing(stack):
++    real = e2e.provision_clinician(stack, e2e.new_email("clin"), "+15555550100", on_call=False).access_token
++    claims = jwt.decode(real, options={"verify_signature": False})
++    hs256, bare = e2e.mint_hs256_user_token(stack, real), e2e.mint_user_token_without_mfa(stack, real)
++    assert jwt.decode(hs256, stack.secret_value("AUTH_SECRET_KEY"), algorithms=["HS256"], audience=claims["aud"]) == claims
++    public = _json.loads(stack.secret_value("AUTH_PUBLIC_KEYS_JSON"))[jwt.get_unverified_header(bare)["kid"]]
++    assert claims["mfa"] is True and jwt.decode(bare, public, algorithms=["RS256"], audience=claims["aud"]) == {
++        **claims, "mfa": False, "amr": ["pwd"]}
++    assert {repr(token) for token in (hs256, bare, e2e.mint_service_token_with_key(stack, "safety-service", "user-service"))} == {"<hidden>"}
++
++
++def test_a_run_without_the_key_says_which_one(stack, tmp_path):
++    """The dev stack has no key files: it signs with HS256."""
++    (tmp_path / e2e.ENV_FILE_NAME).write_text("AUTH_PRIVATE_KEY_PEM=\n", encoding="utf-8")
++    stack.config = SimpleNamespace(env_file=tmp_path / e2e.ENV_FILE_NAME)
++    with pytest.raises(LookupError, match="SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service"):
++        e2e.mint_service_token_with_key(stack, "safety-service", "user-service")
++    with pytest.raises(LookupError, match="AUTH_PRIVATE_KEY_PEM"):
++        e2e.mint_user_token_without_mfa(stack, "e30.e30.")
 diff --git a/tests/solace_testing/test_mvp_039_w4_enterprise_suite.py b/tests/solace_testing/test_mvp_039_w4_enterprise_suite.py
 new file mode 100644
-index 0000000..2988660
+index 0000000..ec62967
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w4_enterprise_suite.py
-@@ -0,0 +1,90 @@
-+"""MVP-039 (WS-05.17): the W4 suite accepts a drill that passed, and names the hop of each that did not. No Docker."""
+@@ -0,0 +1,243 @@
++"""MVP-039 (WS-05.17, WS-05.18): the W4 suite accepts a drill and an alert that passed, and names the hop of each that did
++not. No Docker. The account and token cases are in test_mvp_039_w4_accounts_suite.py."""
 +from __future__ import annotations
 +
 +import json
++import re
 +from types import SimpleNamespace
 +
 +import pytest
++import yaml
 +
 +from solace_testing import e2e
 +from solace_testing.e2e_manifest import HopFailure
++from tests.e2e import test_w1_crisis_faults as faults
 +from tests.e2e import test_w4_enterprise as suite
 +
 +GOOD = {"checks": {"checksum_users": True, "audit_chain": True}, "failed_step": None, "rpo_seconds": 150, "rto_seconds": 90,
@@ -51702,3 +54392,152 @@ index 0000000..2988660
 +def test_a_drill_that_passed_with_an_edge_that_is_down_is_not_accepted(judge):
 +    hop, _ = judge(caddy=False)
 +    assert hop == "restore_drill" and "caddy" in judge.said
++
++
++# ---------------------------------------------------------------------------------------------------- alerts (WS-05.18)
++
++
++class _Alerts:
++    """A stack whose containers are only a log: ``log`` holds every fault, wait and mail in their order."""
++
++    config = SimpleNamespace(profile="strict")
++
++    def __init__(self, *, mail=True, quiet=True, restarts=True, healthy=True, stale_statuses=2):
++        self.mail, self.quiet, self.restarts, self.healthy, self.stale_statuses = mail, quiet, restarts, healthy, stale_statuses
++        self.log, self.now, self.started, self.hung = [], 0.0, "t0", False
++        self.fault = SimpleNamespace(stop=lambda *s: self.log.append(("stop", *s)), start=lambda *s: self.log.append(("start", *s)),
++                                     unpause=None)
++        self.not_live = frozenset()
++
++    def sleep(self, seconds):
++        self.now += seconds
++        if self.hung and self.restarts and self.now >= 100:
++            self.started, self.hung = "t1", False
++
++    def compose(self, *args, check=True, timeout=0.0):
++        if args == ("ps", "-q", suite.HUNG_SERVICE):
++            return SimpleNamespace(stdout="c1\n")
++        self.log.append(args)
++        if args[:2] == ("kill", "-s"):
++            self.hung = args[2] == "SIGSTOP"
++        if args[-1] == "status":
++            assert check is False
++            self.stale_statuses -= 1
++            return SimpleNamespace(returncode=1 if self.stale_statuses >= 0 else 0)
++        return SimpleNamespace(returncode=0, stdout="")
++
++    def state(self, container):
++        assert container == "c1"
++        if self.hung:       # Docker calls it healthy until its health check has failed often enough
++            health = "healthy" if self.now < 30 else "unhealthy"
++        else:
++            health = "healthy" if self.started == "t0" or self.now >= 120 else "starting"
++        return self.started, health if self.healthy else "unhealthy"
++
++    def wait_alert_quiet(self, _stack, alertname, timeout, *, service=None):
++        self.log.append(("quiet", alertname, service))
++        if not self.quiet:
++            raise TimeoutError("still firing")
++        return frozenset({"old"})
++
++    def wait_for_alert(self, _stack, alertname, timeout, *, seen=frozenset(), service=None):
++        assert seen == {"old"}
++        self.log.append(("mail", alertname, service, timeout))
++        if service == suite.HUNG_SERVICE:       # the window counts from here, and nothing is scraped before
++            assert self.state("c1") == ("t1", "healthy")
++        if not self.mail:
++            raise TimeoutError("no mail")
++
++
++@pytest.fixture
++def alerts(monkeypatch):
++    def _alerts(**world):
++        it = _Alerts(**world)
++        monkeypatch.setattr(suite, "wait_alert_quiet", it.wait_alert_quiet)
++        monkeypatch.setattr(suite, "wait_for_alert", it.wait_for_alert)
++        monkeypatch.setattr(suite, "wait_ready", lambda _stack, service, _timeout: it.log.append(("ready", service)))
++        monkeypatch.setattr(suite, "_state", it.state)
++        monkeypatch.setattr(suite, "time", SimpleNamespace(monotonic=lambda: it.now, sleep=it.sleep))
++        monkeypatch.setattr(faults, "wait_ready", lambda _stack, service, _timeout: it.log.append(("ready", service)))
++        return it
++    return _alerts
++
++
++NOTIFICATION, BACKUP = "notification-service", ("run", "--rm", "-T", "backup")
++
++
++@pytest.mark.parametrize("mail", [True, False])
++def test_notification_starts_again_whether_the_mail_came_or_not(alerts, mail):
++    stack = alerts(mail=mail)
++    if mail:
++        suite.test_stopping_notification_fires_the_crisis_path_alert_within_5_minutes(stack)
++    else:
++        with pytest.raises(HopFailure) as failed:
++            suite.test_stopping_notification_fires_the_crisis_path_alert_within_5_minutes(stack)
++        assert failed.value.hop == "crisis_path_alert"
++    assert stack.log[:4] == [("quiet", "ServiceNotReady", NOTIFICATION), ("stop", NOTIFICATION),
++                             ("mail", "ServiceNotReady", NOTIFICATION, 300), ("start", NOTIFICATION)]
++    assert ("ready", NOTIFICATION) in stack.log[4:]
++
++
++@pytest.mark.parametrize("mail", [True, False])
++def test_the_agent_is_stopped_before_its_stamps_are_aged_and_backs_up_again(alerts, mail):
++    stack = alerts(mail=mail)
++    if mail:
++        suite.test_w4_fault_alerts_fire(stack, "BackupStale")
++    else:
++        with pytest.raises(HopFailure) as failed:
++            suite.test_w4_fault_alerts_fire(stack, "BackupStale")
++        assert failed.value.hop == "w4_alert"
++    assert stack.log == [("quiet", "BackupStale", None), ("stop", "pg-backup"), (*BACKUP, "age-metric", "100000"),
++                         ("mail", "BackupStale", None, 420), ("start", "pg-backup"), *[(*BACKUP, "status")] * 3]
++
++
++def test_an_agent_that_does_not_back_up_again_is_named(alerts):
++    with pytest.raises(HopFailure) as failed:
++        suite.test_w4_fault_alerts_fire(alerts(stale_statuses=10_000), "BackupStale")
++    assert failed.value.hop == "stack_restored"
++
++
++@pytest.mark.parametrize(("world", "named"), [({}, None), ({"mail": False}, "w4_alert"), ({"restarts": False}, "w4_fault"),
++                                              ({"healthy": False}, "w4_fault")])
++def test_a_service_that_hangs_is_never_left_hanging(alerts, world, named):
++    stack = alerts(**world)
++    if named is None:
++        suite.test_w4_fault_alerts_fire(stack, "ContainerUnhealthy")
++    else:
++        with pytest.raises(HopFailure) as failed:
++            suite.test_w4_fault_alerts_fire(stack, "ContainerUnhealthy")
++        assert failed.value.hop == named
++    hung = suite.HUNG_SERVICE
++    assert stack.log[0] == ("quiet", "ContainerUnhealthy", hung) and stack.log[-1] == ("ready", hung) and not stack.hung
++    signals = [args[2] for args in stack.log if args[:2] == ("kill", "-s")]
++    # one that autoheal restarted runs already, and a signal to it would prove nothing
++    assert signals == {"restarts": ["SIGSTOP", "SIGCONT"], "healthy": ["SIGCONT"]}.get(next(iter(world), ""), ["SIGSTOP"])
++    if named in (None, "w4_alert"):
++        assert ("mail", "ContainerUnhealthy", hung, 180) in stack.log
++
++
++def test_an_alert_of_before_stops_the_case_before_any_fault(alerts):
++    for run in (lambda stack: suite.test_w4_fault_alerts_fire(stack, "BackupStale"),
++                suite.test_stopping_notification_fires_the_crisis_path_alert_within_5_minutes):
++        stack = alerts(quiet=False)
++        with pytest.raises(HopFailure) as failed:
++            run(stack)
++        assert failed.value.hop == "alert_quiet" and [entry[0] for entry in stack.log] == ["quiet"]
++
++
++def test_the_windows_are_those_of_the_rules():
++    rules = yaml.safe_load((e2e.ROOT / "infrastructure" / "prometheus" / "rules" / "solace.yml").read_text(encoding="utf-8"))
++    windows = {rule["alert"]: rule["for"] for group in rules["groups"] for rule in group["rules"]
++               if rule.get("alert") in suite.RULE_WINDOW_S}
++    seconds = {name: int(window[:-1]) * {"s": 1, "m": 60}[window[-1]] for name, window in windows.items()}
++    assert seconds == suite.RULE_WINDOW_S
++    text = (e2e.ROOT / "infrastructure" / "prometheus" / "rules" / "solace.yml").read_text(encoding="utf-8")
++    limit = re.search(r'store="postgres_base"\}\[30m\]\)\) > (\d+)', text)
++    assert suite.STALE_S > int(limit[1])
++
++
++def test_the_hung_service_is_one_that_autoheal_restarts():
++    compose = e2e.load_compose_yaml((e2e.ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
++    assert str(compose["services"][suite.HUNG_SERVICE]["labels"]["solace.autoheal"]) == "true"

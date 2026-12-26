@@ -1,7 +1,7 @@
 #!/bin/bash
 # qmerge.sh <worktree of the lane> <head tree> <task> <group>...: one after the other (merge.lock): apply the lane's diff to
 # w3bug, compare each file with the reviewed one, commit, run the groups ("R:" in front: with real infrastructure), 3 at once.
-P=/tmp/claude-0/s/817651089420/scratchpad; W=$P/wt/w3bug; L=$1; T=$2; K=$3; shift 3; exec 9> $P/w123/merge.lock; flock 9; cd /home/user/Solace-AI
+P=/tmp/claude-0/s/817651089420/scratchpad; W=$P/wt/${QW:-w3bug}; L=$1; T=$2; K=$3; shift 3; exec 9> $P/w123/merge.lock; flock 9; cd /home/user/Solace-AI
 git diff --binary $(git -C $P/wt/$L rev-parse HEAD) $T -- . ':!docs/mvp' > $P/d/$K.patch
 git -C $W apply --3way --index $P/d/$K.patch > $P/d/$K.log 2>&1 || { echo "CONFLICT $K"; grep -iE "conflict|error" $P/d/$K.log; git -C $W diff --name-only --diff-filter=U; exit 1; }
 for f in $(git apply --numstat $P/d/$K.patch | cut -f3); do [ "$(git -C $W rev-parse -q --verify :$f)" = "$(git rev-parse -q --verify $T:$f)" ] || echo "joined with other changes: $f"; done

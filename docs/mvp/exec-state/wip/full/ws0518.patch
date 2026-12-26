@@ -52018,10 +52018,10 @@ index 426bad9..20274cc 100644
 +    assert (await detector.assess(SEED_TEXT)).contributing_sources
 diff --git a/tests/solace_testing/test_mvp_039_w4_accounts_suite.py b/tests/solace_testing/test_mvp_039_w4_accounts_suite.py
 new file mode 100644
-index 0000000..70cd8dc
+index 0000000..474299c
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w4_accounts_suite.py
-@@ -0,0 +1,645 @@
+@@ -0,0 +1,640 @@
 +"""MVP-039 (WS-05.18): the account and token cases of the W4 suite pass on the real routes and name the hop of each defect.
 +
 +The bodies and the helpers of solace_testing.e2e run on the real code of user-service and notification-service in this process:
@@ -52389,8 +52389,8 @@ index 0000000..70cd8dc
 +
 +
 +def _accepted_but_not_done(stack, patch):
-+    patch.setattr(suite, "crisis_episodes", lambda *_, **__: [
-+        {**one, "status": "open"} for one in stack.crisis_episodes(*_, **__)])
++    patch.setattr(suite, "crisis_episodes", lambda *args, **options: [
++        {**one, "status": "open"} for one in stack.crisis_episodes(*args, **options)])
 +
 +
 +def _never_refused(stack, patch, path):
@@ -52499,7 +52499,8 @@ index 0000000..70cd8dc
 +            answer = await whole(method, asked, **request)
 +            if not re.fullmatch(path, asked) or not which(stack, request, answer):
 +                return answer
-+            return httpx.Response(status or answer.status_code, content=_json.dumps({**answer.json(), **adds}) if adds else answer.content)
++            content = _json.dumps({**answer.json(), **adds}) if adds else answer.content
++            return httpx.Response(status or answer.status_code, content=content)
 +
 +        patch.setattr(stack, "edge", edge)
 +    return defect
@@ -52522,14 +52523,8 @@ index 0000000..70cd8dc
 +
 +def _recovery_code(number):
 +    """The ``number``-th time that the case gives a recovery code."""
-+    given = []
-+
-+    def which(_stack, request, _answer):
-+        if "recovery_code" not in request["json"]:
-+            return False
-+        given.append(1)
-+        return len(given) == number
-+    return which
++    return lambda stack, request, _answer: "recovery_code" in request["json"] and number == sum(
++        "recovery_code" in body for body in stack.sent)
 +
 +
 +def _of_role(role):

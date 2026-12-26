@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-26 (16:04 UTC): W1 to W3 clean-up landed (`223ab09`); W4 tree `w4fix` at `1f49193`; first W4 live run 159 of 159
+- At 16:03 UTC (tracker): 276 of 334 done; 40 held in review; 4 in progress; 14 not started. 198 files in `exec-state/pending/`. Pushed `223ab09` (14:06 UTC) and `5a36946` (15:10 UTC; HEAD). The next commit is at about 16:12 UTC.
+- W1 to W3 clean-up landed on the branch (`223ab09`). Testing round: 747 test files, 41,388 passed; live 169 of 169 in strict and dev.
+- W4 tree (`w4fix`, now `1f49193`; copy `wip/W4-TREE-with-fixes.patch.gz`): word list 1.1 joined; WS-01.10, WS-05.18 and WS-01.13 clean and joined; `cryptography` 50.0.2; one live audit test of W3 that a join had lost is back. First live run of the whole tree: 159 of 159 (strict 122 with the audit journey and autoheal; dev 37).
+- Still open for W4: WS-04.14 (log pipeline; fix round 1, `wf_34424172-146`); the increment of WS-12.F5 (fix round 3, `wf_b2ec8f42-c50`; one important finding: negated forms of rule `SI-NO-REASON`); the live run of `tests/e2e/test_w4_enterprise.py` (started 15:59 UTC). Then a full test round, a last live run and the landing.
+- W5 started in free places, held until W4 has landed: WS-16.19 (`wf_812714c6-ffc`), WS-18.17 (`wf_e32a5c1a-06d`), WS-06.13 (`wf_e4b90767-c68`).
+- The W4 tree needs its own test environment (`requirements-dev.lock` of the W4 tree, `cryptography` 50.0.2); the shared `.venv` is synced to it at the W4 landing.
+- ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-26 (14:05 UTC): clean-up of W1 to W3 complete (in the 14:06 commit); testing round and final live run pass; W4 in `w4fix`
 - At 14:03 UTC (tracker): 276 of 334 done; 37 held in review; 0 in progress; 21 not started. 198 files in `exec-state/pending/`. HEAD `1dcc028` at 14:03 UTC; the 14:06 UTC commit follows.
 - The clean-up of W1 to W3 is complete: all audit rows; the follow-ups WS-03.F4, 03.F5, 04.F4, 04.F5, 06.F3, 06.F4, 10.F2, 12.F4, 13.F4, 13.F6, 13.F7, 13.F8, 14.F5, 14.F6, 15.F2, 15.F3, 16.F3; all seven important bugs of the bug round; the live restart suite; word list 1.1 (WS-12.F5).

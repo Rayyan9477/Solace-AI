@@ -2,15 +2,16 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-## 1. Where things stand (14:05 UTC, 2026-12-26)
+## 1. Where things stand (16:04 UTC, 2026-12-26)
 
-- **Clean-up of W1 to W3 is complete** and goes into the session branch in the commit of 14:06 UTC (HEAD `1dcc028` at 14:03 UTC; the 14:06 commit follows). It has all audit rows, the follow-ups (WS-03.F4, 03.F5, 04.F4, 04.F5, 06.F3, 06.F4, 10.F2, 12.F4, 13.F4, 13.F6, 13.F7, 13.F8, 14.F5, 14.F6, 15.F2, 15.F3, 16.F3), all seven important bugs of the bug round, the live restart suite and word list 1.1 (WS-12.F5). [controller]
-- **Owner order (23:20 UTC, 25 Dec):** clean-up first; then the testing round and the bug round; then W4. No merge to `main` now; clinical sign-off later. `main` is `1a720d3`; do not touch it. ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time. [owner, via controller]
-- **Testing round evidence:** 747 test files, 41,388 passed. Every group with the word list again: 44,316 passed (17 wall-clock cases on the overloaded machine; their 15 files passed twice alone). [controller]
-- **Final live run, 169 of 169.** Strict: boot 56, chat 29, crisis 14, phrase recall 1, negative phrases 3, faults 14, restart 2, selftest 13. Dev: boot 25, chat 12. [controller]
-- **Open around it (not blocking the commit):** three minor findings of WS-12.F5 come as an increment before the W4 landing (round 3 of `wf_b2ec8f42-c50`); a rare 502 at the edge, seen once in the first live run (cause open, not seen again); the limit on roster lookups under a storm of pages (hand-off written). [controller]
-- **W4 next:** worktree `w4fix` (`077638b`) = all held W4 and W5 tasks plus the clean-up, without word list 1.1; tested (56,731 passed; seven join spots closed and reviewed). Copy: `exec-state/wip/W4-TREE-with-fixes.patch.gz`. Not started in W4: WS-01.10, WS-01.13, WS-04.14, WS-05.18. Then the W4 live pass and the landing. [controller]
-- **Tracker, 14:03 UTC:** done 276 of 334; held (review) 37; not started 21. Pending patches: 198 files in `exec-state/pending/`. [tracker; ls pending]
+- **Pushed:** `223ab09` (14:06 UTC: the W1 to W3 clean-up landed) and `5a36946` (15:10 UTC; HEAD). The next commit is at about 16:12 UTC. `main` is `1a720d3`; do not touch it. [controller]
+- **Clean-up of W1 to W3:** landed on the branch (`223ab09`). Testing round evidence (14:05 UTC): 747 test files, 41,388 passed; live 169 of 169 in strict and dev. [controller]
+- **Owner order:** the clean-up and the testing round on W1 to W3 are done; W4 is under way; no merge to `main` now; clinical sign-off later. ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time. [owner, via controller]
+- **W4 tree `w4fix` (now `1f49193`;** copy `exec-state/wip/W4-TREE-with-fixes.patch.gz`): word list 1.1 joined; WS-01.10, WS-05.18 and WS-01.13 clean and joined; `cryptography` 50.0.2; one live audit test of W3 that a join had lost is back. First live run of the whole tree: 159 of 159 (strict 122 with the audit journey and autoheal; dev 37). [controller]
+- **Still open for W4:** WS-04.14 (log pipeline; fix round 1, `wf_34424172-146`); the increment of WS-12.F5 (fix round 3, `wf_b2ec8f42-c50`; one important finding: negated forms of rule `SI-NO-REASON`); the live run of `tests/e2e/test_w4_enterprise.py` (started 15:59 UTC). Then a full test round, a last live run and the landing. [controller]
+- **W5 in free places, held until W4 has landed:** WS-16.19 (`wf_812714c6-ffc`), WS-18.17 (`wf_e32a5c1a-06d`), WS-06.13 (`wf_e4b90767-c68`). [controller]
+- **Test environment:** the W4 tree needs its own environment (`requirements-dev.lock` of the W4 tree, `cryptography` 50.0.2). The shared `.venv` is synced to it at the W4 landing. [controller]
+- **Tracker, 16:03 UTC:** done 276 of 334; held (review) 40; in progress 4; not started 14. Pending patches: 198 files in `exec-state/pending/`. [tracker; ls pending]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
 
 ## 2. How to resume in a new session

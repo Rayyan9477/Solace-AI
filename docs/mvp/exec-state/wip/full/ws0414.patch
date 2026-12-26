@@ -2964,10 +2964,10 @@ index 0000000..4f610e1
 +  postgres-ca.crt:
 +    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/postgres-ca.crt
 diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
-index ba81af3..8005c50 100644
+index ba81af3..693bb39 100644
 --- a/docker-compose.observability.yml
 +++ b/docker-compose.observability.yml
-@@ -1,17 +1,42 @@
+@@ -1,17 +1,43 @@
 -# Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml.
 +# Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml, and
 +# node-exporter for the disks of the host, the backups and the nightly audit check (MVP-044, WS-04.12). And autoheal,
@@ -2983,8 +2983,10 @@ index ba81af3..8005c50 100644
 +# of a replaced container are gone.
  #
 -# It adds services only and redefines no base service. The recipient and the relay have no default, so an alert
-+# It adds services, and of the base services it only says that the app services depend on alloy (at the end). The recipient and the relay have no default, so an alert
- # can never go to a placeholder address. The alertmanager environment is exactly the six ALERTMANAGER_* rows of
+-# can never go to a placeholder address. The alertmanager environment is exactly the six ALERTMANAGER_* rows of
++# It adds services. Of the base services it only says that the app services depend on alloy, and that grafana and
++# prometheus join the network of the logs (at the end). The recipient and the relay have no default, so an alert can
++# never go to a placeholder address. The alertmanager environment is exactly the six ALERTMANAGER_* rows of
  # deploy/env/env-contract.yaml; the password is a file, like every secret (docker-compose.yml, SECRETS): in strict the
  # file ALERTMANAGER_SMTP_PASSWORD of SOLACE_SECRETS_DIR (empty: no login), never a line of the env file.
  # Runbook: docs/runbooks/alerting.md.
@@ -3015,7 +3017,15 @@ index ba81af3..8005c50 100644
      # renders the config from the environment, refuses an unusable one (exit 64), then execs alertmanager
      entrypoint: ["/bin/sh", "/etc/alertmanager-src/render-config.sh"]
      environment:
-@@ -47,5 +72,242 @@ services:
+@@ -33,6 +59,7 @@ services:
+       - /run/alertmanager:uid=65534,gid=65534,mode=0700
+     networks:
+       - monitoring
++      - logs   # Loki sends its alerts here
+     # `docker compose ps alertmanager` shows a hung process as unhealthy
+     healthcheck:
+       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/healthy"]
+@@ -47,5 +74,253 @@ services:
          max-size: "10m"
          max-file: "3"
  
@@ -3145,7 +3155,8 @@ index ba81af3..8005c50 100644
 +        max-size: "10m"
 +        max-file: "3"
 +
-+  # The logs (MVP-114). Neither has a login and neither publishes a port.
++  # The logs (MVP-114). Neither has a login and neither publishes a port, so they are on a network of their own: whoever
++  # reaches Loki reads every line, user ids included, and can stop it with one request.
 +  loki:
 +    image: grafana/loki:3.1.1@sha256:e689cc634841c937de4d7ea6157f17e29cf257d6a320f1c293ab18d46cfea986
 +    command: ["-config.file=/etc/loki/loki-config.yml"]
@@ -3165,7 +3176,7 @@ index ba81af3..8005c50 100644
 +      - loki_data:/loki
 +    tmpfs: ["/tmp"]
 +    networks:
-+      - monitoring
++      - logs
 +    healthcheck:
 +      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3100/ready"]
 +      interval: 30s
@@ -3207,7 +3218,7 @@ index ba81af3..8005c50 100644
 +      - alloy_data:/var/lib/alloy/data
 +    tmpfs: ["/tmp"]
 +    networks:
-+      - monitoring
++      - logs
 +      - socketproxy
 +    # service_started: neither may hold up the app services, which wait for alloy
 +    depends_on:
@@ -3244,7 +3255,17 @@ index ba81af3..8005c50 100644
 +  orchestrator-service: *shipped
 +  analytics-service: *shipped
 +
++  # next to the networks of docker-compose.yml: one reads the logs, the other asks whether the pipeline works
++  grafana:
++    networks: [logs]
++  prometheus:
++    networks: [logs]
++
 +networks:
++  # loki, alloy and who needs them: grafana, prometheus and alertmanager. Nobody else, least of all caddy; no way out of
++  # the host.
++  logs:
++    internal: true
 +  # docker-socket-proxy and who reads through it, nobody else; no way out of the host
 +  socketproxy:
 +    internal: true
@@ -10133,7 +10154,7 @@ index 7698952..0000000
 -}
 \ No newline at end of file
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index c9dc910..a9dcd0f 100644
+index c9dc910..16e4a64 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -5,18 +5,19 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
@@ -10259,7 +10280,7 @@ index c9dc910..a9dcd0f 100644
  ## MonitoringAlertDeliveryFailed
  
  **Meaning.** Within about the last hour, notification-service had a risk monitoring summary to send and no clinician and no fallback mailbox accepted it. A summary is about a patient whose risk was assessed as elevated but not as a crisis. Nobody is paged for that, so this mail is the only notice a clinician gets. **Nothing is lost:** the service keeps the summary, adds new assessments to it and tries it again, first after a minute and then with growing pauses of up to an hour, until somebody has it. Metric: `solace_monitoring_alert_delivery_total{outcome="failed"}`.
-@@ -295,3 +353,269 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+@@ -295,3 +353,287 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
     ```
  
  **Escalate** to the on-call clinical lead if step 4 still shows a summary that is more than 2 hours old: they decide who looks after these patients until the mail works. Otherwise tell the notification owner.
@@ -10278,21 +10299,36 @@ index c9dc910..a9dcd0f 100644
 +
 +A line holds user and session ids. Do not copy it into a mail, a ticket or a chat that is not meant for patient data.
 +
-+Loki has no login and publishes no port: everything on the network `monitoring` can read it, so put nothing else on that network. Limits of the copy:
++Loki has no login and publishes no port. It is on the network `logs`, with Alloy, Grafana, Prometheus and Alertmanager only: whoever reaches it can read every line and stop it, so put nothing else on that network. Limits of the copy:
 +
 +- A container that ends for good within about 10 seconds of its start (a `migrate` that fails at once) is not copied: `docker compose logs migrate`.
-+- While Alloy or Loki is down nothing is copied. Alloy reads on from where it stopped when it is back, but not the lines of a container that was removed meanwhile. A line that arrives more than an hour late fires no alert: after [LogPipelineDown](#logpipelinedown), search for the events of the [alerts on log lines](#finding-logs) yourself.
++- While Loki is down, Alloy tries without end and reads on from where it stopped when Loki is back. Lost are only the lines of a container that was removed meanwhile, and, when Alloy itself stops while Loki is down, the few lines that it had already read (at most about 1 MiB). `docker compose logs <service>` still has those, as long as the container is there.
++- A line that arrives more than an hour late fires no alert: after [LogPipelineDown](#logpipelinedown), search for the events of the [alerts on log lines](#finding-logs) yourself.
 +- The alerts read JSON lines, which staging and production always write. A dev service with debug on writes plain text and fires none.
++
++### From a line to a person
++
++Some lines name no user. A line that was written inside a request also holds `request_id`, `correlation_id` and `turn_id`, and the services pass these on to each other. A line without them was not written for one request.
++
++1. Search the `request_id` through all services: `{service=~".+"} |= "<request id>"`. `chat_request_received` (orchestrator) and `safety_check_requested` (safety) hold the `user_id` of the turn.
++2. Nothing? The message can have come over a WebSocket. All lines of one socket have the same `correlation_id`: `{service=~".+"} |= "<correlation id>"`. `websocket_connected` holds the `user_id` and the `session_id`.
++3. Still nothing, or the line is older than 31 days: ask the audit trail, which has a row for each turn. `subject_user_id` is the person; when it is empty, `actor_id` is who asked.
++
++   ```bash
++   docker compose exec postgres psql -U postgres -d solace -c "SELECT occurred_at, writer_service, action, subject_user_id, actor_id FROM audit_events WHERE request_id = '<request id>' OR correlation_id = '<correlation id>' ORDER BY occurred_at"
++   ```
++
++If no step gives a user, tell the clinical lead so, with the time of the line, the service, `error_type` or `reason`, and the ids of the line. Do not wait with the call until you have a name.
 +
 +## LogPipelineDown
 +
-+**Meaning.** Alloy or Loki is down, Alloy cannot ask Docker for the containers, lines are refused, or Loki cannot evaluate its rules. While this lasts, none of the alerts on log lines can fire, so a lost crisis record would go unnoticed.
++**Meaning.** Alloy or Loki is down, Alloy cannot ask Docker for the containers, Loki does not take the lines, Loki cannot write to its disk, or Loki cannot evaluate its rules. While this lasts, none of the alerts on log lines can fire, so a lost crisis record would go unnoticed.
 +
 +**First checks**
 +
 +1. `docker compose ps alloy loki docker-socket-proxy`, then `docker compose logs --tail 50 alloy loki`.
-+2. Is the disk full ([HostDiskUsage](#hostdiskusage))? Loki then refuses lines.
-+3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|chat_refused_message|user_pii_unreadable|care_team_patient_unreadable"` ([Finding logs](#finding-logs)). Lines of a container that was replaced during the outage are lost; ask the clinical lead to look at the crisis alerts of that time.
++2. Is the disk full ([HostDiskUsage](#hostdiskusage))? Loki then still takes every line, but holds them in memory only. **Free the disk before you restart Loki or the host:** then nothing is lost. After a restart with a full disk the lines since then are gone, and Alloy does not send them again.
++3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|chat_refused_message|user_pii_unreadable|care_team_patient_unreadable"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes. **An empty answer is no proof** if Alloy, Loki or a service was restarted or replaced during the outage. Search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. The lines of a container that was replaced during the outage are lost: ask the clinical lead to look at the crisis alerts of that time.
 +
 +**Escalate** to the platform owner at once, and to the clinical lead if the outage lasted more than an hour.
 +
@@ -10302,8 +10338,8 @@ index c9dc910..a9dcd0f 100644
 +
 +**First checks**
 +
-+1. Find the line, which names the turn and the user: `{service=~".+"} |= "safety_crisis_record_lost"` ([Finding logs](#finding-logs)).
-+2. Give user and session of each line to the on-call clinical lead, who looks after the person and records the case by hand.
++1. Find the line: `{service=~".+"} |= "safety_crisis_record_lost"` ([Finding logs](#finding-logs)). The line holds `user_id` and `correlation_id` (the id of the turn), but no session.
++2. Give the user id and the time of each line to the on-call clinical lead, who looks after the person and records the case by hand.
 +3. Is the database down? Do not stop or redeploy the safety service or the orchestrator while it is.
 +
 +**Escalate** to the on-call clinical lead at once: a person in danger may be waiting and nobody was told.
@@ -10314,8 +10350,8 @@ index c9dc910..a9dcd0f 100644
 +
 +**First checks**
 +
-+1. Find the line, which names the turn and the user: `{service=~".+"} |= "safety_crisis_record_retry_full"` ([Finding logs](#finding-logs)).
-+2. Give user and session of each line to the on-call clinical lead, who looks after the person and records the case by hand.
++1. Find the line: `{service=~".+"} |= "safety_crisis_record_retry_full"` ([Finding logs](#finding-logs)). The line holds `user_id` and `correlation_id` (the id of the turn), but no session.
++2. Give the user id and the time of each line to the on-call clinical lead, who looks after the person and records the case by hand.
 +3. Look for the database fault: `safety_crisis_record_failed` lines. Do not restart the service while records wait.
 +
 +**Escalate** to the on-call clinical lead at once: a person in danger may be waiting and nobody was told.
@@ -10326,7 +10362,7 @@ index c9dc910..a9dcd0f 100644
 +
 +**First checks**
 +
-+1. Find the line, which names the turn and the user: `{service=~".+"} |= "publish_retry_abandoned"` ([Finding logs](#finding-logs)).
++1. Find the line: `{service=~".+"} |= "publish_retry_abandoned"` ([Finding logs](#finding-logs)). The line holds `user_id`, `session_id`, `correlation_id` (the id of the turn) and `event_id`.
 +2. Give user and session of each line to the on-call clinical lead.
 +3. Look for the reason of the failed publishes: [CrisisEventPublishFailures](#crisiseventpublishfailures).
 +
@@ -10338,7 +10374,7 @@ index c9dc910..a9dcd0f 100644
 +
 +**First checks**
 +
-+1. Find the line, which names the turn and the user: `{service=~".+"} |= "publish_retry_full"` ([Finding logs](#finding-logs)).
++1. Find the line: `{service=~".+"} |= "publish_retry_full"` ([Finding logs](#finding-logs)). The line holds `user_id`, `session_id`, `correlation_id` (the id of the turn), `event_id` and `pending` (how many wait).
 +2. Give user and session of each line to the on-call clinical lead.
 +3. Fix the database or Kafka: [CrisisEventPublishFailures](#crisiseventpublishfailures).
 +
@@ -10350,21 +10386,23 @@ index c9dc910..a9dcd0f 100644
 +
 +**First checks**
 +
-+1. Find the line, which names the turn and the user: `{service=~".+"} |= "crisis_screen_failed"` ([Finding logs](#finding-logs)).
-+2. In the orchestrator, therapy and diagnosis the turn goes on as a crisis; check that a page went out. In the memory service the record is left out of the crisis history until it is screened again.
-+3. Records that could not be screened have to be screened again once the fault is fixed.
++1. Find the line: `{service=~".+"} |= "crisis_screen_failed"` ([Finding logs](#finding-logs)). The line holds `error_type`. In the memory service it also holds `user_id`, `session_id`, `record_id` and `lexicon_version`. In the orchestrator, therapy and diagnosis it names no user.
++2. For a line without a user, take its `request_id` and go [from the line to the person](#from-a-line-to-a-person).
++3. In the orchestrator, therapy and diagnosis the turn goes on as a crisis; check that a page went out. In the memory service the record is left out of the crisis history until it is screened again.
++4. Records that could not be screened have to be screened again once the fault is fixed.
 +
 +**Escalate** to the on-call clinical lead, and to the platform owner if more lines follow.
 +
 +## RefusedMessageNotScreened
 +
-+**Meaning.** A chat message was refused (no consent, too long or too many) and was also not screened for crisis (`chat_refused_message_not_screened`). The mail stays `FIRING` for an hour after the last such line.
++**Meaning.** A chat message was refused because its user had sent too many, and it was also not screened for crisis (`chat_refused_message_not_screened`). The mail stays `FIRING` for an hour after the last such line.
 +
 +**First checks**
 +
-+1. Find the line, which names the turn and the user: `{service=~".+"} |= "chat_refused_message_not_screened"` ([Finding logs](#finding-logs)).
++1. Find the line: `{service=~".+"} |= "chat_refused_message_not_screened"` ([Finding logs](#finding-logs)). The line holds `reason`, for a failed screen also `error_type`, and the `request_id`, `correlation_id` and `turn_id` of the refused request. It names no user.
 +2. `reason` is `too_many_screens` (a flood) or `failed` (the screen itself).
-+3. The message is not kept. Give the time and the turn to the on-call clinical lead.
++3. Look for the person. The request was refused before any service noted its user, and it has no row in the audit trail, so its `request_id` normally leads nowhere. Its `correlation_id` can lead to other requests, if the client sends the same one each time ([From a line to a person](#from-a-line-to-a-person)). Otherwise list who was chatting just before, because the user had already sent many messages: `{service="safety-service"} |= "safety_check_requested"` for the 10 minutes before the line. The user ids with the most lines are the likely ones.
++4. The message is not kept. Give the clinical lead the time of the line, the `reason` and these user ids, and say that they are a guess.
 +
 +**Escalate** to the on-call clinical lead at once: a person in danger may be waiting and nobody was told.
 +
@@ -10374,8 +10412,9 @@ index c9dc910..a9dcd0f 100644
 +
 +**First checks**
 +
-+1. Find the line, which names the turn and the user: `{service=~".+"} |= "chat_refused_messages_left_at_stop"` ([Finding logs](#finding-logs)).
-+2. Was it a deploy? Look for the requests of the last minute before the stop.
++1. Find the line: `{service=~".+"} |= "chat_refused_messages_left_at_stop"` ([Finding logs](#finding-logs)). The line holds `tasks`, the count of these messages, and nothing else: no user, no turn and no request. Nothing leads from it to a person.
++2. Was it a deploy? List who was chatting in the 10 minutes before the stop: `{service="safety-service"} |= "safety_check_requested"`. The refused messages are probably theirs.
++3. Give the clinical lead the time of the stop, the count and these user ids, and say that they are a guess.
 +
 +**Escalate** to the on-call clinical lead.
 +
@@ -10385,7 +10424,7 @@ index c9dc910..a9dcd0f 100644
 +
 +**First checks**
 +
-+1. Find the line, which names the turn and the user: `{service=~".+"} |= "user_pii_unreadable"` ([Finding logs](#finding-logs)).
++1. Find the line: `{service=~".+"} |= "user_pii_unreadable"` ([Finding logs](#finding-logs)). The line holds `user_id` and `field`.
 +2. Was an encryption key rotated or retired? [secrets runbook](secrets.md).
 +
 +**Escalate** to the platform owner at once, and tell the clinical lead which users are affected.
@@ -10396,7 +10435,7 @@ index c9dc910..a9dcd0f 100644
 +
 +**First checks**
 +
-+1. Find the line, which names the turn and the user: `{service=~".+"} |= "care_team_patient_unreadable"` ([Finding logs](#finding-logs)).
++1. Find the line: `{service=~".+"} |= "care_team_patient_unreadable"` ([Finding logs](#finding-logs)). The line holds `user_id`, the patient.
 +2. Was an encryption key rotated or retired? [secrets runbook](secrets.md).
 +
 +**Escalate** to the clinical lead at once, so that the patient is followed by another way, and to the platform owner.
@@ -10407,7 +10446,7 @@ index c9dc910..a9dcd0f 100644
 +
 +**First checks**
 +
-+1. Find the line, which names the turn and the user: `{service=~".+"} |= "erased_account_sessions_not_revoked"` ([Finding logs](#finding-logs)).
++1. Find the line: `{service=~".+"} |= "erased_account_sessions_not_revoked"` ([Finding logs](#finding-logs)). The line holds `user_id`, `erased` (whether the account is gone), `step` and `error_type`.
 +2. Is Redis up? End the sessions of the user id of the line by hand once it is.
 +
 +**Escalate** to the privacy owner.
@@ -10418,7 +10457,7 @@ index c9dc910..a9dcd0f 100644
 +
 +**First checks**
 +
-+1. Find the line, which names the turn and the user: `{service=~".+"} |= "consent_claim_unavailable"` ([Finding logs](#finding-logs)). `error_type` says why.
++1. Find the line: `{service=~".+"} |= "consent_claim_unavailable"` ([Finding logs](#finding-logs)). The line holds `user_id` and `error_type`, which says why.
 +2. Is the database up and migrated?
 +
 +**Escalate** to the platform owner at once: people in need cannot chat.
@@ -12943,10 +12982,10 @@ index 0000000..31d1ed8
 +    server socket /var/run/docker.sock
 diff --git a/infrastructure/grafana/alloy/config.alloy b/infrastructure/grafana/alloy/config.alloy
 new file mode 100644
-index 0000000..5b5c441
+index 0000000..b74efb1
 --- /dev/null
 +++ b/infrastructure/grafana/alloy/config.alloy
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,69 @@
 +// Alloy (MVP-114, WS-04.14): reads the container logs through docker-socket-proxy (never the Docker socket) and sends
 +// them to Loki. Only the lines of this compose project, and only of the services below: not postgres, kafka or caddy,
 +// whose lines can hold statement text or a one-time token in a query string.
@@ -13009,17 +13048,23 @@ index 0000000..5b5c441
 +loki.write "loki" {
 +	endpoint {
 +		url = "http://loki:3100/loki/api/v1/push"
++
++		// Without end: with a limit a batch is dropped, and its lines are never read again. Until Loki answers, the readers
++		// wait where they are. LogPipelineDown sees the retries.
++		max_backoff_retries = 0
++		max_backoff_period  = "30s"
 +	}
 +}
 diff --git a/infrastructure/grafana/loki/loki-config.yml b/infrastructure/grafana/loki/loki-config.yml
 new file mode 100644
-index 0000000..0b7d257
+index 0000000..147c389
 --- /dev/null
 +++ b/infrastructure/grafana/loki/loki-config.yml
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,65 @@
 +# Loki (MVP-114, WS-04.14): one process, everything on the volume loki_data, lines kept 31 days (D-10; the 6-year audit
 +# trail is the table audit_events, not these logs). Only Alloy writes to it; Grafana and the ruler read it.
-+# There is no login: it is on the network monitoring alone and its port is published nowhere.
++# There is no login: it is on the network logs alone, with nobody but these and Prometheus and Alertmanager, and its port
++# is published nowhere.
 +auth_enabled: false
 +
 +server:
@@ -13364,7 +13409,7 @@ index 8e23290..4d073e4 100644
 +        labels:
 +          service: alloy
 diff --git a/infrastructure/prometheus/rules/solace.yml b/infrastructure/prometheus/rules/solace.yml
-index b3e6f42..5a10e8a 100644
+index b3e6f42..edba6dd 100644
 --- a/infrastructure/prometheus/rules/solace.yml
 +++ b/infrastructure/prometheus/rules/solace.yml
 @@ -1,8 +1,10 @@
@@ -13445,14 +13490,16 @@ index b3e6f42..5a10e8a 100644
        # D-06: an ELEVATED assessment pages nobody, so the summary is the only notice a clinician gets. The service
        # tries an owed one at least once an hour, which is within the hour of keep_firing_for and the 5 minutes before it.
        - alert: MonitoringAlertDeliveryFailed
-@@ -340,3 +392,148 @@ groups:
+@@ -340,3 +392,156 @@ groups:
          annotations:
            summary: "{{ $labels.service }} could not deliver a risk monitoring summary to any clinician in the last 5 minutes"
            runbook_url: docs/runbooks/alerting.md#monitoringalertdeliveryfailed
 +
 +  # The alerts on log lines are rules of Loki (infrastructure/grafana/loki/rules). They fail in silence when the pipeline
-+  # does: Alloy or Loki is down, Alloy cannot ask Docker for the containers, lines are dropped, or the ruler cannot
-+  # evaluate (MVP-114, WS-04.14).
++  # does: Alloy or Loki is down, Alloy cannot ask Docker for the containers, lines are dropped or wait because Loki does
++  # not take them, the ruler cannot evaluate, or the disk is full: Loki then still says yes to every line and holds it in
++  # memory only (MVP-114, WS-04.14).
++  # The retries have a short window: each restart of Loki causes some, and nothing is lost by them.
 +  - name: solace-logs
 +    rules:
 +      - alert: LogPipelineDown
@@ -13463,7 +13510,13 @@ index b3e6f42..5a10e8a 100644
 +          or
 +          sum by (service) (increase(loki_write_dropped_entries_total{job="alloy"}[10m])) > 0
 +          or
++          sum by (service) (increase(loki_write_batch_retries_total{job="alloy"}[2m])) > 0
++          or
 +          sum by (service) (increase(loki_prometheus_rule_evaluation_failures_total{job="loki"}[10m])) > 0
++          or
++          sum by (service) (increase(loki_ingester_wal_disk_full_failures_total{job="loki"}[10m])) > 0
++          or
++          sum by (service) (increase(loki_ingester_chunks_flush_failures_total{job="loki"}[10m])) > 0
 +        for: 5m
 +        keep_firing_for: 5m
 +        labels:
@@ -13595,7 +13648,7 @@ index b3e6f42..5a10e8a 100644
 +          summary: "The nightly check of the audit chain has written no result for 26 hours"
 +          runbook_url: docs/runbooks/alerting.md#auditverifytextfilestale
 diff --git a/infrastructure/prometheus/tests/solace_rules_test.yml b/infrastructure/prometheus/tests/solace_rules_test.yml
-index 6c21a93..c669508 100644
+index 6c21a93..45d5838 100644
 --- a/infrastructure/prometheus/tests/solace_rules_test.yml
 +++ b/infrastructure/prometheus/tests/solace_rules_test.yml
 @@ -470,6 +470,63 @@ tests:
@@ -14021,7 +14074,7 @@ index 6c21a93..c669508 100644
    # --- MonitoringAlertDeliveryFailed -------------------------------------------------------------------------
    - name: a monitoring summary that nobody got fires for the service, on an existing counter and on one born at 1
      interval: 15s
-@@ -834,3 +1243,64 @@ tests:
+@@ -834,3 +1243,122 @@ tests:
      alert_rule_test:
        - {eval_time: 9m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
        - {eval_time: 10m30s, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held, *therapy_now]}
@@ -14036,6 +14089,12 @@ index 6c21a93..c669508 100644
 +      - series: 'loki_write_dropped_entries_total{job="alloy",service="alloy",reason="rate_limited"}'
 +        values: '0x80'
 +      - series: 'prometheus_sd_refresh_failures_total{job="alloy",service="alloy"}'
++        values: '0x80'
++      - series: 'loki_write_batch_retries_total{job="alloy",service="alloy"}'
++        values: '0x80'
++      - series: 'loki_ingester_wal_disk_full_failures_total{job="loki",service="loki"}'
++        values: '0x80'
++      - series: 'loki_ingester_chunks_flush_failures_total{job="loki",service="loki"}'
 +        values: '0x80'
 +    alert_rule_test:
 +      - {eval_time: 15m, alertname: LogPipelineDown, exp_alerts: []}
@@ -14086,18 +14145,75 @@ index 6c21a93..c669508 100644
 +            exp_annotations:
 +              summary: "The log pipeline is broken at alloy: alerts on log lines cannot fire"
 +              runbook_url: docs/runbooks/alerting.md#logpipelinedown
++
++  - name: LogPipelineDown, Loki answers and takes nothing, so Alloy tries again without end (every 30 s at most)
++    interval: 15s
++    input_series:
++      - series: 'loki_write_batch_retries_total{job="alloy",service="alloy"}'
++        values: '0x8 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13 13 14 14 15 15 16 16 17 17 18 18 19 19 20 20'
++    alert_rule_test:
++      - eval_time: 12m
++        alertname: LogPipelineDown
++        exp_alerts:
++          - exp_labels: {severity: page, path: crisis, service: alloy}
++            exp_annotations:
++              summary: "The log pipeline is broken at alloy: alerts on log lines cannot fire"
++              runbook_url: docs/runbooks/alerting.md#logpipelinedown
++
++  - name: LogPipelineDown, Loki restarted and Alloy needed a few tries, nothing is lost and nobody is paged
++    interval: 15s
++    input_series:
++      - series: 'loki_write_batch_retries_total{job="alloy",service="alloy"}'
++        values: '0x8 3 6 7x80'
++    alert_rule_test:
++      - {eval_time: 5m, alertname: LogPipelineDown, exp_alerts: []}
++      - {eval_time: 8m, alertname: LogPipelineDown, exp_alerts: []}
++      - {eval_time: 12m, alertname: LogPipelineDown, exp_alerts: []}
++
++  - name: LogPipelineDown, the disk of Loki is full, it still says yes to every line
++    interval: 15s
++    input_series:
++      - series: 'loki_ingester_wal_disk_full_failures_total{job="loki",service="loki"}'
++        values: '0x4 1+1x80'
++    alert_rule_test:
++      - eval_time: 12m
++        alertname: LogPipelineDown
++        exp_alerts:
++          - exp_labels: {severity: page, path: crisis, service: loki}
++            exp_annotations:
++              summary: "The log pipeline is broken at loki: alerts on log lines cannot fire"
++              runbook_url: docs/runbooks/alerting.md#logpipelinedown
++
++  - name: LogPipelineDown, Loki cannot write its chunks
++    interval: 15s
++    input_series:
++      - series: 'loki_ingester_chunks_flush_failures_total{job="loki",service="loki"}'
++        values: '0x4 1+1x80'
++    alert_rule_test:
++      - eval_time: 12m
++        alertname: LogPipelineDown
++        exp_alerts:
++          - exp_labels: {severity: page, path: crisis, service: loki}
++            exp_annotations:
++              summary: "The log pipeline is broken at loki: alerts on log lines cannot fire"
++              runbook_url: docs/runbooks/alerting.md#logpipelinedown
 diff --git a/infrastructure/test/compose/loki-e2e.yml b/infrastructure/test/compose/loki-e2e.yml
 new file mode 100644
-index 0000000..f5b5e04
+index 0000000..1f7d6ab
 --- /dev/null
 +++ b/infrastructure/test/compose/loki-e2e.yml
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,11 @@
 +# The e2e stack reads Loki from the test process (tests/e2e/test_mvp_114_logs_survive_recreate.py). TEST ONLY: never
 +# deploy it, Loki has no login. src/solace_testing/e2e.py adds this file only together with
 +# docker-compose.observability.yml, which defines the service.
 +services:
 +  loki:
 +    ports: ["127.0.0.1::3100"]
++    # Docker publishes no port of a container that is on internal networks only, and `logs` is one
++    networks: [loki_e2e]
++
++networks:
++  loki_e2e:
 diff --git a/migrations/versions/013_identity_mfa.py b/migrations/versions/013_identity_mfa.py
 index a3079f4..8a5d14f 100644
 --- a/migrations/versions/013_identity_mfa.py
@@ -40285,7 +40401,7 @@ index aa0d627..e7f7274 100644
      reset_phi_codec()
      reset_audit_runtime()
 diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
-index f0db8a0..982b4c4 100644
+index f0db8a0..f29395a 100644
 --- a/tests/bootstrap/test_mvp_036_alert_rules.py
 +++ b/tests/bootstrap/test_mvp_036_alert_rules.py
 @@ -9,6 +9,9 @@ from pathlib import Path
@@ -40344,7 +40460,17 @@ index f0db8a0..982b4c4 100644
      for name, svc in frag["services"].items():
          if name in base["services"]:
              assert "image" not in svc and "build" not in svc, name
-@@ -249,7 +255,7 @@ def test_render_script_has_unix_line_endings():
+@@ -220,7 +226,8 @@ def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage
+     base = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
+     am = frag["services"]["alertmanager"]
+     assert am["entrypoint"] == ["/bin/sh", "/etc/alertmanager-src/render-config.sh"] and "command" not in am
+-    assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
++    # monitoring: Prometheus and the relay; logs: the ruler of Loki (WS-04.14)
++    assert am["networks"] == ["monitoring", "logs"] and "monitoring" in base["services"]["prometheus"]["networks"]
+     assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
+     assert "alertmanager_data" in frag["volumes"]
+     assert am["tmpfs"] == ["/run/alertmanager:uid=65534,gid=65534,mode=0700"]
+@@ -249,7 +256,7 @@ def test_render_script_has_unix_line_endings():
  @pytest.mark.realinfra
  def test_promtool_rule_unit_tests_pass():
      out = subprocess.run(["docker", "run", "--rm", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
@@ -40353,7 +40479,7 @@ index f0db8a0..982b4c4 100644
                           capture_output=True, text=True, timeout=180)
      assert out.returncode == 0, out.stdout + out.stderr
  
-@@ -268,7 +274,7 @@ def _alertmanager(env, script):
+@@ -268,7 +275,7 @@ def _alertmanager(env, script):
      args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
      for name, value in env.items():
          args += ["-e", f"{name}={value}"]
@@ -40362,7 +40488,7 @@ index f0db8a0..982b4c4 100644
                            capture_output=True, text=True, timeout=180)
  
  @pytest.mark.integration
-@@ -286,7 +292,7 @@ def test_alertmanager_starts_again_after_a_restart_of_its_container():
+@@ -286,7 +293,7 @@ def test_alertmanager_starts_again_after_a_restart_of_its_container():
      name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
      docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
      docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
@@ -40728,21 +40854,24 @@ index 0000000..8756c43
 +    assert stack.call("node-exporter", "id", "-u").strip() == "65533"
 diff --git a/tests/bootstrap/test_mvp_114_log_shipping.py b/tests/bootstrap/test_mvp_114_log_shipping.py
 new file mode 100644
-index 0000000..dfccb1d
+index 0000000..f1b4bae
 --- /dev/null
 +++ b/tests/bootstrap/test_mvp_114_log_shipping.py
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,559 @@
 +"""MVP-114: container logs are shipped off the json-file driver with retention, through the restricted proxy.
 +
 +The log alerts (Loki ruler) are here too: nothing else watches the CRITICAL lines that no metric counts. The real tests at
 +the end run Docker's socket proxy, Alloy, Loki and Alertmanager in a compose project of their own, with stand-ins that
 +print synthetic log lines."""
++import ast
 +import json
 +import re
 +import secrets
 +import subprocess
 +import time
 +import urllib.parse
++import urllib.request
++from contextlib import contextmanager
 +from pathlib import Path
 +
 +import pytest
@@ -40756,6 +40885,7 @@ index 0000000..dfccb1d
 +LOKI_DIR = REPO / "infrastructure/grafana/loki"
 +ALLOY_CONFIG = REPO / "infrastructure/grafana/alloy/config.alloy"
 +LOG_RULES = LOKI_DIR / "rules/solace.yml"
++LOKI_E2E = "infrastructure/test/compose/loki-e2e.yml"
 +LOKI_IMAGE = "grafana/loki:3.1.1@sha256:e689cc634841c937de4d7ea6157f17e29cf257d6a320f1c293ab18d46cfea986"
 +ALLOY_IMAGE = "grafana/alloy:v1.4.2@sha256:625174f60ee3287a4ec9de7e818805f117376f1375169bc73482b41540697376"
 +# a shell to print synthetic lines with (the image of the autoheal service, so nothing more is pulled)
@@ -40778,6 +40908,13 @@ index 0000000..dfccb1d
 +    "ErasedAccountSessionsNotRevoked": ("erased_account_sessions_not_revoked", False),
 +    "ConsentClaimUnavailable": ("consent_claim_unavailable", False),
 +}
++
++
++# what LogPipelineDown counts, and which of the two exports it
++PIPELINE_METRICS = {"prometheus_sd_refresh_failures_total": "alloy", "loki_write_dropped_entries_total": "alloy",
++                    "loki_write_batch_retries_total": "alloy", "loki_prometheus_rule_evaluation_failures_total": "loki",
++                    "loki_ingester_wal_disk_full_failures_total": "loki",
++                    "loki_ingester_chunks_flush_failures_total": "loki"}
 +
 +
 +def _fragment():
@@ -40829,6 +40966,13 @@ index 0000000..dfccb1d
 +    assert 'url = "http://loki:3100/loki/api/v1/push"' in alloy
 +
 +
++def test_alloy_never_gives_up_on_a_line():
++    """With a limit, a batch that Loki does not take in time is gone: Alloy has read past it and never reads it again."""
++    (endpoint,) = re.findall(r"endpoint \{(.*?)\n\t\}", _alloy(), re.S)
++    assert dict(re.findall(r'(max_backoff_\w+)\s*=\s*"?(\w+)"?', endpoint)) == {
++        "max_backoff_retries": "0", "max_backoff_period": "30s"}   # 0: without end
++
++
 +def test_alloy_ships_only_the_allowed_services_of_its_own_project():
 +    alloy = _alloy()
 +    assert alloy.count('env("SOLACE_COMPOSE_PROJECT")') >= 2    # asked of Docker, and kept by the relabel rule
@@ -40846,7 +40990,8 @@ index 0000000..dfccb1d
 +    loki, alloy = frag["services"]["loki"], frag["services"]["alloy"]
 +    assert not any("docker.sock" in v for v in alloy.get("volumes", []))
 +    assert loki["image"] == LOKI_IMAGE and alloy["image"] == ALLOY_IMAGE
-+    assert loki["networks"] == ["monitoring"] and set(alloy["networks"]) == {"monitoring", "socketproxy"}
++    assert loki["networks"] == ["logs"] and set(alloy["networks"]) == {"logs", "socketproxy"}
++    assert frag["networks"]["logs"] == {"internal": True}
 +    # no login on either: nothing is published
 +    assert "ports" not in loki and "ports" not in alloy
 +    assert "./infrastructure/grafana/loki/loki-config.yml:/etc/loki/loki-config.yml:ro" in loki["volumes"]
@@ -40883,7 +41028,9 @@ index 0000000..dfccb1d
 +
 +def test_the_e2e_fragment_publishes_loki_on_loopback_only():
 +    doc = load_compose_yaml((REPO / "infrastructure/test/compose/loki-e2e.yml").read_text(encoding="utf-8"))
-+    assert doc == {"services": {"loki": {"ports": ["127.0.0.1::3100"]}}}
++    # a network of its own: Docker publishes no port of a container that is on internal networks only
++    assert doc == {"services": {"loki": {"ports": ["127.0.0.1::3100"], "networks": ["loki_e2e"]}},
++                   "networks": {"loki_e2e": None}}
 +
 +
 +# --- the log alerts -------------------------------------------------------------------------------------------------
@@ -40938,6 +41085,81 @@ index 0000000..dfccb1d
 +        assert re.fullmatch(RETRY + "full", f"{name}_crisis_publish_retry_full")
 +
 +
++def _dict_keys(tree, name):
++    """The keys of the dict that the function ``name`` returns, or that the variable ``name`` holds."""
++    found = [node.value for node in ast.walk(tree) if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == name]
++    for node in ast.walk(tree):
++        if isinstance(node, ast.FunctionDef) and node.name == name:
++            found += [part.value for part in ast.walk(node) if isinstance(part, ast.Return)]
++    (value,) = found
++    return {key.value for key in value.keys}
++
++
++def _logged_fields(event):
++    """The fields of every line that the code writes for ``event``, one set for each place that writes one."""
++    places = []
++    for path in (p for root in ("services", "src") for p in (REPO / root).rglob("*.py") if "tests" not in p.parts):
++        source = path.read_text(encoding="utf-8")
++        if event not in source:
++            continue
++        tree = ast.parse(source)
++        for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call) and n.args):
++            if ast.unparse(call.func).startswith("logger.") and event in ast.unparse(call.args[0]):
++                fields = set()
++                for word in call.keywords:
++                    splat = word.value.func if isinstance(word.value, ast.Call) else word.value
++                    fields |= {word.arg} if word.arg else _dict_keys(tree, ast.unparse(splat))
++                places.append(fields)
++    assert places, event
++    return places
++
++
++@pytest.mark.parametrize("alert", LOG_ALERTS)
++def test_the_runbook_promises_only_what_the_line_of_the_alert_holds(alert):
++    """The responder has to get from the line to a person: a field that is not there costs them time."""
++    doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
++    section = doc.split(f"\n## {alert}\n", 1)[1].split("\n## ", 1)[0]
++    event = LOG_ALERTS[alert][0].replace(RETRY, "_publish_retry_")
++    places = _logged_fields(event)
++    first = section.split("\n1. ", 1)[1].split("\n2. ", 1)[0]
++    assert "names the turn" not in section
++    # every field of the code, and no other: `request_id` and the like come from the request, not from the call
++    named = set(re.findall(r"`([a-z]+(?:_[a-z]+)*)`", first.split("The line holds", 1)[1]))
++    assert named - {"request_id", "correlation_id", "turn_id"} == set.union(*places) - {"correlation_id"}
++    if any("correlation_id" in fields for fields in places):
++        assert "`correlation_id`" in first
++    if any("user_id" not in fields for fields in places):
++        assert "no user" in first
++        assert "(#from-a-line-to-a-person)" in section or "Nothing leads from it to a person" in first
++    if "session_id" not in set.union(*places):
++        assert "session of each line" not in section
++
++
++def test_the_runbook_tells_how_to_get_from_a_line_to_a_person():
++    doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
++    text = doc.split("\n### From a line to a person\n", 1)[1].split("\n## ", 1)[0]
++    assert '{service=~".+"} |= "<request id>"' in text and '{service=~".+"} |= "<correlation id>"' in text
++    # the query on the audit trail names columns that exist
++    (columns,) = re.findall(r"SELECT ([\w, ]+) FROM audit_events WHERE request_id = '<request id>' OR correlation_id = '<correlation id>'", text)
++    schema = (REPO / "src/solace_security/audit_runtime.py").read_text(encoding="utf-8")
++    inserted = schema.split("INSERT INTO audit_events (", 1)[1].split(")", 1)[0]
++    for column in columns.split(", "):
++        assert re.search(rf"\b{column}\b", inserted), column
++    # the lines that carry the user of a turn
++    code = _code()
++    for event in ("chat_request_received", "websocket_connected", "safety_check_requested"):
++        assert f"`{event}`" in text and f'"{event}"' in code, event
++
++
++def test_the_runbook_says_what_an_outage_of_the_pipeline_loses():
++    doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
++    down = " ".join(doc.split("\n## LogPipelineDown\n", 1)[1].split("\n## ", 1)[0].split())
++    # a full disk: Loki goes on to say yes to every line
++    assert "Loki then refuses lines" not in doc and "holds them in memory only" in down
++    # Loki is not the only place to look: what Alloy had in hand is lost when Alloy itself restarts
++    assert "docker compose logs" in down
++
++
 +def test_prometheus_watches_the_log_pipeline():
 +    cfg = yaml.safe_load((REPO / "infrastructure/prometheus/prometheus.yml").read_text(encoding="utf-8"))
 +    targets = {j["job_name"]: [(t, s["labels"]["service"]) for s in j["static_configs"] for t in s["targets"]]
@@ -40947,9 +41169,8 @@ index 0000000..dfccb1d
 +    (rule,) = (r for g in doc["groups"] for r in g["rules"] if r["alert"] == "LogPipelineDown")
 +    assert rule["labels"] == {"severity": "page", "path": "crisis"} and 'up{job=~"loki|alloy"} == 0' in rule["expr"]
 +    # up is 1 while Alloy cannot ask Docker, or Loki refuses its lines
-+    for metric in ("prometheus_sd_refresh_failures_total", "loki_write_dropped_entries_total",
-+                   "loki_prometheus_rule_evaluation_failures_total"):
-+        assert metric in rule["expr"], metric
++    for metric in PIPELINE_METRICS:
++        assert f"increase({metric}{{" in rule["expr"], metric
 +
 +
 +def test_the_runbook_tells_how_to_find_logs():
@@ -41010,6 +41231,14 @@ index 0000000..dfccb1d
 +                "--label", f"com.docker.compose.service={service}", "--entrypoint", "/bin/sh", EMITTER_IMAGE, "-c", script)
 +        return name
 +
++    def metrics(self, service, port):
++        """What ``service`` exports, asked from the network of the logs, as Prometheus does."""
++        return _docker("run", "--rm", "--network", f"{self.name}_logs", "--entrypoint", "curl", EMITTER_IMAGE,
++                       "-fsS", "-m", "20", f"http://{service}:{port}/metrics")
++
++    def wait_for_loki(self):
++        _wait("loki ready", lambda: "ready" in self.project.exec("loki", "wget", "-q", "-O", "-", "http://127.0.0.1:3100/ready"))
++
 +    def close(self):
 +        if self.emitters:
 +            _docker("rm", "-f", "-v", *self.emitters, check=False)
@@ -41020,11 +41249,11 @@ index 0000000..dfccb1d
 +    return "; ".join(f"printf '%s\\n' '{json.dumps(r)}'" for r in records)
 +
 +
-+@pytest.fixture(scope="module")
-+def pipeline(tmp_path_factory):
++@contextmanager
++def _started(tmp, alloy_config=None):
++    """The pipeline, ready. ``alloy_config``: a file that takes the place of the config of the fragment."""
 +    from deploy.env.registry import write_synthetic_env
 +    from tests.deploy.conftest import ComposeProject
-+    tmp = tmp_path_factory.mktemp("logs")
 +    env_file, override = tmp / "compose.env", tmp / "override.yml"
 +    write_synthetic_env(env_file, profile="dev", environment="development")
 +    with env_file.open("a", encoding="utf-8") as handle:
@@ -41039,16 +41268,22 @@ index 0000000..dfccb1d
 +    network_mode: none
 +    stop_grace_period: 30s
 +    depends_on: {stops_with}
-+""", encoding="utf-8")
++""" + (f"  alloy:\n    volumes: ['{alloy_config}:/etc/alloy/config.alloy:ro']\n" if alloy_config else ""), encoding="utf-8")
 +    name = f"solace-ws0414-{secrets.token_hex(4)}"
-+    project = ComposeProject(name, env_file, files=["docker-compose.yml", FRAGMENT, str(override)])
++    project = ComposeProject(name, env_file, files=["docker-compose.yml", FRAGMENT, LOKI_E2E, str(override)])
 +    stack = Pipeline(project)
 +    try:
 +        project.up(["alloy", "alertmanager"], wait=False)
-+        _wait("loki ready", lambda: "ready" in project.exec("loki", "wget", "-q", "-O", "-", "http://127.0.0.1:3100/ready"))
++        stack.wait_for_loki()
 +        yield stack
 +    finally:
 +        stack.close()
++
++
++@pytest.fixture(scope="module")
++def pipeline(tmp_path_factory):
++    with _started(tmp_path_factory.mktemp("logs")) as stack:
++        yield stack
 +
 +
 +@pytest.mark.integration
@@ -41058,6 +41293,24 @@ index 0000000..dfccb1d
 +    status = pipeline.project.call(service, "cat", "/proc/1/status")
 +    assert "CapEff:\t0000000000000000" in status and "NoNewPrivs:\t1" in status and "Uid:\t0\t" not in status
 +    assert "Read-only file system" in pipeline.project.exec(service, "touch", "/etc/probe")
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_nobody_on_the_monitoring_network_reaches_the_logs(pipeline):
++    """Caddy and jaeger are there. Loki has no login: whoever reaches it reads every line and can stop it."""
++    def answers(network, url):
++        return _docker("run", "--rm", "--network", f"{pipeline.name}_{network}", "--entrypoint", "/bin/sh", EMITTER_IMAGE,
++                       "-c", f"curl -s -m 5 -o /dev/null {url} && echo yes || echo no").strip()
++
++    assert answers("monitoring", "http://alertmanager:9093/-/ready") == "yes"   # so the network works
++    assert [answers("monitoring", url) for url in ("http://loki:3100/ready", "http://alloy:12345/-/ready")] == ["no", "no"]
++    assert answers("logs", "http://loki:3100/ready") == "yes"
++    # and the e2e fragment still gives the test process its port
++    port = pipeline.project._check("port", pipeline.project._call(["port", "loki", "3100"])).stdout.strip()
++    assert port.startswith("127.0.0.1:")
++    with urllib.request.urlopen(f"http://{port}/ready", timeout=10) as answer:  # noqa: S310
++        assert answer.status == 200
 +
 +
 +@pytest.mark.integration
@@ -41098,6 +41351,14 @@ index 0000000..dfccb1d
 +
 +@pytest.mark.integration
 +@pytest.mark.realinfra
++def test_the_metrics_of_the_pipeline_alert_exist(pipeline):
++    """A renamed metric would silence LogPipelineDown for ever."""
++    exported = {service: pipeline.metrics(service, port) for service, port in (("loki", 3100), ("alloy", 12345))}
++    assert [m for m, service in PIPELINE_METRICS.items() if f"# TYPE {m} counter" not in exported[service]] == []
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
 +def test_every_log_alert_reaches_alertmanager_without_a_field_of_the_line(pipeline):
 +    events = {alert: (event.replace("(orchestrator|therapy|diagnosis)", "therapy")) for alert, (event, _) in LOG_ALERTS.items()}
 +    ids = {"user_id": "00000000-0000-4000-8000-00000000c0de", "session_id": "synthetic-session", "level": "critical"}
@@ -41126,8 +41387,36 @@ index 0000000..dfccb1d
 +    time.sleep(20)   # alloy has found it and reads it
 +    pipeline.project._check("stop", pipeline.project._call(["stop"], timeout=200))
 +    pipeline.project._check("start loki", pipeline.project._call(["start", "loki"], timeout=200))
-+    _wait("loki ready again", lambda: "ready" in pipeline.project.exec("loki", "wget", "-q", "-O", "-", "http://127.0.0.1:3100/ready"))
++    pipeline.wait_for_loki()
 +    assert _wait("the line of the stop", lambda: pipeline.lines('{service="safety-service"} |= "stop-marker-line"'))
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_no_line_is_lost_while_loki_is_down_for_longer_than_a_limit_of_retries(tmp_path):
++    """The shipped config, with a shorter pause between the tries: ten of them, the default limit, are over in 15 s."""
++    config = tmp_path / "config.alloy"
++    quick, changed = re.subn(r'(max_backoff_period\s*=\s*)"30s"', r'\1"1s"', ALLOY_CONFIG.read_text(encoding="utf-8"))
++    assert changed == 1
++    config.write_text(quick, encoding="utf-8")
++    config.chmod(0o644)
++    mark = f"outage-{secrets.token_hex(6)}"
++    with _started(tmp_path, alloy_config=config) as stack:
++        stack.emit("therapy-service", f"i=0; while [ $i -lt 90 ]; do echo {mark}-$i-; i=$((i+1)); sleep 1; done; sleep 600")
++        _wait("the first line", lambda: stack.lines(f'{{service="therapy-service"}} |= "{mark}"'))
++        stack.project.stop("loki")
++        time.sleep(60)
++        # what LogPipelineDown sees meanwhile
++        assert re.search(r"^loki_write_batch_retries_total\{[^}]*\} [1-9]", stack.metrics("alloy", 12345), re.M)
++        stack.project._check("start loki", stack.project._call(["start", "loki"], timeout=200))
++        stack.wait_for_loki()
++        wanted = {f"{mark}-{i}-" for i in range(90)}
++
++        def missing():
++            return wanted - {line for _, line in stack.lines(f'{{service="therapy-service"}} |= "{mark}"')}
++
++        _wait("every line of the outage", lambda: not missing(), timeout=120)
++        assert not re.search(r"^loki_write_dropped_entries_total\{[^}]*\} [1-9]", stack.metrics("alloy", 12345), re.M)
 diff --git a/tests/bootstrap/test_mvp_119_autoheal.py b/tests/bootstrap/test_mvp_119_autoheal.py
 new file mode 100644
 index 0000000..434a041
@@ -47559,10 +47848,10 @@ index 57a2fb4..9b4e328 100644
 +    assert "keep it until a restore is proved" in row
 diff --git a/tests/deploy/test_mvp_354_confinement.py b/tests/deploy/test_mvp_354_confinement.py
 new file mode 100644
-index 0000000..4b7a9d3
+index 0000000..c8d0ba0
 --- /dev/null
 +++ b/tests/deploy/test_mvp_354_confinement.py
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,179 @@
 +"""MVP-354: every strict container drops capabilities, forbids privilege escalation and has pids/CPU limits;
 +app containers run read-only; Caddy holds no NET_RAW."""
 +import os
@@ -47631,6 +47920,19 @@ index 0000000..4b7a9d3
 +        fragments = [DEV_SECRETS_FILE, *fragments]
 +    labelled = {n for n, svc in render(profile, fragments=fragments, profiles=["*"], overrides=settings).services.items() if "solace.autoheal" in (svc.get("labels") or {})}
 +    assert labelled == set(APP_SERVICES)
++
++
++@pytest.mark.parametrize("profile", ["dev", "strict"])
++def test_only_who_needs_the_logs_shares_a_network_with_loki(render, profile):
++    # it has no login: whoever reaches it reads 31 days of lines with user ids, and can stop it with one request
++    services = render(profile, fragments=[OBSERVABILITY, *([BACKUP] if profile == "strict" else [])], profiles=["*"],
++                      overrides=ALERT_MAIL if profile == "dev" else None).services
++    assert {"caddy", "jaeger"} <= set(services)
++    near = {n for n, svc in services.items() if set(svc.get("networks") or {}) & set(services["loki"]["networks"])}
++    assert near == {"loki", "alloy", "grafana", "prometheus", "alertmanager"}
++    # these two keep the networks of docker-compose.yml
++    assert set(services["prometheus"]["networks"]) == {"monitoring", "backend", "data", "logs"}
++    assert set(services["grafana"]["networks"]) == {"monitoring", "logs"}
 +
 +
 +@pytest.mark.parametrize("environment", ["staging", "production"])
