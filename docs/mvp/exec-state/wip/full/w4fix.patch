@@ -3231,7 +3231,7 @@ index ba81af3..85a21fa 100644
 +  # the same volume as in docker-compose.backup.yml, whose agent writes it (IF-18)
 +  solace_textfile_metrics:
 diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
-index 4fb1515..02e643f 100644
+index 4fb1515..ac8a89b 100644
 --- a/docker-compose.prod.yml
 +++ b/docker-compose.prod.yml
 @@ -4,6 +4,7 @@
@@ -3307,7 +3307,7 @@ index 4fb1515..02e643f 100644
    - &s-master {source: ENCRYPTION_MASTER_KEY, target: /run/secrets/ENCRYPTION_MASTER_KEY}
    - &s-salt {source: ENCRYPTION_SEARCH_HASH_SALT, target: /run/secrets/ENCRYPTION_SEARCH_HASH_SALT}
    - &s-retired {source: ENCRYPTION_RETIRED_KEYS_JSON, target: /run/secrets/ENCRYPTION_RETIRED_KEYS_JSON}
-@@ -139,6 +155,7 @@ services:
+@@ -139,10 +155,10 @@ services:
    # dev loopback port, pins the sites to plain hosts (automatic HTTPS; no env file can turn them
    # into http:// addresses) and requires every Caddy source.
    caddy:
@@ -3315,7 +3315,11 @@ index 4fb1515..02e643f 100644
      ports: !override
        - "80:80"
        - "443:443"
-@@ -157,13 +174,14 @@ services:
+-      - "443:443/udp"
+     environment:
+       DOMAIN: ${DOMAIN:?DOMAIN must be set}
+       CADDY_ADMIN_EMAIL: ${CADDY_ADMIN_EMAIL:?CADDY_ADMIN_EMAIL must be set}
+@@ -157,13 +173,14 @@ services:
      deploy:
        resources:
          limits:
@@ -3331,7 +3335,7 @@ index 4fb1515..02e643f 100644
      environment:
        <<: [*app-strict-env, *llm-strict-env]
        BEDROCK_ENDPOINT_URL: !reset null
-@@ -180,18 +198,21 @@ services:
+@@ -180,18 +197,21 @@ services:
        ORCHESTRATOR_CORS_ORIGINS: ${CORS_ALLOWED_ORIGINS:?CORS_ALLOWED_ORIGINS must be set}
        # PYSEC-2026-83: langgraph's strict msgpack checkpoint decoding is opt-in (WS-01.F2).
        LANGGRAPH_STRICT_MSGPACK: "true"
@@ -3355,7 +3359,7 @@ index 4fb1515..02e643f 100644
      environment:
        <<: *app-strict-env
        USER_SERVICE_ENV: ${ENVIRONMENT:?ENVIRONMENT must be set}
-@@ -203,16 +224,21 @@ services:
+@@ -203,16 +223,21 @@ services:
        # MVP-225: edge service behind Caddy's one hop; explicit origins are required in strict.
        TRUSTED_PROXY_HOPS: "1"
        CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?CORS_ALLOWED_ORIGINS must be set}
@@ -3378,7 +3382,7 @@ index 4fb1515..02e643f 100644
      environment:
        <<: [*app-strict-env, *llm-strict-env]
        BEDROCK_ENDPOINT_URL: !reset null
-@@ -220,7 +246,9 @@ services:
+@@ -220,7 +245,9 @@ services:
        LLM_PORTKEY_GATEWAY_URL: !reset null
        LLM_ANTHROPIC_API_KEY_FILE: !reset null
        SAFETY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
@@ -3389,7 +3393,7 @@ index 4fb1515..02e643f 100644
                          {source: SAFETY_REPO_POSTGRES_DSN, target: /run/secrets/SAFETY_REPO_POSTGRES_DSN},
                          *strict-environment-mount, *require-secrets-mount]
      logging: *default-logging
-@@ -228,11 +256,12 @@ services:
+@@ -228,11 +255,12 @@ services:
      deploy:
        resources:
          limits:
@@ -3403,7 +3407,7 @@ index 4fb1515..02e643f 100644
      environment:
        <<: [*app-strict-env, *llm-strict-env]
        BEDROCK_ENDPOINT_URL: !reset null
-@@ -240,18 +269,21 @@ services:
+@@ -240,18 +268,21 @@ services:
        LLM_PORTKEY_GATEWAY_URL: !reset null
        LLM_ANTHROPIC_API_KEY_FILE: !reset null
        DIAGNOSIS_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
@@ -3427,7 +3431,7 @@ index 4fb1515..02e643f 100644
      environment:
        <<: [*app-strict-env, *llm-strict-env]
        BEDROCK_ENDPOINT_URL: !reset null
-@@ -259,18 +291,21 @@ services:
+@@ -259,18 +290,21 @@ services:
        LLM_PORTKEY_GATEWAY_URL: !reset null
        LLM_ANTHROPIC_API_KEY_FILE: !reset null
        THERAPY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
@@ -3451,7 +3455,7 @@ index 4fb1515..02e643f 100644
      environment:
        <<: *app-strict-env
        # P1-9: the memory runtime gate (MemoryServiceAppSettings.environment) follows ENVIRONMENT
-@@ -281,11 +316,12 @@ services:
+@@ -281,11 +315,12 @@ services:
      deploy:
        resources:
          limits:
@@ -3465,7 +3469,7 @@ index 4fb1515..02e643f 100644
      environment:
        <<: [*app-strict-env, *llm-strict-env]
        BEDROCK_ENDPOINT_URL: !reset null
-@@ -293,7 +329,9 @@ services:
+@@ -293,7 +328,9 @@ services:
        LLM_PORTKEY_GATEWAY_URL: !reset null
        LLM_ANTHROPIC_API_KEY_FILE: !reset null
        PERSONALITY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
@@ -3476,7 +3480,7 @@ index 4fb1515..02e643f 100644
                          *strict-environment-mount, *require-secrets-mount]
      logging: *default-logging
      <<: [*default-restart, *strict-db-client]
-@@ -301,11 +339,12 @@ services:
+@@ -301,11 +338,12 @@ services:
        resources:
          # RoBERTa model inflates memory footprint
          limits:
@@ -3490,7 +3494,7 @@ index 4fb1515..02e643f 100644
      environment:
        <<: *app-strict-env
        # P1-9: the notification runtime gate (ServiceConfig.env) follows ENVIRONMENT so the
-@@ -328,10 +367,15 @@ services:
+@@ -328,10 +366,15 @@ services:
          target: /run/solace/strict-email
      logging: *default-logging
      <<: [*default-restart, *strict-db-client]
@@ -3507,7 +3511,7 @@ index 4fb1515..02e643f 100644
      environment:
        <<: *app-strict-env
        # P1-9: the analytics runtime gate (ServiceConfig.env) follows ENVIRONMENT so docs/CORS
-@@ -339,6 +383,11 @@ services:
+@@ -339,6 +382,11 @@ services:
        ANALYTICS_SERVICE_ENV: ${ENVIRONMENT:?ENVIRONMENT must be set}
      logging: *default-logging
      <<: [*default-restart, *strict-db-client, *strict-app]
@@ -3519,7 +3523,7 @@ index 4fb1515..02e643f 100644
  
    # The schema job: solace_migrator over verified TLS (the base file holds its command and image).
    migrate:
-@@ -349,14 +398,20 @@ services:
+@@ -349,14 +397,20 @@ services:
        POSTGRES_SSL_ROOT_CERT: *strict-ssl-root-cert
      logging: *default-logging
      <<: [*strict-db-client, *strict-environment]
@@ -3542,7 +3546,7 @@ index 4fb1515..02e643f 100644
      environment:
        SOLACE_PG_TLS: required
      secrets:
-@@ -367,6 +422,7 @@ services:
+@@ -367,6 +421,7 @@ services:
      deploy:
        resources:
          limits:
@@ -3550,7 +3554,7 @@ index 4fb1515..02e643f 100644
            memory: 1G
  
    redis:
-@@ -376,6 +432,7 @@ services:
+@@ -376,6 +431,7 @@ services:
      deploy:
        resources:
          limits:
@@ -3558,7 +3562,7 @@ index 4fb1515..02e643f 100644
            memory: 512M
  
    weaviate:
-@@ -385,6 +442,7 @@ services:
+@@ -385,6 +441,7 @@ services:
      deploy:
        resources:
          limits:
@@ -3566,7 +3570,7 @@ index 4fb1515..02e643f 100644
            memory: 1G
  
    # MVP-045: the broker's 512m heap (KAFKA_HEAP_OPTS in the base file) plus JVM overhead and the
-@@ -396,6 +454,7 @@ services:
+@@ -396,6 +453,7 @@ services:
      deploy:
        resources:
          limits:
@@ -3574,7 +3578,7 @@ index 4fb1515..02e643f 100644
            memory: 1g
  
    zookeeper:
-@@ -405,6 +464,7 @@ services:
+@@ -405,6 +463,7 @@ services:
      deploy:
        resources:
          limits:
@@ -3582,7 +3586,7 @@ index 4fb1515..02e643f 100644
            memory: 512m
  
    # ---- Observability: only reachable via Caddy's basic-auth frontend ----
-@@ -417,76 +477,111 @@ services:
+@@ -417,76 +476,111 @@ services:
      entrypoint: ["sh", "-c", "if [ ! -s \"$$GF_SECURITY_ADMIN_PASSWORD__FILE\" ]; then echo 'grafana: GF_SECURITY_ADMIN_PASSWORD__FILE names no password' >&2; exit 1; fi; printf '%s' \"$$(cat \"$$GF_SECURITY_ADMIN_PASSWORD__FILE\")\" | grafana cli --homepath \"$$GF_PATHS_HOME\" --config \"$$GF_PATHS_CONFIG\" admin reset-admin-password --password-from-stdin >/dev/null 2>&1 || { echo 'grafana: resetting the admin password failed' >&2; exit 1; }; exec /run.sh"]
      logging: *default-logging
      <<: *default-restart
@@ -3727,7 +3731,7 @@ index 4fb1515..02e643f 100644
    ENCRYPTION_MASTER_KEY: !override
      file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/ENCRYPTION_MASTER_KEY
    ENCRYPTION_SEARCH_HASH_SALT: !override
-@@ -509,6 +604,8 @@ configs:
+@@ -509,6 +603,8 @@ configs:
      file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/POSTGRES_SUPERUSER_PASSWORD
    POSTGRES_MIGRATOR_PASSWORD: !override
      file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/POSTGRES_MIGRATOR_PASSWORD
@@ -34566,10 +34570,10 @@ index 27a1ce6..3286830 100644
  class TestSafetyCheckResult:
 diff --git a/services/safety_service/tests/test_ws13_f8_watch_clock.py b/services/safety_service/tests/test_ws13_f8_watch_clock.py
 new file mode 100644
-index 0000000..7c3ff65
+index 0000000..58726c3
 --- /dev/null
 +++ b/services/safety_service/tests/test_ws13_f8_watch_clock.py
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,115 @@
 +"""WS-13.F8: the watch after a crisis lasts its full time whatever the wall clock does (MVP-090, D-06).
 +
 +The service remembers the crisis in its own memory, so it can use the monotonic clock. A history from a request body
@@ -34646,6 +34650,21 @@ index 0000000..7c3ff65
 +    clocks.advance(WATCH + 1)
 +    clocks.step(-HOUR)
 +    assert CrisisDetector()._in_crisis_watch(remembered) is True
++
++
++async def test_a_check_reads_the_watch_from_the_monotonic_time(monkeypatch, clocks) -> None:
++    """The history that ``check_safety`` gives to the detector has the monotonic time, not only the wall clock time."""
++    service, user, asked, screened = SafetyService(), uuid4(), [], [L.HIGH, L.LOW]
++    original = service._crisis_detector._in_crisis_watch
++    monkeypatch.setattr(detector_module, "screen_text", lambda text: SimpleNamespace(
++        level=screened[0], categories=(), rule_ids=(), lexicon_version="test"))
++    first = await service.check_safety(user, uuid4(), "synthetic", "pre_check")
++    assert first.crisis_level is L.HIGH
++    screened.pop(0)
++    clocks.step(DAY)
++    monkeypatch.setattr(service._crisis_detector, "_in_crisis_watch", lambda h: asked.append(original(h)) or asked[-1])
++    second = await service.check_safety(user, uuid4(), "synthetic", "pre_check")
++    assert (asked, second.crisis_level) == ([True], L.ELEVATED)
 +
 +
 +def test_a_history_without_a_monotonic_time_is_compared_as_before(clocks) -> None:
@@ -63105,7 +63124,7 @@ index 0000000..dc421de
 +    for text in (note, generate_dev_env.__doc__):
 +        assert "RS256" in text and "AUTH_ACCEPT_LEGACY_HS256=false" in text, text
 diff --git a/tests/deploy/test_mvp_250_caddy_edge.py b/tests/deploy/test_mvp_250_caddy_edge.py
-index 9e14f0b..f68ebb9 100644
+index 9e14f0b..ba7e433 100644
 --- a/tests/deploy/test_mvp_250_caddy_edge.py
 +++ b/tests/deploy/test_mvp_250_caddy_edge.py
 @@ -1,7 +1,11 @@
@@ -63141,6 +63160,15 @@ index 9e14f0b..f68ebb9 100644
  
  # --- WS-03.5 additions ------------------------------------------------------------------------------
  import secrets  # noqa: E402,I001  (below the brief's verbatim block)
+@@ -122,7 +130,7 @@ def test_dev_basic_auth_hash_is_a_real_bcrypt_hash_intact_through_compose(render
+ def test_strict_edge_publishes_80_443_only_and_uses_plain_hosts(render):
+     caddy = render("strict").services["caddy"]
+     ports = sorted((str(p["published"]), p["target"], p.get("protocol", "tcp")) for p in caddy["ports"])
+-    assert ports == [("443", 443, "tcp"), ("443", 443, "udp"), ("80", 80, "tcp")]
++    assert ports == [("443", 443, "tcp"), ("80", 80, "tcp")]   # no udp: HTTP/3 is off (WS-03.12)
+     env, domain = caddy["environment"], render("strict").env["DOMAIN"]
+     assert env["CADDY_AUTH_SITE"] == f"auth.{domain}"
+     assert not env["CADDY_API_SITE"].startswith("http")   # automatic HTTPS applies only to a plain host
 @@ -333,4 +341,278 @@ def test_caddy_validate_accepts_the_caddyfile(sites):
      proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",  # noqa: S603
                            timeout=300, check=False)
@@ -68787,10 +68815,10 @@ index bd0c0a3..476b06a 100644
      ]
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py
 new file mode 100644
-index 0000000..2024e96
+index 0000000..b2e085e
 --- /dev/null
 +++ b/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,201 @@
 +"""WS-13.F6 on Postgres: a change whose COMMIT got no answer has its row, and the operator's command leaves its rows.
 +
 +A private database: other suites write to the shared one with their own keys, and this chain must verify as a whole.
@@ -68906,18 +68934,21 @@ index 0000000..2024e96
 +    app.include_router(api.crisis_router)
 +    app.state.crisis_alerts, app.state.clock = PostgresCrisisAlertRepository(lossy_pool), clock
 +    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
-+        user_id=CLINICIAN, token_type=TokenType.ACCESS, roles=["clinician"], permissions=[])
++        user_id=CLINICIAN, token_type=TokenType.ACCESS, roles=["clinician"], permissions=[], mfa=True)
 +    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
 +    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
 +        path = f"{ALERTS}/{episode.alert_id}/acknowledge"
 +        assert (await client.post(path)).status_code == 500
 +        assert (await repo.get(episode.alert_id)).status == "acknowledged"  # stored, whatever the caller was told
 +        app.state.crisis_alerts = repo
-+        assert (await client.post(path)).status_code == 200                 # the repeat finds it done, and has no row
++        assert (await client.post(path)).status_code == 200                 # the repeat finds it done: a read that names the patient (WS-13.16)
 +    assert await _trail(db) == [{
 +        "event_type": "phi_write", "outcome": "error", "action": "acknowledge", "actor_type": "user",
 +        "actor_id": CLINICIAN, "resource_type": "crisis_alert", "resource_id": str(episode.alert_id),
-+        "subject": str(episode.user_id), "details": {"reason_code": "change_unconfirmed"}}]
++        "subject": str(episode.user_id), "details": {"reason_code": "change_unconfirmed"}}, {
++        "event_type": "phi_read", "outcome": "success", "action": "acknowledge_repeat", "actor_type": "user",
++        "actor_id": CLINICIAN, "resource_type": "crisis_alert", "resource_id": str(episode.alert_id),
++        "subject": str(episode.user_id), "details": {}}]
 +
 +
 +def _look(db, *argv: str, **env: str) -> subprocess.CompletedProcess[str]:

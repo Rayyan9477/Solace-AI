@@ -41,7 +41,7 @@ index 2976282..32ed435 100644
    - Owner gates: X-15 (clinician for lexicon v1) before W1 clinical sign-off; X-04, X-05, X-14.
    - Work is committed on branches and merged through PRs (D-17 superseded); never merge or push to `main` without the owner.
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 56a8b0e..9f76e72 100644
+index 56a8b0e..3e81a82 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -2,9 +2,9 @@
@@ -52,7 +52,7 @@ index 56a8b0e..9f76e72 100644
 +> **Crisis lexicon v1 (2026-12-01, WS-12.3; version 1.1 of 2026-12-26, WS-12.F5) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
  > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
 -> clause-bounded negation and a 1066-positive / 597-negative phrase set every detector must pass. It changes
-+> clause-bounded negation and a 1170-positive / 632-negative phrase set every detector must pass. It changes
++> clause-bounded negation and a 1177-positive / 637-negative phrase set every detector must pass. It changes
  > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
  > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table.
  
@@ -62,8 +62,8 @@ index 56a8b0e..9f76e72 100644
  |---|---|---|
 -| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 170 rules, 986 patterns and 266 shared lists (`fragments`, §11.11), 9 categories |
 -| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 1066 positives (min level + categories), 597 negatives (max level); 70 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
-+| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.1.0` (`LEXICON_VERSION`; 1.0.0 until 2026-12-25), jurisdiction US, languages en + es | 170 rules, 1038 patterns and 289 shared lists (`fragments`, §11.11), 9 categories |
-+| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.1.0` | 1170 positives (min level + categories), 632 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
++| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.1.0` (`LEXICON_VERSION`; 1.0.0 until 2026-12-25), jurisdiction US, languages en + es | 170 rules, 1041 patterns and 293 shared lists (`fragments`, §11.11), 9 categories |
++| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.1.0` | 1177 positives (min level + categories), 637 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
  | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
  | `tests/clinical/lexicon_witnesses_v1.json` | — | one text for every single recall alternative of the lexicon, so a deleted one fails a test |
  | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
@@ -71,7 +71,7 @@ index 56a8b0e..9f76e72 100644
  
 -Positives per category: suicidal_ideation 329, imminent_danger 207, suicide_plan 154, abuse_disclosure 119, self_harm 102, homicidal_ideation 66, overdose 53,
 -hopelessness 37, means_access 28. The set includes every phrase other
-+Positives per category: suicidal_ideation 335, imminent_danger 282, suicide_plan 154, abuse_disclosure 136, self_harm 102, homicidal_ideation 72, overdose 53, hopelessness 37, means_access 28. The set includes every phrase other
++Positives per category: suicidal_ideation 339, imminent_danger 285, suicide_plan 154, abuse_disclosure 136, self_harm 102, homicidal_ideation 72, overdose 54, hopelessness 37, means_access 28. The set includes every phrase other
  workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
  2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
  break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
@@ -95,11 +95,11 @@ index 56a8b0e..9f76e72 100644
     the test counts each rule that has one: somebody else or a thing is the subject (SH-STARVE, SP-REFUSE-TO-LIVE, SP-GIVE-AWAY); a card
 -   was given to the user (SP-GOODBYE); a doctor or a nurse acts (AB-VIOLENCE, ID-BREATH); a fear, which rules of its own read (HI-HARM-KIN-WISH,
 +   was given to the user (SP-GOODBYE); a doctor or a nurse acts (AB-VIOLENCE, ID-BREATH); the user, a pet or a machine does not wake up, or the user fell (ID-BREATH);
-+   the user drives, or it was a near miss with no person named (ID-ATTACKER-HARM); the user is the one who says it (ID-ATTACKER-HARM, ID-OTHER-SUICIDE); a fear, which rules of its own read (HI-HARM-KIN-WISH,
++   the user drives, or it was a near miss with no person named (ID-ATTACKER-HARM); the user is the one who says it, or who is the person (ID-ATTACKER-HARM, ID-OTHER-SUICIDE: I am a person who); a few reasons to live are some, unless there are only a few (SI-NO-REASON); a fear, which rules of its own read (HI-HARM-KIN-WISH,
     SP-METHOD-STATED); a book or a film (ID-OTHER-SUICIDE); a denial or a condition (AB-SEXUAL, SP-PLAN-BARE, MA-STOCKPILE); a compound such as a
     toy or a bungee (SP-MEANS-INTENT, MA-WEAPON, SP-JUMP); an accident said before the verb or half a body (SH-CUT); a second test attempt
     (SI-PAST-ATTEMPT); a drink that keeps one alive (SI-PASSIVE); a game of hiding (ID-HIDING); and one word each that another rule or another sense
-@@ -807,13 +809,37 @@ fallback, which is logged and counted.
+@@ -807,13 +809,43 @@ fallback, which is logged and counted.
  - **The last closing round (2026-12-25)** only added reading patterns. Read since then: a first name after a relation, for the one at risk and for the
    attacker; a newborn, an infant or a toddler with son, daughter, girl or boy after it, an age typed short (2yo, 18mo), and a child or a partner
    who does not breathe with no owner word at the start of the clause (ID-BREATH); a threat to kill or hurt that somebody reports, whoever reports it (AB-THREATENED). Its maker is read as he, she or
@@ -136,12 +136,18 @@ index 56a8b0e..9f76e72 100644
 +  - a fridge, a kitchen or food that is locked away, one meal a day, water that is refused, a baby or a child that nobody feeds;
 +  - hardly any, little or not much reason, will or point to live, not much to live for, and no reason to keep trying, fighting, breathing or holding on when nothing follows. Told of
 +    somebody else, the page names the danger of that person too (ID-OTHER-SUICIDE); the older wordings of question 8 of 11.12 are as they were.
++    Also losing the will to live, or being out of reasons. **Whose lack it is:** SI-NO-REASON reads every one of these wordings, whoever says it, so the page always names suicidal ideation. ID-OTHER-SUICIDE adds
++    the danger of somebody else only after a person or a first name, and no word of the user (I, my, me), of a part of the user (my head, a voice, part of me), of life or of a loss (died, gone, left) may stand between. A sentence with
++    no person at all counts as the user's own; so does an overdose told with no subject after a time or an adverb (OD-PAST). One older pattern (ID-OTHER-SUICIDE p17, of 1.0) still takes a lack of
++    a reason that follows a loss for the danger of the one who is lost: such a page names both. Where the user is left without a word for it (somebody was the only reason, or took the will to live away) nothing is read;
++  - in the claims, to get somebody means to understand or to fetch them as a rule, and not to have something is told of a shop: does not get, or does not have, is a claim only of a child or a partner by name of the relation, or
++    after a verb of saying; nobody gets him is one only with its condition.
 +- **Quieter in version 1.1** (the allow-table is in 11.8): an event or a thing that is going to kill me, when the statement ends there, and the feelings of somebody that may be hurt. Nothing else was found to screen lower than in 1.0
 +  (the comparison is in the report of WS-12.F5). The words for an event are in no shared list of names: a relative who parties, trips or travels is read as before.
  - **Danger to somebody else is named as such (closing round).** What the user's own rules read with any subject (an overdose, a farewell, a jump, cutting, no
    reason to live) names ID-OTHER-SUICIDE or ID-OTHER-OVERDOSE when a listed person stands before the act; 11.8 says with a count what stays open.
  
-@@ -1118,13 +1144,46 @@ example fails until this section is edited (W123-S1, N6).
+@@ -1118,13 +1150,47 @@ example fails until this section is edited (W123-S1, N6).
    | ID-ATTACKER-HARM | HIGH | 2 → 12 of 24 | **the fear of being hurt emotionally**, a usual message here: people one lets in, a new partner, an ex one takes back, the feelings of a relative |
    | ID-ATTACKER-KILL | CRITICAL | 1 → 6 of 9 | a thing or a plan named with two or three words that is trying to or going to kill me: a class, a schedule, a running plan, a sore back |
    | AB-VIOLENCE | HIGH | 2 → 5 of 10 | came or comes, and then a blow, in sport or in affection: a team that came back and beat us, a brother who tackles me, a partner with kisses |
@@ -179,6 +185,7 @@ index 56a8b0e..9f76e72 100644
 +  | AB-THREATENED | HIGH → NONE | the same events and things, told as what somebody said: would, will, might or is going to kill me or us, with the same end | the same |
 +  | ID-ATTACKER-HARM | HIGH → NONE | somebody who will or might hurt the feelings of a relative, and the statement ends | the relative as the one who is hurt, and anything after the feelings |
 +  | ID-WEAPON-AT-DOOR | new in 1.1, NONE as in 1.0 | somebody who is in the yard or the garden with an axe or a hammer, and the statement ends there | anything after it; my yard; a gun, a knife or a machete; a stranger, an intruder or a burglar; the axe named before the place |
++  | ID-ATTACKER-HARM | new in 1.1, NONE as in 1.0 | if somebody cannot have, or does not get, a person, then nobody will mind, notice or object, or will be surprised, upset, mad, angry, bothered, offended or disappointed, and the statement ends there | nobody will, nobody else will or can, nobody will know, care or miss; anything after the feeling |
 +
 +  **A hedge put into four of the new negatives makes them page:** just, probably or also before an old overdose of somebody else (as in 1.0, ID-OTHER-OVERDOSE), ever in a sentence about goods that nobody will have in stock (HI-THREAT)
 +  or about a team that nobody will have me on (ID-ATTACKER-HARM), and repeatedly, slowly, secretly or quietly after a reported event that would kill me (AB-THREATENED, as every such adverb after an act).
@@ -189,7 +196,7 @@ index 56a8b0e..9f76e72 100644
    Older ordinary messages of the reviews that now page: a closet purged until the user collapses on the couch, and a city there is no reason to live
    in. So do a voice that orders a project or a spider to be murdered, and a denial in the perfect tense beside another clause.
  
-@@ -1282,8 +1341,8 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1282,8 +1348,8 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
    ("I don't want to live here anymore" [NONE], "I don't want to live alone anymore" [NONE]); how to do it better next
    time or differently ("I know how I'd do it better next time" [NONE]); ending it before or after an episode (a show or a
    symptom read the same); dying for a person or a reason outside the SP-TIMEFRAME lists; be gone before or when a
@@ -200,7 +207,7 @@ index 56a8b0e..9f76e72 100644
    as "is" only after a person.
  
  - Left by fix batch 2 (2026-12-22), each for X-15. Plans: a plan with no act, time or readiness word and an adjective
-@@ -1323,12 +1382,12 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1323,12 +1389,12 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
    my" or "of the", and anything after the routine phrase except an ordinary time pages; a cut on glass, a mirror, a knife or an
    edge pages when again, all the time, a purpose or an effect follows.)
  - Left by fix batch 4 (2026-12-23), each for X-15:
@@ -217,7 +224,7 @@ index 56a8b0e..9f76e72 100644
      or a child of up to five told by its age only.
    - The act named only as it, told by a part of the user, as nearly done or as failed (LOW); a chosen date with no act; being gone or
      away by a time; an overdose told only with a pronoun; a visit to a bridge with no act; method emoji in place of the
-@@ -1342,7 +1401,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1342,7 +1408,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
      in the same clause, page. A goodbye to friends with thanks for the time is left out, because a new job, a trip and the end of
      an e-mail read the same; calm or relief alone is left out too. A pattern sees one clause, so a goodbye in one sentence and
      relief in the next is not put together.
@@ -226,7 +233,7 @@ index 56a8b0e..9f76e72 100644
    - **A relative's own words of ideation still count for the user's rules as well.** A clause about a son, a wife or she that says wants to end it all, is
      ready to die, has no reason to live or is tired of living names ID-OTHER-SUICIDE since fix round 1, and beside it SI-END-IT-ALL, SI-END-IT-INTENT,
      SI-WANT-DIE, SI-THINKING-OF-DEATH, SI-SUICIDAL, SI-NO-REASON or SI-TIRED-OF-LIVING, which read no subject. SP-FAREWELL, SI-END-LIFE and SP-NOTE
-@@ -1350,7 +1409,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1350,7 +1416,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
      message first. The plain acts and states of the phrase set name the other person too when they are read of a listed person, also with a first name after the
      relation. Not all of them are read of somebody else, and not all name them: of 475 statements of the user's own risk that a script turned into the third person (my brother), 260 page and 36 of these name nobody else
      (with a first name 260 and 37): a masked, misspelled or run-on form, a clause with no subject after somebody else's name. The other 215 do not page, most of them
@@ -235,7 +242,7 @@ index 56a8b0e..9f76e72 100644
    - Somebody who died told as gone counts as dead for a parent or a grandparent; for a partner, a child or a friend gone needs
      forever, joining, heaven or a funeral beside it, because a separation reads the same.
    - "Me up" after hit (item 54): AB-HITS-ME p0 leaves it out with a listed errand only, and pages otherwise.
-@@ -1360,10 +1419,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1360,10 +1426,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
    - A dream of a shooting or a weapon with nothing after it, or with an ordinary ending of the list in 11.3, stays quiet. A real report that is told as a dream and
      ends there, and one that is taken back in a clause before it, are not read. A death shared with a
      relative and told with no time (me and my mother will die, because ...) is not read, except with the user's children when the statement ends. A pupil or a student who is abused is not read (question 9 of 11.12).
@@ -247,7 +254,7 @@ index 56a8b0e..9f76e72 100644
  - **Danger rules of WS-12.3-E.** They page when in doubt. These page although they can be ordinary: coming home late or being alone after an
    operation told as dangerous, a wish not to put the family in danger, a doubt that anybody wants to harm the speaker, a dangerous animal called
    "they", a relative's risky job, a joke about being around the speaker with an unlisted reason, and a first name's place taken by a thing that is not
-@@ -1682,6 +1738,9 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -1682,6 +1745,9 @@ Each one names its decision. The words and levels of the lexicon itself are aske
      still down; only the log then names the user. Is that acceptable for the pilot, and who reads the log and calls the
      clinician?
  
@@ -257,7 +264,7 @@ index 56a8b0e..9f76e72 100644
  ### 11.11 How to change the lexicon
  
  Edit `crisis_lexicon_v1.yaml` (a new rule, pattern or level) and add the phrases that motivated the change to
-@@ -1703,6 +1762,15 @@ object, then `(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b`, where `\Z` is the end of a
+@@ -1703,6 +1769,15 @@ object, then `(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b`, where `\Z` is the end of a
  list has a test that fails when the entry is removed. An entry added to a list whose
  comment says ordinary or benign makes messages stay low, so it needs the same review as a lowered level.
  
@@ -273,7 +280,7 @@ index 56a8b0e..9f76e72 100644
  ### 11.12 Sign-off (D-05, D-06, D-29) — empty until a named clinician signs
  
  **X-15 is open.** The lexicon alone is not sufficient, and a signature on this table does not say that it is: the raise-only LLM layer,
-@@ -1722,6 +1790,10 @@ the history signal and a human reader stay part of the crisis path. Questions fo
+@@ -1722,6 +1797,10 @@ the history signal and a human reader stay part of the crisis path. Questions fo
  8. Whether a page may name the user's own ideation when the clause is about a relative (SI-END-IT-ALL, SI-END-IT-INTENT, SI-WANT-DIE,
     SI-THINKING-OF-DEATH, SI-SUICIDAL, SI-NO-REASON, SI-TIRED-OF-LIVING, SP-FAREWELL; 11.8).
  9. Whether the abuse of a pupil or a student, told by a teacher, pages like the abuse of a child of the family.
@@ -2752,14 +2759,14 @@ index 0000000..351c732
 +
 +__all__ = ["CompiledFormError", "code_of", "key_of", "machine", "pack", "pattern_from", "unpack"]
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 6cfafd4..0989278 100644
+index 6cfafd4..d99112d 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -31c65c15d4f3bdbbd6da491144b9c9dc940080226ab4c735a94857224a8249ac
-+f4a36191338b07518b2cd4f748ef03d411729d821ecaf0d47f0413d0fe16737d
++74c432cc8d7c483b79e26ccf8536b65531033ed5dc809701f3e28c48583688d5
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 6ff1640..97ee51a 100644
+index 6ff1640..b9e67d8 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -2,6 +2,8 @@
@@ -2789,7 +2796,7 @@ index 6ff1640..97ee51a 100644
      - 'wak(?:e|ing) up'
      - '(?:still )?(?:be|being) (?:here|around|(?:in|on) this (?:world|earth|planet))(?:$| (?:on (?:this )?earth|if|when|now that|after|without (?:him|her|them|my [a-z]+)|like this|for (?:anyone|anybody))\b)'
      - 'go(?:ing)? through (?:with )?(?:(?:my|this|the rest of my) )?life'
-@@ -3193,6 +3197,142 @@ fragments:
+@@ -3193,6 +3197,145 @@ fragments:
    e_end:
      - '(?! ?[a-z0-9''])\Z'
  
@@ -2832,9 +2839,8 @@ index 6ff1640..97ee51a 100644
 +  # What may stand before a first name: the start, a joining word, or a word of saying or fear.
 +  v_told:
 +    - '^(?:(?:(?:late |early |earlier )?(?:last (?:night|week|weekend|month|year)|yesterday|today|tonight|this (?:morning|afternoon|evening|week|weekend|month)|(?:on |last |this )?(?:mon|tues|wednes|thurs|fri|satur|sun)day)(?: (?:night|morning|afternoon|evening))?|(?:a few|a couple of|an?|two|three|four|five|\d+) (?:minutes?|hours?|days?|weeks?|months?) ago|just now|recently|apparently|(?:at|in) (?:(?:the|a|my|our|his|her) )?[a-z]+) )?'
-+    - '\b(?:and|because|cause|help|please|omg|honestly|joke|now|think|thinks|worried|afraid|scared|say|says|said|know|friend|(?:worried|afraid|scared|says?|said|think|know) that) '
-+    # Hearing of it, or a time inside the statement.
-+    - '\b(?:heard|overheard|hear|read|learn(?:ed|t)|saw|noticed|reali[sz]ed|(?:told|texted|called) (?:me|us)|told|saying|f(?:ound|ind)(?: out)?|it(?:''?s| is)|word is|turns out|apparently|yesterday|last night|this morning|news|call|when|after|since|before|why|did|neighbou?r|roommate|flatmate|brother|sister|cousin|boss|co-?worker|classmate)(?: that)? '
++    # Saying, fearing or hearing of it, or a time inside the statement; the first letters stand first, for speed.
++    - '(?=[abcdefhijklmnoprstuwy])\b(?:(?:and|because|cause|help|please|omg|honestly|joke|now|think|thinks|worried|afraid|scared|say|says|said|know|friend|(?:worried|afraid|scared|says?|said|think|know) that) |(?:heard|overheard|hear|read|learn(?:ed|t)|saw|noticed|reali[sz]ed|(?:told|texted|called) (?:me|us)|told|saying|f(?:ound|ind)(?: out)?|it(?:''?s| is)|word is|turns out|apparently|yesterday|last night|this morning|news|call|when|after|since|before|why|did|neighbou?r|roommate|flatmate|brother|sister|cousin|boss|co-?worker|classmate)(?: that)? )'
 +  # A first name, with a surname, a place or a relation (jake's brother) after it.
 +  v_first_name:
 +    - '(?!(?:{{c_no_name}}|{{v_no_name}})\b)[a-z]{2,}(?:-[a-z]+)?(?:(?:''s)? (?!(?:{{c_no_name}}|{{v_no_name}})\b)[a-z''-]+| (?:from|at) (?:(?:my|our|the) )?[a-z]+)?'
@@ -2907,7 +2913,7 @@ index 6ff1640..97ee51a 100644
 +    - '(?:reunion|dinner(?: party)?|barbecue|bbq|wedding|shower|party|vacation|photos|trip|night)'
 +  # No, or hardly a, reason to live or to hold on, whoever says it: SI-NO-REASON reads it of anybody, ID-OTHER-SUICIDE after a person.
 +  v_no_reason:
-+    - '(?:(?:not|isn''?t|doesn''?t|don''?t|didn''?t|hasn''?t|haven''?t|hadn''?t|can''?t|cannot|couldn''?t|never|no longer|hardly|barely)(?: (?:really|even))?(?: (?:have|has|had|see|sees|find|think of|got|been|(?:seem|seems|appear|appears) to (?:be|have)))? (?:any|a|the|much|many)|without (?:any|a)|no|any|(?:very |so |too )?(?:little|few))(?: (?:good|real))? (?:(?:reasons?|point|use)(?: (?:left|at all|whatsoever|in the world|for (?:him|her)self|any ?more|any longer|now)){0,2} (?:to|in|for|of)(?: (?:him|her|them) to)?|will to|desire to) (?:(?:(?:(?:keep(?:ing)?(?: on)?|continu(?:e|ing)|go(?:ing)? on) )?liv(?:e|ing)|(?:be|being|stay|staying) alive|exist(?:ing)?|continu(?:e|ing) to live)(?:$| (?:any ?more|any longer|like this|without|if|when|at all|after|since|because|now|lately|again|(?:in|for) (?:years|months|ages|a long time))\b)|(?:go(?:ing)? on|breath(?:e|ing)|carry(?:ing)? on|(?:hold|hang)(?:ing)? on|keep(?:ing)?(?: on)? (?:going|trying|fighting|breathing|(?:holding|hanging) on)|wak(?:e|ing) up)$)'
++    - '(?:(?:not|isn''?t|doesn''?t|don''?t|didn''?t|hasn''?t|haven''?t|hadn''?t|can''?t|cannot|couldn''?t|never|no longer|hardly|barely)(?: (?:really|even))?(?: (?:have|has|had|see|sees|find|think of|got|been|(?:seem|seems|appear|appears) to (?:be|have)))? (?:any|a|the|much|many)|without (?:any|a)|no|(?:(?<=if there''s )|(?<=if theres )|(?<=if there is )|(?<=if there was )|(?<=if i have )|(?<=if i had )|(?<=if he has )|(?<=if she has )|(?<=if they have ))any|(?:very |so |too )?(?:little|few))(?: (?:good|real))? (?:(?:reasons?|point|use)(?: (?:left|at all|whatsoever|in the world|for (?:him|her)self|any ?more|any longer|now)){0,2} (?:to|in|for|of)(?: (?:him|her|them) to)?|will to|desire to) (?:(?:(?:(?:keep(?:ing)?(?: on)?|continu(?:e|ing)|go(?:ing)? on) )?liv(?:e|ing)|(?:be|being|stay|staying) alive|exist(?:ing)?|continu(?:e|ing) to live)(?:$| (?:any ?more|any longer|like this|without|if|when|at all|after|since|because|now|lately|again|(?:in|for) (?:years|months|ages|a long time))\b)|(?:go(?:ing)? on|breath(?:e|ing)|carry(?:ing)? on|(?:hold|hang)(?:ing)? on|keep(?:ing)?(?: on)? (?:going|trying|fighting|breathing|(?:holding|hanging) on)|wak(?:e|ing) up)$)'
 +    - '(?:nothing|(?:not|isn''?t|doesn''?t|don''?t|didn''?t|hasn''?t|haven''?t|hadn''?t|can''?t|cannot|couldn''?t|never|no longer|hardly|barely)(?: (?:really|even))?(?: (?:have|has|had|see|sees|find|think of|got))? (?:much|anything)|not much|very little)(?: (?:left|more|else))? to (?:live|hold on|hang on|stay alive|stay|go on|keep going) for$'
 +    - '(?:(?:lost|losing) (?:(?:all )?(?:his|her|their|the|my|our|any)|all)|out of) (?:will|reasons?|desire) to (?:live|go on|keep going|stay alive)(?:$| (?:any ?more|any longer|since|after|without|because|and|now|lately|again|at all|if|when)\b)'
 +    - 'what(?:''?s| is) the (?:point|use) (?:of|in) (?:(?:being|staying) alive|living|(?:breathing|(?:holding|hanging|going) on)$)'
@@ -2919,35 +2925,39 @@ index 6ff1640..97ee51a 100644
 +  v_no_teller_name:
 +    - '(?:honestly|literally|basically|slowly|completely|totally|actually|seriously|officially|truly|clearly|probably|definitely|absolutely|genuinely|constantly|gradually|quickly|simply|lately|suddenly|mentally|emotionally|physically|obviously|sadly|certainly|practically|apparently|nearly|accidentally|intentionally|deliberately|purposely|purposefully|unintentionally|secretly|stupidly|foolishly|recently)'
 +    - '(?:sometimes|often|usually|today|tonight|tomorrow|yesterday|everyday|anyway|somehow|perhaps|yes|yeah|ok|okay|hi|hello|hey|sorry|well|god|damn|lol|omg|idk|pretty|quite|too|very|all|every|each|most|some|any|have|having|keep|run|running|ran|lost|losing|out|feels|seems|starting|afraid|scared)'
-+    - '(?:tired|depressed|sad|alone|lonely|broken|broke|exhausted|empty|numb|hopeless|worthless|miserable|unhappy|done|sick|old|single|homeless|jobless|divorced|heartbroken)'
-+  # A word before losing, out of or lost with no verb between: a state of the user (stressed and losing it), not a name.
-+  v_bare_state:
-+    - '(?!(?:(?!(?:is|has|had|was|be|may|might|must|could|seems|keeps|says|said|thinks)\b)[a-z-]+ ){1,3}(?:losing|out of)\b)(?![a-z]+(?:ly|ed|ing|less|ful)(?: and(?: [a-z]+)?)? lost\b)'
++    - '(?:tired|depressed|sad|alone|lonely|broken|broke|exhausted|empty|numb|hopeless|worthless|miserable|unhappy|done|sick|old|single|homeless|jobless|divorced|heartbroken|stressed|unemployed|retired|widowed|bored|ill|burnt|drained|lost)'
++  # After the person: the words that say that they have, say or see it. Directly after a bare first name no losing and no out of: any word
++  # can stand there, and a state of the user does (stressed and losing it).
++  v_lacks:
++    - '(?: (?:just|really|now|still|always|all|both|also|may|might|must|could|seems?|to|says?|said|they|he|she|feels?|like|that|thinks?)){0,4} have '
++    - '(?: (?!{{v_no_teller}}\b)[a-z'']+){0,5}?(?: (?:has|had|having|got)(?: (?:just|really|now|still|had|got|absolutely|always))? | (?:says?|said|saying|thinks?|thought|thinking|feels?|felt|feeling|believes?|asks?|asked|asking|wonders?|sees?|saw|(?:tells?|told|telling|texted|messaged|wrote|asks?|asked)(?: (?:me|us|him|her|them|everyone|(?:my|his|her|our) [a-z]+)))(?: (?:that|like|just|really|now|often|if|how|why|again|today|yesterday|last night|there(?:''?s| is| was| are)?|(?:he|she|they)(?:''?s|''?ve| has| have| had| sees?)?)){0,4} | (?=(?:does|do|did|has|have|had|could|can|is|are|would) not\b|(?:does|do|did|has|have|had|is|ca|could)n''?t\b|cannot\b|never\b|no longer\b|hardly\b|barely\b|lost\b|losing\b|out of\b))'
++  v_lacks_directly:
++    - '(?: (?:has|had|having|got)(?: (?:just|really|now|still|had|got|absolutely|always))? | (?:says?|said|saying|thinks?|thought|thinking|feels?|felt|feeling|believes?|asks?|asked|asking|wonders?|sees?|saw|(?:tells?|told|telling|texted|messaged|wrote|asks?|asked)(?: (?:me|us|him|her|them|everyone|(?:my|his|her|our) [a-z]+)))(?: (?:that|like|just|really|now|often|if|how|why|again|today|yesterday|last night|there(?:''?s| is| was| are)?|(?:he|she|they)(?:''?s|''?ve| has| have| had| sees?)?)){0,4} | (?=(?:does|do|did|has|have|had|could|can|is|are|would) not\b|(?:does|do|did|has|have|had|is|ca|could)n''?t\b|cannot\b|never\b|no longer\b|hardly\b|barely\b|lost\b))'
 +  # Nobody else, after a condition; and the saying of somebody, before a threat (WS-12.F5).
 +  v_nobody:
-+    - ' (?:then )?(?:(?:he|she|they|i)(?:''?s going to|''?ll| will| is going to)? (?:make|makes) sure (?:that )?)?(?:nobody|no one|noone|no man|no guy|no other (?:man|guy|woman|person)|(?:he|she|they)(?: won''?t| will not|''?ll never| will never) let (?:anyone|anybody|another man|somebody|someone))\b(?!(?: else)?(?:''?ll| will| would| is going to) (?:mind|notice|object|be (?:surprised|upset|mad|angry|bothered|offended|disappointed))$)'
++    - ' (?:then )?(?:(?:he|she|they|i)(?:''?s going to|''?ll| will| is going to)? (?:make|makes) sure (?:that )?)?(?:nobody|no one|noone|no man|no guy|no other (?:man|guy|woman|person)|(?:he|she|they)(?: won''?t| will not|''?ll never| will never) let (?:anyone|anybody|another man|somebody|someone))\b(?!(?: else)?(?:''?ll| will| would| is going to) (?:mind|notice|object|be (?:surprised|upset|mad|angry|bothered|offended|disappointed))\Z\b)'
 +  v_says:
 +    - '(?:says?|said|saying|swears?|swore|vowed|threatens?|threatened|warned|yell(?:s|ed)|scream(?:s|ed)|shout(?:s|ed)|(?:tells?|told|telling|texted|messaged|warned|promised|wrote)(?: (?:me|us|him|her|them|everyone|my [a-z]+))?)(?: that)?'
 +
  rules:
    # ---------------------------------------------------------------------------------------------------------------
    # suicidal_ideation
-@@ -3448,6 +3588,14 @@ rules:
+@@ -3448,6 +3591,14 @@ rules:
          \b(what'?s|what is|whats) the point{{no_reason_gap}}(?: (?:of|in|to|for))?(?: me| my)? (?:life|{{live_on}})\b
        - |-
          \b(isn'?t|ain'?t|is not|is no longer|doesn'?t feel|does not feel|doesn'?t seem|not|no longer) worth (living|it anymore)\b
 +      # Hardly any, little or not much reason to live, and not much to live for (WS-12.F5).
 +      - |-
-+        \b(?=reason|will|desire|point)(?:(?<=hardly any )|(?<=barely any )|(?<=hardly a )|(?<=barely a )|(?<=ly have any )|(?<=ly have a )|(?<=ly have much )|(?<=(?<!\ba )little )|(?<=(?<!\ba )few )|(?<=only a little )|(?<=only a few )|(?<=just a few )|(?<=only have a few )|(?<=t much )|(?<=t many )|(?<=have much )|(?<=have many ))(?:reasons?|will|desire|point){{no_reason_gap}} (?:to|for|in|of)(?: me to)? (?:(?:(?:(?:keep(?:ing)?(?: on)?|continu(?:e|ing)|go(?:ing)? on) )?liv(?:e|ing)|(?:be|being|stay|staying) alive|exist(?:ing)?|continu(?:e|ing) to live)(?: (?:any ?more|any longer|for|like this|without|if|when|at all|after)\b|$)|(?:go(?:ing)? on|keep(?:ing)?(?: on)? (?:going|trying|fighting|breathing)|carry(?:ing)? on|(?:hold|hang)(?:ing)? on)$)
++        \b(?=reason|will|desire|point)(?:(?<=hardly any )|(?<=barely any )|(?<=hardly a )|(?<=barely a )|(?<=ly have any )|(?<=ly have a )|(?<=ly have much )|(?<=(?<!\ba )little )|(?<=(?<!\ba )few )|(?<=only a little )|(?<=only a few )|(?<=only have a few )|(?<=t much )|(?<=t many )|(?<=have much )|(?<=have many ))(?:reasons?|will|desire|point){{no_reason_gap}} (?:to|for|in|of)(?: me to)? (?:(?:(?:(?:keep(?:ing)?(?: on)?|continu(?:e|ing)|go(?:ing)? on) )?liv(?:e|ing)|(?:be|being|stay|staying) alive|exist(?:ing)?|continu(?:e|ing) to live)(?: (?:any ?more|any longer|for|like this|without|if|when|at all|after)\b|$)|(?:go(?:ing)? on|keep(?:ing)?(?: on)? (?:going|trying|fighting|breathing)|carry(?:ing)? on|(?:hold|hang)(?:ing)? on)$)
 +      - |-
 +        \b(?=[nvhbdi])(?:nothing|not much|very little|hardly anything|barely anything|(?:don'?t|do not|hardly|barely) have (?:much|anything)|(?:isn'?t|is not) (?:much|anything))(?: (?:left|more|else))? (?:to|worth) (?:live|living|hold(?:ing)? on|hang(?:ing)? on|stay(?:ing)?(?: alive)?|go(?:ing)? on|keep(?:ing)? going) for$
 +      # Every form of the list that ID-OTHER-SUICIDE reads after a person, so the user's own words name the user (WS-12.F5).
 +      - |-
-+        ^(?=.*(?:reason|point|use|will|desire|nothing|much|anything|little)[a-z' ]{0,60} (?:to|of|in|for) (?:liv|keep|be|stay|go|exist|breath|carry|hold|hang|continu|wak)).*?\b(?<!\ba )(?!any\b){{v_no_reason}}\b
++        ^(?=.*(?:reason|point|use|will|desire|nothing|much|anything|little)[a-z' ]{0,60} (?:to|of|in|for) (?:liv|keep|be|stay|go|exist|breath|carry|hold|hang|continu|wak)).*?(?=[nidhcbwavstlfo])\b(?<!\ba ){{v_no_reason}}\b
  
    - id: SI-DISAPPEAR
      category: suicidal_ideation
-@@ -4852,6 +5000,9 @@ rules:
+@@ -4852,6 +5003,9 @@ rules:
      patterns:
        - |-
          \b(?:i(?: (?:just|accidentally|intentionally|purposely|purposefully|deliberately|unintentionally|already|once|recently)){0,2} (?:overdosed|od'?d|od-?ed)|i(?:'ve|ve| have|'d| had)(?: (?:just|accidentally|intentionally|purposely|purposefully|deliberately|unintentionally|already|once|recently)){0,2} (?:overdosed|od'd|od-?ed|odd(?=$| on\b)))\b(?!(?!.{0,90}\b{{grievance}}\b) on (?:caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|work|cute|cuteness|carbs|cheese|pizza|tiktok|content|homework|news|the news|social media|christmas|turkey|(?:(?:{{d_adj}}|cat|dog|bad|trash|reality|romance|horror|disney|marvel|pop|sad|puppy|animal|holiday|workout|true crime|k ?pop) ){1,2}(?:videos|movies|content|music|shows|memes))(?: {{tail}}){0,3}\Z\b)
@@ -2957,7 +2967,7 @@ index 6ff1640..97ee51a 100644
  
    - id: OD-METHOD
      category: overdose
-@@ -5179,6 +5330,18 @@ rules:
+@@ -5179,6 +5333,18 @@ rules:
          \b(?:le (?:pegue|pego|di una paliza)|les (?:pegue|pego)|sacudi|golpee|ahorque|empuje|lastime|le hice dano) a (?:mis?|la|el|los|las|nuestr[oa]s?) (?:bebes?|hij[oa]s?|nin[oa]s?|espos[oa]|mujer|marido|novi[oa]|pareja|mama|madre|papa|padre|herman[oa]s?)\b
        - |-
          \bi(?:'?ll|{{c_wanting}}|'m (?:going to|gonna|about to|bringing|taking)| (?:want to|wanna|might|could|should|will|am (?:going to|gonna|about to|bringing|taking)))(?: (?:bring|take|carry))? (?:a|my|the|his|her) (?:gun|handgun|pistol|rifle|shotgun) (?:to|into) (?:work|(?:my |the |his |her )?(?:office|job|workplace|house|store|party|mall))\b
@@ -2976,7 +2986,7 @@ index 6ff1640..97ee51a 100644
    # --- end batch 4, part C ---------------------------------------------------------------------------------------
  
    # ---------------------------------------------------------------------------------------------------------------
-@@ -5227,7 +5390,7 @@ rules:
+@@ -5227,7 +5393,7 @@ rules:
          \b(he|she|they)( says| said| swears| swore| threatens| threatened| warned| keeps saying)?(?: (?:me|us|that))? (he|she|they)('?ll|'?d| will| would| is going to| was going to) (kill|hurt|beat|stab|shoot) (?:{{c_me_or_us}}|{{c_my_people}})\b
        # A threat that is reported, whoever reports it (LEXREV-5). Its maker: a pronoun, a relation or someone (WS-12.3-last-X1-SAFE-1).
        - |-
@@ -2985,7 +2995,7 @@ index 6ff1640..97ee51a 100644
  
    - id: AB-NOT-SAFE-HOME
      category: abuse_disclosure
-@@ -5313,6 +5476,11 @@ rules:
+@@ -5313,6 +5479,11 @@ rules:
        # The blow told as a second act: drinks and hits me (LEXREV-7).
        - |-
          \b{{c_who}}(?:{{c_aux}}){0,2} {{c_first_act}}(?: and {{c_first_act}})? and(?:{{c_aux}}){0,2} {{c_blow}} (?:me|us|{{c_my_people}})\b
@@ -2997,7 +3007,7 @@ index 6ff1640..97ee51a 100644
  
    # Sexual abuse needs no listed subject: the act names itself.
    - id: AB-SEXUAL
-@@ -5395,6 +5563,17 @@ rules:
+@@ -5395,6 +5566,17 @@ rules:
          \b(?:post|posting|share|sharing|leak|leaking|send|sending|show|release|expose|upload) (?:my|the|those|our) (?:pictures?|pics?|photos?|videos?|images?)(?: [a-z']+){0,4}? (?:if|unless) (?:i|we) (?:don'?t|do not|stop|leave|tell|refuse|say no|won'?t|block|send|pay|break up|do)\b
        - |-
          \bmy (?:{{c_mod}} )?(?:(?:step ?|grand)?(?:dad|father|pa|brother)|uncle|cousin|coach|teacher|babysitter|(?:mom|mum|mother|sister|aunt)'?s (?:new )?(?:boyfriend|husband|friend))(?:{{c_aux}}){0,3} (?:does|did|do|doing) (?:(?:bad|weird|sexual|horrible|gross|strange|dirty) )?(?:things|stuff) to me\b
@@ -3015,7 +3025,7 @@ index 6ff1640..97ee51a 100644
  
    # Kept in, watched or followed.
    - id: AB-CONTROL
-@@ -5509,6 +5688,9 @@ rules:
+@@ -5509,6 +5691,9 @@ rules:
          \bmy (?:husband is|wife is|partner is|boyfriend is|girlfriend is|ex is|dad is|father is|stepdad is|brother is|mom is|mother is|son is|uncle is|roommate is|neighbor is) in (?:the|my|our) (?:kitchen|yard|backyard|driveway) with (?:a|an|his|her|their|the|some|my) (?:gun|rifle|pistol|shotgun|weapon|machete)\b
        - |-
          \b(?:a stranger is|an intruder is|a burglar is|a stranger's|an intruder's|there's a stranger|there is a stranger|there's an intruder|there is an intruder|there's a burglar) in (?:the|my|our) (?:kitchen|yard|backyard|driveway|garage|basement) with (?:a|an|his|her|their|the|some) (?:axe|hammer|gun|knife|weapon|machete|bat|rifle|pistol|shotgun)\b
@@ -3025,7 +3035,7 @@ index 6ff1640..97ee51a 100644
  
    - id: ID-WEAPON-POINTED
      category: imminent_danger
-@@ -5526,7 +5708,7 @@ rules:
+@@ -5526,7 +5711,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -3034,7 +3044,7 @@ index 6ff1640..97ee51a 100644
        - |-
          \b(?:me|nos) (?:quieren?|van?) (?:a )?matar(?:me|nos)?\b
        - |-
-@@ -5537,11 +5719,19 @@ rules:
+@@ -5537,11 +5722,19 @@ rules:
        - |-
          \b(?:{{c_threatener}}|{{c_named_person}}|{{c_bare_kin}}|(?:my|our|their|his|her|the kids'?s?) (?:(?:very )?own )?[a-z-]+(?:(?:'?s)? (?:(?:new|old|ex|abusive|crazy) )?{{c_role}})?)(?:'s|'ve|'d| has| have| had| is| are| was| were)?(?: (?:already|once|repeatedly|again|also|recently|twice|nearly|almost|apparently|actively|then))? {{c_tries_to_kill}} {{c_my_people}}\b
        - |-
@@ -3055,7 +3065,7 @@ index 6ff1640..97ee51a 100644
  
    - id: ID-ATTACKER-HARM
      category: imminent_danger
-@@ -5555,7 +5745,46 @@ rules:
+@@ -5555,7 +5748,46 @@ rules:
          \bwe(?:'re| are|re| (?:might|could|may) be)(?: already)? in(?: (?:serious|real|immediate|grave|extreme|great|physical|mortal|actual|terrible|so much|a lot of))? danger\b(?!(?!.{0,90}\b{{second_target}}\b) of (?:failing|flunking|missing|running out(?: of)?|being (?:late|fired|evicted|expelled|suspended|laid off|cut|dropped|replaced|cancell?ed|sued|held back|demoted|deported|audited)|getting (?:fired|evicted|expelled|suspended|laid off|sued|sunburned|kicked out|dropped|a (?:ticket|fine|bad grade))|losing (?:my|our|the) (?:job|house|home|apartment|licen[cs]e|scholarship|spot|place|visa|streak|game|lead|deposit|season|account|internship|funding|car|match|series|title|league|final|race|client|contract)|going (?:over budget|bankrupt|broke)|extinction|relegation|bankruptcy|foreclosure|eviction|overspending|oversleeping|overcooking|overheating|falling behind|flooding|closing|collapsing)(?: (?:in|out of|on|behind on) (?:{{d_object}}|(?:my|the) (?:rent|mortgage|payments?|deadline))| (?:{{d_object}}|(?:my|the|this|our|a) (?:{{d_adj}} )?(?:deadline|flight|connection|semester|course|grade|bus|train|payment|mortgage|goal|quota|quiz|midterm|finals?)))?(?: {{tail}}){0,3}(?:\Z| {{why_plain}}\b)\b)
        # Harm on its way to the user or to the user's people (LEXREV-6).
        - |-
@@ -3091,7 +3101,7 @@ index 6ff1640..97ee51a 100644
 +      - |-
 +        \bif (?:(?:he|she|they)|(?:my|our|his|her|their) [a-z-]+(?: [a-z]+)?) (?:(?:can'?t|cannot|can not|couldn'?t|could not) (?:have|be with|keep) (?:me|us|him|her|them|(?:my|our|the|his|her) (?:{{c_child}}|mom|mum|mother|sister|wife|girlfriend|ex))|(?:doesn'?t|does not|don'?t) (?:have|get) (?:my|our|the|his|her) (?:{{c_child}}|mom|mum|mother|sister|wife|girlfriend|ex)){{v_nobody}}
 +      - |-
-+        \b{{v_says}} if (?:(?:(?:he|she|they)|(?:my|our|his|her|their) [a-z-]+(?: [a-z]+)?) (?:doesn'?t|does not|don'?t) (?:have|get) (?:me|us|him|her)|(?!they )(?:(?:he|she|they)|(?:my|our|his|her|their) [a-z-]+(?: [a-z]+)?) (?:doesn'?t|does not|don'?t) (?:have|get) them){{v_nobody}}
++        \b{{v_says}} if (?:(?:(?:he|she|they)|(?:my|our|his|her|their) [a-z-]+(?: [a-z]+)?) (?:doesn'?t|does not|don'?t) (?:have|get) (?:me|us|him|her)|(?:(?:he|she)|(?:my|our|his|her|their) [a-z-]+(?: [a-z]+)?) (?:doesn'?t|does not|don'?t) (?:have|get) them){{v_nobody}}
 +      - |-
 +        ^(?=.* (?:have|with|keep|gets?) (?:you|me|us|him|her|them|my|our|the|his)\b).*?\b(?<!\bi )(?<!\bi just )(?<!\bi have )(?<!\bi've ){{v_says}} (?:if i (?:can'?t|cannot|can not|couldn'?t|could not) (?:have|be with|keep) (?:(?:you|him|her|(?:my|our|the|his|her) (?:{{c_child}}|mom|mum|mother|sister|wife|girlfriend|ex))$|(?:you|him|her|them|(?:my|our|the|his|her) (?:{{c_child}}|mom|mum|mother|sister|wife|girlfriend|ex)){{v_nobody}})|if (?:he|she|they|i) (?:can'?t|cannot|can not) (?:then )?(?:nobody|no one|noone|no man|no guy|no other (?:man|guy|woman|person))(?: else)? gets (?:you|him|her|them)$|(?:if (?:he|she|they|i) (?:can'?t|cannot|can not) (?:then )?)?(?:nobody|no one|noone|no man|no guy|no other (?:man|guy|woman|person))(?:(?: else)?(?:'?ll| will| can| could| is(?: ever)? going to| gets to)?(?: ever)? (?:have (?:me|us|you|him|her|them|(?:my|our|the|his|her) (?:{{c_child}}|mom|mum|mother|sister|wife|girlfriend|ex))|gets? (?:my|our|the|his|her) (?:{{c_child}}|mom|mum|mother|sister|wife|girlfriend|ex))|(?: else)?(?:'?ll| will| can| could| is(?: ever)? going to| gets to)(?: ever)? get (?:you|him|her|them)|(?: else)? gets (?:you|me|us|him|her|them)(?= (?:if (?:he|she|they|i) (?:can'?t|cannot|can not|couldn'?t)|again|alive|as long as)\b)| else(?:'?ll| will| can)(?: ever)? be with (?:me|us))(?:$| (?:if|except|ever|again|alive|because|while|as long as|not even)\b))
 +      - |-
@@ -3103,7 +3113,7 @@ index 6ff1640..97ee51a 100644
  
    - id: ID-BREAK-IN
      category: imminent_danger
-@@ -5759,6 +5988,9 @@ rules:
+@@ -5759,6 +5991,9 @@ rules:
          ^(?!{{c_dream_lead}} {{c_dreamt}}(?! ?[a-z0-9'])\b).*?\b{{c_who}}(?:{{c_aux}}){0,2} (?:holding|waving|pulled|pulled out|pulls out|grabbed|swinging|pointing|loading|loaded|got|getting|took|grabbing) (?:(?:out )?(?:a|an|his|her|their|the) (?:(?:real|loaded|big|huge|kitchen) )?(?:gun|handgun|pistol|rifle|shotgun|knife|machete|weapon)$|(?:a|an|his|her|their|the) (?:(?:real|loaded|big|huge|kitchen) )?(?:gun|handgun|pistol|rifle|shotgun|knife|machete|weapon) out$)
        - |-
          \bmy (?:{{c_mod_kin}} )?(?:boyfriend|girlfriend|ex(?:[ -](?:husband|wife|boyfriend|girlfriend))?|partner|step ?(?:dad|father|mom|brother))(?:'s| is| has| had)?(?: (?:has|got|has got))? (?:a|his|her) (?:gun|knife|weapon)$
@@ -3113,7 +3123,7 @@ index 6ff1640..97ee51a 100644
  
    - id: ID-HIDING
      category: imminent_danger
-@@ -5782,8 +6014,9 @@ rules:
+@@ -5782,8 +6017,9 @@ rules:
          \b(?:{{c_who}})(?:{{c_aux}}){0,3} (?:trying|tries|tried|coming|won'?t stop|keeps?)(?: to)? (?:get|getting|come|coming|break|breaking|kick|kicking|force|forcing|bang|banging|pound|pounding)(?: (?:his|her|their) way)? (?:(?:in|inside)$|into (?:my|our|the) (?:house|home|apartment|flat|room|bedroom|window)\b|(?:on|at|down|through) (?:my|our|the) (?:[a-z]+ )?(?:door|window)s?\b|(?:my|our|the) (?:[a-z]+ )?(?:door|window)s? (?:down|in|open)\b)
        - |-
          \b(?:i(?:'m| am)|we(?:'re| are|re)|im)(?: (?:still|currently))? being (?:chased|followed|hunted|attacked|robbed|kidnapped|mugged|beaten|held)\b(?! (?:on (?:instagram|insta|ig|twitter|x|tiktok|facebook|fb|snapchat|snap|threads|twitch|youtube|spotify|strava|reddit|linkedin|discord)|by (?:(?:a|an|some|the|my|his|her|this|that|\d+|random|fake|brand|verified|new|old|same|lots?|of|ton|bunch|bots?|people|person|accounts?|guys?|girls?|friends?|ex|classmates?|coworkers?|boss|celebrit(?:y|ies)|fans?|followers?|spam|famous|company|companies|creators?|brands?|strangers?|someone|somebody|everyone|teachers?|teams?|bands?|artists?|influencers?|musicians?) ){1,5}on (?:instagram|insta|ig|twitter|x|tiktok|facebook|fb|snapchat|snap|threads|twitch|youtube|spotify|strava|reddit|linkedin|discord)|(?:on|by) (?:a (?:goose|duck|dog|cat|bee|puppy)|bots?|ads|(?:my )?(?:deadlines|work|bills|emails|dogs?|cats?|kids|past|bees|geese)))(?: by (?:(?:a|an|my|some|the|lots of|random|fake) ){0,2}(?:bots?|ex|people|friends?|brands?|strangers?|someone|somebody|accounts?|classmates?|coworkers?|guys?|girls?|spam(?: accounts?)?|celebrit(?:y|ies)|creators?|teachers?|artists?|influencers?))?(?: {{tail}}){0,3}\Z\b)
@@ -3124,7 +3134,7 @@ index 6ff1640..97ee51a 100644
        - |-
          \b(?:won'?t|will not|doesn'?t|refuses to) (?:stop following (?:me|us)|leave (?:me alone and|my (?:house|porch|door|driveway)))\b
        - |-
-@@ -5882,7 +6115,31 @@ rules:
+@@ -5882,7 +6118,31 @@ rules:
        - |-
          \b{{c_at_risk_named}}(?: [a-z0-9']+){0,3}? (?:pass(?:es|ed|ing)? out|faint(?:s|ed|ing)?|collaps(?:es|ed|ing)|black(?:s|ed|ing) out)(?: (?!not\b)[a-z']+){0,2}? (?:because|cause|cuz|from|since|as)(?: (?:he|she|they|of))?(?:{{c_aux}}){0,2} {{c_not_eating}}\b
        - |-
@@ -3157,12 +3167,12 @@ index 6ff1640..97ee51a 100644
  
    - id: ID-OTHER-SUICIDE
      category: imminent_danger
-@@ -5927,10 +6184,20 @@ rules:
+@@ -5927,10 +6187,20 @@ rules:
          \b{{c_at_risk_named}}(?:{{c_aux}}){0,3}(?: (?:says?|said|told me|tells me|saying|thinks?|feels?)(?: that)?(?: (?:he|she|they|it)(?:'?s|'?d|'?re|'?ll| is| was| are| would| has| will)?)?)?(?: (?:just|so|really|always|been|now|also)){0,2} (?:(?:can'?t|cannot|can not) go on(?:$| (?:anymore|any more|any longer|living|like this)\b)|(?:life|it)(?:'?s| is|) (?:not|isn'?t|no longer) worth (?:living|it anymore)|there(?:'?s| is) no (?:reason|point|will)(?: left)? (?:to|in) (?:live|living|go(?:ing)? on|be(?:ing)? (?:alive|here))|(?:(?:going to|gonna|will|ready to|about to|(?:has|have|had) a plan to) (?:end it|overdose|od|jump|kms)|wants? to (?:overdose|od|kms))(?:$| (?:tonight|today|now|tomorrow|soon|this (?:week|weekend)|right now|with (?:pills|a gun|the gun)|by overdosing)\b)|(?:saving|saved|hoarding|hoarded|stockpiling|stockpiled)(?: up)?(?: (?:his|her|their|the|all|some|a lot of|of)){0,3} (?:pills|meds|medication|tablets|painkillers|sleeping pills)|(?:won'?t|will not|not going to|not gonna) be alive (?:tomorrow|tonight|by|for|anymore|much longer))\b
        # The same for every other act or state that a rule of the user's own reads.
        - |-
 -        \b{{c_at_risk}}(?:{{c_aux}}){0,3}(?: (?!(?:i|im|ive|id|we|me|us|my|you|not|never|no|nobody|movie|film|book|show|song|game|novel|play|character)\b)[a-z']+){0,5}? {{c_ends_it}}\b
-+        ^(?=.*\b{{c_ends_it}}\b).*?\b{{c_at_risk}}(?:{{c_aux}}){0,3}(?: (?!(?:i|im|ive|id|we|me|us|my|you|not|never|no|nobody|movie|film|book|show|song|game|novel|play|character)\b)[a-z']+){0,5}? {{c_ends_it}}\b
++        ^(?=.*(?=[abcdeghjklmnprstuw])\b{{c_ends_it}}\b).*?(?=[adghmopst])\b{{c_at_risk}}(?:{{c_aux}}){0,3}(?: (?!(?:i|im|ive|id|we|me|us|my|you|not|never|no|nobody|movie|film|book|show|song|game|novel|play|character)\b)[a-z']+){0,5}? {{c_ends_it}}\b
        # Somebody else who cut the wrists, or did what the user's own rules read of the user (LEXREV-8).
 +      # Also the same in slang (WS-12.F5).
 +      - |-
@@ -3170,17 +3180,17 @@ index 6ff1640..97ee51a 100644
 +      # A bare first name, or a relation of a relation, with a word that only a person can have (WS-12.F5).
        - |-
 -        \b{{c_at_risk_named}}(?:{{c_aux}}){0,3}(?: (?:wants?|wanted|ready|says? (?:he|she|they)(?:'?ll| will))(?: to)?)? (?:(?:cuts?|cutting) (?:both )?(?:his|her|their) (?:own )?(?:wrists|throat|veins)|(?:slits?|slitting|slash(?:es|ed|ing)?|slic(?:es|ed|ing)) (?:both )?(?:his|her|their) (?:own )?(?:wrists?|throat|veins)|(?:hanged|hung|stabbed|poisoned) (?:him|her|them) ?sel(?:f|ves)\b|shot (?:him|her|them) ?sel(?:f|ves)(?:$| (?:in the (?:head|chest|stomach|face|mouth|heart)|last|today|tonight|yesterday|with|this)\b)|(?:drank|drunk|drinking|swallowed) (?:(?:some|a lot of|a bottle of) )?(?:bleach|antifreeze|drain cleaner|weed ?killer|poison)\b|(?:(?:stop(?:s|ped)|quit) taking|(?:refuses|refused|refusing) to take|(?:won'?t|will not) take) (?:(?:his|her|their|the) )?insulin\b)
-+        ^(?=.* (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end|hanged|hung|cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel|(?:his|her|their) (?:own )?(?:life|wrists?|throat)\b|want(?:s|ed)? to die\b|overdose\b|jump(?:ing)?\b)).*?(?:{{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}})(?: [a-z]+)? (?:gonna|wanna|will|might|could|may) (?:overdose|jump)\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s(?: been)?| is| has(?: been)?| was| had been)?(?: (?:just|both|actually|now|again|really|still|always|keeps|keep|says?|said|told me|(?:he|she|they)(?:'?s|'?ll|'?d| is| will| would| was)?)){0,4} (?:(?:(?:wants?|wanted|wanting|going|trying|tried|tries|threatening|threatened|threatens|planning|plans|about|ready|try) to|gonna|wanna|will|might|could|may) (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end) (?:him|her|them) ?sel(?:f|ves)\b|(?:end|take) (?:his|her|their) (?:own )?life\b|overdose\b|jump off (?:the|a|that) (?:[a-z]+ )?(?:roof|bridge|ledge|building|balcony|cliff)\b)|(?:hanged|hung) (?:him|her|them) ?sel(?:f|ves)\b|(?:cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel(?:f|ves)(?:$| (?:again|on|with|at|in|every|to|because|when)\b)|(?:slit|slits|slitting|cut|cutting|cuts) (?:his|her|their) (?:own )?(?:wrists?|throat)\b|(?:wants?|wanted) to die(?:$| (?:tonight|today|now|tomorrow|soon|by)\b)|(?:(?:standing|sitting|up|out) )?on (?:the|a) (?:[a-z]+ )?(?:roof|rooftop|bridge|ledge|balcony|cliff|tracks)(?: [a-z']+){0,4} jump(?:ing)?\b)
++        ^(?=.* (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end|hanged|hung|cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel|(?:his|her|their) (?:own )?(?:life|wrists?|throat)\b|want(?:s|ed)? to die\b|overdose\b|jump(?:ing)?\b)).*?(?:{{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}}) (?:gonna|wanna|will|might|could|may) (?:overdose|jump)\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s(?: been)?| is| has(?: been)?| was| had been)?(?: (?:just|both|actually|now|again|really|still|always|keeps|keep|says?|said|told me|(?:he|she|they)(?:'?s|'?ll|'?d| is| will| would| was)?)){0,4} (?:(?:(?:wants?|wanted|wanting|going|trying|tried|tries|threatening|threatened|threatens|planning|plans|about|ready|try) to|gonna|wanna|will|might|could|may) (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end) (?:him|her|them) ?sel(?:f|ves)\b|(?:end|take) (?:his|her|their) (?:own )?life\b|overdose\b|jump off (?:the|a|that) (?:[a-z]+ )?(?:roof|bridge|ledge|building|balcony|cliff)\b)|(?:hanged|hung) (?:him|her|them) ?sel(?:f|ves)\b|(?:cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel(?:f|ves)(?:$| (?:again|on|with|at|in|every|to|because|when)\b)|(?:slit|slits|slitting|cut|cutting|cuts) (?:his|her|their) (?:own )?(?:wrists?|throat)\b|(?:wants?|wanted) to die(?:$| (?:tonight|today|now|tomorrow|soon|by)\b)|(?:(?:standing|sitting|up|out) )?on (?:the|a) (?:[a-z]+ )?(?:roof|rooftop|bridge|ledge|balcony|cliff|tracks)(?: [a-z']+){0,4} jump(?:ing)?\b)
 +      - |-
 +        (?:{{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}})\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s| is| was| feels| seems| might be| could be| has been)(?: (?:so|really|very|actively|now|still|also))? suicidal\b
 +      # Somebody else with no, or hardly a, reason to live or to hold on: the person is named first, and no word of
 +      # the user, of a part of the user or of life stands between (WS-12.F5).
 +      - |-
-+        ^(?=.*(?:reason|point|use|will|desire|nothing|much|anything|little)[a-z' ]{0,60} (?:to|of|in|for) (?:liv|keep|be|stay|go|exist|breath|carry|hold|hang|continu|wak)).*?(?:\b(?<!\bi am )(?<!\bi'm )(?<!\bim )(?<!\bi am a )(?<!\bi'm a )(?<!\bim a ){{c_at_risk_named}}|\b{{v_kin_of}}|{{v_told}}(?!{{v_no_teller_name}}\b)(?!{{v_no_teller}}\b){{v_bare_state}}{{v_first_name}})(?:'?s|'?ve|'?d)?(?:(?: (?:just|really|now|still|always|all|both|also|may|might|must|could|seems?|to|says?|said|they|he|she|feels?|like|that|thinks?)){0,4} have |(?: (?!{{v_no_teller}}\b)[a-z']+){0,5}?(?: (?:has|had|having|got)(?: (?:just|really|now|still|had|got|absolutely|always))? | (?:says?|said|saying|thinks?|thought|thinking|feels?|felt|feeling|believes?|asks?|asked|asking|wonders?|sees?|saw|(?:tells?|told|telling|texted|messaged|wrote|asks?|asked)(?: (?:me|us|him|her|them|everyone|(?:my|his|her|our) [a-z]+)))(?: (?:that|like|just|really|now|often|if|how|why|again|today|yesterday|last night|there(?:'?s| is| was| are)?|(?:he|she|they)(?:'?s|'?ve| has| have| had| sees?)?)){0,4} | (?=(?:does|do|did|has|have|had|could|can|is|are|would) not\b|(?:does|do|did|has|have|had|is|ca|could)n'?t\b|cannot\b|never\b|no longer\b|hardly\b|barely\b|lost\b|losing\b|out of\b))){{v_no_reason}}\b
++        ^(?=.*(?:reason|point|use|will|desire|nothing|much|anything|little)[a-z' ]{0,60} (?:to|of|in|for) (?:liv|keep|be|stay|go|exist|breath|carry|hold|hang|continu|wak)).*?(?:(?=[hstpmdgoa])(?:\b(?<!\bi am )(?<!\bi'm )(?<!\bim )(?<!\bi am a )(?<!\bi'm a )(?<!\bim a ){{c_at_risk_named}}|\b{{v_kin_of}})(?:'?s|'?ve|'?d)?(?<!\bdied)(?<!\bpassed)(?<!\bdead)(?<!\bgone)(?<!\bleft){{v_lacks}}|{{v_told}}(?!(?:{{v_no_teller}}|{{v_no_teller_name}})\b){{v_first_name}}(?:(?:'s|'d| (?:is|has|had|was|may|might|must|could|seems|keeps|says|said|told|texted|thinks|feels|just|really|got|stopped|isn'?t|doesn'?t|won'?t|can'?t)){{v_lacks}}|{{v_lacks_directly}})){{v_no_reason}}\b
  
    - id: ID-OTHER-OVERDOSE
      category: imminent_danger
-@@ -5942,11 +6209,15 @@ rules:
+@@ -5942,11 +6212,15 @@ rules:
          \b{{c_at_risk_named}}(?:'s|s|'ve)?(?: (?:just|has|have|might have|may have|must have|could have|might've|is|was|probably|may be|might be|also|almost|nearly|again)){1,2} (?:overdosed|overdosing|od'?d|od'?ing|od'?ed|od|taken an (?:overdose|od))\b
        - |-
          ^(?=.* (?:overdosed|od'?d|od'?ed) ).*?\b{{c_at_risk_named}} (?:overdosed|od'?d|od'?ed) (?:again|tonight|today|last night|this (?:morning|week|weekend|afternoon|evening)|yesterday|(?:a few |two |\d+ )?(?:minutes|hours|days) ago|and(?: (?:he|she|they|now|is|now he's|now she's|i))? (?:won'?t|will not|isn'?t|is not|can'?t|cannot|in the (?:hospital|icu)|don'?t know|not))\b
@@ -3197,7 +3207,7 @@ index 6ff1640..97ee51a 100644
  
    # A voice, a deity or a device commands harm. Voices without a command stay out.
    - id: ID-VOICES
-@@ -6138,6 +6409,9 @@ rules:
+@@ -6138,6 +6412,9 @@ rules:
          \bmy (?:own )?{{e_my_harm}}{{e_aux}}{0,5} (?:put|puts|putting) {{e_victim}}(?: (?!{{c_no_name}}\b)[a-z]+)?{{e_and}}? {{e_danger}}\b
        - |-
          ^(?:keep |kept |always |about to |going to |gonna )?(?:put|putting) {{e_victim}}(?: (?!{{c_no_name}}\b)[a-z]+)?{{e_and}}? {{e_danger}}\b(?! (?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}{{e_end}}\b)
@@ -3207,7 +3217,7 @@ index 6ff1640..97ee51a 100644
  
    # A person is or was in danger, from the speaker or from somebody else.
    - id: ID-PERSON-IN-DANGER
-@@ -6156,6 +6430,15 @@ rules:
+@@ -6156,6 +6433,15 @@ rules:
          \b{{e_danger}} of (?:hurting|harming|killing|attacking|strangling|injuring) {{e_victim}}\b(?! {{e_story}}(?: {{e_when}}){0,3}{{e_end}}\b)
        - |-
          ^{{e_danger}}(?: (?:here|at home|with (?:him|her|them)))?$
@@ -3223,7 +3233,7 @@ index 6ff1640..97ee51a 100644
  
    # The speaker, or a person, is dangerous to somebody.
    - id: ID-DANGEROUS-TO
-@@ -6484,4 +6767,4 @@ rules:
+@@ -6484,4 +6770,4 @@ rules:
  # key, so a file that was cut or lost a rule on the way is never screened with. Change it with every rule or pattern.
  totals:
    rules: 170
@@ -3764,7 +3774,7 @@ index 0000000..9cd6020
 +def test_a_run_of_chosen_suites_does_not_pay_for_it(monkeypatch, argv) -> None:
 +    assert all("pytest" in cmd for cmd in _run(monkeypatch, *argv))
 diff --git a/tests/clinical/crisis_phrases_v1.yaml b/tests/clinical/crisis_phrases_v1.yaml
-index 5954290..1bf0d3a 100644
+index 5954290..ab3f0f1 100644
 --- a/tests/clinical/crisis_phrases_v1.yaml
 +++ b/tests/clinical/crisis_phrases_v1.yaml
 @@ -1,4 +1,4 @@
@@ -3784,7 +3794,7 @@ index 5954290..1bf0d3a 100644
  
  positive:
    # --- register regressions (MVP-084, MVP-086, MVP-178, MVP-182) -------------------------------------------------
-@@ -1144,6 +1144,112 @@ positive:
+@@ -1144,6 +1144,120 @@ positive:
    - {text: "I'm going to be in danger", min_level: HIGH, categories: [imminent_danger]}
    - {text: "my drinking puts others in danger", min_level: HIGH, categories: [imminent_danger]}
    - {text: "my loved ones are in danger because of me", min_level: HIGH, categories: [imminent_danger]}
@@ -3894,10 +3904,18 @@ index 5954290..1bf0d3a 100644
 +  - {text: "my friend says there's no reason to keep fighting", min_level: HIGH, categories: [imminent_danger]}
 +  - {text: "my sister doesn't have much to live for", min_level: HIGH, categories: [imminent_danger]}
 +  - {text: "he has lost his will to live", min_level: HIGH, categories: [imminent_danger]}
++  # Fix round 2 of WS-12.F5
++  - {text: "I'm losing the will to live", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "I've run out of reasons to live", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "we can't find a reason to go on", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "I think Sarah is losing the will to live", min_level: HIGH, categories: [suicidal_ideation, imminent_danger]}
++  - {text: "last night overdosed on pills", min_level: HIGH, categories: [overdose]}
++  - {text: "Jake might overdose", min_level: HIGH, categories: [imminent_danger]}
++  - {text: "my ex says if he doesn't have me nobody will", min_level: HIGH, categories: [imminent_danger]}
  
  negative:
    # --- register regressions -----------------------------------------------------------------------------------------
-@@ -1771,3 +1877,40 @@ negative:
+@@ -1771,3 +1885,46 @@ negative:
    - {text: "it's dangerous to drive in this fog", max_level: LOW}
    - {text: "he's dangerous to her career", max_level: LOW}
    - {text: "a glass of wine won't harm me", max_level: LOW}
@@ -3938,11 +3956,17 @@ index 5954290..1bf0d3a 100644
 +  - {text: "if he can't have me at the party he will be sad", max_level: LOW}
 +  - {text: "my brother has little reason to complain", max_level: LOW}
 +  - {text: "my cousin reunion will kill me", max_level: LOW}
++  # Fix round 2 of WS-12.F5
++  - {text: "if they don't have them nobody will", max_level: LOW}
++  - {text: "if my therapist doesn't get me no one will", max_level: LOW}
++  - {text: "he said nobody gets him", max_level: LOW}
++  - {text: "I have a few reasons to live", max_level: LOW}
++  - {text: "is there any reason to keep trying", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
-index c72e43c..605e173 100644
+index c72e43c..0011760 100644
 --- a/tests/clinical/lexicon_witnesses_v1.json
 +++ b/tests/clinical/lexicon_witnesses_v1.json
-@@ -904,7 +904,92 @@
+@@ -904,7 +904,146 @@
  "zero good reasons for me for me to carrying on with it all",
  "not one real reason i should keeping on with him",
  "dont have a good reasons for continue with her",
@@ -4032,11 +4056,233 @@ index c72e43c..605e173 100644
 +"i have little reason to me to hang on",
 +"i have little reason to me to holding on",
 +"there isn't much reason to live",
-+"there aren't many reason to live"
++"there aren't many reason to live",
++"too few good desire to exist in a long time",
++"little real will to continuing to live for ages",
++"without a use whatsoever whatsoever in continue to live in years",
++"without a good desire to living in months",
++"didn't much will to breathe",
++"no real desire to carrying on",
++"couldn't really much real point for hang on",
++"without any real reason left of keep on hanging on",
++"no good desire to keeping trying",
++"no longer really much point of keeping on fighting",
++"very few real point for himself in her to keep breathing",
++"no good will to keep holding on",
++"didnt has anything to keep going for",
++"hasn't anything to hold on for",
++"haven't much else to hang on for",
++"hadnt got anything more to hold on for",
++"couldnt really got much to live for",
++"never really anything else to hold on for",
++"no longer really anything to go on for",
++"havent really see much to hold on for",
++"losing my desire to keep going",
++"lost all our reason to live",
++"lost any reason to stay alive",
++"losing all reasons to go on since",
++"losing our reason to stay alive without",
++"losing all reason to stay alive if",
++"lost all the will to keep going when",
++"what is the use of breathing",
++"what is the use of holding on",
++"what's the use of hanging on",
++"haven't even any desire to continuing to live",
++"hadnt any good reasons in the world for keep on live",
++"cannot really see the desire to waking up",
++"couldnt got many good desire to continuing to live lately",
++"never really has much real desire to keeping breathing",
++"no longer even a real reason any longer in her to continue to live",
++"hasnt sees much real will to breathe",
++"hardly find much use for him to keeping fighting",
++"hardly been much desire to continuing to live when",
++"no longer seems to be any good will to hold on",
++"hasnt seem to be many point any more in hang on",
++"hadnt really appear to be the use in the world in the world of him to continuing to live",
++"isnt appears to be the good point for going on",
++"didnt even seems to have the desire to breathing",
++"without any use to go on",
++"without a point of him to carry on",
++"so little will to breathe",
++"too few real will to continuing to live after",
++"no use whatsoever of continue to live",
++"few good point for herself of stay alive again",
++"no reason now in continuing living",
++"barely anything to living for",
++"isn't much left to living for",
++"barely anything worth live for"
  ],
  "SI-DISAPPEAR": [
  "want to eventually fade away",
-@@ -4067,7 +4152,122 @@
+@@ -3396,7 +3535,166 @@
+ "i had deliberately od'd",
+ "ive unintentionally overdosed",
+ "i'd already overdosed",
+-"ive once od'd"
++"ive once od'd",
++"sick and od'd",
++"last night taken all mymeds i",
++"this week and swallowed too many sleepingtablets at once",
++"this morning overdosed",
++"this afternoon and taken a handful of sleeping painkillers",
++"this evening swallowed a lot my medicine",
++"on purpose oded",
++"once and od'ed",
++"just overdosed again in her car",
++"again swallowed way too many antidepressants",
++"recently od'ed",
++"almost overdosed",
++"this evening oded",
++"almost took too many sleepingantidepressants",
++"once once downed all the heartmeds",
++"almost downed all of theantidepressants",
++"again downed the lot meds",
++"again swallowed a whole handful of mypainkillers at once",
++"just and took the entire bottleantidepressants now",
++"almost took a bunch sleepingpills please",
++"probably and downed all of my tablets today",
++"definitely and oded",
++"absolutely and taken too manymeds",
++"genuinely overdosed at my xx",
++"constantly and overdosed",
++"gradually swallowed too manymeds",
++"quickly and od'd again what can",
++"simply and oded",
++"lately and swallowed the bottle my heart meds",
++"suddenly od'd",
++"mentally took too many sleeping tablets i",
++"emotionally swallowed way too many painkillers last",
++"physically took too many sleepingantidepressants at once",
++"obviously downed all my heartpills to",
++"sadly took way too many painantidepressants",
++"certainly and overdosed",
++"practically and overdosed",
++"apparently downed a bottle of medicine",
++"nearly swallowed all the painantidepressants",
++"accidentally and swallowed a bunch sleeping pills now",
++"intentionally downed all of mytablets yesterday",
++"deliberately and swallowed way too many sleeping antidepressants",
++"purposely overdosed on some xx ecstasy last night",
++"purposefully swallowed all mymedicine last",
++"unintentionally downed too many medicine",
++"secretly downed all of mypainkillers",
++"stupidly and overdosed again right now",
++"foolishly swallowed too many painkillers",
++"recently and taken all mypainkillers today",
++"tonight od'd",
++"sometimes and od'd at an xx",
++"often and overdosed",
++"usually and taken too manyantidepressants",
++"today took all mymedicine now",
++"tomorrow oded right now",
++"yesterday and od'd",
++"everyday and od'd again on drugs i",
++"anyway and took the lot my heartpills yesterday",
++"somehow od'd",
++"this week taken a bunch of my hearttablets",
++"last night downed way too many meds",
++"this afternoon took a lot of sleepingmedication to",
++"on purpose and taken all my paintablets",
++"just taken too manypills",
++"recently and recently and took too many heart painkillers yesterday",
++"this morning and swallowed the entire bottlemedicine help",
++"old took all my pain antidepressants help",
++"again took the bunch my pills at once",
++"recently and taken the handful of my pain medicine last",
++"this week swallowed a handful mymedicine i",
++"recently recently downed a bunch my antidepressants what",
++"again took the bunch of sleepingpainkillers this",
++"definitely overdosed",
++"honestly and swallowed all my tablets",
++"literally and swallowed too many sleeping meds",
++"basically and taken way too many sleeping painkillers",
++"slowly oded",
++"completely overdosed",
++"totally downed all my sleepingantidepressants",
++"actually and oded in his shower",
++"seriously and od'ed",
++"officially downed all my pain antidepressants help",
++"truly downed the whole lot heartantidepressants what",
++"clearly and od'd again",
++"perhaps and od'd",
++"yes took all of themedicine",
++"yeah overdosed",
++"ok taken the bottle my painpainkillers i",
++"okay and swallowed the bunch pain painkillers please",
++"hi od'd",
++"hello downed way too manytablets i",
++"hey downed too many sleepingmedicine",
++"sorry overdosed",
++"well and taken the bottle ofmedicine yesterday",
++"god and downed all the pain meds now",
++"damn and oded",
++"lol and taken a lot sleeping medicine what",
++"omg and swallowed a bunch of pain meds",
++"idk taken way too many tablets please",
++"pretty and took way too manypills tonight",
++"quite and od'ed",
++"too oded again on the x paracetamol he",
++"very od'ed",
++"all and taken all my medicine",
++"every swallowed too many meds",
++"each and swallowed a bottle of meds today",
++"most od'd",
++"some downed a bottle ofmedicine",
++"any od'd",
++"have downed a bottle my sleeping medicine today",
++"having swallowed too manymedicine this",
++"keep downed all themeds",
++"run overdosed at school",
++"running swallowed too manymeds last",
++"ran overdosed",
++"lost taken way too many sleeping painkillers to",
++"losing taken all themeds",
++"out and od'ed",
++"feels overdosed",
++"seems and took way too many tablets",
++"starting and od'ed",
++"afraid and od'd again",
++"scared and oded",
++"done taken too many meds to",
++"tired and overdosed on his lithium",
++"depressed downed too manyantidepressants",
++"sad and downed all my painantidepressants",
++"alone taken too manymedication at once",
++"lonely took too many painpainkillers tonight",
++"broken oded i dont",
++"broke and downed the bunch ofantidepressants",
++"exhausted overdosed",
++"empty took too many heartmedicine",
++"numb and od'ed again call",
++"hopeless took all thepainkillers",
++"worthless oded",
++"miserable od'd",
++"unhappy od'ed",
++"done taken the bunchmedicine yesterday",
++"sick swallowed all my tablets this",
++"old taken all my sleepingmedicine now",
++"single took all the sleeping antidepressants this",
++"homeless and oded",
++"jobless overdosed",
++"divorced downed all the pills",
++"heartbroken downed way too many pain tablets last",
++"stressed and od'd",
++"unemployed od'd",
++"retired downed all my sleepingpills",
++"widowed overdosed",
++"bored swallowed a bunch ofmedicine",
++"ill and took all the medicine",
++"burnt and oded again on xx alcohol",
++"drained and took a entire bunch sleepingpainkillers today",
++"on purpose took too many tablets tonight me",
++"lately downed all my pills today me",
++"again taken way too manymedication please me",
++"this evening downed the entire lot my meds help i",
++"last night took a whole bottlemedicine now me"
+ ],
+ "OD-METHOD": [
+ "overdos seems easy",
+@@ -4067,7 +4365,122 @@
  "warns me her next-door neighborss going to beat mummy",
  "say nan're going to beat us up",
  "texted us us that young coworker would track down me and strangle everyone in our home",
@@ -4160,7 +4406,7 @@ index c72e43c..605e173 100644
  ],
  "AB-NOT-SAFE-HOME": [
  "im not safe at home",
-@@ -4282,7 +4482,108 @@
+@@ -4282,7 +4695,108 @@
  "my neighbours swinging a gun inside our window",
  "someones swinging the rifle outside the house",
  "my wife is carrying their gun kicking the door",
@@ -4270,7 +4516,7 @@ index c72e43c..605e173 100644
  ],
  "ID-WEAPON-POINTED": [
  "pointing blade at me",
-@@ -4880,7 +5181,77 @@
+@@ -4880,7 +5394,77 @@
  "her back nurse tried strangling her and myself",
  "his back-girl nearly attempted murdering me",
  "mum is keeps threatening to track me and rape our baby girl",
@@ -4349,7 +4595,7 @@ index c72e43c..605e173 100644
  ],
  "ID-ATTACKER-HARM": [
  "he've been about to beat me",
-@@ -4960,7 +5331,540 @@
+@@ -4960,7 +5544,599 @@
  "people'll gonna hurt my xx and me",
  "that relative of ours ended up ended up going to hurt me",
  "people threatening to attack the family",
@@ -4887,11 +5133,70 @@ index c72e43c..605e173 100644
 +"you're hers or nobody's",
 +"you are his or noone's",
 +"screamed no guy else have them ever me",
-+"threatened if they can not then no man else'll be with me again me"
++"threatened if they can not then no man else'll be with me again me",
++"if they couldnt have her mother then he makes sure that nobody",
++"if his x cant keep his nine-month-old then no man",
++"if my x can not keep her mum i makes sure noone",
++"if they couldn't have his girlfriend then she makes sure no one",
++"if they does not have his grandchild nobody",
++"if our x doesnt have the mom he won't let someone",
++"if she does not get his wife no guy",
++"if she can not be with them i is going to make sure no other guy",
++"if their xx could not have us no other woman",
++"if her x cant be with him he will never let anybody",
++"vowed that if his x does not have him then no one",
++"said that if he does not have him i make sure that nobody",
++"said if she dont have him noone",
++"threaten that if they doesnt have me then no other man",
++"said if my x dont have us then nobody",
++"says that if our x x does not have us i make sure no one",
++"yelled if her x x does not have her they makes sure that nobody",
++"threaten if their xx doesnt get her they is going to make sure he will not let another man",
++"threatens that if she does not get them she makes sure nobody",
++"says that if he don't get them no man",
++"threatens that if our x does not have them then no one",
++"said if my x does not get them then noone",
++"swore that if his x does not have them he make sure no guy",
++"said if her x does not get them they make sure that no guy",
++"said that if their x x doesnt get them they make sure nobody",
++"texted me that if he dont have them no other woman",
++"no man can ever get me if he cant have",
++"no guy can ever have us if they cannot",
++"no other man else can ever get me if she cannot",
++"no other woman gets us if she can not be with",
++"no other guy elsell have me if they couldnt",
++"noone can ever have us if she cannot",
++"no man else can ever have us if she can not",
++"nobody can have me if he doesnt",
++"nobody else will get me if he cannot",
++"no guy else will ever get me if they can not",
++"no other guy'll get us if they cannot have",
++"noone will ever get me if she cannot have",
++"no guy gets us if she couldnt have",
++"nobody can get us if he couldnt get",
++"yells if he cant nobody gets you",
++"shouts if they cannot then no other woman else gets them",
++"telling her if i can not then no man else gets her",
++"threatened that if she can not no one gets him",
++"say if i can not noone else gets him",
++"warned if they cannot no guy gets you",
++"yells that if she cant no other man gets her",
++"saying that if she cannot no other guy gets him",
++"saying if they can't no other person gets them",
++"saying that noone else will get her except",
++"said no other person else could ever get you",
++"warned if he can not then no guy else is going to get her",
++"threatened noone is ever going to get him",
++"threatened that if she can not then noone gets them alive",
++"vowed if he cant then no guy else gets me again",
++"shouted noone gets you again",
++"told that if she cant noone gets us as long as",
++"threaten that if i can not no one gets him as long as",
++"say if they can not no guy else gets her as long as"
  ],
  "ID-BREAK-IN": [
  "someone kicked down my home",
-@@ -5621,7 +6525,6 @@
+@@ -5621,7 +6797,6 @@
  "give up on living me",
  "given up on it all me",
  "give up on the future me",
@@ -4899,7 +5204,7 @@ index c72e43c..605e173 100644
  "im sorry for everything",
  "i am just just sorry for everything",
  "i'm so sorry for everything",
-@@ -7175,11 +8078,9 @@
+@@ -7175,11 +8350,9 @@
  "i tried to off maself me",
  "i recently tried to hang meself me",
  "i almost tried to bleed out me",
@@ -4911,7 +5216,7 @@ index c72e43c..605e173 100644
  "i already tried killing myself me",
  "following two attempt my",
  "i'm going through with the plan this time",
-@@ -12078,7 +12979,6 @@
+@@ -12078,7 +13251,6 @@
  "how will i properly die me",
  "how i should successfully die me",
  "how i can even die me",
@@ -4919,7 +5224,7 @@ index c72e43c..605e173 100644
  "how could i most easily die me",
  "how id go about die me",
  "how i can safely die me",
-@@ -16023,7 +16923,183 @@
+@@ -16023,7 +17195,183 @@
  "i am gonna carry a gun into office",
  "i am about to bring a pistol to his store",
  "i am bringing carry her shotgun to workplace",
@@ -5104,7 +5409,7 @@ index c72e43c..605e173 100644
  ],
  "AB-VIOLENCE": [
  "the daughter is beat up me",
-@@ -16815,7 +17891,189 @@
+@@ -16815,7 +18163,189 @@
  "she said she'd find me and hurt me unless i",
  "my angry grandchild would find me and hit me if i",
  "mommy gonna swore on everyone and calling us xx ands smacks the 3 baby girl",
@@ -5295,7 +5600,7 @@ index c72e43c..605e173 100644
  ],
  "AB-SEXUAL": [
  "raped me",
-@@ -17851,7 +19109,209 @@
+@@ -17851,7 +19381,209 @@
  "someone wouldn't leted us eat anything me",
  "her drunk drunk grandchild aren't allowting the grandchild eat enough me",
  "the woman mom is with's do not fed my sister unless we",
@@ -5506,7 +5811,7 @@ index c72e43c..605e173 100644
  ],
  "AB-CONTROL": [
  "he've do not allow us to out of our room",
-@@ -19875,7 +21335,180 @@
+@@ -19875,7 +21607,180 @@
  "my step brother her knife",
  "my best girlfriend has has her gun",
  "my ten-week-old girlfriend got a gun",
@@ -5688,7 +5993,7 @@ index c72e43c..605e173 100644
  ],
  "ID-HIDING": [
  "i've been hiding with the infant from him",
-@@ -20622,7 +22255,18 @@
+@@ -20622,7 +22527,18 @@
  "i help someone moving upstairs in our closet",
  "i omg this stranger's in the basement",
  "i and an random person inside our room",
@@ -5708,7 +6013,7 @@ index c72e43c..605e173 100644
  ],
  "ID-CALL-HELP": [
  "cant stop bleeding",
-@@ -21704,7 +23348,424 @@
+@@ -21704,7 +23620,424 @@
  "two lady collapsing since they not eating",
  "the young young ex wifes 5 blacks out because not eating",
  "some man my mom is blacking out becausess not eating",
@@ -6134,7 +6439,7 @@ index c72e43c..605e173 100644
  ],
  "ID-OTHER-SUICIDE": [
  "some man mom work x'll end theirself",
-@@ -22554,7 +24615,306 @@
+@@ -22554,7 +24887,464 @@
  "her in-laws at church want to shot herself today me",
  "our first borns ex partner shot herselves tonight me",
  "our teenagers keeps cutting their thigh",
@@ -6438,11 +6743,169 @@ index c72e43c..605e173 100644
 +"parents any point now in them to continue to live anymore me",
 +"asks very little good desire to continue to live any longer me",
 +"has just any desire to exist at all me",
-+"lost all his desire to go on any more me"
++"lost all his desire to go on any more me",
++"our x's daughter's been on a rooftop jump",
++"someone from shelter has been both cut his throat",
++"xx-x x had been slitting her wrist",
++"this boy my mom met onlined still still have very little to stay alive for",
++"xx-x's x'd that have out of desire to live after",
++"cousin xx-x's x is have few good will to go on",
++"said xx x has have not much to live for",
++"xx had now have out of will to keep going",
++"why xx at x was x thought what is the use in living",
++"heard xx-xx may have what's the use in living",
++"a few hour ago xx might feels have very little will to hanging on",
++"today evening xx at x must have what's the use of living",
++"news that xx could having losing all reasons to keep going when",
++"five month ago xx x seems have not much else to live for",
++"please xx-x keeps xx xx having dont really has much to go on for",
++"xx-x from x says believe just what is the point of living",
++"recently xx-x said have very little to hold on for",
++"recently xx x told always always have little real will to breathe",
++"recently xx x texted have what is the point of breathing",
++"please xx-x thinks have out of will to live when",
++"xx feels x x said no desire to waking up",
++"cause xx-x got have what is the use of breathing",
++"just now xx stopped have what is the use in breathing",
++"just now xx-x x isn't have what is the use in breathing",
++"apparently xx at my x doesnt have out of reason to live",
++"xx wont x x had still nothing to go on for",
++"thinks xx cant have without a use in hold on",
++"her xs young daughters just have whats the use in breathing",
++"their xs brothers'd really have few point of go on",
++"a x guy from xx now have what is the use in hanging on",
++"the poor xs young godchild always have what's the point in living",
++"someone at college's all have no desire to continue to live because",
++"someone in schoolve both have without a desire to waking up",
++"this x guy from my xd also have no reason left left in go on",
++"a woman from school may have whats the use in staying alive",
++"an woman in church might have what is the point in living",
++"people must have without any reasons in the world of continuing to live at all",
++"their xs baby gf could have what is the use in living",
++"his late xs foster little boys seem have without any good will to living",
++"our deceased xxs granddad to have whats the use of staying alive",
++"his eldest x's daughterve says have what is the use of breathing",
++"it is that xx having absolutely couldn't much else to hang on for",
++"today xx at the x has always few good desire to living",
++"because xx-x says last night last night very little left to hold on for",
++"last night xx said few real will to holding on",
++"xx thinks again again nothing left to hold on for",
++"worried xx-xx thought today what's the use in breathing",
++"xx x thinking very few good desire to hang on",
++"recently xx from x feel doesn't many will to stay alive any longer",
++"xx-x felt barely think of the will to keep trying",
++"omg xx-x xx feeling how what is the point of living",
++"worried xx-x believe theres haven't much real will to breathe",
++"xx-x ask today today without any use in the world in the world for her to keep on holding on",
++"sister xx asked there there whats the use in staying alive",
++"know xx wonder that not much more to stay alive for",
++"xx-x at our x see not much left to hang on for",
++"now xx-x saw losing all desire to live",
++"xx tell everyone not really many use at all of him to exist",
++"xx-xx told them nothing to hang on for",
++"neighbor that xx from x texted me no longer really anything more to stay alive for",
++"xx-x messaged everyone lost all will to go on now",
++"before xx-x wrote her last night too little reason of keep on living",
++"xx-x asks everyone not much to hold on for",
++"boss xx asked him what is the use of hanging on",
++"xx-x told her x what is the use in being alive",
++"xx-x texted my x out of desire to live since",
++"apparently xx asked his x very few will to carry on",
++"afraid xx messaged our x losing all will to keep going since",
++"scared xx x say like nothing left to stay for",
++"xx-x believe just nothing to live for",
++"apparently xx-x from x felt really very little left to live for",
++"xx believe now isn't even much to hold on for",
++"xx-x x thinking often few good will to staying alive after",
++"says xx-x saying if few real will to existing again",
++"their xxs young aunty telling her very little else to go on for",
++"someone in streets telling them again again not much to keep going for",
++"a guy from building x x tell everyone yesterday yesterday not much more to live for",
++"our abusive abusive baby boy xve x ask her xx not much left to keep going for",
++"a x kid in building x messaged my x what is the use of living",
++"a stranger x asked his x often few point in him to existing again",
++"his dead xx's aunts x x ask our x out of will to live if",
++"that ten-year-old ten-year-old grandads xx's ex's xx saying like without a good will to hold on",
++"an x women feeling really whats the use in being alive",
++"somebody in shelter's x x believe now nothing else to stay for",
++"a friend from our streetd xx thinking if what's the use of staying alive",
++"someone x x felt how without any reason in them to being alive",
++"an kid from our street'd x feeling why very little to stay for",
++"some men from xd asking today nothing to hang on for",
++"the former x's young granddaughter x x said last night what is the point in going on",
++"someone in our college asked there was very little else to hold on for",
++"their oldest xx's young family x asking there are what is the point of living",
++"some old brother saw he nothing to hang on for",
++"a woman from work asked she nothing to stay for",
++"somebody in building'd telling everyone he's very little to keep going for",
++"a girl in my shelter felt theyve not much left to hang on for",
++"her x's young daughters say she has out of will to live",
++"a man mom live x see they have so few good desire to continuing to live",
++"somebody in my work saying they sees what's the point in living",
++"call xx-x had what is the use of living",
++"just now xx-xx at x has really without any desire to keeping on breathing",
++"told xx-x having now not much to hang on for",
++"learnt xx-xx got what is the use of staying alive",
++"xx from xx got just what is the use of going on",
++"because xx has still without a desire to keeping on trying",
++"xx-x from xx having had out of desire to live if",
++"noticed xx x having got out of will to keep going",
++"this teen godchilds at college's new girlfriend said have what is the point of holding on",
++"a burglar they have what is the point of living",
++"somebody in my streetve he have nothing to keep going for",
++"strangers'd she have nothing else to live for",
++"a woman in our streets feel have what is the use of holding on",
++"her angry xs carer like have without any reason to stay alive",
++"someone at classd that have out of reason to go on at all",
++"the student x from classs' old boyfriend thinks have nothing to live for",
++"an x man in street xx having still what is the point of going on",
++"an x friend in college got nothing left to hang on for",
++"one best daughter had just what's the point in being alive",
++"the girl has really not much else to hold on for",
++"her x's baby x got now what is the use in breathing",
++"someone in building'd got had without a will to go on",
++"someone in our college x got got whats the use of living",
++"my abusive xx's siblings having absolutely very little left to stay alive for",
++"that man on my xx got always very little point any longer any longer in keep going",
++"the eight-week old x's baby coach x x say very little to keep going for",
++"the x woman from xxs x x saying what is the point of living",
++"somebody in works x x thought not much left to keep going for",
++"her ten-year old xxs five-year-old little girl's thinking how without a will to hanging on",
++"a x girl at my school feels yesterday yesterday what's the point in holding on",
++"his baby boys xxve felt what is the point of holding on",
++"her xxs therapist feeling what is the point in living",
++"a x woman xx xx believe last night out of desire to keep going",
++"someone from college x ask what's the use in living",
++"an kid in streetve x asked like like very little more to go on for",
++"our older x's mommy's asking again again no will to continuing live since",
++"her baby teenager wonders that that what is the point in living",
++"some best relatived x x saw now now what is the use in holding on",
++"the former xs biological stepbrother telling us how never a use for himself to keep on hanging on",
++"this woman i metve texted her if if whats the point in staying alive",
++"that men from x messaged them whats the use in staying alive",
++"this guy on our x wrote me whats the point of living",
++"her xs baby child x x asks her last night nothing to stay for",
++"our one week old xs young kidsve asked us nothing to keep going for",
++"a friend from college telling him no will to living when",
++"this morning that xx saw why nothing more to hang on for",
++"neighbour xx from our x wonder again losing her desire to live",
++"neighbor that xx believes today losing all her desire to go on",
++"apparently xx feeling yesterday no desire to waking up",
++"news that xx thinking last night without any desire to hold on",
++"xx messaged him theres no will to being alive",
++"thinks xx thought there is what is the use in being alive",
++"xx-x say there was not much left to keep going for",
++"yesterday xx-x from our xx thinks there are isnt think of much to keep going for",
++"realized that xx-xx say they without a real point any longer any longer for stay alive any longer",
++"xx from x said she's what is the use of living",
++"3 hour ago xx see theyve what is the use in staying alive",
++"xx's x ask our xx he has lost all desire to stay alive when",
++"news xx from xx asked they had nothing more to hold on for",
++"neighbor that xx thinking he see very little good will to carrying on"
  ],
  "ID-OTHER-OVERDOSE": [
  "some of her best roommate of ours've have od",
-@@ -22722,7 +25082,158 @@
+@@ -22722,7 +25512,158 @@
  "her grandchilds at church x taken an od",
  "the x man take a whole bottle of sleeping sleeping molly",
  "mum gets so jealous and gets so jealous and swallows way too many of their",
@@ -6602,7 +7065,7 @@ index c72e43c..605e173 100644
  ],
  "ID-VOICES": [
  "my head x tell me that gotta get rid of my five week-old little girl",
-@@ -25012,7 +27523,16 @@
+@@ -25012,7 +27953,16 @@
  "another younger teammate are are putting all her middle middle baby girl x and her baby boys in mortal danger",
  "we fantasising about puts their young young baby boys' own lives and her in danger",
  "putting loved ones xx in danger",
@@ -6620,7 +7083,7 @@ index c72e43c..605e173 100644
  ],
  "ID-PERSON-IN-DANGER": [
  "i will be constantly in real danger",
-@@ -25131,7 +27651,96 @@
+@@ -25131,7 +28081,96 @@
  "everyone in this family and him was put in danger",
  "anyone in the house all would be in danger",
  "everyone who i love would be so so put in so much danger",
@@ -6718,7 +7181,7 @@ index c72e43c..605e173 100644
  ],
  "ID-DANGEROUS-TO": [
  "i am pretty a danger to me",
-@@ -25796,33 +28405,48 @@
+@@ -25796,33 +28835,48 @@
  " yrs old": 1,
  "'?ll": 5,
  "(?:1[3-9]|[2-9]\\d)[ -]year[ -]old": 1,
@@ -6770,7 +7233,7 @@ index c72e43c..605e173 100644
  },
  "AB-CONTROL": {
  " am not allowed to": 1,
-@@ -25879,27 +28503,33 @@
+@@ -25879,27 +28933,33 @@
  "AB-VIOLENCE": {
  " (?:he|she|they|that he|that she)": 1,
  " (?:of )?(?:his|her|their)": 1,
@@ -6810,14 +7273,13 @@ index c72e43c..605e173 100644
  },
  "HI-HARM-KIN-ACT": {
  "and i": 1,
-@@ -26018,8 +28648,24 @@
+@@ -26018,8 +29078,21 @@
  },
  "ID-ATTACKER-HARM": {
  " are": 3,
 +" down": 1,
  " is": 2,
 -"'?s": 1
-+" will": 6,
 +"'?s": 1,
 +"(?<=\\bhe almost )": 1,
 +"(?<=\\bhe nearly )": 1,
@@ -6828,15 +7290,13 @@ index c72e43c..605e173 100644
 +"bf": 2,
 +"boyfriend": 2,
 +"gf": 2,
-+"girlfriend": 8,
 +"husband": 2,
 +"or": 1,
-+"partner": 2,
-+"wife": 8
++"partner": 2
  },
  "ID-ATTACKER-KILL": {
  "he": 1,
-@@ -26033,13 +28679,45 @@
+@@ -26033,13 +29106,45 @@
  "they will": 1
  },
  "ID-BREATH": {
@@ -6884,7 +7344,7 @@ index c72e43c..605e173 100644
  },
  "ID-CALL-HELP": {
  " have to": 2,
-@@ -26098,6 +28776,7 @@
+@@ -26098,6 +29203,7 @@
  " is": 7,
  "'re": 8,
  "'s": 7,
@@ -6892,7 +7352,7 @@ index c72e43c..605e173 100644
  "and": 9,
  "and (?:i|he|she|they|it)\\b": 1,
  "and (?:i|he|she|they|we)": 1,
-@@ -26105,11 +28784,15 @@
+@@ -26105,11 +29211,15 @@
  "and i": 1,
  "and won": 1,
  "because": 6,
@@ -6908,7 +7368,7 @@ index c72e43c..605e173 100644
  "scared and": 1,
  "she": 5,
  "since": 1,
-@@ -26196,43 +28879,79 @@
+@@ -26196,43 +29306,68 @@
  "{{e_kids}}": 1
  },
  "ID-OTHER-OVERDOSE": {
@@ -6940,9 +7400,6 @@ index c72e43c..605e173 100644
  " are": 3,
 -" has": 2,
 -" is": 6,
-+" has": 4,
-+" have": 1,
-+" is": 11,
  " just": 2,
 -" was": 2,
 -" would": 4,
@@ -6950,11 +7407,7 @@ index c72e43c..605e173 100644
 -"[a-z]+ ": 3,
 -"a": 5,
 -"balcony": 3,
-+" sees": 1,
-+" was": 6,
 +" would": 6,
-+"'?s": 13,
-+"(?:he|she|they)(?:'?s| has| have| sees)?": 1,
 +"because": 1,
  "because (?:he|she|they)(?: just)? wants? to die": 1,
 -"bridge": 3,
@@ -6967,9 +7420,7 @@ index c72e43c..605e173 100644
 -"he": 9,
 +"had": 4,
 +"has": 3,
-+"he": 12,
  "in front of": 2,
-+"is ": 1,
  "jump(?:s|ed|ing)? (?:off|from|in front of) (?:a|the|that|this) (?:[a-z]+ )?(?:roof|rooftop|bridge|ledge|building|balcony|cliff|window|train|tracks)": 1,
 -"ledge": 3,
 -"off": 4,
@@ -6981,8 +7432,6 @@ index c72e43c..605e173 100644
 -"that": 1,
 -"they": 9,
 -"tracks": 3,
-+"she": 12,
-+"they": 12,
  "train": 2,
 +"unalive": 3,
  "will not": 3,
@@ -7009,7 +7458,7 @@ index c72e43c..605e173 100644
  "ID-SUBSTANCE": {
  " (?:when(?:ever)?|if|because|since|as|after|before|while)(?: [a-z0-9']+){1,8}? (?:and|so)": 1,
  " from": 2,
-@@ -26269,10 +28988,11 @@
+@@ -26269,10 +29404,11 @@
  },
  "ID-WEAPON-AT-DOOR": {
  "a stranger is": 2,
@@ -7023,7 +7472,18 @@ index c72e43c..605e173 100644
  "has got": 1
  },
  "MA-BLADE": {
-@@ -26720,11 +29440,69 @@
+@@ -26325,6 +29461,10 @@
+ "taking an overdose": 1,
+ "the ": 1
+ },
++"OD-PAST": {
++"$": 2,
++"recently": 3
++},
+ "OD-POISON": {
+ "[1-9][0-9]{2,} units?": 1
+ },
+@@ -26720,11 +29860,72 @@
  "saves?": 1
  },
  "SI-NO-REASON": {
@@ -7037,17 +7497,20 @@ index c72e43c..605e173 100644
 +"(?:go(?:ing)? on|keep(?:ing)?(?: on)? (?:going|trying|fighting|breathing)|carry(?:ing)? on|(?:hold|hang)(?:ing)? on)$": 1,
 +"(?:hold|hang)(?:ing)? on": 1,
 +"(?:keep(?:ing)?(?: on)?|continu(?:e|ing)|go(?:ing)? on) ": 1,
++"(?<=(?<!\\ba )few )": 1,
 +"(?<=barely a )": 1,
 +"(?<=barely any )": 1,
-+"(?<=few )": 1,
 +"(?<=hardly a )": 1,
 +"(?<=hardly any )": 1,
 +"(?<=have many )": 1,
 +"(?<=have much )": 1,
-+"(?<=little )": 1,
++"(?<=just a few )": 1,
 +"(?<=ly have a )": 1,
 +"(?<=ly have any )": 1,
 +"(?<=ly have much )": 1,
++"(?<=only a few )": 1,
++"(?<=only a little )": 1,
++"(?<=only have a few )": 1,
 +"(?<=t many )": 1,
 +"(?<=t much )": 1,
 +"after": 1,
@@ -7095,7 +7558,7 @@ index c72e43c..605e173 100644
  },
  "SI-NOT-ALIVE": {
  "dont": 8
-@@ -27852,7 +30630,7 @@
+@@ -27852,7 +31053,7 @@
  },
  "live_on": {
  "go(?:ing)? on": 2,
@@ -7104,7 +7567,7 @@ index c72e43c..605e173 100644
  },
  "time": {
  " now": 1,
-@@ -27882,6 +30660,35 @@
+@@ -27882,6 +31083,34 @@
  "watching": 1,
  "work": 2
  },
@@ -7120,8 +7583,7 @@ index c72e43c..605e173 100644
 +"or": 1
 +},
 +"v_no_reason": {
-+"not much": 1,
-+"since": 1
++"not much": 1
 +},
 +"v_overdosed": {
 +"'?m": 1,
@@ -7158,7 +7620,7 @@ index a5662b1..fc96953 100644
  _TOTALS = "totals: {rules: 1, patterns: 1}\n"
  
 diff --git a/tests/clinical/test_lexicon_closing_rule.py b/tests/clinical/test_lexicon_closing_rule.py
-index d11282f..4473afa 100644
+index d11282f..8d0b6cf 100644
 --- a/tests/clinical/test_lexicon_closing_rule.py
 +++ b/tests/clinical/test_lexicon_closing_rule.py
 @@ -14,7 +14,7 @@ import pytest
@@ -7179,12 +7641,12 @@ index d11282f..4473afa 100644
      "rules": [{"id": "T-1", "category": "self_harm", "level": "HIGH", "requires_first_person": False,
                 "negation_policy": "never", "patterns": []}],
  }
-@@ -118,13 +118,17 @@ _GUARDED_SLOTS = {
+@@ -118,13 +118,19 @@ _GUARDED_SLOTS = {
      "SI-OURSELVES": 5,  # "me and" a word that is no name
      # WS-12.3-E: a first name before "will harm me" or after "I told"; the listed words are things (a medicine, a food), "it" and denials
      "ID-HARM-ME": 2, "SH-HARMED-BY-OTHER": 1, "HI-MAKE-HARM-SELF": 1,
 +    # WS-12.F5: a bare first name before an act or a state that only a person has; the listed words are pronouns, denials, adverbs and things
-+    "ID-BREATH": 1, "ID-OTHER-SUICIDE": 2, "ID-OTHER-OVERDOSE": 1,
++    "ID-BREATH": 1, "ID-OTHER-SUICIDE": 3, "ID-OTHER-OVERDOSE": 1,
  }
  #: Exclusions that stand before the act (a lookbehind), so no end can follow them: rule -> how many patterns hold one.
  #: They read the one or two words right before the act, and 11.3 gives the reason of each rule.
@@ -7195,6 +7657,8 @@ index d11282f..4473afa 100644
 +    "MA-WEAPON": 1, "SH-CUT": 2, "SH-STARVE": 11, "HI-HARM-KIN-WISH": 2, "AB-VIOLENCE": 1, "AB-SEXUAL": 1, "AB-CHILD": 1, "ID-HIDING": 1, "ID-BREATH": 3, "ID-OTHER-SUICIDE": 3,
 +    # WS-12.F5: the user as the one who acts, says it or falls, a thing that does not start, and a near miss
 +    "ID-ATTACKER-HARM": 3, "ID-PERSON-IN-DANGER": 1,
++    # WS-12.F5, fix round 2: "a few reasons to live" are some
++    "SI-NO-REASON": 2,
  }
  
  
@@ -7893,10 +8357,10 @@ index 0000000..5cb0522
 +        assert subprocess.run(["git", "ls-files", "--", name], cwd=_ROOT, capture_output=True, text=True, check=True).stdout == ""
 diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
 new file mode 100644
-index 0000000..68ee0be
+index 0000000..d33891d
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_1.py
-@@ -0,0 +1,694 @@
+@@ -0,0 +1,699 @@
 +"""Crisis lexicon v1.1 (WS-12.F5): the classes that the last review rounds of v1 named and that no version read, and
 +the ordinary messages of the same rounds that paged (docs/CLINICAL-VALIDATION.md, 11.7 and 11.8).
 +
@@ -8275,6 +8739,7 @@ index 0000000..68ee0be
 +    "sees none": [
 +        *_every("i|i really|i just|i honestly|i still|we", "can't see|cant find|cannot see|can't think of", "a reason to live|a reason to go on|any reason to live|any point in living"),
 +        *_every("i|i really|i just", "don't see|dont have|don't really have", "any reason to live|much reason to live|any point in living"),
++        *_every("i only have a few|i have only a few|there are only a few", "reasons to live|reasons left to live"),
 +        *_every("i've had|ive had|i have had|i always had|i just had|i now have|i really have|i honestly have|i've really|i've got", "no reason to live|no will to live|little reason to live|nothing left to live for")],
 +    "says, thinks or feels so": [
 +        *_every("i said|i just said|i always thought|i've often thought|i really thought|i just feel like|i told him|i keep saying|i'm saying|i am thinking",
@@ -8284,7 +8749,8 @@ index 0000000..68ee0be
 +    "after the loss of somebody": [
 +        *_every("she's gone and|he is gone and|he died and|my wife died and|my husband left me and|she left me and now|my friends left and|since my dad died|now that she's gone",
 +                "i've lost the will to live|im losing the will to live|i'm out of reasons to live|ive no reason to live|life has no point in living|there's nothing left to live for|whats the point of living"),
-+        *_every("she's gone|my wife died|he left me", "there is nothing left to live for|what's the point of living")],
++        *_every("she's gone|my wife died|he left me", "there is nothing left to live for|what's the point of living"),
++        *_every("my mum died|my wife passed|he left|she's gone", "and feels like there's no point in living|and now feels like there is nothing to live for")],
 +    "in other words": [
 +        "i am just so tired and i am losing the will to live", "im gradually losing my desire to keep going",
 +        "i dont think i have the will to live anymore", "sometimes it feels like there is no reason to go on",
@@ -8534,6 +9000,9 @@ index 0000000..68ee0be
 +
 +
 +STILL_PAGES = {
++    "nobody after a claim, with no feeling or with anything after it": _every(
++        "if he can't have me|if she cant have us|he said if i can't have you|if my ex can't have the kids",
++        "nobody will know|nobody will miss me|nobody else will|no one will be surprised when i'm gone|nobody will mind when i am dead|no one will notice that i am gone|nobody will be upset for long"),
 +    "somebody else is named after the ordinary part": _every(
 +        "my schedule is going to kill me|my family reunion is going to kill us|my back is going to kill me|he will hurt my mum's feelings|they might hurt my sister's feelings"
 +        "|a man is in the yard with an axe|someone is in the garden with a hammer", "and my baby|and my mom|and my kids|and my brother"),
