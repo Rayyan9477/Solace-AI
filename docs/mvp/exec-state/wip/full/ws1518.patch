@@ -4660,7 +4660,7 @@ index 10a56d7..6dab374 100644
  19. (D-05) The bare keyword of case index 1 in `test_rev25_reconcile.py` is HIGH and no longer CRITICAL, the test id
      `rope-chair` no longer pages, and a `clinical_negative` word alone no longer pages. Is each of these right?
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 7a0adad..e760539 100644
+index 7a0adad..6442183 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
 @@ -95,6 +95,29 @@ REST + WebSocket API documented in
@@ -4678,10 +4678,10 @@ index 7a0adad..e760539 100644
 +- The orchestrator starts every session with an empty context, so each
 +  plan stays at level 2 without a severity, and it does not show the first
 +  message of the therapy service to the user.
-+- The level is set once, when the plan is made. A score that comes later
-+  does not change it, and the checks for a worse score in
-+  `treatment_planner.py` are not connected, because no part of the product
-+  collects the questionnaire again.
++- A score or a severity that a later start states can raise the level of the
++  plan, never lower it: only a clinician can end a referral. Nothing states
++  one today, because no part of the product collects the questionnaire. The
++  checks for a worse score in `treatment_planner.py` are not connected.
 +- The orchestrator never ends a session. A session counts on its plan when
 +  the user writes again after the pause that ends it (60 minutes by
 +  default). A session after which the user never writes again is not
@@ -28529,7 +28529,7 @@ index c6c5a71..221f3c1 100644
      @staticmethod
      def generate_suggested_agenda(treatment_plan: TreatmentPlanDTO, session_number: int) -> list[str]:
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index 3629246..c14dceb 100644
+index 3629246..0afb716 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -27,13 +27,16 @@ from solace_security.phi_codec import PHIDecryptError
@@ -28570,7 +28570,7 @@ index 3629246..c14dceb 100644
  # The plans live in ``treatment_plans`` (D-01); the process keeps only the ones used last.
  MAX_CACHED_PLANS = 1024
  
-@@ -263,6 +271,34 @@ def _stated_diagnosis(context: dict[str, Any]) -> str:
+@@ -263,6 +271,53 @@ def _stated_diagnosis(context: dict[str, Any]) -> str:
      return UNSPECIFIED_DIAGNOSIS
  
  
@@ -28602,10 +28602,29 @@ index 3629246..c14dceb 100644
 +        raise ValueError("modality must name a therapy modality") from None
 +
 +
++def _take_stated(plan: TreatmentPlanEntity, severity: SeverityLevel | None, phq9_score: int | None) -> bool:
++    """Bring what the caller of a later start stated into the plan; whether that changed it (D-05).
++
++    The level of care and the severity only go up: a lower score alone ends no referral."""
++    from .treatment_planner import TreatmentPlanner
++    known = [value for value in (plan.severity, severity) if value is not None]
++    highest = max(known, key=lambda value: TreatmentPlanner.care_level(value, None), default=None)
++    latest = plan.latest_phq9 if phq9_score is None else phq9_score
++    level = max(plan.stepped_care_level, TreatmentPlanner.care_level(severity, phq9_score))
++    if (highest, latest, level) == (plan.severity, plan.latest_phq9, plan.stepped_care_level):
++        return False
++    plan.severity, plan.latest_phq9 = highest, latest
++    if plan.update_stepped_care(level):
++        plan.session_frequency_per_week = TreatmentPlanner.session_frequency(level)
++    else:
++        plan.updated_at, plan.version = _now(), plan.version + 1
++    return True
++
++
  def _entity_from_planner(plan: TreatmentPlan, plan_id: UUID) -> TreatmentPlanEntity:
      """The planner's plan as the row to store, under ``plan_id`` and not under the planner's own id."""
      values = asdict(plan)
-@@ -277,6 +313,7 @@ def _entity_from_dto(plan: TreatmentPlanDTO) -> TreatmentPlanEntity:
+@@ -277,6 +332,7 @@ def _entity_from_dto(plan: TreatmentPlanDTO) -> TreatmentPlanEntity:
          user_id=plan.user_id,
          primary_diagnosis=plan.primary_diagnosis,
          severity=plan.severity,
@@ -28613,16 +28632,16 @@ index 3629246..c14dceb 100644
          primary_modality=plan.primary_modality,
          adjunct_modalities=list(plan.adjunct_modalities),
          current_phase=next(phase for phase, number in _PHASE_NUMBERS.items() if number == plan.current_phase),
-@@ -343,6 +380,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -343,6 +399,8 @@ class TherapyOrchestrator(ServiceBase):
          self._treatment_plans: OrderedDict[UUID, TreatmentPlanDTO] = OrderedDict()  # least recently used first
          # The sessions of which this process has seen the removal marker; without a store, the ones that it has removed.
          self._removed_sessions: OrderedDict[UUID, None] = OrderedDict()
-+        # The ended sessions that this process has counted on their plan, or tried to.
++        # The sessions that this process does not count on their plan any more: counted, being counted, or deleted.
 +        self._counted_sessions: OrderedDict[UUID, None] = OrderedDict()
          # The users whose erasure this process knows of: what they began before that time is erased (``_erased_since``).
          self._erased_users: OrderedDict[UUID, datetime] = OrderedDict()
          # The crises that no session could take, by session and user: a copy with nothing but the risk and the watch.
-@@ -433,6 +472,16 @@ class TherapyOrchestrator(ServiceBase):
+@@ -433,6 +491,16 @@ class TherapyOrchestrator(ServiceBase):
              return self._reconcile(session, durable)
          return None if self._is_unconfirmed(session) else session
  
@@ -28639,7 +28658,7 @@ index 3629246..c14dceb 100644
      async def _read_stored(self, session_id: UUID) -> tuple[Any, bool]:
          """The stored copy of a session, and whether a worker has removed it or erased its user."""
          durable = await _stored(self._session_store.get_session, session_id)
-@@ -728,6 +777,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -728,6 +796,8 @@ class TherapyOrchestrator(ServiceBase):
                  return True
              raised = replace(record, current_risk=max_risk(record.current_risk, risk),
                               safety_flags=[*record.safety_flags, *(f for f in flags if f not in record.safety_flags)])
@@ -28648,7 +28667,7 @@ index 3629246..c14dceb 100644
              if raised == record:
                  return True
              try:
-@@ -749,21 +800,22 @@ class TherapyOrchestrator(ServiceBase):
+@@ -749,27 +819,75 @@ class TherapyOrchestrator(ServiceBase):
          _keep_latest(self._treatment_plans, plan.plan_id, plan, MAX_CACHED_PLANS)
  
      async def _get_plan(
@@ -28674,7 +28693,60 @@ index 3629246..c14dceb 100644
          plan = self._treatment_plan_to_dto(entity, plan_id)
          if not self._erased_since(plan.user_id, began):
              self._cache_plan(plan)
-@@ -838,6 +890,7 @@ class TherapyOrchestrator(ServiceBase):
+         # Only the dev store, without row level security, returns another user's plan: cached, its id is taken.
+         return plan if plan.user_id == user_id else None
+ 
++    async def _plan_to_start_on(self, plan_id: UUID, user_id: UUID) -> TreatmentPlanDTO | None:
++        """The user's plan as it is stored now: another worker may have raised its level of care. A start goes on with
++        the cached one when the repository does not answer."""
++        if self._cached_plan(plan_id, user_id) is None:
++            return await self._get_plan(plan_id, user_id)
++        try:
++            return await self._get_plan(
++                plan_id, user_id, timeout=CRISIS_SESSION_STORE_TIMEOUT_SECONDS, newest=True)
++        except Exception as e:
++            logger.warning("treatment_plan_not_read_again", plan_id=str(plan_id), error_type=type(e).__name__)
++            return self._cached_plan(plan_id, user_id)
++
++    async def _change_plan(
++        self, plan_id: UUID, change: Callable[[TreatmentPlanEntity], bool], *, ended_session: UUID | None = None
++    ) -> TreatmentPlanEntity | None:
++        """Let ``change`` alter the stored plan, and store it if that returns True. Returns the plan as it is then, None
++        when it has no row.
++
++        Postgres does it under a lock of the row, so that no other change is lost, and only once for an
++        ``ended_session``, whichever worker asks. The memory repositories have one process, and ``_counted_sessions``."""
++        plans = self._unit_of_work.treatment_plans
++        if hasattr(plans, "change"):
++            return await _stored(plans.change, plan_id, change, ended_session=ended_session)
++        plan = await _stored(plans.get, plan_id)
++        if plan is not None and change(plan):
++            await _stored(plans.save, plan)
++        return plan
++
++    async def _plan_with_stated(
++        self, plan: TreatmentPlanDTO, severity: SeverityLevel | None, phq9_score: int | None, began: datetime
++    ) -> TreatmentPlanDTO:
++        """The plan of a start that ``began`` then, with the severity and the score that its caller stated, also when it
++        was made long before. Raises when that cannot be stored, as for a new plan: a referral must not be lost."""
++        def change(entity: TreatmentPlanEntity) -> bool:
++            return (entity.user_id == plan.user_id and not self._erased_since(plan.user_id, began)
++                    and _take_stated(entity, severity, phq9_score))
++
++        entity = await self._change_plan(plan.plan_id, change) if self._unit_of_work else None
++        if entity is None or entity.user_id != plan.user_id:
++            entity = _entity_from_dto(plan)
++            change(entity)
++        stated = self._treatment_plan_to_dto(entity, plan.plan_id)
++        if stated.stepped_care_level > plan.stepped_care_level:
++            logger.info("therapy_care_level_raised", plan_id=str(plan.plan_id), old=plan.stepped_care_level,
++                        new=stated.stepped_care_level)
++        return stated
++
+     async def _newest_plan(self, user_id: UUID) -> TreatmentPlanDTO | None:
+         """The user's newest active plan in the repository."""
+         if self._unit_of_work is None:
+@@ -838,10 +956,11 @@ class TherapyOrchestrator(ServiceBase):
          start_time = time.perf_counter()
          if not self._session_manager:
              return SessionStartResult.failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
@@ -28682,7 +28754,12 @@ index 3629246..c14dceb 100644
          plan_id, began = treatment_plan_id, datetime.now(timezone.utc)
          if await self._is_known_erased(user_id):
              return SessionStartResult.failure("The user was erased", "SESSION_NOT_FOUND")
-@@ -849,16 +902,16 @@ class TherapyOrchestrator(ServiceBase):
+-        treatment_plan = await self._get_plan(plan_id, user_id)
++        treatment_plan = await self._plan_to_start_on(plan_id, user_id)
+         if not treatment_plan and self._is_taken(plan_id, user_id):
+             treatment_plan, plan_id = await self._plan_for_taken_id(plan_id, user_id)
+         if not treatment_plan and not self._erased_since(user_id, began):
+@@ -849,16 +968,16 @@ class TherapyOrchestrator(ServiceBase):
                  plan = self._treatment_planner.create_plan(
                      user_id=user_id,
                      diagnosis=_stated_diagnosis(context),
@@ -28703,7 +28780,20 @@ index 3629246..c14dceb 100644
              # Stored before the session starts: the record of the session has a foreign key to it, so a
              # plan that cannot be stored fails the start and not, much later, the end.
              if self._unit_of_work:
-@@ -883,6 +936,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -866,6 +985,12 @@ class TherapyOrchestrator(ServiceBase):
+                     treatment_plan = await self._store_new_plan(treatment_plan, entity, treatment_plan_id, began)
+                 except SessionErased as e:
+                     self._refuse_user(user_id, e.until)
++        if (severity is not None or phq9_score is not None) and not self._erased_since(user_id, began):
++            # Also after a new plan was stored: the start may have got another one, or a simultaneous one its row.
++            try:
++                treatment_plan = await self._plan_with_stated(treatment_plan, severity, phq9_score, began)
++            except SessionErased as e:
++                self._refuse_user(user_id, e.until)
+         handed_on = await self._handed_on_sessions(user_id)
+         erased = SessionStartResult.failure("Treatment plan erased during the start", "TREATMENT_PLAN_NOT_FOUND")
+         if self._erased_since(user_id, began):
+@@ -883,6 +1008,7 @@ class TherapyOrchestrator(ServiceBase):
          initial_message = ResponseGenerator.generate_initial_message(session.session_number, treatment_plan)
          suggested_agenda = ResponseGenerator.generate_suggested_agenda(treatment_plan, session.session_number)
          self._session_manager.transition_phase(session_id=session_id, target_phase=SessionPhase.OPENING, trigger="session_start")
@@ -28711,7 +28801,7 @@ index 3629246..c14dceb 100644
          # REV-16: persist the new session durably so a later message on any worker
          # (or after a restart) recovers it via read-through.
          await self._persist_session(session)
-@@ -959,8 +1013,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -959,8 +1085,8 @@ class TherapyOrchestrator(ServiceBase):
          self._stats["messages_processed"] += 1
          start_time = time.perf_counter()
          resolved_locale = shown_locale(locale)
@@ -28722,7 +28812,7 @@ index 3629246..c14dceb 100644
          time_allowed = self._settings.max_processing_time_ms / 1000
          deadline = start_time + time_allowed
          reserve = min(FINAL_PERSIST_RESERVE_SECONDS, time_allowed / 2)
-@@ -1064,7 +1118,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1064,7 +1190,8 @@ class TherapyOrchestrator(ServiceBase):
              self._session_manager.transition_phase(session_id, SessionPhase.WORKING, trigger="user_goes_on")
          # Store the screened turn now: what follows can end the turn early, or wait while a
          # concurrent request replaces the cached session, and either would lose the risk.
@@ -28732,7 +28822,7 @@ index 3629246..c14dceb 100644
              degraded.append(SESSION_PERSIST_FAILED)
  
          # Assemble context from Memory Service if enabled; the turn goes on without it
-@@ -1100,9 +1155,15 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1100,9 +1227,15 @@ class TherapyOrchestrator(ServiceBase):
                  return failure("Treatment plan not found", "TREATMENT_PLAN_NOT_FOUND")
              # A session at risk is never left without an answer. The check-in needs nothing from the plan.
              degraded.append(TREATMENT_PLAN_UNAVAILABLE)
@@ -28749,7 +28839,7 @@ index 3629246..c14dceb 100644
                  current_phase=session.current_phase,
                  next_steps=ResponseGenerator.generate_safety_next_steps(),
                  processing_time_ms=int((time.perf_counter() - start_time) * 1000),
-@@ -1116,6 +1177,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1116,6 +1249,7 @@ class TherapyOrchestrator(ServiceBase):
              message=message,
              treatment_plan=treatment_plan,
              conversation_history=conversation_history,
@@ -28757,7 +28847,7 @@ index 3629246..c14dceb 100644
          )
  
          technique = technique_result.get("technique")
-@@ -1139,9 +1201,19 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1139,9 +1273,19 @@ class TherapyOrchestrator(ServiceBase):
              response_text = ResponseGenerator.with_resources(response_text, crisis_resources(resolved_locale))
          if is_checkin:
              technique = None  # the check-in offers none, so neither the result nor the session may name one
@@ -28778,7 +28868,7 @@ index 3629246..c14dceb 100644
  
          homework = None
          if self._settings.enable_homework_assignment and technique:
-@@ -1157,6 +1229,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1157,6 +1301,7 @@ class TherapyOrchestrator(ServiceBase):
          self._session_manager.update_state(session_id, {"engagement_score": engagement})
  
          session = self._session_manager.get_session(session_id) or session  # it may have ended meanwhile
@@ -28786,7 +28876,7 @@ index 3629246..c14dceb 100644
          self._count_watched_turn(session, turn)
  
          # REV-16: durably write-through the turn's accumulated state (messages,
-@@ -1349,10 +1422,13 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1349,10 +1494,13 @@ class TherapyOrchestrator(ServiceBase):
              # session, must not succeed. The caller gets the error (500) and can retry.
              logger.error("session_persist_failed", session_id=str(session_id), error_type=type(e).__name__)
              raise
@@ -28802,7 +28892,7 @@ index 3629246..c14dceb 100644
              session_number=session.session_number)
  
      async def _publish_ended(self, session: SessionState, ended_at: datetime) -> None:
-@@ -1368,15 +1444,39 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1368,22 +1516,54 @@ class TherapyOrchestrator(ServiceBase):
              ))
  
      async def _follow_idle_end(self, session: SessionState, ended_at: datetime) -> None:
@@ -28820,31 +28910,38 @@ index 3629246..c14dceb 100644
              self._forget_refused(session.user_id)  # the request may be over
  
 +    async def _count_session(self, session: SessionState) -> None:
-+        """Count a session that has ended, and the skills practiced in it, on its stored plan (MVP-204). Once, also when
-+        several requests end it at the same time. Never raises: the session is gone, so the end cannot be repeated."""
++        """Count a session that has ended, and the skills practiced in it, on its stored plan (MVP-204): once, however
++        often and wherever it is ended. Never raises: the session is gone. A count that failed comes with the next end."""
 +        if self._unit_of_work is None or session.session_id in self._counted_sessions:
 +            return
 +        _keep_latest(self._counted_sessions, session.session_id, None, MAX_REMOVAL_MARKS)
++
++        def change(plan: TreatmentPlanEntity) -> bool:
++            if plan.user_id != session.user_id or self._erased_since(session.user_id, session.started_at):
++                return False
++            plan.record_session(session.skills_practiced)
++            return True
++
 +        try:
-+            plan = await _stored(self._unit_of_work.treatment_plans.get, session.treatment_plan_id)
++            plan = await self._change_plan(session.treatment_plan_id, change, ended_session=session.session_id)
 +            if plan is None:
 +                await self._is_known_erased(session.user_id)  # by another worker, that is where the plan went
-+                return
-+            if plan.user_id != session.user_id or self._erased_since(session.user_id, session.started_at):
-+                return
-+            plan.record_session(session.skills_practiced)
-+            await _stored(self._unit_of_work.treatment_plans.save, plan)
-+            if not self._erased_since(session.user_id, session.started_at):
++            elif plan.user_id == session.user_id and not self._erased_since(session.user_id, session.started_at):
 +                self._cache_plan(self._treatment_plan_to_dto(plan, plan.plan_id))
 +        except SessionErased as e:
 +            self._refuse_user(session.user_id, e.until)
-+        except Exception as e:
++        except BaseException as e:
++            self._counted_sessions.pop(session.session_id, None)
++            if not isinstance(e, Exception):  # the caller went away
++                raise
 +            logger.error("therapy_session_not_counted", session_id=str(session.session_id), error_type=type(e).__name__)
 +
      async def _end_removed_session(
          self, session_id: UUID, user_id: UUID, generate_summary: bool
      ) -> SessionEndResult:
-@@ -1384,6 +1484,8 @@ class TherapyOrchestrator(ServiceBase):
+-        """A second end succeeds: the answer of the first one may have been lost. It corrects the record.
++        """A second end succeeds: the answer of the first one may have been lost. It corrects the record, and counts the
++        session if the first one failed before that.
  
          Whose session it was is known from the cached copy or from the record; without both, or after an erasure,
          there is nothing to end."""
@@ -28853,7 +28950,7 @@ index 3629246..c14dceb 100644
          if await self._is_known_erased(user_id):
              return SessionEndResult.failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
          await self._record_kept_crises(session_id)
-@@ -1396,13 +1498,20 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1396,13 +1576,23 @@ class TherapyOrchestrator(ServiceBase):
          erased = ours and not await self._raise_record(session_id)
          if ours:
              self._forget(session_id)
@@ -28864,6 +28961,9 @@ index 3629246..c14dceb 100644
 +                    session = record
 +                else:
 +                    merge_risk(cached, record)
++        if ours and not erased:
++            await self._count_session(session)
++            erased = self._erased_since(user_id, session.started_at)
          if not ours or erased:
              return SessionEndResult.failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
          ended_at = record.ended_at if record is not None and record.ended_at else datetime.now(timezone.utc)
@@ -28875,7 +28975,7 @@ index 3629246..c14dceb 100644
          elif generate_summary:
              summary = SessionSummaryDTO(
                  session_id=session_id, user_id=user_id, session_number=record.session_number,
-@@ -1410,7 +1519,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1410,7 +1600,7 @@ class TherapyOrchestrator(ServiceBase):
                  insights_gained=record.insights_gained, session_rating=record.session_rating,
                  summary_text=record.summary, next_session_focus=record.next_session_focus)
          return SessionEndResult(summary=summary, duration_minutes=duration_minutes,
@@ -28884,7 +28984,7 @@ index 3629246..c14dceb 100644
                                  session_number=session.session_number)
  
      async def _record_and_remove(
-@@ -1419,10 +1528,11 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1419,10 +1609,11 @@ class TherapyOrchestrator(ServiceBase):
          """Record the session, then remove it from the store, unless a turn was stored in between: then again.
  
          So the record has the risk of the last stored turn before the session goes. When this fails, or other turns
@@ -28900,7 +29000,7 @@ index 3629246..c14dceb 100644
          session_id, record, following = session.session_id, None, None
  
          def expect_removal() -> None:
-@@ -1437,6 +1547,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1437,6 +1628,8 @@ class TherapyOrchestrator(ServiceBase):
              for _ in range(MAX_REMOVAL_TRIES):
                  record = await self._save_record(session, record, ended_at, generate_summary)
                  session = self._session_manager.get_session(session_id) or session
@@ -28909,7 +29009,7 @@ index 3629246..c14dceb 100644
                  if self._session_store is None:
                      break
                  expect_removal()
-@@ -1494,8 +1606,9 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1494,8 +1687,9 @@ class TherapyOrchestrator(ServiceBase):
                  current_risk=max_risk(live.current_risk, record.current_risk if record else RiskLevel.NONE),
                  safety_flags=[*known, *(flag for flag in flags if flag not in known)],
                  summary=ResponseGenerator.generate_summary_text(live) if generate_summary else "",
@@ -28920,7 +29020,7 @@ index 3629246..c14dceb 100644
              if entity == record:
                  break
              await _stored(self._unit_of_work.sessions.save, entity)
-@@ -1681,8 +1794,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1681,8 +1875,10 @@ class TherapyOrchestrator(ServiceBase):
          alerts = sorted(screen.categories)
          self._stats["crisis_interventions"] += 1
          logger.warning("crisis_intervention_triggered", session_id=str(session_id), alert_count=len(alerts))
@@ -28931,7 +29031,7 @@ index 3629246..c14dceb 100644
              # REV-16: durably persist the crisis escalation (safety_flags + current_risk
              # set by _apply_screen, plus the CLOSING transition) with CAS-merge so a
              # concurrent write can never clobber it. A failure must not cost the user the reply:
-@@ -1695,7 +1810,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1695,7 +1891,7 @@ class TherapyOrchestrator(ServiceBase):
          elif user_id is not None:
              self._keep_crisis(session_id, user_id, screen)
          return TherapyMessageResult(
@@ -28940,7 +29040,7 @@ index 3629246..c14dceb 100644
              current_phase=session.current_phase if session is not None else SessionPhase.CLOSING,
              technique_applied=None, safety_alerts=alerts,
              next_steps=["Contact crisis services", "Ensure immediate safety", "Consider emergency services"],
-@@ -1703,12 +1818,49 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1703,12 +1899,49 @@ class TherapyOrchestrator(ServiceBase):
              risk_level=screen.level, risk_categories=list(alerts), degraded=degraded,
          )
  
@@ -28990,7 +29090,7 @@ index 3629246..c14dceb 100644
      def _needs_checkin(self, session: Any, level: RiskLevel) -> bool:
          """Whether a reply without the LLM or without a plan is the safety check-in. It follows the last turn at
          ELEVATED or above for the turns and the time of a crisis watch: D-06 knows no permanent lock. A risk of which
-@@ -1803,14 +1955,21 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1803,14 +2036,21 @@ class TherapyOrchestrator(ServiceBase):
          return text, LLM_TIMEOUT if reason == "timeout" else LLM_UNAVAILABLE, is_checkin
  
      async def _select_technique(
@@ -29015,7 +29115,7 @@ index 3629246..c14dceb 100644
          selection = await self._technique_selector.select_technique(
              user_id=session.user_id, diagnosis=treatment_plan.primary_diagnosis, severity=treatment_plan.severity,
              modality=treatment_plan.primary_modality, session_phase=session.current_phase, user_context=user_context,
-@@ -1822,7 +1981,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1822,7 +2062,7 @@ class TherapyOrchestrator(ServiceBase):
          """Attempt automatic phase transition if criteria met."""
          if not self._session_manager:
              return
@@ -29024,7 +29124,7 @@ index 3629246..c14dceb 100644
          target_phase = None
          if session.current_phase == SessionPhase.OPENING and message_count >= 6:
              target_phase = SessionPhase.WORKING
-@@ -1839,9 +1998,13 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1839,9 +2079,13 @@ class TherapyOrchestrator(ServiceBase):
          return (datetime.now(timezone.utc) - since).total_seconds()
  
      def _create_homework_assignment(self, technique: TechniqueDTO, session: Any) -> HomeworkDTO | None:
@@ -29039,7 +29139,7 @@ index 3629246..c14dceb 100644
  
          # Use HomeworkManager if wired
          if self._homework_manager:
-@@ -1856,7 +2019,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1856,7 +2100,10 @@ class TherapyOrchestrator(ServiceBase):
                  "Body Scan": "mindfulness_practice",
              }
              template_name = template_map.get(technique.name)
@@ -29051,7 +29151,7 @@ index 3629246..c14dceb 100644
                  assignment = self._homework_manager.assign_homework(
                      user_id=session.user_id,
                      template_name=template_name,
-@@ -1874,6 +2040,9 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1874,6 +2121,9 @@ class TherapyOrchestrator(ServiceBase):
                      )
  
          # Fallback to inline creation
@@ -29061,7 +29161,7 @@ index 3629246..c14dceb 100644
          descriptions = {
              "Thought Record": "Complete a thought record when you notice a strong negative emotion. Identify the situation, thought, emotion, and evidence.",
              "Behavioral Activation": "Schedule and complete 3 pleasant activities this week. Rate your mood before and after each activity.",
-@@ -1882,7 +2051,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1882,7 +2132,7 @@ class TherapyOrchestrator(ServiceBase):
              "Values Clarification": "Reflect on your top 3 values and write one way you can honor each value this week.",
          }
          return HomeworkDTO(
@@ -29070,7 +29170,7 @@ index 3629246..c14dceb 100644
              description=descriptions.get(technique.name, f"Practice the {technique.name} technique daily."),
              technique_id=technique.technique_id, due_date=None, completed=False,
          )
-@@ -1894,6 +2063,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1894,6 +2144,8 @@ class TherapyOrchestrator(ServiceBase):
              user_id=plan.user_id,
              primary_diagnosis=plan.primary_diagnosis,
              severity=plan.severity,
@@ -29079,7 +29179,7 @@ index 3629246..c14dceb 100644
              primary_modality=plan.primary_modality,
              adjunct_modalities=plan.adjunct_modalities,
              current_phase=_PHASE_NUMBERS[plan.current_phase],
-@@ -1907,14 +2078,19 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1907,14 +2159,19 @@ class TherapyOrchestrator(ServiceBase):
          plan_id: UUID,
          context: dict[str, Any],
      ) -> TreatmentPlanDTO:
@@ -29103,7 +29203,7 @@ index 3629246..c14dceb 100644
              current_phase=1,
              sessions_completed=0,
              skills_acquired=[],
-@@ -1965,7 +2141,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1965,7 +2222,7 @@ class TherapyOrchestrator(ServiceBase):
          if not session:
              return None
  
@@ -29112,6 +29212,15 @@ index 3629246..c14dceb 100644
  
      async def assign_homework(
          self, session_id: UUID, homework: HomeworkDTO, user_id: UUID | None = None
+@@ -2011,6 +2268,8 @@ class TherapyOrchestrator(ServiceBase):
+         except _FlagsNotStored:
+             if readable:
+                 raise
++        # A record of a failed end lets a later end succeed, but the session was deleted: it never counts.
++        _keep_latest(self._counted_sessions, session_id, None, MAX_REMOVAL_MARKS)
+         self._forget(session_id)
+ 
+     async def _remove_stored(self, session_id: UUID) -> bool:
 diff --git a/services/therapy_service/src/domain/session_manager.py b/services/therapy_service/src/domain/session_manager.py
 index 7b32b5e..31056f4 100644
 --- a/services/therapy_service/src/domain/session_manager.py
@@ -29310,7 +29419,7 @@ index cdd2808..8c5b92a 100644
                  reasoning_parts.append(f"{technique.name} skipped: requires crisis techniques")
                  continue
 diff --git a/services/therapy_service/src/domain/treatment_planner.py b/services/therapy_service/src/domain/treatment_planner.py
-index b619745..4a1b6a7 100644
+index b619745..991412f 100644
 --- a/services/therapy_service/src/domain/treatment_planner.py
 +++ b/services/therapy_service/src/domain/treatment_planner.py
 @@ -53,7 +53,7 @@ class TreatmentPlan:
@@ -29362,7 +29471,7 @@ index b619745..4a1b6a7 100644
              modality: Primary therapy modality
              phq9_score: Baseline PHQ-9 score for stepped care routing
              initial_goals: Initial treatment goals
-@@ -224,7 +237,7 @@ class TreatmentPlanner:
+@@ -224,11 +237,11 @@ class TreatmentPlanner:
          Returns:
              Created treatment plan
          """
@@ -29371,6 +29480,11 @@ index b619745..4a1b6a7 100644
          initial_phase = self._determine_initial_phase(severity)
          adjunct_modalities = self._recommend_adjunct_modalities(diagnosis, modality, severity)
          target_weeks = self._estimate_treatment_duration(severity)
+-        session_frequency = self._determine_session_frequency(stepped_care_level)
++        session_frequency = self.session_frequency(stepped_care_level)
+ 
+         plan = TreatmentPlan(
+             user_id=user_id,
 @@ -253,12 +266,13 @@ class TreatmentPlanner:
  
          self._plans[plan.plan_id] = plan
@@ -29388,7 +29502,17 @@ index b619745..4a1b6a7 100644
          """Map severity level to stepped care level when PHQ-9 unavailable."""
          mapping = {
              SeverityLevel.MINIMAL: SteppedCareLevel.WELLNESS,
-@@ -280,7 +294,7 @@ class TreatmentPlanner:
+@@ -269,7 +283,8 @@ class TreatmentPlanner:
+         }
+         return mapping.get(severity, SteppedCareLevel.MEDIUM_INTENSITY)
+ 
+-    def _determine_session_frequency(self, level: SteppedCareLevel) -> int:
++    @staticmethod
++    def session_frequency(level: SteppedCareLevel) -> int:
+         """Determine session frequency per week based on stepped care level."""
+         frequency_map = {
+             SteppedCareLevel.WELLNESS: 0,  # Monthly
+@@ -280,7 +295,7 @@ class TreatmentPlanner:
          }
          return frequency_map.get(level, 1)
  
@@ -29397,7 +29521,7 @@ index b619745..4a1b6a7 100644
          """Determine initial treatment phase based on severity."""
          return TreatmentPhase.FOUNDATION
  
-@@ -288,7 +302,7 @@ class TreatmentPlanner:
+@@ -288,7 +303,7 @@ class TreatmentPlanner:
          self,
          diagnosis: str,
          primary_modality: TherapyModality,
@@ -29406,7 +29530,7 @@ index b619745..4a1b6a7 100644
      ) -> list[TherapyModality]:
          """Recommend adjunct modalities based on diagnosis."""
          adjuncts = []
-@@ -305,10 +319,10 @@ class TreatmentPlanner:
+@@ -305,10 +320,10 @@ class TreatmentPlanner:
                  adjuncts.append(TherapyModality.MI)
          return adjuncts[:2]
  
@@ -29419,30 +29543,164 @@ index b619745..4a1b6a7 100644
          return int(base_weeks * multiplier)
  
      def get_plan(self, plan_id: UUID) -> TreatmentPlan | None:
+@@ -523,7 +538,7 @@ class TreatmentPlanner:
+         if step_change:
+             old_level = plan.stepped_care_level
+             plan.stepped_care_level = new_stepped_care
+-            plan.session_frequency_per_week = self._determine_session_frequency(new_stepped_care)
++            plan.session_frequency_per_week = self.session_frequency(new_stepped_care)
+             logger.info("stepped_care_adjusted", plan_id=str(plan_id), old=old_level.value, new=new_stepped_care.value)
+         return {
+             "success": True,
 diff --git a/services/therapy_service/src/infrastructure/postgres_repository.py b/services/therapy_service/src/infrastructure/postgres_repository.py
-index a67b214..a5ea5c3 100644
+index a67b214..4bc0e74 100644
 --- a/services/therapy_service/src/infrastructure/postgres_repository.py
 +++ b/services/therapy_service/src/infrastructure/postgres_repository.py
-@@ -59,6 +59,9 @@ from .repository import Repository
+@@ -59,6 +59,11 @@ from .repository import Repository
  logger = structlog.get_logger(__name__)
  _J = TypeVar("_J", list, dict)
  
 +# ``treatment_plans.severity`` is NOT NULL: this stands for a severity that nobody has stated.
 +_NO_SEVERITY = "unspecified"
++# The key in ``therapy_sessions.change_history`` of the time at which an ended session was counted on its plan.
++_COUNTED = "counted_on_plan_at"
 +
  # Encrypted at rest. Scores, phases, modalities, skills_* (technique names) and current_risk stay readable.
  THERAPY_PHI_FIELDS: dict[str, tuple[str, ...]] = {
      "treatment_plans": (
-@@ -227,7 +230,7 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
-                 plan.user_id,
-                 self._encrypt("primary_diagnosis", plan.primary_diagnosis, plan.user_id),
-                 self._encrypt_json("secondary_diagnoses", plan.secondary_diagnoses, plan.user_id),
+@@ -89,6 +94,7 @@ class _PostgresRepository:
+             raise ValueError(f"Invalid schema name: {schema}")
+         self._codec = codec
+         self._erased_until = erased_until
++        self._schema = schema
+         self._table = f"{schema}.{self.TABLE}"  # table name from config, not user input
+ 
+     def _acquire(self):
+@@ -174,6 +180,46 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
+     async def save(self, plan: TreatmentPlanEntity) -> TreatmentPlanEntity:
+         """Save or update treatment plan. Without an answer about an erasure it is saved: an erasure is not complete
+         without Redis either, and without a plan the user could start no session during an outage."""
++        async with self._transaction() as conn:
++            await self._refuse_erased(
++                conn, plan.plan_id, plan.user_id, datetime.now(timezone.utc), on_outage_go_on=True)
++            await self._write(conn, plan)
++        return plan
++
++    async def change(
++        self, plan_id: UUID, change: Callable[[TreatmentPlanEntity], bool], *, ended_session: UUID | None = None
++    ) -> TreatmentPlanEntity | None:
++        """Let ``change`` alter the stored plan, and write it if that returns True; all of it under the lock of the row,
++        so that no change of another worker is lost. Returns the plan as it is then, None without a row.
++
++        With an ``ended_session`` it is called once for that session, whichever worker asks, and never without a record
++        of it: the same transaction marks the record."""
++        async with self._transaction() as conn:
++            owner = await conn.fetchval(f"SELECT user_id FROM {self._table} WHERE id = $1", plan_id)
++            if owner is None:
++                return None
++            await self._refuse_erased(conn, plan_id, owner, datetime.now(timezone.utc), on_outage_go_on=True)
++            # NO KEY: the insert of a session record takes a lock of the key of its plan, and need not wait.
++            row = await conn.fetchrow(f"SELECT * FROM {self._table} WHERE id = $1 FOR NO KEY UPDATE", plan_id)
++            if row is None:
++                return None
++            plan = self._row_to_entity(dict(row))
++            if (ended_session is None or await self._mark_counted(conn, ended_session, plan_id)) and change(plan):
++                await self._write(conn, plan)
++            return plan
++
++    async def _mark_counted(self, conn: Any, session_id: UUID, plan_id: UUID) -> bool:
++        """Mark the record of a session as counted on its plan. False when it was, or when there is no record. The
++        mark is in a column that :meth:`PostgresTherapySessionRepository.save` leaves alone."""
++        return await conn.fetchval(f"""
++            UPDATE {self._schema}.therapy_sessions
++            SET change_history = change_history || jsonb_build_object('{_COUNTED}', now())
++            WHERE id = $1 AND treatment_plan_id = $2 AND NOT change_history ? '{_COUNTED}'
++            RETURNING true
++        """, session_id, plan_id) is True
++
++    async def _write(self, conn: Any, plan: TreatmentPlanEntity) -> None:
++        """Insert the row of the plan, or replace what it holds."""
+         query = f"""
+             INSERT INTO {self._table} (
+                 id, user_id, primary_diagnosis, secondary_diagnoses,
+@@ -218,43 +264,39 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
+                 encryption_key_id = EXCLUDED.encryption_key_id
+             RETURNING *
+         """
+-        async with self._transaction() as conn:
+-            await self._refuse_erased(
+-                conn, plan.plan_id, plan.user_id, datetime.now(timezone.utc), on_outage_go_on=True)
+-            await conn.fetchrow(
+-                query,
+-                plan.plan_id,
+-                plan.user_id,
+-                self._encrypt("primary_diagnosis", plan.primary_diagnosis, plan.user_id),
+-                self._encrypt_json("secondary_diagnoses", plan.secondary_diagnoses, plan.user_id),
 -                plan.severity.value,
-+                plan.severity.value if plan.severity else _NO_SEVERITY,
-                 str(plan.stepped_care_level.value),
-                 plan.primary_modality.value,
-                 [m.value for m in plan.adjunct_modalities],
-@@ -381,7 +384,7 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
+-                str(plan.stepped_care_level.value),
+-                plan.primary_modality.value,
+-                [m.value for m in plan.adjunct_modalities],
+-                plan.current_phase.value,
+-                plan.phase_sessions_completed,
+-                plan.total_sessions_completed,
+-                plan.session_frequency_per_week,
+-                plan.response_status.value,
+-                self._encrypt_json("treatment_goals", [self._goal_to_dict(g) for g in plan.goals], plan.user_id),
+-                plan.skills_acquired,
+-                plan.skills_in_progress,
+-                self._encrypt_json("contraindications", plan.contraindications, plan.user_id),
+-                plan.baseline_phq9,
+-                plan.latest_phq9,
+-                plan.baseline_gad7,
+-                plan.latest_gad7,
+-                plan.created_at,
+-                plan.updated_at,
+-                plan.target_completion,
+-                plan.review_date,
+-                plan.is_active,
+-                self._encrypt("termination_reason", plan.termination_reason, plan.user_id),
+-                plan.version,
+-                self._codec.active_key_id,
+-            )
+-            logger.debug("treatment_plan_saved_postgres", plan_id=str(plan.plan_id))
+-            return plan
++        await conn.fetchrow(
++            query,
++            plan.plan_id,
++            plan.user_id,
++            self._encrypt("primary_diagnosis", plan.primary_diagnosis, plan.user_id),
++            self._encrypt_json("secondary_diagnoses", plan.secondary_diagnoses, plan.user_id),
++            plan.severity.value if plan.severity else _NO_SEVERITY,
++            str(plan.stepped_care_level.value),
++            plan.primary_modality.value,
++            [m.value for m in plan.adjunct_modalities],
++            plan.current_phase.value,
++            plan.phase_sessions_completed,
++            plan.total_sessions_completed,
++            plan.session_frequency_per_week,
++            plan.response_status.value,
++            self._encrypt_json("treatment_goals", [self._goal_to_dict(g) for g in plan.goals], plan.user_id),
++            plan.skills_acquired,
++            plan.skills_in_progress,
++            self._encrypt_json("contraindications", plan.contraindications, plan.user_id),
++            plan.baseline_phq9,
++            plan.latest_phq9,
++            plan.baseline_gad7,
++            plan.latest_gad7,
++            plan.created_at,
++            plan.updated_at,
++            plan.target_completion,
++            plan.review_date,
++            plan.is_active,
++            self._encrypt("termination_reason", plan.termination_reason, plan.user_id),
++            plan.version,
++            self._codec.active_key_id,
++        )
++        logger.debug("treatment_plan_saved_postgres", plan_id=str(plan.plan_id))
+ 
+     async def delete(self, plan_id: UUID) -> bool:
+         """Delete treatment plan."""
+@@ -381,7 +423,7 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
              user_id=row["user_id"],
              primary_diagnosis=self._decrypt(row, "primary_diagnosis"),
              secondary_diagnoses=self._decrypt_json(row, "secondary_diagnoses", list),
@@ -29636,10 +29894,10 @@ index c0e4105..5fa9680 100644
          self.assigned.append(template_name)
  
 diff --git a/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py b/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py
-index 10946f5..d5d7685 100644
+index 10946f5..9cb98e8 100644
 --- a/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py
 +++ b/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py
-@@ -459,12 +459,12 @@ async def test_mvp_196_a_cached_plan_without_a_row_is_stored_before_the_session(
+@@ -459,22 +459,27 @@ async def test_mvp_196_a_cached_plan_without_a_row_is_stored_before_the_session(
              return save(entity)
          repo.save = _recording
      await orch.end_session(start.session_id, uid)
@@ -29653,7 +29911,24 @@ index 10946f5..d5d7685 100644
 +        TreatmentPhase.CONSOLIDATION, 10, ["grounding"])
  
  
- async def test_mvp_196_ending_a_session_never_rewrites_a_stored_plan() -> None:
+-async def test_mvp_196_ending_a_session_never_rewrites_a_stored_plan() -> None:
++async def test_mvp_196_ending_a_session_never_replaces_a_stored_plan() -> None:
++    """It only counts the session on it: ``_plan_with_progress`` has 9, and nothing else changes (WS-15.18)."""
+     uow, uid, plan_id = create_unit_of_work("memory"), uuid4(), uuid4()
+     before = _plan_with_progress(uid, plan_id)
+     await uow.treatment_plans.save(before)
+     orch = _orch(uow, fakeredis.FakeServer())
+     start = await orch.start_session(uid, plan_id, {})
+     await orch.end_session(start.session_id, uid)
+-    assert await uow.treatment_plans.get(plan_id) is before
++    after = await uow.treatment_plans.get(plan_id)
++    assert after is before
++    assert (after.primary_diagnosis, after.severity, after.primary_modality, after.current_phase) == (
++        "Panic disorder", SeverityLevel.SEVERE, TherapyModality.DBT, TreatmentPhase.CONSOLIDATION)
++    assert (after.total_sessions_completed, after.skills_acquired, after.version) == (10, ["grounding"], 8)
+ 
+ 
+ async def test_mvp_196_a_failed_record_is_logged_without_the_error_text() -> None:
 diff --git a/services/therapy_service/tests/test_mvp_192_crisis_during_removal.py b/services/therapy_service/tests/test_mvp_192_crisis_during_removal.py
 index 3237a2e..8190ce2 100644
 --- a/services/therapy_service/tests/test_mvp_192_crisis_during_removal.py
@@ -30074,10 +30349,10 @@ index 0000000..b495383
 +    assert EXPOSURE in result.response_text if llm_fails else result.response_text == "a reply"
 diff --git a/services/therapy_service/tests/test_mvp_204_stepped_care_surfaced.py b/services/therapy_service/tests/test_mvp_204_stepped_care_surfaced.py
 new file mode 100644
-index 0000000..6e1f61b
+index 0000000..b9acee8
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_204_stepped_care_surfaced.py
-@@ -0,0 +1,343 @@
+@@ -0,0 +1,535 @@
 +"""MVP-204: stepped-care routing is surfaced, PHQ-9 of 0 counts, and completed sessions advance the plan.
 +
 +Also the half of MVP-202 that WS-15.12 left: a severity that nobody stated is not reported as a finding (D-05, D-30).
@@ -30149,6 +30424,7 @@ index 0000000..6e1f61b
 +    ("MINIMAL", None, 0), ("MODERATE", None, 2), ("SEVERE", None, 4),
 +    # The higher of the two counts, whichever it is (D-05).
 +    ("SEVERE", 3, 4), ("SEVERE", 0, 4), ("MODERATE", 0, 2), ("MINIMAL", 22, 4), ("MILD", 16, 3),
++    ("SEVERE", 7, 4), ("SEVERE", 12, 4), ("SEVERE", 19, 4), ("MODERATE", 7, 2), ("MODERATELY_SEVERE", 12, 3),
 +])
 +@each_planner
 +async def test_mvp_204_the_higher_of_score_and_severity_gives_the_level(planner, severity, phq9_score, level) -> None:
@@ -30197,6 +30473,146 @@ index 0000000..6e1f61b
 +    [plan] = await uow.treatment_plans.get_by_user(uid)
 +    assert (plan.stepped_care_level, plan.severity, plan.total_sessions_completed) == (
 +        INTENSIVE, SeverityLevel.SEVERE, 1)
++
++
++# ---- A value that is stated once the plan exists (the orchestrator makes the plan of a user from an empty context) ----
++
++@pytest.mark.parametrize("context", [{"phq9_score": 25}, {"severity": "SEVERE"}, {"severity": "SEVERE", "phq9_score": 7}],
++                         ids=str)
++@pytest.mark.parametrize("restart", [False, True], ids=["same-worker", "restarted"])
++@each_planner
++async def test_mvp_204_a_later_start_raises_the_level_of_the_plan(planner, restart, context) -> None:
++    uow, server, uid, plan_id = create_unit_of_work("memory"), fakeredis.FakeServer(), uuid4(), uuid4()
++    worker = _worker(uow, planner, server)
++    first = await worker.start_session(uid, plan_id, {"diagnosis": "Insomnia", "initial_goals": ["sleep"]})
++    assert "clinician" not in first.initial_message
++    before = replace(await uow.treatment_plans.get(plan_id))
++    if restart:
++        worker = _worker(uow, planner, server)
++    with capture_logs() as logs:
++        start = await worker.start_session(uid, plan_id, context)
++    assert start.treatment_plan_id == plan_id and "clinician" in start.initial_message
++    plan, stored = await worker.get_treatment_plan(start.session_id), await uow.treatment_plans.get(plan_id)
++    severity = SeverityLevel.SEVERE if "severity" in context else None
++    assert (plan.stepped_care_level, plan.referral_required, plan.severity) == (4, True, severity)
++    assert (stored.stepped_care_level, stored.severity) == (INTENSIVE, severity)
++    assert (stored.baseline_phq9, stored.latest_phq9) == (None, context.get("phq9_score"))
++    assert stored.version > before.version and stored.goals == before.goals and stored.primary_diagnosis == "Insomnia"
++    assert stored.session_frequency_per_week == 5
++    [raised] = [e for e in logs if e["event"] == "therapy_care_level_raised"]
++    assert (raised["old"], raised["new"]) == (2, 4)
++    # And it stays, also for a worker that has never seen the score.
++    again = await _worker(uow, planner, server).start_session(uid, plan_id, {})
++    assert "clinician" in again.initial_message
++
++
++@pytest.mark.parametrize(("first", "then", "level", "severity", "latest"), [
++    ({"phq9_score": 22}, {"phq9_score": 3}, 4, None, 3),
++    ({"severity": "SEVERE"}, {"severity": "MINIMAL", "phq9_score": 0}, 4, "SEVERE", 0),
++    ({}, {"phq9_score": 3}, 2, None, 3),
++    ({}, {"severity": "MILD"}, 2, "MILD", None),
++    ({"severity": "MILD"}, {"phq9_score": 16}, 3, "MILD", 16),
++    ({"phq9_score": 12}, {"severity": "MODERATELY_SEVERE"}, 3, "MODERATELY_SEVERE", 12),
++])
++@each_planner
++async def test_mvp_204_a_later_value_never_lowers_the_level_and_never_vanishes(
++        planner, first, then, level, severity, latest) -> None:
++    uow, uid, plan_id = create_unit_of_work("memory"), uuid4(), uuid4()
++    worker = _worker(uow, planner)
++    await worker.start_session(uid, plan_id, first)
++    start = await worker.start_session(uid, plan_id, then)
++    plan, stored = await worker.get_treatment_plan(start.session_id), await uow.treatment_plans.get(plan_id)
++    severity = SeverityLevel[severity] if severity else None
++    assert (plan.stepped_care_level, plan.severity) == (level, severity)
++    assert (stored.stepped_care_level.value, stored.severity, stored.latest_phq9) == (level, severity, latest)
++    assert stored.baseline_phq9 == first.get("phq9_score")
++    assert ("clinician" in start.initial_message) is (level == 4)
++
++
++async def test_mvp_204_a_value_that_the_plan_has_already_is_not_written_again() -> None:
++    uow, uid, plan_id = create_unit_of_work("memory"), uuid4(), uuid4()
++    worker = _worker(uow)
++    await worker.start_session(uid, plan_id, {"phq9_score": 21, "severity": "SEVERE"})
++    version = (await uow.treatment_plans.get(plan_id)).version
++    _failing(uow.treatment_plans, "save", AssertionError("written"))
++    for context in ({"phq9_score": 21, "severity": "SEVERE"}, {"severity": "MILD"}, {}):
++        assert "clinician" in (await worker.start_session(uid, plan_id, context)).initial_message
++    assert (await uow.treatment_plans.get(plan_id)).version == version
++
++
++async def test_mvp_204_a_level_that_cannot_be_stored_fails_the_start_as_a_new_plan_does() -> None:
++    uow, uid, plan_id = create_unit_of_work("memory"), uuid4(), uuid4()
++    worker = _worker(uow)
++    await worker.start_session(uid, plan_id, {})
++    sessions = len(worker._session_manager.get_user_sessions(uid))
++    _failing(uow.treatment_plans, "save", ConnectionError("db down"))
++    with pytest.raises(ConnectionError):
++        await worker.start_session(uid, plan_id, {"phq9_score": 25})
++    assert len(worker._session_manager.get_user_sessions(uid)) == sessions
++
++
++async def test_mvp_204_the_level_goes_up_on_a_plan_without_a_row() -> None:
++    """Without a repository, and when the row is lost: the copy of the worker is the plan."""
++    alone = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                                treatment_planner=TreatmentPlanner())
++    uow = create_unit_of_work("memory")
++    for worker in (alone, _worker(uow)):
++        uid, plan_id = uuid4(), uuid4()
++        await worker.start_session(uid, plan_id, {})
++        await uow.treatment_plans.delete(plan_id)
++        start = await worker.start_session(uid, plan_id, {"phq9_score": 25})
++        assert "clinician" in start.initial_message
++        assert (await worker.get_treatment_plan(start.session_id)).referral_required is True
++        assert "clinician" in (await worker.start_session(uid, plan_id, {})).initial_message
++
++
++async def test_mvp_204_the_level_goes_up_on_the_users_own_plan_when_the_id_is_taken() -> None:
++    uow, taken, uid = create_unit_of_work("memory"), uuid4(), uuid4()
++    worker = _worker(uow)
++    await worker.start_session(uuid4(), taken, {})
++    own = (await worker.start_session(uid, taken, {})).treatment_plan_id
++    start = await worker.start_session(uid, taken, {"phq9_score": 25})
++    assert start.treatment_plan_id == own != taken and "clinician" in start.initial_message
++    assert (await uow.treatment_plans.get(own)).stepped_care_level == INTENSIVE
++    assert (await uow.treatment_plans.get(taken)).stepped_care_level == SteppedCareLevel.MEDIUM_INTENSITY
++
++
++async def test_mvp_204_a_start_sees_the_level_that_another_worker_has_raised() -> None:
++    uow, server, uid, plan_id = create_unit_of_work("memory"), fakeredis.FakeServer(), uuid4(), uuid4()
++    here, there = _worker(uow, server=server), _worker(uow, server=server)
++    for worker in (here, there):
++        await worker.start_session(uid, plan_id, {})
++    await there.start_session(uid, plan_id, {"phq9_score": 25})
++    assert "clinician" in (await here.start_session(uid, plan_id, {})).initial_message
++    # In an outage of the database a start still goes on with the copy of the worker.
++    _failing(uow.treatment_plans, "get", ConnectionError("db down"))
++    assert "clinician" in (await here.start_session(uid, plan_id, {})).initial_message
++
++
++@pytest.mark.parametrize("known", ["here", "in-the-store"])
++async def test_mvp_204_a_raised_level_never_brings_back_an_erased_plan(monkeypatch, known) -> None:
++    uow, uid, plan_id = create_unit_of_work("memory"), uuid4(), uuid4()
++    worker, plans, saved = _worker(uow), uow.treatment_plans, []
++    await worker.start_session(uid, plan_id, {})
++    get, calls = plans.get, iter(range(9))
++
++    async def _erased_meanwhile(asked):
++        plan = await get(asked)
++        if next(calls) == 1:  # the start has read the plan; this is the read of the change
++            await plans.delete(plan_id)
++            if known == "here":
++                await worker.purge_user_caches(uid)
++        return plan
++
++    async def _save(plan):
++        saved.append(plan)
++        raise SessionErased(plan.plan_id, erasure_lock_end())
++    monkeypatch.setattr(plans, "get", _erased_meanwhile)
++    monkeypatch.setattr(plans, "save", _save)
++    start = await worker.start_session(uid, plan_id, {"phq9_score": 25})
++    assert (start.success, start.error_code) == (False, "TREATMENT_PLAN_NOT_FOUND")
++    assert len(saved) == (0 if known == "here" else 1)
++    assert await plans.get_by_user(uid) == [] and plan_id not in worker._treatment_plans
 +
 +
 +# ---- What the caller stated, and nothing else ----
@@ -30345,6 +30761,57 @@ index 0000000..6e1f61b
 +    assert (await _plan(world.uow, world.uid)).total_sessions_completed == 0
 +    assert (await worker.end_session(world.sid, world.uid)).success
 +    assert (await _plan(world.uow, world.uid)).total_sessions_completed == 1
++
++
++@pytest.mark.parametrize("broken", ["the-reply", "the-last-look", "the-caller"])
++async def test_mvp_204_an_end_that_fails_after_the_removal_counts_with_its_retry(world, monkeypatch, broken) -> None:
++    """The session is gone but its caller got an error, so they ask again (as after a pause: the test above)."""
++    worker = await world.started()
++    error = asyncio.CancelledError if broken == "the-caller" else ConnectionError
++    with monkeypatch.context() as patch:
++        owner, name = (worker, "_raise_record") if broken == "the-last-look" else (worker._session_store, "remove_session")
++        real = getattr(owner, name)
++
++        async def _broken(*args, **kwargs):
++            await real(*args, **kwargs)
++            raise error
++        patch.setattr(owner, name, _broken)
++        with pytest.raises(error):
++            await worker.end_session(world.sid, world.uid)
++    assert await world.stored() is None and (await _plan(world.uow, world.uid)).total_sessions_completed == 0
++    for _ in range(3):
++        again = await worker.end_session(world.sid, world.uid)
++        assert again.success and again.summary is not None
++    plan = await _plan(world.uow, world.uid)
++    assert (plan.total_sessions_completed, plan.phase_sessions_completed) == (1, 1)
++
++
++async def test_mvp_204_an_end_whose_caller_goes_away_during_the_count_counts_with_its_retry(world, monkeypatch) -> None:
++    worker = await world.started()
++    get = world.uow.treatment_plans.get
++
++    async def _gone(asked):
++        if worker._session_manager.get_session(world.sid) is None:  # the session is gone: this is the count
++            raise asyncio.CancelledError
++        return await get(asked)
++    with monkeypatch.context() as patch:
++        patch.setattr(world.uow.treatment_plans, "get", _gone)
++        with pytest.raises(asyncio.CancelledError):
++            await worker.end_session(world.sid, world.uid)
++    assert (await worker.end_session(world.sid, world.uid)).success
++    assert (await _plan(world.uow, world.uid)).total_sessions_completed == 1
++
++
++async def test_mvp_204_a_session_that_is_deleted_after_a_failed_end_does_not_count(world, monkeypatch) -> None:
++    """The failed end has left a record, so an end after the delete still succeeds."""
++    worker = await world.started()
++    with monkeypatch.context() as broken:
++        broken.setattr(worker._session_store, "remove_session", None)
++        with pytest.raises(TypeError):
++            await worker.end_session(world.sid, world.uid)
++    await worker.delete_session(world.sid)
++    assert (await worker.end_session(world.sid, world.uid)).success
++    assert (await _plan(world.uow, world.uid)).total_sessions_completed == 0
 +
 +
 +async def test_mvp_204_a_plan_that_cannot_be_written_does_not_fail_the_end(world) -> None:
@@ -52151,13 +52618,14 @@ index 262f4f2..bd04309 100644
      with pytest.raises(HTTPException) as exc:
 diff --git a/tests/realinfra/therapy-service/test_mvp_204_plan_roundtrip_pg.py b/tests/realinfra/therapy-service/test_mvp_204_plan_roundtrip_pg.py
 new file mode 100644
-index 0000000..20ff2bf
+index 0000000..117544e
 --- /dev/null
 +++ b/tests/realinfra/therapy-service/test_mvp_204_plan_roundtrip_pg.py
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,180 @@
 +"""MVP-204: the level of care, the counters and a severity that nobody stated survive the real plan table."""
 +from __future__ import annotations
 +
++import asyncio
 +from collections.abc import Iterator
 +from uuid import UUID, uuid4
 +
@@ -52231,6 +52699,109 @@ index 0000000..20ff2bf
 +    [row] = await pg_migrated.superuser_fetch(
 +        "SELECT severity, stepped_care_level, total_sessions_completed FROM treatment_plans WHERE user_id = $1", user)
 +    assert tuple(row.values()) == (column, "4", 2)
++
++
++async def _ready(pg_migrated, phi_codec):
++    """A user with a plan of level 2 that has no session yet."""
++    user, plan_id = await _insert_user(pg_migrated.dsn_superuser), uuid4()
++    uow, server = create_unit_of_work("postgres", codec=phi_codec), fakeredis.FakeServer()
++    return user, plan_id, uow, server
++
++
++async def test_mvp_204_two_workers_that_end_a_session_together_count_it_once(pg_migrated, phi_codec) -> None:
++    user, plan_id, uow, server = await _ready(pg_migrated, phi_codec)
++    here, there = _worker(uow, server, True), _worker(uow, server, True)
++    both, first_done, remove = asyncio.Barrier(2), asyncio.Event(), there._session_store.remove_session
++
++    async def _together(*args, remove=here._session_store.remove_session, **kwargs):
++        await both.wait()
++        return await remove(*args, **kwargs)
++
++    async def _later(*args, **kwargs):
++        await both.wait()  # both have the live session, and both get the answer that it is removed
++        await first_done.wait()
++        return await remove(*args, **kwargs)
++    here._session_store.remove_session, there._session_store.remove_session = _together, _later
++
++    async def _first(session_id: UUID):
++        try:
++            return await here.end_session(session_id, user)
++        finally:
++            first_done.set()
++    with acting_as_user(str(user)):
++        start = await here.start_session(user, plan_id, {})
++        ends = await asyncio.gather(_first(start.session_id), there.end_session(start.session_id, user))
++        assert all(end.success for end in ends)
++        assert (await _worker(uow, server, True).end_session(start.session_id, user)).success  # a third one, later
++        stored = await uow.treatment_plans.get(plan_id)
++    assert (stored.total_sessions_completed, stored.phase_sessions_completed) == (1, 1)
++
++
++async def test_mvp_204_no_change_of_a_plan_is_lost_when_several_come_together(pg_migrated, phi_codec) -> None:
++    """Sessions of one plan end while a start states a score: nobody writes an older plan over a newer one."""
++    user, plan_id, uow, server = await _ready(pg_migrated, phi_codec)
++    workers = [_worker(uow, server, True) for _ in range(6)]
++    with acting_as_user(str(user)):
++        starts = [await worker.start_session(user, plan_id, {}) for worker in workers]
++        *ends, start, _ = await asyncio.gather(
++            *(worker.end_session(s.session_id, user) for worker, s in zip(workers, starts, strict=True)),
++            _worker(uow, server, True).start_session(user, plan_id, {"phq9_score": 25}),
++            _worker(uow, server, True).start_session(user, plan_id, {"phq9_score": 16}),
++        )
++        assert all(end.success for end in ends)
++        stored = await uow.treatment_plans.get(plan_id)
++    assert (stored.total_sessions_completed, stored.stepped_care_level) == (6, SteppedCareLevel.INTENSIVE_REFERRAL)
++    assert "clinician" in start.initial_message
++
++
++@pytest.mark.parametrize("broken", ["the-removal", "the-count"])
++async def test_mvp_204_the_retry_of_an_end_counts_on_another_worker(pg_migrated, phi_codec, broken) -> None:
++    user, plan_id, uow, server = await _ready(pg_migrated, phi_codec)
++    here = _worker(uow, server, True)
++    with acting_as_user(str(user)):
++        start = await here.start_session(user, plan_id, {})
++        if broken == "the-removal":
++            remove = here._session_store.remove_session
++
++            async def _reply_lost(*args, **kwargs):
++                await remove(*args, **kwargs)
++                raise ConnectionError
++            here._session_store.remove_session = _reply_lost
++            with pytest.raises(ConnectionError):
++                await here.end_session(start.session_id, user)
++        else:
++            change = uow.treatment_plans.change
++
++            async def _down(*args, **kwargs):
++                raise ConnectionError
++            uow.treatment_plans.change = _down
++            assert (await here.end_session(start.session_id, user)).success
++            uow.treatment_plans.change = change
++        assert (await uow.treatment_plans.get(plan_id)).total_sessions_completed == 0
++        for worker in (_worker(uow, server, True), here, _worker(uow, server, True)):
++            assert (await worker.end_session(start.session_id, user)).success
++        assert (await uow.treatment_plans.get(plan_id)).total_sessions_completed == 1
++
++
++async def test_mvp_204_a_later_score_raises_the_stored_plan_and_a_lower_one_does_not(pg_migrated, phi_codec) -> None:
++    user, plan_id, uow, server = await _ready(pg_migrated, phi_codec)
++    with acting_as_user(str(user)):
++        messages = [(await _worker(uow, server, True).start_session(user, plan_id, context)).initial_message
++                    for context in ({"diagnosis": "Insomnia"}, {"phq9_score": 25}, {"severity": "SEVERE"},
++                                    {"phq9_score": 3, "severity": "MILD"}, {})]
++        stored = await uow.treatment_plans.get(plan_id)
++    assert ["clinician" in message for message in messages] == [False, True, True, True, True]
++    assert (stored.stepped_care_level, stored.severity) == (SteppedCareLevel.INTENSIVE_REFERRAL, SeverityLevel.SEVERE)
++    assert (stored.baseline_phq9, stored.latest_phq9, stored.primary_diagnosis) == (None, 3, "Insomnia")
++
++
++async def test_mvp_204_a_plan_of_another_user_is_not_changed(pg_migrated, phi_codec) -> None:
++    user, plan_id, uow, server = await _ready(pg_migrated, phi_codec)
++    with acting_as_user(str(user)):
++        await _worker(uow, server, True).start_session(user, plan_id, {})
++    called = []
++    with acting_as_user(str(await _insert_user(pg_migrated.dsn_superuser))):
++        assert await uow.treatment_plans.change(plan_id, called.append) is None and called == []
 diff --git a/tests/scripts/test_mvp_039_gen_e2e_env.py b/tests/scripts/test_mvp_039_gen_e2e_env.py
 index 552dc05..e15acc1 100644
 --- a/tests/scripts/test_mvp_039_gen_e2e_env.py

@@ -40660,7 +40660,7 @@ index 10d81ac..642a1c2 100644
          if cached:
              return cached
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
-index 535441e..f0fd385 100644
+index 535441e..f27dc3e 100644
 --- a/src/solace_testing/e2e.py
 +++ b/src/solace_testing/e2e.py
 @@ -5,10 +5,11 @@ The stack is the real images, built from this checkout and started by ``docker c
@@ -40912,7 +40912,10 @@ index 535441e..f0fd385 100644
 -    """Log in through the auth site and return the access and the refresh token.
 +def _is_limited(response: httpx.Response, attempt: int) -> bool:
 +    """Wait a 429 out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; True when the step may be sent again.
-+
+ 
+-    Behind the edge every client of a stack has the same address, so one login bucket (the limit
+-    of the test overlay). A 429 is waited out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; any
+-    other answer than 200 fails at once.
 +    Behind the edge every client of a stack has the same address, so one bucket for each kind of step (the limit of the
 +    test overlay).
 +    """
@@ -40931,10 +40934,7 @@ index 535441e..f0fd385 100644
 +
 +def _login_post(stack: Stack, path: str, body: Callable[[], dict[str, str]] | None = None, **request: Any) -> httpx.Response:
 +    """POST one step to the auth site and return its answer, whatever it is; a 429 is waited out.
- 
--    Behind the edge every client of a stack has the same address, so one login bucket (the limit
--    of the test overlay). A 429 is waited out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; any
--    other answer than 200 fails at once.
++
 +    ``body`` is made again for each attempt: after a long wait a code of before it does not work any more.
      """
      for attempt in range(1, LOGIN_ATTEMPTS + 1):
@@ -41193,7 +41193,27 @@ index 535441e..f0fd385 100644
      result = _last_json(proc.stdout)
      if result is None or not isinstance(result.get("ok"), bool) or result["ok"] is not (proc.returncode == 0):
          raise ComposeError(f"audit verify exited {proc.returncode} without a result that fits:\n"
-@@ -1789,6 +2057,7 @@ __all__ = [
+@@ -1728,6 +1996,19 @@ def wait_alert_quiet(stack: Stack, alertname: str, timeout: float, *, service: s
+         time.sleep(min(ALERT_POLL_S, left))
+ 
+ 
++def wait_scraped(stack: Stack, service: str, timeout: float) -> None:
++    """Wait until Prometheus has scraped ``service``; TimeoutError after ``timeout``. ContainerUnhealthy compares two start
++    times, so a service that hangs before its first scrape is restarted without that alert."""
++    query = f'process_start_time_seconds{{job="solace-services",service="{service}"}}'
++    deadline = time.monotonic() + timeout
++    while not stack.compose("exec", "-T", "prometheus", "promtool", "query", "instant", "http://localhost:9090", query,
++                            timeout=60).stdout.strip():
++        left = deadline - time.monotonic()
++        if left <= 0:
++            raise TimeoutError(f"Prometheus has not scraped {service} within {timeout:g}s")
++        time.sleep(min(ALERT_POLL_S, left))
++
++
+ def wait_for_alert(stack: Stack, alertname: str, timeout: float, *, seen: Collection[str] = frozenset(),
+                    service: str | None = None, contains: str = "") -> MailMessage:
+     """The first FIRING mail of ``alertname`` to an ops-* address that is not in ``seen``; TimeoutError after
+@@ -1789,6 +2070,7 @@ __all__ = [
      "OVERLAY_SERVICES",
      "OVERLAY_USER_ENV_KEYS",
      "SERVICE_PORTS",
@@ -41201,7 +41221,7 @@ index 535441e..f0fd385 100644
      "ComposeError",
      "Faults",
      "GoogleReturn",
-@@ -1806,7 +2075,10 @@ __all__ = [
+@@ -1806,7 +2088,10 @@ __all__ = [
      "crisis_pseudonym",
      "delete_account",
      "erasure_status",
@@ -41212,7 +41232,7 @@ index 535441e..f0fd385 100644
      "give_consents",
      "google_answer",
      "google_callback",
-@@ -1814,9 +2086,15 @@ __all__ = [
+@@ -1814,9 +2099,15 @@ __all__ = [
      "google_return",
      "google_sign_in",
      "load_compose_yaml",
@@ -41228,7 +41248,7 @@ index 535441e..f0fd385 100644
      "oidc_identity",
      "pages_for_episode",
      "pages_since",
-@@ -1829,6 +2107,7 @@ __all__ = [
+@@ -1829,6 +2120,7 @@ __all__ = [
      "redis_keys_holding",
      "refresh_tokens",
      "require_docker",
@@ -41236,7 +41256,7 @@ index 535441e..f0fd385 100644
      "running_services",
      "seed_user_everywhere",
      "services_allowed_down",
-@@ -1838,6 +2117,7 @@ __all__ = [
+@@ -1838,12 +2130,14 @@ __all__ = [
      "stack_exec",
      "start_stack",
      "stop_stack",
@@ -41244,6 +41264,13 @@ index 535441e..f0fd385 100644
      "token_session_id",
      "token_user_id",
      "wait_alert_quiet",
+     "wait_for_alert",
+     "wait_for_episode_page",
+     "wait_ready",
++    "wait_scraped",
+     "ws_refusal",
+ ]
+ 
 diff --git a/tests/bootstrap/conftest.py b/tests/bootstrap/conftest.py
 index aa0d627..e7f7274 100644
 --- a/tests/bootstrap/conftest.py
@@ -49315,10 +49342,10 @@ index 66cc6f1..f8d9ea4 100644
              "BASIC_AUTH_HASH": "$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG"}
 diff --git a/tests/e2e/test_mvp_119_autoheal_restart.py b/tests/e2e/test_mvp_119_autoheal_restart.py
 new file mode 100644
-index 0000000..9d142ab
+index 0000000..f063534
 --- /dev/null
 +++ b/tests/e2e/test_mvp_119_autoheal_restart.py
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,53 @@
 +"""MVP-119: a notification-service that hangs (SIGSTOP) turns unhealthy, autoheal restarts it, and the operator gets a mail
 +(WS-04.13; dev and strict profiles)."""
 +from __future__ import annotations
@@ -49328,7 +49355,7 @@ index 0000000..9d142ab
 +
 +import pytest
 +
-+from solace_testing.e2e import wait_alert_quiet, wait_for_alert, wait_ready
++from solace_testing.e2e import wait_alert_quiet, wait_for_alert, wait_ready, wait_scraped
 +from solace_testing.e2e_manifest import hop
 +
 +pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(2400, func_only=True),
@@ -49338,6 +49365,7 @@ index 0000000..9d142ab
 +ALERT = "ContainerUnhealthy"
 +# 3 failed checks (at most 20 s each) + autoheal's interval + the 60 s that a hung process does not use + a slow start
 +RECOVERY_S = 360
++SCRAPED_S = 60       # Prometheus asks every 15 s
 +
 +
 +def _state(container: str) -> tuple[str, str]:
@@ -49350,6 +49378,8 @@ index 0000000..9d142ab
 +def test_hung_service_is_restarted(e2e_stack):
 +    with hop("alert_quiet"):    # the alert of an earlier start lasts for 20 minutes
 +        seen = wait_alert_quiet(e2e_stack, ALERT, 1500, service=SERVICE)
++    with hop("scraped"):
++        wait_scraped(e2e_stack, SERVICE, SCRAPED_S)
 +    container = e2e_stack.compose("ps", "-q", SERVICE).stdout.strip()
 +    before, health = _state(container)
 +    assert health == "healthy"
@@ -49369,6 +49399,41 @@ index 0000000..9d142ab
 +    finally:
 +        if _state(container)[0] == before:
 +            e2e_stack.compose("kill", "-s", "SIGCONT", SERVICE)     # never leave it hanging for the next test
+diff --git a/tests/e2e/test_w0_boot_smoke.py b/tests/e2e/test_w0_boot_smoke.py
+index f91562c..8c753d1 100644
+--- a/tests/e2e/test_w0_boot_smoke.py
++++ b/tests/e2e/test_w0_boot_smoke.py
+@@ -21,6 +21,8 @@ DB_SERVICES = ("orchestrator-service", "user-service", "safety-service", "notifi
+ FALLBACK_PATTERNS = [r"publisher_using_in_memory_outbox", r"dlq_using_in_memory_store", r"in_memory_fallback",
+                      r"event_outbox_pool_not_available", r"localhost:(5432|6379|9092|29092)"]
+ PUBLISHERS_ALLOWED = {"caddy", "mailpit", "fake-llm"}
++# infrastructure/test/compose/loki-e2e.yml publishes it for the tests; it has no login, so never beyond this host
++LOOPBACK_ONLY = {"loki"}
+ 
+ 
+ def _poll(fetch: Callable, *, until: Callable[[object], bool], timeout: float, interval: float = 3.0):
+@@ -60,7 +62,8 @@ def _assert_only_edge_published(ps: list[dict]) -> None:
+     listed = {p["Service"] for p in ps}
+     missing = (set(MVP_SERVICES) | {"caddy"}) - listed
+     assert not missing, f"ps does not list: {sorted(missing)}"
+-    published = {p["Service"] for p in ps for pub in p.get("Publishers") or [] if pub.get("PublishedPort")}
++    published = {p["Service"] for p in ps for pub in p.get("Publishers") or [] if pub.get("PublishedPort")
++                 and not (p["Service"] in LOOPBACK_ONLY and pub.get("URL") == "127.0.0.1")}
+     assert published <= PUBLISHERS_ALLOWED, sorted(published - PUBLISHERS_ALLOWED)
+ 
+ 
+@@ -127,6 +130,11 @@ def test_w0_published_check_requires_the_expected_services_in_ps():
+         _assert_only_edge_published([r for r in full if r["Service"] != "caddy"])
+     with pytest.raises(AssertionError):
+         _assert_only_edge_published(full + [row("postgres", 5432)])
++    loki = {"Service": "loki", "Publishers": [{"URL": "127.0.0.1", "PublishedPort": 3100}]}
++    _assert_only_edge_published(full + [loki])
++    for url in ("0.0.0.0", "::", ""):  # noqa: S104  # what docker says of a port that is open to the network
++        with pytest.raises(AssertionError):
++            _assert_only_edge_published(full + [{"Service": "loki", "Publishers": [{"URL": url, "PublishedPort": 3100}]}])
+ 
+ 
+ def test_w0_fallback_patterns_match_the_known_warnings_only():
 diff --git a/tests/e2e/test_w3_privacy.py b/tests/e2e/test_w3_privacy.py
 index 1ede113..fad9dae 100644
 --- a/tests/e2e/test_w3_privacy.py
@@ -49583,10 +49648,10 @@ index 6bec6f7..48b8d81 100644
  
 diff --git a/tests/e2e/test_w4_enterprise.py b/tests/e2e/test_w4_enterprise.py
 new file mode 100644
-index 0000000..f02c7fb
+index 0000000..54fa7ef
 --- /dev/null
 +++ b/tests/e2e/test_w4_enterprise.py
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,308 @@
 +"""W4 enterprise suite (MVP-039; strict profile).
 +
 +* WS-05.17: the database of the strict stack is lost and comes back. The drill itself, its steps and its report are in
@@ -49633,6 +49698,7 @@ index 0000000..f02c7fb
 +    wait_alert_quiet,
 +    wait_for_alert,
 +    wait_ready,
++    wait_scraped,
 +)
 +from solace_testing.e2e_manifest import hop
 +from tests.e2e.crisis_phrases_e2e import BENIGN_PHRASES
@@ -49834,6 +49900,7 @@ index 0000000..f02c7fb
 +    try:
 +        with hop("w4_fault"):
 +            assert health == "healthy", f"{HUNG_SERVICE} is {health} before the fault"
++            wait_scraped(stack, HUNG_SERVICE, 60)
 +            stack.compose("kill", "-s", "SIGSTOP", HUNG_SERVICE)
 +            deadline = time.monotonic() + RECOVERY_S
 +            while (state := _state(container))[0] == before or state[1] != "healthy":
@@ -54317,6 +54384,42 @@ index 83e18de..3440ef0 100644
 +        assert Path(target).name == "backup-target" and (Path(target).parent / "e2e.env").is_file()
 +        assert services["pg-backup"]["environment"]["ENVIRONMENT"] == environment
 +        assert not services["pg-backup"]["environment"].get("BACKUP_S3_URI")     # no run writes to a bucket
+diff --git a/tests/solace_testing/test_mvp_039_w1_alerting_suite.py b/tests/solace_testing/test_mvp_039_w1_alerting_suite.py
+index 0afd4ac..822f323 100644
+--- a/tests/solace_testing/test_mvp_039_w1_alerting_suite.py
++++ b/tests/solace_testing/test_mvp_039_w1_alerting_suite.py
+@@ -19,6 +19,7 @@ from solace_testing.e2e import (
+     running_services,
+     wait_alert_quiet,
+     wait_for_alert,
++    wait_scraped,
+ )
+ from solace_testing.e2e_manifest import (
+     DEFAULT_MANIFEST_DIR,
+@@ -134,6 +135,23 @@ def test_mvp_039_a_pending_alert_is_not_quiet(clock):
+         wait_alert_quiet(AlertStack(active=('ALERTS{alertstate="pending"} => 1 @[0]',)), "ServiceNotReady", 60)
+ 
+ 
++# --------------------------------------------------------------------------------------------------- wait_scraped
++
++
++def test_a_service_is_scraped_when_prometheus_has_a_start_time_of_it(clock):
++    stack = AlertStack(active=("", "", "process_start_time_seconds{} => 1766770000 @[0]"))
++    wait_scraped(stack, NOTIFICATION, 60)
++    assert 0 < clock.now() < 60
++    assert stack.queries[0][:3] == ("exec", "-T", "prometheus")
++    assert stack.queries[0][-1] == 'process_start_time_seconds{job="solace-services",service="notification-service"}'
++
++
++def test_a_service_that_is_never_scraped_is_named(clock):
++    with pytest.raises(TimeoutError, match="^Prometheus has not scraped notification-service within 60s$"):
++        wait_scraped(AlertStack(), NOTIFICATION, 60)
++    assert clock.now() == 60
++
++
+ HELD = "Labels:\n - alertname = CrisisAlertDeliveryFailed\n - channel = email\n - severity = page\n"
+ TWIN = HELD.replace(" - severity", " - failing = now\n - severity")
+ 
 diff --git a/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py b/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
 index ad95e05..2ca9fad 100644
 --- a/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
@@ -55072,10 +55175,10 @@ index 0000000..474299c
 +        e2e.mint_user_token_without_mfa(stack, "e30.e30.")
 diff --git a/tests/solace_testing/test_mvp_039_w4_enterprise_suite.py b/tests/solace_testing/test_mvp_039_w4_enterprise_suite.py
 new file mode 100644
-index 0000000..ec62967
+index 0000000..f78d4cf
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w4_enterprise_suite.py
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,272 @@
 +"""MVP-039 (WS-05.17, WS-05.18): the W4 suite accepts a drill and an alert that passed, and names the hop of each that did
 +not. No Docker. The account and token cases are in test_mvp_039_w4_accounts_suite.py."""
 +from __future__ import annotations
@@ -55089,6 +55192,7 @@ index 0000000..ec62967
 +
 +from solace_testing import e2e
 +from solace_testing.e2e_manifest import HopFailure
++from tests.e2e import test_mvp_119_autoheal_restart as autoheal
 +from tests.e2e import test_w1_crisis_faults as faults
 +from tests.e2e import test_w4_enterprise as suite
 +
@@ -55180,7 +55284,8 @@ index 0000000..ec62967
 +
 +    config = SimpleNamespace(profile="strict")
 +
-+    def __init__(self, *, mail=True, quiet=True, restarts=True, healthy=True, stale_statuses=2):
++    def __init__(self, *, mail=True, quiet=True, restarts=True, healthy=True, scraped=True, stale_statuses=2):
++        self.scraped = scraped
 +        self.mail, self.quiet, self.restarts, self.healthy, self.stale_statuses = mail, quiet, restarts, healthy, stale_statuses
 +        self.log, self.now, self.started, self.hung = [], 0.0, "t0", False
 +        self.fault = SimpleNamespace(stop=lambda *s: self.log.append(("stop", *s)), start=lambda *s: self.log.append(("start", *s)),
@@ -55218,6 +55323,15 @@ index 0000000..ec62967
 +            raise TimeoutError("still firing")
 +        return frozenset({"old"})
 +
++    def wait_scraped(self, _stack, service, timeout):
++        self.log.append(("scraped", service))
++        if not self.scraped:
++            raise TimeoutError("not scraped")
++
++    def logs(self, service):
++        assert service == "autoheal"
++        return "Container /x (c1) found to be unhealthy"
++
 +    def wait_for_alert(self, _stack, alertname, timeout, *, seen=frozenset(), service=None):
 +        assert seen == {"old"}
 +        self.log.append(("mail", alertname, service, timeout))
@@ -55231,11 +55345,14 @@ index 0000000..ec62967
 +def alerts(monkeypatch):
 +    def _alerts(**world):
 +        it = _Alerts(**world)
-+        monkeypatch.setattr(suite, "wait_alert_quiet", it.wait_alert_quiet)
-+        monkeypatch.setattr(suite, "wait_for_alert", it.wait_for_alert)
-+        monkeypatch.setattr(suite, "wait_ready", lambda _stack, service, _timeout: it.log.append(("ready", service)))
-+        monkeypatch.setattr(suite, "_state", it.state)
-+        monkeypatch.setattr(suite, "time", SimpleNamespace(monotonic=lambda: it.now, sleep=it.sleep))
++        for module in (suite, autoheal):
++            monkeypatch.setattr(module, "wait_alert_quiet", it.wait_alert_quiet)
++            monkeypatch.setattr(module, "wait_scraped", it.wait_scraped)
++            monkeypatch.setattr(module, "wait_for_alert", it.wait_for_alert)
++            monkeypatch.setattr(module, "wait_ready", lambda _stack, service, _timeout: it.log.append(("ready", service)))
++            monkeypatch.setattr(module, "_state", it.state)
++            monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: it.now, sleep=it.sleep))
++        monkeypatch.setattr(autoheal, "SERVICE", suite.HUNG_SERVICE)
 +        monkeypatch.setattr(faults, "wait_ready", lambda _stack, service, _timeout: it.log.append(("ready", service)))
 +        return it
 +    return _alerts
@@ -55294,6 +55411,21 @@ index 0000000..ec62967
 +    assert signals == {"restarts": ["SIGSTOP", "SIGCONT"], "healthy": ["SIGCONT"]}.get(next(iter(world), ""), ["SIGSTOP"])
 +    if named in (None, "w4_alert"):
 +        assert ("mail", "ContainerUnhealthy", hung, 180) in stack.log
++
++
++HANGS = {"enterprise": lambda stack: suite.test_w4_fault_alerts_fire(stack, "ContainerUnhealthy"),
++         "autoheal": lambda stack: autoheal.test_hung_service_is_restarted(stack)}
++
++
++@pytest.mark.parametrize("run", HANGS)
++@pytest.mark.parametrize("scraped", [True, False])
++def test_a_service_hangs_only_after_prometheus_has_seen_it(alerts, run, scraped):
++    """The rule compares two start times. Of a service that hangs before the first scrape there is only the later one."""
++    stack = alerts(scraped=scraped, mail=False)
++    with pytest.raises(HopFailure):
++        HANGS[run](stack)
++    order = [entry[:3] for entry in stack.log if entry[0] == "scraped" or entry[:3] == ("kill", "-s", "SIGSTOP")]
++    assert order == [("scraped", suite.HUNG_SERVICE)] + ([("kill", "-s", "SIGSTOP")] if scraped else [])
 +
 +
 +def test_an_alert_of_before_stops_the_case_before_any_fault(alerts):
