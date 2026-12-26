@@ -146,10 +146,10 @@ index 444cf84..00d6ad9 100644
        KAFKA_CLUSTERS_0_NAME: solace-local
 diff --git a/docs/mvp/exec-state/reports/WS-03.17-report.md b/docs/mvp/exec-state/reports/WS-03.17-report.md
 new file mode 100644
-index 0000000..d1ed33c
+index 0000000..52b701b
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.17-report.md
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,120 @@
 +# WS-03.17 report: third-party images pinned by digest (parts A and B)
 +
 +Status: DONE_WITH_CONCERNS. Base tree `c775535112d763fd27b61651164f4885a15cda42`, head tree `2a60db0c0387314efc0f18792352f51e0aaf0c4e`.
@@ -198,7 +198,7 @@ index 0000000..d1ed33c
 +
 +With `SOLACE_REQUIRE_REALINFRA=1`, one file at a time:
 +
-+- test_mvp_355: 7 passed (15 references pulled)
++- test_mvp_355: 7 passed (13 references pulled)
 +- test_mvp_036_alert_rules 62, prometheus_scrape 3, test_mvp_044 38
 +- test_mvp_250_caddy_edge 28, test_mvp_003_data_plane 14, test_mvp_039_component_fixtures 23
 +- test_mvp_037_backup_restore 19 (real backup and restore on the pinned base, through the stand-in)
@@ -223,7 +223,7 @@ index 0000000..d1ed33c
 +1. Weaviate 1.26.1 to 1.27.27, the last 1.27 patch - the locked client needs 1.27.0 or newer (handoffs:877, accepted in the readiness note) - a later client bump needs a later server; existing volumes cannot be assumed to downgrade.
 +2. Services that share one build (pg-restore with pg-backup) share its tag; pg-restore keeps `build` - removing it would change what `run pg-restore` does - a stale tag rule, one test line.
 +3. The test overlay may pin by digest without a tag (mailpit) and build without `image` - test only, already immutable - none for production.
-+4. Postgres stays at `POSTGRES_IMAGE` (16.14), older than today's `16-alpine` tag (sha256:e7642ac3...) - no ruling moves it - later 16.x fixes are missed until a bump.
++4. Postgres stays at `POSTGRES_IMAGE` (16.14), older than today's `16-alpine` tag (16.16, sha256:e7642ac3...) - no ruling moves it - the security fixes of 16.15 and 16.16 are missed until a bump. The controller has to rule on this: see "Fix round 1", CRITICAL-1.
 +
 +## Not verified / controller must do
 +
@@ -238,9 +238,38 @@ index 0000000..d1ed33c
 +- WS-03.17 follow-up: bump `POSTGRES_IMAGE` to the current 16.x digest (needs a ruling), with `ARG`, source policy and the two compose lines.
 +- WS-04.13, WS-04.14: any new compose image must be `name:tag@sha256:`, or the new test fails at the barrier. Loki and Alloy are not resolved yet.
 +- Weaviate sends telemetry by default; `DISABLE_TELEMETRY=true` is worth adding (not an image line, so not done).
-+- Some tests still start helpers from the floating `postgres:16-alpine` tag (`tests/deploy/conftest.py`, test_mvp_037, test_mvp_349); `infrastructure/test/fake-llm` has an unpinned `FROM`.
++- One test still starts a helper from the floating `postgres:16-alpine` tag (test_mvp_349, see "Fix round 1"); `infrastructure/test/fake-llm` has an unpinned `FROM`.
 +- Updating a pinned image now means editing the compose file and the matching test constant.
 +- The shared local image `solace-local/backup-base:16-alpine` was rebuilt during this task and then restored to the old recipe; other lanes' `activate.sh` rebuilds it from their own tree.
++
++## Fix round 1
++
++Head tree: see `snapshots.log`, label `WS-03.17:fix1-head`. Files: `tests/deploy/test_mvp_355_image_pins.py`, `tests/deploy/conftest.py`, `tests/deploy/test_mvp_037_backup_restore.py`, this report.
++
++**SPEC-1, closed.** New `test_the_tests_run_the_images_that_compose_runs`: every image reference written as a string in `tests/**/*.py`, for an image that a compose file pins, must be one of the compose references. This covers prometheus, alertmanager, node-exporter, caddy, postgres and later images. Two files that only parse inline compose text are left out by name.
++- RED on the fix-round base: 2 offenders, the postgres tags of CRITICAL-2. The prometheus copies are equal today, so their RED is a mutation on a copy: prometheus bumped in compose only gives 3 offenders, one per bootstrap file.
++- Same class: `backup-base/Dockerfile` repeats the Postgres pin and no test compared it. It is asserted now; RED by mutation on the copy.
++
++**SPEC-2, closed.** The count is 13 (corrected above): 13 different `name:tag@sha256:` references in the compose files, the 13 rows of the table.
++
++**CRITICAL-2, closed in the two declared files, open in the third.** `conftest.py` and `test_mvp_037` use `POSTGRES_IMAGE`. `test_mvp_349_dev_secrets.py` is not a declared file and no change of mine breaks it, so it waits for the controller's word. Until then the new test names it in `HANDED_OFF`. The change, run on a copy (9 wrapper cases pass on the pinned image, and the guard passes without the entry):
++1. add `from scripts.db.images import POSTGRES_IMAGE` before `from tests.deploy.conftest import REPO, _scrubbed_env`;
++2. line 730: `"postgres:16-alpine"` becomes `POSTGRES_IMAGE`;
++3. in test_mvp_355: `HANDED_OFF = set()`, or remove the name.
++
++**CRITICAL-1, OPEN: needs a controller ruling before the pilot.** I agree with the finding. I did not bump, because no ruling moves the version and `scripts/db/images.py` is not a declared file.
++- The pin runs 16.14 (image of 2026-05-14). The tag that compose used before is 16.16 (index digest `sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93`, confirmed with `imagetools inspect`). A fresh deployment would therefore go back two minor releases and stay there.
++- Search results (postgresql.org security table and news, EDB notes, Phoronix) say that the 2026-11-12 releases fix 52 CVEs. Several are CVSS 8.8 code execution, and one lets `INSERT ... ON CONFLICT` read rows that row security should hide, which touches our PHI isolation. Only search summaries were read: www.postgresql.org is refused here, and the sources disagree on some CVE numbers.
++- Recommended ruling: `POSTGRES_IMAGE` moves to `postgres:16-alpine@sha256:e7642ac3...` now. If it is deferred: 16.14 against 16.16, and the bump is a gate before the pilot.
++- The change is one digest in five files: `scripts/db/images.py`, `docker-compose.yml`, `deploy/backup/Dockerfile`, and under `docs/mvp/exec-state/tools/cloud/images/` `source-policy.json` and `backup-base/Dockerfile`. test_mvp_355 is red when any one of them is left behind.
++- Tried on a copy with exactly that change: test_mvp_355 7 passed (without the pull case), tests/migrations 143 passed with real Postgres, 349 wrapper cases 9 passed, test_mvp_037 3 passed (verified TLS replication, the restore drill, a second disaster; the other 7 real cases were not run on 16.16).
++- A volume written by 16.14 opened on 16.16: data, indexes (amcheck) and FORCE RLS were intact. ICU moves from 153.128 to 153.136, so an index on an ICU collation would need a rebuild. The repository uses no ICU collation (only `COLLATE "C"` in one query).
++
++GREEN, `SOLACE_REQUIRE_REALINFRA=1`, on this tree: test_mvp_037 real cases 10 passed.
++
++@@REG@@
++
++Not verified in this round: the pull of the 13 references was not repeated (no pin changed); no full stack; official PostgreSQL release notes.
 diff --git a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile b/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile
 index f72d073..a510e64 100644
 --- a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile

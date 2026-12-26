@@ -105,17 +105,18 @@ index 5743373..46eb098 100644
  .Python
  /build/
 diff --git a/CLAUDE.md b/CLAUDE.md
-index 32ed435..7b8c919 100644
+index 2976282..7b8c919 100644
 --- a/CLAUDE.md
 +++ b/CLAUDE.md
-@@ -53,11 +53,11 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
+@@ -53,12 +53,11 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
    - `briefs/`, `reports/` and `reviews/` (`batch*.json` hold review results).
    - `snapshots/snapshots.log`: checkpoint tree ids.
    - `plan/` holds the schedule DAG.
 -- **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`.
 -  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure. The audit rows that were missing at the barrier (14 routes or cases; WS-13.F5, WS-11.F4) are landed (`f34d8ec`), and a second sweep of 143 routes found no important gap; WS-13.F6 closes the last minor ones.
 -  - W4 and W5 tasks that are built wait as patches in `docs/mvp/exec-state/pending/` until the W4 barrier; the tracker shows them as `review`. Unfinished lanes are in `exec-state/wip/`.
--  - Next: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
+-  - Owner order (2026-12-25, 22:45 UTC): first WS-13.F6 and the follow-ups of W1 to W3, then a bug-finding round and a testing round on W1 to W3, and only then new W4 and W5 lanes.
+-  - After that: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
 -  - WS-12.13 deletes unused files and waits for the owner's word. WS-12.F5 (word list v1.1) comes before the launch.
 +- **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`. Built and reviewed W1 chat tasks, W2 and W3 tasks wait as patches in `docs/mvp/exec-state/pending/` until their barrier; the tracker shows them as `review`.
 +  - WS-12.3 (lexicon v1): slices 1 to 5 and fix batches 1 to 3 are committed. Batch 4 (parts A to D) and a small closing batch remain; the unfinished state is in `exec-state/wip/WS-12.3-D.patch`.
@@ -2877,7 +2878,7 @@ index 0000000..4f610e1
 +  postgres-ca.crt:
 +    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/postgres-ca.crt
 diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
-index 4317e9c..067b2d0 100644
+index ba81af3..067b2d0 100644
 --- a/docker-compose.observability.yml
 +++ b/docker-compose.observability.yml
 @@ -1,7 +1,8 @@
@@ -2900,7 +2901,17 @@ index 4317e9c..067b2d0 100644
      # renders the config from the environment, refuses an unusable one (exit 64), then execs alertmanager
      entrypoint: ["/bin/sh", "/etc/alertmanager-src/render-config.sh"]
      environment:
-@@ -46,5 +47,42 @@ services:
+@@ -29,8 +30,7 @@ services:
+       - alertmanager_data:/alertmanager
+     # the rendered config and the SMTP password never reach a disk
+     tmpfs:
+-      # owned by the uid of the image: a plain tmpfs is root's at the second start, and the config cannot be written
+-      - /run/alertmanager:uid=65534,gid=65534,mode=0700
++      - /run/alertmanager
+     networks:
+       - monitoring
+     # `docker compose ps alertmanager` shows a hung process as unhealthy
+@@ -47,5 +47,42 @@ services:
          max-size: "10m"
          max-file: "3"
  
@@ -30773,10 +30784,17 @@ index aa0d627..e7f7274 100644
      reset_phi_codec()
      reset_audit_runtime()
 diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
-index dd7ccc2..775e3a2 100644
+index 8220314..775e3a2 100644
 --- a/tests/bootstrap/test_mvp_036_alert_rules.py
 +++ b/tests/bootstrap/test_mvp_036_alert_rules.py
-@@ -8,6 +8,9 @@ from pathlib import Path
+@@ -3,12 +3,14 @@
+ fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
+ 
+ Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
+-import math, re, subprocess, time, uuid
+-from functools import partial
++import math, re, subprocess
+ from pathlib import Path
  import pytest, yaml
  
  REPO = Path(__file__).resolve().parents[2]
@@ -30786,7 +30804,7 @@ index dd7ccc2..775e3a2 100644
  RULES = REPO / "infrastructure/prometheus/rules/solace.yml"
  RULE_TESTS = REPO / "infrastructure/prometheus/tests/solace_rules_test.yml"
  ALERTMANAGER_DIR = REPO / "infrastructure/alertmanager"
-@@ -23,7 +26,8 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total",
+@@ -24,7 +26,8 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total",
  CRISIS_PATH = {"CrisisAlertDeliveryFailed", "CrisisOutboxBacklog", "NotificationConsumerLag", "CrisisConsumerStalled", "DLQUnresolved",
                 "CrisisAlertsUnacknowledged", "CrisisEventPublishFailures", "CrisisMetricMissing"}
  HEALTHCHECK = ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/healthy"]
@@ -30796,7 +30814,7 @@ index dd7ccc2..775e3a2 100644
  
  def _all_rules():
      return [r for g in yaml.safe_load(RULES.read_text(encoding="utf-8"))["groups"] for r in g["rules"]]
-@@ -108,7 +112,8 @@ def test_annotations_never_template_user_data():
+@@ -109,7 +112,8 @@ def test_annotations_never_template_user_data():
  def test_annotations_template_only_infrastructure_labels():
      for rule in _all_rules():
          used = set(re.findall(r"\$labels\.(\w+)", yaml.safe_dump(rule["annotations"], width=10_000)))
@@ -30806,7 +30824,7 @@ index dd7ccc2..775e3a2 100644
  
  def test_every_alert_has_a_runbook_section():
      doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8").lower()
-@@ -152,9 +157,9 @@ def test_the_runbook_gives_the_whole_time_in_which_a_new_failure_can_go_unmailed
+@@ -153,9 +157,9 @@ def test_the_runbook_gives_the_whole_time_in_which_a_new_failure_can_go_unmailed
      # a failure during a mail outage has no such bound
      assert "mail outage" in texts["Work on an alert"] and "mail outage" in texts["CrisisAlertDeliveryFailed"]
  
@@ -30818,7 +30836,7 @@ index dd7ccc2..775e3a2 100644
      # without them `up` interpolates another .env and `docker compose ps alertmanager` answers "no such service"
      doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
      exports = dict(re.findall(r"^export (COMPOSE_\w+)=(\S+)$", doc, flags=re.M))
-@@ -196,7 +201,7 @@ def test_fragment_adds_alertmanager_without_redefining_base_services():
+@@ -197,7 +201,7 @@ def test_fragment_adds_alertmanager_without_redefining_base_services():
      frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
      base = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
      am = frag["services"]["alertmanager"]
@@ -30827,7 +30845,16 @@ index dd7ccc2..775e3a2 100644
      for name, svc in frag["services"].items():
          if name in base["services"]:
              assert "image" not in svc and "build" not in svc, name
-@@ -235,7 +240,7 @@ def test_render_script_has_unix_line_endings():
+@@ -210,7 +214,7 @@ def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage
+     assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
+     assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
+     assert "alertmanager_data" in frag["volumes"]
+-    assert am["tmpfs"] == ["/run/alertmanager:uid=65534,gid=65534,mode=0700"]
++    assert am["tmpfs"] == ["/run/alertmanager"]
+     assert am["restart"] == "unless-stopped"
+     assert am["environment"]["ALERTMANAGER_SMTP_REQUIRE_TLS"] == "${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}"
+ 
+@@ -236,7 +240,7 @@ def test_render_script_has_unix_line_endings():
  @pytest.mark.realinfra
  def test_promtool_rule_unit_tests_pass():
      out = subprocess.run(["docker", "run", "--rm", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
@@ -30836,8 +30863,20 @@ index dd7ccc2..775e3a2 100644
                           capture_output=True, text=True, timeout=180)
      assert out.returncode == 0, out.stdout + out.stderr
  
-@@ -249,7 +254,7 @@ def _alertmanager(env, script):
-     args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
+@@ -245,17 +249,12 @@ VALID_ENV = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_EMAIL_FR
+ RENDER = "/bin/sh /etc/alertmanager-src/render-config.sh"
+ CONFIG = "/run/alertmanager/alertmanager.yml"
+ 
+-def _tmpfs():
+-    # the image runs as nobody and has no /run, so the config directory is a tmpfs: the one of the fragment
+-    frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
+-    (tmpfs,) = frag["services"]["alertmanager"]["tmpfs"]
+-    return ["--tmpfs", tmpfs]
+-
+ def _alertmanager(env, script):
+-    args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
++    # the image runs as nobody and has no /run, so the config directory is a tmpfs, as in the fragment
++    args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
      for name, value in env.items():
          args += ["-e", f"{name}={value}"]
 -    return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
@@ -30845,6 +30884,34 @@ index dd7ccc2..775e3a2 100644
                            capture_output=True, text=True, timeout=180)
  
  @pytest.mark.integration
+@@ -264,27 +263,6 @@ def test_rendered_alertmanager_config_is_valid():
+     out = _alertmanager(VALID_ENV, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG}")
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
+-@pytest.mark.integration
+-@pytest.mark.realinfra
+-def test_alertmanager_starts_again_after_a_restart_of_its_container():
+-    """A plain tmpfs is root's own at the second start: the config could not be written, and no alert was mailed after a
+-    crash or a reboot (found by the restore drill of WS-05.17)."""
+-    env = [arg for name, value in VALID_ENV.items() for arg in ("-e", f"{name}={value}")]
+-    name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
+-    docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
+-    docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
+-            "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "/etc/alertmanager-src/render-config.sh"], check=True)
+-    try:
+-        for start in ("first", "second", "third"):
+-            if start != "first":
+-                docker(["docker", "restart", "-t", "5", name], check=True)
+-            deadline = time.monotonic() + 30
+-            while (ready := docker(["docker", "exec", name, *HEALTHCHECK[1:]])).returncode and time.monotonic() < deadline:
+-                time.sleep(0.5)
+-            assert ready.returncode == 0, f"{start} start: {docker(['docker', 'logs', '--tail', '5', name]).stderr}"
+-    finally:
+-        docker(["docker", "rm", "-f", "-v", name])
+-
+ @pytest.mark.integration
+ @pytest.mark.realinfra
+ def test_rendered_config_mails_every_alert_and_repeats_crisis_alerts_hourly():
 diff --git a/tests/bootstrap/test_mvp_036_prometheus_scrape.py b/tests/bootstrap/test_mvp_036_prometheus_scrape.py
 index d66a511..257b79d 100644
 --- a/tests/bootstrap/test_mvp_036_prometheus_scrape.py

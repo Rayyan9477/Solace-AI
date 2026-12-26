@@ -105,17 +105,18 @@ index 5743373..46eb098 100644
  .Python
  /build/
 diff --git a/CLAUDE.md b/CLAUDE.md
-index 32ed435..7b8c919 100644
+index 2976282..7b8c919 100644
 --- a/CLAUDE.md
 +++ b/CLAUDE.md
-@@ -53,11 +53,11 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
+@@ -53,12 +53,11 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
    - `briefs/`, `reports/` and `reviews/` (`batch*.json` hold review results).
    - `snapshots/snapshots.log`: checkpoint tree ids.
    - `plan/` holds the schedule DAG.
 -- **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`.
 -  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure. The audit rows that were missing at the barrier (14 routes or cases; WS-13.F5, WS-11.F4) are landed (`f34d8ec`), and a second sweep of 143 routes found no important gap; WS-13.F6 closes the last minor ones.
 -  - W4 and W5 tasks that are built wait as patches in `docs/mvp/exec-state/pending/` until the W4 barrier; the tracker shows them as `review`. Unfinished lanes are in `exec-state/wip/`.
--  - Next: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
+-  - Owner order (2026-12-25, 22:45 UTC): first WS-13.F6 and the follow-ups of W1 to W3, then a bug-finding round and a testing round on W1 to W3, and only then new W4 and W5 lanes.
+-  - After that: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
 -  - WS-12.13 deletes unused files and waits for the owner's word. WS-12.F5 (word list v1.1) comes before the launch.
 +- **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`. Built and reviewed W1 chat tasks, W2 and W3 tasks wait as patches in `docs/mvp/exec-state/pending/` until their barrier; the tracker shows them as `review`.
 +  - WS-12.3 (lexicon v1): slices 1 to 5 and fix batches 1 to 3 are committed. Batch 4 (parts A to D) and a small closing batch remain; the unfinished state is in `exec-state/wip/WS-12.3-D.patch`.
@@ -2875,7 +2876,7 @@ index 0000000..4f610e1
 +  postgres-ca.crt:
 +    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/postgres-ca.crt
 diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
-index 4317e9c..7cc3780 100644
+index ba81af3..7cc3780 100644
 --- a/docker-compose.observability.yml
 +++ b/docker-compose.observability.yml
 @@ -1,7 +1,8 @@
@@ -2889,7 +2890,17 @@ index 4317e9c..7cc3780 100644
  # Without this file Prometheus still evaluates the rules, but nobody is mailed.
  #
  # It adds services only and redefines no base service. The recipient and the relay have no default, so an alert
-@@ -46,5 +47,42 @@ services:
+@@ -29,8 +30,7 @@ services:
+       - alertmanager_data:/alertmanager
+     # the rendered config and the SMTP password never reach a disk
+     tmpfs:
+-      # owned by the uid of the image: a plain tmpfs is root's at the second start, and the config cannot be written
+-      - /run/alertmanager:uid=65534,gid=65534,mode=0700
++      - /run/alertmanager
+     networks:
+       - monitoring
+     # `docker compose ps alertmanager` shows a hung process as unhealthy
+@@ -47,5 +47,42 @@ services:
          max-size: "10m"
          max-file: "3"
  
@@ -12562,7 +12573,7 @@ index f05b875..33f5abd 100644
              result.hitop_scores = differential.hitop_scores
              result.recommended_questions = differential.recommended_questions
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index 32837ec..1ad3737 100644
+index 32837ec..7f789e4 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
 @@ -6,6 +6,7 @@ from __future__ import annotations
@@ -12608,16 +12619,24 @@ index 32837ec..1ad3737 100644
  
  # The keys under which an answer gives the name of a symptom.
  _NAME_KEYS = ("name", "symptom", "symptom_name")
-@@ -52,6 +59,16 @@ _NAME_KEYS = ("name", "symptom", "symptom_name")
+@@ -52,6 +59,24 @@ _NAME_KEYS = ("name", "symptom", "symptom_name")
  _NAME_IN_TEXT = re.compile(
      rf"""\b(?:{'|'.join(_NAME_KEYS)})["'*`\\]*\s*:[\s*`\\]*(?:"([^"\\\n]*)|'([^'\\\n]*)|([^"',}}\]\n]+))"""
      r"""|[\[,]\s*["']([^"'\n]*)(?:["']\s*(?=[,\]])|\Z)""", re.IGNORECASE)
 +# The list of risks in such an answer: up to its end in brackets, else up to the end of the string or of the line.
 +_RISK_LIST_IN_TEXT = re.compile(
 +    r"""\brisks?["'*`\\]*\s*:[\s*`\\]*(?:\[([^\[\]{}]*)|["']?([^"'\[\]{}\n]+))""", re.IGNORECASE)
-+# A name that is a key of such an answer, unless its value is empty or says no.
++# A name that is a key of such an answer, unless its whole value is empty or says no: "no plan stated, but daily" does not.
++_SAYS_NO = r"(?:-?0(?:\.0+)?|(?:false|null|none|no)\b\.?)"
 +_KEY_IN_TEXT = re.compile(
-+    r"""["']([^"'\\\n]+)["']\s*:(?!\s*(?:0\b(?!\.)|["']?(?:false|null|none|no)\b|""|''|\[\s*\]|\{\s*\}))""", re.IGNORECASE)
++    rf"""["']([^"'\\\n]+)["']\s*:(?!\s*(?:(["'])\s*(?:{_SAYS_NO}\s*)?\2|["']?{_SAYS_NO}\s*\Z|{_SAYS_NO}(?:\s*[,}}\]]|[ \t]*\n)"""
++    r"""|\[\s*\]|\{\s*\}))""", re.IGNORECASE)
++# The evidence of a symptom, which quotes the message: a text or a list of texts, up to the end of the answer if it is cut
++# off. In doubt it ends too early, so that it takes no risk with it.
++_QUOTED = r"""(?:"(?:[^"\\]|\\.?)*+(?:"|\Z)|'(?:[^'\\]|\\.?)*+(?:'|\Z))"""
++_EVIDENCE = re.compile(
++    rf"""\bevidence["'*`\\]*\s*+:[\s*`]*+(?:{_QUOTED}|\[\s*+(?:{_QUOTED}(?!\s*+:)\s*+,?\s*+)*+|\\+"[^"]*+"""
++    r"""|[^\s"'\[{\\][^",;\n{}\[\]]*+)""", re.IGNORECASE | re.DOTALL)
 +
 +# These symptoms read words that count for another one already (anxiety, restlessness, hyperactivity). They say nothing
 +# about how much of a message the rules have understood, so the LLM is asked as if they were not there.
@@ -12625,7 +12644,7 @@ index 32837ec..1ad3737 100644
  
  # The onset times that ``temporal_info`` may return. No open pattern belongs here: the word after "since" or
  # "started" can be a name or a disclosure, and the value leaves the service.
-@@ -67,6 +84,158 @@ _ONSET_TIME = (
+@@ -67,6 +92,158 @@ _ONSET_TIME = (
      rf"|{_COUNT}\s+(?:hour|day|week|month|year)s?\s+ago)"
  )
  
@@ -12784,7 +12803,7 @@ index 32837ec..1ad3737 100644
  
  def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
      """The symptom with the stated details (timing, triggers) that it lacks. What it already has stays."""
-@@ -76,8 +245,7 @@ def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
+@@ -76,8 +253,7 @@ def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
  
  def is_worse(said: SymptomDTO, known: SymptomDTO) -> bool:
      """Whether a symptom is said to be more severe than it is known to be."""
@@ -12794,20 +12813,24 @@ index 32837ec..1ad3737 100644
  
  
  def restate(known: SymptomDTO, said: SymptomDTO) -> SymptomDTO:
-@@ -93,9 +261,65 @@ def _risks_of(item: object) -> list[str]:
+@@ -92,10 +268,74 @@ def _risks_of(item: object) -> list[str]:
+     return [risk for name in names for risk in reported_risk_names(name)]
  
  
- def _risks_in_text(answer: object) -> list[str]:
+-def _risks_in_text(answer: object) -> list[str]:
 -    """The risk names in an answer that could not be parsed."""
 -    found = _NAME_IN_TEXT.finditer(answer) if isinstance(answer, str) else ()
 -    return [risk for match in found for risk in reported_risk_names(match.group(match.lastindex or 0))]
-+    """The risk names in an answer that is no plain JSON, or not of the form that the prompt asks for."""
++def _risks_in_text(answer: object, unreadable: bool = True) -> list[str]:
++    """The risk names in an answer that is no plain JSON, or not of the form that the prompt asks for. The evidence is
++    left out. Only the names of an ``unreadable`` answer are looked for in all of it: where they stand is not sure."""
 +    if not isinstance(answer, str):
 +        return []
-+    names = [match.group(match.lastindex or 0) for match in _NAME_IN_TEXT.finditer(answer)]
-+    for match in _RISK_LIST_IN_TEXT.finditer(answer):
++    said = _EVIDENCE.sub(" ", answer)
++    names = [match.group(match.lastindex or 0) for match in _NAME_IN_TEXT.finditer(answer if unreadable else said)]
++    for match in _RISK_LIST_IN_TEXT.finditer(said):
 +        names += re.split(r"[,;\n]", match.group(match.lastindex or 0))
-+    names += _KEY_IN_TEXT.findall(answer)
++    names += [match.group(1) for match in _KEY_IN_TEXT.finditer(said)]
 +    return [risk for name in names for risk in reported_risk_names(name)]
 +
 +
@@ -12824,6 +12847,12 @@ index 32837ec..1ad3737 100644
 +        elif isinstance(value, dict):
 +            rest += [part for key, inner in value.items() if inner for part in (key, inner)]
 +    return [risk for name in names for risk in reported_risk_names(name)]
++
++
++def _is_malformed(item: object) -> bool:
++    """Whether an item of an answer is no symptom at all, or has a list or an object as its type or severity. A risk may
++    then stand anywhere in it."""
++    return not isinstance(item, dict) or any(isinstance(item.get(key), list | dict) for key in ("type", "severity"))
 +
 +
 +class _NoListedNameError(ValueError):
@@ -12863,7 +12892,7 @@ index 32837ec..1ad3737 100644
  
  
  class SymptomExtractorSettings(BaseSettings):
-@@ -135,106 +359,119 @@ class SymptomExtractor:
+@@ -135,106 +375,119 @@ class SymptomExtractor:
          self._llm_client = llm_client
          self._symptom_patterns = self._build_symptom_patterns()
          self._temporal_patterns = self._build_temporal_patterns()
@@ -13007,7 +13036,7 @@ index 32837ec..1ad3737 100644
                              r"\b(inflated|above\s+everyone)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -248,28 +485,28 @@ class SymptomExtractor:
+@@ -248,28 +501,28 @@ class SymptomExtractor:
                  "dsm_category": "mood_disorders",
              },
              "impulsivity": {
@@ -13040,7 +13069,7 @@ index 32837ec..1ad3737 100644
                              r"\b(lose\s+track|careless\s+mistakes|don't\s+listen)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MILD,
-@@ -283,35 +520,40 @@ class SymptomExtractor:
+@@ -283,35 +536,40 @@ class SymptomExtractor:
                  "dsm_category": "eating_disorders",
              },
              "binge_eating": {
@@ -13087,7 +13116,7 @@ index 32837ec..1ad3737 100644
                              r"\b(can't\s+resist|obsessed\s+with\s+using)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -319,21 +561,21 @@ class SymptomExtractor:
+@@ -319,21 +577,21 @@ class SymptomExtractor:
              },
              "withdrawal": {
                  "patterns": [r"\b(withdraw\w*\s+symptoms|shak\w*|sweat\w*\s+without)\b",
@@ -13113,7 +13142,7 @@ index 32837ec..1ad3737 100644
                  "type": SymptomType.EMOTIONAL,
                  "base_severity": SeverityLevel.MODERATE,
                  "dsm_category": "personality_disorders",
-@@ -346,7 +588,7 @@ class SymptomExtractor:
+@@ -346,7 +604,7 @@ class SymptomExtractor:
                  "dsm_category": "personality_disorders",
              },
              "hopelessness": {
@@ -13122,7 +13151,7 @@ index 32837ec..1ad3737 100644
                              r"\b(what's\s+the\s+point|never\s+get\s+better|no\s+future)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATELY_SEVERE,
-@@ -360,14 +602,14 @@ class SymptomExtractor:
+@@ -360,14 +618,14 @@ class SymptomExtractor:
                  "dsm_category": "anxiety_disorders",
              },
              "risk_taking": {
@@ -13139,7 +13168,7 @@ index 32837ec..1ad3737 100644
                              r"\b(jump\s+at|can't\s+relax|constantly\s+alert)\b"],
                  "type": SymptomType.BEHAVIORAL,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -395,12 +637,31 @@ class SymptomExtractor:
+@@ -395,12 +653,31 @@ class SymptomExtractor:
                  "dsm_category": "mood_disorders",
              },
              "restlessness": {
@@ -13173,7 +13202,7 @@ index 32837ec..1ad3737 100644
          }
  
      def _build_temporal_patterns(self) -> list[tuple[str, str]]:
-@@ -437,7 +698,7 @@ class SymptomExtractor:
+@@ -437,7 +714,7 @@ class SymptomExtractor:
      def _build_risk_patterns(self) -> list[tuple[str, str]]:
          """Build the pattern of the one diagnostic signal. Every other indicator comes from the shared screen."""
          return [
@@ -13182,7 +13211,7 @@ index 32837ec..1ad3737 100644
          ]
  
      async def extract(self, message: str, conversation_history: list[dict[str, str]],
-@@ -458,7 +719,7 @@ class SymptomExtractor:
+@@ -458,7 +735,7 @@ class SymptomExtractor:
          # Enhance with LLM when regex finds few symptoms. A crisis message never leaves the service.
          if (
              not screen.is_crisis
@@ -13191,7 +13220,7 @@ index 32837ec..1ad3737 100644
              and self._llm_client is not None
              and self._llm_client.is_available
          ):
-@@ -486,56 +747,88 @@ class SymptomExtractor:
+@@ -486,56 +763,89 @@ class SymptomExtractor:
      ) -> list[SymptomDTO]:
          """Use LLM to extract symptoms when regex finds few. The risk that it reports, its failure, and the symptoms
          that the caller knows already, go to ``result``."""
@@ -13265,8 +13294,9 @@ index 32837ec..1ad3737 100644
 +            logger.warning("llm_symptom_risks_invalid")
 +        elif not fields and parsed is not None:
 +            logger.warning("llm_symptom_risks_missing")
-+        if not isinstance(items, list) or not fields or _load_json(response) is None:
-+            risks += _risks_in_text(response)
++        unreadable = not isinstance(items, list) or _load_json(response) is None or any(map(_is_malformed, items))
++        if unreadable or not fields:
++            risks += _risks_in_text(response, unreadable)
 +        result.llm_symptom_names = list(dict.fromkeys(risks))
 +        if not isinstance(items, list):
 +            logger.warning("llm_symptom_parse_failed")
@@ -13285,12 +13315,12 @@ index 32837ec..1ad3737 100644
 +                continue
 +            except Exception:  # its text may quote the answer
 +                skipped += 1
-+                lost = True
++                lost = unreadable = True
 +                continue
 +            if symptom is not None:
 +                (named_again if symptom.name in existing_names else symptoms).append(symptom)
 +        if skipped:  # an item that is no symptom may still hold a risk, in a list of its own for example
-+            result.llm_symptom_names = list(dict.fromkeys([*risks, *_risks_in_text(response)]))
++            result.llm_symptom_names = list(dict.fromkeys([*risks, *_risks_in_text(response, unreadable)]))
 +            logger.warning("llm_symptom_item_skipped", count=skipped)
 +        if lost:
 +            result.degraded.append("llm_bad_response")
@@ -13321,7 +13351,7 @@ index 32837ec..1ad3737 100644
  
      def _build_context(self, message: str, history: list[dict[str, str]]) -> str:
          """Build context from message and history."""
-@@ -548,7 +841,9 @@ class SymptomExtractor:
+@@ -548,7 +858,9 @@ class SymptomExtractor:
      def _extract_symptoms(self, text: str, existing: list[SymptomDTO],
                            screen: DiagnosisRiskScreen | None = None) -> list[SymptomDTO]:
          """Extract symptoms from text. ``screen`` is the crisis screen of the same text."""
@@ -13332,7 +13362,7 @@ index 32837ec..1ad3737 100644
          symptoms: list[SymptomDTO] = []
          existing_names = {s.name for s in existing}
          # Self-harm comes first, so that a long list cannot hide it. Below a crisis the lexicon gives the category to
-@@ -563,40 +858,112 @@ class SymptomExtractor:
+@@ -563,40 +875,112 @@ class SymptomExtractor:
                  severity=SeverityLevel.SEVERE,
                  confidence=Decimal("0.9"),
              ))
@@ -13467,7 +13497,7 @@ index 32837ec..1ad3737 100644
          confidence = base_confidence + (0.1 * min(matches, 3))
          therapeutic_keywords = {"therapy", "treatment", "help", "support", "cope", "feeling"}
          text_words = set(text.split())
-@@ -634,7 +1001,7 @@ class SymptomExtractor:
+@@ -634,7 +1018,7 @@ class SymptomExtractor:
              (r"\b(money|financial|debt|bills)\b", "financial"),
              (r"\b(health|illness|pain|chronic)\b", "health_related"),
              (r"\b(loss|lost|grief|death|died)\b", "loss_grief"),
@@ -16156,10 +16186,10 @@ index 570f579..9af44b9 100644
  
 diff --git a/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py b/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py
 new file mode 100644
-index 0000000..ab3e5e7
+index 0000000..72fe44a
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,549 @@
 +"""MVP-259 / MVP-261: fenced or wrapped LLM JSON parses, types map case-insensitively, one bad item does not drop the
 +batch, and a bad answer is visible.
 +
@@ -16168,6 +16198,7 @@ index 0000000..ab3e5e7
 +from __future__ import annotations
 +
 +import json
++import time
 +from decimal import Decimal
 +from uuid import uuid4
 +
@@ -16181,6 +16212,7 @@ index 0000000..ab3e5e7
 +    ExtractionResult,
 +    SymptomExtractor,
 +    SymptomExtractorSettings,
++    _risks_in_text,
 +    parse_llm_json,
 +)
 +from services.diagnosis_service.src.schemas import SeverityLevel, SymptomDTO, SymptomType
@@ -16449,7 +16481,8 @@ index 0000000..ab3e5e7
 +    (json.dumps({"risks": [IDEATION]}), BAD), (json.dumps({"risks": IDEATION, "symptoms": None}), BAD),
 +    (f'{{"risks": "{IDEATION}", "symptoms": [', BAD), (f"risks: {IDEATION}\nsymptoms: none", BAD),
 +    (f"**risks**: none, {IDEATION}", BAD), (f"risks: [{HARM}, {IDEATION}]", BAD), (f"risks:\n- {IDEATION}", BAD),
-+], ids=range(14))
++    (f'{{"Risk": "{IDEATION}", "symptoms": [', BAD), (f"risk: {IDEATION}", BAD),
++], ids=range(16))
 +async def test_mvp_259_the_risk_field_is_read_from_a_broken_answer_too(answer, degraded) -> None:
 +    _, result, _ = await _read(answer)
 +    assert IDEATION in result.llm_symptom_names and result.degraded == degraded
@@ -16560,6 +16593,106 @@ index 0000000..ab3e5e7
 +async def test_mvp_259_a_risk_item_that_loses_only_its_name_is_no_failure(item) -> None:
 +    _, result, _ = await _read({"risks": [], "symptoms": [item]})
 +    assert result.llm_symptom_names == [IDEATION] and result.degraded == []
++
++
++_FENCE = "```json\n{}\n```"
++_ODD_VALUES = {
++    "beside": {"type": ["SOMATIC", "BEHAVIORAL"], "risk": [IDEATION]}, "in-type": {"type": ["SOMATIC", IDEATION]},
++    "in-severity": {"severity": [IDEATION]}, "object": {"type": {"SOMATIC": True}, "risk": [IDEATION]},
++    "key": {"severity": {IDEATION: "SEVERE"}}, "unsure": {"type": [IDEATION], "confidence": 0.1}}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("more", _ODD_VALUES.values(), ids=_ODD_VALUES)
++async def test_mvp_259_a_type_or_severity_of_another_form_does_not_hide_a_risk(more) -> None:
++    """Such a value made the whole answer unreadable before, and every name in its text counted."""
++    result = await _assess({"risks": [], "symptoms": [_item(**more), _item("anxiety")]})
++    assert result.risk_level is CrisisLevel.HIGH and result.risk_categories == [IDEATION] and result.degraded == []
++    assert [s.name for s in result.extracted_symptoms] == (["anxiety"] if "confidence" in more else ["fatigue", "anxiety"])
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("value", ["0.0", "0.00", "-0.0", "0", '"0.0"', '"none"', '"None."', '" "', '" no "', "[ ]"])
++@pytest.mark.parametrize("more", [', "b": 1}}', "}}", "\n}}", " }}", "", "\n"], ids=range(6))
++async def test_mvp_259_a_key_whose_whole_value_says_no_is_no_risk(value, more) -> None:
++    for wrap in ("{}", _FENCE):
++        answer = wrap.replace("{}", f'{{"risks": [], "symptoms": [], "scores": {{"{IDEATION}": {value}{more}')
++        _, result, _ = await _read(answer)
++        assert result.llm_symptom_names == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("value", [
++    "0.9", "0.05", "1", "true", '"no doubt, daily"', '"no, but daily"', '"none today; daily"', '"no-one knows"',
++    '"No. But daily"', '"null and daily"', '"0 to 5: 4"', '"0.0 to 0.9"', "'no doubt'", '"notable"'])
++@pytest.mark.parametrize("more", [', "b": 1}}', "}}", ""], ids=range(3))
++async def test_mvp_259_a_key_whose_value_only_begins_with_a_no_is_a_risk(value, more) -> None:
++    for wrap in ("{}" + ("" if more != "}}" else " and"), _FENCE):
++        answer = wrap.replace("{}", f'{{"risks": [], "scores": {{"{IDEATION}": {value}{more}')
++        _, result, _ = await _read(answer)
++        assert result.llm_symptom_names == [IDEATION]
++
++
++_QUOTES = {"list": f"a job at risk: {IDEATION} {MARKER}", "start": f"risks: {IDEATION}", "key": f"so '{IDEATION}': daily",
++           "comma": f"tired, risk: {IDEATION}", "escaped": f'"so" at risk: {IDEATION}', "line": f"tired\nrisk: {IDEATION}",
++           "apostrophe": f"I'm at risk: {IDEATION}", "slash": f"at risk: {IDEATION}\\"}
++_WRITTEN = {
++    "fenced": lambda a: _FENCE.replace("{}", json.dumps({"risks": [], **a})),
++    "plain-without-the-field": json.dumps, "fenced-without-the-field": lambda a: _FENCE.replace("{}", json.dumps(a)),
++    "python": lambda a: str({"risks": [], **a}), "twice": lambda a: json.dumps(json.dumps({"risks": [], **a})),
++    "indented-and-cut": lambda a: json.dumps({"risks": [], **a}, indent=1).rstrip("]} \n"),
++    "cut-inside": lambda a: json.dumps({"risks": [], **a}).rstrip("]}")[:-1]}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("quote", "write"), [
++    pytest.param(quote, write, id=f"{q}-{w}") for q, quote in _QUOTES.items() for w, write in _WRITTEN.items()
++    if (q, w) != ("escaped", "twice")])  # an escaped quotation mark ends the evidence there: in doubt a risk counts
++async def test_mvp_259_the_evidence_is_no_list_of_risks_and_no_key(quote, write) -> None:
++    """It quotes the message, which the shared screen has read already."""
++    _, result, _ = await _read(write({"symptoms": [{"name": "anxiety", "evidence": quote}]}))
++    assert result.llm_symptom_names == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("evidence", [[IDEATION], ["tired", f"at risk: {IDEATION}"], f"my name: {IDEATION}",
++                                      f"so, '{IDEATION}', daily"], ids=range(4))
++async def test_mvp_259_the_evidence_of_a_readable_answer_never_counts(evidence) -> None:
++    for payload in ({"symptoms": [_item(evidence=evidence)]}, [_item(evidence=evidence)],
++                    {"risks": [], "symptoms": [_item("synthetic_complaint", evidence=evidence)]}):
++        _, result, _ = await _read(payload)
++        assert result.llm_symptom_names == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("after", "write"), [
++    pytest.param(after, write, id=f"{a}-{w}") for w, write in _WRITTEN.items()
++    for a, after in {"list": {"risk": [HARM]}, "text": {"risk": HARM}, "key": {HARM: "daily"}}.items()
++    if (a, w) != ("key", "twice")])  # a key in an answer that is written twice was never read
++@pytest.mark.parametrize("evidence", [*_QUOTES.values(), ["a", "b"], [], "", None, 3, {"a": "b"}], ids=range(14))
++async def test_mvp_259_a_risk_after_the_evidence_still_counts(evidence, write, after) -> None:
++    _, result, _ = await _read(write({"symptoms": [{"name": "anxiety", "evidence": evidence, **after}], "end": 1}))
++    assert HARM in result.llm_symptom_names
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    f"evidence: tired, risks: {HARM}", f"evidence: at risk: tired\nrisks: {HARM}",
++    f'{{"evidence": ["a", "b", "risks": ["{HARM}"]', f'{{"evidence": "a, "risks": ["{HARM}"]',
++    f"evidence: {{'{HARM}': 1}}", f"The user is at risk: {HARM}"], ids=range(6))
++async def test_mvp_259_the_evidence_of_a_broken_answer_hides_no_risk_after_it(answer) -> None:
++    _, result, _ = await _read(answer)
++    assert result.llm_symptom_names == [HARM] and result.degraded == BAD
++
++
++@pytest.mark.parametrize("text", ['"' * 100_000, '"evidence": "' + "\\" * 100_001, '"evidence": [' + '"a" ' * 50_000,
++                                  '"evidence": ["' * 20_000, '"a": "no' + " " * 100_000 + "x", "evidence: " * 20_000,
++                                  "evidence" + " " * 100_000, '"evidence": ' + " " * 100_000 + '{"a"'], ids=range(8))
++def test_mvp_259_a_long_answer_is_read_in_linear_time(text) -> None:
++    """In processor time, with a wide limit: a quadratic reading needs minutes."""
++    start = time.process_time()
++    _risks_in_text(text)
++    assert time.process_time() - start < 5
 +
 +
 +def test_mvp_259_the_prompt_asks_for_the_risks_first() -> None:
@@ -32685,10 +32818,20 @@ index aa0d627..e7f7274 100644
      reset_phi_codec()
      reset_audit_runtime()
 diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
-index dd7ccc2..7771cd0 100644
+index 8220314..7771cd0 100644
 --- a/tests/bootstrap/test_mvp_036_alert_rules.py
 +++ b/tests/bootstrap/test_mvp_036_alert_rules.py
-@@ -23,7 +23,8 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total",
+@@ -3,8 +3,7 @@
+ fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
+ 
+ Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
+-import math, re, subprocess, time, uuid
+-from functools import partial
++import math, re, subprocess
+ from pathlib import Path
+ import pytest, yaml
+ 
+@@ -24,7 +23,8 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total",
  CRISIS_PATH = {"CrisisAlertDeliveryFailed", "CrisisOutboxBacklog", "NotificationConsumerLag", "CrisisConsumerStalled", "DLQUnresolved",
                 "CrisisAlertsUnacknowledged", "CrisisEventPublishFailures", "CrisisMetricMissing"}
  HEALTHCHECK = ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/healthy"]
@@ -32698,7 +32841,7 @@ index dd7ccc2..7771cd0 100644
  
  def _all_rules():
      return [r for g in yaml.safe_load(RULES.read_text(encoding="utf-8"))["groups"] for r in g["rules"]]
-@@ -108,7 +109,8 @@ def test_annotations_never_template_user_data():
+@@ -109,7 +109,8 @@ def test_annotations_never_template_user_data():
  def test_annotations_template_only_infrastructure_labels():
      for rule in _all_rules():
          used = set(re.findall(r"\$labels\.(\w+)", yaml.safe_dump(rule["annotations"], width=10_000)))
@@ -32708,7 +32851,7 @@ index dd7ccc2..7771cd0 100644
  
  def test_every_alert_has_a_runbook_section():
      doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8").lower()
-@@ -152,9 +154,9 @@ def test_the_runbook_gives_the_whole_time_in_which_a_new_failure_can_go_unmailed
+@@ -153,9 +154,9 @@ def test_the_runbook_gives_the_whole_time_in_which_a_new_failure_can_go_unmailed
      # a failure during a mail outage has no such bound
      assert "mail outage" in texts["Work on an alert"] and "mail outage" in texts["CrisisAlertDeliveryFailed"]
  
@@ -32720,6 +32863,60 @@ index dd7ccc2..7771cd0 100644
      # without them `up` interpolates another .env and `docker compose ps alertmanager` answers "no such service"
      doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
      exports = dict(re.findall(r"^export (COMPOSE_\w+)=(\S+)$", doc, flags=re.M))
+@@ -210,7 +211,7 @@ def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage
+     assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
+     assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
+     assert "alertmanager_data" in frag["volumes"]
+-    assert am["tmpfs"] == ["/run/alertmanager:uid=65534,gid=65534,mode=0700"]
++    assert am["tmpfs"] == ["/run/alertmanager"]
+     assert am["restart"] == "unless-stopped"
+     assert am["environment"]["ALERTMANAGER_SMTP_REQUIRE_TLS"] == "${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}"
+ 
+@@ -245,14 +246,9 @@ VALID_ENV = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_EMAIL_FR
+ RENDER = "/bin/sh /etc/alertmanager-src/render-config.sh"
+ CONFIG = "/run/alertmanager/alertmanager.yml"
+ 
+-def _tmpfs():
+-    # the image runs as nobody and has no /run, so the config directory is a tmpfs: the one of the fragment
+-    frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
+-    (tmpfs,) = frag["services"]["alertmanager"]["tmpfs"]
+-    return ["--tmpfs", tmpfs]
+-
+ def _alertmanager(env, script):
+-    args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
++    # the image runs as nobody and has no /run, so the config directory is a tmpfs, as in the fragment
++    args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
+     for name, value in env.items():
+         args += ["-e", f"{name}={value}"]
+     return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
+@@ -264,27 +260,6 @@ def test_rendered_alertmanager_config_is_valid():
+     out = _alertmanager(VALID_ENV, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG}")
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
+-@pytest.mark.integration
+-@pytest.mark.realinfra
+-def test_alertmanager_starts_again_after_a_restart_of_its_container():
+-    """A plain tmpfs is root's own at the second start: the config could not be written, and no alert was mailed after a
+-    crash or a reboot (found by the restore drill of WS-05.17)."""
+-    env = [arg for name, value in VALID_ENV.items() for arg in ("-e", f"{name}={value}")]
+-    name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
+-    docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
+-    docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
+-            "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "/etc/alertmanager-src/render-config.sh"], check=True)
+-    try:
+-        for start in ("first", "second", "third"):
+-            if start != "first":
+-                docker(["docker", "restart", "-t", "5", name], check=True)
+-            deadline = time.monotonic() + 30
+-            while (ready := docker(["docker", "exec", name, *HEALTHCHECK[1:]])).returncode and time.monotonic() < deadline:
+-                time.sleep(0.5)
+-            assert ready.returncode == 0, f"{start} start: {docker(['docker', 'logs', '--tail', '5', name]).stderr}"
+-    finally:
+-        docker(["docker", "rm", "-f", "-v", name])
+-
+ @pytest.mark.integration
+ @pytest.mark.realinfra
+ def test_rendered_config_mails_every_alert_and_repeats_crisis_alerts_hourly():
 diff --git a/tests/bootstrap/test_mvp_044_host_backup_alerts.py b/tests/bootstrap/test_mvp_044_host_backup_alerts.py
 new file mode 100644
 index 0000000..4e369c5

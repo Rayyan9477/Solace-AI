@@ -105,17 +105,18 @@ index 5743373..46eb098 100644
  .Python
  /build/
 diff --git a/CLAUDE.md b/CLAUDE.md
-index 32ed435..7b8c919 100644
+index 2976282..7b8c919 100644
 --- a/CLAUDE.md
 +++ b/CLAUDE.md
-@@ -53,11 +53,11 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
+@@ -53,12 +53,11 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
    - `briefs/`, `reports/` and `reviews/` (`batch*.json` hold review results).
    - `snapshots/snapshots.log`: checkpoint tree ids.
    - `plan/` holds the schedule DAG.
 -- **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`.
 -  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure. The audit rows that were missing at the barrier (14 routes or cases; WS-13.F5, WS-11.F4) are landed (`f34d8ec`), and a second sweep of 143 routes found no important gap; WS-13.F6 closes the last minor ones.
 -  - W4 and W5 tasks that are built wait as patches in `docs/mvp/exec-state/pending/` until the W4 barrier; the tracker shows them as `review`. Unfinished lanes are in `exec-state/wip/`.
--  - Next: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
+-  - Owner order (2026-12-25, 22:45 UTC): first WS-13.F6 and the follow-ups of W1 to W3, then a bug-finding round and a testing round on W1 to W3, and only then new W4 and W5 lanes.
+-  - After that: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
 -  - WS-12.13 deletes unused files and waits for the owner's word. WS-12.F5 (word list v1.1) comes before the launch.
 +- **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`. Built and reviewed W1 chat tasks, W2 and W3 tasks wait as patches in `docs/mvp/exec-state/pending/` until their barrier; the tracker shows them as `review`.
 +  - WS-12.3 (lexicon v1): slices 1 to 5 and fix batches 1 to 3 are committed. Batch 4 (parts A to D) and a small closing batch remain; the unfinished state is in `exec-state/wip/WS-12.3-D.patch`.
@@ -2875,7 +2876,7 @@ index 0000000..4f610e1
 +  postgres-ca.crt:
 +    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/postgres-ca.crt
 diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
-index 4317e9c..7cc3780 100644
+index ba81af3..7cc3780 100644
 --- a/docker-compose.observability.yml
 +++ b/docker-compose.observability.yml
 @@ -1,7 +1,8 @@
@@ -2889,7 +2890,17 @@ index 4317e9c..7cc3780 100644
  # Without this file Prometheus still evaluates the rules, but nobody is mailed.
  #
  # It adds services only and redefines no base service. The recipient and the relay have no default, so an alert
-@@ -46,5 +47,42 @@ services:
+@@ -29,8 +30,7 @@ services:
+       - alertmanager_data:/alertmanager
+     # the rendered config and the SMTP password never reach a disk
+     tmpfs:
+-      # owned by the uid of the image: a plain tmpfs is root's at the second start, and the config cannot be written
+-      - /run/alertmanager:uid=65534,gid=65534,mode=0700
++      - /run/alertmanager
+     networks:
+       - monitoring
+     # `docker compose ps alertmanager` shows a hung process as unhealthy
+@@ -47,5 +47,42 @@ services:
          max-size: "10m"
          max-file: "3"
  
@@ -3870,7 +3881,7 @@ index 0000000..b785562
 +unset names name path
 +exec "$@"
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 56a8b0e..324f67e 100644
+index 56a8b0e..cb09001 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -276,6 +276,16 @@ Solace-AI implements six evidence-based modalities:
@@ -3915,7 +3926,7 @@ index 56a8b0e..324f67e 100644
  
  **Episodes and pages**
  
-@@ -742,6 +755,19 @@ yet (WS-13.17). What a person on call has to do is in `docs/runbooks/crisis-esca
+@@ -742,6 +755,20 @@ yet (WS-13.17). What a person on call has to do is in `docs/runbooks/crisis-esca
    outage of 45 minutes or more, everybody gets one mail and then the service is silent (WS-13.10, ruling 11). Whether
    the re-pages should be given back is question 15 in §11.10.
  
@@ -3928,14 +3939,15 @@ index 56a8b0e..324f67e 100644
 +  clinicians, also when the provider took the SMS.
 +- An SMS that fails changes nothing for the mail. It raises the delivery alert, and it is tried again only together
 +  with a page that is still pending.
-+- When the provider took the SMS or may have taken it, a clinician gets it twice at most for one page. An SMS that
-+  certainly did not go out is tried again as long as the page is pending. A restart of the service forgets the count.
++- When the provider took the SMS or may have taken it, a clinician gets it three times at most for one page, the last
++  time at least 3 minutes after the second. An SMS that certainly did not go out is tried again as long as the page is
++  pending. A restart of the service forgets the count.
 +- No page and no other patient waits for an SMS, also when the provider hangs.
 +
  ### 11.6 Crisis resources (D-29)
  
  | Registry entry | Version | Content |
-@@ -1532,8 +1558,11 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
+@@ -1532,8 +1559,11 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
  - *Trajectory.* A message at ELEVATED is raised one band, at most HIGH, when more than 60 % of the user's last five
    messages, this one included, hold a word of this list: worse, bad, terrible, hopeless, can't, won't, never, hate,
    alone. That is at least 2 of 2, 2 of 3, 3 of 4, 4 of 5. The words are also found inside longer words, and the age of a
@@ -3949,7 +3961,7 @@ index 56a8b0e..324f67e 100644
  - *Watch.* The watch raise alone stops at ELEVATED and pages nobody (§11.4). Together with the trajectory raise, a LOW
    message during the watch can become HIGH and page again. Each such HIGH restarts the 1800 s.
  - *LLM.* The safety service asks an LLM of its own. It counts with the higher one of its level and its score, whatever
-@@ -1570,6 +1599,13 @@ Patient: <patient>
+@@ -1570,6 +1600,13 @@ Patient: <patient>
  Alert id: <alert id>
  ```
  
@@ -3963,7 +3975,7 @@ index 56a8b0e..324f67e 100644
  - The update has no link.
  - A page without a link ends with: "This alert has no acknowledgement link: open the patient record and act directly."
  - When no category code is known, the line reads `Categories: not classified (open the patient record)`. This holds
-@@ -1592,8 +1628,12 @@ Alert id: <alert id>
+@@ -1592,8 +1629,12 @@ Alert id: <alert id>
    - a person in the US whose profile names no country (en) gets the fallback, without 988 (question 24);
    - `/check`, `/resources` and the output filter of the safety service always give the en-US set, and no task changes
      that. The orchestrator does not show those lists to the user.
@@ -3978,7 +3990,7 @@ index 56a8b0e..324f67e 100644
  - *Lost pages.* While the database is down, a page that is requested waits for another try in the memory of the
    orchestrator and of the safety service. Both use the same database, so one outage stops the pages of both. Until it is
    back, nobody is paged. A crash loses the pages that wait in that service. A normal stop, a restart or a redeploy loses
-@@ -1640,10 +1680,12 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -1640,10 +1681,12 @@ Each one names its decision. The words and levels of the lexicon itself are aske
  3. (D-05) Is `imminent_danger` the right category for an LLM crisis without a known category?
  4. (D-06) The orchestrator's watch lasts for 3 turns and 30 minutes, whichever ends later. D-06 can be read as
     whichever ends first. Is the longer reading right?
@@ -3994,7 +4006,7 @@ index 56a8b0e..324f67e 100644
  7. (D-05) A low-confidence answer of the safety service's LLM can page on its own. Is that right?
  8. (D-05) In small hand-written sets, 16 of 40, 11 of 30 and 15 of 30 supportive replies near a method term are
     replaced. It is about two in three when the help is not on the list (11 of 16) or stands before the method term (7 of
-@@ -1661,8 +1703,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -1661,8 +1704,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
  16. (D-06) Are these paging rules right: a rise reopens an acknowledged episode; a re-page ends with a backup or the
      fallback mailbox and never with a primary alone; the backups are paged at once when nobody else is left, also in a
      short mail outage; one update per window goes to who acknowledged, and to the others when that fails?
@@ -4005,7 +4017,7 @@ index 56a8b0e..324f67e 100644
  18. (D-05) `SH-HURT-SELF` told as past pages nobody. Is ELEVATED right?
  19. (D-05) The bare keyword of case index 1 in `test_rev25_reconcile.py` is HIGH and no longer CRITICAL, the test id
      `rope-chair` no longer pages, and a `clinical_negative` word alone no longer pages. Is each of these right?
-@@ -1703,6 +1745,15 @@ object, then `(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b`, where `\Z` is the end of a
+@@ -1703,6 +1746,15 @@ object, then `(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b`, where `\Z` is the end of a
  list has a test that fails when the entry is removed. An entry added to a list whose
  comment says ordinary or benign makes messages stay low, so it needs the same review as a lowered level.
  
@@ -8153,7 +8165,7 @@ index a742f52..e0e0f96 100644
 +A patient who lost their second factor gets the same checks and the same command. They then log in with the password alone,
 +and can set a new second factor up in the app.
 diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
-index 83f3589..65048ae 100644
+index 83f3589..52a5b9f 100644
 --- a/docs/runbooks/crisis-escalation.md
 +++ b/docs/runbooks/crisis-escalation.md
 @@ -3,7 +3,8 @@
@@ -8162,7 +8174,7 @@ index 83f3589..65048ae 100644
  - Alerts about this path: [alerting.md](alerting.md). Accounts, on-call list and backups: [clinician-onboarding.md](clinician-onboarding.md).
 -- **Pages are email only** until WS-13.17 adds SMS. A clinician on call must have mail notifications on, also at night.
 +- **Pages are emails.** A clinician on call must have mail notifications on, also at night. When `SMS_ENABLED` is `true`, every clinician with a phone number on record also gets an SMS beside the mail of a CRITICAL page and of its re-pages. HIGH pages, updates and the fallback mailbox have no SMS.
-+- The SMS only says that there is a page: `[Solace CRISIS CRITICAL] ref 1a2b3c4d - check email and acknowledge`. The link is in the mail. An SMS does not count as a delivered page: when the mail fails, the page stays pending, also when the provider took the SMS. The mail is then tried again without an end, the SMS only while it certainly did not go out: after a late or lost answer or a server error of the provider it is repeated once at most (log line `crisis_sms_not_repeated`). A clinician who has the SMS and no mail phones an operator, who finds the open alert by its reference ([Acknowledging a crisis alert](#acknowledging-a-crisis-alert)).
++- The SMS only says that there is a page: `[Solace CRISIS CRITICAL] ref 1a2b3c4d - check email and acknowledge`. The link is in the mail. An SMS does not count as a delivered page: when the mail fails, the page stays pending, also when the provider took the SMS. The mail is then tried again without an end, the SMS only while it certainly did not go out (no connection, a 4xx or a 503 of the provider). After a late or lost answer or another server error nobody knows, so it is repeated twice at most: in the next sweep and once more after at least 3 minutes (then the log line `crisis_sms_not_repeated`). A clinician who has the SMS and no mail phones an operator, who finds the open alert by its reference ([Acknowledging a crisis alert](#acknowledging-a-crisis-alert)).
  - A page shows the level, category codes, the detection time and a short reference (`ref 1a2b3c4d`). The patient is named only with crisis-contact consent. Never copy a page, a link or a patient's details into a ticket or a chat; use the reference.
  
  **An open alert means that a person in danger may be waiting. Reach a clinician by phone first, then look for the cause.**
@@ -16130,7 +16142,7 @@ index b0c4c05..75dbb89 100644
 +                                              lookup=_look_up_episode(alert_id, alerts)))
      return {"alert_id": alert_id, "status": "resolved", "resolved_at": result.at}
 diff --git a/services/notification-service/src/domain/channels.py b/services/notification-service/src/domain/channels.py
-index 8cd1673..359f473 100644
+index 8cd1673..b13d1ed 100644
 --- a/services/notification-service/src/domain/channels.py
 +++ b/services/notification-service/src/domain/channels.py
 @@ -37,6 +37,14 @@ _SMTP_QUIT_TIMEOUT_SECONDS = 0.5
@@ -16148,7 +16160,7 @@ index 8cd1673..359f473 100644
  
  
  def _sanitize_header(value: str, max_length: int = 998) -> str:
-@@ -106,6 +114,14 @@ class DeliveryError(ChannelError):
+@@ -106,6 +114,17 @@ class DeliveryError(ChannelError):
          super().__init__(channel_type, f"Failed to deliver to {recipient}: {reason}")
  
  
@@ -16157,13 +16169,16 @@ index 8cd1673..359f473 100644
 +
 +
 +class SMSOutcomeUnknown(ChannelError):  # noqa: N818 - as above
-+    """Raised for a server error: the provider can have taken the SMS all the same, as behind a gateway that gave up."""
++    """Raised for a server error: the provider can have taken the SMS all the same, as behind a gateway that gave up.
++
++    Not for a 503, which says that the request was not handled.
++    """
 +
 +
  def _error_type(exc: Exception) -> str:
      """The class name of the underlying error. Never the text: it can carry the recipient's address."""
      if isinstance(exc, DeliveryError) and exc.__cause__ is not None:
-@@ -256,6 +272,11 @@ class NotificationChannel(ABC):
+@@ -256,6 +275,11 @@ class NotificationChannel(ABC):
                      # attempt's own timeout has been cleared by now, so this is the caller's cancel: honour it.
                      raise asyncio.CancelledError
                  return result
@@ -16175,7 +16190,7 @@ index 8cd1673..359f473 100644
              except Exception as e:
                  last_error = _error_type(e)
                  logger.warning("notification_delivery_failed", channel=self.channel_type.value,
-@@ -378,7 +399,10 @@ class EmailChannel(NotificationChannel):
+@@ -378,7 +402,10 @@ class EmailChannel(NotificationChannel):
  
  
  class SMSChannel(NotificationChannel):
@@ -16187,7 +16202,7 @@ index 8cd1673..359f473 100644
      def __init__(self, config: SMSConfig) -> None:
          super().__init__(config)
          self._sms_config = config
-@@ -386,7 +410,9 @@ class SMSChannel(NotificationChannel):
+@@ -386,7 +413,9 @@ class SMSChannel(NotificationChannel):
  
      async def _get_client(self) -> httpx.AsyncClient:
          if self._client is None or self._client.is_closed:
@@ -16198,7 +16213,7 @@ index 8cd1673..359f473 100644
          return self._client
  
      @property
-@@ -395,29 +421,15 @@ class SMSChannel(NotificationChannel):
+@@ -395,29 +424,15 @@ class SMSChannel(NotificationChannel):
  
      @staticmethod
      def _format_crisis_sms(metadata: dict[str, Any]) -> str:
@@ -16235,7 +16250,7 @@ index 8cd1673..359f473 100644
  
      async def _deliver(
          self,
-@@ -429,13 +441,17 @@ class SMSChannel(NotificationChannel):
+@@ -429,13 +444,17 @@ class SMSChannel(NotificationChannel):
      ) -> DeliveryResult:
          """Send SMS via Twilio-compatible API.
  
@@ -16258,7 +16273,7 @@ index 8cd1673..359f473 100644
          else:
              sms_body = f"{subject}\n\n{body}" if subject else body
              sms_body = sms_body[:1600]  # SMS length limit
-@@ -444,7 +460,8 @@ class SMSChannel(NotificationChannel):
+@@ -444,7 +463,8 @@ class SMSChannel(NotificationChannel):
  
          client = await self._get_client()
          try:
@@ -16268,7 +16283,7 @@ index 8cd1673..359f473 100644
                  url,
                  auth=(self._sms_config.account_sid, self._sms_config.auth_token),
                  data={
-@@ -452,22 +469,37 @@ class SMSChannel(NotificationChannel):
+@@ -452,22 +472,37 @@ class SMSChannel(NotificationChannel):
                      "To": recipient,
                      "Body": sms_body,
                  },
@@ -16287,7 +16302,7 @@ index 8cd1673..359f473 100644
 +                response.raise_for_status()
 +                data = await self._read_answer(response)
          except httpx.HTTPStatusError as e:
-+            if e.response.is_server_error:
++            if e.response.is_server_error and e.response.status_code != httpx.codes.SERVICE_UNAVAILABLE:
 +                raise SMSOutcomeUnknown(self.channel_type, f"HTTP {e.response.status_code}") from e
              raise DeliveryError(self.channel_type, recipient, f"HTTP {e.response.status_code}") from e
          except Exception as e:
@@ -16318,7 +16333,7 @@ index 8cd1673..359f473 100644
  class PushChannel(NotificationChannel):
      """
 diff --git a/services/notification-service/src/domain/crisis_paging.py b/services/notification-service/src/domain/crisis_paging.py
-index 86baef5..bad9e0a 100644
+index 86baef5..6118f06 100644
 --- a/services/notification-service/src/domain/crisis_paging.py
 +++ b/services/notification-service/src/domain/crisis_paging.py
 @@ -10,9 +10,14 @@ owed until a clinician has it. A page that nobody acknowledged goes to the backu
@@ -16356,7 +16371,7 @@ index 86baef5..bad9e0a 100644
  from .episodes import CrisisEpisode, EpisodeAction, decide_episode
  from .recipients import AlertRecipient, CareTeam, Clinician, RosterUnavailable
  from .templates import RenderedTemplate, TemplateType, _one_line
-@@ -65,11 +71,17 @@ COUNT_TIMEOUT_SECONDS = 5.0
+@@ -65,11 +71,18 @@ COUNT_TIMEOUT_SECONDS = 5.0
  # would add up over a sweep or a burst of detections. After that a row is written by its own task and nobody waits.
  AUDIT_WAIT_SECONDS = 1.0
  AUDIT_WAIT_WINDOW_SECONDS = 15.0
@@ -16364,7 +16379,8 @@ index 86baef5..bad9e0a 100644
 +SMS_STOP_SECONDS = 4.0
 +# How often one clinician can get the SMS of one page while its mail keeps failing. An attempt counts unless the provider
 +# certainly did not take it: after a late or lost answer nobody knows, and an SMS every 15 s gets the number muted.
-+MAX_POSSIBLE_TEXTS = 2
++# The last one waits for SLOW_RETRY_INTERVAL_SECONDS, so a short outage of the provider cannot use up all of them.
++MAX_POSSIBLE_TEXTS = 3
 +_NOT_TAKEN = frozenset({"ConnectError", "ConnectTimeout", "PoolTimeout", "ProxyError", "HTTPStatusError",
 +                        "SMSContentRefused", "ChannelNotConfigured", "ChannelUnavailable"})
  _MAX_LISTED = 10_000
@@ -16375,7 +16391,7 @@ index 86baef5..bad9e0a 100644
  NOT_CLASSIFIED = "not classified (open the patient record)"
  
  _CHANNEL = ChannelType.EMAIL
-@@ -85,7 +97,7 @@ class CrisisSignal:
+@@ -85,7 +98,7 @@ class CrisisSignal:
      """One HIGH or CRITICAL detection, reduced to ids, codes and times.
  
      ``indicators_dropped`` is true when the producer sent something that is not a category code. It may be message
@@ -16384,7 +16400,7 @@ index 86baef5..bad9e0a 100644
      """
  
      user_id: UUID
-@@ -154,6 +166,9 @@ class Roster(Protocol):
+@@ -154,6 +167,9 @@ class Roster(Protocol):
  class Notifier(Protocol):
      """The part of ``NotificationService`` the pager uses."""
  
@@ -16394,27 +16410,27 @@ index 86baef5..bad9e0a 100644
      def render(self, template_type: TemplateType, variables: Mapping[str, Any]) -> RenderedTemplate: ...
  
      async def deliver_one(self, channel_type: ChannelType, target: str, rendered: RenderedTemplate, *,
-@@ -208,6 +223,9 @@ class CrisisPager:
+@@ -208,6 +224,9 @@ class CrisisPager:
      The delivery records make a retry skip who already has the page, but they are not a lock, so ``_in_flight`` keeps
      two passes of this process off the same page. Across replicas a page can be sent twice; it is never lost. Updates
      have no such record per recipient; ``_updated`` remembers it here, and a restart can repeat one mail.
 +
-+    ``_texts`` holds the SMS in hand, so no pass starts a second one beside it, and ``_maybe_texted`` counts the ones that
-+    the provider took or may have taken (``MAX_POSSIBLE_TEXTS``). A restart forgets that count too.
++    ``_texts`` holds the SMS in hand, so no pass starts a second one beside it, and ``_maybe_texted`` has the times of
++    the ones that the provider took or may have taken (``MAX_POSSIBLE_TEXTS``). A restart forgets them too.
      """
  
      def __init__(
-@@ -229,6 +247,9 @@ class CrisisPager:
+@@ -229,6 +248,9 @@ class CrisisPager:
          self._in_flight: set[tuple[UUID, int]] = set()
          self._last_tried: dict[tuple[UUID, int], datetime] = {}
          self._updated: dict[UUID, dict[str, datetime]] = {}  # per episode, when each recipient hash got an update
 +        # Both per episode, page and recipient hash
 +        self._texts: dict[tuple[UUID, int, str], asyncio.Task[None]] = {}
-+        self._maybe_texted: dict[tuple[UUID, int, str], int] = {}
++        self._maybe_texted: dict[tuple[UUID, int, str], list[datetime]] = {}
          self._audit_window_start = float("-inf")  # monotonic
          self._audit_waited = 0.0  # seconds in this window, by every sweep and detection together
  
-@@ -268,8 +289,7 @@ class CrisisPager:
+@@ -268,8 +290,7 @@ class CrisisPager:
              if action is EpisodeAction.UPDATE:
                  result = await self._deliver_update(episode)
              else:
@@ -16424,15 +16440,15 @@ index 86baef5..bad9e0a 100644
          finally:
              if reserved is not None:
                  self._in_flight.discard(reserved)
-@@ -297,6 +317,7 @@ class CrisisPager:
+@@ -297,6 +318,7 @@ class CrisisPager:
              self._last_tried = {key: at for key, at in self._last_tried.items() if key in waiting}
              alive = {alert_id for alert_id, _ in (*waiting, *self._in_flight)}
              self._updated = {alert_id: sent for alert_id, sent in self._updated.items() if alert_id in alive}
-+            self._maybe_texted = {key: count for key, count in self._maybe_texted.items() if key[0] in alive}
++            self._maybe_texted = {key: times for key, times in self._maybe_texted.items() if key[0] in alive}
          now = self._clock()
          due = [key for key, episode in waiting.items() if self._retry_due(key, episode, now)]
          due.sort(key=lambda key: self._last_tried.get(key, _NEVER))
-@@ -325,6 +346,18 @@ class CrisisPager:
+@@ -325,6 +347,18 @@ class CrisisPager:
          await self.count_unacknowledged()
          return sum(sent)
  
@@ -16451,7 +16467,7 @@ index 86baef5..bad9e0a 100644
      async def count_unacknowledged(self) -> None:
          """Set the gauge from the store. Never raises.
  
-@@ -429,7 +462,7 @@ class CrisisPager:
+@@ -429,7 +463,7 @@ class CrisisPager:
                      if episode.repage_count and episode.status == "open":
                          result = await self._deliver_repage(episode, retry=True)
                      else:
@@ -16460,7 +16476,7 @@ index 86baef5..bad9e0a 100644
                  for error in result.errors:
                      self._log_retry_error(alert_ref, error)
                  return result.clinicians > 0
-@@ -445,13 +478,13 @@ class CrisisPager:
+@@ -445,13 +479,13 @@ class CrisisPager:
      def _log_retry_error(alert_ref: str, error: Exception) -> None:
          logger.error("crisis_page_retry_failed", alert_ref=alert_ref, error_type=type(error).__name__)
  
@@ -16476,7 +16492,7 @@ index 86baef5..bad9e0a 100644
          result = await self._send_in_tiers(mail, first, second, people.errors)
          await self._settle_page(episode, result, reached=episode.pages_requested if result.clinicians else 0)
          return result
-@@ -478,7 +511,7 @@ class CrisisPager:
+@@ -478,7 +512,7 @@ class CrisisPager:
          self._last_tried[episode.alert_id, episode.pages_requested] = self._clock()
          people = await self._look_up(episode.user_id)
          fallback = self._fallback()
@@ -16485,7 +16501,7 @@ index 86baef5..bad9e0a 100644
                       page_note=f" (re-page {episode.repage_count})")
          first = _once([*people.backups, *(self._first_tier(episode, people) if retry else ()), *fallback])
          second = _once(people.on_call, already=first) if retry else []
-@@ -487,8 +520,7 @@ class CrisisPager:
+@@ -487,8 +521,7 @@ class CrisisPager:
          fallback_has_it = any(mailbox.hash in result.reached for mailbox in fallback)
          clinician_knows = result.clinicians > 0 or _clinician_had_the_page(episode)
          nobody_else_exists = not people.backups and not fallback
@@ -16495,7 +16511,7 @@ index 86baef5..bad9e0a 100644
              reached = episode.pages_requested
          else:
              # A primary clinician has the content now; the page stays pending for the backups and the mailbox.
-@@ -531,7 +563,7 @@ class CrisisPager:
+@@ -531,7 +564,7 @@ class CrisisPager:
          people = await self._look_up(episode.user_id)
          first = _once(people.named(episode.acknowledged_by) or people.primary)
          second = self._everybody_else([*people.primary, *people.on_call], people.backups, first, retry=retry)
@@ -16504,7 +16520,7 @@ index 86baef5..bad9e0a 100644
          result = await self._send_in_tiers(mail, first, second, people.errors)
          if not result.clinicians:
              logger.error("crisis_update_undelivered", alert_ref=episode.ref, fallback_delivered=result.fallback)
-@@ -571,7 +603,11 @@ class CrisisPager:
+@@ -571,7 +604,11 @@ class CrisisPager:
          return result
  
      async def _send_to_all(self, mail: _Mail, recipients: list[AlertRecipient], result: _Result) -> None:
@@ -16517,7 +16533,7 @@ index 86baef5..bad9e0a 100644
          sent = await asyncio.gather(*(self._send(mail, recipient) for recipient in recipients), return_exceptions=True)
          for recipient, delivered in zip(recipients, sent, strict=True):
              if isinstance(delivered, Exception):
-@@ -583,7 +619,36 @@ class CrisisPager:
+@@ -583,7 +620,42 @@ class CrisisPager:
                  else:
                      result.clinicians += 1
  
@@ -16533,10 +16549,16 @@ index 86baef5..bad9e0a 100644
 +            return
 +        for recipient in recipients:
 +            key = (mail.episode.alert_id, mail.page_seq, recipient.hash)
-+            if (recipient.phone_e164 and key not in self._texts
-+                    and self._maybe_texted.get(key, 0) < MAX_POSSIBLE_TEXTS):
++            if recipient.phone_e164 and key not in self._texts and self._may_text(self._maybe_texted.get(key, [])):
 +                self._texts[key] = asyncio.create_task(self._send_sms(mail, recipient))
 +                self._texts[key].add_done_callback(partial(self._text_ended, key))
++
++    def _may_text(self, times: list[datetime]) -> bool:
++        """False when the provider may have taken enough SMS, or when the last one allowed has to wait."""
++        if len(times) < MAX_POSSIBLE_TEXTS - 1:
++            return True
++        pause = timedelta(seconds=SLOW_RETRY_INTERVAL_SECONDS)
++        return len(times) < MAX_POSSIBLE_TEXTS and self._clock() - times[-1] >= pause
 +
 +    def _text_ended(self, key: tuple[UUID, int, str], _task: asyncio.Task[None]) -> None:
 +        del self._texts[key]
@@ -16555,7 +16577,7 @@ index 86baef5..bad9e0a 100644
          """One attempt to one recipient, or none when they already have this page or update. True: they have it."""
          episode, is_page = mail.episode, mail.page_seq is not None
          kind = "crisis_page" if is_page else "crisis_update"
-@@ -594,31 +659,36 @@ class CrisisPager:
+@@ -594,31 +666,36 @@ class CrisisPager:
          try:
              try:
                  claim = await self._deliveries.claim(
@@ -16596,14 +16618,14 @@ index 86baef5..bad9e0a 100644
 +                        channel=channel.value, outcome=outcome, error_type=result.error_message)
 +            if mail.page_seq is not None and channel is ChannelType.SMS and result.error_message not in _NOT_TAKEN:
 +                # Before the record: when that fails, this is all that keeps the sweeps from repeating the SMS.
-+                key = (episode.alert_id, mail.page_seq, recipient.hash)
-+                self._maybe_texted[key] = self._maybe_texted.get(key, 0) + 1
-+                if not delivered and self._maybe_texted[key] == MAX_POSSIBLE_TEXTS:
++                times = self._maybe_texted.setdefault((episode.alert_id, mail.page_seq, recipient.hash), [])
++                times.append(self._clock())
++                if not delivered and len(times) == MAX_POSSIBLE_TEXTS:
 +                    logger.warning("crisis_sms_not_repeated", alert_ref=episode.ref, page_seq=mail.page_seq)
              if delivered and not is_page:
                  self._updated.setdefault(episode.alert_id, {})[recipient.hash] = self._clock()
              await self._deliveries.record_attempt(
-@@ -631,9 +701,17 @@ class CrisisPager:
+@@ -631,9 +708,17 @@ class CrisisPager:
          finally:
              # After the record, which keeps a retry from sending the page twice.
              if mail.page_seq is not None and attempted:
@@ -16622,7 +16644,7 @@ index 86baef5..bad9e0a 100644
      async def _write_audit_row(self, row: Coroutine[Any, Any, None], *, may_wait: bool) -> None:
          """Start ``row`` and wait for it as long as the shared budget of this window allows."""
          started = time.monotonic()
-@@ -661,18 +739,26 @@ def _taken_over(episode: CrisisEpisode) -> bool:
+@@ -661,18 +746,26 @@ def _taken_over(episode: CrisisEpisode) -> bool:
      return episode.status == "acknowledged" and _clinician_had_the_page(episode)
  
  
@@ -16653,7 +16675,7 @@ index 86baef5..bad9e0a 100644
  
  
  def _recipients(clinicians: Iterable[Clinician], role: Any) -> list[AlertRecipient]:
-@@ -691,15 +777,15 @@ def _once(recipients: Iterable[AlertRecipient], *, already: Iterable[AlertRecipi
+@@ -691,15 +784,15 @@ def _once(recipients: Iterable[AlertRecipient], *, already: Iterable[AlertRecipi
      return unique
  
  
@@ -17821,7 +17843,7 @@ index 0000000..a13fbb5
 +            assert time.monotonic() - started < 2
 +    assert (await h.repo.get(h.episode.alert_id)).status == "acknowledged"
 diff --git a/services/notification-service/tests/test_ws12_f2_clinical_record.py b/services/notification-service/tests/test_ws12_f2_clinical_record.py
-index 83baf86..3c60d07 100644
+index 83baf86..0267253 100644
 --- a/services/notification-service/tests/test_ws12_f2_clinical_record.py
 +++ b/services/notification-service/tests/test_ws12_f2_clinical_record.py
 @@ -9,7 +9,8 @@ import pytest
@@ -17850,7 +17872,7 @@ index 83baf86..3c60d07 100644
  
  
  @pytest.mark.parametrize("team", [
-@@ -127,6 +135,16 @@ STATEMENTS = [
+@@ -127,6 +135,17 @@ STATEMENTS = [
      "A re-page that nobody accepted is tried again, then also at the clinicians of page 1.",
      "each one counts when it is due, whether or not it arrives",
      "everybody gets one mail and then the service is silent",
@@ -17862,12 +17884,13 @@ index 83baf86..3c60d07 100644
 +    "a page whose mail failed stays pending and goes to the next clinicians, also when the provider took the SMS",
 +    "An SMS that fails changes nothing for the mail. It raises the delivery alert",
 +    "is tried again only together with a page that is still pending",
-+    "When the provider took the SMS or may have taken it, a clinician gets it twice at most for one page.",
++    "When the provider took the SMS or may have taken it, a clinician gets it three times at most for one page, "
++    "the last time at least 3 minutes after the second.",
 +    "No page and no other patient waits for an SMS",
  ]
  
  
-@@ -148,11 +166,18 @@ def test_each_rule_of_11_5_is_checked_here() -> None:
+@@ -148,11 +167,18 @@ def test_each_rule_of_11_5_is_checked_here() -> None:
      "This holds for every page, re-page, update and monitoring summary.",
      "It does not mean that there was no reason for the alert.",
      "gives a name and a contact only with the patient's crisis-contact consent",
@@ -33378,10 +33401,20 @@ index aa0d627..e7f7274 100644
      reset_phi_codec()
      reset_audit_runtime()
 diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
-index dd7ccc2..7771cd0 100644
+index 8220314..7771cd0 100644
 --- a/tests/bootstrap/test_mvp_036_alert_rules.py
 +++ b/tests/bootstrap/test_mvp_036_alert_rules.py
-@@ -23,7 +23,8 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total",
+@@ -3,8 +3,7 @@
+ fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
+ 
+ Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
+-import math, re, subprocess, time, uuid
+-from functools import partial
++import math, re, subprocess
+ from pathlib import Path
+ import pytest, yaml
+ 
+@@ -24,7 +23,8 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total",
  CRISIS_PATH = {"CrisisAlertDeliveryFailed", "CrisisOutboxBacklog", "NotificationConsumerLag", "CrisisConsumerStalled", "DLQUnresolved",
                 "CrisisAlertsUnacknowledged", "CrisisEventPublishFailures", "CrisisMetricMissing"}
  HEALTHCHECK = ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/healthy"]
@@ -33391,7 +33424,7 @@ index dd7ccc2..7771cd0 100644
  
  def _all_rules():
      return [r for g in yaml.safe_load(RULES.read_text(encoding="utf-8"))["groups"] for r in g["rules"]]
-@@ -108,7 +109,8 @@ def test_annotations_never_template_user_data():
+@@ -109,7 +109,8 @@ def test_annotations_never_template_user_data():
  def test_annotations_template_only_infrastructure_labels():
      for rule in _all_rules():
          used = set(re.findall(r"\$labels\.(\w+)", yaml.safe_dump(rule["annotations"], width=10_000)))
@@ -33401,7 +33434,7 @@ index dd7ccc2..7771cd0 100644
  
  def test_every_alert_has_a_runbook_section():
      doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8").lower()
-@@ -152,9 +154,9 @@ def test_the_runbook_gives_the_whole_time_in_which_a_new_failure_can_go_unmailed
+@@ -153,9 +154,9 @@ def test_the_runbook_gives_the_whole_time_in_which_a_new_failure_can_go_unmailed
      # a failure during a mail outage has no such bound
      assert "mail outage" in texts["Work on an alert"] and "mail outage" in texts["CrisisAlertDeliveryFailed"]
  
@@ -33413,6 +33446,60 @@ index dd7ccc2..7771cd0 100644
      # without them `up` interpolates another .env and `docker compose ps alertmanager` answers "no such service"
      doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
      exports = dict(re.findall(r"^export (COMPOSE_\w+)=(\S+)$", doc, flags=re.M))
+@@ -210,7 +211,7 @@ def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage
+     assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
+     assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
+     assert "alertmanager_data" in frag["volumes"]
+-    assert am["tmpfs"] == ["/run/alertmanager:uid=65534,gid=65534,mode=0700"]
++    assert am["tmpfs"] == ["/run/alertmanager"]
+     assert am["restart"] == "unless-stopped"
+     assert am["environment"]["ALERTMANAGER_SMTP_REQUIRE_TLS"] == "${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}"
+ 
+@@ -245,14 +246,9 @@ VALID_ENV = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_EMAIL_FR
+ RENDER = "/bin/sh /etc/alertmanager-src/render-config.sh"
+ CONFIG = "/run/alertmanager/alertmanager.yml"
+ 
+-def _tmpfs():
+-    # the image runs as nobody and has no /run, so the config directory is a tmpfs: the one of the fragment
+-    frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
+-    (tmpfs,) = frag["services"]["alertmanager"]["tmpfs"]
+-    return ["--tmpfs", tmpfs]
+-
+ def _alertmanager(env, script):
+-    args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
++    # the image runs as nobody and has no /run, so the config directory is a tmpfs, as in the fragment
++    args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
+     for name, value in env.items():
+         args += ["-e", f"{name}={value}"]
+     return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
+@@ -264,27 +260,6 @@ def test_rendered_alertmanager_config_is_valid():
+     out = _alertmanager(VALID_ENV, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG}")
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
+-@pytest.mark.integration
+-@pytest.mark.realinfra
+-def test_alertmanager_starts_again_after_a_restart_of_its_container():
+-    """A plain tmpfs is root's own at the second start: the config could not be written, and no alert was mailed after a
+-    crash or a reboot (found by the restore drill of WS-05.17)."""
+-    env = [arg for name, value in VALID_ENV.items() for arg in ("-e", f"{name}={value}")]
+-    name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
+-    docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
+-    docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
+-            "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "/etc/alertmanager-src/render-config.sh"], check=True)
+-    try:
+-        for start in ("first", "second", "third"):
+-            if start != "first":
+-                docker(["docker", "restart", "-t", "5", name], check=True)
+-            deadline = time.monotonic() + 30
+-            while (ready := docker(["docker", "exec", name, *HEALTHCHECK[1:]])).returncode and time.monotonic() < deadline:
+-                time.sleep(0.5)
+-            assert ready.returncode == 0, f"{start} start: {docker(['docker', 'logs', '--tail', '5', name]).stderr}"
+-    finally:
+-        docker(["docker", "rm", "-f", "-v", name])
+-
+ @pytest.mark.integration
+ @pytest.mark.realinfra
+ def test_rendered_config_mails_every_alert_and_repeats_crisis_alerts_hourly():
 diff --git a/tests/bootstrap/test_mvp_044_host_backup_alerts.py b/tests/bootstrap/test_mvp_044_host_backup_alerts.py
 new file mode 100644
 index 0000000..4e369c5

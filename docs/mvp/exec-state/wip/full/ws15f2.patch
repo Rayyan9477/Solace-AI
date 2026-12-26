@@ -26,20 +26,20 @@ index 5743373..46eb098 100644
  # Distribution / packaging
  .Python
  /build/
-diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
-index 4317e9c..ba81af3 100644
---- a/docker-compose.observability.yml
-+++ b/docker-compose.observability.yml
-@@ -29,7 +29,8 @@ services:
-       - alertmanager_data:/alertmanager
-     # the rendered config and the SMTP password never reach a disk
-     tmpfs:
--      - /run/alertmanager
-+      # owned by the uid of the image: a plain tmpfs is root's at the second start, and the config cannot be written
-+      - /run/alertmanager:uid=65534,gid=65534,mode=0700
-     networks:
-       - monitoring
-     # `docker compose ps alertmanager` shows a hung process as unhealthy
+diff --git a/CLAUDE.md b/CLAUDE.md
+index 2976282..32ed435 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -56,8 +56,7 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
+ - **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`.
+   - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure. The audit rows that were missing at the barrier (14 routes or cases; WS-13.F5, WS-11.F4) are landed (`f34d8ec`), and a second sweep of 143 routes found no important gap; WS-13.F6 closes the last minor ones.
+   - W4 and W5 tasks that are built wait as patches in `docs/mvp/exec-state/pending/` until the W4 barrier; the tracker shows them as `review`. Unfinished lanes are in `exec-state/wip/`.
+-  - Owner order (2026-12-25, 22:45 UTC): first WS-13.F6 and the follow-ups of W1 to W3, then a bug-finding round and a testing round on W1 to W3, and only then new W4 and W5 lanes.
+-  - After that: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
++  - Next: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
+   - WS-12.13 deletes unused files and waits for the owner's word. WS-12.F5 (word list v1.1) comes before the launch.
+   - Owner gates: X-15 (clinician for lexicon v1) before W1 clinical sign-off; X-04, X-05, X-14.
+   - Work is committed on branches and merged through PRs (D-17 superseded); never merge or push to `main` without the owner.
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
 index 56a8b0e..cd4b345 100644
 --- a/docs/CLINICAL-VALIDATION.md
@@ -768,7 +768,7 @@ index 53c515e..f854397 100644
              text = ResponseGenerator.generate_safety_checkin_response(crisis_resources(locale))
          else:
 diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
-index edfe22a..a16c78c 100644
+index edfe22a..c1f56d4 100644
 --- a/services/therapy_service/src/infrastructure/redis_session_repository.py
 +++ b/services/therapy_service/src/infrastructure/redis_session_repository.py
 @@ -14,7 +14,7 @@ session state to this store on every mutation and reads-through on a cache miss
@@ -880,15 +880,19 @@ index edfe22a..a16c78c 100644
                  saved = replace(session, version=base_version + 1, updated_at=datetime.now(timezone.utc))
                  payload, sent = self._seal(saved), len(session.messages)
                  pipe.multi()
-@@ -491,7 +524,7 @@ class RedisSessionRepository(SessionRepository):
+@@ -490,9 +523,9 @@ class RedisSessionRepository(SessionRepository):
+         stored copy is not the write that the caller has read (``expected_version``, and ``written_at``, its
          ``updated_at``: a re-created key starts its versions again), that copy is returned and nothing changes.
          Without ``expected_version`` any copy is removed, also one that cannot be read, which counts as HIGH; with it
-         such a copy raises ``PHIDecryptError``. The marker holds the risk
+-        such a copy raises ``PHIDecryptError``. The marker holds the risk
 -        and the category flags of the removed copy, and tells whose it was (:meth:`is_owner`). Does not roll back the
-+        the category flags and the crisis watch of the removed copy, and tells whose it was (:meth:`is_owner`). Does not roll back the
-         counter."""
+-        counter."""
++        such a copy raises ``PHIDecryptError``. The marker holds the risk,
++        the category flags and the crisis watch of the removed copy, and tells whose it was (:meth:`is_owner`). Does not
++        roll back the counter."""
          if not self._initialized or self._client is None:
              raise RuntimeError("therapy session redis not initialized; cannot remove a session")
+         from redis.exceptions import WatchError
 @@ -518,7 +551,7 @@ class RedisSessionRepository(SessionRepository):
                      owner = _owner(session_id, data["user_id"]) if data.get("user_id") else None
                      pipe.multi()
@@ -927,12 +931,24 @@ index cff8aa5..4bff378 100644
      risk_categories: list[str] = Field(
          default_factory=list, description="Category codes of this message, at every level"
      )
+diff --git a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
+index d39ab81..5e3832a 100644
+--- a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
++++ b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
+@@ -97,6 +97,7 @@ def _full_session(**values) -> SessionState:
+         "homework_assigned": [HomeworkDTO(homework_id=uuid4(), title=MARK, description=MARK, technique_id=uuid4())],
+         "messages": [{"role": "user", "content": MARK}], "phase_history": [{"trigger": MARK}],
+         "current_risk": RiskLevel.HIGH, "safety_flags": ["self_harm"], "engagement_score": 0.5, "session_rating": 4.0,
++        "crisis_watch_turns_left": 2, "crisis_watch_until": datetime(2026, 1, 1, 12, 30, tzinfo=UTC),
+         **values})
+ 
+ 
 diff --git a/services/therapy_service/tests/test_ws_15_f2_crisis_watch.py b/services/therapy_service/tests/test_ws_15_f2_crisis_watch.py
 new file mode 100644
-index 0000000..c1881c2
+index 0000000..0fac714
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f2_crisis_watch.py
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,618 @@
 +"""WS-15.F2 / D-06: the crisis watch of a therapy session, and the resources in every answer to a turn at risk.
 +
 +After a HIGH or CRITICAL message the watch holds for the next 3 user turns and 30 minutes and ends only when both have
@@ -980,6 +996,7 @@ index 0000000..c1881c2
 +from solace_clinical.phrases import load_phrase_set
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
++from solace_security.phi_codec import PHIDecryptError
 +
 +START = datetime(2026, 1, 1, 12, tzinfo=UTC)
 +SECRET = "PHI-MARK"
@@ -1232,7 +1249,8 @@ index 0000000..c1881c2
 +    worker._session_store = store
 +    assert _lists((await world.turn(worker)).response_text)
 +    stored = await world.look.get_session(world.sid)
-+    assert stored.current_risk == RiskLevel.CRITICAL and set(stored.safety_flags) == screen_text(CRITICAL_TEXT).categories
++    assert stored.current_risk == RiskLevel.CRITICAL
++    assert set(stored.safety_flags) == screen_text(CRITICAL_TEXT).categories
 +    assert stored.crisis_watch_until is not None and len(world.publisher.events) == 1
 +
 +
@@ -1350,6 +1368,15 @@ index 0000000..c1881c2
 +    return world.worker(session_store=_DownStore())
 +
 +
++async def _undecipherable_after_a_restart(world, worker):
++    worker = world.worker()
++
++    async def _raise(session_id):
++        raise PHIDecryptError(SECRET)
++    worker._session_store.get_session = _raise
++    return worker
++
++
 +async def _selector_broken(world, worker):
 +    async def _raise(**kwargs):
 +        raise RuntimeError(SECRET)
@@ -1370,9 +1397,12 @@ index 0000000..c1881c2
 +    "unknown": (_unknown, 404), "ended-here": (_ended_here, 404), "ended-elsewhere": (_ended_elsewhere, 404),
 +    "ended-before-a-restart": (_ended_before_a_restart, 404), "deleted-elsewhere": (_deleted_elsewhere, 404),
 +    "erased-here": (_erased_here, 404), "erased-elsewhere": (_erased_elsewhere, 404),
-+    "store-down-after-a-restart": (_store_down_after_a_restart, 500), "selector-broken": (_selector_broken, 500),
++    "store-down-after-a-restart": (_store_down_after_a_restart, 500),
++    "undecipherable-after-a-restart": (_undecipherable_after_a_restart, 404), "selector-broken": (_selector_broken, 500),
 +    "value-error": (_domain_value_error, 400),
 +}
++# An erased user, or a session that nobody can decrypt: nobody can say any more whether a watch was running.
++UNKNOWABLE = ("erased-here", "erased-elsewhere", "undecipherable-after-a-restart")
 +each_failure = pytest.mark.parametrize("failure", list(FAILURES))
 +
 +
@@ -1383,8 +1413,7 @@ index 0000000..c1881c2
 +    worker = await fail(world, await world.started())
 +    response = await world.post(worker, text)
 +    at_risk = text != NORMAL
-+    # An erased user: nobody can say any more whether a watch was running.
-+    assert _shows_resources(response) is (at_risk or failure.startswith("erased"))
++    assert _shows_resources(response) is (at_risk or failure in UNKNOWABLE)
 +    assert len(world.publisher.events) == (text == CRITICAL_TEXT)
 +    assert SECRET not in response.text
 +    if at_risk:
@@ -1395,7 +1424,7 @@ index 0000000..c1881c2
 +        assert response.status_code == calm_status
 +
 +
-+@pytest.mark.parametrize("failure", [name for name in FAILURES if name not in ("unknown", "store-down-after-a-restart")])
++@pytest.mark.parametrize("failure", [f for f in FAILURES if f not in ("unknown", "store-down-after-a-restart")])
 +async def test_a_calm_message_that_fails_inside_the_watch_has_the_resources(world, clock, failure) -> None:
 +    fail, calm_status = FAILURES[failure]
 +    worker = await world.started()
@@ -2073,74 +2102,6 @@ index ff47a30..49e3014 100644
                  continue
              return True
      return False
-diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
-index dd7ccc2..8220314 100644
---- a/tests/bootstrap/test_mvp_036_alert_rules.py
-+++ b/tests/bootstrap/test_mvp_036_alert_rules.py
-@@ -3,7 +3,8 @@
- fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
- 
- Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
--import math, re, subprocess
-+import math, re, subprocess, time, uuid
-+from functools import partial
- from pathlib import Path
- import pytest, yaml
- 
-@@ -209,7 +210,7 @@ def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage
-     assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
-     assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
-     assert "alertmanager_data" in frag["volumes"]
--    assert am["tmpfs"] == ["/run/alertmanager"]
-+    assert am["tmpfs"] == ["/run/alertmanager:uid=65534,gid=65534,mode=0700"]
-     assert am["restart"] == "unless-stopped"
-     assert am["environment"]["ALERTMANAGER_SMTP_REQUIRE_TLS"] == "${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}"
- 
-@@ -244,9 +245,14 @@ VALID_ENV = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_EMAIL_FR
- RENDER = "/bin/sh /etc/alertmanager-src/render-config.sh"
- CONFIG = "/run/alertmanager/alertmanager.yml"
- 
-+def _tmpfs():
-+    # the image runs as nobody and has no /run, so the config directory is a tmpfs: the one of the fragment
-+    frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
-+    (tmpfs,) = frag["services"]["alertmanager"]["tmpfs"]
-+    return ["--tmpfs", tmpfs]
-+
- def _alertmanager(env, script):
--    # the image runs as nobody and has no /run, so the config directory is a tmpfs, as in the fragment
--    args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
-+    args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
-     for name, value in env.items():
-         args += ["-e", f"{name}={value}"]
-     return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
-@@ -258,6 +264,27 @@ def test_rendered_alertmanager_config_is_valid():
-     out = _alertmanager(VALID_ENV, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG}")
-     assert out.returncode == 0, out.stdout + out.stderr
- 
-+@pytest.mark.integration
-+@pytest.mark.realinfra
-+def test_alertmanager_starts_again_after_a_restart_of_its_container():
-+    """A plain tmpfs is root's own at the second start: the config could not be written, and no alert was mailed after a
-+    crash or a reboot (found by the restore drill of WS-05.17)."""
-+    env = [arg for name, value in VALID_ENV.items() for arg in ("-e", f"{name}={value}")]
-+    name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
-+    docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
-+    docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
-+            "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "/etc/alertmanager-src/render-config.sh"], check=True)
-+    try:
-+        for start in ("first", "second", "third"):
-+            if start != "first":
-+                docker(["docker", "restart", "-t", "5", name], check=True)
-+            deadline = time.monotonic() + 30
-+            while (ready := docker(["docker", "exec", name, *HEALTHCHECK[1:]])).returncode and time.monotonic() < deadline:
-+                time.sleep(0.5)
-+            assert ready.returncode == 0, f"{start} start: {docker(['docker', 'logs', '--tail', '5', name]).stderr}"
-+    finally:
-+        docker(["docker", "rm", "-f", "-v", name])
-+
- @pytest.mark.integration
- @pytest.mark.realinfra
- def test_rendered_config_mails_every_alert_and_repeats_crisis_alerts_hourly():
 diff --git a/tests/build/test_ws12_f4_compiled_lexicon_image.py b/tests/build/test_ws12_f4_compiled_lexicon_image.py
 new file mode 100644
 index 0000000..9cd6020

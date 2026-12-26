@@ -26,20 +26,20 @@ index 5743373..46eb098 100644
  # Distribution / packaging
  .Python
  /build/
-diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
-index 4317e9c..ba81af3 100644
---- a/docker-compose.observability.yml
-+++ b/docker-compose.observability.yml
-@@ -29,7 +29,8 @@ services:
-       - alertmanager_data:/alertmanager
-     # the rendered config and the SMTP password never reach a disk
-     tmpfs:
--      - /run/alertmanager
-+      # owned by the uid of the image: a plain tmpfs is root's at the second start, and the config cannot be written
-+      - /run/alertmanager:uid=65534,gid=65534,mode=0700
-     networks:
-       - monitoring
-     # `docker compose ps alertmanager` shows a hung process as unhealthy
+diff --git a/CLAUDE.md b/CLAUDE.md
+index 2976282..32ed435 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -56,8 +56,7 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
+ - **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`.
+   - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure. The audit rows that were missing at the barrier (14 routes or cases; WS-13.F5, WS-11.F4) are landed (`f34d8ec`), and a second sweep of 143 routes found no important gap; WS-13.F6 closes the last minor ones.
+   - W4 and W5 tasks that are built wait as patches in `docs/mvp/exec-state/pending/` until the W4 barrier; the tracker shows them as `review`. Unfinished lanes are in `exec-state/wip/`.
+-  - Owner order (2026-12-25, 22:45 UTC): first WS-13.F6 and the follow-ups of W1 to W3, then a bug-finding round and a testing round on W1 to W3, and only then new W4 and W5 lanes.
+-  - After that: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
++  - Next: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
+   - WS-12.13 deletes unused files and waits for the owner's word. WS-12.F5 (word list v1.1) comes before the launch.
+   - Owner gates: X-15 (clinician for lexicon v1) before W1 clinical sign-off; X-04, X-05, X-14.
+   - Work is committed on branches and merged through PRs (D-17 superseded); never merge or push to `main` without the owner.
 diff --git a/docs/API-HANDOFF.md b/docs/API-HANDOFF.md
 index 41d2950..899ebd1 100644
 --- a/docs/API-HANDOFF.md
@@ -227,7 +227,7 @@ index 253b7a7..54e943c 100644
  COPY services/shared/ ./services/shared/
  COPY infrastructure/__init__.py ./infrastructure/__init__.py
 diff --git a/services/notification-service/src/api.py b/services/notification-service/src/api.py
-index b0c4c05..306cd64 100644
+index b0c4c05..45df717 100644
 --- a/services/notification-service/src/api.py
 +++ b/services/notification-service/src/api.py
 @@ -16,10 +16,11 @@ from typing import Annotated, Any, Literal, Optional
@@ -286,7 +286,7 @@ index b0c4c05..306cd64 100644
                  details={"method": request.method, "route": route, "status_code": exc.status_code, **acting_for}))
          raise
  
-@@ -755,13 +767,26 @@ async def list_crisis_alerts(
+@@ -755,13 +767,25 @@ async def list_crisis_alerts(
  
  @crisis_router.post("/{alert_id}/acknowledge", dependencies=[Depends(_audit_refusal)])
  async def acknowledge_crisis_alert(
@@ -309,13 +309,12 @@ index b0c4c05..306cd64 100644
 +    shown_level = None if body is None or body.level is None else body.level.value
 +    result = await alerts.acknowledge(alert_id, clinician_id=clinician_id, now=now, shown_level=shown_level)
 +    if result.outcome is AckOutcome.EXPIRED:
-+        episode = await alerts.get(alert_id)  # levels only rise, so this is not the one that was refused
-+        request.state.level_refused_for = episode.user_id
-+        raise HTTPException(status.HTTP_409_CONFLICT, {"code": "ALERT_LEVEL_CHANGED", "level": episode.max_level})
++        request.state.level_refused_for = result.user_id
++        raise HTTPException(status.HTTP_409_CONFLICT, {"code": "ALERT_LEVEL_CHANGED", "level": result.max_level})
      if result.outcome is AckOutcome.NOT_FOUND:
          raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
      if result.outcome is AckOutcome.ALREADY_RESOLVED:
-@@ -769,6 +794,8 @@ async def acknowledge_crisis_alert(
+@@ -769,6 +793,8 @@ async def acknowledge_crisis_alert(
      if result.outcome is AckOutcome.ACKNOWLEDGED:
          _log_acknowledged(alert_id, "api")
          await bounded(_audit_clinician_change("acknowledge", alert_id, clinician_id=clinician_id, alerts=alerts))
@@ -325,12 +324,26 @@ index b0c4c05..306cd64 100644
  
  
 diff --git a/services/notification-service/src/infrastructure/crisis_alert_repository.py b/services/notification-service/src/infrastructure/crisis_alert_repository.py
-index 296e027..ecc9fea 100644
+index 296e027..a61ad59 100644
 --- a/services/notification-service/src/infrastructure/crisis_alert_repository.py
 +++ b/services/notification-service/src/infrastructure/crisis_alert_repository.py
-@@ -43,7 +43,8 @@ def _closed(episode: CrisisEpisode) -> AckResult | None:
+@@ -42,8 +42,22 @@ def _closed(episode: CrisisEpisode) -> AckResult | None:
+     return None
  
  
++@dataclass(frozen=True, kw_only=True)
++class LevelRefused(AckResult):
++    """An acknowledgement by id at another level: whose alert it is and the current level, as read under the lock."""
++
++    user_id: UUID
++    max_level: str
++
++
++def _refused(episode: CrisisEpisode) -> LevelRefused:
++    return LevelRefused(outcome=AckOutcome.EXPIRED, alert_id=episode.alert_id, user_id=episode.user_id,
++                        max_level=episode.max_level)
++
++
  def _risen(episode: CrisisEpisode, shown_level: str | None) -> bool:
 -    return shown_level is not None and level_rank(episode.max_level) > level_rank(shown_level)
 +    """Whether the confirmed level is not the current one. Levels only rise, so any other one counts as risen past."""
@@ -338,19 +351,19 @@ index 296e027..ecc9fea 100644
  
  
  class CrisisAlertRepository(Protocol):
-@@ -105,7 +106,10 @@ class CrisisAlertRepository(Protocol):
+@@ -105,7 +119,10 @@ class CrisisAlertRepository(Protocol):
          """
          ...
  
 -    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult: ...
 +    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime,
 +                          shown_level: str | None = None) -> AckResult:
-+        """Acknowledge by id. An open episode at another level than ``shown_level`` answers ``EXPIRED``."""
++        """Acknowledge by id. An open episode at another level than ``shown_level`` answers ``LevelRefused``."""
 +        ...
  
      async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult: ...
  
-@@ -274,13 +278,17 @@ class PostgresCrisisAlertRepository:
+@@ -274,13 +291,17 @@ class PostgresCrisisAlertRepository:
                  return AckResult(AckOutcome.EXPIRED)
              return await self._acknowledge(conn, episode.alert_id, clinician_id=None, token_hash=token_hash, now=now)
  
@@ -366,12 +379,12 @@ index 296e027..ecc9fea 100644
 +            if (closed := _closed(episode)) is not None:
 +                return closed
 +            if _risen(episode, shown_level):
-+                return AckResult(AckOutcome.EXPIRED)
++                return _refused(episode)
 +            return await self._acknowledge(conn, alert_id, clinician_id=clinician_id, token_hash=None, now=now)
  
      async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult:
          async with self._pool.acquire() as conn, conn.transaction():
-@@ -522,12 +530,17 @@ class InMemoryCrisisAlertRepository:
+@@ -522,12 +543,17 @@ class InMemoryCrisisAlertRepository:
              token.used_at = now
              return self._acknowledge(episode, clinician_id=None, now=now)
  
@@ -386,16 +399,16 @@ index 296e027..ecc9fea 100644
 +            if (closed := _closed(episode)) is not None:
 +                return closed
 +            if _risen(episode, shown_level):
-+                return AckResult(AckOutcome.EXPIRED)
++                return _refused(episode)
 +            return self._acknowledge(episode, clinician_id=clinician_id, now=now)
  
      def _acknowledge(self, episode: CrisisEpisode, *, clinician_id: UUID | None, now: datetime) -> AckResult:
          self._episodes[episode.alert_id] = replace(episode, status="acknowledged", acknowledged_by=clinician_id,
 diff --git a/services/notification-service/tests/notification_repo_contract.py b/services/notification-service/tests/notification_repo_contract.py
-index cdffba1..ee05987 100644
+index cdffba1..3dcb8b4 100644
 --- a/services/notification-service/tests/notification_repo_contract.py
 +++ b/services/notification-service/tests/notification_repo_contract.py
-@@ -612,6 +612,21 @@ async def check_two_erasures_at_once_count_every_row_once(episodes, deliveries,
+@@ -612,6 +612,24 @@ async def check_two_erasures_at_once_count_every_row_once(episodes, deliveries,
          assert sorted(await asyncio.gather(erase(), erase())) == [0, 1]
  
  
@@ -404,10 +417,13 @@ index cdffba1..ee05987 100644
 +    unrisen = await episodes.get(ep.alert_id)
 +    higher = await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=clock(), shown_level="CRITICAL")
 +    assert (higher.outcome, await episodes.get(ep.alert_id)) == (AckOutcome.EXPIRED, unrisen)
++    # What was refused, as it was under the lock: the caller needs no second read.
++    assert (higher.alert_id, higher.user_id, higher.max_level) == (ep.alert_id, ep.user_id, "HIGH")
 +    await raise_level(episodes, clock, ep)
 +    before = await episodes.get(ep.alert_id)
 +    refused = await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=clock(), shown_level="HIGH")
 +    assert (refused.outcome, await episodes.get(ep.alert_id)) == (AckOutcome.EXPIRED, before)
++    assert (refused.alert_id, refused.user_id, refused.max_level) == (ep.alert_id, ep.user_id, "CRITICAL")
 +    done = await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=clock(), shown_level="CRITICAL")
 +    assert done.outcome == AckOutcome.ACKNOWLEDGED
 +    late = await episodes.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock(), shown_level="HIGH")
@@ -417,7 +433,7 @@ index cdffba1..ee05987 100644
  CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_claims_share_one_record,
            check_ack_token_is_one_time, check_expired_and_unknown_tokens_change_nothing, check_claim_repage_wins_once,
            check_ack_before_claim_blocks_the_repage, check_due_for_repage_respects_interval_and_budget,
-@@ -622,6 +637,7 @@ CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_cla
+@@ -622,6 +640,7 @@ CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_cla
            check_a_requested_page_restarts_the_repage_clock,
            check_a_used_link_cannot_acknowledge_a_later_rise,
            check_a_confirmation_of_a_lower_level_acknowledges_nothing,
@@ -427,10 +443,10 @@ index cdffba1..ee05987 100644
            check_peek_reads_the_episode_and_changes_nothing,
 diff --git a/services/notification-service/tests/test_ws13_f4_ack_level.py b/services/notification-service/tests/test_ws13_f4_ack_level.py
 new file mode 100644
-index 0000000..ae5610e
+index 0000000..fea4cea
 --- /dev/null
 +++ b/services/notification-service/tests/test_ws13_f4_ack_level.py
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,206 @@
 +"""WS-13.F4: an acknowledgement by id confirms the level that the clinician saw.
 +
 +Hand-off 382: the link form sends the shown level, the route by id did not, so a clinician could acknowledge a level
@@ -438,6 +454,7 @@ index 0000000..ae5610e
 +"""
 +from __future__ import annotations
 +
++import asyncio
 +import sys
 +from pathlib import Path
 +from types import SimpleNamespace
@@ -509,6 +526,33 @@ index 0000000..ae5610e
 +        "resource_type": "crisis_alert", "resource_id": str(ep.alert_id), "subject_user_id": str(ep.user_id),
 +        "details": {"method": "POST", "route": ROUTE, "status_code": 409}})]
 +    assert audit_runtime.sanitize_details(h.calls[0][1]["details"]) == h.calls[0][1]["details"]
++
++
++async def _no_answer(alert_id):
++    raise ConnectionError("the pool is gone")
++
++
++async def _no_end(alert_id):
++    await asyncio.Event().wait()
++
++
++async def _nothing(alert_id):
++    return None
++
++
++@pytest.mark.parametrize("read", [_no_answer, _no_end, _nothing], ids=["fails", "hangs", "finds nothing"])
++@pytest.mark.parametrize("current,shown", [("CRITICAL", "HIGH"), ("HIGH", "CRITICAL")])
++async def test_a_refusal_needs_no_second_read_of_the_store(h, monkeypatch, read, current: str, shown: str) -> None:
++    """The answer and the row come from the episode that was refused under the lock."""
++    ep = await _open(h, current)
++    with monkeypatch.context() as broken:
++        broken.setattr(h.repo, "get", read)
++        async with asyncio.timeout(5):
++            refused = await _ack(h, ep, json={"level": shown})
++    assert (refused.status_code, refused.json()) == _changed(current)
++    assert [(kw["outcome"], kw["resource_id"], kw["subject_user_id"]) for _, kw in h.calls] == [
++        (AuditOutcome.DENIED, str(ep.alert_id), str(ep.user_id))]
++    assert (await h.repo.get(ep.alert_id)).status == "open"
 +
 +
 +async def test_the_level_of_the_answer_can_be_confirmed(h) -> None:
@@ -1216,74 +1260,6 @@ index ff47a30..49e3014 100644
                  continue
              return True
      return False
-diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
-index dd7ccc2..8220314 100644
---- a/tests/bootstrap/test_mvp_036_alert_rules.py
-+++ b/tests/bootstrap/test_mvp_036_alert_rules.py
-@@ -3,7 +3,8 @@
- fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
- 
- Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
--import math, re, subprocess
-+import math, re, subprocess, time, uuid
-+from functools import partial
- from pathlib import Path
- import pytest, yaml
- 
-@@ -209,7 +210,7 @@ def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage
-     assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
-     assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
-     assert "alertmanager_data" in frag["volumes"]
--    assert am["tmpfs"] == ["/run/alertmanager"]
-+    assert am["tmpfs"] == ["/run/alertmanager:uid=65534,gid=65534,mode=0700"]
-     assert am["restart"] == "unless-stopped"
-     assert am["environment"]["ALERTMANAGER_SMTP_REQUIRE_TLS"] == "${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}"
- 
-@@ -244,9 +245,14 @@ VALID_ENV = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_EMAIL_FR
- RENDER = "/bin/sh /etc/alertmanager-src/render-config.sh"
- CONFIG = "/run/alertmanager/alertmanager.yml"
- 
-+def _tmpfs():
-+    # the image runs as nobody and has no /run, so the config directory is a tmpfs: the one of the fragment
-+    frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
-+    (tmpfs,) = frag["services"]["alertmanager"]["tmpfs"]
-+    return ["--tmpfs", tmpfs]
-+
- def _alertmanager(env, script):
--    # the image runs as nobody and has no /run, so the config directory is a tmpfs, as in the fragment
--    args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
-+    args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
-     for name, value in env.items():
-         args += ["-e", f"{name}={value}"]
-     return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
-@@ -258,6 +264,27 @@ def test_rendered_alertmanager_config_is_valid():
-     out = _alertmanager(VALID_ENV, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG}")
-     assert out.returncode == 0, out.stdout + out.stderr
- 
-+@pytest.mark.integration
-+@pytest.mark.realinfra
-+def test_alertmanager_starts_again_after_a_restart_of_its_container():
-+    """A plain tmpfs is root's own at the second start: the config could not be written, and no alert was mailed after a
-+    crash or a reboot (found by the restore drill of WS-05.17)."""
-+    env = [arg for name, value in VALID_ENV.items() for arg in ("-e", f"{name}={value}")]
-+    name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
-+    docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
-+    docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
-+            "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "/etc/alertmanager-src/render-config.sh"], check=True)
-+    try:
-+        for start in ("first", "second", "third"):
-+            if start != "first":
-+                docker(["docker", "restart", "-t", "5", name], check=True)
-+            deadline = time.monotonic() + 30
-+            while (ready := docker(["docker", "exec", name, *HEALTHCHECK[1:]])).returncode and time.monotonic() < deadline:
-+                time.sleep(0.5)
-+            assert ready.returncode == 0, f"{start} start: {docker(['docker', 'logs', '--tail', '5', name]).stderr}"
-+    finally:
-+        docker(["docker", "rm", "-f", "-v", name])
-+
- @pytest.mark.integration
- @pytest.mark.realinfra
- def test_rendered_config_mails_every_alert_and_repeats_crisis_alerts_hourly():
 diff --git a/tests/build/test_ws12_f4_compiled_lexicon_image.py b/tests/build/test_ws12_f4_compiled_lexicon_image.py
 new file mode 100644
 index 0000000..9cd6020
@@ -2101,10 +2077,10 @@ index 0000000..5cb0522
 +        assert subprocess.run(["git", "ls-files", "--", name], cwd=_ROOT, capture_output=True, text=True, check=True).stdout == ""
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py
 new file mode 100644
-index 0000000..486887e
+index 0000000..881f63d
 --- /dev/null
 +++ b/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,75 @@
 +"""WS-13.F4 on real Postgres (solace_app): a rise and an acknowledgement by id in two sessions, in both orders.
 +
 +Whichever takes the row first, the higher level ends up open: it is refused, or the rise opens the alert again.
@@ -2150,7 +2126,8 @@ index 0000000..486887e
 +        await asyncio.sleep(0.3)
 +        assert not ack.done()  # the rise holds the row
 +        await raising.save(tx, replace(found, max_level="CRITICAL", pages_requested=2, last_event_at=clock()))
-+    assert (await asyncio.wait_for(ack, 10)).outcome == AckOutcome.EXPIRED
++    refused = await asyncio.wait_for(ack, 10)
++    assert (refused.outcome, refused.user_id, refused.max_level) == (AckOutcome.EXPIRED, ep.user_id, "CRITICAL")
 +    stored = await raising.get(ep.alert_id)
 +    assert (stored.status, stored.max_level, stored.acknowledged_by) == ("open", "CRITICAL", None)
 +

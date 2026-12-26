@@ -73,17 +73,18 @@ index a1469d2..9e0e133 100644
  # secret: yes | required in strict: as a file | format: urlsafe24 | the Redis server's requirepass and every client's password (one source, so a rotation reaches them all). URL-safe, because REDIS_URL carries it.
  REDIS_PASSWORD=
 diff --git a/CLAUDE.md b/CLAUDE.md
-index 32ed435..7b8c919 100644
+index 2976282..7b8c919 100644
 --- a/CLAUDE.md
 +++ b/CLAUDE.md
-@@ -53,11 +53,11 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
+@@ -53,12 +53,11 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
    - `briefs/`, `reports/` and `reviews/` (`batch*.json` hold review results).
    - `snapshots/snapshots.log`: checkpoint tree ids.
    - `plan/` holds the schedule DAG.
 -- **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`.
 -  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure. The audit rows that were missing at the barrier (14 routes or cases; WS-13.F5, WS-11.F4) are landed (`f34d8ec`), and a second sweep of 143 routes found no important gap; WS-13.F6 closes the last minor ones.
 -  - W4 and W5 tasks that are built wait as patches in `docs/mvp/exec-state/pending/` until the W4 barrier; the tracker shows them as `review`. Unfinished lanes are in `exec-state/wip/`.
--  - Next: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
+-  - Owner order (2026-12-25, 22:45 UTC): first WS-13.F6 and the follow-ups of W1 to W3, then a bug-finding round and a testing round on W1 to W3, and only then new W4 and W5 lanes.
+-  - After that: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
 -  - WS-12.13 deletes unused files and waits for the owner's word. WS-12.F5 (word list v1.1) comes before the launch.
 +- **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`. Built and reviewed W1 chat tasks, W2 and W3 tasks wait as patches in `docs/mvp/exec-state/pending/` until their barrier; the tracker shows them as `review`.
 +  - WS-12.3 (lexicon v1): slices 1 to 5 and fix batches 1 to 3 are committed. Batch 4 (parts A to D) and a small closing batch remain; the unfinished state is in `exec-state/wip/WS-12.3-D.patch`.
@@ -2095,7 +2096,7 @@ index 0000000..f049c79
 +  postgres-ca.crt:
 +    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/postgres-ca.crt
 diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
-index 4317e9c..c4a0c68 100644
+index ba81af3..c4a0c68 100644
 --- a/docker-compose.observability.yml
 +++ b/docker-compose.observability.yml
 @@ -1,16 +1,38 @@
@@ -2140,7 +2141,17 @@ index 4317e9c..c4a0c68 100644
      image: prom/alertmanager:v0.27.0
      # renders the config from the environment, refuses an unusable one (exit 64), then execs alertmanager
      entrypoint: ["/bin/sh", "/etc/alertmanager-src/render-config.sh"]
-@@ -46,5 +68,140 @@ services:
+@@ -29,8 +51,7 @@ services:
+       - alertmanager_data:/alertmanager
+     # the rendered config and the SMTP password never reach a disk
+     tmpfs:
+-      # owned by the uid of the image: a plain tmpfs is root's at the second start, and the config cannot be written
+-      - /run/alertmanager:uid=65534,gid=65534,mode=0700
++      - /run/alertmanager
+     networks:
+       - monitoring
+     # `docker compose ps alertmanager` shows a hung process as unhealthy
+@@ -47,5 +68,140 @@ services:
          max-size: "10m"
          max-file: "3"
  
@@ -6869,7 +6880,7 @@ index 7f306eb..0000000
 -}
 \ No newline at end of file
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index a8d7ec5..20907bc 100644
+index a8d7ec5..8ce8872 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -5,18 +5,18 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
@@ -6951,9 +6962,9 @@ index a8d7ec5..20907bc 100644
 +4. Is it a loop? More than one restart in the log of autoheal means that the cause is still there. If the service only needs longer than 3 minutes to start, or the loop makes things worse, stop the restarts: `docker compose stop autoheal`. Start it again afterwards with `docker compose up -d autoheal`; until then a service that hangs stays hung.
 +5. safety-service and orchestrator-service hold in memory the crisis events that they could not store yet, and a process that hung or was killed lost them. For these two do step 6 of [CrisisEventPublishFailures](#crisiseventpublishfailures).
 +
-+Autoheal restarts only the unhealthy app services (label `solace.autoheal`) of its own compose project, never those of a second stack on the host, and never Postgres, Redis or Kafka. It asks Docker again right before each restart, and leaves a service alone that has recovered, is stopped or paused, or got a stop signal within the last 90 seconds. The log then says `leaving it alone`.
++Autoheal restarts only the unhealthy app services (label `solace.autoheal`) of its own compose project, never those of a second stack on the host, and never Postgres, Redis or Kafka. It asks Docker again right before each restart, and leaves a service alone that has recovered, is stopped or paused, or got a stop signal within the last 90 seconds. The log then says `leaving it alone`. A line `the restart failed` means that Docker or the proxy refused; autoheal tries again 10 seconds later, or after 90 seconds if the service had already got its stop signal.
 +
-+**Before you stop, remove or redeploy a service that hangs, or the whole stack while one hangs, stop autoheal.** Docker does not take back a restart that has begun: it would start the service again after your stop. This command returns when no restart is running any more, after 2 minutes at most:
++**Before you stop, remove or redeploy a service that hangs, or the whole stack while one hangs, stop autoheal.** Docker does not take back a restart that has begun: it would start the service again after your stop. This command returns when no restart is running any more: at once if there is none, else after 2 minutes at most:
 +
 +```bash
 +docker compose stop autoheal && docker compose stop <service>
@@ -7567,10 +7578,10 @@ index 78cddb7..650ec8f 100644
  5. Destroy every copy of the old private key, as soon as nobody needs an earlier version of the file. Copies of the old
 diff --git a/infrastructure/autoheal/autoheal.sh b/infrastructure/autoheal/autoheal.sh
 new file mode 100644
-index 0000000..c4cd0fd
+index 0000000..c51b403
 --- /dev/null
 +++ b/infrastructure/autoheal/autoheal.sh
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,120 @@
 +#!/bin/sh
 +# Restarts the containers of its own compose project that have the label <AUTOHEAL_CONTAINER_LABEL>=true and that Docker
 +# calls unhealthy (MVP-119, WS-04.13; docker-compose.observability.yml, service autoheal, which sets every variable).
@@ -7582,9 +7593,10 @@ index 0000000..c4cd0fd
 +#     tell: the signal of the stop is one. Docker keeps just the last 256 events of the whole host, which can be seconds on
 +#     a busy one. So `follow` gets each signal at the moment it is sent, and `signals` remembers it for longer than a stop
 +#     takes. Each round also asks for the last ones, for the time in which nobody followed (the proxy was restarted).
-+#   - The restarts run side by side. `heal` writes its own ones down too, so none is asked for twice.
-+#   - Docker does not take back a restart that has begun. So when this script is stopped it ends only after the last one:
-+#     after `docker compose stop autoheal` nothing comes back.
++#   - The restarts run side by side. `heal` writes its own ones down too, so none is asked for twice. One that fails is
++#     crossed out and asked for again in the next round, unless Docker had already sent the signal of the stop.
++#   - Docker does not take back a restart that has begun. So when this script is stopped it ends only after the last one,
++#     and at once when none is running: after `docker compose stop autoheal` nothing comes back.
 +# It fails closed: without an answer from Docker it restarts nothing, says so in the log and asks again.
 +# tests/bootstrap/test_mvp_119_autoheal.py
 +set -u
@@ -7595,6 +7607,9 @@ index 0000000..c4cd0fd
 +OURS="\"label\":[\"${AUTOHEAL_CONTAINER_LABEL}=true\",\"com.docker.compose.project=${AUTOHEAL_PROJECT}\"]"
 +signals=""      # lines "<time> <container id>"
 +FOLLOWED=/run/autoheal/signals      # the same lines, from `follow`, which is a process of its own
++ASKED=/run/autoheal/asked           # a file for each container that we restart, with the time; gone when the restart failed
++ASKED_HOLD=$((CURL_TIMEOUT + 10))   # longer than a restart can run, so there is never a second one beside it
++restarts=""     # the process ids of our restarts
 +stopping=""
 +nap=""
 +follower=""
@@ -7626,6 +7641,7 @@ index 0000000..c4cd0fd
 +  while :; do
 +    recent <"$FOLLOWED" >"$FOLLOWED.new" && mv "$FOLLOWED.new" "$FOLLOWED"
 +    events --max-time 600 >>"$FOLLOWED" 2>/dev/null
++    find "$ASKED" -type f -mmin "+$((ASKED_HOLD / 60 + 1))" -exec rm -f {} +
 +    sleep 1
 +  done
 +}
@@ -7639,22 +7655,27 @@ index 0000000..c4cd0fd
 +
 +heal() {
 +  id="$1"; who="Container $2 ($(echo "$id" | cut -c 1-12))"
++  # before the look at its state: a restart that ends in between has changed the state already
++  if asked=$(cat "$ASKED/$id" 2>/dev/null) && [ $(($(date +%s) - ${asked:-0})) -lt "$ASKED_HOLD" ]; then
++    say "$who: we asked for its restart already - leaving it alone"; return
++  fi
 +  fresh=$(recent_signals) && state=$(ask "/containers/$id/json" | jq -r '"\(.State.Status) and \(.State.Health.Status)"') && remember "$fresh" ||
 +    { say "$who: Docker did not answer - leaving it alone"; return; }
 +  case "$signals" in *"$id"*) say "$who is being stopped or restarted already - leaving it alone"; return;; esac
 +  [ "$state" = "running and unhealthy" ] || { say "$who is $state now - leaving it alone"; return; }
 +  [ -z "$stopping" ] || return
 +  say "$who found to be unhealthy - Restarting container now with ${AUTOHEAL_DEFAULT_STOP_TIMEOUT}s timeout"
-+  remember "$(date +%s) $id" || return
++  date +%s >"$ASKED/$id" || { say "$who: cannot write to $ASKED - leaving it alone"; return; }
 +  curl -fsS -X POST --max-time "$CURL_TIMEOUT" --unix-socket "$DOCKER_SOCK" \
-+      "http://localhost/containers/$id/restart?t=$AUTOHEAL_DEFAULT_STOP_TIMEOUT" || say "$who: the restart failed" &
++      "http://localhost/containers/$id/restart?t=$AUTOHEAL_DEFAULT_STOP_TIMEOUT" || { say "$who: the restart failed"; rm -f "$ASKED/$id"; } &
++  restarts="$restarts $!"
 +}
 +
 +# sh runs a trap only after the command that it waits for, so the nap is a job of its own
 +trap 'stopping=1; [ -z "$nap" ] || kill "$nap" 2>/dev/null' TERM INT
 +
 +begin=$(($(date +%s) + AUTOHEAL_START_PERIOD))
-+: >"$FOLLOWED" || exit 1
++: >"$FOLLOWED" && mkdir -p "$ASKED" || exit 1
 +while [ -z "$stopping" ]; do
 +  [ -n "$follower" ] && kill -0 "$follower" 2>/dev/null || { follow & follower=$!; }
 +  if new=$(recent_signals) && list=$(unhealthy); then
@@ -7675,9 +7696,12 @@ index 0000000..c4cd0fd
 +  wait "$nap"
 +done
 +
++trap '' TERM INT        # a second signal would end a `wait` before the restart is over
 +say "Stopping, after the restarts that have begun"
 +kill "$follower" 2>/dev/null
-+wait
++# Not a bare `wait`: the curl and jq of `follow` outlive it, become children of this shell (process 1), and run for minutes.
++for job in $restarts; do wait "$job"; done
++exit 0
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
 index b0ab048..1639a41 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
@@ -29290,10 +29314,20 @@ index aa0d627..e7f7274 100644
      reset_phi_codec()
      reset_audit_runtime()
 diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
-index dd7ccc2..7771cd0 100644
+index 8220314..7771cd0 100644
 --- a/tests/bootstrap/test_mvp_036_alert_rules.py
 +++ b/tests/bootstrap/test_mvp_036_alert_rules.py
-@@ -23,7 +23,8 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total",
+@@ -3,8 +3,7 @@
+ fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
+ 
+ Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
+-import math, re, subprocess, time, uuid
+-from functools import partial
++import math, re, subprocess
+ from pathlib import Path
+ import pytest, yaml
+ 
+@@ -24,7 +23,8 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total",
  CRISIS_PATH = {"CrisisAlertDeliveryFailed", "CrisisOutboxBacklog", "NotificationConsumerLag", "CrisisConsumerStalled", "DLQUnresolved",
                 "CrisisAlertsUnacknowledged", "CrisisEventPublishFailures", "CrisisMetricMissing"}
  HEALTHCHECK = ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/healthy"]
@@ -29303,7 +29337,7 @@ index dd7ccc2..7771cd0 100644
  
  def _all_rules():
      return [r for g in yaml.safe_load(RULES.read_text(encoding="utf-8"))["groups"] for r in g["rules"]]
-@@ -108,7 +109,8 @@ def test_annotations_never_template_user_data():
+@@ -109,7 +109,8 @@ def test_annotations_never_template_user_data():
  def test_annotations_template_only_infrastructure_labels():
      for rule in _all_rules():
          used = set(re.findall(r"\$labels\.(\w+)", yaml.safe_dump(rule["annotations"], width=10_000)))
@@ -29313,7 +29347,7 @@ index dd7ccc2..7771cd0 100644
  
  def test_every_alert_has_a_runbook_section():
      doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8").lower()
-@@ -152,9 +154,9 @@ def test_the_runbook_gives_the_whole_time_in_which_a_new_failure_can_go_unmailed
+@@ -153,9 +154,9 @@ def test_the_runbook_gives_the_whole_time_in_which_a_new_failure_can_go_unmailed
      # a failure during a mail outage has no such bound
      assert "mail outage" in texts["Work on an alert"] and "mail outage" in texts["CrisisAlertDeliveryFailed"]
  
@@ -29325,6 +29359,60 @@ index dd7ccc2..7771cd0 100644
      # without them `up` interpolates another .env and `docker compose ps alertmanager` answers "no such service"
      doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
      exports = dict(re.findall(r"^export (COMPOSE_\w+)=(\S+)$", doc, flags=re.M))
+@@ -210,7 +211,7 @@ def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage
+     assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
+     assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
+     assert "alertmanager_data" in frag["volumes"]
+-    assert am["tmpfs"] == ["/run/alertmanager:uid=65534,gid=65534,mode=0700"]
++    assert am["tmpfs"] == ["/run/alertmanager"]
+     assert am["restart"] == "unless-stopped"
+     assert am["environment"]["ALERTMANAGER_SMTP_REQUIRE_TLS"] == "${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}"
+ 
+@@ -245,14 +246,9 @@ VALID_ENV = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_EMAIL_FR
+ RENDER = "/bin/sh /etc/alertmanager-src/render-config.sh"
+ CONFIG = "/run/alertmanager/alertmanager.yml"
+ 
+-def _tmpfs():
+-    # the image runs as nobody and has no /run, so the config directory is a tmpfs: the one of the fragment
+-    frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
+-    (tmpfs,) = frag["services"]["alertmanager"]["tmpfs"]
+-    return ["--tmpfs", tmpfs]
+-
+ def _alertmanager(env, script):
+-    args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
++    # the image runs as nobody and has no /run, so the config directory is a tmpfs, as in the fragment
++    args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
+     for name, value in env.items():
+         args += ["-e", f"{name}={value}"]
+     return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
+@@ -264,27 +260,6 @@ def test_rendered_alertmanager_config_is_valid():
+     out = _alertmanager(VALID_ENV, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG}")
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
+-@pytest.mark.integration
+-@pytest.mark.realinfra
+-def test_alertmanager_starts_again_after_a_restart_of_its_container():
+-    """A plain tmpfs is root's own at the second start: the config could not be written, and no alert was mailed after a
+-    crash or a reboot (found by the restore drill of WS-05.17)."""
+-    env = [arg for name, value in VALID_ENV.items() for arg in ("-e", f"{name}={value}")]
+-    name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
+-    docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
+-    docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
+-            "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "/etc/alertmanager-src/render-config.sh"], check=True)
+-    try:
+-        for start in ("first", "second", "third"):
+-            if start != "first":
+-                docker(["docker", "restart", "-t", "5", name], check=True)
+-            deadline = time.monotonic() + 30
+-            while (ready := docker(["docker", "exec", name, *HEALTHCHECK[1:]])).returncode and time.monotonic() < deadline:
+-                time.sleep(0.5)
+-            assert ready.returncode == 0, f"{start} start: {docker(['docker', 'logs', '--tail', '5', name]).stderr}"
+-    finally:
+-        docker(["docker", "rm", "-f", "-v", name])
+-
+ @pytest.mark.integration
+ @pytest.mark.realinfra
+ def test_rendered_config_mails_every_alert_and_repeats_crisis_alerts_hourly():
 diff --git a/tests/bootstrap/test_mvp_044_host_backup_alerts.py b/tests/bootstrap/test_mvp_044_host_backup_alerts.py
 new file mode 100644
 index 0000000..4e369c5
@@ -29627,10 +29715,10 @@ index 0000000..4e369c5
 +    assert stack.call("node-exporter", "id", "-u").strip() == "65533"
 diff --git a/tests/bootstrap/test_mvp_119_autoheal.py b/tests/bootstrap/test_mvp_119_autoheal.py
 new file mode 100644
-index 0000000..a95af58
+index 0000000..8cfe120
 --- /dev/null
 +++ b/tests/bootstrap/test_mvp_119_autoheal.py
-@@ -0,0 +1,534 @@
+@@ -0,0 +1,560 @@
 +# tests/bootstrap/test_mvp_119_autoheal.py
 +"""MVP-119: a hung container is restarted and alerted; only a proxy that allows nothing but a restart sees the socket.
 +
@@ -29913,10 +30001,11 @@ index 0000000..a95af58
 +    "followed": "no poll has them: 256 other events came in between",
 +    "never": "nobody ever sees them",
 +    "aged": "every poll has them, one sent 75 s ago (a stop with 60 s of grace still waits), one 100 s ago (it is over)",
++    "failed": "nobody ever sees them, and the first restart of each container fails (Docker or the proxy answers 500)",
 +    "error": "Docker does not answer",
 +}
 +LEFT_ALONE = {"first": {"terminated", "killed"}, "later": {"terminated", "killed"}, "followed": {"terminated", "killed"},
-+              "never": set(), "aged": {"terminated"}}
++              "never": set(), "aged": {"terminated"}, "failed": set()}
 +
 +def _answers(events):
 +    ids = {name: f"{i:x}" * 64 for i, name in enumerate(SAYS, start=1)}
@@ -29934,6 +30023,8 @@ index 0000000..a95af58
 +        rules += answer(signals(terminated=75, killed=100), "path /events", kind="lf-string")
 +    elif events == "followed":
 +        rules += answer(signals(), "path /events/followed", kind="lf-string")
++    elif events == "failed":
++        rules += answer("{}", "method POST } { sc0_http_req_cnt eq 1", 500)
 +    elif events != "never":
 +        rules += answer(signals(), f"path /events }} {{ sc0_http_req_cnt {'eq' if events == 'first' else 'gt'} 1", kind="lf-string")
 +    rules += answer("{}", "path_beg /events")
@@ -29966,10 +30057,12 @@ index 0000000..a95af58
 +        project.up([AUTOHEAL])
 +        if events != "error":
 +            hung = {"hung", "reloaded", "terminated", "killed"} - LEFT_ALONE[events]
-+            _wait("autoheal did not restart the hung containers", lambda: hung <= set(restarted()))
++            times = 2 if events == "failed" else 1      # one that failed is asked for again in the next round, not after 90 s
++            _wait("autoheal did not restart the hung containers", lambda: all(restarted()[name] >= times for name in hung), 45)
 +            time.sleep(6)
 +            # once each, although they stay unhealthy on the list and no event tells of our own restart
-+            assert restarted() == dict.fromkeys(hung, 1)
++            assert restarted() == dict.fromkeys(hung, times)
++            assert log().count("the restart failed") == (len(hung) if events == "failed" else 0)
 +            assert f"/x-hung-1 ({ids['hung'][:12]}) found to be unhealthy - Restarting container now with 60s timeout" in log()
 +            for name in LEFT_ALONE[events]:
 +                assert f"/x-{name}-1 ({ids[name][:12]}) is being stopped" in log()
@@ -30018,6 +30111,25 @@ index 0000000..a95af58
 +            _docker("rm", "-f", "-v", name, check=False)
 +        project.down()
 +
++def _stop_autoheal(project):
++    """Stops it like the runbook does. It must end by itself (0) and not be killed at the end of its grace (137)."""
++    container = project._call(["ps", "-aq", AUTOHEAL]).stdout.strip()
++    begun = time.monotonic()
++    project._check("stop", project._call(["stop", AUTOHEAL]))
++    ended = _state(container)
++    assert (ended["Status"], ended["ExitCode"]) == ("exited", 0), f"after {time.monotonic() - begun:.0f} s"
++    return time.monotonic() - begun
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++@pytest.mark.parametrize("healer", ["10"], indirect=True)     # the interval of the compose file
++def test_autoheal_stops_at_once_when_no_restart_is_running(healer):
++    # the runbook stops autoheal first and then the hung service, and every deploy and `docker compose down` stops it too
++    project, _, _ = healer
++    project.up([AUTOHEAL])
++    time.sleep(5)                       # it follows the events now, and sleeps until the next round
++    assert _stop_autoheal(project) < 20
++
 +@pytest.mark.integration
 +@pytest.mark.realinfra
 +def test_autoheal_restarts_an_unhealthy_container_and_no_other(healer):
@@ -30040,6 +30152,7 @@ index 0000000..a95af58
 +    assert _state(stopped)["Status"] == "exited" and _state(stopped)["StartedAt"] == before[stopped]
 +    log = project._call(["logs", "--no-color", AUTOHEAL]).stdout
 +    assert sick in log and stranger not in log and stopped not in log and neighbour not in log
++    assert _stop_autoheal(project) < 20     # its restart is over
 +
 +def _forget_the_events(container):
 +    """300 events that change nothing (an exec that is never started), so that Docker forgets the older ones."""
@@ -30100,10 +30213,11 @@ index 0000000..a95af58
 +    assert _state(hung)["StartedAt"] == before and time.monotonic() - begun < 50     # it still has its 60 s
 +    assert log().count("Restarting container now") == 2      # one for each: the restart that runs is not asked for again
 +    # Docker does not take back a restart that has begun, so this must not return before it is over
-+    project._check("stop", project._call(["stop", AUTOHEAL]))
++    # (also when it is told twice)
++    _docker("kill", "-s", "TERM", project._call(["ps", "-aq", AUTOHEAL]).stdout.strip())
++    _wait("autoheal did not notice the stop", lambda: "Stopping, after the restarts" in log(), 20)
++    _stop_autoheal(project)
 +    assert time.monotonic() - begun > 40 and _state(hung)["StartedAt"] != before
-+    ended = _state(project._call(["ps", "-aq", AUTOHEAL]).stdout.strip())
-+    assert (ended["Status"], ended["ExitCode"]) == ("exited", 0)      # by itself, not killed at the end of its grace
 +    _docker("stop", "-t", "1", hung)
 +    time.sleep(3)
 +    assert _state(hung)["Status"] == "exited"

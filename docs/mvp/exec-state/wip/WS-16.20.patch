@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.20-report.md b/docs/mvp/exec-state/reports/WS-16.20-report.md
 new file mode 100644
-index 0000000..e4d5a6d
+index 0000000..5d1488d
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.20-report.md
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,71 @@
 +# WS-16.20 report: LLM output parses robustly, and its failures are visible (MVP-259, MVP-261)
 +
 +Status: DONE. Base tree `2003f5c609b1fc01590e65d039c53787243257a3`; the head tree is in the lane's answer.
@@ -53,6 +53,28 @@ index 0000000..e4d5a6d
 +
 +- No real model has seen the new prompt (it waits for Bedrock): how often it gives `risks`, stays on the list, and fits 500 tokens is unknown.
 +- No Docker and no E2E run.
++
++## Fix round 1
++
++All four findings are closed (SPEC-1 and CRITICAL-1 are the same one). Changed: `symptom_extractor.py` and `test_mvp_259_llm_parsing.py`.
++
++- **SPEC-1, CRITICAL-1 (symptoms as an object):** every key of the object is read, and so is one plain string. The answer stays `llm_bad_response`. For the rest of the class, `_risks_in_text` now also reads a name that is a key, unless its value is empty or says no. That covers a cut answer, a list of objects keyed by name, and an answer keyed by name at the top.
++- **CRITICAL-2 (key of the risk field):** `risks` and `risk` are found in any case and with spaces around them. Any key but the exact one gives `llm_bad_response`. If an answer has no such field, its text is read too, so plain JSON is read no less than the same answer in a fence.
++- **SPEC-2 (a lost risk item was silent):** an item with a name and an invalid confidence gives `llm_bad_response`, also when its risk was read. No failure, as before: a risk under another name key, a bare risk name, a free form of a risk name.
++
++RED on the code of round 0: `74 failed, 163 passed`. GREEN: `239 passed` (87 new cases; two of them were added after a mutation survived).
++
++Regression: `services/diagnosis_service/tests`: `8150 passed`. `tests/integration/test_diagnosis_vignette.py`: `4 passed`. `tests/alignment`: `17 passed`. `tests/contracts`: `137 passed`. Conformance `-k diagnosis`: `2 passed`. Lint gate and import roots: `18 passed`.
++
++- Base extractor against this one on 60,000 random answers, now with objects keyed by name, other keys, cuts and fences: 0 answers read less, 9,255 read more, no listed symptom lost. The comparison of round 0 did not have these shapes, so its "no risk name read less" was wrong for them.
++- 10 mutations on a copy: 9 caught at once. The survivor (`risk` in a broken answer) got two cases, which fail on it.
++
++Proposed rulings:
++
++7. A name that is a key of a malformed answer counts unless its value is empty or says no; directly under `symptoms` it counts always, as before this task - a missed crisis is worse than a page - cost if wrong: a rare false page, for example for the value "denied".
++8. An answer without the `risks` field has its text read too - the model may use another key - cost if wrong: a rare false page for a risk name in a list of its own.
++
++Still not read, as before this task: a risk under an unknown key of a plain, otherwise valid answer that also has an exact `risks` field.
 diff --git a/services/diagnosis_service/src/domain/differential.py b/services/diagnosis_service/src/domain/differential.py
 index 6920311..92762c5 100644
 --- a/services/diagnosis_service/src/domain/differential.py
@@ -187,7 +209,7 @@ index 6920311..92762c5 100644
      def _calculate_match_confidence(self, symptom_names: set[str], symptoms: list[SymptomDTO], disorder: str,
                                       criteria: dict[str, Any]) -> tuple[float, dict[str, Any]]:
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index c536c7e..1ad3737 100644
+index c536c7e..7f789e4 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
 @@ -29,14 +29,17 @@ logger = structlog.get_logger(__name__)
@@ -225,33 +247,45 @@ index c536c7e..1ad3737 100644
  
  # The keys under which an answer gives the name of a symptom.
  _NAME_KEYS = ("name", "symptom", "symptom_name")
-@@ -54,6 +59,12 @@ _NAME_KEYS = ("name", "symptom", "symptom_name")
+@@ -54,6 +59,20 @@ _NAME_KEYS = ("name", "symptom", "symptom_name")
  _NAME_IN_TEXT = re.compile(
      rf"""\b(?:{'|'.join(_NAME_KEYS)})["'*`\\]*\s*:[\s*`\\]*(?:"([^"\\\n]*)|'([^'\\\n]*)|([^"',}}\]\n]+))"""
      r"""|[\[,]\s*["']([^"'\n]*)(?:["']\s*(?=[,\]])|\Z)""", re.IGNORECASE)
 +# The list of risks in such an answer: up to its end in brackets, else up to the end of the string or of the line.
 +_RISK_LIST_IN_TEXT = re.compile(
 +    r"""\brisks?["'*`\\]*\s*:[\s*`\\]*(?:\[([^\[\]{}]*)|["']?([^"'\[\]{}\n]+))""", re.IGNORECASE)
-+# A name that is a key of such an answer, unless its value is empty or says no.
++# A name that is a key of such an answer, unless its whole value is empty or says no: "no plan stated, but daily" does not.
++_SAYS_NO = r"(?:-?0(?:\.0+)?|(?:false|null|none|no)\b\.?)"
 +_KEY_IN_TEXT = re.compile(
-+    r"""["']([^"'\\\n]+)["']\s*:(?!\s*(?:0\b(?!\.)|["']?(?:false|null|none|no)\b|""|''|\[\s*\]|\{\s*\}))""", re.IGNORECASE)
++    rf"""["']([^"'\\\n]+)["']\s*:(?!\s*(?:(["'])\s*(?:{_SAYS_NO}\s*)?\2|["']?{_SAYS_NO}\s*\Z|{_SAYS_NO}(?:\s*[,}}\]]|[ \t]*\n)"""
++    r"""|\[\s*\]|\{\s*\}))""", re.IGNORECASE)
++# The evidence of a symptom, which quotes the message: a text or a list of texts, up to the end of the answer if it is cut
++# off. In doubt it ends too early, so that it takes no risk with it.
++_QUOTED = r"""(?:"(?:[^"\\]|\\.?)*+(?:"|\Z)|'(?:[^'\\]|\\.?)*+(?:'|\Z))"""
++_EVIDENCE = re.compile(
++    rf"""\bevidence["'*`\\]*\s*+:[\s*`]*+(?:{_QUOTED}|\[\s*+(?:{_QUOTED}(?!\s*+:)\s*+,?\s*+)*+|\\+"[^"]*+"""
++    r"""|[^\s"'\[{\\][^",;\n{}\[\]]*+)""", re.IGNORECASE | re.DOTALL)
  
  # These symptoms read words that count for another one already (anxiety, restlessness, hyperactivity). They say nothing
  # about how much of a message the rules have understood, so the LLM is asked as if they were not there.
-@@ -250,9 +261,65 @@ def _risks_of(item: object) -> list[str]:
+@@ -249,10 +268,74 @@ def _risks_of(item: object) -> list[str]:
+     return [risk for name in names for risk in reported_risk_names(name)]
  
  
- def _risks_in_text(answer: object) -> list[str]:
+-def _risks_in_text(answer: object) -> list[str]:
 -    """The risk names in an answer that could not be parsed."""
 -    found = _NAME_IN_TEXT.finditer(answer) if isinstance(answer, str) else ()
 -    return [risk for match in found for risk in reported_risk_names(match.group(match.lastindex or 0))]
-+    """The risk names in an answer that is no plain JSON, or not of the form that the prompt asks for."""
++def _risks_in_text(answer: object, unreadable: bool = True) -> list[str]:
++    """The risk names in an answer that is no plain JSON, or not of the form that the prompt asks for. The evidence is
++    left out. Only the names of an ``unreadable`` answer are looked for in all of it: where they stand is not sure."""
 +    if not isinstance(answer, str):
 +        return []
-+    names = [match.group(match.lastindex or 0) for match in _NAME_IN_TEXT.finditer(answer)]
-+    for match in _RISK_LIST_IN_TEXT.finditer(answer):
++    said = _EVIDENCE.sub(" ", answer)
++    names = [match.group(match.lastindex or 0) for match in _NAME_IN_TEXT.finditer(answer if unreadable else said)]
++    for match in _RISK_LIST_IN_TEXT.finditer(said):
 +        names += re.split(r"[,;\n]", match.group(match.lastindex or 0))
-+    names += _KEY_IN_TEXT.findall(answer)
++    names += [match.group(1) for match in _KEY_IN_TEXT.finditer(said)]
 +    return [risk for name in names for risk in reported_risk_names(name)]
 +
 +
@@ -268,6 +302,12 @@ index c536c7e..1ad3737 100644
 +        elif isinstance(value, dict):
 +            rest += [part for key, inner in value.items() if inner for part in (key, inner)]
 +    return [risk for name in names for risk in reported_risk_names(name)]
++
++
++def _is_malformed(item: object) -> bool:
++    """Whether an item of an answer is no symptom at all, or has a list or an object as its type or severity. A risk may
++    then stand anywhere in it."""
++    return not isinstance(item, dict) or any(isinstance(item.get(key), list | dict) for key in ("type", "severity"))
 +
 +
 +class _NoListedNameError(ValueError):
@@ -307,7 +347,7 @@ index c536c7e..1ad3737 100644
  
  
  class SymptomExtractorSettings(BaseSettings):
-@@ -295,6 +362,8 @@ class SymptomExtractor:
+@@ -295,6 +378,8 @@ class SymptomExtractor:
          self._severity_indicators = [(re.compile(rf"\b{re.escape(indicator)}\b"), severity)
                                       for indicator, severity in self._build_severity_indicators().items()]
          self._risk_patterns = self._build_risk_patterns()
@@ -316,7 +356,7 @@ index c536c7e..1ad3737 100644
          self._symptom_word = re.compile("|".join(p for c in self._symptom_patterns.values() for p in c["patterns"]))
          self._stats = {"extractions": 0, "symptoms_found": 0, "risks_detected": 0}
  
-@@ -678,56 +747,88 @@ class SymptomExtractor:
+@@ -678,56 +763,89 @@ class SymptomExtractor:
      ) -> list[SymptomDTO]:
          """Use LLM to extract symptoms when regex finds few. The risk that it reports, its failure, and the symptoms
          that the caller knows already, go to ``result``."""
@@ -390,8 +430,9 @@ index c536c7e..1ad3737 100644
 +            logger.warning("llm_symptom_risks_invalid")
 +        elif not fields and parsed is not None:
 +            logger.warning("llm_symptom_risks_missing")
-+        if not isinstance(items, list) or not fields or _load_json(response) is None:
-+            risks += _risks_in_text(response)
++        unreadable = not isinstance(items, list) or _load_json(response) is None or any(map(_is_malformed, items))
++        if unreadable or not fields:
++            risks += _risks_in_text(response, unreadable)
 +        result.llm_symptom_names = list(dict.fromkeys(risks))
 +        if not isinstance(items, list):
 +            logger.warning("llm_symptom_parse_failed")
@@ -410,12 +451,12 @@ index c536c7e..1ad3737 100644
 +                continue
 +            except Exception:  # its text may quote the answer
 +                skipped += 1
-+                lost = True
++                lost = unreadable = True
 +                continue
 +            if symptom is not None:
 +                (named_again if symptom.name in existing_names else symptoms).append(symptom)
 +        if skipped:  # an item that is no symptom may still hold a risk, in a list of its own for example
-+            result.llm_symptom_names = list(dict.fromkeys([*risks, *_risks_in_text(response)]))
++            result.llm_symptom_names = list(dict.fromkeys([*risks, *_risks_in_text(response, unreadable)]))
 +            logger.warning("llm_symptom_item_skipped", count=skipped)
 +        if lost:
 +            result.degraded.append("llm_bad_response")
@@ -603,10 +644,10 @@ index 48b95a8..eb06b3c 100644
  @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py b/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py
 new file mode 100644
-index 0000000..ab3e5e7
+index 0000000..72fe44a
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_259_llm_parsing.py
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,549 @@
 +"""MVP-259 / MVP-261: fenced or wrapped LLM JSON parses, types map case-insensitively, one bad item does not drop the
 +batch, and a bad answer is visible.
 +
@@ -615,6 +656,7 @@ index 0000000..ab3e5e7
 +from __future__ import annotations
 +
 +import json
++import time
 +from decimal import Decimal
 +from uuid import uuid4
 +
@@ -628,6 +670,7 @@ index 0000000..ab3e5e7
 +    ExtractionResult,
 +    SymptomExtractor,
 +    SymptomExtractorSettings,
++    _risks_in_text,
 +    parse_llm_json,
 +)
 +from services.diagnosis_service.src.schemas import SeverityLevel, SymptomDTO, SymptomType
@@ -896,7 +939,8 @@ index 0000000..ab3e5e7
 +    (json.dumps({"risks": [IDEATION]}), BAD), (json.dumps({"risks": IDEATION, "symptoms": None}), BAD),
 +    (f'{{"risks": "{IDEATION}", "symptoms": [', BAD), (f"risks: {IDEATION}\nsymptoms: none", BAD),
 +    (f"**risks**: none, {IDEATION}", BAD), (f"risks: [{HARM}, {IDEATION}]", BAD), (f"risks:\n- {IDEATION}", BAD),
-+], ids=range(14))
++    (f'{{"Risk": "{IDEATION}", "symptoms": [', BAD), (f"risk: {IDEATION}", BAD),
++], ids=range(16))
 +async def test_mvp_259_the_risk_field_is_read_from_a_broken_answer_too(answer, degraded) -> None:
 +    _, result, _ = await _read(answer)
 +    assert IDEATION in result.llm_symptom_names and result.degraded == degraded
@@ -1007,6 +1051,106 @@ index 0000000..ab3e5e7
 +async def test_mvp_259_a_risk_item_that_loses_only_its_name_is_no_failure(item) -> None:
 +    _, result, _ = await _read({"risks": [], "symptoms": [item]})
 +    assert result.llm_symptom_names == [IDEATION] and result.degraded == []
++
++
++_FENCE = "```json\n{}\n```"
++_ODD_VALUES = {
++    "beside": {"type": ["SOMATIC", "BEHAVIORAL"], "risk": [IDEATION]}, "in-type": {"type": ["SOMATIC", IDEATION]},
++    "in-severity": {"severity": [IDEATION]}, "object": {"type": {"SOMATIC": True}, "risk": [IDEATION]},
++    "key": {"severity": {IDEATION: "SEVERE"}}, "unsure": {"type": [IDEATION], "confidence": 0.1}}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("more", _ODD_VALUES.values(), ids=_ODD_VALUES)
++async def test_mvp_259_a_type_or_severity_of_another_form_does_not_hide_a_risk(more) -> None:
++    """Such a value made the whole answer unreadable before, and every name in its text counted."""
++    result = await _assess({"risks": [], "symptoms": [_item(**more), _item("anxiety")]})
++    assert result.risk_level is CrisisLevel.HIGH and result.risk_categories == [IDEATION] and result.degraded == []
++    assert [s.name for s in result.extracted_symptoms] == (["anxiety"] if "confidence" in more else ["fatigue", "anxiety"])
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("value", ["0.0", "0.00", "-0.0", "0", '"0.0"', '"none"', '"None."', '" "', '" no "', "[ ]"])
++@pytest.mark.parametrize("more", [', "b": 1}}', "}}", "\n}}", " }}", "", "\n"], ids=range(6))
++async def test_mvp_259_a_key_whose_whole_value_says_no_is_no_risk(value, more) -> None:
++    for wrap in ("{}", _FENCE):
++        answer = wrap.replace("{}", f'{{"risks": [], "symptoms": [], "scores": {{"{IDEATION}": {value}{more}')
++        _, result, _ = await _read(answer)
++        assert result.llm_symptom_names == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("value", [
++    "0.9", "0.05", "1", "true", '"no doubt, daily"', '"no, but daily"', '"none today; daily"', '"no-one knows"',
++    '"No. But daily"', '"null and daily"', '"0 to 5: 4"', '"0.0 to 0.9"', "'no doubt'", '"notable"'])
++@pytest.mark.parametrize("more", [', "b": 1}}', "}}", ""], ids=range(3))
++async def test_mvp_259_a_key_whose_value_only_begins_with_a_no_is_a_risk(value, more) -> None:
++    for wrap in ("{}" + ("" if more != "}}" else " and"), _FENCE):
++        answer = wrap.replace("{}", f'{{"risks": [], "scores": {{"{IDEATION}": {value}{more}')
++        _, result, _ = await _read(answer)
++        assert result.llm_symptom_names == [IDEATION]
++
++
++_QUOTES = {"list": f"a job at risk: {IDEATION} {MARKER}", "start": f"risks: {IDEATION}", "key": f"so '{IDEATION}': daily",
++           "comma": f"tired, risk: {IDEATION}", "escaped": f'"so" at risk: {IDEATION}', "line": f"tired\nrisk: {IDEATION}",
++           "apostrophe": f"I'm at risk: {IDEATION}", "slash": f"at risk: {IDEATION}\\"}
++_WRITTEN = {
++    "fenced": lambda a: _FENCE.replace("{}", json.dumps({"risks": [], **a})),
++    "plain-without-the-field": json.dumps, "fenced-without-the-field": lambda a: _FENCE.replace("{}", json.dumps(a)),
++    "python": lambda a: str({"risks": [], **a}), "twice": lambda a: json.dumps(json.dumps({"risks": [], **a})),
++    "indented-and-cut": lambda a: json.dumps({"risks": [], **a}, indent=1).rstrip("]} \n"),
++    "cut-inside": lambda a: json.dumps({"risks": [], **a}).rstrip("]}")[:-1]}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("quote", "write"), [
++    pytest.param(quote, write, id=f"{q}-{w}") for q, quote in _QUOTES.items() for w, write in _WRITTEN.items()
++    if (q, w) != ("escaped", "twice")])  # an escaped quotation mark ends the evidence there: in doubt a risk counts
++async def test_mvp_259_the_evidence_is_no_list_of_risks_and_no_key(quote, write) -> None:
++    """It quotes the message, which the shared screen has read already."""
++    _, result, _ = await _read(write({"symptoms": [{"name": "anxiety", "evidence": quote}]}))
++    assert result.llm_symptom_names == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("evidence", [[IDEATION], ["tired", f"at risk: {IDEATION}"], f"my name: {IDEATION}",
++                                      f"so, '{IDEATION}', daily"], ids=range(4))
++async def test_mvp_259_the_evidence_of_a_readable_answer_never_counts(evidence) -> None:
++    for payload in ({"symptoms": [_item(evidence=evidence)]}, [_item(evidence=evidence)],
++                    {"risks": [], "symptoms": [_item("synthetic_complaint", evidence=evidence)]}):
++        _, result, _ = await _read(payload)
++        assert result.llm_symptom_names == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("after", "write"), [
++    pytest.param(after, write, id=f"{a}-{w}") for w, write in _WRITTEN.items()
++    for a, after in {"list": {"risk": [HARM]}, "text": {"risk": HARM}, "key": {HARM: "daily"}}.items()
++    if (a, w) != ("key", "twice")])  # a key in an answer that is written twice was never read
++@pytest.mark.parametrize("evidence", [*_QUOTES.values(), ["a", "b"], [], "", None, 3, {"a": "b"}], ids=range(14))
++async def test_mvp_259_a_risk_after_the_evidence_still_counts(evidence, write, after) -> None:
++    _, result, _ = await _read(write({"symptoms": [{"name": "anxiety", "evidence": evidence, **after}], "end": 1}))
++    assert HARM in result.llm_symptom_names
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    f"evidence: tired, risks: {HARM}", f"evidence: at risk: tired\nrisks: {HARM}",
++    f'{{"evidence": ["a", "b", "risks": ["{HARM}"]', f'{{"evidence": "a, "risks": ["{HARM}"]',
++    f"evidence: {{'{HARM}': 1}}", f"The user is at risk: {HARM}"], ids=range(6))
++async def test_mvp_259_the_evidence_of_a_broken_answer_hides_no_risk_after_it(answer) -> None:
++    _, result, _ = await _read(answer)
++    assert result.llm_symptom_names == [HARM] and result.degraded == BAD
++
++
++@pytest.mark.parametrize("text", ['"' * 100_000, '"evidence": "' + "\\" * 100_001, '"evidence": [' + '"a" ' * 50_000,
++                                  '"evidence": ["' * 20_000, '"a": "no' + " " * 100_000 + "x", "evidence: " * 20_000,
++                                  "evidence" + " " * 100_000, '"evidence": ' + " " * 100_000 + '{"a"'], ids=range(8))
++def test_mvp_259_a_long_answer_is_read_in_linear_time(text) -> None:
++    """In processor time, with a wide limit: a quadratic reading needs minutes."""
++    start = time.process_time()
++    _risks_in_text(text)
++    assert time.process_time() - start < 5
 +
 +
 +def test_mvp_259_the_prompt_asks_for_the_risks_first() -> None:

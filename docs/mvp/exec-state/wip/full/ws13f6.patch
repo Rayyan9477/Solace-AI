@@ -1,16 +1,34 @@
 diff --git a/CLAUDE.md b/CLAUDE.md
-index 32ed435..580397a 100644
+index 2976282..580397a 100644
 --- a/CLAUDE.md
 +++ b/CLAUDE.md
-@@ -54,7 +54,7 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
+@@ -54,10 +54,9 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
    - `snapshots/snapshots.log`: checkpoint tree ids.
    - `plan/` holds the schedule DAG.
  - **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`.
 -  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure. The audit rows that were missing at the barrier (14 routes or cases; WS-13.F5, WS-11.F4) are landed (`f34d8ec`), and a second sweep of 143 routes found no important gap; WS-13.F6 closes the last minor ones.
 +  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure. The audit rows that were missing at the barrier (14 routes or cases; WS-13.F5, WS-11.F4) are landed and passed the strict live run; the second route sweep `wf_a1abbe5a-560` has to be read before the W3 exit criterion counts as met.
    - W4 and W5 tasks that are built wait as patches in `docs/mvp/exec-state/pending/` until the W4 barrier; the tracker shows them as `review`. Unfinished lanes are in `exec-state/wip/`.
-   - Next: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
+-  - Owner order (2026-12-25, 22:45 UTC): first WS-13.F6 and the follow-ups of W1 to W3, then a bug-finding round and a testing round on W1 to W3, and only then new W4 and W5 lanes.
+-  - After that: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
++  - Next: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
    - WS-12.13 deletes unused files and waits for the owner's word. WS-12.F5 (word list v1.1) comes before the launch.
+   - Owner gates: X-15 (clinician for lexicon v1) before W1 clinical sign-off; X-04, X-05, X-14.
+   - Work is committed on branches and merged through PRs (D-17 superseded); never merge or push to `main` without the owner.
+diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
+index ba81af3..4317e9c 100644
+--- a/docker-compose.observability.yml
++++ b/docker-compose.observability.yml
+@@ -29,8 +29,7 @@ services:
+       - alertmanager_data:/alertmanager
+     # the rendered config and the SMTP password never reach a disk
+     tmpfs:
+-      # owned by the uid of the image: a plain tmpfs is root's at the second start, and the config cannot be written
+-      - /run/alertmanager:uid=65534,gid=65534,mode=0700
++      - /run/alertmanager
+     networks:
+       - monitoring
+     # `docker compose ps alertmanager` shows a hung process as unhealthy
 diff --git a/docs/mvp/exec-state/reviews/phi-audit-resweep-2026-12-25.json b/docs/mvp/exec-state/reviews/phi-audit-resweep-2026-12-25.json
 deleted file mode 100644
 index 257e9ef..0000000
@@ -3174,7 +3192,7 @@ index c5d103f..a7ef079 100644
  
  
 diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
-index be7c9cf..6d285e5 100644
+index be7c9cf..a94cdbd 100644
 --- a/services/user-service/src/domain/service.py
 +++ b/services/user-service/src/domain/service.py
 @@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
@@ -3185,7 +3203,20 @@ index be7c9cf..6d285e5 100644
  import httpx
  import structlog
  from pydantic import Field
-@@ -175,9 +176,10 @@ class ServiceIntegrationSettings(BaseSettings):
+@@ -91,6 +92,12 @@ CLINICIAN_NOT_ACTIVE = "The clinician's account is not active"
+ PRIVILEGED_ROLES = frozenset({UserRole.CLINICIAN, UserRole.ADMIN})
+ ACCOUNT_SETUP_TTL = timedelta(hours=72)
+ 
++# After one of these nobody knows how a statement ended. Every other error of the server ended its transaction.
++_NO_ANSWER = (
++    OSError, asyncpg.PostgresConnectionError, asyncpg.AdminShutdownError, asyncpg.CrashShutdownError,
++    asyncpg.InterfaceError,
++)
++
+ # The crisis pager gives up on a care-team lookup after 3 s. A consent read that stalls gets this share of it,
+ # so the clinicians, already read by then, still arrive.
+ CONSENT_READ_TIMEOUT_SECONDS = 1.0
+@@ -175,9 +182,10 @@ class ServiceIntegrationSettings(BaseSettings):
  
  @dataclass
  class CreateUserResult:
@@ -3197,7 +3228,7 @@ index be7c9cf..6d285e5 100644
      error: str | None = None
      error_code: str | None = None
  
-@@ -250,12 +252,13 @@ class UpdatePreferencesResult:
+@@ -250,12 +258,13 @@ class UpdatePreferencesResult:
  
  @dataclass
  class ConsentResult:
@@ -3212,7 +3243,7 @@ index be7c9cf..6d285e5 100644
  
  
  # --- Domain Service ---
-@@ -378,6 +381,7 @@ class UserService:
+@@ -378,6 +387,7 @@ class UserService:
          - Initial status is PENDING_VERIFICATION
          - A one-time verification token is issued and emailed once the account is saved
          - A value that no account may hold is CREATE_FAILED, whether or not the address is known (MVP-217)
@@ -3220,7 +3251,7 @@ index be7c9cf..6d285e5 100644
  
          Args:
              email: User email (will be normalized)
-@@ -396,6 +400,7 @@ class UserService:
+@@ -396,6 +406,7 @@ class UserService:
          from ..infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
          from ..infrastructure.repository import DuplicateEntityError
  
@@ -3228,7 +3259,7 @@ index be7c9cf..6d285e5 100644
          try:
              if external_identity is not None and self._oauth_accounts is None:
                  raise RuntimeError("there is no store for the link")
-@@ -415,6 +420,7 @@ class UserService:
+@@ -415,6 +426,7 @@ class UserService:
              # written as the new user (MVP-034, MVP-106).
              link = {} if external_identity is None else {
                  "external_identity": external_identity, "oauth_account_repository": self._oauth_accounts}
@@ -3236,7 +3267,7 @@ index be7c9cf..6d285e5 100644
              with acting_as_user(user.user_id):
                  saved_user = await self._user_repo.save_with_preferences(
                      user,
-@@ -457,13 +463,29 @@ class UserService:
+@@ -457,13 +469,29 @@ class UserService:
                  error=REGISTRATION_FAILED,
                  error_code="IDENTITY_LINKED",
              )
@@ -3266,7 +3297,7 @@ index be7c9cf..6d285e5 100644
      async def provision_privileged_account(
          self,
          *,
-@@ -497,8 +519,8 @@ class UserService:
+@@ -497,8 +525,8 @@ class UserService:
              ProvisionResult with the user ID and the raw setup token, or an error
  
          Raises:
@@ -3277,7 +3308,7 @@ index be7c9cf..6d285e5 100644
          """
          # Imported here: infrastructure.repository imports this package.
          from ..infrastructure.repository import DuplicateEntityError
-@@ -509,6 +531,7 @@ class UserService:
+@@ -509,6 +537,7 @@ class UserService:
              return ProvisionResult(error=PROVISIONING_FAILED, error_code="SERVICE_UNAVAILABLE")
  
          new_id: UUID | None = None
@@ -3285,7 +3316,7 @@ index be7c9cf..6d285e5 100644
          try:
              if await self._user_repo.get_by_email(email.lower().strip()):
                  return ProvisionResult(error="Email already registered", error_code="EMAIL_EXISTS")
-@@ -529,6 +552,7 @@ class UserService:
+@@ -529,6 +558,7 @@ class UserService:
                      UserPreferences(user_id=user.user_id),
                      preferences_repository=self._prefs_repo,
                  )
@@ -3293,7 +3324,7 @@ index be7c9cf..6d285e5 100644
              token = await self._account_tokens.issue(new_id, "account_setup", ACCOUNT_SETUP_TTL)
              if on_call and not await self._user_repo.set_on_call_flags(new_id, on_call=True, backup=backup):
                  raise RuntimeError("the new account was not found")
-@@ -547,21 +571,30 @@ class UserService:
+@@ -547,21 +577,32 @@ class UserService:
              return ProvisionResult(error="Email already registered", error_code="EMAIL_EXISTS")
          except asyncio.CancelledError:
              logger.warning("privileged_account_provisioning_cancelled")
@@ -3304,9 +3335,11 @@ index be7c9cf..6d285e5 100644
          except Exception as e:
              logger.error("privileged_account_provisioning_failed", error_type=type(e).__name__)
 -            left = await self._remove_unfinished_account(new_id)
-+            # An insert whose connection failed can still be on its way.
-+            left = await self._remove_unfinished_account(
-+                new_id, may_arrive=not saved and isinstance(e, (OSError, asyncpg.PostgresError, asyncpg.InterfaceError)))
++            no_answer = not saved and isinstance(e, _NO_ANSWER)  # the insert can still be on its way
++            if not saved and not no_answer and isinstance(e, asyncpg.PostgresError):
++                left = None  # the database refused the insert, and with it the whole account
++            else:
++                left = await self._remove_unfinished_account(new_id, may_arrive=no_answer)
              return ProvisionResult(user_id=left, error=PROVISIONING_FAILED, error_code="PROVISION_FAILED")
  
 -    async def _remove_unfinished_account(self, user_id: UUID | None) -> UUID | None:
@@ -3332,7 +3365,7 @@ index be7c9cf..6d285e5 100644
          except Exception as e:
              logger.error("unfinished_account_not_removed", user_id=str(user_id), error_type=type(e).__name__)
              return user_id
-@@ -924,6 +957,7 @@ class UserService:
+@@ -924,6 +965,7 @@ class UserService:
          Returns:
              PasswordChangeResult indicating success or error
          """
@@ -3340,7 +3373,7 @@ index be7c9cf..6d285e5 100644
          try:
              user = await self._user_repo.get_by_id(user_id)
              if not user:
-@@ -951,6 +985,7 @@ class UserService:
+@@ -951,6 +993,7 @@ class UserService:
                  )
  
              # Persist the password, unless the account or its password changed since the read
@@ -3348,7 +3381,7 @@ index be7c9cf..6d285e5 100644
              if not await self._user_repo.replace_password_hash(
                  user_id, old_hash=user.password_hash, new_hash=new_password_hash,
              ):
-@@ -966,6 +1001,10 @@ class UserService:
+@@ -966,6 +1009,10 @@ class UserService:
  
              return PasswordChangeResult(success=True)
  
@@ -3359,7 +3392,7 @@ index be7c9cf..6d285e5 100644
          except Exception as e:
              logger.error("password_change_failed", user_id=str(user_id), error_type=type(e).__name__)
              return PasswordChangeResult(
-@@ -1005,6 +1044,9 @@ class UserService:
+@@ -1005,6 +1052,9 @@ class UserService:
              logger.info("account_setup_completed", user_id=str(user_id))
              return PasswordChangeResult(success=True, user_id=user_id)
  
@@ -3369,7 +3402,7 @@ index be7c9cf..6d285e5 100644
          except Exception as e:
              logger.error("account_setup_failed", error_type=type(e).__name__)
              return PasswordChangeResult(error=ACCOUNT_SETUP_FAILED, error_code="CHANGE_FAILED")
-@@ -1034,6 +1076,7 @@ class UserService:
+@@ -1034,6 +1084,7 @@ class UserService:
              EmailVerificationResult indicating success or error
          """
          verified_id: UUID | None = None
@@ -3377,7 +3410,7 @@ index be7c9cf..6d285e5 100644
          invalid_token = EmailVerificationResult(error="Invalid verification token", error_code="INVALID_TOKEN")
          already_verified = EmailVerificationResult(error="Email already verified", error_code="ALREADY_VERIFIED")
          try:
-@@ -1048,6 +1091,7 @@ class UserService:
+@@ -1048,6 +1099,7 @@ class UserService:
              if self._account_tokens is None:
                  logger.warning("verification_tokens_unavailable")
                  return invalid_token
@@ -3385,7 +3418,7 @@ index be7c9cf..6d285e5 100644
              completed = await self._account_tokens.complete_email_verification(
                  token, user_id=user_id, user_repository=self._user_repo,
              )
-@@ -1069,6 +1113,10 @@ class UserService:
+@@ -1069,6 +1121,10 @@ class UserService:
  
              return EmailVerificationResult(success=True, user_id=verified_id)
  
@@ -3396,7 +3429,7 @@ index be7c9cf..6d285e5 100644
          except Exception as e:
              logger.error("email_verification_failed", user_id=str(user_id), error_type=type(e).__name__)
              return EmailVerificationResult(
-@@ -1461,6 +1509,7 @@ class UserService:
+@@ -1461,6 +1517,7 @@ class UserService:
          # Imported here: infrastructure.repository imports this package.
          from ..infrastructure.repository import EntityNotFoundError
  
@@ -3404,7 +3437,7 @@ index be7c9cf..6d285e5 100644
          try:
              if not await self._account_exists(user_id):
                  return ConsentResult(error="User not found", error_code="USER_NOT_FOUND")
-@@ -1479,6 +1528,7 @@ class UserService:
+@@ -1479,6 +1536,7 @@ class UserService:
                  user_agent=user_agent,
              )
  
@@ -3412,7 +3445,7 @@ index be7c9cf..6d285e5 100644
              saved_consent = await self._consent_repo.save(consent)
  
              logger.info(
-@@ -1499,6 +1549,7 @@ class UserService:
+@@ -1499,6 +1557,7 @@ class UserService:
              return ConsentResult(
                  error=CONSENT_RECORD_FAILED,
                  error_code="RECORD_FAILED",
@@ -3518,27 +3551,28 @@ index dcb603c..f02ca7f 100644
          # Not an HTTPException: that would nest the code under "detail", and the pager's contract has it at the
          # top level, where a missing route's 404 cannot be mistaken for it.
 diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
-index 5c8db44..682ffed 100644
+index 5c8db44..c31bc54 100644
 --- a/services/user-service/src/oauth.py
 +++ b/services/user-service/src/oauth.py
-@@ -33,6 +33,7 @@ time; when that is ``None`` they 404, so existing suites and the frontend
+@@ -33,6 +33,8 @@ time; when that is ``None`` they 404, so existing suites and the frontend
  """
  from __future__ import annotations
  
 +import asyncio
++import contextlib
  import functools
  import hashlib
  import hmac
-@@ -43,7 +44,7 @@ import re
+@@ -43,7 +45,7 @@ import re
  import secrets
  import time
  from dataclasses import asdict, dataclass
 -from typing import Any, Callable, Literal
-+from typing import Any, Awaitable, Callable, Literal
++from typing import Any, AsyncIterator, Awaitable, Callable, Literal
  from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
  from uuid import UUID
  
-@@ -53,6 +54,7 @@ from fastapi.responses import RedirectResponse
+@@ -53,6 +55,7 @@ from fastapi.responses import RedirectResponse
  from pydantic import BaseModel, Field
  
  from solace_security.audit import AuditEventType, AuditOutcome
@@ -3546,7 +3580,7 @@ index 5c8db44..682ffed 100644
  
  from .api import TokenResponse
  from .api_deps import identity_backend_or_503, in_strict_environment, request_ip
-@@ -113,6 +115,7 @@ _LOGIN_FLOW = "login"
+@@ -113,6 +116,7 @@ _LOGIN_FLOW = "login"
  _LINK_FLOW = "link"
  
  _GOOGLE = "google"  # ``oauth_accounts.provider``
@@ -3554,17 +3588,34 @@ index 5c8db44..682ffed 100644
  
  _DEV_REDIRECT_URI = "http://localhost:8001/api/v1/auth/oauth/google/callback"
  _DEV_REDIRECT_ORIGINS = "http://localhost:3000"
-@@ -700,7 +703,8 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
-                     linked = True
+@@ -680,7 +684,7 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
+             svc.user_repository, getattr(svc, "step_up_guard", None), user_id, action=_LINK)
+         raise _invalid_credentials()
+ 
+-    async with audited_sign_in(user_id, action=_LINK) as progress:
++    async with _audited_link(user_id) as progress:
+         # The password may have changed while the verify waited for its thread.
+         password_hash = await _hash_of_password_now(
+             svc.user_repository, svc.password_service, user_id, request_data.password, user.password_hash,
+@@ -696,11 +700,15 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
+         try:
+             with identity_backend_or_503("google_link", user_id=user_id), identity_backend("account_link"):
+                 try:
++                    progress.unanswered = "oauth_accounts"
+                     await accounts.link(user_id, _GOOGLE, payload["subject"], password_hash=password_hash)
+-                    linked = True
++                    linked, progress.unanswered = True, None
                      if _is_unverified(user):
                          # If this fails, the next Google sign-in repairs it: the subject is linked now.
 -                        await svc.user_repository.mark_email_verified(user_id)
++                        progress.unanswered = "users"
 +                        await _verify_address(svc, user_id, action=_LINK, second_look=True)
++                        progress.unanswered = None
 +                        await _audit_account(AuditOutcome.SUCCESS, "email_verified", action=_LINK, user_id=user_id)
                  except OAuthSubjectAlreadyLinked:
                      reason = "oauth_subject_linked"
                      refused = HTTPException(
-@@ -719,10 +723,20 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
+@@ -719,13 +727,45 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
                  svc, request, user, amr=(_GOOGLE,), operation="google_link", refused=_invalid_credentials,
                  action=_LINK, progress=progress, password_hash=password_hash, reason_code="account_linked",
              )
@@ -3574,7 +3625,7 @@ index 5c8db44..682ffed 100644
 -                                       user_id=user_id, reason_code="account_linked")
 +        except BaseException as exc:
 +            # The link is for good, although no session began. One that the store neither confirmed nor refused may be: the
-+            # call failed, or it was cancelled. The row of ``audited_sign_in`` does not say so (WS-13.F6).
++            # call failed, or it was cancelled (WS-13.F6).
 +            async def write_row(outcome: AuditOutcome) -> None:
 +                await bounded(audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=outcome, action=_LINK,
 +                                               user_id=user_id, reason_code="account_linked"))
@@ -3589,7 +3640,32 @@ index 5c8db44..682ffed 100644
              raise
  
  
-@@ -789,6 +803,7 @@ async def _sign_in(
++@dataclass
++class _LinkProgress(SignInProgress):
++    """``unanswered`` is the store of a change that was sent and not confirmed."""
++
++    unanswered: str | None = None
++
++
++@contextlib.asynccontextmanager
++async def _audited_link(user_id: UUID) -> AsyncIterator[_LinkProgress]:
++    """``audited_sign_in`` for the link route: its row also names the store of a change that may still be made (WS-13.F6)."""
++    progress = _LinkProgress()
++    try:
++        yield progress
++    except Exception as exc:
++        if getattr(exc, "status_code", 500) >= 500:
++            await audit_auth_event(
++                AuditEventType.AUTH_LOGIN_FAILED, outcome=AuditOutcome.ERROR, action=_LINK, user_id=user_id,
++                reason_code="session_unavailable", session_id=progress.session_id,
++                extra=None if progress.unanswered is None else {"stores": progress.unanswered})
++        raise
++
++
+ async def _take_code(code_store: Any, code: str, *, flow: str, operation: str, action: str) -> dict[str, Any]:
+     """The payload of a one-time code of this ``flow``; 400 for every other code, which is then used up too."""
+     with identity_backend_or_503(operation), identity_backend("oauth_code_take"):
+@@ -789,6 +829,7 @@ async def _sign_in(
          pass
  
      logger.info("google_oauth_login_succeeded", user_id=str(user.user_id))
@@ -3597,7 +3673,7 @@ index 5c8db44..682ffed 100644
      await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.SUCCESS, action=action, user_id=user_id,
                             reason_code=reason_code, session_id=session.session_id, amr=amr, mfa=False)
      return TokenResponse(
-@@ -880,6 +895,13 @@ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResol
+@@ -880,6 +921,13 @@ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResol
      return GoogleResolution("link_required", user_id=existing.user_id)
  
  
@@ -3611,7 +3687,7 @@ index 5c8db44..682ffed 100644
  def _google_address(identity: GoogleIdentity) -> str:
      """The spelling under which registration stores the address, so that an account with it is found."""
      try:
-@@ -902,6 +924,7 @@ async def _linked_account(svc: Any, identity: GoogleIdentity, address: str) -> G
+@@ -902,6 +950,7 @@ async def _linked_account(svc: Any, identity: GoogleIdentity, address: str) -> G
      if user is not None and _is_unverified(user) and user.email == address:
          # The last step of the sign-in that linked it failed.
          user = await _mark_email_verified(svc, user)
@@ -3619,7 +3695,7 @@ index 5c8db44..682ffed 100644
      return GoogleResolution("user", user, user_id)
  
  
-@@ -910,6 +933,9 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
+@@ -910,6 +959,9 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
  
      Account and link are stored together: without the link nobody could use the account, and it would keep the address
      from its owner. It gets a random password that nobody knows: login is via Google.
@@ -3629,7 +3705,7 @@ index 5c8db44..682ffed 100644
      """
      password_hash = await svc.password_service.hash_password_async(secrets.token_urlsafe(32))
      result = await svc.user_service.create_user(
-@@ -919,7 +945,24 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
+@@ -919,7 +971,24 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
          send_verification_email=False,  # Google has proved the address
          external_identity=ExternalIdentity(_GOOGLE, identity.provider_user_id),
      )
@@ -3655,7 +3731,7 @@ index 5c8db44..682ffed 100644
  
  
  def _account_not_created() -> HTTPException:
-@@ -931,7 +974,49 @@ def _account_not_created() -> HTTPException:
+@@ -931,7 +1000,49 @@ def _account_not_created() -> HTTPException:
  async def _mark_email_verified(svc: Any, user: Any) -> Any:
      """The stored user, now verified; 403 if the account was deleted since it was read."""
      try:
@@ -3693,8 +3769,8 @@ index 5c8db44..682ffed 100644
 +    """The row of a change whose store call ended in ``exc``, unless a second look finds that it was not made.
 +
 +    No look for a cancelled request. A look that fails, hangs or is cancelled itself leaves the doubt, and so the row.
-+    Only for the link route: a change that the database finishes after the look has no row of its own there, only the
-+    ``session_unavailable`` of the sign-in, which names the account and not the change.
++    Only for the link route: a change that the database finishes after the look has no row of its own there. The row of the
++    sign-in names the account and the store that did not answer (``_audited_link``).
 +    """
 +    absent = False
 +    try:
@@ -3727,10 +3803,10 @@ index 90a4370..3091930 100644
  @pytest.mark.parametrize("interrupted", [AuditEventType.ADMIN_CLINICIAN_PROVISIONED,
 diff --git a/services/user-service/tests/test_ws13_f6_unconfirmed_changes_audit.py b/services/user-service/tests/test_ws13_f6_unconfirmed_changes_audit.py
 new file mode 100644
-index 0000000..6d47fb1
+index 0000000..f2c996a
 --- /dev/null
 +++ b/services/user-service/tests/test_ws13_f6_unconfirmed_changes_audit.py
-@@ -0,0 +1,1002 @@
+@@ -0,0 +1,1061 @@
 +"""WS-13.F6: a change that may be stored without an answer, an account that Google made, and a care team that was refused
 +or could not be read are in the audit trail."""
 +from __future__ import annotations
@@ -3760,6 +3836,7 @@ index 0000000..6d47fb1
 +    login,
 +    seed_user,
 +)
++from structlog.testing import capture_logs
 +
 +from scripts import provision_clinician as cli
 +from solace_security import audit_runtime
@@ -3946,9 +4023,9 @@ index 0000000..6d47fb1
 +        await release.wait()
 +
 +    monkeypatch.setattr(audit_runtime, "audit", hangs)
-+    started = time.monotonic()
-+    assert (await asyncio.wait_for(change.send(), 10)).status_code == change.status
-+    # The log of an unhandled error takes a second of its own in the test environment.
++    with capture_logs():  # to print the traceback of an unhandled error takes seconds on a busy machine
++        started = time.monotonic()
++        assert (await asyncio.wait_for(change.send(), 10)).status_code == change.status
 +    assert time.monotonic() - started < 4 and begun == [change.what[0]]
 +    release.set()
 +
@@ -4091,16 +4168,18 @@ index 0000000..6d47fb1
 +    assert _whose(call) == ("system", "provision_clinician_cli", str(left.user_id)) and command.closed == [1]
 +
 +
-+def test_an_account_that_the_command_removed_again_needs_no_row(command, monkeypatch) -> None:
++@pytest.mark.parametrize("error", [ConnectionError, asyncpg.InsufficientPrivilegeError])
++def test_an_account_that_the_command_removed_again_needs_no_row(command, monkeypatch, error) -> None:
 +    async def down(*args: Any, **kwargs: Any) -> None:
-+        raise ConnectionError(SECRET_TEXT)
++        raise error(SECRET_TEXT)
 +
 +    monkeypatch.setattr(command.tokens, "issue", down)
 +    assert command.run()[:2] == (1, []) and command.spy.calls == []
++    assert [u for u in asyncio.run(command.users.list_users()) if u.role is UserRole.CLINICIAN] == []
 +
 +
 +@pytest.mark.parametrize("error", [ConnectionResetError, asyncpg.ConnectionDoesNotExistError, asyncpg.AdminShutdownError,
-+                                   asyncpg.InterfaceError])
++                                   asyncpg.CrashShutdownError, asyncpg.InterfaceError, TimeoutError])
 +def test_an_account_whose_insert_lands_after_its_removal_is_in_an_error_row(command, monkeypatch, error) -> None:
 +    """The line broke at the COMMIT, and the database finishes it only after the DELETE found nothing."""
 +    save, delete, waiting = command.users.save_with_preferences, command.users.delete, []
@@ -4123,6 +4202,28 @@ index 0000000..6d47fb1
 +    [call] = command.spy.calls
 +    assert _what(call) == (E.ADMIN_CLINICIAN_PROVISIONED, O.ERROR, "provision_clinician", "account_left_behind")
 +    assert _whose(call) == ("system", "provision_clinician_cli", str(left.user_id)) and command.closed == [1]
++
++
++@pytest.mark.parametrize("removal", ["finds nothing", "fails too"])
++@pytest.mark.parametrize("error", [asyncpg.CheckViolationError, asyncpg.InsufficientPrivilegeError, asyncpg.UndefinedColumnError,
++                                   asyncpg.QueryCanceledError, asyncpg.DataError])
++def test_an_account_whose_insert_the_database_refused_is_not_named(command, monkeypatch, error, removal) -> None:
++    """The refusal ended the transaction, so nothing can still arrive: a row would name an account that never was."""
++    async def refused(*args: Any, **kwargs: Any) -> None:
++        raise error(SECRET_TEXT)
++
++    monkeypatch.setattr(command.users, "save_with_preferences", refused)
++    if removal == "fails too":
++        monkeypatch.setattr(command.users, "delete", refused)
++    code, out, message = command.run()
++    assert (code, out) == (1, []) and "no account was created" in message and command.spy.calls == []
++
++
++def test_an_account_whose_insert_got_no_answer_and_that_was_removed_needs_no_row(command, monkeypatch) -> None:
++    _loses_the_answer(monkeypatch, command.users, "save_with_preferences")
++    code, out, message = command.run()
++    assert (code, out) == (1, []) and "no account was created" in message and command.spy.calls == []
++    assert [u for u in asyncio.run(command.users.list_users()) if u.role is UserRole.CLINICIAN] == []
 +
 +
 +def test_a_stored_account_that_is_gone_before_its_removal_needs_no_row(command, monkeypatch) -> None:
@@ -4443,7 +4544,7 @@ index 0000000..6d47fb1
 +        method="link" if linked else "mark_email_verified", look="get_user_id" if linked else "get_by_id",
 +        doubt=(E.AUTH_OAUTH_LOGIN, O.ERROR, LINK, "account_linked") if linked
 +        else _security(O.ERROR, LINK, "email_verification_unavailable"),
-+        certain=[] if linked else [partial])
++        certain=[] if linked else [partial], table="oauth_accounts" if linked else "users")
 +
 +
 +def _after_the_change(monkeypatch, change: SimpleNamespace, then: Any) -> None:
@@ -4463,17 +4564,51 @@ index 0000000..6d47fb1
 +    monkeypatch.setattr(change.store, change.look, looks)
 +
 +
++@pytest.mark.parametrize("lands", [True, False])
 +@pytest.mark.parametrize("name", ["link", "address"])
-+async def test_a_change_that_a_second_look_does_not_find_has_no_row(world, monkeypatch, name) -> None:
-+    """On the link route only, as two cases of WS-08.14 ask. One that lands after the look is named by no row."""
++async def test_a_change_that_a_second_look_does_not_find_is_in_the_row_of_the_sign_in(world, monkeypatch, name, lands) -> None:
++    """No row of its own, as two cases of WS-08.14 ask. The database can make the change after the look, and no later
++    sign-in names it, so the row of this one names the account and the store that did not answer."""
 +    change = await _unanswered(world, monkeypatch, name)
++    make, look, late = getattr(change.store, change.method), getattr(change.store, change.look), []
++
++    async def cut_off(*args: Any, **kwargs: Any) -> None:
++        late.append((args, kwargs))
++        raise ConnectionError(SECRET_TEXT)
++
++    async def looks(*args: Any) -> Any:
++        found = await look(*args)
++        if lands and late:
++            args, kwargs = late.pop()
++            await make(*args, **kwargs)
++        return found
++
++    monkeypatch.setattr(change.store, change.method, cut_off)
++    monkeypatch.setattr(change.store, change.look, looks)
++    assert (await _link(world)).status_code == 503
++    assert [_what(call) for call in world.spy.calls] == [*change.certain, LINK_FAILED]
++    user, row = await _account(world), world.spy.calls[-1]
++    assert _whose(row) == ("user", str(user.user_id), str(user.user_id)) and row["details"]["stores"] == change.table
++    if name == "link":
++        assert (await change.store.get_user_id("google", "g-own") == user.user_id) is lands
++    else:
++        assert user.email_verified is lands
++
++
++@pytest.mark.parametrize("verified", [True, False])
++async def test_a_link_without_a_session_blames_no_store_of_a_change(world, monkeypatch, verified) -> None:
++    await (seed_user(world.state, email="owner@example.com") if verified else _pending_owner(world))
++    _google(world)
 +
 +    async def down(*args: Any, **kwargs: Any) -> None:
 +        raise ConnectionError(SECRET_TEXT)
 +
-+    monkeypatch.setattr(change.store, change.method, down)
++    monkeypatch.setattr(world.state.session_manager, "create_session", down)
 +    assert (await _link(world)).status_code == 503
-+    assert [_what(call) for call in world.spy.calls] == [*change.certain, LINK_FAILED]
++    assert [_what(call) for call in world.spy.calls] == [
++        *([] if verified else [_security(O.SUCCESS, LINK, "email_verified")]),
++        (E.AUTH_OAUTH_LOGIN, O.PARTIAL, LINK, "account_linked"), LINK_FAILED]
++    assert not any("stores" in call["details"] for call in world.spy.calls)
 +
 +
 +@pytest.mark.parametrize("name", ["link", "address"])
@@ -4933,6 +5068,74 @@ index a3cbe1c..12171a5 100644
              yield
  
      return _dependency
+diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
+index 8220314..dd7ccc2 100644
+--- a/tests/bootstrap/test_mvp_036_alert_rules.py
++++ b/tests/bootstrap/test_mvp_036_alert_rules.py
+@@ -3,8 +3,7 @@
+ fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
+ 
+ Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
+-import math, re, subprocess, time, uuid
+-from functools import partial
++import math, re, subprocess
+ from pathlib import Path
+ import pytest, yaml
+ 
+@@ -210,7 +209,7 @@ def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage
+     assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
+     assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
+     assert "alertmanager_data" in frag["volumes"]
+-    assert am["tmpfs"] == ["/run/alertmanager:uid=65534,gid=65534,mode=0700"]
++    assert am["tmpfs"] == ["/run/alertmanager"]
+     assert am["restart"] == "unless-stopped"
+     assert am["environment"]["ALERTMANAGER_SMTP_REQUIRE_TLS"] == "${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}"
+ 
+@@ -245,14 +244,9 @@ VALID_ENV = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_EMAIL_FR
+ RENDER = "/bin/sh /etc/alertmanager-src/render-config.sh"
+ CONFIG = "/run/alertmanager/alertmanager.yml"
+ 
+-def _tmpfs():
+-    # the image runs as nobody and has no /run, so the config directory is a tmpfs: the one of the fragment
+-    frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
+-    (tmpfs,) = frag["services"]["alertmanager"]["tmpfs"]
+-    return ["--tmpfs", tmpfs]
+-
+ def _alertmanager(env, script):
+-    args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
++    # the image runs as nobody and has no /run, so the config directory is a tmpfs, as in the fragment
++    args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
+     for name, value in env.items():
+         args += ["-e", f"{name}={value}"]
+     return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
+@@ -264,27 +258,6 @@ def test_rendered_alertmanager_config_is_valid():
+     out = _alertmanager(VALID_ENV, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG}")
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
+-@pytest.mark.integration
+-@pytest.mark.realinfra
+-def test_alertmanager_starts_again_after_a_restart_of_its_container():
+-    """A plain tmpfs is root's own at the second start: the config could not be written, and no alert was mailed after a
+-    crash or a reboot (found by the restore drill of WS-05.17)."""
+-    env = [arg for name, value in VALID_ENV.items() for arg in ("-e", f"{name}={value}")]
+-    name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
+-    docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
+-    docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
+-            "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "/etc/alertmanager-src/render-config.sh"], check=True)
+-    try:
+-        for start in ("first", "second", "third"):
+-            if start != "first":
+-                docker(["docker", "restart", "-t", "5", name], check=True)
+-            deadline = time.monotonic() + 30
+-            while (ready := docker(["docker", "exec", name, *HEALTHCHECK[1:]])).returncode and time.monotonic() < deadline:
+-                time.sleep(0.5)
+-            assert ready.returncode == 0, f"{start} start: {docker(['docker', 'logs', '--tail', '5', name]).stderr}"
+-    finally:
+-        docker(["docker", "rm", "-f", "-v", name])
+-
+ @pytest.mark.integration
+ @pytest.mark.realinfra
+ def test_rendered_config_mails_every_alert_and_repeats_crisis_alerts_hourly():
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py
 new file mode 100644
 index 0000000..2024e96

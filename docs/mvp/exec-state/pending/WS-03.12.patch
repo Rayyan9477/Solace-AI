@@ -1,0 +1,586 @@
+diff --git a/Caddyfile b/Caddyfile
+index 24bf524..b2e63ff 100644
+--- a/Caddyfile
++++ b/Caddyfile
+@@ -24,12 +24,28 @@
+ #   - a path with a decoded control character is refused (400) before the proxy;
+ #   - X-Forwarded-For: Caddy trusts no incoming XFF (no trusted_proxies) and appends exactly
+ #     one hop, so the apps run with TRUSTED_PROXY_HOPS=1 in strict (D-26);
+-#   - no access log: request lines can carry identifiers.
++#   - no access log: request lines can carry identifiers;
++#   - request size and slow peers are bounded here (MVP-115); per-user and per-IP throttling is
++#     not: that is the app limiter (solace_security, IF-04).
+ 
+ {
+     email {$CADDY_ADMIN_EMAIL}
+     # Use staging issuer first to validate setup without hitting rate limits:
+     # acme_ca https://acme-staging-v02.api.letsencrypt.org/directory
++
++    # Limits on a slow client, for every site below. An upgraded (WebSocket) connection leaves the
++    # HTTP server over HTTP/1.1, so they do not end it. No HTTP/3: Caddy applies none of them to it.
++    # When read_body fires, Go cancels the request, and Caddy 2.8 answers a cancelled proxy request with an
++    # empty 200. So each app proxy has flush_interval -1, which ignores that cancel: the client gets a 5xx.
++    # A request that arrived whole is then also finished when its client leaves.
++    servers {
++        protocols h1 h2
++        timeouts {
++            read_header 10s
++            read_body 30s
++            idle 2m
++        }
++    }
+ }
+ 
+ # Paths the edge never forwards: metrics, API docs, status, readiness and health reports and
+@@ -58,6 +74,10 @@
+     encode zstd gzip
+     import security_headers
+     header X-Frame-Options "DENY"
++    # A larger body gets 413 here, before any app or crisis screen sees it; no chat payload is near it.
++    request_body {
++        max_size 1MB
++    }
+ 
+     # Crisis alerts (IF-09, MVP-042): the one-time acknowledgement link and the clinician acknowledge
+     # and resolve routes are served by notification-service; nothing else of its API is public. Caddy
+@@ -73,6 +93,11 @@
+                 health_passes 1
+                 lb_try_duration 10s
+                 lb_try_interval 250ms
++                flush_interval -1
++                transport http {
++                    dial_timeout 5s
++                    response_header_timeout 30s
++                }
+             }
+         }
+     }
+@@ -87,6 +112,13 @@
+             health_passes 1
+             lb_try_duration 10s
+             lb_try_interval 250ms
++            flush_interval -1
++            # A turn has ORCHESTRATOR_TURN_TIMEOUT_SECONDS (20), but a batch of 10 messages may take 105 s
++            # (docs/api/orchestrator.md), and an edge that gives up earlier loses its crisis replies.
++            transport http {
++                dial_timeout 5s
++                response_header_timeout 110s
++            }
+         }
+     }
+ }
+@@ -96,6 +128,9 @@
+ {$CADDY_AUTH_SITE} {
+     encode zstd gzip
+     import security_headers
++    request_body {
++        max_size 1MB
++    }
+ 
+     route {
+         import never_routed
+@@ -107,6 +142,11 @@
+             health_passes 1
+             lb_try_duration 10s
+             lb_try_interval 250ms
++            flush_interval -1
++            transport http {
++                dial_timeout 5s
++                response_header_timeout 30s
++            }
+         }
+     }
+ }
+diff --git a/docs/mvp/exec-state/reports/WS-03.12-report.md b/docs/mvp/exec-state/reports/WS-03.12-report.md
+new file mode 100644
+index 0000000..1a8d78e
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-03.12-report.md
+@@ -0,0 +1,145 @@
++# WS-03.12 report: edge request-size and timeout limits (MVP-115)
++
++## Files
++- `Caddyfile`: global `servers { timeouts { read_header 10s, read_body 30s, idle 2m } }`; `request_body { max_size 1MB }`
++  in the API and auth sites; `transport http { dial_timeout 5s, response_header_timeout 30s }` in all three app
++  proxies; a header note pointing to the app limiter. Grafana, Jaeger and apex sites unchanged (the global
++  timeouts apply to them too).
++- `tests/deploy/test_mvp_115_caddy_limits.py` (new): the brief's three cases (import lines split by ruff), plus
++  adapted-config cover of every app site and proxy, running-edge cases against a stand-in upstream (413, 504, slow
++  header and slow body, WebSocket silent for 42 s), and a guard that the TLS edge offers no WebSocket over HTTP/2.
++
++## Evidence
++- RED (before the edit): 5 failed, 2 passed. No `request_body` (`0 >= 2`), no `max_size`, `read_header_timeout`
++  KeyError, 1,000,001 bytes answered 200, and the slow-peer case timed out. The 2 passes: no false claim left
++  (WS-03.5 removed it) and the HTTP/2 guard.
++- First GREEN run: 6 of 7; the stand-in upstream ignored chunked bodies (test fault, fixed).
++- GREEN: `7 passed`.
++- Regression (Docker on): test_mvp_250 + 042 + 117 + 349 `282 passed`; lint gate + import roots `18 passed`;
++  config_secrets_hardening `65 passed`; alignment `17 passed`; config_service `231 passed`;
++  tests/deploy unit tier (`-m "not realinfra"`) `809 passed, 34 skipped, 40 deselected`.
++- The whole tests/deploy with real infra was interrupted by me after 30 min (155 passed, 1 failed). The failure,
++  `test_mvp_037_backup_restore.py::test_restore_to_a_point_in_time_and_its_refusals` (the host's key file json
++  "missing or empty"), is not in a file of this lane and passed when run alone (`1 passed`, 4.5 min). Its error
++  shows no time limit, so I report it as cross-talk or a flake, not as load.
++
++## Proposed rulings
++- A body over 1 MB gets 413 at the edge before any screen; accept (same class as R-16; the largest batch chat
++  payload is about 0.5 MB even fully escaped) - cost if wrong: one number.
++- `response_header_timeout 30s` kept as briefed for the orchestrator, although `/batch` with no HIGH or CRITICAL
++  message has no overall deadline (10 messages, 2 at a time, 20 s each) and can exceed it - a second proxy block
++  for one route would change the edge's routing contract (test_mvp_250) - cost if wrong: a slow calm batch gets
++  504 and its replies (ELEVATED resources included) are not shown, while the turns still run.
++- Extra edge cases live in the new test file, with `python:3.12-slim` as a stand-in upstream - the brief's cases
++  only read config - cost if wrong: about a minute of realinfra test time.
++
++## Hand-offs
++- Orchestrator owner: give `/batch` an overall answer deadline below 30 s (as the crisis path has), or confirm that
++  no client uses it.
++- Whoever bumps Caddy: `test_tls_edge_offers_no_websocket_over_http2` must stay green. A WebSocket over HTTP/2
++  would fall under `read_body` and the 1 MB cap.
++
++## Not verified
++- No full stack. Controller run: the dev stack with the orchestrator, one authenticated WebSocket chat through
++  `http://api.localhost:8088/api/v1/orchestrator/ws/<session>` (check the route prefix) held over 40 s, then a
++  second message; and one normal `/chat` turn.
++- The read timeouts were probed over HTTP/1.1 only. HTTP/2 and HTTP/3 slow clients were not (I believe Caddy 2.8
++  does not apply them to HTTP/3; not checked). 413 was probed over HTTP/1.1 only.
++- Strict with real ACME certificates.
++
++## Fix round 1
++
++This section replaces the parts of the text above that it contradicts (the 30 s of the orchestrator proxy, the
++`/batch` ruling and hand-off, and the HTTP/2 and HTTP/3 notes).
++
++| Finding | Result |
++|---|---|
++| CRITICAL-1 (empty 200 for an unfinished body) | **Open in this patch alone.** The test is written and red on the pinned Caddy 2.8. The fix is the image bump below, in files this lane may not edit |
++| CRITICAL-2 and SPEC-1 (batch cut at 30 s) | Fixed: the orchestrator proxy waits 110 s, above the 105 s of docs/api/orchestrator.md |
++| CRITICAL-3 (no limits over HTTP/3) | Fixed: `protocols h1 h2` in the global `servers` block. The 443/udp publication is a hand-off |
++| SPEC-2 (copied comment) | Fixed: only the orchestrator proxy names the turn timeout |
++
++### CRITICAL-1: Caddy must go to 2.11.9, not 2.10
++- **2.10 does not fix it.** On 2.10.2, 5 of 5 runs of the new test (9 unfinished requests each) still had an empty 200
++  in them. It is a race: v2.10.2 `reverseproxy.go:574` still returns nil on `context.Canceled`.
++- 2.11.5 is the first release that writes a 499 there (read from the sources of 2.11.0 to 2.11.9). With 2.11.9, 6 of 6
++  runs passed with the final assertion: every answer 499 or 504. An earlier run failed only because my first assertion
++  did not accept 499.
++- I found no Caddyfile setting that fixes it on 2.8. `read_body 30s` is required by the brief, so it stays.
++
++**Must land together with this patch** (the owner of the compose file, or WS-03.17 with its digest):
++1. `docker-compose.yml:928` `image: caddy:2.8-alpine` -> `caddy:2.11.9-alpine`
++   (index digest on mirror.gcr.io `sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0`).
++2. `tests/deploy/conftest.py:406` `CADDY_IMAGE` -> the same string (test_mvp_250 compares them).
++3. `docs/runbooks/secrets.md:158` names the old tag in the `hash-password` command.
++
++Also for the compose owner, not urgent: drop `443:443/udp` in `docker-compose.prod.yml:162` and the udp entry in
++`test_mvp_250::test_strict_edge_publishes_80_443_only_and_uses_plain_hosts`. Nothing listens there any more.
++
++### Evidence
++- RED (old Caddyfile, Caddy 2.8): `6 failed, 5 passed`: no `protocols` key; 30 is not above 105; the comment in the
++  other two proxies; `HTTP/1.1 200 OK` for unfinished bodies; 504 for a batch of 45 s; `Alt-Svc: h3=":443"` offered.
++- GREEN in this worktree (Caddy 2.8): `1 failed, 10 passed`; the failure is CRITICAL-1's test.
++- GREEN with the bump, in a scratch copy with items 1 and 2 (`2.11-alpine`, which was 2.11.9): test_mvp_115 + 042 +
++  117 + 250 `144 passed`.
++- By hand on a TLS edge, on 2.8 and on 2.11.9: a batch that takes 104 s gets its 200 over HTTP/1.1 and over HTTP/2; a
++  slow body over HTTP/2 gets 502.
++- Regression in this worktree: lint gate + import roots `18 passed`; tests/deploy without real infra `811 passed, 34
++  skipped, 42 deselected`; with real infra test_mvp_115 + 250 + 042 + 117 + 349 `1 failed, 292 passed` (CRITICAL-1's
++  test). The other real-infra files of tests/deploy were not run again in this round.
++
++### Rulings proposed
++- The whole orchestrator proxy waits 110 s, not only `/batch` - a second proxy for one route breaks the routing contract
++  of test_mvp_250, and the app bounds a turn itself (20 s) - cost if wrong: a hung orchestrator holds a request for 110 s
++  instead of 30 s. This departs from the brief and the readiness section (30 s in all three).
++- No HTTP/3 at the edge - cost if wrong: slower connections on bad mobile links; one line brings it back.
++- An unfinished body may be answered 499 or 504 - cost if wrong: a client that treats 4xx as final does not retry.
++
++### Not verified
++- Caddy 2.11.9 in the full stack (entrypoint, read-only root, volumes written by 2.8, real ACME). Controller run, after
++  the bump: the dev stack with one `/chat` turn, one calm batch of 10, and a WebSocket held over 40 s; then one strict
++  boot with `caddy` healthy.
++- The automatic :80 redirect of strict is not a site of this file, so Caddy's own defaults apply there, not these limits.
++
++## Fix round 2
++
++This section replaces the CRITICAL-1 part of "Fix round 1" (the row, the image bump that "must land together", and "I
++found no Caddyfile setting that fixes it on 2.8").
++
++**CRITICAL-1 is fixed in the Caddyfile, on the pinned Caddy 2.8. No image bump is needed.**
++- Cause: when `read_body` fires, Go cancels the request context; `reverseproxy.go:533` (v2.8.4) drops
++  `context.Canceled` and returns nil, so an empty 200 goes out.
++- Fix: `flush_interval -1` in all three app proxies. With it, the round trip runs on a context that the client cannot
++  cancel (`reverseproxy.go:781`, and documented in Caddy's reverse_proxy page). The stalled body then reaches Caddy as a
++  read timeout: 504 over HTTP/1.1, 502 over HTTP/2.
++- Side effects: responses are flushed at once; and a request that arrived whole goes on when its client leaves (a turn
++  or an acknowledgement is finished), bounded by `response_header_timeout`.
++
++### Evidence
++- RED (before the edit, Caddy 2.8): the status-line test `1 failed`, `HTTP/1.1 200 OK` for the unfinished requests; the
++  adapted-config test `1 failed` (`flush_interval` None, not -1).
++- GREEN: test_mvp_115 with real infra, `11 passed`, twice.
++- Race probe, 5 rounds of 36 unfinished requests (3 proxies, 3 kinds of body): 2.8.4 answered 504 180 times of 180;
++  2.11.9 answered 504 or 499, never 2xx, so a later bump keeps the fix.
++- The same probe on both versions: the upstream finished a POST whose client left after sending it, and saw the close of
++  a WebSocket whose client left.
++- TLS edge on 2.8.4 by hand (curl): api and auth 504 over HTTP/1.1, 502 over HTTP/2.
++- Regression, Docker on: test_mvp_250 + 042 + 117 + 349 `282 passed`; the other real-infra cases of tests/deploy
++  `14 passed`; tests/deploy without real infra `811 passed, 34 skipped, 42 deselected`; lint gate + import roots
++  `18 passed`.
++- One earlier run of the 282 cases was stopped by my own 580 s limit, with no result; the run above is the whole set.
++
++### Open, not changed
++- **Grafana and Jaeger have the same defect**: on the TLS edge the Grafana site answered an unfinished body with 200 over
++  HTTP/1.1 (Jaeger has the same bare proxy; not probed). The readiness section says "leave unchanged", so I did. These
++  are operator dashboards. The fix is `reverse_proxy grafana:3000 { flush_interval -1 }` (and Jaeger), or Caddy 2.11.9.
++
++### Rulings proposed
++- `flush_interval -1` on 2.8 instead of an image bump - it needs no file outside this task - cost if wrong: the bump of
++  round 1, already tried.
++- Grafana and Jaeger stay as they are - the readiness section says so - cost if wrong: an operator on a bad link believes
++  that a dashboard was saved.
++
++### Not verified
++- The full stack. Controller run: the dev stack with one `/chat` turn, one calm batch of 10, and a WebSocket held over
++  40 s and then used again; then one strict boot with `caddy` healthy.
+diff --git a/tests/deploy/test_mvp_115_caddy_limits.py b/tests/deploy/test_mvp_115_caddy_limits.py
+new file mode 100644
+index 0000000..b5837de
+--- /dev/null
++++ b/tests/deploy/test_mvp_115_caddy_limits.py
+@@ -0,0 +1,336 @@
++"""MVP-115: the edge bounds request bodies and slow clients, and no longer promises rate limiting it does not do."""
++import json
++import re
++
++import pytest
++
++from tests.deploy.conftest import REPO
++
++CADDYFILE = (REPO / "Caddyfile").read_text(encoding="utf-8")
++
++def test_no_false_rate_limit_claim():
++    assert "rate_limit" not in CADDYFILE and "Per-IP rate limit" not in CADDYFILE
++
++def test_bodies_and_timeouts_are_bounded():
++    assert len(re.findall(r"request_body\s*\{\s*max_size\s+1MB\s*\}", CADDYFILE)) >= 2
++    assert re.search(r"read_header\s+10s", CADDYFILE) and re.search(r"read_body\s+30s", CADDYFILE)
++    assert CADDYFILE.count("response_header_timeout 30s") >= 2
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_adapted_limits(caddy_adapt):
++    text = json.dumps(caddy_adapt({"CADDY_API_SITE": "http://api.example.test", "CADDY_AUTH_SITE": "http://auth.example.test",
++                                   "DOMAIN": "example.test", "CADDY_ADMIN_EMAIL": "ops@example.test",
++                                   "BASIC_AUTH_HASH": "$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG"}))
++    assert '"max_size": 1000000' in text or '"max_size": 1048576' in text
++    assert '"read_header_timeout"' in text and '"response_header_timeout"' in text
++
++# --- additions (W4-W5 readiness, WS-03.12): all three app proxies, and the limits on a running edge ----------
++import http.client  # noqa: E402,I001  (below the brief's verbatim block)
++import secrets  # noqa: E402
++import shutil  # noqa: E402
++import socket  # noqa: E402
++import ssl  # noqa: E402
++import subprocess  # noqa: E402
++import time  # noqa: E402
++from concurrent.futures import ThreadPoolExecutor  # noqa: E402
++from tests.deploy.conftest import CADDY_IMAGE, _free_port  # noqa: E402
++
++MAX_BODY = 1_000_000
++SECOND = 1_000_000_000  # Caddy's JSON durations are nanoseconds
++ENV = {"CADDY_API_SITE": "http://api.localhost:8088", "CADDY_AUTH_SITE": "http://auth.localhost:8088",
++       "DOMAIN": "localhost", "CADDY_ADMIN_EMAIL": "dev-ops@example.invalid",
++       "BASIC_AUTH_HASH": "$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG"}
++UPSTREAM_IMAGE = "python:3.12-slim"
++BATCH_ANSWER_SECONDS = 105  # docs/api/orchestrator.md: how long a client waits for a batch of 10 messages
++# The three app proxies: upstream, its site and a public path of it (dev host names).
++PROXIES = {"orchestrator-service:8000": ("api.localhost:8088", "/api/v1/orchestrator/chat"),
++           "notification-service:8003": ("api.localhost:8088", "/api/v1/notifications/crisis-alerts/ack/t"),
++           "user-service:8001": ("auth.localhost:8088", "/api/v1/auth/login")}
++# Stands in for the three app services: /live, a POST that counts its body, an upgrade that echoes the raw stream,
++# /batch, which answers after 45 s, and /hang, which never sends response headers in time.
++UPSTREAM = '''
++import threading, time
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++class Handler(BaseHTTPRequestHandler):
++    protocol_version = "HTTP/1.1"
++
++    def answer(self, body):
++        self.send_response(200)
++        self.send_header("Content-Length", str(len(body)))
++        self.end_headers()
++        self.wfile.write(body)
++
++    def do_GET(self):
++        if self.headers.get("Upgrade", "").lower() == "websocket":
++            self.send_response(101)
++            self.send_header("Upgrade", "websocket")
++            self.send_header("Connection", "Upgrade")
++            self.end_headers()
++            while data := self.connection.recv(1024):
++                self.connection.sendall(data)
++            self.close_connection = True
++            return
++        if self.path.endswith("/hang"):
++            time.sleep(60)
++        self.answer(b"ok")
++
++    def do_POST(self):  # reads the whole body, chunked or not, as an app does, before it answers
++        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
++            got = 0
++            while line := self.rfile.readline().strip():
++                if not (size := int(line, 16)):
++                    break
++                got += len(self.rfile.read(size))
++                self.rfile.readline()
++            else:
++                self.close_connection = True
++                return
++        else:
++            left = int(self.headers.get("Content-Length", 0))
++            got = 0
++            while got < left and (chunk := self.rfile.read(min(65536, left - got))):
++                got += len(chunk)
++        if self.path.endswith("/batch"):
++            time.sleep(45)
++        self.answer(str(got).encode())
++
++for port in (8000, 8001, 8003):
++    threading.Thread(target=ThreadingHTTPServer(("", port), Handler).serve_forever).start()
++'''
++
++def _walk(node):
++    if isinstance(node, dict):
++        yield node
++        for value in node.values():
++            yield from _walk(value)
++    elif isinstance(node, list):
++        for value in node:
++            yield from _walk(value)
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_adapted_limits_cover_every_app_site_and_proxy(caddy_adapt):
++    cfg = caddy_adapt({**ENV, "CADDY_API_SITE": "http://api.example.test", "CADDY_AUTH_SITE": "http://auth.example.test"})
++    for server in cfg["apps"]["http"]["servers"].values():
++        assert (server["read_header_timeout"], server["read_timeout"], server["idle_timeout"]) == (
++            10 * SECOND, 30 * SECOND, 120 * SECOND)
++        assert server["protocols"] == ["h1", "h2"]  # Caddy applies none of the limits above to HTTP/3
++    sites = {h: r["handle"] for s in cfg["apps"]["http"]["servers"].values() for r in s["routes"]
++             for m in r.get("match", []) for h in m.get("host", [])}
++    proxies = []
++    for host in ("api.example.test", "auth.example.test"):
++        nodes = list(_walk(sites[host]))
++        assert [n.get("max_size") for n in nodes if n.get("handler") == "request_body"] == [MAX_BODY], host
++        proxies += [n for n in nodes if n.get("handler") == "reverse_proxy"]
++    limits = {p["upstreams"][0]["dial"]: (p["transport"]["dial_timeout"] / SECOND,
++                                          p["transport"]["response_header_timeout"] / SECOND) for p in proxies}
++    assert limits == {"notification-service:8003": (5, 30), "orchestrator-service:8000": (5, 110), "user-service:8001": (5, 30)}
++    # -1 keeps a cancelled client context away from the proxy: Caddy 2.8 turns that into an empty 200 (test below)
++    assert {p["upstreams"][0]["dial"]: p.get("flush_interval") for p in proxies} == dict.fromkeys(PROXIES, -1)
++
++def test_the_edge_waits_for_a_batch_as_long_as_the_api_documents():
++    document = (REPO / "docs" / "api" / "orchestrator.md").read_text(encoding="utf-8")
++    assert f"wait {BATCH_ANSWER_SECONDS} seconds for 10 messages" in document
++    block = CADDYFILE.split("reverse_proxy orchestrator-service:8000 {", 1)[1]
++    wait = re.search(r"response_header_timeout\s+(\d+)s", block)
++    assert wait and int(wait[1]) > BATCH_ANSWER_SECONDS
++
++def test_only_the_orchestrator_proxy_is_tied_to_the_turn_timeout():
++    before, orchestrator, after = re.split(r"(reverse_proxy orchestrator-service:8000 \{.*?\n        \})", CADDYFILE, flags=re.S)
++    assert "ORCHESTRATOR_TURN_TIMEOUT_SECONDS" in orchestrator
++    assert "ORCHESTRATOR_TURN_TIMEOUT_SECONDS" not in before + after
++
++def _docker(*args: str, check: bool = True, timeout: int = 120) -> subprocess.CompletedProcess:
++    # S603: a docker argv list (no shell) built from the test's own literals
++    return subprocess.run([shutil.which("docker") or "docker", *args], capture_output=True, check=check,  # noqa: S603
++                          timeout=timeout)
++
++def _start_caddy(name: str, caddyfile, env: dict, ports: list, network: str | None = None) -> None:
++    args = ["run", "-d", "--rm", "--name", name, "-v", f"{caddyfile.as_posix()}:/etc/caddy/Caddyfile:ro"]
++    for published in ports:
++        args += ["-p", published]
++    for key, value in env.items():
++        args += ["-e", f"{key}={value}"]
++    if network:
++        args += ["--network", network]
++    _docker(*args, CADDY_IMAGE)
++
++def _status(port: int, method: str, path: str, body=None, *, chunked: bool = False, host: str = "api.localhost:8088") -> int:
++    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
++    try:
++        try:
++            conn.request(method, path, body=body, headers={"Host": host}, encode_chunked=chunked)
++        except (BrokenPipeError, ConnectionResetError):
++            pass  # the edge may answer and close before it has read everything
++        return conn.getresponse().status
++    finally:
++        conn.close()
++
++@pytest.fixture(scope="module")
++def edge(tmp_path_factory):
++    """The repo Caddyfile (dev sites) in the pinned image, in front of a stand-in upstream; yields the port."""
++    tag = f"ws0312-{secrets.token_hex(4)}"
++    script = tmp_path_factory.mktemp("upstream") / "upstream.py"
++    script.write_text(UPSTREAM, encoding="utf-8")
++    port = _free_port()
++    _docker("network", "create", tag)
++    try:
++        _docker("run", "-d", "--rm", "--name", f"{tag}-up", "--network", tag,
++                "--network-alias", "orchestrator-service", "--network-alias", "user-service",
++                "--network-alias", "notification-service", "-v", f"{script.as_posix()}:/upstream.py:ro",
++                UPSTREAM_IMAGE, "python", "/upstream.py", timeout=600)
++        _start_caddy(f"{tag}-caddy", REPO / "Caddyfile", ENV, [f"127.0.0.1:{port}:8088"], tag)
++        deadline = time.monotonic() + 60
++        while True:
++            try:
++                if _status(port, "GET", "/live") == 200:
++                    break
++            except (OSError, http.client.HTTPException):
++                pass
++            assert time.monotonic() < deadline, "the edge did not come up"
++            time.sleep(1)
++        yield port
++    finally:
++        _docker("rm", "-f", f"{tag}-caddy", f"{tag}-up", check=False)
++        _docker("network", "rm", tag, check=False)
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_running_edge_bounds_the_request_body(edge):
++    assert _status(edge, "POST", "/api/v1/chat", b"x" * MAX_BODY) == 200
++    assert _status(edge, "POST", "/api/v1/chat", b"x" * (MAX_BODY + 1)) == 413
++    # no Content-Length to judge by: the limit counts the bytes as they arrive
++    assert _status(edge, "POST", "/api/v1/chat", iter([b"x" * 65536] * 20), chunked=True) == 413
++
++def _unfinished(port: int, request: bytes) -> tuple[float, bytes]:
++    """Send an unfinished request; return how long the edge waits before it closes the connection, and its answer."""
++    answer = b""
++    with socket.create_connection(("127.0.0.1", port), timeout=50) as sock:
++        sock.sendall(request)
++        start = time.monotonic()
++        try:
++            while chunk := sock.recv(4096):
++                answer += chunk
++        except ConnectionResetError:
++            pass
++        return time.monotonic() - start, answer
++
++def _post(host: str, path: str, rest: str) -> bytes:
++    return f"POST {path} HTTP/1.1\r\nHost: {host}\r\n{rest}".encode()
++
++def _websocket_echo_after(port: int, seconds: float) -> bytes:
++    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
++        sock.sendall(b"GET /api/v1/orchestrator/ws/s HTTP/1.1\r\nHost: api.localhost:8088\r\nUpgrade: websocket\r\n"
++                     b"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
++                     b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
++        head = b""
++        while b"\r\n\r\n" not in head:
++            chunk = sock.recv(4096)
++            assert chunk, head
++            head += chunk
++        assert head.startswith(b"HTTP/1.1 101"), head
++        time.sleep(seconds)  # silent for longer than read_header, read_body and response_header_timeout
++        sock.sendall(b"still-there")
++        return sock.recv(64)
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_running_edge_times_out_slow_peers_and_keeps_websockets(edge):
++    slow_headers = b"GET /live HTTP/1.1\r\nHost: api.localhost:8088\r\n"
++    host, alerts = PROXIES["notification-service:8003"]
++
++    def hang() -> tuple[int, float]:
++        start = time.monotonic()
++        return _status(edge, "GET", f"{alerts}/hang", host=host), time.monotonic() - start
++
++    with ThreadPoolExecutor(max_workers=3) as pool:
++        stream = pool.submit(_websocket_echo_after, edge, 42)
++        headers = pool.submit(_unfinished, edge, slow_headers)
++        hung = pool.submit(hang)
++        assert stream.result() == b"still-there"
++        waited, answer = headers.result()
++        assert 8 < waited < 25 and not answer.startswith(b"HTTP/1.1 2"), (waited, answer)
++        status, hung_for = hung.result()
++        assert status == 504 and 25 < hung_for < 45, (status, hung_for)
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_running_edge_never_answers_success_for_an_unfinished_body(edge):
++    """The app never got the whole request, so a 2xx would tell a client that a lost message or acknowledgement was
++    taken. Without flush_interval -1 in a proxy, Caddy 2.8 answers it with an empty 200 (2.10 at times: a race)."""
++    unfinished = {"length": "Content-Length: 1000\r\n\r\nxxx", "no body": "Content-Length: 1000\r\n\r\n",
++                  "chunked": "Transfer-Encoding: chunked\r\n\r\n3\r\nxxx\r\n"}
++    cases = {(upstream, kind): _post(host, path, rest) for upstream, (host, path) in PROXIES.items()
++             for kind, rest in unfinished.items()}
++    with ThreadPoolExecutor(max_workers=len(cases)) as pool:
++        results = dict(zip(cases, pool.map(lambda request: _unfinished(edge, request), cases.values()), strict=True))
++    assert all(25 < waited < 45 for waited, _ in results.values()), results
++    lines = {case: answer.split(b"\r\n", 1)[0] for case, (_, answer) in results.items()}
++    assert all(re.match(rb"HTTP/1\.1 [45]\d\d ", line) for line in lines.values()), lines
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_running_edge_delivers_a_batch_answer_that_is_slower_than_the_body_limit(edge):
++    # 45 s: longer than read_body and than the wait of the other two proxies
++    assert _status(edge, "POST", "/api/v1/orchestrator/batch", b"[]") == 200
++
++def _throwaway_tls(protocol: str) -> ssl.SSLContext:
++    context = ssl.create_default_context()
++    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE  # the edge's own throwaway CA
++    context.set_alpn_protocols([protocol])
++    return context
++
++def _alt_svc(port: int, server_name: str) -> str | None:
++    """The Alt-Svc header, by which Caddy offers HTTP/3, of a path that the edge answers itself."""
++    with (socket.create_connection(("127.0.0.1", port), timeout=10) as raw,
++          _throwaway_tls("http/1.1").wrap_socket(raw, server_hostname=server_name) as sock):
++        sock.sendall(f"GET /metrics HTTP/1.1\r\nHost: {server_name}\r\nConnection: close\r\n\r\n".encode())
++        response = http.client.HTTPResponse(sock)
++        response.begin()
++        assert response.status == 404
++        return response.getheader("Alt-Svc")
++
++def _h2_settings(port: int, server_name: str) -> dict:
++    """The SETTINGS that the TLS edge sends first on an HTTP/2 connection."""
++    context = _throwaway_tls("h2")
++    with (socket.create_connection(("127.0.0.1", port), timeout=10) as raw,
++          context.wrap_socket(raw, server_hostname=server_name) as sock):
++        assert sock.selected_alpn_protocol() == "h2"
++        sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + bytes([0, 0, 0, 4, 0, 0, 0, 0, 0]))
++        data = b""
++        while len(data) < 9 or len(data) < 9 + int.from_bytes(data[:3], "big"):
++            chunk = sock.recv(4096)
++            assert chunk, data
++            data += chunk
++    assert data[3] == 4, data  # a SETTINGS frame
++    body = data[9:9 + int.from_bytes(data[:3], "big")]
++    return {int.from_bytes(body[i:i + 2], "big"): int.from_bytes(body[i + 2:i + 6], "big") for i in range(0, len(body), 6)}
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_tls_edge_offers_neither_http3_nor_a_websocket_over_http2(tmp_path):
++    """Neither would be bounded as intended. Caddy applies no read timeout to HTTP/3. A WebSocket inside an HTTP/2 stream
++    is not hijacked, so read_body and max_size would cut it; browsers open one only when the server sends
++    SETTINGS_ENABLE_CONNECT_PROTOCOL (0x8)."""
++    local = tmp_path / "Caddyfile"  # the repo file with Caddy's own CA instead of ACME
++    local.write_text(CADDYFILE.replace("{\n    email", "{\n    local_certs\n    skip_install_trust\n    email", 1),
++                     encoding="utf-8")
++    assert "local_certs" in local.read_text(encoding="utf-8")
++    name, port = f"ws0312-tls-{secrets.token_hex(4)}", _free_port()
++    env = {**ENV, "CADDY_API_SITE": "api.example.test", "CADDY_AUTH_SITE": "auth.example.test"}
++    _start_caddy(name, local, env, [f"127.0.0.1:{port}:443"])
++    try:
++        deadline = time.monotonic() + 60
++        while True:
++            try:
++                settings = _h2_settings(port, "api.example.test")
++                break
++            except OSError:
++                assert time.monotonic() < deadline, "the TLS edge did not come up"
++                time.sleep(1)
++        assert settings.get(8, 0) == 0, settings
++        assert _alt_svc(port, "api.example.test") is None
++    finally:
++        _docker("rm", "-f", name, check=False)

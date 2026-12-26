@@ -1,0 +1,593 @@
+diff --git a/docs/mvp/exec-state/reports/WS-03.11-report.md b/docs/mvp/exec-state/reports/WS-03.11-report.md
+new file mode 100644
+index 0000000..556dc5e
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-03.11-report.md
+@@ -0,0 +1,139 @@
++# WS-03.11 report: the CloudFormation host for W4, and the host half of CR-13
++
++Status: done for the part "Now, without AWS"; a held patch until the W4 barrier. Nothing was deployed and no AWS API was called.
++Base tree `6c5d436f892c860b2ee36cc0c2b2960deb210dda`; the head tree is in `snapshots.log` under `WS-03.11:head`.
++
++## Files
++
++- `infrastructure/aws-staging/solace-staging.yaml`: ports 80/443, Elastic IP, optional DNS, data volume, backup bucket and key, alarms, agent, audit timer
++- `infrastructure/aws-staging/solace-staging-deployer-host-policy.json` (new, 4,630 of 6,144 characters)
++- `infrastructure/aws-staging/guard/solace-staging.guard` (new)
++- `infrastructure/aws-staging/DEPLOY.md`: 0.1 (boundary, step 5), 0.2, 2, 2.1 (updates), 4, 6.1, 6.4 to 6.6, 8
++- `tests/deploy/test_mvp_043_cfn_template.py` (new), `tests/deploy/test_d25_aws_access.py` (exact tables moved to the new values)
++
++## RED
++
++`84 failed, 26 passed` over the two files: `KeyError: 'SecurityGroupIngress'`, no EIP, volume, bucket, key, topic or alarm in the template, and
++`FileNotFoundError` for the host policy and the guard file.
++
++## GREEN
++
++- The two files plus `test_mvp_352_deploy_runbook.py`: 191 passed, 2 skipped (table below).
++- cfn-lint 1.51.5: nothing. cfn-guard 3.1.2 (release asset, SHA-256 `e5710bdc5a8f2c9deabadb37578caabd09ad4b3bc372420915cfe1540864c68d`,
++  in the scratchpad only): the template passes, and 11 broken templates are refused. Without the binary these 12 cases skip.
++- UserData blocks were run, not only read: the mount block and the audit script in bash and python with recorders for the system commands;
++  `systemd-analyze verify` on the unit and the timer; `blkid -p` returns 2 on a blank image and 0 on a formatted one. UserData is 6.3 KB.
++- 30 mutants on a copy: 29 fail. The survivor (a tip without a hash) got its own case.
++
++## Regression
++
++| Suite (final tree, one process each) | Result |
++|---|---|
++| `test_mvp_043_cfn_template.py test_d25_aws_access.py test_mvp_352_deploy_runbook.py`, with cfn-guard | 191 passed, 2 skipped (they start containers) |
++| the first two without cfn-guard on PATH | 99 passed, 12 skipped |
++| `tests/deploy -m "not e2e and not realinfra"`, with cfn-guard | 997 passed, 73 deselected (they need containers; not run) |
++| `tests/build/test_mvp_038_lint_gate.py tests/build/test_import_roots.py` | 18 passed |
++
++ruff: 2 findings in `test_d25_aws_access.py` (S603, S607), both in a line that was there before.
++
++## Proposed rulings
++
++1. **`PinnedAmiId` is a new parameter** - the readiness ruling "pass the value in use to `LatestAmiId`" cannot work: that type takes a Parameter
++   Store name only, and `UsePreviousValue` keeps the name, not the image - cost if wrong: one parameter too many.
++2. **An explicit Deny for the deployer on the objects of the backup bucket** - the statement `Artifacts` of WS-03.20 covers every
++   `solace-staging-*` bucket, so the keys could delete a backup, and could give themselves the bypass of the lock through a bucket policy - cost if wrong: the owner uses admin
++   credentials to look into the bucket.
++3. **The DNS grant names no zone** (`HOSTEDZONEIDNOTSET`; the owner fills it in, A records only) - `hostedzone/*` would open every zone of the account -
++   cost if wrong: one `sed`.
++4. **No `AssociateAddress` on network interfaces** - it would let the keys move the address onto any host. AWS lists the interface as an
++   optional resource, so it may not ask for it - cost if wrong: the first stack stops at `ElasticIpAssociation` with a clear message (runbook, section 2).
++5. **Alarm actions limited to our topic, recover and reboot** (`cloudwatch:AlarmActions`) - an alarm acts with its own role on any instance - cost if wrong: another
++   action needs a new policy version.
++6. **The deployer gets no `kms:PutKeyPolicy`, `DisableKey` or `ScheduleKeyDeletion`, and there is no key alias** - the key is what every backup
++   depends on, and nothing uses an alias. The brief names alias actions - cost if wrong: the owner changes the key policy.
++7. **The volume is attached after the address, and UserData waits for it first** - the new address cuts open downloads - cost if wrong: a minute.
++8. **Docker does not start without its volume** (`RequiresMountsFor`, `AssertPathIsMountPoint`) - with `nofail` alone it would write PHI to the root disk after a reboot - cost if
++   wrong: an outage until somebody looks.
++9. **The audit tip is a root-only file on the host and in the journal, not outside the host** - with one host that is as far as the database container cannot reach - cost if wrong:
++   whoever has root on the host can change the tip.
++10. **Backups leave the bucket after about 37 days** (35, then one day for the old version, both rounded up) - the lock is 35 days from each upload, so D-24's 35 cannot be met exactly with it - cost
++    if wrong: two days.
++11. The accepted readiness rulings 1 to 5 are applied; `CloudWatchAgentServerPolicy` and `python -m cfnlint` of the brief are not used.
++
++## Documentation used
++
++AWS: CloudFormation "Specify existing resources at runtime" (SSM types and updates), `AWS::EC2::VolumeAttachment` (unmount first), and the public resource
++schemas (handler permissions); Service Authorization Reference for EC2, S3, KMS, SNS, CloudWatch, Route 53; CloudWatch "Stop, terminate, reboot, or recover an EC2 instance" (periods,
++service-linked role), "Using condition keys to limit alarm actions", "Manually create or edit the CloudWatch agent configuration file"; S3 "Object Lock considerations", "Expiring objects",
++"Troubleshooting Lifecycle"; Route 53 "IAM policy conditions for fine-grained access control"; EBS "Map volumes to NVMe device names"; AL2023 "Comparing packages". GitHub:
++the KMS key handler (it never calls `PutKeyPolicy` on create), `amazon-ec2-utils` (udev rule for `/dev/sdf`).
++
++## Not verified (waits for X-01 and the domain)
++
++- Any call to AWS: the policies and the boundary version, the stack, DNS, certificates, the confirmation mail, an alarm, recover and reboot.
++- One real upload to the bucket and one restore from it; that the lifecycle removes a version whose lock has ended.
++- The agent's metric names and dimensions on a real host; `/dev/sdf` and `mkfs.xfs` on a real volume.
++- Replacing the host (section 2.1): detach by hand first; reasoned from the documentation.
++- The timer against a running stack.
++
++## Hand-offs
++
++- Owner (X-01): four policies now, with the boundary; `HOSTEDZONEIDNOTSET`; `OnCallEmail` and its confirmation.
++- WS-05.19: the preflight checks three attached policies (`SolaceStagingDeployerForMedCodexLocal`, `SolaceStagingHostForMedCodexLocal`,
++  `SolaceStagingRolesForMedCodexLocal`) and that `solace-staging-boundary` exists with `HostMetrics` and `BackupBucketList`. `OnCallEmail` is required.
++- WS-01.13: the guard file is there and passes with cfn-guard 3.1.2 (hash above).
++- Docs owner: `docs/KNOWN-LIMITATIONS.md` 3.8 still says that the AWS host has one volume; `docs/runbooks/backup-restore.md`: after a restore to an earlier time, reset the audit tip
++  (DEPLOY.md 6.6); `docs/runbooks/alerting.md`, AuditVerifyTextfileStale: the job is `solace-audit-verify.timer`; `docs/mvp/OPEN-ITEMS.md` X-01 names one policy.
++- WS-05.17: until the stack exists the drill uses the local encrypted-volume target, and its report says so.
++- Tick handoffs.md 555, 556, 557, 561, 562, 588, 590, 1459, 1484. 1425 stays open for the real upload and restore; `BACKUP_TARGET_DIR` stays on the root disk as a local copy (accepted readiness text).
++
++## Fix round 1
++
++All 8 findings are closed. New tests are in the two existing files. No AWS call was made.
++
++| Finding | Change |
++|---|---|
++| SPEC-1, CRITICAL-4 | Both guard rules want `IpProtocol` `tcp` or `udp` and `FromPort == ToPort`. 10 more broken templates (`-1` as text and number, `icmp`, `50`, no protocol, tcp and udp 80-443, 443-80). The clauses are also pinned in the text, because the guard cases skip without cfn-guard. |
++| SPEC-2, CRITICAL-5 | Every compose block of DEPLOY.md now has both exports (sections 6.6 and 8 had none); one test covers the class, another runs the block of section 8 with a recorder. Section 8 says how to see that the agent ended well; 2.1 names the variables. |
++| SPEC-3 | `RotateKeys` wants the tag `Project` = `solace-staging`. |
++| CRITICAL-1 | `BACKUP_RETENTION_DAYS=33` in 6.1, with a test on local days + one day of slack + base interval against the expiry of the bucket. Section 8 says that a copy of the old bucket starts a new 35 days. |
++| CRITICAL-2 | An alarm check in section 4 (all `OK` about 15 minutes after the ready file), repeated after a stop, start or replacement of the host. |
++| CRITICAL-3 | Two `Deny` statements in the boundary: `BackupsStay` (no delete, bypass, retention or legal hold) and `BackupsOnlyFromAnInstance` (nothing on the backup bucket without `ec2:SourceInstanceARN`). The text of 0.1 says what is left. Section 8 also prints the lifecycle and the lock, with the expected values. |
++
++**RED:** 22 failed, 107 passed over the two files, before any change of the template, policies, guard or runbook.
++**GREEN:** the two files and `test_mvp_352_deploy_runbook.py`, with cfn-guard 3.1.2: 209 passed, 2 skipped (they start containers).
++**Mutants:** 19 on a copy, all killed.
++**Sizes:** host policy 4,772 and boundary 2,274 of 6,144 characters.
++
++**Regression** (final tree, one process at a time, cfn-guard on PATH): `tests/deploy -m "not e2e and not realinfra"` 1015 passed, 73 deselected (they need
++containers; not run); `test_mvp_038_lint_gate.py test_import_roots.py` 18 passed. ruff: the same 2 findings as before (S603, S607, an old line).
++Head tree: `snapshots.log`, label `WS-03.11:fix1-head`.
++
++### Proposed rulings (fix round 1)
++
++12. **33 days for the local copy, not the 34 of the finding** - in a simulation of 6,912 schedules (start time, length of the base, one extra `backup-now`), 35 days fail in 5,538, 34 in 21
++    (base backups of 10 minutes or more, window up to 7 minutes), 33 in none - cost if wrong: one day less in the local copy; the bucket keeps 35.
++13. **The tag condition also covers `EnableKeyRotation`, right after the key is made** - the CloudFormation handler calls it without a delay and retries only "not found". AWS says that a tag *change* can take five
++    minutes to count, and does not say whether that holds for a tag given at creation - cost if wrong: the first stack stops at `BackupKmsKey`; section 2 says what the owner then does.
++14. **`CreateTaggedKey` refuses a key that carries another `Project`** (`StringEqualsIfExists`) - without it one `TagResource` call defeats the new condition of `RotateKeys`. A key without a `Project` tag
++    can still be tagged, because KMS has no condition for "at creation"; the runbook says so - cost if wrong: the keys can read the policy of such a key and turn on its rotation.
++15. **Backups only from an EC2 instance** - `ec2:SourceInstanceARN` is in every request with the credentials of an instance role, for all services - cost if wrong: every upload is refused; `backup status` (6.5) and
++    `BackupStale` show it at once.
++16. **The deployer keeps the lifecycle and lock settings of the backup bucket** - CloudFormation sets them with its rights, so it is written down and checked in section 8 - cost if wrong: a leak can make new backups vanish until
++    somebody looks.
++
++### Documentation used
++
++AWS: IAM "Permissions boundaries for IAM entities", "Policy evaluation for requests within a single account" (an implicit deny does not limit a session that a bucket policy names, an explicit one does),
++"AWS global condition context keys" (`ec2:SourceInstanceArn`, `aws:ResourceTag`), EC2 "Identity-based policies for Amazon EC2"; KMS "ABAC for AWS KMS", "Troubleshooting ABAC", "AWS KMS permissions".
++GitHub: `CreateHandler`, `ReadHandler` and `BaseHandlerStd` of the CloudFormation KMS key provider.
++
++### Not verified
++
++All of the above on real AWS: the `Deny` with the agent's own credentials, the key creation with the tag condition, the alarm states on a real host.
++
++### Hand-offs (fix round 1)
++
++- WS-03.9 (backup agent): prune before the first `upload wal` of a start. After more than a day off, the agent uploads first, and expired files come back for 35 days.
++- Docs owner: `docs/runbooks/backup-restore.md` says 35 days for the local copy; with S3 it is 33.
++- WS-05.19: the preflight also looks for `BackupsStay` and `BackupsOnlyFromAnInstance` in `solace-staging-boundary`.
+diff --git a/docs/mvp/exec-state/reports/WS-03.12-report.md b/docs/mvp/exec-state/reports/WS-03.12-report.md
+new file mode 100644
+index 0000000..1a8d78e
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-03.12-report.md
+@@ -0,0 +1,145 @@
++# WS-03.12 report: edge request-size and timeout limits (MVP-115)
++
++## Files
++- `Caddyfile`: global `servers { timeouts { read_header 10s, read_body 30s, idle 2m } }`; `request_body { max_size 1MB }`
++  in the API and auth sites; `transport http { dial_timeout 5s, response_header_timeout 30s }` in all three app
++  proxies; a header note pointing to the app limiter. Grafana, Jaeger and apex sites unchanged (the global
++  timeouts apply to them too).
++- `tests/deploy/test_mvp_115_caddy_limits.py` (new): the brief's three cases (import lines split by ruff), plus
++  adapted-config cover of every app site and proxy, running-edge cases against a stand-in upstream (413, 504, slow
++  header and slow body, WebSocket silent for 42 s), and a guard that the TLS edge offers no WebSocket over HTTP/2.
++
++## Evidence
++- RED (before the edit): 5 failed, 2 passed. No `request_body` (`0 >= 2`), no `max_size`, `read_header_timeout`
++  KeyError, 1,000,001 bytes answered 200, and the slow-peer case timed out. The 2 passes: no false claim left
++  (WS-03.5 removed it) and the HTTP/2 guard.
++- First GREEN run: 6 of 7; the stand-in upstream ignored chunked bodies (test fault, fixed).
++- GREEN: `7 passed`.
++- Regression (Docker on): test_mvp_250 + 042 + 117 + 349 `282 passed`; lint gate + import roots `18 passed`;
++  config_secrets_hardening `65 passed`; alignment `17 passed`; config_service `231 passed`;
++  tests/deploy unit tier (`-m "not realinfra"`) `809 passed, 34 skipped, 40 deselected`.
++- The whole tests/deploy with real infra was interrupted by me after 30 min (155 passed, 1 failed). The failure,
++  `test_mvp_037_backup_restore.py::test_restore_to_a_point_in_time_and_its_refusals` (the host's key file json
++  "missing or empty"), is not in a file of this lane and passed when run alone (`1 passed`, 4.5 min). Its error
++  shows no time limit, so I report it as cross-talk or a flake, not as load.
++
++## Proposed rulings
++- A body over 1 MB gets 413 at the edge before any screen; accept (same class as R-16; the largest batch chat
++  payload is about 0.5 MB even fully escaped) - cost if wrong: one number.
++- `response_header_timeout 30s` kept as briefed for the orchestrator, although `/batch` with no HIGH or CRITICAL
++  message has no overall deadline (10 messages, 2 at a time, 20 s each) and can exceed it - a second proxy block
++  for one route would change the edge's routing contract (test_mvp_250) - cost if wrong: a slow calm batch gets
++  504 and its replies (ELEVATED resources included) are not shown, while the turns still run.
++- Extra edge cases live in the new test file, with `python:3.12-slim` as a stand-in upstream - the brief's cases
++  only read config - cost if wrong: about a minute of realinfra test time.
++
++## Hand-offs
++- Orchestrator owner: give `/batch` an overall answer deadline below 30 s (as the crisis path has), or confirm that
++  no client uses it.
++- Whoever bumps Caddy: `test_tls_edge_offers_no_websocket_over_http2` must stay green. A WebSocket over HTTP/2
++  would fall under `read_body` and the 1 MB cap.
++
++## Not verified
++- No full stack. Controller run: the dev stack with the orchestrator, one authenticated WebSocket chat through
++  `http://api.localhost:8088/api/v1/orchestrator/ws/<session>` (check the route prefix) held over 40 s, then a
++  second message; and one normal `/chat` turn.
++- The read timeouts were probed over HTTP/1.1 only. HTTP/2 and HTTP/3 slow clients were not (I believe Caddy 2.8
++  does not apply them to HTTP/3; not checked). 413 was probed over HTTP/1.1 only.
++- Strict with real ACME certificates.
++
++## Fix round 1
++
++This section replaces the parts of the text above that it contradicts (the 30 s of the orchestrator proxy, the
++`/batch` ruling and hand-off, and the HTTP/2 and HTTP/3 notes).
++
++| Finding | Result |
++|---|---|
++| CRITICAL-1 (empty 200 for an unfinished body) | **Open in this patch alone.** The test is written and red on the pinned Caddy 2.8. The fix is the image bump below, in files this lane may not edit |
++| CRITICAL-2 and SPEC-1 (batch cut at 30 s) | Fixed: the orchestrator proxy waits 110 s, above the 105 s of docs/api/orchestrator.md |
++| CRITICAL-3 (no limits over HTTP/3) | Fixed: `protocols h1 h2` in the global `servers` block. The 443/udp publication is a hand-off |
++| SPEC-2 (copied comment) | Fixed: only the orchestrator proxy names the turn timeout |
++
++### CRITICAL-1: Caddy must go to 2.11.9, not 2.10
++- **2.10 does not fix it.** On 2.10.2, 5 of 5 runs of the new test (9 unfinished requests each) still had an empty 200
++  in them. It is a race: v2.10.2 `reverseproxy.go:574` still returns nil on `context.Canceled`.
++- 2.11.5 is the first release that writes a 499 there (read from the sources of 2.11.0 to 2.11.9). With 2.11.9, 6 of 6
++  runs passed with the final assertion: every answer 499 or 504. An earlier run failed only because my first assertion
++  did not accept 499.
++- I found no Caddyfile setting that fixes it on 2.8. `read_body 30s` is required by the brief, so it stays.
++
++**Must land together with this patch** (the owner of the compose file, or WS-03.17 with its digest):
++1. `docker-compose.yml:928` `image: caddy:2.8-alpine` -> `caddy:2.11.9-alpine`
++   (index digest on mirror.gcr.io `sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0`).
++2. `tests/deploy/conftest.py:406` `CADDY_IMAGE` -> the same string (test_mvp_250 compares them).
++3. `docs/runbooks/secrets.md:158` names the old tag in the `hash-password` command.
++
++Also for the compose owner, not urgent: drop `443:443/udp` in `docker-compose.prod.yml:162` and the udp entry in
++`test_mvp_250::test_strict_edge_publishes_80_443_only_and_uses_plain_hosts`. Nothing listens there any more.
++
++### Evidence
++- RED (old Caddyfile, Caddy 2.8): `6 failed, 5 passed`: no `protocols` key; 30 is not above 105; the comment in the
++  other two proxies; `HTTP/1.1 200 OK` for unfinished bodies; 504 for a batch of 45 s; `Alt-Svc: h3=":443"` offered.
++- GREEN in this worktree (Caddy 2.8): `1 failed, 10 passed`; the failure is CRITICAL-1's test.
++- GREEN with the bump, in a scratch copy with items 1 and 2 (`2.11-alpine`, which was 2.11.9): test_mvp_115 + 042 +
++  117 + 250 `144 passed`.
++- By hand on a TLS edge, on 2.8 and on 2.11.9: a batch that takes 104 s gets its 200 over HTTP/1.1 and over HTTP/2; a
++  slow body over HTTP/2 gets 502.
++- Regression in this worktree: lint gate + import roots `18 passed`; tests/deploy without real infra `811 passed, 34
++  skipped, 42 deselected`; with real infra test_mvp_115 + 250 + 042 + 117 + 349 `1 failed, 292 passed` (CRITICAL-1's
++  test). The other real-infra files of tests/deploy were not run again in this round.
++
++### Rulings proposed
++- The whole orchestrator proxy waits 110 s, not only `/batch` - a second proxy for one route breaks the routing contract
++  of test_mvp_250, and the app bounds a turn itself (20 s) - cost if wrong: a hung orchestrator holds a request for 110 s
++  instead of 30 s. This departs from the brief and the readiness section (30 s in all three).
++- No HTTP/3 at the edge - cost if wrong: slower connections on bad mobile links; one line brings it back.
++- An unfinished body may be answered 499 or 504 - cost if wrong: a client that treats 4xx as final does not retry.
++
++### Not verified
++- Caddy 2.11.9 in the full stack (entrypoint, read-only root, volumes written by 2.8, real ACME). Controller run, after
++  the bump: the dev stack with one `/chat` turn, one calm batch of 10, and a WebSocket held over 40 s; then one strict
++  boot with `caddy` healthy.
++- The automatic :80 redirect of strict is not a site of this file, so Caddy's own defaults apply there, not these limits.
++
++## Fix round 2
++
++This section replaces the CRITICAL-1 part of "Fix round 1" (the row, the image bump that "must land together", and "I
++found no Caddyfile setting that fixes it on 2.8").
++
++**CRITICAL-1 is fixed in the Caddyfile, on the pinned Caddy 2.8. No image bump is needed.**
++- Cause: when `read_body` fires, Go cancels the request context; `reverseproxy.go:533` (v2.8.4) drops
++  `context.Canceled` and returns nil, so an empty 200 goes out.
++- Fix: `flush_interval -1` in all three app proxies. With it, the round trip runs on a context that the client cannot
++  cancel (`reverseproxy.go:781`, and documented in Caddy's reverse_proxy page). The stalled body then reaches Caddy as a
++  read timeout: 504 over HTTP/1.1, 502 over HTTP/2.
++- Side effects: responses are flushed at once; and a request that arrived whole goes on when its client leaves (a turn
++  or an acknowledgement is finished), bounded by `response_header_timeout`.
++
++### Evidence
++- RED (before the edit, Caddy 2.8): the status-line test `1 failed`, `HTTP/1.1 200 OK` for the unfinished requests; the
++  adapted-config test `1 failed` (`flush_interval` None, not -1).
++- GREEN: test_mvp_115 with real infra, `11 passed`, twice.
++- Race probe, 5 rounds of 36 unfinished requests (3 proxies, 3 kinds of body): 2.8.4 answered 504 180 times of 180;
++  2.11.9 answered 504 or 499, never 2xx, so a later bump keeps the fix.
++- The same probe on both versions: the upstream finished a POST whose client left after sending it, and saw the close of
++  a WebSocket whose client left.
++- TLS edge on 2.8.4 by hand (curl): api and auth 504 over HTTP/1.1, 502 over HTTP/2.
++- Regression, Docker on: test_mvp_250 + 042 + 117 + 349 `282 passed`; the other real-infra cases of tests/deploy
++  `14 passed`; tests/deploy without real infra `811 passed, 34 skipped, 42 deselected`; lint gate + import roots
++  `18 passed`.
++- One earlier run of the 282 cases was stopped by my own 580 s limit, with no result; the run above is the whole set.
++
++### Open, not changed
++- **Grafana and Jaeger have the same defect**: on the TLS edge the Grafana site answered an unfinished body with 200 over
++  HTTP/1.1 (Jaeger has the same bare proxy; not probed). The readiness section says "leave unchanged", so I did. These
++  are operator dashboards. The fix is `reverse_proxy grafana:3000 { flush_interval -1 }` (and Jaeger), or Caddy 2.11.9.
++
++### Rulings proposed
++- `flush_interval -1` on 2.8 instead of an image bump - it needs no file outside this task - cost if wrong: the bump of
++  round 1, already tried.
++- Grafana and Jaeger stay as they are - the readiness section says so - cost if wrong: an operator on a bad link believes
++  that a dashboard was saved.
++
++### Not verified
++- The full stack. Controller run: the dev stack with one `/chat` turn, one calm batch of 10, and a WebSocket held over
++  40 s and then used again; then one strict boot with `caddy` healthy.
+diff --git a/docs/mvp/exec-state/reports/WS-05.17-report.md b/docs/mvp/exec-state/reports/WS-05.17-report.md
+new file mode 100644
+index 0000000..9dbb7ec
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-05.17-report.md
+@@ -0,0 +1,149 @@
++# WS-05.17 report: the restore drill and its acceptance test
++
++Base tree `cbc45e9feae81fc3e514241292e75686295b52c0`. No git writes.
++
++## What was built
++
++- `scripts/test/restore_drill.py` (new): `python -m scripts.test.restore_drill --project <p> --env-file <run dir>/e2e.env --compose-file <f>... --out <json>`.
++  Steps: seed, backup, write, destroy, restore, start, compare. Exit 0 passed, 1 failed, 2 refused before anything was touched. The module text
++  describes each step and the report.
++- `src/solace_testing/e2e.py`: `docker-compose.backup.yml` joins the strict stack only; `attach_stack(config)` (was `_build_stack`),
++  `Stack.reattach()` (new ports after a stop and a start), `audit_verify(expect_tip=...)`, and a cleanup that also works when the
++  backups belong to root.
++- `docker-compose.test.yml`: `"auth-mfa": 500` (hand-off of WS-08.16, line 1373), and the file list in its header.
++- `tests/e2e/test_w4_enterprise.py` (new). No manifest entry (readiness section): the suite is green.
++- `tests/e2e/test_w3_secrets_injection.py`: `pg-backup` is checked like every reader of the strict stack. `backup` and `pg-restore` run on
++  demand, so an `up` still never starts them; the suite now creates their containers without a start and checks them for file secrets and
++  leaked values too. All old assertions stay.
++- Tests: `tests/scripts/test_mvp_039_restore_drill_args.py` (arguments and refusals), `tests/scripts/test_mvp_039_restore_drill.py` (the drill on
++  a small world with one defect at a time), `tests/solace_testing/test_mvp_039_w4_enterprise_suite.py`; new cases in `test_mvp_039_e2e_helpers.py` and
++  `test_mvp_039_overlay_w1_env.py`.
++- `gen_e2e_env.py` needed no change: WS-03.9 already writes `BACKUP_TARGET_DIR`.
++
++## RED
++
++    test_mvp_039_e2e_helpers.py + _overlay_w1_env.py      14 failed, 179 passed (file list, cleanup, reattach, expected tip, auth-mfa, pg-backup)
++    test_mvp_039_restore_drill*.py                        ImportError: cannot import name 'restore_drill' from 'scripts.test'
++
++A stack without the fragment fails at hop `backup_fragment` (`test_without_the_backup_file_the_suite_says_that_nothing_is_backed_up`). This was
++not repeated on a live stack.
++
++## GREEN
++
++Unit (final files): `tests/scripts` 342 passed, 27 skipped; `tests/solace_testing` 1194 passed.
++
++Live, strict production, Docker, three runs under the lock. The drill ran first in each, so everything after it used the restored stack:
++
++    1  drill + stack selftest + w3_secrets_injection                                   40 passed (14 min 47 s)
++    2  drill + w0_boot_smoke + w2_chat_journey + w3_consent_oauth + w3_privacy          64 passed
++       + w1_crisis_alerting                                                             5 failed: Alertmanager was not running (below)
++    3  drill (final) + w1_crisis_alerting + mvp_036_alert_delivery                      7 passed (33 min 24 s)
++
++Report of run 3 (the exit code was 0 and every one of the 11 checks was true):
++
++    rpo_seconds 130, rto_seconds 83, restore_seconds 1, backup_target local (target_note names D-25), not_running []
++    backup 20261225T215636Z, completed 21:56:37Z, destroyed 22:03:43Z, recovered_to 22:01:34Z, markers 74 written and 51 recovered
++
++Runs 1 and 2 gave rpo 134 and 131, rto 77 and 81. The cleanup was also run for real as uid 1000 on backups of root: a plain delete was refused, and
++the run directory was gone afterwards. Mutations on a copy, 35 different ones: 33 caught after two tests were added (a hole with a
++wrong `recovered_to`; an unknown error shows its type only). The other two were conditions that could never matter; they are removed.
++
++## Found by the drill: Alertmanager does not survive a restart (not my file, not fixed)
++
++`docker-compose.observability.yml` mounts `/run/alertmanager` as a plain tmpfs. Docker gives it mode 1777 at the first start only; when the same
++container starts again it is root's 0755, and uid 65534 cannot write its configuration. So after a reboot of the host, a crash or a
++`docker compose restart`, Alertmanager ends again and again and **nobody gets an alert mail**. Reproduced with the image alone:
++
++    docker run --tmpfs /run/alertmanager ...            first start: drwxrwxrwt, written; second start: drwxr-xr-x, Permission denied
++    docker run --tmpfs /run/alertmanager:mode=1777 ...  both starts: drwxrwxrwt, written
++
++The fix is one line: `- /run/alertmanager:mode=1777`. The drill now starts everything with `--force-recreate`, as the runbook says, which avoids
++the fault, and it has a check `all_running`, which fails when a service that ran before does not run at the end.
++
++## Regression
++
++    tests/deploy/test_env_contract.py + test_mvp_042_notification_env.py        109 passed, 4 skipped
++    tests/build/test_mvp_038_lint_gate.py + test_import_roots.py                18 passed
++    services/user-service/tests/test_mvp_107_single_rate_limiter.py             14 passed
++
++## Rulings (proposed)
++
++1. The drill kills postgres and the agent instead of a clean stop - a clean stop ships the last WAL (WS-03.9), so the drill would prove the easy
++   case only - none known; the loss is about 130 s instead of a few.
++2. It writes until the WAL with the first memory is archived and 2 minutes longer, instead of 2 minutes flat - with `archive_timeout` 300 s, no memory
++   of 2 minutes would come back and the replay would prove nothing - about 5 minutes more. `rpo_seconds` is what this loss cost, not the worst case
++   (about 330 s).
++3. `rpo_seconds` counts from the start of the request of the newest memory that came back - it can only be too high - one second.
++4. It refuses everything but a strict `solace-e2e-*` project with a run directory of the harness - it destroys a volume - an operator uses the monthly
++   drill of the runbook.
++5. The crisis episode is acknowledged and the rows must rest for 35 s before the checksums - an open episode is paged again, which changes its row -
++   a minute.
++6. The rows are read with only postgres running, before any service can change them - as the runbook starts - none known.
++7. Three checks beyond the brief: `backed_up_again` (without a new base backup a second loss is not covered), `all_running` and the limits
++   `rpo_met` and `rto_met` in the exit code - a drill that passes must mean that the system is whole - a red drill for a service that is not Postgres.
++8. No manifest entry (readiness section).
++
++## Hand-offs
++
++- **Owner of docker-compose.observability.yml (WS-04.12 or WS-04.13), urgent:** the tmpfs line above, with a test that starts the container twice.
++  The branch `claude/sleepy-bell-1va8qc` has the same line (32), so the fault is in the landed work too.
++- Tick 1373 and 1380 (`auth-mfa` in the overlay), 1429 (the fragment is in the strict stack), and the WS-05.17 half of 1374, 1428, 1431 and 1460.
++- WS-05.18: after a stop and a start of the edge, mailpit or fake-llm call `stack.reattach()`. `attach_stack(config)` replaces `_build_stack`. The
++  agent runs in the strict stack now, so stop `pg-backup` before `age-metric`.
++- Controller: repeat the drill at the W4 barrier with WS-03.10 (key ids; the drill never accepts a mismatch).
++- Owner of docs/runbooks/backup-restore.md: name `python -m scripts.test.restore_drill` where it says "the full drill of a release".
++- Owner of scripts/test/e2e_stack.ps1: its description lists the compose files without `docker-compose.backup.yml`.
++
++## Not verified
++
++- The S3 target: no bucket (D-25). The real Alpine build of `pg-backup`: this VM uses the stand-in base (WS-03.9).
++- All of `tests/e2e` in one session: not run after the drill are `test_w1_crisis_faults.py`, `test_w1_negative_phrases.py` and `test_crisis_alert_e2e.py`.
++- `test_w3_secrets_injection.py` on a live dev stack: only its list of services was compared with the real dev render.
++- The restore time with a real amount of data, and staging instead of production.
++
++The head tree id is in `snapshots/snapshots.log` (label `WS-05.17:head`).
++
++## Fix round 1
++
++All four findings are closed; none is disputed. SPEC-3 and CRITICAL-4 are the same defect.
++
++- **CRITICAL-1.** `_compose` gives every `run` a container name of its own and removes that container (`docker rm -f -v`) when the command does not
++  end with 0: a timeout, an interrupt, the pytest timeout, an error. A failed removal is logged and never hides the first error. The same holds for the
++  `docker run` that deletes the backups of root. `_remove_project` first removes the one-off containers of the project, runs `down`, and looks for
++  containers, volumes and networks that are left. It tries three times (a client that was killed can still finish making a container), then raises
++  ComposeError with their names. So the teardown fails and keeps the run dir, and a new run does not start on an old volume. Messages of plain docker
++  commands no longer say "docker compose".
++- **SPEC-3, CRITICAL-4.** The suite asserts on the report first. `reattach()` runs afterwards in each case, and when the drill failed its own error is
++  dropped. The assertion has a text of its own ("failed step: restore, failed checks: [...]"), because pytest had cut the list to `[...cksum_users']`.
++  A drill that refused (exit code 2, no report) is named too. When the edge is gone, later tests of the session still fail: the database is lost.
++- **SPEC-2.** The world of the unit suite notes each read of rows, and its full `up` rewrites every row. The order test now wants the reads between
++  `up postgres` and `up`. The driver needed no change, so RED for this one is a mutation: reading after the full `up` gave 22 failures (both), 18
++  (the markers only) and 22 (the patient only), where it was 0 before.
++
++RED on the code of round 0:
++
++    test_mvp_039_e2e_helpers.py + _w4_enterprise_suite.py + _restore_drill.py     19 failed, 213 passed
++    test_mvp_039_one_off_containers.py (new, real Docker)                         3 failed, 1 passed
++
++GREEN and regression (final files):
++
++    tests/solace_testing (SOLACE_REQUIRE_REALINFRA=1, with the 4 Docker cases)    1220 passed
++    tests/scripts                                                                 342 passed, 27 skipped
++    tests/deploy/test_env_contract.py                                             15 passed
++    tests/build/test_mvp_038_lint_gate.py + test_import_roots.py                  18 passed
++    live, strict production: test_w4_enterprise.py + test_w3_secrets_injection.py 27 passed (14 min 20 s), all 11 checks true, rpo 132, rto 98;
++                                                                                  the strict teardown left no container, volume or network
++
++18 further mutations of the harness and the suite on a copy: all caught (one, "containers are not checked", after a case was added).
++
++Not verified: a live drill that is cut off in the middle of a real restore. The probe project of the Docker test stands for it.
++
++Rulings (proposed):
++
++9. The cleanup of a project fails when something is left, for every e2e suite and `e2e down` - a silent leftover gives the next run an old database -
++   a teardown error where a foreign container is attached to the stack.
++10. The guard is in `_compose`, not in the drill - so no later caller can forget it - it works only when `run` is the first word (the cleanup finds
++    the others).
++
++The new file `tests/solace_testing/test_mvp_039_one_off_containers.py` skips without Docker, and fails there with SOLACE_REQUIRE_REALINFRA=1.
++The head tree id of this round is in `snapshots/snapshots.log` (label `WS-05.17:fix1-head`).
+diff --git a/docs/mvp/exec-state/reports/WS-13.17-report.md b/docs/mvp/exec-state/reports/WS-13.17-report.md
+new file mode 100644
+index 0000000..8ab78ea
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-13.17-report.md
+@@ -0,0 +1,136 @@
++# WS-13.17: compact crisis SMS for CRITICAL pages (MVP-152)
++
++Status: done, no Docker run. Base tree `2003f5c609b1fc01590e65d039c53787243257a3`.
++
++## What changed
++
++- `src/domain/channels.py`: `_format_crisis_sms` gives `[Solace CRISIS <LEVEL>] ref <ref> - check email and acknowledge` (67 characters, 69 septets). It raises `SMSContentRefused` without a level of HIGH or CRITICAL and an 8-digit hex reference. `_deliver` ignores subject and body for `crisis_alert` and refuses `crisis_update` and `crisis_escalation`.
++- `src/domain/crisis_paging.py`: each mail of a CRITICAL page (re-pages too) has an SMS beside it when the channel is registered and the clinician has a phone number. Same `_send`, own claim, metric, log line and audit row with `channel="sms"`. Only the mail counts. `NONE_REPORTED` and its branch are gone.
++- `src/domain/service.py`: `send_notification` adds `template_type` to the metadata, so `/sms` and `/send` cannot send a crisis mail as an SMS.
++- `src/main.py`: strict refuses `SMS_ENABLED=true` with an `SMS_PROVIDER_URL` that is not https.
++- Docs: `docs/CLINICAL-VALIDATION.md` 11.5 and 11.10 (with question 17), `docs/runbooks/crisis-escalation.md`.
++- Tests: new `test_mvp_152_crisis_sms.py`; `notification_fakes.py` (`sms_enabled`, `channel_registry`); cases in `test_mvp_091_alert_audit.py`, `test_mvp_290_292_alert_content.py` and `test_ws12_f2_clinical_record.py`; the `"none reported"` cases of `test_mvp_011_064_crisis_paging.py` and `test_if20_safety_event_consumer_contracts.py`.
++
++## RED (before the code)
++
++```
++test_mvp_152_crisis_sms.py            35 failed, 3 passed
++test_mvp_091_alert_audit.py            1 failed, 43 passed
++test_mvp_290_292_alert_content.py      4 failed, 76 passed
++test_mvp_011_064_crisis_paging.py      2 failed, 65 passed
++test_ws12_f2_clinical_record.py       11 failed, 52 passed
++E  AssertionError: assert 'CRISIS  | 98...call/text 988' == '[Solace CRIS...d acknowledge'
++E  AssertionError: assert (1, 0, [<Requ...ages.json')>]) == (0, 1, [])      (a crisis template left through /sms)
++E  Failed: DID NOT RAISE StartupDependencyError                              (http provider)
++```
++
++The 3 that passed are the negatives (HIGH, SMS off, an ordinary SMS). `test_a_hanging_sms_of_a_repage_ends_with_the_sweep` and a time limit in the cancel test came after the code, from the mutation run; both were seen to fail on their mutant. `test_if20` had no RED: only its unused constant went.
++
++## GREEN and regression
++
++```
++services/notification-service/tests                          1167 passed, 1 skipped (test_api.py:59, skipped before too)
++tests/bootstrap/test_mvp_036_alert_rules.py                  31 passed, 31 skipped (Docker)
++tests/deploy/test_mvp_042_notification_env.py                94 passed, 4 skipped (Docker)
++tests/clinical/test_ws12_f2_clinical_record.py               151 passed
++tests/contracts                                              137 passed
++tests/build/test_mvp_038_lint_gate.py test_import_roots.py   18 passed
++tests/realinfra/notification-alert-delivery --collect-only   81 collected
++```
++
++Mutations on a copy: 17 of 17 killed (one, a cancel that does not reach the SMS, only after the test got its time limit). Ruff: no new finding in a changed file.
++
++## Rulings (proposed)
++
++1. (Replaced in fix round 1.) The SMS runs beside the pass and is waited for at its end, not in one `gather` with its mail (readiness ruling 2) - with a gather, a provider that hangs would delay the second tier and the completion of the page by up to 8 s - cost if wrong: a little more code. The worst case of `handle_detection` is the same.
++2. The brief's GSM-7 set has no `[` and `]`, so its own test cannot pass with its own text. The test now also allows the GSM extension table and counts those characters twice (69 of 160) - the text is fixed by the brief - cost: none.
++3. The SMS series of the delivery counter is not created at import, because `alert_metrics.py` is not a declared file - the second half of the `CrisisAlertDeliveryFailed` expression covers a series that starts above 0 - cost if wrong: the first failed SMS alerts late.
++4. A registered SMS channel that is unavailable counts as a failed attempt, not as "off" - an operator must see it - cost: none, a disabled channel is never registered.
++
++Rulings 1 and 3 to 7 of the readiness file are built as written.
++
++## Hand-offs
++
++- Tick `handoffs.md` 375, 727, 732 and 833.
++- `alert_metrics.py`: create the three `channel="sms"` series at import. Next task that declares it.
++- `docs/runbooks/alerting.md`, `CrisisAlertDeliveryFailed`: say that channel `sms` alone means that the mail may have arrived.
++- Nothing reads `CrisisSignal.indicators_dropped` any more. The next task that declares `consumers.py` can remove it with its `replace` there.
++- `clinician_alert` and `risk_alert` can also name a patient, and `/sms` still sends their whole text. The rulings name only the crisis templates. Decide before `SMS_ENABLED=true`.
++- Owner: a provider account under a BAA before `SMS_ENABLED=true`.
++
++## Not verified
++
++- Real infrastructure. The controller has to run, in its own process with Docker:
++  `SOLACE_REQUIRE_REALINFRA=1 ENVIRONMENT=test TELEMETRY_ENABLED=false PYTHONPATH="$PWD:$PWD/src" .venv/bin/python -m pytest tests/realinfra/notification-alert-delivery -o addopts= -p no:logging -q`
++  It has no SMS case: the `sms` claim beside the `email` claim was tested on the in-memory store only. In Postgres it rests on the unique index with `channel`, which I did not run.
++- The Docker halves of the alert-rule and deploy tests.
++- A real provider. Only `httpx.MockTransport` was used and no message was sent.
++- (Closed in fix round 1.) A provider that takes the SMS but answers too late.
++
++## Fix round 1
++
++Start tree `ab3774dca76a880523f467cbc27dfa7699f1f989`. All 4 findings are closed.
++
++- **CRITICAL-1** (`crisis_paging.py`, `main.py`): no pass waits for an SMS any more. Each one is a task in `CrisisPager._texts` under (alert, page, recipient hash), so no sweep starts a second one while the first is in hand. `_ending_texts` is gone. The closer `crisis_sms_drain` (`end_texts`, 4 s, then cancel) runs after the consumer and the sweeps have ended and before the datastores close. The docstring is corrected. The reviewer's probe with hanging phones: 4 serial detections 0.0 to 0.01 s, a sweep of 12 pages within 0.04 s.
++- **CRITICAL-2** (`channels.py`, `crisis_paging.py`): every 2xx is a sent SMS, also when its body is not JSON, breaks off or hangs (1 s limit, so the request is now streamed). While the mail keeps failing, an attempt that the provider took or may have taken (late or lost answer, 5xx, lost delivery record) is repeated once at most: `MAX_POSSIBLE_TEXTS = 2`, log line `crisis_sms_not_repeated`. An SMS that certainly did not go out (no connection, 4xx) is still tried in every sweep. The connection limit is now 5 s, so that an unreachable provider counts as "did not go out".
++- **SPEC-1 and CRITICAL-4** (`channels.py`): `send()` ends at once on `SMSContentRefused`: one warning, no pause.
++- Docs: two bullets in `docs/CLINICAL-VALIDATION.md` 11.5, one sentence in the runbook.
++- Tests: `test_mvp_152_crisis_sms.py`. The tests of the old behaviour (the page stays reserved for its SMS, a cancelled detection ends its SMS, a sweep ends its SMS) are replaced by tests of the new one; the others wait for the SMS task first and keep their assertions. `test_channels.py` (not in the declared list): only the setup of `test_send_sms_success` changed, from a mock of `client.post` to `httpx.MockTransport`, because the request is streamed.
++
++RED on the code of round 0: `test_mvp_152_crisis_sms.py` 25 failed, 38 passed. 1 of the 25 (the lost record) also had a mistake in its setup, corrected later; the mutation "only failures count" shows that it catches the defect. GREEN: 63 passed.
++
++```
++services/notification-service/tests                          1193 passed, 1 skipped (as before)
++tests/bootstrap/test_mvp_036_alert_rules.py                  31 passed, 31 skipped (Docker)
++tests/deploy/test_mvp_042_notification_env.py                94 passed, 4 skipped (Docker)
++tests/clinical/test_ws12_f2_clinical_record.py               151 passed
++tests/contracts                                              137 passed
++tests/build/test_mvp_038_lint_gate.py test_import_roots.py   18 passed
++tests/bootstrap/test_service_conformance.py -k notification  2 passed
++tests/realinfra/notification-alert-delivery --collect-only   81 collected
++```
++
++Mutations on a copy: 18 of 18 killed.
++
++Rulings (proposed):
++
++5. The limit covers only the attempts that the provider may have taken, not all of them through `claim.attempt_number` - an outage of the network stops the mail and the SMS together, and a limit on all attempts would give the SMS up after a minute - cost if wrong: a provider that answers 4xx and still sends would repeat it.
++6. The count is in memory, because the delivery repository is not a declared file - cost: a restart, or a second replica, can add up to 2 more SMS for a page whose mail still fails.
++7. A detection that the consumer cancels leaves its SMS alone; it ends by its own 8 s limit - cost: none.
++
++Not verified: the SMS task and its drain on a real Postgres. The real-infrastructure run above is still open.
++
++Hand-off: `POST /sms` answers 502 for a refused crisis template, which invites the caller to try again; 422 would be right. `api.py` belongs to WS-13.F6 now.
++
++## Fix round 2
++
++Start tree `0b058d70103102a35e1d27f127a64c3844251a7b`. The finding is closed, for the 503 and for the other unclear answers.
++
++- `channels.py`: a 503 counts as "did not go out", like a 4xx, and is tried in every sweep. 500, 502, 504 and the other 5xx stay `SMSOutcomeUnknown`.
++- `crisis_paging.py`: a short outage with a 500, 502, 504 or late answers used up the two attempts in the same way. `MAX_POSSIBLE_TEXTS` is now 3, and the last one waits for `SLOW_RETRY_INTERVAL_SECONDS` (180 s) after the second. `_maybe_texted` keeps the times instead of a count. `crisis_sms_not_repeated` is logged after the third.
++- Docs: the runbook sentence and the bullet in `docs/CLINICAL-VALIDATION.md` 11.5 ("three times at most", before "twice").
++- Tests: `test_mvp_152_crisis_sms.py` now checks the seconds at which the provider gets a request, over 40 sweeps. Two tests that asserted 2 requests assert 0, 15 and 195 s now, because the rule changed; new: `test_a_short_outage_of_the_provider_does_not_cost_the_page_its_sms`. `test_ws12_f2_clinical_record.py`: the statement follows the new wording.
++
++RED on the code of round 1: 11 failed, 60 passed (`assert [0, 15] == [0, 15, 30]` for 503, `assert [0, 15] == [0, 15, 195]` for 500, 502 and 504). GREEN: 71 passed. The reviewer's probe: 503 for 2 attempts, 3 requests, 1 accepted (before: 2 and 0).
++
++```
++services/notification-service/tests                          1201 passed, 1 skipped (as before)
++tests/bootstrap/test_mvp_036_alert_rules.py                  31 passed, 31 skipped (Docker)
++tests/deploy/test_mvp_042_notification_env.py                94 passed, 4 skipped (Docker)
++tests/clinical/test_ws12_f2_clinical_record.py               151 passed
++tests/contracts                                              137 passed
++tests/build/test_mvp_038_lint_gate.py test_import_roots.py   18 passed
++```
++
++The first run of the service suite had 3 failures: 2 were the statement of 11.5 that still had the old wording (corrected), and `test_the_waits_for_the_audit_do_not_add_up_over_a_queue_of_pages[_sweep_repages-hangs]`, a wall-clock test (limit 2.5 s) with a load average of about 15. Its error text was not kept, so "load" is an assumption. It passed alone (its file: 44 passed) and in the second run of the whole suite.
++
++Mutations on a copy: 10 of 10 killed. Ruff: the same findings as before.
++
++Rulings (proposed; 8 and 9 complete ruling 5):
++
++8. A 503 is "not taken" - the status says that the request was not handled - cost if wrong: a gateway that answers 503 after the provider took the SMS makes the pager repeat it every 15 s for 5 minutes, then every 180 s, while the mail fails.
++9. Three possible SMS, the last after 180 s, instead of two - two within 15 s are lost in any short outage, and then there is no SMS until the next re-page (900 s) - cost: one more duplicate for a clinician whose mail fails while the provider's answers stay unclear. An outage with unclear answers that is longer than about 195 s still uses up all three; the mail retries, the tiers and the delivery alert go on.
++
++Ruling 6 changes with it: a restart or a second replica can add up to 3 more SMS, not 2.
++
++Not verified: as in fix round 1; the real-infrastructure run is still open.
