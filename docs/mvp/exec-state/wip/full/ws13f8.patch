@@ -2896,7 +2896,7 @@ index 7d09a9d..ddd2407 100644
          code, created, message = exc.exit_code, exc.created, str(exc)
      except _SAFE_ERRORS as exc:
 diff --git a/services/analytics-service/src/consumer.py b/services/analytics-service/src/consumer.py
-index a461cdb..a0b4705 100644
+index a461cdb..30054ca 100644
 --- a/services/analytics-service/src/consumer.py
 +++ b/services/analytics-service/src/consumer.py
 @@ -10,28 +10,34 @@ Principles: Event-Driven Architecture, Consumer Groups, At-Least-Once Delivery
@@ -2980,18 +2980,19 @@ index a461cdb..a0b4705 100644
  class AnalyticsEventProcessor:
      """Processes events and feeds them to the aggregator."""
  
-@@ -235,6 +269,10 @@ class AnalyticsEventProcessor:
+@@ -235,6 +269,11 @@ class AnalyticsEventProcessor:
          self._handlers: dict[str, list[EventHandler]] = {}
          self._default_handlers: list[EventHandler] = []
          self._lock = asyncio.Lock()
 +        # The turns with a counted assessment, the oldest first. In memory only, as the counts are.
-+        # The key is made of the user and the turn, and names neither: an erasure has nothing to remove here.
++        # The key is made of the user and the turn, and names neither; the entry says what the store says too, a level and a
++        # time. An erasure has nothing to remove here.
 +        self._counted_turns: OrderedDict[UUID, _CountedTurn] = OrderedDict()
 +        self._counting = asyncio.Lock()
  
      def register_handler(self, event_type: str, handler: EventHandler) -> None:
          """Register handler for specific event type."""
-@@ -300,10 +338,12 @@ class AnalyticsEventProcessor:
+@@ -300,10 +339,12 @@ class AnalyticsEventProcessor:
          incident (which emits BOTH assessment.completed AND crisis.detected) is not
          double-counted, and every safety.* event is not miscounted as an assessment:
            safety.assessments  <- safety.assessment.completed
@@ -3005,7 +3006,7 @@ index a461cdb..a0b4705 100644
          """
          payload = event.payload
          try:
-@@ -312,7 +352,11 @@ class AnalyticsEventProcessor:
+@@ -312,7 +353,11 @@ class AnalyticsEventProcessor:
              detection_layer = 1
  
          if event.event_type == "safety.crisis.detected":
@@ -3018,7 +3019,7 @@ index a461cdb..a0b4705 100644
              await self._aggregator.track_crisis_event(crisis_level, detection_layer, timestamp=event.timestamp)
          elif event.event_type == "safety.escalation.triggered":
              await self._aggregator.track_escalation(
-@@ -322,13 +366,59 @@ class AnalyticsEventProcessor:
+@@ -322,13 +367,59 @@ class AnalyticsEventProcessor:
              )
          elif event.event_type == "safety.assessment.completed":
              risk_level = str(payload.get("risk_level") or payload.get("crisis_level") or "NONE")
@@ -3081,10 +3082,10 @@ index a461cdb..a0b4705 100644
          modality = event.payload.get("modality", "unknown")
 diff --git a/services/analytics-service/tests/test_ws13_f8_notices_are_assessments.py b/services/analytics-service/tests/test_ws13_f8_notices_are_assessments.py
 new file mode 100644
-index 0000000..fe289a5
+index 0000000..73206f5
 --- /dev/null
 +++ b/services/analytics-service/tests/test_ws13_f8_notices_are_assessments.py
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,257 @@
 +"""WS-13.F8: a ``safety.crisis.detected`` below HIGH is an assessment and not a crisis, and a turn has one of them.
 +
 +The orchestrator sends such a notice when the safety service gives no answer. Both services use the turn id as the
@@ -3271,7 +3272,7 @@ index 0000000..fe289a5
 +@pytest.mark.asyncio
 +async def test_only_the_count_of_that_turn_gets_the_higher_level(analytics_consumer, analytics_aggregator) -> None:
 +    ids, now = {"user": uuid4(), "turn": uuid4()}, datetime.now(timezone.utc)
-+    others = [_at(_notice(), now), _at(_notice(), now - timedelta(minutes=3)), _at(_notice(detection_layer=2), now)]
++    others = [_at(_notice(detection_layer=2), now), _at(_notice(), now - timedelta(minutes=3)), _at(_notice(), now)]
 +    events = [*others, _at(_notice(**ids), now), _at(_assessment("CRITICAL", detection_layer=3, **ids), now)]
 +    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"ELEVATED": 3, "CRITICAL": 1}
 +    buckets = analytics_aggregator.store._buckets["safety.assessments"].values()
@@ -3328,8 +3329,10 @@ index 0000000..fe289a5
 +        analytics_consumer, analytics_aggregator, monkeypatch) -> None:
 +    monkeypatch.setattr(analytics_aggregator, "_store", MetricsStore(max_windows_per_metric=1))
 +    ids, now = {"user": uuid4(), "turn": uuid4()}, datetime.now(timezone.utc)
-+    dropped = _at(_assessment("CRITICAL", **ids), now - timedelta(minutes=5))
-+    assert await _levels(analytics_consumer, analytics_aggregator, _at(_notice(**ids), now), dropped) == {"ELEVATED": 1}
++    events = (_at(_notice("LOW", **ids), now), _at(_assessment("CRITICAL", **ids), now - timedelta(minutes=5)))
++    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"LOW": 1}
++    # the turn is remembered with the level that is counted, so a later event can still raise it
++    assert await _levels(analytics_consumer, analytics_aggregator, _at(_notice(**ids), now)) == {"ELEVATED": 1}
 +
 +
 +@pytest.mark.asyncio

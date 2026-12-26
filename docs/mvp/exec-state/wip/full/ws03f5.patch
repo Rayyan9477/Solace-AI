@@ -19299,6 +19299,19 @@ index 0000000..fb3bec2
 +    assert await _within(env.digest.send_due(), 15) == 0
 +    assert await env.direct.due_risk_windows(now=env.clock(), window_seconds=0) == []
 +    assert [m.address for m in env.notifier.sent] == [PRIMARY.email] * 3
+diff --git a/tests/security/test_config_secrets_hardening.py b/tests/security/test_config_secrets_hardening.py
+index 188f89f..168ecb0 100644
+--- a/tests/security/test_config_secrets_hardening.py
++++ b/tests/security/test_config_secrets_hardening.py
+@@ -403,7 +403,7 @@ def _mutant(setting: str) -> str:
+         (_SAFETY_DOCKERFILE, "USER appuser\n", "ENV LOG_LEVEL debug\nUSER appuser\n", "LOG_LEVEL"),
+         (_SAFETY_DOCKERFILE, "USER appuser\n", "ARG FLAG=1\nENV SAFETY_DEBUG=${FLAG}\nUSER appuser\n", "SAFETY_DEBUG"),
+         (_SAFETY_DOCKERFILE, '"--log-level", "warning"', '"--log-level", "debug"', "--log-level debug"),
+-        (_SAFETY_DOCKERFILE, '"--proxy-headers"]', '"--proxy-headers", "--reload"]', "--reload"),
++        (_SAFETY_DOCKERFILE, '"--proxy-headers"', '"--proxy-headers", "--reload"', "--reload"),
+         (_SAFETY_DOCKERFILE, "USER appuser\n",
+          "ENV LEVEL=debug\nUSER appuser\nCMD uvicorn x --log-level $LEVEL\n", "--log-level debug"),
+         (_SAFETY_DOCKERFILE, 'ENTRYPOINT ["/app/docker/entrypoint.sh"]',
 diff --git a/tests/solace_events/test_mvp_137_reaper_budget.py b/tests/solace_events/test_mvp_137_reaper_budget.py
 index bd06104..25983de 100644
 --- a/tests/solace_events/test_mvp_137_reaper_budget.py

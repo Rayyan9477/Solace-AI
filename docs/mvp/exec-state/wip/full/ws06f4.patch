@@ -8072,10 +8072,10 @@ index ea822ef..d900df0 100644
                  self._pool = pool
 diff --git a/src/solace_infrastructure/silent_connections.py b/src/solace_infrastructure/silent_connections.py
 new file mode 100644
-index 0000000..199a689
+index 0000000..fbd9262
 --- /dev/null
 +++ b/src/solace_infrastructure/silent_connections.py
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,290 @@
 +"""Finds and closes database connections that went silent (WS-06.F4).
 +
 +After a failover, a frozen host or a dropped route nothing answers on a pooled connection, and nobody closes it. asyncpg
@@ -8090,8 +8090,11 @@ index 0000000..199a689
 +A silent connection is closed. Its statement fails with ``asyncpg.ConnectionDoesNotExistError``, as when the server
 +closes a connection, and the pool opens another one. When nobody can tell, the statement goes on until its
 +``command_timeout``: the server cannot be asked (no login, a pooler between), or it is stuck in the middle of a large
-+result, which looks the same on a slow network. A large statement that is still on its way to the server is seen by what
-+is left of it here, so one that only something between us and the server holds back is taken for silent.
++result, which looks the same on a slow network.
++
++A large statement that is still on its way looks to the server like a silent connection. It is told apart by what arrives
++at the other end of our own connection. So something in between that takes the statement quickly, and passes it on slowly,
++makes it look silent: it is closed after about 12 s, or later when it takes longer to be taken.
 +
 +:func:`watched_pool_options` gives a pool such connections, also to those who use the pool without
 +``ConnectionPoolManager``. Not watched, because no service uses them: COPY, cursors and explicitly prepared statements.
@@ -8101,6 +8104,7 @@ index 0000000..199a689
 +import asyncio
 +import contextlib
 +import functools
++import socket
 +import ssl
 +import struct
 +import sys
@@ -8110,12 +8114,6 @@ index 0000000..199a689
 +import asyncpg
 +import structlog
 +from asyncpg.transaction import Transaction
-+
-+try:
-+    from fcntl import ioctl
-+    from termios import TIOCOUTQ
-+except ImportError:  # Windows
-+    ioctl = TIOCOUTQ = None
 +
 +logger = structlog.get_logger(__name__)
 +
@@ -8139,6 +8137,7 @@ index 0000000..199a689
 +CONNECT_SECONDS = 15.0
 +
 +_SSL_REQUEST: Final = struct.pack("!II", 8, 80877103)  # every server answers it with one byte, before any login
++_BYTES_ACKED: Final = slice(120, 128)  # tcpi_bytes_acked in the tcp_info of Linux
 +_ACTIVITY_SQL: Final = """
 +SELECT pid, wait_event, state_change, pid = pg_backend_pid() AS mine
 +FROM pg_catalog.pg_stat_activity WHERE pid = ANY($1::int[]) OR pid = pg_backend_pid()
@@ -8185,15 +8184,15 @@ index 0000000..199a689
 +    def peer(self) -> Any:
 +        return self._transport.get_extra_info("peername")
 +
-+    def unsent(self) -> tuple[int, int]:
-+        """Bytes that have not arrived at the host: in this process, and in the kernel. Each alone can stand still for a
-+        while. Windows does not tell about the kernel, so a large statement on a slow way can be cut off there."""
-+        in_kernel = 0
-+        if ioctl is not None:
-+            with contextlib.suppress(OSError, ValueError):  # closed
-+                answer = ioctl(self._transport.get_extra_info("socket").fileno(), TIOCOUTQ, bytes(4))
-+                in_kernel = int.from_bytes(answer, sys.byteorder)
-+        return self._transport.get_write_buffer_size(), in_kernel
++    def arrived(self) -> int:
++        """A number that changes when something that we sent arrives at the host. Linux counts the bytes, with TLS too.
++        Elsewhere it is what waits in this process, and nothing with TLS: a large statement can be cut off there."""
++        sock = self._transport.get_extra_info("socket")
++        if sys.platform == "linux" and sock is not None:
++            with contextlib.suppress(OSError, ValueError):  # closed, or a unix socket
++                info = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, _BYTES_ACKED.stop)
++                return int.from_bytes(info[_BYTES_ACKED], sys.byteorder)
++        return self._transport.get_write_buffer_size()
 +
 +    async def _answered(self, statement: Coroutine[Any, Any, Any]) -> Any:
 +        token = object()
@@ -8330,13 +8329,13 @@ index 0000000..199a689
 +        waiting = {token: pid for token, pid in pids.items() if token in self._late and _waits_for_us(before[pid])}
 +        if not waiting:
 +            return
-+        unsent = {token: self._late[token].unsent() for token in waiting}
++        arrived = {token: self._late[token].arrived() for token in waiting}
 +        await asyncio.sleep(LOOK_AGAIN_SECONDS)
 +        after = await self._activity(probe, waiting.values()) or {}
 +        # The same row means that the server got no whole message from us in between. A large one can still be on its
-+        # way, and then less of it is left here.
++        # way, and then more of it has arrived.
 +        self._drop([token for token, pid in waiting.items() if after.get(pid) == before[pid]
-+                    and token in self._late and self._late[token].unsent() == unsent[token]], "server_waits_for_us")
++                    and token in self._late and self._late[token].arrived() == arrived[token]], "server_waits_for_us")
 +
 +    async def _activity(self, probe: asyncpg.Connection, pids: Iterable[int]) -> dict[int, asyncpg.Record] | None:
 +        """What the server does for each of ``pids``; None behind a pooler, whose ids are not those of the server."""
@@ -9477,10 +9476,10 @@ index 0000000..082d090
 +        await _assert_paged_once(e2e_stack, newcomer, second, deadline=time.monotonic() + PAGE_WITHIN_S)
 diff --git a/tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py b/tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py
 new file mode 100644
-index 0000000..3b2a207
+index 0000000..41f88ea
 --- /dev/null
 +++ b/tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,631 @@
 +"""WS-06.F4 on real PostgreSQL: a call on a shared pool ends although its connection went silent, and a statement that is
 +only slow is not cut off.
 +
@@ -9493,6 +9492,7 @@ index 0000000..3b2a207
 +import contextlib
 +import importlib.util
 +import socket
++import ssl
 +import time
 +from collections.abc import AsyncIterator, Awaitable, Callable
 +from decimal import Decimal
@@ -9926,8 +9926,8 @@ index 0000000..3b2a207
 +
 +
 +@contextlib.asynccontextmanager
-+async def _thin_link(dsn: str, bytes_per_second: int) -> AsyncIterator[str]:
-+    """The DSN of a way to the server that loses nothing, but takes its time with what we send."""
++async def _thin_link(dsn: str, bytes_per_second: int, tls: ssl.SSLContext | None = None) -> AsyncIterator[str]:
++    """The DSN of a way to the server that loses nothing, but takes its time with what we send. TLS ends there."""
 +    url = urlsplit(dsn)
 +    pumps: set[asyncio.Task[None]] = set()
 +
@@ -9940,6 +9940,13 @@ index 0000000..3b2a207
 +        target.close()
 +
 +    async def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
++        if tls is not None:
++            await reader.readexactly(8)  # the SSLRequest
++            writer.write(b"S")
++            try:
++                await writer.start_tls(tls)
++            except OSError:  # the check of the host only wants the byte
++                return
 +        there_reader, there_writer = await asyncio.open_connection(url.hostname, url.port)
 +        pumps.add(asyncio.create_task(pump(reader, there_writer, 1 / bytes_per_second)))
 +        pumps.add(asyncio.create_task(pump(there_reader, writer, 0)))
@@ -9956,18 +9963,34 @@ index 0000000..3b2a207
 +        await asyncio.gather(*pumps, return_exceptions=True)
 +
 +
-+@pytest.mark.parametrize(("size", "rate"), [(6_000_000, 2_000_000), (400_000, 130_000)],
-+                         ids=["in the process", "in the kernel"])
-+async def test_a_large_statement_that_is_still_on_its_way_is_not_cut_off(pg_migrated, short_limits, size, rate):
++def _tls(protocol: int) -> ssl.SSLContext:
++    """Without a certificate, so nobody is verified."""
++    context = ssl.SSLContext(protocol)
++    context.check_hostname = False
++    context.verify_mode = ssl.CERT_NONE
++    context.maximum_version = ssl.TLSVersion.TLSv1_2
++    context.set_ciphers("AECDH-AES128-SHA:@SECLEVEL=0")
++    return context
++
++
++@pytest.mark.parametrize(("size", "rate", "tls"), [(6_000_000, 2_000_000, False), (400_000, 130_000, False),
++                                                   (6_000_000, 2_000_000, True)],
++                         ids=["in the process", "in the kernel", "over TLS on uvloop, as in the services"])
++async def test_a_large_statement_that_is_still_on_its_way_is_not_cut_off(pg_migrated, short_limits, size, rate, tls):
 +    """The server waits for the end of it all the time, as for a connection that went silent."""
-+    async with _thin_link(pg_migrated.dsn_app, rate) as dsn:
-+        async with asyncpg.create_pool(dsn, min_size=1, max_size=1, command_timeout=30,
-+                                       **silent_connections.watched_pool_options(dsn, None)) as pool:
++    here, there = (_tls(ssl.PROTOCOL_TLS_CLIENT), _tls(ssl.PROTOCOL_TLS_SERVER)) if tls else (None, None)
++
++    async def send() -> None:
++        async with asyncpg.create_pool(dsn, ssl=here, min_size=1, max_size=1, command_timeout=30,
++                                       **silent_connections.watched_pool_options(dsn, here)) as pool:
 +            pid = await pool.fetchval(PID)
 +            began = time.monotonic()
 +            assert await pool.fetchval("SELECT length($1::text)", "x" * size) == size
 +            assert time.monotonic() - began > 2.5
 +            assert await pool.fetchval(PID) == pid
++
++    async with _thin_link(pg_migrated.dsn_app, rate, there) as dsn:
++        await (asyncio.to_thread(pytest.importorskip("uvloop").run, send()) if tls else send())
 +
 +
 +async def test_a_large_statement_on_a_silent_connection_ends(pg_migrated, short_limits):
@@ -10765,10 +10788,10 @@ index b24c3fd..3f4b285 100644
  @pytest.fixture
 diff --git a/tests/solace_infrastructure/test_ws06_f4_silent_connections.py b/tests/solace_infrastructure/test_ws06_f4_silent_connections.py
 new file mode 100644
-index 0000000..4787dc2
+index 0000000..fe4efdb
 --- /dev/null
 +++ b/tests/solace_infrastructure/test_ws06_f4_silent_connections.py
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,300 @@
 +"""WS-06.F4 without a database: every shared pool is watched, and the pieces the real PostgreSQL cannot be made to show.
 +
 +The behaviour is tested in ``tests/realinfra/event-plane/test_ws06_f4_no_call_hangs_pg.py``.
@@ -10776,6 +10799,11 @@ index 0000000..4787dc2
 +from __future__ import annotations
 +
 +import asyncio
++import contextlib
++import socket
++import ssl
++import sys
++from collections.abc import AsyncIterator, Callable
 +from types import SimpleNamespace
 +from typing import Any
 +
@@ -10906,11 +10934,11 @@ index 0000000..4787dc2
 +    peer = ("10.0.0.1", 5432)
 +    dropped: str | None = None
 +
-+    def __init__(self, *unsent: tuple[int, int]) -> None:
-+        self._unsent = list(unsent)
++    def __init__(self, *arrived: int) -> None:
++        self._arrived = list(arrived)
 +
-+    def unsent(self) -> tuple[int, int]:
-+        return self._unsent.pop(0) if self._unsent else (0, 0)
++    def arrived(self) -> int:
++        return self._arrived.pop(0) if self._arrived else 0
 +
 +    def get_server_pid(self) -> int:
 +        return 42
@@ -10945,17 +10973,125 @@ index 0000000..4787dc2
 +    assert len(watch._late) == (dropped is None)
 +
 +
-+@pytest.mark.parametrize(("unsent", "dropped"), [
-+    ([(900, 50), (400, 50)], None),
-+    ([(0, 50), (0, 20)], None),
-+    ([(900, 50), (900, 50)], "server_waits_for_us"),
-+])
-+async def test_a_statement_that_is_still_being_sent_is_no_silence(monkeypatch, unsent, dropped):
++@pytest.mark.parametrize(("arrived", "dropped"), [([400, 900], None), ([900, 900], "server_waits_for_us")])
++async def test_a_statement_that_is_still_being_sent_is_no_silence(monkeypatch, arrived, dropped):
 +    monkeypatch.setattr(silent_connections, "LOOK_AGAIN_SECONDS", 0.0)
-+    watch, conn = silent_connections._Watch("postgresql://db.internal", None), _Late(*unsent)
++    watch, conn = silent_connections._Watch("postgresql://db.internal", None), _Late(*arrived)
 +    watch._late[object()] = conn
 +    await watch._compare(_Probe(*[[ME, _row(42, "ClientRead", "t1")]] * 2))
 +    assert conn.dropped == dropped
++
++
++def _tls(protocol: int) -> ssl.SSLContext:
++    """Without a certificate, so nobody is verified."""
++    context = ssl.SSLContext(protocol)
++    context.check_hostname = False
++    context.verify_mode = ssl.CERT_NONE
++    context.maximum_version = ssl.TLSVersion.TLSv1_2
++    context.set_ciphers("AECDH-AES128-SHA:@SECLEVEL=0")
++    return context
++
++
++class _OnTheNetwork(silent_connections._WatchedConnection):
++    """A real one, as far as the network goes."""
++
++    dropped: str | None = None
++
++    def __init__(self, transport: Any) -> None:
++        self._transport, self._protocol = transport, None
++
++    def get_server_pid(self) -> int:
++        return 42
++
++    def is_closed(self) -> bool:
++        return False
++
++    def drop(self, reason: str) -> None:
++        self.dropped = reason
++
++
++@contextlib.asynccontextmanager
++async def _large_statement(*, tls: bool) -> AsyncIterator[tuple[_OnTheNetwork, Callable[[], None]]]:
++    """A connection with 8 MB to send, of which most still waits here, and what makes the host take some of it."""
++    loop = asyncio.get_running_loop()
++
++    def accept() -> socket.socket:
++        there = listener.accept()[0]
++        there.settimeout(5)
++        return _tls(ssl.PROTOCOL_TLS_SERVER).wrap_socket(there, server_side=True) if tls else there
++
++    def take(size: int = 130_000) -> None:
++        while size > 0:
++            size -= len(host.recv(16384))
++
++    with socket.create_server(("127.0.0.1", 0)) as listener, socket.socket() as here:
++        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
++        here.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
++        here.connect(listener.getsockname())
++        here.setblocking(False)
++        accepted = asyncio.create_task(asyncio.to_thread(accept))
++        transport, protocol = await loop.create_connection(asyncio.Protocol, sock=here)
++        if tls:
++            transport = await loop.start_tls(transport, protocol, _tls(ssl.PROTOCOL_TLS_CLIENT))
++        with await accepted as host:
++            transport.write(bytes(8_000_000))
++            await asyncio.to_thread(take, 1_000_000)
++            await asyncio.sleep(0.1)
++            try:
++                yield _OnTheNetwork(transport), take
++            finally:
++                transport.abort()
++                await asyncio.sleep(0)
++
++
++@pytest.mark.skipif(sys.platform != "linux", reason="the other kernels do not tell what has arrived")
++@pytest.mark.parametrize("loop", ["asyncio", "uvloop"])  # the services run on uvloop
++@pytest.mark.parametrize("tls", [False, True], ids=["plain", "tls"])
++@pytest.mark.parametrize(("arrives", "dropped"), [(True, None), (False, "server_waits_for_us")])
++def test_what_arrives_at_the_host_is_seen_on_every_kind_of_connection(monkeypatch, loop, tls, arrives, dropped):
++    """The second look comes when the kernel's queue was filled up to the same length again, so that tells nothing."""
++    from fcntl import ioctl
++    from termios import TIOCOUTQ
++
++    monkeypatch.setattr(silent_connections, "LOOK_AGAIN_SECONDS", 0.1)
++
++    async def look_twice() -> str | None:
++        async with _large_statement(tls=tls) as (conn, take):
++
++            def queue() -> bytes:
++                return ioctl(conn._transport.get_extra_info("socket").fileno(), TIOCOUTQ, bytes(4))
++
++            before = queue()
++
++            class Probe(_Probe):
++                async def fetch(self, sql: str, pids: list[int]) -> list[dict[str, Any]]:
++                    if arrives and len(self._looks) == 1:
++                        for _ in range(40):  # nearly always found within a few
++                            await asyncio.to_thread(take)
++                            await asyncio.sleep(0.02)
++                            if queue() == before:
++                                break
++                    return await super().fetch(sql, pids)
++
++            watch = silent_connections._Watch("postgresql://db.internal", None)
++            watch._late[object()] = conn
++            await watch._compare(Probe(*[[ME, _row(42, "ClientRead", "t1")]] * 2, peer=conn.peer))
++            return conn.dropped
++
++    with asyncio.Runner(loop_factory=pytest.importorskip("uvloop").new_event_loop if loop == "uvloop" else None) as run:
++        assert run.run(look_twice()) == dropped
++
++
++@pytest.mark.parametrize("tls", [False, True], ids=["plain", "tls"])
++async def test_a_connection_that_is_lost_between_the_looks_does_not_hide_the_others(monkeypatch, tls):
++    monkeypatch.setattr(silent_connections, "LOOK_AGAIN_SECONDS", 0.1)
++    async with _large_statement(tls=tls) as (conn, _):
++        watch, other = silent_connections._Watch("postgresql://db.internal", None), _Late()
++        other.peer = conn.peer
++        watch._late = {object(): conn, object(): other}
++        asyncio.get_running_loop().call_later(0.05, conn._transport.abort)
++        await watch._compare(_Probe(*[[ME, _row(42, "ClientRead", "t1")]] * 2, peer=conn.peer))
++        assert other.dropped == "server_waits_for_us"
 diff --git a/tests/solace_infrastructure/test_ws13_f6_failed_erasure_audit.py b/tests/solace_infrastructure/test_ws13_f6_failed_erasure_audit.py
 new file mode 100644
 index 0000000..8af6b07

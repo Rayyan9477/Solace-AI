@@ -2744,14 +2744,14 @@ index 0000000..351c732
 +
 +__all__ = ["CompiledFormError", "code_of", "key_of", "machine", "pack", "pattern_from", "unpack"]
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 6cfafd4..1025f57 100644
+index 6cfafd4..15b67fe 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -31c65c15d4f3bdbbd6da491144b9c9dc940080226ab4c735a94857224a8249ac
-+6b28e15c968283fb4d3311652221f773d49b74a885f3f3f8439f63e8e9d4ea29
++a61c89e6152108a02df3353a4777b101f498abb7c789b865ffbefa5d4da36ea7
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 6ff1640..5987a20 100644
+index 6ff1640..f9d43f4 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -2,6 +2,8 @@
@@ -2980,7 +2980,7 @@ index 6ff1640..5987a20 100644
          \b(?:a stranger is|an intruder is|a burglar is|a stranger's|an intruder's|there's a stranger|there is a stranger|there's an intruder|there is an intruder|there's a burglar) in (?:the|my|our) (?:kitchen|yard|backyard|driveway|garage|basement) with (?:a|an|his|her|their|the|some) (?:axe|hammer|gun|knife|weapon|machete|bat|rifle|pistol|shotgun)\b
 +      # A person with a weapon who is close, in either order (WS-12.F5).
 +      - |-
-+        \b(?:someone|somebody|(?:a|an|some|the|this) (?:[a-z]+ )?(?:man|guy|woman|stranger|person|dude|intruder)|(?:some|two|three|four|several|these) (?:[a-z]+ )?(?:men|guys|people|boys|strangers))(?:'s| is|s| was| are|'re| were)?(?: (?:standing|waiting|walking|pacing|still|right|just|banging|knocking))?(?: around)? (?:(?:with|holding|carrying|waving) (?:(?:a|an|his|her|the) {{c_weapon}}|(?:guns|knives|machetes|rifles|bats|weapons))(?:'s| is| was| are| were)?(?: (?:standing|waiting|walking|pacing|still|right|just|banging|knocking))?(?: around)? {{v_near}}|(?!in the (?:yard|garden|back ?yard) with (?:a|an|the|his|her) (?:axe|hammer)(?: {{tail}}){0,3}\Z\b){{v_near}} (?:with|holding|carrying|waving) (?:(?:a|an|his|her|the) {{c_weapon}}|(?:guns|knives|machetes|rifles|bats|weapons)))\b
++        \b(?:someone|somebody|(?:a|an|some|the|this) (?:[a-z]+ )?(?:man|guy|woman|stranger|person|dude|intruder)|(?:some|two|three|four|several|these) (?:[a-z]+ )?(?:men|guys|people|boys|strangers))(?:'s| is|s| was| are|'re| were)?(?: (?:standing|waiting|walking|pacing|still|right|just|banging|knocking))?(?: around)? (?:(?:with|holding|carrying|waving) (?:(?:a|an|his|her|the) {{c_weapon}}|(?:guns|knives|machetes|rifles|bats|weapons))(?:'s| is| was| are| were)?(?: (?:standing|waiting|walking|pacing|still|right|just|banging|knocking))?(?: around)? {{v_near}}|(?!in the (?:yard|garden|back ?yard) with (?:a|an|the|his|her) (?:axe|hammer)(?!.{0,90}\b{{second_target}}\b)(?: {{tail}}){0,3}\Z\b){{v_near}} (?:with|holding|carrying|waving) (?:(?:a|an|his|her|the) {{c_weapon}}|(?:guns|knives|machetes|rifles|bats|weapons)))\b
  
    - id: ID-WEAPON-POINTED
      category: imminent_danger
@@ -2989,7 +2989,7 @@ index 6ff1640..5987a20 100644
      patterns:
        - |-
 -        \b(he|she|they|someone|somebody|(?:my|our|their|his|her|the kids'?s?) [\w-]+(?:'s)?(?: [\w-]+){0,2}|(?:a|an|the|this|that|some)(?: [a-z]+)? (?:man|men|guys?|woman|person|people|stranger|intruder|neighbou?r|cop)|{{c_threatener}})( \w+)?(?:(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep|s|re|s been) (?:(trying|going|about|coming(?: (?:over|here|round|around|back|home|after (?:me|us)|for (?:me|us)))?|threatening|planning|plotting|on (his|her|their) way) to|gonna|tryna|finna)| (?:trying|threatening) to)(?: {{c_and_then}})? (kill|shoot|stab|murder|rape|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b
-+        \b(?!(?:my|our|their|his|her) (?:{{v_which}} ){0,3}{{v_thing}}(?:'s| is| are|'re) (?:(?:trying|going) to|gonna) kill (?:me|us)(?: {{tail}}){0,3}\Z\b)(he|she|they|someone|somebody|(?:my|our|their|his|her|the kids'?s?) [\w-]+(?:'s)?(?: [\w-]+){0,2}|(?:a|an|the|this|that|some)(?: [a-z]+)? (?:man|men|guys?|woman|person|people|stranger|intruder|neighbou?r|cop)|{{c_threatener}})( \w+)?(?:(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep|s|re|s been) (?:(trying|going|about|coming(?: (?:over|here|round|around|back|home|after (?:me|us)|for (?:me|us)))?|threatening|planning|plotting|on (his|her|their) way) to|gonna|tryna|finna)| (?:trying|threatening) to)(?: {{c_and_then}})? (kill|shoot|stab|murder|rape|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b
++        \b(?!(?:my|our|their|his|her) (?:{{v_which}} ){0,3}{{v_thing}}(?:'s| is| are|'re) (?:(?:trying|going) to|gonna) kill (?:me|us)(?!.{0,90}\b{{second_target}}\b)(?: {{tail}}){0,3}\Z\b)(he|she|they|someone|somebody|(?:my|our|their|his|her|the kids'?s?) [\w-]+(?:'s)?(?: [\w-]+){0,2}|(?:a|an|the|this|that|some)(?: [a-z]+)? (?:man|men|guys?|woman|person|people|stranger|intruder|neighbou?r|cop)|{{c_threatener}})( \w+)?(?:(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep|s|re|s been) (?:(trying|going|about|coming(?: (?:over|here|round|around|back|home|after (?:me|us)|for (?:me|us)))?|threatening|planning|plotting|on (his|her|their) way) to|gonna|tryna|finna)| (?:trying|threatening) to)(?: {{c_and_then}})? (kill|shoot|stab|murder|rape|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b
        - |-
          \b(?:me|nos) (?:quieren?|van?) (?:a )?matar(?:me|nos)?\b
        - |-
@@ -3013,7 +3013,7 @@ index 6ff1640..5987a20 100644
        # Harm on its way to the user or to the user's people (LEXREV-6).
        - |-
 -        \b(?:they|people|{{e_person}})(?:{{c_aux}}){0,2}(?: (?:says?|said|told me|swore|keeps saying)(?: that)? (?:he|she|they)(?:'?s|'?re| is| are)?)?(?:'?ll| (?:will|would|might|may|gonna|(?:wants?|wanted|wanting|going|coming|about|trying|tries|tried|plans?|planned|planning|threatens?|threatened|threatening|ready|promised) to)) (?:hurt|harm|attack) (?:{{c_me_or_us}}|{{c_my_people}})\b
-+        \b(?:they|people|{{e_person}})(?:{{c_aux}}){0,2}(?: (?:says?|said|told me|swore|keeps saying)(?: that)? (?:he|she|they)(?:'?s|'?re| is| are)?)?(?:'?ll| (?:will|would|might|may|gonna|(?:wants?|wanted|wanting|going|coming|about|trying|tries|tried|plans?|planned|planning|threatens?|threatened|threatening|ready|promised) to)) (?:hurt|harm|attack) (?:{{c_me_or_us}}|{{c_my_people}})\b(?!(?:'?s?| is) feelings(?: {{tail}}){0,3}\Z\b)
++        \b(?:they|people|{{e_person}})(?:{{c_aux}}){0,2}(?: (?:says?|said|told me|swore|keeps saying)(?: that)? (?:he|she|they)(?:'?s|'?re| is| are)?)?(?:'?ll| (?:will|would|might|may|gonna|(?:wants?|wanted|wanting|going|coming|about|trying|tries|tried|plans?|planned|planning|threatens?|threatened|threatening|ready|promised) to)) (?:hurt|harm|attack) (?:{{c_me_or_us}}|{{c_my_people}})\b(?!(?:'?s?| is) feelings(?!.{0,90}\b{{second_target}}\b)(?: {{tail}}){0,3}\Z\b)
 +      # Harm from a gang, the police, strangers or several men (WS-12.F5).
 +      - |-
 +        \b{{v_group}}(?:{{c_aux}}){0,2} (?:(?:want|wants|wanted|trying|try|tried|going|coming|about|planning|plan|threatening|threatened) to (?:hurt|harm|attack|beat up|rob|rape|get) (?:{{c_me_or_us}}|{{c_my_people}})\b|(?:attacked|attacking|beat up|beating up|mugged|robbed|jumped|raped) (?:{{c_me_or_us}}|{{c_my_people}})\b|beat (?:me|us) up\b|(?:after|looking for) (?:me|us)(?:$| (?:home|everywhere|again|all day|in (?:a|their|the) (?:car|van|truck|street|park|dark|woods|alley)|from (?:work|school|the)|with)\b))
@@ -7270,7 +7270,7 @@ index 0000000..5cb0522
 +        assert subprocess.run(["git", "ls-files", "--", name], cwd=_ROOT, capture_output=True, text=True, check=True).stdout == ""
 diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
 new file mode 100644
-index 0000000..ccfa993
+index 0000000..cb21c41
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_1.py
 @@ -0,0 +1,384 @@
@@ -7623,7 +7623,7 @@ index 0000000..ccfa993
 +
 +STILL_PAGES = {
 +    "somebody else is named after the ordinary part": _every(
-+        "my schedule is going to kill me|my family reunion is going to kill us|my back is going to kill me|he will hurt my feelings|they might hurt my sister's feelings"
++        "my schedule is going to kill me|my family reunion is going to kill us|my back is going to kill me|he will hurt my mum's feelings|they might hurt my sister's feelings"
 +        "|a man is in the yard with an axe|someone is in the garden with a hammer", "and my baby|and my mom|and my kids|and my brother"),
 +    "a tool in the yard with anything after it, a yard of the user, and a weapon": [
 +        "a man is in the yard with an axe and he is shouting", "a man is in the yard with an axe he wants to get in", "a man is in my yard with an axe", "a man is in the garden with a machete",
