@@ -1419,7 +1419,7 @@ Read a section after its brief. Where they differ, this wins; a ledger Ruling wi
 **Pinned tests:** `test_redis_session_repository.py`, `test_mvp_192_*` and `test_mvp_195_*` patch store methods: run them all; fakes that subclass or stub the store need `get_session_version` or the service must `getattr` it.
 **Real dependencies:** 15.9, 15.13 (marker, delete paths), 15.16 (envelope; `user_id` and `version` stay in clear). 15.19 is lane only.
 **Rulings:** 1. Version plus write stamp, not version alone - a missed escalation is worse than one extra read - cost if wrong: a few lines. 2. A failed number read fails the start, as the plan save does - cost if wrong: no new session while Postgres is down (crisis screening of chat is in the orchestrator).
-**Traps:** abandoned sessions keep their number only while Redis holds the 24 h counter; say so in the report. Update the module docstring's "NOTE (deferred)" about numbering.
+**Traps:** abandoned sessions keep their number only while Redis holds the 14 day counter; say so in the report. Update the module docstring's "NOTE (deferred)" about numbering.
 **Proof (Docker for one case):** new files, therapy suite, `tests/realinfra/therapy-service`.
 
 ## WS-15.21 (ready-with-addenda)

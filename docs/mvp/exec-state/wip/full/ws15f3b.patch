@@ -40,6 +40,32 @@ index 2976282..32ed435 100644
    - WS-12.13 deletes unused files and waits for the owner's word. WS-12.F5 (word list v1.1) comes before the launch.
    - Owner gates: X-15 (clinician for lexicon v1) before W1 clinical sign-off; X-04, X-05, X-14.
    - Work is committed on branches and merged through PRs (D-17 superseded); never merge or push to `main` without the owner.
+diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
+index 6d787fd..6571757 100644
+--- a/deploy/env/env-contract.yaml
++++ b/deploy/env/env-contract.yaml
+@@ -424,7 +424,7 @@ variables:
+   - {name: SAFETY_SERVICE_MAX_TRACKED_USERS, services: [safety-service], format: int, dev_default: "10000", strict_default: "10000", group: clinical, notes: WS-12.16}
+   - {name: SAFETY_SERVICE_STATE_TTL_SECONDS, services: [safety-service], format: int, dev_default: "86400", strict_default: "86400", group: clinical, notes: WS-12.16}
+   - {name: SAFETY_ML_EXTRAS_ENABLED, services: [safety-service], profiles: [], format: bool, group: clinical, notes: "development only (WS-12.18); never set in compose, retired with WS-12.13"}
+-  - {name: THERAPY_SESSION_STORE_SESSION_TTL, services: [therapy-service], format: int, dev_default: "86400", strict_default: "86400", group: clinical, notes: seconds}
++  - {name: THERAPY_SESSION_STORE_SESSION_TTL, services: [therapy-service], format: int, dev_default: "1209600", strict_default: "1209600", group: clinical, notes: seconds}
+   - {name: THERAPY_SESSION_STORE_MAX_MESSAGES, services: [therapy-service], format: int, dev_default: "50", strict_default: "50", group: clinical}
+   - {name: THERAPY_ORCHESTRATOR_MAX_PROCESSING_TIME_MS, services: [therapy-service], format: int, dev_default: "7000", strict_default: "7000", group: clinical, notes: below ORCHESTRATOR_AGENT_TIMEOUT_SECONDS}
+   - {name: THERAPY_ORCHESTRATOR_CONTEXT_ASSEMBLY_TIMEOUT_MS, services: [therapy-service], format: int, dev_default: "1500", strict_default: "1500", group: clinical}
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 32361ea..5dc5579 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -677,7 +677,7 @@ services:
+       # below the orchestrator's 8 s agent timeout
+       THERAPY_ORCHESTRATOR_MAX_PROCESSING_TIME_MS: "7000"
+       THERAPY_ORCHESTRATOR_CONTEXT_ASSEMBLY_TIMEOUT_MS: "1500"
+-      THERAPY_SESSION_STORE_SESSION_TTL: "86400"
++      THERAPY_SESSION_STORE_SESSION_TTL: "1209600"
+       THERAPY_SESSION_STORE_MAX_MESSAGES: "50"
+       # legacy aliases (IF-02)
+       THERAPY_DB_PASSWORD_FILE: *pg-app-password-file
 diff --git a/docs/API-HANDOFF.md b/docs/API-HANDOFF.md
 index 41d2950..899ebd1 100644
 --- a/docs/API-HANDOFF.md
@@ -8434,7 +8460,7 @@ index 14d40d9..248f00b 100644
                      user_id=str(user_id), session_id=str(session_id))
  
 diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
-index edfe22a..6cf3c28 100644
+index edfe22a..66c7b02 100644
 --- a/services/therapy_service/src/infrastructure/redis_session_repository.py
 +++ b/services/therapy_service/src/infrastructure/redis_session_repository.py
 @@ -14,7 +14,7 @@ session state to this store on every mutation and reads-through on a cache miss
@@ -8464,7 +8490,17 @@ index edfe22a..6cf3c28 100644
  from ..domain.session_manager import SessionErased, SessionRemoved, SessionRepository, erasure_lock_end
  from ..schemas import (
      HomeworkDTO,
-@@ -131,6 +131,10 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
+@@ -89,7 +89,8 @@ def marker_key(kind: str, entity_id: UUID) -> str:
+ 
+ class RedisSessionRepositorySettings(BaseSettings):
+     """Session store tuning. The connection comes from the runtime's ``REDIS_URL`` client."""
+-    session_ttl: int = Field(default=86400)
++    # Longer than the pauses of a weekly user: the first message after one ends the session properly (WS-15.F3).
++    session_ttl: int = Field(default=14 * 86400)
+     key_prefix: str = Field(default="solace:therapy:")
+     # The rules of the phases count up to 11 messages (``SessionManager.validate_transition``).
+     max_messages: int = Field(default=50, ge=11)
+@@ -131,6 +132,10 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
          "phase_history": session.phase_history,
          "current_risk": session.current_risk.value,
          "safety_flags": session.safety_flags,
@@ -8475,7 +8511,7 @@ index edfe22a..6cf3c28 100644
          "engagement_score": session.engagement_score,
          "session_rating": session.session_rating,
          "version": session.version,
-@@ -138,6 +142,16 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
+@@ -138,6 +143,16 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
      }
  
  
@@ -8492,7 +8528,7 @@ index edfe22a..6cf3c28 100644
  def _dict_to_session(data: dict[str, Any]) -> SessionState:
      """Reconstruct a ``SessionState`` from its serialized form."""
      return SessionState(
-@@ -158,6 +172,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
+@@ -158,6 +173,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
          phase_history=data.get("phase_history", []),
          current_risk=known_risk(data.get("current_risk")),
          safety_flags=data.get("safety_flags", []),
@@ -8500,7 +8536,7 @@ index edfe22a..6cf3c28 100644
          engagement_score=data.get("engagement_score", 0.0),
          session_rating=data.get("session_rating"),
          version=data.get("version", 0),
-@@ -190,6 +205,7 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
+@@ -190,6 +206,7 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
      """Merge the clinically load-bearing fields of ``committed`` INTO ``target`` so a
      concurrent update can never LOSE a safety escalation (REV-16): ``safety_flags``
      becomes a union and ``current_risk`` is taken as the higher (never downgraded).
@@ -8508,7 +8544,7 @@ index edfe22a..6cf3c28 100644
  
      Used on a CAS conflict where ``target`` carries the caller's in-flight change and
      ``committed`` is the state another worker just persisted — after the merge,
-@@ -199,6 +215,23 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
+@@ -199,6 +216,23 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
          if flag not in target.safety_flags:
              target.safety_flags.append(flag)
      target.current_risk = max_risk(target.current_risk, committed.current_risk)
@@ -8532,7 +8568,7 @@ index edfe22a..6cf3c28 100644
  
  
  def _owner(session_id: UUID, user_id: Any) -> str:
-@@ -211,11 +244,18 @@ def _lock_end(marker: str | None) -> datetime | None:
+@@ -211,11 +245,18 @@ def _lock_end(marker: str | None) -> datetime | None:
      return datetime.fromisoformat(marker) if marker else None
  
  
@@ -8553,7 +8589,7 @@ index edfe22a..6cf3c28 100644
          "risk": max_risk(marked["risk"], risk).value,
          "flags": marked["flags"] + [f for f in dict.fromkeys(flags) if f in CATEGORIES and f not in marked["flags"]],
      })
-@@ -392,7 +432,8 @@ class RedisSessionRepository(SessionRepository):
+@@ -392,7 +433,8 @@ class RedisSessionRepository(SessionRepository):
                      return False
                  if committed:
                      merge_safety_fields(session, SessionState(
@@ -8563,7 +8599,7 @@ index edfe22a..6cf3c28 100644
                  saved = replace(session, version=base_version + 1, updated_at=datetime.now(timezone.utc))
                  payload, sent = self._seal(saved), len(session.messages)
                  pipe.multi()
-@@ -490,9 +531,9 @@ class RedisSessionRepository(SessionRepository):
+@@ -490,9 +532,9 @@ class RedisSessionRepository(SessionRepository):
          stored copy is not the write that the caller has read (``expected_version``, and ``written_at``, its
          ``updated_at``: a re-created key starts its versions again), that copy is returned and nothing changes.
          Without ``expected_version`` any copy is removed, also one that cannot be read, which counts as HIGH; with it
@@ -8576,7 +8612,7 @@ index edfe22a..6cf3c28 100644
          if not self._initialized or self._client is None:
              raise RuntimeError("therapy session redis not initialized; cannot remove a session")
          from redis.exceptions import WatchError
-@@ -518,7 +559,8 @@ class RedisSessionRepository(SessionRepository):
+@@ -518,7 +560,8 @@ class RedisSessionRepository(SessionRepository):
                      owner = _owner(session_id, data["user_id"]) if data.get("user_id") else None
                      pipe.multi()
                      if marker != _ERASED:
@@ -8586,7 +8622,7 @@ index edfe22a..6cf3c28 100644
                                   ex=REMOVED_MARKER_TTL_SECONDS)
                      pipe.delete(self._session_key(session_id))
                      if data.get("user_id"):
-@@ -541,14 +583,23 @@ class RedisSessionRepository(SessionRepository):
+@@ -541,14 +584,23 @@ class RedisSessionRepository(SessionRepository):
          owner = json.loads(marker)["owner"] if marker else None
          return None if owner is None else owner == _owner(session_id, user_id)
  
@@ -8612,7 +8648,7 @@ index edfe22a..6cf3c28 100644
          from redis.exceptions import WatchError
  
          key = marker_key("removal", session_id)
-@@ -559,7 +610,8 @@ class RedisSessionRepository(SessionRepository):
+@@ -559,7 +611,8 @@ class RedisSessionRepository(SessionRepository):
                      marker = await pipe.get(key)
                      if marker == _ERASED:
                          return None
@@ -8714,6 +8750,19 @@ index cff8aa5..4bff378 100644
      risk_categories: list[str] = Field(
          default_factory=list, description="Category codes of this message, at every level"
      )
+diff --git a/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py b/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py
+index f9cebc7..10946f5 100644
+--- a/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py
++++ b/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py
+@@ -298,7 +298,7 @@ async def test_mvp_192_cas_rebases_when_the_durable_key_is_gone() -> None:
+     await store.save_session_cas_merge(session)
+     stored = await store.get_session(session.session_id)
+     assert stored is not None and stored.version == session.version
+-    assert 0 < await client.ttl(store._session_key(session.session_id)) <= 86400
++    assert 0 < await client.ttl(store._session_key(session.session_id)) <= 14 * 86400
+ 
+ 
+ async def test_mvp_192_a_live_session_is_stored_again_after_its_key_expired() -> None:
 diff --git a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
 index d39ab81..4a2a7d1 100644
 --- a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
@@ -9893,10 +9942,10 @@ index 0000000..62ddfc9
 +    assert french["resources"] == crisis_resources("fr-FR") != crisis_resources("en-US")
 diff --git a/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py b/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
 new file mode 100644
-index 0000000..0705349
+index 0000000..3e0e0b1
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
-@@ -0,0 +1,1121 @@
+@@ -0,0 +1,1120 @@
 +"""WS-15.F3: a therapy session ends and begins again as people really talk.
 +
 +A session in CLOSING goes back to WORKING when its user goes on. After a pause of ``session_timeout_minutes`` it is ended
@@ -10830,7 +10879,7 @@ index 0000000..0705349
 +    assert started.success and started.session_id != waiting.session_id
 +
 +
-+# ---- Fix round 1: a pause of more than a day, when the store keeps a session for longer than that ----
++# ---- Fix round 1: a pause of more than a day ----
 +
 +async def _expire(world, minutes: float) -> None:
 +    """:meth:`_World.pause`, in which also the keys of the sessions grow older, and go."""
@@ -10844,9 +10893,8 @@ index 0000000..0705349
 +@pytest.mark.parametrize("text", [None, CRITICAL_TEXT], ids=["calm", "critical"])
 +@pytest.mark.parametrize("who", ["same", "restarted"])
 +@pytest.mark.parametrize("hours", [25, 7 * 24 + 1])
-+async def test_with_a_longer_lifetime_a_session_is_ended_after_days_too(world, monkeypatch, text, who, hours) -> None:
-+    """The lifetime itself is a setting of the store, THERAPY_SESSION_STORE_SESSION_TTL: still 24 hours."""
-+    monkeypatch.setenv("THERAPY_SESSION_STORE_SESSION_TTL", str(14 * 86400))
++async def test_a_session_is_ended_after_days_too(world, text, who, hours) -> None:
++    """With the default lifetime of the store, THERAPY_SESSION_STORE_SESSION_TTL."""
 +    worker = await world.started()
 +    await world.turn(worker, text or NORMAL)
 +    await _expire(world, hours * 60)
@@ -16158,6 +16206,19 @@ index 0000000..5cb0522
 +    assert f"/{name}*" in lines
 +    if (_ROOT / ".git").exists():
 +        assert subprocess.run(["git", "ls-files", "--", name], cwd=_ROOT, capture_output=True, text=True, check=True).stdout == ""
+diff --git a/tests/deploy/test_mvp_042_notification_env.py b/tests/deploy/test_mvp_042_notification_env.py
+index 887ab8a..bae6df7 100644
+--- a/tests/deploy/test_mvp_042_notification_env.py
++++ b/tests/deploy/test_mvp_042_notification_env.py
+@@ -205,7 +205,7 @@ REQUESTED = {
+                              "ORCHESTRATOR_CHECKPOINT_JANITOR_INTERVAL_SECONDS": "3600", "ORCHESTRATOR_DIAGNOSIS_SESSION_MAX_TURNS": "12"},
+     "safety-service": {"CRISIS_WATCH_SECONDS": "1800", "LLM_ASSESSOR_TIMEOUT_SECONDS": "1.5",
+                        "SAFETY_SERVICE_MAX_TRACKED_USERS": "10000", "SAFETY_SERVICE_STATE_TTL_SECONDS": "86400"},
+-    "therapy-service": {"THERAPY_SESSION_STORE_SESSION_TTL": "86400", "THERAPY_SESSION_STORE_MAX_MESSAGES": "50",
++    "therapy-service": {"THERAPY_SESSION_STORE_SESSION_TTL": "1209600", "THERAPY_SESSION_STORE_MAX_MESSAGES": "50",
+                         "THERAPY_ORCHESTRATOR_MAX_PROCESSING_TIME_MS": "7000", "THERAPY_ORCHESTRATOR_CONTEXT_ASSEMBLY_TIMEOUT_MS": "1500"},
+     "diagnosis-service": {"DIAGNOSIS_SERVICE_ENABLE_ANTI_SYCOPHANCY": "true",
+                           "DIAGNOSIS_SESSION_STORE_SESSION_TTL": "86400", "DIAGNOSIS_SERVICE_CRISIS_WATCH_TURNS": "3",
 diff --git a/tests/e2e/test_w3_restart.py b/tests/e2e/test_w3_restart.py
 new file mode 100644
 index 0000000..082d090
