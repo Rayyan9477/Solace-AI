@@ -22912,7 +22912,7 @@ index 7269265..7074311 100644
      def _triple_to_dict(self, triple: MemoryTriple) -> dict[str, Any]:
          """Convert triple to dictionary."""
 diff --git a/services/memory_service/src/domain/service.py b/services/memory_service/src/domain/service.py
-index d4802d7..58c34fa 100644
+index d4802d7..0553127 100644
 --- a/services/memory_service/src/domain/service.py
 +++ b/services/memory_service/src/domain/service.py
 @@ -29,6 +29,7 @@ from .models import (
@@ -22923,7 +22923,16 @@ index d4802d7..58c34fa 100644
  from .context_assembler import one_line, speaker
  from .erasure import build_user_data_erasure
  from ..infrastructure.hybrid_search import rank_bm25
-@@ -50,6 +51,24 @@ logger = structlog.get_logger(__name__)
+@@ -39,7 +40,7 @@ if TYPE_CHECKING:
+     from .consolidation import ConsolidationPipeline
+     from .decay_manager import DecayManager
+     from solace_infrastructure.gdpr import UserDataErasure
+-    from ..infrastructure.postgres_repo import PostgresRepository
++    from ..infrastructure.postgres_repo import PostgresRepository, UnsummarizedSession
+     from ..infrastructure.weaviate_repo import WeaviateRepository
+     from ..infrastructure.redis_cache import RedisCache
+ 
+@@ -50,6 +51,27 @@ logger = structlog.get_logger(__name__)
  _SUMMARY_IMPORTANCE = Decimal("0.8")
  _SUMMARY_RETENTION = "long_term"
  
@@ -22939,6 +22948,9 @@ index d4802d7..58c34fa 100644
 +# Ordinary sessions that the first context of a session looks at, until one is long enough for a summary
 +_ORDINARY_SESSIONS_TRIED = 10
 +
++# Earlier sessions that this process remembers to have looked at
++_SESSIONS_LOOKED_AT = 5_000
++
 +# How long a stop of the service waits for the consolidations that still go on
 +_STOP_SECONDS = 5.0
 +
@@ -22948,7 +22960,7 @@ index d4802d7..58c34fa 100644
  # Known facts in a context
  _CONTEXT_FACTS = 10
  
-@@ -68,7 +87,8 @@ _RESERVED_METADATA_KEYS = _CRISIS_METADATA_KEYS | {"role", "emotion", "is_safety
+@@ -68,7 +90,8 @@ _RESERVED_METADATA_KEYS = _CRISIS_METADATA_KEYS | {"role", "emotion", "is_safety
  # The start of a generated summary: labels the pipeline chooses itself, none of them the user's words.
  # Text in another form does not match, so it is screened
  _SUMMARY_LABELS = re.compile(
@@ -22958,7 +22970,7 @@ index d4802d7..58c34fa 100644
      r"(?: Main topics: [a-z_]+(?:, [a-z_]+)*\.)?"
      r"(?: Therapeutic approaches: [a-z_]+(?:, [a-z_]+)*\.)?"
  )
-@@ -102,6 +122,10 @@ def _durable_read(source: str) -> Iterator[None]:
+@@ -102,6 +125,10 @@ def _durable_read(source: str) -> Iterator[None]:
          raise MemoryPersistenceError from exc
  
  
@@ -22969,16 +22981,17 @@ index d4802d7..58c34fa 100644
  class _UserGate:
      """Keeps the writes and the erasure of one user apart: one at a time, in the order they came."""
  
-@@ -155,6 +179,8 @@ class MemoryService(ServiceBase):
+@@ -155,6 +182,9 @@ class MemoryService(ServiceBase):
          self._active_sessions: dict[UUID, SessionState] = {}
          self._user_session_counts: dict[UUID, int] = {}
          self._user_profiles: dict[UUID, dict[str, Any]] = {}
 +        self._contexts_begun: dict[tuple[UUID, UUID], None] = {}  # the oldest first
++        self._looked_at: dict[tuple[UUID, UUID], UnsummarizedSession] = {}  # by user and session, the oldest first
 +        self._background_consolidations: set[asyncio.Task[None]] = set()
          self._tier_lock = asyncio.Lock()
          # A gate lives only as long as a call holds it, so no trace of an erased user stays here
          self._user_gates: WeakValueDictionary[UUID, _UserGate] = WeakValueDictionary()
-@@ -193,6 +219,8 @@ class MemoryService(ServiceBase):
+@@ -193,6 +223,8 @@ class MemoryService(ServiceBase):
      async def shutdown(self) -> None:
          """Shutdown the memory service."""
          logger.info("memory_service_shutting_down", stats=self._stats)
@@ -22987,7 +23000,7 @@ index d4802d7..58c34fa 100644
          for session in list(self._active_sessions.values()):
              await self.end_session(session.user_id, session.session_id, False, False)
          if self._postgres_repo:
-@@ -247,21 +275,26 @@ class MemoryService(ServiceBase):
+@@ -247,21 +279,26 @@ class MemoryService(ServiceBase):
          return is_crisis, tuple(sorted(screen.categories)), screen.lexicon_version
  
      def _apply_crisis_retention(self, record: MemoryRecord, event: str,
@@ -23019,7 +23032,7 @@ index d4802d7..58c34fa 100644
          except Exception as exc:
              # Only the type is logged: the exception's text can quote the content
              is_crisis, categories, lexicon_version, crisis_source = True, (), LEXICON_VERSION, "screen_error"
-@@ -389,11 +422,14 @@ class MemoryService(ServiceBase):
+@@ -389,11 +426,14 @@ class MemoryService(ServiceBase):
                      )
                      all_records.extend(self._row_to_memory_record(row) for row in rows)
                      # Consolidation keeps its summaries in their own table
@@ -23037,7 +23050,7 @@ index d4802d7..58c34fa 100644
              else:
                  # In-memory tiers (1-2) or no postgres available
                  tier_records = self._get_tier_records(user_id, tier)
-@@ -425,10 +461,12 @@ class MemoryService(ServiceBase):
+@@ -425,10 +465,12 @@ class MemoryService(ServiceBase):
  
          The turns are those of ``session_id`` alone; without one there are none. With a durable store
          the context also has the previous session's summary, known facts and the crisis history, and
@@ -23051,7 +23064,7 @@ index d4802d7..58c34fa 100644
          if self._context_assembler:
              turns = await self._stored_session_turns(user_id, session_id, self._context_assembler.max_recent_messages)
              previous_summary, facts = await self._context_background(user_id, session_id)
-@@ -463,6 +501,67 @@ class MemoryService(ServiceBase):
+@@ -463,6 +505,74 @@ class MemoryService(ServiceBase):
              assembly_time_ms=assembly_time_ms,
          )
  
@@ -23080,7 +23093,9 @@ index d4802d7..58c34fa 100644
 +
 +        Each session is looked for under the user's gate: two new sessions at once would find the same one, and
 +        store its facts twice. The gate is let go after each, so that a message never waits for more than one. A
-+        session that fails holds up no other one.
++        session that fails holds up no other one. One that was looked at is not read again until it has another
++        turn: not every session gets a summary, also when the store has a safety-critical turn of it, because the
++        assistant's words are marked too and only the user's make a crisis.
 +        """
 +        passed_over: list[UUID] = []
 +        ordinary, again = 0, False
@@ -23093,7 +23108,8 @@ index d4802d7..58c34fa 100644
 +                        break
 +                    with _durable_read("unsummarized_session"):
 +                        found = await self._postgres_repo.get_latest_unsummarized_session(
-+                            user_id, exclude_session_id=current_session_id, passed_over=passed_over)
++                            user_id, exclude_session_id=current_session_id, passed_over=passed_over,
++                            looked_at=[seen for (user, _), seen in self._looked_at.items() if user == user_id])
 +                    if found is None:
 +                        break
 +                    passed_over.append(found.session_id)
@@ -23104,6 +23120,10 @@ index d4802d7..58c34fa 100644
 +                    result = await self._consolidate(
 +                        user_id, found.session_id, extract_facts=not found.has_summary, generate_summary=True,
 +                        update_knowledge_graph=not found.has_summary, apply_decay=False, automatic=True)
++                    self._looked_at.pop((user_id, found.session_id), None)
++                    self._looked_at[user_id, found.session_id] = found
++                    while len(self._looked_at) > _SESSIONS_LOOKED_AT:
++                        del self._looked_at[next(iter(self._looked_at))]
 +                    # The sessions with a crisis come first, so none of them is left
 +                    if result.summary_generated and not found.is_crisis:
 +                        break
@@ -23119,7 +23139,7 @@ index d4802d7..58c34fa 100644
      @staticmethod
      def _session_turns(tier: dict[UUID, list[MemoryRecord]], user_id: UUID,
                         session_id: UUID | None) -> list[MemoryRecord]:
-@@ -701,10 +800,11 @@ class MemoryService(ServiceBase):
+@@ -701,10 +811,11 @@ class MemoryService(ServiceBase):
                            apply_decay: bool) -> ConsolidationResult:
          """Trigger memory consolidation pipeline.
  
@@ -23134,7 +23154,7 @@ index d4802d7..58c34fa 100644
          already written. Does nothing when the user was erased before it could begin.
          """
          self._require_session_owner(user_id, session_id)
-@@ -717,10 +817,17 @@ class MemoryService(ServiceBase):
+@@ -717,10 +828,17 @@ class MemoryService(ServiceBase):
  
      async def _consolidate(self, user_id: UUID, session_id: UUID, extract_facts: bool,
                             generate_summary: bool, update_knowledge_graph: bool,
@@ -23155,7 +23175,7 @@ index d4802d7..58c34fa 100644
          result = await self._consolidation_pipeline.consolidate(
              user_id=user_id, session_id=session_id, records=session_records,
              extract_facts=extract_facts, generate_summary=generate_summary,
-@@ -738,22 +845,31 @@ class MemoryService(ServiceBase):
+@@ -738,22 +856,31 @@ class MemoryService(ServiceBase):
                  content=result.summary_generated, content_type="session_summary",
                  retention_category=_SUMMARY_RETENTION, importance_score=_SUMMARY_IMPORTANCE,
              )
@@ -23194,7 +23214,7 @@ index d4802d7..58c34fa 100644
                      })
          fact_records = []
          for fact in result.extracted_facts:
-@@ -762,10 +878,13 @@ class MemoryService(ServiceBase):
+@@ -762,10 +889,13 @@ class MemoryService(ServiceBase):
                  content_type="fact", retention_category=fact.get("retention", "long_term"),
                  importance_score=Decimal(str(fact.get("importance", 0.7))), metadata=fact.get("metadata", {}),
              )
@@ -23210,7 +23230,7 @@ index d4802d7..58c34fa 100644
                  fact_record.metadata.update(category=fact.get("fact_type", "general"),
                                              source_session_id=str(session_id))
              # Persist fact to postgres; store_user_fact cannot mark a row safety-critical
-@@ -789,6 +908,8 @@ class MemoryService(ServiceBase):
+@@ -789,6 +919,8 @@ class MemoryService(ServiceBase):
              self._tier_4_episodic.setdefault(user_id, []).append(summary_record)
          if fact_records:
              self._tier_5_semantic.setdefault(user_id, []).extend(fact_records)
@@ -23219,7 +23239,7 @@ index d4802d7..58c34fa 100644
          consolidation_time_ms = int((time.perf_counter() - start_time) * 1000)
          logger.info("consolidation_completed", user_id=str(user_id), session_id=str(session_id),
                      facts=result.facts_extracted, time_ms=consolidation_time_ms)
-@@ -799,6 +920,17 @@ class MemoryService(ServiceBase):
+@@ -799,6 +931,17 @@ class MemoryService(ServiceBase):
              consolidation_time_ms=consolidation_time_ms,
          )
  
@@ -23237,16 +23257,17 @@ index d4802d7..58c34fa 100644
      async def get_user_profile(self, user_id: UUID, include_knowledge_graph: bool,
                                 include_session_history: bool, session_limit: int) -> UserProfileResult:
          """Get user profile from memory.
-@@ -892,6 +1024,8 @@ class MemoryService(ServiceBase):
+@@ -892,6 +1035,9 @@ class MemoryService(ServiceBase):
          for held in (self._tier_1_input, self._tier_2_working, self._tier_3_session, self._tier_4_episodic,
                       self._tier_5_semantic, self._user_profiles, self._user_session_counts):
              held.pop(user_id, None)
-+        for begun in [pair for pair in self._contexts_begun if pair[0] == user_id]:
-+            del self._contexts_begun[begun]
++        for pairs in (self._contexts_begun, self._looked_at):
++            for pair in [pair for pair in pairs if pair[0] == user_id]:
++                del pairs[pair]
          for session_id, session in list(self._active_sessions.items()):
              if session.user_id == user_id:
                  del self._active_sessions[session_id]
-@@ -966,11 +1100,17 @@ class MemoryService(ServiceBase):
+@@ -966,11 +1112,17 @@ class MemoryService(ServiceBase):
  
      @staticmethod
      def _summary_to_memory_record(row: dict[str, Any]) -> MemoryRecord:
@@ -23267,7 +23288,7 @@ index d4802d7..58c34fa 100644
              retention_strength=Decimal(str(row["retention_strength"])),
          )
 diff --git a/services/memory_service/src/infrastructure/postgres_repo.py b/services/memory_service/src/infrastructure/postgres_repo.py
-index ba183e6..96082da 100644
+index ba183e6..19f9d11 100644
 --- a/services/memory_service/src/infrastructure/postgres_repo.py
 +++ b/services/memory_service/src/infrastructure/postgres_repo.py
 @@ -14,11 +14,11 @@ import asyncio
@@ -23284,15 +23305,17 @@ index ba183e6..96082da 100644
  from uuid import UUID, uuid4
  
  import structlog
-@@ -40,6 +40,7 @@ from sqlalchemy import (
+@@ -40,7 +40,9 @@ from sqlalchemy import (
      delete,
      func,
      insert,
 +    or_,
      select,
++    tuple_,
      update,
  )
-@@ -281,6 +282,13 @@ class MemoryRecordProtocol(Protocol):
+ from sqlalchemy.dialects.postgresql import JSONB
+@@ -281,6 +283,15 @@ class MemoryRecordProtocol(Protocol):
      is_safety_critical: bool
  
  
@@ -23301,37 +23324,47 @@ index ba183e6..96082da 100644
 +    session_id: UUID
 +    is_crisis: bool  # it has a safety-critical turn that no summary covers
 +    has_summary: bool  # an older one, from before that turn
++    turns: int  # those that no summary covers, and the date of the newest of them
++    newest: datetime
 +
 +
  class PostgresRepository:
      """Async PostgreSQL repository for memory storage."""
  
-@@ -428,6 +436,32 @@ class PostgresRepository:
+@@ -428,6 +439,40 @@ class PostgresRepository:
                                  .order_by(memory_records.c.created_at.asc(), memory_records.c.id.asc())
                                  .limit(limit))
  
 +    async def get_latest_unsummarized_session(self, user_id: UUID, *, exclude_session_id: UUID,
-+                                              passed_over: Collection[UUID] = ()) -> UnsummarizedSession | None:
++                                              passed_over: Collection[UUID] = (),
++                                              looked_at: Collection[UnsummarizedSession] = (),
++                                              ) -> UnsummarizedSession | None:
 +        """The user's session with the newest turn that has no summary; one with a crisis comes before all others.
 +
 +        ``exclude_session_id`` and ``passed_over`` are left out. A summary does not cover a safety-critical turn
 +        that is newer than the last turn it was made of (its ``session_date``). Archived turns do not count: a
-+        session that has faded away is not brought back.
++        session that has faded away is not brought back. ``looked_at`` is sessions that this method gave before:
++        each is left out until a turn is added to it.
 +        """
 +        self._stats["queries"] += 1
 +        summary = select(session_summaries.c.id).where(session_summaries.c.session_id == memory_records.c.session_id)
 +        covered = summary.where(or_(~memory_records.c.is_safety_critical,
 +                                    memory_records.c.created_at <= session_summaries.c.session_date)).exists()
 +        is_crisis = func.bool_or(memory_records.c.is_safety_critical)
++        turns, newest = func.count(memory_records.c.id), func.max(memory_records.c.created_at)
 +        stmt = (select(memory_records.c.session_id, is_crisis.label("is_crisis"),
-+                       summary.exists().label("has_summary"))
++                       summary.exists().label("has_summary"), turns.label("turns"), newest.label("newest"))
 +                .where(and_(memory_records.c.user_id == user_id, memory_records.c.tier == "tier_3_session",
 +                            memory_records.c.session_id.is_not(None),
 +                            memory_records.c.session_id.not_in([exclude_session_id, *passed_over]),
 +                            memory_records.c.is_archived == False, ~covered))
 +                .group_by(memory_records.c.session_id)
-+                .order_by(is_crisis.desc(), func.max(memory_records.c.created_at).desc(), memory_records.c.session_id)
++                .order_by(is_crisis.desc(), newest.desc(), memory_records.c.session_id)
 +                .limit(1))
++        if looked_at:
++            # The date alone is not enough: a turn that another process stores late can be dated before the newest
++            stmt = stmt.having(tuple_(memory_records.c.session_id, turns, newest).not_in(
++                [(s.session_id, s.turns, s.newest) for s in looked_at]))
 +        async with self.session() as session:
 +            row = (await session.execute(stmt)).fetchone()
 +        return None if row is None else UnsummarizedSession(**row._mapping)
@@ -23414,10 +23447,10 @@ index 9c714b1..5c31c0d 100644
  
 diff --git a/services/memory_service/tests/test_mvp_142_previous_session_consolidation.py b/services/memory_service/tests/test_mvp_142_previous_session_consolidation.py
 new file mode 100644
-index 0000000..58cb299
+index 0000000..740aa64
 --- /dev/null
 +++ b/services/memory_service/tests/test_mvp_142_previous_session_consolidation.py
-@@ -0,0 +1,816 @@
+@@ -0,0 +1,923 @@
 +"""MVP-142/MVP-148: sessions are consolidated and summaries flag crisis (WS-17.15).
 +
 +Crisis phrases come from the shared synthetic set by category and place, and the assertions compare
@@ -23527,7 +23560,7 @@ index 0000000..58cb299
 +        self.rows += [_row(self.user_id, session_id, text, minutes=at + i, is_safety_critical=crisis)
 +                      for i, text in enumerate(texts)]
 +
-+    async def get_latest_unsummarized_session(self, user_id, *, exclude_session_id, passed_over=()):
++    async def get_latest_unsummarized_session(self, user_id, *, exclude_session_id, passed_over=(), looked_at=()):
 +        """What the query does; the real one is tested in tests/realinfra/memory-service."""
 +        if not passed_over:
 +            self.searches.append((user_id, exclude_session_id))
@@ -23539,17 +23572,21 @@ index 0000000..58cb299
 +            if row["user_id"] != user_id or session in (exclude_session_id, *passed_over) or (
 +                    session in dates and not (row["is_safety_critical"] and row["created_at"] > dates[session])):
 +                continue
-+            crisis, newest = found.get(session, (False, row["created_at"]))
-+            found[session] = crisis or row["is_safety_critical"], max(newest, row["created_at"])
++            crisis, newest, turns = found.get(session, (False, row["created_at"], 0))
++            found[session] = crisis or row["is_safety_critical"], max(newest, row["created_at"]), turns + 1
++        seen = {(s.session_id, s.turns, s.newest) for s in looked_at}
++        found = {s: (crisis, newest, turns) for s, (crisis, newest, turns) in found.items()
++                 if (s, turns, newest) not in seen}
 +        if not found:
 +            return None
 +        session = max(found, key=found.__getitem__)
-+        return UnsummarizedSession(session, found[session][0], session in dates)
++        crisis, newest, turns = found[session]
++        return UnsummarizedSession(session, crisis, session in dates, turns, newest)
 +
 +    async def get_session_records(self, session_id, limit=500):
 +        self.session_reads.append((session_id, limit))
 +        await self._call("get_session_records")
-+        return [row for row in self.rows if row["session_id"] == session_id]
++        return [row for row in self.rows if row["session_id"] == session_id][:limit]
 +
 +    async def store_session_summary(self, data):
 +        await self._call("store_session_summary")
@@ -23754,7 +23791,8 @@ index 0000000..58cb299
 +    assert (_flagged(repo, older), _flagged(repo, newer)) == (True, False)
 +
 +
-+async def test_mvp_142_every_crisis_session_and_the_latest_ordinary_one_are_consolidated() -> None:
++async def test_mvp_142_every_crisis_session_and_the_latest_ordinary_one_are_consolidated(monkeypatch) -> None:
++    monkeypatch.setattr(service_module, "_ORDINARY_SESSIONS_TRIED", 2)  # a crisis session does not count for it
 +    user_id, crises, ordinary = uuid4(), [uuid4() for _ in range(3)], [uuid4() for _ in range(3)]
 +    repo = _Repo(user_id, None, ())
 +    for i, session in enumerate(crises):
@@ -23768,7 +23806,7 @@ index 0000000..58cb299
 +
 +
 +async def test_mvp_142_only_a_few_short_sessions_are_passed_over(monkeypatch) -> None:
-+    monkeypatch.setattr(service_module, "_ORDINARY_SESSIONS_TRIED", 3, raising=False)
++    monkeypatch.setattr(service_module, "_ORDINARY_SESSIONS_TRIED", 3)
 +    user_id, long_one = uuid4(), uuid4()
 +    repo = _Repo(user_id, long_one, LONG)
 +    for i in range(3):
@@ -23873,6 +23911,107 @@ index 0000000..58cb299
 +    assert repo.facts == facts and repo.records == []  # the facts of the session are not stored twice
 +    await _context(service, user_id, uuid4())
 +    assert len(repo.session_reads) == 2  # the new summary has the crisis turn
++
++
++# --- a session is looked at once, until it has another turn -------------------------------------
++
++UNSCREENED = {"crisis_categories": [], "lexicon_version": LEXICON_VERSION, "crisis_source": "screen_error"}
++
++
++def _add_marked(repo, session_id, kind, *, at) -> None:
++    """A short session with a safety-critical turn that does not make the session one with a crisis."""
++    repo.add(session_id, SHORT, at=at)
++    marked = repo.rows[-1]
++    marked["is_safety_critical"] = True
++    if kind == "unscreened":
++        marked["record_metadata"] = {"role": "user", **UNSCREENED}
++    else:
++        marked["content"], marked["record_metadata"] = _phrase("suicidal_ideation"), {"role": kind}
++
++
++@pytest.mark.parametrize("kind", ["assistant", "system", "unscreened"])
++async def test_mvp_142_a_marked_session_without_a_crisis_of_the_user_is_read_once(monkeypatch, kind) -> None:
++    monkeypatch.setattr(service_module, "_ORDINARY_SESSIONS_TRIED", 2)
++    user_id, ordinary, marked = uuid4(), uuid4(), [uuid4() for _ in range(4)]
++    repo = _Repo(user_id, ordinary, LONG)
++    for i, session in enumerate(marked):
++        _add_marked(repo, session, kind, at=100 + 10 * i)
++    service = _service(repo)
++    for _ in range(3):
++        await _context(service, user_id, uuid4())
++    # They are more than the ordinary sessions that are tried, and hide none
++    assert _summarized(repo) == [ordinary] and repo.records == []
++    assert sorted((s for s, _ in repo.session_reads), key=str) == sorted([ordinary, *marked], key=str)
++
++
++async def test_mvp_142_a_short_ordinary_session_is_read_once_and_hides_no_older_one(monkeypatch) -> None:
++    monkeypatch.setattr(service_module, "_ORDINARY_SESSIONS_TRIED", 2)
++    user_id, long_one, short = uuid4(), uuid4(), [uuid4() for _ in range(3)]
++    repo = _Repo(user_id, long_one, LONG)
++    for i, session in enumerate(short):
++        repo.add(session, SHORT, at=100 + 10 * i)
++    service = _service(repo)
++    for _ in range(3):
++        await _context(service, user_id, uuid4())
++    assert _summarized(repo) == [long_one]
++    assert [s for s, _ in repo.session_reads] == [short[2], short[1], short[0], long_one]
++
++
++@pytest.mark.parametrize("newer", [True, False], ids=["the-newest-turn", "a-turn-dated-before-the-last"])
++@pytest.mark.parametrize("kind", ["assistant", None], ids=["marked", "ordinary"])
++async def test_mvp_142_a_crisis_after_a_session_was_looked_at_is_summarized(kind, newer) -> None:
++    """Another process may store a turn late, so its date can be before the last one that was read."""
++    user_id, thread = uuid4(), uuid4()
++    repo = _Repo(user_id, None, ())
++    if kind:
++        _add_marked(repo, thread, kind, at=10)
++    else:
++        repo.add(thread, SHORT, at=10)
++    service = _service(repo)
++    await _context(service, user_id, uuid4())
++    assert repo.summaries == []
++    repo.add(thread, (_phrase("suicide_plan"),), at=20 if newer else 5, crisis=True)
++    await _context(service, user_id, uuid4())
++    assert _summarized(repo) == [thread] and _flagged(repo, thread)
++
++
++async def test_mvp_142_as_many_crisis_turns_after_the_summary_as_before_it_still_count() -> None:
++    user_id, thread = uuid4(), uuid4()
++    repo = _Repo(user_id, None, ())
++    repo.add(thread, (_phrase("self_harm"),), at=0, crisis=True)
++    service = _service(repo)
++    await _context(service, user_id, uuid4())
++    repo.add(thread, (_phrase("suicide_plan"),), at=10, crisis=True)
++    await _context(service, user_id, uuid4())
++    [summary] = repo.summaries
++    assert summary["message_count"] == 2
++
++
++async def test_mvp_142_a_crisis_that_a_summary_cannot_reach_is_not_summarized_with_every_new_session(
++        monkeypatch) -> None:
++    monkeypatch.setattr(service_module, "_SESSION_RECORDS", 3)
++    user_id, thread = uuid4(), uuid4()
++    repo = _Repo(user_id, thread, LONG)
++    repo.add(thread, (_phrase("suicide_plan"),), at=20, crisis=True)
++    service = _service(repo)
++    for _ in range(3):
++        await _context(service, user_id, uuid4())
++    assert _summarized(repo) == [thread]
++    # A second time, because the summary has changed what is left to cover; no more after that
++    assert len(repo.session_reads) == 2
++
++
++async def test_mvp_142_the_sessions_looked_at_are_forgotten_with_the_user_and_bounded(monkeypatch) -> None:
++    monkeypatch.setattr(service_module, "_SESSIONS_LOOKED_AT", 3)
++    user_id, other = uuid4(), uuid4()
++    repo = _Repo(user_id, None, ())
++    repo.rows = [_row(user, uuid4(), "synthetic note", minutes=i) for i in range(2) for user in (user_id, other)]
++    service = _service(repo)
++    await _context(service, user_id, uuid4())
++    await _context(service, other, uuid4())
++    assert len(service._looked_at) == 3
++    await service.delete_user_data(user_id)
++    assert {user for user, _ in service._looked_at} == {other}
 +
 +
 +# --- the pipeline fails ------------------------------------------------------------------------
@@ -24214,9 +24353,10 @@ index 0000000..58cb299
 +    user_id, current, previous, seen = uuid4(), uuid4(), uuid4(), uuid4()
 +    repo = PostgresRepository(codec=fake_codec)
 +    assert await repo.get_latest_unsummarized_session(user_id, exclude_session_id=current) is None
-+    recording_cpm.connection.rows = [{"session_id": previous, "is_crisis": True, "has_summary": False}]
++    recording_cpm.connection.rows = [{"session_id": previous, "is_crisis": True, "has_summary": False,
++                                     "turns": 2, "newest": NOW}]
 +    assert await repo.get_latest_unsummarized_session(
-+        user_id, exclude_session_id=current, passed_over=[seen]) == (previous, True, False)
++        user_id, exclude_session_id=current, passed_over=[seen]) == (previous, True, False, 2, NOW)
 +    sql, args = recording_cpm.connection.fetched[-1]
 +    statement = " ".join(sql.split())
 +    assert "NOT (EXISTS (SELECT" in statement
@@ -52403,10 +52543,10 @@ index a3d4c2f..a28e8a4 100644
          yield _call
 diff --git a/tests/realinfra/memory-service/test_mvp_142_unsummarized_session.py b/tests/realinfra/memory-service/test_mvp_142_unsummarized_session.py
 new file mode 100644
-index 0000000..5bdb59b
+index 0000000..ccf167a
 --- /dev/null
 +++ b/tests/realinfra/memory-service/test_mvp_142_unsummarized_session.py
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,228 @@
 +"""MVP-142: the unsummarized-session query is correct under RLS (WS-17.15)."""
 +from __future__ import annotations
 +
@@ -52463,10 +52603,13 @@ index 0000000..5bdb59b
 +                                          "summary_text": "synthetic"})
 +
 +
-+async def _latest(repo, user_id, current, *, acting_as=None, passed_over=()):
++async def _found(repo, user_id, current, *, acting_as=None, **left_out):
 +    with acting_as_user(str(acting_as or user_id)):
-+        found = await repo.get_latest_unsummarized_session(
-+            user_id, exclude_session_id=current, passed_over=passed_over)
++        return await repo.get_latest_unsummarized_session(user_id, exclude_session_id=current, **left_out)
++
++
++async def _latest(repo, user_id, current, **options):
++    found = await _found(repo, user_id, current, **options)
 +    return found and found.session_id
 +
 +
@@ -52578,6 +52721,84 @@ index 0000000..5bdb59b
 +    context = await _context(service, owner, uuid4())
 +    shown = ("Safety: crisis indicators detected" in context, "gardening" in context, "guest" in context)
 +    assert shown == (True, True, False)
++
++
++async def test_mvp_142_a_reply_that_names_a_crisis_does_not_have_its_session_read_again(
++        cpm_default, seed_users, phi_codec, monkeypatch) -> None:
++    """The service marks the assistant's turn; the user said nothing of the kind, so there is no summary."""
++    monkeypatch.setattr(service_module, "_PREVIOUS_SESSION_SECONDS", 60.0)
++    (owner,) = await seed_users(1)
++    service = _service(phi_codec)
++    threads = [uuid4() for _ in range(3)]
++    with acting_as_user(str(owner)):
++        for thread in threads:
++            await service.add_message(owner, thread, "user", "a synthetic question", None, None, {})
++            await service.add_message(owner, thread, "assistant", _crisis(), None, None, {})
++    reads, read = [], service._postgres_repo.get_session_records
++
++    async def _read(session_id, limit=500):
++        reads.append(session_id)
++        return await read(session_id, limit)
++
++    monkeypatch.setattr(service._postgres_repo, "get_session_records", _read)
++    assert await _latest(service._postgres_repo, owner, uuid4()) == threads[-1]
++    for _ in range(3):
++        await _context(service, owner, uuid4())
++    assert await _summaries(service, owner) == {}
++    assert reads == threads[::-1]
++    await _store(service, owner, threads[0], _crisis())
++    await _context(service, owner, uuid4())
++    assert await _summaries(service, owner) == {threads[0]: True}
++    assert reads == [*threads[::-1], threads[0]]
++
++
++async def test_mvp_142_a_session_that_was_looked_at_is_left_out_until_a_turn_is_added(
++        cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    (owner,) = await seed_users(1)
++    service = _service(phi_codec)
++    repo, first, second, current = service._postgres_repo, uuid4(), uuid4(), uuid4()
++    for session_id in (first, second):
++        await _store(service, owner, session_id)
++    seen = [await _found(repo, owner, current), await _found(repo, owner, current, passed_over=[second])]
++    assert [(s.session_id, s.turns) for s in seen] == [(second, 1), (first, 1)]
++    assert await _latest(repo, owner, current, looked_at=seen[:1]) == first
++    assert await _latest(repo, owner, current, looked_at=seen) is None
++    await _store(service, owner, first)
++    assert await _latest(repo, owner, current, looked_at=seen) == first
++    # A turn that is dated before the newest one counts too
++    await superuser_conn.execute("UPDATE memory_records SET created_at = created_at - interval '1 day' WHERE id = $1",
++                                 service._tier_3_session[owner][-1].record_id)
++    assert await _latest(repo, owner, current, looked_at=seen) == first
++    # As many turns as when it was looked at, but other ones: the summary covers the first
++    await _summarize(repo, owner, second)
++    assert await _latest(repo, owner, current, passed_over=[first]) is None
++    await _store(service, owner, second, _crisis())
++    again = await _found(repo, owner, current, looked_at=seen, passed_over=[first])
++    assert again is not None and (again.session_id, again.turns, again.has_summary) == (second, 1, True)
+diff --git a/tests/realinfra/memory-service/test_mvp_146_durable_context_pg.py b/tests/realinfra/memory-service/test_mvp_146_durable_context_pg.py
+index 7c7e677..02f3ff0 100644
+--- a/tests/realinfra/memory-service/test_mvp_146_durable_context_pg.py
++++ b/tests/realinfra/memory-service/test_mvp_146_durable_context_pg.py
+@@ -59,6 +59,7 @@ async def test_mvp_146_context_after_a_restart(cpm_default, seed_users, phi_code
+     user_id, other_user = await seed_users(2)
+     session_id, earlier = uuid4(), uuid4()
+     disclosure = yaml.safe_load(PHRASES.read_text(encoding="utf-8"))["positive"][0]["text"]
++    after = (datetime.now(UTC) - NOW).days + 1  # a summary from before the disclosure would be written again
+     for owner, name in ((other_user, "foreign"), (user_id, "own")):
+         with acting_as_user(owner):
+             writer = _service(phi_codec)
+@@ -67,9 +68,9 @@ async def test_mvp_146_context_after_a_restart(cpm_default, seed_users, phi_code
+             repo = writer._postgres_repo
+             if owner == user_id:
+                 await _say(writer, owner, earlier, "user", disclosure)
+-                await repo.store_session_summary(_summary(owner, earlier, "own latest recap", 1))
++                await repo.store_session_summary(_summary(owner, earlier, "own latest recap", after))
+                 await repo.store_session_summary(_summary(owner, uuid4(), "own older recap", 0))
+-                await repo.store_session_summary(_summary(owner, session_id, "own recap of this session", 2))
++                await repo.store_session_summary(_summary(owner, session_id, "own recap of this session", after + 1))
+             else:
+                 await repo.store_memory_record(_crisis(owner, "homicidal_ideation"))
+                 await repo.store_session_summary(_summary(owner, uuid4(), "foreign recap", 3))
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f5_alert_reads_audited_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f5_alert_reads_audited_pg.py
 index bd0c0a3..476b06a 100644
 --- a/tests/realinfra/notification-alert-delivery/test_ws13_f5_alert_reads_audited_pg.py

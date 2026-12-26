@@ -10154,7 +10154,7 @@ index 7698952..0000000
 -}
 \ No newline at end of file
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index c9dc910..abf9e9b 100644
+index c9dc910..ba35b08 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -5,18 +5,19 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
@@ -10329,16 +10329,16 @@ index c9dc910..abf9e9b 100644
 +
 +**First checks**
 +
-+1. `docker compose ps alloy loki docker-socket-proxy`, then `docker compose logs --tail 50 alloy loki`.
++1. `docker compose ps -a alloy loki docker-socket-proxy` (without `-a` a container that has stopped is left out), then `docker compose logs --tail 50 alloy loki`.
 +2. Is the disk full ([HostDiskUsage](#hostdiskusage))? Loki then still takes every line, but holds them in memory only. **Free the disk before you restart Loki or the host:** then Loki keeps what it took. After a restart with a full disk the lines since then are gone, and Alloy does not send them again. Docker writes the logs of the containers to the same disk, so lines from the time when it was full can be missing everywhere: go through step 4 in any case.
-+3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|chat_refused_message|user_pii_unreadable|care_team_patient_unreadable"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes. **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`.
-+4. Which lines are gone from the containers as well? This prints the time (UTC) of the oldest line that Docker still has of each service, and nothing of the line:
++3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|chat_refused_message|user_pii_unreadable|care_team_patient_unreadable|erased_account_sessions_not_revoked|consent_claim_unavailable"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes. **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. A line that you find may send no mail any more: do what the section of its alert says.
++4. Which lines are gone from the containers as well? This prints the time (UTC) of the oldest line that Docker still has of each service, also of one that has stopped, and nothing of the line:
 +
 +   ```bash
-+   for s in $(docker compose ps --services); do echo "$s $(docker compose logs -t --no-log-prefix "$s" | head -n 1 | cut -c1-19)"; done
++   for s in $(docker compose config --services); do echo "$s $(docker compose logs -t --no-log-prefix "$s" | head -n 1 | cut -c1-19)"; done
 +   ```
 +
-+   If that is later than the start of the outage, the container was replaced, or it wrote more than 30 MB since and Docker rotated the older lines away. Those that did not get to Loki in time are nowhere, so no search can show them. Ask the clinical lead to look at the crisis alerts of the whole outage if this is so for one of the nine app services, if the disk was full, or if the outage lasted more than an hour.
++   No time means that the service has no container any more, or that nothing of it is left. If the time is later than the start of the outage, the container was replaced, or it wrote more than 30 MB since and Docker rotated the older lines away. Those that did not get to Loki in time are nowhere, so no search can show them. Ask the clinical lead to look at the crisis alerts of the whole outage if one of these is so for one of the nine app services, if the disk was full, or if the outage lasted more than an hour.
 +
 +**Escalate** to the platform owner at once, and to the clinical lead if the outage lasted more than an hour.
 +
@@ -40865,10 +40865,10 @@ index 0000000..8756c43
 +    assert stack.call("node-exporter", "id", "-u").strip() == "65533"
 diff --git a/tests/bootstrap/test_mvp_114_log_shipping.py b/tests/bootstrap/test_mvp_114_log_shipping.py
 new file mode 100644
-index 0000000..4cd972f
+index 0000000..cb7fc56
 --- /dev/null
 +++ b/tests/bootstrap/test_mvp_114_log_shipping.py
-@@ -0,0 +1,640 @@
+@@ -0,0 +1,685 @@
 +"""MVP-114: container logs are shipped off the json-file driver with retention, through the restricted proxy.
 +
 +The log alerts (Loki ruler) are here too: nothing else watches the CRITICAL lines that no metric counts. The real tests at
@@ -41219,6 +41219,46 @@ index 0000000..4cd972f
 +    assert "nothing is lost" not in disk and "Docker" in disk
 +
 +
++def _alerted_events():
++    """Every event name that a rule of the file matches, with the alternatives of a group written out."""
++    events = set()
++    for rule in _log_rules():
++        (matcher,) = re.findall(r'\| json \| event=~?"([^"]+)"', rule["expr"])
++        group = re.fullmatch(r"\(([\w|]+)\)(\w+)", matcher)
++        names = [prefix + group[2] for prefix in group[1].split("|")] if group else [matcher]
++        assert all(re.fullmatch(r"\w+", name) for name in names), matcher
++        events |= set(names)
++    return events
++
++
++def test_the_search_after_an_outage_finds_the_event_of_every_log_alert():
++    """A line that comes late fires no alert, so the search of the runbook is all that is left: it leaves out none."""
++    (step,) = (line for line in _runbook("LogPipelineDown").splitlines() if line.startswith("3. "))
++    (pattern,) = re.findall(r'\|~ "([^"]+)"', step)
++    events = _alerted_events()
++    assert {event for event in events if not re.search(pattern, event)} == set()
++    # and no word that finds nothing: a renamed event would leave it behind
++    assert {word for word in pattern.split("|") if not any(word in event for event in events)} == set()
++    # the search in the containers takes the same words
++    assert '| grep -E "<the same words>"' in step
++
++
++def test_the_runbook_shows_a_part_of_the_pipeline_that_has_stopped():
++    """`docker compose ps` leaves out a container that is not running, and says nothing about it."""
++    (step,) = (line for line in _runbook("LogPipelineDown").splitlines() if line.startswith("1. "))
++    assert "`docker compose ps -a alloy loki docker-socket-proxy`" in step
++
++
++def test_the_list_of_the_oldest_lines_has_every_service_that_is_copied():
++    """`docker compose config --services` leaves out a service with a profile."""
++    assert "in $(docker compose config --services); do" in _runbook("LogPipelineDown")
++    listed = {}
++    for file in ("docker-compose.yml", "docker-compose.prod.yml", FRAGMENT):
++        for name, service in load_compose_yaml((REPO / file).read_text(encoding="utf-8"))["services"].items():
++            listed[name] = listed.get(name, True) and not (service or {}).get("profiles")
++    assert {name for name in SHIPPED if not listed.get(name)} == set()
++
++
 +def test_prometheus_watches_the_log_pipeline():
 +    cfg = yaml.safe_load((REPO / "infrastructure/prometheus/prometheus.yml").read_text(encoding="utf-8"))
 +    targets = {j["job_name"]: [(t, s["labels"]["service"]) for s in j["static_configs"] for t in s["targets"]]
@@ -41481,7 +41521,8 @@ index 0000000..4cd972f
 +@pytest.mark.integration
 +@pytest.mark.realinfra
 +def test_the_command_of_the_runbook_shows_whose_lines_docker_has_rotated_away(tmp_path):
-+    """One service that wrote more than Docker keeps, and one that did not; neither was restarted or replaced."""
++    """One service that wrote more than Docker keeps, and one that did not, neither restarted or replaced; one that was
++    stopped, and one whose container is gone: each has a row."""
 +    (command,) = re.findall(r"^\s*(for s in .*; done)$", _runbook("LogPipelineDown"), re.M)
 +    noisy = "sleep 5; i=0; while [ $$i -lt 6000 ]; do echo $$i-synthetic-line-to-fill-the-files; i=$$((i+1)); done"
 +    file = tmp_path / "compose.yml"
@@ -41489,7 +41530,7 @@ index 0000000..4cd972f
 +        "image": EMITTER_IMAGE, "network_mode": "none", "stop_grace_period": "0s",
 +        "entrypoint": ["/bin/sh", "-c", f"echo first-synthetic; {script}; sleep 600"],
 +        "logging": {"driver": "json-file", "options": {"max-size": "100k", "max-file": "3"}},
-+    } for name, script in (("noisy", noisy), ("quiet", "true"))}}), encoding="utf-8")
++    } for name, script in (("noisy", noisy), ("quiet", "true"), ("stopped", "true"), ("removed", "true"))}}), encoding="utf-8")
 +    env = {**os.environ, "COMPOSE_FILE": str(file), "COMPOSE_PROJECT_NAME": f"solace-ws0414-{secrets.token_hex(4)}"}
 +
 +    def run(*args):
@@ -41497,15 +41538,19 @@ index 0000000..4cd972f
 +
 +    def after_its_start(name, first):
 +        """Seconds between the start of the container and the first line that Docker still has."""
-+        started = run("docker", "inspect", "-f", "{{.State.StartedAt}}", run("docker", "compose", "ps", "-q", name).strip())
++        started = run("docker", "inspect", "-f", "{{.State.StartedAt}}", run("docker", "compose", "ps", "-a", "-q", name).strip())
 +        return (datetime.fromisoformat(first) - datetime.fromisoformat(started[:19])).total_seconds()
 +
 +    try:
 +        run("docker", "compose", "up", "-d")
 +        _wait("the last line", lambda: "5999-" in run("docker", "compose", "logs", "--no-log-prefix", "noisy"), timeout=60)
++        run("docker", "compose", "stop", "stopped")
++        run("docker", "compose", "rm", "--stop", "--force", "removed")
 +        out = run("bash", "-c", command)
 +        first = dict(line.split(" ", 1) for line in out.splitlines())
-+        assert set(first) == {"noisy", "quiet"} and "synthetic" not in out   # the times only, nothing of a line
++        assert set(first) == {"noisy", "quiet", "stopped", "removed"} and "synthetic" not in out   # the times only, nothing of a line
++        assert first["removed"] == "" and "No time" in _runbook("LogPipelineDown")
++        assert after_its_start("stopped", first["stopped"]) < 4, out
 +        assert after_its_start("quiet", first["quiet"]) < 4 <= after_its_start("noisy", first["noisy"]), out
 +    finally:
 +        run("docker", "compose", "down")

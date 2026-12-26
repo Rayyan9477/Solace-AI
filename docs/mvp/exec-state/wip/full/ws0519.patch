@@ -10353,7 +10353,7 @@ index 7698952..0000000
 \ No newline at end of file
 diff --git a/docs/release/PRR.md b/docs/release/PRR.md
 new file mode 100644
-index 0000000..3854d74
+index 0000000..b7c8a17
 --- /dev/null
 +++ b/docs/release/PRR.md
 @@ -0,0 +1,97 @@
@@ -10431,7 +10431,7 @@ index 0000000..3854d74
 +## Build, CI and deploy checks
 +
 +- [ ] The real image scan and SBOM of every image pass (`scripts/ci/supply_chain.py`, CI job "Supply chain"). Ruling: [proposed, not in the ledger yet] waits for CI or the owner's machine - the scanner's database could not be fetched in the cloud - an image with a known flaw ships.
-+- [ ] The first CI run of the new jobs is green (supply chain, IaC lint, images, end-to-end by manual dispatch). The gate excuses the `cfn-guard` cases only because "IaC lint" runs them. Ruling: [proposed, not in the ledger yet] open - no run is recorded - a broken job passes for a check.
++- [ ] The first CI run of the new jobs is green (supply chain, IaC lint, images, end-to-end by manual dispatch). The gate excuses the `cfn-guard` cases only because "IaC lint" runs them; the one case that this job does not select starts the job's own step, so only a green job stands in for it. Ruling: [proposed, not in the ledger yet] open - no run is recorded - a broken job passes for a check.
 +- [ ] Access to the Anthropic models in Amazon Bedrock is enabled for the account in us-east-1 (DEPLOY.md 0.3). Ruling: [proposed, not in the ledger yet] owner action before the LLM features are turned on - no file records it - every model call is refused at first use.
 +- [ ] X-08: the Bedrock model id is chosen from what the account offers and set at deploy (D-04). Ruling: owner action, done at the end of W5 and before the launch (progress.md 2026-12-24T13:40:41); waits for X-01 - never guessed - the LLM features stay off.
 +- [ ] Before the first start on a database with data, the waiting orchestrator rows of `event_outbox` are looked at (WS-03.8). Ruling: [proposed, not in the ledger yet] owner step at the deploy - no such database exists yet - old events are published or lost unseen.
@@ -15535,10 +15535,10 @@ index 0000000..b7ddd56
 +}
 diff --git a/scripts/test/release_gate.py b/scripts/test/release_gate.py
 new file mode 100644
-index 0000000..e4b1316
+index 0000000..56a12e3
 --- /dev/null
 +++ b/scripts/test/release_gate.py
-@@ -0,0 +1,582 @@
+@@ -0,0 +1,617 @@
 +"""The release gate (MVP-039, WS-05.19; D-25): every suite twice, in the strict profile, on the AWS staging host.
 +
 +    python scripts/test/release_gate.py preflight [--profile P]
@@ -15554,7 +15554,8 @@ index 0000000..e4b1316
 +counts and names of tests and files are printed.
 +
 +A skipped test fails the gate unless ``EXCUSED_SKIPS`` names it, and an xfail marker excuses nothing. ``run`` tests only
-+the commit it is given, unless it is a ``--rehearsal``, whose result never counts.
++the commit it is given, in a fresh checkout or a freshly unpacked archive: an added file stops it, an ignored one too. A
++``--rehearsal`` may test any folder; its result never counts.
 +
 +Exit codes: 0 passed; 1 failed; 2 bad arguments; 3 the preflight stopped.
 +"""
@@ -15604,11 +15605,15 @@ index 0000000..e4b1316
 +
 +@dataclass(frozen=True)
 +class Excuse:
-+    """One skip that does not fail the gate: this module, exactly this reason, and why the gate can do without it."""
++    """A skip that does not fail the gate: this module, exactly this reason, and why the gate can do without it.
++
++    ``case`` is the part of the test's name that the ``why`` depends on; empty when it holds for the whole module.
++    """
 +
 +    module: str
 +    reason: str
 +    why: str
++    case: str = ""
 +
 +
 +#: Reviewed one by one. A new entry needs a Ruling: any other skipped test fails the gate.
@@ -15618,10 +15623,15 @@ index 0000000..e4b1316
 +    Excuse("tests.scripts.test_append_commit_cmds",
 +           "runs the script the way the owner does: Windows PowerShell with a .cmd fake git",
 +           "a tool for the owner's Windows workstation; it is no part of the product"),
++    # the CI job selects its cases with `-k cfn_guard`: a case without that in its name runs nowhere
 +    Excuse("tests.deploy.test_mvp_043_cfn_template", "cfn-guard not installed locally; WS-01 runs it in make ci-local",
-+           "the CI job 'IaC lint' runs these cases and fails when one is skipped; PRR.md needs that job green"),
++           "the CI job 'IaC lint' runs these cases and fails when one is skipped; PRR.md needs that job green", "cfn_guard"),
 +    Excuse("tests.build.test_mvp_043_iac_lint_stage", "cfn-guard not installed; the iac job of CI runs it",
-+           "the CI job 'IaC lint' runs these cases and fails when one is skipped; PRR.md needs that job green"),
++           "the CI job 'IaC lint' runs these cases and fails when one is skipped; PRR.md needs that job green", "cfn_guard"),
++    Excuse("tests.build.test_mvp_043_iac_lint_stage", "cfn-guard not installed; the iac job of CI runs it",
++           "the CI job does not select this case, because the case starts that job's own step: it shows that the step "
++           "passes with cfn-guard, and so does the green job that PRR.md needs",
++           "test_the_planted_fault_step_passes_only_when_no_case_skips[True]"),
 +    Excuse("services.safety_service.tests.test_mvp_086_ml_extras_parity",
 +           "could not import 'vaderSentiment': No module named 'vaderSentiment'",
 +           "an optional library that no lock and no image has; the detection runs without it"),
@@ -15938,9 +15948,10 @@ index 0000000..e4b1316
 +    unexcused: tuple[str, ...]
 +
 +
-+def _excused(module: str, skip: ElementTree.Element) -> bool:
++def _excused(module: str, name: str, skip: ElementTree.Element) -> bool:
 +    return skip.get("type") == "pytest.skip" and any(
-+        skip.get("message") == e.reason and f"{module}.".startswith(f"{e.module}.") for e in EXCUSED_SKIPS)
++        skip.get("message") == e.reason and f"{module}.".startswith(f"{e.module}.") and e.case in name
++        for e in EXCUSED_SKIPS)
 +
 +
 +def _read(path: Path) -> Report | None:
@@ -15953,7 +15964,7 @@ index 0000000..e4b1316
 +        return None
 +    skips = [(case.get("classname", ""), case.get("name", ""), skip)
 +             for s in suites for case in s.iter("testcase") for skip in case.iter("skipped")]
-+    unexcused = [f"{module}::{name}" for module, name, skip in skips if not _excused(module, skip)]
++    unexcused = [f"{module}::{name}" for module, name, skip in skips if not _excused(module, name, skip)]
 +    unexcused += ["a skip without a name"] * (counts["skipped"] - len(skips))  # counted, but no case says why
 +    return Report(counts, frozenset(f"{module}::{name}" for module, name, _ in skips), tuple(unexcused))
 +
@@ -15983,6 +15994,23 @@ index 0000000..e4b1316
 +                          check=True).stdout.strip()
 +
 +
++def _files(root: Path) -> set[str]:
++    """Every file and link of the folder, ignored ones too, but not its ``.git``, its ``.venv`` and Python's bytecode."""
++    def unreadable(error: OSError) -> None:
++        raise error  # os.walk would leave the folder out without a word
++
++    found = set()
++    for folder, folders, files in os.walk(root, onerror=unreadable):
++        here = Path(folder)
++        if here == root:  # a worktree has a .git file, and .venv may be a link
++            folders[:] = [name for name in folders if name not in (".git", ".venv")]
++            files = [name for name in files if name != ".git"]
++        links = [name for name in folders if (here / name).is_symlink()]  # os.walk does not enter them
++        found.update((here / name).relative_to(root).as_posix() for name in (*files, *links)
++                     if not (here.name == "__pycache__" and name.endswith(".pyc")))
++    return found
++
++
 +def why_no_gate(rev: str, runs: int, archive: Path | None, env: Mapping[str, str]) -> str | None:
 +    """What keeps a run from being the gate: it must be two runs of exactly the files of the commit ``rev``."""
 +    if not re.fullmatch(r"[0-9a-f]{40}", rev):
@@ -15995,16 +16023,23 @@ index 0000000..e4b1316
 +                return "the checkout is at another commit than --rev"
 +            if _git(ROOT, env, "status", "--porcelain", "--untracked-files=normal"):
 +                return "the checkout has changes that are not in the commit"
-+            return None
-+        if archive is None:
++            if any(not line.startswith("H ") for line in _git(ROOT, env, "ls-files", "-v").splitlines()):
++                return "the checkout hides files from git status (sparse, skip-worktree or assume-unchanged)"
++            committed = set(_git(ROOT, env, "ls-tree", "-r", "-z", "--name-only", "HEAD").split("\0"))
++        elif archive is None:
 +            return "a folder without .git needs --archive, the zip that `release_gate.py archive` made of the commit"
-+        with zipfile.ZipFile(archive) as packed:
-+            if packed.comment.decode("ascii", "replace") != rev:  # git archive writes the commit id there
-+                return "the archive is of another commit than --rev"
-+            for item in packed.infolist():
-+                path = ROOT / item.filename
-+                if not item.is_dir() and not (path.is_file() and path.read_bytes() == packed.read(item)):
-+                    return f"{item.filename} is not as in the commit"
++        else:
++            with zipfile.ZipFile(archive) as packed:
++                if packed.comment.decode("ascii", "replace") != rev:  # git archive writes the commit id there
++                    return "the archive is of another commit than --rev"
++                for item in packed.infolist():
++                    path = ROOT / item.filename
++                    if not item.is_dir() and not (path.is_file() and path.read_bytes() == packed.read(item)):
++                        return f"{item.filename} is not as in the commit"
++                committed = set(packed.namelist())
++        added = sorted(_files(ROOT) - committed)
++        if added:  # a conftest.py, an .env or a docker-compose.override.yml changes what is tested
++            return f"{len(added)} files are not in the commit: {', '.join(added[:5])}"
 +    except (OSError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
 +        return f"the commit could not be checked ({_code(error)})"
 +    return None
@@ -50098,10 +50133,10 @@ index 0000000..9d142ab
 +            e2e_stack.compose("kill", "-s", "SIGCONT", SERVICE)     # never leave it hanging for the next test
 diff --git a/tests/e2e/test_release_gate.py b/tests/e2e/test_release_gate.py
 new file mode 100644
-index 0000000..aa39bd1
+index 0000000..2cf26f6
 --- /dev/null
 +++ b/tests/e2e/test_release_gate.py
-@@ -0,0 +1,890 @@
+@@ -0,0 +1,981 @@
 +"""The release gate runner and the production-readiness checklist (MVP-039, WS-05.19; D-25).
 +
 +Runs without a stack and calls no AWS endpoint: every AWS client is stubbed, and ``git``, ``pytest`` and ``aws`` are
@@ -50109,6 +50144,7 @@ index 0000000..aa39bd1
 +"""
 +from __future__ import annotations
 +
++import ast
 +import hashlib
 +import io
 +import json
@@ -50122,6 +50158,7 @@ index 0000000..aa39bd1
 +
 +import boto3
 +import pytest
++import yaml
 +from botocore import UNSIGNED
 +from botocore.config import Config
 +from botocore.response import StreamingBody
@@ -50660,6 +50697,8 @@ index 0000000..aa39bd1
 +    def git(self, arguments):
 +        if "status" in arguments:
 +            return self.changes
++        if "ls-tree" in arguments:   # the commit has every file of the folder
++            return "\0".join(release_gate._files(release_gate.ROOT))
 +        return {"HEAD": self.head, "HEAD^{tree}": TREE}.get(arguments[-1], "") + "\n"
 +
 +
@@ -50699,6 +50738,9 @@ index 0000000..aa39bd1
 +    return f"""<testcase classname="{module}" name="{name}"><skipped type="{kind}" message="{reason}"/></testcase>"""
 +
 +
++IAC_STAGE = "tests.build.test_mvp_043_iac_lint_stage"
++NO_GUARD = "cfn-guard not installed; the iac job of CI runs it"
++STEP_ITSELF = "test_the_planted_fault_step_passes_only_when_no_case_skips[True]"
 +EXCUSED = _case("tests.scripts.test_append_commit_cmds", "test_a",
 +                reason="needs PowerShell to parse the generated script")
 +
@@ -50711,8 +50753,11 @@ index 0000000..aa39bd1
 +    _case("tests.scripts.test_append_commit_cmds_2", "test_a", reason="needs PowerShell to parse the generated script"),
 +    _case("tests.scripts.test_append_commit_cmds", "test_a", kind="pytest.xfail",
 +          reason="needs PowerShell to parse the generated script"),
++    _case(IAC_STAGE, "test_a_rule_that_the_ci_job_does_not_select", reason=NO_GUARD),
++    _case(IAC_STAGE, STEP_ITSELF.replace("True", "False"), reason=NO_GUARD),
 +    "<!-- <skipped -->",
-+], ids=["skip", "xfail", "module", "other-reason", "other-module", "excused-as-xfail", "counted-but-not-listed"])
++], ids=["skip", "xfail", "module", "other-reason", "other-module", "excused-as-xfail", "no-other-job-runs-it",
++        "beside-a-single-case", "counted-but-not-listed"])
 +def test_a_skip_that_nobody_excused_fails_the_gate(tmp_path, monkeypatch, case):
 +    fake = _Pytest(lambda suite, run: (3, 0, 0, 0, case) if suite == "tests/scripts" else (3, 0, 0, 0))
 +    code, summary = _run(monkeypatch, tmp_path, fake)
@@ -50721,8 +50766,11 @@ index 0000000..aa39bd1
 +    assert [(r["skipped"], r["unexcused"]) for r in summary["runs"]] == [(1, 1), (1, 1)]
 +
 +
-+def test_an_excused_skip_is_counted_and_passes(tmp_path, monkeypatch):
-+    fake = _Pytest(lambda suite, run: (3, 0, 0, 0, EXCUSED) if suite == "tests/scripts" else (3, 0, 0, 0))
++@pytest.mark.parametrize("case", [
++    EXCUSED, _case(IAC_STAGE, "test_the_real_cfn_guard_run_refuses_these_faults_too[a]", reason=NO_GUARD),
++    _case(IAC_STAGE, STEP_ITSELF, reason=NO_GUARD)], ids=["any-case", "part-of-the-name", "a-single-case"])
++def test_an_excused_skip_is_counted_and_passes(tmp_path, monkeypatch, case):
++    fake = _Pytest(lambda suite, run: (3, 0, 0, 0, case) if suite == "tests/scripts" else (3, 0, 0, 0))
 +    code, summary = _run(monkeypatch, tmp_path, fake)
 +    assert code == 0 and [(r["skipped"], r["unexcused"]) for r in summary["runs"]] == [(1, 0), (1, 0)]
 +
@@ -50747,6 +50795,22 @@ index 0000000..aa39bd1
 +        assert len(excuse.why) > 20
 +        if library:   # an excuse for a library that a lock installs would hide a broken install
 +            assert library[1].lower() not in (REPO / "requirements-dev.lock").read_text(encoding="utf-8").lower()
++
++
++def test_a_skip_for_lack_of_cfn_guard_is_excused_only_where_the_ci_job_runs_the_case():
++    steps = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]["iac"]["steps"]
++    (command,) = [line for s in steps for line in s.get("run", "").splitlines() if " -m pytest " in line]
++    selected = re.search(r" -k (\w+) ", command)[1]
++    excuses = [e for e in release_gate.EXCUSED_SKIPS if "cfn-guard" in e.reason]
++    assert {f"{e.module.replace('.', '/')}.py" for e in excuses} == set(re.findall(r"tests/\S+\.py", command))
++    # one case starts that step itself: the step cannot select it without starting itself again and again
++    (single,) = [e for e in excuses if e.case != selected]
++    assert (single.module, single.case) == (IAC_STAGE, STEP_ITSELF) and "does not select" in single.why
++    for module in {e.module for e in excuses}:
++        tree = ast.parse((REPO / f"{module.replace('.', '/')}.py").read_text(encoding="utf-8"))
++        guarded = [f.name for f in tree.body if isinstance(f, ast.FunctionDef) and f.name.startswith("test_") and any(
++            isinstance(n, ast.Name) and n.id.endswith("needs_guard") for n in ast.walk(f))]
++        assert guarded and all(selected in name or name == STEP_ITSELF.split("[")[0] for name in guarded), guarded
 +
 +
 +SYNTHETIC = """
@@ -50839,6 +50903,7 @@ index 0000000..aa39bd1
 +    repo = tmp_path / "repo"
 +    (repo / "src").mkdir(parents=True)
 +    (repo / "src" / "code.py").write_text("x = 1\n", encoding="utf-8")
++    (repo / ".gitignore").write_text(".venv\n.env\n__pycache__/\ndocker-compose.override.yml\n", encoding="utf-8")
 +    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"]
 +    for arguments in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "synthetic"]):
 +        subprocess.run([*git, *arguments], check=True)
@@ -50876,6 +50941,67 @@ index 0000000..aa39bd1
 +    assert "src/code.py" in release_gate.why_no_gate(rev, 2, archive, env)
 +    (folder / "src" / "code.py").unlink()
 +    assert "src/code.py" in release_gate.why_no_gate(rev, 2, archive, env)
++
++
++@pytest.fixture(params=["checkout", "unpacked"])
++def of_the_commit(request, tmp_path, monkeypatch):
++    """A folder of each kind that passes, with what the host makes before the run, and the question for the gate."""
++    repo, rev, archive, folder = _real_commit(tmp_path)
++    root = repo if request.param == "checkout" else folder
++    monkeypatch.setattr(release_gate, "ROOT", root)
++    (root / ".venv").mkdir()
++    (root / ".venv" / "conftest.py").write_text("", encoding="utf-8")
++    (root / "src" / "__pycache__").mkdir()
++    (root / "src" / "__pycache__" / "code.cpython-312.pyc").write_bytes(b"x")
++
++    def ask():
++        return release_gate.why_no_gate(rev, 2, archive, dict(os.environ))
++
++    assert ask() is None
++    return root, ask
++
++
++@pytest.mark.parametrize("name", ["conftest.py", "src/extra.py", "new/deep/test_x.py", ".env", "docker-compose.override.yml",
++                                  "src/.venv/x.py", "src/__pycache__/conftest.py", "src/code.pyc"])
++def test_a_file_that_the_commit_does_not_have_is_no_gate(of_the_commit, name):   # an ignored one changes a run too
++    root, ask = of_the_commit
++    (root / name).parent.mkdir(parents=True, exist_ok=True)
++    (root / name).write_text("", encoding="utf-8")
++    said = ask()
++    assert said and (name in said or "changes" in said)
++
++
++@pytest.mark.parametrize("target", ["folder", "file", "nothing"])
++def test_a_link_that_the_commit_does_not_have_is_no_gate(of_the_commit, tmp_path, target):
++    root, ask = of_the_commit
++    (tmp_path / "folder").mkdir()
++    (tmp_path / "file").write_text("", encoding="utf-8")
++    (root / "src" / "linked").symlink_to(tmp_path / target)
++    said = ask()
++    assert said and ("src/linked" in said or "changes" in said)
++
++
++def test_a_folder_that_cannot_be_listed_is_no_gate(of_the_commit, monkeypatch):
++    root, ask = of_the_commit
++    scandir = os.scandir
++
++    def refuse(path):
++        if Path(path) == root / "src":
++            raise PermissionError(13, "refused")
++        return scandir(path)
++
++    monkeypatch.setattr(os, "scandir", refuse)
++    assert "could not be checked" in ask()
++
++
++@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
++def test_a_checkout_that_hides_a_change_from_git_status_is_no_gate(tmp_path, monkeypatch, flag):   # a sparse one too
++    repo, rev, _, _ = _real_commit(tmp_path)
++    monkeypatch.setattr(release_gate, "ROOT", repo)
++    subprocess.run(["git", "-C", str(repo), "update-index", flag, "src/code.py"], check=True)
++    (repo / "src" / "code.py").unlink()
++    assert subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, check=True).stdout == b""
++    assert "hides" in release_gate.why_no_gate(rev, 2, None, dict(os.environ))
 +
 +
 +def test_run_never_reads_a_report_of_an_earlier_run(tmp_path, monkeypatch):

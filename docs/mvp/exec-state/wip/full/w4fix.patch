@@ -10351,8 +10351,111 @@ index 7698952..0000000
 - "totalToolCalls": 1124
 -}
 \ No newline at end of file
+diff --git a/docs/release/PRR.md b/docs/release/PRR.md
+new file mode 100644
+index 0000000..781f499
+--- /dev/null
++++ b/docs/release/PRR.md
+@@ -0,0 +1,97 @@
++# Production-readiness review (D-31)
++
++What has to be true before real users and real health data. Until then only synthetic data is used.
++
++- A box is ticked only when a file on the branch proves it. The line names that file.
++- An open box says why it is open: `Ruling: <decision> - <why> - <cost if wrong>`. A Ruling is not a waiver. Unless it says
++  otherwise, the item must be done before real users.
++- A Ruling names its entry in the ledger (`docs/mvp/exec-state/ledger/progress.md`) by the time of the entry. A line marked
++  `[proposed, not in the ledger yet]` is not a recorded decision: the controller records it and puts the time here.
++- Never write a name, a phone number, an address, a key or a secret value here.
++
++## Who is admitted
++
++- [ ] The first real users are a named pilot cohort (D-31): the list is agreed, kept outside this repository, and only these users can get an account. Ruling: [proposed, not in the ledger yet] owner decision, open - who is admitted is not recorded - users arrive whom nobody chose or prepared.
++
++## On-call coverage
++
++- [ ] X-05: at least two on-call clinicians (primary and backup, with phone numbers) and the fallback mailbox are named and provisioned (D-13, `scripts/provision_clinician.py`). Ruling: blocks go-live (progress.md 2026-12-23T10:45:48) - without them a crisis alert reaches nobody - a person in crisis gets no human follow-up.
++
++## BAAs
++
++- [x] The AWS BAA is accepted in AWS Artifact and recorded before any real-user LLM feature is enabled. It covers Bedrock (D-04), SES (D-12) and the hosting services. The owner confirmed it on 2026-11-02: `docs/mvp/OPEN-ITEMS.md` (X-02). Portkey carries no real-user traffic (D-04).
++- [ ] Any SMS provider is under a BAA before SMS is turned on for real users (D-12; SMS is off by default). Ruling: SMS stays off until a BAA is recorded - no SMS agreement is recorded on the branch - health data would reach a provider without one. (progress.md 2026-12-26T18:40:44)
++- [ ] X-06: legal review of the consents (D-23), erasure and retention (D-24), this go-live gate (D-31) and the BAA scope (D-04, D-12). Ruling: [proposed, not in the ledger yet] open, blocks go-live (D-31) - no review is recorded - the product may process health data on a wrong legal basis.
++
++## Clinical sign-off
++
++The record is `docs/CLINICAL-VALIDATION.md`; its sign-off table is empty. Every crisis value in the product is provisional.
++
++- [ ] X-15: a named clinician reviews lexicon v1 and the phrase set. Ruling: clinician sign-off comes after a small controlled launch (owner decision of 2026-12-23, progress.md 2026-12-23T10:45:48) - the pilot runs on the conservative defaults - a missed or a false crisis detection is found only after real users.
++- [ ] X-04: clinician sign-off of D-05, D-06, D-21, D-22, D-28, D-29 and D-30. Ruling: clinician sign-off comes after a small controlled launch (owner decision of 2026-12-23, progress.md 2026-12-23T10:45:48) - the pilot runs on the conservative defaults - a clinical rule is wrong for the pilot users until the review.
++- [ ] X-09: further pilot countries are listed, and each has crisis resources that a clinician verified, before its users join (D-29, R-22). Ruling: the pilot admits users in the US only until this is done - only the US resources are in the product - a user elsewhere gets only the generic crisis text, without a local number. (progress.md 2026-12-26T18:40:44)
++- [ ] Tell the clinician who signs, and name in the privacy text for users, that a therapy session stays 14 days in the encrypted session store (WS-15.F3). Ruling: the 14 days are decided (progress.md 2026-12-26T06:52:49), telling people is still open - neither is recorded on the branch - users are not told how long their session is kept.
++
++## Restore-drill evidence
++
++Targets (D-09): at most 15 minutes of changes lost (RPO), service back within 4 hours (RTO).
++
++- [x] The restore drill passes on local Docker, strict production profile, synthetic data: report `docs/mvp/exec-state/reports/WS-05.17-report.md`, run 3: RPO 130 s, RTO 83 s; a later run: RPO 132 s, RTO 98 s. Backup target: the local volume (`local`), not the off-host store. This is not evidence from the AWS host.
++- [ ] X-01: the two deployer policies and the host policy are attached to the gate user and the stack `solace-staging` exists. Ruling: owner action, done at the end of W5 and before the launch (progress.md 2026-12-24T13:40:41); the preflight stops with exit 3 without it (D-25) - AWS calls are refused today - neither the gate nor the off-host backup can be proven.
++- [ ] A restore drill against the off-host S3 backup target on the AWS host, with report path, RPO and RTO. Ruling: [proposed, not in the ledger yet] waits for X-01 (D-09, D-25) - no off-host target exists yet - losing the host also loses the backups.
++
++## Alert routing
++
++- [x] On the local strict stack an alert goes through Alertmanager to the test mailbox (`tests/e2e/test_mvp_036_alert_delivery.py`; passed live in run 3 of `docs/mvp/exec-state/reports/WS-05.17-report.md`).
++- [ ] The real Alertmanager receivers and the real mail relay are tested on the host (`docs/runbooks/alerting.md`). Ruling: [proposed, not in the ledger yet] waits for the staging host and X-03 - only the test mailbox was used - a page about an outage reaches nobody.
++- [ ] X-03: the SES sending identity has DKIM, production access and SMTP credentials in the encrypted secrets file. Ruling: owner action, done at the end of W5 and before the launch (progress.md 2026-12-24T13:40:41); needs X-01 - SES is still in its sandbox - crisis alerts by mail are not delivered.
++- [ ] An outside watcher raises an alarm when Prometheus, Alertmanager or the mail relay stops (DEPLOY.md 6.4). Ruling: [proposed, not in the ledger yet] owner action before real users - nothing outside the stack watches them - a dead alert path stays unnoticed.
++
++## Secrets rotation
++
++SOPS and age (D-07): change the value in the environment's encrypted file, make a new commit, ship it, render on the host and
++recreate the services. Never write a value or a private key here.
++
++- [x] The rotation procedure is written: `docs/runbooks/secrets.md`, "Rotate a secret".
++- [ ] X-07: one age key pair per environment; its public recipient and the escrow recipients are in the repository. Age recipient of the environment: none yet. Ruling: [proposed, not in the ledger yet] owner action - the escrow list is empty, so nothing can be shipped - a lost key loses every secret.
++- [ ] A rotation was done on the environment with re-encrypt and redeploy. Last rotation date: none. Ruling: [proposed, not in the ledger yet] waits for X-07 and the staging host - the procedure has not run on a real environment - a leaked value cannot be replaced quickly.
++
++## Rollback steps
++
++On the host, as root, after a release that must be taken back (DEPLOY.md sections 5 and 6):
++
++1. With `COMPOSE_ENV_FILES` and `COMPOSE_FILE` set as in DEPLOY.md 6.5, take a backup: `docker compose run --rm backup backup-now`.
++2. `docker compose down` (never `-v`: the volumes hold the database).
++3. `mv /opt/solace /opt/solace.failed && mv /opt/solace.old /opt/solace`.
++4. Render the secrets again (DEPLOY.md 6.3) if the secrets file differs, then build and start (DEPLOY.md 6.5).
++5. Migrations are not undone by these steps. If the older release does not work with the newer schema, restore the database
++   to a point before the release (`docs/runbooks/backup-restore.md`), which loses the changes after that point.
++
++- [ ] The rollback steps above were rehearsed on the host. Ruling: [proposed, not in the ledger yet] waits for the staging host - they have never run, and the older release on a newer schema is untested - a bad release cannot be taken back in time.
++
++## Build, CI and deploy checks
++
++- [ ] The real image scan and SBOM of every image pass (`scripts/ci/supply_chain.py`, CI job "Supply chain"). Ruling: [proposed, not in the ledger yet] waits for CI or the owner's machine - the scanner's database could not be fetched in the cloud - an image with a known flaw ships.
++- [ ] The first CI run of the new jobs is green (supply chain, IaC lint, images, end-to-end by manual dispatch). The gate excuses the `cfn-guard` cases only because "IaC lint" runs them; the one case that this job does not select starts the job's own step, so only a green job stands in for it. Ruling: [proposed, not in the ledger yet] open - no run is recorded - a broken job passes for a check.
++- [ ] Access to the Anthropic models in Amazon Bedrock is enabled for the account in us-east-1 (DEPLOY.md 0.3). Ruling: [proposed, not in the ledger yet] owner action before the LLM features are turned on - no file records it - every model call is refused at first use.
++- [ ] X-08: the Bedrock model id is chosen from what the account offers and set at deploy (D-04). Ruling: owner action, done at the end of W5 and before the launch (progress.md 2026-12-24T13:40:41); waits for X-01 - never guessed - the LLM features stay off.
++- [ ] Before the first start on a database with data, the waiting orchestrator rows of `event_outbox` are looked at (WS-03.8). Ruling: [proposed, not in the ledger yet] owner step at the deploy - no such database exists yet - old events are published or lost unseen.
++- [ ] Replacing the host on purpose was practised on AWS (DEPLOY.md 2.1). Ruling: [proposed, not in the ledger yet] waits for the staging host - nobody has tried it - an update that needs a new host fails while users are on it.
++- [ ] The technique names in `therapy_sessions.skills_practiced` are encrypted like the other session content, or it is ruled that they stay readable in the database (hand-off on WS-15.20). Ruling: [proposed, not in the ledger yet] open - they are stored in clear, behind the row rules only - a name can hint at a treatment.
++
++## Gate runs
++
++The gate is `scripts\test\release_gate.ps1 -Rev <commit id> -Environment production`: every suite twice on the AWS staging
++host, strict profile. It passes only when both runs are green with equal counts. A skipped test fails the gate unless
++`EXCUSED_SKIPS` in `scripts/test/release_gate.py` names it with its reason; an expected failure (`xfail`) counts as a failure.
++
++Record the commit id and the two run results that the script prints when it ends with `GATE PASSED`, nothing else. They are also
++in `summary.json` in the folder it names; that copy on the workstation is the record, because the results in the bucket expire
++after 14 days. A `release_gate.py run` started by hand is never the record, and a rehearsal (`-Rehearsal`, local Docker) is
++labelled `REHEARSAL` and never counts.
++
++| Date | Commit id | Run 1 (tests, failures, errors, skipped) | Run 2 (tests, failures, errors, skipped) |
++|---|---|---|---|
++| none yet | | | |
++
++- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and X-07 (D-25, D-31) - it has never run - the release is unproven on the real host.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index c9dc910..958cb5f 100644
+index c9dc910..476458e 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -5,18 +5,18 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
@@ -10399,6 +10502,15 @@ index c9dc910..958cb5f 100644
  - **A counter that no service exports.** An empty answer for a counter (its name ends in `_total`) can be normal: most have no series before the first failure. It does not tell you whether the rule works.
  - **More failures soon after the last one.** A failure less than 7 minutes after the last one may send no mail of its own until the next repeat (1 hour on the crisis path, 4 hours otherwise): 5 minutes until `failing="now"` ends, plus the time until Prometheus and Alertmanager notice. Read the counter. A later failure is mailed, as long as mail works.
  - **More failures during a mail outage, also a short one.** Alertmanager compares with the last mail that went out. If the first failure was mailed, a new one during the outage may show only in the next repeat, or not at all if the alert ends first. After every mail outage, read the counters and what fired, as above.
+@@ -119,7 +122,7 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
+ 
+ **First checks**
+ 
+-1. Is the crisis covered? Compare with `solace_crisis_alert_delivery_total{outcome="delivered"}`. If nothing was delivered, tell the on-call clinical lead now. Check the fallback mailbox (`NOTIFICATION_FALLBACK_ONCALL_EMAIL`) as well.
++1. Is the crisis covered? Compare with `solace_crisis_alert_delivery_total{outcome="delivered"}`. If nothing was delivered, tell the on-call clinical lead now. Check the fallback mailbox (`NOTIFICATION_FALLBACK_ONCALL_EMAIL`) as well. If only the channel `sms` fails, the mail may have arrived: the SMS only goes beside the mail of a CRITICAL page. Check `outcome="delivered",channel="email"` and whether the alert was acknowledged.
+ 2. [Is it still happening](#is-it-still-happening)? Query `ALERTS{alertname="CrisisAlertDeliveryFailed",failing="now"}`: an empty answer means no failure in the last 5 minutes.
+ 3. `docker compose logs --since 75m notification-service`: look for relay errors (login, TLS, refused recipient).
+ 4. Check the status page and the sending limits of the relay in `EMAIL_SMTP_HOST`.
 @@ -205,8 +208,12 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
  2. Kafka: `docker compose ps kafka` and its log. If it is healthy, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
  3. The log of the service since the first failure: is the event still in the outbox, waiting for the next attempt, or was it dropped?
@@ -15359,6 +15471,700 @@ index a6b6128..c74c29b 100644
  
      _write_env(env_path, values)
      print(f"gen_e2e_env: wrote {ENV_FILE} ({len(values)} variables): {', '.join(sorted(values))}", flush=True)
+diff --git a/scripts/test/release_gate.ps1 b/scripts/test/release_gate.ps1
+new file mode 100644
+index 0000000..b7ddd56
+--- /dev/null
++++ b/scripts/test/release_gate.ps1
+@@ -0,0 +1,65 @@
++<#
++.SYNOPSIS
++  Operator wrapper of the release gate (MVP-039, WS-05.19; D-25).
++
++.DESCRIPTION
++  Without -Rehearsal: the read-only preflight of scripts/test/release_gate.py, then the gate on the AWS staging host
++  from the commit -Rev. The exit code is passed through: 0 passed, 1 failed, 3 the preflight stopped (D-25). A stop
++  waits for the owner; the gate never falls back to local Docker.
++
++  With -Rehearsal: the same archive of the commit, unpacked here and run twice on the local Docker. No AWS call. Its
++  summary is labelled REHEARSAL and is never recorded as the gate result.
++
++  Get the commit id with: git rev-parse HEAD
++
++.EXAMPLE
++  .\scripts\test\release_gate.ps1 -Rev <commit id> -Environment production
++  .\scripts\test\release_gate.ps1 -Rev <commit id> -Rehearsal
++#>
++[CmdletBinding()]
++param(
++    [Parameter(Mandatory = $true)]
++    [ValidatePattern("^[0-9a-f]{40}$")]
++    [string]$Rev,
++
++    [ValidateSet("staging", "production")]
++    [string]$Environment = "production",
++
++    [switch]$Rehearsal,
++
++    [string]$AwsProfile = "medcodex-local",
++
++    # The interpreter with the dependencies of requirements-dev.lock (default: the repository's .venv).
++    [string]$Python = "",
++
++    # Where the archive and the results go.
++    [string]$Out = ""
++)
++
++$ErrorActionPreference = "Stop"
++$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
++if (-not $Python) { $Python = Join-Path $repo ".venv\Scripts\python.exe" }
++# a rehearsal changes the folder, so a relative interpreter path is made absolute first
++if (Test-Path -LiteralPath $Python) { $Python = (Resolve-Path -LiteralPath $Python).Path }
++if (-not $Out) { $Out = Join-Path $HOME "solace-release" }
++
++Push-Location $repo
++try {
++    if ($Rehearsal) {
++        Write-Host "REHEARSAL on local Docker: this is never the gate result."
++        & $Python scripts\test\release_gate.py archive --rev $Rev --out $Out
++        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
++        # a new folder each time, so that nothing of an earlier rehearsal is run or read
++        $work = Join-Path $Out (Join-Path $Rev ("rehearsal-" + (Get-Date -Format "yyyyMMdd-HHmmss")))
++        Expand-Archive -LiteralPath (Join-Path $Out "$Rev.zip") -DestinationPath $work
++        Set-Location $work
++        & $Python scripts\test\release_gate.py run --environment $Environment --runs 2 --out results --rev $Rev --rehearsal
++        exit $LASTEXITCODE
++    }
++    & $Python scripts\test\release_gate.py preflight --profile $AwsProfile
++    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
++    & $Python scripts\test\release_gate.py remote --rev $Rev --environment $Environment --profile $AwsProfile --out $Out
++    exit $LASTEXITCODE
++} finally {
++    Pop-Location
++}
+diff --git a/scripts/test/release_gate.py b/scripts/test/release_gate.py
+new file mode 100644
+index 0000000..56a12e3
+--- /dev/null
++++ b/scripts/test/release_gate.py
+@@ -0,0 +1,617 @@
++"""The release gate (MVP-039, WS-05.19; D-25): every suite twice, in the strict profile, on the AWS staging host.
++
++    python scripts/test/release_gate.py preflight [--profile P]
++    python scripts/test/release_gate.py remote --rev COMMIT [--profile P] [--environment E] [--timeout-hours N] [--out DIR]
++    python scripts/test/release_gate.py run --environment E --runs N --out DIR [--rev COMMIT] [--archive ZIP]
++                                            [--upload-to URI] [--rehearsal]
++    python scripts/test/release_gate.py archive --rev COMMIT [--out DIR]
++
++``preflight`` and ``remote`` run on the operator's workstation with the profile of the existing IAM user, ``run`` on
++the staging host (``remote`` starts it through SSM). ``preflight`` only reads. A stop prints ``STOP D-25: <check>
++<code>`` and returns 3; the gate then waits for the owner and never falls back to local Docker. The host gets the
++commit as an archive with its checksum, never a clone, a key or a secret. Only check names, error codes, statuses,
++counts and names of tests and files are printed.
++
++A skipped test fails the gate unless ``EXCUSED_SKIPS`` names it, and an xfail marker excuses nothing. ``run`` tests only
++the commit it is given, in a fresh checkout or a freshly unpacked archive: an added file stops it, an ignored one too. A
++``--rehearsal`` may test any folder; its result never counts.
++
++Exit codes: 0 passed; 1 failed; 2 bad arguments; 3 the preflight stopped.
++"""
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++import os
++import re
++import subprocess
++import sys
++import time
++import uuid
++import xml.etree.ElementTree as ElementTree
++import zipfile
++from collections.abc import Callable, Mapping
++from dataclasses import dataclass
++from pathlib import Path, PurePosixPath
++from typing import Any, Final
++
++ROOT: Final = Path(__file__).resolve().parents[2]
++if str(ROOT) not in sys.path:
++    sys.path.insert(0, str(ROOT))
++
++from scripts.ci.run_suites import _BASE, _COMPILE_LEXICON  # noqa: E402
++from scripts.ci.suites import SUITES  # noqa: E402
++
++GATE_STACK: Final = "solace-staging"
++GATE_REGION: Final = "us-east-1"
++GATE_PROFILE: Final = "medcodex-local"
++GATE_ACCOUNT: Final = "253025918446"
++GATE_ENVIRONMENTS: Final = ("staging", "production")
++GATE_RUNS: Final = 2
++GATE_WAVE: Final = "5"
++DOCUMENT: Final = "AWS-RunShellScript"
++DEFAULT_OUT: Final = Path.home() / "solace-release"
++POLL_SECONDS: Final = 60
++STOP, FAILED = 3, 1
++_POLICIES = ("SolaceStagingDeployerForMedCodexLocal, SolaceStagingRolesForMedCodexLocal and "
++             "SolaceStagingHostForMedCodexLocal", "solace-staging-boundary")
++_UV = "/usr/local/bin/uv"
++_HOST_DIR = "/opt/solace-release"
++_COUNTED = ("tests", "failures", "errors", "skipped")
++_WAITING = ("Pending", "InProgress", "Delayed", "Cancelling")
++
++
++@dataclass(frozen=True)
++class Excuse:
++    """A skip that does not fail the gate: this module, exactly this reason, and why the gate can do without it.
++
++    ``case`` is the part of the test's name that the ``why`` depends on; empty when it holds for the whole module.
++    """
++
++    module: str
++    reason: str
++    why: str
++    case: str = ""
++
++
++#: Reviewed one by one. A new entry needs a Ruling: any other skipped test fails the gate.
++EXCUSED_SKIPS: Final = (
++    Excuse("tests.scripts.test_append_commit_cmds", "needs PowerShell to parse the generated script",
++           "a tool for the owner's Windows workstation; it is no part of the product"),
++    Excuse("tests.scripts.test_append_commit_cmds",
++           "runs the script the way the owner does: Windows PowerShell with a .cmd fake git",
++           "a tool for the owner's Windows workstation; it is no part of the product"),
++    # the CI job selects its cases with `-k cfn_guard`: a case without that in its name runs nowhere
++    Excuse("tests.deploy.test_mvp_043_cfn_template", "cfn-guard not installed locally; WS-01 runs it in make ci-local",
++           "the CI job 'IaC lint' runs these cases and fails when one is skipped; PRR.md needs that job green", "cfn_guard"),
++    Excuse("tests.build.test_mvp_043_iac_lint_stage", "cfn-guard not installed; the iac job of CI runs it",
++           "the CI job 'IaC lint' runs these cases and fails when one is skipped; PRR.md needs that job green", "cfn_guard"),
++    Excuse("tests.build.test_mvp_043_iac_lint_stage", "cfn-guard not installed; the iac job of CI runs it",
++           "the CI job does not select this case, because the case starts that job's own step: it shows that the step "
++           "passes with cfn-guard, and so does the green job that PRR.md needs",
++           "test_the_planted_fault_step_passes_only_when_no_case_skips[True]"),
++    Excuse("services.safety_service.tests.test_mvp_086_ml_extras_parity",
++           "could not import 'vaderSentiment': No module named 'vaderSentiment'",
++           "an optional library that no lock and no image has; the detection runs without it"),
++)
++
++
++@dataclass
++class GateClients:
++    sts: Any
++    cfn: Any
++    ssm: Any
++    iam: Any
++    s3: Any
++
++    @classmethod
++    def from_profile(cls, profile: str, region: str) -> GateClients:
++        """The profile's own credentials: no static key and no secret is ever passed in."""
++        import boto3  # only the workstation needs it; no AWS call happens at import time
++
++        session = boto3.Session(profile_name=profile, region_name=region)
++        return cls(*(session.client(name) for name in ("sts", "cloudformation", "ssm", "iam", "s3")))
++
++
++class _Stop(Exception):
++    """One check of the preflight failed: the check and a code or a decision, never a message."""
++
++
++def _code(error: Exception) -> str:
++    """The AWS error code, or else the class name. A message can name an ARN or a path, so none is printed."""
++    response = getattr(error, "response", None)
++    code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
++    return code or type(error).__name__
++
++
++def _call(check: str, operation: Callable[..., Any], **arguments: Any) -> Any:
++    try:
++        return operation(**arguments)
++    except Exception as error:  # whatever went wrong, the answer is unknown: stop
++        raise _Stop(f"{check} {_code(error)}") from None
++
++
++def _outputs(clients: GateClients, stack: str) -> tuple[str, str]:
++    stacks = _call("describe_stacks", clients.cfn.describe_stacks, StackName=stack)["Stacks"]
++    outputs = {o["OutputKey"]: o["OutputValue"] for o in (stacks[0].get("Outputs", []) if stacks else [])}
++    for name in ("InstanceId", "ArtifactBucketName"):
++        if not outputs.get(name):
++            raise _Stop(f"describe_stacks missing output {name}")
++    return outputs["InstanceId"], outputs["ArtifactBucketName"]
++
++
++def _simulate(clients: GateClients, caller: str, instance: str, bucket: str) -> None:
++    # the deployer policy scopes by tag and by account, so a simulation without them reports a denial that is not real
++    tagged = [{"ContextKeyName": "ssm:resourceTag/Project", "ContextKeyValues": [GATE_STACK], "ContextKeyType": "string"}]
++    ours = [{"ContextKeyName": "aws:ResourceAccount", "ContextKeyValues": [GATE_ACCOUNT], "ContextKeyType": "string"}]
++    checks = (
++        (["ssm:SendCommand"], f"arn:aws:ec2:{GATE_REGION}:{GATE_ACCOUNT}:instance/{instance}", tagged),
++        (["ssm:SendCommand"], f"arn:aws:ssm:{GATE_REGION}::document/{DOCUMENT}", []),
++        (["ssm:GetCommandInvocation"], "*", []),
++        (["s3:PutObject", "s3:GetObject"], f"arn:aws:s3:::{bucket}/artifacts/*", ours),
++        (["s3:GetObject"], f"arn:aws:s3:::{bucket}/gate/*", ours),
++        (["s3:ListBucket"], f"arn:aws:s3:::{bucket}", []),
++    )
++    for actions, resource, context in checks:
++        results = _call("simulate_principal_policy", clients.iam.simulate_principal_policy, PolicySourceArn=caller,
++                        ActionNames=actions, ResourceArns=[resource], ContextEntries=context)["EvaluationResults"]
++        if not results:
++            raise _Stop(f"simulate_principal_policy {actions[0]} no result")
++        for result in results:
++            if result["EvalDecision"] != "allowed":
++                raise _Stop(f"simulate_principal_policy {result['EvalActionName']} {result['EvalDecision']}")
++
++
++def _stopped(reason: str) -> None:
++    print(f"STOP D-25: {reason}")
++    print(f"Check that the policies {_POLICIES[0]} are attached to the gate user and that {_POLICIES[1]} exists, "
++          "and that the stack is up (DEPLOY.md). The gate waits for the owner; it never falls back to local Docker.")
++
++
++def _preflight(clients: GateClients, stack: str) -> tuple[str, str]:
++    identity = _call("get_caller_identity", clients.sts.get_caller_identity)
++    if identity.get("Account") != GATE_ACCOUNT:
++        raise _Stop("get_caller_identity wrong account")
++    instance, bucket = _outputs(clients, stack)
++    found = _call("describe_instance_information", clients.ssm.describe_instance_information,
++                  Filters=[{"Key": "InstanceIds", "Values": [instance]}])["InstanceInformationList"]
++    ping = found[0].get("PingStatus", "unknown") if found else "not managed by SSM"
++    if ping != "Online":
++        raise _Stop(f"describe_instance_information {ping}")
++    _simulate(clients, identity["Arn"], instance, bucket)
++    return instance, bucket
++
++
++def preflight(clients: GateClients, *, stack: str = GATE_STACK) -> int:
++    try:
++        _preflight(clients, stack)
++    except _Stop as stop:
++        _stopped(str(stop))
++        return STOP
++    print("preflight passed: stack, host and permissions")
++    return 0
++
++
++# --------------------------------------------------------------------------- the commit and the command for the host
++
++
++def _checked(value: str, pattern: str, what: str) -> str:
++    """Every value that reaches a root shell on the host or a path is matched whole first."""
++    if not re.fullmatch(pattern, value):
++        raise ValueError(f"{what} is not valid")
++    return value
++
++
++def _rev(rev: str) -> str:
++    return _checked(rev, r"[0-9a-f]{40}", "the commit id (40 hex digits)")
++
++
++def archive_command(rev: str, *, out: Path = DEFAULT_OUT) -> list[str]:
++    """``git archive`` of one commit, with the line ends as stored (DEPLOY.md section 5)."""
++    return ["git", "-C", str(ROOT), "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=zip",
++            "-o", str(Path(out) / f"{_rev(rev)}.zip"), rev]
++
++
++def _new_attempt() -> str:
++    return uuid.uuid4().hex
++
++
++def _results(rev: str, attempt: str) -> str:
++    """One folder of the bucket per command: a command that fails early never shows the results of an earlier one."""
++    return f"gate/{_rev(rev)}/results/{_checked(attempt, r'[0-9a-f]{32}', 'the attempt')}/"
++
++
++def host_commands(rev: str, bucket: str, *, sha256: str, attempt: str, environment: str = "production") -> list[str]:
++    """The shell lines the host runs as root. ``set -eu`` first: the first failure ends the command."""
++    _rev(rev)
++    _checked(bucket, r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", "the bucket name")
++    _checked(sha256, r"[0-9a-f]{64}", "the checksum")
++    _checked(environment, "|".join(GATE_ENVIRONMENTS), "the environment")
++    archive, release = f"/tmp/{rev}.zip", f"{_HOST_DIR}/{rev}"
++    return [
++        "set -eu",
++        "export HOME=/root",
++        "test -f /opt/solace-staging-ready || { echo 'STOP: /opt/solace-staging-ready is missing' >&2; exit 3; }",
++        f"aws s3 cp s3://{bucket}/artifacts/{rev}.zip {archive} --region {GATE_REGION}",
++        # whoever holds the deployer's keys can write to the bucket: compare before anything is unpacked
++        f"echo '{sha256}  {archive}' | sha256sum -c -",
++        f"rm -rf {release}",
++        f"mkdir -p {release}",
++        f"unzip -q {archive} -d {release}",
++        f"cd {release}",
++        f"{_UV} venv .venv --python python3.12",
++        f"{_UV} pip sync --python .venv/bin/python --require-hashes requirements-dev.lock",
++        f".venv/bin/python scripts/ci/build_images.py --all --tag gate-{rev[:7]} --context . --probe",
++        f".venv/bin/python scripts/test/release_gate.py run --environment {environment} --runs {GATE_RUNS} "
++        f"--out results --rev {rev} --archive {archive} --upload-to s3://{bucket}/{_results(rev, attempt)}",
++    ]
++
++
++def send_command_request(rev: str, instance_id: str, bucket: str, *, sha256: str, attempt: str,
++                         environment: str = "production", timeout_hours: int = 8) -> dict[str, Any]:
++    if not 1 <= timeout_hours <= 48:  # the document takes at most 48 hours
++        raise ValueError("timeout_hours must be from 1 to 48")
++    return {
++        "DocumentName": DOCUMENT,
++        "InstanceIds": [instance_id],
++        "Parameters": {"commands": host_commands(rev, bucket, sha256=sha256, attempt=attempt,
++                                                 environment=environment),
++                       "executionTimeout": [str(timeout_hours * 3600)]},
++        # the inline output is cut at 24,000 characters
++        "OutputS3BucketName": bucket,
++        "OutputS3KeyPrefix": f"gate/{rev}/ssm-output/",
++    }
++
++
++def _wait(clients: GateClients, command: str, instance: str, *, timeout_s: int, sleep: Callable[[float], None]) -> str:
++    status, errors = "unknown", 0
++    for _ in range(timeout_s // POLL_SECONDS + 1):
++        sleep(POLL_SECONDS)
++        try:
++            status = clients.ssm.get_command_invocation(CommandId=command, InstanceId=instance)["Status"]
++        except Exception as error:  # the invocation appears a little after the send; a poll may be throttled
++            errors += 1
++            if errors >= 10:
++                print(f"get_command_invocation failed 10 times in a row: {_code(error)}")
++                return "unknown"
++            continue
++        errors = 0
++        if status not in _WAITING:
++            return status
++    return status
++
++
++def _download(clients: GateClients, bucket: str, prefix: str, target: Path) -> None:
++    pages = clients.s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
++    for page in pages:
++        for item in page.get("Contents", []):
++            relative = PurePosixPath(item["Key"].removeprefix(prefix))
++            if relative.is_absolute() or ".." in relative.parts or "\\" in str(relative) or ":" in str(relative):
++                print("a result key that leaves the result folder was left out")
++                continue
++            path = target.joinpath(*relative.parts)
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_bytes(clients.s3.get_object(Bucket=bucket, Key=item["Key"])["Body"].read())
++
++
++def _green(summary: Any, rev: str, environment: str) -> bool:
++    """Two runs of this commit and environment: tests ran, none failed or skipped unexcused, equal counts."""
++    try:
++        runs = summary["runs"]
++        return (summary["ok"] is True and summary["failed"] == [] and summary["label"] == "GATE"
++                and summary["rev"] == rev and summary["environment"] == environment
++                and [r["run"] for r in runs] == [1, 2]
++                and all(r["tests"] > r["skipped"] >= 0 and r["failures"] == 0 and r["errors"] == 0
++                        and r["unexcused"] == 0 for r in runs)
++                and all(runs[0][key] == runs[1][key] for key in ("tests", "skipped")))
++    except (KeyError, TypeError):
++        return False
++
++
++def remote(clients: GateClients, *, rev: str, stack: str = GATE_STACK, timeout_hours: int = 8,
++           environment: str = "production", out: Path = DEFAULT_OUT, sleep: Callable[[float], None] = time.sleep) -> int:
++    """Ship the commit, run the gate on the host, fetch the results. 0 only for two green runs of equal size."""
++    _rev(rev)
++    try:
++        instance, bucket = _preflight(clients, stack)
++    except _Stop as stop:
++        _stopped(str(stop))
++        return STOP
++    out = Path(out).resolve()
++    out.mkdir(parents=True, exist_ok=True)
++    try:
++        kind = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-t", rev], capture_output=True, text=True,
++                              check=True).stdout.strip()
++        if kind != "commit":
++            print(f"the gate runs from a commit, not from a {kind}")
++            return FAILED
++        subprocess.run(archive_command(rev, out=out), check=True)
++        archive = out / f"{rev}.zip"
++        sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
++        with archive.open("rb") as body:
++            clients.s3.put_object(Bucket=bucket, Key=f"artifacts/{rev}.zip", Body=body)
++        print(f"uploaded the archive of {rev}, sha256 {sha256}")
++        attempt = _new_attempt()
++        command = clients.ssm.send_command(**send_command_request(
++            rev, instance, bucket, sha256=sha256, attempt=attempt, environment=environment, timeout_hours=timeout_hours
++        ))["Command"]["CommandId"]
++        print(f"command {command} sent; output under gate/{rev}/ssm-output/")
++        # an hour more than the host's own limit, for the delivery and the upload of the output
++        status = _wait(clients, command, instance, timeout_s=(timeout_hours + 1) * 3600, sleep=sleep)
++        target = out / rev / command  # a new folder here too: no summary of an earlier command is ever read
++        _download(clients, bucket, _results(rev, attempt), target)
++        summary_file = target / "summary.json"
++        summary = json.loads(summary_file.read_text(encoding="utf-8")) if summary_file.is_file() else None
++    except Exception as error:
++        print(f"the gate failed: {_code(error)}")
++        return FAILED
++    passed = status == "Success" and _green(summary, rev, environment)
++    counts = [tuple(r.get(key) for key in _COUNTED) for r in (summary or {}).get("runs", [])]
++    print(f"command status {status}; ({', '.join(_COUNTED)}) per run: {counts}; results in {target}")
++    print("GATE PASSED" if passed else "GATE FAILED")
++    return 0 if passed else FAILED
++
++
++# --------------------------------------------------------------------------- run (on the host, or a rehearsal)
++
++
++@dataclass(frozen=True)
++class Step:
++    run: int
++    suite: str
++    argv: list[str]
++    env: dict[str, str]
++
++
++def _realinfra_paths() -> list[str]:
++    """One process per directory of tests/realinfra, read from the disk so that a new one cannot be left out."""
++    base = ROOT / "tests" / "realinfra"
++    found = [p for p in base.iterdir() if p.is_dir() and any(p.rglob("test_*.py"))] + list(base.glob("test_*.py"))
++    return sorted(f"tests/realinfra/{p.name}" for p in found)
++
++
++def _suite_paths() -> list[str]:
++    paths = [s.path for s in SUITES] + _realinfra_paths() + ["tests/migrations", "tests/build", "tests/e2e"]
++    return list(dict.fromkeys(paths))
++
++
++def plan(*, environment: str, runs: int = GATE_RUNS, out: Path = Path("results")) -> list[Step]:
++    """Every suite of every run, each in its own pytest process, with no marker filter."""
++    _checked(environment, "|".join(GATE_ENVIRONMENTS), "the environment")
++    if runs < 1:
++        raise ValueError("runs must be at least 1")
++    common = {"ENVIRONMENT": "test", "TELEMETRY_ENABLED": "false", "SOLACE_REQUIRE_REALINFRA": "1",
++              "PYTHONPATH": f"{ROOT}{os.pathsep}{ROOT / 'src'}"}
++    e2e = {"SOLACE_E2E_PROFILE": "strict", "SOLACE_E2E_ENVIRONMENT": environment, "SOLACE_BARRIER_WAVE": GATE_WAVE}
++    steps = []
++    for run_no in range(1, runs + 1):
++        for suite in _suite_paths():
++            report = Path(out).resolve() / f"run{run_no}" / f"{suite.removesuffix('.py').replace('/', '__')}.xml"
++            # --runxfail: a test marked xfail counts as if it had no marker (xfail_strict leaves strict=False alone)
++            argv = [sys.executable, "-m", "pytest", suite, *_BASE, "--runxfail", f"--junitxml={report}"]
++            steps.append(Step(run_no, suite, argv, {**common, **(e2e if suite == "tests/e2e" else {})}))
++    return steps
++
++
++def _base_env() -> dict[str, str]:
++    """The shell's environment without anything that could select tests or excuse one (PYTEST_*, SOLACE_*)."""
++    return {name: value for name, value in os.environ.items()
++            if name == "SOLACE_IMAGE_TAG" or not name.upper().startswith(("SOLACE_", "PYTEST_"))}
++
++
++@dataclass(frozen=True)
++class Report:
++    counts: dict[str, int]
++    skipped: frozenset[str]
++    unexcused: tuple[str, ...]
++
++
++def _excused(module: str, name: str, skip: ElementTree.Element) -> bool:
++    return skip.get("type") == "pytest.skip" and any(
++        skip.get("message") == e.reason and f"{module}.".startswith(f"{e.module}.") and e.case in name
++        for e in EXCUSED_SKIPS)
++
++
++def _read(path: Path) -> Report | None:
++    try:
++        suites = list(ElementTree.parse(path).getroot().iter("testsuite"))  # noqa: S314 - our own file
++        if not suites:
++            return None
++        counts = {key: sum(int(s.get(key, "0")) for s in suites) for key in _COUNTED}
++    except (OSError, ElementTree.ParseError, ValueError):
++        return None
++    skips = [(case.get("classname", ""), case.get("name", ""), skip)
++             for s in suites for case in s.iter("testcase") for skip in case.iter("skipped")]
++    unexcused = [f"{module}::{name}" for module, name, skip in skips if not _excused(module, name, skip)]
++    unexcused += ["a skip without a name"] * (counts["skipped"] - len(skips))  # counted, but no case says why
++    return Report(counts, frozenset(f"{module}::{name}" for module, name, _ in skips), tuple(unexcused))
++
++
++def _why(returncode: int, report: Report | None, before: Report | None) -> str | None:
++    if report is None:
++        return f"no report (exit {returncode})"
++    counts = report.counts
++    if returncode != 0 or counts["failures"] or counts["errors"]:
++        return f"exit {returncode}, {counts['failures']} failures, {counts['errors']} errors"
++    if report.unexcused:
++        more = f" and {len(report.unexcused) - 5} more" if len(report.unexcused) > 5 else ""
++        return f"{len(report.unexcused)} skipped without an excuse: {', '.join(report.unexcused[:5])}{more}"
++    if counts["tests"] <= counts["skipped"]:
++        return "no test ran"
++    if before is not None and counts["tests"] != before.counts["tests"]:
++        return f"test count changed from {before.counts['tests']} to {counts['tests']}"
++    if before is not None and report.skipped != before.skipped:
++        return f"other tests are skipped than in run 1: {', '.join(sorted(report.skipped ^ before.skipped)[:5])}"
++    return None
++
++
++def _git(root: Path, env: Mapping[str, str], *arguments: str) -> str:
++    """The answer of git about ``root``, whatever repository the shell's GIT_* variables name."""
++    env = {name: value for name, value in env.items() if not name.upper().startswith("GIT_")}
++    return subprocess.run(["git", "-C", str(root), *arguments], env=env, capture_output=True, text=True,
++                          check=True).stdout.strip()
++
++
++def _files(root: Path) -> set[str]:
++    """Every file and link of the folder, ignored ones too, but not its ``.git``, its ``.venv`` and Python's bytecode."""
++    def unreadable(error: OSError) -> None:
++        raise error  # os.walk would leave the folder out without a word
++
++    found = set()
++    for folder, folders, files in os.walk(root, onerror=unreadable):
++        here = Path(folder)
++        if here == root:  # a worktree has a .git file, and .venv may be a link
++            folders[:] = [name for name in folders if name not in (".git", ".venv")]
++            files = [name for name in files if name != ".git"]
++        links = [name for name in folders if (here / name).is_symlink()]  # os.walk does not enter them
++        found.update((here / name).relative_to(root).as_posix() for name in (*files, *links)
++                     if not (here.name == "__pycache__" and name.endswith(".pyc")))
++    return found
++
++
++def why_no_gate(rev: str, runs: int, archive: Path | None, env: Mapping[str, str]) -> str | None:
++    """What keeps a run from being the gate: it must be two runs of exactly the files of the commit ``rev``."""
++    if not re.fullmatch(r"[0-9a-f]{40}", rev):
++        return "--rev must be a full commit id (40 hex digits)"
++    if runs != GATE_RUNS:
++        return f"the gate is {GATE_RUNS} runs"
++    try:
++        if (ROOT / ".git").exists():
++            if _git(ROOT, env, "rev-parse", "HEAD") != rev:
++                return "the checkout is at another commit than --rev"
++            if _git(ROOT, env, "status", "--porcelain", "--untracked-files=normal"):
++                return "the checkout has changes that are not in the commit"
++            if any(not line.startswith("H ") for line in _git(ROOT, env, "ls-files", "-v").splitlines()):
++                return "the checkout hides files from git status (sparse, skip-worktree or assume-unchanged)"
++            committed = set(_git(ROOT, env, "ls-tree", "-r", "-z", "--name-only", "HEAD").split("\0"))
++        elif archive is None:
++            return "a folder without .git needs --archive, the zip that `release_gate.py archive` made of the commit"
++        else:
++            with zipfile.ZipFile(archive) as packed:
++                if packed.comment.decode("ascii", "replace") != rev:  # git archive writes the commit id there
++                    return "the archive is of another commit than --rev"
++                for item in packed.infolist():
++                    path = ROOT / item.filename
++                    if not item.is_dir() and not (path.is_file() and path.read_bytes() == packed.read(item)):
++                        return f"{item.filename} is not as in the commit"
++                committed = set(packed.namelist())
++        added = sorted(_files(ROOT) - committed)
++        if added:  # a conftest.py, an .env or a docker-compose.override.yml changes what is tested
++            return f"{len(added)} files are not in the commit: {', '.join(added[:5])}"
++    except (OSError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
++        return f"the commit could not be checked ({_code(error)})"
++    return None
++
++
++def ensure_repository(root: Path, env: dict[str, str]) -> None:
++    """Tests of tests/build, tests/deploy and tests/scripts ask git, and the host has an archive without ``.git``.
++
++    Such a folder gets a throwaway repository with one commit of its files, ignored ones left out. A folder that has a
++    ``.git`` is never touched.
++    """
++    if (root / ".git").exists():
++        return
++    git = ["git", "-C", str(root), "-c", "user.name=release-gate", "-c", "user.email=release-gate@localhost",
++           "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null"]
++    for arguments in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "release gate"]):
++        subprocess.run([*git, *arguments], env=env, check=True)
++
++
++def run(*, environment: str, runs: int = GATE_RUNS, out: Path, upload_to: str | None = None, rev: str = "unrecorded",
++        rehearsal: bool = False, archive: Path | None = None) -> int:
++    """Run the plan, write ``<out>/summary.json``, upload the results.
++
++    1 on any failure, unexcused skip or change of a count, and before the first test when this cannot be the gate.
++    """
++    out = Path(out).resolve()
++    steps = plan(environment=environment, runs=runs, out=out)
++    base = _base_env()
++    refused = None if rehearsal else why_no_gate(rev, runs, archive, base)
++    if refused:
++        print(f"this run cannot be the gate: {refused}. For a trial add --rehearsal; its result never counts.")
++        return FAILED
++    try:
++        ensure_repository(ROOT, base)  # before the results folder, which is no part of the release
++        tree = _git(ROOT, base, "rev-parse", "HEAD^{tree}")
++    except (OSError, subprocess.CalledProcessError) as error:
++        print(f"the gate failed: no repository for the release folder ({_code(error)})")
++        return FAILED
++    out.mkdir(parents=True, exist_ok=True)
++    (out / "summary.json").unlink(missing_ok=True)
++    # without the compiled lexicon every process that screens spends some 20 s on it (WS-12.F4)
++    subprocess.run([sys.executable, "-c", _COMPILE_LEXICON], env={**base, **steps[0].env}, cwd=str(ROOT))
++    totals = [{"run": n, **dict.fromkeys((*_COUNTED, "unexcused"), 0)} for n in range(1, runs + 1)]
++    first: dict[str, Report] = {}
++    failed = []
++    for step in steps:
++        path = Path(step.argv[-1].split("=", 1)[1])
++        path.unlink(missing_ok=True)  # a report of an earlier run must never stand for this one
++        # the clean-checkout case of tests/build skips without a tree
++        extra = {"SOLACE_CLEAN_CHECKOUT_TREE": tree} if step.suite == "tests/build" else {}
++        returncode = subprocess.run(step.argv, env={**base, **step.env, **extra}, cwd=str(ROOT)).returncode
++        report = _read(path)
++        counts = {**report.counts, "unexcused": len(report.unexcused)} if report else {"errors": 1}
++        for key, value in counts.items():
++            totals[step.run - 1][key] += value
++        why = _why(returncode, report, first.get(step.suite))
++        if step.run == 1 and report:
++            first[step.suite] = report
++        if why:
++            failed.append({"run": step.run, "suite": step.suite, "why": why})
++        print(f"run {step.run} {'FAIL' if why else 'PASS'} {step.suite}{f': {why}' if why else ''}", flush=True)
++    summary = {"rev": rev, "environment": environment, "label": "REHEARSAL" if rehearsal else "GATE",
++               "ok": not failed, "runs": totals, "failed": failed}
++    (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
++    for total in totals:
++        print(f"run {total['run']}: {total['tests']} tests, {total['failures']} failures, {total['errors']} errors, "
++              f"{total['skipped']} skipped ({total['unexcused']} without an excuse)")
++    print(f"{summary['label']} {'ok' if summary['ok'] else 'NOT ok'}")
++    code = 0 if summary["ok"] else FAILED
++    if upload_to:  # red results too: they are what tells why. The host uploads with its instance role.
++        if subprocess.run(["aws", "s3", "cp", "--recursive", str(out), upload_to, "--region", GATE_REGION]).returncode:
++            print("the upload of the results failed")
++            code = FAILED
++    return code
++
++
++def main(argv: list[str] | None = None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    commands = ap.add_subparsers(dest="command", required=True)
++    pre, rem, gate, arc = (commands.add_parser(name) for name in ("preflight", "remote", "run", "archive"))
++    for parser in (pre, rem):
++        parser.add_argument("--profile", default=GATE_PROFILE)
++    for parser in (rem, arc):
++        parser.add_argument("--rev", required=True)
++        parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
++    rem.add_argument("--environment", choices=GATE_ENVIRONMENTS, default="production")
++    rem.add_argument("--timeout-hours", type=int, choices=range(1, 49), default=8, metavar="N")
++    gate.add_argument("--environment", choices=GATE_ENVIRONMENTS, required=True)
++    gate.add_argument("--runs", type=int, choices=range(1, 11), default=GATE_RUNS, metavar="N")
++    gate.add_argument("--out", type=Path, required=True)
++    gate.add_argument("--rev", default="unrecorded")
++    gate.add_argument("--archive", type=Path, help="the zip this folder was unpacked from, when it has no .git")
++    gate.add_argument("--upload-to")
++    gate.add_argument("--rehearsal", action="store_true")
++    args = ap.parse_args(argv)
++
++    if args.command == "run":
++        return run(environment=args.environment, runs=args.runs, out=args.out, upload_to=args.upload_to, rev=args.rev,
++                   rehearsal=args.rehearsal, archive=args.archive)
++    if args.command in ("remote", "archive") and not re.fullmatch(r"[0-9a-f]{40}", args.rev):
++        ap.error("--rev must be a full commit id (40 hex digits)")
++    if args.command == "archive":
++        args.out.mkdir(parents=True, exist_ok=True)
++        return 1 if subprocess.run(archive_command(args.rev, out=args.out)).returncode else 0
++    try:
++        clients = GateClients.from_profile(args.profile, GATE_REGION)
++    except Exception as error:
++        _stopped(f"profile {_code(error)}")
++        return STOP
++    if args.command == "preflight":
++        return preflight(clients)
++    return remote(clients, rev=args.rev, timeout_hours=args.timeout_hours, environment=args.environment, out=args.out)
++
++
++if __name__ == "__main__":
++    sys.exit(main())
 diff --git a/scripts/test/restore_drill.py b/scripts/test/restore_drill.py
 new file mode 100644
 index 0000000..f9f9006
@@ -22726,28 +23532,144 @@ index 9b0ef13..2c8e8f8 100644
      roster.down = True
      user_id = str(uuid4())
 diff --git a/services/notification-service/src/api.py b/services/notification-service/src/api.py
-index c6753d6..fc5d672 100644
+index c6753d6..79fcf7b 100644
 --- a/services/notification-service/src/api.py
 +++ b/services/notification-service/src/api.py
-@@ -32,6 +32,7 @@ try:
-         get_current_user,
-         get_current_user_optional,
-         get_current_service,
-+        require_mfa_for_roles,
-         require_roles,
-         require_permissions,
-         require_service_permission,
-@@ -82,6 +83,9 @@ except ImportError:
-     def require_roles(*roles):
-         return get_current_user
+@@ -12,7 +12,6 @@ import asyncio
+ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+ from contextlib import asynccontextmanager
+ from datetime import datetime, timezone
+-from enum import Enum
+ from typing import Annotated, Any, Literal, Optional
+ from urllib.parse import parse_qs
+ from uuid import UUID
+@@ -22,93 +21,19 @@ from fastapi.responses import HTMLResponse, JSONResponse
+ from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+ import structlog
+ from solace_common.enums import CrisisLevel
+-
+-try:
+-    from solace_security.audit import AuditEventType, AuditOutcome
+-    from solace_security.audit_runtime import audit, audit_phi_access, bounded, route_uuid
+-    from solace_security.middleware import (
+-        AuthenticatedUser,
+-        AuthenticatedService,
+-        get_current_user,
+-        get_current_user_optional,
+-        get_current_service,
+-        require_roles,
+-        require_permissions,
+-        require_service_permission,
+-    )
+-    from solace_security import Role, Permission
+-    from solace_security.service_auth import ServicePermission
+-except ImportError:
+-    import warnings as _warnings
+-    _warnings.warn("solace_security not installed; using stub auth middleware", stacklevel=2)
+-
+-    from dataclasses import dataclass, field as _field
+-    from uuid import UUID as _UUID
+-
+-    @dataclass
+-    class AuthenticatedUser:
+-        user_id: _UUID = None
+-        roles: list = _field(default_factory=list)
+-
+-    @dataclass
+-    class AuthenticatedService:
+-        service_name: str = "stub"
+-
+-    class _StubRole:
+-        ADMIN = "admin"
+-        CLINICIAN = "clinician"
+-        SERVICE = "service"
+-        PATIENT = "patient"
+-
+-    class _StubPermission:
+-        pass
+-
+-    class _StubServicePermission(str, Enum):
+-        WRITE_NOTIFICATION = "service:write:notification"
+-
+-    Role = _StubRole
+-    Permission = _StubPermission
+-    ServicePermission = _StubServicePermission
+-
+-    async def get_current_user():
+-        raise NotImplementedError("solace_security is not installed")
+-
+-    async def get_current_user_optional():
+-        return None
+-
+-    async def get_current_service():
+-        raise NotImplementedError("solace_security is not installed")
+-
+-    def require_roles(*roles):
+-        return get_current_user
+-
+-    def require_permissions(*perms):
+-        return get_current_user
+-
+-    def require_service_permission(*perms):
+-        return get_current_service  # raises, so every send is refused
+-
+-    class AuditEventType(str, Enum):
+-        CRISIS_ALERT_ACKNOWLEDGED = "crisis_alert_acknowledged"
+-        PHI_READ = "phi_read"
+-        PHI_WRITE = "phi_write"
+-
+-    class AuditOutcome(str, Enum):
+-        SUCCESS = "success"
+-        DENIED = "denied"
+-        ERROR = "error"
+-
+-    async def audit(event_type, **fields):
+-        logger.error("audit_not_installed", event_type=event_type.value)
+-
+-    async def bounded(awaitable, *, seconds=1.0):
+-        await awaitable
+-
+-    def audit_phi_access(resource_type, **_options):
+-        return get_current_user  # raises, so no patient is shown without a row
+-
+-    def route_uuid(value):
+-        return None
++from solace_infrastructure.runtime.metrics import AUDIT_WRITE_FAILURES
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.audit_runtime import audit, audit_phi_access, bounded, route_uuid
++from solace_security.middleware import (
++    AuthenticatedUser,
++    AuthenticatedService,
++    get_current_user,
++    require_mfa_for_roles,
++    require_roles,
++    require_service_permission,
++)
++from solace_security import Role
++from solace_security.service_auth import ServicePermission
  
-+    def require_mfa_for_roles(*roles):
-+        return get_current_user  # raises, so no staff route opens
-+
-     def require_permissions(*perms):
-         return get_current_user
+ from .domain import (
+     NotificationService,
+@@ -284,13 +209,16 @@ def _parse_template_type(template_type: str) -> TemplateType:
  
-@@ -478,12 +482,12 @@ async def get_template(
+ 
+ def _parse_channel_type(channel: str) -> ChannelType:
+-    """Parse and validate channel type string."""
++    """Parse and validate channel type string. ``webhook`` has no target field and no channel: it is refused."""
++    if channel == ChannelType.WEBHOOK.value:
++        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unsupported channel type: {channel}")
+     try:
+         return ChannelType(channel)
+     except ValueError:
++        valid = [c.value for c in ChannelType if c is not ChannelType.WEBHOOK]
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+-            detail=f"Invalid channel type: {channel}. Valid types: {[c.value for c in ChannelType]}",
++            detail=f"Invalid channel type: {channel}. Valid types: {valid}",
+         )
+ 
+ 
+@@ -478,12 +406,12 @@ async def get_template(
      )
  
  
@@ -22762,7 +23684,7 @@ index c6753d6..fc5d672 100644
      if Role.ADMIN not in current_user.roles:
          raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin role required to view channel configuration")
      from .domain import ChannelStatus
-@@ -559,10 +563,22 @@ def _now(request: Request) -> datetime:
+@@ -559,10 +487,22 @@ def _now(request: Request) -> datetime:
      return clock() if clock is not None else datetime.now(timezone.utc)
  
  
@@ -22788,7 +23710,7 @@ index c6753d6..fc5d672 100644
      except ValueError:
          raise HTTPException(status.HTTP_403_FORBIDDEN, "A clinician account is required") from None
  
-@@ -598,18 +614,22 @@ async def _audited_if_unconfirmed(row: Callable[[], Awaitable[None]]) -> AsyncIt
+@@ -598,18 +538,22 @@ async def _audited_if_unconfirmed(row: Callable[[], Awaitable[None]]) -> AsyncIt
          raise
  
  
@@ -22819,7 +23741,17 @@ index c6753d6..fc5d672 100644
  
  
  def _audit_actor(caller: AuthenticatedUser) -> tuple[dict[str, str], dict[str, str]]:
-@@ -779,7 +799,7 @@ async def list_crisis_alerts(
+@@ -688,9 +632,6 @@ async def _audit_each_shown(shown: Sequence[CrisisEpisode], actor: dict[str, str
+ 
+ def _report_rows_lost(count: int) -> None:
+     """Count and log rows that never reached ``audit``, as it does for a row that it lost."""
+-    # Imported here: this module also loads without solace_security, which solace_infrastructure needs.
+-    from solace_infrastructure.runtime.metrics import AUDIT_WRITE_FAILURES
+-
+     AUDIT_WRITE_FAILURES.labels(service="notification-service").inc(count)
+     logger.critical("audit_write_failed", service="notification-service", event_type=AuditEventType.PHI_READ.value,
+                     error_type="NotBegun", count=count)
+@@ -779,7 +720,7 @@ async def list_crisis_alerts(
      _: UUID = Depends(_clinician_id),
      alerts: CrisisAlertRepository = Depends(_crisis_alerts),
  ) -> CrisisAlertList:
@@ -22828,7 +23760,7 @@ index c6753d6..fc5d672 100644
  
      The audit trail names every patient shown.
      """
-@@ -796,10 +816,17 @@ async def acknowledge_crisis_alert(
+@@ -796,10 +737,17 @@ async def acknowledge_crisis_alert(
      alert_id: UUID,
      body: AcknowledgeRequest | None = None,
      clinician_id: UUID = Depends(_clinician_id),
@@ -22847,7 +23779,7 @@ index c6753d6..fc5d672 100644
  
      Clients should send ``level``, the level that was shown. When the alert is open at another level, nothing is
      acknowledged and the answer is 409 ``ALERT_LEVEL_CHANGED`` with the current level. Without ``level`` the alert is
-@@ -810,7 +837,7 @@ async def acknowledge_crisis_alert(
+@@ -810,7 +758,7 @@ async def acknowledge_crisis_alert(
      """
      shown_level = None if body is None or body.level is None else body.level.value
      async with _audited_if_unconfirmed(lambda: _audit_clinician_change(
@@ -22856,7 +23788,7 @@ index c6753d6..fc5d672 100644
          result = await alerts.acknowledge(alert_id, clinician_id=clinician_id, now=now, shown_level=shown_level)
      if result.outcome is AckOutcome.EXPIRED:
          request.state.level_refused_for = result.user_id
-@@ -819,12 +846,21 @@ async def acknowledge_crisis_alert(
+@@ -819,12 +767,21 @@ async def acknowledge_crisis_alert(
          raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
      if result.outcome is AckOutcome.ALREADY_RESOLVED:
          raise HTTPException(status.HTTP_409_CONFLICT, "ALERT_RESOLVED")
@@ -22880,7 +23812,7 @@ index c6753d6..fc5d672 100644
  
  
  @crisis_router.post("/{alert_id}/resolve", dependencies=[Depends(_audit_refusal)])
-@@ -834,12 +870,13 @@ async def resolve_crisis_alert(
+@@ -834,12 +791,13 @@ async def resolve_crisis_alert(
      alerts: CrisisAlertRepository = Depends(_crisis_alerts),
      now: datetime = Depends(_now),
  ) -> dict[str, Any]:
@@ -22897,8 +23829,22 @@ index c6753d6..fc5d672 100644
 +        await bounded(_audit_clinician_change("resolve", alert_id, clinician_id=clinician_id,
 +                                              lookup=_look_up_episode(alert_id, alerts)))
      return {"alert_id": alert_id, "status": "resolved", "resolved_at": result.at}
+diff --git a/services/notification-service/src/domain/alert_metrics.py b/services/notification-service/src/domain/alert_metrics.py
+index 4c9e091..79bf462 100644
+--- a/services/notification-service/src/domain/alert_metrics.py
++++ b/services/notification-service/src/domain/alert_metrics.py
+@@ -15,7 +15,8 @@ CRISIS_ALERT_DELIVERY_TOTAL = Counter(
+     "solace_crisis_alert_delivery_total", "Crisis alert delivery attempts, by outcome and channel.", ["outcome", "channel"],
+ )
+ for _outcome in ("delivered", "failed", "fallback_delivered"):
+-    CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome=_outcome, channel="email")
++    for _channel in ("email", "sms"):
++        CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome=_outcome, channel=_channel)
+ 
+ CRISIS_ALERT_LATENCY_SECONDS = Histogram(
+     "solace_crisis_alert_latency_seconds", "Seconds from the detection to the first delivery to a clinician.",
 diff --git a/services/notification-service/src/domain/channels.py b/services/notification-service/src/domain/channels.py
-index 16ecb65..a56bb90 100644
+index 16ecb65..216b29e 100644
 --- a/services/notification-service/src/domain/channels.py
 +++ b/services/notification-service/src/domain/channels.py
 @@ -38,6 +38,14 @@ _SMTP_QUIT_TIMEOUT_SECONDS = 0.5
@@ -22921,7 +23867,7 @@ index 16ecb65..a56bb90 100644
  
  
 +class SMSContentRefused(ChannelError):  # noqa: N818 - the name is the error code in the delivery records
-+    """Raised for a crisis message that is not the compact text, before anything is sent. Another try cannot help."""
++    """Raised for an alert about a patient that is not the compact crisis text, before anything is sent. Another try cannot help."""
 +
 +
 +class SMSOutcomeUnknown(ChannelError):  # noqa: N818 - as above
@@ -22946,19 +23892,20 @@ index 16ecb65..a56bb90 100644
              except Exception as e:
                  last_error = _error_type(e)
                  logger.warning("notification_delivery_failed", channel=self.channel_type.value,
-@@ -379,7 +403,10 @@ class EmailChannel(NotificationChannel):
+@@ -379,7 +403,11 @@ class EmailChannel(NotificationChannel):
  
  
  class SMSChannel(NotificationChannel):
 -    """SMS notification channel (Twilio-compatible API)."""
 +    """SMS notification channel (Twilio-compatible API).
 +
-+    A crisis message leaves only as the compact text of ``_format_crisis_sms``: its mail can name the patient.
++    A crisis page leaves only as the compact text of ``_format_crisis_sms`` and the other alerts about a patient not at
++    all: their mail can name the patient.
 +    """
      def __init__(self, config: SMSConfig) -> None:
          super().__init__(config)
          self._sms_config = config
-@@ -387,7 +414,9 @@ class SMSChannel(NotificationChannel):
+@@ -387,7 +415,9 @@ class SMSChannel(NotificationChannel):
  
      async def _get_client(self) -> httpx.AsyncClient:
          if self._client is None or self._client.is_closed:
@@ -22969,7 +23916,7 @@ index 16ecb65..a56bb90 100644
          return self._client
  
      @property
-@@ -396,29 +425,15 @@ class SMSChannel(NotificationChannel):
+@@ -396,29 +426,15 @@ class SMSChannel(NotificationChannel):
  
      @staticmethod
      def _format_crisis_sms(metadata: dict[str, Any]) -> str:
@@ -23006,7 +23953,7 @@ index 16ecb65..a56bb90 100644
  
      async def _deliver(
          self,
-@@ -430,13 +445,17 @@ class SMSChannel(NotificationChannel):
+@@ -430,13 +446,17 @@ class SMSChannel(NotificationChannel):
      ) -> DeliveryResult:
          """Send SMS via Twilio-compatible API.
  
@@ -23014,7 +23961,7 @@ index 16ecb65..a56bb90 100644
 -        message fitting within 160 chars that prioritizes risk_level, patient_id,
 -        first trigger keyword, and dashboard link.
 +        A ``crisis_alert`` is sent as the compact text whatever ``subject`` and ``body`` say; the other crisis
-+        templates have no compact text and are refused.
++        templates, and the clinician and risk alerts, can name a patient, have no compact text and are refused.
 +
 +        Every 2xx is a sent SMS. A failure to read its body only loses the message id: reporting it as a failed
 +        delivery would text the same clinician again.
@@ -23024,12 +23971,12 @@ index 16ecb65..a56bb90 100644
 +        template_type = metadata.get("template_type")
 +        if template_type == "crisis_alert":
              sms_body = self._format_crisis_sms(metadata)
-+        elif template_type in ("crisis_update", "crisis_escalation"):
++        elif template_type in ("crisis_update", "crisis_escalation", "clinician_alert", "risk_alert"):
 +            raise SMSContentRefused(self.channel_type, f"{template_type} is not sent as an SMS")
          else:
              sms_body = f"{subject}\n\n{body}" if subject else body
              sms_body = sms_body[:1600]  # SMS length limit
-@@ -445,7 +464,8 @@ class SMSChannel(NotificationChannel):
+@@ -445,7 +465,8 @@ class SMSChannel(NotificationChannel):
  
          client = await self._get_client()
          try:
@@ -23039,7 +23986,7 @@ index 16ecb65..a56bb90 100644
                  url,
                  auth=(self._sms_config.account_sid, self._sms_config.auth_token),
                  data={
-@@ -453,22 +473,37 @@ class SMSChannel(NotificationChannel):
+@@ -453,22 +474,37 @@ class SMSChannel(NotificationChannel):
                      "To": recipient,
                      "Body": sms_body,
                  },
@@ -23450,10 +24397,28 @@ index 81a4d30..11aed36 100644
          "detected_at": detected_at,
          "alert_id": str(episode.alert_id),
 diff --git a/services/notification-service/src/domain/service.py b/services/notification-service/src/domain/service.py
-index b2c6434..c8d5ef8 100644
+index b2c6434..0de4c91 100644
 --- a/services/notification-service/src/domain/service.py
 +++ b/services/notification-service/src/domain/service.py
-@@ -242,6 +242,7 @@ class NotificationService:
+@@ -194,7 +194,8 @@ class NotificationService:
+         """
+         Send a notification to all recipients across specified channels.
+ 
+-        With a delivery repository, every recipient and channel that is tried leaves one record.
++        With a delivery repository, every recipient and channel that is tried leaves one record. A recipient without a
++        target for a requested channel counts as a failed delivery, so the status is never ``delivered`` then.
+ 
+         Args:
+             request: Notification request with template, recipients, and channels;
+@@ -229,6 +230,7 @@ class NotificationService:
+             )
+ 
+         delivery_tasks = []
++        without_target: list[ChannelType] = []
+         for recipient in request.recipients:
+             for channel_type in request.channels:
+                 target = recipient.get_channel_target(channel_type)
+@@ -242,11 +244,14 @@ class NotificationService:
                                  "request_id": str(request.request_id),
                                  "user_id": str(recipient.user_id) if recipient.user_id else None,
                                  "priority": request.priority.value,
@@ -23461,10 +24426,42 @@ index b2c6434..c8d5ef8 100644
                              },
                              kind=str(request.metadata.get("kind", "api")),
                              subject_user_id=recipient.user_id,
+                         )
+                     )
++                else:
++                    without_target.append(channel_type)
+ 
+         if not delivery_tasks:
+             logger.warning("notification_no_valid_targets",
+@@ -261,10 +266,14 @@ class NotificationService:
+                 error_message="No valid delivery targets found",
+             )
+ 
++        if without_target:
++            logger.warning("notification_targets_missing", request_id=str(request.request_id),
++                           channels=sorted({c.value for c in without_target}), missing=len(without_target))
++
+         results = await asyncio.gather(*delivery_tasks, return_exceptions=True)
+         delivery_results = []
+         successful = 0
+-        failed = 0
++        failed = len(without_target)
+ 
+         for result in results:
+             if isinstance(result, DeliveryResult):
 diff --git a/services/notification-service/src/main.py b/services/notification-service/src/main.py
-index 557fd0e..e203612 100644
+index 557fd0e..77702c9 100644
 --- a/services/notification-service/src/main.py
 +++ b/services/notification-service/src/main.py
+@@ -1,7 +1,7 @@
+ """
+ Solace-AI Notification Service - FastAPI Application.
+ 
+-Multi-channel notification service supporting email, SMS, and push notifications.
++Multi-channel notification service supporting email and SMS. Push is not supported yet (D-12).
+ 
+ The app is built by the shared IF-01 runtime (``create_service_app``), and the lifespan is
+ bracketed by ``service_runtime``. The runtime owns logging, the start-up guards, the Postgres
 @@ -26,6 +26,7 @@ from functools import partial
  from typing import TYPE_CHECKING, Any, Literal
  from uuid import UUID
@@ -23496,16 +24493,58 @@ index 557fd0e..e203612 100644
  
  
  def _create_notification_service(
-@@ -162,7 +171,7 @@ def _create_notification_service(
+@@ -159,12 +168,19 @@ def _create_notification_service(
+ ) -> "NotificationService":
+     """Create and configure the notification service, which records its sends in ``deliveries``.
+ 
++    No push channel is registered: push is out of scope for the pilot (D-12).
++
      Raises:
          StartupDependencyError: a strict environment (``environment`` or the bare ``ENVIRONMENT``)
-             with an email channel that is disabled, unencrypted, without a sender or without a relay,
+-            with an email channel that is disabled, unencrypted, without a sender or without a relay,
 -            or with SMS switched on without its account settings.
++            with push switched on, or with an email channel that is disabled, unencrypted, without a sender or without a relay,
 +            or with SMS switched on without its account settings or an https provider.
      """
-     if is_strict_environment(environment) or is_strict_environment():
+-    if is_strict_environment(environment) or is_strict_environment():
++    strict = is_strict_environment(environment) or is_strict_environment()
++    if settings.push.enabled:
++        if strict:
++            raise StartupDependencyError("push_channel", "push is out of scope for the pilot (D-12)")
++        logger.warning("push_channel_not_supported", hint="PUSH_ENABLED is ignored (D-12)")
++    if strict:
          if problem := _email_problem(settings.email):
-@@ -485,6 +494,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+             raise StartupDependencyError("email_channel", problem)
+         if problem := _sms_problem(settings.sms):
+@@ -172,7 +188,6 @@ def _create_notification_service(
+ 
+     from .domain.channels import EmailConfig as DomainEmailConfig
+     from .domain.channels import SMSConfig as DomainSMSConfig
+-    from .domain.channels import PushConfig as DomainPushConfig
+     from .domain.service import create_notification_service
+ 
+     email_config = DomainEmailConfig(
+@@ -198,19 +213,9 @@ def _create_notification_service(
+         timeout_seconds=settings.sms.timeout_seconds,
+     ) if settings.sms.enabled else None
+ 
+-    push_config = DomainPushConfig(
+-        enabled=settings.push.enabled,
+-        firebase_url=settings.push.firebase_url,
+-        server_key=settings.push.server_key,
+-        project_id=settings.push.project_id,
+-        max_retries=settings.push.max_retries,
+-        timeout_seconds=settings.push.timeout_seconds,
+-    ) if settings.push.enabled else None
+-
+     return create_notification_service(
+         email_config=email_config,
+         sms_config=sms_config,
+-        push_config=push_config,
+         deliveries=deliveries,
+     )
+ 
+@@ -485,6 +490,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
          app.state.deliveries = alerting.deliveries
          # Before the first scrape: the gauge starts at 0, which would say that no alert waits for an acknowledgement.
          await alerting.pager.count_unacknowledged()
@@ -23677,7 +24716,7 @@ index 0a47fe1..fa627e9 100644
          repo = app.state.crisis_alerts
          ep = client.portal.call(contract.open_episode, repo, lambda: datetime.now(UTC))
 diff --git a/services/notification-service/tests/test_mvp_091_alert_audit.py b/services/notification-service/tests/test_mvp_091_alert_audit.py
-index 0a05c42..f8a4668 100644
+index 0a05c42..fe446ba 100644
 --- a/services/notification-service/tests/test_mvp_091_alert_audit.py
 +++ b/services/notification-service/tests/test_mvp_091_alert_audit.py
 @@ -132,6 +132,30 @@ async def test_a_recipient_who_already_has_the_page_gets_no_second_row(monkeypat
@@ -23732,6 +24771,40 @@ index 0a05c42..f8a4668 100644
          "actor_id": str(CLINICIAN), "actor_type": "user", "action": action, "outcome": AuditOutcome.SUCCESS,
          "resource_type": "crisis_alert", "resource_id": str(ep.alert_id), "subject_user_id": str(ep.user_id),
      }) for action in ("acknowledge", "resolve")]
+@@ -387,27 +414,15 @@ async def test_a_broken_audit_never_costs_the_clinician_the_answer(monkeypatch,
+     assert (await harness.repo.get(ep.alert_id)).status == ("resolved" if step.endswith("resolve") else "acknowledged")
+ 
+ 
+-def test_without_solace_security_the_link_still_acknowledges_and_says_that_nothing_was_audited() -> None:
+-    """The fallback stubs of ``api.py``: a missing audit trail may not keep a clinician from taking over."""
++def test_without_solace_security_the_alert_routes_do_not_exist() -> None:
++    """``api.py`` has no fallback stubs (MVP-289): nothing is acknowledged that no audit row could record."""
+     root = Path(__file__).resolve().parents[3]
+     code = (
+-        "import sys, warnings; warnings.simplefilter('ignore')\n"
++        "import sys\n"
+         f"sys.path[:0] = [{str(root / 'services/notification-service')!r}, {str(root / 'src')!r}]\n"
+         "sys.modules['solace_security'] = None\n"
+-        "from datetime import UTC, datetime\n"
+-        "from types import SimpleNamespace\n"
+-        "from uuid import uuid4\n"
+-        "from fastapi import FastAPI\n"
+-        "from fastapi.testclient import TestClient\n"
+-        "from src import api\n"
+-        "from src.domain.episodes import AckOutcome, AckResult\n"
+-        "class Store:\n"
+-        "    async def peek_ack_token(self, raw, *, now):\n"
+-        "        return SimpleNamespace(alert_id=uuid4(), user_id=uuid4(), pages_requested=1, max_level='HIGH')\n"
+-        "    async def acknowledge_with_token(self, raw, *, now, shown_level):\n"
+-        "        return AckResult(AckOutcome.ACKNOWLEDGED, uuid4(), now)\n"
+-        "app = FastAPI(); app.include_router(api.crisis_router); app.state.crisis_alerts = Store()\n"
+-        f"print('status', TestClient(app).post('{ALERTS}/ack/token').status_code)\n")
++        "try:\n    from src import api\n"
++        "except ImportError as exc:\n    print('refused', exc.name.partition('.')[0])\n")
+     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)  # noqa: S603
+     assert done.returncode == 0, done.stderr[-2000:]
+-    assert "status 200" in done.stdout and "audit_not_installed" in done.stdout + done.stderr
++    assert done.stdout.splitlines()[-1] == "refused solace_security"
 diff --git a/services/notification-service/tests/test_mvp_152_crisis_sms.py b/services/notification-service/tests/test_mvp_152_crisis_sms.py
 new file mode 100644
 index 0000000..6e4312b
@@ -24446,6 +25519,239 @@ index 7a28246..3e5470a 100644
  
  
  def test_mvp_153_health_reflects_the_real_email_channel() -> None:
+diff --git a/services/notification-service/tests/test_mvp_157_send_endpoints.py b/services/notification-service/tests/test_mvp_157_send_endpoints.py
+index 11509da..a3ddd93 100644
+--- a/services/notification-service/tests/test_mvp_157_send_endpoints.py
++++ b/services/notification-service/tests/test_mvp_157_send_endpoints.py
+@@ -190,6 +190,15 @@ def test_mvp_157_nothing_attempted_is_a_failure_and_leaves_no_record(body) -> No
+     assert deliveries.records() == []
+ 
+ 
++def test_mvp_288_a_request_with_the_webhook_channel_is_400_and_sends_nothing() -> None:
++    app, deliveries = _app()
++    body = {"recipients": [{"email": ADDRESS}], "channels": ["email", "webhook"], **CONTENT}
++    with patch.object(EmailChannel, "send", return_value=_result(True)) as send:
++        r = TestClient(app).post(BASE + "/send", json=body)
++    assert (r.status_code, r.json()["detail"]) == (400, "Unsupported channel type: webhook")
++    assert not send.called and deliveries.records() == []
++
++
+ def test_mvp_157_one_delivery_of_two_is_accepted_and_both_are_recorded() -> None:
+     subject = uuid4()
+     app, deliveries = _app()
+@@ -250,29 +259,19 @@ def test_mvp_157_a_store_that_hangs_holds_neither_the_mail_nor_the_answer(stuck,
+     assert r.status_code == 202 and send.call_count == 1 and r.elapsed.total_seconds() < 5
+ 
+ 
+-def test_mvp_157_without_solace_security_the_send_routes_deny() -> None:
+-    """The fallback stubs of ``api.py`` raise instead of letting a caller through."""
++def test_mvp_157_without_solace_security_there_are_no_send_routes() -> None:
++    """``api.py`` has no fallback stubs (MVP-289): without the package it does not load, so no send is served."""
+     root = Path(__file__).resolve().parents[3]
+     code = (
+-        "import sys, warnings; warnings.simplefilter('ignore')\n"
++        "import sys\n"
+         f"sys.path[:0] = [{str(root / 'services/notification-service')!r}, {str(root / 'src')!r}]\n"
+         "sys.modules['solace_security'] = None\n"
+-        "from fastapi import FastAPI\n"
+-        "from fastapi.testclient import TestClient\n"
+-        "from src import api\n"
+-        "class Service:\n"
+-        "    def __getattr__(self, name): raise SystemExit('the stub let the call through')\n"
+-        "app = FastAPI(); app.include_router(api.router); app.state.notification_service = Service()\n"
+-        "client = TestClient(app)\n"
+-        "bodies = {'email': {'to_email': 'a@example.com'}, 'sms': {'to_phone': '+15550100123'},\n"
+-        "          'push': {'device_token': 'device-token-1'}, 'send': {'recipients': [{'email': 'a@example.com'}]}}\n"
+-        "for path, body in bodies.items():\n"
+-        "    try: client.post(f'/api/v1/notifications/{path}', json={'template_type': 'welcome', **body})\n"
+-        "    except NotImplementedError: print('denied', path)\n")
++        "try:\n    from src import api\n"
++        "except ImportError as exc:\n    print('refused', exc.name.partition('.')[0])\n")
+     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)  # noqa: S603
+     assert done.returncode == 0, done.stderr[-2000:]
+-    assert [line for line in done.stdout.splitlines() if line.startswith("denied")] == [
+-        "denied email", "denied sms", "denied push", "denied send"]
++    assert done.stdout.splitlines()[-1] == "refused solace_security"
++
+ 
+ 
+ # ---------------------------------------------------------------------- the real app and real tokens
+diff --git a/services/notification-service/tests/test_mvp_288_289_291_channel_cleanup.py b/services/notification-service/tests/test_mvp_288_289_291_channel_cleanup.py
+new file mode 100644
+index 0000000..e7882ae
+--- /dev/null
++++ b/services/notification-service/tests/test_mvp_288_289_291_channel_cleanup.py
+@@ -0,0 +1,170 @@
++"""MVP-288/289/291: unsupported channels never count as delivered; push cannot be half-enabled; no stub auth.
++
++The hand-off of WS-13.17 is here too: what the SMS channel may carry, and the ``sms`` series and runbook line of the
++crisis delivery alert.
++"""
++from __future__ import annotations
++
++import ast
++import subprocess
++import sys
++from pathlib import Path
++from unittest.mock import patch
++
++import httpx
++import pytest
++import structlog
++
++import src.main as main
++from solace_infrastructure.runtime import StartupDependencyError
++from src.domain.channels import (
++    ChannelRegistry,
++    ChannelType,
++    DeliveryResult,
++    EmailChannel,
++    EmailConfig,
++    SMSChannel,
++    SMSConfig,
++)
++from src.domain.service import (
++    NotificationRecipient,
++    NotificationRequest,
++    NotificationService,
++    NotificationStatus,
++)
++from src.domain.templates import TemplateRegistry, TemplateType
++from src.infrastructure.delivery_repository import InMemoryDeliveryRepository
++
++SERVICE = Path(__file__).resolve().parents[1]
++ROOT = Path(__file__).resolve().parents[3]
++API = SERVICE / "src" / "api.py"
++ADDRESS = "user-x@test.invalid"
++WELCOME = {"display_name": "X", "getting_started_link": "https://app.test"}
++
++
++def _service(deliveries=None) -> NotificationService:
++    registry = ChannelRegistry()
++    registry.register_channel(EmailChannel(EmailConfig()))
++    return NotificationService(TemplateRegistry(), registry, deliveries=deliveries)
++
++
++def _ok() -> DeliveryResult:
++    return DeliveryResult(channel_type=ChannelType.EMAIL, recipient=ADDRESS, success=True)
++
++
++async def _send(service: NotificationService, channels, recipients=None):
++    with patch.object(EmailChannel, "send", return_value=_ok()):
++        return await service.send_notification(NotificationRequest(
++            template_type=TemplateType.WELCOME, recipients=recipients or [NotificationRecipient(email=ADDRESS)],
++            channels=channels, variables=WELCOME))
++
++
++async def test_mvp_288_mixed_webhook_request_is_not_reported_delivered() -> None:
++    result = await _send(_service(), [ChannelType.EMAIL, ChannelType.WEBHOOK])
++    assert (result.status, result.successful_deliveries, result.failed_deliveries) == (
++        NotificationStatus.PARTIALLY_DELIVERED, 1, 1)
++
++
++async def test_mvp_288_every_missing_target_is_a_failure_logged_once_and_not_recorded() -> None:
++    deliveries = InMemoryDeliveryRepository()
++    recipients = [NotificationRecipient(email=ADDRESS), NotificationRecipient(email="user-y@test.invalid")]
++    with structlog.testing.capture_logs() as logs:
++        result = await _send(_service(deliveries), [ChannelType.EMAIL, ChannelType.SMS], recipients)
++    assert (result.status, result.successful_deliveries, result.failed_deliveries) == (
++        NotificationStatus.PARTIALLY_DELIVERED, 2, 2)
++    [line] = [e for e in logs if e["event"] == "notification_targets_missing"]
++    assert (line["log_level"], line["channels"], line["missing"]) == ("warning", ["sms"], 2)
++    assert "@" not in repr(logs)
++    assert [r.channel for r in deliveries.records()] == ["email", "email"]
++
++
++async def test_mvp_288_no_target_at_all_is_still_a_failure_with_its_reason() -> None:
++    result = await _send(_service(), [ChannelType.SMS])
++    assert (result.status, result.failed_deliveries, result.error_message) == (
++        NotificationStatus.FAILED, 1, "No valid delivery targets found")
++
++
++def test_mvp_288_api_rejects_the_webhook_channel() -> None:
++    from fastapi import HTTPException
++
++    from src import api
++    with pytest.raises(HTTPException) as exc:
++        api._parse_channel_type("webhook")
++    assert (exc.value.status_code, exc.value.detail) == (400, "Unsupported channel type: webhook")
++
++
++def test_mvp_288_webhook_is_not_offered_as_a_valid_channel() -> None:
++    from fastapi import HTTPException
++
++    from src import api
++    with pytest.raises(HTTPException) as exc:
++        api._parse_channel_type("pigeon")
++    assert "email" in exc.value.detail and "webhook" not in exc.value.detail
++
++
++def test_mvp_289_api_has_no_stub_auth_fallback() -> None:
++    tree = ast.parse(API.read_text(encoding="utf-8"))
++    names = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)}
++    assert not names & {"_StubRole", "_StubPermission"} and "solace_security not installed" not in API.read_text(
++        encoding="utf-8")
++
++
++@pytest.mark.parametrize("env", ["staging", "production"])
++def test_mvp_291_push_cannot_be_enabled_in_strict(monkeypatch, env) -> None:
++    monkeypatch.setenv("PUSH_ENABLED", "true")
++    with pytest.raises(StartupDependencyError) as exc:
++        main._create_notification_service(main.NotificationServiceSettings.load(), environment=env)
++    assert exc.value.component == "push_channel"
++
++
++def test_mvp_291_the_bare_environment_alone_makes_push_refused(monkeypatch) -> None:
++    monkeypatch.setenv("PUSH_ENABLED", "true")
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    with pytest.raises(StartupDependencyError) as exc:
++        main._create_notification_service(main.NotificationServiceSettings.load(), environment="development")
++    assert exc.value.component == "push_channel"
++
++
++def test_mvp_291_push_is_not_registered_outside_strict(monkeypatch) -> None:
++    monkeypatch.setenv("PUSH_ENABLED", "true")
++    with structlog.testing.capture_logs() as logs:
++        service = main._create_notification_service(main.NotificationServiceSettings.load(), environment="development")
++    assert ChannelType.PUSH not in service.get_available_channels()
++    assert service.channel_registry.get_channel(ChannelType.PUSH) is None
++    assert [e["log_level"] for e in logs if e["event"] == "push_channel_not_supported"] == ["warning"]
++
++
++@pytest.mark.parametrize("template", [TemplateType.CLINICIAN_ALERT, TemplateType.RISK_ALERT])
++async def test_an_alert_that_can_name_a_patient_is_refused_as_an_sms(template: TemplateType) -> None:
++    requests: list[httpx.Request] = []
++
++    def _provider(request: httpx.Request) -> httpx.Response:
++        requests.append(request)
++        return httpx.Response(201, json={"sid": "SM-synthetic"})
++
++    channel = SMSChannel(SMSConfig(provider_url="https://sms.test.invalid", account_sid="AC-synthetic",
++                                   auth_token="synthetic", from_number="+15550100000", max_retries=0))
++    channel._client = httpx.AsyncClient(transport=httpx.MockTransport(_provider))
++    result = await channel.send("+15550100123", "Taylor subject", "Taylor body", None,
++                                {"template_type": template.value})
++    assert (result.success, result.error_message, requests) == (False, "SMSContentRefused", [])
++
++
++def test_the_sms_series_of_the_delivery_alert_exist_from_import() -> None:
++    """In a fresh process: any test that counts one would create the series here."""
++    code = (
++        "import sys\n"
++        f"sys.path[:0] = [{str(SERVICE)!r}, {str(ROOT / 'src')!r}]\n"
++        "from prometheus_client import REGISTRY\n"
++        "import src.domain.alert_metrics\n"
++        "print([REGISTRY.get_sample_value('solace_crisis_alert_delivery_total', {'outcome': o, 'channel': 'sms'})\n"
++        "       for o in ('delivered', 'failed', 'fallback_delivered')])\n")
++    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)  # noqa: S603
++    assert done.returncode == 0, done.stderr[-2000:]
++    assert done.stdout.strip().splitlines()[-1] == "[0.0, 0.0, 0.0]"
++
++
++def test_the_runbook_says_that_a_failed_sms_alone_leaves_the_mail_open() -> None:
++    doc = (ROOT / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
++    section = doc.split("## CrisisAlertDeliveryFailed", 1)[1].split("\n## ", 1)[0]
++    assert "If only the channel `sms` fails, the mail may have arrived" in section
 diff --git a/services/notification-service/tests/test_mvp_290_292_alert_content.py b/services/notification-service/tests/test_mvp_290_292_alert_content.py
 index 0583a6e..25a102d 100644
 --- a/services/notification-service/tests/test_mvp_290_292_alert_content.py
@@ -49399,6 +50705,993 @@ index 0000000..f063534
 +    finally:
 +        if _state(container)[0] == before:
 +            e2e_stack.compose("kill", "-s", "SIGCONT", SERVICE)     # never leave it hanging for the next test
+diff --git a/tests/e2e/test_release_gate.py b/tests/e2e/test_release_gate.py
+new file mode 100644
+index 0000000..2cf26f6
+--- /dev/null
++++ b/tests/e2e/test_release_gate.py
+@@ -0,0 +1,981 @@
++"""The release gate runner and the production-readiness checklist (MVP-039, WS-05.19; D-25).
++
++Runs without a stack and calls no AWS endpoint: every AWS client is stubbed, and ``git``, ``pytest`` and ``aws`` are
++replaced wherever the runner would start them.
++"""
++from __future__ import annotations
++
++import ast
++import hashlib
++import io
++import json
++import os
++import re
++import subprocess
++import sys
++import zipfile
++from datetime import datetime, timezone
++from pathlib import Path
++
++import boto3
++import pytest
++import yaml
++from botocore import UNSIGNED
++from botocore.config import Config
++from botocore.response import StreamingBody
++from botocore.stub import ANY, Stubber
++
++from scripts.ci.suites import SUITES
++from scripts.test import release_gate
++from solace_testing.e2e_manifest import load_manifest
++
++REPO = Path(__file__).resolve().parents[2]
++REQUIRED_SECTIONS = ["On-call coverage", "BAAs", "Clinical sign-off", "Restore-drill evidence", "Alert routing",
++                     "Secrets rotation", "Rollback steps", "Gate runs"]
++REV = "0123456789abcdef0123456789abcdef01234567"   # shape of a commit id; synthetic
++INSTANCE = "i-0123456789abcdef0"
++BUCKET = "solace-staging-artifactbucket-example"
++SHA = "ab" * 32
++ARN = "arn:aws:iam::253025918446:user/MedCodex-Local"
++COMMAND_ID = "11111111-2222-3333-4444-555555555555"
++ATTEMPT = "a" * 32
++TREE = "c" * 40
++
++
++# --------------------------------------------------------------------------- manifests and checklist
++
++
++def test_no_expected_failures_or_shortcuts_remain():
++    for path in (REPO / "tests").rglob("expected_failures.yaml"):
++        entries, shortcuts = load_manifest(path)
++        assert entries == [] and shortcuts == [], f"{path.relative_to(REPO)} still lists expected failures"
++
++
++def _prr() -> str:
++    return (REPO / "docs" / "release" / "PRR.md").read_text(encoding="utf-8")
++
++
++def _items(text: str) -> list[str]:
++    return [line.strip() for line in text.splitlines() if line.lstrip().startswith("- [")]
++
++
++def test_production_readiness_checklist_is_complete():
++    text = _prr()
++    assert all(f"## {s}" in text for s in REQUIRED_SECTIONS)
++    unchecked = [l for l in text.splitlines() if l.lstrip().startswith("- [ ]")]
++    assert unchecked and all("Ruling:" in l for l in unchecked)
++
++
++def test_checklist_lists_everything_that_still_waits():
++    open_items = "\n".join(line for line in _items(_prr()) if line.startswith("- [ ]"))
++    for needle in ("X-01", "X-03", "X-04", "X-05", "X-06", "X-07", "X-08", "X-09", "X-15", "14 days", "privacy text",
++                   "SMS", "Prometheus", "Alertmanager", "mail relay", "image scan", "CI run", "named pilot cohort (D-31)",
++                   "Anthropic models in Amazon Bedrock"):
++        assert needle in open_items, needle
++
++
++LEDGER_TIME = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d"
++
++
++def test_every_open_item_cites_the_ledger_or_says_that_it_is_not_ruled_yet():
++    ledger = (REPO / "docs/mvp/exec-state/ledger/progress.md").read_text(encoding="utf-8")
++    decided = {m[1] for m in re.finditer(rf"^- ({LEDGER_TIME}) (?:Ruling|Owner)\b", ledger, re.M)}
++    for line in _items(_prr()):
++        if line.startswith("- [ ]"):
++            cited = re.findall(rf"progress\.md ({LEDGER_TIME})", line)
++            assert bool(cited) != ("not in the ledger yet" in line), f"no reference, or two answers: {line}"
++            assert set(cited) <= decided, f"the ledger has no such decision: {line}"
++
++
++def test_the_record_of_a_gate_run_has_a_column_for_skipped_tests():
++    section = _prr().split("## Gate runs", 1)[1]
++    assert section.count("(tests, failures, errors, skipped)") == 2
++
++
++def test_checklist_keeps_on_call_blocking_and_sign_off_after_the_launch():
++    items = _items(_prr())
++    (on_call,) = [line for line in items if "X-05" in line]
++    assert on_call.startswith("- [ ]") and "blocks go-live" in on_call
++    sign_off = [line for line in items if "X-04" in line or "X-15" in line]
++    assert sign_off and all(line.startswith("- [ ]") and "2026-12-23" in line for line in sign_off
++                            if "clinician" in line.lower() and "sign" in line.lower())
++
++
++def test_every_ticked_item_names_evidence_that_exists():
++    ticked = [line for line in _items(_prr()) if line.lower().startswith("- [x]")]
++    for line in ticked:
++        paths = re.findall(r"`((?:docs|tests|scripts)/[^`]+?)`", line)
++        assert paths, f"a ticked item names no file: {line}"
++        assert all((REPO / p).is_file() for p in paths), line
++
++
++def test_no_gate_run_is_recorded_before_one_happened():
++    section = _prr().split("## Gate runs", 1)[1]
++    assert not [line for line in _items(section) if line.lower().startswith("- [x]")]
++
++
++# --------------------------------------------------------------------------- plan
++
++
++def _repo_test_dirs() -> set[str]:
++    found = set()
++    for path in REPO.rglob("test_*.py"):
++        parts = path.relative_to(REPO).parts
++        if not any(p.startswith(".") for p in parts) and parts[0] != "docs":
++            found.add(path.relative_to(REPO).as_posix())
++    return found
++
++
++def test_release_gate_runs_every_suite_twice_in_the_strict_production_profile():
++    steps = release_gate.plan(environment="production", runs=2)
++    first, second = [s.suite for s in steps if s.run == 1], [s.suite for s in steps if s.run == 2]
++    assert first == second and len(first) == len(set(first))
++    realinfra = {p.name for p in (REPO / "tests" / "realinfra").iterdir() if p.is_dir() and any(p.glob("test_*.py"))}
++    assert set(first) == ({s.path for s in SUITES} | {f"tests/realinfra/{n}" for n in realinfra}
++                          | {"tests/migrations", "tests/build", "tests/e2e"})
++    assert first[-1] == "tests/e2e"
++    e2e = next(s for s in steps if s.suite == "tests/e2e")
++    assert {"SOLACE_E2E_PROFILE": "strict", "SOLACE_E2E_ENVIRONMENT": "production", "SOLACE_BARRIER_WAVE": "5",
++            "SOLACE_REQUIRE_REALINFRA": "1"}.items() <= e2e.env.items()
++    # a skipped real-infrastructure test is a failure in every suite, and nothing is selected away
++    assert all(s.env["SOLACE_REQUIRE_REALINFRA"] == "1" and s.env["ENVIRONMENT"] == "test" for s in steps)
++    assert not any(a in ("-m", "-k") or a.startswith(("--deselect", "--ignore")) for s in steps for a in s.argv[3:])
++    # an xfail marker, strict or not, excuses nothing: the test counts as if it had none
++    assert all("--runxfail" in s.argv for s in steps)
++    reports = [a for s in steps for a in s.argv if a.startswith("--junitxml=")]
++    assert len(reports) == len(steps) == len(set(reports))
++
++
++def test_every_test_file_of_the_repository_is_in_the_plan():
++    suites = [s.suite for s in release_gate.plan(environment="staging", runs=1)]
++    missed = [f for f in _repo_test_dirs() if not any(f == s or f.startswith(s + "/") for s in suites)]
++    assert missed == []
++
++
++# --------------------------------------------------------------------------- the command for the host
++
++
++def test_release_gate_archives_one_commit_with_its_stored_line_ends(tmp_path):   # DEPLOY.md section 5
++    assert release_gate.archive_command(REV, out=tmp_path) == [
++        "git", "-C", str(REPO), "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=zip",
++        "-o", str(tmp_path / f"{REV}.zip"), REV]
++
++
++def _request(**changes):
++    args = {"sha256": SHA, "attempt": ATTEMPT, "environment": "production", "timeout_hours": 8, **changes}
++    return release_gate.send_command_request(REV, INSTANCE, BUCKET, **args)
++
++
++def test_release_gate_runs_on_the_staging_host_from_a_commit_archive():   # D-25
++    req = _request()
++    assert req["DocumentName"] == "AWS-RunShellScript" and req["InstanceIds"] == [INSTANCE]
++    assert req["Parameters"]["executionTimeout"] == ["28800"]
++    assert (req["OutputS3BucketName"], req["OutputS3KeyPrefix"]) == (BUCKET, f"gate/{REV}/ssm-output/")
++    cmds = "\n".join(req["Parameters"]["commands"])
++    assert "scripts/ci/build_images.py --all --tag gate-0123456" in cmds and "--probe" in cmds
++    assert "scripts/test/release_gate.py run --environment production --runs 2" in cmds
++    assert f"--upload-to s3://{BUCKET}/gate/{REV}/results/{ATTEMPT}/" in cmds and f"--rev {REV}" in cmds
++    assert f"--archive /tmp/{REV}.zip" in cmds   # the host has no git data: it compares its folder with the archive
++    assert "/usr/local/bin/uv venv .venv --python python3.12" in cmds
++    assert "/usr/local/bin/uv pip sync --python .venv/bin/python --require-hashes requirements-dev.lock" in cmds
++    assert "git " not in cmds and not re.search(r"(?i)aws_secret_access_key|aws_access_key_id|SOPS_AGE_KEY", cmds)
++    assert "get-secret-value" not in cmds
++
++
++def test_the_host_stops_at_the_first_failure_and_checks_before_it_unpacks():
++    lines = release_gate.host_commands(REV, BUCKET, sha256=SHA, attempt=ATTEMPT)
++    assert lines[0] == "set -eu"
++
++    def at(text):
++        return next(i for i, line in enumerate(lines) if text in line)
++
++    assert at("/opt/solace-staging-ready") < at("aws s3 cp") < at("sha256sum -c") < at("unzip -q") < at("uv venv")
++    assert f"{SHA}  /tmp/{REV}.zip" in lines[at("sha256sum -c")]
++    assert f"s3://{BUCKET}/artifacts/{REV}.zip" in lines[at("aws s3 cp")]
++    assert "|| true" not in "\n".join(lines)
++
++
++@pytest.mark.parametrize("change", [
++    {"rev": "main"}, {"rev": REV[:7]}, {"rev": f"{REV}; id"}, {"bucket": "b;id"}, {"bucket": "other bucket"},
++    {"sha256": "x"}, {"sha256": ""}, {"attempt": ""}, {"attempt": "a;id"}, {"environment": "test"}, {"environment": "production; id"}])
++def test_nothing_unchecked_reaches_the_root_shell(change):
++    args = {"rev": REV, "bucket": BUCKET, "sha256": SHA, "attempt": ATTEMPT, "environment": "production", **change}
++    with pytest.raises(ValueError):
++        release_gate.host_commands(args.pop("rev"), args.pop("bucket"), **args)
++
++
++@pytest.mark.parametrize("hours", [0, 49, -1])
++def test_the_execution_timeout_stays_in_the_range_of_the_document(hours):
++    with pytest.raises(ValueError):
++        _request(timeout_hours=hours)
++
++
++# --------------------------------------------------------------------------- preflight
++
++
++def _clients():
++    cfg = Config(signature_version=UNSIGNED)
++    return release_gate.GateClients(**{n: boto3.client(s, region_name="us-east-1", config=cfg) for n, s in
++                                       (("sts", "sts"), ("cfn", "cloudformation"), ("ssm", "ssm"), ("iam", "iam"),
++                                        ("s3", "s3"))})
++
++
++class _Stubs:
++    """Every client is stubbed: an unexpected call raises UnStubbedResponseError instead of reaching AWS."""
++
++    def __init__(self) -> None:
++        self.clients = _clients()
++        self.sts, self.cfn, self.ssm, self.iam, self.s3 = (
++            Stubber(c) for c in (self.clients.sts, self.clients.cfn, self.clients.ssm, self.clients.iam, self.clients.s3))
++
++    def __enter__(self):
++        for stub in (self.sts, self.cfn, self.ssm, self.iam, self.s3):
++            stub.activate()
++        return self
++
++    def __exit__(self, kind, *exc):
++        for stub in (self.sts, self.cfn, self.ssm, self.iam, self.s3):
++            stub.deactivate()
++            if kind is None:
++                stub.assert_no_pending_responses()
++
++    def identity(self, arn=ARN, account="253025918446"):
++        self.sts.add_response("get_caller_identity", {"UserId": "AIDEXAMPLE", "Account": account, "Arn": arn})
++
++    def stack(self, outputs=None):
++        outputs = {"InstanceId": INSTANCE, "ArtifactBucketName": BUCKET} if outputs is None else outputs
++        self.cfn.add_response("describe_stacks", {"Stacks": [{
++            "StackName": "solace-staging", "CreationTime": datetime(2026, 1, 1, tzinfo=timezone.utc),
++            "StackStatus": "CREATE_COMPLETE",
++            "Outputs": [{"OutputKey": k, "OutputValue": v} for k, v in outputs.items()]}]},
++            {"StackName": "solace-staging"})
++
++    def host(self, ping="Online"):
++        found = [] if ping is None else [{"InstanceId": INSTANCE, "PingStatus": ping}]
++        self.ssm.add_response("describe_instance_information", {"InstanceInformationList": found},
++                              {"Filters": [{"Key": "InstanceIds", "Values": [INSTANCE]}]})
++
++    def simulate(self, decisions=("allowed",) * 6):
++        for decision in decisions:
++            self.iam.add_response("simulate_principal_policy", {"EvaluationResults": [
++                {"EvalActionName": "x:y", "EvalDecision": decision}]})
++
++    def ready(self):
++        self.identity()
++        self.stack()
++        self.host()
++        self.simulate()
++
++
++def test_release_gate_preflight_stops_without_the_deployer_policy(capsys):   # D-25: a stop, never a local fallback
++    with _Stubs() as stubs:
++        stubs.identity()
++        stubs.cfn.add_client_error("describe_stacks", service_error_code="AccessDenied", http_status_code=403,
++                                   expected_params={"StackName": "solace-staging"})
++        assert release_gate.preflight(stubs.clients) == 3   # nothing after the stop: no SendCommand, no upload
++    out = capsys.readouterr().out
++    assert "STOP D-25: describe_stacks AccessDenied" in out
++    for name in ("SolaceStagingDeployerForMedCodexLocal", "SolaceStagingRolesForMedCodexLocal",
++                 "SolaceStagingHostForMedCodexLocal", "solace-staging-boundary"):
++        assert name in out
++
++
++def test_preflight_passes_when_the_host_is_online_and_every_action_is_allowed(capsys):
++    seen = []
++    with _Stubs() as stubs:
++        stubs.ready()
++        stubs.clients.iam.meta.events.register("provide-client-params.iam.SimulatePrincipalPolicy",
++                                               lambda params, **_: seen.append(params))
++        assert release_gate.preflight(stubs.clients) == 0
++    assert "STOP" not in capsys.readouterr().out
++    assert {p["PolicySourceArn"] for p in seen} == {ARN}
++    asked = {(a, p["ResourceArns"][0]) for p in seen for a in p["ActionNames"]}
++    instance = f"arn:aws:ec2:us-east-1:253025918446:instance/{INSTANCE}"
++    assert {("ssm:SendCommand", instance),
++            ("ssm:SendCommand", "arn:aws:ssm:us-east-1::document/AWS-RunShellScript"),
++            ("s3:PutObject", f"arn:aws:s3:::{BUCKET}/artifacts/*"),
++            ("s3:GetObject", f"arn:aws:s3:::{BUCKET}/artifacts/*")} <= asked
++    # the deployer policy scopes the host by its tag: a simulation without it reports a denial that is not real
++    (on_instance,) = [p for p in seen if p["ResourceArns"] == [instance]]
++    assert {"ContextKeyName": "ssm:resourceTag/Project", "ContextKeyValues": ["solace-staging"],
++            "ContextKeyType": "string"} in on_instance["ContextEntries"]
++    # and its objects by the account of the bucket
++    on_objects = [p for p in seen if p["ResourceArns"][0].startswith(f"arn:aws:s3:::{BUCKET}/")]
++    assert {a for p in on_objects for a in p["ActionNames"]} == {"s3:PutObject", "s3:GetObject"}
++    assert all({"ContextKeyName": "aws:ResourceAccount", "ContextKeyValues": ["253025918446"],
++                "ContextKeyType": "string"} in p["ContextEntries"] for p in on_objects)
++
++
++@pytest.mark.parametrize("fault, expected", [
++    ("account", "get_caller_identity"), ("output", "describe_stacks"), ("offline", "ConnectionLost"),
++    ("absent", "describe_instance_information"), ("denied", "implicitDeny"), ("empty", "simulate_principal_policy"),
++    ("iam_error", "AccessDenied")])
++def test_preflight_fails_closed(capsys, fault, expected):
++    with _Stubs() as stubs:
++        stubs.identity(account="111111111111" if fault == "account" else "253025918446")
++        if fault != "account":
++            stubs.stack({"InstanceId": INSTANCE} if fault == "output" else None)
++        if fault not in ("account", "output"):
++            stubs.host({"offline": "ConnectionLost", "absent": None}.get(fault, "Online"))
++        if fault == "denied":
++            stubs.simulate(("allowed", "implicitDeny"))
++        elif fault == "empty":
++            stubs.iam.add_response("simulate_principal_policy", {"EvaluationResults": []})
++        elif fault == "iam_error":
++            stubs.iam.add_client_error("simulate_principal_policy", service_error_code="AccessDenied")
++        assert release_gate.preflight(stubs.clients) == 3
++    out = capsys.readouterr().out
++    assert "STOP D-25" in out and expected in out
++
++
++def test_a_missing_profile_is_a_stop_and_prints_no_message(monkeypatch, capsys):
++    monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
++    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
++    assert release_gate.main(["preflight", "--profile", "no-such-profile"]) == 3
++    assert capsys.readouterr().out.startswith("STOP D-25: profile ProfileNotFound")
++
++
++def test_the_clients_come_from_the_profile_and_no_static_key(monkeypatch):
++    made = []
++
++    class _Session:
++        def __init__(self, **kwargs):
++            made.append(kwargs)
++
++        def client(self, name):
++            return name
++
++    monkeypatch.setattr(boto3, "Session", _Session)
++    clients = release_gate.GateClients.from_profile("medcodex-local", "us-east-1")
++    assert made == [{"profile_name": "medcodex-local", "region_name": "us-east-1"}]
++    assert (clients.sts, clients.cfn, clients.ssm, clients.iam, clients.s3) == ("sts", "cloudformation", "ssm", "iam", "s3")
++    assert (release_gate.GATE_STACK, release_gate.GATE_REGION, release_gate.GATE_PROFILE) == (
++        "solace-staging", "us-east-1", "medcodex-local")
++
++
++# --------------------------------------------------------------------------- remote
++
++
++ZIP = b"synthetic archive"
++
++
++def _summary(**changes):
++    run = {"tests": 10, "failures": 0, "errors": 0, "skipped": 0, "unexcused": 0}
++    return {"rev": REV, "environment": "production", "label": "GATE", "ok": True, "failed": [],
++            "runs": [{"run": 1, **run}, {"run": 2, **run}], **changes}
++
++
++def _runs(first, second):
++    whole = {"tests": 10, "failures": 0, "errors": 0, "skipped": 0, "unexcused": 0}
++    return _summary(runs=[{"run": 1, **whole, **first}, {"run": 2, **whole, **second}])
++
++
++@pytest.fixture
++def git(monkeypatch):
++    calls = []
++    monkeypatch.setattr(release_gate, "_new_attempt", lambda: ATTEMPT)
++
++    def fake(argv, **kwargs):
++        calls.append(list(argv))
++        if "cat-file" in argv:
++            return subprocess.CompletedProcess(argv, 0, stdout="commit\n")
++        assert "archive" in argv
++        Path(argv[argv.index("-o") + 1]).write_bytes(ZIP)
++        return subprocess.CompletedProcess(argv, 0)
++
++    monkeypatch.setattr(release_gate.subprocess, "run", fake)
++    return calls
++
++
++def _remote(stubs, out, *, statuses=("InProgress", "Success"), summary=None, keys=("summary.json",)):
++    stubs.ready()
++    stubs.s3.add_response("put_object", {}, {"Bucket": BUCKET, "Key": f"artifacts/{REV}.zip", "Body": ANY})
++    stubs.ssm.add_response("send_command", {"Command": {"CommandId": COMMAND_ID}})
++    stubs.ssm.add_client_error("get_command_invocation", service_error_code="InvocationDoesNotExist")
++    for status in statuses:
++        stubs.ssm.add_response("get_command_invocation", {"CommandId": COMMAND_ID, "Status": status},
++                               {"CommandId": COMMAND_ID, "InstanceId": INSTANCE})
++    prefix = f"gate/{REV}/results/{ATTEMPT}/"
++    stubs.s3.add_response("list_objects_v2", {"Contents": [{"Key": prefix + k} for k in keys], "IsTruncated": False},
++                          {"Bucket": BUCKET, "Prefix": prefix})
++    body = json.dumps(_summary() if summary is None else summary).encode()
++    for key in keys:
++        if ".." not in key:
++            stubs.s3.add_response("get_object", {"Body": StreamingBody(io.BytesIO(body), len(body))},
++                                  {"Bucket": BUCKET, "Key": prefix + key})
++    waits = []
++    code = release_gate.remote(stubs.clients, rev=REV, out=out, sleep=waits.append)
++    return code, waits
++
++
++def test_remote_ships_the_commit_with_its_checksum_and_passes_on_two_green_runs(tmp_path, git):
++    sent = {}
++    with _Stubs() as stubs:
++        stubs.clients.ssm.meta.events.register("provide-client-params.ssm.SendCommand",
++                                               lambda params, **_: sent.update(params))
++        code, waits = _remote(stubs, tmp_path, keys=("summary.json", "run1/tests__e2e.xml"))
++    assert code == 0 and waits and set(waits) == {60}
++    assert hashlib.sha256(ZIP).hexdigest() in "\n".join(sent["Parameters"]["commands"])
++    assert (tmp_path / REV / COMMAND_ID / "run1" / "tests__e2e.xml").is_file()
++
++
++@pytest.mark.parametrize("summary", [
++    _summary(ok=False),
++    _summary(rev="f" * 40),
++    _summary(environment="staging"),
++    _summary(label="REHEARSAL"),
++    _summary(runs=_summary()["runs"][:1]),
++    _runs({}, {"tests": 9}),
++    _runs({"tests": 0}, {"tests": 0}),
++    _runs({"failures": 1}, {}),
++    _runs({"errors": 1}, {}),
++    _runs({"skipped": 1, "unexcused": 1}, {"skipped": 1, "unexcused": 1}),
++    _runs({}, {"skipped": 1}),
++    _runs({"skipped": 10}, {"skipped": 10}),
++    _summary(runs=[{"run": n, "tests": 10, "failures": 0, "errors": 0, "skipped": 0} for n in (1, 2)]),
++], ids=["not-ok", "other-rev", "other-environment", "rehearsal", "one-run", "count-drop", "no-tests", "failure", "error",
++        "unexcused-skip", "skip-in-one-run", "all-skipped", "skips-not-judged"])
++def test_remote_refuses_a_summary_that_is_not_two_green_runs(tmp_path, git, summary):
++    with _Stubs() as stubs:
++        assert _remote(stubs, tmp_path, summary=summary)[0] == 1
++
++
++@pytest.mark.parametrize("status", ["Failed", "Cancelled", "TimedOut"])
++def test_remote_fails_when_the_command_fails_even_with_a_green_summary(tmp_path, git, status, capsys):
++    with _Stubs() as stubs:
++        assert _remote(stubs, tmp_path, statuses=(status,))[0] == 1
++    assert status in capsys.readouterr().out
++
++
++def test_remote_prints_the_skipped_tests_too(tmp_path, git, capsys):
++    with _Stubs() as stubs:
++        assert _remote(stubs, tmp_path, summary=_runs({"skipped": 4}, {"skipped": 4}))[0] == 0
++    out = capsys.readouterr().out
++    assert "(tests, failures, errors, skipped)" in out and "[(10, 0, 0, 4), (10, 0, 0, 4)]" in out
++
++
++class _Bucket:
++    """An S3 client over a dictionary: the results of an earlier command for the same commit are still in it."""
++
++    def __init__(self, objects):
++        self.objects = objects
++
++    def put_object(self, *, Bucket, Key, Body):
++        self.objects[Key] = Body.read()
++
++    def get_paginator(self, name):
++        assert name == "list_objects_v2"
++        return self
++
++    def paginate(self, *, Bucket, Prefix):
++        return [{"Contents": [{"Key": key} for key in self.objects if key.startswith(Prefix)]}]
++
++    def get_object(self, *, Bucket, Key):
++        return {"Body": io.BytesIO(self.objects[Key])}
++
++
++@pytest.mark.parametrize("older", ["", "b" * 32 + "/"], ids=["of-the-commit", "of-another-command"])
++def test_a_failed_command_never_shows_the_results_of_an_earlier_one(tmp_path, git, monkeypatch, capsys, older):
++    green = json.dumps(_summary()).encode()
++    with _Stubs() as stubs:
++        stubs.ready()
++        stubs.clients.s3 = _Bucket({f"gate/{REV}/results/{older}summary.json": green})
++        stubs.ssm.add_response("send_command", {"Command": {"CommandId": COMMAND_ID}})
++        stubs.ssm.add_response("get_command_invocation", {"CommandId": COMMAND_ID, "Status": "Failed"})
++        assert release_gate.remote(stubs.clients, rev=REV, out=tmp_path, sleep=lambda _: None) == 1
++    assert not list(tmp_path.rglob("summary.json")) and "(10, 0, 0" not in capsys.readouterr().out
++
++
++def test_every_command_gets_its_own_folder_for_the_results(tmp_path, git, monkeypatch):
++    monkeypatch.undo()
++    first, second = release_gate._new_attempt(), release_gate._new_attempt()
++    assert first != second and all(re.fullmatch(r"[0-9a-f]{32}", a) for a in (first, second))
++
++
++def test_remote_fails_without_a_summary_and_writes_no_key_outside_its_folder(tmp_path, git):
++    with _Stubs() as stubs:
++        assert _remote(stubs, tmp_path / "out", keys=("../../escape.json",))[0] == 1
++    assert not (tmp_path / "escape.json").exists() and not list(tmp_path.rglob("escape.json"))
++
++
++def test_remote_stops_at_the_preflight_before_it_archives_or_uploads(tmp_path, git):
++    with _Stubs() as stubs:
++        stubs.identity()
++        stubs.cfn.add_client_error("describe_stacks", service_error_code="AccessDenied")
++        assert release_gate.remote(stubs.clients, rev=REV, out=tmp_path) == 3
++    assert git == []
++
++
++def test_remote_takes_a_commit_and_nothing_else(tmp_path, monkeypatch):
++    monkeypatch.setattr(release_gate.subprocess, "run",
++                        lambda argv, **_: subprocess.CompletedProcess(argv, 0, stdout="tree\n"))
++    with _Stubs() as stubs:
++        stubs.ready()
++        assert release_gate.remote(stubs.clients, rev=REV, out=tmp_path) == 1
++
++
++def test_remote_reports_a_refused_upload_without_its_message(tmp_path, git, capsys):
++    with _Stubs() as stubs:
++        stubs.ready()
++        stubs.s3.add_client_error("put_object", service_error_code="AccessDenied", service_message="secret detail")
++        assert release_gate.remote(stubs.clients, rev=REV, out=tmp_path) == 1
++    out = capsys.readouterr().out
++    assert "AccessDenied" in out and "secret detail" not in out
++
++
++# --------------------------------------------------------------------------- run
++
++
++class _Pytest:
++    """Stands for pytest and the aws CLI: writes the JUnit file a step asks for."""
++
++    def __init__(self, result=None, upload=0):
++        self.result = result or (lambda suite, run: (3, 0, 0, 0))
++        self.upload = upload
++        self.calls: list[tuple[list[str], dict]] = []
++
++    def __call__(self, argv, **kwargs):
++        self.calls.append((list(argv), kwargs.get("env") or {}))
++        if argv[0] == "git":
++            return subprocess.CompletedProcess(argv, 0, stdout=self.git(argv[argv.index("-C") + 2:]))
++        if argv[0] == "aws":
++            return subprocess.CompletedProcess(argv, self.upload)
++        if "-c" in argv:
++            return subprocess.CompletedProcess(argv, 0)
++        report = Path(next(a for a in argv if a.startswith("--junitxml=")).split("=", 1)[1])
++        made = self.result(argv[3], int(report.parent.name[3:]))
++        if made is None:
++            return subprocess.CompletedProcess(argv, 0)
++        tests, failures, errors, rc, *cases = made
++        skipped = sum("<skipped" in case for case in cases)
++        report.parent.mkdir(parents=True, exist_ok=True)
++        report.write_text(f'<testsuites><testsuite tests="{tests}" failures="{failures}" errors="{errors}" '
++                          f'skipped="{skipped}">{"".join(cases)}</testsuite></testsuites>', encoding="utf-8")
++        return subprocess.CompletedProcess(argv, rc)
++
++    head, changes = REV, ""
++
++    def git(self, arguments):
++        if "status" in arguments:
++            return self.changes
++        if "ls-tree" in arguments:   # the commit has every file of the folder
++            return "\0".join(release_gate._files(release_gate.ROOT))
++        return {"HEAD": self.head, "HEAD^{tree}": TREE}.get(arguments[-1], "") + "\n"
++
++
++def _run(monkeypatch, out, fake, **kwargs):
++    monkeypatch.setattr(release_gate.subprocess, "run", fake)
++    code = release_gate.run(environment="production", runs=2, out=out, rev=REV, **kwargs)
++    return code, json.loads((out / "summary.json").read_text(encoding="utf-8"))
++
++
++def test_run_passes_on_two_equal_green_runs(tmp_path, monkeypatch):
++    fake = _Pytest()
++    code, summary = _run(monkeypatch, tmp_path, fake)
++    suites = len(release_gate.plan(environment="production", runs=1))
++    assert code == 0 and summary["ok"] is True and summary["failed"] == []
++    assert (summary["rev"], summary["environment"], summary["label"]) == (REV, "production", "GATE")
++    assert [(r["run"], r["tests"], r["failures"], r["errors"]) for r in summary["runs"]] == [
++        (1, 3 * suites, 0, 0), (2, 3 * suites, 0, 0)]
++    assert sum("pytest" in argv for argv, _ in fake.calls) == 2 * suites
++
++
++def _second_run_of(suite, made):
++    return lambda name, run: made if (name, run) == (suite, 2) else (3, 0, 0, 0)
++
++
++@pytest.mark.parametrize("made", [(3, 1, 0, 1), (3, 0, 1, 1), (3, 0, 0, 2), (2, 0, 0, 0), (4, 0, 0, 0), (0, 0, 0, 0), None],
++                         ids=["failure", "error", "exit-code", "count-drop", "count-rise", "no-tests", "no-report"])
++def test_run_fails_on_any_failure_or_count_change(tmp_path, monkeypatch, made):
++    fake = _Pytest(_second_run_of("tests/clinical", made))
++    code, summary = _run(monkeypatch, tmp_path, fake)
++    assert code == 1 and summary["ok"] is False
++    assert [f["suite"] for f in summary["failed"]] == ["tests/clinical"]
++    # a red suite stops nothing: every suite of both runs still ran
++    assert sum("pytest" in argv for argv, _ in fake.calls) == 2 * len(release_gate.plan(environment="production", runs=1))
++
++
++def _case(module, name, kind="pytest.skip", reason="no reason"):
++    return f"""<testcase classname="{module}" name="{name}"><skipped type="{kind}" message="{reason}"/></testcase>"""
++
++
++IAC_STAGE = "tests.build.test_mvp_043_iac_lint_stage"
++NO_GUARD = "cfn-guard not installed; the iac job of CI runs it"
++STEP_ITSELF = "test_the_planted_fault_step_passes_only_when_no_case_skips[True]"
++EXCUSED = _case("tests.scripts.test_append_commit_cmds", "test_a",
++                reason="needs PowerShell to parse the generated script")
++
++
++@pytest.mark.parametrize("case", [
++    _case("tests.scripts.test_x", "test_a", reason="gpg is not installed"),
++    _case("tests.scripts.test_x", "test_a", kind="pytest.xfail", reason="flaky"),
++    _case("", "tests.scripts.test_x", reason="a whole module"),
++    _case("tests.scripts.test_append_commit_cmds", "test_a", reason="another reason"),
++    _case("tests.scripts.test_append_commit_cmds_2", "test_a", reason="needs PowerShell to parse the generated script"),
++    _case("tests.scripts.test_append_commit_cmds", "test_a", kind="pytest.xfail",
++          reason="needs PowerShell to parse the generated script"),
++    _case(IAC_STAGE, "test_a_rule_that_the_ci_job_does_not_select", reason=NO_GUARD),
++    _case(IAC_STAGE, STEP_ITSELF.replace("True", "False"), reason=NO_GUARD),
++    "<!-- <skipped -->",
++], ids=["skip", "xfail", "module", "other-reason", "other-module", "excused-as-xfail", "no-other-job-runs-it",
++        "beside-a-single-case", "counted-but-not-listed"])
++def test_a_skip_that_nobody_excused_fails_the_gate(tmp_path, monkeypatch, case):
++    fake = _Pytest(lambda suite, run: (3, 0, 0, 0, case) if suite == "tests/scripts" else (3, 0, 0, 0))
++    code, summary = _run(monkeypatch, tmp_path, fake)
++    assert code == 1 and summary["ok"] is False
++    assert [(f["run"], f["suite"]) for f in summary["failed"]] == [(1, "tests/scripts"), (2, "tests/scripts")]
++    assert [(r["skipped"], r["unexcused"]) for r in summary["runs"]] == [(1, 1), (1, 1)]
++
++
++@pytest.mark.parametrize("case", [
++    EXCUSED, _case(IAC_STAGE, "test_the_real_cfn_guard_run_refuses_these_faults_too[a]", reason=NO_GUARD),
++    _case(IAC_STAGE, STEP_ITSELF, reason=NO_GUARD)], ids=["any-case", "part-of-the-name", "a-single-case"])
++def test_an_excused_skip_is_counted_and_passes(tmp_path, monkeypatch, case):
++    fake = _Pytest(lambda suite, run: (3, 0, 0, 0, case) if suite == "tests/scripts" else (3, 0, 0, 0))
++    code, summary = _run(monkeypatch, tmp_path, fake)
++    assert code == 0 and [(r["skipped"], r["unexcused"]) for r in summary["runs"]] == [(1, 0), (1, 0)]
++
++
++@pytest.mark.parametrize("made", [
++    lambda run: (3, 0, 0, 0, EXCUSED) if run == 2 else (3, 0, 0, 0),
++    lambda run: (3, 0, 0, 0, EXCUSED.replace("test_a", f"test_{run}")),
++    lambda run: (1, 0, 0, 0, EXCUSED),
++], ids=["only-in-run-2", "another-test-in-run-2", "whole-suite"])
++def test_an_excused_skip_fails_when_the_runs_differ_or_nothing_else_ran(tmp_path, monkeypatch, made):
++    fake = _Pytest(lambda suite, run: made(run) if suite == "tests/scripts" else (3, 0, 0, 0))
++    code, summary = _run(monkeypatch, tmp_path, fake)
++    assert code == 1 and {f["suite"] for f in summary["failed"]} == {"tests/scripts"}
++
++
++def test_every_excuse_is_reviewed_and_still_needed():
++    assert 0 < len(release_gate.EXCUSED_SKIPS) <= 6
++    for excuse in release_gate.EXCUSED_SKIPS:
++        source = (REPO / f"{excuse.module.replace('.', '/')}.py").read_text(encoding="utf-8")
++        library = re.fullmatch(r"could not import '(\w+)': No module named '\1'", excuse.reason)
++        assert (f'importorskip("{library[1]}")' if library else excuse.reason) in source, excuse.module
++        assert len(excuse.why) > 20
++        if library:   # an excuse for a library that a lock installs would hide a broken install
++            assert library[1].lower() not in (REPO / "requirements-dev.lock").read_text(encoding="utf-8").lower()
++
++
++def test_a_skip_for_lack_of_cfn_guard_is_excused_only_where_the_ci_job_runs_the_case():
++    steps = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]["iac"]["steps"]
++    (command,) = [line for s in steps for line in s.get("run", "").splitlines() if " -m pytest " in line]
++    selected = re.search(r" -k (\w+) ", command)[1]
++    excuses = [e for e in release_gate.EXCUSED_SKIPS if "cfn-guard" in e.reason]
++    assert {f"{e.module.replace('.', '/')}.py" for e in excuses} == set(re.findall(r"tests/\S+\.py", command))
++    # one case starts that step itself: the step cannot select it without starting itself again and again
++    (single,) = [e for e in excuses if e.case != selected]
++    assert (single.module, single.case) == (IAC_STAGE, STEP_ITSELF) and "does not select" in single.why
++    for module in {e.module for e in excuses}:
++        tree = ast.parse((REPO / f"{module.replace('.', '/')}.py").read_text(encoding="utf-8"))
++        guarded = [f.name for f in tree.body if isinstance(f, ast.FunctionDef) and f.name.startswith("test_") and any(
++            isinstance(n, ast.Name) and n.id.endswith("needs_guard") for n in ast.walk(f))]
++        assert guarded and all(selected in name or name == STEP_ITSELF.split("[")[0] for name in guarded), guarded
++
++
++SYNTHETIC = """
++import pytest
++@pytest.mark.xfail(reason="quarantined", strict=False)
++def test_fails(): assert False
++@pytest.mark.xfail(reason="stopped before it ran", run=False)
++def test_not_run(): assert False
++def test_from_inside():
++    pytest.xfail("from inside")
++    assert False
++@pytest.mark.skip(reason="later")
++def test_skipped(): assert False
++def test_passes(): pass
++"""
++
++
++@pytest.fixture
++def real_pytest(monkeypatch):
++    """The runner with its real pytest processes; this repository is neither read nor given a .git."""
++    monkeypatch.setattr(release_gate, "ensure_repository", lambda *_: None)
++    monkeypatch.setattr(release_gate, "_git", lambda *_: TREE)
++    monkeypatch.setattr(release_gate, "_COMPILE_LEXICON", "pass")
++
++
++def test_a_real_pytest_run_with_expected_failures_and_skips_is_red(tmp_path, monkeypatch, real_pytest):
++    module = tmp_path / "test_synthetic.py"
++    module.write_text(SYNTHETIC, encoding="utf-8")
++    monkeypatch.setattr(release_gate, "_suite_paths", lambda: [str(module)])
++    assert release_gate.run(environment="production", runs=1, out=tmp_path / "out", rehearsal=True) == 1
++    (total,) = json.loads((tmp_path / "out" / "summary.json").read_text(encoding="utf-8"))["runs"]
++    assert total == {"run": 1, "tests": 5, "failures": 3, "errors": 0, "skipped": 1, "unexcused": 1}
++
++
++def test_a_real_pytest_run_of_skipped_tests_only_is_red(tmp_path, monkeypatch, real_pytest):
++    module = tmp_path / "test_synthetic.py"
++    module.write_text("import pytest\npytest.skip('no tool', allow_module_level=True)\n", encoding="utf-8")
++    other = tmp_path / "test_other.py"
++    other.write_text("import pytest\n@pytest.mark.skip(reason='x')\ndef test_a(): assert False\n", encoding="utf-8")
++    monkeypatch.setattr(release_gate, "_suite_paths", lambda: [str(module), str(other)])
++    assert release_gate.run(environment="production", runs=1, out=tmp_path / "out", rehearsal=True) == 1
++    summary = json.loads((tmp_path / "out" / "summary.json").read_text(encoding="utf-8"))
++    assert [f["suite"] for f in summary["failed"]] == [str(module), str(other)]
++
++
++def test_the_clean_checkout_case_gets_the_tree_that_is_tested(tmp_path, monkeypatch):   # without it the case skips
++    fake = _Pytest()
++    _run(monkeypatch, tmp_path, fake)
++    given = {argv[3]: env.get("SOLACE_CLEAN_CHECKOUT_TREE") for argv, env in fake.calls if "pytest" in argv}
++    assert given.pop("tests/build") == TREE and set(given.values()) == {None}
++
++
++# --------------------------------------------------------------------------- what may be called the gate
++
++
++def _refused(monkeypatch, tmp_path, fake, **changes):
++    monkeypatch.setattr(release_gate.subprocess, "run", fake)
++    arguments = {"environment": "production", "runs": 2, "out": tmp_path / "out", "rev": REV, **changes}
++    assert release_gate.run(**arguments) == 1
++    assert not [argv for argv, _ in fake.calls if "pytest" in argv] and not (tmp_path / "out" / "summary.json").exists()
++
++
++@pytest.mark.parametrize("changes, said", [
++    ({"rev": "unrecorded"}, "--rev"), ({"rev": REV[:7]}, "--rev"), ({"rev": "main"}, "--rev"),
++    ({"runs": 1}, "2 runs"), ({"runs": 3}, "2 runs")])
++def test_a_run_without_a_commit_id_or_with_another_number_of_runs_is_no_gate(tmp_path, monkeypatch, capsys, changes, said):
++    _refused(monkeypatch, tmp_path, _Pytest(), **changes)
++    out = capsys.readouterr().out
++    assert said in out and "--rehearsal" in out and "GATE ok" not in out
++
++
++@pytest.mark.parametrize("head, changes, said", [("f" * 40, "", "another commit"), (REV, " M src/x.py\n", "changes"),
++                                                 (REV, "?? conftest.py\n", "changes")])
++def test_a_checkout_that_is_not_the_commit_is_no_gate(tmp_path, monkeypatch, capsys, head, changes, said):
++    fake = _Pytest()
++    fake.head, fake.changes = head, changes
++    _refused(monkeypatch, tmp_path, fake)
++    assert said in capsys.readouterr().out
++
++
++def test_a_rehearsal_may_test_any_tree(tmp_path, monkeypatch):
++    fake = _Pytest()
++    fake.head, fake.changes = "f" * 40, " M src/x.py\n"
++    monkeypatch.setattr(release_gate.subprocess, "run", fake)
++    assert release_gate.run(environment="staging", runs=1, out=tmp_path, rehearsal=True) == 0
++    assert json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))["label"] == "REHEARSAL"
++
++
++def _real_commit(tmp_path):
++    repo = tmp_path / "repo"
++    (repo / "src").mkdir(parents=True)
++    (repo / "src" / "code.py").write_text("x = 1\n", encoding="utf-8")
++    (repo / ".gitignore").write_text(".venv\n.env\n__pycache__/\ndocker-compose.override.yml\n", encoding="utf-8")
++    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"]
++    for arguments in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "synthetic"]):
++        subprocess.run([*git, *arguments], check=True)
++    rev = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
++    archive = tmp_path / f"{rev}.zip"
++    subprocess.run([*git, "archive", "--format=zip", "-o", str(archive), rev], check=True)
++    folder = tmp_path / "unpacked"
++    with zipfile.ZipFile(archive) as packed:
++        packed.extractall(folder)
++    return repo, rev, archive, folder
++
++
++def test_the_commit_of_a_real_checkout_is_checked_whatever_the_shell_says_of_git(tmp_path, monkeypatch):
++    repo, rev, _, _ = _real_commit(tmp_path)
++    monkeypatch.setattr(release_gate, "ROOT", repo)
++    env = {**os.environ, "GIT_DIR": str(tmp_path / "elsewhere"), "GIT_INDEX_FILE": str(tmp_path / "no-index")}
++    assert release_gate.why_no_gate(rev, 2, None, env) is None
++    assert "another commit" in release_gate.why_no_gate(REV, 2, None, env)
++    subprocess.run(["git", "-C", str(repo), "config", "status.showUntrackedFiles", "no"], check=True)
++    (repo / "conftest.py").write_text("", encoding="utf-8")
++    assert "changes" in release_gate.why_no_gate(rev, 2, None, env)
++
++
++def test_a_folder_without_git_is_compared_with_the_archive_of_the_commit(tmp_path, monkeypatch):
++    _, rev, archive, folder = _real_commit(tmp_path)
++    monkeypatch.setattr(release_gate, "ROOT", folder)
++    env = dict(os.environ)
++    assert release_gate.why_no_gate(rev, 2, archive, env) is None
++    assert "--archive" in release_gate.why_no_gate(rev, 2, None, env)
++    assert "another commit" in release_gate.why_no_gate(REV, 2, archive, env)
++    (tmp_path / "broken.zip").write_bytes(ZIP)
++    for unreadable in ("no.zip", "broken.zip"):
++        assert "could not be checked" in release_gate.why_no_gate(rev, 2, tmp_path / unreadable, env)
++    (folder / "src" / "code.py").write_text("x = 2\n", encoding="utf-8")
++    assert "src/code.py" in release_gate.why_no_gate(rev, 2, archive, env)
++    (folder / "src" / "code.py").unlink()
++    assert "src/code.py" in release_gate.why_no_gate(rev, 2, archive, env)
++
++
++@pytest.fixture(params=["checkout", "unpacked"])
++def of_the_commit(request, tmp_path, monkeypatch):
++    """A folder of each kind that passes, with what the host makes before the run, and the question for the gate."""
++    repo, rev, archive, folder = _real_commit(tmp_path)
++    root = repo if request.param == "checkout" else folder
++    monkeypatch.setattr(release_gate, "ROOT", root)
++    (root / ".venv").mkdir()
++    (root / ".venv" / "conftest.py").write_text("", encoding="utf-8")
++    (root / "src" / "__pycache__").mkdir()
++    (root / "src" / "__pycache__" / "code.cpython-312.pyc").write_bytes(b"x")
++
++    def ask():
++        return release_gate.why_no_gate(rev, 2, archive, dict(os.environ))
++
++    assert ask() is None
++    return root, ask
++
++
++@pytest.mark.parametrize("name", ["conftest.py", "src/extra.py", "new/deep/test_x.py", ".env", "docker-compose.override.yml",
++                                  "src/.venv/x.py", "src/__pycache__/conftest.py", "src/code.pyc"])
++def test_a_file_that_the_commit_does_not_have_is_no_gate(of_the_commit, name):   # an ignored one changes a run too
++    root, ask = of_the_commit
++    (root / name).parent.mkdir(parents=True, exist_ok=True)
++    (root / name).write_text("", encoding="utf-8")
++    said = ask()
++    assert said and (name in said or "changes" in said)
++
++
++@pytest.mark.parametrize("target", ["folder", "file", "nothing"])
++def test_a_link_that_the_commit_does_not_have_is_no_gate(of_the_commit, tmp_path, target):
++    root, ask = of_the_commit
++    (tmp_path / "folder").mkdir()
++    (tmp_path / "file").write_text("", encoding="utf-8")
++    (root / "src" / "linked").symlink_to(tmp_path / target)
++    said = ask()
++    assert said and ("src/linked" in said or "changes" in said)
++
++
++def test_a_folder_that_cannot_be_listed_is_no_gate(of_the_commit, monkeypatch):
++    root, ask = of_the_commit
++    scandir = os.scandir
++
++    def refuse(path):
++        if Path(path) == root / "src":
++            raise PermissionError(13, "refused")
++        return scandir(path)
++
++    monkeypatch.setattr(os, "scandir", refuse)
++    assert "could not be checked" in ask()
++
++
++@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
++def test_a_checkout_that_hides_a_change_from_git_status_is_no_gate(tmp_path, monkeypatch, flag):   # a sparse one too
++    repo, rev, _, _ = _real_commit(tmp_path)
++    monkeypatch.setattr(release_gate, "ROOT", repo)
++    subprocess.run(["git", "-C", str(repo), "update-index", flag, "src/code.py"], check=True)
++    (repo / "src" / "code.py").unlink()
++    assert subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, check=True).stdout == b""
++    assert "hides" in release_gate.why_no_gate(rev, 2, None, dict(os.environ))
++
++
++def test_run_never_reads_a_report_of_an_earlier_run(tmp_path, monkeypatch):
++    assert _run(monkeypatch, tmp_path, _Pytest())[0] == 0
++    code, summary = _run(monkeypatch, tmp_path, _Pytest(_second_run_of("tests/clinical", None)))
++    assert code == 1 and summary["ok"] is False
++
++
++def test_run_drops_the_settings_of_the_shell_that_could_select_or_excuse_tests(tmp_path, monkeypatch):
++    monkeypatch.setenv("PYTEST_ADDOPTS", "-k nothing")
++    monkeypatch.setenv("SOLACE_E2E_REUSE", "1")
++    monkeypatch.setenv("SOLACE_E2E_IGNORE_MANIFEST_SYNTHETIC", "1")
++    monkeypatch.setenv("SOLACE_IMAGE_TAG", "gate-0123456")
++    fake = _Pytest()
++    _run(monkeypatch, tmp_path, fake)
++    for argv, env in fake.calls:
++        assert "PYTEST_ADDOPTS" not in env and "SOLACE_E2E_REUSE" not in env
++        assert "SOLACE_E2E_IGNORE_MANIFEST_SYNTHETIC" not in env and env["SOLACE_IMAGE_TAG"] == "gate-0123456"
++        if "pytest" in argv:
++            assert env["PYTHONPATH"] == f"{REPO}{os.pathsep}{REPO / 'src'}" and env["TELEMETRY_ENABLED"] == "false"
++
++
++def test_run_uploads_the_results_of_a_red_run_too_and_a_refused_upload_fails(tmp_path, monkeypatch):
++    target = f"s3://{BUCKET}/gate/{REV}/results/"
++    fake = _Pytest(_second_run_of("tests/clinical", (3, 1, 0, 1)))
++    assert _run(monkeypatch, tmp_path / "red", fake, upload_to=target)[0] == 1
++    assert fake.calls[-1][0] == ["aws", "s3", "cp", "--recursive", str(tmp_path / "red"), target, "--region", "us-east-1"]
++    assert _run(monkeypatch, tmp_path / "green", _Pytest(upload=1), upload_to=target)[0] == 1
++
++
++def test_a_rehearsal_is_labelled(tmp_path, monkeypatch):
++    assert _run(monkeypatch, tmp_path, _Pytest(), rehearsal=True)[1]["label"] == "REHEARSAL"
++
++
++def test_the_command_line_the_host_uses_is_accepted(tmp_path, monkeypatch):
++    got = {}
++    monkeypatch.setattr(release_gate, "run", lambda **kwargs: got.update(kwargs) or 0)
++    (line,) = [l for l in release_gate.host_commands(REV, BUCKET, sha256=SHA, attempt=ATTEMPT) if "release_gate.py run" in l]
++    assert release_gate.main(line.split("release_gate.py ", 1)[1].split()) == 0
++    assert (got["environment"], got["runs"], got["rev"], got["rehearsal"]) == ("production", 2, REV, False)
++    assert got["archive"] == Path(f"/tmp/{REV}.zip")
++
++
++def test_the_script_starts_from_its_path():   # how the host and the wrapper call it
++    done = subprocess.run([sys.executable, str(REPO / "scripts" / "test" / "release_gate.py"), "--help"],
++                          capture_output=True, text=True, timeout=120, check=False,
++                          env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
++    assert done.returncode == 0, done.stderr
++    assert all(word in done.stdout for word in ("preflight", "remote", "run", "archive"))
++
++
++# --------------------------------------------------------------------------- the unpacked archive
++
++
++def _unpacked(tmp_path: Path) -> Path:
++    root = tmp_path / "release"
++    (root / ".venv").mkdir(parents=True)
++    (root / ".venv" / "x").write_text("x", encoding="utf-8")
++    (root / ".gitignore").write_text(".venv\n", encoding="utf-8")
++    (root / "code.py").write_text("x = 1\n", encoding="utf-8")
++    return root
++
++
++def test_the_unpacked_archive_gets_a_throwaway_repository_for_the_tests_that_ask_git(tmp_path):
++    root = _unpacked(tmp_path)
++    release_gate.ensure_repository(root, dict(os.environ))
++
++    def git(*args):
++        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True).stdout
++
++    assert git("ls-files").split() == [".gitignore", "code.py"]
++    assert git("status", "--porcelain") == "" and len(git("log", "--format=%H").split()) == 1
++
++
++@pytest.mark.parametrize("kind", ["directory", "file"])   # a clone has a directory, a worktree a file
++def test_a_folder_that_has_a_repository_is_left_as_it_is(tmp_path, monkeypatch, kind):
++    root = _unpacked(tmp_path)
++    (root / ".git").mkdir() if kind == "directory" else (root / ".git").write_text("gitdir: x", encoding="utf-8")
++    monkeypatch.setattr(release_gate.subprocess, "run", lambda *a, **k: pytest.fail("git was called"))
++    release_gate.ensure_repository(root, {})
++
++
++def test_run_makes_the_repository_before_the_first_suite_and_fails_closed_without_it(tmp_path, monkeypatch):
++    def started(fake):   # reading the commit of the folder is no start
++        return [argv for argv, _ in fake.calls if argv[0] != "git"]
++
++    made = []
++    monkeypatch.setattr(release_gate, "ensure_repository", lambda root, env: made.append((root, started(fake))))
++    fake = _Pytest()
++    assert _run(monkeypatch, tmp_path / "ok", fake)[0] == 0 and made == [(REPO, [])]
++
++    def broken(root, env):
++        raise subprocess.CalledProcessError(128, ["git"])
++
++    monkeypatch.setattr(release_gate, "ensure_repository", broken)
++    fake = _Pytest()
++    monkeypatch.setattr(release_gate.subprocess, "run", fake)
++    assert release_gate.run(environment="production", runs=2, out=tmp_path / "no", rev=REV) == 1
++    assert started(fake) == [] and not (tmp_path / "no" / "summary.json").exists()
++
++
++# --------------------------------------------------------------------------- the wrapper
++
++
++def test_release_gate_wrapper_preflights_first_and_labels_rehearsals():
++    script = (REPO / "scripts" / "test" / "release_gate.ps1").read_text(encoding="utf-8")
++    assert script.index("release_gate.py preflight") < script.index("release_gate.py remote")
++    assert "REHEARSAL" in script and ".venv\\Scripts\\python.exe" in script
++    assert "--rehearsal" in script and script.index("if ($Rehearsal)") < script.index("release_gate.py preflight")
++    # a stop of the preflight, or of the archive, ends the script: the next command never starts
++    stop = "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"
++    lines = [line.strip() for line in script.splitlines() if line.strip() and not line.strip().startswith("#")]
++    for command in ("release_gate.py archive", "release_gate.py preflight"):
++        (at,) = [i for i, line in enumerate(lines) if command in line.replace("\\", "/") and line.startswith("&")]
++        assert lines[at + 1] == stop
++    assert "exit $LASTEXITCODE" in script and "D:\\" not in script and script.isascii()
 diff --git a/tests/e2e/test_w0_boot_smoke.py b/tests/e2e/test_w0_boot_smoke.py
 index f91562c..8c753d1 100644
 --- a/tests/e2e/test_w0_boot_smoke.py

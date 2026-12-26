@@ -13,7 +13,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 9 | 5 | 44 | 0 | 276 | 0 | 0 | 334 |
+| Tasks | 7 | 5 | 46 | 0 | 276 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
@@ -22,7 +22,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | W2 | 16 / 16 | 61 / 61 | 0 | 0 |
 | W3 | 24 / 24 | 40 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 26 | 0 |
-| W5 | 0 / 7 | 0 / 25 | 23 | 0 |
+| W5 | 0 / 7 | 0 / 25 | 25 | 0 |
 
 | Workstream | Done / total |
 |---|---|
@@ -446,7 +446,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-01.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-01-build-deps-ci.md#task-ws-0111-coverage-gate-over-src-and-services-with-a-safety-critical-floor) | Coverage gate over src/ and services/ with a safety-critical floor | low | standard | Sonnet | no | - | MVP-243 | `todo` |  |
 | [WS-01.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-01-build-deps-ci.md#task-ws-0112-closure-check-for-the-kafka-topic-part-of-mvp-269) | Closure check for the Kafka-topic part of MVP-269 | low | standard | Sonnet | no | - | MVP-269 | `review` | test written and joined into the W4 tree 2026-12-26 (each planted fault caught) |
 | [WS-03.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0315-docs-that-match-the-system-and-retirement-of-legacy-env-names) | Docs that match the system, and retirement of legacy env names | low | standard | Sonnet | no | WS-03.18 | MVP-242, MVP-308 | `todo` | From WS-03.1: docs/STAGING-BRINGUP.md still uses JWT_SECRET_KEY / FIELD_ENCRYPTION_KEY and the old key recipe |
-| [WS-05.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0519-release-gate-runner-and-the-production-readiness-checklist) | Release gate runner and the production-readiness checklist | high | safety-critical | Opus | yes | - | MVP-039 | `in-progress` | build half (no AWS) started 2026-12-26; the run on AWS waits for X-01 and X-07 |
+| [WS-05.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0519-release-gate-runner-and-the-production-readiness-checklist) | Release gate runner and the production-readiness checklist | high | safety-critical | Opus | yes | - | MVP-039 | `review` | build half clean and joined into the W4 tree 2026-12-26; the gate run on AWS waits for X-01 and X-07 |
 | [WS-06.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-0613-bounded-offset-tracker-memory-closure-check-for-jsonb-double-encoding) | Bounded offset-tracker memory; closure check for JSONB double-encoding | low | standard | Sonnet | no | - | MVP-265, MVP-267 | `review` | clean, joined into the W4 tree 2026-12-26 |
 | [WS-12.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-1214-slot-014-amendment-per-user-risk-state-table-under-rls-w5) | Slot 014 amendment: per-user risk state table under RLS (W5) | medium | security-critical | Opus | yes | - | MVP-175 | `review` | held with WS-08.15 (one patch, W4) |
 
@@ -472,8 +472,8 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-18.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1816-the-profile-cache-is-bounded-and-expires-aggregates-keep-per-trait-scores-and-their-real-update-time) | The profile cache is bounded and expires; aggregates keep per-trait scores and their real update time | low | standard | Opus | no | WS-18.15 | MVP-301, MVP-307 | `review` | built and reviewed clean, tree 8ce5579; held patch until the W5 landing (after 18.15) |
 | [WS-18.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1818-analytics-keeps-a-full-retention-window-says-what-period-it-covers-and-stops-cleanly) | Analytics keeps a full retention window, says what period it covers, and stops cleanly | medium | standard | Sonnet | no | - | MVP-111, MVP-232, MVP-233 | `review` | built and reviewed clean, tree e8c46e6; held patch until W3 closes (W5 task; after WS-18.14) |
 | [WS-12.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-1213-remove-the-unwired-contraindication-engine-and-legacy-detectors-w5) | Remove the unwired contraindication engine and legacy detectors (W5) | medium | safety-critical | Sonnet | no | - | MVP-174 | `todo` |  |
-| [WS-12.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-1216-caps-and-ttls-for-the-remaining-in-memory-safety-state-w5) | Caps and TTLs for the remaining in-memory safety state (W5) | medium | standard | Sonnet | no | WS-12.15 | MVP-184 | `todo` |  |
-| [WS-13.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1318-residual-channel-defects-webhook-push-and-the-stub-auth-shims) | Residual channel defects: webhook, push and the stub auth shims | low | standard | Sonnet | no | WS-13.17 | MVP-288, MVP-289, MVP-291 | `todo` |  |
+| [WS-12.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-1216-caps-and-ttls-for-the-remaining-in-memory-safety-state-w5) | Caps and TTLs for the remaining in-memory safety state (W5) | medium | standard | Sonnet | no | WS-12.15 | MVP-184 | `in-progress` | started 2026-12-26 18:45 UTC on the W4 tree |
+| [WS-13.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1318-residual-channel-defects-webhook-push-and-the-stub-auth-shims) | Residual channel defects: webhook, push and the stub auth shims | low | standard | Sonnet | no | WS-13.17 | MVP-288, MVP-289, MVP-291 | `review` | clean, joined into the W4 tree 2026-12-26 |
 | [WS-15.21](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-1521-low-severity-cleanup-request-bounds-homework-de-duplication-and-stale-persistence-todos) | Low-severity cleanup: request bounds, homework de-duplication and stale persistence TODOs | low | standard | Sonnet | no | WS-15.20 | MVP-319, MVP-323, MVP-324 | `review` | built with WS-15.19, held in pending/WS-15.19.patch |
 | [WS-16.22](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-1622-label-the-unwired-instrument-and-coding-modules-as-library-only) | Label the unwired instrument and coding modules as library-only | low | standard | Sonnet | no | WS-16.21 | MVP-257 | `todo` |  |
 | [WS-17.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-1716-honest-idempotent-decay-safety-categories-never-decay-the-end_session-race-closed) | Honest, idempotent decay; safety categories never decay; the end_session race closed | low | standard | Sonnet | yes | WS-17.15 | MVP-275, MVP-276, MVP-284, MVP-286 | `todo` |  |

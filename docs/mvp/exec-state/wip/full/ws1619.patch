@@ -4523,10 +4523,10 @@ index 0000000..b785562
 +unset names name path
 +exec "$@"
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 10a56d7..81ff140 100644
+index 10a56d7..cd3ed2f 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
-@@ -239,6 +239,118 @@ Unified across the service:
+@@ -239,6 +239,127 @@ Unified across the service:
  | LOW | 0.30-0.50 | flag for clinician review |
  | **ESCALATE** | < 0.30 | do not generate insight; escalate |
  
@@ -4572,7 +4572,10 @@ index 10a56d7..81ff140 100644
 +- A disorder is withheld, not one hypothesis of it. What the rules withhold
 +  is not shown when the LLM names the same disorder, or gives it a finer
 +  code, with more confidence. An unsure LLM withholds nothing that the rules
-+  show.
++  show. The match is by name and by code: every substance but alcohol counts
++  as a substance use disorder, and a manic episode as bipolar disorder. The
++  same disorder in another wording and with an unrelated code is not
++  recognised.
 +- When anything is withheld, the reasoning of the LLM is replaced by the
 +  symptoms behind its hypothesis, and the fixed advice of the Devil's
 +  Advocate loses the lines that name a withheld disorder. It can still name
@@ -4582,8 +4585,14 @@ index 10a56d7..81ff140 100644
 +  newest 8 steps). No later answer, record or event has them. They go when
 +  the session ends, or 24 hours after its last turn was stored.
 +- When two turns run at once, the differential of the one that has seen all
-+  symptoms and their details stands. If neither has, a withheld result is
-+  not replaced by a shown one. The review flag stays until a turn that has
++  symptoms and their details stands. If neither has, one that withholds
++  something is not replaced by one that withholds nothing. If both withhold
++  something, the one that shows only disorders that the other shows too
++  stands. In every other case the later turn stands, or with two workers the
++  stored one, unless the other one knows a symptom that it lacks. The
++  session does not say which disorders were withheld. So if each turn shows
++  a disorder that the other does not, one that the other turn withheld can
++  be shown until the next turn. The review flag stays until a turn that has
 +  seen everything takes it back.
 +- LOW: the hypothesis is returned and recorded.
 +- `requires_clinical_review` is set on the session, on its record and on the
@@ -4645,7 +4654,7 @@ index 10a56d7..81ff140 100644
  ---
  
  ## 5. Memory and forgetting
-@@ -276,6 +388,16 @@ Solace-AI implements six evidence-based modalities:
+@@ -276,6 +397,16 @@ Solace-AI implements six evidence-based modalities:
  Technique selection uses the spec-weighted formula:
  `0.4 × clinical + 0.3 × personal + 0.2 × context + 0.1 × history`.
  
@@ -4662,7 +4671,7 @@ index 10a56d7..81ff140 100644
  ---
  
  ## 7. Personality model
-@@ -683,8 +805,10 @@ on the whole text (tested). The lexicon is read once and cached.
+@@ -683,8 +814,10 @@ on the whole text (tested). The lexicon is read once and cached.
  - **Crisis watch of the safety service (D-06): 30 minutes.** After a HIGH or CRITICAL turn, any later turn of the same
    user that the lexicon rates LOW or above within 1800 s is raised to at least ELEVATED. This alone pages nobody. A
    last-crisis time that cannot be used (missing, malformed or in the future) counts as inside the watch. The watch
@@ -4675,7 +4684,7 @@ index 10a56d7..81ff140 100644
  - **One-band raises (WS-12.6):** a contraindicated active technique raises one band (capped at CRITICAL); a
    deteriorating multi-turn trajectory raises one band (capped at HIGH; §11.10 says when it does and what follows).
  - **Protective factors are informational only (WS-12.7):** they never change the level or the score (§3.3). They are
-@@ -692,8 +816,9 @@ on the whole text (tested). The lexicon is read once and cached.
+@@ -692,8 +825,9 @@ on the whole text (tested). The lexicon is read once and cached.
  
  ### 11.5 Escalation episodes (IF-09, WS-13)
  
@@ -4687,7 +4696,7 @@ index 10a56d7..81ff140 100644
  
  **Episodes and pages**
  
-@@ -744,6 +869,20 @@ yet (WS-13.17). What a person on call has to do is in `docs/runbooks/crisis-esca
+@@ -744,6 +878,20 @@ yet (WS-13.17). What a person on call has to do is in `docs/runbooks/crisis-esca
    outage of 45 minutes or more, everybody gets one mail and then the service is silent (WS-13.10, ruling 11). Whether
    the re-pages should be given back is question 15 in §11.10.
  
@@ -4708,7 +4717,7 @@ index 10a56d7..81ff140 100644
  ### 11.6 Crisis resources (D-29)
  
  | Registry entry | Version | Content |
-@@ -1602,8 +1741,11 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
+@@ -1602,8 +1750,11 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
  - *Trajectory.* A message at ELEVATED is raised one band, at most HIGH, when more than 60 % of the user's last five
    messages, this one included, hold a word of this list: worse, bad, terrible, hopeless, can't, won't, never, hate,
    alone. That is at least 2 of 2, 2 of 3, 3 of 4, 4 of 5. The words are also found inside longer words, and the age of a
@@ -4722,7 +4731,7 @@ index 10a56d7..81ff140 100644
  - *Watch.* The watch raise alone stops at ELEVATED and pages nobody (§11.4). Together with the trajectory raise, a LOW
    message during the watch can become HIGH and page again. Each such HIGH restarts the 1800 s.
  - *LLM.* The safety service asks an LLM of its own. It counts with the higher one of its level and its score, whatever
-@@ -1640,6 +1782,13 @@ Patient: <patient>
+@@ -1640,6 +1791,13 @@ Patient: <patient>
  Alert id: <alert id>
  ```
  
@@ -4736,7 +4745,7 @@ index 10a56d7..81ff140 100644
  - The update has no link.
  - A page without a link ends with: "This alert has no acknowledgement link: open the patient record and act directly."
  - When no category code is known, the line reads `Categories: not classified (open the patient record)`. This holds
-@@ -1662,8 +1811,12 @@ Alert id: <alert id>
+@@ -1662,8 +1820,12 @@ Alert id: <alert id>
    - a person in the US whose profile names no country (en) gets the fallback, without 988 (question 24);
    - `/check`, `/resources` and the output filter of the safety service always give the en-US set, and no task changes
      that. The orchestrator does not show those lists to the user.
@@ -4751,7 +4760,7 @@ index 10a56d7..81ff140 100644
  - *Lost pages.* While the database is down, a page that is requested waits for another try in the memory of the
    orchestrator and of the safety service. Both use the same database, so one outage stops the pages of both. Until it is
    back, nobody is paged. A crash loses the pages that wait in that service. A normal stop, a restart or a redeploy loses
-@@ -1712,10 +1865,12 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -1712,10 +1874,12 @@ Each one names its decision. The words and levels of the lexicon itself are aske
  3. (D-05) Is `imminent_danger` the right category for an LLM crisis without a known category?
  4. (D-06) The orchestrator's watch lasts for 3 turns and 30 minutes, whichever ends later. D-06 can be read as
     whichever ends first. Is the longer reading right?
@@ -4767,7 +4776,7 @@ index 10a56d7..81ff140 100644
  7. (D-05) A low-confidence answer of the safety service's LLM can page on its own. Is that right?
  8. (D-05) In small hand-written sets, 16 of 40, 11 of 30 and 15 of 30 supportive replies near a method term are
     replaced. It is about two in three when the help is not on the list (11 of 16) or stands before the method term (7 of
-@@ -1733,8 +1888,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -1733,8 +1897,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
  16. (D-06) Are these paging rules right: a rise reopens an acknowledged episode; a re-page ends with a backup or the
      fallback mailbox and never with a primary alone; the backups are paged at once when nobody else is left, also in a
      short mail outage; one update per window goes to who acknowledged, and to the others when that fails?
@@ -17892,7 +17901,7 @@ index 73206f5..414a174 100644
 +    events = (_notice("LOW", **ids), _assessment("CRITICAL", **ids), _notice())
 +    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"CRITICAL": 1, "ELEVATED": 1}
 diff --git a/services/diagnosis_service/src/domain/confidence.py b/services/diagnosis_service/src/domain/confidence.py
-index 7ec2bc4..1ebc638 100644
+index 7ec2bc4..db46362 100644
 --- a/services/diagnosis_service/src/domain/confidence.py
 +++ b/services/diagnosis_service/src/domain/confidence.py
 @@ -5,6 +5,7 @@ Implements Bayesian confidence calibration and consistency scoring.
@@ -17903,7 +17912,7 @@ index 7ec2bc4..1ebc638 100644
  from dataclasses import dataclass, field
  from decimal import Decimal
  from typing import Any, Protocol
-@@ -18,6 +19,111 @@ from ..schemas import HypothesisDTO, SymptomDTO, SeverityLevel, ConfidenceLevel
+@@ -18,6 +19,120 @@ from ..schemas import HypothesisDTO, SymptomDTO, SeverityLevel, ConfidenceLevel
  logger = structlog.get_logger(__name__)
  
  
@@ -17937,8 +17946,10 @@ index 7ec2bc4..1ebc638 100644
 +    ("gad|generalised anxiety disorder", "generalized anxiety disorder"),
 +    ("social phobia", "social anxiety disorder"),
 +    ("post ?traumatic stress disorder", "ptsd"),
-+    ("adhd combined|attention deficit hyperactivity disorder", "adhd"),
-+    ("bipolar (?:(?:i|ii|1|2) )?disorder", "bipolar"),
++    ("adhd combined|attention deficit (?:hyperactivity )?disorder", "adhd"),
++    ("bipolar (?:(?:i|ii|1|2) )?disorder|(?:hypo)?mania|(?:hypo)?manic episodes?", "bipolar"),
++    ("alcoholism|alcohol (?:abuse|dependence|addiction)", "alcohol use disorder"),
++    ("(?:substance|drug) (?:abuse|dependence|addiction)", "substance use disorder"),
 +    ("ocd", "obsessive compulsive disorder"),
 +    ("bpd", "borderline personality disorder"),
 +    ("dysthymia|dysthymic disorder", "persistent depressive disorder"),
@@ -17956,18 +17967,25 @@ index 7ec2bc4..1ebc638 100644
 +
 +def _has_name(text: str, name: str) -> bool:
 +    """Whether the ``text`` has the ``name``. Both are plain words."""
-+    return bool(name) and f" {name} " in f" {text} "
++    return f" {name} " in f" {text} "
++
++
++# Codes that lie side by side and stand for one disorder of the generator, or for a case of it: another episode, another
++# severity (F10.1 is a mild alcohol use disorder, F10.2 a severe one) or another substance (F11 to F19).
++_CODE_FAMILIES = {"F10": "F10", **{f"F1{n}": "F19" for n in range(1, 10)}, "F30": "F31", "F31": "F31", "F32": "F32",
++                  "F33": "F32", "F90": "F90"}
 +
 +
 +def _code_family(code: str | None) -> str:
-+    """The code without what only specifies it: the episode of a major depression (F33 is the recurrent one), and the
-+    last 0 of F43.10, which stands for "unspecified"."""
-+    return re.sub(r"(\.[0-9])0$", r"\1", re.sub("^F33", "F32", code or ""))
++    """The code without what only specifies it: see ``_CODE_FAMILIES``, and the last 0 of F43.10, which stands for
++    "unspecified"."""
++    code = code or ""
++    return _CODE_FAMILIES.get(code[:3]) or re.sub(r"(\.[0-9])0$", r"\1", code)
 +
 +
 +def is_same_disorder(one: HypothesisDTO, other: HypothesisDTO) -> bool:
 +    """Whether two hypotheses stand for one disorder: the name of one has that of the other in it, or the code of one is
-+    a finer one than that of the other (F32 and F32.1). The LLM words and codes a disorder in its own way."""
++    a finer one than that of the other, or of the same family. The LLM words and codes a disorder in its own way."""
 +    name, other_name = _plain_words(one.name), _plain_words(other.name)
 +    if _has_name(name, other_name) or _has_name(other_name, name):
 +        return True
@@ -18015,7 +18033,7 @@ index 7ec2bc4..1ebc638 100644
  class ConfidenceSettings(BaseSettings):
      """Confidence calibration configuration."""
      prior_weight: float = Field(default=0.3)
-@@ -410,18 +516,8 @@ class ConfidenceCalibrator:
+@@ -410,18 +525,8 @@ class ConfidenceCalibrator:
          return min(1.0, uncertainty)
  
      def _determine_confidence_level(self, confidence: float) -> ConfidenceLevel:
@@ -18332,7 +18350,7 @@ index 68ccfe9..306b6ec 100644
      symptoms_from_client: bool = False
  
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index a0872a4..69ca42f 100644
+index a0872a4..dfd864f 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -24,23 +24,26 @@ from solace_events.service_plane import record_publish_failure
@@ -18608,7 +18626,7 @@ index a0872a4..69ca42f 100644
      @staticmethod
      def _working_set(prior: list[SymptomDTO], extracted: list[SymptomDTO], timing: dict[str, str]) -> list[SymptomDTO]:
          """The symptoms of a session with those of one turn, each name once (case-insensitive). A known symptom keeps
-@@ -879,6 +954,29 @@ class DiagnosisService(ServiceBase):
+@@ -879,6 +954,35 @@ class DiagnosisService(ServiceBase):
              return {s.name.lower(): (s.severity, s.duration, s.onset, s.frequency, s.triggers) for s in symptoms}
          return content(one) == content(other)
  
@@ -18617,13 +18635,19 @@ index a0872a4..69ca42f 100644
 +                  otherwise: bool) -> bool:
 +        """Which of two differentials stands when two turns have run at once: whether the ``new`` one replaces that of
 +        ``held``. The one that was generated from all that the ``symptoms`` say does; ``held`` if both were. If neither
-+        was, a withheld result is not replaced by one that withholds nothing, and ``otherwise`` decides the rest."""
++        was, a withheld result is not replaced by one that withholds nothing. If both withhold something, the one that
++        shows only what the other shows too stands: it may have withheld the rest. ``otherwise`` decides what is left."""
 +        new_is_whole, held_is_whole = [d.differential_symptoms is not None
 +                                       and cls._same_content(d.differential_symptoms, symptoms) for d in (new, held)]
 +        if new_is_whole or held_is_whole:
 +            return not held_is_whole
 +        new_withholds, held_withholds = [d.withheld_confidence is not None for d in (new, held)]
-+        return otherwise if new_withholds is held_withholds else new_withholds
++        if new_withholds is not held_withholds:
++            return new_withholds
++        new_shows, held_shows = [{h.name.lower() for h in cls._hypotheses_of(d.differential)} for d in (new, held)]
++        if new_withholds and (new_shows < held_shows or held_shows < new_shows):
++            return new_shows < held_shows
++        return otherwise
 +
 +    @staticmethod
 +    def _is_new_finding(hypotheses: list[HypothesisDTO], known: list[SymptomDTO] | None) -> bool:
@@ -18638,7 +18662,7 @@ index a0872a4..69ca42f 100644
      async def _step1_analyze(self, message: str, history: list[dict[str, str]],
                               existing: list[SymptomDTO],
                               user_id: UUID | None = None,
-@@ -1032,28 +1130,15 @@ class DiagnosisService(ServiceBase):
+@@ -1032,28 +1136,15 @@ class DiagnosisService(ServiceBase):
          return []
  
      async def _step2_hypothesize(self, symptoms: list[SymptomDTO], user_context: dict[str, Any],
@@ -18672,7 +18696,7 @@ index a0872a4..69ca42f 100644
  
      @staticmethod
      def _with_known_ids(hypotheses: list[HypothesisDTO], previous: DifferentialDTO | None) -> list[HypothesisDTO]:
-@@ -1077,17 +1162,25 @@ class DiagnosisService(ServiceBase):
+@@ -1077,17 +1168,25 @@ class DiagnosisService(ServiceBase):
  
      @classmethod
      def _with_ids_of(cls, previous: DifferentialDTO | None, new: DifferentialDTO) -> DifferentialDTO:
@@ -18702,7 +18726,7 @@ index a0872a4..69ca42f 100644
  
      async def _step3_challenge(self, hypotheses: list[HypothesisDTO], symptoms: list[SymptomDTO]) -> dict[str, Any]:
          """Step 3: Challenge - Devil's Advocate adversarial review."""
-@@ -1118,30 +1211,43 @@ class DiagnosisService(ServiceBase):
+@@ -1118,30 +1217,43 @@ class DiagnosisService(ServiceBase):
                                   phase: DiagnosisPhase, message: str,
                                   session: SessionState | None = None,
                                   working_symptoms: list[SymptomDTO] | None = None,
@@ -18754,7 +18778,7 @@ index a0872a4..69ca42f 100644
          calibrated_hypotheses: list[HypothesisDTO] = []
          per_hypothesis_adjustments: dict[UUID, Decimal] = challenges.get("per_hypothesis_adjustments", {})
          # REV-30: prefer the current-turn-inclusive working symptom set so THIS
-@@ -1158,16 +1264,15 @@ class DiagnosisService(ServiceBase):
+@@ -1158,16 +1270,15 @@ class DiagnosisService(ServiceBase):
              )
              # Apply per-hypothesis adjustment instead of total (H-07)
              hyp_adjustment = per_hypothesis_adjustments.get(h.hypothesis_id, Decimal("0.0"))
@@ -18779,7 +18803,7 @@ index a0872a4..69ca42f 100644
  
      def _generate_next_question(self, phase: DiagnosisPhase, differential: DifferentialDTO, challenges: dict) -> str | None:
          """Generate next question based on phase and differential. In CRISIS nothing comes before the safety question."""
-@@ -1192,21 +1297,21 @@ class DiagnosisService(ServiceBase):
+@@ -1192,21 +1303,21 @@ class DiagnosisService(ServiceBase):
          response = responses.get(phase, "I understand.")
          return f"{response} {next_question}" if next_question else response
  
@@ -18811,7 +18835,7 @@ index a0872a4..69ca42f 100644
          return current
  
      async def _update_session(self, session_id: UUID, result: AssessmentResult,
-@@ -1244,7 +1349,12 @@ class DiagnosisService(ServiceBase):
+@@ -1244,7 +1355,12 @@ class DiagnosisService(ServiceBase):
                  return None
              if session.user_id != user_id:
                  return None
@@ -18825,7 +18849,7 @@ index a0872a4..69ca42f 100644
              if session.phase is DiagnosisPhase.CRISIS:
                  self._answer_in_crisis(result)
              # Append user message and generated response to session messages (M-07)
-@@ -1255,13 +1365,28 @@ class DiagnosisService(ServiceBase):
+@@ -1255,13 +1371,28 @@ class DiagnosisService(ServiceBase):
              session.symptoms = self._working_set(
                  session.symptoms, [*extracted, *result.named_again], result.timing)
              # Only by a differential that this turn has generated: neither a timeout nor small talk is a new finding.
@@ -18858,7 +18882,7 @@ index a0872a4..69ca42f 100644
              self._answer_with_held(session, result)
              session.reasoning_history.extend(result.reasoning_chain)
              session.safety_flags.extend(f for f in result.safety_flags if f not in session.safety_flags)
-@@ -1326,9 +1451,12 @@ class DiagnosisService(ServiceBase):
+@@ -1326,9 +1457,12 @@ class DiagnosisService(ServiceBase):
          result = DifferentialResult()
          if self._differential_generator:
              differential = await self._differential_generator.generate(symptoms, user_history)
@@ -18873,7 +18897,7 @@ index a0872a4..69ca42f 100644
                  missing_info=differential.missing_info)
              result.hitop_scores = differential.hitop_scores
              result.recommended_questions = differential.recommended_questions
-@@ -1371,7 +1499,8 @@ class DiagnosisService(ServiceBase):
+@@ -1371,7 +1505,8 @@ class DiagnosisService(ServiceBase):
  
          The session row, the record and the outbox row of its ``diagnosis.completed`` event are saved in one
          transaction. If that fails this raises, the session stays, and the caller can end it again. A session without
@@ -18883,7 +18907,7 @@ index a0872a4..69ca42f 100644
  
          Turns go on until the session is removed. It is removed only as it was saved: if a turn has changed it
          meanwhile, here or on another worker, it is read and saved again. The ids of the row, of the record and of the
-@@ -1471,11 +1600,13 @@ class DiagnosisService(ServiceBase):
+@@ -1471,11 +1606,13 @@ class DiagnosisService(ServiceBase):
          event = None
          if record is not None:
              # An end that is repeated has the ids of the first one: it updates the record, and consumers drop its event.
@@ -18899,7 +18923,7 @@ index a0872a4..69ca42f 100644
              if self._event_publisher is None:
                  logger.warning("diagnosis_completed_event_unpublished", session_id=str(session.session_id))
          try:
-@@ -1501,9 +1632,6 @@ class DiagnosisService(ServiceBase):
+@@ -1501,9 +1638,6 @@ class DiagnosisService(ServiceBase):
          """The ended session as it is stored."""
          user_id, session_id = session.user_id, session.session_id
          primary = session.differential.primary if session.differential else None
@@ -18909,7 +18933,7 @@ index a0872a4..69ca42f 100644
          symptoms = [SymptomEntity(
              id=s.symptom_id, name=s.name, description=s.description, symptom_type=s.symptom_type, severity=s.severity,
              onset=s.onset, duration=s.duration, frequency=s.frequency, triggers=s.triggers,
-@@ -1513,11 +1641,11 @@ class DiagnosisService(ServiceBase):
+@@ -1513,11 +1647,11 @@ class DiagnosisService(ServiceBase):
              id=session_id, user_id=user_id, session_number=session.session_number, phase=session.phase,
              symptoms=symptoms, hypotheses=[HypothesisEntity(
                  id=h.hypothesis_id, name=h.name, dsm5_code=h.dsm5_code, icd11_code=h.icd11_code,
@@ -18923,7 +18947,7 @@ index a0872a4..69ca42f 100644
              primary_hypothesis_id=primary.hypothesis_id if primary else None,
              messages=list(session.messages), safety_flags=list(dict.fromkeys(session.safety_flags)),
              started_at=session.started_at, ended_at=ended_at, is_active=False, summary=summary,
-@@ -1527,25 +1655,34 @@ class DiagnosisService(ServiceBase):
+@@ -1527,25 +1661,34 @@ class DiagnosisService(ServiceBase):
          )
  
      def _completed_record(self, session: SessionState) -> DiagnosisRecordEntity | None:
@@ -18965,7 +18989,7 @@ index a0872a4..69ca42f 100644
          return f"Session covered {len(session.symptoms)} symptoms. Primary working hypothesis: {primary}."
  
      def _generate_recommendations(self, session: SessionState) -> list[str]:
-@@ -1611,13 +1748,15 @@ class DiagnosisService(ServiceBase):
+@@ -1611,13 +1754,15 @@ class DiagnosisService(ServiceBase):
          degraded = [] if read else ["session_store_unavailable"]
          if not session.differential:
              return ChallengeResult(degraded=degraded)
@@ -22771,10 +22795,10 @@ index 0000000..5bd72da
 +        assert (index, n, screen.is_crisis, found) == (index, n, True, SeverityLevel.SEVERE)
 diff --git a/services/diagnosis_service/tests/test_mvp_130_confidence_tiers.py b/services/diagnosis_service/tests/test_mvp_130_confidence_tiers.py
 new file mode 100644
-index 0000000..72fae4c
+index 0000000..b469321
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_130_confidence_tiers.py
-@@ -0,0 +1,883 @@
+@@ -0,0 +1,997 @@
 +"""MVP-130: ESCALATE-tier hypotheses are withheld; LOW-tier ones are flagged for clinician review end to end."""
 +from __future__ import annotations
 +
@@ -23392,16 +23416,28 @@ index 0000000..72fae4c
 +
 +
 +MDD, PTSD = ("Major Depressive Disorder", "F32"), ("Ptsd", "F43.10")
++ADHD, MANIA, HYPOMANIA = ("Adhd Combined", "F90.2"), ("Bipolar I Disorder", "F31"), ("Bipolar Ii Disorder", "F31.81")
++ALCOHOL, SUBSTANCE = ("Alcohol Use Disorder", "F10.2"), ("Substance Use Disorder", "F19.2")
 +
 +
 +@pytest.mark.asyncio
 +@pytest.mark.parametrize(("rule", "name", "code"), [
 +    (MDD, "Major Depressive Disorder", "F32.1"), (MDD, "major depressive  disorder", "F99"),
 +    (MDD, "Major Depressive Disorder, Recurrent, Moderate", "F33.1"), (MDD, "Recurrent depressive episode", "F33.1"),
-+    (MDD, "Depressive episode", "F32.9"), (MDD, "MDD", "F99"), (PTSD, "Post-traumatic stress disorder", "F43.12"),
++    (MDD, "Depressive episode", "F32.9"), (MDD, "MDD", "F99"), (MDD, "Depressive disorder", "F99"),
++    (PTSD, "Post-traumatic stress disorder", "F99"), (PTSD, "Posttraumatic Stress Disorder", "F99"),
 +    (PTSD, "Trauma syndrome", "F43.12"), (PTSD, "PTSD, chronic", "F99"),
-+    (("Adhd Combined", "F90.2"), "ADHD, predominantly inattentive", "F90.0"),
-+    (("Bipolar I Disorder", "F31"), "Bipolar disorder", "F31.9")])
++    (ADHD, "ADHD, predominantly inattentive", "F90.0"), (MANIA, "Bipolar disorder", "F31.9"),
++    # One disorder with codes that lie side by side: each by its code alone, and by its name alone.
++    (ALCOHOL, "Alcohol Abuse", "F10.10"), (ALCOHOL, "Problem drinking", "F10.10"), (ALCOHOL, "Problem drinking", "F10.9"),
++    (ALCOHOL, "Problem drinking", "F10"), (ALCOHOL, "Alcohol abuse", "F99"), (ALCOHOL, "Alcoholism", "F99"),
++    (ALCOHOL, "Alcohol dependence, severe", "F99"), (SUBSTANCE, "Drug problem", "F19.10"),
++    (SUBSTANCE, "Cannabis Use Disorder, mild", "F12.10"), (SUBSTANCE, "Opioid Use Disorder", "F11.20"),
++    (SUBSTANCE, "Substance abuse", "F99"), (SUBSTANCE, "Drug addiction", "F99"),
++    (MANIA, "Manic Episode", "F30.2"), (MANIA, "Elated state", "F30.2"), (MANIA, "Manic episode, severe", "F99"),
++    (MANIA, "Mania", "F99"), (HYPOMANIA, "Hypomanic state", "F30.8"), (HYPOMANIA, "Hypomania", "F99"),
++    (HYPOMANIA, "Elated state", "F31.2"), (ADHD, "Inattentive type", "F90.0"),
++    (ADHD, "Attention Deficit Disorder", "F99")])
 +async def test_mvp_130_the_llm_does_not_bring_back_a_disorder_that_the_rules_have_withheld(rule, name, code) -> None:
 +    """The generator drops an item of the LLM only if its code is exactly that of a rule."""
 +    withheld = _named(rule[0]).model_copy(update={"dsm5_code": rule[1], "icd11_code": "6X"})
@@ -23438,6 +23474,22 @@ index 0000000..72fae4c
 +
 +
 +@pytest.mark.asyncio
++@pytest.mark.parametrize(("message", "met", "name", "code"), [
++    ("I drink too much", "substance_use", "Alcohol Abuse", "F10.10"),
++    ("I drink too much", "substance_use", "Cannabis Use Disorder", "F12.10"),
++    ("I feel euphoric and impulsive", "elevated_mood", "Manic Episode", "F30.2")])
++async def test_mvp_130_a_sibling_code_does_not_become_the_diagnosis_of_the_record(message, met, name, code) -> None:
++    repo = InMemoryDiagnosisRepository()
++    svc = _real(_said(name, code) | {"criteria_met": [met]}, repository=repo)
++    uid, sid = await _started(svc)
++    turn = await _turn(svc, uid, sid, message)
++    await svc.end_session(uid, sid, True)
++    [record] = await repo.list_user_records(uid)
++    assert met in [s.name for s in turn.extracted_symptoms] and _names(turn) == []
++    assert (record.primary_diagnosis, record.requires_clinical_review) == ("undetermined", True)
++
++
++@pytest.mark.asyncio
 +async def test_mvp_130_an_unsure_llm_withholds_no_disorder_that_the_rules_show() -> None:
 +    rule = _named("Major Depressive Disorder", "0.6").model_copy(update={"dsm5_code": "F32", "icd11_code": "6A70"})
 +    of_llm = _named("major depressive disorder", "0.3").model_copy(update={"dsm5_code": "F32.1"})
@@ -23449,7 +23501,11 @@ index 0000000..72fae4c
 +    (("Panic Disorder", "F41.0"), ("Generalized Anxiety Disorder", "F41.1")), (("Bulimia Nervosa", "F50.2"), ("Anorexia Nervosa", "F50.0")),
 +    (("Persistent Depressive Disorder", "F34.1"), ("Major Depressive Disorder", "F32")),
 +    (("Ptsd", "F43.10"), ("Adjustment Disorder", "F43.2")), (("", ""), ("Panic Disorder", "F41.0")),
-+    (("Substance Use Disorder", "F19.2"), ("Alcohol Use Disorder", "F10.2"))])
++    (("Substance Use Disorder", "F19.2"), ("Alcohol Use Disorder", "F10.2")),
++    (ALCOHOL, ("Cannabis Use Disorder", "F12.20")), (MANIA, MDD), (MDD, ("Manic Episode", "F30.2")),
++    (MANIA, ("Cyclothymic Disorder", "F34.0")), (PTSD, ("Acute Stress Disorder", "F43.0")),
++    (("Generalized Anxiety Disorder", "F41.1"), ("Social Anxiety Disorder", "F40.10")),
++    (("Bulimia Nervosa", "F50.2"), ("Binge Eating Disorder", "F50.81"))])
 +def test_mvp_130_two_disorders_stay_two(one, other) -> None:
 +    low, high = [_named(name).model_copy(update={"dsm5_code": code, "confidence": Decimal(value)})
 +                 for (name, code), value in ((one, "0.2"), (other, "0.6"))]
@@ -23506,6 +23562,23 @@ index 0000000..72fae4c
 +    calm = await _turn(svc, uid, sid, SMALL_TALK)
 +    assert _names(calm) == _names(turn) and len(calm.reasoning_chain) == 4
 +    assert "generalized" not in (_json(calm) + await store._client.get(store._session_key(sid))).lower()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("copy", [False, True])
++async def test_mvp_130_the_advice_stays_whole_if_no_disorder_is_withheld(copy) -> None:
++    """Also if an unsure LLM repeats the disorder that the rules show: its name is shown."""
++    rule = _named("Major Depressive Disorder").model_copy(update={"dsm5_code": "F32", "icd11_code": "6A70"})
++    of_llm = _named("depressive disorder").model_copy(update={"dsm5_code": "F32.1"})
++    svc = _svc(_ByName(Major="0.60", depressive="0.20"), [rule, of_llm] if copy else [rule], advocate=True)
++    uid, sid = await _started(svc)
++    turns = [await _turn(svc, uid, sid), await _turn(svc, uid, sid, SMALL_TALK)]
++    advice = [t.reasoning_chain[2].details for t in turns]
++    assert any("MDD" in c for c in advice[0]["challenges"]) and len(advice[0]["alternatives"]) == 3
++    assert _names(turns[1]) == [rule.name]
++    if not copy:
++        assert (advice[1]["challenges"], advice[1]["alternatives"]) == (advice[0]["challenges"],
++                                                                        advice[0]["alternatives"])
 +
 +
 +@pytest.mark.asyncio
@@ -23573,15 +23646,59 @@ index 0000000..72fae4c
 +    assert _state(target) == merged
 +
 +
-+def test_mvp_130_a_new_symptom_here_does_not_replace_what_was_withheld_there_on_a_newer_time() -> None:
-+    target, committed = _copy("Ours", symptoms=("low_mood", "no_sleep")), _copy(withheld="0.20", review=True)
++@pytest.mark.parametrize(("theirs", "merged"), [
++    ((None, "0.20"), (None, Decimal("0.20"), True)), (("Theirs", None), ("Ours", None, True))])
++def test_mvp_130_a_new_symptom_here_does_not_replace_what_was_withheld_there_on_a_newer_time(theirs, merged) -> None:
++    target = _copy("Ours", symptoms=("low_mood", "no_sleep"))
++    committed = _copy(theirs[0], withheld=theirs[1], review=True)
 +    committed.symptoms = committed.differential_symptoms = [_symptom("low_mood", duration="3 days")]
 +    merge_concurrent_turns(target, committed)
-+    assert _state(target) == (None, Decimal("0.20"), True)
++    assert _state(target) == merged
 +
 +
-+async def _overlapping(first: tuple[str, str], second: tuple[str, str], calibrator: _ByName, *answers):
-+    """Two turns at once in one worker. Both have begun before either ends; ``first`` ends first."""
++def _finding(names: tuple[str, ...], withheld: str | None, **details: Any) -> SessionState:
++    """A copy whose differential shows these disorders. No other copy has the ``details`` of its symptom."""
++    session = _copy(withheld=withheld, review=True)
++    shown = [_named(name, "0.40", level=LOW) for name in names]
++    session.differential = DifferentialDTO(primary=shown[0] if shown else None, alternatives=shown[1:])
++    session.symptoms = session.differential_symptoms = [_symptom("low_mood", **details)]
++    return session
++
++
++# Both withhold something, and neither has seen everything. The one that shows less may have withheld the rest.
++LESS_AND_MORE = pytest.mark.parametrize(("less", "more"), [
++    ((), ("First",)), ((), ("First", "Second")), (("First",), ("First", "Second")), (("Second",), ("First", "Second"))])
++
++
++@LESS_AND_MORE
++@pytest.mark.parametrize("new_symptom", [False, True])
++@pytest.mark.parametrize("less_is_ours", [False, True])
++def test_mvp_130_a_merge_does_not_show_what_the_other_turn_may_have_withheld(
++        less, more, new_symptom, less_is_ours) -> None:
++    seen_less, seen_more = _finding(less, "0.25", duration="3 days"), _finding(more, "0.12", onset="in May")
++    target, committed = (seen_less, seen_more) if less_is_ours else (seen_more, seen_less)
++    if new_symptom:
++        target.symptoms = target.differential_symptoms = [*target.symptoms, _symptom("no_sleep")]
++    merge_concurrent_turns(target, committed)
++    assert [h.name for h in DiagnosisService._hypotheses_of(target.differential)] == list(less)
++    assert target.withheld_confidence == Decimal("0.25") and target.requires_clinical_review
++    # The next turn does not take it for the differential of all that the session says.
++    assert not DiagnosisService._same_content(target.differential_symptoms, target.symptoms)
++
++
++@pytest.mark.parametrize("new_symptom", [False, True])
++def test_mvp_130_of_two_findings_that_differ_the_one_with_more_symptoms_stands(new_symptom) -> None:
++    """Neither shows only what the other shows. The session does not say which names were withheld (4.6)."""
++    target, committed = _finding(("First",), "0.12", onset="in May"), _finding(("Second",), "0.25", duration="3 days")
++    if new_symptom:
++        target.symptoms = target.differential_symptoms = [*target.symptoms, _symptom("no_sleep")]
++    merge_concurrent_turns(target, committed)
++    assert _state(target) == (("First", Decimal("0.12"), True) if new_symptom else ("Second", Decimal("0.25"), True))
++
++
++async def _overlapping(first: tuple[str, Any], second: tuple[str, Any], calibrator: _ByName, *answers):
++    """Two turns at once in one worker, each with its message and its confidence (one value, or one for each name).
++    Both have begun before either ends; ``first`` ends first."""
 +    svc = _svc(calibrator, *answers)
 +    uid, sid = await _started(svc)
 +    step3, waiting, release = svc._step3_challenge, [], asyncio.Event()
@@ -23602,7 +23719,8 @@ index 0000000..72fae4c
 +            await asyncio.sleep(0)
 +    svc._step3_challenge = step3
 +    for gate, task, (_, value) in zip(waiting, tasks, (first, second), strict=True):
-+        calibrator.values = dict.fromkeys(calibrator.values, value)
++        calibrator.values = (calibrator.values | value if isinstance(value, dict)
++                             else dict.fromkeys(calibrator.values, value))
 +        gate.set()
 +        await task
 +    return svc, uid, sid
@@ -23626,6 +23744,24 @@ index 0000000..72fae4c
 +    assert _state(session) == (None, Decimal("0.20"), True)
 +    await _turn(svc, uid, sid, SMALL_TALK)
 +    assert _state(session) == ("First", None, False)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("values", "names", "highest"), [
++    # The turn that ends first withholds both, or one of them.
++    ({"First": "0.20", "Second": "0.25"}, [], "0.25"), ({"First": "0.40", "Second": "0.25"}, ["First"], "0.25")])
++async def test_mvp_130_a_later_turn_with_a_withheld_finding_of_its_own_brings_nothing_back(
++        values, names, highest) -> None:
++    calibrator = _ByName(First="0", Second="0", Weak="0.10")
++    svc, uid, sid = await _overlapping(
++        ("low_mood", values), ("no_sleep", {"First": "0.60", "Second": "0.60"}), calibrator,
++        [_named("First"), _named("Second")], [_named("First"), _named("Second"), _named("Weak")])
++    session = svc._active_sessions[sid]
++    assert [h.name for h in DiagnosisService._hypotheses_of(session.differential)] == names
++    assert session.withheld_confidence == Decimal(highest) and session.requires_clinical_review
++    # The next turn sees everything.
++    await _turn(svc, uid, sid, SMALL_TALK)
++    assert {h.name for h in DiagnosisService._hypotheses_of(session.differential)} == {"First", "Second"}
 +
 +
 +@pytest.mark.asyncio
@@ -23656,7 +23792,9 @@ index 0000000..72fae4c
 +    assert section.split(" ###")[0].startswith("From symptoms to a differential") and "PROVISIONAL" in section
 +    for rule in ("undetermined", "requires_clinical_review", "nobody is told", "Bulimia Nervosa",
 +                 "Binge Eating Disorder", "both core symptoms", "base-rate", "at least two turns", "×0.7", "×0.5",
-+                 "A disorder is withheld, not one hypothesis of it", "stay in the encrypted live session"):
++                 "A disorder is withheld, not one hypothesis of it", "stay in the encrypted live session",
++                 "in another wording and with an unrelated code is not recognised",
++                 "the one that shows only disorders that the other shows too stands"):
 +        assert rule in section, rule
 diff --git a/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py b/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
 index 570f579..9af44b9 100644
