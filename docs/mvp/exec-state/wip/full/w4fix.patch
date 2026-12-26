@@ -10263,7 +10263,7 @@ index 7698952..0000000
 -}
 \ No newline at end of file
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index a8d7ec5..12bbdf1 100644
+index a8d7ec5..958cb5f 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -5,18 +5,18 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
@@ -10319,7 +10319,7 @@ index a8d7ec5..12bbdf1 100644
  - **A counter that no service exports.** An empty answer for a counter (its name ends in `_total`) can be normal: most have no series before the first failure. It does not tell you whether the rule works.
  - **More failures soon after the last one.** A failure less than 7 minutes after the last one may send no mail of its own until the next repeat (1 hour on the crisis path, 4 hours otherwise): 5 minutes until `failing="now"` ends, plus the time until Prometheus and Alertmanager notice. Read the counter. A later failure is mailed, as long as mail works.
  - **More failures during a mail outage, also a short one.** Alertmanager compares with the last mail that went out. If the first failure was mailed, a new one during the outage may show only in the next repeat, or not at all if the alert ends first. After every mail outage, read the counters and what fired, as above.
-@@ -205,9 +208,28 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+@@ -205,8 +208,27 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
  2. Kafka: `docker compose ps kafka` and its log. If it is healthy, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
  3. The log of the service since the first failure: is the event still in the outbox, waiting for the next attempt, or was it dropped?
  4. Watch `CrisisOutboxBacklog`: a lasting broker outage raises that alert next.
@@ -10328,8 +10328,9 @@ index a8d7ec5..12bbdf1 100644
 +   - `safety_crisis_record_lost`, `safety_crisis_record_retry_full`, `orchestrator_crisis_publish_retry_abandoned` and `orchestrator_crisis_publish_retry_full`, and in therapy-service and diagnosis-service `therapy_crisis_publish_retry_abandoned`, `therapy_crisis_publish_retry_full`, `diagnosis_crisis_publish_retry_abandoned` and `diagnosis_crisis_publish_retry_full`: each line is a crisis that was not recorded or not sent, so perhaps nobody was paged for it. Tell the on-call clinical lead at once, by phone; the line has the turn and the user id.
 +   - **Finding none of these lines does not prove that nobody was missed.** A service writes them only when it stops in order or its queue is full. If one of these services was killed (out of memory, `docker kill`, a crash of the host) or you do not know how it stopped, treat every `safety_crisis_record_failed`, `orchestrator_crisis_event_publish_failed`, `therapy_crisis_event_publish_failed` and `diagnosis_crisis_event_publish_failed` line since the start of the outage as possibly not paged. Look for its `correlation_id` in the column `correlation_ids` of the table `crisis_alerts`. If it is not there, phone the on-call clinical lead as above.
  
- **Escalate** to the on-call clinical lead if the service is safety-service or orchestrator-service, and step 1 still names it 10 minutes after the first mail or step 3 shows a dropped event. Tell the owner of the service otherwise.
- 
+-**Escalate** to the on-call clinical lead if the service is safety-service or orchestrator-service, and step 1 still names it 10 minutes after the first mail or step 3 shows a dropped event. Tell the owner of the service otherwise.
++**Escalate** to the on-call clinical lead if the service is safety-service, orchestrator-service, therapy-service or diagnosis-service, and step 1 still names it 10 minutes after the first mail or step 3 shows a dropped event. Tell the owner of the service otherwise.
++
 +## TherapyTurnsFailedAtRisk
 +
 +**Meaning.** Within about the last hour, therapy-service failed at least one turn of a person at risk (the message was at ELEVATED or above, or the conversation was in a crisis watch) with an unexpected error. These people got the safe fallback reply with the crisis resources, not a therapy answer. The request answered HTTP 200, so no other alert sees it. For a message at HIGH or CRITICAL the service still sends the page. Metric: `solace_therapy_failed_turns_total{level}`.
@@ -10344,10 +10345,9 @@ index a8d7ec5..12bbdf1 100644
 +**It is over** when step 1 is empty and therapy turns are answered again: an empty answer alone can also mean that nobody at risk wrote.
 +
 +**Escalate** to the on-call clinical lead at once if step 3 shows `HIGH` or `CRITICAL`, and to the therapy service owner in every case. If step 1 still names the service 10 minutes after the first mail, the service answers people at risk with the fallback: tell the clinical lead.
-+
+ 
  ## CrisisMetricMissing
  
- **Meaning.** For 10 minutes no service has exported the metric named in the `metric` label of the mail, so the rule that needs it is blind. No other alert reports the problem that rule watches.
 @@ -239,6 +261,38 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
  
  **Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service or notification-service is down: people in crisis may get no answer, or no clinician is told. Otherwise tell the owner of the service.
@@ -56558,10 +56558,10 @@ index d66a511..257b79d 100644
      assert out.returncode == 0, out.stdout + out.stderr
 diff --git a/tests/bootstrap/test_mvp_044_host_backup_alerts.py b/tests/bootstrap/test_mvp_044_host_backup_alerts.py
 new file mode 100644
-index 0000000..f7c311d
+index 0000000..8756c43
 --- /dev/null
 +++ b/tests/bootstrap/test_mvp_044_host_backup_alerts.py
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,328 @@
 +# tests/bootstrap/test_mvp_044_host_backup_alerts.py
 +"""MVP-036/MVP-044: host disk, backup freshness and audit integrity page the operator (WS-04.12).
 +
@@ -56755,6 +56755,9 @@ index 0000000..f7c311d
 +    for line, module in from_code.items():
 +        assert f"`{line}`" in text and f'"{line}"' in (REPO / module).read_text(encoding="utf-8"), line
 +    assert "killed" in text and "possibly not paged" in text and "`crisis_alerts`" in text
++    # a lost page of any of the four goes to the clinical lead, also when no database outage led the operator to step 6
++    assert ("**Escalate** to the on-call clinical lead if the service is safety-service, orchestrator-service, therapy-service "
++            "or diagnosis-service, and step 1 still names it") in text
 +
 +def test_the_runbook_says_when_the_backup_alerts_follow_a_dead_node_exporter():
 +    # the times are measured in solace_rules_test.yml: an operator who expects 35 takes the blind spot for a lost archive
