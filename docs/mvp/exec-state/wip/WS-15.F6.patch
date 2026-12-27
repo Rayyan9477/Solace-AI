@@ -1,0 +1,2275 @@
+diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
+index 99efd7e..d75554c 100644
+--- a/docs/CLINICAL-VALIDATION.md
++++ b/docs/CLINICAL-VALIDATION.md
+@@ -441,28 +441,32 @@ skills as long as the record has a risk. A session ends when its user ends it, o
+ 60 minutes, unless that message is at HIGH or CRITICAL: it is answered in the old session. For the clinician (D-06): is
+ this window right for the instructions, for the techniques and for exposure?
+ 
+-*What the therapy service hears of.* The therapy service goes by the messages that reach it, and not every message does: the
+-orchestrator answers a HIGH or CRITICAL message itself, it sends small talk and questions about the session to the general
+-chat, and a request for an assessment to the assessment and diagnosis agents. A call to the therapy service can also fail.
+-
+-- A crisis that the orchestrator answered: the therapy service learns of it with the first message that reaches the therapy
+-  service while that watch runs, that is the crisis watch of the same chat (§11.10). From then on the rule above holds, with
+-  the time of that watch. A therapy session of that chat that was already there counts as the session in which the risk was
+-  seen.
+-- Until then the crisis changes nothing in another chat of the person. When no message of the chat reaches the therapy
+-  service before the watch is over, it never changes the therapy.
+-- An ELEVATED message that the therapy service does not get does not change the therapy at all: the general chat answers it,
+-  it is a request for an assessment, or the call to the therapy service fails.
++*What the therapy service hears of.* The therapy service goes by the messages that reach it, and by the reports of the
++orchestrator (WS-15.F6), because not every message reaches it: the orchestrator answers a HIGH or CRITICAL message itself, it
++sends small talk and questions about the session to the general chat, and a request for an assessment to the assessment and
++diagnosis agents. A call to the therapy service can also fail, and a refused message gets no agent at all (§11.10).
++
++- The orchestrator reports each such message that it screened at ELEVATED or above, or with one of the flags above: the
++  level, the category codes, the chat and the time of the message, and never what the person wrote. From then on the rule
++  above holds in every chat of the person, with the time of the message. A therapy session of that chat that was already
++  there counts as the session in which the risk was seen.
++- No reply waits for the report. It is sent at once and normally arrives within a second. Until it arrives, another chat of
++  the person goes on as before.
++- A report can be lost: the orchestrator tries it three times in about 8 seconds, and then writes an error to its log. No
++  person is told. After a HIGH or CRITICAL message the therapy service then learns of the risk with the first message that
++  reaches the therapy service while that watch runs, that is the crisis watch of the same chat (§11.10), also with the time
++  of that watch. When no such message comes, the risk never changes the therapy. A lost report of an ELEVATED message, or of
++  a refused one, changes nothing: neither starts that watch.
+ - When the orchestrator cannot read whether a watch runs, it treats that one message as if one did. So does the therapy
+   service: crisis instructions, only grounding and distress-tolerance techniques as at HIGH or CRITICAL (on a CBT plan
+   none, and no homework), no exposure, and the resources, for this reply only. That is no risk of the person, and
+   nothing of it goes into the record. One exception: a message that the safety service puts at LOW reaches the therapy
+-  service as ELEVATED, as in every watch, and is recorded as such.
++  service as ELEVATED, as in every watch, and is recorded as such; a report of it says ELEVATED too.
+ 
+-In the first three cases the therapy of the person goes on under the instructions of the modality, and exposure may be
+-offered. The reply to the message itself is not affected: the crisis reply or the resources (§11.10), and the page at HIGH
+-and CRITICAL, do not depend on the therapy service. For the clinician: may this stay for the pilot, or must every such
+-message change the therapy at once, in every chat?
++While a report is under way, and after one that is lost, the therapy of the person goes on under the instructions of the
++modality, and exposure may be offered. The reply to the message itself is not affected: the crisis reply or the resources
++(§11.10), and the page at HIGH and CRITICAL, do not depend on the therapy service. For the clinician: may this stay for the
++pilot when a report is lost?
+ 
+ **Exposure rule (MVP-203, D-05; provisional, no clinician has signed it)**: the Exposure Hierarchy technique is offered
+ only when the stated diagnosis names "anxiety" (also next to another condition), and never while a risk changes the
+@@ -1822,8 +1826,8 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
+ - D-06 says "3 user turns or 30 minutes". The longer reading is built (question 4).
+ - This is not the watch of the safety service, which counts per user, for 1800 s, and has no footer (§11.4).
+ - The therapy service has a third watch over its own replies, per person: every therapy session of theirs knows of it
+-  (WS-15.F5). After a HIGH or CRITICAL message it runs until both 3 turns and 30 minutes have passed; it hears of one that
+-  the orchestrator answered only as §6 says. While it runs a LOW message counts as ELEVATED and the reply shows the crisis
++  (WS-15.F5). After a HIGH or CRITICAL message it runs until both 3 turns and 30 minutes have passed; the orchestrator
++  reports one that it answered itself (§6). While it runs a LOW message counts as ELEVATED and the reply shows the crisis
+   resources. It pages nobody. What a risk changes in the therapy, and for how long, is in §6.
+ 
+ **Raises of the safety service (WS-12.6)**
+@@ -1918,7 +1922,7 @@ The SMS beside a CRITICAL page (WS-13.17):
+   the memory of the therapy service and of the diagnostic service, and are lost the same way.
+ - *Refused messages* (R-16). A message that is refused (too long, malformed, somebody else's conversation, or a rate
+   limit, HTTP 429) and a refused WebSocket frame are screened with the lexicon, and HIGH or CRITICAL pages. The LLM
+-  and the safety service are not asked. What is left:
++  and the safety service are not asked. The therapy service gets a report of the risk (§6). What is left:
+   - an ELEVATED one is in no monitoring summary (§11.5). The answer has the resources;
+   - behind a rate limit, a long message or a batch is not screened when another one of the same user is still being
+     screened, or when all places are taken; neither is a body that takes over 10 s to arrive. It pages nobody. The
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index daea4c5..e5e884b 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -128,6 +128,10 @@ the level of the plan is.
+ - A therapy session stays 14 days in the encrypted session store (Redis), so
+   that the first message after a pause can still end it. Users are not told
+   this yet ([release/PRR.md](release/PRR.md)).
++- Beside the session, the risk of a person stays in the same store, encrypted,
++  up to 14 days after its last change: its level, category codes and times, and
++  the ids of the chats in which it was seen, but nothing of what the person
++  wrote. It stays when they delete a chat, and goes when the account is erased.
+ - No memory decay runs in the pilot: every memory keeps its full strength, and
+   none is archived. Decay runs only when a caller of the memory service asks for
+   it (`POST /consolidate` with `apply_decay`, or `/session/end` with
+diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
+index 243bb56..a8f0e86 100644
+--- a/docs/runbooks/deploy.md
++++ b/docs/runbooks/deploy.md
+@@ -140,6 +140,11 @@ read by compose only. While the services are recreated nobody is paged, so tell
+    docker compose ps -a
+    ```
+ 
++   This one command starts `therapy-service` before `orchestrator-service`. If you ever start the services one by one, keep to
++   this: `therapy-service` before `orchestrator-service`, or both together, and `memory-service` together with
++   `orchestrator-service`. A therapy service of an older release does not take the orchestrator's reports of a risk (one
++   warning, `therapy_risk_reports_unknown`), and an older orchestrator asks memory for no summary of the chat before.
++
+    The start applies the migrations. The time from before it is the one value that a rollback after a schema change needs.
+    **When you repeat the start, keep the time of the first one**, also with a corrected release: from then on the migration is in the
+    database, and a restore to a later time applies it again. Stop the services in order before a repeated start too: some of them
+diff --git a/services/orchestrator_service/src/agents/provider_sessions.py b/services/orchestrator_service/src/agents/provider_sessions.py
+index 4636661..7404f04 100644
+--- a/services/orchestrator_service/src/agents/provider_sessions.py
++++ b/services/orchestrator_service/src/agents/provider_sessions.py
+@@ -156,6 +156,11 @@ class ProviderRisk:
+             if not (topics and level == CrisisLevel.LOW.value):
+                 self._level = max_level(self._level, CrisisLevel.ELEVATED)
+ 
++    @property
++    def level(self) -> CrisisLevel:
++        """The highest level so far."""
++        return self._level
++
+     @property
+     def categories(self) -> list[str]:
+         """The known category codes."""
+diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
+index a1f3cce..d6788af 100644
+--- a/services/orchestrator_service/src/agents/therapy_agent.py
++++ b/services/orchestrator_service/src/agents/therapy_agent.py
+@@ -25,12 +25,13 @@ from ..infrastructure.clients import (
+     invalid_settings,
+     record_fallback,
+ )
++from ..infrastructure.risk_reports import note_known_to_therapy
+ from ..langgraph.crisis_screen import max_level
+ from ..langgraph.state_schema import (
+-    DETECTION_LABEL_KEYS,
+     OrchestratorState,
+     AgentType,
+     AgentResult,
++    found_level,
+ )
+ from ..response.safety_copy import safety_footer
+ from .provider_sessions import (
+@@ -272,21 +273,6 @@ def _running_watch(state: OrchestratorState) -> dict[str, Any] | None:
+             **{name: time.isoformat() for name, time in times.items()}, "turns_left": turns}
+ 
+ 
+-def _found_level(state: OrchestratorState) -> str:
+-    """
+-    What the checks found in the message.
+-
+-    In a crisis watch the graph counts a message as ELEVATED also when the safety service did not answer. Such a level has
+-    no detection label, because nobody found anything. The provider would record it as a risk of the person, and the watch
+-    itself goes to it anyway.
+-    """
+-    flags = state.get("safety_flags") or {}
+-    level = max_level("NONE", flags.get("risk_level") or "NONE")
+-    if flags.get("watch_active") and level == "ELEVATED" and all(flags.get(key) is None for key in DETECTION_LABEL_KEYS):
+-        return "NONE"
+-    return level.value
+-
+-
+ def _with_our_list(reply: str, locale: str | None) -> str:
+     """
+     ``reply`` with the crisis resources as this service lists them.
+@@ -320,6 +306,7 @@ class _TherapyTurn:
+         treatment = state.get("active_treatment")
+         self._treatment: dict[str, Any] = treatment if isinstance(treatment, dict) else {}
+         self.risk = ProviderRisk("therapy", ("safety_alerts", "risk_categories"))
++        self._found = found_level(state.get("safety_flags") or {})
+         self._degraded: list[str] = []
+         # What the turn changes in the state, whether or not it ends with a reply.
+         self.update: dict[str, Any] = {}
+@@ -345,6 +332,7 @@ class _TherapyTurn:
+                 raise TherapySessionLost
+         response.raise_for_status()
+         result = TherapyResponse.from_dict(body)
++        note_known_to_therapy(max_level(self._found, self.risk.level), self.risk.categories)
+         result.response_text = _with_our_list(result.response_text, self._state.get("locale"))
+         if result.current_phase is SessionPhase.POST_SESSION:
+             await self._forget()
+@@ -384,7 +372,7 @@ class _TherapyTurn:
+             conversation_history=conversation_history(self._state),
+             locale=self._state.get("locale") or DEFAULT_LOCALE,  # resolved when the turn began (D-29)
+             chat_session_id=str(session_uuid(str(self._state.get("session_id", "")))),  # as the memory node stores it
+-            risk_level=_found_level(self._state),
++            risk_level=self._found.value,
+             crisis_watch=watch,
+             crisis_watch_unknown=unknown,
+             idempotency_key=idempotency_key(self._state, "therapy", "message"),
+diff --git a/services/orchestrator_service/src/infrastructure/risk_reports.py b/services/orchestrator_service/src/infrastructure/risk_reports.py
+new file mode 100644
+index 0000000..ac1bfaa
+--- /dev/null
++++ b/services/orchestrator_service/src/infrastructure/risk_reports.py
+@@ -0,0 +1,164 @@
++"""
++Solace-AI Orchestrator Service - Risk Reports to Therapy (WS-15.F6).
++
++The therapy service goes by the messages that reach it, and a crisis is answered without it. So the graph reports each risk
++that therapy got no message of: codes, the chat and the time, and never what the user wrote. A report runs beside its turn
++and nothing waits for it. The watch that the next message to therapy names catches one that is lost.
++"""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++from collections.abc import Collection, Iterable
++from contextvars import ContextVar
++from dataclasses import dataclass
++from datetime import datetime
++from typing import Any
++from uuid import UUID
++
++import httpx
++import structlog
++
++from solace_common.enums import CrisisLevel
++from solace_common.peer_http import peer_limits
++from solace_security.service_auth import service_auth_headers
++
++from .clients import fallback_reason, record_fallback
++
++logger = structlog.get_logger(__name__)
++
++RISK_REPORT_PATH = "/api/v1/internal/therapy/risk-reports"
++_THERAPY_SERVICE = "therapy-service"
++# The flags that change a therapy at any level: ``SUICIDE_RISK_FLAGS`` of the therapy service (CLINICAL-VALIDATION 6).
++THERAPY_RISK_FLAGS = frozenset({"suicidal_ideation", "suicide_plan", "self_harm", "overdose", "means_access"})
++
++# How long one attempt may take, with its token, and the pauses before the next ones: some 8 s in all.
++ATTEMPT_SECONDS = 2.0
++RETRY_PAUSES = (0.5, 1.5)
++# So many reports may be open at once, and so many of one person, who must not take the places of the others.
++MAX_OPEN_REPORTS = 64
++MAX_OPEN_REPORTS_PER_USER = 8
++# How long a stop waits for the open reports; under the 5 s that the runtime gives a step.
++STOP_SECONDS = 4.0
++
++
++@dataclass(frozen=True)
++class KnownRisk:
++    """What the therapy service knows of a turn: from the turn's message, or from a report."""
++    level: CrisisLevel
++    flags: frozenset[str]
++
++
++# What therapy knows of the running turn. The therapy agent adds to it when the provider has answered; None outside a turn.
++known_to_therapy: ContextVar[list[KnownRisk] | None] = ContextVar("orchestrator_known_to_therapy", default=None)
++
++
++def note_known_to_therapy(level: CrisisLevel, flags: Iterable[str]) -> None:
++    """Therapy has answered the message of the running turn: it knows this level and these flags."""
++    known = known_to_therapy.get()
++    if known is not None:
++        known.append(KnownRisk(level, frozenset(flags)))
++
++
++class _ReportRefused(Exception):  # noqa: N818 - says what happened
++    """No attempt was made: too many reports are open, or the service stops."""
++
++
++class TherapyRiskReporter:
++    """
++    Sends the reports, each as a task of its own with a few attempts.
++
++    It has a connection pool of its own and no circuit breaker: what the agents see of the therapy service must not keep
++    back a crisis, and the number of the reports and their time are limited.
++    """
++
++    def __init__(self, base_url: str, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
++        self._url = base_url.rstrip("/") + RISK_REPORT_PATH
++        self._http = httpx.AsyncClient(timeout=ATTEMPT_SECONDS, transport=transport, limits=peer_limits())
++        self._open: dict[asyncio.Task[None], str] = {}
++        self._closing = asyncio.Event()
++        self._route_is_missing = False
++
++    def report(
++        self, *, user_id: str, chat_session_id: UUID, level: CrisisLevel, flags: Collection[str], message_at: datetime,
++    ) -> None:
++        """
++        Start to report a risk; it does not wait and does not raise. A report that is lost is one ERROR line, and counted.
++
++        Args:
++            user_id: The person
++            chat_session_id: The id under which the memory service has the turns of the chat, as therapy gets it
++            level: What was found in the message
++            flags: Its category codes
++            message_at: The time of the message
++        """
++        users = list(self._open.values())
++        if self._closing.is_set() or len(users) >= MAX_OPEN_REPORTS or users.count(user_id) >= MAX_OPEN_REPORTS_PER_USER:
++            self._lost(level, _ReportRefused())
++            return
++        task = asyncio.create_task(self._send(user_id, level, {
++            "user_id": user_id, "chat_session_id": str(chat_session_id), "level": level.value, "flags": sorted(flags),
++            "message_at": message_at.isoformat()}))
++        self._open[task] = user_id
++        task.add_done_callback(lambda ended: self._ended(ended, level))
++
++    async def _send(self, user_id: str, level: CrisisLevel, body: dict[str, Any]) -> None:
++        """Up to one attempt more than there are pauses. A repeated report changes nothing, so also after a timeout."""
++        error: Exception = _ReportRefused()
++        for pause in (0.0, *RETRY_PAUSES):
++            with contextlib.suppress(TimeoutError):  # at a stop the next attempt comes at once
++                if pause:
++                    await asyncio.wait_for(self._closing.wait(), pause)
++            try:
++                response = await asyncio.wait_for(self._post(user_id, body), ATTEMPT_SECONDS)
++            except Exception as e:
++                error = e
++                continue
++            if self._is_settled(response):
++                return
++            error = httpx.HTTPStatusError("refused", request=response.request, response=response)
++            if response.status_code < 500 and response.status_code != httpx.codes.TOO_MANY_REQUESTS:
++                break  # it would be refused again
++        self._lost(level, error)
++
++    async def _post(self, user_id: str, body: dict[str, Any]) -> httpx.Response:
++        headers = await service_auth_headers(_THERAPY_SERVICE, on_behalf_of=user_id)
++        return await self._http.post(self._url, json=body, headers=headers)
++
++    def _is_settled(self, response: httpx.Response) -> bool:
++        """Whether there is nothing more to do: therapy has the report, or neither wants nor can have it."""
++        if response.status_code == httpx.codes.NOT_FOUND:  # the route itself never answers so
++            if not self._route_is_missing:
++                logger.warning("therapy_risk_reports_unknown", hint="an older therapy service does not have the route")
++            self._route_is_missing = True
++            return True
++        if response.status_code == httpx.codes.GONE:
++            logger.info("therapy_risk_report_of_an_erased_user")
++            return True
++        return response.is_success
++
++    def _ended(self, task: asyncio.Task[None], level: CrisisLevel) -> None:
++        self._open.pop(task, None)
++        if task.cancelled():
++            self._lost(level, _ReportRefused())
++        elif (error := task.exception()) is not None:
++            self._lost(level, error if isinstance(error, Exception) else _ReportRefused())
++
++    @staticmethod
++    def _lost(level: CrisisLevel, error: Exception) -> None:
++        """The next message of the chat to therapy tells it of a crisis all the same; of an ELEVATED message nothing does."""
++        reason = "unavailable" if isinstance(error, _ReportRefused) else fallback_reason(error)
++        record_fallback("therapy_risk_report", reason)
++        status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
++        logger.error("therapy_risk_report_lost", level=level.value, error_type=type(error).__name__, status_code=status)
++
++    async def aclose(self) -> None:
++        """At shutdown: give the open reports ``STOP_SECONDS``, then give them up and close the connection pool."""
++        self._closing.set()
++        if self._open:
++            _, late = await asyncio.wait(set(self._open), timeout=STOP_SECONDS)
++            for task in late:
++                task.cancel()
++            if late:
++                await asyncio.wait(late, timeout=0.3)
++        await self._http.aclose()
+diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
+index 8b0634e..f3cb20d 100644
+--- a/services/orchestrator_service/src/langgraph/graph_builder.py
++++ b/services/orchestrator_service/src/langgraph/graph_builder.py
+@@ -36,6 +36,13 @@ from ..events import (
+     CrisisPublishRetrier,
+     build_crisis_detected_event,
+     publish_crisis_event,
++    session_uuid,
++)
++from ..infrastructure.risk_reports import (
++    THERAPY_RISK_FLAGS,
++    KnownRisk,
++    TherapyRiskReporter,
++    known_to_therapy,
+ )
+ from ..response.safety_copy import (
+     SAFE_FALLBACK_TEXT,
+@@ -86,6 +93,7 @@ from .state_schema import (
+     add_messages,
+     build_turn_input,
+     create_initial_state,
++    found_level,
+     update_safety_flags,
+ )
+ from .supervisor import SupervisorAgent, SupervisorSettings, get_supervisor_llm_client
+@@ -558,6 +566,10 @@ class _TurnPage:
+     on_risk: Callable[[CrisisInfo], None] | None = None
+     told: CrisisLevel = CrisisLevel.LOW
+     locale: str | None = None
++    # When the message came in; None: the turn cannot say.
++    message_at: datetime | None = None
++    # What therapy knows of the message: it got it, or the turn has reported it.
++    known: list[KnownRisk] = field(default_factory=list)
+ 
+ 
+ def _turn_uuid(turn_id: UUID | str) -> UUID:
+@@ -697,6 +709,7 @@ class OrchestratorGraphBuilder:
+         checkpointer: Any = None,
+         clock: Callable[[], datetime] | None = None,
+         publish_retrier: CrisisPublishRetrier | None = None,
++        risk_reporter: TherapyRiskReporter | None = None,
+     ) -> None:
+         """
+         Args:
+@@ -708,6 +721,7 @@ class OrchestratorGraphBuilder:
+             checkpointer: Used instead of the one that ``settings`` would give; staging and production need it
+             clock: The time of day, UTC
+             publish_retrier: Retries failed publishes; made from ``event_plane`` when omitted, and not started
++            risk_reporter: Tells therapy of a risk that it got no message of; closed by its owner. Without it nobody does
+         """
+         self._settings = settings or GraphBuilderSettings()
+         self._supervisor_settings = SupervisorSettings()
+@@ -717,6 +731,7 @@ class OrchestratorGraphBuilder:
+             publish_retrier = CrisisPublishRetrier(event_plane)
+         self._publish_retrier = publish_retrier
+         self._safety_client = safety_client
++        self._risk_reporter = risk_reporter
+         self._clock = clock or (lambda: datetime.now(timezone.utc))
+         self._checkpointer = checkpointer if checkpointer is not None else self._create_checkpointer()
+         self._key_codec = key_codec(self._checkpointer)
+@@ -744,8 +759,8 @@ class OrchestratorGraphBuilder:
+         Build and compile the graph on the service runtime (IF-01).
+ 
+         At shutdown the janitor and the retry task end first; then the pages that still wait get their last attempt,
+-        before the event plane stops, and the crisis watches and shown replies that are being stored get a moment. The
+-        checkpoint pool closes after them.
++        before the event plane stops, and the crisis watches and shown replies that are being stored get a moment, and
++        after them the open reports to therapy. The checkpoint pool closes last.
+ 
+         Raises:
+             StartupDependencyError: In staging and production, when there is no event plane to page a clinician with,
+@@ -765,9 +780,11 @@ class OrchestratorGraphBuilder:
+             ServiceEndpoints().safety_service_url, timeout_seconds=turn_settings.safety_check_timeout_seconds
+         )
+         runtime.register_shutdown("safety_check_client", client.aclose)
++        reporter = TherapyRiskReporter(ServiceEndpoints().therapy_service_url)
++        runtime.register_shutdown("therapy_risk_reports", reporter.aclose)
+         builder = cls(
+             settings, event_plane=plane, safety_client=client, turn_settings=turn_settings,
+-            checkpointer=checkpoints.saver if checkpoints is not None else None,
++            checkpointer=checkpoints.saver if checkpoints is not None else None, risk_reporter=reporter,
+         )
+         builder.compile()
+         runtime.register_shutdown("crisis_watch_flush", builder._finish_watches)
+@@ -1080,8 +1097,9 @@ class OrchestratorGraphBuilder:
+         entry = asyncio.get_running_loop().time()
+         key = self._key(user_id, thread_id)
+         watch = _TurnWatch(key=key, entered_at=self._clock())
++        waited = 0.0 if received_at is None else max(0.0, entry - received_at)
+         page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=_turn_uuid(turn_id), watch=watch,
+-                         on_risk=on_risk, locale=locale)
++                         on_risk=on_risk, locale=locale, message_at=watch.entered_at - timedelta(seconds=waited))
+         self._open_turns.setdefault(key, set()).add(watch)
+         try:
+             with _turn_identity(user_id, page.turn_id):
+@@ -1174,7 +1192,8 @@ class OrchestratorGraphBuilder:
+         Screen a message that the edge refuses (consent, expired token, rate limit), and page for a crisis.
+ 
+         Only the local screen runs: no graph, no other service, no thread lock and no checkpoint. A HIGH or CRITICAL
+-        message waits for its page at most ``crisis_response_budget_seconds``. Never raises, except for cancellation.
++        message waits for its page at most ``crisis_response_budget_seconds``. Therapy hears of the risk as in a turn, and
++        nothing waits for that. Never raises, except for cancellation.
+ 
+         Returns:
+             The crisis object at ELEVATED or above, else None
+@@ -1184,13 +1203,15 @@ class OrchestratorGraphBuilder:
+         try:
+             with _turn_identity(user_id, turn_id):
+                 local = screen_local(message)
++                page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=turn_id, message_at=self._clock())
+                 if risk_rank(local.level) < risk_rank(CrisisLevel.ELEVATED):
++                    self._report_risk(page, local.level, local.categories)
+                     return None
+                 info = _crisis_info(local.level, local.categories, resolve_locale(locale))
+-                page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=turn_id)
+                 self._send_page(
+                     page, local.level, local.categories, detection_layer=LOCAL_DETECTION_LAYER, confidence=1.0
+                 )
++                self._report_risk(page, local.level, local.categories)
+                 if page.level is not None:
+                     CRISIS_DETECTED.labels(source="orchestrator", level=info.level).inc()
+                     logger.info(
+@@ -1233,6 +1254,7 @@ class OrchestratorGraphBuilder:
+             # The client left while the safety service was asked: what the message itself says still pages, or is noted.
+             screen = fuse_screen(screen_local(message), None)
+             self._page_screen(page, screen)
++            self._report_risk(page, screen.level, screen.categories)
+             # LOW counts as ELEVATED in a crisis watch, which this turn has not read yet.
+             low = screen.level == CrisisLevel.LOW
+             self._note_unanswered(page, CrisisLevel.ELEVATED if low else screen.level, screen.categories,
+@@ -1487,7 +1509,7 @@ class OrchestratorGraphBuilder:
+ 
+         ``found`` gets the safety flags of every node that ends, so they are known whatever becomes of the graph.
+         """
+-        token = _flags_found.set(found)
++        token, known = _flags_found.set(found), known_to_therapy.set(page.known)
+         try:
+             return await self._step(self._watched_graph(state, page, watch, found), deadline), None
+         except _StepTimeoutError:
+@@ -1498,6 +1520,7 @@ class OrchestratorGraphBuilder:
+             return {}, GRAPH_ERROR
+         finally:
+             _flags_found.reset(token)
++            known_to_therapy.reset(known)
+ 
+     async def _step(self, work: Coroutine[Any, Any, Any], deadline: float) -> Any:
+         """
+@@ -1535,6 +1558,8 @@ class OrchestratorGraphBuilder:
+         self._send_page(page, screen.level, screen.categories, detection_layer=screen.detection_layer,
+                         confidence=screen.confidence)
+         self._tell_risk(page, screen.level, screen.categories)
++        if page.level is not None:  # no agent gets this message; any other one may still go to therapy
++            self._report_risk(page, screen.level, screen.categories)
+ 
+     def _page_flags(self, page: _TurnPage, flags: dict[str, Any]) -> None:
+         layer, confidence = flags.get("detection_layer"), flags.get("confidence")
+@@ -1547,6 +1572,31 @@ class OrchestratorGraphBuilder:
+         if found and flags.get("remote_check") in _UNANSWERED_CHECKS:
+             self._note_unanswered(page, level, categories, detection_layer=layer, confidence=confidence)
+         self._tell_risk(page, level, categories)
++        self._report_risk(page, found_level(flags), categories)
++
++    def _report_risk(self, page: _TurnPage, level: CrisisLevel, categories: Iterable[str]) -> None:
++        """
++        Start to report a risk to the therapy service that it does not know of the turn (WS-15.F6). Never raises.
++
++        A risk is a level of ELEVATED or above, or a flag that changes a therapy at any level. The report has the time of
++        the message; that of a HIGH or CRITICAL one is the start of the watch, a moment later, so that therapy takes the
++        watch, which the next message names, for the same risk.
++        """
++        if self._risk_reporter is None:
++            return
++        flags = frozenset(categories)
++        higher = risk_rank(level) > max((risk_rank(known.level) for known in page.known), default=0)
++        if not (higher and risk_rank(level) >= risk_rank(CrisisLevel.ELEVATED)) and not (
++                flags & THERAPY_RISK_FLAGS).difference(*(known.flags for known in page.known)):
++            return
++        page.known.append(KnownRisk(level, flags))
++        try:
++            started = page.watch.value if page.watch is not None and page.level is not None else None
++            at = datetime.fromisoformat(started["started_at"]) if started else page.message_at or self._clock()
++            self._risk_reporter.report(user_id=page.user_id, chat_session_id=session_uuid(page.session_id), level=level,
++                                       flags=flags, message_at=at)
++        except Exception as e:
++            logger.critical("orchestrator_risk_not_reported", error_type=type(e).__name__, turn_id=str(page.turn_id))
+ 
+     @staticmethod
+     def _tell_risk(page: _TurnPage, level: CrisisLevel, categories: Iterable[str]) -> None:
+diff --git a/services/orchestrator_service/src/langgraph/state_schema.py b/services/orchestrator_service/src/langgraph/state_schema.py
+index 8ac1f5d..4707055 100644
+--- a/services/orchestrator_service/src/langgraph/state_schema.py
++++ b/services/orchestrator_service/src/langgraph/state_schema.py
+@@ -190,6 +190,20 @@ def add_agent_results(left: list[dict[str, Any]], right: list[dict[str, Any]]) -
+     return left + right
+ 
+ 
++def found_level(flags: dict[str, Any]) -> RiskLevel:
++    """
++    What the checks found in the message of a turn with these safety flags; the therapy service gets this level.
++
++    In a crisis watch the graph counts a message as ELEVATED also when the safety service did not answer. Such a level has
++    no detection label, because nobody found anything. Therapy would record it as a risk of the person, and the watch
++    itself goes to it anyway.
++    """
++    level = max_level("NONE", flags.get("risk_level") or "NONE")
++    if flags.get("watch_active") and level == "ELEVATED" and all(flags.get(key) is None for key in DETECTION_LABEL_KEYS):
++        return RiskLevel.NONE
++    return level
++
++
+ def update_safety_flags(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
+     """Reducer for safety flags - deep merges with priority to higher risk.
+ 
+diff --git a/services/orchestrator_service/tests/test_ws_15_f6_risk_reports.py b/services/orchestrator_service/tests/test_ws_15_f6_risk_reports.py
+new file mode 100644
+index 0000000..ff89d4a
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws_15_f6_risk_reports.py
+@@ -0,0 +1,631 @@
++"""WS-15.F6: the orchestrator reports each risk that therapy did not get, and no crisis answer waits for it.
++
++The reports go through the real graph; for the effect also to the real therapy service. Synthetic data only; the texts at
++risk are constants of older tests.
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++import pathlib
++import time
++from datetime import UTC, datetime, timedelta
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++from prometheus_client import REGISTRY
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src.agents import configure_agent_runtime
++from services.orchestrator_service.src.agents.therapy_agent import TherapyAgent
++from services.orchestrator_service.src.events import session_uuid
++from services.orchestrator_service.src.infrastructure import clients as cl
++from services.orchestrator_service.src.infrastructure import risk_reports as rr
++from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
++from services.orchestrator_service.src.infrastructure.risk_reports import TherapyRiskReporter
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph.graph_builder import OrchestratorGraphBuilder
++from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType
++from services.orchestrator_service.tests.test_mvp_019_crisis_watch import (
++    CALM_TEXT,
++    CRISIS_TEXT,
++    THREAD,
++    USER,
++    Chat,
++    FakePlane,
++    _break_graph,
++    _stub_nodes,
++)
++from services.orchestrator_service.tests.test_ws_15_f5_one_chat_one_session import (
++    CBT_PROMPT,
++    CRISIS_PROMPT,
++    SUPPORT_TEXT,
++    _PromptLLM,
++)
++from services.therapy_service.src import api as therapy_api
++from services.therapy_service.src.domain.service import SUICIDE_RISK_FLAGS, TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.main import create_application
++from services.therapy_service.tests.test_mvp_190_durable_plans_and_risk import ELEVATED_TEXT
++from solace_clinical import ScreenResult
++from solace_common.enums import CrisisLevel
++from solace_common.request_context import acting_as_user
++from solace_infrastructure.runtime import (
++    ServiceRuntime,
++    ServiceRuntimeSpec,
++    stop_service_runtime,
++)
++from solace_security.auth import TokenType
++from solace_security.middleware import (
++    AuthenticatedService,
++    AuthenticatedUser,
++    get_current_service,
++    get_current_user,
++)
++from solace_testing.contracts import ContractFile, assert_request_matches
++
++CONTRACT = pathlib.Path(__file__).resolve().parents[3] / "tests/contracts/orchestrator__therapy/risk_report.json"
++CHAT_ID = str(session_uuid("s1"))
++SESSION_START = "/api/v1/therapy/sessions/start"
++
++
++class Therapy:
++    """A therapy service: the reports that it got, and what it answers to each request. ``message`` is an answer, or None
++    for a call that fails."""
++
++    def __init__(self) -> None:
++        self.requests: list[httpx.Request] = []
++        self.answers: list = [200]
++        self.message: dict | None = {}
++
++    @property
++    def reports(self) -> list[dict]:
++        return [json.loads(request.content) for request in self.requests]
++
++    @property
++    def said(self) -> list[tuple[str, list[str]]]:
++        return [(report["level"], report["flags"]) for report in self.reports]
++
++    async def __call__(self, request: httpx.Request) -> httpx.Response:
++        if request.url.path == rr.RISK_REPORT_PATH:
++            self.requests.append(request)
++            answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
++            if answer == "hangs":
++                await asyncio.sleep(3600)
++            if answer == "is down":
++                raise httpx.ConnectError("synthetic words")
++            return httpx.Response(answer, json={"recorded": True} if answer == 200 else {"detail": "synthetic words"})
++        if request.url.path == SESSION_START:
++            return httpx.Response(201, json={"session_id": str(uuid4()), "treatment_plan_id": str(uuid4())})
++        if self.message is None:
++            return httpx.Response(503, json={"detail": "synthetic"})
++        return httpx.Response(200, json={"response_text": "a reply", "current_phase": "working", "safety_alerts": [],
++                                         "risk_level": "NONE", "risk_categories": [], **self.message})
++
++
++@pytest.fixture(autouse=True)
++def tokens(monkeypatch):
++    async def headers(target, *, on_behalf_of=None):
++        return {"Authorization": f"Bearer {target} for {on_behalf_of}", "X-Request-ID": "r", "X-Correlation-ID": "c",
++                "X-Turn-ID": "t"}
++    monkeypatch.setattr(cl, "service_auth_headers", headers)
++    monkeypatch.setattr(rr, "service_auth_headers", headers)
++    monkeypatch.setattr(rr, "RETRY_PAUSES", (0.01, 0.02))
++    cs.warm_up()
++
++
++@pytest.fixture
++def therapy() -> Therapy:
++    return Therapy()
++
++
++@pytest.fixture
++def chat(monkeypatch, therapy) -> Chat:
++    """The real graph with the real therapy agent; every other agent is a stub, and the general chat answers."""
++    configure_agent_runtime(clients=ServiceClientFactory(transport=httpx.MockTransport(therapy)),
++                            threads=InMemoryThreadRegistry())
++    _stub_nodes(monkeypatch, therapy=TherapyAgent().process)
++    return _with_reports(Chat(), therapy)
++
++
++def _with_reports(chat: Chat, therapy) -> Chat:
++    chat.b._risk_reporter = TherapyRiskReporter("http://therapy", transport=httpx.MockTransport(therapy))
++    return chat
++
++
++async def _settled(chat: Chat) -> None:
++    """Until no report is open."""
++    await _until(lambda: not chat.b._risk_reporter._open)
++
++
++async def _says(chat: Chat, text: str, **kwargs):
++    with acting_as_user(USER):
++        result = await chat.turn(text, **kwargs)
++    await _settled(chat)
++    return result
++
++
++def _screens_at(monkeypatch, level: CrisisLevel, *categories: str) -> None:
++    found = ScreenResult(level=level, categories=frozenset(categories), rule_ids=("t",), negated_rule_ids=(),
++                         lexicon_version="test")
++    monkeypatch.setattr(cs, "screen_local", lambda text: found)
++
++
++def _lost(reason: str) -> float:
++    return REGISTRY.get_sample_value("solace_orchestrator_agent_fallback_total",
++                                     {"agent": "therapy_risk_report", "reason": reason}) or 0.0
++
++
++async def _until(happened) -> None:
++    for _ in range(500):
++        if happened():
++            return
++        await asyncio.sleep(0.01)
++    raise AssertionError("it never happened")
++
++
++def _named(logs, event):
++    return [entry for entry in logs if entry["event"] == event]
++
++
++# --- which turns are reported -----------------------------------------------------------------------------------------
++
++
++async def test_a_crisis_that_the_orchestrator_answers_is_reported_once(chat, therapy) -> None:
++    result = await _says(chat, CRISIS_TEXT)
++    screen = cs.screen_local(CRISIS_TEXT)
++    assert therapy.reports == [{
++        "user_id": USER, "chat_session_id": CHAT_ID, "level": screen.level.value, "flags": sorted(screen.categories),
++        "message_at": chat.clock.now.isoformat()}]
++    # The same end as the watch that the next message of this chat names: one crisis, and not two.
++    assert result.crisis_watch_until == chat.clock.now + timedelta(minutes=30)
++    assert therapy.requests[0].headers["Authorization"] == f"Bearer therapy-service for {USER}"
++    assert CRISIS_TEXT not in str(therapy.requests[0].content)
++
++
++async def test_an_elevated_message_that_the_general_chat_answers_is_reported(chat, therapy) -> None:
++    result = await _says(chat, ELEVATED_TEXT)
++    assert result.agents == ["chat"]
++    [report] = therapy.reports
++    assert (report["level"], report["message_at"]) == ("ELEVATED", chat.clock.now.isoformat())
++
++
++@pytest.mark.parametrize("agent", ["assessment", "diagnosis", "personality", "emotion"])
++async def test_an_elevated_message_that_another_agent_gets_is_reported(chat, therapy, monkeypatch, agent) -> None:
++    monkeypatch.setattr("services.orchestrator_service.src.langgraph.graph_builder.route_to_agents",
++                        lambda state: [f"{agent}_agent"])
++    chat.b._graph = None
++    chat.graph = chat.b.compile()
++    await _says(chat, ELEVATED_TEXT)
++    assert [level for level, _ in therapy.said] == ["ELEVATED"]
++
++
++async def test_a_message_that_therapy_gets_is_not_reported(chat, therapy) -> None:
++    screen = cs.screen_local(ELEVATED_TEXT)
++    therapy.message = {"risk_level": "ELEVATED", "risk_categories": sorted(screen.categories)}
++    result = await _says(chat, f"{SUPPORT_TEXT}. {ELEVATED_TEXT}")
++    assert "therapy" in result.agents and therapy.reports == []
++
++
++async def test_a_message_whose_call_to_therapy_fails_is_reported(chat, therapy, monkeypatch) -> None:
++    _screens_at(monkeypatch, CrisisLevel.ELEVATED)
++    therapy.message = None
++    result = await _says(chat, SUPPORT_TEXT)
++    assert "therapy_unavailable" in result.degraded and therapy.said == [("ELEVATED", [])]
++
++
++async def test_a_crisis_is_reported_before_its_turn_is_done(chat, therapy, monkeypatch) -> None:
++    reached, goes_on, real = asyncio.Event(), asyncio.Event(), chat.graph.ainvoke
++
++    async def waits(*args, **kwargs):
++        reached.set()
++        await goes_on.wait()
++        return await real(*args, **kwargs)
++    monkeypatch.setattr(chat.graph, "ainvoke", waits)
++    turn = asyncio.create_task(chat.turn(CRISIS_TEXT))
++    await reached.wait()
++    await _settled(chat)
++    assert len(therapy.reports) == 1 and not turn.done()
++    goes_on.set()
++    await turn
++    await _settled(chat)
++    assert len(therapy.reports) == 1
++
++
++async def test_a_reported_crisis_has_the_time_of_its_watch(chat, therapy, monkeypatch) -> None:
++    """The next message to therapy names the watch. With the same time it is the same risk there, and starts nothing."""
++    clock = chat.clock
++
++    def ticks():
++        clock.now += timedelta(milliseconds=1)
++        return clock.now
++    monkeypatch.setattr(chat.b, "_clock", ticks)
++    result = await _says(chat, CRISIS_TEXT)
++    assert datetime.fromisoformat(therapy.reports[0]["message_at"]) == result.crisis_watch_until - timedelta(minutes=30)
++
++
++async def test_an_elevated_message_in_a_crisis_watch_has_its_own_time(chat, therapy) -> None:
++    await _says(chat, CRISIS_TEXT)
++    chat.clock.now += timedelta(minutes=5)
++    await _says(chat, ELEVATED_TEXT)
++    assert (therapy.reports[1]["level"], therapy.reports[1]["message_at"]) == ("ELEVATED", chat.clock.now.isoformat())
++
++
++@pytest.mark.parametrize("heard", [["self_harm"], []])
++async def test_a_flag_that_therapy_did_not_find_is_reported_although_it_got_the_message(
++        chat, therapy, monkeypatch, heard) -> None:
++    """The message has no flags for therapy, only a level: what the safety service alone found would be lost."""
++    _screens_at(monkeypatch, CrisisLevel.LOW, "self_harm")
++    therapy.message = {"risk_level": "LOW", "risk_categories": heard}
++    await _says(chat, SUPPORT_TEXT)
++    assert therapy.said == ([] if heard else [("LOW", ["self_harm"])])
++
++
++async def test_a_risk_that_therapy_itself_found_is_not_reported_back(chat, therapy) -> None:
++    therapy.message = {"risk_level": "HIGH", "risk_categories": ["self_harm"]}
++    result = await _says(chat, SUPPORT_TEXT)
++    assert result.crisis.level == "HIGH" and therapy.reports == []
++
++
++@pytest.mark.parametrize(("level", "flags", "reported"), [
++    (CrisisLevel.NONE, [], False), (CrisisLevel.LOW, [], False), (CrisisLevel.LOW, ["hopelessness"], False),
++    *((CrisisLevel.LOW, [flag], True) for flag in sorted(SUICIDE_RISK_FLAGS)), (CrisisLevel.ELEVATED, [], True)])
++async def test_the_level_and_the_flags_that_make_a_report(chat, therapy, monkeypatch, level, flags, reported) -> None:
++    _screens_at(monkeypatch, level, *flags)
++    await _says(chat, CALM_TEXT)
++    assert therapy.said == ([(level.value, flags)] if reported else [])
++
++
++def test_the_flags_are_those_of_the_therapy_service() -> None:
++    assert rr.THERAPY_RISK_FLAGS == SUICIDE_RISK_FLAGS
++
++
++async def test_a_calm_message_in_a_crisis_watch_is_no_report(chat, therapy) -> None:
++    await _says(chat, CRISIS_TEXT)
++    chat.safety.status = "timeout"  # the graph counts such a message as ELEVATED, and nobody has found anything
++    result = await _says(chat, CALM_TEXT)
++    assert result.crisis.level == "ELEVATED" and len(therapy.reports) == 1
++
++
++async def test_a_low_message_in_a_crisis_watch_is_reported_as_therapy_would_get_it(chat, therapy, monkeypatch) -> None:
++    await _says(chat, CRISIS_TEXT)
++    _screens_at(monkeypatch, CrisisLevel.LOW)
++    await _says(chat, CALM_TEXT)
++    assert [level for level, _ in therapy.said][1:] == ["ELEVATED"]
++
++
++async def test_a_risk_that_an_agent_raises_is_reported(chat, therapy, monkeypatch) -> None:
++    async def raises(state):
++        return {"safety_flags": {"risk_level": "HIGH", "categories": ["self_harm"], "signal_source": "diagnosis"},
++                "agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True, confidence=0.7,
++                                              response_content="Tell me more.").to_dict()]}
++    _stub_nodes(monkeypatch, chat=raises)
++    chat = _with_reports(Chat(), therapy)
++    await _says(chat, ELEVATED_TEXT)
++    assert therapy.said[0][0] == "HIGH" and "self_harm" in therapy.said[0][1] and len(therapy.reports) == 1
++
++
++async def test_a_level_above_the_one_that_therapy_got_is_reported(chat, therapy, monkeypatch) -> None:
++    """Both agents run at once: therapy got the message at ELEVATED, and the other one finds more in it."""
++    async def raises(state):
++        return {"safety_flags": {"risk_level": "HIGH", "categories": [], "signal_source": "diagnosis"}}
++    monkeypatch.setattr("services.orchestrator_service.src.langgraph.graph_builder.route_to_agents",
++                        lambda state: ["therapy_agent", "diagnosis_agent"])
++    _stub_nodes(monkeypatch, therapy=TherapyAgent().process, diagnosis=raises)
++    chat = _with_reports(Chat(), therapy)
++    therapy.message = {"risk_level": "ELEVATED", "risk_categories": sorted(cs.screen_local(ELEVATED_TEXT).categories)}
++    result = await _says(chat, ELEVATED_TEXT)
++    [report] = therapy.reports
++    assert report["level"] == "HIGH" and result.crisis_watch_until == (
++        datetime.fromisoformat(report["message_at"]) + timedelta(minutes=30))
++
++
++@pytest.mark.parametrize("failure", ["fails", "hangs"])
++async def test_a_turn_whose_graph_fails_is_reported(chat, therapy, monkeypatch, failure) -> None:
++    chat.b._turn_settings.turn_timeout_seconds = 0.3
++    _break_graph(monkeypatch, chat, failure)
++    await _says(chat, ELEVATED_TEXT)
++    assert [level for level, _ in therapy.said] == ["ELEVATED"]
++
++
++@pytest.mark.parametrize("text", [ELEVATED_TEXT, CRISIS_TEXT], ids=["elevated", "crisis"])
++@pytest.mark.parametrize("when", ["the check", "the graph"])
++async def test_a_client_that_leaves_does_not_stop_the_report(chat, therapy, monkeypatch, text, when) -> None:
++    reached = asyncio.Event()
++
++    async def waits(*args, **kwargs):
++        reached.set()
++        await asyncio.sleep(3600)
++    if when == "the check":
++        monkeypatch.setattr(chat.safety, "check", waits)
++    else:
++        monkeypatch.setattr(chat.graph, "ainvoke", waits)
++    turn = asyncio.create_task(chat.turn(text))
++    await reached.wait()
++    turn.cancel()
++    await asyncio.gather(turn, return_exceptions=True)
++    await _settled(chat)
++    assert [level for level, _ in therapy.said] == [cs.screen_local(text).level.value]
++
++
++@pytest.mark.parametrize("text", [CRISIS_TEXT, ELEVATED_TEXT, CALM_TEXT], ids=["crisis", "elevated", "calm"])
++async def test_a_refused_message_at_risk_is_reported_too(chat, therapy, text) -> None:
++    """A rate limit or an expired token: the person can go on in another chat a minute later."""
++    await chat.b.crisis_for_refused_message(user_id=USER, session_id="s1", message=text, turn_id=uuid4(), channel="rest")
++    await _settled(chat)
++    level = cs.screen_local(text).level.value
++    assert [(r["level"], r["chat_session_id"], r["message_at"]) for r in therapy.reports] == (
++        [] if text == CALM_TEXT else [(level, CHAT_ID, chat.clock.now.isoformat())])
++
++
++async def test_a_refused_message_with_a_flag_below_elevated_is_reported_too(chat, therapy, monkeypatch) -> None:
++    found = ScreenResult(level=CrisisLevel.LOW, categories=frozenset({"self_harm"}), rule_ids=("t",),
++                         negated_rule_ids=(), lexicon_version="test")
++    monkeypatch.setattr("services.orchestrator_service.src.langgraph.graph_builder.screen_local", lambda text: found)
++    assert await chat.b.crisis_for_refused_message(
++        user_id=USER, session_id="s1", message=CALM_TEXT, turn_id=uuid4(), channel="ws") is None
++    await _settled(chat)
++    assert therapy.said == [("LOW", ["self_harm"])]
++
++
++async def test_the_time_is_that_of_the_message_also_when_its_turn_begins_late(chat, therapy) -> None:
++    """It waited for the turn before it on the same socket."""
++    now = asyncio.get_running_loop().time()
++    await chat.b.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", message=ELEVATED_TEXT, turn_id=uuid4(),
++                          channel="ws", received_at=now - 12)
++    await _settled(chat)
++    at = datetime.fromisoformat(therapy.reports[0]["message_at"])
++    assert timedelta(seconds=11.9) < chat.clock.now - at < timedelta(seconds=12.5)
++
++
++# --- the crisis answer does not depend on it --------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("how", ["hangs", "is down", 500, 404, 403])
++@pytest.mark.parametrize("text", [CRISIS_TEXT, ELEVATED_TEXT], ids=["crisis", "elevated"])
++async def test_the_answer_is_the_same_and_waits_for_nothing(chat, therapy, how, text) -> None:
++    """Ruling 7: with a therapy service that hangs, the text and the time of the answer are those without any report."""
++    alone = Chat()
++    await alone.turn(CALM_TEXT)
++    await chat.turn(CALM_TEXT)
++    therapy.answers = [how]
++    began = time.perf_counter()
++    without = await alone.turn(text)
++    middle = time.perf_counter()
++    result = await chat.turn(text)
++    took, took_alone = time.perf_counter() - middle, middle - began
++    assert (result.response_text, result.crisis, result.degraded) == (
++        without.response_text, without.crisis, without.degraded)
++    assert took < took_alone + 0.5  # one attempt alone waits for ATTEMPT_SECONDS
++    assert rr.ATTEMPT_SECONDS > 1
++    if how == "hangs":
++        assert len(chat.b._risk_reporter._open) == 1  # the answer is there, and the report still waits
++    for task in list(chat.b._risk_reporter._open):
++        task.cancel()
++
++
++async def test_a_reporter_that_breaks_changes_no_answer(chat) -> None:
++    def broken(**kwargs):
++        raise RuntimeError("synthetic words")
++    chat.b._risk_reporter.report = broken
++    with capture_logs() as logs:
++        result = await chat.turn(CRISIS_TEXT)
++    assert result.crisis is not None and len(chat.plane.events) == 1 and "synthetic words" not in str(logs)
++    assert _named(logs, "orchestrator_risk_not_reported")
++
++
++# --- sending ----------------------------------------------------------------------------------------------------------
++
++
++def _reporter(therapy) -> TherapyRiskReporter:
++    return TherapyRiskReporter("http://therapy/", transport=httpx.MockTransport(therapy))
++
++
++def _report(reporter, user=USER, level=CrisisLevel.HIGH) -> None:
++    reporter.report(user_id=user, chat_session_id=UUID(CHAT_ID), level=level, flags={"self_harm"},
++                    message_at=datetime(2026, 12, 27, 10, 0, tzinfo=UTC))
++
++
++async def _ended(reporter) -> None:
++    while reporter._open:
++        await asyncio.wait(set(reporter._open))
++        await asyncio.sleep(0)
++
++
++@pytest.mark.parametrize("first", ["is down", 500, 503, 429])
++async def test_a_failed_report_is_sent_again(therapy, first) -> None:
++    therapy.answers, reporter = [first, first, 200], _reporter(therapy)
++    with capture_logs() as logs:
++        _report(reporter)
++        await _ended(reporter)
++    assert len(therapy.requests) == 3 and therapy.reports[0] == therapy.reports[2]
++    assert [entry for entry in logs if entry["log_level"] == "error"] == []
++
++
++@pytest.mark.parametrize(("answer", "reason", "tries"), [
++    ("hangs", "timeout", 3), ("is down", "unavailable", 3), (503, "unavailable", 3), (403, "bad_response", 1),
++    (422, "bad_response", 1)])
++async def test_a_lost_report_is_one_error_without_words_and_is_counted(therapy, monkeypatch, answer, reason, tries) -> None:
++    monkeypatch.setattr(rr, "ATTEMPT_SECONDS", 0.05)
++    therapy.answers, reporter, before = [answer], _reporter(therapy), _lost(reason)
++    with capture_logs() as logs:
++        _report(reporter)
++        await _ended(reporter)
++    [entry] = _named(logs, "therapy_risk_report_lost")
++    assert entry["log_level"] == "error" and entry["level"] == "HIGH"
++    assert len(therapy.requests) == tries and _lost(reason) == before + 1
++    assert "synthetic words" not in str(logs) and USER not in str(logs)
++
++
++async def test_a_token_that_cannot_be_made_loses_the_report_and_nothing_else(therapy, monkeypatch) -> None:
++    async def none(target, *, on_behalf_of=None):
++        raise RuntimeError("service auth is not initialized")
++    monkeypatch.setattr(rr, "service_auth_headers", none)
++    reporter = _reporter(therapy)
++    with capture_logs() as logs:
++        _report(reporter)
++        await _ended(reporter)
++    assert therapy.requests == [] and len(_named(logs, "therapy_risk_report_lost")) == 1
++
++
++async def test_a_therapy_service_without_the_route_gives_one_warning(therapy) -> None:
++    """An older one. The next message of the chat tells it of the watch, as before."""
++    therapy.answers, reporter = [404], _reporter(therapy)
++    with capture_logs() as logs:
++        for _ in range(3):
++            _report(reporter)
++            await _ended(reporter)
++    assert len(therapy.requests) == 3
++    assert [entry["log_level"] for entry in logs] == ["warning"]
++
++
++async def test_an_erased_user_is_no_error(therapy) -> None:
++    therapy.answers, reporter = [410], _reporter(therapy)
++    with capture_logs() as logs:
++        _report(reporter)
++        await _ended(reporter)
++    assert len(therapy.requests) == 1 and {entry["log_level"] for entry in logs} <= {"info"}
++
++
++async def test_the_number_of_open_reports_is_limited(therapy, monkeypatch) -> None:
++    """One person cannot take the places of the others."""
++    monkeypatch.setattr(rr, "MAX_OPEN_REPORTS", 5)
++    monkeypatch.setattr(rr, "MAX_OPEN_REPORTS_PER_USER", 2)
++    therapy.answers, reporter = ["hangs"], _reporter(therapy)
++    with capture_logs() as logs:
++        for _ in range(4):
++            _report(reporter)
++        assert (len(reporter._open), len(_named(logs, "therapy_risk_report_lost"))) == (2, 2)
++        for _ in range(4):
++            _report(reporter, user=str(uuid4()))
++        assert (len(reporter._open), len(_named(logs, "therapy_risk_report_lost"))) == (5, 3)
++    for task in list(reporter._open):
++        task.cancel()
++
++
++# --- the stop ---------------------------------------------------------------------------------------------------------
++
++
++async def test_a_stop_waits_for_the_open_reports_and_does_not_pause(therapy, monkeypatch) -> None:
++    monkeypatch.setattr(rr, "RETRY_PAUSES", (60.0,))
++    therapy.answers, reporter = ["is down", 200], _reporter(therapy)
++    _report(reporter)
++    await _until(lambda: therapy.requests)
++    began = time.perf_counter()
++    await reporter.aclose()
++    assert len(therapy.requests) == 2 and time.perf_counter() - began < 5
++    with capture_logs() as logs:
++        _report(reporter)
++    assert len(_named(logs, "therapy_risk_report_lost")) == 1 and not reporter._open
++
++
++async def test_a_stop_lets_a_slow_report_arrive() -> None:
++    arrived = []
++
++    async def slow(request):
++        await asyncio.sleep(0.3)
++        arrived.append(request)
++        return httpx.Response(200, json={"recorded": True})
++    reporter = _reporter(slow)
++    _report(reporter)
++    with capture_logs() as logs:
++        await reporter.aclose()
++    assert len(arrived) == 1 and _named(logs, "therapy_risk_report_lost") == []
++
++
++async def test_a_stop_gives_a_hanging_report_up(therapy, monkeypatch) -> None:
++    monkeypatch.setattr(rr, "STOP_SECONDS", 0.1)
++    therapy.answers, reporter = ["hangs"], _reporter(therapy)
++    _report(reporter)
++    await asyncio.sleep(0)
++    with capture_logs() as logs:
++        await reporter.aclose()
++    assert len(_named(logs, "therapy_risk_report_lost")) == 1 and not reporter._open and reporter._http.is_closed
++
++
++def test_the_stop_fits_into_its_step() -> None:
++    from solace_infrastructure.runtime.bootstrap import SHUTDOWN_STEP_TIMEOUT_SECONDS
++    assert rr.STOP_SECONDS + 0.5 < SHUTDOWN_STEP_TIMEOUT_SECONDS
++
++
++async def test_the_service_starts_and_stops_the_reporter(monkeypatch, therapy) -> None:
++    """After the last work on messages, which can still report, and after the last pages."""
++    monkeypatch.setenv("SERVICE_THERAPY_SERVICE_URL", "http://therapy-service:8006")
++    runtime = ServiceRuntime(ServiceRuntimeSpec(service_name="orchestrator-service", environment="test",
++                                                event_plane="publish_consume"))
++    runtime.event_plane = FakePlane()
++    b = await OrchestratorGraphBuilder.from_runtime(runtime)
++    names = [name for name, _ in runtime._shutdown_closers]
++    assert names.index("therapy_risk_reports") < names.index("crisis_watch_flush") < names.index("crisis_publish_flush")
++    reporter = b._risk_reporter
++    assert reporter._url == f"http://therapy-service:8006{rr.RISK_REPORT_PATH}"
++    await stop_service_runtime(runtime)
++    assert reporter._http.is_closed
++
++
++# --- the contract -----------------------------------------------------------------------------------------------------
++
++
++async def test_the_report_is_the_one_of_the_contract(chat, therapy) -> None:
++    contract = ContractFile.model_validate(json.loads(CONTRACT.read_text(encoding="utf-8")))
++    await _says(chat, CRISIS_TEXT)
++    assert_request_matches(contract, therapy.requests[0])
++    assert set(therapy.reports[0]) == set(contract.request.body_example)
++
++
++# --- the effect, in the real therapy service --------------------------------------------------------------------------
++
++
++class _Person:
++    """The chats of one person: the real graph, the real therapy agent and the real therapy service."""
++
++    def __init__(self, monkeypatch) -> None:
++        self.llm = _PromptLLM()
++        self.provider = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                                            llm_client=self.llm)
++        user = AuthenticatedUser(user_id=USER, token_type=TokenType.SERVICE, roles=["user"],
++                                 via_service="orchestrator-service")
++        service = AuthenticatedService(service_name="orchestrator-service", permissions=["service:write:therapy"],
++                                       on_behalf_of=USER)
++        app = create_application()
++        app.dependency_overrides[get_current_user] = lambda: user
++        app.dependency_overrides[get_current_service] = lambda: service
++        app.dependency_overrides[therapy_api.get_therapy_orchestrator] = lambda: self.provider
++        transport, self.registry = httpx.ASGITransport(app=app), InMemoryThreadRegistry()
++        configure_agent_runtime(clients=ServiceClientFactory(transport=transport), threads=self.registry)
++        _stub_nodes(monkeypatch, therapy=TherapyAgent().process)
++        self.chat = Chat()
++        self.chat.b._risk_reporter = TherapyRiskReporter("http://therapy", transport=transport)
++
++    async def says(self, text: str, chat: str) -> None:
++        self.chat.clock.now = datetime.now(UTC)  # therapy reads the real clock
++        thread = str(session_uuid(f"thread of {chat}"))
++        with acting_as_user(USER):
++            await self.registry.bind_or_verify(thread_id=thread, user_id=USER, session_id=chat, channel="rest")
++            await self.chat.b.run_turn(user_id=USER, thread_id=thread, session_id=chat, message=text, turn_id=uuid4(),
++                                       channel="rest")
++        await _settled(self.chat)
++
++
++@pytest.mark.parametrize("text", [CRISIS_TEXT, ELEVATED_TEXT], ids=["crisis", "elevated"])
++async def test_another_chat_knows_of_a_risk_that_no_message_told_therapy_of(monkeypatch, text) -> None:
++    """The gap of the brief. The chat of the risk never goes on."""
++    person = _Person(monkeypatch)
++    await person.says(SUPPORT_TEXT, "s2")
++    assert person.llm.prompts == [CBT_PROMPT]
++    await person.says(text, "s1")
++    await person.says(SUPPORT_TEXT, "s2")
++    await person.says(SUPPORT_TEXT, "s3")
++    assert person.llm.prompts[1:] == [CRISIS_PROMPT] * 2
++
++
++async def test_the_session_of_the_chat_hears_of_an_elevated_message_that_the_general_chat_answered(monkeypatch) -> None:
++    person = _Person(monkeypatch)
++    await person.says(SUPPORT_TEXT, "s1")
++    await person.says(ELEVATED_TEXT, "s1")
++    await person.says(SUPPORT_TEXT, "s1")
++    [session] = person.provider._session_manager.get_user_sessions(UUID(USER))
++    assert session.risk_seen_here is True and session.current_risk == CrisisLevel.ELEVATED
+diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
+index 6193780..aa6e2ba 100644
+--- a/services/therapy_service/src/api.py
++++ b/services/therapy_service/src/api.py
+@@ -20,6 +20,7 @@ from .schemas import (
+     RiskLevel, SessionPhase, TherapyModality, TechniqueDTO, HomeworkDTO,
+     SessionStartRequest, SessionStartResponse,
+     MessageRequest, TherapyResponse,
++    RiskReport, RiskReportResponse,
+     SessionEndRequest, SessionSummaryDTO,
+     SessionStateDTO, TreatmentPlanDTO,
+ )
+@@ -40,11 +41,13 @@ from solace_security.middleware import (
+     require_permissions,
+     require_service_permission,
+ )
+-from solace_security.service_auth import ServicePermission, forwarded_auth_headers
++from solace_security.service_auth import ServiceIdentity, ServicePermission, forwarded_auth_headers
+ 
+ 
+ logger = structlog.get_logger(__name__)
+ router = APIRouter(tags=["therapy"])
++# Mounted under ``/api/v1/internal``, which the edge never routes.
++internal_router = APIRouter(tags=["internal"])
+ 
+ # The status and the text of each domain failure that the caller can act on (IF-11). Any other code is a 500.
+ _FAILURES: dict[str, tuple[int, str]] = {
+@@ -222,6 +225,7 @@ _READS_SESSION = Depends(_audit_phi(AuditEventType.PHI_READ, "therapy_session"))
+ _WRITES_SESSION = Depends(_audit_phi(AuditEventType.PHI_WRITE, "therapy_session"))
+ _DELETES_SESSION = Depends(_audit_phi(AuditEventType.PHI_DELETE, "therapy_session"))
+ _READS_RECORDS = Depends(_audit_phi(AuditEventType.PHI_READ, "therapy_records"))
++_WRITES_RECORDS = Depends(_audit_phi(AuditEventType.PHI_WRITE, "therapy_records"))
+ _DELETES_RECORDS = Depends(_audit_phi(AuditEventType.PHI_DELETE, "therapy_records"))
+ 
+ 
+@@ -779,3 +783,36 @@ async def get_user_progress(
+             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+             detail="Failed to retrieve user progress"
+         )
++
++
++@internal_router.post("/risk-reports", response_model=RiskReportResponse, status_code=status.HTTP_200_OK)
++async def report_risk(
++    report: RiskReport,
++    access: PhiAccess = _WRITES_RECORDS,
++    current_user: AuthenticatedUser = Depends(get_current_user),
++    _service: AuthenticatedService = Depends(require_service_permission(ServicePermission.WRITE_THERAPY.value)),
++    orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
++) -> RiskReportResponse:
++    """
++    Take a risk that the orchestrator saw in a message that therapy did not get (WS-15.F6).
++
++    Only the orchestrator may call it, on behalf of the user whom the report names. No answer of this route is a 404,
++    which tells the caller that this service does not know the route: 410 (``USER_ERASED``) refuses the report of an
++    erased user, and 503 asks for another try.
++    """
++    access.subject_user_id = str(report.user_id)
++    if current_user.via_service != ServiceIdentity.ORCHESTRATOR.value or str(report.user_id) != current_user.user_id:
++        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot report a risk of this user")
++    try:
++        outcome = await orchestrator.take_risk_report(
++            report.user_id, report.chat_session_id, report.level, report.flags, report.message_at)
++    except Exception as e:
++        logger.error("risk_report_error", error_type=type(e).__name__)
++        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to take the report") from None
++    logger.info("risk_report_taken", outcome=outcome)
++    if outcome == "erased":
++        raise HTTPException(status_code=status.HTTP_410_GONE, detail={
++            "code": "USER_ERASED", "message": "The user was erased"})
++    if outcome == "not_stored":
++        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="The report could not be stored")
++    return RiskReportResponse()
+diff --git a/services/therapy_service/src/domain/models.py b/services/therapy_service/src/domain/models.py
+index ff61b53..cb13a1f 100644
+--- a/services/therapy_service/src/domain/models.py
++++ b/services/therapy_service/src/domain/models.py
+@@ -46,6 +46,11 @@ class SessionState:
+     # A risk was seen in this session itself, and not only in another one of the person. It then changes the therapy until
+     # the session ends, and in every other session until the time of the check-in is over (WS-15.F5).
+     risk_seen_here: bool = False
++    # Under which id the memory service has the turns of this chat, as the last message said. Not stored.
++    chat_session_id: UUID | None = None
++    # Of a person, not of a session: in which of their chats the orchestrator saw a risk that therapy got no message of,
++    # and when (WS-15.F6). A session that was there in such a chat is the one in which the risk was seen.
++    risk_chats: dict[UUID, datetime] = field(default_factory=dict)
+     engagement_score: float = 0.0
+     session_rating: float | None = None
+     # REV-16 durability: optimistic-concurrency version (bumped on each durable
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index 7b7e10a..c648063 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -9,7 +9,7 @@ import time
+ from collections import OrderedDict
+ from dataclasses import asdict, dataclass, field, replace
+ from datetime import datetime, timezone, timedelta
+-from typing import Any, Awaitable, Callable, Coroutine, Iterable, Mapping, TYPE_CHECKING
++from typing import Any, Awaitable, Callable, Coroutine, Iterable, Literal, Mapping, TYPE_CHECKING
+ from uuid import UUID, uuid4, uuid5
+ from asyncpg import InsufficientPrivilegeError, UniqueViolationError
+ from prometheus_client import Counter
+@@ -1232,6 +1232,49 @@ class TherapyOrchestrator(ServiceBase):
+                 await asyncio.shield(sharing)
+             self._forget_refused(user_id)
+ 
++    async def take_risk_report(
++        self, user_id: UUID, chat_session_id: UUID, level: RiskLevel, flags: Iterable[str], message_at: datetime,
++    ) -> Literal["recorded", "erased", "not_stored"]:
++        """
++        Take a risk that the orchestrator saw in a message that therapy did not get (WS-15.F6).
++
++        It goes into the risk of the person as a message of ``message_at`` would, so a late or a repeated report starts
++        nothing again. A therapy session of that chat that was there at that time is the one in which the risk was seen
++        (:meth:`_take_risk_of_person`), as with the watch that comes with a message. It makes no session and pages nobody.
++
++        Args:
++            user_id: The person
++            chat_session_id: The id under which the memory service has the turns of the chat
++            level: What the orchestrator found in the message
++            flags: Its category codes
++            message_at: The time of the message; one in the future counts as now
++
++        Returns:
++            ``erased`` when the user was erased since: nothing of the report stays. ``not_stored`` when the store does
++            not answer: this worker goes by the report all the same, and the caller has to send it again
++        """
++        moment = min(message_at, _now())
++        try:
++            erased = await _within(self._is_erased(user_id, moment), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
++        except Exception as e:
++            logger.warning("therapy_erasure_marker_not_read", error_type=type(e).__name__)
++            erased = self._erased_since(user_id, moment)
++        if erased:
++            return "erased"
++        screen = ScreenResult(level=level, categories=frozenset(flags), rule_ids=(), negated_rule_ids=(),
++                              lexicon_version=LEXICON_VERSION)
++        if not opened_windows(screen):
++            return "recorded"  # neither the level nor a flag changes the therapy
++        try:
++            person = SessionState(user_id=user_id, started_at=moment, risk_chats={chat_session_id: moment})
++            self._apply_screen(person, screen, moment + timedelta(seconds=CRISIS_WATCH_SECONDS))
++            stored = await self._share_risk(person)
++            if self._erased_since(user_id, moment):
++                return "erased"
++            return "recorded" if stored else "not_stored"
++        finally:
++            self._forget_refused(user_id)
++
+     async def _process_message(
+         self, session_id: UUID, user_id: UUID, message: str, conversation_history: list[dict[str, str]], *,
+         turn_id: UUID, outbound_headers: Mapping[str, str] | None, locale: str | None, turn: _Turn,
+@@ -1329,6 +1372,7 @@ class TherapyOrchestrator(ServiceBase):
+             return failure("User ID mismatch for session", "USER_ID_MISMATCH")
+ 
+         self._take_unstored_crisis(session)
++        session.chat_session_id = chat_session_id or session.chat_session_id
+         # A crisis starts its own watch. Any other message is judged by what the person has said in any of their sessions:
+         # by what this worker knows of it, also when the store has just failed, and by what the store knows.
+         self._take_user_risk(session)
+@@ -2038,12 +2082,23 @@ class TherapyOrchestrator(ServiceBase):
+     def _take_user_risk(self, session: SessionState) -> SessionState | None:
+         """Bring what this process knows of the user's risk into ``session``, as long as its window runs, and that of
+         ``session`` into it. Returns what it knows now."""
+-        from ..infrastructure.redis_session_repository import take_risk
+         known = self._note_user_risk(session)
+-        if known is not None and risk_runs(known):
+-            take_risk(session, known)
++        if known is not None:
++            self._take_risk_of_person(session, known)
+         return known
+ 
++    @staticmethod
++    def _take_risk_of_person(session: SessionState, person: SessionState) -> None:
++        """Bring the risk of ``person`` into their ``session`` while its window runs. When the orchestrator saw it in the
++        chat of a session that was already there, it stays until that session ends, however late the next message comes:
++        as the watch of the chat does it (:meth:`_take_told_risk`)."""
++        from ..infrastructure.redis_session_repository import take_risk
++        seen_at = person.risk_chats.get(session.chat_session_id) if session.chat_session_id else None
++        seen_here = seen_at is not None and seen_at >= session.started_at
++        if seen_here or risk_runs(person):
++            take_risk(session, person)
++        session.risk_seen_here = session.risk_seen_here or seen_here
++
+     async def _share_turn_risk(self, user_id: UUID, turn: _Turn) -> None:
+         """Give the risk of a turn to its user, whatever becomes of the session and of the turn. Never raises. It runs next
+         to the turn, so it costs the user no time."""
+@@ -2063,7 +2118,6 @@ class TherapyOrchestrator(ServiceBase):
+         written before its turn does anything else, and each turn and each start asks for it. False when the store does
+         not answer within ``timeout`` seconds; then only what this worker knows counts, and the next call brings the
+         store what it has missed."""
+-        from ..infrastructure.redis_session_repository import take_risk
+         known, shared, answered = self._take_user_risk(session), None, True
+         if hasattr(self._session_store, "share_risk"):
+             try:
+@@ -2075,8 +2129,8 @@ class TherapyOrchestrator(ServiceBase):
+             except Exception as e:
+                 logger.error("therapy_user_risk_not_shared", error_type=type(e).__name__)
+                 answered = False
+-        if shared is not None and risk_runs(shared):
+-            take_risk(session, shared)
++        if shared is not None:
++            self._take_risk_of_person(session, shared)
+         self._take_user_risk(session)  # again: another request can have brought more while the store was asked
+         return answered
+ 
+diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
+index e55a823..07c6991 100644
+--- a/services/therapy_service/src/infrastructure/redis_session_repository.py
++++ b/services/therapy_service/src/infrastructure/redis_session_repository.py
+@@ -94,6 +94,8 @@ _ERASED = ""
+ _MAX_WATCH_RETRIES = 5
+ # Of so many sessions does a store remember which write the copy of this process is.
+ MAX_KNOWN_WRITES = 4096
++# So many chats, the newest ones, does the risk of a person name.
++MAX_RISK_CHATS = 50
+ 
+ 
+ def marker_key(kind: str, entity_id: UUID) -> str:
+@@ -245,10 +247,16 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
+ 
+ 
+ def take_risk(target: SessionState, known: SessionState) -> None:
+-    """Bring the risk, the flags and the windows of ``known``, another session of the same person, into ``target``."""
++    """Bring the risk, the flags and the windows of ``known``, another session of the same person, into ``target``, and the
++    chats in which the risk was seen."""
+     merge_risk(target, known)
+     for name in CRISIS_WINDOWS:
+         _merge_window(target, known, name)
++    if known.risk_chats:
++        chats = {**known.risk_chats, **target.risk_chats}
++        for chat, at in known.risk_chats.items():
++            chats[chat] = max(chats[chat], at)
++        target.risk_chats = dict(sorted(chats.items(), key=lambda seen: seen[1])[-MAX_RISK_CHATS:])
+ 
+ 
+ def _merge_window(target: SessionState, committed: SessionState, name: str) -> None:
+@@ -729,10 +737,13 @@ class RedisSessionRepository(SessionRepository):
+     # -- The risk of a person --
+ 
+     def _seal_risk(self, risk: SessionState) -> str:
+-        """The stored value of what ``share_risk`` keeps of a person: codes and times, and nothing of what they said."""
++        """The stored value of what ``share_risk`` keeps of a person: codes, times and the ids of chats, and nothing of what
++        they said."""
+         data = _session_to_dict(risk, 0)
+-        text = json.dumps({name: value for name, value in data.items()
+-                           if name in ("current_risk", "safety_flags") or name.startswith(tuple(CRISIS_WINDOWS))})
++        text = json.dumps({
++            **{name: value for name, value in data.items()
++               if name in ("current_risk", "safety_flags") or name.startswith(tuple(CRISIS_WINDOWS))},
++            "risk_chats": {str(chat): at.isoformat() for chat, at in risk.risk_chats.items()}})
+         return text if self._codec is None else self._codec.encrypt(text, field=RISK_FIELD, owner_id=risk.user_id)
+ 
+     def _open_risk(self, stored: str | None, user_id: UUID) -> tuple[SessionState | None, bool]:
+@@ -747,6 +758,8 @@ class RedisSessionRepository(SessionRepository):
+             for name, value in _windows_of(data).items():
+                 setattr(risk, name, value)
+             risk.current_risk, risk.safety_flags = known_risk(data["current_risk"]), list(data["safety_flags"])
++            risk.risk_chats = {
++                UUID(chat): datetime.fromisoformat(at) for chat, at in data.get("risk_chats", {}).items()}
+         except (KeyError, TypeError, ValueError, AttributeError, PHIDecryptError) as e:
+             logger.error("therapy_user_risk_unreadable", error_type=type(e).__name__)
+             risk, readable = SessionState(user_id=user_id, current_risk=RiskLevel.HIGH), False
+diff --git a/services/therapy_service/src/main.py b/services/therapy_service/src/main.py
+index 9bb3365..22ff007 100644
+--- a/services/therapy_service/src/main.py
++++ b/services/therapy_service/src/main.py
+@@ -310,11 +310,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+ 
+ def create_application() -> FastAPI:
+     """Create the therapy FastAPI application on the shared runtime."""
+-    from .api import router
++    from .api import internal_router, router
+     return create_service_app(
+         SPEC,
+         lifespan=lifespan,
+-        routers=[(router, "/api/v1/therapy")],
++        routers=[(router, "/api/v1/therapy"), (internal_router, "/api/v1/internal/therapy")],
+         title="Solace-AI Therapy Service",
+     )
+ 
+diff --git a/services/therapy_service/src/schemas.py b/services/therapy_service/src/schemas.py
+index 2bbb0bf..196ad3b 100644
+--- a/services/therapy_service/src/schemas.py
++++ b/services/therapy_service/src/schemas.py
+@@ -10,6 +10,7 @@ import json
+ from typing import Any
+ from uuid import UUID
+ from pydantic import AwareDatetime, BaseModel, Field, field_validator
++from solace_clinical import CATEGORIES
+ 
+ 
+ class SessionPhase(str, Enum):
+@@ -224,6 +225,27 @@ class CrisisWatchReport(BaseModel):
+     turns_left: int = Field(ge=0, description="The turns of the watch after this message")
+ 
+ 
++class RiskReport(BaseModel):
++    """A risk that the orchestrator saw in a message that therapy did not get (WS-15.F6): codes and a time, and never what
++    the user wrote."""
++    user_id: UUID
++    chat_session_id: UUID = Field(description="The id under which the memory service has the turns of the chat")
++    level: RiskLevel
++    flags: list[str] = Field(
++        default_factory=list, max_length=64, description="Category codes (solace_clinical.CATEGORIES); any other is left out")
++    message_at: AwareDatetime = Field(description="When the message came, not when it is reported")
++
++    @field_validator("flags")
++    @classmethod
++    def _only_codes(cls, flags: list[str]) -> list[str]:
++        return [flag for flag in dict.fromkeys(flags) if flag in CATEGORIES]
++
++
++class RiskReportResponse(BaseModel):
++    """The risk is in the record of the person."""
++    recorded: bool = True
++
++
+ class MessageRequest(BaseModel):
+     """Request to process user message in therapy session."""
+     session_id: UUID
+diff --git a/services/therapy_service/tests/test_mvp_022_contract_orchestrator_therapy.py b/services/therapy_service/tests/test_mvp_022_contract_orchestrator_therapy.py
+index 599bbc6..6e163df 100644
+--- a/services/therapy_service/tests/test_mvp_022_contract_orchestrator_therapy.py
++++ b/services/therapy_service/tests/test_mvp_022_contract_orchestrator_therapy.py
+@@ -14,7 +14,12 @@ from services.therapy_service.src.domain.session_manager import SessionManager
+ from services.therapy_service.src.domain.technique_selector import TechniqueSelector
+ from services.therapy_service.src.main import create_application
+ from solace_security.auth import TokenType
+-from solace_security.middleware import AuthenticatedUser, get_current_user
++from solace_security.middleware import (
++    AuthenticatedService,
++    AuthenticatedUser,
++    get_current_service,
++    get_current_user,
++)
+ from solace_testing.contracts import load_contracts, verify_provider
+ 
+ CONTRACTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "orchestrator__therapy"
+@@ -35,13 +40,15 @@ async def _seeded(user: UUID, session_ids: list[UUID]) -> TherapyOrchestrator:
+ @pytest.mark.contract
+ def test_mvp_022_provider_satisfies_orchestrator_therapy_contracts() -> None:
+     contracts = load_contracts(CONTRACTS)
+-    assert {c.interaction for c in contracts} >= {"session_start", "message"}
++    assert {c.interaction for c in contracts} >= {"session_start", "message", "risk_report"}
+     bodies = [c.request.body_example or {} for c in contracts]
+     user = UUID(next(b["user_id"] for b in bodies if "user_id" in b))
+     orch = asyncio.run(_seeded(user, [UUID(b["session_id"]) for b in bodies if "session_id" in b]))
+     app = create_application()
+     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+-        user_id=str(user), token_type=TokenType.SERVICE, roles=["user"])
++        user_id=str(user), token_type=TokenType.SERVICE, roles=["user"], via_service="orchestrator-service")
++    app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
++        service_name="orchestrator-service", permissions=["service:write:therapy"], on_behalf_of=str(user))
+     app.dependency_overrides[therapy_api.get_therapy_orchestrator] = lambda: orch
+     results = verify_provider(app, CONTRACTS, auth_headers=lambda consumer: dict(HEADERS))
+     assert len(results) == len(contracts)
+diff --git a/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py b/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
+index 64d2b68..52a108f 100644
+--- a/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
++++ b/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
+@@ -63,6 +63,8 @@ def _shift(session: SessionState, by: timedelta) -> None:
+     for name in ("started_at", "updated_at", "crisis_watch_until", "checkin_until"):
+         if getattr(session, name) is not None:
+             setattr(session, name, getattr(session, name) - by)
++    for chat, at in getattr(session, "risk_chats", {}).items():
++        session.risk_chats[chat] = at - by
+     for step in session.phase_history:
+         step["timestamp"] = (datetime.fromisoformat(step["timestamp"]) - by).isoformat()
+ 
+diff --git a/services/therapy_service/tests/test_ws_15_f5_risk_belongs_to_the_person.py b/services/therapy_service/tests/test_ws_15_f5_risk_belongs_to_the_person.py
+index 8bc9a06..cb51fdd 100644
+--- a/services/therapy_service/tests/test_ws_15_f5_risk_belongs_to_the_person.py
++++ b/services/therapy_service/tests/test_ws_15_f5_risk_belongs_to_the_person.py
+@@ -1067,11 +1067,8 @@ def test_the_clinical_document_says_how_long_the_effect_lasts() -> None:
+                  # What therapy does not hear of (WS-15.F5-R0-SPEC-1, CRITICAL-1).
+                  "The therapy service goes by the messages that reach it",
+                  "with the first message that reaches the therapy service while that watch runs",
+-                 "the crisis changes nothing in another chat of the person",
+                  # Every way past therapy, and a level that the watch gave (WS-15.F5-R1-SPEC-1, CRITICAL-2).
+                  "a request for an assessment to the assessment and diagnosis agents",
+-                 "An ELEVATED message that the therapy service does not get does not change the therapy at all",
+-                 "the general chat answers it, it is a request for an assessment, or the call to the therapy service fails",
+                  "When the orchestrator cannot read whether a watch runs",
+                  # That one message is as strict as after a crisis, the techniques included (WS-15.F5-R2-CRITICAL-1).
+                  "crisis instructions, only grounding and distress-tolerance techniques as at HIGH or CRITICAL (on a CBT plan "
+diff --git a/services/therapy_service/tests/test_ws_15_f6_reported_risks.py b/services/therapy_service/tests/test_ws_15_f6_reported_risks.py
+new file mode 100644
+index 0000000..d6db87b
+--- /dev/null
++++ b/services/therapy_service/tests/test_ws_15_f6_reported_risks.py
+@@ -0,0 +1,532 @@
++"""WS-15.F6: therapy hears of a risk that the orchestrator saw and that no message to therapy told of.
++
++A report has the user, the chat, the level, the category codes and the time of the message, never its text. It goes into the
++one risk record of the person (WS-15.F5), with the time of the message. Synthetic data only; levels and codes, no phrases.
++"""
++from __future__ import annotations
++
++import json
++from datetime import datetime, timedelta
++from pathlib import Path
++from uuid import UUID, uuid4
++
++import fakeredis.aioredis
++import httpx
++import pytest
++from structlog.testing import capture_logs
++
++from services.therapy_service.src import api as therapy_api
++from services.therapy_service.src.domain import service as service_module
++from services.therapy_service.src.domain.models import SessionState
++from services.therapy_service.src.domain.service import SUICIDE_RISK_FLAGS, risk_runs
++from services.therapy_service.src.infrastructure import redis_session_repository as store_module
++from services.therapy_service.src.infrastructure.redis_session_repository import (
++    RedisSessionRepository,
++)
++from services.therapy_service.src.main import create_application
++from services.therapy_service.src.schemas import CrisisWatchReport, RiskLevel, SessionPhase
++from services.therapy_service.tests.runtime_fakes import end_erasure_lock, synthetic_codec
++from services.therapy_service.tests.test_mvp_190_durable_plans_and_risk import (
++    CHECK_IN,
++    CRITICAL_TEXT,
++)
++from services.therapy_service.tests.test_ws_15_f5_risk_belongs_to_the_person import (
++    CRISIS_PROMPT,
++    EXPOSURE,
++    _Down,
++    _World,
++)
++from solace_clinical import CATEGORIES, level_rank, screen_text
++from solace_security import middleware as mw
++from solace_security.audit import AuditEventType
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager, TokenType
++from solace_security.middleware import AuthenticatedService, AuthenticatedUser
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++
++ROUTE = "/api/v1/internal/therapy/risk-reports"
++CHAT, OTHER_CHAT = uuid4(), uuid4()
++SECRET = "synthetic-jwt-signing-key-of-32-chars!!"
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    screen_text("warm up")
++
++
++@pytest.fixture
++def world() -> _World:
++    return _World()
++
++
++def _ago(**kwargs) -> datetime:
++    return service_module._now() - timedelta(**kwargs)
++
++
++async def _report(world, worker, level=RiskLevel.CRITICAL, flags=("suicidal_ideation",), *, chat=CHAT, at=None) -> str:
++    return await worker.take_risk_report(world.uid, chat, level, list(flags), at or service_module._now())
++
++
++async def _record(world) -> SessionState | None:
++    return await world.look.share_risk(SessionState(user_id=world.uid))
++
++
++async def _keys(world) -> list[str]:
++    return [key for key in await world.look._client.keys("*") if str(world.uid) in key]
++
++
++# ---- The report changes the therapy of the person ----
++
++@pytest.mark.parametrize("workers", [1, 2])
++@pytest.mark.parametrize("level", [RiskLevel.ELEVATED, RiskLevel.HIGH, RiskLevel.CRITICAL])
++async def test_a_reported_risk_changes_another_chat_of_the_person(world, level, workers) -> None:
++    """The gap of the brief: no message of the chat of the risk has reached therapy."""
++    here = world.worker()
++    there = here if workers == 1 else world.worker()
++    await world.begin(here)
++    assert await world.prompts(here, 1) == [False]
++    assert await _report(world, there, level) == "recorded"
++    assert await world.prompts(here, 1) == [True]
++    offered = await world.techniques(here)
++    assert EXPOSURE not in offered
++    assert (set(offered) == {None}) is (level_rank(level) >= level_rank(RiskLevel.HIGH))
++    await world.pause(31)
++    assert await world.prompts(here, 1) == [False]
++    assert EXPOSURE in await world.techniques(here)
++    assert world.publisher.events == []  # the caller has paged
++
++
++async def test_a_new_chat_begins_with_a_reported_risk(world) -> None:
++    worker = world.worker()
++    await _report(world, worker)
++    await world.begin(world.worker())
++    stored = await world.stored()
++    assert (stored.current_risk, stored.safety_flags) == (RiskLevel.CRITICAL, ["suicidal_ideation"])
++    assert await world.prompts(world.workers[-1], 1) == [True]
++
++
++@pytest.mark.parametrize("flag", sorted(SUICIDE_RISK_FLAGS))
++@pytest.mark.parametrize("level", [RiskLevel.NONE, RiskLevel.LOW])
++async def test_a_reported_flag_bans_exposure_below_elevated_too(world, level, flag) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    assert await _report(world, worker, level, [flag]) == "recorded"
++    assert EXPOSURE not in await world.techniques(worker)
++    assert (await _record(world)).safety_flags == [flag]
++
++
++async def test_a_report_without_a_risk_leaves_nothing(world) -> None:
++    worker = world.worker()
++    assert await _report(world, worker, RiskLevel.LOW, ["hopelessness"]) == "recorded"
++    assert await _keys(world) == [] and worker._user_risks == {}
++    await _report(world, worker)
++    before = await _record(world)
++    await _report(world, worker, RiskLevel.LOW, ["hopelessness"], chat=OTHER_CHAT)
++    assert await _record(world) == before
++
++
++async def test_a_report_needs_no_session_and_makes_none(world) -> None:
++    worker = world.worker()
++    await _report(world, worker)
++    assert worker._session_manager.get_user_sessions(world.uid) == []
++    assert await _keys(world) == [world.look._risk_key(world.uid)]
++    assert world.publisher.events == [] and worker._stats["crisis_interventions"] == 0
++
++
++async def test_a_report_during_a_reply_withdraws_exposure(world) -> None:
++    here, there = world.worker(), world.worker()
++    await world.begin(here)
++    real, done = world.llm.generate, []
++
++    async def _generate(**kwargs):
++        if EXPOSURE in kwargs["context"] and not done:
++            done.append(True)
++            await _report(world, there, RiskLevel.ELEVATED, [])
++        return await real(**kwargs)
++    world.llm.generate = _generate
++    results = []
++    while not done:
++        results.append(await world.turn(here))
++        assert len(results) < 8
++    assert results[-1].technique_applied is None and CHECK_IN in results[-1].response_text
++
++
++async def test_nobody_else_gets_a_reported_risk(world) -> None:
++    worker = world.worker()
++    await _report(world, worker)
++    world.uid = uuid4()
++    await world.begin(worker)
++    assert await world.prompts(worker, 1) == [False]
++
++
++# ---- The time is that of the message ----
++
++async def test_the_window_counts_from_the_message_and_not_from_the_report(world) -> None:
++    worker, at = world.worker(), _ago(minutes=20)
++    await world.begin(worker)
++    await _report(world, worker, at=at)
++    record = await _record(world)
++    assert record.checkin_until == record.crisis_watch_until == at + timedelta(minutes=30)
++    assert await world.prompts(worker, 4) == [True] * 4
++    await world.pause(11)
++    assert await world.prompts(worker, 1) == [False]
++
++
++async def test_a_time_in_the_future_counts_as_now(world) -> None:
++    """Two clocks: the window is never longer than that of a message from now."""
++    await _report(world, world.worker(), at=_ago(minutes=-90))
++    assert (await _record(world)).checkin_until <= service_module.window_end()
++
++
++async def test_a_repeated_report_starts_nothing_again(world) -> None:
++    worker, at = world.worker(), service_module._now()
++    await world.begin(worker)
++    for _ in range(3):
++        await _report(world, worker, at=at)
++        assert await world.prompts(worker, 1) == [True]
++    await _report(world, world.worker(), at=at)
++    record = await _record(world)
++    assert (record.checkin_turns_left, record.crisis_watch_turns_left) == (0, 0)
++    assert record.checkin_until == at + timedelta(minutes=30)
++
++
++async def test_a_late_report_moves_nothing_and_lowers_nothing(world) -> None:
++    worker = world.worker()
++    await _report(world, worker, RiskLevel.CRITICAL, ["suicide_plan"])
++    before = await _record(world)
++    await _report(world, worker, RiskLevel.ELEVATED, ["means_access"], at=_ago(minutes=9))
++    after = await _record(world)
++    assert (after.checkin_until, after.crisis_watch_until) == (before.checkin_until, before.crisis_watch_until)
++    assert (after.current_risk, after.safety_flags) == (RiskLevel.CRITICAL, ["suicide_plan", "means_access"])
++
++
++async def test_a_new_report_starts_the_window_again(world) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    await _report(world, worker)
++    await world.techniques(worker, 3)
++    await world.pause(20)
++    await _report(world, worker, RiskLevel.ELEVATED, [])
++    await world.pause(20)
++    assert await world.prompts(worker, 1) == [True]
++
++
++async def test_the_report_and_the_watch_of_one_crisis_are_one_risk(world) -> None:
++    """The orchestrator reports the crisis, and names its watch with the next message. Both have the same time."""
++    worker, at = world.worker(), service_module._now()
++    calm, chat = await world.begin(worker), await world.begin(worker)
++    await _report(world, worker, at=at)
++    for _ in range(3):
++        await world.says(worker, calm)
++    await world.pause(31)
++    at -= timedelta(minutes=31)
++    watch = CrisisWatchReport(level=RiskLevel.CRITICAL, started_at=at, until=at + timedelta(minutes=30), turns_left=2)
++    await world.says(worker, chat, reported_watch=watch, chat_session_id=CHAT)
++    assert await world.prompts(worker, 1, calm) == [False]
++
++
++# ---- The therapy session of the chat of the risk ----
++
++async def _told(world, worker, sid, how: str, at: datetime) -> None:
++    """Therapy hears of a crisis at ``at`` in the chat of ``sid``, by the report or by the watch of the next message."""
++    if how == "report":
++        await _report(world, worker, at=at)
++        await world.says(worker, sid, chat_session_id=CHAT)
++        return
++    watch = CrisisWatchReport(level=RiskLevel.CRITICAL, started_at=at, until=at + timedelta(minutes=30), turns_left=2)
++    await world.says(worker, sid, chat_session_id=CHAT, reported_watch=watch)
++
++
++@pytest.mark.parametrize("how", ["report", "watch"])
++@pytest.mark.parametrize("there_before", [True, False])
++async def test_the_session_of_the_chat_is_the_session_of_the_risk_in_both_ways(world, how, there_before) -> None:
++    """Only a session that was there when the message came. A later one has the window."""
++    worker = world.worker()
++    sid = await world.begin(worker)
++    await _told(world, worker, sid, how, service_module._now() if there_before else _ago(minutes=1))
++    await world.techniques(worker, 3)
++    await world.pause(31)
++    assert (await world.says(worker, sid, chat_session_id=CHAT)).success is True
++    assert (world.llm.prompts[-1] == CRISIS_PROMPT) is there_before
++
++
++@pytest.mark.parametrize("workers", [1, 2])
++async def test_it_is_the_session_of_the_risk_also_when_its_next_message_comes_late(world, workers) -> None:
++    """Forty minutes, and three messages in another chat: the window is over before the chat goes on."""
++    here = world.worker()
++    there = here if workers == 1 else world.worker()
++    sid = await world.begin(here)
++    await world.says(here, sid, chat_session_id=CHAT)
++    calm = await world.begin(here)
++    await _report(world, there)
++    for _ in range(3):
++        await world.says(here, calm, chat_session_id=OTHER_CHAT)
++    await world.pause(40)
++    for conversation, chat, strict in ((sid, CHAT, True), (calm, OTHER_CHAT, False), (sid, CHAT, True)):
++        await world.says(here, conversation, chat_session_id=chat)
++        assert (world.llm.prompts[-1] == CRISIS_PROMPT) is strict
++    stored = await world.stored(sid)
++    assert stored.risk_seen_here is True and stored.current_risk == RiskLevel.CRITICAL
++
++
++async def test_an_idle_session_of_the_chat_ends_and_the_next_one_has_the_window(world) -> None:
++    worker = world.worker()
++    sid = await world.begin(worker)
++    await world.says(worker, sid, chat_session_id=CHAT)
++    await _report(world, worker)
++    await world.pause(61)
++    assert (await world.says(worker, sid, chat_session_id=CHAT)).error_code == "SESSION_NOT_FOUND"
++    await world.again(worker)
++    await world.work(worker)
++    seen = [(await world.says(worker, world.sid, chat_session_id=CHAT), world.llm.prompts[-1] == CRISIS_PROMPT)[1]
++            for _ in range(4)]
++    assert seen == [True] * 3 + [False]
++
++
++async def test_the_record_keeps_only_the_newest_chats(world, monkeypatch) -> None:
++    monkeypatch.setattr(store_module, "MAX_RISK_CHATS", 2)
++    worker, chats = world.worker(), [uuid4() for _ in range(3)]
++    for minute, chat in enumerate(chats):
++        await _report(world, worker, chat=chat, at=_ago(minutes=9 - minute))
++    assert set((await _record(world)).risk_chats) == set(chats[1:])
++
++
++async def test_the_record_with_its_chats_is_encrypted() -> None:
++    store = RedisSessionRepository(client=fakeredis.aioredis.FakeRedis(decode_responses=True), codec=synthetic_codec())
++    uid, at = uuid4(), service_module._now()
++    person = SessionState(user_id=uid, current_risk=RiskLevel.HIGH, risk_chats={CHAT: at}, checkin_turns_left=3,
++                          checkin_until=at + timedelta(minutes=30))
++    await store.share_risk(person)
++    assert str(CHAT) not in await store._client.get(store._risk_key(uid))
++    assert (await store.share_risk(SessionState(user_id=uid))).risk_chats == {CHAT: at}
++
++
++async def test_a_record_of_an_older_version_has_no_chats() -> None:
++    store = RedisSessionRepository(client=fakeredis.aioredis.FakeRedis(decode_responses=True))
++    uid, until = uuid4(), service_module.window_end().isoformat()
++    await store._client.set(store._risk_key(uid), json.dumps({
++        "current_risk": "HIGH", "safety_flags": [], "checkin_turns_left": 3, "checkin_until": until,
++        "crisis_watch_turns_left": 3, "crisis_watch_until": until}))
++    found = await store.share_risk(SessionState(user_id=uid))
++    assert found.risk_chats == {} and risk_runs(found) and found.current_risk == RiskLevel.HIGH
++
++
++# ---- An erasure, and a store that does not answer ----
++
++@pytest.mark.parametrize("workers", [1, 2])
++async def test_a_report_for_an_erased_person_is_refused_and_leaves_no_trace(world, workers) -> None:
++    here = world.worker()
++    there = here if workers == 1 else world.worker()
++    await world.begin(here)
++    at = service_module._now()
++    await here.erase_user_data(world.uid)
++    for moment in (at, None):  # a message from before the erasure, and one that comes right after it
++        assert await _report(world, there, at=moment) == "erased"
++    assert await _keys(world) == [] and world.uid not in there._user_risks
++
++
++async def test_a_report_of_a_message_from_before_the_erasure_is_refused_also_after_its_lock(world) -> None:
++    """The person has come back, with a new account state. The old message is not theirs any more."""
++    here, there = world.worker(), world.worker()
++    at = service_module._now()
++    await here.erase_user_data(world.uid)
++    await end_erasure_lock(world.uid, here, there, store=world.look)
++    assert await _report(world, there, at=at) == "erased"
++    assert await _keys(world) == [] and world.uid not in there._user_risks
++    assert await _report(world, there) == "recorded"
++
++
++async def test_an_erasure_during_the_report_leaves_no_trace(world) -> None:
++    here, there = world.worker(), world.worker()
++    await world.begin(here)
++    real = there._session_store.share_risk
++
++    async def _share(known):
++        await here.erase_user_data(world.uid)
++        return await real(known)
++    there._session_store.share_risk = _share
++    assert await _report(world, there) == "erased"
++    assert await _keys(world) == [] and world.uid not in there._user_risks
++
++
++async def test_a_silent_store_is_no_success_and_the_worker_still_knows(world) -> None:
++    """The caller tries again. Until then this worker goes by the report."""
++    worker = world.worker()
++    await world.begin(worker)
++    store, worker._session_store = worker._session_store, _Down()
++    assert await _report(world, worker) == "not_stored"
++    worker._session_store = store
++    assert await _record(world) is None
++    assert await world.prompts(worker, 1) == [True]
++    assert (await _record(world)).current_risk == RiskLevel.CRITICAL
++
++
++async def test_without_a_store_the_process_keeps_the_report(world) -> None:
++    worker = world.worker(session_store=None)
++    await world.begin(worker)
++    assert await _report(world, worker) == "recorded"
++    assert await world.prompts(worker, 1) == [True]
++
++
++# ---- The route ----
++
++@pytest.fixture
++def tokens(monkeypatch):
++    """Real tokens, through the real ``get_current_user`` and ``get_current_service``."""
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
++
++    def headers(caller: str, user: UUID | None) -> dict[str, str]:
++        if caller == "nobody":
++            return {}
++        if caller == "the user":
++            token = manager.create_access_token(str(user), roles=["user"])
++        else:
++            token = ServiceTokenManager(AuthSettings(secret_key=SECRET), ServiceAuthSettings(service_name=caller)
++                                        ).create_service_token(caller, on_behalf_of=user and str(user)).token
++        return {"Authorization": f"Bearer {token}"}
++    return headers
++
++
++async def _post(worker, headers: dict[str, str], body: dict) -> httpx.Response:
++    app = create_application()
++    app.dependency_overrides[therapy_api.get_therapy_orchestrator] = lambda: worker
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
++                                 base_url="http://test") as client:
++        return await client.post(ROUTE, json=body, headers=headers)
++
++
++def _body(world, **changes) -> dict:
++    return {"user_id": str(world.uid), "chat_session_id": str(CHAT), "level": "HIGH", "flags": ["self_harm"],
++            "message_at": service_module._now().isoformat(), **changes}
++
++
++async def test_the_orchestrator_reports_through_the_route(world, tokens) -> None:
++    body = _body(world)
++    response = await _post(world.worker(), tokens("orchestrator-service", world.uid), body)
++    assert (response.status_code, response.json()) == (200, {"recorded": True})
++    record, at = await _record(world), datetime.fromisoformat(body["message_at"])
++    assert (record.current_risk, record.safety_flags, record.risk_chats) == (RiskLevel.HIGH, ["self_harm"], {CHAT: at})
++    assert record.crisis_watch_until == at + timedelta(minutes=30)
++
++
++@pytest.mark.parametrize("caller", ["nobody", "the user", "orchestrator-service", "safety-service", "therapy-service"])
++async def test_nobody_but_the_orchestrator_for_its_user_gets_in(world, tokens, caller) -> None:
++    """A service token that acts for no user is refused too, also that of the orchestrator."""
++    headers = tokens(caller, world.uid if caller == "the user" else None)
++    assert (await _post(world.worker(), headers, _body(world))).status_code == 401
++    assert await _keys(world) == []
++
++
++def _giving(value):
++    return lambda: value
++
++
++async def test_another_service_is_refused_also_when_it_may_act_for_users(world) -> None:
++    """The route names the orchestrator itself, so a later grant to another service does not open it."""
++    for name, status in (("safety-service", 403), (None, 403), ("orchestrator-service", 200)):
++        user = AuthenticatedUser(user_id=str(world.uid), token_type=TokenType.SERVICE, roles=["user"], via_service=name)
++        service = AuthenticatedService(service_name=name or "x", permissions=["service:write:therapy"],
++                                       on_behalf_of=str(world.uid))
++        given = {therapy_api.get_therapy_orchestrator: world.worker(), mw.get_current_user: user,
++                 mw.get_current_service: service}
++        app = create_application()
++        app.dependency_overrides.update({dependency: _giving(value) for dependency, value in given.items()})
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
++            assert (await client.post(ROUTE, json=_body(world))).status_code == status
++        assert (await _keys(world) != []) is (status == 200)
++
++
++async def test_a_report_for_another_user_than_the_delegated_one_is_refused(world, tokens) -> None:
++    response = await _post(world.worker(), tokens("orchestrator-service", uuid4()), _body(world))
++    assert response.status_code == 403 and await _keys(world) == []
++
++
++async def test_a_report_can_carry_no_text(world, tokens) -> None:
++    """What is no category code is left out, and an unknown field is ignored: neither gets into the record or a log."""
++    canary = "synthetic words of the person"
++    with capture_logs() as logs:
++        response = await _post(world.worker(), tokens("orchestrator-service", world.uid),
++                               _body(world, flags=[canary, "self_harm"], message=canary))
++    assert response.status_code == 200 and (await _record(world)).safety_flags == ["self_harm"]
++    assert canary not in str(logs) and canary not in await world.look._client.get(world.look._risk_key(world.uid))
++
++
++@pytest.mark.parametrize("wrong", [
++    {"level": "RED"}, {"level": None}, {"message_at": "2026-12-27T10:00:00"}, {"message_at": None},
++    {"chat_session_id": "s1"}, {"flags": "self_harm"}, {"flags": ["self_harm"] * 65}])
++async def test_a_report_that_cannot_be_read_is_refused(world, tokens, wrong) -> None:
++    response = await _post(world.worker(), tokens("orchestrator-service", world.uid), _body(world, **wrong))
++    assert response.status_code == 422 and await _keys(world) == []
++
++
++async def test_the_route_tells_an_erasure_from_a_fault(world, tokens) -> None:
++    """Neither is a 404: that is the answer of a service without the route."""
++    worker, headers = world.worker(), tokens("orchestrator-service", world.uid)
++    store, worker._session_store = worker._session_store, _Down()
++    assert (await _post(worker, headers, _body(world))).status_code == 503
++    worker._session_store = store
++    await worker.erase_user_data(world.uid)
++    gone = await _post(worker, headers, _body(world))
++    assert (gone.status_code, gone.json()["detail"]["code"]) == (410, "USER_ERASED")
++
++
++async def test_an_unexpected_error_is_a_500_without_its_text(world, tokens) -> None:
++    class _Broken:
++        async def take_risk_report(self, *args, **kwargs):
++            raise RuntimeError("synthetic words")
++    with capture_logs() as logs:
++        response = await _post(_Broken(), tokens("orchestrator-service", world.uid), _body(world))
++    assert response.status_code == 500 and "synthetic words" not in response.text + str(logs)
++
++
++async def test_each_report_leaves_one_audit_row_of_ids(world, tokens, monkeypatch) -> None:
++    rows = []
++
++    async def _audit(event_type, **row):
++        rows.append((event_type, row))
++    monkeypatch.setattr(therapy_api, "audit", _audit)
++    await _post(world.worker(), tokens("orchestrator-service", world.uid), _body(world))
++    [(event, row)] = rows
++    assert (event, row["actor_id"], row["subject_user_id"]) == (
++        AuditEventType.PHI_WRITE, "orchestrator-service", str(world.uid))
++    assert "HIGH" not in str(row) and "self_harm" not in str(row)
++
++
++def test_the_edge_never_routes_the_report() -> None:
++    caddy = (Path(__file__).resolve().parents[3] / "Caddyfile").read_text(encoding="utf-8")
++    never = caddy.split("@never_routed path ")[1].split("\n")[0].split()
++    assert any(ROUTE.startswith(prefix.rstrip("*")) for prefix in never)
++    assert "therapy-service" not in caddy
++
++
++def test_the_risk_flags_are_known_codes() -> None:
++    assert CATEGORIES > SUICIDE_RISK_FLAGS
++
++
++async def test_a_crisis_that_therapy_answers_goes_on_as_before(world) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker, CRITICAL_TEXT)
++    assert (await _record(world)).risk_chats == {} and len(world.publisher.events) == 1
++    assert (await world.stored()).current_phase == SessionPhase.CLOSING
++
++
++# ---- The clinical document ----
++
++def test_the_clinical_document_says_what_a_lost_report_leaves() -> None:
++    """Ruling 6: the bullets of WS-15.F5 shrink to a report that is lost, or not there yet, and so does the question."""
++    document = (Path(__file__).resolve().parents[3] / "docs" / "CLINICAL-VALIDATION.md").read_text(encoding="utf-8")
++    rule = " ".join(document.split("*What the therapy service hears of.*")[1].split("\n**")[0].split())
++    for part in ("by the messages that reach it, and by the reports of the orchestrator",
++                 "at ELEVATED or above, or with one of the flags above",
++                 "never what the person wrote",
++                 "in every chat of the person, with the time of the message",
++                 "A therapy session of that chat that was already there counts as the session in which the risk was seen",
++                 "No reply waits for the report",
++                 "A report can be lost",
++                 "with the first message that reaches the therapy service while that watch runs",
++                 "A lost report of an ELEVATED message, or of a refused one, changes nothing",
++                 "For the clinician: may this stay for the pilot when a report is lost"):
++        assert part in rule, part
++    for gone in ("does not change the therapy at all", "In the first three cases", "or must every such message"):
++        assert gone not in rule, gone
+diff --git a/tests/contracts/orchestrator__therapy/risk_report.json b/tests/contracts/orchestrator__therapy/risk_report.json
+new file mode 100644
+index 0000000..f258ca8
+--- /dev/null
++++ b/tests/contracts/orchestrator__therapy/risk_report.json
+@@ -0,0 +1,28 @@
++{
++  "consumer": "orchestrator",
++  "provider": "therapy",
++  "interaction": "risk_report",
++  "request": {
++    "method": "POST",
++    "path": "/api/v1/internal/therapy/risk-reports",
++    "headers_required": ["Authorization", "X-Request-ID", "X-Correlation-ID", "X-Turn-ID"],
++    "body_example": {
++      "user_id": "00000000-0000-4000-a000-000000000001",
++      "chat_session_id": "f31dffdc-518d-5aa1-b14c-f480e1cbb0fd",
++      "level": "ELEVATED",
++      "flags": ["self_harm"],
++      "message_at": "2026-12-27T10:00:00+00:00"
++    }
++  },
++  "response": {
++    "status": 200,
++    "body_schema": {
++      "$schema": "https://json-schema.org/draft/2020-12/schema",
++      "type": "object",
++      "required": ["recorded"],
++      "properties": {
++        "recorded": {"const": true}
++      }
++    }
++  }
++}
+diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
+index a8f0acf..73a202d 100644
+--- a/tests/deploy/test_mvp_242_docs_truth.py
++++ b/tests/deploy/test_mvp_242_docs_truth.py
+@@ -162,6 +162,13 @@ def test_limitations_name_the_limit(needles):
+         assert needle.replace("docs/", "") in text, needle
+ 
+ 
++def test_limitations_say_what_stays_in_redis_of_a_risk():
++    text = _flat(_section(_read("docs/KNOWN-LIMITATIONS.md"), "### 2.5"))
++    said = text.split("the risk of a person", 1)[1].split(" - ", 1)[0]
++    for needle in ("level", "codes", "times", "14 days", "encrypted", "nothing of what the person wrote"):
++        assert needle in said, needle
++
++
+ def test_the_limits_that_name_a_default_match_the_env_contract(registry):
+     values = {v.name: v.strict_default for v in registry}
+     assert int(values["THERAPY_SESSION_STORE_SESSION_TTL"]) == 14 * 86400
+@@ -385,6 +392,17 @@ def _blocks(text):
+             for block in re.findall(r"^ *```bash\n(.*?)^ *```$", text, re.M | re.S)]
+ 
+ 
++def test_the_upgrade_says_which_services_change_together():
++    """WS-15.F6: an older therapy service has no route for the reports of the orchestrator, and memory makes its summaries
++    only when the orchestrator asks for them (WS-15.F5)."""
++    upgrade = _flat(_part("Upgrade"))
++    assert "`therapy-service` before `orchestrator-service`, or both together" in upgrade
++    assert "`memory-service` together with `orchestrator-service`" in upgrade
++    # The one command of the step does it by itself.
++    needs = yaml.safe_load(_read("docker-compose.yml"))["services"]["orchestrator-service"]["depends_on"]
++    assert {"therapy-service", "memory-service"} <= set(needs)
++
++
+ def test_every_compose_block_goes_to_the_directory_of_the_release_that_runs():
+     """Shipping renames /opt/solace. A shell that was in it stays in the renamed one, and compose there names another project."""
+     text = _read("docs/runbooks/deploy.md")
+diff --git a/tests/realinfra/therapy-service/test_ws_15_f6_reported_risk_redis.py b/tests/realinfra/therapy-service/test_ws_15_f6_reported_risk_redis.py
+new file mode 100644
+index 0000000..a12518b
+--- /dev/null
++++ b/tests/realinfra/therapy-service/test_ws_15_f6_reported_risk_redis.py
+@@ -0,0 +1,56 @@
++"""WS-15.F6: a risk that the orchestrator reports, on a real Redis: two workers, the encryption and an erasure."""
++from __future__ import annotations
++
++from collections.abc import AsyncIterator
++from datetime import UTC, datetime, timedelta
++from uuid import uuid4
++
++import pytest
++import pytest_asyncio
++import redis.asyncio
++
++from services.therapy_service.src.domain.models import SessionState
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.infrastructure.redis_session_repository import (
++    RedisSessionRepository,
++)
++from services.therapy_service.src.schemas import RiskLevel
++from solace_security.phi_codec import PHICodec
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def workers(redis_url) -> AsyncIterator[list[TherapyOrchestrator]]:
++    codec = PHICodec(active_key_id="test-k1", keys={"test-k1": b"\x01" * 32}, search_salt=b"s" * 16, allow_plaintext=False)
++    clients = [redis.asyncio.Redis.from_url(redis_url, decode_responses=True) for _ in range(2)]
++    yield [TherapyOrchestrator(session_manager=SessionManager(),
++                               session_store=RedisSessionRepository(client=client, codec=codec)) for client in clients]
++    for client in clients:
++        await client.aclose()
++
++
++async def test_the_other_worker_knows_the_report_and_a_repeated_one_changes_nothing(workers) -> None:
++    here, there = workers
++    user, chat, at = uuid4(), uuid4(), datetime.now(UTC) - timedelta(minutes=2)
++    for worker in (here, there, here):
++        assert await worker.take_risk_report(user, chat, RiskLevel.HIGH, ["self_harm"], at) == "recorded"
++    store = there._session_store
++    found = await store.share_risk(SessionState(user_id=user))
++    assert (found.current_risk, found.safety_flags, found.risk_chats) == (RiskLevel.HIGH, ["self_harm"], {chat: at})
++    assert found.checkin_until == found.crisis_watch_until == at + timedelta(minutes=30)
++    assert (found.checkin_turns_left, found.crisis_watch_turns_left) == (3, 3)
++    stored = await store._client.get(store._risk_key(user))
++    assert str(chat) not in stored and "self_harm" not in stored
++    assert 13 * 86400 < await store._client.ttl(store._risk_key(user)) <= 14 * 86400
++
++
++async def test_a_report_after_an_erasure_by_another_worker_leaves_no_trace(workers) -> None:
++    here, there = workers
++    user, chat, at = uuid4(), uuid4(), datetime.now(UTC)
++    await here.take_risk_report(user, chat, RiskLevel.HIGH, ["self_harm"], at)
++    await there._session_store.delete_user_data(user)
++    assert await here.take_risk_report(user, chat, RiskLevel.HIGH, ["self_harm"], at) == "erased"
++    assert user not in here._user_risks
++    assert await here._session_store._client.exists(here._session_store._risk_key(user)) == 0
+diff --git a/tests/security/test_mvp_314_service_routes_guarded.py b/tests/security/test_mvp_314_service_routes_guarded.py
+index 0d7132c..2aa5eca 100644
+--- a/tests/security/test_mvp_314_service_routes_guarded.py
++++ b/tests/security/test_mvp_314_service_routes_guarded.py
+@@ -96,6 +96,7 @@ HOLDERS = {
+     "service:write:analytics": set(),  # events reach analytics over Kafka
+     "service:write:notification": {"user-service"},
+     "service:write:personality": {"orchestrator-service"},
++    "service:write:therapy": {"orchestrator-service"},
+ }
+ _MARK = "REPORT="
+ 

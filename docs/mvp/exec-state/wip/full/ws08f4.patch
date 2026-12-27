@@ -12,7 +12,7 @@ index 6f48554..fae6a83 100644
  # secret: yes | required in strict: as a file | format: urlsafe48 | Weaviate API key; Weaviate holds PHI-derived embeddings (P2-16).
  WEAVIATE_API_KEY=
 diff --git a/deploy/backup/solace-restore.sh b/deploy/backup/solace-restore.sh
-index 4974b2e..eafbc12 100644
+index 4974b2e..64fc06a 100644
 --- a/deploy/backup/solace-restore.sh
 +++ b/deploy/backup/solace-restore.sh
 @@ -9,7 +9,8 @@
@@ -36,7 +36,7 @@ index 4974b2e..eafbc12 100644
          sed -nE 's/.* desc: (COMMIT|ABORT)(_PREPARED [0-9]+:)? ([0-9-]{10} [0-9:.]+) .*/\3/p'
  }
  
-@@ -359,6 +360,111 @@ last_change() { # the last one in the segments that were put together
+@@ -359,6 +360,112 @@ last_change() { # the last one in the segments that were put together
      echo "the end of the base backup, $(manifest "$backup_id" completed_at)"
  }
  
@@ -57,16 +57,17 @@ index 4974b2e..eafbc12 100644
 +}
 +
 +# Sets FOUND, the end of the first (or the last) transaction in these segments, or nothing. One that is missing or cannot be
-+# read is passed over. Nothing stays in $REPLAY: Postgres would replay it.
++# read is passed over. $REPLAY is afterwards as before: Postgres replays all that is there, also what was put there already.
 +look_for() { # first|last <position to start from, in the first segment, or nothing> <segment ...>
-+    local which=$1 from=$2 name first=${3:-}
++    local which=$1 from=$2 name first=${3:-} there
 +    shift 2
 +    FOUND=
 +    for name; do
-+        fetch "$name" || continue
++        there=
++        if [ -e "$REPLAY/$name" ]; then there=1; else fetch "$name" || continue; fi
 +        [ "$name" = "$first" ] || from=
 +        FOUND=$(ends_of "$name" '' "$from" | if [ "$which" = first ]; then head -n 1; else tail -n 1; fi)
-+        rm -f "${REPLAY:?}/$name"
++        [ -n "$there" ] || rm -f "${REPLAY:?}/$name"
 +        [ -z "$FOUND" ] || return 0
 +    done
 +}
@@ -148,7 +149,7 @@ index 4974b2e..eafbc12 100644
  # The newest segment that must be there: the last file of the line, whoever holds it; the start of its newest timeline;
  # the segment in which a later timeline left the followed one, because that restore replayed it so far; and the segment
  # before a later base backup.
-@@ -427,11 +533,20 @@ collect_wal() {
+@@ -427,11 +534,20 @@ collect_wal() {
          missing | unreadable)
              [ "$STOP" = missing ] && why="the WAL file $name is missing, and the database is known to have gone further" || why="the WAL file $name cannot be decrypted"
              why="$why. Without it only the changes up to $(last_change $((number - 1))) can be restored"
@@ -170,7 +171,7 @@ index 4974b2e..eafbc12 100644
              [ -z "$target" ] ||
                  die "the target time is later than the last archived change of timeline $FOLLOW ($(last_change "$LAST")); take an earlier time, or none for everything. Nothing was changed"
              ;;
-@@ -533,8 +648,10 @@ RUN_DIR=$(mktemp -d "$RUN/XXXXXX") && chmod 0711 "$RUN_DIR" && mkdir "$RUN_DIR/g
+@@ -533,8 +649,10 @@ RUN_DIR=$(mktemp -d "$RUN/XXXXXX") && chmod 0711 "$RUN_DIR" && mkdir "$RUN_DIR/g
  find_histories
  known=$NEWEST
  find_local "$KEPT" kept && find_local "$SPOOL" && find_local "$PGDATA/pg_wal" present || die "cannot read the WAL on this host"
@@ -183,7 +184,7 @@ index 4974b2e..eafbc12 100644
  FOLLOW=${asked:-$NEWEST}
  history=$(printf '%08X.history' "$FOLLOW")
  if [ "$FOLLOW" != 1 ] && [ ! -s "$REPLAY/$history" ]; then
-@@ -550,14 +667,24 @@ while [ "$number" -le "$NEWEST" ]; do
+@@ -550,14 +668,24 @@ while [ "$number" -le "$NEWEST" ]; do
      number=$((number + 1))
  done
  follow "$FOLLOW"
@@ -478,7 +479,7 @@ index d95b247..4384739 100644
  
  For a plain internal test without TLS, the dev compose file works too (`docker compose up -d --build` without the two
 diff --git a/docs/api/auth.md b/docs/api/auth.md
-index 8b2ccc6..281111d 100644
+index 8b2ccc6..a172a4f 100644
 --- a/docs/api/auth.md
 +++ b/docs/api/auth.md
 @@ -540,7 +540,7 @@ Body: `{"code": "<code of the redirect>"}`. Answer: `200` with a token pair whos
@@ -486,7 +487,7 @@ index 8b2ccc6..281111d 100644
  |---|---|---|---|
  | 400 | `INVALID_CODE` | The code is unknown, used or older than 60 seconds | Start the sign-in again |
 -| 401 | `ACCOUNT_UNAVAILABLE` | The account was suspended, locked or deleted in the meantime | Offer support |
-+| 401 | `ACCOUNT_UNAVAILABLE` | The account was suspended, locked or deleted in the meantime, or it is not linked to a Google account any more | Start the sign-in again once; if it ends the same way, offer support |
++| 401 | `ACCOUNT_UNAVAILABLE` | The account was suspended, locked or deleted in the meantime, or it is not linked to this Google account any more | Start the sign-in again once; if it ends the same way, offer support |
  | 503 | `IDENTITY_BACKEND_UNAVAILABLE` | No session could be started, and the code may be used up | Start the sign-in again later |
  
  Limit: 30 a minute, together with start, callback and link.
@@ -1164,7 +1165,7 @@ index ac1f846..b74144c 100644
  **First checks**
  
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index 7e12a61..be5f8ea 100644
+index 7e12a61..4befdd3 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
 @@ -42,8 +42,12 @@ As root, in the repository root (`/opt/solace` on the AWS host), once in each sh
@@ -1306,13 +1307,13 @@ index 7e12a61..be5f8ea 100644
 +newest, which has nothing of what the earlier restore left behind. Take the older number when that one went back too far: for a later
 +time that is before the moment when it was made, and for any change that it left behind. With a `--target-time` the message names the
 +number; without one no message asks for it once `pg-backup` has run after the earlier restore. For a time after it was made, leave the
-+option out: the older timeline ended there. For a time before that of the earlier restore either number will do. **First join the lists** ([above](#a-second-restore-in-the-same-incident)). Add the
-+other `--target-time`, or none for everything up to the moment of the earlier restore.
++option out: the older timeline ended there. For a time before that of the earlier restore either number will do. **First join the
++lists** ([above](#a-second-restore-in-the-same-incident)). Add the other `--target-time`, or none for everything up to the moment of the earlier restore.
 +The restore refuses when WAL is missing that the earlier one still had.
  
  ### When the keys do not fit
  
-@@ -160,31 +258,207 @@ the audit trail would no longer verify. A signing key that differs is only repor
+@@ -160,31 +258,208 @@ the audit trail would no longer verify. A signing key that differs is only repor
  
  ### Before the services start again
  
@@ -1523,7 +1524,8 @@ index 7e12a61..be5f8ea 100644
 +the audit trail finds that its last row is gone: do what DEPLOY.md, section 6.6, says about a restore.
 +
 +**11. Tell the people, and delete the list.** Phone the clinicians and admins of point 6: they use "Forgot password" and then
-+set up a new second factor. Who signed in with Google links it again. No mail tells the patients of point 6 by itself, and no command shows their addresses. Their old
++set up a new second factor. Who signed in with Google links it again. No mail tells the patients of point 6 by itself, and no
++command shows their addresses. Their old
 +password is refused, and "Forgot password" on the same page helps, so tell support what to answer. Tell support also about
 +the withdrawn consents of point 2. When the clinical lead has followed up the crises of point 3, delete the file, with those of an
 +earlier restore, a week after the restore at the latest:
@@ -1534,7 +1536,7 @@ index 7e12a61..be5f8ea 100644
  
  ## The drill, every month
  
-@@ -222,7 +496,8 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
+@@ -222,7 +497,8 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
  | `the upload of ... to S3 failed` | It is repeated. Look at the instance role, the KMS key and the bucket. |
  | `Postgres does not answer` | Look at `docker compose ps postgres`. |
  | `... only on its own volume` | The agent could not get the last WAL from Postgres when it stopped. The data volume has the only copy: do not remove it. `pg-restore --wipe` uses it. |
@@ -1544,7 +1546,7 @@ index 7e12a61..be5f8ea 100644
  | `the WAL file ... is missing, and the database is known to have gone further` | The archiving was off for a time (the agent was stopped for more than an hour), or the file was lost. Start from a newer base backup, or use `--accept-loss`. |
  | `the WAL file ... cannot be decrypted` | It is damaged, or from after a key rotation. With a `--target-time` before the rotation it is not needed. Otherwise use the key of that time, or `--accept-loss`. |
  | `cannot write ... to the volume pg_wal_restore` | The disk is full. See "Disk space" above. `--accept-loss` does not help, and no backup is damaged. |
-@@ -231,7 +506,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
+@@ -231,7 +507,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
  | `cannot write to the volume pg_wal_spool` | The disk was full when `pg-backup` stopped. Nothing is lost: Postgres keeps the WAL that it cannot copy, but on the same disk. Free some space and start `pg-backup`. |
  | `the history file ... is missing or cannot be decrypted` | A later restore was made under another key. Use `--timeline` with the number of the base backup (`timeline` in its `manifest.json`). |
  | `... is not on the way to timeline ...` | A later restore went back to a time before that base backup was complete. Take another one, or `--timeline`. |
@@ -1554,7 +1556,7 @@ index 7e12a61..be5f8ea 100644
  - After a crash of the agent the WAL waits in `pg_wal_spool` and is shipped when it is back. After a regular stop only the next
    16 WAL files do (a little over an hour), whatever waited there before. Later ones are lost for a restore, so do not stop it for long. The next start
 diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
-index e0e0f96..c8f8915 100644
+index e0e0f96..1f18f79 100644
 --- a/docs/runbooks/clinician-onboarding.md
 +++ b/docs/runbooks/clinician-onboarding.md
 @@ -138,6 +138,12 @@ attacker who has that password. So **prove who is asking**, each time, also when
@@ -1570,7 +1572,7 @@ index e0e0f96..c8f8915 100644
  **The command.** Without `--confirm` it changes nothing: it shows the account and what it would do. Read `user_id`, `role`,
  `status` and `on_call`, then run it again with `--confirm`.
  
-@@ -149,14 +155,22 @@ docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.
+@@ -149,18 +155,37 @@ docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.
  | Flag | Meaning |
  |---|---|
  | `--user-id UUID` or `--email` | The account. |
@@ -1588,14 +1590,30 @@ index e0e0f96..c8f8915 100644
 +
 +In the same step it removes every link to a Google account, whatever the reason. Somebody who had the password for a moment may
 +have linked a Google account of their own: that asks for no second factor and outlives a new password, and with the second factor
-+gone it would open the account. The dry run says how many links there are, never which, and the last audit row counts them
-+(`stores: oauth_accounts=<n>`; without it there was none). The person can link their own Google account again: they sign in with
-+Google, and the app asks for the password of the account. Whoever only ever used Google has no password yet, and sets one with
-+"Forgot password" first.
++gone it would open the account. The dry run says how many links there are, never which. The person can link their own Google
++account again: they sign in with Google, and the app asks for the password of the account. Whoever only ever used Google has no
++password yet, and sets one with "Forgot password" first.
++
++**One exception:** an account without a second factor. `lost_device` and `lost_codes` change nothing there (`nothing_to_do`), so the
++links stay too, and each still opens the account. The last line says how many there are. If somebody else may have been in the account,
++use `compromised`: it removes them.
++
++The audit rows count the links in `stores`:
++
++| Row | `stores` | Meaning |
++|---|---|---|
++| first, `partial` | `oauth_accounts=<n>` | So many links were there when the command began. Without it there was none. |
++| last, `success` or `error` | `oauth_accounts=<n>` | So many were removed. Without it none was. |
++| last, `error` | `oauth_accounts`, no number | The deletion had no answer: the links may be gone. A repeat then finds none, so take the number of the first row of this run. |
  
  | Exit code | Meaning | Action |
  |---|---|---|
-@@ -169,11 +183,10 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
+-| 0 | Done. `result=` on stdout says what: `dry_run`, `reset`, `sessions_ended` (`compromised`, and there was no second factor) or `nothing_to_do` (no second factor; the sessions go on). | After `reset` or `sessions_ended`, go on below. |
++| 0 | Done. `result=` on stdout says what: `dry_run`, `reset`, `sessions_ended` (`compromised`, and there was no second factor) or `nothing_to_do` (no second factor; the sessions and the links to Google accounts go on). | After `reset` or `sessions_ended`, go on below. |
+ | 1 | `failed`, or interrupted. Or `reset` or `sessions_ended`: it is done, but the last audit row is missing. | The last line of stderr says how far it came and what is left to do. Follow it; the command can be repeated. After `reset` or `sessions_ended` report the missing row to the engineering team, and **stay on the call**: "What the clinician does next" applies as after exit code 0. |
+ | 2 | Bad arguments. | Correct them and rerun. |
+ | 3 | No such account. | Check the address with the clinician. |
+@@ -169,11 +194,10 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
  
  **What the clinician does next,** while you are still on that call:
  
@@ -2423,7 +2441,7 @@ index 0000000..cf7bcc6
 +if __name__ == "__main__":
 +    raise SystemExit(main(configure_logging=True))
 diff --git a/scripts/reset_mfa.py b/scripts/reset_mfa.py
-index 4a7c920..a15f8d6 100644
+index 4a7c920..d4a14a2 100644
 --- a/scripts/reset_mfa.py
 +++ b/scripts/reset_mfa.py
 @@ -1,4 +1,4 @@
@@ -2432,7 +2450,7 @@ index 4a7c920..a15f8d6 100644
  
      python -m scripts.reset_mfa (--user-id UUID | --email E) --reason lost_device|lost_codes|compromised
          --operator NAME [--confirm]
-@@ -8,16 +8,26 @@ docs/runbooks/clinician-onboarding.md. No route does this, or a stolen admin ses
+@@ -8,16 +8,29 @@ docs/runbooks/clinician-onboarding.md. No route does this, or a stolen admin ses
  
  Without ``--confirm`` it only shows the account and what it would do. With it, in this order: a first audit row; every
  session and refresh token ends; the open links that set a password (a password reset, a new account) are used up; sign-ins
@@ -2453,19 +2471,22 @@ index 4a7c920..a15f8d6 100644
 +open the account to whoever knows it. Then only a new link of "Forgot password" does. For the other reasons the password stays.
 +
 +An account without a second factor is left alone, except for ``compromised``: its sessions, its links of both kinds and its
-+password end all the same.
++password end all the same. For the other reasons the last line then says how many links to Google accounts stay.
  
  Stdout has ``name=value`` lines: ``user_id``, ``role``, ``status``, ``on_call``, ``second_factor``, ``open_sessions`` and
  ``result`` (``dry_run``, ``reset``, ``sessions_ended``, ``nothing_to_do``, ``failed``). Everything else goes to stderr:
 -PHI-sanitised JSON logs, and one last ``reset_mfa: ...`` line that says what happened and what is left to do. Neither
 -repeats an address or a name.
 +PHI-sanitised JSON logs, and one last ``reset_mfa: ...`` line that says what happened, how many links to Google accounts there
-+were, and what is left to do. Neither repeats an address, a name or a Google account. The last audit row counts the links that
-+went, as ``stores: oauth_accounts=<n>``; without that there was none.
++were, and what is left to do. Neither repeats an address, a name or a Google account.
++
++The audit rows count these links too, in ``stores``. In the first row (outcome ``partial``) ``oauth_accounts=<n>`` are those
++that the run found, and in the last one those that it removed; without it there was none. ``oauth_accounts`` without a number,
++in a row with the outcome ``error``, says that the deletion had no answer: the links may be gone, and a repeat finds none then.
  
  Exit codes: 0 done, or nothing to do, or a dry run; 1 failed or interrupted, or done but the last audit row is missing
  (``result`` tells them apart); 2 bad arguments; 3 no such account.
-@@ -29,12 +39,13 @@ import asyncio
+@@ -29,12 +42,13 @@ import asyncio
  import contextlib
  import os
  import re
@@ -2480,7 +2501,7 @@ index 4a7c920..a15f8d6 100644
  from uuid import UUID
  
  import redis.asyncio as redis_asyncio
-@@ -62,6 +73,8 @@ from src.config import ServiceConfig, UserServiceSettings
+@@ -62,6 +76,8 @@ from src.config import ServiceConfig, UserServiceSettings
  from src.domain.entities import User
  from src.identity_wiring import build_session_security
  from src.infrastructure.mfa_repository import MFARepository, PostgresMFARepository
@@ -2489,7 +2510,7 @@ index 4a7c920..a15f8d6 100644
  from src.infrastructure.postgres_repository import (
      PostgresAccountTokenRepository,
      PostgresUserRepository,
-@@ -75,7 +88,10 @@ logger = structlog.get_logger(__name__)
+@@ -75,7 +91,10 @@ logger = structlog.get_logger(__name__)
  EXIT_NOT_FOUND = 3
  REQUIRED_SECRETS = (*_REQUIRED_SECRETS, "REDIS_URL")
  REASONS = ("lost_device", "lost_codes", "compromised")
@@ -2501,7 +2522,7 @@ index 4a7c920..a15f8d6 100644
  _AUDIT_TIMEOUT_SECONDS = 5.0
  _OPERATOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # the audit trail holds no addresses
  
-@@ -88,10 +104,18 @@ _HINTS = {
+@@ -88,10 +107,18 @@ _HINTS = {
      "--confirm": "takes no value",
  }
  _PLAN = ("write an audit row, end every session and every sign-in that has begun, use up the open password reset links and "
@@ -2522,7 +2543,7 @@ index 4a7c920..a15f8d6 100644
  
  
  class ResetCliError(Exception):
-@@ -108,6 +132,7 @@ class ResetTools:
+@@ -108,6 +135,7 @@ class ResetTools:
  
      users: UserRepository
      factors: MFARepository
@@ -2530,7 +2551,7 @@ index 4a7c920..a15f8d6 100644
      reset_links: PasswordResetTokenStore
      account_links: AccountTokenRepository
      blacklist: TokenBlacklist
-@@ -126,6 +151,7 @@ class Account:
+@@ -126,6 +154,7 @@ class Account:
      user: User
      enrolled: bool
      open_sessions: int
@@ -2538,7 +2559,7 @@ index 4a7c920..a15f8d6 100644
  
  
  @dataclass(frozen=True)
-@@ -141,12 +167,14 @@ class Report:
+@@ -141,12 +170,14 @@ class Report:
  class _Parser(argparse.ArgumentParser):
      """An argument parser whose errors never repeat what the operator typed."""
  
@@ -2555,7 +2576,7 @@ index 4a7c920..a15f8d6 100644
          else:
              safe = "unrecognized arguments"
          raise ResetCliError(EXIT_USAGE, safe)
-@@ -161,7 +189,8 @@ def _operator(value: str) -> str:
+@@ -161,7 +192,8 @@ def _operator(value: str) -> str:
  def build_parser() -> argparse.ArgumentParser:
      """The command line."""
      parser = _Parser(prog="reset_mfa", allow_abbrev=False,
@@ -2565,7 +2586,7 @@ index 4a7c920..a15f8d6 100644
      parser.add_argument("--user-id", type=UUID, metavar="UUID", help="the account, by its id")
      parser.add_argument("--email", type=_email, help="or by its address")
      parser.add_argument("--reason", required=True, choices=REASONS)
-@@ -188,7 +217,12 @@ async def _look_up(args: argparse.Namespace, tools: ResetTools) -> Account:
+@@ -188,7 +220,12 @@ async def _look_up(args: argparse.Namespace, tools: ResetTools) -> Account:
          raise ResetCliError(EXIT_NOT_FOUND, "no such account")
      factor = await tools.factors.get_factor(user.user_id)
      return Account(user=user, enrolled=factor is not None and factor.confirmed_at is not None,
@@ -2579,7 +2600,7 @@ index 4a7c920..a15f8d6 100644
  
  
  async def _wait_until_after(second: int) -> None:
-@@ -198,13 +232,16 @@ async def _wait_until_after(second: int) -> None:
+@@ -198,25 +235,29 @@ async def _wait_until_after(second: int) -> None:
  
  async def _reset(args: argparse.Namespace, tools: ResetTools, account: Account) -> Report:
      """Do it. Never raises: the report says how far it came and what is left to do."""
@@ -2588,17 +2609,34 @@ index 4a7c920..a15f8d6 100644
 +    closes_password = args.reason in _CLOSES_PASSWORD
 +    next_step = _NEW_LINK_NOW if closes_password else _ENROLL_NOW
  
-     async def audit(outcome: AuditOutcome, **details: int) -> None:
-+        unlinked = {"stores": f"oauth_accounts={removed}"} if removed else {}
+-    async def audit(outcome: AuditOutcome, **details: int) -> None:
++    async def audit(outcome: AuditOutcome, *, links: int | None = 0, **details: int) -> None:
++        """``links`` to Google accounts; None: nobody knows whether they are gone."""
++        stores = {"stores": "oauth_accounts" if links is None else f"oauth_accounts={links}"} if links != 0 else {}
          await tools.write_audit(
              AuditEventType.ADMIN_ACTION, actor_id=args.operator, actor_type="system", action="reset_mfa",
              outcome=outcome, resource_type="user_account", resource_id=str(user_id), subject_user_id=str(user_id),
 -            details={"reason_code": args.reason, "role": account.user.role.value, **details})
-+            details={"reason_code": args.reason, "role": account.user.role.value, **details, **unlinked})
++            details={"reason_code": args.reason, "role": account.user.role.value, **details, **stores})
  
-     async def failed(error: Exception, message: str) -> Report:
+-    async def failed(error: Exception, message: str) -> Report:
++    async def failed(error: Exception, message: str, *, links: int | None = 0) -> Report:
          logger.error("mfa_reset_failed", user_id=str(user_id), error_type=type(error).__name__)
-@@ -236,9 +273,13 @@ async def _reset(args: argparse.Namespace, tools: ResetTools, account: Account)
+         with contextlib.suppress(Exception):  # the first row names the operator, the reason and the account already
+-            await audit(AuditOutcome.ERROR, count=ended)
++            await audit(AuditOutcome.ERROR, links=links, count=ended)
+         return Report(account, "failed", message, EXIT_ERROR)
+ 
+     def why(error: Exception) -> str:  # the text can quote a row or a connection string: class name only
+         return type(error).__name__
+ 
+     try:
+-        await audit(AuditOutcome.PARTIAL)
++        await audit(AuditOutcome.PARTIAL, links=account.google_links)
+     except Exception as e:
+         return Report(account, "failed", f"the audit row could not be written ({why(e)}); nothing was changed", EXIT_ERROR)
+     try:
+@@ -236,28 +277,35 @@ async def _reset(args: argparse.Namespace, tools: ResetTools, account: Account)
          return await failed(e, f"the sign-ins that have begun could not be ended ({why(e)}); the sessions have ended, and the "
                                 "second factor was not touched: run it again")
      try:
@@ -2612,9 +2650,17 @@ index 4a7c920..a15f8d6 100644
 +        return await failed(e, f"the second factor and the links to Google accounts could not be deleted, or they may be deleted "
 +                               f"and the answer was lost "
                                 f"({why(e)}): run it again without --confirm; if it shows second_factor=yes, repeat the "
-                                f"command, and if not, {_REPEAT}")
+-                               f"command, and if not, {_REPEAT}")
++                               f"command, and if not, {_REPEAT}", links=None)
      try:
-@@ -252,12 +293,15 @@ async def _reset(args: argparse.Namespace, tools: ResetTools, account: Account)
+         # Whoever passed the old factor just before the deletion has a session that the first call did not see.
+         ended += await tools.revoker.revoke_all(user_id, reason="mfa_reset")
+     except Exception as e:
+         return await failed(e, f"the second factor is deleted, but a session that began during this run may be left "
+-                               f"({why(e)}): {_REPEAT}")
++                               f"({why(e)}): {_REPEAT}", links=removed)
+     await _wait_until_after(last_second)
+     logger.info("mfa_reset", user_id=str(user_id), sessions_ended=ended)
      result = "reset" if account.enrolled else "sessions_ended"
      done = ("the second factor is deleted and every session has ended" if account.enrolled
              else "there was no second factor; every session has ended")
@@ -2622,7 +2668,8 @@ index 4a7c920..a15f8d6 100644
 +        done += f"; {_links(removed)} {'was' if removed == 1 else 'were'} removed"
 +        next_step += f". {_LINK_AGAIN}"
      try:
-         await audit(AuditOutcome.SUCCESS, count=ended)
+-        await audit(AuditOutcome.SUCCESS, count=ended)
++        await audit(AuditOutcome.SUCCESS, links=removed, count=ended)
      except Exception as e:
          return Report(account, result, f"{done}, but the last audit row could not be written ({why(e)}): the first one has "
 -                                       f"the outcome 'partial'. Report that. {_ENROLL_NOW}", EXIT_ERROR)
@@ -2632,16 +2679,18 @@ index 4a7c920..a15f8d6 100644
  
  
  async def reset(args: argparse.Namespace, tools: ResetTools) -> Report:
-@@ -270,11 +314,13 @@ async def reset(args: argparse.Namespace, tools: ResetTools) -> Report:
+@@ -270,11 +318,15 @@ async def reset(args: argparse.Namespace, tools: ResetTools) -> Report:
          account = await _look_up(args, tools)
      except asyncio.CancelledError:  # Ctrl-C: asyncio.run cancels this task
          raise ResetCliError(EXIT_ERROR, "interrupted; nothing was changed") from None
 -    if not account.enrolled and args.reason != _ENDS_SESSIONS_ANYWAY:
 +    if not account.enrolled and args.reason not in _CLOSES_PASSWORD:
++        count = account.google_links
++        stay = f". {_links(count)} still {'opens' if count == 1 else 'open'} it" if count else ""
          return Report(account, "nothing_to_do", "this account has no second factor; nothing was changed, and its sessions go "
 -                                                f"on. To end them, use --reason {_ENDS_SESSIONS_ANYWAY}")
-+                                                f"on. To end them, use --reason {_COMPROMISED}, which also makes the password "
-+                                                "unusable")
++                                                f"on{stay}. To end them, use --reason {_COMPROMISED}, which also "
++                                                f"{'removes every link and ' if count else ''}makes the password unusable")
      if not args.confirm:
 -        return Report(account, "dry_run", f"nothing was changed. With --confirm this will {_PLAN}")
 +        plan = _PLAN.format(links=_links(account.google_links)) + (_PLAN_CLOSING if args.reason in _CLOSES_PASSWORD else "")
@@ -2649,7 +2698,7 @@ index 4a7c920..a15f8d6 100644
      # A Ctrl-C must not stop it half way: it ends within the time limits of its stores.
      work = asyncio.ensure_future(_reset(args, tools, account))
      try:
-@@ -332,7 +378,8 @@ async def default_service_factory() -> tuple[ResetTools, Callable[[], Awaitable[
+@@ -332,7 +384,8 @@ async def default_service_factory() -> tuple[ResetTools, Callable[[], Awaitable[
              await asyncio.wait_for(writer.write(event_type, **fields), _AUDIT_TIMEOUT_SECONDS)
  
          return ResetTools(
@@ -4302,21 +4351,35 @@ index 2de0955..db82562 100644
      async def mark_email_verified(self, user_id: UUID) -> User:
          """
 diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
-index feea02a..958f837 100644
+index feea02a..a2d98f9 100644
 --- a/services/user-service/src/oauth.py
 +++ b/services/user-service/src/oauth.py
-@@ -641,10 +641,17 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
-         amr = tuple(payload["amr"])
+@@ -601,7 +601,8 @@ async def _finish_callback(
+     # 5. Hand the browser a one-time code. The flow keeps it apart from other codes in the same store.
+     one_time_code = secrets.token_urlsafe(32)
+     await code_store.put(
+-        one_time_code, {"user_id": str(user.user_id), "amr": ["google"], "flow": _LOGIN_FLOW},
++        one_time_code,
++        {"user_id": str(user.user_id), "subject": identity.provider_user_id, "amr": ["google"], "flow": _LOGIN_FLOW},
+         ttl_seconds=OAUTH_CODE_TTL_SECONDS,
+     )
+     logger.info("google_oauth_callback_succeeded", user_id=str(user.user_id))
+@@ -638,13 +639,20 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
+         if not _sign_in_allowed(user, user_id):
+             await audit_login_refused("account_unavailable", action=_EXCHANGE, user_id=user_id)
+             raise _account_unavailable()
+-        amr = tuple(payload["amr"])
++        amr, subject = tuple(payload["amr"]), payload.get("subject", "")  # a code of the last release names none
          answer = await _sign_in(
              svc, request, user, amr=amr, operation="google_exchange", refused=_account_unavailable,
 -            action=_EXCHANGE, progress=progress,
-+            action=_EXCHANGE, progress=progress, by_link=True,
++            action=_EXCHANGE, progress=progress, google_subject=subject,
          )
          if not isinstance(answer, TokenResponse):
 +            # After the factor was looked up: a reset deletes both at once, so a link that is still there says that the
 +            # factor was looked up before it (WS-08.F4).
 +            with identity_backend_or_503("google_exchange", user_id=user_id), identity_backend("account_link_read"):
-+                linked = await _has_link(svc, user_id)
++                linked = await _still_linked(svc, user_id, subject)
              progress.row_begun = True
 +            if not linked:
 +                await audit_login_refused("account_unavailable", action=_EXCHANGE, user_id=user_id)
@@ -4324,36 +4387,40 @@ index feea02a..958f837 100644
              await audit_step(answer, AuditEventType.AUTH_OAUTH_LOGIN, action=_EXCHANGE, user_id=user_id, amr=amr)
          return answer
  
-@@ -793,16 +800,22 @@ async def _take_code(code_store: Any, code: str, *, flow: str, operation: str, a
+@@ -793,16 +801,26 @@ async def _take_code(code_store: Any, code: str, *, flow: str, operation: str, a
      return payload
  
  
-+async def _has_link(svc: Any, user_id: UUID) -> bool:
-+    """Whether a Google account still signs in to this one: a reset of its credentials removes every link."""
-+    return await svc.oauth_account_repository.count_for_user(user_id) > 0
++async def _still_linked(svc: Any, user_id: UUID, subject: str) -> bool:
++    """Whether this Google account still signs in to the account: a reset of the credentials removes every link.
++
++    Another link does not count. The owner may link their own Google account while a code of somebody else still lives.
++    """
++    return await svc.oauth_account_repository.get_user_id(_GOOGLE, subject) == user_id
 +
 +
  async def _sign_in(
      svc: Any, request: Request, user: Any, *, amr: tuple[str, ...], operation: str,
      refused: Callable[[], HTTPException], action: str, progress: SignInProgress, password_hash: str | None = None,
 -    reason_code: str | None = None, mfa: bool = False,
-+    reason_code: str | None = None, mfa: bool = False, by_link: bool = False,
++    reason_code: str | None = None, mfa: bool = False, google_subject: str | None = None,
  ) -> SignInResponse:
      """Start a session and issue the normal Solace tokens (mirror the password-login path).
  
      ``password_hash`` is given when a password was proven: a change of it since then refuses the sign-in as well.
      ``mfa`` says that a second factor was proven just now, also after a password. Without it the answer is the step to one
      when the account needs it (MVP-344); nothing is started or counted then, and the caller writes the row.
-+    ``by_link`` says that nothing but the link to a Google account was proven: without one there is no session (WS-08.F4).
++    ``google_subject`` is given when nothing but this Google account was proven: there is no session unless it is still
++    linked (WS-08.F4).
      """
      user_id = user.user_id
      proven = user if password_hash is None else user.model_copy(update={"password_hash": password_hash})
-@@ -824,7 +837,8 @@ async def _sign_in(
+@@ -824,7 +842,8 @@ async def _sign_in(
      try:
          with identity_backend_or_503(operation, user_id=user_id), identity_backend("account_recheck"):
              current = await svc.user_repository.get_by_id(user_id)
 -        changed = not _sign_in_allowed(current, user_id) or password_hash not in (None, current.password_hash)
-+            unlinked = by_link and not await _has_link(svc, user_id)
++            unlinked = google_subject is not None and not await _still_linked(svc, user_id, google_subject)
 +        changed = unlinked or not _sign_in_allowed(current, user_id) or password_hash not in (None, current.password_hash)
          if changed:
              raise refused()
@@ -4453,6 +4520,21 @@ index c1d9a01..9502961 100644
 +            await svc.handle_erasure_completed(_completed(user.user_id, req, name))
 +    status = await svc.get_erasure_status(req)
 +    assert (status.status, status.services.get("analytics-service", "absent")) == ("fanout", None)
+diff --git a/services/user-service/tests/test_mvp_104_oauth_code_handoff.py b/services/user-service/tests/test_mvp_104_oauth_code_handoff.py
+index ba879ab..0ff36ff 100644
+--- a/services/user-service/tests/test_mvp_104_oauth_code_handoff.py
++++ b/services/user-service/tests/test_mvp_104_oauth_code_handoff.py
+@@ -191,7 +191,9 @@ async def test_mvp_104_the_code_payload_holds_no_address_and_no_token():
+     async with client_for(app) as c:
+         payload = await state.oauth_code_store.take(await _code(c))
+     user = await state.user_repository.get_by_email("new@example.com")
+-    assert payload == {"user_id": str(user.user_id), "amr": ["google"], "flow": "login"}
++    # the subject is Google's id of its own account: /exchange asks whether that one is still linked (WS-08.F4)
++    [(_provider, subject)] = state.oauth_account_repository._links
++    assert payload == {"user_id": str(user.user_id), "subject": subject, "amr": ["google"], "flow": "login"}
+ 
+ 
+ async def test_mvp_104_the_callers_own_query_is_kept_and_the_answers_names_are_dropped():
 diff --git a/services/user-service/tests/test_mvp_344_reset_mfa_cli.py b/services/user-service/tests/test_mvp_344_reset_mfa_cli.py
 index 194cb65..60a1214 100644
 --- a/services/user-service/tests/test_mvp_344_reset_mfa_cli.py
@@ -5223,10 +5305,10 @@ index 0000000..0bc38a6
 +    assert _World().run("--confirm")[0] == 2
 diff --git a/services/user-service/tests/test_ws08_f4_external_links.py b/services/user-service/tests/test_ws08_f4_external_links.py
 new file mode 100644
-index 0000000..5317ddf
+index 0000000..88b4949
 --- /dev/null
 +++ b/services/user-service/tests/test_ws08_f4_external_links.py
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,349 @@
 +"""WS-08.F4: a reset of the credentials also removes the links to Google accounts.
 +
 +Whoever had an account for a moment may have linked a Google account of their own. It signs in without the password, so it
@@ -5401,9 +5483,32 @@ index 0000000..5317ddf
 +        raise ConnectionError("synthetic-secret")
 +
 +    asyncio.run(world.state.session_manager.revoke_all_user_sessions(world.user.user_id))
-+    monkeypatch.setattr(world.state.oauth_account_repository, "count_for_user", down)
++    monkeypatch.setattr(world.state.oauth_account_repository, "get_user_id", down)
 +    r = world.asks(lambda c: c.post(EXCHANGE, json={"code": code}))
 +    assert (r.status_code, r.json()["error"]["code"]) == (503, "IDENTITY_BACKEND_UNAVAILABLE") and world.open_sessions() == 0
++
++
++@pytest.mark.parametrize("role, enrolled, reason", [
++    *((role, True, reason) for role in (UserRole.CLINICIAN, UserRole.USER) for reason in ("lost_device", "lost_codes", "compromised")),
++    (UserRole.USER, False, "compromised")])
++def test_ws08_f4_a_link_that_the_owner_makes_anew_does_not_revive_the_code_of_somebody_else(role, enrolled, reason) -> None:
++    """Both happen within the 60 seconds of the code. It is worth what the Google account behind it is worth."""
++    world = _taken_over(role=role, enrolled=enrolled)
++    code = world.asks(_callback)["code"]
++    assert world.reset(reason, "--confirm")[0] == 0
++    asyncio.run(world.state.oauth_account_repository.link(world.user.user_id, "google", "g-owner"))
++    r = world.asks(lambda c: c.post(EXCHANGE, json={"code": code}))
++    assert (r.status_code, r.json()["error"]["code"]) == (401, "ACCOUNT_UNAVAILABLE") and world.open_sessions() == 0
++    enable_google_oauth(world.state, identity=GoogleIdentity("g-owner", EMAIL, True))
++    assert ("enrollment_token" if role is UserRole.CLINICIAN else "access_token") in world.asks(_by_google)
++
++
++def test_ws08_f4_a_code_without_a_google_account_opens_nothing() -> None:
++    """One that the release before this one stored."""
++    world = _taken_over(role=UserRole.USER, enrolled=False)
++    asyncio.run(world.state.oauth_code_store.put("old", {"user_id": world.uid, "amr": ["google"], "flow": "login"}))
++    r = world.asks(lambda c: c.post(EXCHANGE, json={"code": "old"}))
++    assert (r.status_code, r.json()["error"]["code"]) == (401, "ACCOUNT_UNAVAILABLE")
 +
 +
 +# --- All or none ---
@@ -5451,8 +5556,8 @@ index 0000000..5317ddf
 +    world = _taken_over(subjects=(THEIRS, "g-their-own"))
 +    assert world.reset(reason, "--confirm")[0] == 0
 +    first, last = (fields["details"] for _type, fields in world.rows)
-+    assert "stores" not in first and last["stores"] == "oauth_accounts=2"
-+    assert sanitize_details(last) == last  # the trail keeps it as it is
++    assert first["stores"] == last["stores"] == "oauth_accounts=2"
++    assert sanitize_details(last) == last and sanitize_details(first) == first  # the trail keeps it as it is
 +    assert THEIRS not in repr(world.rows) and EMAIL not in repr(world.rows)
 +
 +
@@ -5469,6 +5574,58 @@ index 0000000..5317ddf
 +    monkeypatch.setattr(world.state.session_manager, "revoke_all_user_sessions", fails_the_second_time)
 +    assert world.reset("compromised", "--confirm")[0] == 1
 +    assert (world.rows[-1][1]["outcome"], world.rows[-1][1]["details"]["stores"]) == (O.ERROR, "oauth_accounts=1")
++
++
++@pytest.mark.parametrize("found", [1, 0])
++@EVERY_REASON
++def test_ws08_f4_links_that_went_without_an_answer_are_in_the_audit_trail(monkeypatch, reason, found) -> None:
++    """The deletion commits and the connection drops: the repeat finds no link, and only these rows still tell of it.
++
++    ``found`` is 0 for a link that was made after the command had looked."""
++    world = _taken_over(subjects=(THEIRS,) * found)
++    close = world.state.user_repository.close_credentials
++
++    async def answer_lost(*args, **kwargs):
++        if not found:
++            await world.state.oauth_account_repository.link(world.user.user_id, "google", THEIRS)
++        await close(*args, **kwargs)
++        raise ConnectionError
++
++    with monkeypatch.context() as outage:
++        outage.setattr(world.state.user_repository, "close_credentials", answer_lost)
++        assert world.reset(reason, "--confirm")[1]["result"] == "failed"
++    assert _links(world.state, world.user.user_id) == 0
++    assert world.reset("compromised", "--confirm")[1]["result"] == "sessions_ended"
++    assert [(fields["outcome"], fields["details"].get("stores")) for _type, fields in world.rows] == [
++        (O.PARTIAL, "oauth_accounts=1" if found else None), (O.ERROR, "oauth_accounts"), (O.PARTIAL, None), (O.SUCCESS, None)]
++
++
++def test_ws08_f4_a_run_that_stops_before_the_deletion_does_not_say_that_links_may_be_gone(monkeypatch) -> None:
++    world = _taken_over()
++
++    async def down(*args, **kwargs):
++        raise ConnectionError
++
++    monkeypatch.setattr(world.state.session_manager, "revoke_all_user_sessions", down)
++    assert world.reset("compromised", "--confirm")[0] == 1
++    assert [(fields["outcome"], fields["details"].get("stores")) for _type, fields in world.rows] == [
++        (O.PARTIAL, "oauth_accounts=1"), (O.ERROR, None)]
++
++
++@pytest.mark.parametrize("argv", [(), ("--confirm",)])
++@pytest.mark.parametrize("subjects, said", [
++    ((THEIRS,), "1 link to a Google account"), ((THEIRS, "g-their-own"), "2 links to Google accounts"), ((), None)])
++@pytest.mark.parametrize("reason", ["lost_device", "lost_codes"])
++def test_ws08_f4_nothing_to_do_says_which_links_stay(reason, subjects, said, argv) -> None:
++    """Without a second factor these reasons change nothing, and a link still opens the account."""
++    world = _taken_over(role=UserRole.USER, subjects=subjects, enrolled=False)
++    code, out, err = world.reset(reason, *argv)
++    assert (code, out["result"]) == (0, "nothing_to_do") and _links(world.state, world.user.user_id) == len(subjects)
++    assert "--reason compromised" in err[-1] and THEIRS not in err[-1]
++    if said is None:
++        assert "Google" not in err[-1]
++    else:
++        assert said in err[-1] and "still open" in err[-1] and "removes" in err[-1]
 +
 +
 +# --- After a restore ---
@@ -8103,10 +8260,10 @@ index 9b4e328..d27e7de 100644
 +    assert {states[name] for name in ("caddy", "autoheal", *APP_SERVICES)} == {"running"}
 diff --git a/tests/deploy/test_ws03_f7_second_restore.py b/tests/deploy/test_ws03_f7_second_restore.py
 new file mode 100644
-index 0000000..df9de4d
+index 0000000..f49d0ae
 --- /dev/null
 +++ b/tests/deploy/test_ws03_f7_second_restore.py
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,147 @@
 +"""WS-03.F7: which timeline a second restore needs (backup-restore.md, "A second restore in the same incident").
 +
 +For a time that the first restore left behind it is the older one: the newer one would give the same too early database again. For a
@@ -8118,6 +8275,7 @@ index 0000000..df9de4d
 +import pytest
 +
 +from tests.deploy.test_mvp_037_backup_restore import (  # noqa: F401 - the fixture
++    _change_target,
 +    _last_line,
 +    _manifests,
 +    _now,
@@ -8218,12 +8376,47 @@ index 0000000..df9de4d
 +    before = [m for _, m in sorted(_manifests(target).items()) if m["completed_at"] <= wanted]
 +    _restore(p, "--target-time", wanted, "--timeline", str(before[-1]["timeline"]))
 +    assert _found(p) == [1, 10]
++
++
++@pytest.mark.integration
++@pytest.mark.e2e
++def test_accept_loss_on_the_new_timeline_keeps_every_change_before_the_hole(backed_up):  # noqa: F811
++    """WS-08.F4: the advice in that message reads WAL that the recovery needs, and must leave it where it is."""
++    p, target = backed_up
++    p.execute("CREATE TABLE backup_drill(id int primary key)")
++    p.execute("INSERT INTO backup_drill VALUES (1)")
++    early = _now(p)
++    p.execute("INSERT INTO backup_drill VALUES (2)")
++    _wait_for_wal(p, target)
++    p.stop("pg-backup")
++    _restore(p, "--target-time", early)
++    p.up(["postgres", "pg-backup"])
++    deadline = time.monotonic() + 120
++    while not any(m["timeline"] == 2 for m in _manifests(target).values()):
++        assert time.monotonic() < deadline, "no base backup of the new timeline"
++        time.sleep(2)
++    p.execute("INSERT INTO backup_drill VALUES (10)")
++    _wait_for_wal(p, target)
++    p.execute("INSERT INTO backup_drill VALUES (11)")
++    lost = _wait_for_wal(p, target)
++    wanted = _now(p)
++    p.execute("CHECKPOINT")                            # WAL after the hole, and no change in it
++    _wait_for_wal(p, target)
++    p.stop("pg-backup")
++    p.stop("postgres")
++    p.destroy_volume("postgres", "postgres_data")      # it has the lost file too
++    _change_target(p, target, "rm", f"/backup-target/wal/{lost}.gpg")
++
++    refused = _restore(p, "--target-time", wanted, code=1)
++    assert f"the WAL file {lost} is missing" in refused.stderr and "--accept-loss does that" in refused.stderr
++    _restore(p, "--target-time", wanted, "--accept-loss")
++    assert _found(p) == [1, 10]
 diff --git a/tests/deploy/test_ws08_f4_timelines.py b/tests/deploy/test_ws08_f4_timelines.py
 new file mode 100644
-index 0000000..c1ab63f
+index 0000000..475d209
 --- /dev/null
 +++ b/tests/deploy/test_ws08_f4_timelines.py
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,230 @@
 +"""WS-08.F4: a restore after an earlier one names which times each timeline holds, and refuses one that does not hold the asked time.
 +
 +The restore script itself, run on the host as in test_mvp_037_backup_scripts.py. The real containers: test_ws03_f7_second_restore.py."""
@@ -8427,6 +8620,26 @@ index 0000000..c1ab63f
 +    (host.target / f"wal/{segment(6, 2)}.gpg").unlink()
 +    said = _refused(host, _restore(host, 1.2))
 +    assert segment(6, 2) in said and "--accept-loss" in said and "Only --timeline 2 holds" in said and "or --timeline 1" not in said
++
++
++@REASONS
++@pytest.mark.parametrize("timeline, days, hole, kept", [
++    (None, 1.2, (6, 2), [segment(2), segment(3), segment(4), segment(5, 2)]),
++    (None, 1.2, (7, 2), [segment(2), segment(3), segment(4), segment(5, 2), segment(6, 2)]),
++    (1, 2.4, (6, 1), [segment(2), segment(3), segment(4), segment(5)]),
++    (1, 2.3, (7, 1), [segment(2), segment(3), segment(4), segment(5), segment(6)])])
++def test_accept_loss_replays_everything_before_the_hole(host, reason, timeline, days, hole, kept):  # noqa: F811
++    """The advice reads the same files, also those that were put together for the recovery already."""
++    _restored_once(host, reason=reason)
++    _wal(host, segment(8, hole[1]))   # something after the hole, so that it is one
++    with (host.state / "commits").open("a") as commits:
++        commits.write(f"{segment(8, hole[1])} 1 {_stamp(2.1 if hole[1] == 1 else 0.5)}.250000\n")
++    (host.target / f"wal/{segment(*hole)}.gpg").unlink()
++    host.record_replay()
++    res = _restore(host, days, "--accept-loss", timeline=timeline)
++    assert res.returncode == 0 and "--accept-loss: the WAL file" in res.stderr and "holds the target time" in res.stderr, res.stderr
++    assert sorted(n for n in host.replayed if len(n) == 24) == sorted(kept)
++    assert all(host.replayed[name] for name in kept)
 +
 +
 +def test_a_base_backup_that_was_left_behind_does_not_lead_to_the_old_timeline(host):  # noqa: F811
@@ -9306,7 +9519,7 @@ index 0000000..3dc729f
 +    assert (await host.command("restore_list", "--no-list")).code == 0
 diff --git a/tests/realinfra/identity-auth-mfa/test_ws08_f4_external_links_real_pg.py b/tests/realinfra/identity-auth-mfa/test_ws08_f4_external_links_real_pg.py
 new file mode 100644
-index 0000000..e18ce68
+index 0000000..1dcde03
 --- /dev/null
 +++ b/tests/realinfra/identity-auth-mfa/test_ws08_f4_external_links_real_pg.py
 @@ -0,0 +1,174 @@
@@ -9470,7 +9683,7 @@ index 0000000..e18ce68
 +
 +    rows = [json.loads(row["details"]) for row in await su.fetch(
 +        "SELECT details::text AS details FROM audit_events WHERE chain_seq > $1 AND action = 'reset_mfa' ORDER BY chain_seq", before)]
-+    assert [row.get("stores") for row in rows] == [None, "oauth_accounts=1"] and {row["reason_code"] for row in rows} == {reason}
++    assert [row.get("stores") for row in rows] == ["oauth_accounts=1", "oauth_accounts=1"] and {row["reason_code"] for row in rows} == {reason}
 +    named = await su.fetchval("SELECT count(*) FROM audit_events WHERE chain_seq > $1 AND audit_events::text LIKE '%' || $2 || '%'",
 +                              before, subject)
 +    assert named == 0
