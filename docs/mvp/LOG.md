@@ -11,6 +11,17 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-27 (06:50 UTC): BARRIER W4 passed; W4 landed as `514cabe` with every finished W5 task
+- **Barrier W4 passed** on the session branch at 06:50 UTC: commit `514cabe`, with all 26 tasks of W4 and the 28 finished W5 tasks.
+- Tracker (set by the controller): 330 of 334 done; 2 in review (WS-01.11 coverage floors; WS-05.19 AWS gate run); 1 in progress (WS-03.15 removal half); 1 to do (WS-12.13, owner).
+- Evidence (controller): test round in 3 parts, 0 failed on the landing tree (one 20-second limit under load passed three times alone). Final live run 61 of 61. Crisis parts on the landing tree 18 of 18. Dev and strict boot, chat, logs and privacy 134 of 134. Restart proof 15 of 15.
+- Loss check against the branch: 418 files; none deleted; 9 test names replaced on purpose; one small loss found and restored (the audit row of a refused password change).
+- The W4 patches in `pending/` (including `W4-JOIN-*`) and `wip/W4-TREE-with-fixes.patch.gz` have landed. Never apply them again.
+- Running: coverage of all unit suites on `514cabe`; the bug-finding round over W4 and W5 (7 finders and skeptics; `w4-w5-bug-round`); WS-12.F5 closing round 3 (word list increment).
+- Left: the fixes of the bug round, the coverage floors, the word list increment, one last live pass.
+- Waiting for the owner: WS-12.13 with the removal half of WS-03.15; X-01 and X-07 (AWS, custodians); X-03; X-05; X-06; X-08.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-27 (05:34 UTC): WS-06.F9 joined; final W4 live run 61 of 61; word list ruling for the W4 landing
 - At 05:34 UTC (tracker): 276 of 334 done; 56 held in review; 1 in progress; 1 not started. 198 files in `exec-state/pending/`. HEAD `9b4b7e4`.
 - WS-06.F9 joined (`caadc11`; merge tests 3965 passed). Live proof: 10 of 10 restarts and 5 of 5 boots with Kafka down.

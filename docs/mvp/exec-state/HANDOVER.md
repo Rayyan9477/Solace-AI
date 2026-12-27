@@ -2,19 +2,18 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-## 1. Where things stand (05:34 UTC, 2026-12-27)
+## 1. Where things stand (06:49 UTC, 2026-12-27)
 
-- **HEAD:** `9b4b7e4` (the latest commit; the Kafka fix joined and proven, the final word list in the last landing batch). `main` is `1a720d3`; do not touch it. [git log; controller]
-- **W1 to W3:** complete on the branch; the clean-up landed (`223ab09`). [controller]
-- **WS-06.F9 joined** (`caadc11`; merge tests 3965 passed). Live proof: 10 of 10 restarts and 5 of 5 boots with Kafka down. [controller]
-- **Final W4 live run (strict, `d0151a2`):** crisis 14, recall 1, negatives 3, chat and consent 17, faults 14, restart 2, autoheal 1, enterprise 9: **61 of 61 passed.** Before it, all passed: dev boot 25, dev logs 1, dev chat 12, strict self 13, boot 61, chat and privacy 22. [controller]
-- **WS-12.F5 (word list):** the re-review of closing round 2 found one important loss (`X2-SAFE-1`). **Ruling:** W4 lands with the word list that is on the branch (`0af051b`); the increment follows on its own. [controller; ruling]
-- **Test round part 3:** all groups so far 0 failed (bootstrap 942, contracts, build, deploy-sops, `solace_security` 5587, services, real-database groups). The groups that read the word list and the crisis live parts run once more on the exact landing tree (`4de8144`). [controller]
-- **Next:** the W4 landing on the session branch (it carries the finished W5 tasks too); then the coverage floors; the final W5 checks; the word list increment. [controller]
-- **Container restart at 03:41 UTC:** nothing lost; runs started again. Docker's init script cannot raise its file limit in the new container, so `dockerd` is started directly (see HANDOVER section 2, item 2). [controller]
+- **W4 LANDED on the session branch** as commit `514cabe` (06:50 UTC), with every finished W5 task. The tracker is set by the controller: **330 done**; 2 in review (WS-01.11 coverage floors; WS-05.19 AWS gate run); 1 in progress (WS-03.15 removal half); 1 to do (WS-12.13, owner). [controller]
+- **The W4 patches and `wip/W4-TREE-with-fixes.patch.gz` have landed. Never apply them again.** The `W4-JOIN-*` patches in `pending/` are history too. Only the tracker status of each task still counts. [controller]
+- **Branch:** `claude/sleepy-bell-1va8qc`; HEAD is `514cabe`. `main` is `1a720d3`; do not touch it. Merging to `main`, pull requests and deploys stay with the owner. [git log; controller]
+- **Evidence:** test round in 3 parts, 0 failed on the landing tree (one 20-second limit under load passed three times alone). Final live run 61 of 61. Crisis parts on the landing tree 18 of 18. Dev and strict boot, chat, logs and privacy 134 of 134. Restart proof 15 of 15. [controller]
+- **Loss check against the branch:** 418 files; none deleted; 9 test names replaced on purpose; 1 small loss found and restored (the audit row of a refused password change). [controller]
+- **Running now:** coverage of all unit suites on `514cabe` (floors for WS-01.11); a bug-finding round over W4 and W5 (7 finders and skeptics; workflow `w4-w5-bug-round`); WS-12.F5 closing round 3 (word list increment). [controller]
+- **Left of W5 after that:** the fixes of the bug round, the coverage floors, the word list increment, one last live pass. [controller]
+- **Waiting for the owner:** WS-12.13 with the removal half of WS-03.15; X-01 and X-07 (AWS, custodians); X-03; X-05; X-06; X-08. [controller]
 - **Owner:** no merge to `main` now; clinical sign-off later. ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time. [owner, via controller]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
-- **Tracker (the controller's; the scribe does not write it), 05:34 UTC:** done 276 of 334; review 56; in progress 1; not started 1. Pending patches: 198 files in `exec-state/pending/`. [tracker; ls pending]
 
 ## 2. How to resume in a new session
 
@@ -42,15 +41,14 @@ The live list is `docs/mvp/exec-state/tools/cloud/controller/lanes.txt`. Lanes s
 - **Controller join patches** (`W4-JOIN-*.patch`): see section 1. They land with W4.
 - **Landed history:** the patches of tasks now on the branch stay in `pending/` as history. Do not apply them again.
 
-## 5. Next steps (W4 landing)
+## 5. Next steps (after the W4 landing)
 
-1. The W4 landing on the session branch (the controller's): it carries the finished W5 tasks too. The landing tree is `4de8144`; the groups that read the word list and the crisis live parts run once more on it.
-2. The coverage floors of WS-01.11: measured on the final W5 tree by the controller (its CI job is red on purpose until then).
-3. The final W5 checks.
-4. The word list increment (WS-12.F5 follow-on for the important loss `X2-SAFE-1`), on its own, after the W4 landing.
-5. WS-12.13 waits for the owner (the removal half of WS-03.15 waits with it).
-6. Before staging: the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md`. The owner names the two custodians (X-07) for the key escrow drill.
-7. Before launch: seal `skills_practiced` (`ledger/handoffs.md`); the launch checklist is `docs/release/PRR.md` in the W4 tree.
+1. Bug-finding round over W4 and W5 (`w4-w5-bug-round`): fixes of its findings.
+2. Coverage floors of WS-01.11, measured on `514cabe` (controller).
+3. The word list increment (WS-12.F5 closing round 3); then the last live pass.
+4. WS-05.19 AWS gate run and WS-03.15 removal half (with WS-12.13; the owner).
+5. Before staging: the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md`. The owner names the two custodians (X-07) for the key escrow drill.
+6. Before launch: seal `skills_practiced` (`ledger/handoffs.md`); the launch checklist is `docs/release/PRR.md`.
 
 ## 6. Waiting for the owner (other work continues)
 
