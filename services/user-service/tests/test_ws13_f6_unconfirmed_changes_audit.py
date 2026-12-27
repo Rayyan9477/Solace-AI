@@ -927,6 +927,14 @@ async def _account_change(world, name: str) -> SimpleNamespace:
             send=lambda: world.client.post(f"{V1}/users/me/password", headers=headers, json={
                 "current_password": PASSWORD, "new_password": "Another-Horse-2"}),
             store=world.users, method="replace_password_hash", what=(E.AUTH_PASSWORD_CHANGED, "change_password"), whose=me)
+    if name == "reset":
+        assert (await world.client.post(f"{V1}/auth/password/forgot", json={"email": user.email})).status_code == 202
+        [(_, token, _)] = world.state.reset_mailer.sent
+        return SimpleNamespace(
+            send=lambda: world.client.post(f"{V1}/auth/password/reset", json={
+                "token": token, "new_password": "Another-Horse-2"}),
+            store=world.state.password_reset_store, method="complete_reset",
+            what=(E.AUTH_PASSWORD_RESET, f"POST {V1}/auth/password/reset"), whose=None)
     from datetime import timedelta
 
     purpose = "email_verification" if name == "verify" else "account_setup"
@@ -943,7 +951,7 @@ async def _account_change(world, name: str) -> SimpleNamespace:
         store=tokens, method="complete_account_setup", what=(E.AUTH_PASSWORD_CHANGED, "complete_account_setup"), whose=None)
 
 
-ACCOUNT_CHANGES = ["register", "google", "password", "verify", "setup"]
+ACCOUNT_CHANGES = ["register", "google", "password", "reset", "verify", "setup"]
 
 
 @pytest.mark.parametrize("name", ACCOUNT_CHANGES)
@@ -962,7 +970,8 @@ async def test_an_account_change_that_is_cancelled_leaves_one_error_row(world, m
 
 
 @pytest.mark.parametrize(("name", "store", "read"), [
-    ("password", "password_service", "verify_password_async"), ("verify", "user_repository", "get_by_id")])
+    ("password", "password_service", "verify_password_async"), ("reset", "password_service", "hash_password_async"),
+    ("verify", "user_repository", "get_by_id")])
 async def test_a_request_that_is_cancelled_before_the_change_leaves_no_row(world, monkeypatch, name, store, read) -> None:
     change = await _account_change(world, name)
     world.spy.calls.clear()

@@ -21,6 +21,8 @@ DB_SERVICES = ("orchestrator-service", "user-service", "safety-service", "notifi
 FALLBACK_PATTERNS = [r"publisher_using_in_memory_outbox", r"dlq_using_in_memory_store", r"in_memory_fallback",
                      r"event_outbox_pool_not_available", r"localhost:(5432|6379|9092|29092)"]
 PUBLISHERS_ALLOWED = {"caddy", "mailpit", "fake-llm"}
+# infrastructure/test/compose/loki-e2e.yml publishes it for the tests; it has no login, so never beyond this host
+LOOPBACK_ONLY = {"loki"}
 
 
 def _poll(fetch: Callable, *, until: Callable[[object], bool], timeout: float, interval: float = 3.0):
@@ -60,8 +62,14 @@ def _assert_only_edge_published(ps: list[dict]) -> None:
     listed = {p["Service"] for p in ps}
     missing = (set(MVP_SERVICES) | {"caddy"}) - listed
     assert not missing, f"ps does not list: {sorted(missing)}"
-    published = {p["Service"] for p in ps for pub in p.get("Publishers") or [] if pub.get("PublishedPort")}
-    assert published <= PUBLISHERS_ALLOWED, sorted(published - PUBLISHERS_ALLOWED)
+    assert not unexpected_publishers(ps), unexpected_publishers(ps)
+
+
+def unexpected_publishers(ps: list[dict]) -> list[str]:
+    """The services that publish a host port that no suite of the whole stack allows. One rule for all of them."""
+    return sorted({p["Service"] for p in ps for pub in p.get("Publishers") or [] if pub.get("PublishedPort")
+                   and p["Service"] not in PUBLISHERS_ALLOWED
+                   and not (p["Service"] in LOOPBACK_ONLY and pub.get("URL") == "127.0.0.1")})
 
 
 def _ps_rows(stack, *args: str) -> list[dict]:
@@ -127,6 +135,11 @@ def test_w0_published_check_requires_the_expected_services_in_ps():
         _assert_only_edge_published([r for r in full if r["Service"] != "caddy"])
     with pytest.raises(AssertionError):
         _assert_only_edge_published(full + [row("postgres", 5432)])
+    loki = {"Service": "loki", "Publishers": [{"URL": "127.0.0.1", "PublishedPort": 3100}]}
+    _assert_only_edge_published(full + [loki])
+    for url in ("0.0.0.0", "::", ""):  # noqa: S104  # what docker says of a port that is open to the network
+        with pytest.raises(AssertionError):
+            _assert_only_edge_published(full + [{"Service": "loki", "Publishers": [{"URL": url, "PublishedPort": 3100}]}])
 
 
 def test_w0_fallback_patterns_match_the_known_warnings_only():

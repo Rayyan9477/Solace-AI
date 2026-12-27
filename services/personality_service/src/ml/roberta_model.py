@@ -206,12 +206,18 @@ class RoBERTaPersonalityDetector:
             has_model=self._model is not None,
         )
 
+    @property
+    def is_trained(self) -> bool:
+        """Model and tokenizer are present and the classification head has loaded weights."""
+        return (self._model is not None and self._tokenizer is not None
+                and self._classification_head._weights_loaded)
+
     async def detect(self, text: str) -> OceanScoresDTO:
         """Detect OCEAN personality traits from text."""
-        if not text or len(text.strip()) < 10:
-            logger.warning("text_too_short_for_roberta", length=len(text))
-            return self._neutral_scores(confidence=0.2)
         processed_text = self._preprocessor.preprocess(text)
+        if len(processed_text) < 10:  # as in detect_batch: padding is not text
+            logger.warning("text_too_short_for_roberta", length=len(processed_text))
+            return self._neutral_scores(confidence=0.2)
         pooled_output = await self._get_embeddings(processed_text)
         prediction = self._classification_head.forward(pooled_output)
         return self._prediction_to_scores(prediction)

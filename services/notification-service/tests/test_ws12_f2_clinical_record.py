@@ -9,7 +9,8 @@ import pytest
 
 from src.domain import crisis_paging
 from src.domain.alert_settings import AlertSettings
-from src.domain.crisis_paging import NONE_REPORTED, NOT_CLASSIFIED
+from src.domain.channels import SMSChannel
+from src.domain.crisis_paging import NOT_CLASSIFIED
 from src.domain.recipients import CareTeam
 from src.domain.templates import TemplateRegistry, TemplateType
 
@@ -78,7 +79,14 @@ def test_a_page_without_a_code_has_one_wording() -> None:
     """WS-13.13: no page says that nothing was reported, so the clinician does not sign that it can."""
     section = _section("11.10")
     assert NOT_CLASSIFIED in section
-    assert NONE_REPORTED not in section and NONE_REPORTED not in _section("11.5")
+    assert "none reported" not in section and "none reported" not in _section("11.5")
+    assert not hasattr(crisis_paging, "NONE_REPORTED")
+
+
+def test_the_whole_sms_is_in_the_record() -> None:
+    ref = "3f2a9c1e"
+    text = SMSChannel._format_crisis_sms({"template_type": "crisis_alert", "level": "CRITICAL", "alert_ref": ref})
+    assert f"```text {text.replace(ref, '<ref>')} ```" in _section("11.10")
 
 
 @pytest.mark.parametrize("team", [
@@ -127,6 +135,17 @@ STATEMENTS = [
     "A re-page that nobody accepted is tried again, then also at the clinicians of page 1.",
     "each one counts when it is due, whether or not it arrives",
     "everybody gets one mail and then the service is silent",
+    # The SMS beside a CRITICAL page
+    "The mail of a CRITICAL page, and of each re-page of it, has an SMS beside it",
+    "for every clinician who gets the mail and has a phone number on record",
+    "HIGH pages, updates, monitoring summaries and the fallback mailbox have none.",
+    "An SMS alone does not count as reaching a clinician.",
+    "a page whose mail failed stays pending and goes to the next clinicians, also when the provider took the SMS",
+    "An SMS that fails changes nothing for the mail. It raises the delivery alert",
+    "is tried again only together with a page that is still pending",
+    "When the provider took the SMS or may have taken it, a clinician gets it three times at most for one page, "
+    "the last time at least 3 minutes after the second.",
+    "No page and no other patient waits for an SMS",
 ]
 
 
@@ -148,9 +167,16 @@ def test_each_rule_of_11_5_is_checked_here() -> None:
     "This holds for every page, re-page, update and monitoring summary.",
     "It does not mean that there was no reason for the alert.",
     "gives a name and a contact only with the patient's crisis-contact consent",
+    "The SMS holds the level and the reference only: no name, no category and no link.",
 ])
 def test_the_record_states_what_a_page_says(statement: str) -> None:
     assert statement in _section("11.10")
+
+
+def test_the_record_and_the_runbook_say_that_sms_is_off_by_default() -> None:
+    assert "It is off by default (`SMS_ENABLED`)" in _section("11.5")
+    runbook = _flat((Path(__file__).resolve().parents[3] / "docs" / "runbooks" / "crisis-escalation.md").read_text("utf-8"))
+    assert "| `SMS_ENABLED` | `false` |" in runbook and "email only" not in runbook
 
 
 @pytest.mark.parametrize("ruling", [1, 2, 3, 9, 10, 11])

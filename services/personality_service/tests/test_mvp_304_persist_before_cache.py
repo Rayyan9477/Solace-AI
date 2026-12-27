@@ -251,7 +251,7 @@ async def test_mvp_304_a_slow_detector_does_not_hold_up_the_users_other_writes()
         async def assess(self, *args, **kwargs):
             started.set()
             await finish.wait()
-            return DetectionOutcome(SCORES, ())
+            return DetectionOutcome(SCORES, (AssessmentSource.LLM_ZERO_SHOT,))  # evidence, so it is stored
 
     repo = InMemoryPersonalityRepository()
     orch = _orch(repo, _WaitingDetector(TraitDetectorSettings(enable_llm_detection=False)))
@@ -434,7 +434,7 @@ def test_mvp_304_scores_that_the_domain_refuses_are_not_a_store_failure(
 
     class _RefusedDetector(TraitDetector):
         async def assess(self, *args, **kwargs):
-            return DetectionOutcome(REFUSED_SCORES, ())
+            return DetectionOutcome(REFUSED_SCORES, (AssessmentSource.LLM_ZERO_SHOT,))
 
     repo = InMemoryPersonalityRepository()
     orch = _orch(repo, _RefusedDetector(TraitDetectorSettings(enable_llm_detection=False)))

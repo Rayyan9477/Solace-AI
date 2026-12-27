@@ -24,6 +24,7 @@ from services.therapy_service.tests.test_mvp_190_durable_plans_and_risk import (
 from services.therapy_service.tests.test_mvp_192_removed_sessions import (
     HOWS,
     _at_exec,
+    _at_read,
     _once,
     _record,
     _user_keys,
@@ -163,7 +164,7 @@ async def _assert_live(worker, text: str) -> None:
     screen = screen_text(text)
     stored = await _stored(worker)
     assert (stored.current_risk, set(stored.safety_flags)) == (screen.level, screen.categories)
-    assert stored.messages[-1]["content"] == text
+    assert stored.messages[-2]["content"] == text
     await _other_worker(worker).remove("end")
     await _assert_recorded(worker, text)
 
@@ -1247,7 +1248,7 @@ async def test_a_message_whose_read_fails_while_its_session_ends_is_recorded() -
         await worker.remove("end")
         raise RedisDownError
     for text in (ELEVATED_TEXT, CRITICAL_TEXT):
-        _once(worker.store, "get_session", before=_end_then_outage)
+        _at_read(worker.store, before=_end_then_outage)
         result = await worker.turn(text)
         assert result.error_code == (None if text == CRITICAL_TEXT else "SESSION_NOT_FOUND")
         assert result.degraded[-1] == "session_store_unavailable"
@@ -1301,7 +1302,7 @@ async def test_a_record_that_does_not_answer_never_holds_up_a_turn_that_the_mark
 async def test_a_message_never_creates_a_session_that_is_removed_after_its_read(other_how) -> None:
     worker = await _started()
     other = _other_worker(worker)
-    _once(worker.store, "get_session", after=_turn(worker, CRITICAL_TEXT))
+    _at_read(worker.store, after=_turn(worker, CRITICAL_TEXT))
     await worker.orch.get_session_state(worker.sid)
     await other.remove(other_how)
     await _fails(worker, "delete", _late_turn(worker, NORMAL))

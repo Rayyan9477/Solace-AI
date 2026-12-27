@@ -19,6 +19,7 @@ from solace_testing.e2e import (
     running_services,
     wait_alert_quiet,
     wait_for_alert,
+    wait_scraped,
 )
 from solace_testing.e2e_manifest import (
     DEFAULT_MANIFEST_DIR,
@@ -134,6 +135,23 @@ def test_mvp_039_a_pending_alert_is_not_quiet(clock):
         wait_alert_quiet(AlertStack(active=('ALERTS{alertstate="pending"} => 1 @[0]',)), "ServiceNotReady", 60)
 
 
+# --------------------------------------------------------------------------------------------------- wait_scraped
+
+
+def test_a_service_is_scraped_when_prometheus_has_a_start_time_of_it(clock):
+    stack = AlertStack(active=("", "", "process_start_time_seconds{} => 1766770000 @[0]"))
+    wait_scraped(stack, NOTIFICATION, 60)
+    assert 0 < clock.now() < 60
+    assert stack.queries[0][:3] == ("exec", "-T", "prometheus")
+    assert stack.queries[0][-1] == 'process_start_time_seconds{job="solace-services",service="notification-service"}'
+
+
+def test_a_service_that_is_never_scraped_is_named(clock):
+    with pytest.raises(TimeoutError, match="^Prometheus has not scraped notification-service within 60s$"):
+        wait_scraped(AlertStack(), NOTIFICATION, 60)
+    assert clock.now() == 60
+
+
 HELD = "Labels:\n - alertname = CrisisAlertDeliveryFailed\n - channel = email\n - severity = page\n"
 TWIN = HELD.replace(" - severity", " - failing = now\n - severity")
 
@@ -233,6 +251,7 @@ def suite(monkeypatch):
     monkeypatch.setattr(faults, "make_user", user)
     monkeypatch.setattr(faults, "provision_clinician", lambda stack, **kw: stack.log.append(("clinician", kw["email"].split("-")[0], kw["on_call"])))
     monkeypatch.setattr(faults, "wait_ready", lambda *a, **k: None)
+    monkeypatch.setattr(faults, "wait_healed", lambda *a, **k: None)
     monkeypatch.setattr(module, "_send_crisis", send)
     monkeypatch.setattr(module, "_assert_paged_once", paged)
     monkeypatch.setattr(module, "running_services", lambda stack: stack.running)

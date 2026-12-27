@@ -63,6 +63,8 @@ PrincipalResolver = Callable[[Request], str]
 RefusedBodyReader = Callable[..., Awaitable[bytes | None]]
 # What to add to the 429 body of a refused chat message.
 RefusedMessageHook = Callable[[Request, RefusedBodyReader], Awaitable[Mapping[str, Any] | None]]
+# Told of a refused chat message whose hook failed.
+RefusedMessageFailure = Callable[[Request], None]
 
 # Paths that must never be rate limited: infra probes and the API docs UIs.
 # Matched exactly (plus the Swagger oauth2-redirect helper) so a business route that
@@ -294,7 +296,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         app = request.scope.get("app")
         registered = getattr(app.state, _REFUSED_HOOK_STATE, None) if app is not None else None
         if registered is not None and request.method == "POST" and _carries_messages(request.url.path):
-            hook, max_body_bytes = registered
+            hook, max_body_bytes, on_failure = registered
 
             async def read_body(limit: int = max_body_bytes) -> bytes | None:
                 return await _read_refused_body(request, min(limit, max_body_bytes))
@@ -311,6 +313,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                     service=self._service_name,
                     error_type=type(exc).__name__,
                 )
+                _tell(on_failure, request)
         return JSONResponse(body, status_code=429, headers=headers)
 
     async def _backend_unavailable(
@@ -350,19 +353,36 @@ _REFUSED_HOOK_STATE = "refused_message_hook"
 _LOCALE_STATE = "rate_limit_locale"
 
 
-def set_refused_message_hook(app: FastAPI, hook: RefusedMessageHook, *, max_body_bytes: int) -> None:
+def set_refused_message_hook(
+    app: FastAPI,
+    hook: RefusedMessageHook,
+    *,
+    max_body_bytes: int,
+    on_failure: RefusedMessageFailure | None = None,
+) -> None:
     """Call ``hook`` once for every chat message of ``app`` that the rate limiter refuses.
 
     It gets the request, on which nothing has authenticated the caller yet, and a function that
     reads the body: at most ``max_body_bytes`` of it, or fewer when the hook passes a limit, for a
     limited time. The keys it returns are added to the 429; they cannot replace the error or the
     crisis resources. Whatever happens in the hook, the 429 is sent: a hook that raises or takes
-    too long is logged as critical.
+    too long is logged as critical. That line names nobody: ``on_failure`` then gets the request, so that
+    the service can keep whose message it was. It must not block, because the 429 waits for it.
 
     One body is bounded here, the number of them is not: nothing else limits a caller who is
     already over the limit, so a hook that keeps bodies or starts work must bound both itself.
     """
-    setattr(app.state, _REFUSED_HOOK_STATE, (hook, max_body_bytes))
+    setattr(app.state, _REFUSED_HOOK_STATE, (hook, max_body_bytes, on_failure))
+
+
+def _tell(on_failure: RefusedMessageFailure | None, request: Request) -> None:
+    """Call ``on_failure``. Never raises: the 429 does not depend on it."""
+    if on_failure is None:
+        return
+    try:
+        on_failure(request)
+    except Exception as exc:
+        logger.error("rate_limit_refused_message_not_noted", error_type=type(exc).__name__)
 
 
 async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | None:

@@ -13,15 +13,16 @@ from contextlib import AbstractAsyncContextManager
 from typing import Any
 from uuid import UUID
 
-from solace_common.request_context import acting_as_user
 from solace_infrastructure.database.connection_manager import ConnectionPoolManager
 from solace_infrastructure.gdpr import UserDataErasure
 from solace_infrastructure.gdpr.erasure import StoreDeleter
 
 from ..domain.escalation import EscalationRepository
+from .risk_state_repository import run_as_user
 
 # The names in the erasure report and the audit trail: the table, where the store is one.
 STORE_IN_MEMORY_STATE = "safety_in_memory_state"
+STORE_RISK_STATE = "safety_user_risk_state"
 STORE_SAFETY_ASSESSMENTS = "safety_assessments"
 STORE_SAFETY_PLANS = "safety_plans"
 STORE_SAFETY_EVENTS = "safety_events"
@@ -38,6 +39,10 @@ class SafetyClinicalTablesEraser:
 
     def __init__(self, acquire: Callable[[], AbstractAsyncContextManager[Any]] = ConnectionPoolManager.acquire) -> None:
         self._acquire = acquire
+
+    async def delete_risk_state(self, user_id: UUID | str) -> int:
+        """``safety_user_risk_state`` (MVP-175). Its key to ``users`` cascades, but an erased account keeps its row there."""
+        return await self._delete(STORE_RISK_STATE, user_id)
 
     async def delete_assessments(self, user_id: UUID | str) -> int:
         return await self._delete(STORE_SAFETY_ASSESSMENTS, user_id)
@@ -56,9 +61,8 @@ class SafetyClinicalTablesEraser:
     async def _delete(self, table: str, user_id: UUID | str) -> int:
         """``table`` is one of the constants above, never input."""
         uid = UUID(str(user_id))
-        with acting_as_user(uid):
-            async with self._acquire() as conn:
-                result = await conn.execute(f"DELETE FROM {table} WHERE user_id = $1", uid)  # noqa: S608
+        result = await run_as_user(self._acquire, uid, lambda conn: conn.execute(
+            f"DELETE FROM {table} WHERE user_id = $1", uid))  # noqa: S608
         return int(result.split()[-1])
 
 
@@ -71,11 +75,13 @@ def build_user_data_erasure(
     """The erasure of everything that safety holds about a user, one store per part.
 
     ``purge_in_memory`` comes first and the escalations come last: it stores the crisis records that are still open, and
-    a record that is stored after the pseudonymization would keep the real id. ``SafetyService.purge_user``, the last step
-    of the consumer, looks for one that came later all the same.
+    a record that is stored after the pseudonymization would keep the real id. It also ends the save of the risk state that
+    runs, so that the row does not come back after its DELETE. ``SafetyService.purge_user``, the last step of the consumer,
+    looks for what came later all the same.
     """
     erasure = UserDataErasure()
     erasure.register(STORE_IN_MEMORY_STATE, purge_in_memory)
+    erasure.register(STORE_RISK_STATE, clinical_tables.delete_risk_state)
     erasure.register(STORE_SAFETY_ASSESSMENTS, clinical_tables.delete_assessments)
     erasure.register(STORE_SAFETY_PLANS, clinical_tables.delete_plans)
     erasure.register(STORE_SAFETY_EVENTS, clinical_tables.delete_events)

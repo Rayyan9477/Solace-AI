@@ -132,6 +132,30 @@ async def test_a_recipient_who_already_has_the_page_gets_no_second_row(monkeypat
     assert _rows(calls) == [(FAILED, AuditOutcome.FAILURE, "on_call", 1)]
 
 
+async def test_an_sms_attempt_has_its_own_row_on_the_same_waiting_budget(monkeypatch) -> None:
+    calls, allowed = _recorder(monkeypatch, crisis_paging), []
+    phone = "+15555550100"
+    s = _setup(on_call=(clinician(C1.email, phone=phone),), reject={C1.email}, sms_enabled=True)
+    write = s.pager._write_audit_row
+
+    async def seen(row, *, may_wait):
+        allowed.append(may_wait)
+        await write(row, may_wait=may_wait)
+
+    monkeypatch.setattr(s.pager, "_write_audit_row", seen)
+    await s.pager.handle_detection(crisis_signal(uuid4()))
+    await s.pager.end_texts()                                    # the detection does not wait for its SMS
+    rows = [(event_type, kw["outcome"], kw["details"]) for event_type, kw in calls if kw["details"]["channel"] == "sms"]
+    assert rows == [(SENT, AuditOutcome.SUCCESS, {"channel": "sms", "role": "on_call", "level": "CRITICAL", "attempt": 1})]
+    assert len(calls) == len(allowed) == 3 and all(allowed)       # the mail, its SMS and the fallback mailbox
+    assert phone not in repr(calls)
+    calls.clear()
+    s.clock.advance(15)
+    await s.pager.retry_pending_pages()                          # the provider has the SMS: no attempt, no row
+    await s.pager.end_texts()
+    assert [kw["details"]["channel"] for _, kw in calls] == ["email"]
+
+
 async def test_an_update_is_not_a_page_and_has_no_row(monkeypatch) -> None:
     calls, s, user = _recorder(monkeypatch, crisis_paging), _setup(), uuid4()
     outcome = await s.pager.handle_detection(crisis_signal(user))
@@ -293,7 +317,7 @@ def harness(monkeypatch):
     app.include_router(api.crisis_router)
     app.state.crisis_alerts, app.state.clock = repo, clock
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
-        user_id=str(CLINICIAN), token_type=TokenType.ACCESS, roles=["clinician"], permissions=[])
+        user_id=str(CLINICIAN), token_type=TokenType.ACCESS, roles=["clinician"], permissions=[], mfa=True)
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
     return SimpleNamespace(repo=repo, clock=clock, client=client, calls=_recorder(monkeypatch, api))
 
@@ -334,7 +358,10 @@ async def test_a_clinician_acknowledges_and_resolves_with_one_row_each(harness) 
         for _ in range(2):                                       # a repeated request changes nothing
             assert (await harness.client.post(f"{ALERTS}/{ep.alert_id}/{step}")).status_code == 200
     assert (await harness.client.post(f"{ALERTS}/{ep.alert_id}/acknowledge")).status_code == 409    # resolved
-    assert harness.calls == [(AuditEventType.CRISIS_ALERT_ACKNOWLEDGED, {
+    # The repeated acknowledgement names the patient again, which is a read (WS-13.F5).
+    assert [kw["action"] for event_type, kw in harness.calls if event_type is AuditEventType.PHI_READ] == [
+        "acknowledge_repeat"]
+    assert [call for call in harness.calls if call[0] is not AuditEventType.PHI_READ] == [(AuditEventType.CRISIS_ALERT_ACKNOWLEDGED, {
         "actor_id": str(CLINICIAN), "actor_type": "user", "action": action, "outcome": AuditOutcome.SUCCESS,
         "resource_type": "crisis_alert", "resource_id": str(ep.alert_id), "subject_user_id": str(ep.user_id),
     }) for action in ("acknowledge", "resolve")]
@@ -387,27 +414,15 @@ async def test_a_broken_audit_never_costs_the_clinician_the_answer(monkeypatch, 
     assert (await harness.repo.get(ep.alert_id)).status == ("resolved" if step.endswith("resolve") else "acknowledged")
 
 
-def test_without_solace_security_the_link_still_acknowledges_and_says_that_nothing_was_audited() -> None:
-    """The fallback stubs of ``api.py``: a missing audit trail may not keep a clinician from taking over."""
+def test_without_solace_security_the_alert_routes_do_not_exist() -> None:
+    """``api.py`` has no fallback stubs (MVP-289): nothing is acknowledged that no audit row could record."""
     root = Path(__file__).resolve().parents[3]
     code = (
-        "import sys, warnings; warnings.simplefilter('ignore')\n"
+        "import sys\n"
         f"sys.path[:0] = [{str(root / 'services/notification-service')!r}, {str(root / 'src')!r}]\n"
         "sys.modules['solace_security'] = None\n"
-        "from datetime import UTC, datetime\n"
-        "from types import SimpleNamespace\n"
-        "from uuid import uuid4\n"
-        "from fastapi import FastAPI\n"
-        "from fastapi.testclient import TestClient\n"
-        "from src import api\n"
-        "from src.domain.episodes import AckOutcome, AckResult\n"
-        "class Store:\n"
-        "    async def peek_ack_token(self, raw, *, now):\n"
-        "        return SimpleNamespace(alert_id=uuid4(), user_id=uuid4(), pages_requested=1, max_level='HIGH')\n"
-        "    async def acknowledge_with_token(self, raw, *, now, shown_level):\n"
-        "        return AckResult(AckOutcome.ACKNOWLEDGED, uuid4(), now)\n"
-        "app = FastAPI(); app.include_router(api.crisis_router); app.state.crisis_alerts = Store()\n"
-        f"print('status', TestClient(app).post('{ALERTS}/ack/token').status_code)\n")
+        "try:\n    from src import api\n"
+        "except ImportError as exc:\n    print('refused', exc.name.partition('.')[0])\n")
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)  # noqa: S603
     assert done.returncode == 0, done.stderr[-2000:]
-    assert "status 200" in done.stdout and "audit_not_installed" in done.stdout + done.stderr
+    assert done.stdout.splitlines()[-1] == "refused solace_security"

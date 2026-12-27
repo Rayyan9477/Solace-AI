@@ -253,8 +253,8 @@ def test_mvp_320_the_limit_comes_from_the_environment_and_never_changes_a_phase_
     assert RedisSessionRepositorySettings().max_messages == 50
     monkeypatch.setenv("THERAPY_SESSION_STORE_MAX_MESSAGES", "30")
     assert RedisSessionRepositorySettings().max_messages == 30
-    with pytest.raises(ValidationError):  # a rule of the closing phase asks for more than 10 messages
-        RedisSessionRepositorySettings(max_messages=10)
+    with pytest.raises(ValidationError):  # a rule of the closing phase asks for more than 10 turns, two messages each
+        RedisSessionRepositorySettings(max_messages=21)
 
 
 async def test_mvp_320_a_write_that_fails_takes_no_message_from_the_copy_in_memory(phi_codec) -> None:
@@ -272,7 +272,7 @@ async def test_mvp_320_a_write_that_fails_takes_no_message_from_the_copy_in_memo
 async def test_mvp_320_the_blob_stops_growing_with_the_turns(phi_codec) -> None:
     client = _redis()
     orch = _orch(create_unit_of_work("memory"), None, llm_client=AnsweringLLM(), session_store=RedisSessionRepository(
-        RedisSessionRepositorySettings(max_messages=12), client=client, codec=phi_codec))
+        RedisSessionRepositorySettings(max_messages=22), client=client, codec=phi_codec))
     uid = uuid4()
     sid = (await orch.start_session(uid, uuid4(), {})).session_id
     sizes = []
@@ -281,7 +281,7 @@ async def test_mvp_320_the_blob_stops_growing_with_the_turns(phi_codec) -> None:
         sizes.append(len(await client.get(_key(sid))))
     assert max(sizes[15:]) < 1.2 * sizes[14]
     messages = orch._session_manager.get_session(sid).messages
-    assert len(messages) == 12 and messages[-1]["content"] == f"{NORMAL} 29"
+    assert len(messages) == 22 and messages[-2]["content"] == f"{NORMAL} 29"
 
 
 # ---- The service on an encrypted store ----

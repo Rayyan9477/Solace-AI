@@ -7,6 +7,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from uuid import uuid4
 
 import pytest
 from identity_testkit import (
@@ -77,7 +78,8 @@ async def test_mvp_210_password_routes_do_not_block_the_event_loop(route, body, 
     passwords = _SlowPasswords(FAST_PASSWORDS)
     app, state = build_identity_app(password_service=passwords)
     user = await seed_user(state)
-    token = state.jwt_service.generate_token_pair(user_id=user.user_id, email=user.email, role=user.role.value)
+    token = state.jwt_service.generate_token_pair(
+        user_id=user.user_id, email=user.email, role=user.role.value, session_id=uuid4())
     passwords.calls.clear()
     async with client_for(app) as c:
         response, ticks = await ticks_during(c.post(route, json=body, headers=bearer(token.access_token)))
@@ -211,7 +213,8 @@ class _HeldVerify(PasswordService):
 
 
 async def _change_password(client, state, user) -> None:
-    token = state.jwt_service.generate_token_pair(user_id=user.user_id, email=user.email, role=user.role.value)
+    token = state.jwt_service.generate_token_pair(
+        user_id=user.user_id, email=user.email, role=user.role.value, session_id=uuid4())
     response = await client.post("/api/v1/users/me/password", headers=bearer(token.access_token),
                                  json={"current_password": PASSWORD, "new_password": NEW_PASSWORD})
     assert response.status_code == 204, response.text

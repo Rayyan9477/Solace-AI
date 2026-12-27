@@ -6,9 +6,11 @@ import base64
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,6 +19,7 @@ from urllib.parse import urlencode, urlsplit
 from uuid import UUID
 
 import httpx
+import pyotp
 import pytest
 import websockets
 import yaml
@@ -201,7 +204,8 @@ def test_mvp_039_stack_config_defaults_to_the_dev_profile_of_lane_a(clean_e2e_en
     assert cfg.run_dir == tmp_path / "solace-e2e" / "solace-e2e-a"
     assert [Path(f).relative_to(REPO).as_posix() for f in cfg.compose_files] == [
         "docker-compose.yml", "docker-compose.test.yml", "docker-compose.observability.yml",
-        "infrastructure/test/compose/alertmanager-e2e.yml", "infrastructure/test/compose/llm-dev.yml"]
+        "infrastructure/test/compose/alertmanager-e2e.yml", "infrastructure/test/compose/loki-e2e.yml",
+        "infrastructure/test/compose/llm-dev.yml"]
     assert all(Path(f).is_absolute() for f in cfg.compose_files)
 
 
@@ -215,7 +219,7 @@ def test_mvp_039_stack_config_strict_defaults_to_production_and_adds_the_prod_fi
     # the prod file stays second: compose silently ignores `!reset null` in the third or a later file (WS-05.21)
     assert [Path(f).name for f in cfg.compose_files] == [
         "docker-compose.yml", "docker-compose.prod.yml", "docker-compose.test.yml", "docker-compose.observability.yml",
-        "alertmanager-e2e.yml"]
+        "alertmanager-e2e.yml", "loki-e2e.yml", "docker-compose.backup.yml"]
     clean_e2e_env.setenv("SOLACE_E2E_ENVIRONMENT", "staging")
     assert e2e.StackConfig.from_env().environment == "staging"
 
@@ -225,6 +229,14 @@ def test_mvp_039_the_alert_files_are_added_together_or_not_at_all(clean_e2e_env,
     clean_e2e_env.setattr(e2e, "OBSERVABILITY_FILE", tmp_path / "docker-compose.observability.yml")
     files = [Path(f).name for f in e2e.StackConfig("dev", "development", run_dir=tmp_path / "rd").compose_files]
     assert files == ["docker-compose.yml", "docker-compose.test.yml", "llm-dev.yml"]
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_mvp_039_a_strict_stack_without_the_backup_file_still_renders(clean_e2e_env, tmp_path, environment):
+    """The hop backup_fragment of the drill then says that nothing is backed up, instead of a stack that does not start."""
+    clean_e2e_env.setattr(e2e, "BACKUP_FILE", tmp_path / "docker-compose.backup.yml")
+    files = [Path(f).name for f in e2e.StackConfig("strict", environment, run_dir=tmp_path / "rd").compose_files]
+    assert files[-1] == "loki-e2e.yml" and "docker-compose.backup.yml" not in files
 
 
 @pytest.mark.parametrize("env", [
@@ -338,6 +350,21 @@ def test_mvp_039_secret_value_reads_the_run_whatever_form_it_has(tmp_path):
         assert not e2e.Stack.secret_exists(stack(strict), name)
 
 
+@pytest.mark.parametrize("name", ["AUTH_PRIVATE_KEY_PEM", "SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service"])
+def test_mvp_209_a_signing_key_is_a_secret_of_the_run_in_whole_and_in_part(tmp_path, name):
+    _write_run_files(tmp_path)
+    body = ["MIIsyntheticAAAA" * 4, "syntheticBBBBBBB" * 4, "syntheticCCC=="]
+    pem = "\n".join(["-----BEGIN PRIVATE KEY-----", *body, "-----END PRIVATE KEY-----"])
+    (tmp_path / "secrets" / name).write_text(pem, encoding="utf-8")
+    stack = SimpleNamespace(config=SimpleNamespace(env_file=tmp_path / "e2e.env", run_dir=tmp_path))
+    assert e2e.Stack.secret_exists(stack, name) and e2e.Stack.secret_value(stack, name) == pem
+    hidden = e2e._hidden_values(tmp_path / "e2e.env")
+    # a message shows a key as it is, as one JSON string, or in single lines (a log driver splits it)
+    for text in (pem, json.dumps({"key": pem}), f"api | {body[1]}\napi | {body[2]}"):
+        shown = e2e._scrub(text, hidden)
+        assert not [line for line in body if line in shown], text[:20]
+
+
 def test_mvp_039_no_registry_secret_is_treated_as_public():
     data = yaml.safe_load((REPO / "deploy" / "env" / "env-contract.yaml").read_text(encoding="utf-8"))
     secret_sources = {row.get("source") or row["name"] for row in data["variables"] if row.get("secret")}
@@ -366,7 +393,7 @@ def _marked(path: Path) -> Path:
 def test_mvp_039_only_a_marked_or_empty_run_dir_is_ever_deleted(tmp_path, monkeypatch):
     from scripts.test import gen_e2e_env
 
-    assert e2e.RUN_MARKER == gen_e2e_env.RUN_MARKER
+    assert e2e.RUN_MARKER == gen_e2e_env.RUN_MARKER and e2e.BACKUP_TARGET_NAME == gen_e2e_env.BACKUP_TARGET
     monkeypatch.setattr(e2e, "_remove_project", lambda config: None)
     monkeypatch.setattr(e2e, "_generate_env", lambda config: (_ for _ in ()).throw(RuntimeError("generator reached")))
     foreign = tmp_path / "foreign"
@@ -386,6 +413,192 @@ def test_mvp_039_only_a_marked_or_empty_run_dir_is_ever_deleted(tmp_path, monkey
     with pytest.raises(RuntimeError, match="generator reached"):          # marked: cleared, then generated anew
         e2e._start(replace(config, run_dir=_marked(tmp_path / "again")))
     assert not (tmp_path / "again").exists()
+
+
+def _root_owned_target(run_dir: Path, monkeypatch, *, helps: bool = True) -> list[list[str]]:
+    """A run whose backups the user cannot delete, because the container wrote them as root. Returns the commands run."""
+    target, ran = run_dir / "backup-target", []
+    (target / "base").mkdir(parents=True)
+    (target / "base" / "base.tar.gz.gpg").write_bytes(b"x")
+    rmtree = shutil.rmtree
+
+    def refuse(path, *args, **kwargs):
+        if (target / "base").exists() and Path(path) in (target, run_dir):
+            raise PermissionError(13, "Permission denied")
+        rmtree(path, *args, **kwargs)
+
+    def run(argv, args, **kwargs):
+        ran.append(argv)
+        if helps:
+            rmtree(target / "base")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(e2e.shutil, "rmtree", refuse)
+    monkeypatch.setattr(e2e, "_run", run)
+    return ran
+
+
+@pytest.mark.parametrize(("tag", "image"), [(None, "dev"), ("", "dev"), ("ci-1", "ci-1")])
+def test_mvp_039_backups_of_root_do_not_stop_the_cleanup(tmp_path, monkeypatch, tag, image):
+    monkeypatch.delenv("SOLACE_IMAGE_TAG", raising=False)
+    if tag is not None:
+        monkeypatch.setenv("SOLACE_IMAGE_TAG", tag)
+    run_dir = _marked(tmp_path / "run")
+    ran = _root_owned_target(run_dir, monkeypatch)
+    e2e._remove_run_dir(run_dir)
+    assert not run_dir.exists()
+    [argv] = ran
+    # it sees the target alone, and no network
+    assert [argv[i + 1] for i, a in enumerate(argv) if a in ("-v", "--volume")] == [f"{run_dir / 'backup-target'}:/backup-target"]
+    assert argv[:3] == ["docker", "run", "--rm"] and argv[argv.index("--network") + 1] == "none"
+    assert f"solace/pg-backup:{image}" in argv and "/backup-target" in argv
+
+
+def test_mvp_039_a_run_dir_that_cannot_be_emptied_keeps_its_marker(tmp_path, monkeypatch):
+    """Without the marker the next run would refuse to delete it."""
+    run_dir = _marked(tmp_path / "run")
+    _root_owned_target(run_dir, monkeypatch, helps=False)
+    with pytest.raises(PermissionError):
+        e2e._remove_run_dir(run_dir)
+    assert (run_dir / e2e.RUN_MARKER).is_file()
+
+
+# --------------------------------------------------------------------------------------------- one-off containers
+
+@pytest.fixture
+def docker_cli(monkeypatch, tmp_path):
+    """``docker_cli(answer)``: every docker command goes to ``answer(words)``, whose result is an exit code, an output or an
+    error to raise. Returns the config of a run and the list of the commands."""
+    def _install(answer):
+        ran = []
+
+        def run(argv, **kwargs):
+            words = argv[1:]
+            if words[0] == "compose":       # without the options of the project
+                words = ["compose", *words[words.index("up" if "up" in words else "down" if "down" in words else "run"):]]
+            ran.append(words)
+            result = answer(words)
+            if isinstance(result, BaseException):
+                raise result
+            code, out = result if isinstance(result, tuple) else (result, "")
+            return subprocess.CompletedProcess(argv, code, out, "Resource is still in use" if code == 0 else "it failed")
+
+        monkeypatch.setattr(e2e.subprocess, "run", run)
+        monkeypatch.setattr(e2e.time, "sleep", lambda seconds: None)
+        return e2e.StackConfig("dev", "development", lane="zzut", run_dir=tmp_path / "run"), ran
+
+    return _install
+
+
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("docker", 5), KeyboardInterrupt(), pytest.fail.Exception("Timeout")],
+                         ids=["the timeout of the command", "an interrupt", "the timeout of the test"])
+@pytest.mark.parametrize("cleanup", [0, 1, subprocess.TimeoutExpired("docker", 5)], ids=["removed", "refused", "no answer"])
+def test_mvp_039_a_run_that_is_cut_off_takes_its_container_with_it(docker_cli, error, cleanup):
+    config, ran = docker_cli(lambda words: error if words[0] == "compose" else cleanup)
+    expected = e2e.ComposeError if isinstance(error, subprocess.TimeoutExpired) else type(error)
+    with pytest.raises(expected) as seen:           # the first error, also when the removal fails
+        e2e._compose(config, ["run", "--rm", "-T", "backup", "backup-now"], timeout=5)
+    if expected is e2e.ComposeError:
+        assert str(seen.value) == "docker compose run --rm -T did not finish within 5s"
+    [command, removal] = ran
+    name = command[command.index("--name") + 1]
+    assert command == ["compose", "run", "--name", name, "--rm", "-T", "backup", "backup-now"]
+    assert name.startswith("solace-e2e-zzut-") and removal == ["rm", "-f", "-v", name]
+
+
+def test_mvp_039_only_a_run_that_did_not_end_well_is_cleaned_up(docker_cli):
+    config, ran = docker_cli(lambda words: 0)
+    e2e._compose(config, ["run", "--rm", "-T", "backup", "status"])
+    e2e._compose(config, ["run", "--rm", "-T", "backup", "status"])
+    e2e._compose(config, ["up", "-d"])
+    assert [words[1] for words in ran] == ["run", "run", "up"] and "--name" not in ran[2]
+    assert ran[0][3] != ran[1][3]                   # two at a time do not get in each other's way
+    config, ran = docker_cli(lambda words: 1 if words[0] == "compose" else 0)
+    assert e2e._compose(config, ["run", "--rm", "-T", "backup", "status"], check=False).returncode == 1
+    assert ran[1][:3] == ["rm", "-f", "-v"]         # a client that lost the daemon also ends with an error
+
+
+def test_mvp_039_the_container_that_deletes_the_backups_goes_too(docker_cli, tmp_path, monkeypatch):
+    run_dir = _marked(tmp_path / "root")
+    _root_owned_target(run_dir, monkeypatch)
+    monkeypatch.undo()
+    monkeypatch.setattr(e2e.shutil, "rmtree", lambda path: (_ for _ in ()).throw(PermissionError(13, "Permission denied")))
+    _, ran = docker_cli(lambda words: subprocess.TimeoutExpired("docker", 5) if words[0] == "run" else 0)
+    with pytest.raises(e2e.ComposeError, match="^docker run --rm .*did not finish"):
+        e2e._remove_run_dir(run_dir)
+    [command, removal] = ran
+    assert removal == ["rm", "-f", "-v", command[command.index("--name") + 1]] and (run_dir / e2e.RUN_MARKER).is_file()
+
+
+class _Project:
+    """What Docker holds of a project. ``down`` ignores the one-off containers and all that they use, and exits 0."""
+
+    def __init__(self, *, one_off: bool = True, held: tuple[str, ...] = (), late: bool = False):
+        self.containers, self.one_offs, self.held, self.late = ["p-db-1"], ["p-run-1"] if one_off else [], held, late
+        self.volumes, self.networks = ["p_data"], ["p_default"]
+
+    def __call__(self, words):
+        if words[0] == "compose":
+            self.containers = []
+            if not self.one_offs:
+                self.volumes = [name for name in self.volumes if name in self.held]
+                self.networks = [name for name in self.networks if name in self.held]
+            if self.late:                                           # its client was killed while it made the container
+                self.one_offs, self.volumes, self.late = ["p-run-2"], ["p_data"], False
+            return 0
+        if words[0] == "rm":
+            self.one_offs = [name for name in self.one_offs if name not in words or name in self.held]
+            return 0
+        assert "label=com.docker.compose.project=solace-e2e-zzut" in words
+        if words[0] == "ps":
+            assert "-a" in words
+            found = self.one_offs if "label=com.docker.compose.oneoff=True" in words else self.containers + self.one_offs
+        else:
+            found = {"volume": self.volumes, "network": self.networks}[words[0]]
+        return 0, "".join(f"{name}\n" for name in found)
+
+
+@pytest.mark.parametrize("state", [{}, {"one_off": False}, {"late": True}], ids=["a one-off", "none", "a late one"])
+def test_mvp_039_the_cleanup_of_a_project_is_whole(docker_cli, state):
+    project = _Project(**state)
+    config, _ = docker_cli(project)
+    e2e._remove_project(config)
+    assert (project.containers, project.one_offs, project.volumes, project.networks) == ([], [], [], [])
+
+
+@pytest.mark.parametrize(("held", "named"), [
+    (("p_data",), "behind: volume p_data"), (("p_default",), "behind: network p_default"),
+    (("p-run-1",), "behind: container p-run-1, volume p_data, network p_default")])
+def test_mvp_039_a_cleanup_that_is_not_whole_fails_and_keeps_the_run_dir(docker_cli, held, named):
+    config, _ = docker_cli(_Project(held=held))
+    _marked(config.run_dir)
+    with pytest.raises(e2e.ComposeError, match=f"{named}$"):
+        e2e._teardown(config, strict=True)
+    with pytest.raises(e2e.ComposeError, match=f"{named}$"):        # and nothing new starts on what is left
+        e2e._start(config)
+    assert (config.run_dir / e2e.RUN_MARKER).is_file()
+
+
+# --------------------------------------------------------------------------------------------- new ports after a restart
+
+def test_mvp_039_reattach_reads_the_ports_that_docker_chose_after_a_restart(monkeypatch):
+    ports = {("caddy", 8080): 1001, ("caddy", 8081): 1002, ("mailpit", 8025): 1003, ("fake-llm", 8080): 1004,
+             ("loki", 3100): 1005}
+    monkeypatch.setattr(e2e, "_published", lambda config, service, port: f"http://127.0.0.1:{ports[service, port]}")
+    monkeypatch.setattr(e2e, "_wait_http", lambda url, what: None)
+    config = SimpleNamespace(project="solace-e2e-zzut", compose_files=[str(e2e.LOKI_FILE)])
+    stack = shared = e2e.attach_stack(config)
+    assert stack.urls["loki"] == "http://127.0.0.1:1005" and stack.urls["safety-service"] == "http://safety-service:8002"
+    assert (stack.edge_url, stack.edge_auth_url) == ("http://127.0.0.1:1001", "http://127.0.0.1:1002")
+    stack.not_live = frozenset({"therapy-service"})
+    ports.update({key: port + 1000 for key, port in ports.items()})
+    stack.reattach()
+    assert shared.edge_url == "http://127.0.0.1:2001" and shared.edge_auth_url == "http://127.0.0.1:2002"
+    assert shared.mailpit_api == "http://127.0.0.1:2003" and shared.fake_llm_control == "http://127.0.0.1:2004/__control"
+    assert shared.urls["loki"] == "http://127.0.0.1:2005"
+    fresh = e2e.attach_stack(config)
+    assert vars(shared.mail) == vars(fresh.mail) and vars(shared.llm) == vars(fresh.llm)
+    assert shared.config is config and shared.not_live == {"therapy-service"} and shared.fault._stack is shared
 
 
 # --------------------------------------------------------------------------------------------- the e2e conftest
@@ -1051,6 +1264,13 @@ def test_mvp_039_audit_verify_joins_the_last_lines_of_both_streams(monkeypatch, 
                     "solace_security.audit_runtime", "verify"]
 
 
+def test_mvp_039_audit_verify_can_expect_an_earlier_tip(monkeypatch):
+    ran = _runs(monkeypatch, (0, '{"ok": true, "first_bad_seq": null}\n', '{"checked": 9}\n'))
+    e2e.audit_verify(STACK, expect_tip=(7, "ab" * 32))
+    [(args, _)] = ran
+    assert args[-3:] == ["verify", "--expect-tip", f"7:{'ab' * 32}"]
+
+
 @pytest.mark.parametrize(("code", "stdout"), [(1, ""), (127, "no such command\n"), (1, '{"ok": true, "first_bad_seq": null}\n'),
                                               (0, '{"ok": false, "first_bad_seq": 1}\n')])
 def test_mvp_039_audit_verify_never_reads_a_broken_run_as_a_result(monkeypatch, code, stdout):
@@ -1349,3 +1569,150 @@ def test_mvp_039_the_names_of_the_google_sign_in_are_those_of_the_stack():
     assert e2e.APP_RETURN_URL.startswith(user["OAUTH_ALLOWED_REDIRECT_ORIGINS"] + "/")
     source = (REPO / "services" / "user-service" / "src" / "oauth.py").read_text(encoding="utf-8")
     assert f'OAUTH_STATE_COOKIE = "{e2e.OAUTH_STATE_COOKIE}"' in source
+
+
+# ------------------------------------------------------------------------------------- the second factor (WS-05.18a)
+
+TOTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # noqa: S105 - the test secret of RFC 6238
+MFA = "/api/v1/auth/mfa/"
+
+
+class _MfaStack:
+    """The auth site of one account, checking the codes as user-service does: in the window, and each step once."""
+
+    config = SimpleNamespace(env_file=Path("no-such-e2e.env"))
+
+    def __init__(self, *, enrolled=False, asks=True, limited=0, retry_after=7, full=()):
+        self.enrolled, self.asks, self.limited, self.used, self.sent = enrolled, asks, limited, 0, []
+        self.retry_after, self.full = retry_after, list(full)  # full: the routes that answer 429 once
+
+    def _code_works(self, code):
+        now = int(time.time() // 30)
+        step = next((s for s in (now - 1, now, now + 1) if pyotp.TOTP(TOTP_SECRET).generate_otp(s) == code), 0)
+        if step <= self.used:
+            return False
+        self.used = step
+        return True
+
+    def _edge_sync(self, method, path, *, site="api", json=None, token=None, headers=None):
+        assert (method, site) == ("POST", "auth")
+        self.sent.append((path.removeprefix("/api/v1/"), token, headers))
+        tokens = {**TOKENS, "recovery_codes": ["abcde-fghij"]}
+        if path == "/api/v1/auth/login":
+            step = {"mfa_required": True, "mfa_token": "m"} if self.enrolled else {
+                "mfa_enrollment_required": True, "enrollment_token": "e"}
+            return httpx.Response(200, json=step if self.asks else TOKENS)
+        if path == "/api/v1/users/account-setup":
+            return httpx.Response(204)
+        if (path.startswith(MFA) and self.limited) or path in self.full:
+            if path in self.full:
+                self.full.remove(path)
+            else:
+                self.limited -= 1
+            return httpx.Response(429, headers={"Retry-After": str(self.retry_after)})
+        if path == MFA + "enroll/start":
+            return httpx.Response(200, json={"secret": TOTP_SECRET, "otpauth_uri": "otpauth://totp/x"})
+        if path == "/api/v1/auth/reauth" and "password" in json:
+            return httpx.Response(400 if self.enrolled else 200, json={"reauth_token": f"for {json['purpose']}"})
+        if not self._code_works(json["code"]):
+            return httpx.Response(401, json={"error": {"code": "MFA_INVALID"}})
+        self.enrolled = True
+        return httpx.Response(200, json={"reauth_token": "with a code"} if path == "/api/v1/auth/reauth" else tokens)
+
+    async def edge(self, method, path, **request):
+        return self._edge_sync(method, path, **request)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The harness's clock, which its sleep moves; the stack reads the same one."""
+    now = SimpleNamespace(at=1_800_000_000.0, slept=[])
+
+    def sleep(seconds):
+        now.slept.append(seconds)
+        now.at += seconds
+
+    monkeypatch.setattr(e2e.time, "time", lambda: now.at)
+    monkeypatch.setattr(e2e.time, "sleep", sleep)
+    return now
+
+
+def _provision(stack, monkeypatch, **more):
+    printed = f"user_id={CHAT_USER.id}\nset_password_url=http://app.e2e.invalid/x?token=t\n"
+    monkeypatch.setattr(e2e, "_compose", lambda *_, **__: SimpleNamespace(returncode=0, stderr="", stdout=printed))
+    return e2e.provision_clinician(stack, "clin-x@test.invalid", "+15555550100", **more)
+
+
+async def test_mvp_344_a_clinician_enrolls_at_the_first_login_and_signs_in_again_with_a_code(monkeypatch, clock):
+    stack = _MfaStack()
+    clinician = _provision(stack, monkeypatch)
+    assert clinician.access_token == TOKENS["access_token"] and clinician.role == "clinician"
+    assert stack.sent == [("users/account-setup", None, None), ("auth/login", None, None),
+                          ("auth/mfa/enroll/start", "e", None), ("auth/mfa/enroll/confirm", "e", None)]
+    stack.sent.clear()
+    for _ in range(3):  # each needs a code of its own, within the same 30 seconds
+        assert await e2e.sign_in(stack, clinician) == TOKENS
+    assert [path for path, *_ in stack.sent] == ["auth/login", "auth/mfa/verify"] * 3
+    assert await e2e.reauth(stack, clinician) == "with a code"
+
+
+async def test_mvp_344_a_sign_in_waits_for_a_code_that_was_not_used(monkeypatch, clock):
+    """Each code works once, and one of the next 30 seconds works already: the second sign-in does not wait."""
+    clinician = _provision(_MfaStack(), monkeypatch)
+    assert clock.slept == []
+    app = clinician.authenticator
+    codes = [app.code() for _ in range(2)]
+    assert len(set(codes)) == 2 and len(clock.slept) == 1 and 0 < clock.slept[0] <= 30.5
+    assert TOTP_SECRET not in repr(clinician) and not any(code in repr(codes) for code in map(str, codes))
+
+
+async def test_mvp_344_a_patient_can_get_a_second_factor_too(clock):
+    stack = _MfaStack()
+    user = await e2e.enroll_second_factor(stack, CHAT_USER)
+    assert stack.sent == [("auth/reauth", CHAT_USER.access_token, None),
+                          ("auth/mfa/enroll/start", CHAT_USER.access_token, {"X-Reauth-Token": "for sensitive"}),
+                          ("auth/mfa/enroll/confirm", CHAT_USER.access_token, None)]
+    assert (user.id, user.access_token) == (CHAT_USER.id, CHAT_USER.access_token) and CHAT_USER.authenticator is None
+    assert await e2e.reauth(stack, user) == "with a code"
+
+
+async def test_mvp_344_the_harness_fails_when_no_second_factor_is_asked_for(monkeypatch, clock):
+    with pytest.raises(AssertionError, match="not asked to set up a second factor"):
+        _provision(_MfaStack(asks=False), monkeypatch)
+    stack = _MfaStack()
+    clinician = _provision(stack, monkeypatch)
+    stack.asks = False
+    with pytest.raises(AssertionError, match="not asked for the second factor"):
+        await e2e.sign_in(stack, clinician)
+    with pytest.raises(AssertionError, match="asks for a second factor"):
+        await e2e.sign_in(_MfaStack(enrolled=True), CHAT_USER)
+
+
+async def test_mvp_344_a_limited_second_factor_is_waited_out(monkeypatch, clock):
+    """All clients of a stack share one bucket of 10 a minute."""
+    assert _provision(_MfaStack(limited=2), monkeypatch).access_token == TOKENS["access_token"]
+    assert clock.slept == [7.0, 7.0]
+
+
+@pytest.mark.parametrize("offset", [0, 29])
+async def test_mvp_344_after_a_long_wait_the_harness_gives_a_code_of_then(monkeypatch, clock, offset):
+    """The body of before the 429 holds a code whose time is over when Retry-After has passed."""
+    clock.at += offset
+    enrolling = [MFA + "enroll/start", MFA + "enroll/confirm"]
+    stack = _MfaStack(retry_after=60, full=enrolling)
+    clinician = _provision(stack, monkeypatch)
+    stack.full = [MFA + "verify"]
+    assert await e2e.sign_in(stack, clinician) == TOKENS
+    stack.full = ["/api/v1/auth/reauth"]
+    assert await e2e.reauth(stack, clinician) == "with a code"
+    patients = _MfaStack(retry_after=60, full=["/api/v1/auth/reauth", *enrolling])
+    user = await e2e.enroll_second_factor(patients, CHAT_USER)
+    assert user.authenticator is not None and patients.enrolled and not patients.full
+    assert clock.slept.count(60.0) == 7
+
+
+async def test_mvp_344_a_limit_that_does_not_end_fails_the_step(clock):
+    stack = _MfaStack(limited=9)
+    with pytest.raises(AssertionError, match="enroll start: HTTP 429"):
+        await e2e.enroll_second_factor(stack, CHAT_USER)
+    assert clock.slept == [7.0] * (e2e.LOGIN_ATTEMPTS - 1)

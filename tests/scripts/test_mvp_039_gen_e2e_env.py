@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import base64
+import json
 import re
 import subprocess
 import sys
 from pathlib import Path
+
+from deploy.key_ids import fingerprint
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -107,7 +110,7 @@ def test_mvp_039_profiles_set_the_smtp_tls_mode(tmp_path):
     assert Path(env["SOLACE_SECRETS_DIR"].strip('"')) == secrets_dir
     # the Postgres TLS files (IF-22 names, SAN postgres) and the mailpit CA, certificate and key (SAN mailpit)
     assert {p.name for p in secrets_dir.iterdir()} - {"AUTH_SECRET_KEY", "ENCRYPTION_MASTER_KEY", "FERNET_FIELD_KEY",
-                                                      "BASIC_AUTH_HASH"} == {
+                                                      "BASIC_AUTH_HASH", "key-ids.json"} == {
         "postgres-ca.crt", "server.crt", "server.key", "e2e-ca.crt", "mailpit.crt", "mailpit.key"}
     assert "for postgres" in (secrets_dir / "server.crt").read_text() and "for mailpit" in (secrets_dir / "mailpit.crt").read_text()
     assert "for mailpit" in (secrets_dir / "e2e-ca.crt").read_text()
@@ -250,6 +253,9 @@ def test_mvp_039_strict_writes_secret_files_and_name_file_vars(tmp_path):
     assert r.returncode == 0, r.stderr
     env, secrets_dir = {k: v.strip('"') for k, v in _env(tmp_path).items()}, tmp_path / "run" / "secrets"
     files = {p.name: p.read_text(encoding="utf-8") for p in secrets_dir.iterdir() if p.name not in CERT_FILES}
+    ids = json.loads(files.pop("key-ids.json"))        # for the backup containers (WS-03.10)
+    assert ids["ENCRYPTION_MASTER_KEY"] == fingerprint("ENCRYPTION_MASTER_KEY", files["ENCRYPTION_MASTER_KEY"])
+    assert set(ids) == {"ENCRYPTION_MASTER_KEY", "ENCRYPTION_RETIRED_KEYS_JSON", "FERNET_FIELD_KEY", "retired"}
     assert set(files) == STRICT_FILES                                        # none for a dev-only secret
     assert not STRICT_FILES & env.keys()
     assert {n: env.get(f"{n}_FILE") for n in STRICT_FILES} == {n: f"/run/secrets/{n}" for n in STRICT_FILES}
@@ -281,3 +287,71 @@ def test_mvp_039_a_strict_rotation_replaces_the_secret_files(tmp_path):
     first = path.read_text(encoding="utf-8")
     assert _gen(tmp_path, "--certs-cmd", certs, "--rotate", **strict).returncode == 0
     assert path.read_text(encoding="utf-8") != first
+
+
+def test_mvp_037_a_strict_run_has_a_backup_target_of_its_own(tmp_path):
+    # never the registry's example, which is a path of a real host; docker-compose.backup.yml mounts only an existing one
+    registry = REGISTRY + ("- {name: BACKUP_TARGET_DIR, source: BACKUP_TARGET_DIR, services: [compose], secret: false, required_in_strict: true, "
+                           "dev_default: '', example: /mnt/solace-backup/postgres, notes: '', retired: false}\n")
+    certs = _fake_certs_cmd(tmp_path)
+    strict = {"registry": registry, "profile": "strict", "environment": "production"}
+    assert _gen(tmp_path, "--certs-cmd", certs, **strict).returncode == 0
+    target = tmp_path / "run" / "backup-target"
+    assert Path(_env(tmp_path)["BACKUP_TARGET_DIR"].strip('"')) == target and target.is_dir()
+    (target / "wal").mkdir()     # a rotated run has another key and another database: it must not find these
+    assert _gen(tmp_path, "--certs-cmd", certs, "--rotate", **strict).returncode == 0
+    assert target.is_dir() and not list(target.iterdir())
+    (tmp_path / "dev").mkdir()
+    assert _gen(tmp_path / "dev", "--certs-cmd", certs, registry=registry).returncode == 0
+    assert "BACKUP_TARGET_DIR" not in _env(tmp_path / "dev")     # dev runs without the backup fragment
+
+
+KEY_REGISTRY = REGISTRY + (
+    "- {name: AUTH_PRIVATE_KEY_PEM, source: AUTH_PRIVATE_KEY_PEM, services: [user-service], secret: true, format: pem}\n"
+    "- {name: AUTH_RETIRED_PUBLIC_KEYS_JSON, source: AUTH_RETIRED_PUBLIC_KEYS_JSON, services: [user-service], secret: true, format: json}\n"
+    "- {name: AUTH_PUBLIC_KEYS_JSON, source: AUTH_PUBLIC_KEYS_JSON, derive: rsa-user-keyset, services: [x], secret: true}\n"
+    "- {name: AUTH_ACTIVE_KID, source: AUTH_ACTIVE_KID, derive: rsa-user-kid, services: [x], secret: true}\n"
+    "- {name: SERVICE_TOKEN_PUBLIC_KEYS_JSON, source: SERVICE_TOKEN_PUBLIC_KEYS_JSON, derive: rsa-service-keyset, services: [x], secret: true}\n"
+    + "".join(f"- {{name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.{service}, services: [{service}], "
+              "secret: true, format: pem}\n" for service in (
+                  "orchestrator-service", "user-service", "safety-service", "notification-service", "diagnosis-service",
+                  "memory-service", "therapy-service", "personality-service", "analytics-service")))
+
+
+def test_mvp_209_strict_writes_the_signing_keys_and_their_keysets(tmp_path):
+    import json
+
+    from cryptography.hazmat.primitives import serialization
+
+    from solace_security.keys import KeyManager
+    r = _gen(tmp_path, "--certs-cmd", _fake_certs_cmd(tmp_path), registry=KEY_REGISTRY, profile="strict", environment="production")
+    assert r.returncode == 0, r.stderr
+    files = {p.name: p.read_text(encoding="utf-8") for p in (tmp_path / "run" / "secrets").iterdir()}
+    keyset = json.loads(files["SERVICE_TOKEN_PUBLIC_KEYS_JSON"])
+    assert len(set(keyset.values())) == 9
+    for service, public in keyset.items():
+        private = serialization.load_pem_private_key(files[f"SERVICE_TOKEN_PRIVATE_KEY_PEM.{service}"].encode(), password=None)
+        assert private.public_key() == serialization.load_pem_public_key(public.encode()), service
+    issuer = KeyManager(active_kid=files["AUTH_ACTIVE_KID"], private_pem=files["AUTH_PRIVATE_KEY_PEM"],
+                        public_keys=json.loads(files["AUTH_PUBLIC_KEYS_JSON"]))
+    assert issuer.kids() == [issuer.active_kid] and issuer.sign({"sub": "synthetic"})
+    assert files["AUTH_RETIRED_PUBLIC_KEYS_JSON"] == ""
+    env = _env(tmp_path)
+    assert env["AUTH_PUBLIC_KEYS_JSON_FILE"].strip('"') == "/run/secrets/AUTH_PUBLIC_KEYS_JSON"
+    assert not [name for name in env if "." in name]      # a file name with a dot is no variable
+    assert "BEGIN" not in (tmp_path / "run" / "e2e.env").read_text(encoding="utf-8") + r.stdout + r.stderr
+
+
+def test_mvp_209_dev_gets_no_signing_key(tmp_path):
+    # plain dev signs HS256, and its env file can hold neither the names with a dot nor a keyset
+    r = _gen(tmp_path, "--certs-cmd", _fake_certs_cmd(tmp_path), registry=KEY_REGISTRY)
+    assert r.returncode == 0, r.stderr
+    assert not [name for name in _env(tmp_path) if name.startswith(("SERVICE_TOKEN_", "AUTH_P", "AUTH_ACTIVE", "AUTH_RETIRED"))]
+    assert {p.name for p in (tmp_path / "run" / "secrets").iterdir()} == {"e2e-ca.crt", "mailpit.crt", "mailpit.key"}
+
+
+def test_mvp_209_a_keyset_without_all_its_keys_fails_loud(tmp_path):
+    registry = "\n".join(line for line in KEY_REGISTRY.splitlines() if "PEM.memory-service" not in line) + "\n"
+    r = _gen(tmp_path, "--certs-cmd", _fake_certs_cmd(tmp_path), registry=registry, profile="strict", environment="production")
+    assert r.returncode == 2 and "SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service" in r.stderr
+    assert not (tmp_path / "run").exists()

@@ -53,7 +53,7 @@ class TreatmentPlan:
     user_id: UUID = field(default_factory=uuid4)
     primary_diagnosis: str = ""
     secondary_diagnoses: list[str] = field(default_factory=list)
-    severity: SeverityLevel = SeverityLevel.MODERATE
+    severity: SeverityLevel | None = None  # None: nobody has stated one
     stepped_care_level: SteppedCareLevel = SteppedCareLevel.MEDIUM_INTENSITY
     primary_modality: TherapyModality = TherapyModality.CBT
     adjunct_modalities: list[TherapyModality] = field(default_factory=list)
@@ -133,7 +133,20 @@ class TreatmentPlanner:
             ),
         }
 
-    def calculate_stepped_care_level(self, phq9_score: int) -> SteppedCareLevel:
+    @staticmethod
+    def care_level(severity: SeverityLevel | None, phq9_score: int | None) -> SteppedCareLevel:
+        """The level of care for what is known: the higher one of the PHQ-9 score and the stated severity (D-05).
+
+        So a PHQ-9 of 20 or more, or a stated SEVERE, always means a referral. With neither it is MEDIUM_INTENSITY."""
+        levels = []
+        if phq9_score is not None:
+            levels.append(TreatmentPlanner.calculate_stepped_care_level(phq9_score))
+        if severity is not None:
+            levels.append(TreatmentPlanner._severity_to_stepped_care(severity))
+        return max(levels, default=SteppedCareLevel.MEDIUM_INTENSITY)
+
+    @staticmethod
+    def calculate_stepped_care_level(phq9_score: int) -> SteppedCareLevel:
         """
         Calculate stepped care level from PHQ-9 score.
 
@@ -201,7 +214,7 @@ class TreatmentPlanner:
         self,
         user_id: UUID,
         diagnosis: str,
-        severity: SeverityLevel,
+        severity: SeverityLevel | None,
         modality: TherapyModality,
         phq9_score: int | None = None,
         initial_goals: list[str] | None = None,
@@ -214,7 +227,7 @@ class TreatmentPlanner:
         Args:
             user_id: User identifier
             diagnosis: Primary diagnosis
-            severity: Symptom severity
+            severity: Symptom severity as stated, None when nobody has stated one
             modality: Primary therapy modality
             phq9_score: Baseline PHQ-9 score for stepped care routing
             initial_goals: Initial treatment goals
@@ -224,11 +237,11 @@ class TreatmentPlanner:
         Returns:
             Created treatment plan
         """
-        stepped_care_level = self.calculate_stepped_care_level(phq9_score) if phq9_score else self._severity_to_stepped_care(severity)
+        stepped_care_level = self.care_level(severity, phq9_score)
         initial_phase = self._determine_initial_phase(severity)
         adjunct_modalities = self._recommend_adjunct_modalities(diagnosis, modality, severity)
         target_weeks = self._estimate_treatment_duration(severity)
-        session_frequency = self._determine_session_frequency(stepped_care_level)
+        session_frequency = self.session_frequency(stepped_care_level)
 
         plan = TreatmentPlan(
             user_id=user_id,
@@ -253,12 +266,13 @@ class TreatmentPlanner:
 
         self._plans[plan.plan_id] = plan
         logger.info(
-            "treatment_plan_created", plan_id=str(plan.plan_id), severity=severity.value, modality=modality.value,
-            stepped_care_level=stepped_care_level.value,
+            "treatment_plan_created", plan_id=str(plan.plan_id), severity=severity.value if severity else None,
+            modality=modality.value, stepped_care_level=stepped_care_level.value,
         )
         return plan
 
-    def _severity_to_stepped_care(self, severity: SeverityLevel) -> SteppedCareLevel:
+    @staticmethod
+    def _severity_to_stepped_care(severity: SeverityLevel) -> SteppedCareLevel:
         """Map severity level to stepped care level when PHQ-9 unavailable."""
         mapping = {
             SeverityLevel.MINIMAL: SteppedCareLevel.WELLNESS,
@@ -269,7 +283,8 @@ class TreatmentPlanner:
         }
         return mapping.get(severity, SteppedCareLevel.MEDIUM_INTENSITY)
 
-    def _determine_session_frequency(self, level: SteppedCareLevel) -> int:
+    @staticmethod
+    def session_frequency(level: SteppedCareLevel) -> int:
         """Determine session frequency per week based on stepped care level."""
         frequency_map = {
             SteppedCareLevel.WELLNESS: 0,  # Monthly
@@ -280,7 +295,7 @@ class TreatmentPlanner:
         }
         return frequency_map.get(level, 1)
 
-    def _determine_initial_phase(self, severity: SeverityLevel) -> TreatmentPhase:
+    def _determine_initial_phase(self, severity: SeverityLevel | None) -> TreatmentPhase:
         """Determine initial treatment phase based on severity."""
         return TreatmentPhase.FOUNDATION
 
@@ -288,7 +303,7 @@ class TreatmentPlanner:
         self,
         diagnosis: str,
         primary_modality: TherapyModality,
-        severity: SeverityLevel,
+        severity: SeverityLevel | None,
     ) -> list[TherapyModality]:
         """Recommend adjunct modalities based on diagnosis."""
         adjuncts = []
@@ -305,10 +320,10 @@ class TreatmentPlanner:
                 adjuncts.append(TherapyModality.MI)
         return adjuncts[:2]
 
-    def _estimate_treatment_duration(self, severity: SeverityLevel) -> int:
+    def _estimate_treatment_duration(self, severity: SeverityLevel | None) -> int:
         """Estimate treatment duration in weeks."""
         base_weeks = 12
-        multiplier = self._settings.severity_session_multiplier.get(severity.value, 1.0)
+        multiplier = self._settings.severity_session_multiplier.get(severity.value, 1.0) if severity else 1.0
         return int(base_weeks * multiplier)
 
     def get_plan(self, plan_id: UUID) -> TreatmentPlan | None:
@@ -523,7 +538,7 @@ class TreatmentPlanner:
         if step_change:
             old_level = plan.stepped_care_level
             plan.stepped_care_level = new_stepped_care
-            plan.session_frequency_per_week = self._determine_session_frequency(new_stepped_care)
+            plan.session_frequency_per_week = self.session_frequency(new_stepped_care)
             logger.info("stepped_care_adjusted", plan_id=str(plan_id), old=old_level.value, new=new_stepped_care.value)
         return {
             "success": True,

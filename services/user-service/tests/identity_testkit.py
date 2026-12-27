@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable
+import base64
+from collections.abc import AsyncIterator, Awaitable, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 import jwt
+import pyotp
 from fastapi import FastAPI
 from fixtures import (
     InMemoryAccountTokenRepository,
@@ -20,12 +22,14 @@ from fixtures import (
 )
 
 from solace_infrastructure.runtime import ServiceRuntimeSpec, create_service_app
+from solace_security.phi_codec import PHIDecryptError
 from src.api import router as api_router  # noqa: F401 - for tests/realinfra, which take service names from here
 from src.api_auth import auth_router
 from src.auth import (
     InMemoryFailureCounter,
     InMemoryRefreshRotationStore,
-    RedisRefreshRotationStore,  # noqa: F401 - for tests/realinfra, which take service names from here
+    RedisFailureCounter,  # noqa: F401 - for tests/realinfra, which take service names from here
+    RedisRefreshRotationStore,  # noqa: F401
     RedisSessionManager,
     SessionConfig,
     SessionManager,
@@ -36,6 +40,11 @@ from src.domain.entities import User
 from src.domain.service import UserService
 from src.domain.value_objects import AccountStatus, UserRole
 from src.infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService
+from src.infrastructure.mfa_repository import (
+    CodeProof,  # noqa: F401 - for tests/realinfra
+    InMemoryMFARepository,
+    PostgresMFARepository,  # noqa: F401 - for tests/realinfra, like those below
+)
 from src.infrastructure.oauth_account_repository import (
     InMemoryOAuthAccountRepository,
     OAuthSubjectAlreadyLinked,  # noqa: F401 - for tests/realinfra, like the Postgres repositories below
@@ -49,8 +58,19 @@ from src.infrastructure.postgres_repository import (  # noqa: F401
     PostgresUserPreferencesRepository,
     PostgresUserRepository,
 )
-from src.infrastructure.repository import EntityNotFoundError  # noqa: F401
+from src.infrastructure.repository import EntityNotFoundError, RepositoryError  # noqa: F401
+from src.mfa import (
+    MFAAlreadyEnrolled,  # noqa: F401 - for tests/realinfra
+    MFAService,
+    TOTPVerifier,  # noqa: F401
+    hash_recovery_code,
+)
 from src.oauth import InMemoryOAuthStateStore, InMemoryOneTimeCodeStore, parse_allowed_origins
+from src.password_reset import (
+    InMemoryPasswordResetTokenStore,
+    PasswordResetService,
+    PostgresPasswordResetTokenStore,  # noqa: F401 - for tests/realinfra
+)
 
 SECRET = "test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"  # noqa: S105 - synthetic
 PASSWORD = "Correct-Horse-9"  # noqa: S105 - synthetic
@@ -101,6 +121,31 @@ def fake_codec(monkeypatch: Any) -> None:
                         lambda: SimpleNamespace(search_hash=lambda value, *, purpose: "h" * 64))
 
 
+class RecordingResetMailer:
+    """Keeps every mail that ``PasswordResetMailer`` would send: the address, the raw token and the minutes it works."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str, int]] = []
+
+    async def send(self, user: User, token: str, *, expiry_minutes: int) -> bool:
+        self.sent.append((user.email, token, expiry_minutes))
+        return True
+
+
+class PlainCodec:
+    """A reversible stand-in for the PHI codec: a stored secret never appears as it is."""
+
+    active_key_id = "k-test"
+
+    def encrypt(self, value: str, *, field: str, owner_id: Any) -> str:
+        return "enc:test:" + base64.urlsafe_b64encode(value.encode()).decode()
+
+    def decrypt(self, value: str, *, field: str, owner_id: Any) -> str:
+        if not value.startswith("enc:test:"):
+            raise PHIDecryptError(f"malformed ciphertext for field {field}")
+        return base64.urlsafe_b64decode(value.removeprefix("enc:test:")).decode()
+
+
 def redis_sessions(client: Any) -> RedisSessionManager:
     return RedisSessionManager(client, SessionConfig(secret_key=SECRET))
 
@@ -113,6 +158,9 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
     sessions = overrides.pop("session_manager", None) or SessionManager(SessionConfig(secret_key=SECRET))
     revoker = SessionRevoker(sessions, blacklist, access_token_ttl=timedelta(minutes=15))
     failure_counter = overrides.pop("failure_counter", None) or InMemoryFailureCounter()
+    factors = InMemoryMFARepository()
+    reset_store = overrides.pop("reset_store", None) or InMemoryPasswordResetTokenStore(account_tokens=account_tokens)
+    reset_mailer = overrides.pop("reset_mailer", None) or RecordingResetMailer()
     state = IdentityTestState(
         stats={}, initialized=True, settings=None, token_blacklist=blacklist, password_service=passwords,
         jwt_service=JWTService(JWTConfig(secret_key=SECRET), blacklist=blacklist),
@@ -120,7 +168,8 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
         account_token_repository=account_tokens,
         user_service=UserService(user_repository=users, preferences_repository=prefs,
                                  consent_repository=consents, password_service=passwords,
-                                 account_token_repository=account_tokens, oauth_account_repository=oauth_accounts),
+                                 account_token_repository=account_tokens, oauth_account_repository=oauth_accounts,
+                                 mfa_repository=factors, password_reset_store=reset_store),
         session_manager=sessions,
         session_revoker=revoker,
         rotation_store=InMemoryRefreshRotationStore(),
@@ -128,6 +177,10 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
         oauth_settings=None, oauth_state_store=None, oauth_http_client_factory=None, oauth_id_token_verifier=None,
         oauth_jwks_cache=None, oauth_code_store=None, oauth_allowed_origins=None,
         oauth_account_repository=oauth_accounts,
+        mfa_repository=factors, mfa_service=MFAService(factors, codec=PlainCodec()),
+        password_reset_store=reset_store, reset_mailer=reset_mailer,
+        password_reset=PasswordResetService(
+            reset_store, overrides.get("user_repository") or users, passwords, revoker, reset_mailer),
     )
     for name, value in overrides.items():
         setattr(state, name, value)
@@ -160,6 +213,18 @@ async def seed_user(state: IdentityTestState, *, email: str = "alice@example.com
     user = User(email=email, password_hash=state.password_service.hash_password(password), display_name="Test User",
                 role=role, status=status, email_verified=verified, **fields)
     return (await state.user_repository.save(user)).model_copy()
+
+
+async def seed_totp(state: IdentityTestState, user: User, *, recovery_codes: Sequence[str] = (),
+                    confirmed: bool = True) -> str:
+    """Give the user a second factor and return its base32 secret. No code of it counts as used."""
+    secret, codec = pyotp.random_base32(), PlainCodec()
+    stored = codec.encrypt(secret, field="user_mfa_factors.secret", owner_id=user.user_id)
+    assert await state.mfa_repository.upsert_pending_factor(user.user_id, stored, codec.active_key_id)
+    if confirmed:
+        assert await state.mfa_repository.confirm_factor(
+            user.user_id, 0, [hash_recovery_code(code) for code in recovery_codes], secret_ciphertext=stored)
+    return secret
 
 
 async def login(client: httpx.AsyncClient, *, email: str = "alice@example.com", password: str = PASSWORD,

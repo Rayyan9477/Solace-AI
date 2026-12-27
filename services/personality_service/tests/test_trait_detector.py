@@ -11,6 +11,9 @@ from services.personality_service.src.domain.trait_detector import (
     LIWCFeatureExtractor, LIWCFeatures, TraitDetectionResult,
 )
 
+LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
+             "relax with friends and talk about the new ideas we discovered together")
+
 
 class TestLIWCFeatureExtractor:
     """Tests for LIWC feature extraction."""
@@ -178,8 +181,7 @@ class TestTraitDetector:
     async def test_detect_with_sources(self, detector: TraitDetector) -> None:
         """Test detection with specific sources."""
         await detector.initialize()
-        text = "I enjoy exploring new ideas and understanding different perspectives on complex topics."
-        scores = await detector.detect(text, sources=[AssessmentSource.TEXT_ANALYSIS])
+        scores = await detector.detect(LONG_TEXT, sources=[AssessmentSource.TEXT_ANALYSIS])
         assert scores is not None
         assert len(scores.trait_scores) > 0, "Expected at least one trait score"
 

@@ -19,11 +19,12 @@ from pathlib import Path
 import pytest
 from websockets.sync.client import connect
 
+from tests.deploy.conftest import CADDY_IMAGE
+
 REPO = Path(__file__).resolve().parents[2]
 CADDYFILE = (REPO / "Caddyfile").read_text(encoding="utf-8")
 APP_UPSTREAMS = ("orchestrator-service:8000", "user-service:8001", "notification-service:8003")
 EDGE_IDLE_SECONDS = 60
-CADDY_IMAGE = "caddy:2.8-alpine"
 SITE_ENV = {"CADDY_API_SITE": "http://api.localhost:8088", "CADDY_AUTH_SITE": "http://auth.localhost:8088",
             "DOMAIN": "localhost", "CADDY_ADMIN_EMAIL": "dev-ops@example.invalid",
             "BASIC_AUTH_HASH": "$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG"}

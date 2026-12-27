@@ -149,6 +149,42 @@ class ReportGenerator(ABC):
         """Generate report from aggregated data."""
 
 
+def _average(metrics: list[AggregatedMetric]) -> float | None:
+    """Mean of the recorded values, None when there are none: an average of nothing is unknown, not 0."""
+    samples = sum(m.count for m in metrics)
+    return float(sum(m.sum_value for m in metrics) / Decimal(samples)) if samples else None
+
+
+def _average_minutes(durations_ms: list[AggregatedMetric]) -> float | None:
+    """Mean duration in minutes of the sessions that have one, None when none has."""
+    average_ms = _average(durations_ms)
+    return None if average_ms is None else average_ms / 60000
+
+
+def _percentage(part: int, whole: int, decimals: int = 1) -> str | None:
+    """Share of the whole as text, None when the whole is empty: a rate of nothing is unknown, not 0%."""
+    return f"{part / whole * 100:.{decimals}f}%" if whole else None
+
+
+def _note_nulls(data: dict[str, Any], counts: dict[str, str] | None = None) -> dict[str, Any]:
+    """Section data in which every null figure is named in the note, with the reason.
+
+    ``counts`` gives the event each count is made from. A count is null while the store has never counted
+    its metric: a plain 0 would tell the reader that nothing happened, also when no service publishes the
+    event. Every other figure is an average, a maximum or a rate, and is null when the period has nothing
+    to calculate it from.
+    """
+    counts = counts or {}
+    notes = [data["_note"]] if "_note" in data else []
+    for name in (name for name, value in data.items() if value is None and name in counts):
+        notes.append(f"{name}: not reported, which is not zero. Analytics has counted none since it started, "
+                     f"and cannot tell a quiet system from one in which no service publishes {counts[name]}.")
+    if uncalculated := [name for name, value in data.items() if value is None and name not in counts]:
+        notes.append(f"{', '.join(uncalculated)}: no value in this period, which is not zero. "
+                     "There was nothing to calculate it from.")
+    return {**data, "_note": " ".join(notes)} if notes else data
+
+
 class SessionSummaryReportGenerator(ReportGenerator):
     """Generate session summary reports."""
 
@@ -183,20 +219,17 @@ class SessionSummaryReportGenerator(ReportGenerator):
 
         total_sessions = sum(m.count for m in session_starts)
         completed_sessions = sum(m.count for m in session_ends)
-        avg_duration_ms = (
-            sum(m.sum_value for m in durations) / Decimal(max(1, sum(m.count for m in durations)))
-            if durations else Decimal("0")
-        )
+        avg_duration_minutes = _average_minutes(durations)
 
         overview_section = ReportSection(
             title="Session Overview",
             description="Summary of session activity during the reporting period",
-            data={
+            data=_note_nulls({
                 "total_sessions_started": total_sessions,
                 "total_sessions_completed": completed_sessions,
-                "completion_rate": f"{(completed_sessions / max(1, total_sessions)) * 100:.1f}%",
-                "average_duration_minutes": float(avg_duration_ms / Decimal("60000")),
-            },
+                "completion_rate": _percentage(completed_sessions, total_sessions),
+                "average_duration_minutes": avg_duration_minutes,
+            }),
         )
 
         hourly_data = [
@@ -224,7 +257,7 @@ class SessionSummaryReportGenerator(ReportGenerator):
             summary={
                 "total_sessions": total_sessions,
                 "completed_sessions": completed_sessions,
-                "avg_duration_minutes": float(avg_duration_ms / Decimal("60000")),
+                "avg_duration_minutes": avg_duration_minutes,
             },
         )
 
@@ -261,11 +294,11 @@ class SafetyOverviewReportGenerator(ReportGenerator):
         overview_section = ReportSection(
             title="Safety Overview",
             description="Summary of safety assessments and crisis events",
-            data={
+            data=_note_nulls({
                 "total_safety_checks": total_checks,
                 "total_crisis_events": total_crises,
-                "crisis_rate": f"{(total_crises / max(1, total_checks)) * 100:.2f}%",
-            },
+                "crisis_rate": _percentage(total_crises, total_checks, decimals=2),
+            }),
         )
 
         risk_distribution: dict[str, int] = {}
@@ -320,6 +353,12 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
             start_time=time_range.start,
             end_time=time_range.end,
         )
+        sessions_started = await store.get_aggregated(
+            "therapy.sessions_started",
+            window_type=AggregationWindow.DAY,
+            start_time=time_range.start,
+            end_time=time_range.end,
+        )
         engagement_metrics = await store.get_aggregated(
             "therapy.engagement_score",
             window_type=AggregationWindow.DAY,
@@ -328,20 +367,22 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
         )
 
         total_diagnoses = sum(m.count for m in diagnosis_metrics)
-        total_interventions = sum(m.count for m in therapy_metrics)
-        avg_engagement = (
-            sum(m.sum_value for m in engagement_metrics) / Decimal(max(1, sum(m.count for m in engagement_metrics)))
-            if engagement_metrics else Decimal("0")
+        total_interventions = (
+            sum(m.count for m in therapy_metrics)
+            if "therapy.interventions" in await store.get_metric_names() else None
         )
+        total_sessions_started = sum(m.count for m in sessions_started)
+        avg_engagement = _average(engagement_metrics)
 
         overview_section = ReportSection(
             title="Clinical Activity Overview",
             description="Summary of diagnostic and therapeutic activities",
-            data={
+            data=_note_nulls({
                 "total_diagnostic_assessments": total_diagnoses,
                 "total_therapeutic_interventions": total_interventions,
-                "average_engagement_score": float(avg_engagement),
-            },
+                "total_therapy_sessions_started": total_sessions_started,
+                "average_engagement_score": avg_engagement,
+            }, {"total_therapeutic_interventions": "therapy.intervention.delivered"}),
         )
 
         modality_usage: dict[str, int] = {}
@@ -366,7 +407,8 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
             summary={
                 "total_diagnoses": total_diagnoses,
                 "total_interventions": total_interventions,
-                "avg_engagement": float(avg_engagement),
+                "total_therapy_sessions_started": total_sessions_started,
+                "avg_engagement": avg_engagement,
                 "modality_distribution": modality_usage,
             },
         )
@@ -392,26 +434,42 @@ class OperationalHealthReportGenerator(ReportGenerator):
             end_time=time_range.end,
         )
 
-        total_responses = sum(m.count for m in response_times)
-        total_time_ms = sum(m.sum_value for m in response_times)
-        avg_response_time = total_time_ms / Decimal(max(1, total_responses)) if response_times else Decimal("0")
-        max_response_time = max((m.max_value or Decimal("0")) for m in response_times) if response_times else Decimal("0")
+        metric_names = await store.get_metric_names()
+        total_responses = (
+            sum(m.count for m in response_times) if "response.generation_time_ms" in metric_names else None
+        )
+        avg_response_time = _average(response_times)
+        slowest = max((m.max_value for m in response_times if m.max_value is not None), default=None)
+        max_response_time = None if slowest is None else float(slowest)
 
         performance_section = ReportSection(
             title="System Performance",
             description="Response time and throughput metrics",
-            data={
+            data=_note_nulls({
                 "total_responses_generated": total_responses,
-                "average_response_time_ms": float(avg_response_time),
-                "max_response_time_ms": float(max_response_time),
-            },
+                "average_response_time_ms": avg_response_time,
+                "max_response_time_ms": max_response_time,
+            }, {"total_responses_generated": "session.response.generated"}),
         )
 
-        event_summary = await aggregator.get_event_summary()
+        # From the store and not from get_event_summary(), whose totals have no period.
+        throughput: dict[str, int] = {}
+        for name in metric_names:
+            if not name.startswith("events."):
+                continue
+            count = sum(m.count for m in await store.get_aggregated(
+                name,
+                window_type=AggregationWindow.HOUR,
+                start_time=time_range.start,
+                end_time=time_range.end,
+            ))
+            if count:
+                throughput[name.removeprefix("events.")] = count
         throughput_section = ReportSection(
-            title="Event Throughput",
-            description="Event processing volume by type",
-            data=event_summary,
+            title="Session, Memory and Personality Event Throughput",
+            description="Events that happened in the reporting period, by type; "
+                        "safety, therapy and diagnosis events are not in it",
+            data=throughput,
         )
 
         return Report(
@@ -424,8 +482,8 @@ class OperationalHealthReportGenerator(ReportGenerator):
             sections=[performance_section, throughput_section],
             summary={
                 "total_responses": total_responses,
-                "avg_response_time_ms": float(avg_response_time),
-                "max_response_time_ms": float(max_response_time),
+                "avg_response_time_ms": avg_response_time,
+                "max_response_time_ms": max_response_time,
             },
         )
 
@@ -444,7 +502,7 @@ class EngagementMetricsReportGenerator(ReportGenerator):
         store = aggregator.store
 
         messages = await store.get_aggregated(
-            "events.message.sent",
+            "events.session.message.received",
             window_type=AggregationWindow.HOUR,
             start_time=time_range.start,
             end_time=time_range.end,
@@ -462,23 +520,26 @@ class EngagementMetricsReportGenerator(ReportGenerator):
             end_time=time_range.end,
         )
 
-        total_messages = sum(m.count for m in messages)
         total_sessions = sum(m.count for m in session_starts)
-        avg_messages_per_session = total_messages / max(1, total_sessions)
-        total_duration_ms = sum(m.sum_value for m in session_durations)
-        avg_session_minutes = float(
-            total_duration_ms / Decimal(max(1, total_sessions)) / Decimal("60000")
-        ) if session_durations else 0.0
+        total_messages: int | None = None
+        avg_messages_per_session: float | None = None
+        if "events.session.message.received" in await store.get_metric_names():
+            total_messages = sum(m.count for m in messages)
+            if total_sessions:
+                avg_messages_per_session = round(total_messages / total_sessions, 1)
+        avg_session_minutes = _average_minutes(session_durations)
+        if avg_session_minutes is not None:
+            avg_session_minutes = round(avg_session_minutes, 1)
 
         engagement_section = ReportSection(
             title="User Engagement Overview",
             description="User interaction volume and depth during the reporting period",
-            data={
+            data=_note_nulls({
                 "total_messages": total_messages,
                 "total_sessions": total_sessions,
-                "avg_messages_per_session": round(avg_messages_per_session, 1),
-                "avg_session_duration_minutes": round(avg_session_minutes, 1),
-            },
+                "avg_messages_per_session": avg_messages_per_session,
+                "avg_session_duration_minutes": avg_session_minutes,
+            }, {"total_messages": "session.message.received"}),
         )
 
         daily_data = [
@@ -505,8 +566,8 @@ class EngagementMetricsReportGenerator(ReportGenerator):
             summary={
                 "total_messages": total_messages,
                 "total_sessions": total_sessions,
-                "avg_messages_per_session": round(avg_messages_per_session, 1),
-                "avg_session_minutes": round(avg_session_minutes, 1),
+                "avg_messages_per_session": avg_messages_per_session,
+                "avg_session_minutes": avg_session_minutes,
             },
         )
 
@@ -547,20 +608,31 @@ class ComplianceAuditReportGenerator(ReportGenerator):
             end_time=time_range.end,
         )
 
+        messages_received = await store.get_aggregated(
+            "events.session.message.received",
+            window_type=AggregationWindow.DAY,
+            start_time=time_range.start,
+            end_time=time_range.end,
+        )
+
+        total_messages = (
+            sum(m.count for m in messages_received)
+            if "events.session.message.received" in await store.get_metric_names() else None
+        )
         total_checks = sum(m.count for m in safety_checks)
         total_crises = sum(m.count for m in crisis_events)
         total_escalations = sum(m.count for m in escalations)
-        escalation_rate = total_escalations / max(1, total_crises) if total_crises > 0 else 0.0
+        escalation_rate = _percentage(total_escalations, total_crises)
 
         safety_section = ReportSection(
             title="Safety Compliance",
             description="Safety check coverage and crisis response metrics",
-            data={
+            data=_note_nulls({
                 "total_safety_assessments": total_checks,
                 "total_crisis_detections": total_crises,
                 "total_escalations_triggered": total_escalations,
-                "escalation_rate": f"{escalation_rate * 100:.1f}%",
-            },
+                "escalation_rate": escalation_rate,
+            }),
         )
 
         daily_data = [
@@ -579,9 +651,13 @@ class ComplianceAuditReportGenerator(ReportGenerator):
         compliance_section = ReportSection(
             title="Regulatory Compliance Status",
             description="Key compliance indicators",
-            data={
-                "safety_check_coverage": f"{min(100, total_checks / max(1, total_crises) * 100):.0f}%",
-                "escalation_protocol_adherence": f"{escalation_rate * 100:.1f}%",
+            data=_note_nulls({
+                # Analytics sees the assessments that ran, not the messages that went unscreened, so it
+                # cannot state a coverage. The two raw counts stand beside it, unrelated to each other.
+                "safety_check_coverage": "not_assessed",
+                "safety_assessments": total_checks,
+                "messages_received": total_messages,
+                "escalation_protocol_adherence": escalation_rate,
                 # A-1 (HIPAA): analytics cannot itself verify retention or audit-chain
                 # integrity — hardcoding True falsely asserted compliance on a
                 # compliance report. Report honestly as not-self-assessed; these must
@@ -591,7 +667,7 @@ class ComplianceAuditReportGenerator(ReportGenerator):
                 "audit_log_integrity": "not_assessed",
                 "_note": "retention + audit-chain integrity are verified externally "
                          "(retention job / audit service), not by analytics.",
-            },
+            }, {"messages_received": "session.message.received"}),
         )
 
         return Report(
@@ -606,7 +682,7 @@ class ComplianceAuditReportGenerator(ReportGenerator):
                 "total_safety_assessments": total_checks,
                 "total_crisis_detections": total_crises,
                 "total_escalations": total_escalations,
-                "escalation_rate_pct": round(escalation_rate * 100, 1),
+                "escalation_rate_pct": round(total_escalations / total_crises * 100, 1) if total_crises else None,
             },
         )
 
@@ -653,6 +729,18 @@ class ReportService:
 
         logger.info("generating_report", report_type=report_type.value, period=time_range.period.value)
         report = await generator.generate(self._aggregator, time_range)
+        # The counters are in memory (D-18): a report must say what period it can speak for.
+        coverage_start = self._aggregator.store.coverage_start()
+        counted_from, counted_to = self._aggregator.store.counted_period(time_range.start, time_range.end)
+        report = report.model_copy(update={"summary": {
+            **report.summary,
+            "coverage_start": coverage_start.isoformat(),
+            "coverage_complete": time_range.start >= coverage_start,
+            # Old records are kept by the hour and removed after the retention, so this can be wider or
+            # shorter than the asked range.
+            "counted_from": counted_from.isoformat(),
+            "counted_to": counted_to.isoformat(),
+        }})
         self._report_cache[cache_key] = (report, datetime.now(timezone.utc))
         if len(self._report_cache) > 128:
             oldest_key = next(iter(self._report_cache))

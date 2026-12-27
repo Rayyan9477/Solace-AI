@@ -27,6 +27,8 @@ from src.domain.entities import User
 from src.domain.service import UserService
 from src.domain.value_objects import AccountStatus, UserRole
 from src.infrastructure import postgres_repository, repository
+from src.infrastructure.mfa_repository import InMemoryMFARepository
+from src.mfa import MFAService
 from src.oauth import _mark_email_verified
 
 OLD, NEW, REHASHED = "synthetic-old", "synthetic-new", "synthetic-rehashed"
@@ -161,7 +163,8 @@ async def _google(env) -> str:
 
 async def _login(env) -> str:
     request = SimpleNamespace(client=None, headers={}, app=SimpleNamespace(
-        state=SimpleNamespace(service=SimpleNamespace(increment_stat=lambda name: None))))
+        state=SimpleNamespace(service=SimpleNamespace(
+            increment_stat=lambda name: None, mfa_service=MFAService(InMemoryMFARepository())))))
     pair = SimpleNamespace(access_token="a", refresh_token="r", token_type="bearer", expires_in=60)
     try:
         await login(LoginRequest(email=EMAIL, password=PASSWORD), request, password_service=env.passwords,

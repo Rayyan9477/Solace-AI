@@ -34,6 +34,7 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import fields
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
@@ -44,8 +45,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from solace_infrastructure.runtime import is_strict_environment
 from solace_security.phi_codec import PHICodec, PHIDecryptError
 
+from ..domain.confidence import without_escalated
 from ..domain.erasure import ERASED_MARKER_TTL_SECONDS, ERASURE_TIME_TTL_SECONDS, Erasure
-from ..domain.models import SessionErased, SessionState
+from ..domain.models import DIALOGUE_PHASES, SessionErased, SessionState
 from ..domain.service import DiagnosisService
 from ..domain.symptom_extractor import restate
 from ..schemas import DiagnosisPhase, DifferentialDTO, ReasoningStep, ReasoningStepResultDTO, SymptomDTO
@@ -83,6 +85,8 @@ def _session_to_dict(session: SessionState, settings: DiagnosisSessionRedisSetti
         "differential": session.differential.model_dump(mode="json") if session.differential else None,
         "differential_symptoms": (None if session.differential_symptoms is None
                                   else [s.model_dump(mode="json") for s in session.differential_symptoms]),
+        "withheld_confidence": None if session.withheld_confidence is None else str(session.withheld_confidence),
+        "requires_clinical_review": session.requires_clinical_review,
         "messages": messages,
         "messages_dropped": session.messages_total - len(messages),
         "started_at": session.started_at.isoformat(),
@@ -92,6 +96,8 @@ def _session_to_dict(session: SessionState, settings: DiagnosisSessionRedisSetti
         "crisis_watch_turns_left": session.crisis_watch_turns_left,
         "crisis_watch_until": session.crisis_watch_until.isoformat() if session.crisis_watch_until else None,
         "phase_before_crisis": session.phase_before_crisis.value if session.phase_before_crisis else None,
+        "turns_in_phase": session.turns_in_phase,
+        "finding_pending": session.finding_pending,
         "version": session.version,
         "write_id": session.write_id,
         "updated_at": session.updated_at.isoformat(),
@@ -115,6 +121,9 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
             None if data.get("differential_symptoms") is None
             else [SymptomDTO.model_validate(s) for s in data["differential_symptoms"]]
         ),
+        withheld_confidence=(
+            None if data.get("withheld_confidence") is None else Decimal(data["withheld_confidence"])),
+        requires_clinical_review=data.get("requires_clinical_review", False),
         messages=data.get("messages", []),
         started_at=datetime.fromisoformat(data["started_at"]),
         reasoning_history=[
@@ -133,6 +142,9 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
             if data.get("phase_before_crisis")
             else None
         ),
+        # Missing in a blob of an older version: the pace starts anew, with the next finding.
+        turns_in_phase=data.get("turns_in_phase", 0),
+        finding_pending=data.get("finding_pending", False),
         version=data.get("version", 0),
         write_id=data.get("write_id", ""),  # missing in a blob of an older version
         updated_at=(
@@ -143,8 +155,20 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
         messages_dropped=data.get("messages_dropped", 0),
         steps_dropped=data.get("steps_dropped", 0),
     )
+    if "requires_clinical_review" not in data and session.differential is not None:
+        _apply_tiers(session)
     session.messages_stored, session.steps_stored = session.messages_total, session.steps_total
     return session
+
+
+def _apply_tiers(session: SessionState) -> None:
+    """Withhold what an older version still showed (MVP-130). It also did not say whether a clinician has to look at the
+    session: unknown means yes."""
+    shown, session.withheld_confidence = without_escalated(
+        DiagnosisService._hypotheses_of(session.differential), session.symptoms)
+    session.differential = session.differential.model_copy(
+        update={"primary": shown[0] if shown else None, "alternatives": shown[1:]})
+    session.requires_clinical_review = True
 
 
 def _digest(session: SessionState, settings: DiagnosisSessionRedisSettings) -> str:
@@ -199,28 +223,58 @@ def _merge_crisis_watch(target: SessionState, committed: SessionState) -> None:
     target.phase_before_crisis = committed.phase_before_crisis
 
 
+def _dialogue_phase(session: SessionState) -> DiagnosisPhase:
+    """The phase of the dialogue, also while a crisis interrupts it."""
+    if session.phase is DiagnosisPhase.CRISIS:
+        return session.phase_before_crisis or DiagnosisPhase.RAPPORT
+    return session.phase
+
+
+def _merge_watch_and_phase(target: SessionState, committed: SessionState) -> None:
+    """Merge the safety flags, the crisis watch and the dialogue phase of two copies. A session never goes back a phase
+    (MVP-048), so the later one stands: in a crisis, or when its watch is over in one copy, as the phase after it."""
+    later = max(_dialogue_phase(target), _dialogue_phase(committed), key=DIALOGUE_PHASES.index)
+    merge_safety_flags(target, committed)
+    if target.phase is DiagnosisPhase.CRISIS:
+        target.phase_before_crisis = later
+    else:
+        target.phase = later
+
+
+def _merge_pace(target: SessionState, committed: SessionState) -> None:
+    """Merge the pace of two copies to the slower one (MVP-048). Copies in two phases disagree about the turns of the
+    later one, which are counted anew. A finding waits only if it waits in both copies: one may have moved on with it."""
+    same = target.phase is committed.phase
+    target.turns_in_phase = min(target.turns_in_phase, committed.turns_in_phase) if same else 0
+    target.finding_pending = target.finding_pending and committed.finding_pending
+
+
 def merge_concurrent_turns(target: SessionState, committed: SessionState) -> None:
     """Bring into ``target`` everything that another worker has stored in ``committed`` since the two copies parted:
     its turns come first, those of ``target`` that are not stored yet follow."""
-    merge_safety_flags(target, committed)
+    _merge_pace(target, committed)
+    _merge_watch_and_phase(target, committed)
     messages, steps = _joined_messages(target, committed), _joined_steps(target, committed)
     target.messages, target.messages_dropped = messages.entries, committed.messages_dropped
     target.reasoning_history = committed.reasoning_history + steps.unstored
     target.steps_dropped = committed.steps_dropped
     target.messages_stored, target.steps_stored = committed.messages_total, committed.steps_total
     target.stored_digest = committed.stored_digest
+    target.requires_clinical_review = target.requires_clinical_review or committed.requires_clinical_review
     known = {s.name.lower() for s in committed.symptoms}
     new_symptoms = [s for s in target.symptoms if s.name.lower() not in known]
-    if _has_hypothesis(committed.differential):
-        # A differential follows from the symptoms: ours is the better one only if this copy knows one more of them. A
-        # caller may hold the ids of the other one, so ours takes them over.
-        if new_symptoms and _has_hypothesis(target.differential):
+    ours = {s.name.lower(): s for s in target.symptoms}
+    target.symptoms = [restate(s, ours.get(s.name.lower(), s)) for s in committed.symptoms] + new_symptoms
+    if _has_finding(committed):
+        # A differential follows from the symptoms, and from all that is known about them. A caller may hold the ids of
+        # the other one, so ours takes them over.
+        if _has_finding(target) and DiagnosisService._replaces(target, committed, target.symptoms,
+                                                               otherwise=bool(new_symptoms)):
             target.differential = DiagnosisService._with_ids_of(committed.differential, target.differential)
         else:
             target.differential = committed.differential
             target.differential_symptoms = committed.differential_symptoms
-    ours = {s.name.lower(): s for s in target.symptoms}
-    target.symptoms = [restate(s, ours.get(s.name.lower(), s)) for s in committed.symptoms] + new_symptoms
+            target.withheld_confidence = committed.withheld_confidence
 
 
 def is_other_write(stored: SessionState, session: SessionState) -> bool:
@@ -237,15 +291,18 @@ def adopt_stored_copy(session: SessionState, stored: SessionState) -> None:
     if messages.unstored or _joined_steps(session, stored).unstored:
         # Without a turn that this worker lacks it is an older copy: our dialogue phase and differential are the later.
         older = not messages.has_news
+        found, withheld = _has_finding(session), session.withheld_confidence
         differential, source = session.differential, session.differential_symptoms
-        if not older and DiagnosisPhase.CRISIS not in (session.phase, stored.phase):
-            session.phase = stored.phase
+        turns, pending = session.turns_in_phase, session.finding_pending
         merge_concurrent_turns(session, stored)
-        if older and _has_hypothesis(differential):
+        if older:
+            session.turns_in_phase, session.finding_pending = turns, pending
+        if older and found:
             session.differential, session.differential_symptoms = differential, source
+            session.withheld_confidence = withheld
         session.version, session.write_id = stored.version, stored.write_id
         return
-    merge_safety_flags(stored, session)
+    _merge_watch_and_phase(stored, session)
     stored.messages = messages.entries
     for item in fields(stored):
         if item.name != "removed":
@@ -340,8 +397,9 @@ def _turns(entries: list[Any], begins_turn: Callable[[Any], bool]) -> list[list[
     return turns
 
 
-def _has_hypothesis(differential: DifferentialDTO | None) -> bool:
-    return differential is not None and bool(differential.primary or differential.alternatives)
+def _has_finding(session: SessionState) -> bool:
+    """Whether the copy has a hypothesis, or had one that is withheld (MVP-130)."""
+    return session.withheld_confidence is not None or bool(DiagnosisService._hypotheses_of(session.differential))
 
 
 class SessionPersistConflict(RuntimeError):

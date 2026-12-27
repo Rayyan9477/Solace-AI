@@ -53,10 +53,18 @@ class ResponseGenerator:
 
     @staticmethod
     def generate_initial_message(session_number: int, treatment_plan: TreatmentPlanDTO) -> str:
-        """Generate initial session greeting."""
+        """Generate initial session greeting. It recommends a human clinician when the plan needs one (D-05), and says
+        no score, severity or diagnosis."""
         if session_number == 1:
-            return "Welcome to your first session. This is a safe space where we can work together on your well-being. How are you feeling today?"
-        return f"Welcome back to session {session_number}. I'm glad you're here. How have things been since we last spoke?"
+            welcome = "Welcome to your first session. This is a safe space where we can work together on your well-being."
+            question = "How are you feeling today?"
+        else:
+            welcome = f"Welcome back to session {session_number}. I'm glad you're here."
+            question = "How have things been since we last spoke?"
+        if treatment_plan.referral_required:
+            welcome += (" I also recommend that you talk with a licensed clinician, such as a doctor or a therapist. "
+                        "I can support you along the way, but I can't replace that care.")
+        return f"{welcome} {question}"
 
     @staticmethod
     def generate_suggested_agenda(treatment_plan: TreatmentPlanDTO, session_number: int) -> list[str]:

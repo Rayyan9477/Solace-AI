@@ -5,6 +5,8 @@ from pathlib import Path
 import pytest, yaml
 
 REPO = Path(__file__).resolve().parents[2]
+# the references of the compose files, so that a test runs what compose runs
+PROMETHEUS_IMAGE = "prom/prometheus:v2.47.0@sha256:c5dd3503828713c4949ae1bccd1d8d69f382c33d441954674a6b78ebe69c3331"
 EXPECTED = {"orchestrator-service:8000": "orchestrator-service", "user-service:8001": "user-service",
             "safety-service:8002": "safety-service", "notification-service:8003": "notification-service",
             "diagnosis-service:8004": "diagnosis-service", "memory-service:8005": "memory-service",
@@ -30,6 +32,6 @@ def test_no_dead_jobs():
 @pytest.mark.realinfra
 def test_promtool_accepts_the_config():
     out = subprocess.run(["docker", "run", "--rm", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
-                          "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "check", "config", "/etc/prometheus/prometheus.yml"],
+                          "--entrypoint", "promtool", PROMETHEUS_IMAGE, "check", "config", "/etc/prometheus/prometheus.yml"],
                          capture_output=True, text=True, timeout=180)
     assert out.returncode == 0, out.stdout + out.stderr

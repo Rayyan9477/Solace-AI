@@ -214,7 +214,7 @@ async def test_mvp_195_a_turn_without_a_treatment_plan_is_still_stored(message: 
         assert result.success is True and "treatment_plan_unavailable" in result.degraded
     stored = await store.get_session(start.session_id)
     assert (stored.current_risk, stored.safety_flags) == (screen.level, sorted(screen.categories))
-    assert len(stored.messages) == 1
+    assert len(stored.messages) == (1 if message == NORMAL else 2)  # MVP-206: the check-in is recorded
 
 
 async def test_mvp_195_the_risk_survives_a_concurrent_turn_during_the_memory_wait() -> None:

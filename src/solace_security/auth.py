@@ -18,6 +18,9 @@ from pydantic import AliasChoices, BaseModel, Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
+from .keys import KeyManager, ServiceKeyring, TokenKeyConfigError
+from .production_guards import is_strict_environment
+
 logger = structlog.get_logger(__name__)
 
 # The longest the revocation lookups of one request may take together, whichever client serves
@@ -70,13 +73,10 @@ class AuthSettings(BaseSettings):
     private_key_pem: SecretStr | None = Field(default=None, description="RS256 private key PEM (issuer only)")
     active_kid: str | None = Field(default=None, description="Key id stamped in newly-issued RS256 tokens")
     public_keys_json: str | None = Field(default=None, description="JSON {kid: public_pem} verification keyset")
-    # P1-1 rollout posture: dual-accept is the DEFAULT so flipping a validator into RS256
-    # mode does not instantly reject still-live legacy HS256 user tokens. RS256-STRICT
-    # rejection (False) is an explicit OPS/CONFIG opt-in (AUTH_ACCEPT_LEGACY_HS256=false),
-    # performed only after issuance has fully migrated to RS256. The flag is inert while a
-    # validator is in plain HS256 mode (algorithm != RS256), so this default changes no
-    # current behavior — it only makes future RS256-mode validators dual-accept by default.
-    accept_legacy_hs256: bool = Field(default=True, description="Accept legacy HS256 user tokens during the RS256 transition")
+    # Off (D-03, MVP-209): every backend container holds the HS256 secret, so an RS256 validator that
+    # still takes HS256 user tokens lets any of them sign as any user. Strict environments refuse True.
+    # Without effect while a validator is in plain HS256 mode (algorithm != RS256).
+    accept_legacy_hs256: bool = Field(default=False, description="Accept legacy HS256 user tokens during the RS256 transition")
     access_token_expire_minutes: int = Field(default=30)
     refresh_token_expire_days: int = Field(default=7)
     api_key_expire_days: int = Field(default=365)
@@ -87,7 +87,7 @@ class AuthSettings(BaseSettings):
     max_failed_attempts: int = Field(default=5)
     lockout_duration_minutes: int = Field(default=15)
     model_config = SettingsConfigDict(
-        env_prefix="AUTH_", env_file=".env", extra="ignore"
+        env_prefix="AUTH_", env_file=".env", extra="ignore", hide_input_in_errors=True
     )
 
     @classmethod
@@ -113,13 +113,32 @@ class AuthSettings(BaseSettings):
         return cls(secret_key=SecretStr("dev-only-insecure-key-32-bytes!!"), algorithm=algorithm)
 
     def model_post_init(self, __context: Any) -> None:
-        """Validate secret key after initialization."""
+        """Validate the secret key, and in strict environments the RS256 rules, after initialization."""
         key_value = self.secret_key.get_secret_value()
         if len(key_value) < 32:
             raise ValueError(
                 f"AUTH_SECRET_KEY must be at least 32 bytes, got {len(key_value)}. "
                 'Generate a secure key with: python -c "import secrets; print(secrets.token_urlsafe(32))"'
             )
+        if is_strict_environment():
+            require_strict_token_settings(self)
+
+
+def require_strict_token_settings(settings: AuthSettings) -> None:
+    """Refuse settings under which a holder of the shared secret could sign user tokens (D-03, MVP-209).
+
+    ``AuthSettings`` calls it when the bare ``ENVIRONMENT`` is strict. A service that is strict through its
+    own environment variable calls it itself.
+
+    Raises:
+        TokenKeyConfigError: names the variable to set, never a value.
+    """
+    if settings.algorithm != "RS256":
+        raise TokenKeyConfigError("AUTH_ALGORITHM must be RS256 in staging and production")
+    if settings.accept_legacy_hs256:
+        raise TokenKeyConfigError("AUTH_ACCEPT_LEGACY_HS256 must be false in staging and production")
+    if not (settings.public_keys_json or "").strip():
+        raise TokenKeyConfigError("AUTH_PUBLIC_KEYS_JSON must hold the user-token keys in staging and production")
 
 
 class TokenPayload(BaseModel):
@@ -455,6 +474,10 @@ class RedisLoginAttemptTracker(LoginAttemptTracker):
 # a year.
 _ACCEPTED_WITHOUT_REVOCATION_CHECK = frozenset({TokenType.ACCESS, TokenType.SERVICE})
 
+SERVICE_KEYS_REQUIRED = (
+    "SERVICE_TOKEN_PRIVATE_KEY_PEM and SERVICE_TOKEN_PUBLIC_KEYS_JSON must be set in staging and production"
+)
+
 
 def _consume_outcome(lookup: asyncio.Future[Any]) -> None:
     # An abandoned lookup must not log "exception was never retrieved" with the exception's text.
@@ -469,12 +492,21 @@ class JWTManager:
         self,
         settings: AuthSettings | None = None,
         token_blacklist: TokenBlacklist | None = None,
+        service_name: str | None = None,
     ) -> None:
+        """``service_name`` is the identity of this process: with service keys, the only one it can sign for.
+
+        Raises:
+            TokenKeyConfigError: a signing key is wrong or half configured.
+        """
         self._settings = settings or AuthSettings()
         self._secret = self._settings.secret_key.get_secret_value()
         # RS256 signing/verification keyset (C.3). Empty in HS256 mode.
-        from .keys import KeyManager
         self._keys = KeyManager.from_settings(self._settings)
+        # The keys of the service tokens (MVP-209). Empty in plain development.
+        self._service_keys = ServiceKeyring.from_env(service_name)
+        self._service_keys.refuse_shared_keys(self._keys.public_keys())
+        self._hs256_service_tokens = not (self._service_keys.configured or is_strict_environment())
         if token_blacklist is None:
             raise ValueError("token_blacklist is required for JWTManager. Pass a TokenBlacklist implementation.")
         self._blacklist = token_blacklist
@@ -559,7 +591,12 @@ class JWTManager:
         extra_metadata: dict[str, str] | None = None,
     ) -> str:
         """Mint a service token. ``extra_metadata`` (for example ``obo_sub``) is merged into
-        ``metadata`` after ``service_name``, which it may not override (IF-04)."""
+        ``metadata`` after ``service_name``, which it may not override (IF-04).
+
+        Raises:
+            ValueError: with service keys, ``service_name`` is not this process's own; in a strict
+                environment, there are no service keys.
+        """
         metadata: dict[str, Any] = {"service_name": service_name}
         if extra_metadata:
             if "service_name" in extra_metadata:
@@ -600,15 +637,27 @@ class JWTManager:
             return False
         return await self._blacklist.is_blacklisted(jti)
 
+    @property
+    def has_service_keys(self) -> bool:
+        """Whether service tokens are RS256 here, each signed with the key of its service."""
+        return self._service_keys.configured
+
+    @property
+    def signs_with_service_key(self) -> bool:
+        """Whether this process signs its service tokens with a key of its own."""
+        return self._service_keys.can_sign
+
     def _decode_claims(
         self, token: str, expected_type: TokenType | None = None
     ) -> AuthenticationResult:
         """Decode and validate a JWT token without asking the revocation store.
 
-        Algorithm-aware (C.3): RS256 tokens verify against the public keyset by ``kid``;
-        HS256 is accepted only for SERVICE tokens or while the legacy transition flag is on.
-        The two paths use disjoint key material + a single-algorithm allowlist, which blocks
-        the RS256/HS256 confusion attack.
+        Algorithm-aware (C.3): RS256 tokens verify against the service keyset and then the user
+        keyset, by ``kid``. The token type must fit the keyset, and a service token must name the
+        service whose key signed it (MVP-209). HS256 is accepted for SERVICE tokens only without
+        service keys and outside strict, and for user tokens in plain HS256 mode or while the
+        legacy transition flag is on. The paths use disjoint key material + a single-algorithm
+        allowlist, which blocks the RS256/HS256 confusion attack.
         """
         try:
             header = jwt.get_unverified_header(token)
@@ -619,17 +668,32 @@ class JWTManager:
                 leeway=self._settings.clock_skew_seconds,
             )
             if alg == "RS256":
-                public_pem = self._keys.public_pem_for(header.get("kid"))
+                kid = header.get("kid")
+                service_pem = self._service_keys.public_pem_for(kid)
+                public_pem = service_pem or self._keys.public_pem_for(kid)
                 if not public_pem:
-                    logger.debug("jwt_unknown_kid", kid=header.get("kid"))
+                    logger.debug("jwt_unknown_kid", kid=kid)
                     return AuthenticationResult.fail("INVALID_TOKEN", "Unknown signing key id")
                 decoded = jwt.decode(token, public_pem, algorithms=["RS256"], **common)
+                is_service_token = decoded.get("type") == TokenType.SERVICE.value
+                if service_pem:
+                    fits = is_service_token and decoded.get("sub") == f"service:{kid}"
+                else:
+                    fits = not is_service_token
+                if not fits:
+                    logger.warning("rs256_token_rejected", kid=kid, reason="claims_do_not_fit_the_key")
+                    return AuthenticationResult.fail("INVALID_TOKEN", "Invalid token")
             elif alg == "HS256":
                 decoded = jwt.decode(token, self._secret, algorithms=["HS256"], **common)
-                # Once RS256 is the active algorithm, HS256 is allowed only for service
-                # tokens or user tokens during the transition window — so a compromised
-                # service can no longer forge HS256 user tokens. In plain HS256 mode
-                # (algorithm != RS256) HS256 user tokens are the norm and are accepted.
+                if decoded.get("type") == TokenType.SERVICE.value and not self._hs256_service_tokens:
+                    logger.warning("hs256_service_token_rejected")
+                    return AuthenticationResult.fail(
+                        "INVALID_TOKEN", "HS256 service tokens are no longer accepted"
+                    )
+                # Once RS256 is the active algorithm, HS256 user tokens are allowed only during
+                # the transition window — so a compromised service can no longer forge HS256
+                # user tokens. In plain HS256 mode (algorithm != RS256) HS256 user tokens are
+                # the norm and are accepted.
                 if (
                     self._settings.algorithm == "RS256"
                     and decoded.get("type") != TokenType.SERVICE.value
@@ -813,8 +877,12 @@ class JWTManager:
 
     def _encode(self, payload: TokenPayload) -> str:
         claims = payload.model_dump()
-        # SERVICE tokens stay HS256 (shared service secret) pending mTLS (C.3-later/C.4).
+        # SERVICE tokens: RS256 with this service's own key (MVP-209); HS256 only in plain development.
         if payload.type == TokenType.SERVICE:
+            if self._service_keys.configured:
+                return self._service_keys.sign(claims)
+            if not self._hs256_service_tokens:
+                raise TokenKeyConfigError(SERVICE_KEYS_REQUIRED)
             return jwt.encode(claims, self._secret, algorithm="HS256")
         # User tokens: RS256 when configured (issuer holds the private key), else HS256.
         if self._settings.algorithm == "RS256":

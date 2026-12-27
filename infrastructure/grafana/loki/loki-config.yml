@@ -1,0 +1,65 @@
+# Loki (MVP-114, WS-04.14): one process, everything on the volume loki_data, lines kept 31 days (D-10; the 6-year audit
+# trail is the table audit_events, not these logs). Only Alloy writes to it; Grafana and the ruler read it.
+# There is no login: it is on the network logs alone, with nobody but these and Prometheus and Alertmanager, and its port
+# is published nowhere.
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9096
+  log_level: warn
+
+common:
+  path_prefix: /loki
+  replication_factor: 1
+  ring:
+    instance_addr: 127.0.0.1
+    kvstore:
+      store: inmemory
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules-temp
+
+schema_config:
+  configs:
+    - from: "2024-04-01"
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  retention_period: 744h
+  # whoever reaches the port could otherwise delete lines; only the retention removes them
+  deletion_mode: disabled
+  # no label of Loki's own: service and container, which Alloy sets, are the only two
+  discover_service_name: []
+  discover_log_levels: false
+
+compactor:
+  working_directory: /loki/compactor
+  compaction_interval: 10m
+  retention_enabled: true
+  retention_delete_delay: 2h
+  delete_request_store: filesystem
+
+# The alerts on log lines (rules/solace.yml here, mounted as the rules of the single tenant "fake").
+ruler:
+  storage:
+    type: local
+    local:
+      directory: /etc/loki/rules
+  rule_path: /tmp/loki-rules
+  alertmanager_url: http://alertmanager:9093
+  enable_alertmanager_v2: true
+  enable_api: false
+  evaluation_interval: 30s
+  ring:
+    kvstore:
+      store: inmemory
+
+analytics:
+  reporting_enabled: false

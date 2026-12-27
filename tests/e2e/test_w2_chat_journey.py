@@ -79,9 +79,9 @@ PHI_COLUMNS = {
     "memory": {"memory_records": ("content", "record_metadata"), "session_summaries": ("summary_text",)},
     "therapy": {
         "treatment_plans": ("primary_diagnosis", "secondary_diagnoses", "treatment_goals", "termination_reason",
-                            "contraindications"),
-        "therapy_sessions": ("agenda_items", "topics_covered", "insights_gained", "safety_flags", "summary",
-                             "next_session_focus"),
+                            "contraindications", "skills_acquired", "skills_in_progress"),
+        "therapy_sessions": ("agenda_items", "topics_covered", "skills_practiced", "insights_gained", "safety_flags",
+                             "summary", "next_session_focus"),
         "outcome_measures": ("notes", "subscale_scores"),
     },
 }

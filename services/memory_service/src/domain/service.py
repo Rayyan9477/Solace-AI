@@ -29,7 +29,9 @@ from .models import (
     SessionStartResult, SessionEndResult, AddMessageResult,
     ConsolidationResult, UserProfileResult, MemoryPersistenceError, SessionOwnershipError,
 )
+from .consolidation import CRISIS_SUMMARY_START, ConsolidationPhase, crisis_sentence
 from .context_assembler import one_line, speaker
+from .decay_manager import NEVER_DECAY_CATEGORIES, DecaySettings, category_decay_rates
 from .erasure import build_user_data_erasure
 from ..infrastructure.hybrid_search import rank_bm25
 from services.shared import ServiceBase
@@ -39,7 +41,7 @@ if TYPE_CHECKING:
     from .consolidation import ConsolidationPipeline
     from .decay_manager import DecayManager
     from solace_infrastructure.gdpr import UserDataErasure
-    from ..infrastructure.postgres_repo import PostgresRepository
+    from ..infrastructure.postgres_repo import PostgresRepository, UnsummarizedSession
     from ..infrastructure.weaviate_repo import WeaviateRepository
     from ..infrastructure.redis_cache import RedisCache
 
@@ -49,6 +51,30 @@ logger = structlog.get_logger(__name__)
 # A session summary as a memory record: its table has no importance or retention column
 _SUMMARY_IMPORTANCE = Decimal("0.8")
 _SUMMARY_RETENTION = "long_term"
+
+# Summaries read to find the crisis ones: their mark is in the encrypted text, so the query cannot ask for it
+_CRISIS_SUMMARY_CANDIDATES = 500
+
+# Records of one session that a consolidation reads, the oldest first
+_SESSION_RECORDS = 5000
+
+# How long a context waits for the consolidation of the previous session, which goes on behind it
+_PREVIOUS_SESSION_SECONDS = 1.0
+
+# Ordinary sessions that the first context of a session looks at, until one is long enough for a summary
+_ORDINARY_SESSIONS_TRIED = 10
+
+# Earlier sessions that this process remembers to have looked at
+_SESSIONS_LOOKED_AT = 5_000
+
+# How long a stop of the service waits for the consolidations that still go on
+_STOP_SECONDS = 5.0
+
+# Pairs of user and session whose first context was asked for in this process
+_CONTEXTS_BEGUN = 10_000
+
+# Decay per day of a category that has no rate of its own: the medium-term one
+_FALLBACK_DECAY_RATE = Decimal("0.05")
 
 # Known facts in a context
 _CONTEXT_FACTS = 10
@@ -68,7 +94,8 @@ _RESERVED_METADATA_KEYS = _CRISIS_METADATA_KEYS | {"role", "emotion", "is_safety
 # The start of a generated summary: labels the pipeline chooses itself, none of them the user's words.
 # Text in another form does not match, so it is screened
 _SUMMARY_LABELS = re.compile(
-    r"\ASession with \d+ exchanges\."
+    rf"\A(?:{re.escape(CRISIS_SUMMARY_START)} \(categories: [a-z_]+(?:, [a-z_]+)*; highest level: [A-Za-z]+\)\. )?"
+    r"Session with \d+ exchanges\."
     r"(?: Main topics: [a-z_]+(?:, [a-z_]+)*\.)?"
     r"(?: Therapeutic approaches: [a-z_]+(?:, [a-z_]+)*\.)?"
 )
@@ -100,6 +127,10 @@ def _durable_read(source: str) -> Iterator[None]:
     except Exception as exc:
         logger.error("memory_read_failed", source=source, error_type=type(exc).__name__)
         raise MemoryPersistenceError from exc
+
+
+class _ConsolidationIncompleteError(Exception):
+    """A step of the pipeline failed. The pipeline has logged its type."""
 
 
 class _UserGate:
@@ -153,8 +184,12 @@ class MemoryService(ServiceBase):
         self._tier_4_episodic: dict[UUID, list[MemoryRecord]] = {}
         self._tier_5_semantic: dict[UUID, list[MemoryRecord]] = {}
         self._active_sessions: dict[UUID, SessionState] = {}
+        self._ending: set[UUID] = set()  # active sessions that a call is ending now
         self._user_session_counts: dict[UUID, int] = {}
         self._user_profiles: dict[UUID, dict[str, Any]] = {}
+        self._contexts_begun: dict[tuple[UUID, UUID], None] = {}  # the oldest first
+        self._looked_at: dict[tuple[UUID, UUID], UnsummarizedSession] = {}  # by user and session, the oldest first
+        self._background_consolidations: set[asyncio.Task[None]] = set()
         self._tier_lock = asyncio.Lock()
         # A gate lives only as long as a call holds it, so no trace of an erased user stays here
         self._user_gates: WeakValueDictionary[UUID, _UserGate] = WeakValueDictionary()
@@ -193,6 +228,8 @@ class MemoryService(ServiceBase):
     async def shutdown(self) -> None:
         """Shutdown the memory service."""
         logger.info("memory_service_shutting_down", stats=self._stats)
+        if self._background_consolidations:
+            await asyncio.wait(self._background_consolidations, timeout=_STOP_SECONDS)
         for session in list(self._active_sessions.values()):
             await self.end_session(session.user_id, session.session_id, False, False)
         if self._postgres_repo:
@@ -247,21 +284,26 @@ class MemoryService(ServiceBase):
         return is_crisis, tuple(sorted(screen.categories)), screen.lexicon_version
 
     def _apply_crisis_retention(self, record: MemoryRecord, event: str,
-                                source_session_id: UUID | None = None, text: str | None = None) -> bool:
+                                source_session_id: UUID | None = None, text: str | None = None,
+                                known: tuple[tuple[str, ...], str] | None = None) -> bool:
         """Make a crisis record permanent and safety-critical, and say whether it is one.
 
         A record that cannot be screened is kept like crisis content: the check never costs a write.
         The crisis metadata comes from here alone: the caller's values for these keys are dropped.
         ``source_session_id`` is for the log line of a record that has no session of its own.
-        ``text`` is what to screen when that is not the whole content.
+        ``text`` is what to screen when that is not the whole content. ``known`` is the category codes and
+        the source of a crisis that the caller has already found: nothing is screened then.
         """
         session_id = record.session_id or source_session_id
         log_ids = {"user_id": str(record.user_id), "record_id": str(record.record_id),
                    "session_id": None if session_id is None else str(session_id)}
         try:
-            is_crisis, categories, lexicon_version = self._classify_crisis(
-                record.content if text is None else text)
-            crisis_source = "lexicon" if categories else "legacy_keyword"
+            if known is not None:
+                is_crisis, (categories, crisis_source), lexicon_version = True, known, LEXICON_VERSION
+            else:
+                is_crisis, categories, lexicon_version = self._classify_crisis(
+                    record.content if text is None else text)
+                crisis_source = "lexicon" if categories else "legacy_keyword"
         except Exception as exc:
             # Only the type is logged: the exception's text can quote the content
             is_crisis, categories, lexicon_version, crisis_source = True, (), LEXICON_VERSION, "screen_error"
@@ -370,7 +412,8 @@ class MemoryService(ServiceBase):
                                 **({"created_at": datetime.fromisoformat(item["created_at"])}
                                    if "created_at" in item else {}),
                             )
-                            if record.importance_score >= min_importance:
+                            if record.importance_score >= min_importance and (
+                                    time_range_hours is None or self._within_time_range(record, time_range_hours)):
                                 all_records.append(record)
                         continue  # Redis had data, skip in-memory fallback
                 except PHIDecryptError:
@@ -389,11 +432,14 @@ class MemoryService(ServiceBase):
                     )
                     all_records.extend(self._row_to_memory_record(row) for row in rows)
                     # Consolidation keeps its summaries in their own table
-                    if tier == "tier_4_episodic" and min_importance <= _SUMMARY_IMPORTANCE:
+                    if tier == "tier_4_episodic":
+                        crisis_only = min_importance > _SUMMARY_IMPORTANCE
                         summaries = await self._postgres_repo.get_user_summaries(
-                            user_id, limit=candidates, session_id=session_id, since=since,
+                            user_id, limit=max(candidates, _CRISIS_SUMMARY_CANDIDATES) if crisis_only else candidates,
+                            session_id=session_id, since=since,
                         )
-                        all_records.extend(self._summary_to_memory_record(row) for row in summaries)
+                        all_records.extend(record for record in map(self._summary_to_memory_record, summaries)
+                                           if record.importance_score >= min_importance)
             else:
                 # In-memory tiers (1-2) or no postgres available
                 tier_records = self._get_tier_records(user_id, tier)
@@ -425,10 +471,12 @@ class MemoryService(ServiceBase):
 
         The turns are those of ``session_id`` alone; without one there are none. With a durable store
         the context also has the previous session's summary, known facts and the crisis history, and
-        ``MemoryPersistenceError`` is raised when any of these cannot be read.
+        ``MemoryPersistenceError`` is raised when any of these cannot be read. The first context of a
+        session consolidates the user's earlier sessions, see ``_consolidate_previous_session``.
         """
         start_time = time.perf_counter()
         self._stats["total_assemblies"] += 1
+        await self._consolidate_previous_session(user_id, session_id)
         if self._context_assembler:
             turns = await self._stored_session_turns(user_id, session_id, self._context_assembler.max_recent_messages)
             previous_summary, facts = await self._context_background(user_id, session_id)
@@ -462,6 +510,73 @@ class MemoryService(ServiceBase):
             token_breakdown={"basic": estimated_tokens}, sources_used=["working_memory"],
             assembly_time_ms=assembly_time_ms,
         )
+
+    async def _consolidate_previous_session(self, user_id: UUID, current_session_id: UUID | None) -> None:
+        """Consolidate the user's earlier sessions that need a summary, on the first context of a session.
+
+        These are all that have a crisis turn which no summary covers, and the latest ordinary one that is long
+        enough and has no summary. Nothing ends a session in the running stack, so the start of the next one does it
+        (MVP-142). It never costs the context: a failure is logged and tried again with the next message, and work
+        that takes longer than ``_PREVIOUS_SESSION_SECONDS`` goes on behind it.
+        """
+        begun = (user_id, current_session_id)
+        if (current_session_id is None or not self._postgres_repo or not self._consolidation_pipeline
+                or not self._settings.enable_auto_consolidation or begun in self._contexts_begun):
+            return
+        self._contexts_begun[begun] = None
+        while len(self._contexts_begun) > _CONTEXTS_BEGUN:
+            del self._contexts_begun[next(iter(self._contexts_begun))]
+        task = asyncio.create_task(self._consolidate_unsummarized(user_id, current_session_id))
+        self._background_consolidations.add(task)
+        task.add_done_callback(self._background_consolidations.discard)
+        await asyncio.wait({task}, timeout=_PREVIOUS_SESSION_SECONDS)
+
+    async def _consolidate_unsummarized(self, user_id: UUID, current_session_id: UUID) -> None:
+        """The work of ``_consolidate_previous_session``. It never raises.
+
+        Each session is looked for under the user's gate: two new sessions at once would find the same one, and
+        store its facts twice. The gate is let go after each, so that a message never waits for more than one. A
+        session that fails holds up no other one. One that was looked at is not read again until it has another
+        turn: not every session gets a summary, also when the store has a safety-critical turn of it, because the
+        assistant's words are marked too and only the user's make a crisis.
+        """
+        passed_over: list[UUID] = []
+        ordinary, again = 0, False
+        while ordinary < _ORDINARY_SESSIONS_TRIED:
+            found = None
+            try:
+                async with self._writing(user_id) as current:
+                    if not current:  # the user was erased meanwhile: no trace of them stays here
+                        again = True
+                        break
+                    with _durable_read("unsummarized_session"):
+                        found = await self._postgres_repo.get_latest_unsummarized_session(
+                            user_id, exclude_session_id=current_session_id, passed_over=passed_over,
+                            looked_at=[seen for (user, _), seen in self._looked_at.items() if user == user_id])
+                    if found is None:
+                        break
+                    passed_over.append(found.session_id)
+                    ordinary += not found.is_crisis
+                    self._require_session_owner(user_id, found.session_id)
+                    self._stats["consolidations"] += 1
+                    # The facts of a session that has a summary are stored already
+                    result = await self._consolidate(
+                        user_id, found.session_id, extract_facts=not found.has_summary, generate_summary=True,
+                        update_knowledge_graph=not found.has_summary, apply_decay=False, automatic=True)
+                    self._looked_at[user_id, found.session_id] = found
+                    while len(self._looked_at) > _SESSIONS_LOOKED_AT:
+                        del self._looked_at[next(iter(self._looked_at))]
+                    # The sessions with a crisis come first, so none of them is left
+                    if result.summary_generated and not found.is_crisis:
+                        break
+            except Exception as exc:
+                again = True
+                logger.warning("previous_session_not_consolidated", user_id=str(user_id),
+                               session_id=str(current_session_id), error_type=type(exc).__name__)
+                if found is None:
+                    break
+        if again:
+            self._contexts_begun.pop((user_id, current_session_id), None)
 
     @staticmethod
     def _session_turns(tier: dict[UUID, list[MemoryRecord]], user_id: UUID,
@@ -555,13 +670,26 @@ class MemoryService(ServiceBase):
                           trigger_consolidation: bool, include_summary: bool) -> SessionEndResult:
         """End a session and optionally trigger consolidation.
 
+        The result is empty when the session is not active, and also when another call is ending it: that
+        one does the work, and the session stays active when it fails, so that the call can be repeated.
         Raises ``SessionOwnershipError``, with nothing changed, when it is another user's session.
         """
         self._require_session_owner(user_id, session_id)
         self._stats["sessions_ended"] += 1
-        session = self._active_sessions.get(session_id)
-        if not session:
-            return SessionEndResult(message_count=0, duration_minutes=0)
+        async with self._tier_lock:
+            session = self._active_sessions.get(session_id)
+            if session is None or session_id in self._ending:
+                return SessionEndResult(message_count=0, duration_minutes=0)
+            self._ending.add(session_id)
+        try:
+            return await self._end_session(session, trigger_consolidation, include_summary)
+        finally:
+            self._ending.discard(session_id)
+
+    async def _end_session(self, session: SessionState, trigger_consolidation: bool,
+                           include_summary: bool) -> SessionEndResult:
+        """The work of ``end_session``, which lets in one call for a session at a time."""
+        user_id, session_id = session.user_id, session.session_id
         message_count = len(session.messages)
         duration_minutes = self._duration_minutes(session)
         summary = None
@@ -701,10 +829,11 @@ class MemoryService(ServiceBase):
                           apply_decay: bool) -> ConsolidationResult:
         """Trigger memory consolidation pipeline.
 
+        It works on the records of the session in the durable store and in the process.
         Raises ``SessionOwnershipError``, with nothing changed, when it is another user's session.
-        Raises ``MemoryPersistenceError`` when a durable write fails; the summary and the facts are
-        cached only once all of them are stored. The writes are separate transactions: repeating the
-        call decays the memories again and replaces the summary, but stores again the facts that were
+        Raises ``MemoryPersistenceError`` when the records cannot be read or a durable write fails; the
+        summary and the facts are cached only once all of them are stored. The writes are separate
+        transactions: repeating the call decays the memories again and replaces the summary, but stores again the facts that were
         already written. Does nothing when the user was erased before it could begin.
         """
         self._require_session_owner(user_id, session_id)
@@ -717,14 +846,22 @@ class MemoryService(ServiceBase):
 
     async def _consolidate(self, user_id: UUID, session_id: UUID, extract_facts: bool,
                            generate_summary: bool, update_knowledge_graph: bool,
-                           apply_decay: bool) -> ConsolidationResult:
-        """The consolidation itself; the caller holds the user's gate."""
+                           apply_decay: bool, *, automatic: bool = False) -> ConsolidationResult:
+        """The consolidation itself; the caller holds the user's gate.
+
+        ``automatic`` is for a consolidation that nobody asked for. It does nothing for a session that is too short
+        for a summary: without one, every new session would find it again and store its facts again. And it raises
+        when a step of the pipeline failed, after it has stored what the steps before that one gave.
+        """
         start_time = time.perf_counter()
-        session_records = [r for r in self._tier_3_session.get(user_id, []) if r.session_id == session_id]
+        session_records = await self._session_records(user_id, session_id)
+        if automatic and not await self._consolidation_pipeline.has_enough_for_a_summary(session_records):
+            return ConsolidationResult(consolidation_time_ms=0)
+        # The pipeline does not decay: it does not know the safety mark, and it counts what nobody archives
         result = await self._consolidation_pipeline.consolidate(
             user_id=user_id, session_id=session_id, records=session_records,
             extract_facts=extract_facts, generate_summary=generate_summary,
-            update_knowledge_graph=update_knowledge_graph, apply_decay=apply_decay,
+            update_knowledge_graph=update_knowledge_graph, apply_decay=False,
         )
         # The decay comes first: when it fails, nothing is stored yet that a repeat would store again
         if apply_decay:
@@ -738,22 +875,31 @@ class MemoryService(ServiceBase):
                 content=result.summary_generated, content_type="session_summary",
                 retention_category=_SUMMARY_RETENTION, importance_score=_SUMMARY_IMPORTANCE,
             )
-            # A summary quotes the user too, after the labels the pipeline chose: a label is not a disclosure.
-            # Its table has no column for the marks: they stay on the cached record
-            self._apply_crisis_retention(summary_record, "crisis_safety_override_summary",
-                                         text=_SUMMARY_LABELS.sub("", summary_record.content, count=1))
+            # A summary quotes the user too, after the labels the pipeline chose: a label is not a disclosure
+            known = (tuple(result.crisis_categories), result.crisis_source or "lexicon") if result.crisis else None
+            marked = self._apply_crisis_retention(summary_record, "crisis_safety_override_summary", known=known,
+                                                  text=_SUMMARY_LABELS.sub("", summary_record.content, count=1))
+            if marked and known is None:
+                # Only a quoted piece of a message reads as crisis. The table has no column for the mark, so the text
+                # says it, and quotes nobody
+                labels = _SUMMARY_LABELS.match(summary_record.content)
+                summary_record.content = " ".join(filter(None, (
+                    crisis_sentence(summary_record.metadata["crisis_categories"], None), labels and labels.group())))
+                result.summary_generated = summary_record.content
             # Persist summary to postgres
             if self._postgres_repo:
                 session_state = self._active_sessions.get(session_id)
+                started_at, ended_at = session_records[0].created_at, session_records[-1].created_at
                 with _durable_write(summary_record.tier):
                     await self._postgres_repo.store_session_summary({
                         "session_id": session_id,
                         "user_id": user_id,
                         "session_number": session_state.session_number if session_state else 1,
                         "summary_text": result.summary_generated,
-                        "message_count": len(session_state.messages) if session_state else 0,
-                        "duration_minutes": self._duration_minutes(session_state) if session_state else 0,
-                        "session_date": datetime.now(timezone.utc),
+                        "message_count": len(session_state.messages if session_state else session_records),
+                        "duration_minutes": (self._duration_minutes(session_state) if session_state
+                                             else int((ended_at - started_at).total_seconds() / 60)),
+                        "session_date": ended_at,
                     })
         fact_records = []
         for fact in result.extracted_facts:
@@ -762,10 +908,13 @@ class MemoryService(ServiceBase):
                 content_type="fact", retention_category=fact.get("retention", "long_term"),
                 importance_score=Decimal(str(fact.get("importance", 0.7))), metadata=fact.get("metadata", {}),
             )
-            # A fact quotes the message it comes from, so it can be crisis content too
+            # A fact quotes the message it comes from, so it can be crisis content too. The piece alone may not
+            # show it, so the finding of the message counts
             is_crisis = self._apply_crisis_retention(
-                fact_record, "crisis_safety_override_fact", source_session_id=session_id)
+                fact_record, "crisis_safety_override_fact", source_session_id=session_id, known=fact.get("crisis"))
             if is_crisis:
+                # The crisis history of the context gives the date of the latest mark
+                fact_record.created_at = fact.get("said_at") or fact_record.created_at
                 fact_record.metadata.update(category=fact.get("fact_type", "general"),
                                             source_session_id=str(session_id))
             # Persist fact to postgres; store_user_fact cannot mark a row safety-critical
@@ -789,6 +938,8 @@ class MemoryService(ServiceBase):
             self._tier_4_episodic.setdefault(user_id, []).append(summary_record)
         if fact_records:
             self._tier_5_semantic.setdefault(user_id, []).extend(fact_records)
+        if automatic and result.phase is ConsolidationPhase.FAILED:
+            raise _ConsolidationIncompleteError
         consolidation_time_ms = int((time.perf_counter() - start_time) * 1000)
         logger.info("consolidation_completed", user_id=str(user_id), session_id=str(session_id),
                     facts=result.facts_extracted, time_ms=consolidation_time_ms)
@@ -798,6 +949,17 @@ class MemoryService(ServiceBase):
             memories_decayed=result.memories_decayed, memories_archived=result.memories_archived,
             consolidation_time_ms=consolidation_time_ms,
         )
+
+    async def _session_records(self, user_id: UUID, session_id: UUID) -> list[MemoryRecord]:
+        """The user's records of the session, oldest first: the stored ones, archived or not, and the cached ones."""
+        records: dict[UUID, MemoryRecord] = {}
+        if self._postgres_repo:
+            with _durable_read("consolidation_records"):
+                rows = await self._postgres_repo.get_session_records(session_id, limit=_SESSION_RECORDS)
+                records = {row["id"]: self._row_to_memory_record(row) for row in rows
+                           if row["user_id"] == user_id and row["tier"] == "tier_3_session"}
+        records.update((r.record_id, r) for r in self._session_turns(self._tier_3_session, user_id, session_id))
+        return sorted(records.values(), key=lambda r: r.created_at)
 
     async def get_user_profile(self, user_id: UUID, include_knowledge_graph: bool,
                                include_session_history: bool, session_limit: int) -> UserProfileResult:
@@ -892,6 +1054,9 @@ class MemoryService(ServiceBase):
         for held in (self._tier_1_input, self._tier_2_working, self._tier_3_session, self._tier_4_episodic,
                      self._tier_5_semantic, self._user_profiles, self._user_session_counts):
             held.pop(user_id, None)
+        for pairs in (self._contexts_begun, self._looked_at):
+            for pair in [pair for pair in pairs if pair[0] == user_id]:
+                del pairs[pair]
         for session_id, session in list(self._active_sessions.items()):
             if session.user_id == user_id:
                 del self._active_sessions[session_id]
@@ -966,11 +1131,17 @@ class MemoryService(ServiceBase):
 
     @staticmethod
     def _summary_to_memory_record(row: dict[str, Any]) -> MemoryRecord:
-        """Convert a ``session_summaries`` row of the repository to the tier 4 record it stands for."""
+        """Convert a ``session_summaries`` row of the repository to the tier 4 record it stands for.
+
+        The table has no column for the crisis mark: the first words of the summary are the mark. Only the
+        pipeline writes them there, because every quote of the user comes after its labels.
+        """
+        is_crisis = row["summary_text"].startswith(CRISIS_SUMMARY_START)
         return MemoryRecord(
             record_id=row["id"], user_id=row["user_id"], session_id=row["session_id"],
             tier="tier_4_episodic", content=row["summary_text"], content_type="session_summary",
-            retention_category=_SUMMARY_RETENTION, importance_score=_SUMMARY_IMPORTANCE,
+            retention_category="permanent" if is_crisis else _SUMMARY_RETENTION,
+            importance_score=Decimal("1.0") if is_crisis else _SUMMARY_IMPORTANCE, is_safety_critical=is_crisis,
             created_at=row["session_date"], accessed_at=row["session_date"],
             retention_strength=Decimal(str(row["retention_strength"])),
         )
@@ -1070,44 +1241,42 @@ class MemoryService(ServiceBase):
         return "\n".join(parts)
 
     async def _apply_decay_model(self, user_id: UUID) -> tuple[int, int]:
-        """Apply Ebbinghaus decay model to memories.
+        """Apply Ebbinghaus decay model to memories; how many were decayed, and how many archived.
 
-        Uses exponential decay: R(t) = stability * e^(-lambda * t)
-        where stability is derived from access_count.
-        Long-term memories decay slowly (rate 0.02); only permanent is exempt.
+        Uses exponential decay: R(t) = stability * e^(-lambda * t), between 0 and 1, where t is the days
+        since the last access and stability is derived from access_count. The previous strength is not part
+        of it, so a repeat changes nothing. Safety-critical memories and the ``NEVER_DECAY_CATEGORIES`` are
+        exempt. With a durable store both counts are its rows. Only there are memories archived, and only
+        with ``enable_decay_archival``.
         """
-        import math
-
         decayed = 0
         archived = 0
         # Apply exponential batch decay in postgres
         if self._postgres_repo:
             with _durable_write("decay"):
                 decayed = await self._postgres_repo.apply_batch_decay(
-                    user_id, decay_factor=Decimal("0.05"), exclude_permanent=True,
+                    user_id, decay_factor=_FALLBACK_DECAY_RATE, exclude_permanent=True,
                 )
+                if self._settings.enable_decay_archival:
+                    archived = await self._postgres_repo.archive_below_threshold(
+                        user_id, DecaySettings().archive_threshold)
         # Also apply to in-memory cache
+        rates = category_decay_rates()
         for tier_storage in [self._tier_3_session, self._tier_4_episodic]:
             records = tier_storage.get(user_id, [])
             for record in records:
-                # Only permanent memories are exempt; long_term decays at 0.02
-                if record.retention_category == "permanent":
+                if record.is_safety_critical or record.retention_category in NEVER_DECAY_CATEGORIES:
                     continue
-                elapsed_days = (datetime.now(timezone.utc) - record.created_at).total_seconds() / 86400
-                if record.retention_category == "long_term":
-                    decay_rate = Decimal("0.02")
-                elif record.retention_category == "medium_term":
-                    decay_rate = Decimal("0.05")
-                else:
-                    decay_rate = Decimal("0.15")
+                last_access = record.accessed_at or record.created_at
+                elapsed_days = (datetime.now(timezone.utc) - last_access).total_seconds() / 86400
+                decay_rate = rates.get(record.retention_category, _FALLBACK_DECAY_RATE)
                 # Stability based on access count (each access boosts 1.5x, max 3.0)
                 access_count = getattr(record, 'access_count', 0)
                 stability = min(3.0, 1.0 * (1.5 ** access_count))
-                record.retention_strength = max(
-                    Decimal("0.1"),
+                record.retention_strength = min(
+                    Decimal("1.0"),
                     Decimal(str(stability)) * Decimal(str(math.exp(-float(decay_rate) * elapsed_days))),
                 )
-                decayed += 1
-                if record.retention_strength < Decimal("0.3"):
-                    archived += 1
+                if not self._postgres_repo:
+                    decayed += 1
         return decayed, archived

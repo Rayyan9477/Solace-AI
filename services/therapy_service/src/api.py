@@ -36,11 +36,11 @@ from solace_security.middleware import (
     AuthenticatedService,
     get_current_user,
     get_current_user_optional,
-    get_current_service,
     require_roles,
     require_permissions,
+    require_service_permission,
 )
-from solace_security.service_auth import forwarded_auth_headers
+from solace_security.service_auth import ServicePermission, forwarded_auth_headers
 
 
 logger = structlog.get_logger(__name__)
@@ -354,7 +354,7 @@ async def process_message(
             "message_processed",
             session_id=str(session_id),
             phase=result.current_phase.value,
-            technique=result.technique_applied.name if result.technique_applied else None,
+            technique_applied=result.technique_applied is not None,
             processing_time_ms=result.processing_time_ms
         )
 
@@ -690,9 +690,9 @@ async def erase_user_data(
     store fails, a partial erasure is reported as 409 (never as success).
     """
     logger.info("user_data_erasure_requested", user_id=str(user_id))
-    # Enforce ownership: a user may erase only their own data, unless admin.
-    if str(user_id) != current_user.user_id and not current_user.has_any_role(
-        ["admin", "superadmin"]
+    # Enforce ownership: a user may erase only their own data, unless admin with MFA (D-08).
+    if str(user_id) != current_user.user_id and not current_user.has_role_with_mfa(
+        "admin", "superadmin"
     ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -734,7 +734,7 @@ async def erase_user_data(
 @router.get("/status", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
 async def get_service_status(
     orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
-    _service: AuthenticatedService = Depends(get_current_service),
+    _service: AuthenticatedService = Depends(require_service_permission(ServicePermission.READ_THERAPY.value)),
 ) -> dict[str, Any]:
     """
     Get therapy service status and statistics.

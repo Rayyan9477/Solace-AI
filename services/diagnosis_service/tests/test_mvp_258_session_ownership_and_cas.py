@@ -104,6 +104,9 @@ class _Repository:
     async def delete_user_data(self, user_id):
         return 0
 
+    async def list_user_sessions(self, user_id, limit=10):
+        return []
+
 
 class _Extractor:
     """Reports the named symptoms and no risk, after ``seconds``."""
@@ -251,7 +254,7 @@ async def _call(svc, caller, method: str, path: str, role: str = "user", **reque
     app = create_application()
     app.state.diagnosis_service = svc
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
-        user_id=str(caller), token_type=TokenType.ACCESS, roles=[role])
+        user_id=str(caller), token_type=TokenType.ACCESS, roles=[role], mfa=role != "user")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         return await client.request(method, f"/api/v1/diagnosis/{path}", **request)
 

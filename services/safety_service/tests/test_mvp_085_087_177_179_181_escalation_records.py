@@ -230,7 +230,7 @@ class _Detector(CrisisDetector):
         self.levels = list(levels)
         self.categories = list(categories)
 
-    async def detect(self, content, context=None, conversation_history=None, user_risk_history=None, user_id=None):
+    async def detect(self, content, context=None, conversation_history=None, user_risk_history=None, user_id=None, **kwargs):
         level = self.levels.pop(0) if len(self.levels) > 1 else self.levels[0]
         return DetectionResult(crisis_detected=True, crisis_level=level, risk_score=Decimal("0.8"),
                                categories=self.categories, trigger_indicators=self.categories,
@@ -327,7 +327,7 @@ async def test_the_same_turn_twice_counts_as_one_message_of_the_conversation():
     text = "I feel hopeless"
     svc, user, turn = _svc(), uuid4(), uuid4()
     levels = [(await svc.check_safety(user, None, text, "pre_check", turn_id=turn)).crisis_level for _ in range(3)]
-    assert levels == [L.ELEVATED] * 3 and svc._conversation_history[user] == [text]
+    assert levels == [L.ELEVATED] * 3 and len(svc._recent_turns[user]) == 1
     assert (await svc.check_safety(user, None, text, "pre_check", turn_id=uuid4())).crisis_level == L.HIGH
 
 
@@ -335,7 +335,7 @@ async def test_another_text_under_the_same_turn_still_joins_the_conversation():
     svc, user, turn = _svc(), uuid4(), uuid4()
     for text in ("message 1", "message 2"):
         await svc.check_safety(user, None, text, "pre_check", turn_id=turn)
-    assert svc._conversation_history[user] == ["message 1", "message 2"]
+    assert len(svc._recent_turns[user]) == 2
 
 
 # ------------------------------------------------------------------ the answer never waits for the database

@@ -8,9 +8,11 @@ import yaml
 # shadows this repository's ``tests`` namespace package; register this conftest under its repo
 # module path so test modules can ``from tests.deploy.conftest import REPO``.
 sys.modules.setdefault("tests.deploy.conftest", sys.modules[__name__])
-from deploy.env.registry import load_registry, secret_values_for_render, synthetic_values, write_synthetic_env
+from deploy.env.registry import derive_secrets, load_registry, secret_values_for_render, synthetic_values, write_synthetic_env
 from deploy.env.compose_render import (PASSTHROUGH_ENV, container_environment, format_env_file, render_compose_config,
                                        secret_mounts)
+from deploy.key_ids import KEY_IDS_FILE, key_ids, key_ids_text, write_key_ids
+from scripts.db.images import POSTGRES_IMAGE
 
 REPO = Path(__file__).resolve().parents[2]
 PROFILES = {"dev": ["docker-compose.yml"], "strict": ["docker-compose.yml", "docker-compose.prod.yml"]}
@@ -79,9 +81,12 @@ def render(registry, tmp_path_factory):
                 files = {k: v for k, v in secret_values_for_render(registry, profile, values=env).items() if k not in drop or not v}
             env_file = {k: v for k, v in env.items() if k not in files} | (env_only or {})
             workdir = Path(tempfile.mkdtemp(dir=tmp_path_factory.getbasetemp()))
+            shutil.copytree(REPO / "docker", workdir / "docker")   # the strict checks are files of the repository
             config = render_compose_config(PROFILES[profile] + [f for f in fragments if f == DEV_SECRETS_FILE]
                                            + [f for f in fragments if f != DEV_SECRETS_FILE], env_file, profiles=profiles,
                                            workdir=workdir, secret_files=None if "SOLACE_SECRETS_DIR" in {*drop, *(overrides or {})} else files)
+            if (workdir / "secrets").is_dir():   # beside the secrets, as every writer of them does
+                (workdir / "secrets" / KEY_IDS_FILE).write_text(key_ids_text(key_ids(files)), encoding="utf-8")
             cache[key] = Rendered(config, env | files, files)
         return cache[key]
     return _render
@@ -194,18 +199,21 @@ class ComposeProject:
     # seconds run() waits for the CLI after removing its one-off container, before it kills it
     run_stop_grace: float = 60
 
-    def run(self, service: str, *, timeout: float = COMPOSE_TIMEOUT_SECONDS) -> subprocess.CompletedProcess:
-        """Run a one-shot service with its own command (``run --rm --build -T``); never raises on its exit code.
+    def run(self, service: str, *args: str, profiles=(), check: bool = True,
+            timeout: float = COMPOSE_TIMEOUT_SECONDS) -> subprocess.CompletedProcess:
+        """Run a one-shot service (``run --rm --build -T``) with ``args``, or with its own command without any.
 
-        Raises ComposeProjectError when the command has not exited within ``timeout`` seconds (a
-        server that starts instead of failing); the fixture's teardown removes the container.
+        Raises ComposeProjectError when it exits non-zero (``check=False`` returns the exit code instead), and when
+        the command has not exited within ``timeout`` seconds (a server that starts instead of failing); the
+        fixture's teardown removes the container.
 
         The CLI's output goes to temporary files, never pipes. On Windows the compose plugin the
         docker CLI starts inherits the output handles and can outlive the CLI; with pipes,
         communicate()'s reader threads then block on EOF and closing a pipe blocks on their lock, so
         run() could hang forever. With files, only the CLI's own exit is awaited, always bounded.
         """
-        cmd = self._cmd(["run", "--rm", "--build", "-T", service])
+        self._profiles.update(profiles)
+        cmd = self._cmd(["run", "--rm", "--build", "-T", service, *args], profiles)
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             # S603: a docker argv list (no shell) built from the test code's own arguments
             proc = subprocess.Popen(cmd, cwd=REPO, env=_scrubbed_env(), stdin=subprocess.DEVNULL,  # noqa: S603
@@ -218,7 +226,8 @@ class ComposeProject:
             except BaseException:  # e.g. KeyboardInterrupt: never leave the one-off or the CLI running
                 self._stop_run(proc, service, grace=5)
                 raise
-            return subprocess.CompletedProcess(cmd, returncode, _read_back(out), _read_back(err))
+            result = subprocess.CompletedProcess(cmd, returncode, _read_back(out), _read_back(err))
+            return self._check(f"docker compose run {service}", result) if check else result
 
     def _stop_run(self, proc, service: str, *, grace: float) -> str:
         """Stop an unfinished ``run``: remove its one-off container, then reap the CLI with bounded waits.
@@ -273,6 +282,63 @@ class ComposeProject:
              "-U", "postgres", "-d", "solace", "-c", query], timeout=120))
         return json.loads(proc.stdout, object_pairs_hook=_row)
 
+    def execute(self, sql: str) -> None:
+        """Run statements that return no rows (CREATE, INSERT, ...) as the image superuser on ``solace``."""
+        self._check("psql", self._call(["exec", "-T", "postgres", "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1",
+                                        "-U", "postgres", "-d", "solace", "-c", sql], timeout=120))
+
+    def call(self, service: str, *cmd: str, timeout: float = 600) -> str:
+        """As ``exec``, but the stdout alone, and a failing command raises ComposeProjectError."""
+        return self._check(f"{service}: {cmd[0]}", self._call(["exec", "-T", service, *cmd], timeout=timeout)).stdout
+
+    def with_fragments(self, fragments, *, env=None) -> "ComposeProject":
+        """Add compose files and settings to THIS project (so ``down`` knows them too) and return it."""
+        self.files += [f for f in fragments if f not in self.files]
+        with self.env_file.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(format_env_file(env or {}))
+        return self
+
+    def with_regenerated_secrets(self, keep=(), *, values=None, env=None) -> "ComposeProject":
+        """The SAME project (its volumes and containers) on a fresh host: a new secrets directory in which every generated
+        value is new, except the files named in ``keep`` and the ``values`` given; ``env``: changed settings."""
+        from deploy.env.generate_dev_env import generate
+        new = Path(tempfile.mkdtemp(prefix="secrets-", dir=self.secrets_dir.parent))
+        generate(new, with_tls=True)
+        given = {name: self.secret(name) for name in keep} | (values or {})
+        for name in given:
+            (new / name).write_text(given[name], encoding="utf-8")
+        for name, value in derive_secrets(load_registry(), {p.name: p.read_text(encoding="utf-8") for p in new.iterdir()}, "dev").items():
+            (new / name).write_text(value, encoding="utf-8")
+        write_key_ids(new)
+        env_file = new.with_name(f"{new.name}.env")
+        env_file.write_text(self.env_file.read_text(encoding="utf-8") + format_env_file({"SOLACE_SECRETS_DIR": new.as_posix()} | (env or {})),
+                            encoding="utf-8")
+        return ComposeProject(self.name, env_file, files=self.files, secrets_dir=new)
+
+    def stop(self, service: str) -> None:
+        """Stop a service the regular way (SIGTERM, then its stop grace period)."""
+        self._check(f"docker compose stop {service}", self._call(["stop", service], timeout=300))
+
+    def _docker_run(self, what: str, args) -> subprocess.CompletedProcess:
+        proc = subprocess.run([self._docker or "docker", *args], env=_scrubbed_env(), stdin=subprocess.DEVNULL,  # noqa: S603
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False)
+        return self._check(what, proc)
+
+    def destroy_volume(self, service: str, volume: str) -> None:
+        """Lose ``volume`` for good: kill ``service`` and every other container that mounts it, then remove it."""
+        name = f"{self.name}_{volume}"
+        ids = {*self._labelled(["ps", "-a"], f"label=com.docker.compose.service={service}"),
+               *self._labelled(["ps", "-a"], f"volume={name}")}
+        if ids:
+            self._docker_run(f"docker rm {service}", ["rm", "-f", *sorted(ids)])
+        self._docker_run(f"docker volume rm {volume}", ["volume", "rm", name])
+
+    def textfile(self, name: str) -> str:
+        """One file of the ``solace_textfile_metrics`` volume, read by a throwaway container as nobody (node-exporter)."""
+        return self._docker_run(f"reading {name}", [
+            "run", "--rm", "--network", "none", "--user", "65534", "--entrypoint", "cat", "-v",
+            f"{self.name}_solace_textfile_metrics:/textfile:ro", POSTGRES_IMAGE, f"/textfile/{name}"]).stdout
+
     def _labelled(self, listing, *filters) -> list:
         """IDs from a docker listing (``["ps", "-a"]``, ``["volume", "ls"]``, ...) of this project's objects."""
         args = [self._docker or "docker", *listing, "-q", "--filter", f"label={PROJECT_LABEL}={self.name}"]
@@ -310,7 +376,8 @@ class ComposeProject:
     def down(self) -> None:
         """``down -v --remove-orphans``; anything still labelled with the project is then force-removed
         and reported, so a failed teardown fails the test instead of leaking resources."""
-        proc = self._call(["down", "-v", "--remove-orphans", "--timeout", "10"], profiles=sorted(self._profiles), timeout=300)
+        # "*": also the volumes that only a service behind a profile mounts (run() starts one without naming it)
+        proc = self._call(["down", "-v", "--remove-orphans", "--timeout", "10"], profiles=("*",), timeout=300)
         left = self.leftovers()
         for kind, removal in (("containers", ["rm", "-f", "-v"]), ("volumes", ["volume", "rm", "-f"]),
                               ("networks", ["network", "rm"])):
@@ -341,10 +408,11 @@ def compose_project(tmp_path):
 
 @pytest.fixture
 def generated_project(tmp_path):
-    """As ``compose_project``, on secrets from ``deploy.env.generate_dev_env`` (docker-compose.secrets.yml)."""
+    """As ``compose_project``, on secrets from ``deploy.env.generate_dev_env`` (docker-compose.secrets.yml), with the
+    Postgres TLS files that docker-compose.backup.yml needs."""
     from deploy.env.generate_dev_env import generate
     secrets_dir = tmp_path / "secrets"
-    generate(secrets_dir, with_tls=False)
+    generate(secrets_dir, with_tls=True)
     gid = next(p.stat().st_gid for p in secrets_dir.iterdir() if p.name == "REDIS_PASSWORD")
     env_file = _dev_env_file(tmp_path, SOLACE_SECRETS_DIR=secrets_dir.as_posix(), SOLACE_SECRETS_GID=str(gid))
     project = ComposeProject(f"solace-deploytest-{secrets.token_hex(4)}", env_file,
@@ -356,7 +424,7 @@ def generated_project(tmp_path):
 
 # --- caddy_adapt: the Caddyfile adapted to JSON by the pinned Caddy image (real infra, WS-03.5) -----
 
-CADDY_IMAGE = "caddy:2.8-alpine"
+CADDY_IMAGE = "caddy:2.8-alpine@sha256:af32e97399febea808609119bb21544d0265c58a02836576e32a2d082c262c17"
 
 @pytest.fixture
 def caddy_adapt():
@@ -428,6 +496,7 @@ def strict_env_file(path: Path) -> dict:
     for name, value in files.items():
         (secrets_dir / name).write_text(value, encoding="utf-8")
         (secrets_dir / name).chmod(0o644)
+    write_key_ids(secrets_dir)
     settings["SOLACE_SECRETS_DIR"] = secrets_dir.as_posix()
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:

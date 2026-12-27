@@ -30,7 +30,7 @@ from services.diagnosis_service.src.schemas import (
     SymptomDTO,
     SymptomType,
 )
-from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher
+from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher, ShowingCalibrator
 from solace_clinical.phrases import load_phrase_set
 from solace_common.enums import CrisisLevel
 
@@ -82,7 +82,7 @@ class _Generator:
 def _worker(server: fakeredis.FakeServer, *answers: DifferentialResult) -> DiagnosisService:
     return DiagnosisService(symptom_extractor=SymptomExtractor(SymptomExtractorSettings()),
                             differential_generator=_Generator(*answers), session_store=_Store(server),
-                            event_publisher=CapturingPublisher().publish)
+                            event_publisher=CapturingPublisher().publish, calibrator=ShowingCalibrator())
 
 
 async def _started(svc):

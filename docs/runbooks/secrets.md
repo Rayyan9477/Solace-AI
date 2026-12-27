@@ -8,6 +8,9 @@ re-keys them for staging and production (D-07, IF-22, MVP-348, MVP-349).
 - A secret is a file, `/run/secrets/<SOURCE>`, that only the containers which read it mount. The container's
   environment holds its path (`<NAME>_FILE`), never the value, so `docker inspect` shows no secret.
 - `docker/entrypoint.sh` loads each file into the variable the program reads. Postgres and Grafana load their own.
+- `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>` is one file per service, the key that signs its service tokens. Only that
+  service mounts it, as `/run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM`; a message of its container names it so. Only
+  user-service mounts `AUTH_PRIVATE_KEY_PEM`, the key that signs the user tokens. Everybody gets the public keysets.
 - `deploy/env/env-contract.yaml` lists every secret, its format and its readers.
 
 | Profile | Where the files come from |
@@ -71,7 +74,11 @@ COMPOSE_FILE=docker-compose.yml:docker-compose.secrets.yml
 - `BASIC_AUTH_PASSWORD` is the password behind `BASIC_AUTH_HASH`. No container mounts it.
 - If the command prints `SOLACE_SECRETS_GID=...` or `SOLACE_SECRETS_DIR=...`, put that line into `.env`. The containers
   read the files through that group.
-- A container that mounts a missing file does not start: compose reports `bind source path does not exist`.
+- A container that mounts a missing file does not start: compose reports `bind source path does not exist`. After an
+  update that added a secret, make the files again with `--rotate` (next lines).
+- User tokens are signed with HS256 in dev. The generated files hold signing keys too: with the overlay, set
+  `AUTH_ALGORITHM` to `RS256` and `AUTH_ACCEPT_LEGACY_HS256` to `false` in `.env`, and dev signs and checks user tokens
+  as strict does. With the first one alone, every service still accepts an HS256 user token, which strict refuses.
 
 **Rotate:** `python -m deploy.env.generate_dev_env --rotate`, then `docker compose down -v` and start again. Rotation
 replaces every generated value and keeps what you wrote into an optional file. Without `down -v` every service is
@@ -83,7 +90,7 @@ locked out: the Postgres roles keep the passwords of the first start, and stored
 |---|---|
 | The secrets of an environment | `deploy/secrets/staging.sops.yaml` or `production.sops.yaml`: names in clear, every value encrypted with SOPS. Safe to keep in the tree. |
 | The age private key of that environment | With the operator, off the host, never in the repository, an image, a ticket or a chat. One key pair per environment. |
-| The public recipients | `deploy/secrets/.sops.yaml`. Public keys only. |
+| The public recipients | `deploy/secrets/.sops.yaml`, and the custodians' in `deploy/secrets/escrow-recipients.txt`. Public keys only. |
 | Earlier versions | `deploy/secrets/history/staging/<UTC timestamp>.sops.yaml` |
 | The plaintext | On the host only, in `/run/secrets/staging` (a root-only tmpfs), one 0400 file per secret, owned by the uid that reads it |
 | Settings that are no secret | `/etc/solace/staging.env` on the host ([STAGING-BRINGUP](../STAGING-BRINGUP.md), section 1) |
@@ -97,9 +104,12 @@ What the renderer (`python -m deploy.render_secrets`) does:
   not on a tmpfs. The files of the last render then stay as they are.
 - **Leave an optional secret out of the file; never write an empty value.** SOPS does not encrypt an empty text, and the
   check refuses it. The renderer writes an empty file for it, and the feature stays off. Optional are
-  `ENCRYPTION_RETIRED_KEYS_JSON`, `AUDIT_HMAC_RETIRED_KEYS_JSON`, `AUTH_PRIVATE_KEY_PEM`, `GOOGLE_OAUTH_CLIENT_SECRET`,
-  `SMS_AUTH_TOKEN` and `ALERTMANAGER_SMTP_PASSWORD`.
-- It builds `REDIS_URL`, `DATABASE_URL` and `SAFETY_REPO_POSTGRES_DSN` itself. Do not put them into the file.
+  `ENCRYPTION_RETIRED_KEYS_JSON`, `AUDIT_HMAC_RETIRED_KEYS_JSON`, `AUTH_RETIRED_PUBLIC_KEYS_JSON`,
+  `GOOGLE_OAUTH_CLIENT_SECRET`, `SMS_AUTH_TOKEN` and `ALERTMANAGER_SMTP_PASSWORD`.
+- It builds `REDIS_URL`, `DATABASE_URL`, `SAFETY_REPO_POSTGRES_DSN`, `AUTH_PUBLIC_KEYS_JSON`, `AUTH_ACTIVE_KID` and
+  `SERVICE_TOKEN_PUBLIC_KEYS_JSON` itself. Do not put them into the file.
+- It stops on a signing key that is no RSA key of 2048 bits or more, and when two signers hold the same key.
+- It writes `key-ids.json`: which keys this environment has, by ids that say nothing about the keys. Each backup gets a copy.
 - It keeps the three Postgres TLS files that it finds in the directory. They come from `gen_certs`, not from SOPS.
 
 ### Create the file of an environment
@@ -115,21 +125,23 @@ docker run --rm -it --network none --user "$(id -u):$(id -g)" \
   -v "$PWD:/src" -v "$HOME/solace-keys:/keys" solace/sops-tools bash
 ```
 
-In that shell, make the key pair and the creation rule. A rule for a second environment goes under the first one, by hand.
+First fill `deploy/secrets/escrow-recipients.txt` ([Escrow](#escrow)); without it the next block stops. In that shell, make the key
+pair and the creation rule. A rule for a second environment goes under the first one, by hand.
 
 ```bash
 export SOPS_AGE_KEY_FILE=/keys/staging.agekey
 age-keygen -o "$SOPS_AGE_KEY_FILE" 2>/dev/null && chmod 0400 "$SOPS_AGE_KEY_FILE"
-mkdir -p deploy/secrets/
+ESCROW=$(tr -d '\r' < deploy/secrets/escrow-recipients.txt | grep '^age1' | paste -sd, -)
 set -C   # from here on, > refuses to overwrite a file
-cat > deploy/secrets/.sops.yaml <<EOF
+[ -n "$ESCROW" ] && cat > deploy/secrets/.sops.yaml <<EOF || echo "NOT written: the escrow list is empty, or .sops.yaml exists already"
 creation_rules:
   - path_regex: staging\.sops\.yaml$
-    age: $(age-keygen -y "$SOPS_AGE_KEY_FILE")
+    age: $(age-keygen -y "$SOPS_AGE_KEY_FILE"),$ESCROW
 EOF
 ```
 
-Generate every value that we choose ourselves. They go from memory into the encrypted file; nobody sees them.
+Generate every value that we choose ourselves, the ten signing keys included. They go from memory into the encrypted file;
+nobody sees them.
 
 ```bash
 python - <<'PY' | sops --config deploy/secrets/.sops.yaml encrypt --filename-override deploy/secrets/staging.sops.yaml \
@@ -159,7 +171,8 @@ type_secret EMAIL_SMTP_PASSWORD
 type_secret BASIC_AUTH_HASH
 ```
 
-Check the file before every shipment. It needs no key and names each problem.
+Check the file before every shipment. It needs no key and names each problem, also when the file is not encrypted to every
+custodian, or is encrypted to somebody who is neither a custodian nor the deploy key of `.sops.yaml`.
 
 ```bash
 python -m deploy.render_secrets --check --env staging --sops-file deploy/secrets/staging.sops.yaml
@@ -168,6 +181,121 @@ python -m deploy.render_secrets --check --env staging --sops-file deploy/secrets
 To look at the file or change it by hand, use an editor on the workstation with the same `sops` version
 (`deploy/sops/tools.json`): `sops --config deploy/secrets/.sops.yaml edit deploy/secrets/staging.sops.yaml`. While the
 editor is open, the plaintext is in a temporary file on that workstation, so its disk must be encrypted.
+
+### Escrow
+
+Whoever loses the last copy of a key loses the data for good: no stored record and no backup can be read without
+`ENCRYPTION_MASTER_KEY` and the others of `KEY_MATERIAL` (`deploy/key_ids.py`). So **two custodians**, who are not the person
+who holds the environment's age key, each keep an offline copy of two keys of their own. Each custodian alone can bring
+everything back, so choose them with that in mind.
+
+| Key of a custodian | Opens | Needed when |
+|---|---|---|
+| age key (`escrow.agekey`) | the SOPS file of every environment, and each earlier version that was made while they were a custodian | the operator's age key is lost |
+| escrow identity (`escrow.pem`) | the escrow bundles that were made for this custodian | the SOPS file is lost as well |
+
+The owner names the custodians (X-07). Until `deploy/secrets/escrow-recipients.txt` holds their public age keys, `--check`
+fails and no file can be shipped.
+
+**1. Each custodian, once,** in the shell of the tools image on a workstation of their own:
+
+```bash
+age-keygen -o /keys/escrow.agekey 2>/dev/null && chmod 0400 /keys/escrow.agekey && age-keygen -y /keys/escrow.agekey
+python -m deploy.key_escrow keygen --identity /keys/escrow.pem --public /keys/escrow.pub.pem
+```
+
+It prints the public age key. Give that line and the file `escrow.pub.pem` to the operator in person or over a channel that
+you both trust: a swapped public key would hand every secret to somebody else. Copy `escrow.agekey` and `escrow.pem` to
+two offline media, put them into two places, and delete them from the workstation. Never put them into the repository.
+
+**2. The operator** writes the public age keys into `deploy/secrets/escrow-recipients.txt`, one per line. The creation rule of
+[a new file](#create-the-file-of-an-environment) takes them from there. Files that exist already get them like this, with the
+environment's key in `SOPS_AGE_KEY_FILE`; do the same for each other environment, and again whenever the list changes. `sops rotate`
+belongs to it: `updatekeys` alone keeps the data key, so with an earlier version of the file, somebody who was taken out of the list
+could also open the new one.
+
+```bash
+ESCROW=$(tr -d '\r' < deploy/secrets/escrow-recipients.txt | grep '^age1' | paste -sd, -)
+[ -n "$ESCROW" ] && sed -i "s/^    age: .*/    age: $(age-keygen -y "$SOPS_AGE_KEY_FILE"),$ESCROW/" deploy/secrets/.sops.yaml \
+  && sops --config deploy/secrets/.sops.yaml updatekeys --yes deploy/secrets/staging.sops.yaml \
+  && sops rotate -i deploy/secrets/staging.sops.yaml
+```
+
+The `sed` line is for a `.sops.yaml` with the rule of one environment. With two, change the `age:` line of each by hand: every
+environment keeps its own key. `--check` reads that file too: each environment has the custodians and exactly one other key.
+
+**3. A bundle for each custodian,** now and **after every rotation** of a value of `KEY_MATERIAL`, also of a signing key:
+
+```bash
+for custodian in first second; do
+  python -m deploy.key_escrow export --env staging --sops-file deploy/secrets/staging.sops.yaml \
+    --recipient "/keys/$custodian.pub.pem" --out "/keys/staging-$custodian-$(date -u +%Y%m%dT%H%M%SZ).bundle"
+done
+```
+
+`first.pub.pem` and `second.pub.pem` are the files that the custodians gave you. A bundle is encrypted, so it may travel by any way.
+Each custodian keeps the new one beside the old ones. Keep an old bundle for at least 35 days, the life of a backup that needs it.
+
+**4. Each custodian checks the bundle** before the old one goes. `key-ids.json` names the keys without holding one. The operator
+sends it from the host (`/run/secrets/staging/key-ids.json`); the `manifest.json` of the newest backup does as well.
+
+```bash
+python -m deploy.key_escrow verify --bundle "$(ls /keys/staging-*.bundle | tail -n 1)" \
+  --identity /keys/escrow.pem --key-ids /keys/key-ids.json
+```
+
+It must say `holds the present keys`. Otherwise it names each key that is another one; export a new bundle. Write the date and
+the result into the ledger, never a value. Repeat this check once a year, with the offline copies.
+
+**When the operator's key is lost,** a custodian renders or decrypts with their own age key in `SOPS_AGE_KEY_FILE`; nothing else
+changes. Then the custodian replaces the lost key, in the shell of the tools image on their workstation, with the present
+`deploy/secrets/` of the repository:
+
+```bash
+export SOPS_AGE_KEY_FILE=/keys/escrow.agekey
+```
+
+In the same shell, run the two blocks of [Re-key after a compromise](#re-key-after-a-compromise) and `--check`. They do not need the
+lost key: the old public key is the first one in the `age:` line of `.sops.yaml`, and the first block replaces it there. Give
+`staging-2.agekey` to the operator in person, on an offline medium, delete it and `escrow.agekey` from the workstation, and ship the
+two changed files. Unless it is certain that nobody else can have the lost key, rotate every value as well: the numbered list of that
+section, from its second point on.
+
+**When the SOPS file is lost as well,** the bundle gives the key material back. Take the public age keys again from
+`escrow-recipients.txt`, make a new key for the environment and a new `.sops.yaml`, as for a new file. When `.sops.yaml` is still
+there, it names the lost key: run only the first block of [Re-key after a compromise](#re-key-after-a-compromise) instead, which makes
+the new key and puts it in. Then open a shell of the tools image that also has a directory in memory, `/plain`:
+
+```bash
+docker run --rm -it --network none --user "$(id -u):$(id -g)" \
+  --tmpfs "/plain:mode=0700,uid=$(id -u),gid=$(id -g)" \
+  -v "$PWD:/src" -v "$HOME/solace-keys:/keys" solace/sops-tools bash
+```
+
+```bash
+python -m deploy.key_escrow recover --bundle "$(ls /keys/staging-*.bundle | tail -n 1)" \
+  --identity /keys/escrow.pem --out /plain/keys.json
+sops --config deploy/secrets/.sops.yaml encrypt --filename-override deploy/secrets/staging.sops.yaml \
+  --input-type json --output-type yaml /plain/keys.json > deploy/secrets/staging.sops.yaml
+rm -f /plain/keys.json
+```
+
+Then add every other value with `new_value` and `type_secret`, until `--check` passes, and change the
+[database passwords](#database-passwords). `ENCRYPTION_KEY_ID` of the settings file must be the old one: `encryption_key_id` in the
+`manifest.json` of the newest backup.
+
+**When a custodian leaves,** they could read every value, and nobody can prove that no copy of their keys is left. So treat it like an
+operator who leaves:
+
+1. Take their line out of the list, put the new custodian's in, and do step 2 for every environment.
+2. Rotate every value of every environment: the numbered list of [Re-key after a compromise](#re-key-after-a-compromise), from its
+   second point on. Do it after step 2, never before: the leaver can open whatever has the old data key.
+3. Do steps 3 and 4 with the custodians of the new list.
+4. Take back both offline media with their `escrow.agekey`, `escrow.pem` and bundles, and see that they are destroyed. Write that into
+   the ledger.
+
+**When a custodian loses a key,** the same, unless it is certain that nobody else can have it, for example because the medium was
+destroyed in front of you. Only then steps 1 to 4 of this section with a new key, without new values, are enough.
 
 ### Render on the host
 
@@ -219,37 +347,53 @@ print(json.dumps(generate_value({v.source: v.format for v in load_registry()}[sy
 new_value REDIS_PASSWORD
 ```
 
-The key that signs the user tokens, only when the settings file says `AUTH_ALGORITHM=RS256`. The private key goes straight
-into the file. The three lines that are shown are public; they belong in the settings file, as the table says. The id must
-be a new one each time.
+The keys that sign tokens (RS256). The private key goes from memory straight into the encrypted file. The renderer derives
+the public keysets and the key id from it, so there is nothing to set in the settings file.
 
 ```bash
-new_jwt_key() {
+new_signing_key() {
   python -c 'import json, sys
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
-key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-public = key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
-private = key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
-print(json.dumps(private.replace("\n", "\\n")))
-settings = {"AUTH_ALGORITHM": "RS256", "AUTH_ACTIVE_KID": sys.argv[1], "AUTH_PUBLIC_KEYS_JSON": json.dumps({sys.argv[1]: public})}
-for name, value in settings.items():
-    print(name, value, sep="=", file=sys.stderr)' "$1" \
-    | sops set --value-stdin "$FILE" '["AUTH_PRIVATE_KEY_PEM"]'
+from deploy.env.registry import generate_value, load_registry
+if {v.source: v.format for v in load_registry()}.get(sys.argv[1]) != "pem":
+    sys.exit("this is not the name of a signing key")
+print(json.dumps(generate_value("pem")))' "$1" \
+    | sops set --value-stdin "$FILE" "[\"$1\"]"
 }
-new_jwt_key staging-2
+new_jwt_key() {   # the user key, planned: keeps the public half of the old one, so its tokens stay valid
+  sops decrypt --output-type json "$FILE" | python -c 'import json, sys
+from deploy.env.registry import derive_value
+key = {"AUTH_PRIVATE_KEY_PEM": json.load(sys.stdin)["AUTH_PRIVATE_KEY_PEM"]}
+print(json.dumps(derive_value("AUTH_PUBLIC_KEYS_JSON", "rsa-user-keyset", key)))' \
+    | sops set --value-stdin "$FILE" '["AUTH_RETIRED_PUBLIC_KEYS_JSON"]' \
+    && new_signing_key AUTH_PRIVATE_KEY_PEM
+}
+new_jwt_key
+new_signing_key SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service
+```
+
+After a compromise of the user key **never** use `new_jwt_key`: while the old key is in `AUTH_RETIRED_PUBLIC_KEYS_JSON`,
+whoever has it can sign in as any user. Take the retired keys out and replace the key. Every user then has to log in again.
+
+```bash
+if sops decrypt --output-type json "$FILE" | grep -q '"AUTH_RETIRED_PUBLIC_KEYS_JSON"'; then
+  sops unset "$FILE" '["AUTH_RETIRED_PUBLIC_KEYS_JSON"]'
+fi
+new_signing_key AUTH_PRIVATE_KEY_PEM
 ```
 
 | Secret | How | What happens |
 |---|---|---|
 | `REDIS_PASSWORD`, `WEAVIATE_API_KEY`, `GRAFANA_ADMIN_PASSWORD` | `new_value` | Nothing else to do. |
-| `AUTH_SECRET_KEY` | `new_value` | Every user has to log in again. |
+| `AUTH_SECRET_KEY` | `new_value` | **Revokes no token**: staging and production sign and accept nothing with it, they only ask for a value. After a leak of a service token or key, replace `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>`; to end user sessions, replace `AUTH_PRIVATE_KEY_PEM` as after a compromise. |
 | `EMAIL_SMTP_USERNAME`, `EMAIL_SMTP_PASSWORD`, `BASIC_AUTH_HASH`, `ALERTMANAGER_SMTP_PASSWORD`, `SMS_AUTH_TOKEN`, `GOOGLE_OAUTH_CLIENT_SECRET` | `type_secret` | Never `new_value`: a wrong SMTP login stops every crisis page. Send a test mail afterwards. |
-| `AUTH_PRIVATE_KEY_PEM` | `new_jwt_key` | With RS256 only. In `/etc/solace/staging.env` set `AUTH_ACTIVE_KID` to the new id and add the new public key to `AUTH_PUBLIC_KEYS_JSON`; take the old id out when the old tokens have expired. **After a compromise take it out at once**: while it is there, whoever has the old key can sign in as any user. Every user then has to log in again. |
+| `AUTH_PRIVATE_KEY_PEM` | `new_jwt_key` | Nobody has to log in again. The old public key stays in `AUTH_RETIRED_PUBLIC_KEYS_JSON` until the next rotation. **After a compromise take it out at once**: `new_signing_key AUTH_PRIVATE_KEY_PEM` and the block above. |
+| `AUTH_RETIRED_PUBLIC_KEYS_JSON` | `new_jwt_key` writes it | Only the user key before the current one, and only its public half: a second rotation within 30 days, the longest session, ends the older sessions. `sops unset` it when those 30 days are over. |
+| `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>` | `new_signing_key` | One of each service. After a leak of a service token or key, this is the one to replace. The whole stack starts again at the same time, so the old key needs no overlap. |
 | `POSTGRES_PASSWORD`, `POSTGRES_MIGRATOR_PASSWORD`, `POSTGRES_SUPERUSER_PASSWORD` | `new_value` | Also change the database: [Database passwords](#database-passwords). |
 | `ENCRYPTION_MASTER_KEY`, `ENCRYPTION_RETIRED_KEYS_JSON` | the block below | Old records stay readable through `ENCRYPTION_RETIRED_KEYS_JSON`. Never drop an old key while a record or a backup needs it. |
 | `AUDIT_HMAC_KEY`, `AUDIT_HMAC_RETIRED_KEYS_JSON` | [Rotate the audit key](#rotate-the-audit-key) | Older audit rows stay verifiable through `AUDIT_HMAC_RETIRED_KEYS_JSON`. **Never change the key without it**, and do not use `new_value` alone. |
-| `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | There is no way to keep the old value next to the new one: search or stored user data would be lost. After a compromise the owner decides. |
+| `BACKUP_ENCRYPTION_KEY` | `new_value` | The agent takes a new base backup at the next start. **Older backups still need the old key**: keep the old version of the file in `deploy/secrets/history/`, its age key and the escrow bundles of that time for at least 35 days. A restore with the old key needs a `--target-time` before the rotation, or `--accept-loss` ([backup runbook](backup-restore.md)). |
+| `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | Only `ENCRYPTION_SEARCH_HASH_SALT` protects stored data: with a new one no stored email is found again. Nothing reads `FERNET_FIELD_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY` (their removal waits for WS-12.13), and nothing is stored under `FERNET_TOKEN_KEY` (user-service only needs a valid one to start). These three are left alone all the same: the restore of an older backup asks for the old value ([When the keys do not fit](backup-restore.md#when-the-keys-do-not-fit)). After a compromise the owner decides. |
 
 The PHI master key. `OLD_ID` is the current `ENCRYPTION_KEY_ID` of the settings file (`k1` when it is not set):
 
@@ -267,8 +411,10 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
 
 Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
 
-Finish every rotation with `--check`, a new checkpoint, a new shipment, a render and `docker compose up -d --force-recreate` with all of the
+Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render and `docker compose up -d --force-recreate` with all of the
 stack's files (DEPLOY.md, sections 5 and 6). Check that every service is healthy, then revoke the old value.
+At that start `pg-backup` takes a new base backup, whose manifest names the new keys. Until it is complete, a restore needs the
+keys of before as well; `docker compose run --rm backup status` tells.
 
 ### Rotate the audit key
 
@@ -292,9 +438,10 @@ subprocess.run(["sops", "set", "--value-stdin", target, json.dumps(["AUDIT_HMAC_
 retire_audit_key "$FILE" && new_value AUDIT_HMAC_KEY
 ```
 
-Then finish as for every rotation (above): `--check`, checkpoint, shipment, render, and recreate **all services in one
-rollout** with `docker compose up -d --force-recreate`; a service left out keeps signing with the old key. On the host,
-check the whole trail; the answer must be `"ok": true`:
+Then finish as for every rotation (above): `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3
+and 4), checkpoint, shipment, render, and recreate **all services in one rollout** with
+`docker compose up -d --force-recreate`; a service left out keeps signing with the old key. On the host, check the whole
+trail; the answer must be `"ok": true`:
 
 ```bash
 docker compose exec -T user-service /app/docker/entrypoint.sh python -m solace_security.audit_runtime verify
@@ -305,7 +452,8 @@ Add `--expect-tip SEQ:HASH` with the values that you noted before: it fails when
 **If the retired list is forgotten**, nothing refuses to start and nothing is lost, but the trail no longer verifies: the
 command answers `"ok": false` with the reason `unknown_key` at the first older row, checks no row after it, and
 `user-service` logs `audit_chain_verify_failed`. There is no alert for it, so run the command after every rotation. Put the
-old key back from the history copy that you made before the change, then render and recreate again:
+old key back from the history copy that you made before the change, then finish as above once more, with a new escrow
+bundle: the last one lacks the old key.
 
 ```bash
 OLD_FILE=deploy/secrets/history/staging/20260101T000000Z.sops.yaml   # the copy from before the change
@@ -344,12 +492,19 @@ docker compose up -d --force-recreate
 ### Re-key after a compromise
 
 When a private key may have leaked, whoever has it can read every value of that file and of its history. So replace the
-key pair, then every value. In the shell of the tools image, with the old key still in `SOPS_AGE_KEY_FILE`:
+key pair, then every value. In the shell of the tools image, with the old key still in `SOPS_AGE_KEY_FILE`, or a custodian's when
+the old one is lost:
 
 ```bash
-age-keygen -o /keys/staging-2.agekey 2>/dev/null && chmod 0400 /keys/staging-2.agekey
-sed -i "s/$(age-keygen -y /keys/staging.agekey)/$(age-keygen -y /keys/staging-2.agekey)/" deploy/secrets/.sops.yaml
+age-keygen -o /keys/staging-2.agekey 2>/dev/null && chmod 0400 /keys/staging-2.agekey \
+  && NEW=$(age-keygen -y /keys/staging-2.agekey) \
+  && sed -i "/path_regex: staging/,/^    age:/s/^    age: [^,]*/    age: $NEW/" deploy/secrets/.sops.yaml \
+  && grep -q "^    age: $NEW" deploy/secrets/.sops.yaml || echo "NOT replaced: staging-2.agekey exists already, or .sops.yaml has another form"
 ```
+
+It replaces the first key of the `age:` line, where this runbook puts the environment's own key. Go on only when it prints nothing.
+From then on `SOPS_AGE_KEY_FILE` is the new file wherever this runbook asks for it. At a later re-key, take the next number,
+`staging-3`, in both blocks.
 
 ```bash
 FILE=deploy/secrets/staging.sops.yaml
@@ -358,15 +513,18 @@ export SOPS_AGE_KEY_FILE=/keys/staging-2.agekey
 sops rotate -i "$FILE"
 ```
 
+The custodians stay in the list. When it is a custodian's key that leaked, no block of this section is needed: do step 2 of
+[Escrow](#escrow) with the new list instead, for every environment, because a custodian opens them all.
+
 1. `updatekeys` changes who can open the file, and `sops rotate` encrypts it with a new data key. Neither changes a value.
-2. Now rotate every value with the table above, the PHI master key through `ENCRYPTION_RETIRED_KEYS_JSON`. Revoke the
-   issued ones at their providers.
+2. Now rotate every value with the table above, the PHI master key through `ENCRYPTION_RETIRED_KEYS_JSON` and the user key
+   with the block for a compromise, never with `new_jwt_key`. Revoke the issued ones at their providers.
 3. Make a new checkpoint, ship it, render with the new key and start the stack.
 4. The owner decides about the values that cannot change, and whether the leak must be reported.
 5. Destroy every copy of the old private key, as soon as nobody needs an earlier version of the file. Copies of the old
    files that others already have stay readable with the leaked key; that is why step 2 is not optional.
 
-Do the same when an operator who had the key leaves.
+Do the same when an operator who had the key leaves. For a custodian: [Escrow](#escrow), "When a custodian leaves".
 
 ## Clean the keys out of a working-tree `.env` (owner, once)
 

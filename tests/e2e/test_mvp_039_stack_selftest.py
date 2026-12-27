@@ -25,6 +25,7 @@ from solace_testing.e2e import (
     require_docker,
 )
 from solace_testing.e2e_manifest import hop
+from tests.e2e.test_w0_boot_smoke import unexpected_publishers
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -32,8 +33,7 @@ REPO = Path(__file__).resolve().parents[2]
 def test_mvp_039_no_fixed_container_names_and_only_test_ports_published(e2e_stack):
     ps = [json.loads(l) for l in e2e_stack.compose("ps", "--format", "json").stdout.splitlines() if l.strip()]
     assert ps and all(p["Name"].startswith(e2e_stack.project) for p in ps)
-    published = {p["Service"] for p in ps for pub in p.get("Publishers") or [] if pub.get("PublishedPort")}
-    assert published <= {"caddy", "mailpit", "fake-llm"}
+    assert not unexpected_publishers(ps), unexpected_publishers(ps)
     assert all(pub["URL"] in ("127.0.0.1", "") for p in ps for pub in p.get("Publishers") or [] if pub.get("PublishedPort"))
 
 

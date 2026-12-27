@@ -31,12 +31,28 @@
 #     request's URI, headers and client address: they carry tokens (acknowledgement link, OAuth code, the bearer
 #     subprotocol of the WebSocket), and Caddy itself redacts only Authorization and cookies (WS-03.F4);
 #   - the dashboards' basic-auth header stops here: Grafana counted it as a failed login of its own admin and
-#     locked the account (WS-03.F4).
+#     locked the account (WS-03.F4);
+#   - request size and slow peers are bounded here (MVP-115); per-user and per-IP throttling is
+#     not: that is the app limiter (solace_security, IF-04).
 
 {
     email {$CADDY_ADMIN_EMAIL}
     # Use staging issuer first to validate setup without hitting rate limits:
     # acme_ca https://acme-staging-v02.api.letsencrypt.org/directory
+
+    # Limits on a slow client, for every site below. An upgraded (WebSocket) connection leaves the
+    # HTTP server over HTTP/1.1, so they do not end it. No HTTP/3: Caddy applies none of them to it.
+    # When read_body fires, Go cancels the request, and Caddy 2.8 answers a cancelled proxy request with an
+    # empty 200. So each app proxy has flush_interval -1, which ignores that cancel: the client gets a 5xx.
+    # A request that arrived whole is then also finished when its client leaves.
+    servers {
+        protocols h1 h2
+        timeouts {
+            read_header 10s
+            read_body 30s
+            idle 2m
+        }
+    }
 
     # Every logger, at every level. The fields without `request>` are those of the debug lines, of the ACME
     # challenge and the admin API; `data` is the TLS hello and `http` the whole config with the dashboards' hash.
@@ -91,6 +107,10 @@
     encode zstd gzip
     import security_headers
     header X-Frame-Options "DENY"
+    # A larger body gets 413 here, before any app or crisis screen sees it; no chat payload is near it.
+    request_body {
+        max_size 1MB
+    }
 
     # Crisis alerts (IF-09, MVP-042): the one-time acknowledgement link and the clinician acknowledge
     # and resolve routes are served by notification-service; nothing else of its API is public. Caddy
@@ -106,7 +126,10 @@
                 health_passes 1
                 lb_try_duration 10s
                 lb_try_interval 250ms
+                flush_interval -1
                 transport http {
+                    dial_timeout 5s
+                    response_header_timeout 30s
                     keepalive 60s
                     keepalive_idle_conns_per_host 32
                 }
@@ -124,7 +147,12 @@
             health_passes 1
             lb_try_duration 10s
             lb_try_interval 250ms
+            flush_interval -1
+            # A turn has ORCHESTRATOR_TURN_TIMEOUT_SECONDS (20), but a batch of 10 messages may take 105 s
+            # (docs/api/orchestrator.md), and an edge that gives up earlier loses its crisis replies.
             transport http {
+                dial_timeout 5s
+                response_header_timeout 110s
                 keepalive 60s
                 keepalive_idle_conns_per_host 32
             }
@@ -137,6 +165,9 @@
 {$CADDY_AUTH_SITE} {
     encode zstd gzip
     import security_headers
+    request_body {
+        max_size 1MB
+    }
 
     route {
         import never_routed
@@ -148,7 +179,10 @@
             health_passes 1
             lb_try_duration 10s
             lb_try_interval 250ms
+            flush_interval -1
             transport http {
+                dial_timeout 5s
+                response_header_timeout 30s
                 keepalive 60s
                 keepalive_idle_conns_per_host 32
             }
@@ -163,6 +197,8 @@ grafana.{$DOMAIN} {
     }
     reverse_proxy grafana:3000 {
         header_up -Authorization
+        # a body that never ends gets an error, not an empty 200 (see servers above)
+        flush_interval -1
     }
 }
 
@@ -172,6 +208,8 @@ jaeger.{$DOMAIN} {
     }
     reverse_proxy jaeger:16686 {
         header_up -Authorization
+        # a body that never ends gets an error, not an empty 200 (see servers above)
+        flush_interval -1
     }
 }
 

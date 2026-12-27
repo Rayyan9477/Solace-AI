@@ -289,7 +289,8 @@ async def test_a_stored_old_code_survives_an_ordinary_turn_and_still_counts_as_a
                          existing_symptoms=[], current_phase=DiagnosisPhase.RAPPORT, current_differential=None,
                          user_context={})
     assert (await store.get_session(stored.session_id)).safety_flags == ["harm_to_others"]
-    assert service._determine_next_phase(DiagnosisPhase.RAPPORT, 0.1, ["harm_to_others"]) is DiagnosisPhase.CRISIS
+    assert service._determine_next_phase(DiagnosisPhase.RAPPORT, None, safety_flags=["harm_to_others"], turns_in_phase=0,
+                                         finding=False) is DiagnosisPhase.CRISIS
 
 
 # --- 4. the screen runs whatever the extractor and the LLM do -----------------------------------------------
@@ -723,7 +724,7 @@ async def test_a_bad_llm_answer_is_logged_without_its_text() -> None:
     bad = SymptomExtractor(SymptomExtractorSettings(), llm_client=_BadLLM())
     with capture_logs() as logs:
         await bad.extract(f"{CALM} {MARKER}", [], [])
-    assert "llm_symptom_parse_failed" in [e["event"] for e in logs]
+    assert "llm_symptom_item_skipped" in [e["event"] for e in logs]
     assert MARKER not in json.dumps(logs, default=str)
 
 

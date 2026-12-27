@@ -15,7 +15,8 @@ CRISIS_ALERT_DELIVERY_TOTAL = Counter(
     "solace_crisis_alert_delivery_total", "Crisis alert delivery attempts, by outcome and channel.", ["outcome", "channel"],
 )
 for _outcome in ("delivered", "failed", "fallback_delivered"):
-    CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome=_outcome, channel="email")
+    for _channel in ("email", "sms"):
+        CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome=_outcome, channel=_channel)
 
 CRISIS_ALERT_LATENCY_SECONDS = Histogram(
     "solace_crisis_alert_latency_seconds", "Seconds from the detection to the first delivery to a clinician.",

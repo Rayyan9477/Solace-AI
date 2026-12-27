@@ -38,6 +38,14 @@ _SMTP_QUIT_TIMEOUT_SECONDS = 0.5
 # so an international one is in its xn--... form, also as the top-level domain
 _EMAIL_PATTERN = re.compile(
     r'^[A-Za-z0-9.!#$%&\'*+/=?^_`{|}~-]+@[a-zA-Z0-9.-]+\.(?:[a-zA-Z]{2,}|[xX][nN]--[a-zA-Z0-9-]*[a-zA-Z0-9])$')
+# What a crisis SMS may say about an alert
+_CRISIS_SMS_LEVELS = ("HIGH", "CRITICAL")
+_ALERT_REF = re.compile(r'[0-9a-f]{8}')
+# How long the SMS provider may take to accept a connection. Under the 8 s of a crisis page, so that a provider out of
+# reach is a ConnectTimeout, after which certainly nothing was sent, and not a TimeoutError, after which nobody knows.
+_SMS_CONNECT_TIMEOUT_SECONDS = 5.0
+# How long the body of an answer may take once the provider has accepted the SMS
+_SMS_ANSWER_TIMEOUT_SECONDS = 1.0
 
 
 def _sanitize_header(value: str, max_length: int = 998) -> str:
@@ -105,6 +113,17 @@ class DeliveryError(ChannelError):
         self.recipient = recipient
         self.reason = reason
         super().__init__(channel_type, f"Failed to deliver to {recipient}: {reason}")
+
+
+class SMSContentRefused(ChannelError):  # noqa: N818 - the name is the error code in the delivery records
+    """Raised for an alert about a patient that is not the compact crisis text, before anything is sent. Another try cannot help."""
+
+
+class SMSOutcomeUnknown(ChannelError):  # noqa: N818 - as above
+    """Raised for a server error: the provider can have taken the SMS all the same, as behind a gateway that gave up.
+
+    Not for a 503, which says that the request was not handled.
+    """
 
 
 def _error_type(exc: Exception) -> str:
@@ -257,6 +276,11 @@ class NotificationChannel(ABC):
                     # attempt's own timeout has been cleared by now, so this is the caller's cancel: honour it.
                     raise asyncio.CancelledError
                 return result
+            except SMSContentRefused as e:
+                last_error = _error_type(e)
+                logger.warning("notification_delivery_failed", channel=self.channel_type.value,
+                             attempt=attempt + 1, error_type=last_error)
+                break
             except Exception as e:
                 last_error = _error_type(e)
                 logger.warning("notification_delivery_failed", channel=self.channel_type.value,
@@ -379,7 +403,11 @@ class EmailChannel(NotificationChannel):
 
 
 class SMSChannel(NotificationChannel):
-    """SMS notification channel (Twilio-compatible API)."""
+    """SMS notification channel (Twilio-compatible API).
+
+    A crisis page leaves only as the compact text of ``_format_crisis_sms`` and the other alerts about a patient not at
+    all: their mail can name the patient.
+    """
     def __init__(self, config: SMSConfig) -> None:
         super().__init__(config)
         self._sms_config = config
@@ -387,7 +415,9 @@ class SMSChannel(NotificationChannel):
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=self._sms_config.timeout_seconds)
+            limit = self._sms_config.timeout_seconds
+            connect = min(limit, _SMS_CONNECT_TIMEOUT_SECONDS)
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(limit, connect=connect, pool=connect))
         return self._client
 
     @property
@@ -396,29 +426,15 @@ class SMSChannel(NotificationChannel):
 
     @staticmethod
     def _format_crisis_sms(metadata: dict[str, Any]) -> str:
-        """Format crisis SMS to fit within 160 chars.
+        """The text beside a crisis page: one GSM-7 segment with the level and the reference, never a name or a link.
 
-        Prioritizes safety resources (988 hotline) FIRST, then risk level and
-        patient ID. Crisis resources must NEVER be truncated.
+        Raises:
+            SMSContentRefused: ``level`` is not HIGH or CRITICAL, or ``alert_ref`` is not 8 hex digits.
         """
-        risk_level = metadata.get("risk_level", metadata.get("variables", {}).get("risk_level", ""))
-        patient_id = metadata.get("patient_id", metadata.get("variables", {}).get("patient_id", ""))
-
-        # Crisis resources are mandatory and placed first — never truncated
-        crisis_resource = "988 Lifeline: call/text 988"
-        header = f"CRISIS {risk_level}"
-        if patient_id:
-            header += f" PT:{patient_id[:8]}"
-
-        # Build message with crisis resource always first
-        msg = f"{header} | {crisis_resource}"
-
-        # Only add dashboard link if space remains
-        dashboard = metadata.get("dashboard_link", metadata.get("variables", {}).get("dashboard_link", ""))
-        if dashboard and len(msg) + len(dashboard) + 1 <= 160:
-            msg += " " + dashboard
-
-        return msg[:160]
+        level, alert_ref = metadata.get("level"), metadata["alert_ref"] if "alert_ref" in metadata else None
+        if level not in _CRISIS_SMS_LEVELS or not isinstance(alert_ref, str) or not _ALERT_REF.fullmatch(alert_ref):
+            raise SMSContentRefused(ChannelType.SMS, "a crisis SMS needs its level and the reference of its alert")
+        return f"[Solace CRISIS {level}] ref {alert_ref} - check email and acknowledge"
 
     async def _deliver(
         self,
@@ -430,13 +446,17 @@ class SMSChannel(NotificationChannel):
     ) -> DeliveryResult:
         """Send SMS via Twilio-compatible API.
 
-        For crisis notifications (detected via metadata), formats a compact
-        message fitting within 160 chars that prioritizes risk_level, patient_id,
-        first trigger keyword, and dashboard link.
+        A ``crisis_alert`` is sent as the compact text whatever ``subject`` and ``body`` say; the other crisis
+        templates, and the clinician and risk alerts, can name a patient, have no compact text and are refused.
+
+        Every 2xx is a sent SMS. A failure to read its body only loses the message id: reporting it as a failed
+        delivery would text the same clinician again.
         """
-        is_crisis = metadata.get("template_type") in ("crisis_alert", "crisis_escalation") or metadata.get("is_crisis")
-        if is_crisis:
+        template_type = metadata.get("template_type")
+        if template_type == "crisis_alert":
             sms_body = self._format_crisis_sms(metadata)
+        elif template_type in ("crisis_update", "crisis_escalation", "clinician_alert", "risk_alert"):
+            raise SMSContentRefused(self.channel_type, f"{template_type} is not sent as an SMS")
         else:
             sms_body = f"{subject}\n\n{body}" if subject else body
             sms_body = sms_body[:1600]  # SMS length limit
@@ -445,7 +465,8 @@ class SMSChannel(NotificationChannel):
 
         client = await self._get_client()
         try:
-            response = await client.post(
+            async with client.stream(
+                "POST",
                 url,
                 auth=(self._sms_config.account_sid, self._sms_config.auth_token),
                 data={
@@ -453,21 +474,36 @@ class SMSChannel(NotificationChannel):
                     "To": recipient,
                     "Body": sms_body,
                 },
-            )
-            response.raise_for_status()
-            data = response.json()
-
-            return DeliveryResult(
-                channel_type=self.channel_type,
-                recipient=recipient,
-                success=True,
-                message_id=data.get("sid"),
-                metadata={**metadata, "segments": data.get("num_segments", 1)},
-            )
+            ) as response:
+                response.raise_for_status()
+                data = await self._read_answer(response)
         except httpx.HTTPStatusError as e:
+            if e.response.is_server_error and e.response.status_code != httpx.codes.SERVICE_UNAVAILABLE:
+                raise SMSOutcomeUnknown(self.channel_type, f"HTTP {e.response.status_code}") from e
             raise DeliveryError(self.channel_type, recipient, f"HTTP {e.response.status_code}") from e
         except Exception as e:
             raise DeliveryError(self.channel_type, recipient, str(e)) from e
+
+        sid = data.get("sid")
+        return DeliveryResult(
+            channel_type=self.channel_type,
+            recipient=recipient,
+            success=True,
+            message_id=sid if isinstance(sid, str) else None,
+            metadata={**metadata, "segments": data.get("num_segments", 1)},
+        )
+
+    @staticmethod
+    async def _read_answer(response: httpx.Response) -> dict[str, Any]:
+        """The JSON object of a 2xx answer, or an empty one when there is none in time. Never raises."""
+        try:
+            async with asyncio.timeout(_SMS_ANSWER_TIMEOUT_SECONDS):
+                await response.aread()
+            data = response.json()
+        except Exception as e:
+            logger.warning("sms_answer_unreadable", error_type=type(e).__name__)
+            return {}
+        return data if isinstance(data, dict) else {}
 
 
 class PushChannel(NotificationChannel):

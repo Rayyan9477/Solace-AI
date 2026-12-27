@@ -1,10 +1,12 @@
-"""Safety service composition: the escalation store and the crisis detector (WS-12.1, MVP-088).
+"""Safety service composition: the escalation store, the risk states and the crisis detector (WS-12.1, MVP-088).
 
 ``build_escalation_repository`` decides where crisis escalation records live. Whenever the
 runtime has a Postgres pool they go to ``PostgresEscalationRepository``. Without a pool, a strict
 environment (staging or production) refuses to start: an escalation held in process memory is
 lost on a restart, and an escalated crisis must stay visible to a human. Development and test
 fall back to ``InMemoryEscalationRepository`` with one WARNING.
+
+``build_risk_state_repository`` stores the crisis watch of a user whenever there is a pool (MVP-175).
 
 ``build_crisis_detector`` loads the crisis lexicon, so a broken lexicon stops the start-up instead of
 failing on a crisis message, and takes every threshold from ``CrisisDetectorSettings`` (MVP-083).
@@ -27,6 +29,8 @@ from .escalation import (
 
 if TYPE_CHECKING:  # pragma: no cover - static typing only
     import asyncpg
+
+    from .risk_state import RiskStateRepository
 
 logger = structlog.get_logger(__name__)
 
@@ -67,6 +71,19 @@ def build_escalation_repository(
     return InMemoryEscalationRepository()
 
 
+def build_risk_state_repository(pg_pool: asyncpg.Pool | None) -> RiskStateRepository | None:
+    """The store of the risk states, or None without a pool (development and test): then they are only in memory.
+
+    It takes its connections from ``ConnectionPoolManager``, which sets the user for the row level security.
+    """
+    if pg_pool is None:
+        return None
+    # Here, because the infrastructure imports the domain.
+    from ..infrastructure.risk_state_repository import PostgresRiskStateRepository
+
+    return PostgresRiskStateRepository()
+
+
 def build_crisis_detector(
     *, llm_assessor: Any | None = None, settings: CrisisDetectorSettings | None = None
 ) -> CrisisDetector:
@@ -88,4 +105,5 @@ __all__ = [
     "ESCALATION_STORE_DEPENDENCY",
     "build_crisis_detector",
     "build_escalation_repository",
+    "build_risk_state_repository",
 ]

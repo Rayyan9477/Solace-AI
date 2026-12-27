@@ -93,7 +93,8 @@ def _line_end(text: str, at: int) -> tuple[int, int]:
 
 
 def _is_secret(name: str, names: frozenset[str]) -> bool:
-    return name.upper() in names or name.upper().endswith(SECRET_SUFFIXES)
+    # as it stands too: a NAME.<service> source of the registry has a lower-case part
+    return name in names or name.upper() in names or name.upper().endswith(SECRET_SUFFIXES)
 
 
 def _is_pem_body(body: str) -> bool:

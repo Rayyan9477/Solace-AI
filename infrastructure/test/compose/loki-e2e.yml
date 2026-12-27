@@ -1,0 +1,11 @@
+# The e2e stack reads Loki from the test process (tests/e2e/test_mvp_114_logs_survive_recreate.py). TEST ONLY: never
+# deploy it, Loki has no login. src/solace_testing/e2e.py adds this file only together with
+# docker-compose.observability.yml, which defines the service.
+services:
+  loki:
+    ports: ["127.0.0.1::3100"]
+    # Docker publishes no port of a container that is on internal networks only, and `logs` is one
+    networks: [loki_e2e]
+
+networks:
+  loki_e2e:

@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from services.orchestrator_service.src import api
 from services.orchestrator_service.src.agents import (
     diagnosis_agent,
     personality_agent,
@@ -34,6 +35,12 @@ def fresh_agent_runtime(monkeypatch):
     monkeypatch.setattr(diagnosis_agent, "_calm_after", {})
     monkeypatch.setattr(personality_agent, "_cached_personality_agent", None)
     monkeypatch.setattr(memory_node, "_shared_memory_node", None)
+
+
+@pytest.fixture(autouse=True)
+def fresh_missed_rows(monkeypatch):
+    """Module state too: a row that waits for the end of its minute would be written in a later test."""
+    monkeypatch.setattr(api, "_missed_rows", api._MissedRows())
 
 
 @pytest.fixture

@@ -17,7 +17,7 @@ import asyncio
 import time
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NoReturn
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, status
@@ -79,10 +79,21 @@ from .api_deps import (
     get_user_service,
     identity_backend_or_503,
     in_strict_environment,
+    no_store,
     request_ip,
     token_error_message,
 )
-from .oauth import no_store, oauth_router
+from .mfa import (
+    SignInResponse,
+    audit_step,
+    mfa_router,
+    mfa_service_of,
+    step_up,
+    step_up_since,
+    wrong_code,
+)
+from .oauth import oauth_router
+from .password_reset import PasswordResetTokenStore, get_password_reset_store, password_reset_router
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -381,6 +392,23 @@ async def _send_new_verification_email(user_service: UserService, user: User) ->
 # --- Request/Response Models ---
 
 
+def validate_password_strength(value: str) -> str:
+    """The one rule for every password that a user chooses: at registration, at a change and at a reset.
+
+    Raises:
+        ValueError: if the password is too weak. The text does not quote it.
+    """
+    if len(value) < 8:
+        raise ValueError("Password must be at least 8 characters")
+    if not any(c.isupper() for c in value):
+        raise ValueError("Password must contain at least one uppercase letter")
+    if not any(c.islower() for c in value):
+        raise ValueError("Password must contain at least one lowercase letter")
+    if not any(c.isdigit() for c in value):
+        raise ValueError("Password must contain at least one digit")
+    return value
+
+
 class RegisterRequest(BaseModel):
     """User registration request.
 
@@ -423,15 +451,7 @@ class RegisterRequest(BaseModel):
     @classmethod
     def validate_password(cls, v: str) -> str:
         """Validate password strength."""
-        if len(v) < 8:
-            raise ValueError("Password must be at least 8 characters")
-        if not any(c.isupper() for c in v):
-            raise ValueError("Password must contain at least one uppercase letter")
-        if not any(c.islower() for c in v):
-            raise ValueError("Password must contain at least one lowercase letter")
-        if not any(c.isdigit() for c in v):
-            raise ValueError("Password must contain at least one digit")
-        return v
+        return validate_password_strength(v)
 
 
 class RegisterResponse(BaseModel):
@@ -472,12 +492,13 @@ class RefreshRequest(BaseModel):
 
 
 class ReauthRequest(BaseModel):
-    """Re-authentication request. Without a password it relies on a Google sign-in of the last minutes.
+    """Re-authentication request. An account with a second factor takes only a code. Without one, a request without a
+    password relies on a Google sign-in of the last minutes.
 
     The lengths also refuse a lone surrogate, which the password hasher cannot take.
     """
     password: str | None = Field(default=None, min_length=1, max_length=1024, description="Password")
-    code: str | None = Field(default=None, min_length=1, max_length=64, description="Second-factor code")
+    code: str | None = Field(default=None, min_length=1, max_length=64, description="Second-factor or recovery code")
     purpose: Literal["account_delete", "sensitive"] = Field(default="sensitive", description="What it is for")
 
 
@@ -493,23 +514,15 @@ class AccountDeletionResponse(BaseModel):
 
 
 class PasswordChangeRequest(BaseModel):
-    """Password change request."""
-    current_password: str = Field(..., description="Current password")
+    """Password change request. The lengths also refuse a lone surrogate, which the password hasher cannot take."""
+    current_password: str = Field(..., min_length=1, max_length=1024, description="Current password")
     new_password: str = Field(..., min_length=8, max_length=128, description="New password")
 
     @field_validator("new_password")
     @classmethod
     def validate_new_password(cls, v: str) -> str:
         """Validate new password strength."""
-        if len(v) < 8:
-            raise ValueError("Password must be at least 8 characters")
-        if not any(c.isupper() for c in v):
-            raise ValueError("Password must contain at least one uppercase letter")
-        if not any(c.islower() for c in v):
-            raise ValueError("Password must contain at least one lowercase letter")
-        if not any(c.isdigit() for c in v):
-            raise ValueError("Password must contain at least one digit")
-        return v
+        return validate_password_strength(v)
 
 
 # --- Authentication Endpoints ---
@@ -583,7 +596,7 @@ async def register(
 
 @router.post(
     "/auth/login",
-    response_model=TokenResponse,
+    response_model=SignInResponse,
     dependencies=[Depends(no_store)],
     tags=["Authentication"],
 )
@@ -596,11 +609,12 @@ async def login(
     user_service: UserService = Depends(get_user_service),
     session_manager: SessionManager = Depends(get_session_manager),
     background_tasks: BackgroundTasks = None,  # type: ignore[assignment]
-) -> TokenResponse | Response:
+) -> SignInResponse | Response:
     """
     Authenticate user and return JWT tokens.
 
-    Verifies credentials and returns access/refresh token pair.
+    Verifies credentials and returns access/refresh token pair, or the step to a second factor (MVP-344): an account that
+    has one gets a challenge, and a clinician or admin without one has to set it up. Neither has a session then.
 
     Order (MVP-213, MVP-219): unknown account, then an account blocked for any reason but verification, then the
     password, then, in staging and production, an unverified address: all 401 INVALID_CREDENTIALS. An answer of its own
@@ -684,6 +698,13 @@ async def login(
             await audit_login_refused("account_unavailable", action=_LOGIN, user_id=user.user_id)
             raise _invalid_credentials()
 
+        # The token of the step names the hash that was just checked, so that it dies with the password.
+        proven = user.model_copy(update={"password_hash": password_hash})
+        step = await step_up(request.app.state.service, proven, amr=("pwd",), operation="login")
+        if step is not None:
+            await audit_step(step, AuditEventType.AUTH_LOGIN_FAILED, action=_LOGIN, user_id=user.user_id, amr=("pwd",))
+            return step
+
         # Create session
         with identity_backend_or_503("login", user_id=user.user_id):
             sign_in.session_begun = True
@@ -706,6 +727,14 @@ async def login(
             sign_in.row_begun = True
             await audit_login_refused("account_unavailable", action=_LOGIN, user_id=user.user_id)
             raise _invalid_credentials()
+
+        # The same for a second factor: turning it on ends every session of before.
+        step = await step_up_since(
+            request.app.state.service, proven, session.session_id, amr=("pwd",), operation="login")
+        if step is not None:
+            sign_in.row_begun = True
+            await audit_step(step, AuditEventType.AUTH_LOGIN_FAILED, action=_LOGIN, user_id=user.user_id, amr=("pwd",))
+            return step
 
         # Generate tokens
         token_pair = await issue_token_pair(
@@ -873,6 +902,7 @@ async def refresh_token(
 )
 async def reauth(
     request_data: ReauthRequest,
+    request: Request,
     current_user: TokenPayload = Depends(get_current_user),
     jwt_service: JWTService = Depends(get_jwt_service),
     password_service: PasswordService = Depends(get_password_service),
@@ -889,6 +919,10 @@ async def reauth(
 
     An account that Google made has a password that nobody knows. There a Google sign-in of the last minutes counts as
     the proof; a refresh does not renew it. Neither that nor its refusal changes the count of wrong passwords.
+
+    With a second factor only a code of it counts, or a recovery code (MVP-344): neither the password alone nor the Google
+    sign-in alone would tell the owner from somebody who has the one and the stolen session. Wrong codes and wrong passwords
+    share one count.
     """
     user_id, session_id = current_user.user_id, current_user.session_id
     if session_id is None:
@@ -903,13 +937,24 @@ async def reauth(
             await _end_session(session_revoker, session_id, user_id, reason="account_unavailable", action=_REAUTH)
             raise _account_unavailable()
 
-        if request_data.code is not None:  # WS-08.17 checks it
+        service = mfa_service_of(request.app.state.service)
+        if await service.has_confirmed_factor(user_id):
+            if request_data.code is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"code": "MFA_CODE_REQUIRED", "message": "Enter a code of your authenticator app"},
+                )
+            if not await service.verify_any_code(user_id, request_data.code):
+                await _refuse_wrong_proof(
+                    step_up_guard, session_id, user_id, wrong_code(), action=_REAUTH, reason_code="reauth_failed")
+            await step_up_guard.clear(session_id)
+        elif request_data.code is not None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"code": "MFA_NOT_ENROLLED", "message": "This account has no second factor"},
             )
 
-        if request_data.password is None:
+        elif request_data.password is None:
             if "google" not in current_user.amr:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -924,34 +969,10 @@ async def reauth(
         else:
             result = await password_service.verify_password_async(request_data.password, user.password_hash)
             if not result.is_valid:
-                ended: AuditOutcome | None = None  # None: the session goes on
-                try:
-                    if await step_up_guard.record_failure(session_id):
-                        ended = AuditOutcome.SUCCESS
-                except IdentityBackendUnavailable as e:
-                    if e.operation == "session_revocation":  # it may have ended half way
-                        ended = AuditOutcome.ERROR
-                    raise
-                finally:  # the password was wrong, whatever became of the count
-                    rows = [audit_login_refused(
-                        "reauth_failed", action=_REAUTH, user_id=user_id, session_id=session_id)]
-                    if ended is not None:
-                        rows.append(audit_auth_event(
-                            AuditEventType.AUTH_TOKEN_REVOKED, outcome=ended, action=_REAUTH, user_id=user_id,
-                            reason_code="stepup_failures", session_id=session_id))
-                    await audit_together(*rows)
-                if ended is not None:
-                    logger.warning("reauth_session_ended", user_id=str(user_id), session_id=str(session_id))
-                    raise HTTPException(
-                        status_code=status.HTTP_401_UNAUTHORIZED,
-                        detail={"code": "SESSION_REVOKED",
-                                "message": "Too many wrong passwords. This session was ended, please log in again."},
-                    )
-                logger.warning("reauth_failed", user_id=str(user_id), session_id=str(session_id))
-                raise HTTPException(
+                await _refuse_wrong_proof(step_up_guard, session_id, user_id, HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail={"code": "INVALID_CREDENTIALS", "message": "Wrong password"},
-                )
+                ), action=_REAUTH, reason_code="reauth_failed")
             await step_up_guard.clear(session_id)
 
     logger.info("reauth_succeeded", user_id=str(user_id), session_id=str(session_id), purpose=request_data.purpose)
@@ -959,6 +980,37 @@ async def reauth(
         reauth_token=jwt_service.create_reauth_token(user_id, session_id, request_data.purpose),
         expires_in=REAUTH_TOKEN_TTL_SECONDS,
     )
+
+
+async def _refuse_wrong_proof(
+    step_up_guard: StepUpGuard, session_id: UUID, user_id: UUID, refusal: HTTPException, *, action: str, reason_code: str,
+) -> NoReturn:
+    """Count a wrong password or code of a reauth or a password change and raise ``refusal``, or the end of the session if it
+    was the last one. ``action`` and ``reason_code`` are those of the audit row."""
+    ended: AuditOutcome | None = None  # None: the session goes on
+    try:
+        if await step_up_guard.record_failure(session_id):
+            ended = AuditOutcome.SUCCESS
+    except IdentityBackendUnavailable as e:
+        if e.operation == "session_revocation":  # it may have ended half way
+            ended = AuditOutcome.ERROR
+        raise
+    finally:  # the proof was wrong, whatever became of the count
+        rows = [audit_login_refused(reason_code, action=action, user_id=user_id, session_id=session_id)]
+        if ended is not None:
+            rows.append(audit_auth_event(
+                AuditEventType.AUTH_TOKEN_REVOKED, outcome=ended, action=action, user_id=user_id,
+                reason_code="stepup_failures", session_id=session_id))
+        await audit_together(*rows)
+    if ended is not None:
+        logger.warning("reauth_session_ended", user_id=str(user_id), session_id=str(session_id), route=action)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "SESSION_REVOKED",
+                    "message": "Too many wrong attempts. This session was ended, please log in again."},
+        )
+    logger.warning("reauth_failed", user_id=str(user_id), session_id=str(session_id), route=action)
+    raise refusal
 
 
 @router.post(
@@ -1074,61 +1126,92 @@ async def change_password(
     request_data: PasswordChangeRequest,
     request: Request,
     current_user: TokenPayload = Depends(get_current_user),
-    user_service: UserService = Depends(get_user_service),
     password_service: PasswordService = Depends(get_password_service),
     user_repository: UserRepository = Depends(get_user_repository),
     session_revoker: SessionRevoker = Depends(get_session_revoker),
+    step_up_guard: StepUpGuard = Depends(get_step_up_guard),
+    reset_store: PasswordResetTokenStore = Depends(get_password_reset_store),
 ) -> None:
     """Change current user's password and end every session, this one included.
 
-    After a 503 the password is changed and some sessions may be left. The same request, sent again, ends them.
+    The current password is checked before anything else is done with the new one. Five wrong ones within 15 minutes end the
+    session, counted together with those of ``reauth`` (MVP-226). They do not lock the account: guessing with a stolen access
+    token must not lock the owner out.
+
+    After a 503 that says that the password was changed some sessions may be left. The same request, sent again, ends them.
+    Its ``current_password`` is wrong by then and its ``new_password`` is the password, so a wrong ``current_password`` counts
+    only if ``new_password`` is not the password either. Without that count ``new_password`` could be used for guessing.
+
+    A reset link that is out ends first, so that it cannot undo the change. If the change is then refused, the user asks for a
+    new link.
     """
-    # Hash new password
-    new_password_hash = await password_service.hash_password_async(request_data.new_password)
+    user_id, session_id = current_user.user_id, current_user.session_id
+    if session_id is None:
+        raise _invalid_token()  # nobody could count its guesses
 
-    # Change password via service
-    result = await user_service.change_password(
-        user_id=current_user.user_id,
-        current_password=request_data.current_password,
-        new_password_hash=new_password_hash,
-    )
+    with identity_backend_or_503("password_change", user_id=user_id):
+        with identity_backend("account_read"):
+            user = await user_repository.get_by_id(user_id)
+        if user is None:
+            raise _password_not_changed()
+        already_changed = False
+        if not (await password_service.verify_password_async(request_data.current_password, user.password_hash)).is_valid:
+            with identity_backend("account_read"):
+                already_changed = await _is_password_now(
+                    user_repository, password_service, user_id, request_data.new_password)
+            if not already_changed:
+                await _refuse_wrong_proof(step_up_guard, session_id, user_id, HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"code": "INVALID_PASSWORD", "message": "Current password is incorrect"},
+                ), action=_CHANGE_PASSWORD, reason_code="bad_password")
+        await step_up_guard.clear(session_id)
+        if not already_changed:
+            new_hash = await password_service.hash_password_async(request_data.new_password)
+            with identity_backend("password_reset_store"):
+                await reset_store.revoke(user_id)
 
-    if not result.success and not (
-        result.error_code == "INVALID_PASSWORD"
-        and await _is_password_now(user_repository, password_service, current_user.user_id, request_data.new_password)
-    ):
-        if result.error_code == "INVALID_PASSWORD":
-            await audit_login_refused("bad_password", action=_CHANGE_PASSWORD, user_id=current_user.user_id,
-                                      session_id=current_user.session_id)
-        elif result.error_code == "CHANGE_FAILED":  # the password may be changed all the same
+    if not already_changed:
+        try:
+            stored = await user_repository.replace_password_hash(user_id, old_hash=user.password_hash, new_hash=new_hash)
+        except asyncio.CancelledError:  # the same row as UserService.change_password (WS-13.F6)
+            await UserService._audit_cancelled(AuditEventType.AUTH_PASSWORD_CHANGED, "change_password", user_id)
+            raise
+        except Exception as e:
+            logger.error("password_change_failed", user_id=str(user_id), error_type=type(e).__name__)
+            stored = False
+        if not stored:
+            logger.warning("password_change_refused", user_id=str(user_id))
+            # The store failed, and the password may be changed all the same; or the account was suspended, erased or got
+            # another password since it was read. Whoever asked had a token of it and its password (WS-13.F5).
             await audit_runtime.bounded(audit_auth_event(
                 AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.ERROR, action=_CHANGE_PASSWORD,
-                user_id=current_user.user_id, reason_code="password_change_unavailable",
-                session_id=current_user.session_id))
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=result.error or "Failed to change password",
-        )
+                user_id=user_id, reason_code="password_change_unavailable", session_id=session_id))
+            raise _password_not_changed()
 
     # Revoke all sessions
     try:
         with identity_backend_or_503(
-            "password_change", user_id=current_user.user_id,
+            "password_change", user_id=user_id,
             message="Your password was changed, but your devices could not be logged out. Please try again later.",
         ):
-            await session_revoker.revoke_all(
-                current_user.user_id, reason="password_change", caller=current_user.session_id,
-            )
+            await session_revoker.revoke_all(user_id, reason="password_change", caller=session_id)
     finally:  # the password is changed, whatever became of the sessions
         await audit_together(audit_auth_event(
-            AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.SUCCESS, action=_CHANGE_PASSWORD,
-            user_id=current_user.user_id, reason_code=None if result.success else "already_changed",
-            session_id=current_user.session_id))
+            AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.SUCCESS, action=_CHANGE_PASSWORD, user_id=user_id,
+            reason_code="already_changed" if already_changed else None, session_id=session_id))
 
     # Increment stats
     request.app.state.service.increment_stat("password_changes")
 
-    logger.info("password_changed", user_id=str(current_user.user_id))
+    logger.info("password_changed", user_id=str(user_id))
+
+
+def _password_not_changed() -> HTTPException:
+    """The answer when the account or its password changed since it was read, or when the store failed."""
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail={"code": "CHANGE_FAILED", "message": "Your password could not be changed"},
+    )
 
 
 @router.delete(
@@ -1329,18 +1412,16 @@ jwks_router = APIRouter()
 
 
 @jwks_router.get("/.well-known/jwks.json", tags=["Auth"], include_in_schema=False)
-async def jwks() -> dict[str, Any]:
+async def jwks(request: Request) -> dict[str, Any]:
     """Publish the RS256 public verification keyset (JWKS) for token validation (C.3).
 
     user-service is the token issuer, so it publishes its public keys here for external
-    consumers (frontend, OAuth). Internal services load the same keyset from
-    AUTH_PUBLIC_KEYS_JSON. Empty ({"keys": []}) while running in HS256 mode.
+    consumers (frontend, OAuth): those of the running token service, so the key that signs is
+    always among them. Internal services load the same keyset from AUTH_PUBLIC_KEYS_JSON.
+    Empty ({"keys": []}) while running in HS256 mode.
     """
-    from solace_security.auth import AuthSettings
-    from solace_security.keys import KeyManager
-
     try:
-        return KeyManager.from_settings(AuthSettings()).jwks()
+        return request.app.state.service.jwt_service.jwks()
     except Exception as e:  # never let key config take down the endpoint
         logger.warning("jwks_unavailable", error_type=type(e).__name__)
         return {"keys": []}
@@ -1351,4 +1432,6 @@ async def jwks() -> dict[str, Any]:
 auth_router = APIRouter()
 auth_router.include_router(router, prefix="/api/v1")
 auth_router.include_router(oauth_router, prefix="/api/v1")
+auth_router.include_router(mfa_router, prefix="/api/v1")
+auth_router.include_router(password_reset_router, prefix="/api/v1")
 auth_router.include_router(jwks_router)

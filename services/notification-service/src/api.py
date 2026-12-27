@@ -12,7 +12,6 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from enum import Enum
 from typing import Annotated, Any, Literal, Optional
 from urllib.parse import parse_qs
 from uuid import UUID
@@ -22,93 +21,19 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 import structlog
 from solace_common.enums import CrisisLevel
-
-try:
-    from solace_security.audit import AuditEventType, AuditOutcome
-    from solace_security.audit_runtime import audit, audit_phi_access, bounded, route_uuid
-    from solace_security.middleware import (
-        AuthenticatedUser,
-        AuthenticatedService,
-        get_current_user,
-        get_current_user_optional,
-        get_current_service,
-        require_roles,
-        require_permissions,
-        require_service_permission,
-    )
-    from solace_security import Role, Permission
-    from solace_security.service_auth import ServicePermission
-except ImportError:
-    import warnings as _warnings
-    _warnings.warn("solace_security not installed; using stub auth middleware", stacklevel=2)
-
-    from dataclasses import dataclass, field as _field
-    from uuid import UUID as _UUID
-
-    @dataclass
-    class AuthenticatedUser:
-        user_id: _UUID = None
-        roles: list = _field(default_factory=list)
-
-    @dataclass
-    class AuthenticatedService:
-        service_name: str = "stub"
-
-    class _StubRole:
-        ADMIN = "admin"
-        CLINICIAN = "clinician"
-        SERVICE = "service"
-        PATIENT = "patient"
-
-    class _StubPermission:
-        pass
-
-    class _StubServicePermission(str, Enum):
-        WRITE_NOTIFICATION = "service:write:notification"
-
-    Role = _StubRole
-    Permission = _StubPermission
-    ServicePermission = _StubServicePermission
-
-    async def get_current_user():
-        raise NotImplementedError("solace_security is not installed")
-
-    async def get_current_user_optional():
-        return None
-
-    async def get_current_service():
-        raise NotImplementedError("solace_security is not installed")
-
-    def require_roles(*roles):
-        return get_current_user
-
-    def require_permissions(*perms):
-        return get_current_user
-
-    def require_service_permission(*perms):
-        return get_current_service  # raises, so every send is refused
-
-    class AuditEventType(str, Enum):
-        CRISIS_ALERT_ACKNOWLEDGED = "crisis_alert_acknowledged"
-        PHI_READ = "phi_read"
-        PHI_WRITE = "phi_write"
-
-    class AuditOutcome(str, Enum):
-        SUCCESS = "success"
-        DENIED = "denied"
-        ERROR = "error"
-
-    async def audit(event_type, **fields):
-        logger.error("audit_not_installed", event_type=event_type.value)
-
-    async def bounded(awaitable, *, seconds=1.0):
-        await awaitable
-
-    def audit_phi_access(resource_type, **_options):
-        return get_current_user  # raises, so no patient is shown without a row
-
-    def route_uuid(value):
-        return None
+from solace_infrastructure.runtime.metrics import AUDIT_WRITE_FAILURES
+from solace_security.audit import AuditEventType, AuditOutcome
+from solace_security.audit_runtime import audit, audit_phi_access, bounded, route_uuid
+from solace_security.middleware import (
+    AuthenticatedUser,
+    AuthenticatedService,
+    get_current_user,
+    require_mfa_for_roles,
+    require_roles,
+    require_service_permission,
+)
+from solace_security import Role
+from solace_security.service_auth import ServicePermission
 
 from .domain import (
     NotificationService,
@@ -284,13 +209,16 @@ def _parse_template_type(template_type: str) -> TemplateType:
 
 
 def _parse_channel_type(channel: str) -> ChannelType:
-    """Parse and validate channel type string."""
+    """Parse and validate channel type string. ``webhook`` has no target field and no channel: it is refused."""
+    if channel == ChannelType.WEBHOOK.value:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unsupported channel type: {channel}")
     try:
         return ChannelType(channel)
     except ValueError:
+        valid = [c.value for c in ChannelType if c is not ChannelType.WEBHOOK]
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid channel type: {channel}. Valid types: {[c.value for c in ChannelType]}",
+            detail=f"Invalid channel type: {channel}. Valid types: {valid}",
         )
 
 
@@ -478,12 +406,12 @@ async def get_template(
     )
 
 
-@router.get("/channels", response_model=list[ChannelInfo])
+@router.get("/channels", response_model=list[ChannelInfo], dependencies=[Depends(require_mfa_for_roles("admin"))])
 async def list_channels(
     current_user: AuthenticatedUser = Depends(get_current_user),
     service: NotificationService = Depends(_get_notification_service),
 ) -> list[ChannelInfo]:
-    """List all configured notification channels. Requires admin role."""
+    """List all configured notification channels. Requires admin role and a second factor."""
     if Role.ADMIN not in current_user.roles:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin role required to view channel configuration")
     from .domain import ChannelStatus
@@ -559,10 +487,22 @@ def _now(request: Request) -> datetime:
     return clock() if clock is not None else datetime.now(timezone.utc)
 
 
-def _clinician_id(user: AuthenticatedUser = Depends(require_roles("clinician", "admin"))) -> UUID:
-    """Dependency: the id of the clinician or admin who calls; 403 for everybody else and without a UUID."""
+# One object each, so that a route which also asks for the caller checks them once.
+_require_alert_staff = require_roles("clinician", "admin")
+_require_alert_staff_mfa = require_mfa_for_roles("clinician", "admin")
+
+
+def _clinician_id(
+    caller: AuthenticatedUser = Depends(_require_alert_staff),
+    _: AuthenticatedUser = Depends(_require_alert_staff_mfa),
+) -> UUID:
+    """Dependency: the id of the clinician or admin who calls; 403 for everybody else and without a UUID.
+
+    It needs a second factor (D-08). The refusal is a 403: a 401 would log the clinician out during an incident. The
+    link routes must never depend on this.
+    """
     try:
-        return UUID(user.user_id)
+        return UUID(caller.user_id)
     except ValueError:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "A clinician account is required") from None
 
@@ -598,18 +538,22 @@ async def _audited_if_unconfirmed(row: Callable[[], Awaitable[None]]) -> AsyncIt
         raise
 
 
-async def _audit_clinician_change(action: Literal["acknowledge", "resolve"], alert_id: UUID, *, clinician_id: UUID,
-                                  alerts: CrisisAlertRepository, confirmed: bool = True) -> None:
-    """As ``_audit_change``, for a route that knows only the alert. Without an answer the row names no patient."""
-    subject = None
+async def _look_up_episode(alert_id: UUID, alerts: CrisisAlertRepository) -> CrisisEpisode | None:
+    """The alert that was just changed, read for its patient. A failed or slow lookup is None, never an error."""
     try:
         async with asyncio.timeout(AUDIT_LOOKUP_TIMEOUT_SECONDS):
-            episode = await alerts.get(alert_id)
-        subject = episode.user_id if episode is not None else None
+            return await alerts.get(alert_id)
     except Exception as exc:
         logger.warning("crisis_alert_audit_subject_unknown", alert_ref=str(alert_id)[:8], error_type=type(exc).__name__)
-    await _audit_change(action, alert_id, actor_id=str(clinician_id), actor_type="user", subject=subject,
-                        confirmed=confirmed)
+        return None
+
+
+async def _audit_clinician_change(action: Literal["acknowledge", "resolve"], alert_id: UUID, *, clinician_id: UUID,
+                                  lookup: Awaitable[CrisisEpisode | None], confirmed: bool = True) -> None:
+    """As ``_audit_change``, for a route that knows only the alert. Without an answer the row names no patient."""
+    episode = await lookup
+    await _audit_change(action, alert_id, actor_id=str(clinician_id), actor_type="user",
+                        subject=None if episode is None else episode.user_id, confirmed=confirmed)
 
 
 def _audit_actor(caller: AuthenticatedUser) -> tuple[dict[str, str], dict[str, str]]:
@@ -688,9 +632,6 @@ async def _audit_each_shown(shown: Sequence[CrisisEpisode], actor: dict[str, str
 
 def _report_rows_lost(count: int) -> None:
     """Count and log rows that never reached ``audit``, as it does for a row that it lost."""
-    # Imported here: this module also loads without solace_security, which solace_infrastructure needs.
-    from solace_infrastructure.runtime.metrics import AUDIT_WRITE_FAILURES
-
     AUDIT_WRITE_FAILURES.labels(service="notification-service").inc(count)
     logger.critical("audit_write_failed", service="notification-service", event_type=AuditEventType.PHI_READ.value,
                     error_type="NotBegun", count=count)
@@ -779,7 +720,7 @@ async def list_crisis_alerts(
     _: UUID = Depends(_clinician_id),
     alerts: CrisisAlertRepository = Depends(_crisis_alerts),
 ) -> CrisisAlertList:
-    """List the open or the acknowledged crisis alerts. Requires clinician or admin role.
+    """List the open or the acknowledged crisis alerts. Requires clinician or admin role and a second factor.
 
     The audit trail names every patient shown.
     """
@@ -796,10 +737,17 @@ async def acknowledge_crisis_alert(
     alert_id: UUID,
     body: AcknowledgeRequest | None = None,
     clinician_id: UUID = Depends(_clinician_id),
+    caller: AuthenticatedUser = Depends(_require_alert_staff),
     alerts: CrisisAlertRepository = Depends(_crisis_alerts),
     now: datetime = Depends(_now),
 ) -> dict[str, Any]:
-    """Acknowledge an alert by id. Requires clinician or admin role.
+    """Acknowledge an alert by id. Requires clinician or admin role and a second factor.
+
+    ``user_id`` names the patient to the clinician whose acknowledgement the alert has: the page names nobody without
+    the patient's consent, and this acknowledgement opens the record to them (D-21). It is null for an admin, for a
+    clinician who came second, and when the lookup fails: the acknowledgement counts all the same.
+
+    A repeat that names the patient changes nothing, so its row is a read.
 
     Clients should send ``level``, the level that was shown. When the alert is open at another level, nothing is
     acknowledged and the answer is 409 ``ALERT_LEVEL_CHANGED`` with the current level. Without ``level`` the alert is
@@ -810,7 +758,7 @@ async def acknowledge_crisis_alert(
     """
     shown_level = None if body is None or body.level is None else body.level.value
     async with _audited_if_unconfirmed(lambda: _audit_clinician_change(
-            "acknowledge", alert_id, clinician_id=clinician_id, alerts=alerts, confirmed=False)):
+            "acknowledge", alert_id, clinician_id=clinician_id, lookup=_look_up_episode(alert_id, alerts), confirmed=False)):
         result = await alerts.acknowledge(alert_id, clinician_id=clinician_id, now=now, shown_level=shown_level)
     if result.outcome is AckOutcome.EXPIRED:
         request.state.level_refused_for = result.user_id
@@ -819,12 +767,21 @@ async def acknowledge_crisis_alert(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
     if result.outcome is AckOutcome.ALREADY_RESOLVED:
         raise HTTPException(status.HTTP_409_CONFLICT, "ALERT_RESOLVED")
+    lookup = asyncio.ensure_future(_look_up_episode(alert_id, alerts))  # one read for the audit row and the answer
     if result.outcome is AckOutcome.ACKNOWLEDGED:
         _log_acknowledged(alert_id, "api")
-        await bounded(_audit_clinician_change("acknowledge", alert_id, clinician_id=clinician_id, alerts=alerts))
+        await bounded(_audit_clinician_change("acknowledge", alert_id, clinician_id=clinician_id, lookup=lookup))
+    episode = await lookup
+    may_know = episode is not None and episode.acknowledged_by == clinician_id and Role.CLINICIAN in caller.roles
+    if may_know and result.outcome is not AckOutcome.ACKNOWLEDGED:
+        await bounded(audit(
+            AuditEventType.PHI_READ, actor_id=str(clinician_id), actor_type="user", action="acknowledge_repeat",
+            outcome=AuditOutcome.SUCCESS, resource_type="crisis_alert", resource_id=str(alert_id),
+            subject_user_id=str(episode.user_id)))
     if shown_level is None:
         response.headers["X-Advice"] = "Send 'level', the level that was shown, so that a later rise is not acknowledged unseen."
-    return {"alert_id": alert_id, "status": "acknowledged", "acknowledged_at": result.at}
+    return {"alert_id": alert_id, "status": "acknowledged", "acknowledged_at": result.at,
+            "user_id": episode.user_id if may_know else None}
 
 
 @crisis_router.post("/{alert_id}/resolve", dependencies=[Depends(_audit_refusal)])
@@ -834,12 +791,13 @@ async def resolve_crisis_alert(
     alerts: CrisisAlertRepository = Depends(_crisis_alerts),
     now: datetime = Depends(_now),
 ) -> dict[str, Any]:
-    """Resolve an alert by id. Requires clinician or admin role."""
+    """Resolve an alert by id. Requires clinician or admin role and a second factor."""
     async with _audited_if_unconfirmed(lambda: _audit_clinician_change(
-            "resolve", alert_id, clinician_id=clinician_id, alerts=alerts, confirmed=False)):
+            "resolve", alert_id, clinician_id=clinician_id, lookup=_look_up_episode(alert_id, alerts), confirmed=False)):
         result = await alerts.resolve(alert_id, clinician_id=clinician_id, now=now)
     if result.outcome is AckOutcome.NOT_FOUND:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
     if result.outcome is AckOutcome.RESOLVED:
-        await bounded(_audit_clinician_change("resolve", alert_id, clinician_id=clinician_id, alerts=alerts))
+        await bounded(_audit_clinician_change("resolve", alert_id, clinician_id=clinician_id,
+                                              lookup=_look_up_episode(alert_id, alerts)))
     return {"alert_id": alert_id, "status": "resolved", "resolved_at": result.at}

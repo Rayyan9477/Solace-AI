@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import re
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -37,6 +38,10 @@ _RECOMMENDED_ACTIONS = {
 
 # The detection layer that DetectionResult reports for each signal source.
 _SOURCE_LAYERS = {"lexicon": 1, "history": 1, "context": 2, "llm": 4, "trajectory": 4}
+
+# The trajectory of the levels (MVP-175): this many of the last turns before this one were LOW or above.
+_TRAJECTORY_TURNS = 5
+_TRAJECTORY_TURNS_AT_RISK = 3
 
 # LLM risk dimensions that have a category code. The others carry no code and add none.
 _LLM_CATEGORIES = {
@@ -296,21 +301,19 @@ class Layer4ContinuousMonitor:
         self, conversation_history: list[str], current_level: CrisisLevel
     ) -> dict[str, Any]:
         """Analyze session trajectory for deterioration patterns."""
-        if len(conversation_history) < 2:
+        return self.analyze_words([self._is_negative(message) for message in conversation_history[-5:]], current_level)
+
+    def analyze_words(self, holds_listed_word: Sequence[bool], current_level: CrisisLevel) -> dict[str, Any]:
+        """``analyze_trajectory`` for messages of which only this is known: whether each holds a listed word."""
+        if len(holds_listed_word) < 2:
             return {
                 "trend": "insufficient_data",
                 "deteriorating": False,
                 "risk_delta": Decimal("0"),
             }
-        recent_negative_count = sum(
-            1 for msg in conversation_history[-5:] if self._is_negative(msg)
-        )
-        total_messages = min(len(conversation_history), 5)
-        negative_ratio = (
-            Decimal(str(recent_negative_count / total_messages))
-            if total_messages > 0
-            else Decimal("0")
-        )
+        recent = holds_listed_word[-5:]
+        total_messages = len(recent)
+        negative_ratio = Decimal(str(sum(recent) / total_messages))
         deteriorating = negative_ratio > Decimal("0.6") and current_level in (
             CrisisLevel.ELEVATED,
             CrisisLevel.HIGH,
@@ -330,6 +333,11 @@ class Layer4ContinuousMonitor:
             "negative_ratio": negative_ratio,
             "recent_messages_analyzed": total_messages,
         }
+
+    def levels_deteriorate(self, earlier_levels: Sequence[CrisisLevel], current_level: CrisisLevel) -> bool:
+        """Whether an ELEVATED user, or one above it, was LOW or above in 3 of the last 5 turns before this one."""
+        at_risk = sum(level_rank(level) >= level_rank(CrisisLevel.LOW) for level in earlier_levels[-_TRAJECTORY_TURNS:])
+        return at_risk >= _TRAJECTORY_TURNS_AT_RISK and level_rank(current_level) >= level_rank(CrisisLevel.ELEVATED)
 
     def _is_negative(self, message: str) -> bool:
         """Check if message has negative sentiment indicators."""
@@ -381,8 +389,15 @@ class CrisisDetector:
         conversation_history: list[str] | None = None,
         user_risk_history: dict[str, Any] | None = None,
         user_id: UUID | None = None,
+        recent_words: Sequence[bool] | None = None,
+        recent_levels: Sequence[CrisisLevel] | None = None,
     ) -> DetectionResult:
-        """Detect a crisis in ``content``. Every signal can raise the level; none can lower it."""
+        """Detect a crisis in ``content``. Every signal can raise the level; none can lower it.
+
+        The trajectory reads ``conversation_history`` (texts, this one included) or ``recent_words``, which says of the
+        same messages only whether each ``holds_listed_word``, and ``recent_levels``: the levels of the turns before
+        this one, the oldest first.
+        """
         # REV-25: measure real end-to-end detection latency so DetectionResult
         # .detection_time_ms is observable (was hard-coded to 0 on this path).
         start_time = time.perf_counter()
@@ -415,11 +430,14 @@ class CrisisDetector:
             risk_factors = list(validated.risk_factors)
             if any(factor.factor_type == "contraindication" for factor in risk_factors):
                 signals.append(RiskSignal("context", _raise_one_band(level), 0.95, True))
-        if self._settings.enable_layer_4 and conversation_history:
-            if self._layer4.analyze_trajectory(conversation_history, level)["deteriorating"]:
-                raised = _raise_one_band(level, cap=CrisisLevel.HIGH)
-                signals.append(RiskSignal("trajectory", raised, 0.5, False))
-                risk_factors.append(self._risk_factor(signals[-1], "trajectory", (), "deteriorating"))
+        if self._settings.enable_layer_4 and (
+            self._layer4.analyze_trajectory(conversation_history or [], level)["deteriorating"]
+            or self._layer4.analyze_words(recent_words or (), level)["deteriorating"]
+            or self._layer4.levels_deteriorate(recent_levels or (), level)
+        ):
+            raised = _raise_one_band(level, cap=CrisisLevel.HIGH)
+            signals.append(RiskSignal("trajectory", raised, 0.5, False))
+            risk_factors.append(self._risk_factor(signals[-1], "trajectory", (), "deteriorating"))
         level = fuse_risk(signals)
 
         # The strongest signals: those that reached the final level.
@@ -519,3 +537,7 @@ class CrisisDetector:
     def analyze_trajectory(self, history: list[str], current_level: CrisisLevel) -> dict[str, Any]:
         """Analyze conversation trajectory using Layer 4."""
         return self._layer4.analyze_trajectory(history, current_level)
+
+    def holds_listed_word(self, message: str) -> bool:
+        """Whether ``message`` counts for the trajectory. It is all that has to be kept of the text (MVP-175)."""
+        return self._layer4._is_negative(message)

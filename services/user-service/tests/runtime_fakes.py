@@ -1,8 +1,34 @@
 """Test double for the IF-01 ServiceRuntime (helper module, not collected)."""
 from __future__ import annotations
 
+import functools
+import json
 from types import SimpleNamespace
 from typing import Any
+
+
+@functools.cache
+def _token_keys() -> dict[str, str]:
+    from solace_security.keys import generate_rsa_keypair
+
+    private, public, kid = generate_rsa_keypair("test-k1")
+    own_private, own_public, own = generate_rsa_keypair("user-service")
+    return {
+        "AUTH_SECRET_KEY": "synthetic-signing-key-for-tests-0123456789",
+        "AUTH_ALGORITHM": "RS256",
+        "AUTH_ACCEPT_LEGACY_HS256": "false",
+        "AUTH_PRIVATE_KEY_PEM": private,
+        "AUTH_ACTIVE_KID": kid,
+        "AUTH_PUBLIC_KEYS_JSON": json.dumps({kid: public}),
+        "SERVICE_TOKEN_PRIVATE_KEY_PEM": own_private,
+        "SERVICE_TOKEN_PUBLIC_KEYS_JSON": json.dumps({own: own_public}),
+    }
+
+
+def strict_token_env(monkeypatch: Any) -> None:
+    """The RS256 keys that a strict start of user-service needs (MVP-209)."""
+    for name, value in _token_keys().items():
+        monkeypatch.setenv(name, value)
 
 
 def fake_runtime(

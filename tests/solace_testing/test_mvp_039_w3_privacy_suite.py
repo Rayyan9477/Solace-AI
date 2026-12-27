@@ -37,8 +37,10 @@ STORES = {
     "memory_records": ("memory-service", "user memory"),
     "treatment_plans": ("therapy-service", "user therapy"), "diagnosis_sessions": ("diagnosis-service", "user diagnosis"),
     "personality_profiles": ("personality-service", "user"), "notifications": ("notification-service", "user"),
-    "escalations": ("safety-service", "user"), "crisis_alerts": ("notification-service", "user"),
-    "user_preferences": ("user-service", "user"), "a_table_of_tomorrow": ("safety-service", "user"),
+    "escalations": ("safety-service", "user"), "safety_user_risk_state": ("safety-service", "user"),
+    "crisis_alerts": ("notification-service", "user"),
+    "user_preferences": ("user-service", "user"), "user_mfa_factors": ("user-service", "user"),
+    "mfa_recovery_codes": ("user-service", "user"), "password_reset_tokens": ("user-service", "user"), "a_table_of_tomorrow": ("safety-service", "user"),
 }
 KEYS = {"solace:memory:session:": ("memory-service", "memory"), "solace:therapy:session:": ("therapy-service", "therapy"),
         "solace:diagnosis:user:": ("diagnosis-service", "user")}
@@ -112,6 +114,12 @@ class _World:
             self.names[assign, "clinician"] = person
         return person
 
+    async def enroll_second_factor(self, _stack, user):
+        for table in ("user_mfa_factors", "mfa_recovery_codes"):
+            if self.defect != f"unseeded_{table}":
+                self._put(table, str(user.id))
+        return user
+
     @staticmethod
     def _sealed(text):
         """A cipher text: another one each time, and it can be opened."""
@@ -138,7 +146,9 @@ class _World:
         if self.defect == "left_checkpoint_of_an_unknown_thread":
             self._put("checkpoints", _key(user.id, "nobody knows it"), survives=True)
         for table, (_, ids) in STORES.items():
-            if self.defect != f"unseeded_{table}" and table != "checkpoint_writes":     # only a failed turn writes there
+            # only a failed turn writes the first, only an enrollment the next two, and only a forgotten password the last
+            if self.defect != f"unseeded_{table}" and table not in (
+                    "checkpoint_writes", "user_mfa_factors", "mfa_recovery_codes", "password_reset_tokens"):
                 self._put(table, *(seed[what] for what in ids.split()))
         for service in WRITERS_OF_EVENTS:
             self._put("event_outbox", seed["user"], source=service, event_type="session.started")
@@ -421,6 +431,10 @@ class _World:
             user = next(user for user in self.people.values() if user.email == json["email"])
             deleted = user.id in self.requests and self.defect != "login_works"
             return httpx.Response(401 if deleted or self.defect == "login_refused" else 200, json={})
+        if path == "/api/v1/auth/password/forgot":
+            if self.defect != "unseeded_password_reset_tokens":
+                self._put("password_reset_tokens", *(str(user.id) for user in self.people.values() if user.email == json["email"]))
+            return httpx.Response(500 if self.defect == "forgot_500" else 202, json={})
         who = self.people[token]
         if owner := next((owner for thread, owner in self.threads.items() if f"thread_id={thread}" in path), None):
             mine = owner.id == who.id
@@ -521,7 +535,7 @@ def world(monkeypatch):
 
         for name, stand_in in {
                 "make_user": it.make_user, "provision_clinician": it.provision_clinician, "seed_user_everywhere": it.seed,
-                "delete_account": it.delete_account, "erasure_status": it.erasure_status,
+                "enroll_second_factor": it.enroll_second_factor, "delete_account": it.delete_account, "erasure_status": it.erasure_status,
                 "redis_keys_holding": it.redis_keys_holding,
                 "stack_exec": it.stack_exec, "sql_script": it.sql_script, "audit_verify": it.audit_verify,
                 "checkpoint_keys": it.checkpoint_keys, "crisis_pseudonym": it.pseudonym, "crisis_episodes": it.crisis_episodes, "chat_rest": it.chat_rest,
@@ -612,8 +626,10 @@ DEFECTS = [
         "crisis_alerts_raw", "escalations_raw", "crisis_alerts_deleted", "escalations_deleted", "wrong_pseudonym", "episode_replaced")),
     *((ERASURE, defect, "stores_seeded") for defect in (
         *(f"unseeded_{table}" for table in ("orchestrator_threads", "memory_records", "treatment_plans",
-                                            "diagnosis_sessions", "personality_profiles", "notifications", "user_preferences")),
+                                            "diagnosis_sessions", "personality_profiles", "notifications", "user_preferences",
+                                            "user_mfa_factors", "mfa_recovery_codes", "password_reset_tokens")),
         "unseeded_key")),
+    (ERASURE, "forgot_500", "reset_link"),
     *((RETRY, defect, "erasure_waits") for defect in ("does_not_wait", "unseeded_memory_records")),
     *((RETRY, defect, "erasure_retry") for defect in (
         "no_retry", "says_so_only", "erased_not_reported", "left_memory_records", "silent_safety-service",
@@ -709,3 +725,14 @@ def test_the_seven_services_are_those_of_the_user_service():
     [expected] = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign)
                   and node.targets[0].id == "EXPECTED_ERASURE_SERVICES"]
     assert set(ast.literal_eval(expected)) == suite.ERASING_SERVICES
+
+
+async def test_the_seed_text_is_long_enough_for_a_personality_profile():
+    """The service stores nothing for a text that shows no trait (WS-18.15), and then the erasure of a profile is not
+    proven. A live run finds that only after minutes."""
+    from services.personality_service.src.domain.trait_detector import TraitDetector
+    from solace_testing.e2e import SEED_TEXT
+
+    detector = TraitDetector()
+    await detector.initialize()
+    assert (await detector.assess(SEED_TEXT)).contributing_sources

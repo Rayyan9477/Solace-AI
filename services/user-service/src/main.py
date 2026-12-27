@@ -21,14 +21,16 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any
 
 from fastapi import APIRouter, FastAPI
+import httpx
 import structlog
 
+from solace_common.peer_http import peer_limits
 from solace_events.service_plane import erase_user_events
 from solace_infrastructure.gdpr.consumer import watch_late_consumer
 from solace_infrastructure.runtime import (
@@ -47,6 +49,7 @@ from .identity_wiring import _is_strict, start_identity, stop_identity
 from .infrastructure.jwt_service import JWTService, TokenBlacklist
 from .infrastructure.password_service import PasswordService
 from .infrastructure.token_service import TokenService, create_token_service
+from .password_reset import PasswordResetMailer, PasswordResetService, PasswordResetTokenStore
 from .infrastructure.postgres_repository import PostgresAccountTokenRepository, PostgresErasureRequestRepository
 from .infrastructure.repository import (
     RepositoryFactory,
@@ -59,7 +62,7 @@ from .infrastructure.repository import (
 from .domain.consent import ConsentPolicySettings
 from .domain.erasure import ERASURE_REPEAT_TASK, ERASURE_TRACKER_GROUP, repeat_erasures_forever
 from .domain.service import ServiceIntegrationSettings, UserService
-from .auth import AuthenticationService, RefreshRotationStore, SessionManager, SessionRevoker, StepUpGuard
+from .auth import AuthenticationService, FailureCounter, RefreshRotationStore, SessionManager, SessionRevoker, StepUpGuard
 
 logger = structlog.get_logger(__name__)
 
@@ -115,6 +118,7 @@ class ServiceState:
         self.session_revoker: SessionRevoker | None = None
         self.rotation_store: RefreshRotationStore | None = None
         self.step_up_guard: StepUpGuard | None = None
+        self.failure_counter: FailureCounter | None = None
         self.auth_service: AuthenticationService | None = None
 
         # OAuth (REV-22) — inert unless Google OAuth is configured. When
@@ -127,6 +131,14 @@ class ServiceState:
         self.oauth_id_token_verifier: Any = None
         self.oauth_jwks_cache: Any = None
         self.oauth_account_repository: Any = None  # set with Google off too: the links are erased with the account
+
+        # The second factor (MVP-344). Without the service no sign-in succeeds: nobody could say who has one.
+        self.mfa_repository: Any = None
+        self.mfa_service: Any = None
+
+        # The forgotten password (MVP-099). Without the service both routes answer with an outage.
+        self.password_reset_store: PasswordResetTokenStore | None = None
+        self.password_reset: PasswordResetService | None = None
 
         # State tracking
         self.initialized: bool = False
@@ -151,6 +163,8 @@ class ServiceState:
             **self._stats,
             **user_service_stats,
             **session_stats,
+            # The routes count a change and a reset here, and the service counts the set-password links.
+            "password_changes": self._stats["password_changes"] + user_service_stats.get("password_changes", 0),
             "uptime_seconds": (datetime.now(timezone.utc) - self.start_time).total_seconds(),
         }
 
@@ -247,6 +261,14 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     preferences_repository = repository_factory.get_preferences_repository()
     consent_repository = repository_factory.get_consent_repository()
 
+    # One client for every mail, built before the first request. Building one makes a TLS context, which holds all other requests
+    # up for some 10 ms. Only an address with an account gets a mail, so that would tell a stranger which one has (MVP-099).
+    mail_client = httpx.AsyncClient(timeout=integration_settings.request_timeout, limits=peer_limits())
+    runtime.register_shutdown("mail_client", mail_client.aclose)
+
+    def shared_mail_client() -> nullcontext[httpx.AsyncClient]:
+        return nullcontext(mail_client)  # a mail must not close it
+
     # --- 4. Domain Layer ---
     user_service = UserService(
         user_repository=user_repository,
@@ -258,10 +280,13 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
         lockout_duration_minutes=settings.security.lockout_duration_minutes,
         verification_token_expiry_hours=settings.service.email_verification_expiry_hours,
         account_token_repository=PostgresAccountTokenRepository(),
+        http_client_factory=shared_mail_client,
         erasure_request_repository=PostgresErasureRequestRepository(),
         event_plane=runtime.event_plane,
         erase_events=erase_user_events if runtime.event_plane is not None else None,
         oauth_account_repository=state.oauth_account_repository,  # set by identity (WS-08.12)
+        mfa_repository=state.mfa_repository,  # likewise (WS-08.17)
+        password_reset_store=state.password_reset_store,  # likewise (WS-08.18)
         strict=_is_strict(SPEC.environment),
         consent_policy=ConsentPolicySettings(),  # an invalid document version refuses the start
     )
@@ -273,6 +298,10 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     state.preferences_repository = preferences_repository
     state.consent_repository = consent_repository
     state.user_service = user_service
+    state.password_reset = PasswordResetService(
+        state.password_reset_store, user_repository, password_service, state.session_revoker,
+        PasswordResetMailer(settings=integration_settings, http_client_factory=shared_mail_client),
+    )
 
     state.initialized = True
     app.state.service = state

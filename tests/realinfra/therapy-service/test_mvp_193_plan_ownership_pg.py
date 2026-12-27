@@ -124,7 +124,7 @@ async def test_mvp_193_a_second_taken_id_gives_the_caller_a_plan_of_their_own(pg
     assert {start.treatment_plan_id for start in starts} == {row["id"]} and row["id"] not in taken
 
 
-@pytest.mark.parametrize("call", ["save", "get"])
+@pytest.mark.parametrize("call", ["add", "get"])
 async def test_mvp_193_a_start_overtaken_by_the_erasure_leaves_no_session(pg_migrated, phi_codec, monkeypatch, call) -> None:
     """A session on the deleted plan could never be ended: its record would fail its foreign key on every try."""
     user, plan_id = await _insert_user(pg_migrated.dsn_superuser), uuid4()

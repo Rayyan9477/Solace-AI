@@ -106,15 +106,15 @@ async def test_a_crisis_message_while_a_dead_store_deletes_is_answered_and_kept(
 
     async def _down(*args, **kwargs):
         raise ConnectionError("redis down")
-    worker.store.get_session = worker.store.save_session_cas_merge = _down
+    worker.store.is_current = worker.store.get_session = worker.store.save_session_cas_merge = _down
     _assert_crisis_reply(await worker.turn(message), message, "session_store_unavailable", "session_persist_failed")
     give_up.set()
     with pytest.raises(ConnectionError):
         await removal
-    del worker.store.get_session, worker.store.save_session_cas_merge
+    del worker.store.is_current, worker.store.get_session, worker.store.save_session_cas_merge
     session = worker.orch._session_manager.get_session(worker.sid)
     assert (session.current_risk, session.current_phase) == (level, SessionPhase.CLOSING)
-    assert session.messages[-1]["content"] == message
+    assert session.messages[-2]["content"] == message
     await worker.remove("end")
     assert (await _record(worker)).current_risk == level
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
@@ -16,10 +17,25 @@ from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
+from solace_clinical import CATEGORIES, level_rank, screen_text
+from solace_common.enums import CrisisLevel
+
 if TYPE_CHECKING:
     from .service import MemoryRecord
 
 logger = structlog.get_logger(__name__)
+
+# How the summary of a crisis session starts, and no other one: the stored summary has no other mark
+CRISIS_SUMMARY_START = "Safety: crisis indicators detected"
+
+# The user did not write what these say
+_NOT_THE_USER = ("assistant", "system")
+
+
+def crisis_sentence(categories: Iterable[str], level: str | None) -> str:
+    """The first sentence of a crisis summary: category codes and a level, never the user's words (D-04, D-05)."""
+    return (f"{CRISIS_SUMMARY_START} (categories: {', '.join(categories) or 'unspecified'}; "
+            f"highest level: {level or 'unspecified'}).")
 
 
 class ConsolidationSettings(BaseSettings):
@@ -63,6 +79,9 @@ class ExtractedFact:
     source_session_id: UUID | None = None
     related_entities: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Of the message it was cut from, when that is crisis content: the category codes and the source, and its time
+    crisis: tuple[tuple[str, ...], str] | None = None
+    said_at: datetime | None = None
 
 
 # MemoryTriple is the simplified dataclass for memory-tier triple storage.
@@ -77,6 +96,10 @@ class SummaryResult(BaseModel):
     emotional_arc: list[str] = Field(default_factory=list)
     techniques_used: list[str] = Field(default_factory=list)
     token_count: int = Field(default=0)
+    crisis: bool = Field(default=False)
+    crisis_categories: list[str] = Field(default_factory=list)
+    crisis_level: str | None = Field(default=None, description="Highest level of the screen; None when it gave none")
+    crisis_source: str | None = Field(default=None, description="lexicon, legacy_keyword or screen_error")
 
 
 class ConsolidationOutput(BaseModel):
@@ -85,6 +108,10 @@ class ConsolidationOutput(BaseModel):
     session_id: UUID | None = Field(default=None)
     phase: ConsolidationPhase = Field(default=ConsolidationPhase.COMPLETED)
     summary_generated: str | None = Field(default=None)
+    crisis: bool = Field(default=False)
+    crisis_categories: list[str] = Field(default_factory=list)
+    crisis_level: str | None = Field(default=None)
+    crisis_source: str | None = Field(default=None)
     facts_extracted: int = Field(default=0)
     extracted_facts: list[dict[str, Any]] = Field(default_factory=list)
     knowledge_nodes_updated: int = Field(default=0)
@@ -94,6 +121,56 @@ class ConsolidationOutput(BaseModel):
     memories_deleted: int = Field(default=0)
     consolidation_time_ms: int = Field(default=0)
     error: str | None = Field(default=None)
+
+
+@dataclass
+class _SessionCrisis:
+    """What the screen and the stored marks say about the user's messages of one session."""
+    found: bool = False
+    categories: set[str] = field(default_factory=set)
+    level: CrisisLevel = CrisisLevel.NONE
+    unscreened: int = 0
+
+    @property
+    def source(self) -> str | None:
+        if not self.found:
+            return None
+        if self.categories:
+            return "lexicon"
+        return "screen_error" if self.unscreened else "legacy_keyword"
+
+
+def _session_crisis(records: list[Any]) -> _SessionCrisis:
+    """Screen every message that is not the assistant's or the system's; a missing role counts as the user's.
+
+    A message that cannot be screened counts as crisis. So does the mark a stored record already has, except
+    when it only says that the record could not be screened.
+    """
+    crisis = _SessionCrisis()
+    error_type = None
+    for record in records:
+        details = getattr(record, "metadata", None) or {}
+        if details.get("role") in _NOT_THE_USER:
+            continue
+        try:
+            screen = screen_text(record.content if hasattr(record, "content") else str(record))
+        except Exception as exc:
+            crisis.found, crisis.unscreened, error_type = True, crisis.unscreened + 1, type(exc).__name__
+        else:
+            if screen.level is not CrisisLevel.NONE:
+                crisis.found = True
+                crisis.categories |= screen.categories
+                crisis.level = max(crisis.level, screen.level, key=level_rank)
+        if getattr(record, "is_safety_critical", False) and details.get("crisis_source") != "screen_error":
+            crisis.found = True
+            stored = details.get("crisis_categories")
+            # The codes go into a prompt, so nothing else that is stored under this key may pass
+            if isinstance(stored, list):
+                crisis.categories |= {code for code in stored if isinstance(code, str) and code in CATEGORIES}
+    if crisis.unscreened:
+        # Only the type is logged: the exception's text can quote the message
+        logger.error("session_screen_failed", messages=crisis.unscreened, error_type=error_type)
+    return crisis
 
 
 class ConsolidationPipeline:
@@ -108,6 +185,11 @@ class ConsolidationPipeline:
         self._therapeutic_techniques = self._load_therapeutic_techniques()
         self._topic_keywords = self._load_topic_keywords()
 
+    async def has_enough_for_a_summary(self, records: list[Any]) -> bool:
+        """Whether the session is long enough for a summary; one with a crisis always is."""
+        return (len(records) >= self._settings.min_message_count_for_summary
+                or (await asyncio.to_thread(_session_crisis, records)).found)
+
     async def consolidate(self, user_id: UUID, session_id: UUID, records: list[Any],
                           extract_facts: bool, generate_summary: bool,
                           update_knowledge_graph: bool, apply_decay: bool) -> ConsolidationOutput:
@@ -115,10 +197,14 @@ class ConsolidationPipeline:
         start_time = time.perf_counter()
         output = ConsolidationOutput(session_id=session_id, phase=ConsolidationPhase.PENDING)
         try:
-            if generate_summary and len(records) >= self._settings.min_message_count_for_summary:
+            if generate_summary and await self.has_enough_for_a_summary(records):
                 output.phase = ConsolidationPhase.SUMMARIZING
                 summary_result = await self.generate_summary(records)
                 output.summary_generated = summary_result.summary
+                output.crisis = summary_result.crisis
+                output.crisis_categories = summary_result.crisis_categories
+                output.crisis_level = summary_result.crisis_level
+                output.crisis_source = summary_result.crisis_source
             facts: list[ExtractedFact] = []
             if extract_facts:
                 output.phase = ConsolidationPhase.EXTRACTING_FACTS
@@ -148,7 +234,11 @@ class ConsolidationPipeline:
         return output
 
     async def generate_summary(self, records: list[Any]) -> SummaryResult:
-        """Generate a summary of the session."""
+        """Generate a summary of the session.
+
+        The summary of a crisis session starts with ``crisis_sentence`` and quotes nobody: after it come
+        labels only, no concerns and no emotions, so that it can be shown to the LLM (D-04).
+        """
         if not records:
             return SummaryResult()
         messages = []
@@ -159,19 +249,25 @@ class ConsolidationPipeline:
             if hasattr(record, 'metadata'):
                 if emotion := record.metadata.get('emotion'):
                     emotions.append(emotion)
+        # Some milliseconds for each message: not on the event loop
+        crisis = await asyncio.to_thread(_session_crisis, records)
         key_topics = self._extract_topics(messages)
-        techniques = self._identify_techniques(messages)
+        techniques = self._identify_techniques([
+            m for r, m in zip(records, messages) if hasattr(r, 'metadata') and r.metadata.get('role') == 'assistant'])
         emotional_arc = self._analyze_emotional_arc(emotions)
         summary_parts = []
+        if crisis.found:
+            summary_parts.append(crisis_sentence(sorted(crisis.categories), self._level(crisis)))
+            key_topics = ["crisis", *key_topics]  # first: the summary names only five
         summary_parts.append(f"Session with {len(messages)} exchanges.")
         if key_topics:
             summary_parts.append(f"Main topics: {', '.join(key_topics[:5])}.")
         if techniques:
             summary_parts.append(f"Therapeutic approaches: {', '.join(techniques[:3])}.")
-        if emotional_arc:
+        if emotional_arc and not crisis.found:
             summary_parts.append(f"Emotional progression: {' -> '.join(emotional_arc)}.")
         user_messages = [m for r, m in zip(records, messages) if hasattr(r, 'metadata') and r.metadata.get('role') == 'user']
-        if user_messages:
+        if user_messages and not crisis.found:
             key_concerns = self._extract_key_concerns(user_messages)
             if key_concerns:
                 summary_parts.append(f"Key concerns: {', '.join(key_concerns[:3])}.")
@@ -182,26 +278,39 @@ class ConsolidationPipeline:
             summary=summary, key_topics=key_topics,
             emotional_arc=emotional_arc, techniques_used=techniques,
             token_count=len(summary) // 4,
+            crisis=crisis.found, crisis_categories=sorted(crisis.categories),
+            crisis_level=self._level(crisis), crisis_source=crisis.source,
         )
 
+    @staticmethod
+    def _level(crisis: _SessionCrisis) -> str | None:
+        """The highest level of the screen; None when only a stored mark or a failed screen says crisis."""
+        return None if crisis.level is CrisisLevel.NONE else crisis.level.value
+
     async def _extract_facts(self, records: list[Any], session_id: UUID) -> list[ExtractedFact]:
-        """Extract facts from session records."""
+        """Extract facts from session records.
+
+        A fact is a piece of a message, and the piece alone may not show that the message is crisis content. So
+        it carries the finding of its message, also when an ordinary message has the same words.
+        """
         facts: list[ExtractedFact] = []
         for record in records:
             content = record.content if hasattr(record, 'content') else str(record)
             if hasattr(record, 'metadata') and record.metadata.get('role') == 'user':
                 extracted = self._extract_facts_from_text(content, session_id)
+                if extracted and (crisis := await asyncio.to_thread(_session_crisis, [record])).found:
+                    for fact in extracted:
+                        fact.crisis = (tuple(sorted(crisis.categories)), crisis.source or "lexicon")
+                        fact.said_at = getattr(record, "created_at", None)
                 facts.extend(extracted)
                 if len(facts) >= self._settings.max_facts_per_session:
                     break
-        seen_contents = set()
-        unique_facts = []
+        unique_facts: dict[str, ExtractedFact] = {}
         for fact in facts:
-            normalized = fact.content.lower().strip()
-            if normalized not in seen_contents:
-                seen_contents.add(normalized)
-                unique_facts.append(fact)
-        return unique_facts[:self._settings.max_facts_per_session]
+            kept = unique_facts.setdefault(fact.content.lower().strip(), fact)
+            if fact.crisis and not kept.crisis:
+                kept.crisis, kept.said_at = fact.crisis, fact.said_at
+        return list(unique_facts.values())[:self._settings.max_facts_per_session]
 
     def _extract_facts_from_text(self, text: str, session_id: UUID) -> list[ExtractedFact]:
         """Extract facts from a single text."""
@@ -394,7 +503,8 @@ class ConsolidationPipeline:
         """Convert fact to dictionary."""
         return {"fact_id": str(fact.fact_id), "content": fact.content, "fact_type": fact.fact_type,
                 "confidence": float(fact.confidence), "importance": float(fact.importance),
-                "retention": fact.retention_category, "related_entities": fact.related_entities}
+                "retention": fact.retention_category, "related_entities": fact.related_entities,
+                "crisis": fact.crisis, "said_at": fact.said_at}
 
     def _triple_to_dict(self, triple: MemoryTriple) -> dict[str, Any]:
         """Convert triple to dictionary."""

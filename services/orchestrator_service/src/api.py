@@ -14,13 +14,14 @@ from collections import Counter, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
-from contextvars import Context, copy_context
+from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import cache, partial
 from itertools import groupby
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
+from weakref import WeakKeyDictionary
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -38,7 +39,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, field_validator
-from starlette.requests import HTTPConnection
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect, HTTPConnection
 from starlette.websockets import WebSocketState
 import structlog
 
@@ -78,10 +80,11 @@ from solace_security import audit_runtime
 from solace_security.audit import AuditEventType, AuditOutcome
 
 # Authentication dependencies from shared security library
-from solace_security.auth import TokenPayload
+from solace_security.auth import TokenPayload, TokenType
 from solace_security.middleware import (
     AuthenticatedUser,
     AuthenticatedService,
+    _bearer_scheme,
     get_current_user,
     get_current_user_optional,
     get_current_service,
@@ -101,6 +104,17 @@ THREAD_REGISTRY_UNAVAILABLE = "thread_registry_unavailable"
 THREAD_NOT_FOUND = "THREAD_NOT_FOUND"
 HISTORY_UNAVAILABLE = "HISTORY_UNAVAILABLE"
 RATE_LIMIT_EXCEEDED = "RATE_LIMIT_EXCEEDED"
+# The reason in the audit row of a message that got no answer, and for which nobody may have been paged. The log lines
+# name no user, so this row is how the on-call staff finds them (docs/runbooks/alerting.md, WS-11.F5).
+NOT_SCREENED_NO_PLACE = "not_screened_no_place"
+NOT_SCREENED_FAILED = "not_screened_failed"
+NOT_SCREENED_STOPPED = "not_screened_stopped"
+# There was a body, but no message was found in it, or it was too large or too slow to read. No alert fires for it.
+NOT_SCREENED_NO_MESSAGE = "not_screened_no_message"
+# The message was screened, but its page failed.
+NOT_PAGED = "not_paged"
+# At most one such row for a user and reason in this time.
+MISSED_ROW_SECONDS = 60.0
 # How many audit rows of refused messages may wait to be written, over all users: some megabytes of memory.
 MAX_WAITING_REFUSED_ROWS = 2000
 # How long a message waits for the registry to say whose thread it names.
@@ -160,6 +174,10 @@ _LARGE_FRAME = 65_536
 _refused_screens = ThreadPoolExecutor(max_workers=1, thread_name_prefix="refused-screen")
 # Work that outlives its request. asyncio itself keeps only a weak reference to a task.
 _background: set[asyncio.Task[Any]] = set()
+# Whose message a task works on: one that a stop cuts off is noted for its user (``note_messages_left_at_stop``).
+_senders: WeakKeyDictionary[asyncio.Task[Any], _AuditTrail] = WeakKeyDictionary()
+# The trail of the request or socket that is being served. A task inherits it.
+_trail: ContextVar[_AuditTrail | None] = ContextVar("orchestrator_audit_trail", default=None)
 # The same for calls of the thread registry. No page depends on one, so a stop does not wait for them.
 _registry_calls: set[asyncio.Task[Any]] = set()
 # And for the turns that are written to memory, of REST and of open and ended sockets.
@@ -189,27 +207,41 @@ class _MessageRoute(APIRoute):
 
     Only the routes that depend on ``_message_sender`` do this; the others behave like an ordinary route. The answer
     is the application's own 422 with a ``crisis`` key. A body in which no message is found gets the 422 without it.
+    So does one that is no JSON, and one that FastAPI cannot decode at all gets its 400: nothing is screened then, and
+    the row in the audit trail says whose it was.
     """
 
     def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
         handle = super().get_route_handler()
+        takes_messages = any(needed.dependency is _message_sender for needed in self.dependencies)
 
         async def screened(request: Request) -> Response:
             try:
                 return await handle(request)
+            except StarletteHTTPException as exc:
+                # FastAPI's own, not ours: no dependency has run yet, and none answers 400.
+                if takes_messages and exc.status_code == status.HTTP_400_BAD_REQUEST:
+                    # The client of a body that was cut off has left, or gets a 413 instead.
+                    cut_off = isinstance(exc.__cause__, ClientDisconnect)
+                    await _note_unread_body(request, None if cut_off else exc.status_code)
+                raise
             except RequestValidationError as exc:
                 sender = getattr(request.state, "message_sender", None)
                 if sender is None:  # no such route, or the body was no JSON
+                    if takes_messages:
+                        await _note_unread_body(request, status.HTTP_422_UNPROCESSABLE_CONTENT)
                     raise
                 messages = _sent_messages(exc.body)
+                user, graph_builder, answer_by = sender
+                trail = _AuditTrail(user, request.method, _route_of(request))
                 if not messages:  # "crisis": null would say that something was screened
                     logger.warning("chat_refused_body_not_screened", reason="no_message_found")
+                    if exc.body:
+                        trail.missed(NOT_SCREENED_NO_MESSAGE, status.HTTP_422_UNPROCESSABLE_CONTENT)
                     raise
-                user, graph_builder, answer_by = sender
                 crisis = await _crisis_of_refused(graph_builder, user.user_id, messages, answer_by, locale=user.locale)
                 answer = await request.app.exception_handlers[RequestValidationError](request, exc)
                 if crisis:
-                    trail = _AuditTrail(user, request.method, _route_of(request))
                     trail.shown_crisis(VALIDATION_ERROR_CODE, answer.status_code)
                     trail.write()
                 content = {**json.loads(answer.body), "crisis": crisis.to_dict() if crisis else None}
@@ -327,6 +359,16 @@ def _message_sender(
 ) -> None:
     """Who sent the messages of this request, for ``_MessageRoute``. Dependencies run before the body is validated."""
     request.state.message_sender = (current_user, graph_builder, received_at + CRISIS_ANSWER_SECONDS)
+
+
+async def _note_unread_body(request: Request, status_code: int | None) -> None:
+    """A row for the sender of a body that could not be read. FastAPI refuses it before it asks who that is."""
+    try:
+        user = await get_current_user(request, await _bearer_scheme(request))
+    except HTTPException:  # nobody to name
+        return
+    logger.warning("chat_refused_body_not_screened", reason="no_message_found")
+    _AuditTrail(user, request.method, _route_of(request)).missed(NOT_SCREENED_NO_MESSAGE, status_code)
 
 
 def get_memory_writer(request: Request) -> MemoryTurnWriter | None:
@@ -509,6 +551,15 @@ def _in_background(work: Coroutine[Any, Any, Any], tasks: set[asyncio.Task[Any]]
     return task
 
 
+def _on_message(
+    work: Coroutine[Any, Any, Any], user_id: str, tasks: set[asyncio.Task[Any]] = _background
+) -> asyncio.Task[Any]:
+    """``_in_background`` for work on a message of the user, whom a stop that cuts it off then knows."""
+    task = _in_background(work, tasks)
+    _senders[task] = _trail_of(user_id)
+    return task
+
+
 def _background_ended(tasks: set[asyncio.Task[Any]], task: asyncio.Task[Any]) -> None:
     tasks.discard(task)
     if not task.cancelled():
@@ -533,8 +584,8 @@ async def _crisis_of_refused(
     ``locale`` is the raw claim of the user's token (D-29), here and below: it is resolved where resources are chosen. A
     call without it would show US numbers in every country, so a test looks for one.
     """
-    return await asyncio.shield(_in_background(_page_refused(graph_builder, user_id, messages, answer_by, turn_id,
-                                                                channel, locale=locale)))
+    return await asyncio.shield(_on_message(_page_refused(graph_builder, user_id, messages, answer_by, turn_id,
+                                                          channel, locale=locale), user_id))
 
 
 async def _page_refused(
@@ -554,12 +605,13 @@ async def _page_refused(
         except Exception as e:  # logged here: when the client has left, nobody reads the outcome
             logger.critical("orchestrator_refused_message_not_paged", error_type=type(e).__name__,
                             turn_id=str(turn_id) if turn_id else None)
+            _trail_of(user_id).missed(NOT_SCREENED_FAILED)
             raise
     if sent is None:
         return None
     message, session_id = sent
-    page = _in_background(_page(graph_builder, user_id, session_id, message, turn_id or UUID(mint_id()), channel,
-                                locale=locale))
+    page = _on_message(_page(graph_builder, user_id, session_id, message, turn_id or UUID(mint_id()), channel,
+                             locale=locale), user_id)
     await asyncio.wait({page}, timeout=max(0.0, answer_by - _now()))
     return page.result() if page.done() else _local_crisis(message, locale=locale)
 
@@ -581,6 +633,7 @@ async def _page(
         )
     except Exception as e:
         logger.critical("orchestrator_refused_message_not_paged", error_type=type(e).__name__, turn_id=str(turn_id))
+        _trail_of(user_id).missed(NOT_PAGED)
         return _local_crisis(message, locale=locale)
 
 
@@ -745,7 +798,7 @@ def _paged_when_left(
     except asyncio.CancelledError:
         if waiting:
             left = [(sent.message, sent.session_id) for sent in waiting.values()]
-            _in_background(_page_refused(graph_builder, user_id, left, answer_by, locale=locale))
+            _on_message(_page_refused(graph_builder, user_id, left, answer_by, locale=locale), user_id)
         raise
 
 
@@ -835,7 +888,7 @@ class _AuditRow:
     # Of the answer. A socket has none.
     status_code: int | None = None
     codes: Sequence[str] = ()
-    # How many messages the request has, or its answer shows.
+    # How many messages the request has, or its answer shows. Of a ``missed`` one: how many times that happened.
     count: int | None = None
     # Of a message or a socket that got no turn: it is written through ``_refused_rows``.
     refusal: bool = False
@@ -916,6 +969,60 @@ class _RefusedRows:
 _refused_rows = _RefusedRows(MAX_WAITING_REFUSED_ROWS)
 
 
+@dataclass
+class _HeldRow:
+    """The last row of a user and reason, when its time ends, and the row for the others, which waits for that."""
+    written: _AuditRow
+    ends: asyncio.TimerHandle
+    waiting: tuple[_AuditRow, Callable[[], asyncio.Task[Any]]] | None = None
+
+
+class _MissedRows:
+    """
+    The rows of messages that nobody has screened, or paged for: one for a user and reason in ``MISSED_ROW_SECONDS``.
+
+    The first is written at once. Those that come within its time are one row at the end of it, that of the last of them
+    with their count. Whoever floods the service does not fill the trail, and is in it all the same.
+    """
+
+    def __init__(self) -> None:
+        self._held: dict[tuple[str, str], _HeldRow] = {}
+
+    def add(self, user_id: str, row: _AuditRow, start: Callable[[], asyncio.Task[Any]]) -> None:
+        """``row`` has its reason and its count."""
+        key = (user_id, row.reason)
+        held = self._held.get(key)
+        if held is None:
+            self._write(key, row, start)
+            return
+        if held.waiting:
+            row.count = (row.count or 1) + (held.waiting[0].count or 1)
+        held.waiting = (row, start)
+        if held.written.lost:  # then nothing names the user yet
+            held.ends.cancel()
+            self._end(key)
+
+    def finish(self) -> None:
+        """At a stop: write the rows that wait."""
+        for key, held in list(self._held.items()):
+            held.ends.cancel()
+            del self._held[key]
+            if held.waiting:
+                _refused_rows.add(key[0], *held.waiting)
+
+    def _write(self, key: tuple[str, str], row: _AuditRow, start: Callable[[], asyncio.Task[Any]]) -> None:
+        self._held[key] = _HeldRow(row, asyncio.get_running_loop().call_later(MISSED_ROW_SECONDS, self._end, key))
+        _refused_rows.add(key[0], row, start)
+
+    def _end(self, key: tuple[str, str]) -> None:
+        held = self._held.pop(key)
+        if held.waiting:
+            self._write(key, *held.waiting)
+
+
+_missed_rows = _MissedRows()
+
+
 class _AuditTrail:
     """
     The rows of one request or socket in the audit trail (IF-14): one for each read of a history, each turn, each replay
@@ -924,21 +1031,28 @@ class _AuditTrail:
     Whoever is known and is shown a crisis object leaves exactly one row for that message: that of its turn, or of the
     refusal of its user or thread, or else ``shown_crisis``. A message that shows none, and gets none of these, has no
     row. A caller who was never known has none either.
+
+    A message that nobody has screened, or whose page has failed, has a row more: ``missed``.
     """
 
     def __init__(self, user: AuthenticatedUser, method: str, route: str, **ids: str) -> None:
         """``route`` is the template: a path can hold an id. The rows get ``ids`` next to those that are bound."""
         self._user, self._ids = user, ids
+        # Whether ``missed`` was called.
+        self.has_missed = False
         self._details: dict[str, str | int | bool] = {"method": method, "route": route}
         self._rows: list[_AuditRow] = []
 
     def add(self, event_type: AuditEventType, resource_type: str, thread_id: str | None = None, *, own: bool = False,
             count: int | None = None, refusal: bool = False) -> _AuditRow:
         """A row that ``write`` writes. The route fills in what it learns until then."""
-        with structlog.contextvars.bound_contextvars(**self._ids):
-            row = _AuditRow(event_type, resource_type, thread_id, own, count=count, refusal=refusal)
+        row = self._row(event_type, resource_type, thread_id, own, count=count, refusal=refusal)
         self._rows.append(row)
         return row
+
+    def _row(self, *fields: Any, **more: Any) -> _AuditRow:
+        with structlog.contextvars.bound_contextvars(**self._ids):
+            return _AuditRow(*fields, **more)
 
     def foreign_thread(self, thread_id: str | None, status_code: int | None = None, *,
                        count: int | None = None) -> _AuditRow:
@@ -960,6 +1074,23 @@ class _AuditTrail:
         """
         self.add(AuditEventType.PHI_WRITE, CHAT_TURN, own=True, refusal=True).refused(code, status_code)
 
+    @property
+    def user_id(self) -> str:
+        return str(self._user.user_id)
+
+    def missed(self, reason: str, status_code: int | None = None, *, count: int = 1) -> None:
+        """
+        Nobody has screened a message, or its page has failed, for ``reason``: the row says whose it was.
+
+        For each critical log line about it, which does not. It is written at once, and nobody waits for it. ``count`` is
+        the number of requests, or of pages that failed, and not of messages: a batch is one request with up to 10.
+        ``_MissedRows`` bounds their number.
+        """
+        self.has_missed = True
+        row = self._row(AuditEventType.PHI_WRITE, CHAT_TURN, own=True, status_code=status_code, codes=[reason],
+                        count=count, refusal=True)
+        _missed_rows.add(self.user_id, row, partial(self._start, row))
+
     def broke_off(self, error: BaseException) -> None:
         """The request ends with ``error``: a row that has no status yet gets this one's."""
         for row in self._rows:
@@ -970,7 +1101,7 @@ class _AuditTrail:
         rows, self._rows = self._rows, []
         for row in rows:
             if row.refusal:
-                _refused_rows.add(str(self._user.user_id), row, partial(self._start, row))
+                _refused_rows.add(self.user_id, row, partial(self._start, row))
             else:
                 self._start(row)
 
@@ -1004,6 +1135,34 @@ class _AuditTrail:
         ), _audit_rows)
 
 
+def _trail_of(user_id: str) -> _AuditTrail:
+    """The trail of the request or socket that is being served. A caller that has none for this user gets a new one."""
+    trail = _trail.get()
+    if trail is not None and trail.user_id == str(user_id):
+        return trail
+    return _AuditTrail(AuthenticatedUser(user_id=str(user_id), token_type=TokenType.ACCESS), "UNKNOWN", "__unmatched__")
+
+
+def note_messages_left_at_stop() -> None:
+    """
+    A row for each user whose message is still worked on in ``_background``, with the number of their requests: a batch or a
+    frame is one, however many messages it has.
+
+    ``finish_audit_rows`` waits for the rows. It runs after the closer that calls this.
+    """
+    # The requests of each user.
+    left: dict[str, dict[str | None, tuple[_AuditTrail, Context]]] = {}
+    for task in _background:
+        if trail := _senders.get(task):
+            context = task.get_context().copy()
+            # Several tasks can work on one request. They have its ids.
+            request_id = context.run(structlog.contextvars.get_contextvars).get("request_id")
+            left.setdefault(trail.user_id, {})[request_id] = (trail, context)
+    for requests in left.values():
+        trail, context = next(iter(requests.values()))
+        context.run(partial(trail.missed, NOT_SCREENED_STOPPED, count=len(requests)))
+
+
 def _route_of(connection: HTTPConnection) -> str:
     return getattr(connection.scope.get("route"), "path", "__unmatched__")
 
@@ -1013,6 +1172,7 @@ async def _audit_trail(
 ) -> AsyncIterator[_AuditTrail]:
     """The rows of one request, written once its answer is sent, or when it has none: its data may have been used."""
     trail = _AuditTrail(current_user, request.method, _route_of(request))
+    _trail.set(trail)
     try:
         yield trail
     except BaseException as e:
@@ -1029,6 +1189,7 @@ async def _history_row(trail: _AuditTrail = Depends(_audit_trail)) -> _AuditRow:
 
 async def finish_audit_rows() -> None:
     """At shutdown: give the rows that are still written, or wait for it, a moment. One that is lost is reported."""
+    _missed_rows.finish()
     if _audit_rows:
         await asyncio.wait(set(_audit_rows), timeout=AUDIT_STOP_SECONDS)
 
@@ -1479,8 +1640,8 @@ async def _ws_answer(
     except asyncio.CancelledError:
         if texts:
             sent = [(text, session_id) for text in texts]
-            _in_background(_page_refused(graph_builder, user_id, sent, answer_by, turn_id, "ws",
-                                         locale=_token_locale(token.claims)))
+            _on_message(_page_refused(graph_builder, user_id, sent, answer_by, turn_id, "ws",
+                                      locale=_token_locale(token.claims)), user_id)
         raise
     if not valid:
         raise _WsTokenExpiredError(await alert(AUTH_EXPIRED))
@@ -1834,6 +1995,7 @@ async def websocket_chat_endpoint(
     # MVP-356: one for the connection, so that its frames can be found together. The runtime's when it bound one.
     correlation_id = structlog.contextvars.get_contextvars().get("correlation_id") or mint_id()
     trail = _AuditTrail(user, "WS", _route_of(websocket), correlation_id=correlation_id)
+    _trail.set(trail)
     asked = _WsCloseRequest()
     try:
         admitted = not limiter or await limiter.register(user_id, connection_id, closer=asked)
@@ -2105,8 +2267,8 @@ async def process_batch_messages(
 
         # The slots are given in the order in which the tasks start. A refused message needs none.
         calls = {
-            item: _in_background(refuse(item) if (place := places[item]) is None else turn(item, place),
-                                 _background if item in urgent else _batch_turns)
+            item: _on_message(refuse(item) if (place := places[item]) is None else turn(item, place), user_id,
+                              _background if item in urgent else _batch_turns)
             for item in sorted(waiting, key=lambda item: -ranks[item])
         }
         try:

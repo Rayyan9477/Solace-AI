@@ -32,7 +32,7 @@ from services.diagnosis_service.src.schemas import (
     SymptomType,
 )
 from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
-from services.diagnosis_service.tests.runtime_fakes import CapturingDispatcher
+from services.diagnosis_service.tests.runtime_fakes import CapturingDispatcher, ShowingCalibrator
 
 SMALL_TALK = "I'm fine, tell me a joke"
 
@@ -40,7 +40,7 @@ SMALL_TALK = "I'm fine, tell me a joke"
 async def _svc_and_session(repo=None, dispatcher=None, *, extractor=None, generator=None, settings=None):
     svc = DiagnosisService(settings, symptom_extractor=extractor or SymptomExtractor(SymptomExtractorSettings()),
                            differential_generator=generator or DifferentialGenerator(DifferentialSettings()),
-                           repository=repo, event_dispatcher=dispatcher)
+                           repository=repo, event_dispatcher=dispatcher, calibrator=ShowingCalibrator())
     await svc.initialize()
     uid = uuid4()
     return svc, uid, (await svc.start_session(uid, "assessment", {}, None)).session_id
@@ -147,14 +147,13 @@ async def test_mvp_124_a_symptom_that_is_named_again_is_no_new_content() -> None
 
 @pytest.mark.asyncio
 async def test_mvp_124_small_talk_does_not_move_a_confident_session_on() -> None:
-    """The confidence that is kept has moved the session once. It must not do so again on every turn."""
+    """The finding that is kept moves the session once, at the second turn (MVP-048). It must not do so again."""
     generator = _Generator()
-    svc, uid, sid = await _svc_and_session(
-        generator=generator, settings=DiagnosisServiceSettings(phase_transition_threshold=0.1))
+    svc, uid, sid = await _svc_and_session(generator=generator)
     first = await _turn(svc, uid, sid, "I feel sad and hopeless")
-    calm = [await _turn(svc, uid, sid, SMALL_TALK) for _ in range(2)]
-    assert first.phase is DiagnosisPhase.HISTORY
-    assert [r.phase for r in calm] == [DiagnosisPhase.HISTORY] * 2
+    calm = [await _turn(svc, uid, sid, SMALL_TALK) for _ in range(4)]
+    assert first.phase is DiagnosisPhase.RAPPORT and first.differential.primary.meets_minimum_criteria
+    assert [r.phase for r in calm] == [DiagnosisPhase.HISTORY] * 4
     assert all("experiences" in r.response_text for r in calm)  # the reply is that of the same phase
     assert (await _turn(svc, uid, sid, "I can't sleep")).phase is DiagnosisPhase.ASSESSMENT
 
@@ -209,7 +208,7 @@ async def test_mvp_124_hypotheses_of_one_name_keep_their_ids_when_calibration_re
     first = _of_name(name, (await _turn(svc, uid, sid, "I feel sad")).differential)
     assert list(first) == ["F32.1"]
     dispatcher.events.clear()
-    reply = (await _turn(svc, uid, sid, "I can't sleep and I have no energy")).differential
+    reply = (await _turn(svc, uid, sid, "I can't sleep, I have no energy and I feel guilty")).differential
     second = _of_name(name, reply)
     events = {e.dsm5_code: e.hypothesis_id for e in dispatcher.events
               if isinstance(e, HypothesisGeneratedEvent) and e.hypothesis_name == name}
@@ -341,14 +340,14 @@ async def test_mvp_124_the_list_of_the_client_does_not_hide_what_the_message_say
 
 @pytest.mark.asyncio
 async def test_mvp_124_the_list_of_the_client_does_not_hide_a_symptom_of_the_llm() -> None:
-    llm = _LLM({"symptoms": [{"name": "synthetic_complaint", "type": "SOMATIC", "severity": "SEVERE", "confidence": 0.9},
-                             {"name": "synthetic_other", "confidence": 0.01}]})
+    llm = _LLM({"symptoms": [{"name": "rumination", "type": "SOMATIC", "severity": "SEVERE", "confidence": 0.9},
+                             {"name": "dissociation", "confidence": 0.01}]})
     svc, uid, sid = await _svc_and_session(extractor=SymptomExtractor(SymptomExtractorSettings(), llm_client=llm))
     result = await _turn(svc, uid, sid, "Something odd for 3 weeks",
-                         existing=[_symptom("synthetic_complaint"), _symptom("synthetic_other")])
+                         existing=[_symptom("rumination"), _symptom("dissociation")])
     [symptom] = svc._active_sessions[sid].symptoms
     assert (symptom.name, symptom.severity, symptom.duration) == (
-        "synthetic_complaint", SeverityLevel.SEVERE, "for 3 weeks")
+        "rumination", SeverityLevel.SEVERE, "for 3 weeks")
     assert result.extracted_symptoms == [symptom]
 
 
@@ -529,7 +528,7 @@ async def test_mvp_125_no_symptoms_no_hypotheses() -> None:
 
 @pytest.mark.asyncio
 async def test_mvp_125_without_symptoms_the_llm_is_not_asked() -> None:
-    llm = _LLM({"hypotheses": [{"name": "Synthetic", "dsm5_code": "X1", "confidence": 0.9, "criteria_met": ["anxiety"]}]})
+    llm = _LLM({"hypotheses": [{"name": "Synthetic", "dsm5_code": "F99", "confidence": 0.9, "criteria_met": ["anxiety"]}]})
     result = await DifferentialGenerator(DifferentialSettings(), llm_client=llm).generate([], {})
     assert result.hypotheses == [] and result.degraded == [] and llm.calls == 0
 
@@ -545,9 +544,9 @@ async def test_mvp_125_no_hypothesis_without_a_met_criterion() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("criteria", [[], None, "anxiety", [""], [" ", 3]])
 async def test_mvp_125_an_llm_hypothesis_without_a_met_criterion_is_dropped_alone(criteria) -> None:
-    item = {"name": "Synthetic", "dsm5_code": "X1", "confidence": 0.9}
+    item = {"name": "Synthetic", "dsm5_code": "F99", "confidence": 0.9}
     llm = _LLM({"hypotheses": [{**item, "criteria_met": criteria}, item,
-                               {**item, "dsm5_code": "X2", "name": "Supported", "criteria_met": ["synthetic_complaint"]}]})
+                               {**item, "dsm5_code": "F98", "name": "Supported", "criteria_met": ["synthetic_complaint"]}]})
     result = await DifferentialGenerator(DifferentialSettings(), llm_client=llm).generate(
         [_symptom("synthetic_complaint")], {})
     assert [(h.name, h.criteria_met) for h in result.hypotheses] == [("Supported", ["synthetic_complaint"])]
@@ -561,7 +560,7 @@ async def test_mvp_125_an_llm_hypothesis_without_a_met_criterion_is_dropped_alon
     ([" Synthetic Complaint ", "synthetic_complaint", "OTHER-one"], ["synthetic_complaint", "Other_One"])])
 async def test_mvp_125_an_llm_criterion_that_nobody_reported_does_not_count(criteria, met) -> None:
     """The model may only name what it was given. The names are then spelled as those of the session."""
-    llm = _LLM({"hypotheses": [{"name": "Synthetic", "dsm5_code": "X1", "confidence": 0.9, "criteria_met": criteria}]})
+    llm = _LLM({"hypotheses": [{"name": "Synthetic", "dsm5_code": "F99", "confidence": 0.9, "criteria_met": criteria}]})
     result = await DifferentialGenerator(DifferentialSettings(), llm_client=llm).generate(
         [_symptom("synthetic_complaint"), _symptom("Other_One")], {})
     assert [h.criteria_met for h in result.hypotheses] == ([met] if met else [])
@@ -569,7 +568,7 @@ async def test_mvp_125_an_llm_criterion_that_nobody_reported_does_not_count(crit
 
 @pytest.mark.asyncio
 async def test_mvp_125_an_invented_hypothesis_never_becomes_the_diagnosis_of_the_session() -> None:
-    llm = _LLM({"hypotheses": [{"name": "Invented", "dsm5_code": "X1", "confidence": 0.95,
+    llm = _LLM({"hypotheses": [{"name": "Invented", "dsm5_code": "F99", "confidence": 0.95,
                                 "criteria_met": ["elevated_mood", "grandiosity"]}]})
     repo = InMemoryDiagnosisRepository()
     svc, uid, sid = await _svc_and_session(repo, generator=DifferentialGenerator(DifferentialSettings(), llm_client=llm))
@@ -678,11 +677,11 @@ async def test_mvp_131_what_the_message_says_is_attached(words, field, value) ->
 
 @pytest.mark.asyncio
 async def test_mvp_131_a_symptom_of_the_llm_gets_the_timing_too() -> None:
-    llm = _LLM({"symptoms": [{"name": "synthetic_complaint", "type": "SOMATIC", "confidence": 0.9}]})
+    llm = _LLM({"symptoms": [{"name": "rumination", "type": "SOMATIC", "confidence": 0.9}]})
     result = await SymptomExtractor(SymptomExtractorSettings(), llm_client=llm).extract(
         "Something odd at my job for 3 weeks", [], [])
     assert [(s.name, s.duration, s.triggers) for s in result.symptoms] == [
-        ("synthetic_complaint", "for 3 weeks", ["work_related"])]
+        ("rumination", "for 3 weeks", ["work_related"])]
 
 
 @pytest.mark.asyncio

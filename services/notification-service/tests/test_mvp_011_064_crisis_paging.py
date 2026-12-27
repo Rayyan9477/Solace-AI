@@ -263,12 +263,12 @@ def _escalation(reason: str) -> EscalationTriggeredEvent:
 @pytest.mark.parametrize(("signal", "categories"), [
     (CrisisSignal.from_crisis_event(_crisis_event("self_harm", "suicidal_ideation", "synthetic free text")),
      "self_harm, suicidal_ideation"),
-    (CrisisSignal.from_crisis_event(_crisis_event()), "none reported"),
+    (CrisisSignal.from_crisis_event(_crisis_event()), NOT_CLASSIFIED),
     (CrisisSignal.from_crisis_event(_crisis_event("synthetic free text")), NOT_CLASSIFIED),
     (CrisisSignal.from_escalation_event(_escalation("synthetic free text")), NOT_CLASSIFIED),
     (CrisisSignal.from_escalation_event(_escalation("auto:HIGH:not_a_code")), NOT_CLASSIFIED),
     (CrisisSignal.from_assessment_event(_assessment(CrisisLevel.HIGH, "synthetic free text")), NOT_CLASSIFIED),
-    (CrisisSignal.from_assessment_event(_assessment(CrisisLevel.HIGH)), "none reported"),
+    (CrisisSignal.from_assessment_event(_assessment(CrisisLevel.HIGH)), NOT_CLASSIFIED),
 ])
 async def test_the_categories_line_says_when_indicators_were_withheld(signal: CrisisSignal, categories: str) -> None:
     notifier = FakeNotifier()

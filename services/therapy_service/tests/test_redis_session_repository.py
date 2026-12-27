@@ -217,6 +217,7 @@ async def test_get_session_count_is_monotonic_across_restart() -> None:
     s1.user_id = user_a
     s2 = _make_session()
     s2.user_id = user_a
+    s1.session_number, s2.session_number = 1, 2
     await repo.save_session(s1)
     await repo.save_session(s2)
     # Re-saving an existing session (a plain update) must not inflate the count.

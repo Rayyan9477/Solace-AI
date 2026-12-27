@@ -130,7 +130,7 @@ def test_dev_basic_auth_hash_is_a_real_bcrypt_hash_intact_through_compose(render
 def test_strict_edge_publishes_80_443_only_and_uses_plain_hosts(render):
     caddy = render("strict").services["caddy"]
     ports = sorted((str(p["published"]), p["target"], p.get("protocol", "tcp")) for p in caddy["ports"])
-    assert ports == [("443", 443, "tcp"), ("443", 443, "udp"), ("80", 80, "tcp")]
+    assert ports == [("443", 443, "tcp"), ("80", 80, "tcp")]   # no udp: HTTP/3 is off (WS-03.12)
     env, domain = caddy["environment"], render("strict").env["DOMAIN"]
     assert env["CADDY_AUTH_SITE"] == f"auth.{domain}"
     assert not env["CADDY_API_SITE"].startswith("http")   # automatic HTTPS applies only to a plain host
@@ -345,7 +345,8 @@ def test_caddy_validate_accepts_the_caddyfile(sites):
 
 # --- WS-03.F4: the edge keeps secrets out of its log and its own credentials away from the upstreams ---------------
 
-GRAFANA_IMAGE = "grafana/grafana:10.1.0"
+# the reference of docker-compose.yml
+GRAFANA_IMAGE = "grafana/grafana:10.1.0@sha256:047c1c5aa6fef257b6c2516f95c8fcd9f28707c201c6413dd78328b6cbedff6f"
 EDGE_PASSWORD = "synthetic-edge-password"
 _EDGE_BASIC = "Basic " + base64.b64encode(f"admin:{EDGE_PASSWORD}".encode()).decode()
 

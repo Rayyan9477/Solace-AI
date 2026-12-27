@@ -22,7 +22,7 @@ from identity_testkit import (
     enable_google_oauth,
     seed_user,
 )
-from runtime_fakes import fake_runtime
+from runtime_fakes import fake_runtime, strict_token_env
 from structlog.testing import capture_logs
 
 from solace_infrastructure.runtime import StartupDependencyError
@@ -706,6 +706,8 @@ async def test_mvp_104_an_in_memory_store_forgets_expired_codes():
 
 async def _wire(monkeypatch, *, environment: str = "test", redis: Any = None, **env: str | None) -> ServiceState:
     _set_env(monkeypatch, **env)
+    if environment in ("staging", "production"):
+        strict_token_env(monkeypatch)
     app = FastAPI()
     app.state.service = ServiceState()
     assert app.state.service.oauth_code_store is None and app.state.service.oauth_allowed_origins is None

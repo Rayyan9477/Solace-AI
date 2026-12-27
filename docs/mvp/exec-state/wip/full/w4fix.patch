@@ -46454,7 +46454,7 @@ index 66808e8..9c49d0a 100644
  async def get_erasure_request(
      request_id: UUID,
 diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
-index 4b660cc..b52b0c8 100644
+index 4b660cc..f944207 100644
 --- a/services/user-service/src/api_auth.py
 +++ b/services/user-service/src/api_auth.py
 @@ -17,7 +17,7 @@ import asyncio
@@ -46747,7 +46747,7 @@ index 4b660cc..b52b0c8 100644
  @router.post(
      "/auth/logout",
      status_code=status.HTTP_204_NO_CONTENT,
-@@ -1074,61 +1126,90 @@ async def change_password(
+@@ -1074,61 +1126,92 @@ async def change_password(
      request_data: PasswordChangeRequest,
      request: Request,
      current_user: TokenPayload = Depends(get_current_user),
@@ -46793,7 +46793,6 @@ index 4b660cc..b52b0c8 100644
 -            await audit_login_refused("bad_password", action=_CHANGE_PASSWORD, user_id=current_user.user_id,
 -                                      session_id=current_user.session_id)
 -        elif result.error_code == "CHANGE_FAILED":  # the password may be changed all the same
--            await audit_runtime.bounded(audit_auth_event(
 +    with identity_backend_or_503("password_change", user_id=user_id):
 +        with identity_backend("account_read"):
 +            user = await user_repository.get_by_id(user_id)
@@ -46824,7 +46823,11 @@ index 4b660cc..b52b0c8 100644
 +        except Exception as e:
 +            logger.error("password_change_failed", user_id=str(user_id), error_type=type(e).__name__)
 +            stored = False
-+            await audit_runtime.bounded(audit_auth_event(  # the password may be changed all the same
++        if not stored:
++            logger.warning("password_change_refused", user_id=str(user_id))
++            # The store failed, and the password may be changed all the same; or the account was suspended, erased or got
++            # another password since it was read. Whoever asked had a token of it and its password (WS-13.F5).
+             await audit_runtime.bounded(audit_auth_event(
                  AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.ERROR, action=_CHANGE_PASSWORD,
 -                user_id=current_user.user_id, reason_code="password_change_unavailable",
 -                session_id=current_user.session_id))
@@ -46833,8 +46836,6 @@ index 4b660cc..b52b0c8 100644
 -            detail=result.error or "Failed to change password",
 -        )
 +                user_id=user_id, reason_code="password_change_unavailable", session_id=session_id))
-+        if not stored:
-+            logger.warning("password_change_refused", user_id=str(user_id))
 +            raise _password_not_changed()
  
      # Revoke all sessions
@@ -46872,7 +46873,7 @@ index 4b660cc..b52b0c8 100644
  
  
  @router.delete(
-@@ -1329,18 +1410,16 @@ jwks_router = APIRouter()
+@@ -1329,18 +1412,16 @@ jwks_router = APIRouter()
  
  
  @jwks_router.get("/.well-known/jwks.json", tags=["Auth"], include_in_schema=False)
@@ -46896,7 +46897,7 @@ index 4b660cc..b52b0c8 100644
      except Exception as e:  # never let key config take down the endpoint
          logger.warning("jwks_unavailable", error_type=type(e).__name__)
          return {"keys": []}
-@@ -1351,4 +1430,6 @@ async def jwks() -> dict[str, Any]:
+@@ -1351,4 +1432,6 @@ async def jwks() -> dict[str, Any]:
  auth_router = APIRouter()
  auth_router.include_router(router, prefix="/api/v1")
  auth_router.include_router(oauth_router, prefix="/api/v1")
@@ -51589,10 +51590,10 @@ index ad31616..1be9e5f 100644
      warnings = [e for e in logs if e["event"] == "google_oauth_endpoint_not_https"]
 diff --git a/services/user-service/tests/test_mvp_226_password_change_guard.py b/services/user-service/tests/test_mvp_226_password_change_guard.py
 new file mode 100644
-index 0000000..01c659e
+index 0000000..e6205a9
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_226_password_change_guard.py
-@@ -0,0 +1,356 @@
+@@ -0,0 +1,362 @@
 +"""MVP-226: a stolen access token cannot brute-force the current password through POST /users/me/password."""
 +from __future__ import annotations
 +
@@ -51869,7 +51870,13 @@ index 0000000..01c659e
 +    async with client_for(app) as c:
 +        tokens = await login(c)
 +        monkeypatch.setattr(state.user_repository, "replace_password_hash", meanwhile)
++        spy = install_audit_spy(monkeypatch)
 +        assert _error(await c.post(CHANGE, headers=bearer(tokens["access_token"]), json=RIGHT)) == (400, "CHANGE_FAILED")
++    # somebody had the token and the right password of this account: the trail has it, whatever the store said (WS-13.F5)
++    row, = spy.calls
++    assert (row["event_type"], row["outcome"], row["details"]["reason_code"]) == (
++        E.AUTH_PASSWORD_CHANGED, O.ERROR, "password_change_unavailable")
++    assert str(user.user_id) in str(row)
 +    assert state.user_repository._users[user.user_id].password_hash == {
 +        "changed": "another-hash", "suspended": user.password_hash, "ended": "DELETED"}[happens]
 +

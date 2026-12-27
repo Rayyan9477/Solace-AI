@@ -164,7 +164,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         from .config import get_safety_config
         from .domain.escalation import EscalationManager, EscalationSettings
-        from .domain.factory import build_crisis_detector, build_escalation_repository
+        from .domain.factory import (
+            build_crisis_detector,
+            build_escalation_repository,
+            build_risk_state_repository,
+        )
         from .domain.service import SafetyService, SafetyServiceSettings
         from .events import SafetyEventPublisher
         from .infrastructure.event_bridge import initialize_notification_bridge
@@ -195,6 +199,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             crisis_detector=crisis_detector,
             escalation_manager=escalation_manager,
             event_publisher=event_publisher,
+            risk_state_repository=build_risk_state_repository(runtime.pg_pool),  # the crisis watch outlives a restart
         )
         # Before the closers below: with them the erasure consumer registers a stop of the event plane, which must run
         # after the service has written its open crisis records (closers run in reverse order).

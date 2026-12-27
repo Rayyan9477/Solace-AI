@@ -38,19 +38,19 @@ async def db(pg_migrated, monkeypatch, tmp_path):
     audit_runtime.reset_audit_runtime()
 
 
-async def test_ws13_f5_the_list_a_change_and_a_refusal_are_in_a_trail_that_verifies(db) -> None:
+async def test_ws13_f5_the_list_a_repeat_and_a_refusal_are_in_a_trail_that_verifies(db) -> None:
     repo, clock, roles = PostgresCrisisAlertRepository(db.app_pool), FixedClock(), ["clinician"]
     app = FastAPI()
     app.include_router(api.crisis_router)
     app.state.crisis_alerts, app.state.clock = repo, clock
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
-        user_id=CLINICIAN, token_type=TokenType.ACCESS, roles=list(roles), permissions=[])
+        user_id=CLINICIAN, token_type=TokenType.ACCESS, roles=list(roles), permissions=[], mfa=True)
     first, second, third = [await contract.open_episode(repo, clock) for _ in range(3)]
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         assert len((await client.get(f"{ALERTS}?status=open")).json()["alerts"]) == 3
         for _ in range(2):
-            assert (await client.post(f"{ALERTS}/{first.alert_id}/acknowledge")).status_code == 200
+            assert (await client.post(f"{ALERTS}/{first.alert_id}/acknowledge")).json()["user_id"] == str(first.user_id)
         roles[:] = ["user"]
         assert (await client.get(f"{ALERTS}?status=open")).status_code == 403
         assert (await client.post(f"{ALERTS}/{second.alert_id}/resolve")).status_code == 403
@@ -69,6 +69,7 @@ async def test_ws13_f5_the_list_a_change_and_a_refusal_are_in_a_trail_that_verif
         ("phi_read", "success", "list", str(e.alert_id), str(e.user_id)) for e in (first, second, third))
     assert stored[4:] == [
         ("crisis_alert_acknowledged", "success", "acknowledge", alert, patient),
+        ("phi_read", "success", "acknowledge_repeat", alert, patient),
         ("phi_read", "denied", f"GET {ALERTS}", None, None),
         ("phi_write", "denied", f"POST {ALERTS}/{{alert_id}}/resolve", str(second.alert_id), None),
     ]

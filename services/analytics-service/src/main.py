@@ -171,7 +171,10 @@ def _create_services(settings: AnalyticsServiceSettings) -> tuple:
         from reports import ReportService
         from consumer import AnalyticsConsumer, ConsumerConfig as DomainConsumerConfig
 
-    metrics_store = MetricsStore(max_windows_per_metric=settings.metrics.max_windows_per_metric)
+    metrics_store = MetricsStore(
+        max_windows_per_metric=settings.metrics.max_windows_per_metric,
+        retention_hours=settings.metrics.default_retention_hours,
+    )
     aggregator = AnalyticsAggregator(store=metrics_store)
 
     report_service = ReportService(aggregator)

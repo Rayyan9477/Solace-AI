@@ -27,12 +27,17 @@ Stores:
   - ``account_tokens``, when its repository is given: HARD delete of every one-time
     token row (:meth:`AccountTokenRepository.delete_for_user`), explicit for the same
     reason.
+  - ``identity_reset_tokens``, when its store is given: the same for ``password_reset_tokens``
+    (:meth:`PasswordResetTokenStore.delete_for_user`, MVP-099). A user whose erasure then
+    fails can ask for a new link.
   - ``event_tables``, when ``erase_events`` is given: this service's outbox and dead-letter
     rows about the user (``solace_events.erase_user_events``).
 
 The links to external accounts (``oauth_accounts``) are deleted with the users row, in one transaction, and not as a
 store: for a user who signed up with Google the link is the only way in, so it must stay while the account is live
-(WS-14.F4). The report of the erasure still counts them.
+(WS-14.F4). The second factor (``user_mfa_factors`` and ``mfa_recovery_codes``, the store ``identity_mfa``) goes with them:
+deleted earlier, an erasure that then fails would leave an account that its password alone opens (MVP-344). The report of
+the erasure still counts both.
 
 This service's own erasure is the first half. The seven services in
 ``EXPECTED_ERASURE_SERVICES`` erase their data on ``user.deleted`` and each answers with
@@ -84,6 +89,7 @@ if TYPE_CHECKING:
         UserPreferencesRepository,
         UserRepository,
     )
+    from ..password_reset import PasswordResetTokenStore
 
 logger = structlog.get_logger(__name__)
 
@@ -171,6 +177,7 @@ def build_user_data_erasure(
     preferences_repository: UserPreferencesRepository,
     *,
     account_token_repository: AccountTokenRepository | None = None,
+    password_reset_store: PasswordResetTokenStore | None = None,
     erase_events: Callable[[UUID], Awaitable[int]] | None = None,
 ) -> UserDataErasure:
     """Build a :class:`UserDataErasure` with the user-service PHI stores registered.
@@ -179,6 +186,7 @@ def build_user_data_erasure(
         user_repository: Repository owning the ``clinician_patient_assignments`` table.
         preferences_repository: Repository owning the ``user_preferences`` table.
         account_token_repository: Repository owning the ``account_tokens`` table.
+        password_reset_store: Store owning the ``password_reset_tokens`` table.
         erase_events: Deletes this service's event rows about the user.
 
     Returns:
@@ -194,6 +202,8 @@ def build_user_data_erasure(
     _register(erasure, "clinician_assignments", user_repository.delete_assignments_for_user)
     if account_token_repository is not None:
         _register(erasure, "account_tokens", account_token_repository.delete_for_user)
+    if password_reset_store is not None:
+        _register(erasure, "identity_reset_tokens", password_reset_store.delete_for_user)
     if erase_events is not None:
         _register(erasure, "event_tables", erase_events)
     return erasure

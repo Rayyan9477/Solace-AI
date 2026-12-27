@@ -15,6 +15,8 @@ from ..schemas import TherapyModality, SeverityLevel, RiskLevel, TechniqueDTO, S
 
 logger = structlog.get_logger(__name__)
 
+HIGH_SUICIDE_RISK = "high_suicide_risk"
+
 
 class TechniqueSelectorSettings(BaseSettings):
     """Technique selector configuration."""
@@ -48,7 +50,7 @@ class TechniqueSelector:
         specs = [
             ("Thought Record", TherapyModality.CBT, "cognitive_restructuring", "Identify and challenge automatic negative thoughts", 15, True, ["severe_cognitive_impairment"]),
             ("Behavioral Activation", TherapyModality.CBT, "behavioral", "Schedule and engage in mood-boosting activities", 12, True, ["severe_depression_immobile"]),
-            ("Exposure Hierarchy", TherapyModality.CBT, "exposure", "Gradual exposure to feared situations", 20, True, ["high_suicide_risk", "acute_psychosis"]),
+            ("Exposure Hierarchy", TherapyModality.CBT, "exposure", "Gradual exposure to feared situations", 20, True, [HIGH_SUICIDE_RISK, "acute_psychosis"]),
             ("Socratic Questioning", TherapyModality.CBT, "cognitive_restructuring", "Guided questioning to examine thought validity", 10, False, []),
             ("Mindfulness of Breath", TherapyModality.MINDFULNESS, "grounding", "Focus attention on breath to anchor present awareness", 8, True, ["trauma_dissociation"]),
             ("STOP Skill", TherapyModality.DBT, "distress_tolerance", "Stop, Take a step back, Observe, Proceed mindfully", 5, True, []),
@@ -74,7 +76,7 @@ class TechniqueSelector:
         self,
         user_id: UUID,
         diagnosis: str,
-        severity: SeverityLevel,
+        severity: SeverityLevel | None,
         modality: TherapyModality,
         session_phase: SessionPhase,
         user_context: dict[str, Any],
@@ -86,7 +88,7 @@ class TechniqueSelector:
         Args:
             user_id: User identifier
             diagnosis: Primary diagnosis
-            severity: Symptom severity level
+            severity: Symptom severity level, None when nobody has stated one
             modality: Primary therapy modality
             session_phase: Current session phase
             user_context: User preferences and history
@@ -99,7 +101,7 @@ class TechniqueSelector:
 
         stage1_candidates = self._stage1_clinical_filter(diagnosis, severity, modality)
         if not stage1_candidates:
-            logger.warning("no_clinical_candidates", severity=severity.value)
+            logger.warning("no_clinical_candidates", severity=severity.value if severity else None)
             return {"selected": None, "alternatives": [], "reasoning": "No suitable techniques for criteria"}
 
         stage2_scores = self._stage2_personalization(stage1_candidates, user_id, user_context)
@@ -126,7 +128,7 @@ class TechniqueSelector:
 
         logger.info(
             "technique_selected",
-            technique=stage4_result["selected"].name if stage4_result["selected"] else None,
+            selected=stage4_result["selected"] is not None,
             alternatives_count=len(stage4_result["alternatives"])
         )
 
@@ -135,11 +137,16 @@ class TechniqueSelector:
     def _stage1_clinical_filter(
         self,
         diagnosis: str,
-        severity: SeverityLevel,
+        severity: SeverityLevel | None,
         modality: TherapyModality,
     ) -> list[TechniqueDTO]:
-        """Stage 1: Filter techniques by diagnosis, severity, and modality."""
-        candidates = []
+        """Stage 1: Filter techniques by diagnosis, severity, and modality.
+
+        A diagnosis that names known conditions gets only the categories of those conditions. Any other diagnosis,
+        or one whose categories have no technique in the modality, gets the rest of the modality, but never
+        exposure (D-05).
+        """
+        candidates, rest = [], []
         condition_lower = diagnosis.lower()
         condition_categories = {
             "depression": ["behavioral", "cognitive_restructuring", "values"],
@@ -147,21 +154,21 @@ class TechniqueSelector:
             "stress": ["distress_tolerance", "grounding", "awareness"],
             "trauma": ["grounding", "distress_tolerance", "cognitive_restructuring"],
         }
+        conditions = [key for key in condition_categories if key in condition_lower]
+        matched_categories = {category for key in conditions for category in condition_categories[key]}
         for technique in self._technique_library.values():
             if technique.modality != modality and modality != TherapyModality.MINDFULNESS:
                 continue
             if modality == TherapyModality.MINDFULNESS and technique.modality == TherapyModality.MINDFULNESS:
                 candidates.append(technique)
                 continue
-            for key, cats in condition_categories.items():
-                if key in condition_lower and technique.category in cats:
-                    if key == "trauma" and "trauma_dissociation" in technique.contraindications:
-                        continue
-                    candidates.append(technique)
-                    break
-            else:
-                if modality == technique.modality:
-                    candidates.append(technique)
+            if "trauma" in conditions and "trauma_dissociation" in technique.contraindications:
+                continue
+            if technique.category in matched_categories:
+                candidates.append(technique)
+            elif technique.modality == modality and technique.category != "exposure":
+                rest.append(technique)
+        candidates = candidates or rest
         if severity in [SeverityLevel.SEVERE, SeverityLevel.MODERATELY_SEVERE]:
             candidates = [t for t in candidates if t.duration_minutes <= 20]
         return candidates
@@ -234,6 +241,9 @@ class TechniqueSelector:
         if not ranked_techniques:
             return {"selected": None, "alternatives": [], "reasoning": "No techniques available"}
         user_contraindications = user_context.get("contraindications", [])
+        if not self._settings.enable_strict_contraindications:
+            # A setting never allows what the risk forbids.
+            user_contraindications = [ci for ci in user_contraindications if ci == HIGH_SUICIDE_RISK]
         risk_level = user_context.get("current_risk", RiskLevel.NONE)
         selected = None
         alternatives = []
@@ -241,10 +251,9 @@ class TechniqueSelector:
         for technique, score in ranked_techniques:
             if score < self._settings.min_confidence_threshold:
                 continue
-            if self._settings.enable_strict_contraindications:
-                if any(ci in technique.contraindications for ci in user_contraindications):
-                    reasoning_parts.append(f"{technique.name} excluded: contraindication")
-                    continue
+            if any(ci in technique.contraindications for ci in user_contraindications):
+                reasoning_parts.append(f"{technique.name} excluded: contraindication")
+                continue
             if risk_level in [RiskLevel.HIGH, RiskLevel.CRITICAL] and technique.category not in ["grounding", "distress_tolerance"]:
                 reasoning_parts.append(f"{technique.name} skipped: requires crisis techniques")
                 continue

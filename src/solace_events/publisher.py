@@ -20,9 +20,15 @@ from ._env import is_strict_env
 from .config import KafkaSettings, ProducerSettings, SolaceTopic
 from .consumer import (
     _METADATA_MAX_AGE_MS,
+    _PRODUCER_TASKS,
+    KafkaClientDeadError,
     _broker_silent_seconds,
     _cancel_requested,
+    _client_background,
+    _close_client,
+    _dead_client_error,
     _KafkaClientTasks,
+    _require_known_broker,
 )
 from .errors import EventPlaneConfigError, EventPublishError
 from .metrics import EVENT_PAYLOAD_REDACTIONS, EVENT_PUBLISH_FAILURES
@@ -639,6 +645,10 @@ class KafkaProducerAdapter(ABC):
         """How long no broker has answered; under about 10 while one is there, also without a send."""
         return 0.0
 
+    def dead_client(self) -> KafkaClientDeadError | None:
+        """Why the client can never send again, or None. An outage of the broker is no reason: the client rides it out."""
+        return None
+
 
 class AIOKafkaProducerAdapter(KafkaProducerAdapter):
     """aiokafka producer implementation."""
@@ -650,6 +660,7 @@ class AIOKafkaProducerAdapter(KafkaProducerAdapter):
         self._producer_settings = producer_settings
         self._producer: Any = None
         self._client_tasks: Any = None  # of the current client, never of the one before it
+        self._background: dict[str, asyncio.Task[Any]] = {}  # what it cannot work without (WS-06.F9)
 
     async def start(self) -> None:
         """Start the producer."""
@@ -674,6 +685,8 @@ class AIOKafkaProducerAdapter(KafkaProducerAdapter):
         self._client_tasks = _KafkaClientTasks()
         try:
             await self._client_tasks.run(self._producer.start())
+            _require_known_broker(self._producer.client)
+            self._background = _client_background(self._producer, _PRODUCER_TASKS)
         except BaseException:  # a retried start must not leak one client per attempt
             with contextlib.suppress(Exception):  # nor hide why it ended, least of all a cancellation
                 await self.stop()
@@ -685,10 +698,11 @@ class AIOKafkaProducerAdapter(KafkaProducerAdapter):
     async def stop(self) -> None:
         """Stop the producer. A broker that does not answer cannot hold it up."""
         producer, self._producer = self._producer, None
+        self._background = {}
         if not producer:
             return
         if not await self._client_tasks.stop(
-            producer.stop(), lambda: producer.client.close(), PRODUCER_STOP_TIMEOUT_SECONDS
+            producer.stop(), lambda: _close_client(producer.client), PRODUCER_STOP_TIMEOUT_SECONDS
         ):
             logger.warning("kafka_producer_stop_timed_out")
         logger.info("Kafka producer stopped")
@@ -703,6 +717,10 @@ class AIOKafkaProducerAdapter(KafkaProducerAdapter):
     def broker_silent_seconds(self) -> float:
         """How long no broker has answered; infinite without a client."""
         return _broker_silent_seconds(self._producer.client) if self._producer else float("inf")
+
+    def dead_client(self) -> KafkaClientDeadError | None:
+        """Why the client can never send again, or None."""
+        return _dead_client_error(self._background)
 
 
 class MockKafkaProducerAdapter(KafkaProducerAdapter):
@@ -776,6 +794,7 @@ class EventPublisher:
         self._connected = False
         self._connector: asyncio.Task[None] | None = None
         self._connect_backoff_base = 1.0
+        self._dead_clients = 0  # replaced ones since a send last worked, for the backoff
         # Whether the last flush stopped on a failed send. ``flush_outbox`` returns normally
         # then, so this is how the poller sees a broker outage (MVP-268).
         self.last_flush_send_failed = False
@@ -824,7 +843,8 @@ class EventPublisher:
         """Whether the producer has connected to the broker since ``start()``.
 
         It stays True when the broker goes away later: aiokafka reconnects by itself, and
-        ``topics_not_accepting_sends`` and ``broker_silent_seconds`` show the outage.
+        ``topics_not_accepting_sends`` and ``broker_silent_seconds`` show the outage. It is False while a client that
+        cannot recover is replaced (WS-06.F9).
         """
         return self._connected
 
@@ -869,9 +889,31 @@ class EventPublisher:
             "Event publisher started", use_outbox=self._use_outbox, connected=self._connected
         )
 
-    async def _connect(self, first_attempt_ended: asyncio.Event) -> None:
+    def _replace_dead_client(self) -> None:
+        """Connect again, in the background, once the producer's client cannot recover (WS-06.F9).
+
+        Until then no row is claimed, so no event pays a retry for it. The backoff goes on from the last client that
+        died, until a send works.
+        """
+        dead = self._producer.dead_client()
+        if dead is None:
+            return
+        self._connected = False
+        self._dead_clients += 1
+        delay = compute_backoff_seconds(self._dead_clients, self._connect_backoff_base, CONNECT_BACKOFF_MAX_SECONDS)
+        # Type only: the message can quote the broker address.
+        logger.error("kafka_producer_down", client_part=dead.part, error_type=dead.error_type,
+                     attempt=self._dead_clients, retry_in_seconds=delay)
+        self._connector = asyncio.create_task(self._reconnect(self._dead_clients, delay))
+
+    async def _reconnect(self, failures: int, delay: float) -> None:
+        with contextlib.suppress(Exception):  # the dead client raises its error once more
+            await self._producer.stop()
+        await asyncio.sleep(delay)
+        await self._connect(asyncio.Event(), failures)
+
+    async def _connect(self, first_attempt_ended: asyncio.Event, failures: int = 0) -> None:
         """Start the producer, with backoff and without giving up, until it is connected."""
-        failures = 0
         while True:
             try:
                 async with asyncio.timeout(CONNECT_ATTEMPT_TIMEOUT_SECONDS):
@@ -964,6 +1006,8 @@ class EventPublisher:
 
     async def _publish_direct(self, event: BaseEvent, topic: str) -> UUID:
         """Publish event directly to Kafka."""
+        if self._connected:
+            self._replace_dead_client()
         if not self._connected:
             raise EventPublishError("the Kafka producer is not connected, and there is no outbox")
         partition_key = str(event.user_id)
@@ -1018,7 +1062,7 @@ class EventPublisher:
         """Flush pending outbox records to Kafka; return how many were published.
 
         Claims nothing and returns 0 while the producer is not connected, so a broker that is down at
-        boot costs no event a retry (MVP-053).
+        boot costs no event a retry (MVP-053). A producer whose client died is connected again first.
 
         First sends a batch of the topics that work, then one never-sent row and one due retry of
         the topics whose last send failed; a delivered row returns its topic to the batch. So a
@@ -1032,6 +1076,8 @@ class EventPublisher:
         cancellation, every claimed record it did not settle goes back to PENDING (MVP-136). An
         outbox-store failure propagates.
         """
+        if self._connected:
+            self._replace_dead_client()
         if not self._use_outbox or not self._connected:
             return 0
         self.last_flush_send_failed = self.retries_paused = False
@@ -1218,6 +1264,7 @@ class EventPublisher:
                     del self._hanging_sends[topic]
         self._failing_topics.discard(topic)
         self._send_failed_at.pop(topic, None)
+        self._dead_clients = 0
         if record.retry_count:  # it had failed, so it can be one of those that owe a turn
             self._turns_owed = max(self._turns_owed - 1, 0)
         for taken in self._turns_taken.values():

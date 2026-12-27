@@ -49,9 +49,9 @@ pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
 OLD_KEY, NEW_KEY = b"\x01" * 32, b"\x02" * 32
 PHI_COLUMNS = {  # every clinical free-text or item-level column; JSONB ones hold one encrypted string
     "treatment_plans": {"primary_diagnosis", "secondary_diagnoses", "treatment_goals", "termination_reason",
-                        "contraindications"},
-    "therapy_sessions": {"agenda_items", "topics_covered", "insights_gained", "safety_flags", "summary",
-                         "next_session_focus"},
+                        "contraindications", "skills_acquired", "skills_in_progress"},
+    "therapy_sessions": {"agenda_items", "topics_covered", "skills_practiced", "insights_gained", "safety_flags",
+                         "summary", "next_session_focus"},
     "outcome_measures": {"notes", "subscale_scores"},
 }
 
@@ -108,7 +108,8 @@ def _full_plan(user_id: UUID) -> TreatmentPlanEntity:
         goals=[TreatmentGoalEntity(description="PHI-MARK goal", status=GoalStatus.IN_PROGRESS, progress_percentage=40,
                                    milestones=["m1", "m2"], completed_milestones=["m1"], notes=["PHI-MARK goal note"],
                                    target_date=now + timedelta(days=30))],
-        skills_acquired=["grounding"], skills_in_progress=["defusion"], contraindications=["PHI-MARK contraindication"],
+        skills_acquired=["PHI-MARK grounding"], skills_in_progress=["PHI-MARK defusion"],
+        contraindications=["PHI-MARK contraindication"],
         baseline_phq9=21, latest_phq9=12, baseline_gad7=15, latest_gad7=8,
         target_completion=now + timedelta(days=84), review_date=now + timedelta(days=28), is_active=False,
         termination_reason="PHI-MARK reason", version=7)
@@ -119,7 +120,7 @@ def _full_session(user_id: UUID, plan_id: UUID, **changes) -> TherapySessionEnti
     return replace(TherapySessionEntity(
         user_id=user_id, treatment_plan_id=plan_id, session_number=4, current_phase=SessionPhase.POST_SESSION,
         started_at=now - timedelta(minutes=50), ended_at=now, mood_rating_start=3, mood_rating_end=6,
-        agenda_items=["PHI-MARK agenda"], topics_covered=["PHI-MARK topic"], skills_practiced=["grounding"],
+        agenda_items=["PHI-MARK agenda"], topics_covered=["PHI-MARK topic"], skills_practiced=["PHI-MARK grounding"],
         insights_gained=["PHI-MARK insight"], current_risk=RiskLevel.HIGH, safety_flags=["PHI-MARK flag"],
         session_rating=4.5, alliance_score=0.75, summary="PHI-MARK summary", next_session_focus="PHI-MARK focus",
         version=5), **changes)

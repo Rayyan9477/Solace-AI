@@ -6,11 +6,12 @@ Implements secure token-based authentication with expiry and refresh capabilitie
 """
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+import hashlib
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -20,6 +21,7 @@ from pydantic import BaseModel, Field
 
 # Re-exported: the store is shared with every other service (IF-04), so its keys must be the same.
 from solace_security.auth import InMemoryTokenBlacklist, RedisTokenBlacklist, TokenBlacklist  # noqa: F401
+from solace_security.keys import KeyManager, TokenKeyConfigError
 
 logger = structlog.get_logger(__name__)
 
@@ -29,10 +31,22 @@ class TokenType(str, Enum):
     ACCESS = "access"
     REFRESH = "refresh"
     REAUTH = "reauth"
+    MFA = "mfa"
+    MFA_ENROLL = "mfa_enroll"
 
 
 # How long a re-authentication lets one action through (MVP-229).
 REAUTH_TOKEN_TTL_SECONDS = 300
+
+# How long a sign-in waits for its second factor, or for the user to set one up (MVP-344).
+MFA_TOKEN_TTL_SECONDS = 300
+MFA_ENROLL_TOKEN_TTL_SECONDS = 600
+_STEP_UP_TTL = {TokenType.MFA: MFA_TOKEN_TTL_SECONDS, TokenType.MFA_ENROLL: MFA_ENROLL_TOKEN_TTL_SECONDS}
+
+
+def password_mark(password_hash: str) -> str:
+    """What a step-up token says of the password it was issued after: enough to see a change, and no hash to attack."""
+    return hashlib.sha256(password_hash.encode()).hexdigest()[:16]
 
 
 class JWTConfig(BaseModel):
@@ -43,10 +57,9 @@ class JWTConfig(BaseModel):
     (``private_key_pem`` + ``active_kid`` + ``public_keys``), user access/refresh
     tokens are signed with the issuer-only RS256 private key (a ``kid`` header is
     stamped) instead of the symmetric HS256 secret that every backend container
-    holds. Verification stays DUAL-ACCEPT: legacy HS256 tokens are still accepted
-    while ``accept_legacy_hs256`` is True (the default), so a rollout can flip the
-    issuer to RS256 before flipping validators to strict. HS256 remains the default
-    algorithm when no RS256 material is configured (dev/test, backward compatible).
+    holds, and legacy HS256 tokens are refused unless ``accept_legacy_hs256`` is set.
+    HS256 remains the default algorithm when no RS256 material is configured (dev/test only:
+    ``identity_wiring.build_jwt_service`` refuses it in strict environments).
     """
     secret_key: str = Field(..., description="Secret key for signing tokens")
     algorithm: str = Field(default="HS256", description="JWT signing algorithm (HS256 or RS256)")
@@ -59,9 +72,8 @@ class JWTConfig(BaseModel):
     private_key_pem: str | None = Field(default=None, description="RS256 private key PEM (issuer only)")
     active_kid: str | None = Field(default=None, description="Key id stamped in newly-issued RS256 tokens")
     public_keys: dict[str, str] | None = Field(default=None, description="{kid: public_pem} verification keyset")
-    # Backward-compat DUAL-ACCEPT: keep accepting legacy HS256 user tokens during the
-    # RS256 rollout. Strict rejection (False) is an opt-in OPS/CONFIG flip, not a code default.
-    accept_legacy_hs256: bool = Field(default=True, description="Accept legacy HS256 user tokens during the RS256 transition")
+    # Off (D-03, MVP-209): every backend container holds the HS256 secret. No effect while algorithm is HS256.
+    accept_legacy_hs256: bool = Field(default=False, description="Accept legacy HS256 user tokens during the RS256 transition")
 
 
 @dataclass
@@ -109,6 +121,10 @@ class TokenPair:
     refresh_jti: str | None = None
 
 
+class IdentityConfigError(ValueError):
+    """The signing keys of the token issuer are missing or wrong. The text names variables, never a value."""
+
+
 class JWTError(Exception):
     """Base exception for JWT errors."""
     pass
@@ -150,6 +166,17 @@ class ReauthClaim:
 
     jti: str
     expires_at: datetime
+
+
+@dataclass(frozen=True)
+class StepUpClaim:
+    """A verified step-up token: who signs in, the first factors, and the password that was right then."""
+
+    jti: str
+    user_id: UUID
+    amr: tuple[str, ...]
+    expires_at: datetime
+    password_mark: str
 
 
 class IdentityBackendUnavailable(JWTError):
@@ -205,32 +232,38 @@ class JWTService:
                 ``active_kid``, ``sign(claims)`` and ``public_pem_for(kid)``). When
                 omitted and ``config.algorithm == "RS256"``, one is built from the
                 config's RS256 material.
+
+        Raises:
+            IdentityConfigError: RS256 without a key that can sign.
         """
         self.config = config
         self._blacklist = blacklist
         self.logger = structlog.get_logger(__name__)
         self._keys = key_manager
         if self._keys is None and config.algorithm == "RS256":
-            # Build the issuer/verifier keyset from config material. Fail-soft so a
-            # misconfigured RS256 setup surfaces at sign/verify time, not import time.
+            keys = KeyManager(
+                active_kid=config.active_kid,
+                private_pem=config.private_key_pem,
+                public_keys=config.public_keys or {},
+            )
             try:
-                from solace_security.keys import KeyManager
+                keys.require_signing_key()
+            except TokenKeyConfigError as exc:
+                raise IdentityConfigError(str(exc)) from None
+            self._keys = keys
+        if config.algorithm == "RS256" and not self._keys.can_sign:
+            raise IdentityConfigError("AUTH_PRIVATE_KEY_PEM and AUTH_ACTIVE_KID are needed to sign user tokens")
 
-                self._keys = KeyManager(
-                    active_kid=config.active_kid,
-                    private_pem=config.private_key_pem,
-                    public_keys=config.public_keys or {},
-                )
-            except Exception as e:  # pragma: no cover - defensive
-                self.logger.warning("rs256_key_manager_init_failed", error_type=type(e).__name__)
-                self._keys = None
+    def jwks(self) -> dict[str, Any]:
+        """The public keys that verify this service's tokens (RFC 7517); none while it signs with HS256."""
+        return self._keys.jwks() if self._keys is not None else {"keys": []}
 
     def _decode_claims(self, token: str) -> dict[str, Any]:
         """Algorithm-aware signature verification returning the raw claims.
 
         RS256 tokens are verified against the public keyset by ``kid``; HS256 tokens
         are verified with the shared secret. In RS256 mode, HS256 tokens are rejected
-        unless ``accept_legacy_hs256`` is set (DUAL-ACCEPT during rollout). The
+        unless ``accept_legacy_hs256`` is set. The
         single-algorithm allowlist per branch blocks RS256/HS256 confusion attacks.
         """
         header = jwt.get_unverified_header(token)
@@ -523,6 +556,79 @@ class JWTService:
         if claims.get("purpose") != purpose:
             raise ReauthPurposeMismatch("Reauth token of another purpose")
         return ReauthClaim(jti=jti, expires_at=expires_at)
+
+    def create_step_up_token(
+        self, user_id: UUID, token_type: TokenType, amr: Sequence[str], password_hash: str,
+    ) -> str:
+        """
+        Generate the proof of a first factor, for the step that has to follow it (MVP-344).
+
+        It names no email and no role, so that no service can take it for an access token.
+
+        Args:
+            user_id: User ID
+            token_type: ``MFA`` to give a code, ``MFA_ENROLL`` to set a second factor up
+            amr: How the user signed in so far
+            password_hash: The account's password hash of now; the token is refused once it changes
+
+        Returns:
+            Encoded JWT, good for ``MFA_TOKEN_TTL_SECONDS`` or ``MFA_ENROLL_TOKEN_TTL_SECONDS``
+
+        Raises:
+            ValueError: For any other token type
+        """
+        if token_type not in _STEP_UP_TTL:
+            raise ValueError("Not a step-up token type")
+        now = datetime.now(timezone.utc)
+        return self._sign({
+            "sub": str(user_id),
+            "type": token_type.value,
+            "amr": list(amr),
+            "pwm": password_mark(password_hash),
+            "jti": str(uuid4()),
+            "exp": now + timedelta(seconds=_STEP_UP_TTL[token_type]),
+            "iat": now,
+            "nbf": now,
+            "iss": self.config.issuer,
+            "aud": self.config.audience,
+        })
+
+    async def verify_step_up_token(self, token: str, *, token_type: TokenType) -> StepUpClaim:
+        """
+        Verify a step-up token. This does not use it up, and the caller compares ``password_mark`` with the account.
+
+        Args:
+            token: JWT token string
+            token_type: The one type that is accepted
+
+        Returns:
+            StepUpClaim with the claims of the token
+
+        Raises:
+            TokenInvalidError: If the token is not of this type, expired, revoked or malformed
+            IdentityBackendUnavailable: If the revocation store is missing or cannot answer
+        """
+        try:
+            # As for a reauth token: the holder of the shared HS256 secret must not be able to make this one.
+            if jwt.get_unverified_header(token).get("alg") != self.config.algorithm:
+                raise TokenInvalidError("Unexpected algorithm of a step-up token")
+            claims = self._decode_claims(token)
+            if claims["type"] != token_type.value:
+                raise TokenTypeMismatch("Step-up token of another type")
+            claim = StepUpClaim(
+                jti=claims["jti"], user_id=UUID(claims["sub"]), amr=tuple(claims["amr"]),
+                expires_at=datetime.fromtimestamp(claims["exp"], tz=timezone.utc), password_mark=claims["pwm"],
+            )
+        except (jwt.InvalidTokenError, KeyError, ValueError, TypeError) as e:
+            raise TokenInvalidError("Invalid step-up token") from e
+
+        if self._blacklist is None:
+            raise IdentityBackendUnavailable("step_up_token_check", "NotConfigured")
+        with identity_backend("step_up_token_check"):
+            revoked = await self._blacklist.is_blacklisted(claim.jti)
+        if revoked:
+            raise TokenRevokedError("Token has been revoked")
+        return claim
 
     async def refresh_access_token(self, refresh_token: str) -> str:
         """

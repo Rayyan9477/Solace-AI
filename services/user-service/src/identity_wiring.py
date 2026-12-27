@@ -3,8 +3,8 @@ Solace-AI User Service - identity composition.
 
 Builds the identity half of the user service on the IF-01 runtime: the JWT key manager and
 token blacklist, the password service, the session manager, the refresh rotation store, the
-step-up guard, the authentication service, the links to external accounts (on the runtime's Postgres pool),
-the Google OAuth state and code stores and the cache of Google's signing keys. Every Redis-backed store uses the runtime's one Redis client
+step-up guard, the authentication service, the links to external accounts, the second factors and the password reset tokens (on the
+runtime's Postgres pool), the Google OAuth state and code stores and the cache of Google's signing keys. Every Redis-backed store uses the runtime's one Redis client
 (``runtime.redis``). Split verbatim out of ``main.build_user_service_state`` (WS-14.3).
 
 ``start_identity`` fills ``app.state.service`` (the ``ServiceState`` that ``main`` created) and
@@ -22,9 +22,18 @@ from fastapi import FastAPI
 import structlog
 
 from solace_infrastructure.runtime import StartupDependencyError, is_strict_environment
+from solace_security.auth import AuthSettings, require_strict_token_settings
+from solace_security.keys import KeyManager, token_key_config_reason
 from solace_security.middleware import build_token_blacklist
 
-from .infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService, TokenBlacklist
+from .infrastructure.jwt_service import (
+    IdentityConfigError,
+    InMemoryTokenBlacklist,
+    JWTConfig,
+    JWTService,
+    TokenBlacklist,
+)
+from .infrastructure.mfa_repository import InMemoryMFARepository, PostgresMFARepository
 from .infrastructure.oauth_account_repository import InMemoryOAuthAccountRepository, PostgresOAuthAccountRepository
 from .infrastructure.password_service import PasswordService, PasswordConfig
 from .auth import (
@@ -41,6 +50,8 @@ from .auth import (
     SessionRevoker,
     StepUpGuard,
 )
+from .mfa import MFAService
+from .password_reset import InMemoryPasswordResetTokenStore, PostgresPasswordResetTokenStore
 
 logger = structlog.get_logger(__name__)
 
@@ -52,13 +63,14 @@ def _is_strict(environment: str | None) -> bool:
 
 @dataclass(frozen=True)
 class SessionSecurity:
-    """The stores that decide whether a token is still good, the revoker that ends sessions in both, and the guard that
-    ends one after too many wrong passwords."""
+    """The stores that decide whether a token is still good, the revoker that ends sessions in both, the count of wrong
+    passwords and codes, and the guard that ends a session after too many of them."""
 
     blacklist: TokenBlacklist
     session_manager: SessionManager | RedisSessionManager
     session_revoker: SessionRevoker
     rotation_store: RefreshRotationStore
+    failure_counter: FailureCounter
     step_up_guard: StepUpGuard
 
 
@@ -106,8 +118,65 @@ def build_session_security(
         session_manager=session_manager,
         session_revoker=session_revoker,
         rotation_store=rotation_store,
+        failure_counter=failure_counter,
         step_up_guard=StepUpGuard(failure_counter, session_revoker),
     )
+
+
+def build_jwt_service(
+    *,
+    secret_key: str,
+    access_token_expire_minutes: int,
+    refresh_token_expire_days: int,
+    blacklist: TokenBlacklist,
+    strict: bool,
+) -> JWTService:
+    """Build the issuer of user tokens from the shared ``AUTH_*`` settings (D-03, MVP-209).
+
+    With ``AUTH_ALGORITHM=RS256`` it signs with ``AUTH_PRIVATE_KEY_PEM``, which only this service holds, so no other
+    container can forge a user token with the shared secret. ``AUTH_PUBLIC_KEYS_JSON`` may hold earlier keys too: their
+    tokens still verify. Outside strict it signs HS256 without those settings, and with a warning when they are wrong.
+
+    Raises:
+        IdentityConfigError: in strict, unless RS256 and all of its keys are there and fit together. It names the
+            variable to fix, never a value.
+    """
+    key_manager: KeyManager | None = None
+    accept_legacy_hs256 = False
+    try:
+        auth_settings = AuthSettings()
+        if strict:  # also when only the service's own environment variable says so
+            require_strict_token_settings(auth_settings)
+        if auth_settings.algorithm == "RS256":
+            keys = KeyManager.from_settings(auth_settings)
+            keys.require_signing_key()
+            key_manager, accept_legacy_hs256 = keys, auth_settings.accept_legacy_hs256
+    except Exception as exc:
+        reason = token_key_config_reason(exc) or "the AUTH_* token settings cannot be read; check AUTH_SECRET_KEY"
+        if strict:
+            raise IdentityConfigError(reason) from None
+        logger.warning(
+            "jwt_issuer_rs256_unavailable",
+            error_type=type(exc).__name__,
+            reason=reason,
+            hint="Falling back to HS256 issuer signing (set AUTH_ALGORITHM=RS256 + keys to enable).",
+        )
+    if key_manager is not None:
+        logger.info(
+            "jwt_issuer_rs256_enabled",
+            active_kid=key_manager.active_kid,
+            accept_legacy_hs256=accept_legacy_hs256,
+        )
+    config = JWTConfig(
+        secret_key=secret_key,
+        algorithm="HS256" if key_manager is None else "RS256",
+        access_token_expire_minutes=access_token_expire_minutes,
+        refresh_token_expire_days=refresh_token_expire_days,
+        active_kid=key_manager.active_kid if key_manager else None,
+        public_keys=key_manager.public_keys() if key_manager else None,
+        accept_legacy_hs256=accept_legacy_hs256,
+    )
+    return JWTService(config, blacklist=blacklist, key_manager=key_manager)
 
 
 async def start_identity(runtime: Any, app: FastAPI) -> None:
@@ -118,7 +187,8 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
     start; dev and test log one ``identity_redis_unavailable`` warning and use in-memory stores.
 
     Raises:
-        StartupDependencyError: in a strict environment when ``runtime.redis`` or ``runtime.pg_pool`` is None; when
+        StartupDependencyError: in a strict environment when ``runtime.redis`` or ``runtime.pg_pool`` is None, or the
+            RS256 keys of user tokens are missing or wrong; when
             Google sign-in is on and its redirect settings are wrong, or missing in a strict environment.
     """
     state = app.state.service
@@ -141,55 +211,16 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
 
     # --- JWT and password services ---
 
-    # JWT Service.
-    # P1-1 (RS256 issuer migration): user-service is the token ISSUER. When RS256 signing
-    # material is provisioned via the shared AUTH_* env (AUTH_ALGORITHM=RS256 +
-    # AUTH_PRIVATE_KEY_PEM + AUTH_ACTIVE_KID + AUTH_PUBLIC_KEYS_JSON), the issuer signs user
-    # tokens with an RS256 key ONLY it holds — so a compromised peer container can no longer
-    # forge user/admin tokens with the shared symmetric secret. Verification stays
-    # dual-accept (legacy HS256 accepted while AUTH_ACCEPT_LEGACY_HS256 is on) so a rollout
-    # can flip the issuer before flipping validators to strict. Absent RS256 material (the
-    # dev/test default), signing stays HS256 exactly as before.
-    key_manager: Any = None
-    jwt_algorithm = settings.jwt_algorithm
-    accept_legacy_hs256 = True
-    rs256_public_keys: dict[str, str] | None = None
-    rs256_active_kid: str | None = None
     try:
-        from solace_security.auth import AuthSettings as _SharedAuthSettings
-        from solace_security.keys import KeyManager as _KeyManager
-
-        _shared_auth = _SharedAuthSettings()
-        if getattr(_shared_auth, "algorithm", "HS256") == "RS256":
-            _km = _KeyManager.from_settings(_shared_auth)
-            if _km.can_sign:
-                key_manager = _km
-                jwt_algorithm = "RS256"
-                accept_legacy_hs256 = bool(getattr(_shared_auth, "accept_legacy_hs256", True))
-                rs256_public_keys = _km.public_keys()
-                rs256_active_kid = _km.active_kid
-                logger.info(
-                    "jwt_issuer_rs256_enabled",
-                    active_kid=rs256_active_kid,
-                    accept_legacy_hs256=accept_legacy_hs256,
-                )
-    except Exception as rs_err:
-        logger.warning(
-            "jwt_issuer_rs256_unavailable",
-            error_type=type(rs_err).__name__,
-            hint="Falling back to HS256 issuer signing (set AUTH_ALGORITHM=RS256 + keys to enable).",
+        jwt_service = build_jwt_service(
+            secret_key=settings.jwt_secret_key,
+            access_token_expire_minutes=settings.access_token_expire_minutes,
+            refresh_token_expire_days=settings.refresh_token_expire_days,
+            blacklist=security.blacklist,
+            strict=_is_strict(runtime.spec.environment),
         )
-
-    jwt_config = JWTConfig(
-        secret_key=settings.jwt_secret_key,
-        algorithm=jwt_algorithm,
-        access_token_expire_minutes=settings.access_token_expire_minutes,
-        refresh_token_expire_days=settings.refresh_token_expire_days,
-        active_kid=rs256_active_kid,
-        public_keys=rs256_public_keys,
-        accept_legacy_hs256=accept_legacy_hs256,
-    )
-    jwt_service = JWTService(jwt_config, blacklist=security.blacklist, key_manager=key_manager)
+    except IdentityConfigError as exc:
+        raise StartupDependencyError("token_signing_keys", str(exc)) from None
 
     # Password Service
     password_config = PasswordConfig(
@@ -210,19 +241,29 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
     state.session_manager = security.session_manager
     state.session_revoker = security.session_revoker
     state.rotation_store = security.rotation_store
+    state.failure_counter = security.failure_counter
     state.step_up_guard = security.step_up_guard
     state.auth_service = auth_service
 
     # Which account a Google identity signs in to (MVP-102). Also with Google sign-in off: the links that an earlier
-    # configuration stored are erased with their account.
+    # configuration stored are erased with their account. And the second factors (MVP-344) and the password reset tokens
+    # (MVP-099), whose service ``main`` builds: it needs the user repository.
     strict = _is_strict(runtime.spec.environment)
     if runtime.pg_pool is not None:
         state.oauth_account_repository = PostgresOAuthAccountRepository()
+        state.mfa_repository = PostgresMFARepository()
+        state.password_reset_store = PostgresPasswordResetTokenStore()
     elif strict:
-        raise StartupDependencyError("postgres", "user-service account links require the Postgres pool")
+        raise StartupDependencyError(
+            "postgres", "user-service account links, second factors and password reset tokens require the Postgres pool")
     else:
         logger.warning("oauth_account_store_in_memory", hint="Links to Google accounts are lost on restart (dev/test only)")
         state.oauth_account_repository = InMemoryOAuthAccountRepository()
+        logger.warning("mfa_store_in_memory", hint="Second factors are lost on restart (dev/test only)")
+        state.mfa_repository = InMemoryMFARepository()
+        logger.warning("password_reset_store_in_memory", hint="Password reset links are lost on restart (dev/test only)")
+        state.password_reset_store = InMemoryPasswordResetTokenStore()
+    state.mfa_service = MFAService(state.mfa_repository)
 
     # OAuth (REV-22, config-gated). Feature is OFF unless GOOGLE_OAUTH_CLIENT_ID +
     # GOOGLE_OAUTH_CLIENT_SECRET are set — otherwise oauth_settings stays None and the

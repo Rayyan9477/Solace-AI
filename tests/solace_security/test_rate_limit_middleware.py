@@ -238,11 +238,11 @@ class _Hook:
         return self.extra
 
 
-def _refusing(hook, limiter=None, max_body_bytes: int = 1000) -> FastAPI:
+def _refusing(hook, limiter=None, max_body_bytes: int = 1000, **more) -> FastAPI:
     app = FastAPI()
     app.add_middleware(RateLimitMiddleware, limiter=limiter or _DenyAll(), service_name="orchestrator-service")
     if hook is not None:
-        set_refused_message_hook(app, hook, max_body_bytes=max_body_bytes)
+        set_refused_message_hook(app, hook, max_body_bytes=max_body_bytes, **more)
 
     @app.post(CHAT)
     async def chat(body: dict):
@@ -311,6 +311,29 @@ def test_a_hanging_hook_does_not_hold_the_429(monkeypatch):
         denied = TestClient(_refusing(_Hook({"crisis": None}, seconds=30))).post(CHAT, content=b"{}")
     assert _is_static_refusal(denied) and time.monotonic() - started < 10
     assert any(e["event"] == "rate_limit_refused_message_not_screened" for e in logs)
+
+
+@pytest.mark.parametrize("hook, told", [(_Hook(exc=RuntimeError(SECRET)), 1), (_Hook("text"), 1), (_Hook(None), 0)],
+                         ids=["fails", "unusable", "works"])
+def test_the_service_is_told_of_each_message_that_the_critical_line_is_about(hook, told):
+    """The line names nobody: the service can keep who it was."""
+    requests = []
+    with capture_logs() as logs:
+        denied = TestClient(_refusing(hook, on_failure=requests.append)).post(CHAT, content=b"{}")
+    assert _is_static_refusal(denied) and [request.url.path for request in requests] == [CHAT] * told
+    assert sum(e["event"] == "rate_limit_refused_message_not_screened" for e in logs) == told
+
+
+def test_the_429_does_not_depend_on_what_the_service_does_then():
+    def broken(request):
+        raise RuntimeError(SECRET)
+
+    with capture_logs() as logs:
+        denied = TestClient(_refusing(_Hook(exc=ValueError(SECRET)), on_failure=broken)).post(CHAT, content=b"{}")
+    assert _is_static_refusal(denied) and SECRET not in repr(logs)
+    assert [(e["log_level"], e["event"], e["error_type"]) for e in logs if "error_type" in e] == [
+        ("critical", "rate_limit_refused_message_not_screened", "ValueError"),
+        ("error", "rate_limit_refused_message_not_noted", "RuntimeError")]
 
 
 async def _refuse_raw(app, received, headers=()):

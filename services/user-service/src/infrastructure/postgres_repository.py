@@ -53,6 +53,7 @@ from ..domain.value_objects import (
     ConsentType,
     UserRole,
 )
+from .mfa_repository import DELETE_FACTOR_SQL, MFARepository
 from .oauth_account_repository import OAuthAccountRepository
 from .repository import (
     AccountTokenPurpose,
@@ -372,6 +373,25 @@ class PostgresUserRepository(UserRepository):
         """
         return await self._change(query, user_id, old_hash, new_hash, USABLE_STATUSES) is not None
 
+    async def reset_password(self, user_id: UUID, new_hash: str, *, conn: asyncpg.Connection | None = None) -> bool:
+        """Store the new password in PostgreSQL, unlock the account and mark the address verified."""
+        # The CASE reads the stored status, so a suspension made since the caller's read stays.
+        query = f"""
+            UPDATE {self._table} SET
+                password_hash = $2,
+                login_attempts = 0,
+                locked_until = NULL,
+                email_verified = true,
+                email_verification_token = NULL,
+                status = CASE WHEN status = $3 THEN $4 ELSE status END,
+                updated_at = now()
+            WHERE id = $1 AND deleted_at IS NULL
+            RETURNING id
+        """
+        change = self._change if conn is None else conn.fetchrow
+        return await change(query, user_id, new_hash, AccountStatus.PENDING_VERIFICATION.value,
+                            AccountStatus.ACTIVE.value) is not None
+
     async def mark_email_verified(self, user_id: UUID) -> User:
         """Mark the email address verified in PostgreSQL."""
         row = await self._change(MARK_EMAIL_VERIFIED_SQL.format(schema=self._schema), user_id,
@@ -440,14 +460,22 @@ class PostgresUserRepository(UserRepository):
             scrubbed["display_name"], codec.active_key_id) is not None
 
     async def anonymize_with_links(
-        self, user_id: UUID, *, oauth_account_repository: OAuthAccountRepository,
-    ) -> int | None:
-        """Scrub the user and delete their links in one PostgreSQL transaction."""
-        async with self._changes(ConnectionPoolManager.transaction(self._pool_name)) as conn:
-            # The update waits for a link whose insert holds the account's lock; the delete after it sees that row.
-            if not await self.anonymize(user_id, conn=conn):
-                return None
-            return await oauth_account_repository.delete_for_user(user_id, conn=conn)
+        self, user_id: UUID, *, oauth_account_repository: OAuthAccountRepository | None = None,
+        mfa_repository: MFARepository | None = None,
+    ) -> dict[str, int] | None:
+        """Scrub the user and delete their links and second factor in one PostgreSQL transaction."""
+        deleted = {}
+        # As the user: the second factor is under row level security.
+        with acting_as_user(user_id):
+            async with self._changes(ConnectionPoolManager.transaction(self._pool_name)) as conn:
+                # The update waits for an insert that holds the account's lock; the deletes after it see that row.
+                if not await self.anonymize(user_id, conn=conn):
+                    return None
+                if oauth_account_repository is not None:
+                    deleted["oauth_accounts"] = await oauth_account_repository.delete_for_user(user_id, conn=conn)
+                if mfa_repository is not None:
+                    deleted["identity_mfa"] = await mfa_repository.delete_for_user(user_id, conn=conn)
+        return deleted
 
     async def delete(self, user_id: UUID) -> bool:
         """Delete a user by ID (hard delete) from PostgreSQL."""
@@ -1033,14 +1061,16 @@ class PostgresAccountTokenRepository(AccountTokenRepository):
 
 
 # What the transaction that ends an account deletes, by store name: the rows that a request still running can have stored
-# since the store erase, and the links to external accounts, which are no store of ``UserDataErasure``: the only way in
-# must stay for as long as the account does. A new table of the user's rows that has an insert like the ones above belongs
+# since the store erase, and the links to external accounts and the second factor, which are no stores of
+# ``UserDataErasure``: the only way in must stay for as long as the account does, and so must the factor that guards it. A new table of the user's rows that has an insert like the ones above belongs
 # here too.
 LATE_ROWS_SQL = {
     "user_preferences": "DELETE FROM public.user_preferences WHERE user_id = $1",
     "clinician_assignments": "DELETE FROM public.clinician_patient_assignments WHERE patient_id = $1 OR clinician_id = $1",
     "account_tokens": "DELETE FROM public.account_tokens WHERE user_id = $1",
+    "identity_reset_tokens": "DELETE FROM public.password_reset_tokens WHERE user_id = $1",
     "oauth_accounts": "DELETE FROM public.oauth_accounts WHERE user_id = $1",
+    "identity_mfa": DELETE_FACTOR_SQL,
 }
 
 
@@ -1076,6 +1106,7 @@ class PostgresErasureRequestRepository(ErasureRequestRepository):
         publish: Callable[[Any], Awaitable[None]],
         user_repository: UserRepository,
         oauth_account_repository: OAuthAccountRepository | None = None,
+        mfa_repository: MFARepository | None = None,
     ) -> bool:
         """Anonymise the user, delete ``LATE_ROWS_SQL``, store the request and publish, in one transaction."""
         lock_sql = "SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE"
@@ -1087,7 +1118,9 @@ class PostgresErasureRequestRepository(ErasureRequestRepository):
         """
         if oauth_account_repository is not None:
             local_stores.setdefault("oauth_accounts", 0)
-        # As the user: user_preferences is under row level security, and a delete as anyone else removes nothing.
+        if mfa_repository is not None:
+            local_stores.setdefault("identity_mfa", 0)
+        # As the user: some of these tables are under row level security, and a delete as anyone else removes nothing.
         with acting_as_user(user_id):
             async with self._transaction() as conn:
                 # First, so that the deletes below see every row whose insert held the account's lock.

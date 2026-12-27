@@ -30,6 +30,9 @@ T = TypeVar("T")
 # A producer clock this far ahead is ordinary skew; further ahead is counted as clamped.
 _MAX_CLOCK_SKEW = timedelta(minutes=5)
 
+# Every label of a record whose label set came after the limit of its metric.
+_OTHER_LABEL = "other"
+
 
 def as_utc(dt: datetime) -> datetime:
     """Read a naive datetime as UTC and convert an aware one to UTC."""
@@ -145,7 +148,6 @@ class MetricBucket:
     sum_value: Decimal = field(default_factory=lambda: Decimal("0"))
     min_value: Decimal | None = None
     max_value: Decimal | None = None
-    values: list[Decimal] = field(default_factory=list)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     async def add(self, value: Decimal) -> None:
@@ -155,7 +157,15 @@ class MetricBucket:
             self.sum_value += value
             self.min_value = value if self.min_value is None else min(self.min_value, value)
             self.max_value = value if self.max_value is None else max(self.max_value, value)
-            self.values.append(value)
+
+    def merge(self, other: MetricBucket) -> None:
+        """Fold the values of a finer bucket with the same labels into this one."""
+        self.count += other.count
+        self.sum_value += other.sum_value
+        if other.min_value is not None:
+            self.min_value = other.min_value if self.min_value is None else min(self.min_value, other.min_value)
+        if other.max_value is not None:
+            self.max_value = other.max_value if self.max_value is None else max(self.max_value, other.max_value)
 
     def to_aggregated(self) -> AggregatedMetric:
         """Convert bucket to immutable aggregated metric."""
@@ -265,11 +275,33 @@ class PercentileAggregator(MetricAggregator[Decimal]):
 
 
 class MetricsStore:
-    """In-memory metrics store with time-based windowing."""
+    """In-memory metrics store with time-based windowing.
 
-    def __init__(self, max_windows_per_metric: int = 1000) -> None:
+    Records are kept for `retention_hours`. Minute buckets older than `minute_resolution_hours`
+    are folded into hour buckets, so each value lives in exactly one bucket and MINUTE queries
+    cover the recent hours only. Both limits are rounded down to a whole hour, so an hour is
+    kept, folded or removed as one piece. The window cap applies to each label set of a metric;
+    records of label sets over `max_label_sets_per_metric` are counted together as "other".
+    """
+
+    def __init__(
+        self,
+        max_windows_per_metric: int = 1000,
+        retention_hours: int = 168,
+        minute_resolution_hours: int = 2,
+        max_label_sets_per_metric: int = 100,
+    ) -> None:
+        self.started_at = datetime.now(timezone.utc)
+        self.retention_hours = retention_hours
+        self._minute_resolution_hours = minute_resolution_hours
+        # End of the newest window that the cap removed: coverage cannot start before it.
+        self._capped_until = self.started_at
+        self._compacted_at: dict[str, datetime] = {}
         self._buckets: dict[str, dict[str, MetricBucket]] = defaultdict(dict)
+        # Bucket keys by metric and label set, so a new window does not walk the whole metric.
+        self._label_sets: dict[str, dict[str, set[str]]] = defaultdict(dict)
         self._max_windows = max_windows_per_metric
+        self._max_label_sets = max_label_sets_per_metric
         self._lock = asyncio.Lock()
         self._stats = {
             "total_records": 0,
@@ -277,6 +309,7 @@ class MetricsStore:
             "records_dropped": 0,
             "records_evicted": 0,
             "records_clamped": 0,
+            "records_relabelled": 0,
         }
         logger.info("metrics_store_initialized", max_windows=max_windows_per_metric)
 
@@ -291,8 +324,8 @@ class MetricsStore:
         """Record a metric value at the time it happened (naive means UTC).
 
         A time in the future is read as now: its window would be hidden from queries that
-        end now, and would push real windows out of the store. A record older than every
-        kept window of a full metric is dropped and counted.
+        end now, and would push real windows out of the store. A record older than the
+        retention, or than every kept window of a full label set, is dropped and counted.
         """
         now = datetime.now(timezone.utc)
         ts = as_utc(timestamp) if timestamp else now
@@ -301,30 +334,32 @@ class MetricsStore:
                 self._stats["records_clamped"] += 1
                 logger.warning("metric_time_in_future", metric_name=metric_name)
             ts = now
-        labels = labels or {}
+        labels = dict(labels or {})
+        if ts < self._retained_from(now):
+            self._drop(metric_name)
+            return
 
         window = self._create_window(ts, window_type)
-        bucket_key = f"{metric_name}:{window.to_key()}:{self._labels_key(labels)}"
+        if window.window_type == AggregationWindow.MINUTE and ts < self._minutes_from(now):
+            window = TimeWindow.for_hour(ts)
 
         async with self._lock:
             if metric_name not in self._buckets:
                 self._buckets[metric_name] = {}
                 self._stats["metrics_tracked"] += 1
+            self._compact(metric_name, now)
 
-            if bucket_key not in self._buckets[metric_name]:
-                self._buckets[metric_name][bucket_key] = MetricBucket(
-                    metric_name=metric_name, window=window, labels=labels
-                )
-                await self._prune_old_windows(metric_name)
+            labels = self._admit_labels(metric_name, labels)
+            bucket_key = self._open_bucket(metric_name, window, labels)
+            self._prune_old_windows(metric_name, self._labels_key(labels))
 
             bucket = self._buckets[metric_name].get(bucket_key)
-
-        if bucket is None:
-            self._stats["records_dropped"] += 1
-            logger.warning("metric_record_dropped", metric_name=metric_name)
-            return
-        await bucket.add(value)
-        self._stats["total_records"] += 1
+            if bucket is None:
+                self._drop(metric_name)
+                return
+            # Inside the store lock: a compaction must not remove the bucket before the add.
+            await bucket.add(value)
+            self._stats["total_records"] += 1
 
     async def record_counter(
         self, metric_name: str, labels: dict[str, str] | None = None, timestamp: datetime | None = None
@@ -366,10 +401,13 @@ class MetricsStore:
         HOUR/DAY granularity. Rather than drop everything (which previously made all
         reports read zero), roll finer-grained stored buckets up into the requested
         window, grouped by (window, labels) so per-label breakdowns survive. Buckets
-        stored coarser than the requested window cannot be split and are skipped.
+        stored coarser than the requested window cannot be split and are skipped, so
+        MINUTE queries cover the last `minute_resolution_hours` only. A bucket that
+        overlaps the range is counted whole: `counted_period` gives the period.
         """
         if metric_name not in self._buckets:
             return []
+        self._compact(metric_name, datetime.now(timezone.utc))
 
         end_time = as_utc(end_time) if end_time else datetime.now(timezone.utc)
         start_time = as_utc(start_time) if start_time else end_time - timedelta(hours=24)
@@ -410,6 +448,9 @@ class MetricsStore:
 
     async def get_statistics(self) -> dict[str, Any]:
         """Get store statistics."""
+        now = datetime.now(timezone.utc)
+        for metric_name in self._buckets:
+            self._compact(metric_name, now)
         return {
             **self._stats,
             "buckets_by_metric": {k: len(v) for k, v in self._buckets.items()},
@@ -434,18 +475,139 @@ class MetricsStore:
         """Check if bucket labels match filter."""
         return all(bucket_labels.get(k) == v for k, v in filter_labels.items())
 
-    async def _prune_old_windows(self, metric_name: str) -> None:
-        """Remove oldest windows if over limit, and count the records that leave with them.
+    def coverage_start(self, window_type: AggregationWindow = AggregationWindow.HOUR) -> datetime:
+        """The earliest time from which a query at this window still finds what the store was given.
+
+        The later of the process start, the retention limit and the last window the cap removed.
+        A MINUTE query also misses everything that is kept as hours.
+        """
+        now = datetime.now(timezone.utc)
+        return max(self.started_at, self._readable_from(window_type, now), self._capped_until)
+
+    def counted_period(
+        self, start: datetime, end: datetime, window_type: AggregationWindow = AggregationWindow.HOUR
+    ) -> tuple[datetime, datetime]:
+        """The part of the asked range that a query at this window reads, rounded out to the stored windows.
+
+        Stored windows are always counted whole: an edge is exact to the minute where minutes are
+        kept, and to the hour before that. A range that reads nothing gives an empty period.
+        """
+        now = datetime.now(timezone.utc)
+        readable_from = self._readable_from(window_type, now)
+        start, end = (max(as_utc(edge), readable_from) for edge in (start, end))
+        if start >= self._stored_window(now, now).end:
+            return now, now
+        first, last = (self._stored_window(min(edge, now), now) for edge in (start, end))
+        counted_to = min(last.start if last.start == end else last.end, now)
+        return first.start, max(first.start, counted_to)
+
+    def _readable_from(self, window_type: AggregationWindow, now: datetime) -> datetime:
+        """The oldest time that a query at this window can read; a MINUTE query skips the hour windows."""
+        retained_from = self._retained_from(now)
+        return max(retained_from, self._minutes_from(now)) if window_type == AggregationWindow.MINUTE else retained_from
+
+    def _stored_window(self, dt: datetime, now: datetime) -> TimeWindow:
+        """The window that keeps the records of this time."""
+        return TimeWindow.for_minute(dt) if dt >= self._minutes_from(now) else TimeWindow.for_hour(dt)
+
+    def _drop(self, metric_name: str) -> None:
+        """Count a record the store refuses."""
+        self._stats["records_dropped"] += 1
+        logger.warning("metric_record_dropped", metric_name=metric_name)
+
+    def _retained_from(self, now: datetime) -> datetime:
+        """Records before this time are refused, and windows that end by it are removed."""
+        return TimeWindow.for_hour(now).start - timedelta(hours=self.retention_hours)
+
+    def _minutes_from(self, now: datetime) -> datetime:
+        """Records before this time are kept as hours."""
+        return TimeWindow.for_hour(now).start - timedelta(hours=self._minute_resolution_hours)
+
+    def _admit_labels(self, metric_name: str, labels: dict[str, str]) -> dict[str, str]:
+        """The labels to store: a new set over the limit is counted with the others, not lost.
+
+        Some labels are free strings of a producer, and each set holds its own windows.
+        """
+        label_sets = self._label_sets[metric_name]
+        if len(label_sets) < self._max_label_sets or self._labels_key(labels) in label_sets:
+            return labels
+        self._stats["records_relabelled"] += 1
+        other = dict.fromkeys(labels, _OTHER_LABEL)
+        if self._labels_key(other) not in label_sets:
+            logger.warning("metric_label_sets_full", metric_name=metric_name, limit=self._max_label_sets)
+        return other
+
+    def _open_bucket(self, metric_name: str, window: TimeWindow, labels: dict[str, str]) -> str:
+        """Create the bucket of a window and label set if it is missing, and return its key."""
+        labels_key = self._labels_key(labels)
+        key = f"{metric_name}:{window.to_key()}:{labels_key}"
+        if key not in self._buckets[metric_name]:
+            self._buckets[metric_name][key] = MetricBucket(metric_name=metric_name, window=window, labels=labels)
+            self._label_sets[metric_name].setdefault(labels_key, set()).add(key)
+        return key
+
+    def _remove_bucket(self, metric_name: str, key: str) -> MetricBucket:
+        """Take a bucket out; a label set without buckets gives its place back."""
+        bucket = self._buckets[metric_name].pop(key)
+        labels_key = self._labels_key(bucket.labels)
+        keys = self._label_sets[metric_name][labels_key]
+        keys.discard(key)
+        if not keys:
+            del self._label_sets[metric_name][labels_key]
+        return bucket
+
+    def stored_labels(self, metric_name: str, labels: dict[str, str]) -> dict[str, str]:
+        """The labels that a record just made with ``labels`` is counted under: its own, or "other" for all of them."""
+        own = self._labels_key(labels) in self._label_sets.get(metric_name, {})
+        return labels if own else dict.fromkeys(labels, _OTHER_LABEL)
+
+    def find_bucket(self, metric_name: str, labels: dict[str, str], at: datetime) -> str | None:
+        """The key of the bucket that counts the records of this time under these stored labels, minute or hour."""
+        keys = self._label_sets.get(metric_name, {}).get(self._labels_key(labels), ())
+        return next((key for key in keys if self._buckets[metric_name][key].window.contains(at)), None)
+
+    def remove_count(self, metric_name: str, labels: dict[str, str], at: datetime) -> None:
+        """Take one count of a counter out again. Nothing happens when its window has already left the store."""
+        key = self.find_bucket(metric_name, labels, at)
+        if key is None:
+            return
+        bucket = self._buckets[metric_name][key]
+        bucket.count -= 1
+        bucket.sum_value -= 1  # every value of a counter is 1
+        if not bucket.count:
+            self._remove_bucket(metric_name, key)
+        self._stats["records_evicted"] += 1  # it stays total_records minus what the store holds
+
+    def _compact(self, metric_name: str, now: datetime) -> None:
+        """Expire windows past retention and fold old minute windows into hour windows.
+
+        Both limits move on the whole hour, so one pass per metric per hour is enough.
+        """
+        hour = TimeWindow.for_hour(now).start
+        if self._compacted_at.get(metric_name) == hour:
+            return
+        self._compacted_at[metric_name] = hour
+        retained_from, minutes_from = self._retained_from(now), self._minutes_from(now)
+        buckets = self._buckets[metric_name]
+        for key, bucket in list(buckets.items()):
+            if bucket.window.end <= retained_from:
+                self._stats["records_evicted"] += self._remove_bucket(metric_name, key).count
+            elif bucket.window.window_type == AggregationWindow.MINUTE and bucket.window.end <= minutes_from:
+                hour_key = self._open_bucket(metric_name, TimeWindow.for_hour(bucket.window.start), bucket.labels)
+                buckets[hour_key].merge(self._remove_bucket(metric_name, key))
+
+    def _prune_old_windows(self, metric_name: str, labels_key: str) -> None:
+        """Remove the oldest windows of a label set over the cap, and count their records.
 
         `total_records` minus `records_evicted` is what the store still holds.
         """
-        if len(self._buckets[metric_name]) > self._max_windows:
-            sorted_keys = sorted(
-                self._buckets[metric_name].keys(),
-                key=lambda k: self._buckets[metric_name][k].window.start,
-            )
-            for key in sorted_keys[: len(sorted_keys) - self._max_windows]:
-                self._stats["records_evicted"] += self._buckets[metric_name].pop(key).count
+        buckets = self._buckets[metric_name]
+        keys = self._label_sets[metric_name][labels_key]
+        while len(keys) > self._max_windows:
+            removed = self._remove_bucket(metric_name, min(keys, key=lambda k: buckets[k].window.start))
+            self._stats["records_evicted"] += removed.count
+            # An empty one is the window of a late record that is now refused.
+            self._capped_until = max(self._capped_until, removed.window.end)
 
 
 class AnalyticsAggregator:
@@ -516,7 +678,7 @@ class AnalyticsAggregator:
         logger.info("crisis_event_tracked", crisis_level=crisis_level, detection_layer=detection_layer)
 
     async def track_escalation(
-        self, priority: str = "unknown", crisis_level: str = "NONE", timestamp: datetime | None = None
+        self, priority: str = "unknown", crisis_level: str | None = None, timestamp: datetime | None = None
     ) -> None:
         """Count one triggered escalation (canonical: safety.escalation.triggered).
 
@@ -525,10 +687,18 @@ class AnalyticsAggregator:
         endpoint — so the compliance report's escalation_rate reflects real clinician
         alerts, NOT the crisis event's requires_escalation *recommendation* (which would
         both under-count direct escalations and over-count when auto-escalation is off).
+
+        The escalation event has no crisis level, so ``risk_level`` is a label only when one is given.
         """
-        labels = {"priority": priority, "risk_level": crisis_level}
+        labels = {"priority": priority}
+        if crisis_level is not None:
+            labels["risk_level"] = crisis_level
         await self._store.record_counter("safety.escalations", labels=labels, timestamp=timestamp)
         logger.info("escalation_tracked", priority=priority, crisis_level=crisis_level)
+
+    async def track_therapy_session_started(self, timestamp: datetime | None = None) -> None:
+        """Count one started therapy session (canonical: therapy.session.started)."""
+        await self._store.record_counter("therapy.sessions_started", timestamp=timestamp)
 
     async def track_therapy_event(
         self,
@@ -537,7 +707,7 @@ class AnalyticsAggregator:
         engagement_score: Decimal | None,
         timestamp: datetime | None = None,
     ) -> None:
-        """Track a therapy-related event."""
+        """Count one delivered intervention (canonical: therapy.intervention.delivered)."""
         labels = {"modality": modality, "technique": technique}
         await self._store.record_counter("therapy.interventions", labels=labels, timestamp=timestamp)
 
@@ -564,7 +734,7 @@ class AnalyticsAggregator:
         )
 
     async def get_event_summary(self) -> dict[str, int]:
-        """Get summary of event counts."""
+        """Session, memory and personality events by type, by arrival since the process started: no period."""
         async with self._lock:
             return dict(self._event_counts)
 
@@ -589,5 +759,8 @@ class AnalyticsAggregator:
             "safety_checks_last_hour": sum(m.count for m in safety_metrics),
             "crisis_events_last_24h": sum(m.count for m in crisis_metrics),
             "event_totals": await self.get_event_summary(),
+            "coverage_start": self._store.coverage_start().isoformat(),
+            # The first hour of the day is counted whole, so the figure can cover up to 59 minutes more.
+            "crisis_events_counted_from": self._store.counted_period(day_ago, now)[0].isoformat(),
             "generated_at": now.isoformat(),
         }

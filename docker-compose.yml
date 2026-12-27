@@ -42,17 +42,41 @@
 #   docker compose up -d --force-recreate    # after `docker compose down -v` for a database password (dev only)
 # `docker compose exec` skips the entry script: put /app/docker/entrypoint.sh before a command that needs one.
 #
+# Confinement (MVP-354): every container drops all capabilities but the ones listed for it, cannot gain privileges and has
+# a process limit (x-hardening); tests/deploy/test_mvp_354_confinement.py fails on a service without it. The read-only root
+# file system is in the strict overlay only: compose copies the inline secrets of this file into the container, and refuses
+# to start a read-only one that has any.
+#
 # Exposure (MVP-040): every published dev port binds 127.0.0.1 only. Redis always requires
 # REDIS_PASSWORD (MVP-118), and every client gets it from that one source.
+
+# Every service merges this (MVP-354). Compose refuses a pids_limit beside any deploy limit that does not repeat it, so it
+# is here twice. cap_add and tmpfs append across files: set them in this file only.
+x-hardening: &hardening
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 256
+  deploy:
+    resources:
+      limits:
+        pids: 256
+
+# postgres and redis start as root: it reads the 0400 secrets of another uid (D-07; ROOT_READERS_WITH_DAC_OVERRIDE of
+# deploy/env/registry.py), gives files to the service's own user and becomes that user.
+x-root-capabilities: &root-capabilities [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
 
 # Shared by the nine app services (IF-02 environment, auth, PHI and audit).
 x-app-environment: &app-env
   ENVIRONMENT: ${ENVIRONMENT:-development}
   AUTH_SECRET_KEY_FILE: &auth-key-file /run/secrets/AUTH_SECRET_KEY
   AUTH_ALGORITHM: ${AUTH_ALGORITHM:-HS256}
-  AUTH_PUBLIC_KEYS_JSON: ${AUTH_PUBLIC_KEYS_JSON:-}
-  AUTH_ACTIVE_KID: ${AUTH_ACTIVE_KID:-}
   AUTH_ACCEPT_LEGACY_HS256: ${AUTH_ACCEPT_LEGACY_HS256:-true}
+  # The RS256 keysets, public but written with the private keys they fit, and the service's own signing key: each service
+  # mounts its SERVICE_TOKEN_PRIVATE_KEY_PEM.<service> under this one path. All four are empty in plain dev.
+  AUTH_PUBLIC_KEYS_JSON_FILE: /run/secrets/AUTH_PUBLIC_KEYS_JSON
+  AUTH_ACTIVE_KID_FILE: /run/secrets/AUTH_ACTIVE_KID
+  SERVICE_TOKEN_PUBLIC_KEYS_JSON_FILE: /run/secrets/SERVICE_TOKEN_PUBLIC_KEYS_JSON
+  SERVICE_TOKEN_PRIVATE_KEY_PEM_FILE: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM
   ENCRYPTION_MASTER_KEY_FILE: /run/secrets/ENCRYPTION_MASTER_KEY
   ENCRYPTION_SEARCH_HASH_SALT_FILE: /run/secrets/ENCRYPTION_SEARCH_HASH_SALT
   ENCRYPTION_KEY_ID: ${ENCRYPTION_KEY_ID:-k1}
@@ -64,6 +88,9 @@ x-app-environment: &app-env
 # YAML cannot append to a list, so every service writes out the full list of what it reads.
 x-secret-mounts:
   - &s-auth {source: AUTH_SECRET_KEY, target: /run/secrets/AUTH_SECRET_KEY}
+  - &s-auth-public {source: AUTH_PUBLIC_KEYS_JSON, target: /run/secrets/AUTH_PUBLIC_KEYS_JSON}
+  - &s-auth-kid {source: AUTH_ACTIVE_KID, target: /run/secrets/AUTH_ACTIVE_KID}
+  - &s-service-public {source: SERVICE_TOKEN_PUBLIC_KEYS_JSON, target: /run/secrets/SERVICE_TOKEN_PUBLIC_KEYS_JSON}
   - &s-master {source: ENCRYPTION_MASTER_KEY, target: /run/secrets/ENCRYPTION_MASTER_KEY}
   - &s-salt {source: ENCRYPTION_SEARCH_HASH_SALT, target: /run/secrets/ENCRYPTION_SEARCH_HASH_SALT}
   - &s-retired {source: ENCRYPTION_RETIRED_KEYS_JSON, target: /run/secrets/ENCRYPTION_RETIRED_KEYS_JSON}
@@ -126,18 +153,25 @@ x-app-depends-on: &app-depends-on
 # it sends SIGKILL.
 # pull_policy build: solace/<service>:<tag> is an unqualified (Docker Hub) reference, so a service that
 # builds its image never asks a registry for it (controller ruling, WS-03.3).
+# The label marks what autoheal (WS-04.13) may restart when its /live check fails.
 x-app-service: &app-service
+  <<: *hardening
+  tmpfs: ["/tmp"]
+  labels:
+    solace.autoheal: "true"
   restart: unless-stopped
   stop_grace_period: 60s
   pull_policy: build
   group_add: *secrets-group
 
 # IF-18: app healthchecks probe /live (liveness only; /ready gates traffic, not restarts).
+# autoheal restarts an unhealthy service, and /live answers only after the start, which took up to 106 s on a loaded host.
+# So the start period is long, or a slow start would be cut off for ever. The first good probe ends it.
 x-live-healthcheck: &live-healthcheck
   interval: 15s
   timeout: 5s
   retries: 3
-  start_period: 60s
+  start_period: 180s
 
 # Shared by the five LLM services (orchestrator, safety, therapy, diagnosis, personality; D-04).
 # Dev may choose portkey (synthetic data only) or bedrock; the strict overlay pins bedrock and removes
@@ -161,11 +195,19 @@ services:
   # =============================================================================
 
   postgres:
-    image: postgres:16-alpine
+    <<: *hardening
+    cap_add: *root-capabilities
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     # The wrapper hands init-db its two passwords, read as root (init-db runs as the postgres user, which
     # cannot read a 0640 file). TLS stays off here: no server.crt is mounted.
     entrypoint: ["sh", "/usr/local/bin/solace-pg-entrypoint.sh"]
-    command: ["postgres"]
+    # Continuous WAL archiving (MVP-037). The agent of docker-compose.backup.yml creates .enabled and empties the spool.
+    # Without it the command reports success and copies nothing, so WAL never piles up. It must never overwrite a file.
+    # A regular stop of the agent leaves .tail instead: the services write on while the stack stops, so 16 files (256 MB)
+    # more than it held already wait in the spool for the next start of the agent, or for a restore. A .tail without a
+    # number is no limit: every file is copied, because Postgres drops a file once this command has succeeded.
+    # The strict overlay replaces this whole list, so keep the archive settings of both files the same.
+    command: ["postgres", "-c", "archive_mode=on", "-c", "archive_timeout=300", "-c", "archive_command=if [ -e /wal-spool/.enabled ] || { [ -e /wal-spool/.tail ] && [ ! -e /wal-spool/%f ] && ls /wal-spool | awk 'END { getline limit < \"/wal-spool/.tail\"; exit limit + 0 && NR >= limit + 0 }'; }; then test ! -f /wal-spool/%f && cp %p /wal-spool/%f.part && sync /wal-spool/%f.part && mv /wal-spool/%f.part /wal-spool/%f; fi"]
     environment:
       # The image superuser (init, ops and backups only; D-02) and the one application database.
       # init-db creates solace_app and solace_migrator with these two passwords and fails closed
@@ -184,6 +226,7 @@ services:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - pg_wal_spool:/wal-spool
       - ./infrastructure/init-db:/docker-entrypoint-initdb.d:ro
       - ./scripts/db/pg_tls_entrypoint.sh:/usr/local/bin/solace-pg-entrypoint.sh:ro
     healthcheck:
@@ -205,6 +248,8 @@ services:
   # fragment: TLS comes only from POSTGRES_SSL_MODE and POSTGRES_SSL_ROOT_CERT (WS-02.4, WS-02.5).
   # The image puts the repository root and src/ on PYTHONPATH (docker/migrate.Dockerfile).
   migrate:
+    <<: *hardening
+    tmpfs: ["/tmp"]
     build:
       context: .
       dockerfile: docker/migrate.Dockerfile
@@ -226,7 +271,12 @@ services:
       - data
 
   redis:
-    image: redis:7-alpine
+    <<: *hardening
+    cap_add: *root-capabilities
+    # /tmp/redis.conf holds the password. On the container's own disk it would also outlive a restart, and with the kernel
+    # setting fs.protected_regular (systemd's default) root cannot write the redis user's file in /tmp again.
+    tmpfs: ["/tmp"]
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     environment:
       REDIS_PASSWORD_FILE: *redis-password-file
     configs: [*s-redis]
@@ -255,7 +305,8 @@ services:
       - data
 
   zookeeper:
-    image: confluentinc/cp-zookeeper:7.5.0
+    <<: *hardening
+    image: confluentinc/cp-zookeeper:7.5.0@sha256:02f6c042bb9a7844382fc4cedc513a44585d8a5acae873fb9e510e3ca9dcabc6
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
@@ -276,7 +327,8 @@ services:
       - data
 
   kafka:
-    image: confluentinc/cp-kafka:7.5.0
+    <<: *hardening
+    image: confluentinc/cp-kafka:7.5.0@sha256:fbbb6fa11b258a88b83f54d4f0bddfcffbf2279f99d66a843486e3da7bdfbf41
     depends_on:
       zookeeper:
         condition: service_healthy
@@ -316,11 +368,13 @@ services:
       - data
 
   weaviate:
-    # REV-11: 1.22.4 predates the gRPC API that weaviate-client 4.10 requires. Bumped to
-    # a 1.26.x server (gRPC on :50051) and the gRPC port is now exposed.
+    <<: *hardening
+    cap_add: [DAC_OVERRIDE]   # it runs as root and reads WEAVIATE_API_KEY, in strict a 0400 file of memory-service's uid
+    # REV-11: the client needs the gRPC API (:50051, exposed below), and the locked weaviate-client 4.19.2 needs a server
+    # of 1.27.0 or newer.
     # D-04: opt-in (docker compose --profile vector ...). Weaviate writes are off by default
     # (WEAVIATE_ENABLED=false) and retrieval stays keyword/BM25, so nothing on the chat path waits for it.
-    image: semitechnologies/weaviate:1.26.1
+    image: semitechnologies/weaviate:1.27.27@sha256:a790724759d7f52bc4c390a952035e657b318ecafcb0ad68b9187006799d8a25
     profiles: ["vector"]
     environment:
       QUERY_DEFAULTS_LIMIT: 25
@@ -360,7 +414,8 @@ services:
   # =============================================================================
 
   jaeger:
-    image: jaegertracing/all-in-one:1.51
+    <<: *hardening
+    image: jaegertracing/all-in-one:1.51@sha256:cb0749c3f455fc19f490ada07b5de5c3611dca62280d86f321cdc4eb09b0ed57
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
     ports:
@@ -373,7 +428,8 @@ services:
       - monitoring
 
   prometheus:
-    image: prom/prometheus:v2.47.0
+    <<: *hardening
+    image: prom/prometheus:v2.47.0@sha256:c5dd3503828713c4949ae1bccd1d8d69f382c33d441954674a6b78ebe69c3331
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
@@ -393,7 +449,8 @@ services:
       - data
 
   grafana:
-    image: grafana/grafana:10.1.0
+    <<: *hardening
+    image: grafana/grafana:10.1.0@sha256:047c1c5aa6fef257b6c2516f95c8fcd9f28707c201c6413dd78328b6cbedff6f
     environment:
       # MVP-040: no committed admin password; the strict overlay refuses an empty one. __FILE is Grafana's own.
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
@@ -429,6 +486,7 @@ services:
       USER_SERVICE_JWT_SECRET_KEY_FILE: *auth-key-file
       USER_SERVICE_FIELD_ENCRYPTION_KEY_FILE: /run/secrets/USER_SERVICE_FIELD_ENCRYPTION_KEY
       AUTH_PRIVATE_KEY_PEM_FILE: /run/secrets/AUTH_PRIVATE_KEY_PEM
+      AUTH_RETIRED_PUBLIC_KEYS_JSON_FILE: /run/secrets/AUTH_RETIRED_PUBLIC_KEYS_JSON
       FERNET_TOKEN_KEY_FILE: /run/secrets/FERNET_TOKEN_KEY
       FERNET_FIELD_KEY_FILE: /run/secrets/FERNET_FIELD_KEY
       # legacy aliases (IF-02): the data-plane anchors until user-service stops reading them
@@ -457,10 +515,13 @@ services:
       # strict overlay requires the origins and trusts exactly Caddy's one hop).
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
       TRUSTED_PROXY_HOPS: "0"
-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
               *s-redis,
               {source: USER_SERVICE_FIELD_ENCRYPTION_KEY, target: /run/secrets/USER_SERVICE_FIELD_ENCRYPTION_KEY},
               {source: AUTH_PRIVATE_KEY_PEM, target: /run/secrets/AUTH_PRIVATE_KEY_PEM},
+              {source: AUTH_RETIRED_PUBLIC_KEYS_JSON, target: /run/secrets/AUTH_RETIRED_PUBLIC_KEYS_JSON},
               {source: FERNET_TOKEN_KEY, target: /run/secrets/FERNET_TOKEN_KEY},
               {source: FERNET_FIELD_KEY, target: /run/secrets/FERNET_FIELD_KEY},
               {source: GOOGLE_OAUTH_CLIENT_SECRET, target: /run/secrets/GOOGLE_OAUTH_CLIENT_SECRET}]
@@ -500,7 +561,9 @@ services:
       SAFETY_EVENTS_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
       ESCALATION_NOTIFICATION_SERVICE_URL: *notification-url
       CLINICIAN_REGISTRY_USER_SERVICE_URL: *user-url
-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
               *s-portkey, *s-anthropic,
               {source: SAFETY_REPO_POSTGRES_DSN, target: /run/secrets/SAFETY_REPO_POSTGRES_DSN}]
     ports:
@@ -555,7 +618,9 @@ services:
       # legacy aliases (IF-02)
       KAFKA_ENABLED: "true"
       NOTIFICATION_USER_SERVICE_URL: *user-url
-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
               {source: EMAIL_SMTP_USERNAME, target: /run/secrets/EMAIL_SMTP_USERNAME},
               {source: EMAIL_SMTP_PASSWORD, target: /run/secrets/EMAIL_SMTP_PASSWORD},
               {source: SMS_AUTH_TOKEN, target: /run/secrets/SMS_AUTH_TOKEN}]
@@ -599,7 +664,9 @@ services:
       DIAGNOSIS_SESSION_REDIS_HOST: *redis-host
       DIAGNOSIS_SESSION_REDIS_PORT: *redis-port
       DIAGNOSIS_SESSION_REDIS_PASSWORD_FILE: *redis-password-file
-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
               *s-redis, *s-portkey, *s-anthropic]
     ports:
       - "127.0.0.1:8004:8004"
@@ -643,12 +710,16 @@ services:
       # D-04: Weaviate is opt-in (profile vector); off, memory-service serves keyword/BM25 retrieval.
       WEAVIATE_ENABLED: ${WEAVIATE_ENABLED:-false}
       MEMORY_EMBEDDINGS_PROVIDER: none
+      # D-05: nothing fades out of the memory until a clinician has signed the decay rules.
+      MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL: ${MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL:-false}
       WEAVIATE_HOST: weaviate
       WEAVIATE_PORT: 8080
       WEAVIATE_GRPC_PORT: 50051
       WEAVIATE_API_KEY_FILE: /run/secrets/WEAVIATE_API_KEY
       MEMORY_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
               *s-redis, *s-weaviate]
     ports:
       - "127.0.0.1:8005:8005"
@@ -689,7 +760,9 @@ services:
       THERAPY_SESSION_REDIS_PASSWORD_FILE: *redis-password-file
       THERAPY_KAFKA_ENABLED: "true"
       THERAPY_CONTEXT_MEMORY_SERVICE_URL: *memory-url
-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
               *s-redis, *s-portkey, *s-anthropic]
     ports:
       - "127.0.0.1:8006:8006"
@@ -714,12 +787,15 @@ services:
       <<: [*app-env, *data-plane-env, *llm-env]
       PERSONALITY_ENVIRONMENT: ${ENVIRONMENT:-development}
       PERSONALITY_PORT: 8007
+      PERSONALITY_SERVICE_MAX_CACHED_PROFILES: ${PERSONALITY_SERVICE_MAX_CACHED_PROFILES:-300}
       # legacy aliases (IF-02)
       PERSONALITY_DB_PASSWORD_FILE: *pg-app-password-file
       PERSONALITY_REDIS_HOST: *redis-host
       PERSONALITY_REDIS_PORT: *redis-port
       PERSONALITY_REDIS_PASSWORD_FILE: *redis-password-file
-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
               *s-redis, *s-portkey, *s-anthropic]
     ports:
       - "127.0.0.1:8007:8007"
@@ -750,7 +826,10 @@ services:
       ORCHESTRATOR_TURN_TIMEOUT_SECONDS: "20"
       ORCHESTRATOR_AGENT_TIMEOUT_SECONDS: "8"
       ORCHESTRATOR_SAFETY_CHECK_TIMEOUT_SECONDS: "2"
+      ORCHESTRATOR_MEMORY_NODE_TIMEOUT_SECONDS: "3"
       ORCHESTRATOR_WS_MAX_PER_USER: "3"
+      ORCHESTRATOR_WS_MAX_FRAME_BYTES: "8192"
+      ORCHESTRATOR_WS_MESSAGES_PER_MINUTE: "30"
       ORCHESTRATOR_CRISIS_RESPONSE_BUDGET_SECONDS: "2.8"
       ORCHESTRATOR_CHECKPOINT_TTL_DAYS: "30"
       ORCHESTRATOR_CHECKPOINT_JANITOR_INTERVAL_SECONDS: "3600"
@@ -767,7 +846,9 @@ services:
       ORCHESTRATOR_CORS_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
       TRUSTED_PROXY_HOPS: "0"
       ORCHESTRATOR_TRUSTED_PROXY_HOPS: "0"
-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
               *s-portkey, *s-anthropic]
     ports:
       - "127.0.0.1:8000:8000"
@@ -815,7 +896,9 @@ services:
       # legacy aliases (IF-02)
       CONSUMER_KAFKA_ENABLED: "true"
       CONSUMER_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url]
+    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.analytics-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url]
     ports:
       - "127.0.0.1:8009:8009"
     depends_on:
@@ -843,7 +926,10 @@ services:
   # publishes 80/443 and pins the sites to api.<DOMAIN> and auth.<DOMAIN> (automatic HTTPS).
   # Caddy gets only its own variables, and its one secret, BASIC_AUTH_HASH, as a file.
   caddy:
-    image: caddy:2.8-alpine
+    <<: *hardening
+    cap_add: [NET_BIND_SERVICE]   # 80 and 443; no NET_RAW
+    tmpfs: ["/tmp"]
+    image: caddy:2.8-alpine@sha256:af32e97399febea808609119bb21544d0265c58a02836576e32a2d082c262c17
     environment:
       DOMAIN: ${DOMAIN:-localhost}
       CADDY_ADMIN_EMAIL: ${CADDY_ADMIN_EMAIL:-dev-ops@example.invalid}
@@ -879,7 +965,8 @@ services:
   # DEV-ONLY debug UIs. Guarded behind the "dev" profile so they are NOT started in
   # production (REV-11). Start locally with: docker compose --profile dev up -d
   mailhog:
-    image: mailhog/mailhog:v1.0.1
+    <<: *hardening
+    image: mailhog/mailhog:v1.0.1@sha256:8d76a3d4ffa32a3661311944007a415332c4bb855657f4f6c57996405c009bea
     profiles: ["dev"]
     ports:
       - "127.0.0.1:1025:1025"   # SMTP
@@ -890,7 +977,8 @@ services:
 
   # Kafka UI for development (dev profile only)
   kafka-ui:
-    image: provectuslabs/kafka-ui:v0.7.2   # pinned, never :latest (MVP-045)
+    <<: *hardening
+    image: provectuslabs/kafka-ui:v0.7.2@sha256:8f2ff02d64b0a7a2b71b6b3b3148b85f66d00ec20ad40c30bdcd415d46d31818   # pinned, never :latest (MVP-045)
     profiles: ["dev"]
     environment:
       KAFKA_CLUSTERS_0_NAME: solace-local
@@ -934,8 +1022,36 @@ configs:
     content: "${FERNET_FIELD_KEY:-3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=}\n"
   USER_SERVICE_FIELD_ENCRYPTION_KEY:
     content: "${USER_SERVICE_FIELD_ENCRYPTION_KEY:-dev-encryption-key-32-characters}\n"
+  # The RS256 signing keys. Plain dev signs HS256 and has none; docker-compose.secrets.yml brings them. No env file can
+  # name the key of one service, so those nine and their keyset stay empty here.
   AUTH_PRIVATE_KEY_PEM:
     content: "${AUTH_PRIVATE_KEY_PEM:-}\n"
+  AUTH_RETIRED_PUBLIC_KEYS_JSON:
+    content: "${AUTH_RETIRED_PUBLIC_KEYS_JSON:-}\n"
+  AUTH_PUBLIC_KEYS_JSON:
+    content: "${AUTH_PUBLIC_KEYS_JSON:-}\n"
+  AUTH_ACTIVE_KID:
+    content: "${AUTH_ACTIVE_KID:-}\n"
+  SERVICE_TOKEN_PUBLIC_KEYS_JSON:
+    content: "\n"
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service:
+    content: "\n"
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service:
+    content: "\n"
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service:
+    content: "\n"
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service:
+    content: "\n"
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service:
+    content: "\n"
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service:
+    content: "\n"
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service:
+    content: "\n"
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service:
+    content: "\n"
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.analytics-service:
+    content: "\n"
   GOOGLE_OAUTH_CLIENT_SECRET:
     content: "${GOOGLE_OAUTH_CLIENT_SECRET:-}\n"
   POSTGRES_PASSWORD:
@@ -946,6 +1062,9 @@ configs:
     content: "${POSTGRES_SUPERUSER_PASSWORD:-solace_superuser_dev_only}\n"
   REDIS_PASSWORD:
     content: "${REDIS_PASSWORD:-solace_redis_dev_only}\n"
+  # read by docker-compose.backup.yml; no dev default: the agent refuses an empty key
+  BACKUP_ENCRYPTION_KEY:
+    content: "${BACKUP_ENCRYPTION_KEY:-}\n"
   # derived from the passwords above (env-contract.yaml, derive)
   DATABASE_URL:
     content: "postgresql+asyncpg://solace_migrator:${POSTGRES_MIGRATOR_PASSWORD:-solace_migrator_dev_only}@postgres:5432/solace\n"
@@ -981,6 +1100,9 @@ configs:
 
 volumes:
   postgres_data:
+    driver: local
+  # finished WAL on its way to the backup target (docker-compose.backup.yml)
+  pg_wal_spool:
     driver: local
   redis_data:
     driver: local

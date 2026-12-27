@@ -44,6 +44,7 @@ from solace_testing.e2e import (
     crisis_episodes,
     crisis_pseudonym,
     delete_account,
+    enroll_second_factor,
     erasure_status,
     make_user,
     new_email,
@@ -66,6 +67,7 @@ pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(1500
 ERASED_WITHIN_S = 120.0                 # D-24, as this test takes it
 RETRIED_WITHIN_S = 180.0                # from the start of the service that was down
 REPEATED_WITHIN_S = 240.0               # user-service starts, and makes its first pass 30 s later
+LINK_WITHIN_S = 15.0
 DOWN_S = 60.0
 POLL_S = 3.0
 PAGE_TIMEOUT_S = 60.0
@@ -95,8 +97,12 @@ SEEDED_TABLES = {
     "diagnosis": ("diagnosis_sessions",),
     "personality": ("personality_profiles",),
     "safety": ("escalations",),
+    "risk state": ("safety_user_risk_state",),
     "notification": ("notifications",),
     "user": ("user_preferences",),
+    "second factor": ("user_mfa_factors",),
+    "recovery codes": ("mfa_recovery_codes",),
+    "reset link": ("password_reset_tokens",),
 }
 SEEDED_KEYS = ("session:", "solace:memory:", "solace:therapy:", "solace:diagnosis:")
 # user-service keeps two lists of the user's session ids, so that a revocation that failed halfway can be finished (WS-08.4,
@@ -265,6 +271,15 @@ async def _fill_account(stack: Stack, user: TestUser) -> None:
               _in_user_service(stack, _SEAL_PHONE, str(user.id), PHONE))
 
 
+async def _ask_for_a_reset_link(stack: Stack, user: TestUser) -> None:
+    """A password reset that nobody finishes. The service stores the link after its answer; ``stores_seeded`` says if it never did."""
+    asked = await stack.edge("POST", "/api/v1/auth/password/forgot", site="auth", json={"email": user.email})
+    _check(asked.status_code == 202, f"password/forgot: HTTP {asked.status_code}")
+    deadline = time.monotonic() + LINK_WITHIN_S
+    while not _rows_holding(stack, [str(user.id)]).get("password_reset_tokens") and time.monotonic() < deadline:
+        await asyncio.sleep(POLL_S)
+
+
 def _unexplained(account: dict) -> list[str]:
     """The columns without a value of which nobody said whether they are personal: their erasure would prove nothing."""
     known = {*PERSON, *STAYS_IN_USERS, *CHANGES_IN_USERS, *EMPTY_BEFORE}
@@ -347,6 +362,10 @@ async def test_account_deletion_erases_every_store_within_120s(e2e_stack):
     with hop("provision_admin"):
         admin = _admin(e2e_stack)
     user, seed = await _seeded_patient(e2e_stack)
+    with hop("second_factor"):
+        user = await enroll_second_factor(e2e_stack, user)
+    with hop("reset_link"):
+        await _ask_for_a_reset_link(e2e_stack, user)
     with hop("look_before"):
         await _fill_account(e2e_stack, user)
         before = _look(e2e_stack, user, seed)

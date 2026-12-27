@@ -46,6 +46,7 @@ from services.safety_service.src.infrastructure.gdpr import (
     STORE_CONTRAINDICATION_CHECKS,
     STORE_ESCALATIONS,
     STORE_IN_MEMORY_STATE,
+    STORE_RISK_STATE,
     STORE_SAFETY_ASSESSMENTS,
     STORE_SAFETY_EVENTS,
     STORE_SAFETY_PLANS,
@@ -241,13 +242,17 @@ async def test_inmemory_delete_absent_user_returns_zero() -> None:
 # Factory registration + orchestrated erase entry point
 # ---------------------------------------------------------------------------
 class _Tables:
-    """The clinical tables as in-memory repositories. ``events`` and ``checks`` are only counted."""
+    """The clinical tables as in-memory repositories. ``risk_states``, ``events`` and ``checks`` are only counted."""
 
     def __init__(self) -> None:
         self.assessments = InMemorySafetyAssessmentRepository()
         self.plans = InMemorySafetyPlanRepository()
+        self.risk_states: list[UUID] = []
         self.events: list[UUID] = []
         self.checks: list[UUID] = []
+
+    async def delete_risk_state(self, user_id: str) -> int:
+        return self._drop(self.risk_states, user_id)
 
     async def delete_assessments(self, user_id: str) -> int:
         return await self.assessments.delete_user_data(UUID(user_id))
@@ -291,17 +296,18 @@ async def test_inmemory_escalation_delete_scoped_to_user() -> None:
     assert len(await repo.get_active_escalations(ub)) == 1
 
 
-def test_build_user_data_erasure_registers_the_six_stores() -> None:
+def test_build_user_data_erasure_registers_the_seven_stores() -> None:
     erasure = _build(_Tables(), InMemoryEscalationRepository())
     assert set(erasure.store_names) == {
         STORE_IN_MEMORY_STATE,
+        STORE_RISK_STATE,
         STORE_SAFETY_ASSESSMENTS,
         STORE_SAFETY_PLANS,
         STORE_SAFETY_EVENTS,
         STORE_CONTRAINDICATION_CHECKS,
         STORE_ESCALATIONS,
     }
-    assert len(erasure.store_names) == 6
+    assert len(erasure.store_names) == 7
 
 
 @pytest.mark.asyncio
@@ -312,6 +318,7 @@ async def test_erasure_fans_out_across_all_stores() -> None:
     await t.assessments.save(SafetyAssessment(user_id=ua, content_assessed="x"))
     await t.assessments.save(SafetyAssessment(user_id=ua, content_assessed="y"))
     await t.plans.save(SafetyPlan(user_id=ua))
+    t.risk_states += [ua, ub]
     t.events += [ua, ub]
     t.checks += [ua, ub]
     await e.save_escalation(EscalationRecord(user_id=ua, crisis_level="HIGH", reason="crisis"))
@@ -323,9 +330,10 @@ async def test_erasure_fans_out_across_all_stores() -> None:
     report = await _build(t, e).erase(str(ua))
 
     assert report.complete is True
-    assert report.total_deleted == 7
+    assert report.total_deleted == 8
     assert report.deleted == {
         STORE_IN_MEMORY_STATE: 1,
+        STORE_RISK_STATE: 1,
         STORE_SAFETY_ASSESSMENTS: 2,
         STORE_SAFETY_PLANS: 1,
         STORE_SAFETY_EVENTS: 1,
@@ -335,7 +343,7 @@ async def test_erasure_fans_out_across_all_stores() -> None:
     # user B untouched
     assert len(await t.assessments.get_by_user(ub)) == 1
     assert len(await t.plans.get_by_user(ub)) == 1
-    assert (t.events, t.checks) == ([ub], [ub])
+    assert (t.risk_states, t.events, t.checks) == ([ub], [ub], [ub])
     assert len(await e.get_active_escalations(ub)) == 1
     # user A gone everywhere, and the crisis record kept under the pseudonym
     assert await t.assessments.get_by_user(ua) == []
@@ -493,7 +501,7 @@ async def test_mvp_041_erase_runs_every_table_as_the_target_user(caller) -> None
         assert get_current_user_id() == (str(caller) if caller else None)
 
     assert report.complete is True
-    assert seen == [str(target)] * 4
+    assert seen == [str(target)] * 5
 
 
 @pytest.mark.asyncio
@@ -507,7 +515,7 @@ async def test_mvp_041_erase_restores_the_callers_context_when_a_store_fails() -
                          InMemoryEscalationRepository()).erase(str(target))
         assert get_current_user_id() == str(caller)
 
-    assert seen == [str(target)] * 4
+    assert seen == [str(target)] * 5
 
 
 @pytest.mark.parametrize("bad_id", ["", "not-a-uuid", None])

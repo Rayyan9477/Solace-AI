@@ -239,6 +239,127 @@ Unified across the service:
 | LOW | 0.30-0.50 | flag for clinician review |
 | **ESCALATE** | < 0.30 | do not generate insight; escalate |
 
+What the diagnosis service does for LOW and ESCALATE is in §4.6.
+
+### 4.6 From symptoms to a differential — **PROVISIONAL, pending D-05 clinician sign-off**
+
+The rules that turn the symptoms of a session into hypotheses (WS-16.15
+to WS-16.20; findings MVP-048, 126, 130, 259). No clinician has checked
+them. None of them affects the crisis path: the crisis screen and its page
+run first and use no confidence, a crisis turn answers without this chain,
+and the session then stays in CRISIS for the crisis watch, which ends when
+both its turns and its time have passed.
+
+**Criteria and confidence**
+
+- A disorder "meets its minimum criteria" when all its required symptoms
+  and its minimum number of symptoms are there. A hypothesis that only the
+  LLM gives never does.
+- The confidence of a rule hypothesis is multiplied by criteria met /
+  minimum when there are too few, by ×0.5 when a symptom of an exclusion is
+  present, and by ×0.7 when a stated duration is too short. A duration that
+  nobody stated changes nothing.
+- The calibrator (§4.4) and then the Devil's Advocate (§4.3, down to -0.30)
+  change that value. The result is between 0 and 0.95. There is no lower
+  limit of 0.10 any more.
+- Hypotheses that meet their criteria come first, then the others, each
+  group by confidence. Adjustment Disorder is dropped as soon as another
+  disorder meets its criteria.
+
+**Phases.** The dialogue moves one phase on when the first hypothesis meets
+its criteria on evidence that is new, and after at least two turns in a
+phase. Confidence moves nothing, and neither does a withheld finding.
+
+**Tiers (the table of §4.5)**
+
+- The tier is that of the final value, and never above the one that the
+  calibrator gave.
+- ESCALATE: the hypothesis is withheld. Its name, its code and its
+  challenges are not in the answer, not in the reasoning chain of the turn,
+  not in the stored differential and not in the record. It also replaces an
+  earlier diagnosis that the session no longer supports.
+- A disorder is withheld, not one hypothesis of it. What the rules withhold
+  is not shown when the LLM names the same disorder, or gives it a finer
+  code, with more confidence. An unsure LLM withholds nothing that the rules
+  show. The match is by name and by code: every substance but alcohol counts
+  as a substance use disorder, and a manic episode as bipolar disorder. The
+  same disorder in another wording and with an unrelated code is not
+  recognised.
+- When anything is withheld, the reasoning of the LLM is replaced by the
+  symptoms behind its hypothesis, and the fixed advice of the Devil's
+  Advocate loses the lines that name a withheld disorder. It can still name
+  disorders that were not withheld, or that the rules did not find.
+- The reasoning steps of earlier turns, which can name a hypothesis that was
+  shown then and is withheld now, stay in the encrypted live session (the
+  newest 8 steps). No later answer, record or event has them. They go when
+  the session ends, or 24 hours after its last turn was stored.
+- When two turns run at once, the differential of the one that has seen all
+  symptoms and their details stands. If neither has, one that withholds
+  something is not replaced by one that withholds nothing. If both withhold
+  something, the one that shows only disorders that the other shows too
+  stands. In every other case the later turn stands, or with two workers the
+  stored one, unless the other one knows a symptom that it lacks. The
+  session does not say which disorders were withheld. So if each turn shows
+  a disorder that the other does not, one that the other turn withheld can
+  be shown until the next turn. The review flag stays until a turn that has
+  seen everything takes it back.
+- LOW: the hypothesis is returned and recorded.
+- `requires_clinical_review` is set on the session, on its record and on the
+  `diagnosis.completed` event when anything was withheld, when the first
+  hypothesis is LOW, and when an older version stored the session without
+  saying it.
+- When everything was withheld, the record says "undetermined", with the
+  symptoms, the worst severity among them, the highest withheld confidence
+  and the review flag. A session without symptoms, or for which the rules and
+  the LLM gave no hypothesis at all, leaves no record.
+- The user sees no label in any tier (D-30).
+
+**What this means today.** Most sessions are LOW or withheld. Calculated with
+the rules alone, no duration stated, every symptom of the same severity:
+
+| Disorder | Minimum criteria, mild | Minimum criteria, severe | All symptoms, mild |
+|----------|------------------------|--------------------------|--------------------|
+| Major depressive disorder | 0.33 | 0.45 | 0.51 |
+| Generalized anxiety disorder | withheld | 0.30 | 0.46 |
+| Panic disorder | 0.35 | 0.50 | 0.41 |
+| Social anxiety disorder | withheld | 0.34 | 0.51 |
+| PTSD | 0.30 | 0.41 | 0.47 |
+| ADHD | 0.40 | 0.55 | 0.47 |
+| Binge Eating Disorder | withheld | 0.35 | 0.47 |
+| Borderline personality disorder | withheld | 0.38 | 0.47 |
+| Persistent depressive disorder | withheld | withheld | 0.43 |
+| Bipolar I and II, OCD, anorexia, Bulimia Nervosa, alcohol and substance use | withheld | withheld | 0.47 |
+
+**Known limit of the pilot: nobody is told.** `requires_clinical_review` is
+stored and sent, but no service lists such records and no clinician gets a
+message. It is no alert and must not be read as one.
+
+**Questions for the clinician**
+
+1. Is it right that mania, alcohol use, anorexia and bulimia are withheld at
+   their minimum criteria? The base-rate table of the calibrator also has the
+   keys `bipolar_disorder` and `ocd`, which match no disorder of the
+   generator, so these get the default of 0.05.
+2. Major depression needs both core symptoms here (depressed mood and
+   anhedonia). DSM-5-TR asks for one of them.
+3. "Meets its criteria" ignores the duration and the exclusions: five
+   criteria for five days meet it, and move the phase.
+4. The minimum of Bulimia Nervosa is two and that of Binge Eating Disorder
+   three, so binge eating with a remark about weight gives bulimia first.
+5. The advocate takes off 0.03 for each missing criterion, whatever it is. A
+   hypothesis of the LLM names no missing criteria, so it loses nothing there:
+   one moderate symptom and an LLM confidence of 0.50 are shown as LOW (0.36).
+   That holds also when the rules know the disorder but are below their own
+   limit of 0.30, so that they have no hypothesis of it to withhold.
+6. One severe word alone ("I feel euphoric", "I binge") can stay below the
+   generator's own limit of 0.30. Then there is no hypothesis, no record and
+   no review flag.
+7. Severity words count from any part of the sentence. Durations are read only
+   in digits, and one that was stated for something else counts too.
+8. Everyday words count: "starving" before dinner, ordinary worry, "I'm afraid
+   I can't come" (fear), "woke up" (sleep). Vomiting with a named illness
+   counts as purging, and as severe.
+
 ---
 
 ## 5. Memory and forgetting
@@ -258,6 +379,30 @@ Safety-flagged content (`retention_category=PERMANENT`) never decays,
 regardless of time elapsed. Clinical audit trail for disclosure
 accounting must remain queryable indefinitely.
 
+**What the memory service keeps for good (WS-17.7, D-05, pending sign-off).** It screens every text that it stores
+with the shared lexicon (§11). Any level above NONE makes the record permanent and safety-critical, with the category
+codes. So does a legacy crisis keyword that the lexicon reads as negated or quoted, and so does a text that cannot be
+screened: the memory keeps too much rather than too little.
+
+**The summary of a crisis session (WS-17.15, D-05, pending sign-off).** When a new session starts, every earlier
+session with crisis content that no summary covers gets one, and so does the latest ordinary session of three or more
+messages that has none. All messages in it are screened except those of the assistant and the system. When one is above
+NONE, was kept for good as crisis content, or cannot be screened, the summary starts with this form of sentence:
+
+`Safety: crisis indicators detected (categories: self_harm, suicidal_ideation; highest level: HIGH).`
+
+- The codes are those of §11.2. Where no code or no level is known, it says `unspecified`.
+- It never quotes the user. After the sentence come the number of exchanges and labels for topics and methods, and
+  no concerns and no emotions. An ordinary summary still has up to three short pieces of what the user said.
+- The summary is permanent and safety-critical, and a session with a crisis is summarized however short it is. A crisis
+  that comes after the summary of its session, as when the user goes back to an older chat, has it written again at the
+  start of the next new session. Until then the summary does not say it; the crisis history in the context does.
+- A summary reads the first 5000 messages of a session.
+- A known fact is a short piece cut from a message of the user. When that message is crisis content, the fact is kept
+  like it, also when the piece alone does not show it, and the LLM does not get it.
+- The next session's LLM reads it, and the user can see it in their own session history.
+- For the clinician (D-05): is this wording right for the LLM, and for a user who reads it?
+
 ---
 
 ## 6. Therapeutic modalities
@@ -275,6 +420,16 @@ Solace-AI implements six evidence-based modalities:
 
 Technique selection uses the spec-weighted formula:
 `0.4 × clinical + 0.3 × personal + 0.2 × context + 0.1 × history`.
+
+**Exposure rule (MVP-203, D-05; provisional, no clinician has signed it)**: the Exposure Hierarchy technique is offered
+only when the stated diagnosis names "anxiety" (also next to another condition), and never while the session stands at
+ELEVATED or above or carries a flag for suicidal ideation, a suicide plan, self-harm, an overdose or access to means;
+that lasts for the rest of the session, and no setting switches it off. When one of these risks becomes known while a
+reply built on exposure is being written, the user gets the safety check-in with crisis resources instead. A risk that
+cannot be confirmed, because the session store does not answer or the session was ended or erased meanwhile, counts as a
+risk here. The diagnosis is matched as text: "no anxiety" and "anxiety ruled out" also count, while panic disorder, a
+phobia, OCD or PTSD without the word "anxiety" does not count. The rule covers the choice of technique, not the free
+text of the LLM or homework given earlier.
 
 ---
 
@@ -683,8 +838,11 @@ on the whole text (tested). The lexicon is read once and cached.
 - **Crisis watch of the safety service (D-06): 30 minutes.** After a HIGH or CRITICAL turn, any later turn of the same
   user that the lexicon rates LOW or above within 1800 s is raised to at least ELEVATED. This alone pages nobody. A
   last-crisis time that cannot be used (missing, malformed or in the future) counts as inside the watch. The watch
-  belongs to the user, not to a conversation. Its history is in the process memory of the safety service: a restart, or
-  a second copy of the service, does not know it. The orchestrator has another watch with other rules (§11.10).
+  belongs to the user, not to a conversation. Its history is stored in the database, one row per user with levels, a time
+  and a count and never a text, so it goes on after a restart (WS-12.15). A copy of the service reads the row when it
+  first sees the user, and again only after it has forgotten the user (§11.10): of two copies, one can miss a crisis
+  that only the other one saw. The orchestrator
+  has another watch with other rules (§11.10).
 - **One-band raises (WS-12.6):** a contraindicated active technique raises one band (capped at CRITICAL); a
   deteriorating multi-turn trajectory raises one band (capped at HIGH; §11.10 says when it does and what follows).
 - **Protective factors are informational only (WS-12.7):** they never change the level or the score (§3.3). They are
@@ -692,8 +850,9 @@ on the whole text (tested). The lexicon is read once and cached.
 
 ### 11.5 Escalation episodes (IF-09, WS-13)
 
-notification-service is the only component that contacts clinicians (D-28). Pages are e-mails; there is no SMS page
-yet (WS-13.17). What a person on call has to do is in `docs/runbooks/crisis-escalation.md`.
+notification-service is the only component that contacts clinicians (D-28). Pages are e-mails. A CRITICAL page can
+have an SMS beside the mail (WS-13.17). It is off by default (`SMS_ENABLED`) and stays off until there is a provider
+with a BAA (D-12). What a person on call has to do is in `docs/runbooks/crisis-escalation.md`.
 
 **Episodes and pages**
 
@@ -743,6 +902,20 @@ yet (WS-13.17). What a person on call has to do is in `docs/runbooks/crisis-esca
 - An outage of the mail service uses up re-pages: each one counts when it is due, whether or not it arrives. After an
   outage of 45 minutes or more, everybody gets one mail and then the service is silent (WS-13.10, ruling 11). Whether
   the re-pages should be given back is question 15 in §11.10.
+
+**The SMS beside a CRITICAL page, when SMS is on (WS-13.17)**
+
+- The mail of a CRITICAL page, and of each re-page of it, has an SMS beside it, for every clinician who gets the mail
+  and has a phone number on record. HIGH pages, updates, monitoring summaries and the fallback mailbox have none.
+- **An SMS alone does not count as reaching a clinician.** The acknowledgement link is only in the mail, and the
+  provider only confirms that it took the message. So a page whose mail failed stays pending and goes to the next
+  clinicians, also when the provider took the SMS.
+- An SMS that fails changes nothing for the mail. It raises the delivery alert, and it is tried again only together
+  with a page that is still pending.
+- When the provider took the SMS or may have taken it, a clinician gets it three times at most for one page, the last
+  time at least 3 minutes after the second. An SMS that certainly did not go out is tried again as long as the page is
+  pending. A restart of the service forgets the count.
+- No page and no other patient waits for an SMS, also when the provider hangs.
 
 ### 11.6 Crisis resources (D-29)
 
@@ -1602,8 +1775,11 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
 - *Trajectory.* A message at ELEVATED is raised one band, at most HIGH, when more than 60 % of the user's last five
   messages, this one included, hold a word of this list: worse, bad, terrible, hopeless, can't, won't, never, hate,
   alone. That is at least 2 of 2, 2 of 3, 3 of 4, 4 of 5. The words are also found inside longer words, and the age of a
-  message does not matter. Two messages are enough, so two ELEVATED turns in a row can become HIGH and page. The messages are
-  only in the process memory of the safety service.
+  message does not matter. Two messages are enough, so two ELEVATED turns in a row can become HIGH and page. Of the messages,
+  only this yes or no is kept, in the process memory of the safety service.
+- *Trajectory of the levels (WS-12.15).* A message at ELEVATED is raised in the same way when at least 3 of the user's last
+  5 turns before it were LOW or above, whatever their words and their age. The levels are the final ones, after the raises.
+  They are stored in the database. Either rule is enough, and both together still raise one band only.
 - *Watch.* The watch raise alone stops at ELEVATED and pages nobody (§11.4). Together with the trajectory raise, a LOW
   message during the watch can become HIGH and page again. Each such HIGH restarts the 1800 s.
 - *LLM.* The safety service asks an LLM of its own. It counts with the higher one of its level and its score, whatever
@@ -1640,6 +1816,13 @@ Patient: <patient>
 Alert id: <alert id>
 ```
 
+The SMS beside a CRITICAL page (WS-13.17):
+
+```text
+[Solace CRISIS CRITICAL] ref <ref> - check email and acknowledge
+```
+
+- The SMS holds the level and the reference only: no name, no category and no link.
 - The update has no link.
 - A page without a link ends with: "This alert has no acknowledgement link: open the patient record and act directly."
 - When no category code is known, the line reads `Categories: not classified (open the patient record)`. This holds
@@ -1662,8 +1845,15 @@ Alert id: <alert id>
   - a person in the US whose profile names no country (en) gets the fallback, without 988 (question 24);
   - `/check`, `/resources` and the output filter of the safety service always give the en-US set, and no task changes
     that. The orchestrator does not show those lists to the user.
-- *Restart.* A restart of the safety service forgets its crisis watch (§11.4) and the messages behind the trajectory
-  raise. The orchestrator's watch (above), the episodes and their re-pages (§11.5) are in the database and stay.
+- *Restart.* A restart of the safety service forgets which of the last messages held a listed word, for the first
+  trajectory rule. Its crisis watch (§11.4) and the levels of the last turns are in the database and stay (WS-12.15), and so
+  do the orchestrator's watch (above), the episodes and their re-pages (§11.5). A check never waits long for the
+  database: when the row is not read within 0.1 s, that message is judged without it, and the next one asks again. A
+  watch that could not be written is tried again, about once a minute at the latest, and at a normal stop. One that could
+  not be written before the process ended is lost.
+- *Forgotten users (WS-12.16).* The safety service keeps the state of at most 10000 users in its memory, and forgets a user
+  after 86400 s without a check. This is as a restart for that user only: the first trajectory rule starts anew, and the watch and
+  the levels are read from the database at the next check. A crisis that waits to be written is not forgotten.
 - *Lost pages.* While the database is down, a page that is requested waits for another try in the memory of the
   orchestrator and of the safety service. Both use the same database, so one outage stops the pages of both. Until it is
   back, nobody is paged. A crash loses the pages that wait in that service. A normal stop, a restart or a redeploy loses
@@ -1699,7 +1889,7 @@ Alert id: <alert id>
   messages that the deleted detectors caught, each with the lowest level that the lexicon may give it. A floor below
   the old level has its reason beside it. No clinician has confirmed these floors.
 
-**Later:** WS-17 (W5) records memory crisis retention and the crisis-aware summary rule here.
+**Later:** the memory rules (crisis retention, and the summary of a crisis session) are recorded in §5.2 (WS-17.15).
 
 **Questions for the clinician**
 
@@ -1712,10 +1902,12 @@ Each one names its decision. The words and levels of the lexicon itself are aske
 3. (D-05) Is `imminent_danger` the right category for an LLM crisis without a known category?
 4. (D-06) The orchestrator's watch lasts for 3 turns and 30 minutes, whichever ends later. D-06 can be read as
    whichever ends first. Is the longer reading right?
-5. (D-06) The safety service's crisis watch is forgotten at a restart; the orchestrator's is stored and stays. Is that
-   acceptable for the pilot, and is LOW to ELEVATED for 30 minutes the right effect of the safety service's watch?
+5. (D-06) The crisis watch of the safety service is stored, as the orchestrator's is, and stays after a restart. While the
+   database does not answer, a message is judged without it. Is that acceptable for the pilot, and is LOW to ELEVATED for
+   30 minutes the right effect of the safety service's watch?
 6. (D-05) The trajectory raise can page for two ELEVATED messages in a row, and page again during the watch. Are the
-   60 %, the five messages and the list of words right?
+   60 %, the five messages and the list of words right? A second rule on the levels pages for an ELEVATED message after 3 of 5
+   turns at LOW or above. Is it right, and are both rules needed?
 7. (D-05) A low-confidence answer of the safety service's LLM can page on its own. Is that right?
 8. (D-05) In small hand-written sets, 16 of 40, 11 of 30 and 15 of 30 supportive replies near a method term are
    replaced. It is about two in three when the help is not on the list (11 of 16) or stands before the method term (7 of
@@ -1733,8 +1925,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
 16. (D-06) Are these paging rules right: a rise reopens an acknowledged episode; a re-page ends with a backup or the
     fallback mailbox and never with a primary alone; the backups are paged at once when nobody else is left, also in a
     short mail outage; one update per window goes to who acknowledged, and to the others when that fails?
-17. (D-28) Are the page, its two closing sentences and `not classified (open the patient record)` clear to a clinician
-    at night?
+17. (D-28) Are the page, its two closing sentences, `not classified (open the patient record)` and the SMS clear to a
+    clinician at night?
 18. (D-05) `SH-HURT-SELF` told as past pages nobody. Is ELEVATED right?
 19. (D-05) The bare keyword of case index 1 in `test_rev25_reconcile.py` is HIGH and no longer CRITICAL, the test id
     `rope-chair` no longer pages, and a `clinical_negative` word alone no longer pages. Is each of these right?

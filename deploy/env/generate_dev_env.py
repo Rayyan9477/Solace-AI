@@ -10,11 +10,15 @@ overlay every container reads the files written here instead, as strict containe
 
 It writes one file per secret source of deploy/env/env-contract.yaml that dev mounts:
 
-* a fresh value in the registry's format for every source strict requires, and the derived URLs that carry one;
+* a fresh value in the registry's format for every source strict requires, the RS256 signing keys among them (one for
+  user tokens, one of each service), and what is derived from those: the URLs with a password and the public keysets.
+  User tokens stay HS256 until ``AUTH_ALGORITHM=RS256`` is in .env, and HS256 ones are accepted until
+  ``AUTH_ACCEPT_LEGACY_HS256=false`` is there too, as in strict;
 * an empty file for the optional ones and for the SMTP login (``DEV_BLANK_SECRETS``): a generated value would switch
   a feature on with a false credential. A developer who needs such a key writes it into its file, never into .env,
   and recreates the containers (``docker compose up -d --force-recreate``);
 * ``BASIC_AUTH_HASH`` as a real bcrypt hash, with its password in ``BASIC_AUTH_PASSWORD`` (mounted nowhere);
+* ``key-ids.json``, which names the key material by ids for the manifests of the backups (deploy/key_ids.py);
 * unless ``--no-tls``, the three Postgres TLS files of ``scripts.db.gen_certs`` (dev does not mount them; a local
   strict stack does).
 
@@ -41,6 +45,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from deploy.env.registry import EnvVar, load_registry, secret_values_for_render, sources
+from deploy.key_ids import KEY_IDS_FILE, key_ids, key_ids_text
 from scripts.db import gen_certs
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -125,12 +130,13 @@ def generate(out_dir: Path, *, registry: Iterable[EnvVar] | None = None, rotate:
     values = secret_values_for_render(rows, "dev")
     if HASH_SOURCE in sources(rows, "dev"):
         values |= _basic_auth()
-    targets = [*values, *(gen_certs.FILES if with_tls else ())]
+    targets = [*values, KEY_IDS_FILE, *(gen_certs.FILES if with_tls else ())]
     present = [name for name in targets if (out_dir / name).exists()]
     if present and not rotate:
         raise FileExistsError(f"{out_dir} already holds {', '.join(present)}")
     # a value made here is never empty, so an empty one marks a file that belongs to the developer
     values = {name: value or _kept(out_dir, name) for name, value in values.items()}
+    values[KEY_IDS_FILE] = key_ids_text(key_ids(values))
 
     out_dir.mkdir(parents=True, exist_ok=True)
     _restrict(out_dir)
@@ -166,7 +172,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return exc.code if isinstance(exc.code, int) else 2
     try:
         names = generate(args.out, rotate=args.rotate, with_tls=not args.no_tls, mode=args.mode)
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         hint = "; pass --rotate to replace the generated values" if isinstance(exc, FileExistsError) else ""
         print(f"generate_dev_env: {exc}{hint}", file=sys.stderr)
         return 1

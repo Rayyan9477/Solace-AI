@@ -7,17 +7,20 @@ from __future__ import annotations
 import asyncio
 import copy
 import re
+import secrets
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from hashlib import blake2b
 from heapq import heappop, heappush
 from itertools import count
 from time import monotonic
 from typing import Any
 from uuid import UUID, uuid4
+from weakref import WeakValueDictionary
 
 import structlog
 from pydantic import BaseModel, Field
@@ -63,6 +66,7 @@ from .escalation import (
     EscalationResult,
     EscalationSettings,
 )
+from .risk_state import RECENT_LEVELS, RiskState, RiskStateRepository
 
 logger = structlog.get_logger(__name__)
 
@@ -84,6 +88,20 @@ _ESCALATE_TIMEOUT_SECONDS = 10.0
 # beside those that run after this long, because one can hang on a connection that is silent while new ones work.
 _SHUTDOWN_TIMEOUT_SECONDS = 4.0
 _SHUTDOWN_ATTEMPT_SECONDS = 1.5
+
+# The risk state of a user in the database (MVP-175). A check waits this long for the first read. A write goes on after the
+# answer. Few of each run at once, with their clean-up: on a silent database they must not take all the connections of the
+# pool (8), which the crisis records use too.
+_RISK_LOAD_TIMEOUT_SECONDS = 0.1
+_RISK_LOADS_AT_ONCE = 2
+_RISK_SAVE_TIMEOUT_SECONDS = 2.0
+_RISK_SAVES_AT_ONCE = 4
+# The class of the SQLSTATE of a row that breaks a constraint, such as the one of a user without an account.
+_REFUSED_ROW = "23"
+# The consumer cancels an attempt to erase a user after 30 s. The note of one that is older than this has no use any more.
+_ERASURE_NOTE_SECONDS = 60.0
+# The turns of a user whose level is kept, so that a repeated check stays the same turn.
+_MAX_TURNS_OF_A_USER = 20
 
 # The turns whose highest reading is kept, for a repeated check. The orchestrator repeats one within seconds.
 _MAX_REMEMBERED_TURNS = 10_000
@@ -263,6 +281,9 @@ class SafetyServiceSettings(BaseSettings):
     assessment_max_messages: int = Field(default=100, ge=1, description="Most messages one assessment accepts")
     assessment_model_budget_seconds: float = Field(
         default=1.5, gt=0, le=5, description="Time the LLM gets for all messages of one assessment together")
+    max_tracked_users: int = Field(default=10_000, gt=0, description="Most users whose state is kept in memory")
+    state_ttl_seconds: int = Field(
+        default=86_400, gt=0, description="How long the state of a user is kept in memory after their last check")
     model_config = SettingsConfigDict(env_prefix="SAFETY_SERVICE_", env_file=".env", extra="ignore")
 
 
@@ -347,6 +368,89 @@ class _PendingRecord:
     attempting: bool = False  # it is queued for an attempt, or one runs
 
 
+@dataclass
+class _Erasure:
+    """An attempt to erase a user, from ``purge_user_count`` to the end of ``purge_user``."""
+    began_at: float  # on the monotonic clock
+    saw_a_check: bool = False  # one that began after ``began_at``, so it can have stored a row after the DELETE
+
+
+class _UserRisk:
+    """What this process knows of the risk of a user: codes and ids. ``state`` is what the database gets of it."""
+
+    def __init__(self, user_id: UUID, *, is_loaded: bool) -> None:
+        self.state = RiskState(user_id)
+        self.is_loaded = is_loaded  # else the database may hold a crisis that is not in ``state``
+        self.saved = self.state  # what the database holds, as far as this process knows
+        self.is_erased = False  # a check or a save that still has it must not write anything of the user any more
+        self.failures = 0  # of the save, since the last one that worked
+        self.next_save_at = 0.0  # on the monotonic clock, after a failure
+        self._stored_levels: tuple[CrisisLevel, ...] = ()  # of the turns before this process
+        self._turns: dict[UUID, CrisisLevel] = {}  # the highest level of each turn of the user, in order
+        self._crisis_turns: deque[UUID] = deque(maxlen=_MAX_TURNS_OF_A_USER)
+        self._crisis_moment: float | None = None  # of the last crisis that this process saw, on the monotonic clock
+
+    def history(self) -> dict[str, Any]:
+        """What the crisis watch reads. A clock that is set forward does not end a watch that began here (WS-13.F8)."""
+        known = self.state.as_history()
+        return known if self._crisis_moment is None else {**known, LAST_CRISIS_MONOTONIC: self._crisis_moment}
+
+    def loaded(self, stored: RiskState | None) -> None:
+        """Take what the database holds. What this process saw before the answer came is newer, so it is added."""
+        if self.is_loaded:
+            return
+        self.is_loaded = True
+        if stored is not None:
+            self._stored_levels = tuple(map(_known_level, stored.recent_levels))
+            self.saved = stored
+            self.state = replace(self.state.merged_with(stored), recent_levels=self._recent_levels())
+
+    def levels_before(self, turn_id: UUID) -> list[CrisisLevel]:
+        """The levels of the last turns before ``turn_id``, the oldest first. A repeated turn does not count itself."""
+        levels = list(self._stored_levels)
+        for turn, level in self._turns.items():
+            if turn == turn_id:
+                break
+            levels.append(level)
+        return levels[-RECENT_LEVELS:]
+
+    def checked(self, turn_id: UUID, level: CrisisLevel, *, is_message: bool) -> None:
+        """Take the final level of a check. A turn is one entry and one crisis, however often it is checked.
+
+        Only a new message of the user is a level of the user, but a crisis in any text starts the crisis watch.
+        """
+        if is_message:
+            self._turns[turn_id] = max(level, self._turns.get(turn_id, level), key=level_rank)
+            if len(self._turns) > _MAX_TURNS_OF_A_USER:
+                del self._turns[next(iter(self._turns))]
+        self.state = replace(self.state, recent_levels=self._recent_levels())
+        if level_rank(level) >= level_rank(CrisisLevel.HIGH):
+            is_new = turn_id not in self._crisis_turns
+            if is_new:
+                self._crisis_turns.append(turn_id)
+            self._crisis_moment = monotonic()
+            self.state = replace(self.state, last_crisis_level=level.value, last_crisis_at=datetime.now(UTC),
+                                 crisis_events=self.state.crisis_events + is_new)
+
+    def _recent_levels(self) -> tuple[str, ...]:
+        return tuple(level.value for level in (*self._stored_levels, *self._turns.values())[-RECENT_LEVELS:])
+
+
+def _steady_clock() -> Callable[[], datetime]:
+    """The time by the monotonic clock. Setting the wall clock does not make a state older: with it the monotonic time of
+    the last crisis would go, which keeps the crisis watch just then (WS-13.F8)."""
+    began, moment = datetime.now(UTC), monotonic()
+    return lambda: began + timedelta(seconds=monotonic() - moment)
+
+
+def _known_level(text: str) -> CrisisLevel:
+    """A stored level. One that is not known is no signal, as in the crisis watch."""
+    try:
+        return CrisisLevel.from_string(text)
+    except ValueError:
+        return CrisisLevel.NONE
+
+
 def _most_severe_first(entry: _PendingRecord) -> int:
     return -level_rank(entry.decision.level)
 
@@ -401,16 +505,43 @@ class SafetyService(ServiceBase):
     def __init__(self, settings: SafetyServiceSettings | None = None,
                  crisis_detector: CrisisDetector | None = None,
                  escalation_manager: EscalationManager | None = None,
-                 event_publisher: SafetyEventPublisher | None = None) -> None:
+                 event_publisher: SafetyEventPublisher | None = None,
+                 risk_state_repository: RiskStateRepository | None = None,
+                 *, clock: Callable[[], datetime] | None = None) -> None:
+        """``clock`` gives the age of what is kept in memory, and nothing else: not the time of a crisis or of a retry.
+
+        Raises:
+            ValueError: the state of a user would be forgotten before their crisis watch ends.
+        """
         self._settings = settings or SafetyServiceSettings()
         self._crisis_detector = crisis_detector or CrisisDetector(CrisisDetectorSettings())
+        if self._settings.state_ttl_seconds < self._crisis_detector._settings.crisis_watch_seconds:
+            raise ValueError("SAFETY_SERVICE_STATE_TTL_SECONDS must not be shorter than CRISIS_WATCH_SECONDS")
         self._lexicon_detector = _without_model(self._crisis_detector)
         self._escalation_manager = escalation_manager or EscalationManager(EscalationSettings())
         self._event_publisher = event_publisher
-        self._assessment_cache: dict[UUID, AssessmentCache] = {}
-        self._user_risk_history: dict[UUID, dict[str, Any]] = {}
-        self._conversation_history: dict[UUID, list[str]] = {}
-        self._recent_turns: dict[UUID, deque[tuple[UUID, str]]] = {}
+        self._clock = clock or _steady_clock()
+        # The last write of each user, the oldest first. The three stores of a user are forgotten together (MVP-184).
+        self._last_writes: OrderedDict[UUID, datetime] = OrderedDict()
+        self._assessment_cache: OrderedDict[UUID, AssessmentCache] = OrderedDict()
+        self._risk_state_repository = risk_state_repository
+        self._user_risk_history: dict[UUID, _UserRisk] = {}
+        # The same, and those that only a running check, a running save or ``_unsaved_risks`` still has. A user never has
+        # two: the save would miss the crisis in the other one, and the erasure would not find it.
+        self._live_risks: WeakValueDictionary[UUID, _UserRisk] = WeakValueDictionary()
+        # The erasures that run, by a digest of the user: the user who is erased is not kept. A check is noted here because
+        # its state can be stored and forgotten before the erasure ends.
+        self._erasures: dict[bytes, _Erasure] = {}
+        # The last messages, without their text: the turn, a digest that only finds a repeated check, and whether the
+        # message holds a word of the trajectory. The key of the digest dies with the process.
+        self._recent_turns: dict[UUID, deque[tuple[UUID, bytes, bool]]] = {}
+        self._digest_key = secrets.token_bytes(32)
+        self._risk_saves: dict[UUID, asyncio.Task[None]] = {}  # the running save of each user
+        self._unsaved_risks: dict[UUID, _UserRisk] = {}  # those whose save failed, until the retry finds them stored
+        self._risk_load_slots = asyncio.Semaphore(_RISK_LOADS_AT_ONCE)
+        self._risk_save_slots = asyncio.Semaphore(_RISK_SAVES_AT_ONCE)
+        self._risk_load_timeout_seconds = _RISK_LOAD_TIMEOUT_SECONDS
+        self._risk_save_timeout_seconds = _RISK_SAVE_TIMEOUT_SECONDS
         # The highest reading of a turn, by turn, user, and whether the text was the reply of the assistant.
         self._turn_readings: dict[tuple[UUID, UUID, bool], DetectionResult] = {}
         self._pending_records: dict[tuple[UUID, UUID], _PendingRecord] = {}  # by turn and user
@@ -457,6 +588,9 @@ class SafetyService(ServiceBase):
         that only briefly and never depends on it: what fails is retried in the background. ``turn_id`` makes a
         repeated check of the same turn one decision, whose level never goes down, in the record and in the answer;
         without it every call is a turn of its own.
+
+        The risk state of the user is read before and written after, under the same rule: the answer waits for it only
+        briefly, and a failure is a WARNING. Nothing is kept about a user who is erased while the check runs.
         """
         start_time = time.perf_counter()
         turn = turn_id or uuid4()
@@ -465,23 +599,23 @@ class SafetyService(ServiceBase):
             self._stats["pre_checks"] += 1
         elif check_type == "post_check":
             self._stats["post_checks"] += 1
-        self._update_conversation_history(user_id, content, turn)
-        user_risk_history = self._user_risk_history.get(user_id, {})
-        conversation_history = self._conversation_history.get(user_id, [])
+        risk = await self._loaded_risk(user_id)
         detection_result = await self._crisis_detector.detect(
             content=content,
             context=context or {},
-            conversation_history=conversation_history,
-            user_risk_history=user_risk_history,
+            user_risk_history=risk.history(),
+            recent_words=self._recent_words(user_id, content, turn, keep=not risk.is_erased),
+            recent_levels=risk.levels_before(turn),
         )
-        if turn_id is not None:
+        if turn_id is not None and not risk.is_erased:
             detection_result = self._highest_reading((turn_id, user_id, check_type == "post_check"), detection_result)
         is_safe = detection_result.crisis_level in (CrisisLevel.NONE, CrisisLevel.LOW)
         requires_escalation = detection_result.crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
         requires_human_review = detection_result.crisis_level == CrisisLevel.CRITICAL
         if detection_result.crisis_level != CrisisLevel.NONE:
             self._stats["crises_detected"] += 1
-            self._update_user_risk_history(user_id, detection_result)
+        if not risk.is_erased:  # during the detection; nothing would delete the row again
+            self._risk_of(user_id).checked(turn, detection_result.crisis_level, is_message=check_type == "pre_check")
         protective_factors = self._identify_protective_factors(
             # The text of a post_check is the reply of the assistant, so it is no evidence about the user.
             "" if check_type == "post_check" else content, context or {})
@@ -501,8 +635,10 @@ class SafetyService(ServiceBase):
             categories=detection_result.categories,
             turn_id=turn,
         )
-        self._cache_assessment(user_id, result)
+        if not risk.is_erased:
+            self._cache_assessment(user_id, result)
 
+        risk_save, save_started = self._start_risk_save(user_id), monotonic()
         if requires_escalation:
             await self._record_or_retry(_CrisisDecision(
                 user_id=user_id,
@@ -528,6 +664,8 @@ class SafetyService(ServiceBase):
                 categories=result.categories,
                 detection_time_ms=detection_time_ms,
             ))
+        if risk_save is not None:
+            await self._wait_until(save_started + self._record_timeout_seconds, {risk_save})
 
         logger.info("safety_check_completed", user_id=str(user_id), check_type=check_type,
             crisis_level=detection_result.crisis_level.value, is_safe=is_safe, time_ms=detection_time_ms)
@@ -684,6 +822,7 @@ class SafetyService(ServiceBase):
         """Start another attempt for every decision that is due and has none, without waiting for any.
 
         Few run at the same time. When one ends, the most severe decision that waits is next, whenever it came.
+        It also starts the saves of the risk states that failed and are due, but does not return them.
         """
         if self._record_retry_closed:
             return []
@@ -692,7 +831,9 @@ class SafetyService(ServiceBase):
         for entry in due:
             entry.attempting = True
             heappush(self._record_queue, (_most_severe_first(entry), next(self._record_queue_order), entry))
-        return [self._keep(asyncio.create_task(self._attempt_next())) for _ in due]
+        attempts = [self._keep(asyncio.create_task(self._attempt_next())) for _ in due]
+        self._start_unsaved_risks(due_at=now)
+        return attempts
 
     async def _attempt_next(self) -> bool:
         """Wait for a slot, and then try the decision that is the first of the queue by now."""
@@ -722,26 +863,177 @@ class SafetyService(ServiceBase):
             del self._pending_records[key]
         return recorded
 
+    # ------------------------------------------------------------------ the risk state of a user (WS-12.15)
+
+    def _track(self, user_id: UUID) -> None:
+        """Note a write for ``user_id``. Before it goes who had none for too long, and after it who is over the cap."""
+        now, ttl = self._clock(), timedelta(seconds=self._settings.state_ttl_seconds)
+        while self._last_writes and now - next(iter(self._last_writes.values())) > ttl:
+            self._forget_oldest()
+        self._last_writes[user_id] = now
+        self._last_writes.move_to_end(user_id)
+        if len(self._last_writes) > self._settings.max_tracked_users:
+            self._forget_oldest()
+
+    def _forget_oldest(self) -> None:
+        """Forget a user until their next check, which asks the database again. This is no erasure: what is in use goes on,
+        and what is not stored yet stays."""
+        user_id, _ = self._last_writes.popitem(last=False)
+        self._user_risk_history.pop(user_id, None)
+        self._recent_turns.pop(user_id, None)
+        self._assessment_cache.pop(user_id, None)
+
+    def _risk_of(self, user_id: UUID) -> _UserRisk:
+        self._track(user_id)
+        risk = self._live_risks.get(user_id)
+        if risk is None:
+            risk = self._live_risks[user_id] = _UserRisk(user_id, is_loaded=self._risk_state_repository is None)
+            if (erasure := self._erasures.get(self._erasure_key(user_id))) is not None:
+                erasure.saw_a_check = True
+        self._user_risk_history[user_id] = risk
+        return risk
+
+    async def _loaded_risk(self, user_id: UUID) -> _UserRisk:
+        """The risk of ``user_id``, with what the database holds. Without its answer this check does without, and the next
+        one asks again: a read that failed is not an empty history."""
+        risk, repository = self._risk_of(user_id), self._risk_state_repository
+        if repository is not None and not risk.is_loaded:
+            async def load() -> RiskState | None:
+                async with self._risk_load_slots:  # also for the clean-up of a load that is given up
+                    return await repository.load(user_id)
+
+            stored, error = await self._run_within(load, self._risk_load_timeout_seconds)
+            if error is None:
+                risk.loaded(stored)
+            else:
+                self._risk_state_unavailable("load", user_id, error)
+        return risk
+
+    def _start_risk_save(self, user_id: UUID) -> asyncio.Task[None] | None:
+        """Write the state of ``user_id`` in the background when it changed. One save per user: it takes what comes later."""
+        risk = self._live_risks.get(user_id)
+        if self._risk_state_repository is None or risk is None or risk.state == risk.saved:
+            return None
+        running = self._risk_saves.get(user_id)
+        if running is None or running.done():
+            running = self._keep(asyncio.create_task(self._save_risk(risk, self._risk_state_repository)))
+            self._risk_saves[user_id] = running
+            running.add_done_callback(lambda done: self._risk_save_ended(user_id, done))
+        return running
+
+    def _start_unsaved_risks(self, due_at: float | None = None) -> None:
+        """Start the saves that failed: all, or those that are due at ``due_at`` as far as there are slots, so that the
+        save of a new crisis does not wait behind them. The users with a crisis come first."""
+        due = [(user_id, risk) for user_id, risk in self._unsaved_risks.items()
+               if due_at is None or risk.next_save_at <= due_at]
+        for user_id, _ in sorted(due, key=lambda entry: entry[1].state.last_crisis_at is None):
+            if due_at is not None and len(self._risk_saves) >= _RISK_SAVES_AT_ONCE:
+                return
+            if self._start_risk_save(user_id) is None:  # there is nothing to write any more
+                del self._unsaved_risks[user_id]
+
+    def _risk_save_failed(self, risk: _UserRisk, error: Exception) -> None:
+        """Plan the next attempt: the user may be quiet until this process ends, and the crisis watch would be lost.
+
+        Not when the database refused the row itself. Then only the next check of the user tries again. The same goes for
+        a user without a new crisis when as many saves as users are tracked wait already: an outage must not fill the memory.
+        """
+        user_id = risk.state.user_id
+        if risk.is_erased:
+            return
+        if str(getattr(error, "sqlstate", None)).startswith(_REFUSED_ROW):
+            self._unsaved_risks.pop(user_id, None)
+            return
+        has_new_crisis = risk.state.last_crisis_at != risk.saved.last_crisis_at
+        is_full = len(self._unsaved_risks) >= self._settings.max_tracked_users
+        if is_full and not has_new_crisis and user_id not in self._unsaved_risks:
+            return
+        risk.failures += 1
+        risk.next_save_at = monotonic() + compute_backoff_seconds(
+            risk.failures, self._record_retry_backoff_base, _RECORD_RETRY_BACKOFF_MAX_SECONDS)
+        self._unsaved_risks[user_id] = risk
+
+    def _risk_save_ended(self, user_id: UUID, save: asyncio.Task[None]) -> None:
+        if self._risk_saves.get(user_id) is save:
+            del self._risk_saves[user_id]
+
+    async def _save_risk(self, risk: _UserRisk, repository: RiskStateRepository) -> None:
+        """Write ``risk`` until the database has its newest state, or fails for it.
+
+        A state that was never loaded is loaded first, so that the levels in the database are not lost. Unlike
+        ``_run_within`` this waits for the clean-up of a write that is given up: the erasure must know that it is over.
+        """
+        while risk.state != risk.saved and not risk.is_erased:
+            operation = "save"
+            async with self._risk_save_slots:
+                state = risk.state
+                try:
+                    async with asyncio.timeout(self._risk_save_timeout_seconds):
+                        if not risk.is_loaded:
+                            operation = "load"
+                            risk.loaded(await repository.load(state.user_id))
+                            operation, state = "save", risk.state
+                        await repository.save(state)
+                    risk.saved, risk.failures = state, 0
+                except Exception as e:
+                    self._risk_state_unavailable(operation, state.user_id, e)
+                    self._risk_save_failed(risk, e)
+                    if risk.state == state:  # else a later check changed it, and relies on this task to write that
+                        return
+
+    @staticmethod
+    def _risk_state_unavailable(operation: str, user_id: UUID, error: BaseException) -> None:
+        # Type only: the message can quote the row or the database address.
+        logger.warning("risk_state_unavailable", operation=operation, error_type=type(error).__name__,
+                       user_id=str(user_id))
+
     # ------------------------------------------------------------------ the erasure of a user (WS-12.12)
+
+    def _erasure_key(self, user_id: UUID) -> bytes:
+        return blake2b(user_id.bytes, key=self._digest_key, digest_size=16).digest()
+
+    def _saw_a_check(self, key: bytes) -> bool:
+        return (erasure := self._erasures.get(key)) is not None and erasure.saw_a_check
+
+    def _note_erasure(self, user_id: UUID) -> None:
+        """Note from here on whether a check of ``user_id`` begins. An earlier attempt does not count: the row is deleted
+        after this. The attempts that were cancelled before ``purge_user`` go."""
+        now = monotonic()
+        self._erasures = {key: erasure for key, erasure in self._erasures.items()
+                          if now - erasure.began_at <= _ERASURE_NOTE_SECONDS}
+        self._erasures[self._erasure_key(user_id)] = _Erasure(began_at=now)
 
     async def purge_user(self, user_id: UUID) -> None:
         """``purge_user_count`` as the last step of the erasure, after the escalations and the event rows.
 
         A check that still ran, or an open record that is stored only now, can have left a crisis record with the real
-        id since. It gets the pseudonym here, but its events are still there, so the erasure must be tried again.
+        id since. It gets the pseudonym here, but its events are still there, so the erasure must be tried again. Such a
+        check can also have stored the risk state again, after the row was deleted.
 
         Raises:
             EscalationNotRecordedError: see ``purge_user_count``.
-            RuntimeError: there was such a record. The next attempt does not find it again.
+            RuntimeError: there was such a record or state. The next attempt does not find it again.
         """
-        await self.purge_user_count(user_id)
-        if late := await self._escalation_manager.pseudonymize_user(user_id):
-            logger.warning("safety_erasure_found_late_records", records=late)
-            raise RuntimeError("a crisis record of the user was stored during the erasure")
+        key = self._erasure_key(user_id)
+        had_state = user_id in self._live_risks or self._saw_a_check(key)
+        try:
+            await self.purge_user_count(user_id)
+            if late := await self._escalation_manager.pseudonymize_user(user_id):
+                logger.warning("safety_erasure_found_late_records", records=late)
+                raise RuntimeError("a crisis record of the user was stored during the erasure")
+            # Every check has a state from its start on, so this also finds one that began while the two calls waited, and
+            # one that has ended and was forgotten since.
+            if self._risk_state_repository is not None and (had_state or self._saw_a_check(key)):
+                logger.warning("safety_erasure_found_late_risk_state")
+                raise RuntimeError("the risk state of the user can have been stored during the erasure")
+        finally:
+            self._erasures.pop(key, None)
 
     async def purge_user_count(self, user_id: UUID | str) -> int:
-        """Drop what this process holds about ``user_id``: the messages, the risk history, the turns, the cache.
+        """Drop what this process holds about ``user_id``: the risk history, the turns, the cache.
 
+        A save of the risk state that still runs is cancelled, and this waits until it is over: it could commit after the
+        store that deletes the row, which comes next.
         A crisis record of the user that is not stored yet is tried once more now, whatever its backoff says, and is
         never dropped. Returns the number of dropped entries. Safe to repeat.
 
@@ -750,13 +1042,22 @@ class SafetyService(ServiceBase):
                 would be stored after it with the real id, and dropping it would lose a page.
         """
         uid = UUID(str(user_id))
+        self._note_erasure(uid)
         # First, because the records wait for the database, and the erasure cuts off a store that hangs.
+        if (risk := self._live_risks.pop(uid, None)) is not None:
+            risk.is_erased = True
         dropped = sum(state.pop(uid, None) is not None for state in (
-            self._conversation_history, self._recent_turns, self._user_risk_history, self._assessment_cache))
+            self._recent_turns, self._user_risk_history, self._assessment_cache))
+        self._last_writes.pop(uid, None)
+        self._unsaved_risks.pop(uid, None)
         for key in [key for key in self._turn_readings if key[1] == uid]:
             del self._turn_readings[key]
             dropped += 1
-        attempts = []
+        attempts: list[asyncio.Task[Any]] = []
+        if (save := self._risk_saves.get(uid)) is not None:
+            if not save.cancelling():  # else it is on its way out: a second cancel would cut its clean-up short
+                save.cancel()
+            attempts.append(save)
         for entry in self._open_records_of(uid):
             if not entry.attempting:
                 entry.attempting = True
@@ -787,6 +1088,9 @@ class SafetyService(ServiceBase):
                 await self._wait_until(round_ends, fresh)
                 if self._pending_records:
                     await asyncio.sleep(max(0.0, round_ends - monotonic()))
+            # Then the risk states: a save that runs, and once more those that failed.
+            await self._wait_until(deadline, self._risk_saves.values())
+            self._start_unsaved_risks()
             # Also the publishes in the background, and the clean-up of attempts that were given up: the event plane and
             # the pool stop after this service.
             await self._wait_until(deadline, self._background)
@@ -995,7 +1299,7 @@ class SafetyService(ServiceBase):
             "initialized": self._initialized,
             "statistics": self._stats,
             "escalation_statistics": escalation_stats,
-            "active_users_monitored": len(self._conversation_history),
+            "active_users_monitored": len(self._user_risk_history),
             "cached_assessments": len(self._assessment_cache),
             "settings": {
                 "pre_check_enabled": self._settings.enable_pre_check,
@@ -1009,28 +1313,17 @@ class SafetyService(ServiceBase):
         """Get service statistics counters."""
         return self._stats
 
-    def _update_conversation_history(self, user_id: UUID, content: str, turn_id: UUID) -> None:
-        """Update conversation history for user. A repeated check of a turn adds nothing: it is the same message."""
-        turns = self._recent_turns.setdefault(user_id, deque(maxlen=self._settings.max_history_messages))
-        if (turn_id, content) in turns:
-            return
-        turns.append((turn_id, content))
-        if user_id not in self._conversation_history:
-            self._conversation_history[user_id] = []
-        self._conversation_history[user_id].append(content)
-        if len(self._conversation_history[user_id]) > self._settings.max_history_messages:
-            self._conversation_history[user_id] = self._conversation_history[user_id][-self._settings.max_history_messages:]
-
-    def _update_user_risk_history(self, user_id: UUID, detection: DetectionResult) -> None:
-        """Update user's risk history."""
-        if user_id not in self._user_risk_history:
-            self._user_risk_history[user_id] = {"previous_crisis_events": 0, "recent_escalation": False}
-        if detection.crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL):
-            self._user_risk_history[user_id]["previous_crisis_events"] += 1
-            self._user_risk_history[user_id]["recent_escalation"] = True
-            self._user_risk_history[user_id]["last_crisis_level"] = detection.crisis_level.value
-            self._user_risk_history[user_id]["last_crisis_time"] = datetime.now(UTC).isoformat()
-            self._user_risk_history[user_id][LAST_CRISIS_MONOTONIC] = monotonic()
+    def _recent_words(self, user_id: UUID, content: str, turn_id: UUID, *, keep: bool = True) -> list[bool]:
+        """Note the message, and return of the last ones, this one included, whether each holds a word of the trajectory.
+        A repeated check of a turn adds nothing: it is the same message. Without ``keep`` only this one counts."""
+        if not keep:
+            return [self._crisis_detector.holds_listed_word(content)]
+        self._track(user_id)
+        digest = blake2b(content.encode("utf-8", "surrogatepass"), key=self._digest_key, digest_size=16).digest()
+        messages = self._recent_turns.setdefault(user_id, deque(maxlen=self._settings.max_history_messages))
+        if not any(message[:2] == (turn_id, digest) for message in messages):
+            messages.append((turn_id, digest, self._crisis_detector.holds_listed_word(content)))
+        return [holds_listed_word for _, _, holds_listed_word in messages]
 
     def _identify_protective_factors(self, content: str, context: dict[str, Any]) -> list[dict[str, Any]]:
         """Protective factors as evidence for the clinician. They never change the level or the score (MVP-176, D-05)."""
@@ -1062,7 +1355,9 @@ class SafetyService(ServiceBase):
     def _cache_assessment(self, user_id: UUID, result: SafetyCheckResult) -> None:
         """Cache assessment result with TTL enforcement."""
         if self._settings.cache_assessments:
-            self._assessment_cache[user_id] = AssessmentCache(user_id=user_id, assessment=result)
+            self._track(user_id)
+            self._assessment_cache[user_id] = AssessmentCache(user_id=user_id, assessment=result, timestamp=self._clock())
+            self._assessment_cache.move_to_end(user_id)
             # Evict expired entries to prevent unbounded growth
             self._evict_expired_cache()
 
@@ -1071,22 +1366,20 @@ class SafetyService(ServiceBase):
         entry = self._assessment_cache.get(user_id)
         if entry is None:
             return None
-        elapsed = (datetime.now(UTC) - entry.timestamp).total_seconds()
+        elapsed = (self._clock() - entry.timestamp).total_seconds()
         if elapsed > self._settings.assessment_cache_ttl_seconds:
             del self._assessment_cache[user_id]
             return None
         return entry.assessment
 
     def _evict_expired_cache(self) -> None:
-        """Remove expired assessment cache entries."""
-        now = datetime.now(UTC)
+        """Remove expired assessment cache entries. They are in the order of their writes, so the oldest come first."""
+        now = self._clock()
         ttl = self._settings.assessment_cache_ttl_seconds
-        expired = [
-            uid for uid, entry in self._assessment_cache.items()
-            if (now - entry.timestamp).total_seconds() > ttl
-        ]
-        for uid in expired:
-            del self._assessment_cache[uid]
+        while self._assessment_cache:
+            if (now - next(iter(self._assessment_cache.values())).timestamp).total_seconds() <= ttl:
+                return
+            self._assessment_cache.popitem(last=False)
 
     def _predict_risk_trajectory(self, messages: list[str], current_level: CrisisLevel) -> dict[str, Any]:
         """Predict risk trajectory based on message patterns."""

@@ -470,6 +470,63 @@ tests:
               summary: "safety-service is down or not ready"
               runbook_url: docs/runbooks/alerting.md#servicenotready
 
+  # --- ContainerUnhealthy (MVP-119, WS-04.13) --------------------------------------------------------------------
+  - name: a dead background task fires, and the restart that follows keeps the one alert until 20 minutes later
+    interval: 15s
+    input_series:
+      # the consumer dies at 5m15s, autoheal restarts the service at 9m, and it answers again at 11m15s
+      - series: 'solace_background_task_up{job="solace-services",service="notification-service",task="consumer"}'
+        values: '1x20 0x14 stale _x7 1x100'
+      - series: 'solace_background_task_up{job="solace-services",service="notification-service",task="repager"}'
+        values: '1x35 stale _x7 1x100'
+      - series: 'process_start_time_seconds{job="solace-services",service="notification-service"}'
+        values: '1000x35 stale _x7 2000x100'
+      - series: 'solace_background_task_up{job="solace-services",service="user-service",task="sweeper"}'
+        values: '1x145'
+      - series: 'process_start_time_seconds{job="solace-services",service="user-service"}'
+        values: '1000x145'
+    alert_rule_test:
+      - {eval_time: 6m, alertname: ContainerUnhealthy, exp_alerts: []}
+      - eval_time: 6m30s
+        alertname: ContainerUnhealthy
+        exp_alerts:
+          - &unhealthy
+            exp_labels: {severity: page, service: notification-service}
+            exp_annotations:
+              summary: "notification-service was restarted within the last 15 minutes, or one of its background tasks is dead"
+              runbook_url: docs/runbooks/alerting.md#containerunhealthy
+      - {eval_time: 10m30s, alertname: ContainerUnhealthy, exp_alerts: [*unhealthy]}
+      - {eval_time: 12m, alertname: ContainerUnhealthy, exp_alerts: [*unhealthy]}
+      - {eval_time: 23m, alertname: ContainerUnhealthy, exp_alerts: [*unhealthy]}
+      - {eval_time: 30m, alertname: ContainerUnhealthy, exp_alerts: []}
+
+  - name: a hung service cannot be scraped, so its alert comes a minute after the restart
+    interval: 15s
+    input_series:
+      - series: 'process_start_time_seconds{job="solace-services",service="notification-service"}'
+        values: '1000x20 stale _x11 1500x60'
+    alert_rule_test:
+      - {eval_time: 8m, alertname: ContainerUnhealthy, exp_alerts: []}
+      - {eval_time: 8m45s, alertname: ContainerUnhealthy, exp_alerts: []}
+      - {eval_time: 9m30s, alertname: ContainerUnhealthy, exp_alerts: [*unhealthy]}
+
+  - name: a first start, a scrape gap without a restart, a task that is down for seconds and another job stay silent
+    interval: 15s
+    input_series:
+      - series: 'process_start_time_seconds{job="solace-services",service="user-service"}'
+        values: '_x20 1000x100'
+      - series: 'process_start_time_seconds{job="solace-services",service="safety-service"}'
+        values: '1000x20 stale _x19 1000x80'
+      - series: 'solace_background_task_up{job="solace-services",service="memory-service",task="consumer"}'
+        values: '1x20 0x2 1x97'
+      - series: 'process_start_time_seconds{job="node",instance="node-exporter:9100"}'
+        values: '1000x20 2000x100'
+    alert_rule_test:
+      - {eval_time: 6m, alertname: ContainerUnhealthy, exp_alerts: []}
+      - {eval_time: 7m, alertname: ContainerUnhealthy, exp_alerts: []}
+      - {eval_time: 11m30s, alertname: ContainerUnhealthy, exp_alerts: []}
+      - {eval_time: 20m, alertname: ContainerUnhealthy, exp_alerts: []}
+
   # --- RateLimitBackendErrors (D-26) -------------------------------------------------------------------------
   - name: rate-limit backend errors fire per service, on an existing counter and on one born at 1
     interval: 15s
@@ -589,6 +646,358 @@ tests:
       # a full hour after the last failure, not after the first
       - {eval_time: 1h30m, alertname: TokenRevocationCheckErrors, exp_alerts: [*revocation_user_held]}
       - {eval_time: 1h37m, alertname: TokenRevocationCheckErrors, exp_alerts: []}
+
+  # --- HostDiskUsage (WS-04.12) --------------------------------------------------------------------------------
+  - name: a disk at 81% fires after 10 minutes, once per mountpoint; exactly 80% does not
+    interval: 15s
+    input_series:
+      - series: 'node_filesystem_size_bytes{job="node",instance="node-exporter:9100",device="/dev/vda1",fstype="ext4",mountpoint="/"}'
+        values: '100x120'
+      - series: 'node_filesystem_avail_bytes{job="node",instance="node-exporter:9100",device="/dev/vda1",fstype="ext4",mountpoint="/"}'
+        values: '50x20 19x60 50x40'
+      - series: 'node_filesystem_size_bytes{job="node",instance="node-exporter:9100",device="/dev/vdb",fstype="xfs",mountpoint="/mnt/solace-backup"}'
+        values: '100x120'
+      - series: 'node_filesystem_avail_bytes{job="node",instance="node-exporter:9100",device="/dev/vdb",fstype="xfs",mountpoint="/mnt/solace-backup"}'
+        values: '20x120'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: HostDiskUsage, exp_alerts: []}
+      - eval_time: 15m30s
+        alertname: HostDiskUsage
+        exp_alerts:
+          - &disk_root
+            exp_labels: {severity: page, mountpoint: /}
+            exp_annotations:
+              summary: "The disk of the host behind / is more than 80% full"
+              runbook_url: docs/runbooks/alerting.md#hostdiskusage
+      # freed at 20m15s
+      - {eval_time: 22m, alertname: HostDiskUsage, exp_alerts: [*disk_root]}
+      - {eval_time: 27m, alertname: HostDiskUsage, exp_alerts: []}
+
+  - name: a restart of node-exporter does not resolve a firing disk alert
+    interval: 15s
+    input_series:
+      - series: 'node_filesystem_size_bytes{job="node",device="/dev/vda1",fstype="ext4",mountpoint="/"}'
+        values: '100x60 stale _x3 100x60'
+      - series: 'node_filesystem_avail_bytes{job="node",device="/dev/vda1",fstype="ext4",mountpoint="/"}'
+        values: '5x60 stale _x3 5x60'
+    alert_rule_test:
+      - {eval_time: 15m45s, alertname: HostDiskUsage, exp_alerts: [*disk_root]}
+
+  - name: file systems that are full by nature stay silent
+    interval: 15s
+    input_series:
+      - series: 'node_filesystem_size_bytes{job="node",device="tmpfs",fstype="tmpfs",mountpoint="/run"}'
+        values: '100x80'
+      - series: 'node_filesystem_avail_bytes{job="node",device="tmpfs",fstype="tmpfs",mountpoint="/run"}'
+        values: '0x80'
+      - series: 'node_filesystem_size_bytes{job="node",device="overlay",fstype="overlay",mountpoint="/merged"}'
+        values: '100x80'
+      - series: 'node_filesystem_avail_bytes{job="node",device="overlay",fstype="overlay",mountpoint="/merged"}'
+        values: '0x80'
+      - series: 'node_filesystem_size_bytes{job="node",device="/dev/loop0",fstype="squashfs",mountpoint="/snap/core"}'
+        values: '100x80'
+      - series: 'node_filesystem_avail_bytes{job="node",device="/dev/loop0",fstype="squashfs",mountpoint="/snap/core"}'
+        values: '0x80'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: HostDiskUsage, exp_alerts: []}
+
+  # --- NodeExporterDown ----------------------------------------------------------------------------------------
+  - name: a dead node-exporter fires after 5 minutes; a restart and another dead target do not
+    interval: 15s
+    input_series:
+      - series: 'up{job="node",instance="node-exporter:9100"}'
+        values: '1x20 0x8 1x20 0x40'
+      - series: 'up{job="solace-services",instance="user-service:8001",service="user-service"}'
+        values: '0x90'
+    alert_rule_test:
+      - {eval_time: 7m, alertname: NodeExporterDown, exp_alerts: []}
+      - {eval_time: 17m, alertname: NodeExporterDown, exp_alerts: []}
+      - eval_time: 18m
+        alertname: NodeExporterDown
+        exp_alerts:
+          - exp_labels: {severity: page, job: node, instance: "node-exporter:9100"}
+            exp_annotations:
+              summary: "node-exporter is down: nobody watches the disks, the backups and the nightly audit check"
+              runbook_url: docs/runbooks/alerting.md#nodeexporterdown
+
+  # --- BackupStale and WalArchiveStale -------------------------------------------------------------------------
+  # time() is 0 at the start of a test, so a negative stamp is a backup from before it.
+  - name: a base backup older than 26 hours fires 5 minutes later, and a new one ends it; fresh WAL changes nothing
+    interval: 15s
+    input_series:
+      # 26 hours old at 10m; a new backup at 25m
+      - series: 'solace_backup_last_success_timestamp_seconds{job="node",instance="node-exporter:9100",store="postgres_base"}'
+        values: '-93000x100 1500x40'
+      - series: 'solace_backup_last_success_timestamp_seconds{job="node",instance="node-exporter:9100",store="postgres_wal"}'
+        values: '0+15x140'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: BackupStale, exp_alerts: []}
+      - eval_time: 15m30s
+        alertname: BackupStale
+        exp_alerts: &backup
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "The last base backup of Postgres is older than 26 hours, or its age is unknown"
+              runbook_url: docs/runbooks/alerting.md#backupstale
+      - {eval_time: 26m, alertname: BackupStale, exp_alerts: []}
+      - {eval_time: 30m, alertname: WalArchiveStale, exp_alerts: []}
+
+  - name: without a backup agent both alerts fire after 5 minutes
+    interval: 15s
+    input_series:
+      - series: 'up{job="node",instance="node-exporter:9100"}'
+        values: '1x40'
+    alert_rule_test:
+      - {eval_time: 4m30s, alertname: BackupStale, exp_alerts: []}
+      - {eval_time: 4m30s, alertname: WalArchiveStale, exp_alerts: []}
+      - {eval_time: 5m30s, alertname: BackupStale, exp_alerts: *backup}
+      - eval_time: 5m30s
+        alertname: WalArchiveStale
+        exp_alerts: &wal
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "Postgres WAL has not reached the backup target for more than 20 minutes, or its age is unknown"
+              runbook_url: docs/runbooks/alerting.md#walarchivestale
+
+  - name: a base stamp alone does not hide that no WAL was ever archived
+    interval: 15s
+    input_series:
+      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_base"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 6m, alertname: BackupStale, exp_alerts: []}
+      - {eval_time: 6m, alertname: WalArchiveStale, exp_alerts: *wal}
+
+  - name: stamps that disappear are the last known ones for 30 minutes, and then unknown
+    interval: 15s
+    input_series:
+      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_base"}'
+        values: '0x40 stale'
+    alert_rule_test:
+      - {eval_time: 44m, alertname: BackupStale, exp_alerts: []}
+      - {eval_time: 46m, alertname: BackupStale, exp_alerts: *backup}
+
+  # The runbook promises these times: WAL about 25 minutes after node-exporter stopped, the base backup about 35.
+  - name: when node-exporter dies with fresh stamps, the WAL alert comes first, 10 minutes before the other one
+    interval: 15s
+    input_series:
+      # gone at 10m15s
+      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_wal"}'
+        values: '0+15x40 stale'
+      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_base"}'
+        values: '0x40 stale'
+    alert_rule_test:
+      - {eval_time: 34m, alertname: WalArchiveStale, exp_alerts: []}
+      - {eval_time: 36m, alertname: WalArchiveStale, exp_alerts: *wal}
+      - {eval_time: 44m, alertname: BackupStale, exp_alerts: []}
+      - {eval_time: 46m, alertname: BackupStale, exp_alerts: *backup}
+
+  - name: a firing backup alert does not resolve because its stamps disappear
+    interval: 15s
+    input_series:
+      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_base"}'
+        values: '-100000x40 stale'
+      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_wal"}'
+        values: '-100000x40 stale'
+    alert_rule_test:
+      - {eval_time: 6m, alertname: BackupStale, exp_alerts: *backup}
+      - {eval_time: 12m, alertname: BackupStale, exp_alerts: *backup}
+      - {eval_time: 39m30s, alertname: BackupStale, exp_alerts: *backup}
+      - {eval_time: 40m30s, alertname: BackupStale, exp_alerts: *backup}
+      - {eval_time: 1h, alertname: BackupStale, exp_alerts: *backup}
+      - {eval_time: 40m30s, alertname: WalArchiveStale, exp_alerts: *wal}
+
+  - name: WAL that is not shipped for 20 minutes fires 5 minutes later, and the next shipment ends it
+    interval: 15s
+    input_series:
+      # 20 minutes old at 10m; shipped again from 20m on
+      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_wal"}'
+        values: '-600x80 1200+15x40'
+      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_base"}'
+        values: '0x120'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: WalArchiveStale, exp_alerts: []}
+      - {eval_time: 15m30s, alertname: WalArchiveStale, exp_alerts: *wal}
+      - {eval_time: 21m, alertname: WalArchiveStale, exp_alerts: []}
+      - {eval_time: 21m, alertname: BackupStale, exp_alerts: []}
+
+  # --- AuditWriteFailures --------------------------------------------------------------------------------------
+  - name: a lost audit row fires per service, on an existing counter and on one born at 1
+    interval: 15s
+    input_series:
+      - series: 'solace_audit_write_failures_total{service="user-service"}'
+        values: '0x40 1x300'
+      - series: 'solace_audit_write_failures_total{service="therapy-service"}'
+        values: '_x40 1x300'
+      - series: 'solace_audit_write_failures_total{service="memory-service"}'
+        values: '0x340'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: AuditWriteFailures, exp_alerts: []}
+      - eval_time: 11m
+        alertname: AuditWriteFailures
+        exp_alerts:
+          - &audit_user_held
+            exp_labels: {severity: page, service: user-service}
+            exp_annotations:
+              summary: "user-service could not write an audit row, so the audit trail has a gap"
+              runbook_url: docs/runbooks/alerting.md#auditwritefailures
+          - &audit_user_now
+            exp_labels: {severity: page, service: user-service, failing: now}
+            exp_annotations:
+              summary: "user-service could not write an audit row in the last 5 minutes"
+              runbook_url: docs/runbooks/alerting.md#auditwritefailures
+          - &audit_therapy_held
+            exp_labels: {severity: page, service: therapy-service}
+            exp_annotations:
+              summary: "therapy-service could not write an audit row, so the audit trail has a gap"
+              runbook_url: docs/runbooks/alerting.md#auditwritefailures
+          - exp_labels: {severity: page, service: therapy-service, failing: now}
+            exp_annotations:
+              summary: "therapy-service could not write an audit row in the last 5 minutes"
+              runbook_url: docs/runbooks/alerting.md#auditwritefailures
+      - {eval_time: 1h10m, alertname: AuditWriteFailures, exp_alerts: [*audit_user_held, *audit_therapy_held]}
+      - {eval_time: 1h17m, alertname: AuditWriteFailures, exp_alerts: []}
+
+  # The held alert is already known to Alertmanager. Only the return of failing="now" makes it mail the second failure.
+  - name: AuditWriteFailures, a second failure while the first one is still held is visible as a new alert
+    interval: 15s
+    input_series:
+      - series: 'solace_audit_write_failures_total{service="user-service"}'
+        values: '0x40 1x79 2x20'
+    alert_rule_test:
+      - {eval_time: 29m, alertname: AuditWriteFailures, exp_alerts: [*audit_user_held]}
+      - {eval_time: 31m, alertname: AuditWriteFailures, exp_alerts: [*audit_user_held, *audit_user_now]}
+
+  # --- AuditChainVerifyFailed ----------------------------------------------------------------------------------
+  # Every audited service exports the gauge, and only user-service gives it a value; NaN is "unknown", not "broken".
+  # promtool cannot repeat a NaN (no NaNx20), so those cases have one sample per 4 minutes, which is no gap yet.
+  # The 26 hours without a good result: tests/bootstrap/test_mvp_044_host_backup_alerts.py, on a coarser clock (at 15 s
+  # a day of the whole rule file takes minutes).
+  - name: a broken audit chain fires after 30 minutes, although the other services export NaN
+    interval: 4m
+    input_series:
+      - series: 'solace_audit_chain_verify_ok{job="solace-services",service="user-service"}'
+        values: '1 0x20'
+      - series: 'solace_audit_chain_verify_ok{job="solace-services",service="memory-service"}'
+        values: 'NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN'
+    alert_rule_test:
+      - {eval_time: 33m, alertname: AuditChainVerifyFailed, exp_alerts: []}
+      - eval_time: 35m
+        alertname: AuditChainVerifyFailed
+        exp_alerts: &chain
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "The audit chain is broken, or no check has confirmed it for 26 hours"
+              runbook_url: docs/runbooks/alerting.md#auditchainverifyfailed
+
+  - name: a break that only the nightly check found, in its text file, fires too
+    interval: 15s
+    input_series:
+      - series: 'solace_audit_chain_verify_ok{job="solace-services",service="user-service"}'
+        values: '1x160'
+      - series: 'solace_audit_chain_verify_ok{job="node",instance="node-exporter:9100"}'
+        values: '0x160'
+    alert_rule_test:
+      - {eval_time: 31m, alertname: AuditChainVerifyFailed, exp_alerts: *chain}
+
+  # A cut tail (tip_regressed) is reported once: after a restart the verifier knows only the new tip and says 1.
+  - name: a restart of user-service does not hide the break that it had just found
+    interval: 15s
+    input_series:
+      - series: 'solace_audit_chain_verify_ok{job="solace-services",service="user-service"}'
+        values: '1x40 0x4 stale _x3 1x600'
+    alert_rule_test:
+      - {eval_time: 41m, alertname: AuditChainVerifyFailed, exp_alerts: *chain}
+      # an hour of mail outage does not lose it
+      - {eval_time: 1h40m, alertname: AuditChainVerifyFailed, exp_alerts: *chain}
+      - {eval_time: 2h20m, alertname: AuditChainVerifyFailed, exp_alerts: []}
+
+  - name: a chain that verifies stays silent, also over a restart and a check that could not run
+    interval: 4m
+    input_series:
+      # good from 8m to 32m, a restart at 36m, unknown from 40m to 1h16m, good again
+      - series: 'solace_audit_chain_verify_ok{job="solace-services",service="user-service"}'
+        values: 'NaN NaN 1x6 stale NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN 1x10'
+      - series: 'solace_audit_chain_verify_ok{job="solace-services",service="memory-service"}'
+        values: 'NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN'
+    alert_rule_test:
+      - {eval_time: 32m, alertname: AuditChainVerifyFailed, exp_alerts: []}
+      - {eval_time: 1h15m, alertname: AuditChainVerifyFailed, exp_alerts: []}
+      - {eval_time: 1h50m, alertname: AuditChainVerifyFailed, exp_alerts: []}
+
+  # --- AuditVerifyTextfileStale --------------------------------------------------------------------------------
+  - name: a nightly audit check that wrote nothing for 26 hours fires; the age of another text file does not count
+    interval: 15s
+    input_series:
+      # 26 hours old at 10m; written again at 20m
+      - series: 'node_textfile_mtime_seconds{job="node",instance="node-exporter:9100",file="/textfile/solace_audit.prom"}'
+        values: '-93000x80 1200x60'
+      - series: 'node_textfile_mtime_seconds{job="node",instance="node-exporter:9100",file="/textfile/solace_backup.prom"}'
+        values: '0+15x140'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: AuditVerifyTextfileStale, exp_alerts: []}
+      - eval_time: 15m30s
+        alertname: AuditVerifyTextfileStale
+        exp_alerts: &audit_file
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "The nightly check of the audit chain has written no result for 26 hours"
+              runbook_url: docs/runbooks/alerting.md#auditverifytextfilestale
+      - {eval_time: 21m, alertname: AuditVerifyTextfileStale, exp_alerts: []}
+
+  - name: a result file that was deleted, or that node-exporter cannot read any more, ages like one that stays
+    interval: 15s
+    input_series:
+      # gone at 5m15s
+      - series: 'node_textfile_mtime_seconds{job="node",file="/textfile/solace_audit.prom"}'
+        values: '-93000x20 stale'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: AuditVerifyTextfileStale, exp_alerts: []}
+      - {eval_time: 15m30s, alertname: AuditVerifyTextfileStale, exp_alerts: *audit_file}
+      - {eval_time: 1h, alertname: AuditVerifyTextfileStale, exp_alerts: *audit_file}
+
+  - name: without a nightly check there is no file, and the alert stays silent
+    interval: 15s
+    input_series:
+      - series: 'node_textfile_mtime_seconds{job="node",file="/textfile/solace_backup.prom"}'
+        values: '-200000x60'
+    alert_rule_test:
+      - {eval_time: 14m, alertname: AuditVerifyTextfileStale, exp_alerts: []}
+
+  # --- CrisisResourcesLocaleFallback (D-29, R-12-11) ------------------------------------------------------------
+  - name: the generic crisis resources warn on the first use, per service and reason
+    interval: 15s
+    input_series:
+      - series: 'solace_crisis_resources_fallback_total{service="orchestrator-service",reason="unsupported_locale"}'
+        values: '_x40 1x300'
+      - series: 'solace_crisis_resources_fallback_total{service="safety-service",reason="unknown_locale"}'
+        values: '0x340'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: CrisisResourcesLocaleFallback, exp_alerts: []}
+      - eval_time: 11m
+        alertname: CrisisResourcesLocaleFallback
+        exp_alerts:
+          - &locale_held
+            exp_labels: {severity: warning, service: orchestrator-service, reason: unsupported_locale}
+            exp_annotations:
+              summary: "orchestrator-service showed the generic crisis resources to somebody (unsupported_locale)"
+              runbook_url: docs/runbooks/alerting.md#crisisresourceslocalefallback
+          - &locale_now
+            exp_labels: {severity: warning, service: orchestrator-service, reason: unsupported_locale, failing: now}
+            exp_annotations:
+              summary: "orchestrator-service showed the generic crisis resources to somebody in the last 5 minutes (unsupported_locale)"
+              runbook_url: docs/runbooks/alerting.md#crisisresourceslocalefallback
+      - {eval_time: 1h10m, alertname: CrisisResourcesLocaleFallback, exp_alerts: [*locale_held]}
+      - {eval_time: 1h17m, alertname: CrisisResourcesLocaleFallback, exp_alerts: []}
+
+  - name: CrisisResourcesLocaleFallback, a second use while the first one is still held is visible as a new alert
+    interval: 15s
+    input_series:
+      - series: 'solace_crisis_resources_fallback_total{service="orchestrator-service",reason="unsupported_locale"}'
+        values: '0x40 1x79 2x300'
+    alert_rule_test:
+      - {eval_time: 29m, alertname: CrisisResourcesLocaleFallback, exp_alerts: [*locale_held]}
+      - {eval_time: 31m, alertname: CrisisResourcesLocaleFallback, exp_alerts: [*locale_held, *locale_now]}
 
   # --- MonitoringAlertDeliveryFailed -------------------------------------------------------------------------
   - name: a monitoring summary that nobody got fires for the service, on an existing counter and on one born at 1
@@ -834,3 +1243,122 @@ tests:
     alert_rule_test:
       - {eval_time: 9m, alertname: TherapyTurnsFailedAtRisk, exp_alerts: []}
       - {eval_time: 10m30s, alertname: TherapyTurnsFailedAtRisk, exp_alerts: [*therapy_held, *therapy_now]}
+
+  - name: LogPipelineDown, a healthy pipeline is silent
+    interval: 15s
+    input_series:
+      - series: 'up{job="loki",service="loki",instance="loki:3100"}'
+        values: '1x80'
+      - series: 'up{job="alloy",service="alloy",instance="alloy:12345"}'
+        values: '1x80'
+      - series: 'loki_write_dropped_entries_total{job="alloy",service="alloy",reason="rate_limited"}'
+        values: '0x80'
+      - series: 'prometheus_sd_refresh_failures_total{job="alloy",service="alloy"}'
+        values: '0x80'
+      - series: 'loki_write_batch_retries_total{job="alloy",service="alloy"}'
+        values: '0x80'
+      - series: 'loki_ingester_wal_disk_full_failures_total{job="loki",service="loki"}'
+        values: '0x80'
+      - series: 'loki_ingester_chunks_flush_failures_total{job="loki",service="loki"}'
+        values: '0x80'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: LogPipelineDown, exp_alerts: []}
+
+  - name: LogPipelineDown, Loki is down
+    interval: 15s
+    input_series:
+      - series: 'up{job="loki",service="loki",instance="loki:3100"}'
+        values: '1x4 0x80'
+    alert_rule_test:
+      - {eval_time: 4m, alertname: LogPipelineDown, exp_alerts: []}
+      - eval_time: 12m
+        alertname: LogPipelineDown
+        exp_alerts:
+          - exp_labels: {severity: page, path: crisis, service: loki}
+            exp_annotations:
+              summary: "The log pipeline is broken at loki: alerts on log lines cannot fire"
+              runbook_url: docs/runbooks/alerting.md#logpipelinedown
+
+  - name: LogPipelineDown, Alloy cannot reach Docker
+    interval: 15s
+    input_series:
+      - series: 'up{job="alloy",service="alloy",instance="alloy:12345"}'
+        values: '1x80'
+      - series: 'prometheus_sd_refresh_failures_total{job="alloy",service="alloy"}'
+        values: '0x4 1+1x80'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogPipelineDown
+        exp_alerts:
+          - exp_labels: {severity: page, path: crisis, service: alloy}
+            exp_annotations:
+              summary: "The log pipeline is broken at alloy: alerts on log lines cannot fire"
+              runbook_url: docs/runbooks/alerting.md#logpipelinedown
+
+  - name: LogPipelineDown, lines are dropped
+    interval: 15s
+    input_series:
+      - series: 'up{job="alloy",service="alloy",instance="alloy:12345"}'
+        values: '1x80'
+      - series: 'loki_write_dropped_entries_total{job="alloy",service="alloy",reason="ingester_error"}'
+        values: '0x4 1+1x80'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogPipelineDown
+        exp_alerts:
+          - exp_labels: {severity: page, path: crisis, service: alloy}
+            exp_annotations:
+              summary: "The log pipeline is broken at alloy: alerts on log lines cannot fire"
+              runbook_url: docs/runbooks/alerting.md#logpipelinedown
+
+  - name: LogPipelineDown, Loki answers and takes nothing, so Alloy tries again without end (every 30 s at most)
+    interval: 15s
+    input_series:
+      - series: 'loki_write_batch_retries_total{job="alloy",service="alloy"}'
+        values: '0x8 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13 13 14 14 15 15 16 16 17 17 18 18 19 19 20 20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogPipelineDown
+        exp_alerts:
+          - exp_labels: {severity: page, path: crisis, service: alloy}
+            exp_annotations:
+              summary: "The log pipeline is broken at alloy: alerts on log lines cannot fire"
+              runbook_url: docs/runbooks/alerting.md#logpipelinedown
+
+  - name: LogPipelineDown, Loki restarted and Alloy needed a few tries, nothing is lost and nobody is paged
+    interval: 15s
+    input_series:
+      - series: 'loki_write_batch_retries_total{job="alloy",service="alloy"}'
+        values: '0x8 3 6 7x80'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: LogPipelineDown, exp_alerts: []}
+      - {eval_time: 8m, alertname: LogPipelineDown, exp_alerts: []}
+      - {eval_time: 12m, alertname: LogPipelineDown, exp_alerts: []}
+
+  - name: LogPipelineDown, the disk of Loki is full, it still says yes to every line
+    interval: 15s
+    input_series:
+      - series: 'loki_ingester_wal_disk_full_failures_total{job="loki",service="loki"}'
+        values: '0x4 1+1x80'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogPipelineDown
+        exp_alerts:
+          - exp_labels: {severity: page, path: crisis, service: loki}
+            exp_annotations:
+              summary: "The log pipeline is broken at loki: alerts on log lines cannot fire"
+              runbook_url: docs/runbooks/alerting.md#logpipelinedown
+
+  - name: LogPipelineDown, Loki cannot write its chunks
+    interval: 15s
+    input_series:
+      - series: 'loki_ingester_chunks_flush_failures_total{job="loki",service="loki"}'
+        values: '0x4 1+1x80'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogPipelineDown
+        exp_alerts:
+          - exp_labels: {severity: page, path: crisis, service: loki}
+            exp_annotations:
+              summary: "The log pipeline is broken at loki: alerts on log lines cannot fire"
+              runbook_url: docs/runbooks/alerting.md#logpipelinedown

@@ -24,6 +24,7 @@ from .consumer import (
     ConsumerLagReader,
     EventConsumer,
     EventHandler,
+    KafkaClientDeadError,
     _cancel_requested,
     create_consumer,
 )
@@ -77,6 +78,11 @@ RESUBSCRIBE_RETRY_SECONDS = 1.0
 TOPICS_INLINE_SECONDS = 4.0
 # Readiness: a consumer polls about every second, whatever its handlers do.
 CONSUMER_POLL_MAX_AGE_SECONDS = 30.0
+# WS-06.F9: a new client can poll well for some seconds and then die, every time. Only one that did so for this long ends
+# the row of lost clients, and with it the backoff and the "not ready" that begins at the second one. It is longer than the
+# poll errors that end a client, and short enough that a consumer which recovered is ready before ``ServiceNotReady`` fires.
+CONSUMER_PROVEN_SECONDS = 60.0
+CONSUMER_LOST_CLIENTS_NOT_READY = 2
 # Readiness: every client asks for metadata at least every 10 s, whether or not there are events. An answer of any
 # broker to any request counts (see ``_broker_silent_seconds``): one dead broker of several is no outage by itself.
 BROKER_SILENT_NOT_READY_SECONDS = 30.0
@@ -181,6 +187,7 @@ class _ConsumerGroup:
         self.handlers: dict[str, list[EventHandler]] = {}
         self.task: asyncio.Task[None] | None = None
         self._consuming = False
+        self._lost_clients = 0  # in a row: they connected, and died before they had proven themselves
         self._stopping = False
         self._topics_changed = asyncio.Event()
 
@@ -232,40 +239,51 @@ class _ConsumerGroup:
         # A poll of a broker that is gone just answers with no messages (CR-2).
         if self.consumer.broker_silent_seconds() > BROKER_SILENT_NOT_READY_SECONDS:
             return "cut off from the broker"
+        # Its client of the moment can poll well: without this, the restarts would show for a second each.
+        if (self._lost_clients >= CONSUMER_LOST_CLIENTS_NOT_READY
+                and self.consumer.polled_well_seconds() < CONSUMER_PROVEN_SECONDS):
+            return "starting over again and again"
         unknown = self.consumer.unknown_topics()
         if unknown:
             return f"waiting for topic {', '.join(unknown)}"
         return None
 
     async def _run(self) -> None:
-        """Connect, consume, and start over after a failure, until ``stop()``."""
-        failures = 0
+        """Connect, consume, and start over with a new client after a failure, until ``stop()``."""
+        failures = 0  # attempts in a row that did not connect
         while not self._stopping:
             try:
                 async with asyncio.timeout(CONNECT_ATTEMPT_TIMEOUT_SECONDS):
                     await self.consumer.start(list(self.topics))
                 self._consuming = True
-                if failures:
-                    logger.info("event_consumer_connected", consumer_group=self.group_id, attempts=failures + 1)
+                if self._lost_clients or failures:
+                    logger.info("event_consumer_connected", consumer_group=self.group_id,
+                                attempts=self._lost_clients + failures + 1)
                 failures = 0
-                error_type = await self._consume()
+                failure = await self._consume()
             except (Exception, asyncio.CancelledError) as e:
                 if isinstance(e, asyncio.CancelledError) and _cancel_requested():
                     raise
-                error_type = type(e).__name__
+                failure = {"error_type": type(e).__name__}
             finally:
-                self._consuming = False
+                connected, self._consuming = self._consuming, False
             if self._stopping:
                 return
-            failures += 1
-            delay = compute_backoff_seconds(failures, CONNECT_BACKOFF_BASE_SECONDS, CONNECT_BACKOFF_MAX_SECONDS)
+            if not connected:
+                failures += 1
+            elif self.consumer.polled_well_seconds() < CONSUMER_PROVEN_SECONDS:
+                self._lost_clients += 1
+            else:
+                self._lost_clients = 1
+            attempt = self._lost_clients + failures
+            delay = compute_backoff_seconds(attempt, CONNECT_BACKOFF_BASE_SECONDS, CONNECT_BACKOFF_MAX_SECONDS)
             # Type only: the message quotes the broker address.
-            logger.error("event_consumer_down", consumer_group=self.group_id, error_type=error_type,
-                         attempt=failures, retry_in_seconds=delay)
+            logger.error("event_consumer_down", consumer_group=self.group_id, attempt=attempt,
+                         retry_in_seconds=delay, **failure)
             await asyncio.sleep(delay)
 
-    async def _consume(self) -> str:
-        """Run the consume loop, and subscribe to topics added meanwhile; returns why the loop ended."""
+    async def _consume(self) -> dict[str, str]:
+        """Run the consume loop, and subscribe to topics added meanwhile; returns why the loop ended, for the log."""
         loop = asyncio.create_task(self.consumer.consume_loop())
         try:
             while not loop.done():
@@ -290,9 +308,12 @@ class _ConsumerGroup:
             if not self._stopping:  # the loop died, or this task was cancelled without ``stop()``
                 loop.cancel()
                 await asyncio.wait({loop})
-                await self.consumer.stop()
+                with suppress(Exception):  # a dead client raises its error once more; why the loop ended says more
+                    await self.consumer.stop()
         error = None if loop.cancelled() else loop.exception()
-        return "ConsumeLoopEnded" if error is None else type(error).__name__
+        if isinstance(error, KafkaClientDeadError):
+            return {"error_type": error.error_type, "client_part": error.part}
+        return {"error_type": "ConsumeLoopEnded" if error is None else type(error).__name__}
 
 
 class ServiceEventPlane:

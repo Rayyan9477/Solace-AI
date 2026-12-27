@@ -187,6 +187,7 @@ async def test_mvp_010_required_server_hba_is_tls_only_over_tcp(tls_pg, monkeypa
     assert [(r["type"], r["database"], r["user_name"], r["auth_method"], r["error"]) for r in rules] == [
         ("local", ["all"], ["all"], "trust", None),
         ("hostssl", ["all"], ["all"], "scram-sha-256", None),
+        ("hostssl", ["replication"], ["postgres"], "scram-sha-256", None),      # pg_basebackup (WS-03.9)
         ("host", ["all"], ["all"], "reject", None),
     ]
 
@@ -213,6 +214,42 @@ async def test_mvp_010_optional_mode_serves_tls_and_plaintext(tmp_path: Path, mo
             conn = await asyncpg.connect(_dsn(server), ssl=ssl_arg)
             try:
                 assert await conn.fetchval("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()") is expected
+            finally:
+                await conn.close()
+        assert _hba_rules(wrapped) == OPTIONAL_HBA
+    finally:
+        container.stop()
+
+
+# The image's own rules, and one more: the backup (WS-03.9) replicates as the superuser, from the container's networks.
+OPTIONAL_HBA = ["local {all} {all} trust", "host {all} {all} trust", "host {all} {all} trust", "host {all} {all} scram-sha-256",
+                "host {replication} {postgres} scram-sha-256"]
+
+
+def _hba_rules(container) -> list[str]:
+    out = container.exec_run(["psql", "-X", "-A", "-t", "-F", " ", "-U", "postgres", "-c",
+                              "SELECT type, database, user_name, auth_method, error FROM pg_hba_file_rules ORDER BY rule_number"])
+    assert out.exit_code == 0, out.output
+    return [line.strip() for line in out.output.decode().splitlines()]
+
+
+async def test_ws_03_9_optional_mode_without_certificates_has_no_tls_and_lets_the_backup_in() -> None:
+    from conftest import start_postgres
+
+    pw = {"POSTGRES_PASSWORD": secrets.token_urlsafe(18), "SOLACE_APP_PASSWORD": secrets.token_urlsafe(18),
+          "SOLACE_MIGRATOR_PASSWORD": secrets.token_urlsafe(18)}
+    container = start_postgres(env=pw, tls_mode="optional")
+    try:
+        assert _hba_rules(container.get_wrapped_container()) == OPTIONAL_HBA
+        server = {"host": container.get_container_host_ip(), "port": int(container.get_exposed_port(5432))}
+        for password, accepted in ((pw["SOLACE_APP_PASSWORD"], True), ("wrong", False)):
+            try:
+                conn = await asyncpg.connect(_dsn({**server, "SOLACE_APP_PASSWORD": password}), ssl=False)
+            except asyncpg.exceptions.InvalidPasswordError:
+                assert not accepted
+                continue
+            try:
+                assert accepted and await conn.fetchval("SHOW ssl") == "off"
             finally:
                 await conn.close()
     finally:

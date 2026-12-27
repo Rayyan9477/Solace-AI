@@ -55,8 +55,10 @@ class DecayAction(str, Enum):
 # retention_category is any of these is treated as permanent regardless of
 # elapsed time -- the 0.5 clinical *modifier* only applies to clinically-flagged
 # content stored under an ordinary (decaying) retention category.
+# The three safety categories are here too (MVP-276): without them they fell back
+# to the medium-term rate.
 NEVER_DECAY_CATEGORIES: frozenset[str] = frozenset(
-    {RetentionCategory.PERMANENT.value, "clinical", "diagnosis"}
+    {RetentionCategory.PERMANENT.value, "clinical", "diagnosis", "safety", "crisis", "emergency"}
 )
 
 
@@ -65,7 +67,7 @@ def category_decay_rates(settings: "DecaySettings | None" = None) -> dict[str, D
 
     Single source of truth shared by the in-process DecayManager and the SQL
     batch-decay path (A4) so both apply identical per-category rates instead of a
-    flat rate. Never-decay categories (permanent/clinical/diagnosis) map to 0.
+    flat rate. The categories in NEVER_DECAY_CATEGORIES map to 0.
     """
     s = settings or DecaySettings()
     rates: dict[str, Decimal] = {

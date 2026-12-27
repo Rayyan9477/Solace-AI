@@ -40,7 +40,13 @@ from services.safety_service.src.domain.crisis_detector import (
     CrisisDetectorSettings,
     Layer4ContinuousMonitor,
 )
-from services.safety_service.src.domain.service import _PROTECTIVE_STATEMENTS, _SHUTDOWN_TIMEOUT_SECONDS
+from services.safety_service.src.domain.risk_state import RECENT_LEVELS
+from services.safety_service.src.domain.service import (
+    _PROTECTIVE_STATEMENTS,
+    _RISK_LOAD_TIMEOUT_SECONDS,
+    _SHUTDOWN_TIMEOUT_SECONDS,
+    SafetyServiceSettings,
+)
 from solace_clinical import crisis_resources, resolve_locale, supported_locales
 from solace_clinical.phrases import load_phrase_set
 from solace_common.enums import CrisisLevel
@@ -139,7 +145,7 @@ def test_each_crisis_watch_has_its_own_numbers_and_names_the_other():
     _holds(first, f"next {CRISIS_WATCH_TURNS} turns and {CRISIS_WATCH_MINUTES} minutes", "not the watch of the safety",
            f"{seconds} s", "§11.4")
     second = _section("11.4").split("**Crisis watch of the safety service")[1].split("\n- **")[0]
-    _holds(second, f"{seconds} s", f"{seconds // 60} minutes", "process memory", "The orchestrator has another watch",
+    _holds(second, f"{seconds} s", f"{seconds // 60} minutes", "stored in the database", "The orchestrator has another watch",
            "§11.10")
 
 
@@ -219,6 +225,38 @@ def test_the_record_states_the_numbers_of_the_trajectory_signal():
     _holds(_section("11.10"), f"more than {share[0]}0 % of")
     question = next(text for text in _questions().values() if "trajectory" in text)
     assert f"{share[0]}0 %" in question and f"the {numerals[counted]} messages" in question
+
+
+def test_the_record_states_the_numbers_of_the_trajectory_of_the_levels():
+    """Found by asking the monitor, as above: how many turns count, how many of them at risk, and from which level on."""
+    monitor, levels = Layer4ContinuousMonitor(CrisisDetectorSettings()), list(CrisisLevel)
+
+    def raises(earlier, now=CrisisLevel.ELEVATED):
+        return monitor.levels_deteriorate(earlier, now)
+
+    needed = next(n for n in range(1, 20) if raises([CrisisLevel.LOW] * n))
+    counted = next(n for n in range(needed, 20)
+                   if not raises([CrisisLevel.LOW] * needed + [CrisisLevel.NONE] * (n + 1 - needed)))
+    assert counted == RECENT_LEVELS
+    _holds(_statements(), f"when at least {needed} of the user's last {counted} turns before it were LOW or above")
+    assert [level for level in levels if raises([level] * counted)] == [level for level in levels if level != CrisisLevel.NONE]
+    assert not any(raises([CrisisLevel.CRITICAL] * counted, now) for now in (CrisisLevel.NONE, CrisisLevel.LOW))
+    question = next(text for text in _questions().values() if "trajectory" in text)
+    assert f"after {needed} of {counted} turns at LOW or above" in question
+
+
+def test_the_record_says_that_the_watch_of_the_safety_service_is_stored_while_it_is():
+    stored = "risk_state_repository=build_risk_state_repository(runtime.pg_pool)" in _source("safety_service", "src", "main.py")
+    said = "Its crisis watch (§11.4) and the levels of the last turns are in the database and stay"
+    question = next(text for text in _questions().values() if "restart" in text)
+    assert (said in _known_gaps(), "is stored, as the orchestrator's is, and stays after a restart" in question) == (stored,) * 2
+    _holds(_known_gaps(), f"when the row is not read within {_RISK_LOAD_TIMEOUT_SECONDS:g} s, that message is judged without it")
+
+
+def test_the_record_says_when_the_safety_service_forgets_a_user():
+    kept = {name: SafetyServiceSettings.model_fields[name].default for name in ("max_tracked_users", "state_ttl_seconds")}
+    _holds(_known_gaps(), f"keeps the state of at most {kept['max_tracked_users']} users in its memory, and forgets a user "
+                          f"after {kept['state_ttl_seconds']} s without a check")
 
 
 @pytest.mark.parametrize("term", ["noose", "hanging yourself", "lethal dose", "overdose on", "slitting", "cut deeper",
@@ -540,7 +578,9 @@ STATEMENTS = [
     "The words are also found inside longer words, and the age of a message does not matter.",
     "The watch raise alone stops at ELEVATED and pages nobody",
     "a LOW message during the watch can become HIGH and page again",
-    "The messages are only in the process memory of the safety service.",
+    "Of the messages, only this yes or no is kept, in the process memory of the safety service.",
+    "whatever their words and their age. The levels are the final ones, after the raises. They are stored in the database.",
+    "Either rule is enough, and both together still raise one band only.",
     "The safety service asks an LLM of its own.",
     "a low-confidence answer can page on its own",
     "A word of the old `clinical_negative` list alone no longer pages",
@@ -572,9 +612,13 @@ STATEMENTS = [
     "was CRITICAL and is now HIGH, because it states no intent. It still pages",
     "`rope-chair` in `test_legacy_term_frames.py` no longer pages",
     "No clinician has confirmed these floors.",
-    "A restart of the safety service forgets its crisis watch",
-    "and the messages behind the trajectory raise.",
-    "The orchestrator's watch (above), the episodes and their re-pages (§11.5) are in the database and stay.",
+    "A restart of the safety service forgets which of the last messages held a listed word, for the first trajectory rule.",
+    "Its crisis watch (§11.4) and the levels of the last turns are in the database and stay (WS-12.15), and so do the "
+    "orchestrator's watch (above), the episodes and their re-pages (§11.5).",
+    "that message is judged without it, and the next one asks again. A watch that could not be written is tried again, about "
+    "once a minute at the latest, and at a normal stop. One that could not be written before the process ended is lost.",
+    "This is as a restart for that user only: the first trajectory rule starts anew, and the watch and the levels are read "
+    "from the database at the next check. A crisis that waits to be written is not forgotten.",
     # Pages that wait for another try
     "While the database is down, a page that is requested waits for another try in the memory of the orchestrator and of "
     "the safety service. Both use the same database, so one outage stops the pages of both.",
@@ -607,7 +651,9 @@ def test_11_4_states_the_watch_and_the_raises_of_the_safety_service():
         "that the lexicon rates LOW or above within 1800 s is raised to at least ELEVATED. This alone pages nobody.",
         "(missing, malformed or in the future) counts as inside the watch",
         "The watch belongs to the user, not to a conversation.",
-        "a restart, or a second copy of the service, does not know it",
+        "one row per user with levels, a time and a count and never a text, so it goes on after a restart",
+        "A copy of the service reads the row when it first sees the user, and again only after it has forgotten the user",
+        "of two copies, one can miss a crisis that only the other one saw",
         "raises one band (capped at HIGH;",
     )
 

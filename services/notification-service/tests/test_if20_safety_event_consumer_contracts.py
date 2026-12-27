@@ -27,7 +27,6 @@ EXPECTED = {("orchestrator-service", "safety.crisis.detected"), ("safety-service
 LEVEL_FIELD = {"safety.crisis.detected": "crisis_level", "safety.escalation.triggered": "priority",
                "safety.assessment.completed": "risk_level"}
 NOT_CLASSIFIED = "not classified (open the patient record)"
-NOT_CODES = ("none reported", NOT_CLASSIFIED)  # what the Categories line says when the page has no code
 FREE_TEXT = "synthetic free text"
 
 
@@ -93,7 +92,7 @@ def _categories(body: str) -> str:
 
 def _page_codes(body: str) -> set[str]:
     text = _categories(body)
-    return set() if text in NOT_CODES else {code.strip() for code in text.split(",")}
+    return set() if text == NOT_CLASSIFIED else {code.strip() for code in text.split(",")}
 
 
 def test_every_crisis_producer_has_a_contract_for_notification() -> None:

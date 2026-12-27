@@ -22,6 +22,7 @@ from solace_common.peer_http import peer_limits
 from solace_common.request_context import get_correlation_headers
 
 from .auth import AuthSettings, InMemoryTokenBlacklist, JWTManager, TokenType
+from .keys import TokenKeyConfigError, token_key_config_reason
 
 if TYPE_CHECKING:
     from starlette.requests import Request
@@ -107,20 +108,17 @@ SERVICE_PERMISSIONS: dict[ServiceIdentity, list[ServicePermission]] = {
         ServicePermission.SEND_CRISIS_ALERT,
     ],
     ServiceIdentity.THERAPY: [
+        # It calls memory-service only: the orchestrator hands it the diagnosis and the style
         ServicePermission.READ_USER,
         ServicePermission.READ_MEMORY,
-        ServicePermission.READ_PERSONALITY,
-        ServicePermission.READ_DIAGNOSIS,
         ServicePermission.WRITE_MEMORY,
     ],
     ServiceIdentity.DIAGNOSIS: [
         ServicePermission.READ_USER,
-        ServicePermission.READ_MEMORY,
         ServicePermission.WRITE_MEMORY,
     ],
     ServiceIdentity.PERSONALITY: [
         ServicePermission.READ_USER,
-        ServicePermission.READ_MEMORY,
     ],
     ServiceIdentity.MEMORY: [
         ServicePermission.READ_USER,
@@ -228,7 +226,8 @@ class ServiceTokenManager:
     """
     Manages service tokens for inter-service authentication.
 
-    Handles token creation, validation, caching, and automatic refresh.
+    Handles token creation, validation, caching, and automatic refresh. With service keys
+    (``SERVICE_TOKEN_*``, MVP-209) it signs only as its own ``service_name``.
     """
 
     def __init__(
@@ -238,7 +237,7 @@ class ServiceTokenManager:
     ) -> None:
         self._auth_settings = auth_settings
         self._service_settings = service_settings
-        self._jwt_manager = JWTManager(auth_settings, token_blacklist=InMemoryTokenBlacklist()) if auth_settings else None
+        self._jwt_manager = self._build_jwt_manager() if auth_settings else None
         self._token_cache: dict[str, ServiceCredentials] = {}
 
     @property
@@ -246,12 +245,31 @@ class ServiceTokenManager:
         """This process's own service identity (``ServiceAuthSettings.service_name``)."""
         return self._service_settings.service_name if self._service_settings else None
 
+    @property
+    def signs_with_service_key(self) -> bool:
+        """Whether this process signs its tokens with a key of its own (RS256), not with the shared secret."""
+        return self._get_jwt_manager().signs_with_service_key
+
+    def _build_jwt_manager(self) -> JWTManager:
+        return JWTManager(
+            self._auth_settings, token_blacklist=InMemoryTokenBlacklist(), service_name=self.service_name
+        )
+
+    def _require_own_identity(self, service_name: str) -> None:
+        """Raise ValueError when service keys are configured and ``service_name`` is not this process's own."""
+        if self._get_jwt_manager().has_service_keys and service_name != self.service_name:
+            logger.error("service_token_refused", service_name=self.service_name, reason="not_its_own_identity")
+            raise ValueError(f"{self.service_name or 'A process without a service name'} may sign only its own service tokens")
+
     def _get_jwt_manager(self) -> JWTManager:
         """Get or create JWT manager."""
         if self._jwt_manager is None:
             try:
-                self._jwt_manager = JWTManager(self._auth_settings, token_blacklist=InMemoryTokenBlacklist())
+                self._jwt_manager = self._build_jwt_manager()
             except Exception as e:
+                reason = token_key_config_reason(e)
+                if reason is not None:
+                    raise TokenKeyConfigError(reason) from None
                 logger.error("jwt_manager_creation_failed", error=str(e))
                 raise ValueError(
                     "JWT manager not configured. Set AUTH_SECRET_KEY environment variable."
@@ -283,12 +301,14 @@ class ServiceTokenManager:
             ServiceCredentials with the token and metadata
 
         Raises:
-            ValueError: unknown service, ``on_behalf_of`` not a UUID, or an obo token
-                requested by a service that may not act for a user.
+            ValueError: unknown service, ``on_behalf_of`` not a UUID, an obo token
+                requested by a service that may not act for a user, or, with service keys,
+                a service that is not this process's own.
         """
         # Validate the obo subject before anything else: nothing is minted for a bad value.
         obo_sub = _canonical_obo_subject(on_behalf_of) if on_behalf_of is not None else None
 
+        self._require_own_identity(service_name)
         jwt_manager = self._get_jwt_manager()
 
         # Get base permissions for the service
@@ -394,7 +414,7 @@ class ServiceTokenManager:
         service_name: str,
         target_service: str | None = None,
     ) -> ServiceCredentials:
-        """Get cached token or create a new one."""
+        """Get cached token or create a new one. Raises as ``create_service_token`` does."""
         cached = self.get_cached_token(service_name, target_service)
         if cached:
             return cached

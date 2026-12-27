@@ -17,7 +17,7 @@ import structlog
 from ..schemas import (
     PersonalityTrait, AssessmentSource, OceanScoresDTO, TraitScoreDTO,
 )
-from ..ml.liwc_features import LIWCProcessor
+from ..ml.liwc_features import LIWCDictionary, LIWCProcessor
 from ..ml.roberta_model import RoBERTaPersonalityDetector
 
 logger = structlog.get_logger(__name__)
@@ -70,6 +70,7 @@ class TraitDetectionResult:
     scores: dict[PersonalityTrait, float] = field(default_factory=dict)
     confidence: float = 0.5
     evidence: list[str] = field(default_factory=list)
+    has_evidence: bool = True  # False for a placeholder: nothing was read from the text
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -119,9 +120,65 @@ class LIWCFeatureExtractor:
 
 class TextBasedDetector:
     """Detects OCEAN traits using the full LIWC processor for feature extraction."""
+    _WORDS = re.compile(r"[^\W\d_]+")
+    # Everyday words of the languages next to English that users are likeliest to write. Some are words of the English
+    # lists too ("me", "no", "was"): those speak for neither side. "im", "met" and "plus" are left out: English uses them.
+    _OTHER_LANGUAGE_WORDS = frozenset((
+        # Spanish, Portuguese
+        "de la el los las que y en un una es se mi por para pero como muy lo le su me no he a son al del con mas ya ni te "
+        "hoy ayer siempre nunca nada nadie todo toda todos cuando porque donde estoy esta este eso tengo tiene hay fui soy "
+        "quiero puedo siento mucho mucha poco casi bien mal ella sus dormir trabajo vida ganas miedo "
+        "não um uma os do da meu minha eu mais muito com em nem tudo isso estou tenho hoje sempre quando quero sinto ele "
+        "ela seu sua sem foi noite trabalho amigos "
+        # French, Italian
+        "je et les des du est ce il mon ne pas une au qui sur dans on avec tout tous toute chaque toujours jamais rien "
+        "personne mais ma mes ses nous vous elle suis qu moi peux veux fait sans trop encore soir jour travail aucun aucune "
+        "di che ho è mio mia sono della più i in non gli per si alla nel tutto tutti niente nessuno mai ogni molto anche "
+        "oggi ieri sto questo questa ti ci bene lavoro giorno notte piango "
+        # German, Dutch
+        "ich und der die das ist nicht ein eine mein zu auch aber mich habe wir am an so was will er "
+        "mir du sie den dem auf mit von für bei bin sind kann nur noch schon sehr mehr immer nie nichts alles keine kein "
+        "keiner niemand weg weh weil wenn wie wo heute gestern oft viel ganz jetzt zum zur aus nach arbeit "
+        "ik het een en niet mijn te is we van dat ze zij hij je maar ook nog als voor naar om op uit bij wat geen niets "
+        "altijd nooit heel veel meer moe heb heeft zijn mij nu zo wel weer slecht nergens "
+        # Tagalog
+        "ang ng ako ko sa na at ay mga hindi wala walang naman lang ba po siya niya ka mo ito yung kasi gusto ayaw ayoko "
+        "laging akong kong aking pa din rin si nang dahil kaya pagod"
+    ).split())
+    # Words of the English lists that those languages borrow or spell the same way ("male" is Italian for "badly").
+    _BORROWED_WORDS = frozenset((
+        "stress boss team job control doctor hospital business project office professional pressure panic hobby "
+        "fun game movie music entertainment relax budget bonus cash club partner power master sex sexual lady "
+        "talk live snack lunch dinner food plan top set nice free sure clear ok okay lol omg ah hm hmm uh "
+        "male content patient grave rage cause effort danger hostile mine tense influence complete determine assume suppose "
+        "mate pal kind hand arm face man men her all also still hell of had been want win god effect come late arrive "
+        "visible cure diagnose symptom moment minute area place as serve include continue change offer lose fall ring open "
+        "real major important simple possible large long best certain later last once six million second similar future past "
+        "passion attraction romance sensual idiot song u may far down close week correct bond contrast observe notice stare "
+        "stand let use create bad gain help warm hard half "
+        "terrible miserable vulnerable pain excellent sensation muscle parent mutual echo for"
+    ).split())
+    # "I am", "he was", "we don't", "I'm": English, although each word alone is in the first list or not in the LIWC lists.
+    _ENGLISH_PAIRS = re.compile(r"\b(?:i|he|we)(?: (?:am|is|was|will|do|\w+n['\u2019]?t)|['\u2019](?:m|s|d|ve|ll|re))\b")
 
     def __init__(self) -> None:
         self._liwc = LIWCProcessor()
+        self._known_words = frozenset().union(*LIWCDictionary().get_categories().values())
+        self._english_words = self._known_words - self._OTHER_LANGUAGE_WORDS - self._BORROWED_WORDS
+
+    def _can_read(self, text: str) -> bool:
+        """The LIWC lists know a word of the text, and it is English as far as short word lists can tell.
+
+        How many words they know does not matter: terse English can have one in twenty. The text needs an English word
+        that the other languages do not share or borrow. It is still in another language when that one has at least as
+        many words of its own here, and they are a fifth of the text or more; fewer are names ("Las Vegas").
+        """
+        text = text.lower()
+        words = self._WORDS.findall(text)
+        english = sum(word in self._english_words for word in words) + len(self._ENGLISH_PAIRS.findall(text))
+        foreign = sum(word not in self._known_words and (word in self._OTHER_LANGUAGE_WORDS or not word.isascii())
+                      for word in words)
+        return english > foreign or (english > 0 and 5 * foreign < len(words))
 
     async def detect(self, text: str) -> TraitDetectionResult:
         """Detect traits using full LIWC-based personality analysis."""
@@ -144,6 +201,7 @@ class TextBasedDetector:
                 scores=scores,
                 confidence=ocean_scores.overall_confidence,
                 evidence=evidence,
+                has_evidence=bool(ocean_scores.trait_scores) and self._can_read(text),  # no scores: too few words
             )
         except Exception as e:
             logger.warning("liwc_detection_failed", error_type=type(e).__name__)
@@ -152,6 +210,7 @@ class TextBasedDetector:
                 scores={trait: 0.5 for trait in PersonalityTrait},
                 confidence=0.3,
                 evidence=[],
+                has_evidence=False,
             )
 
 
@@ -262,8 +321,9 @@ class TraitDetector:
     async def assess(self, text: str, sources: list[AssessmentSource] | None = None) -> DetectionOutcome:
         """Run the requested detectors and name the ones that contributed.
 
-        LIWC also runs when no requested detector gave a result, so that the scores are never a
-        placeholder. Text below the minimum length gives neutral scores with no contributor.
+        LIWC also runs when no requested detector gave evidence. A result without evidence does not
+        count: with none, and for text below the minimum length, the scores are neutral and there is no
+        contributor.
         """
         if len(text) < self._settings.min_text_length:
             logger.warning("text_too_short", length=len(text), min_required=self._settings.min_text_length)
@@ -297,8 +357,8 @@ class TraitDetector:
             except Exception as e:
                 logger.warning("llm_detection_failed", error_type=type(e).__name__)
 
-        # RoBERTa detection
-        if self._roberta is not None:
+        # RoBERTa detection: an untrained head gives numbers that say nothing about the text.
+        if self._roberta is not None and self._settings.ensemble_weights_roberta > 0 and self._roberta.is_trained:
             try:
                 roberta_scores = await self._roberta.detect(text)
                 roberta_result = TraitDetectionResult(
@@ -312,6 +372,7 @@ class TraitDetector:
                     },
                     confidence=roberta_scores.overall_confidence,
                     evidence=[m for ts in roberta_scores.trait_scores for m in ts.evidence_markers],
+                    has_evidence=bool(roberta_scores.trait_scores),  # none for a text that is too short
                 )
                 results.append(roberta_result)
             except Exception as e:
@@ -322,18 +383,22 @@ class TraitDetector:
 
         return DetectionOutcome(self._ensemble_scores(results), self._contributors(results))
 
+    def _weighted(self, results: list[TraitDetectionResult]) -> list[tuple[TraitDetectionResult, float]]:
+        """The results that have evidence and a positive weight, each with its weight times confidence."""
+        backed = [r for r in results if r.has_evidence]
+        weights = self._source_weights()
+        weighted = ((r, weights.get(r.source, 0.0) * r.confidence) for r in backed)
+        return [(r, weight) for r, weight in weighted if weight > 0]
+
     def _contributors(self, results: list[TraitDetectionResult]) -> tuple[AssessmentSource, ...]:
-        """The sources whose ensemble weight times confidence is positive."""
-        weights = self._source_weights(results)
-        return tuple(r.source for r in results if weights.get(r.source, 0.3) * r.confidence > 0)
+        """The sources that enter the ensemble."""
+        return tuple(r.source for r, _ in self._weighted(results))
 
     def _ensemble_scores(self, results: list[TraitDetectionResult]) -> OceanScoresDTO:
         """Combine multiple detection results into ensemble scores.
 
-        Uses 3-source weights (RoBERTa=0.5, LLM=0.3, LIWC=0.2) when all
-        three sources are available. Falls back to 2-source weights
-        (LLM=0.6, LIWC=0.4) when RoBERTa is absent, or single-source
-        weights when only one detector produced results.
+        Each result counts with its configured weight (``ensemble_weights_*``)
+        times its confidence, divided by the total of the results that count.
 
         Note: MultimodalFusion (ml/multimodal.py) is available for
         text+voice+behavioral fusion (1408-dim combined vector).
@@ -341,22 +406,21 @@ class TraitDetector:
         Wire MultimodalFusion.fuse() when voice/behavioral modalities
         are added.
         """
-        if not self._contributors(results):
+        counted = self._weighted(results)
+        if not counted:
             return self._neutral_scores()
 
-        weights = self._source_weights(results)
         weighted_scores: dict[PersonalityTrait, float] = {trait: 0.0 for trait in PersonalityTrait}
         total_weight = 0.0
         all_evidence: list[str] = []
-        for result in results:
-            weight = weights.get(result.source, 0.3) * result.confidence
+        for result, weight in counted:
             total_weight += weight
             for trait, score in result.scores.items():
                 weighted_scores[trait] += score * weight
             all_evidence.extend(result.evidence)
         for trait in PersonalityTrait:
             weighted_scores[trait] /= total_weight
-        overall_confidence = sum(r.confidence for r in results) / len(results)
+        overall_confidence = sum(r.confidence for r, _ in counted) / len(counted)
         trait_scores = self._build_trait_scores(weighted_scores, overall_confidence, all_evidence)
         return OceanScoresDTO(
             openness=weighted_scores[PersonalityTrait.OPENNESS],
@@ -368,33 +432,13 @@ class TraitDetector:
             trait_scores=trait_scores,
         )
 
-    def _source_weights(self, results: list[TraitDetectionResult]) -> dict[AssessmentSource, float]:
-        """Ensemble weights for the set of sources that gave a result."""
-        has_roberta = any(r.source == AssessmentSource.TEXT_ANALYSIS for r in results)
-        has_llm = any(r.source == AssessmentSource.LLM_ZERO_SHOT for r in results)
-        has_liwc = any(r.source == AssessmentSource.LIWC_FEATURES for r in results)
-
-        if has_roberta and has_llm and has_liwc:
-            # 3-source ensemble
-            weights = {
-                AssessmentSource.TEXT_ANALYSIS: self._settings.ensemble_weights_roberta,
-                AssessmentSource.LLM_ZERO_SHOT: self._settings.ensemble_weights_llm,
-                AssessmentSource.LIWC_FEATURES: self._settings.ensemble_weights_liwc,
-            }
-        elif has_llm and has_liwc:
-            # 2-source fallback: LLM=0.6, LIWC=0.4
-            weights = {
-                AssessmentSource.LLM_ZERO_SHOT: 0.6,
-                AssessmentSource.LIWC_FEATURES: 0.4,
-            }
-        else:
-            # Single source or other combinations: equal weighting
-            weights = {
-                AssessmentSource.TEXT_ANALYSIS: self._settings.ensemble_weights_roberta,
-                AssessmentSource.LLM_ZERO_SHOT: self._settings.ensemble_weights_llm,
-                AssessmentSource.LIWC_FEATURES: self._settings.ensemble_weights_liwc,
-            }
-        return weights
+    def _source_weights(self) -> dict[AssessmentSource, float]:
+        """The configured ensemble weight of each source, whichever sources gave a result."""
+        return {
+            AssessmentSource.TEXT_ANALYSIS: self._settings.ensemble_weights_roberta,
+            AssessmentSource.LLM_ZERO_SHOT: self._settings.ensemble_weights_llm,
+            AssessmentSource.LIWC_FEATURES: self._settings.ensemble_weights_liwc,
+        }
 
     def _build_trait_scores(self, scores: dict[PersonalityTrait, float], confidence: float, evidence: list[str]) -> list[TraitScoreDTO]:
         """Build detailed trait score objects."""

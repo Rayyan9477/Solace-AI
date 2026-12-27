@@ -214,6 +214,7 @@ def _fake_aiokafka(messages: list[tuple[str, int, int, bytes]]) -> types.ModuleT
 
     class FakeAIOKafkaConsumer:
         instances: list[FakeAIOKafkaConsumer] = []
+        _client = types.SimpleNamespace(cluster=types.SimpleNamespace(brokers=lambda: {1}))
 
         def __init__(self, *topics: str, **params: Any) -> None:
             self.params, self.pending, self.committed = params, list(messages), {}

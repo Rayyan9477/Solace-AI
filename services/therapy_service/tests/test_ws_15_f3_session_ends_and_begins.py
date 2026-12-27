@@ -34,7 +34,10 @@ from services.therapy_service.tests.test_mvp_190_durable_plans_and_risk import (
     ELEVATED_TEXT,
     NORMAL,
 )
-from services.therapy_service.tests.test_mvp_192_removed_sessions import _once
+from services.therapy_service.tests.test_mvp_192_removed_sessions import (
+    _at_read,
+    _once,
+)
 from services.therapy_service.tests.test_mvp_198_erasure_across_workers import (
     _World as _ErasableWorld,
 )
@@ -246,7 +249,8 @@ async def test_a_session_after_a_pause_is_ended_as_by_its_user(world, phase, min
     result = await world.turn(worker)
     assert result.success is True and result.current_phase == SessionPhase.OPENING
     fresh = await world.stored()
-    assert fresh.treatment_plan_id == record.treatment_plan_id and len(fresh.messages) == 1
+    assert fresh.treatment_plan_id == record.treatment_plan_id
+    assert [m["role"] for m in fresh.messages] == ["user", "assistant"]  # one turn, with its reply (MVP-206)
     assert len(_ended(worker)) == 1 and len(await world.uow.sessions.get_by_user(world.uid)) == 1
 
 
@@ -312,7 +316,8 @@ async def test_a_turn_during_the_end_keeps_the_session(world) -> None:
     result = await world.turn(here)
     assert result.success is True and _lists(result.response_text) and _ended(here, there) == []
     stored = await world.stored()
-    assert stored.current_risk == RiskLevel.CRITICAL and len(stored.messages) == 2
+    assert stored.current_risk == RiskLevel.CRITICAL
+    assert [m["role"] for m in stored.messages] == ["user", "assistant"] * 2  # both turns, with their replies (MVP-206)
 
 
 async def test_without_a_store_the_pause_counts_from_the_last_turn() -> None:
@@ -625,9 +630,10 @@ async def test_no_session_is_ended_by_a_turn_that_could_not_read_it(world, monke
     async def _down(*args, **kwargs):
         raise ConnectionError("synthetic")
     if always:
-        monkeypatch.setattr(worker._session_store, "get_session", _down)
+        for name in ("get_session", "is_current"):
+            monkeypatch.setattr(worker._session_store, name, _down)
     else:
-        _once(worker._session_store, "get_session", before=_down)
+        _at_read(worker._session_store, before=_down)
     result = await world.turn(worker)
     assert result.success is True and "session_store_unavailable" in result.degraded and _ended(worker) == []
 
@@ -900,7 +906,7 @@ async def test_a_start_that_cannot_look_takes_no_session_of_another_worker(world
     assert fresh.current_risk == RiskLevel.CRITICAL and fresh.current_phase == SessionPhase.OPENING
     assert await world.stored(used) == before and await world.uow.sessions.get(used) == record
     if not ended:
-        assert len(before.messages) == 4
+        assert [m["role"] for m in before.messages] == ["user", "assistant"] * 4  # with the replies (MVP-206)
 
 
 @pytest.mark.parametrize("how", ["list-fails", "one-read-fails"])
@@ -926,7 +932,7 @@ async def test_a_waiting_session_that_was_removed_meanwhile_is_not_taken(world) 
 
     async def _remove() -> None:
         await worker.delete_session(waiting.session_id)
-    _once(worker._session_store, "get_session", after=_remove)
+    _at_read(worker._session_store, after=_remove)
     started = await worker.start_session(world.uid, uuid4(), {})
     assert started.success and started.session_id != waiting.session_id
 

@@ -69,18 +69,26 @@ If the two result lines were printed, the account is complete.
   change, so ask the clinician to try the same link again. If it now answers `INVALID_TOKEN`, the first try may have
   been stored just before the connection broke: ask them to log in with the password they chose then. If that fails
   too, follow the next section.
-- Ask the clinician to confirm that they can log in. Someone on call who never used the link still gets pages, but
+- Ask the clinician to confirm that they can log in; the first login sets up the second factor (step 4). Someone on call who never used the link still gets pages, but
   cannot log in.
 
 ### A lost or expired link
 
-No command issues a second link. Create a new account with another address of the clinician. If the old one was on
-call, put the new one on call before you take the old one off (step 3); until then the old one still gets pages. Tell
-the engineering team about the unused account so that it can be removed.
+The clinician can ask for a new link themselves: "Forgot password" in the app, or
+`POST /api/v1/auth/password/forgot` with `{"email": "<the address of the account>"}`. It mails a link that works once, for
+30 minutes, and sets the first password as well. The answer is the same for every address, so if no mail comes, check the
+address with the clinician and look in the spam folder. Three mails an hour go to one address.
+
+Only if that mailbox cannot be reached any more, or the address was wrong, create a new account with another address of the
+clinician. Do that at once for a wrong address: crisis pages go to it. If the old account was on call, put the new one on
+call before you take the old one off (step 3); until then the old one still gets pages. Tell the engineering team about the
+unused account so that it can be removed.
 
 ## 3. On-call, backup and patients
 
-Log in as an ADMIN and send the access token as `Authorization: Bearer <token>`.
+Log in as an ADMIN with the second factor (step 4) and send the access token as `Authorization: Bearer <token>`. A token
+without a second factor gets a 403 with the code `MFA_REQUIRED`: log out, log in again and give the code of the
+authenticator app. If the admin cannot do that, crisis pages still go out to the people who are on call now.
 
 | Task | Request |
 |---|---|
@@ -96,5 +104,80 @@ check that it still names at least two people. Put the replacement on call befor
 
 ## 4. Second factor
 
-From release wave W4, clinicians and admins enrol a second factor (MFA) at their first login. Before that, the password
-is the only factor, so ask for a long one from a password manager.
+Clinicians and admins set up a second factor (MFA) at their first login. The login gives them no access before that: the app
+shows a QR code for an authenticator app on their phone, asks for the first code, and then shows ten recovery codes.
+
+- Ask them to do it in the same hour, with you on the line. Until then the password alone opens the account to whoever has it first.
+- **The ten recovery codes are shown once.** Ask them to keep the codes in a password manager or on paper, not on the same phone.
+  Each code replaces the app once.
+- An account from before this rule is asked at its next login. Its open sessions lose access to staff pages, and end when the
+  second factor is set up; log in again.
+- Ten wrong codes within 15 minutes lock the second factor of the account for the rest of that time.
+
+### A lost second factor
+
+**Lost only the codes, or never saw them?** Nobody has to reset anything. Logged in, the clinician makes ten new ones in the
+app with a code of the authenticator app (`POST /api/v1/auth/mfa/recovery-codes`). The old ones stop working.
+
+**Lost the phone, but has a recovery code?** It logs them in. It does not move the authenticator to a new phone, so they need
+the reset below as well.
+
+**Lost both?** They cannot log in. Pages still reach them, and the acknowledgement link in a page works without a login. If
+they are on call, put somebody else on call first (step 3).
+
+A reset leaves the account with its password alone until the new second factor is set up, and whoever asks for one may be an
+attacker who has that password. So **prove who is asking**, each time, also when you know the voice or are in a hurry:
+
+1. Hang up, or do not answer the message. Call back on a phone number that was **already on file** before the request: the
+   number of the account's onboarding, or the one that the clinic's own records have. **Never** use a number, a link or an
+   address from the request itself, or one that was changed in the last days.
+2. On that call, ask them to confirm the request, what was lost, and when.
+3. A **second person**, who is not the one asking and not you, confirms it: a supervisor of the clinician, or another operator
+   who makes the same call. Write down who it was, and when, in the access record of your organisation. The audit trail holds
+   only your operator name, the reason and the account.
+4. If any of this fails, do not reset. If you think that somebody else has the phone or the password, the reason is
+   `compromised`. If they may have the mailbox as well, read "What the clinician does next", point 1, before you run anything.
+
+**The command.** Without `--confirm` it changes nothing: it shows the account and what it would do. Read `user_id`, `role`,
+`status` and `on_call`, then run it again with `--confirm`.
+
+```bash
+docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.reset_mfa \
+  --email "clinician@example.org" --reason lost_device --operator jane.doe
+```
+
+| Flag | Meaning |
+|---|---|
+| `--user-id UUID` or `--email` | The account. |
+| `--reason` | `lost_device`: the phone is gone, and the codes too. `lost_codes`: only the codes are gone, and the app cannot be used either. `compromised`: somebody else may have the phone, the codes or a session. |
+| `--operator` | Your operator name: letters, digits, dot, dash, underscore. No address. It goes into the audit trail. |
+| `--confirm` | Do it. |
+
+It writes a first audit row, ends every session of the account on every device, uses up the open password reset links and
+the set-password link of step 1, ends every sign-in that has begun (somebody who passed the password step before the reset
+has to give it again), deletes the second factor with its recovery codes, and writes a last audit row. Without the audit
+trail or the session store it deletes nothing. It does not change the password.
+
+| Exit code | Meaning | Action |
+|---|---|---|
+| 0 | Done. `result=` on stdout says what: `dry_run`, `reset`, `sessions_ended` (`compromised`, and there was no second factor) or `nothing_to_do` (no second factor; the sessions go on). | After `reset` or `sessions_ended`, go on below. |
+| 1 | `failed`, or interrupted. Or `reset` or `sessions_ended`: it is done, but the last audit row is missing. | The last line of stderr says how far it came and what is left to do. Follow it; the command can be repeated. After `reset` or `sessions_ended` report the missing row to the engineering team, and **stay on the call**: "What the clinician does next" applies as after exit code 0. |
+| 2 | Bad arguments. | Correct them and rerun. |
+| 3 | No such account. | Check the address with the clinician. |
+
+Press Ctrl-C once at most: a reset that has begun then still finishes and says so.
+
+**What the clinician does next,** while you are still on that call:
+
+1. For `compromised`, or whenever somebody else may know the password: set a new password first, with "Forgot password". Ask
+   for that link **after** the reset, because the reset ends the links that are out: those of "Forgot password" and the
+   set-password link of a new account. If the mailbox may be in other hands too, do not reset: whoever has it could set the
+   password and then the second factor. Take the account off call, create a new one with another address (step 1), and tell
+   the engineering team at once to close the old one.
+2. Log in with the password. The app asks at once for a new second factor, as in step 4. Until this is done the password
+   alone opens the account to whoever has it first, so do not hang up before.
+3. Keep the ten new recovery codes, not on the phone, and throw the old ones away.
+4. Confirm that they can see their patients, and put them on call again if you took them off.
+
+A patient who lost their second factor gets the same checks and the same command. They then log in with the password alone,
+and can set a new second factor up in the app.

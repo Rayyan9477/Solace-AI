@@ -63,6 +63,7 @@ def _stubbed(monkeypatch):
     monkeypatch.setattr(suite, "make_user", user)
     monkeypatch.setattr(suite, "provision_clinician", lambda *a, **k: None)
     monkeypatch.setattr(suite, "wait_ready", lambda *a, **k: None)
+    monkeypatch.setattr(suite, "wait_healed", lambda *a, **k: None)
     monkeypatch.setattr(suite, "_assert_paged_once", paged)
 
 
@@ -104,6 +105,26 @@ async def test_the_agent_outage_is_judged_on_a_turn_that_reaches_the_agents(degr
     stack = _stack(degraded=degraded, agents=agents)
     assert await _failed_hop((suite.test_agents_down_are_reported_on_a_normal_turn,), stack) == hop
     assert stack.sent_with == ("ok", set(suite.AGENTS))
+
+
+@pytest.mark.parametrize("degraded,sources,hop", [
+    ([], ["orchestrator-service", "safety-service"], None),
+    (["memory_unavailable"], ["orchestrator-service", "safety-service"], None),
+    (["safety_service_unavailable"], ["orchestrator-service"], "safety_service_answered"),
+    (["safety_service_timeout"], ["orchestrator-service"], "safety_service_answered"),
+    ([], ["orchestrator-service"], "clinician_page"),
+])
+async def test_ws06_f9_a_safety_service_that_did_not_answer_is_named_before_the_episode(monkeypatch, degraded, sources, hop):
+    looked = []
+
+    async def paged(*args, **kwargs):
+        looked.append("episode")
+        return {"sources": sources}
+
+    monkeypatch.setattr(suite, "_assert_paged_once", paged)
+    stack = _stack(crisis=CRISIS, degraded=degraded)
+    assert await _failed_hop((suite.test_orchestrator_and_safety_detecting_the_same_message_page_once,), stack) == hop
+    assert looked == ([] if hop == "safety_service_answered" else ["episode"])
 
 
 def test_no_entry_excuses_a_fault_case():

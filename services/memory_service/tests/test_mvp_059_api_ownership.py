@@ -196,13 +196,14 @@ def test_mvp_059_an_obo_call_reaches_no_other_user(token_client, route) -> None:
 
 
 def test_ws_17_4_status_needs_the_read_memory_permission(token_client) -> None:
-    # personality-service may read memory but not write it, so it pins which permission is asked for.
-    for reader in ("orchestrator-service", "personality-service"):
+    for reader in ("orchestrator-service", "therapy-service"):
         allowed = token_client.get("/api/v1/memory/status", headers=_service_headers(reader))
         assert allowed.status_code == 200, f"{reader}: {allowed.text}"
-    refused = token_client.get("/api/v1/memory/status", headers=_service_headers("notification-service"))
-    assert refused.status_code == 403
-    assert "statistics" not in refused.text
+    # diagnosis-service may write memory but not read it, so it pins which permission is asked for.
+    for other in ("diagnosis-service", "notification-service"):
+        refused = token_client.get("/api/v1/memory/status", headers=_service_headers(other))
+        assert refused.status_code == 403, other
+        assert "statistics" not in refused.text
 
 
 def test_ws_17_4_no_service_route_is_unguarded() -> None:

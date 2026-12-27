@@ -54,6 +54,9 @@ class _RecordingRepo:
     async def get_user_summaries(self, user_id, limit=10) -> list:
         return []
 
+    async def get_session_records(self, session_id, limit=500) -> list:
+        return []
+
     async def store_memory_record(self, record) -> None:
         self._write("store_memory_record", record)
 
@@ -119,6 +122,9 @@ class _GatedStores:
 
     async def get_user_summaries(self, user_id, limit=10) -> list:
         await self._pass("get_user_summaries")
+        return []
+
+    async def get_session_records(self, session_id, limit=500) -> list:
         return []
 
     async def store_memory_record(self, record) -> None:

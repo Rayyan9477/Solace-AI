@@ -3,8 +3,8 @@
 # .dockerignore governs EVERY image build.
 #
 # SECURITY (Phase C P2-15): never bake secrets into an image layer. The working-tree .env
-# holds live third-party API keys and must NOT enter any build context. .env.prod (prod
-# secrets) is injected at runtime via `env_file:`, never at build time, so it is excluded too.
+# holds live third-party API keys and must NOT enter any build context. The deploy secrets
+# are files under /run/secrets at runtime, never at build time, so .env.* is excluded too.
 .env
 .env.*
 !.env.example

@@ -1,6 +1,7 @@
 """MVP-348 (D-07: SOPS + age): strict secrets come from the environment's SOPS file into one root-only 0400 file per
 secret on a tmpfs, owned by the uid that reads it; any decrypt problem fails closed; no value is printed or kept."""
 import dataclasses
+import functools
 import hashlib
 import json
 import os
@@ -20,12 +21,15 @@ from deploy.env.registry import (
     APP_SERVICES,
     SECRET_READER_UIDS,
     SecretOwnershipError,
+    derive_value,
     file_secret_sources,
+    generate_value,
     load_registry,
     secret_file_owner,
     secret_values_for_render,
     sources,
 )
+from deploy.key_ids import KEY_IDS_FILE, key_ids, key_ids_text
 from deploy.render_secrets import (
     TLS_FILES,
     DictSource,
@@ -44,18 +48,29 @@ from tests.deploy.conftest import REPO, _scrubbed_env
 
 TOOLS = json.loads((REPO / "deploy/sops/tools.json").read_text(encoding="utf-8"))
 ENC = "ENC[AES256_GCM,data:AAAA,iv:BBBB,tag:CCCC,type:str]"
-DERIVED = {"REDIS_URL", "DATABASE_URL", "SAFETY_REPO_POSTGRES_DSN"}
-OPTIONAL = {"ENCRYPTION_RETIRED_KEYS_JSON", "AUDIT_HMAC_RETIRED_KEYS_JSON", "AUTH_PRIVATE_KEY_PEM", "GOOGLE_OAUTH_CLIENT_SECRET",
+ESCROW = "age1" + "e" * 58     # a synthetic recipient, not a real key
+DERIVED = {"REDIS_URL", "DATABASE_URL", "SAFETY_REPO_POSTGRES_DSN", "AUTH_PUBLIC_KEYS_JSON", "AUTH_ACTIVE_KID",
+           "SERVICE_TOKEN_PUBLIC_KEYS_JSON"}
+OPTIONAL = {"ENCRYPTION_RETIRED_KEYS_JSON", "AUDIT_HMAC_RETIRED_KEYS_JSON", "AUTH_RETIRED_PUBLIC_KEYS_JSON", "GOOGLE_OAUTH_CLIENT_SECRET",
             "SMS_AUTH_TOKEN", "ALERTMANAGER_SMTP_PASSWORD"}
 RUNBOOK = REPO / "docs/runbooks/secrets.md"
 AWS_RUNBOOK = REPO / "infrastructure/aws-staging/DEPLOY.md"
 posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 
 
+@functools.cache
+def _keys():
+    """A signing key for each source that needs one, made once, and the public half of a retired user key."""
+    names = [s for s, rows in sources(load_registry(), "strict").items() if rows[0].format == "pem"]
+    retired = derive_value("AUTH_PUBLIC_KEYS_JSON", "rsa-user-keyset", {"AUTH_PRIVATE_KEY_PEM": generate_value("pem")})
+    return {name: generate_value("pem") for name in names} | {"AUTH_RETIRED_PUBLIC_KEYS_JSON": retired, "ENCRYPTION_RETIRED_KEYS_JSON": json.dumps({"k0": "0a" * 32}),
+                                                                 "AUDIT_HMAC_RETIRED_KEYS_JSON": json.dumps(["a" * 40])}
+
+
 def _store(*, optional=False):
     """A synthetic value for every secret the operator must supply (with ``optional``: for every one they may)."""
     names = [s for s in file_secret_sources(load_registry(), "strict") if optional or s not in OPTIONAL]
-    return {name: f"value-{i:03d}-{'x' * 40}" for i, name in enumerate(names)}
+    return {name: _keys().get(name) or f"value-{i:03d}-{'x' * 40}" for i, name in enumerate(names)}
 
 
 def _render(environment, out, values, **kw):
@@ -203,7 +218,7 @@ def test_render_writes_one_0400_file_per_secret(tmp_path):
     values = _store(optional=True)
     report = _render("production", tmp_path / "secrets", values)
     files = {p.name for p in (tmp_path / "secrets").iterdir()}
-    assert files == set(values) | set(report.derived) and set(report.derived) == DERIVED
+    assert files == set(values) | set(report.derived) | {KEY_IDS_FILE} and set(report.derived) == DERIVED
     assert all(v not in repr(report) for v in values.values())
     assert (tmp_path / "secrets" / "AUTH_SECRET_KEY").read_text(encoding="utf-8") == values["AUTH_SECRET_KEY"]
     assert set(report.owners) == set(report.names) | set(report.derived)
@@ -227,9 +242,10 @@ def test_an_optional_secret_that_is_absent_becomes_an_empty_file(tmp_path):
 
 def test_render_mounts_everything_the_strict_stack_needs(tmp_path, render):
     # the compose file and the renderer read the same registry; the TLS files come from gen_certs
-    config = render("strict", fragments=("docker-compose.observability.yml",), overrides={
+    config = render("strict", fragments=("docker-compose.observability.yml", "docker-compose.backup.yml"), overrides={
         "ALERTMANAGER_EMAIL_TO": "ops@solace.example.invalid", "ALERTMANAGER_SMTP_SMARTHOST": "relay.invalid:587"}).config
-    mounted = {Path(d["file"]).name for kind in ("configs", "secrets") for d in config[kind].values() if "file" in d}
+    mounted = {Path(d["file"]).name for kind in ("configs", "secrets") for name, d in config[kind].items()
+               if "file" in d and not name.startswith("strict-")}   # those are checks of the repository, no secrets
     _render("production", tmp_path / "s", _store())
     assert mounted == {p.name for p in (tmp_path / "s").iterdir()} | set(TLS_FILES)
 
@@ -487,14 +503,15 @@ def test_sops_source_refuses_a_readable_age_key(tmp_path, mode):
 
 def _encrypted_doc(registry):
     doc = {s: ENC for s in file_secret_sources(registry, "strict") if s not in OPTIONAL}
-    doc["sops"] = {"age": [{"recipient": "age1" + "q" * 58, "enc": "synthetic"}], "unencrypted_suffix": "_unencrypted"}
+    doc["sops"] = {"age": [{"recipient": "age1" + "q" * 58, "enc": "synthetic"}, {"recipient": ESCROW, "enc": "synthetic"}],
+                   "unencrypted_suffix": "_unencrypted"}
     return doc
 
 
 def _check(tmp_path, doc, registry):
     path = tmp_path / "staging.sops.yaml"
     path.write_text(doc if isinstance(doc, str) else yaml.safe_dump(doc), encoding="utf-8")
-    return check_encrypted(path, registry)
+    return check_encrypted(path, registry, escrow_recipients=[ESCROW])
 
 
 def test_check_finds_plaintext_and_missing_entries_without_decrypting(tmp_path, registry):
@@ -542,7 +559,7 @@ def test_check_reports_a_file_that_is_no_mapping(tmp_path, registry, text):
 
 
 def test_check_reports_a_file_that_does_not_exist(tmp_path, registry):
-    assert check_encrypted(tmp_path / "staging.sops.yaml", registry)
+    assert check_encrypted(tmp_path / "staging.sops.yaml", registry, escrow_recipients=[ESCROW])
 
 
 # --- the command --------------------------------------------------------------------------------------------------
@@ -588,6 +605,8 @@ def test_cli_renders_an_earlier_version_of_the_same_environment(tmp_path, cli_so
 def test_cli_check_needs_no_key(tmp_path, registry, capsys, monkeypatch):
     monkeypatch.delenv("SOPS_AGE_KEY_FILE", raising=False)
     path = tmp_path / "staging.sops.yaml"
+    (tmp_path / "escrow-recipients.txt").write_text(ESCROW + "\n", encoding="utf-8")
+    (tmp_path / ".sops.yaml").write_text("creation_rules:\n  - path_regex: staging\\.sops\\.yaml$\n    age: age1" + "q" * 58 + f",{ESCROW}\n", encoding="utf-8")
     args = ["--check", "--env", "staging", "--sops-file", str(path)]
     path.write_text(yaml.safe_dump(_encrypted_doc(registry)), encoding="utf-8")
     assert main(args) == 0
@@ -660,14 +679,21 @@ def test_real_sops_and_age_round_trip_in_the_pinned_container(sops_tools, tmp_pa
     (tmp_path / "plain.yaml").write_text(yaml.safe_dump(values), encoding="utf-8")  # synthetic, throwaway
     script = textwrap.dedent(f"""
         set -eu
-        trap 'rm -f /work/key.txt /work/other.txt /work/plain.yaml; chmod -R a+rwX /work' EXIT
+        trap 'rm -f /work/key.txt /work/other.txt /work/escrow-key.txt /work/plain.yaml; chmod -R a+rwX /work' EXIT
         sops --version | grep -q "{TOOLS['sops']['version']}"
         age --version | grep -q "{TOOLS['age']['version']}"
         age-keygen -o /work/key.txt 2>/dev/null && chmod 0400 /work/key.txt
+        age-keygen -o /work/escrow-key.txt 2>/dev/null
+        age-keygen -y /work/escrow-key.txt > /work/escrow.txt
+        printf 'creation_rules:\\n  - age: %s,%s\\n' "$(age-keygen -y /work/key.txt)" "$(cat /work/escrow.txt)" > /work/.sops.yaml
+        CHECK="python -m deploy.render_secrets --check --env staging --sops-file /work/staging.sops.yaml --escrow-recipients /work/escrow.txt"
         sops --encrypt --age "$(age-keygen -y /work/key.txt)" --input-type yaml --output-type yaml \\
             /work/plain.yaml > /work/staging.sops.yaml
+        if $CHECK; then exit 8; fi
+        sops --encrypt --age "$(age-keygen -y /work/key.txt),$(cat /work/escrow.txt)" --input-type yaml --output-type yaml \\
+            /work/plain.yaml > /work/staging.sops.yaml
         rm /work/plain.yaml
-        python -m deploy.render_secrets --check --env staging --sops-file /work/staging.sops.yaml
+        $CHECK
         SOPS_AGE_KEY_FILE=/work/key.txt python -m deploy.render_secrets --env staging \\
             --sops-file /work/staging.sops.yaml --out /run/secrets/staging
         stat -c '%n %a %u' /run/secrets/staging/* > /work/stat.txt
@@ -686,16 +712,22 @@ def test_real_sops_and_age_round_trip_in_the_pinned_container(sops_tools, tmp_pa
     assert res.returncode == 0, res.stderr[-2000:]
     assert all(v not in res.stdout + res.stderr for v in values.values())
     rows = [line.split() for line in (tmp_path / "stat.txt").read_text(encoding="utf-8").splitlines()]
-    assert {Path(n).name for n, _, _ in rows} == set(given)
+    ids = {KEY_IDS_FILE: key_ids_text(key_ids(given))}
+    assert {Path(n).name for n, _, _ in rows} == set(given) | set(ids)
     assert {mode for _, mode, _ in rows} == {"400"}
-    assert all(int(uid) == secret_file_owner(registry, Path(n).name) for n, _, uid in rows)
+    assert all(int(uid) == (0 if Path(n).name in ids else secret_file_owner(registry, Path(n).name)) for n, _, uid in rows)
     sums = {n: s for s, n in (line.split() for line in (tmp_path / "sums.txt").read_text(encoding="utf-8").splitlines())}
-    assert sums == {n: hashlib.sha256(v.encode()).hexdigest() for n, v in given.items()}
+    assert sums == {n: hashlib.sha256(v.encode()).hexdigest() for n, v in (given | ids).items()}
     assert (tmp_path / "dirmode.txt").read_text(encoding="utf-8").strip() == "700"
     assert (tmp_path / "stat-after.txt").read_text(encoding="utf-8") == (tmp_path / "stat.txt").read_text(encoding="utf-8")
     assert (tmp_path / "left.txt").read_text(encoding="utf-8").split() == ["staging"]
     encrypted = (tmp_path / "staging.sops.yaml").read_bytes()
     assert b"AUTH_SECRET_KEY" in encrypted and values["AUTH_SECRET_KEY"].encode() not in encrypted
+
+
+def _throwaway_recipient(sops_tools, tmp_path):
+    """The public half of an escrow key that nobody keeps."""
+    return sops_tools("age-keygen 2>/dev/null | age-keygen -y", work=tmp_path).stdout.strip()
 
 
 @pytest.mark.integration
@@ -705,6 +737,7 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools, 
     create, rotate, rekey = (_blocks(RUNBOOK, h) for h in ("Create the file of an environment", "Rotate a secret", "Re-key after a compromise"))
     (tmp_path / "secrets").mkdir()
     (tmp_path / "keys").mkdir()
+    (tmp_path / "secrets/escrow-recipients.txt").write_text(f"# synthetic\n{_throwaway_recipient(sops_tools, tmp_path)}\n", encoding="utf-8")
     typed = {"EMAIL_SMTP_USERNAME": "synthetic-user", "EMAIL_SMTP_PASSWORD": "synthetic-password-1", "BASIC_AUTH_HASH": "$2a$14$" + "x" * 53}
     inner = [b.replace("deploy/secrets/", "/work/secrets/") for b in (*create[1:], *rotate, *rekey)]   # create[0] starts the container
     make_key, new_file, supplied, check = inner[:len(create) - 1]
@@ -712,12 +745,15 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools, 
                        for line in supplied.splitlines())
     assert all(f"| type_secret {name}" in typing for name in typed)
     decrypt = "sops --decrypt --output-type json /work/secrets/staging.sops.yaml"
-    keep, one_value, signing_key, master = inner[len(create) - 1:len(create) - 1 + len(rotate)]
+    keep, one_value, signing_key, compromise, master = inner[len(create) - 1:len(create) - 1 + len(rotate)]
     new_key, switch, *after = inner[len(create) - 1 + len(rotate):]
     script = "\n".join([
         "set -eu", "trap 'chmod -R a+rwX /work' EXIT", "ln -s /work/keys /keys",
         make_key, new_file, typing, check, f"{decrypt} > /work/first.json",
-        keep, one_value, f"{{ {signing_key}\n}} 2> /work/public.txt", master, f"{decrypt} > /work/second.json",
+        keep, one_value, signing_key, master, f"{decrypt} > /work/second.json",
+        compromise, f"{decrypt} > /work/compromise.json", compromise,   # the second time without a retired key in the file
+        "if new_signing_key AUTH_SECRET_KEY; then exit 10; fi",         # a wrong name changes nothing
+        f"{decrypt} > /work/last.json",
         new_key, switch, *after, f"{decrypt} > /work/third.json",
         f"if SOPS_AGE_KEY_FILE=/keys/staging.agekey {decrypt} >/dev/null 2>&1; then exit 9; fi",
         "python -m deploy.render_secrets --check --env staging --sops-file /work/secrets/staging.sops.yaml",
@@ -725,24 +761,32 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools, 
     ])
     res = sops_tools(script, work=tmp_path)
     assert res.returncode == 0, res.stderr[-3000:]
-    first, second, third = (json.loads((tmp_path / f"{n}.json").read_text(encoding="utf-8")) for n in ("first", "second", "third"))
+    first, second, compromised, last, third = (json.loads((tmp_path / f"{n}.json").read_text(encoding="utf-8"))
+                                               for n in ("first", "second", "compromise", "last", "third"))
     assert set(first) == set(_store()) and {n: first[n] for n in typed} == typed
     formats = {s: rows[0].format for s, rows in sources(registry, "strict").items()}
     assert re.fullmatch(r"[0-9a-f]{64}", first["ENCRYPTION_MASTER_KEY"]) and formats["ENCRYPTION_MASTER_KEY"] == "hex64"
     changed = {n for n in first if first[n] != second[n]}
-    assert "ENCRYPTION_MASTER_KEY" in changed and len(changed) == 2
+    signers = {"AUTH_PRIVATE_KEY_PEM", "SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service"}
+    assert {"ENCRYPTION_MASTER_KEY"} | signers <= changed and len(changed) == 4      # and the one value of new_value
     assert json.loads(second["ENCRYPTION_RETIRED_KEYS_JSON"]) == {"k1": first["ENCRYPTION_MASTER_KEY"]}
-    assert third == second
-    settings = dict(line.split("=", 1) for line in (tmp_path / "public.txt").read_text(encoding="utf-8").splitlines())
-    assert set(settings) == {"AUTH_ALGORITHM", "AUTH_ACTIVE_KID", "AUTH_PUBLIC_KEYS_JSON"} and settings["AUTH_ALGORITHM"] == "RS256"
+    assert third == last
     pem = second["AUTH_PRIVATE_KEY_PEM"]                 # one line, as the format of the registry wants it
     assert "\n" not in pem and _normalize_pem(pem).startswith("-----BEGIN PRIVATE KEY-----\n")
-    signer = KeyManager(active_kid=settings["AUTH_ACTIVE_KID"], private_pem=_normalize_pem(pem),
-                        public_keys=json.loads(settings["AUTH_PUBLIC_KEYS_JSON"]))
-    assert jwt.decode(signer.sign({"sub": "synthetic"}), signer.public_pem_for(signer.active_kid), algorithms=["RS256"])
-    assert "PRIVATE KEY" not in (tmp_path / "public.txt").read_text(encoding="utf-8")
+    # what the render makes of the file after the planned rotation: a token of the old key still verifies, the new key signs
+    old, new = ({n: derive_value(n, kind, doc) for n, kind in (("kid", "rsa-user-kid"), ("keys", "rsa-user-keyset"))} for doc in (first, second))
+    keyset = json.loads(new["keys"])
+    assert set(keyset) == {old["kid"], new["kid"]} and set(json.loads(second["AUTH_RETIRED_PUBLIC_KEYS_JSON"])) == {old["kid"]}
+    for kid, doc in ((old["kid"], first), (new["kid"], second)):
+        signer = KeyManager(active_kid=kid, private_pem=_normalize_pem(doc["AUTH_PRIVATE_KEY_PEM"]), public_keys=keyset)
+        assert jwt.decode(signer.sign({"sub": "synthetic"}), signer.public_pem_for(kid), algorithms=["RS256"])
+    # after a compromise: another key, and no trace of an earlier one
+    assert all("AUTH_RETIRED_PUBLIC_KEYS_JSON" not in doc for doc in (compromised, last))
+    assert len({doc["AUTH_PRIVATE_KEY_PEM"] for doc in (first, second, compromised, last)}) == 4
+    assert compromised["AUTH_SECRET_KEY"] == last["AUTH_SECRET_KEY"]
     shown = res.stdout + res.stderr
-    assert all(v not in shown for doc in (first, second) for v in doc.values()) and "AGE-SECRET-KEY" not in shown
+    assert all(v not in shown for doc in (first, second, compromised, last) for v in doc.values()) and "AGE-SECRET-KEY" not in shown
+    assert "PRIVATE KEY" not in shown and "PUBLIC KEY" not in shown
     history = list((tmp_path / "secrets/history/staging").iterdir())
     assert history and all(re.fullmatch(r"\d{8}T\d{6}Z\.sops\.yaml", p.name) for p in history)
 
@@ -755,14 +799,18 @@ def test_the_runbook_rotates_the_audit_key_with_the_retired_list():
     assert "nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`" not in text
     section = " ".join(re.split(r"\n#{2,3} ", text.split("\n### Rotate the audit key\n", 1)[1], maxsplit=1)[0].split())
     for needle in ("AUDIT_HMAC_RETIRED_KEYS_JSON", "--force-recreate", "audit_runtime verify", "/app/docker/entrypoint.sh",
-                   "unknown_key", "audit_chain_verify_failed", "no alert", "6 years", "--expect-tip"):
+                   "unknown_key", "audit_chain_verify_failed", "no alert", "6 years", "--expect-tip",
+                   "new escrow bundle for each custodian"):   # both values are key material (WS-03.10)
         assert needle in section, needle
 
 
 @pytest.mark.integration
 @pytest.mark.realinfra
 def test_the_audit_key_blocks_of_the_runbook_keep_the_old_rows_verifiable(sops_tools, tmp_path, registry):
-    """The operator's blocks as they stand: a rotation, a second run for a forgotten list, and what each leaves."""
+    """The operator's blocks as they stand: a rotation, a second run for a forgotten list, and what each leaves.
+
+    The file is encrypted to a custodian too, as on every strict host (WS-03.10), and stays so.
+    """
     rotate, verify, recover = (b.replace("deploy/secrets/", "/work/secrets/") for b in _blocks(RUNBOOK, "Rotate the audit key"))
     assert "audit_runtime verify" in verify   # it needs the running stack, so it is not run here
     new_value = re.search(r"^new_value\(\) \{.*?^\}$", _blocks(RUNBOOK, "Rotate a secret")[1], re.M | re.S).group(0)
@@ -775,12 +823,16 @@ def test_the_audit_key_blocks_of_the_runbook_keep_the_old_rows_verifiable(sops_t
     script = "\n".join([
         "set -eu", "trap 'chmod -R a+rwX /work' EXIT",
         "age-keygen -o /work/key.txt 2>/dev/null && chmod 0400 /work/key.txt",
-        'sops --encrypt --age "$(age-keygen -y /work/key.txt)" /work/plain.yaml > /work/secrets/staging.sops.yaml',
+        "age-keygen -o /work/escrow.txt 2>/dev/null && chmod 0400 /work/escrow.txt",
+        "age-keygen -y /work/escrow.txt > /work/secrets/escrow-recipients.txt",
+        'AGE="$(age-keygen -y /work/key.txt),$(cat /work/secrets/escrow-recipients.txt)"',
+        r"""printf 'creation_rules:\n  - path_regex: staging\n    age: %s\n' "$AGE" > /work/secrets/.sops.yaml""",
+        'sops --encrypt --age "$AGE" /work/plain.yaml > /work/secrets/staging.sops.yaml',
         "export SOPS_AGE_KEY_FILE=/work/key.txt", "FILE=/work/secrets/staging.sops.yaml",
         f"cp $FILE {old_copy}", new_value, rotate, f"{decrypt} > /work/rotated.json",
         # the list was forgotten: a new key without it
         "printf '%s' '\"[]\"' | sops set --value-stdin $FILE '[\"AUDIT_HMAC_RETIRED_KEYS_JSON\"]'",
-        recover, recover, f"{decrypt} > /work/recovered.json",
+        recover, recover, f"SOPS_AGE_KEY_FILE=/work/escrow.txt {decrypt} > /work/recovered.json",
         "python -m deploy.render_secrets --check --env staging --sops-file $FILE",
     ])
     res = sops_tools(script, work=tmp_path)
@@ -817,7 +869,7 @@ def test_the_host_render_of_the_deploy_runbook_leaves_a_complete_directory(sops_
     assert res.returncode == 0, res.stderr[-2000:]
     one, two = ((tmp_path / f"{n}.txt").read_text(encoding="utf-8") for n in ("one", "two"))
     modes = {Path(n).name: (mode, uid) for n, mode, uid in (line.split() for line in one.splitlines())}
-    assert set(modes) == set(given) | set(TLS_FILES)
+    assert set(modes) == set(given) | set(TLS_FILES) | {KEY_IDS_FILE} and modes[KEY_IDS_FILE] == ("400", "0")
     assert {n: modes[n] for n in TLS_FILES} == {"postgres-ca.crt": ("644", "0"), "server.crt": ("644", "0"), "server.key": ("400", "0")}
     assert one == two and (tmp_path / "one.sum").read_text() == (tmp_path / "two.sum").read_text()
 

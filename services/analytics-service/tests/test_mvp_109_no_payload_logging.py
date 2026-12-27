@@ -193,7 +193,7 @@ def _client(aggregator, report_service, consumer) -> TestClient:
     app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
         service_name="synthetic-service", permissions=["service:write:analytics"])
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
-        user_id=str(uuid4()), token_type="access", roles=["admin"], permissions=[])
+        user_id=str(uuid4()), token_type="access", roles=["admin"], mfa=True, permissions=[])
     return TestClient(app)
 
 

@@ -118,7 +118,7 @@ class HypothesisChallengedEvent(DiagnosisEvent):
 
 @dataclass
 class DiagnosisRecordedEvent(DiagnosisEvent):
-    """Event fired when a diagnosis is recorded."""
+    """Event fired when a diagnosis is recorded. Without a ``primary_diagnosis`` all findings were withheld."""
     event_type: str = "diagnosis_recorded"
     record_id: UUID = field(default_factory=uuid4)
     primary_diagnosis: str = ""
@@ -126,6 +126,7 @@ class DiagnosisRecordedEvent(DiagnosisEvent):
     severity: SeverityLevel = SeverityLevel.MILD
     confidence: Decimal = Decimal("0.5")
     requires_clinical_review: bool = False
+    confidence_level: str | None = None
 
 
 @dataclass

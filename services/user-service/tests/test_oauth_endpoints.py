@@ -20,10 +20,12 @@ from solace_security.auth import AuthSettings, InMemoryTokenBlacklist as SharedI
 from src.main import ServiceState
 from src.api import router as api_router
 from src.api_auth import auth_router
+from src.mfa import MFAService
 from src.oauth import InMemoryOAuthStateStore, InMemoryOneTimeCodeStore, parse_allowed_origins
 from src.infrastructure.jwt_service import (
     JWTService, JWTConfig, InMemoryTokenBlacklist,
 )
+from src.infrastructure.mfa_repository import InMemoryMFARepository
 from src.infrastructure.password_service import PasswordService, PasswordConfig
 from src.infrastructure.oauth_account_repository import InMemoryOAuthAccountRepository
 from src.infrastructure.oauth_google import (
@@ -122,6 +124,7 @@ def _build_oauth_app(
             jwt_service=state.jwt_service,
             password_service=state.password_service,
         )
+        state.mfa_service = MFAService(InMemoryMFARepository())
         # OAuth wiring (inert unless configured)
         state.oauth_settings = _TEST_SETTINGS if configured else None
         state.oauth_state_store = _store

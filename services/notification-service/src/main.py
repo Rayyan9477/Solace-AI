@@ -1,7 +1,7 @@
 """
 Solace-AI Notification Service - FastAPI Application.
 
-Multi-channel notification service supporting email, SMS, and push notifications.
+Multi-channel notification service supporting email and SMS. Push is not supported yet (D-12).
 
 The app is built by the shared IF-01 runtime (``create_service_app``), and the lifespan is
 bracketed by ``service_runtime``. The runtime owns logging, the start-up guards, the Postgres
@@ -26,6 +26,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
+import httpx
 from fastapi import FastAPI
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -146,12 +147,20 @@ def _email_problem(email: EmailConfig) -> str | None:
 
 
 def _sms_problem(sms: SMSConfig) -> str | None:
-    """Why SMS is switched on but cannot send, naming the variables only; None when it can or is off (C-5)."""
+    """Why SMS is switched on but cannot send safely, naming the variables only; None when it can or is off (C-5)."""
     if not sms.enabled:
         return None
     needed = {"SMS_ACCOUNT_SID": sms.account_sid, "SMS_AUTH_TOKEN": sms.auth_token, "SMS_FROM_NUMBER": sms.from_number}
     missing = [name for name, value in needed.items() if not value.strip()]
-    return f"SMS_ENABLED is true, but not set: {', '.join(missing)}" if missing else None
+    if missing:
+        return f"SMS_ENABLED is true, but not set: {', '.join(missing)}"
+    try:
+        url = httpx.URL(sms.provider_url)
+    except httpx.InvalidURL:
+        url = httpx.URL()
+    if url.scheme != "https" or not url.host:
+        return "SMS_PROVIDER_URL is not an https address: the account token is sent to it"
+    return None
 
 
 def _create_notification_service(
@@ -159,12 +168,19 @@ def _create_notification_service(
 ) -> "NotificationService":
     """Create and configure the notification service, which records its sends in ``deliveries``.
 
+    No push channel is registered: push is out of scope for the pilot (D-12).
+
     Raises:
         StartupDependencyError: a strict environment (``environment`` or the bare ``ENVIRONMENT``)
-            with an email channel that is disabled, unencrypted, without a sender or without a relay,
-            or with SMS switched on without its account settings.
+            with push switched on, or with an email channel that is disabled, unencrypted, without a sender or without a relay,
+            or with SMS switched on without its account settings or an https provider.
     """
-    if is_strict_environment(environment) or is_strict_environment():
+    strict = is_strict_environment(environment) or is_strict_environment()
+    if settings.push.enabled:
+        if strict:
+            raise StartupDependencyError("push_channel", "push is out of scope for the pilot (D-12)")
+        logger.warning("push_channel_not_supported", hint="PUSH_ENABLED is ignored (D-12)")
+    if strict:
         if problem := _email_problem(settings.email):
             raise StartupDependencyError("email_channel", problem)
         if problem := _sms_problem(settings.sms):
@@ -172,7 +188,6 @@ def _create_notification_service(
 
     from .domain.channels import EmailConfig as DomainEmailConfig
     from .domain.channels import SMSConfig as DomainSMSConfig
-    from .domain.channels import PushConfig as DomainPushConfig
     from .domain.service import create_notification_service
 
     email_config = DomainEmailConfig(
@@ -198,19 +213,9 @@ def _create_notification_service(
         timeout_seconds=settings.sms.timeout_seconds,
     ) if settings.sms.enabled else None
 
-    push_config = DomainPushConfig(
-        enabled=settings.push.enabled,
-        firebase_url=settings.push.firebase_url,
-        server_key=settings.push.server_key,
-        project_id=settings.push.project_id,
-        max_retries=settings.push.max_retries,
-        timeout_seconds=settings.push.timeout_seconds,
-    ) if settings.push.enabled else None
-
     return create_notification_service(
         email_config=email_config,
         sms_config=sms_config,
-        push_config=push_config,
         deliveries=deliveries,
     )
 
@@ -485,6 +490,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.deliveries = alerting.deliveries
         # Before the first scrape: the gauge starts at 0, which would say that no alert waits for an acknowledgement.
         await alerting.pager.count_unacknowledged()
+        # Before the consumer and the sweeps: closers run in reverse order, and a page in hand can still start an SMS.
+        runtime.register_shutdown("crisis_sms_drain", alerting.pager.end_texts)
         _start_crisis_consumer(runtime, pager=alerting.pager, digest=alerting.digest)
         _start_erasure_consumer(runtime, episodes=episodes, deliveries=deliveries)
         app.state.background_tasks = _start_sweeps(runtime, alerting)

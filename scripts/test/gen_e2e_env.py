@@ -17,17 +17,20 @@ Writes, for docker-compose.test.yml and the e2e_stack fixture (src/solace_testin
   - in dev, a fresh value for every source the registry marks ``secret`` (``source``, or ``name`` when a row has no
     source), by the format rules below; docker-compose.yml interpolates them into the files the containers read;
   - in strict, ``<NAME>_FILE=/run/secrets/<NAME>`` instead of each of those values (IF-22): where the container finds
-    the secret. The strict compose files read no secret from an env file;
+    the secret (not for a ``NAME.<service>``, which is no variable name). The strict compose files read no secret from
+    an env file;
   - ``E2E_BASIC_AUTH_PASSWORD``, the plaintext of ``BASIC_AUTH_HASH``, for harness use;
   - in strict, the registry ``example`` of every non-secret source that is required in strict and has no
-    ``strict_default`` (for example ``DOMAIN``), so the strict render's ``${SOURCE:?...}`` checks pass.
+    ``strict_default`` (for example ``DOMAIN``), so the strict render's ``${SOURCE:?...}`` checks pass; and
+    ``BACKUP_TARGET_DIR``, the empty directory ``DIR/backup-target``, for docker-compose.backup.yml (WS-03.9).
 * ``DIR/secrets/``: ``e2e-ca.crt``, ``mailpit.crt`` and ``mailpit.key`` (a fresh CA and the certificate for host
   ``mailpit``; written in both profiles because the one overlay mounts the CA on every app service and mailpit's
   pair on mailpit in both, but only strict uses them) and, in strict, the IF-22 Postgres TLS files
   ``postgres-ca.crt``, ``server.crt`` and
   ``server.key`` (SAN ``postgres``), and one file per secret of the strict profile, named by its source, as
   deploy/render_secrets.py writes them on a real host (WS-03.8). Every one of them is written, an unset one empty,
-  because compose cannot mount a file that does not exist. Both certificate sets come from ``python -m scripts.db.gen_certs`` (``--certs-cmd``
+  because compose cannot mount a file that does not exist, and ``key-ids.json``, the ids of the key material among them,
+  for docker-compose.backup.yml (deploy/key_ids.py). Both certificate sets come from ``python -m scripts.db.gen_certs`` (``--certs-cmd``
   replaces that command in tests: it is run as ``CMD --out D --san NAME`` and must write the three gen_certs
   file names into D).
 
@@ -39,16 +42,18 @@ Format rules (a registry secret without one stops the run with ``no format rule 
                USER_SERVICE_FIELD_ENCRYPTION_KEY, EMAIL_SMTP_USERNAME                    secrets.token_urlsafe(32)
     fernet     FERNET_TOKEN_KEY, FERNET_FIELD_KEY                                        32 random bytes, urlsafe b64
     bcrypt     BASIC_AUTH_HASH                                                           bcrypt of a fresh password
-    derived    every source whose registry row has a ``derive`` template                 the template, filled in
+    pem        AUTH_PRIVATE_KEY_PEM and every SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>    an RSA key, with real line breaks
+    derived    every source whose registry row has a ``derive``                          deploy.env.registry.derive_value
     literal    ENCRYPTION_KEY_ID="e2e-k1", ENCRYPTION_RETIRED_KEYS_JSON="{}"
     unset      LLM_ANTHROPIC_API_KEY, LLM_PORTKEY_API_KEY (D-04: no stack calls a real provider; the dev LLM is
                fake-llm as Bedrock, without a key, and the strict LLM is off),
-               AUTH_PRIVATE_KEY_PEM (unused while AUTH_ALGORITHM=HS256; the W4 RS256 cut-over adds a rule),
+               AUTH_RETIRED_PUBLIC_KEYS_JSON (no retired user key in a fresh stack),
                SMS_AUTH_TOKEN (the overlay turns SMS off, so nothing reaches a provider),
                AUDIT_HMAC_RETIRED_KEYS_JSON (no retired audit key in a fresh stack)
 
 EMAIL_SMTP_USERNAME and EMAIL_SMTP_PASSWORD get a value in strict only: the client logs in when it has a username,
-and only the strict mailpit offers AUTH (over STARTTLS, any credentials).
+and only the strict mailpit offers AUTH (over STARTTLS, any credentials). The signing keys and the keysets derived from
+them exist in strict only too: plain dev signs HS256, and an env file can hold neither a name with a dot nor a keyset.
 
 DIR must be new, empty, or an earlier run: the generator writes ``DIR/.solace-e2e-run`` (RUN_MARKER) and refuses a
 non-empty DIR without it, so it never restricts or writes into a foreign directory, and the harness deletes only
@@ -91,12 +96,24 @@ from typing import Any, Final
 
 import yaml
 
-from deploy.env.registry import RegistryError, template_sources
+from deploy.env.registry import (
+    KEY_DERIVATIONS,
+    SERVICE_KEYS,
+    USER_KEY,
+    RegistryError,
+    derive_value,
+    file_content,
+    generate_value,
+    is_service_source,
+    template_sources,
+)
+from deploy.key_ids import KEY_MATERIAL, write_key_ids
 
 ROOT: Final = Path(__file__).resolve().parents[2]
 DEFAULT_REGISTRY: Final = ROOT / "deploy" / "env" / "env-contract.yaml"
 ENV_FILE: Final = "e2e.env"
 SECRETS_DIR: Final = "secrets"
+BACKUP_TARGET: Final = "backup-target"
 RUN_MARKER: Final = ".solace-e2e-run"  # solace_testing.e2e.RUN_MARKER is the same name
 
 PROFILES: Final = {"dev": ("development",), "strict": ("staging", "production")}
@@ -119,9 +136,11 @@ URLSAFE32: Final = frozenset({
 FERNET: Final = frozenset({"FERNET_TOKEN_KEY", "FERNET_FIELD_KEY"})
 BCRYPT: Final = frozenset({"BASIC_AUTH_HASH"})
 LITERALS: Final = {"ENCRYPTION_KEY_ID": "e2e-k1", "ENCRYPTION_RETIRED_KEYS_JSON": "{}"}
-UNSET: Final = frozenset({"LLM_ANTHROPIC_API_KEY", "LLM_PORTKEY_API_KEY", "AUTH_PRIVATE_KEY_PEM", "SMS_AUTH_TOKEN",
-                          "AUDIT_HMAC_RETIRED_KEYS_JSON"})
-STRICT_ONLY: Final = frozenset({"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"})  # the dev mailpit offers no AUTH
+UNSET: Final = frozenset({"LLM_ANTHROPIC_API_KEY", "LLM_PORTKEY_API_KEY", "SMS_AUTH_TOKEN",
+                          "AUDIT_HMAC_RETIRED_KEYS_JSON", "AUTH_RETIRED_PUBLIC_KEYS_JSON"})
+PEM: Final = frozenset({USER_KEY, *SERVICE_KEYS.values()})
+# the dev mailpit offers no AUTH; dev signs HS256
+STRICT_ONLY: Final = frozenset({"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"}) | PEM
 # Alert mails go to mailpit. ops-* is on its recipient allow-list (docker-compose.test.yml).
 ALERT_MAIL: Final = {"ALERTMANAGER_EMAIL_TO": "ops-alerts@test.invalid", "ALERTMANAGER_EMAIL_FROM": "alerts@test.invalid",
                      "ALERTMANAGER_SMTP_SMARTHOST": "mailpit:1025"}
@@ -156,6 +175,8 @@ def rule_for(name: str) -> str | None:
         return "literal"
     if name in UNSET:
         return "unset"
+    if name in PEM:
+        return "pem"
     if name in URLSAFE32 or name.endswith("_PASSWORD"):
         return "urlsafe32"
     return None
@@ -175,6 +196,8 @@ def _generate(rule: str, name: str, values: dict[str, str]) -> str | None:
         return bcrypt.hashpw(password.encode("ascii"), bcrypt.gensalt(rounds=BCRYPT_ROUNDS)).decode("ascii")
     if rule == "literal":
         return LITERALS[name]
+    if rule == "pem":
+        return file_content("pem", generate_value("pem"))
     return None  # unset
 
 
@@ -203,7 +226,7 @@ def _secret_sources(rows: list[dict[str, Any]], profile: str | None = None) -> l
 
 
 def _templates(rows: list[dict[str, Any]], sources: list[str]) -> dict[str, str]:
-    """``{source: derive template}``; a template may name only generated sources."""
+    """``{source: derive}``; it may need only generated sources."""
     out = {row.get("source") or row["name"]: str(row["derive"]) for row in rows if row.get("derive")}
     problems = []
     for source, template in out.items():
@@ -373,6 +396,8 @@ def _run(args: argparse.Namespace) -> int:
     if missing:
         raise _Exit(2, "\n".join(f"no format rule for {name} (add one to scripts/test/gen_e2e_env.py)"
                                  for name in missing))
+    if not strict:
+        templates = {name: template for name, template in templates.items() if template not in KEY_DERIVATIONS}
     command = _certs_command(args.certs_cmd)
 
     out: Path = args.out.resolve()
@@ -386,6 +411,7 @@ def _run(args: argparse.Namespace) -> int:
     }
     if strict:
         values["E2E_SSL_CERT_FILE"] = f"{CONTAINER_SECRETS}/{E2E_CA_FILE}"
+        values["BACKUP_TARGET_DIR"] = (out / BACKUP_TARGET).as_posix()
         # before any write: a strict source without a value stops the run with nothing on disk
         operator = _strict_operator_values(rows, {**values, **dict.fromkeys(sources, "")})
     else:
@@ -407,9 +433,12 @@ def _run(args: argparse.Namespace) -> int:
     marker.write_text("solace-e2e run dir (python -m scripts.test.gen_e2e_env); the e2e harness deletes it\n",
                       encoding="utf-8")
     _restrict_file(marker)
-    if args.rotate and secrets_dir.exists():
-        shutil.rmtree(secrets_dir)
+    for directory in (secrets_dir, out / BACKUP_TARGET):   # the old backups have another key and another database
+        if args.rotate and directory.exists():
+            shutil.rmtree(directory)
     secrets_dir.mkdir(exist_ok=True)
+    if strict:
+        (out / BACKUP_TARGET).mkdir(exist_ok=True)
     if os.name != "nt":
         os.chmod(secrets_dir, 0o700)
     files = _write_certs(command, secrets_dir, strict=strict)
@@ -420,15 +449,17 @@ def _run(args: argparse.Namespace) -> int:
         value = _generate(rule_for(name) or "unset", name, values)
         if value is not None:
             values[name] = value
-    values.update({name: template.format(**values) for name, template in templates.items()})
+    values.update({name: derive_value(name, template, values) for name, template in templates.items()})
     values.update(operator)
     if strict:
         for name in _secret_sources(rows, "strict"):
             path = secrets_dir / name
             path.write_text(values.pop(name, ""), encoding="utf-8")
             _set_mode(path, SECRET_MODE)
-            values[f"{name}_FILE"] = f"{CONTAINER_SECRETS}/{name}"
+            if not is_service_source(name):
+                values[f"{name}_FILE"] = f"{CONTAINER_SECRETS}/{name}"
             files.append(name)
+        files.append(write_key_ids(secrets_dir, [name for name in KEY_MATERIAL if name in files]).name)
 
     _write_env(env_path, values)
     print(f"gen_e2e_env: wrote {ENV_FILE} ({len(values)} variables): {', '.join(sorted(values))}", flush=True)

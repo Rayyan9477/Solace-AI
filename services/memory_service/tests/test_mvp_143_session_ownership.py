@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
+import jwt
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -180,10 +181,12 @@ def token_client(memory_service_inmem, monkeypatch) -> TestClient:
     return TestClient(app)
 
 
-def _user_headers(user_id: str, *roles: str) -> dict[str, str]:
+def _user_headers(user_id: str, *roles: str, mfa: bool = True) -> dict[str, str]:
+    """``mfa`` says whether staff signed in with a second factor (D-08); a caller without ``roles`` never did."""
     manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
     token = manager.create_access_token(user_id, roles=list(roles) or ["user"])
-    return {"Authorization": f"Bearer {token}"}
+    claims = {**jwt.decode(token, options={"verify_signature": False}), "mfa": bool(roles) and mfa}
+    return {"Authorization": f"Bearer {jwt.encode(claims, SECRET, algorithm='HS256')}"}
 
 
 def _obo_headers(user_id: str) -> dict[str, str]:
@@ -521,6 +524,33 @@ def test_mvp_120_an_assignment_never_allows_a_deletion(
     response = token_client.delete(f"{BASE}/user/{patient}", headers=_user_headers(actor, *roles))
     assert response.status_code == status, response.text
     assert seen == ([patient] if status == 204 else [])
+
+
+def test_mvp_344_an_admin_without_mfa_deletes_nobody_elses_memory(
+    token_client, memory_service_inmem, roster, monkeypatch
+) -> None:
+    admin, patient = str(uuid4()), str(uuid4())
+    seen = _seen_by_the_service(memory_service_inmem, monkeypatch, "delete_user_data")
+    headers = _user_headers(admin, "admin", mfa=False)
+    refused = token_client.delete(f"{BASE}/user/{patient}", headers=headers)
+    assert (refused.status_code, refused.json()) == (403, {"detail": "Cannot access another user's memory"})
+    assert seen == []
+    # Their own memory needs no second factor
+    assert token_client.delete(f"{BASE}/user/{admin}", headers=headers).status_code == 204
+    assert seen == [admin]
+
+
+def test_mvp_344_an_assigned_clinician_without_mfa_reaches_no_patient(
+    token_client, memory_service_inmem, roster, monkeypatch
+) -> None:
+    clinician, patient = str(uuid4()), str(uuid4())
+    roster.assigned.add((clinician, patient))
+    seen = _seen_by_the_service(memory_service_inmem, monkeypatch, "assemble_context")
+    for mfa, status in ((False, 403), (True, 200)):
+        response = token_client.post(f"{BASE}/context", json={"user_id": patient},
+                                     headers=_user_headers(clinician, "clinician", mfa=mfa))
+        assert response.status_code == status, response.text
+    assert seen == [patient]
 
 
 def test_mvp_120_users_delete_their_own_memory_without_the_roster(token_client, roster) -> None:

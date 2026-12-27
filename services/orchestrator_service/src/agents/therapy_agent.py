@@ -416,7 +416,7 @@ class TherapyAgent:
         logger.info(
             "therapy_agent_complete",
             phase=result.current_phase.value,
-            technique=technique_data.get("name") if technique_data else None,
+            technique_applied=technique_data is not None,
             homework_assigned=len(result.homework_assigned),
         )
         state_update: dict[str, Any] = {

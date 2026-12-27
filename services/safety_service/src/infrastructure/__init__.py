@@ -29,6 +29,8 @@ from .database import (
     close_contraindication_db,
 )
 
+from .risk_state_repository import PostgresRiskStateRepository
+
 from .telemetry import (
     TelemetryConfig,
     Telemetry,
@@ -50,6 +52,7 @@ __all__ = [
     "SafetyRepositoryFactory",
     "get_repository_factory",
     "reset_repositories",
+    "PostgresRiskStateRepository",
     # Database
     "DatabaseConfig",
     "ContraindicationRuleRecord",

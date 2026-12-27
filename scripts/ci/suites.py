@@ -46,4 +46,6 @@ _PATHS = (
 
 SUITES: tuple[Suite, ...] = tuple(Suite(p) for p in _PATHS)
 
-REALINFRA_PATHS = ("tests/realinfra", "tests/migrations", "tests/build")
+# every folder with container tests that need no whole stack; tests/e2e has the tier of its own
+REALINFRA_PATHS = ("tests/realinfra", "tests/migrations", "tests/build", "tests/deploy", "tests/bootstrap",
+                   "tests/solace_testing")

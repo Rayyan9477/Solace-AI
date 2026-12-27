@@ -4,6 +4,7 @@ Unit tests for notification channels module.
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 
@@ -208,12 +209,8 @@ class TestSMSChannel:
     @pytest.mark.asyncio
     async def test_send_sms_success(self, sms_channel):
         """Test successful SMS sending."""
-        mock_response = MagicMock()
-        mock_response.json.return_value = {"sid": "SM123", "num_segments": 1}
-        mock_response.raise_for_status = MagicMock()
-
-        mock_client = AsyncMock()
-        mock_client.post.return_value = mock_response
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(201, json={"sid": "SM123", "num_segments": 1})))
 
         with patch.object(sms_channel, "_get_client", return_value=mock_client):
             result = await sms_channel.send(

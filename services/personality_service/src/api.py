@@ -341,8 +341,8 @@ async def delete_user_data(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> Response:
     """Delete all personality data for a user (GDPR compliance, REV-17)."""
-    # Only allow self-deletion or admin deletion (mirrors memory/diagnosis services).
-    if str(user_id) != str(current_user.user_id) and Role.ADMIN not in current_user.roles:
+    # Only allow self-deletion or deletion by an admin with MFA (D-08; mirrors the memory service).
+    if str(user_id) != str(current_user.user_id) and not current_user.has_role_with_mfa(Role.ADMIN.value):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Cannot delete other user's data without admin role",

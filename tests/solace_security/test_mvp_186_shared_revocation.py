@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
@@ -22,6 +23,7 @@ from solace_security.auth import (
     TokenBlacklist,
     TokenType,
 )
+from solace_security.keys import generate_rsa_keypair
 
 SECRET = "test-secret-key-32-bytes-long!!!"
 SID = "0b6f8a52-1111-4000-8000-000000000001"
@@ -55,6 +57,9 @@ def _isolated_manager(monkeypatch):
 @pytest.mark.parametrize("env", ["staging", "production"])
 def test_strict_environment_without_redis_url_fails_loud(monkeypatch, env):
     monkeypatch.setenv("ENVIRONMENT", env)
+    monkeypatch.setenv("AUTH_ALGORITHM", "RS256")  # what strict asks of the settings before it (MVP-209)
+    monkeypatch.setenv("AUTH_ACCEPT_LEGACY_HS256", "false")
+    monkeypatch.setenv("AUTH_PUBLIC_KEYS_JSON", json.dumps({"u1": generate_rsa_keypair("u1")[1]}))
     monkeypatch.delenv("REDIS_URL", raising=False)
     with pytest.raises(RuntimeError, match="REDIS_URL"):
         mw._get_jwt_manager()

@@ -247,6 +247,9 @@ async def test_mvp_121_the_page_is_captured_before_the_session_store_answers() -
             seen.append(len(publisher.events))
             raise ConnectionError("synthetic")
 
+        async def get_session_count(self, user_id):
+            return 0
+
     result = await _assess(_svc(publisher, store=_Store()), CRITICAL_TEXT)
     assert seen == [1, 1] and len(publisher.events) == 1 and CRISIS_REPLY in result.response_text
 

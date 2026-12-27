@@ -219,7 +219,7 @@ class TreatmentPlanEntity:
     user_id: UUID = field(default_factory=uuid4)
     primary_diagnosis: str = ""
     secondary_diagnoses: list[str] = field(default_factory=list)
-    severity: SeverityLevel = SeverityLevel.MODERATE
+    severity: SeverityLevel | None = None  # None: nobody has stated one
     stepped_care_level: SteppedCareLevel = SteppedCareLevel.MEDIUM_INTENSITY
     primary_modality: TherapyModality = TherapyModality.CBT
     adjunct_modalities: list[TherapyModality] = field(default_factory=list)

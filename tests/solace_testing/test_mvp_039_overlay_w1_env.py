@@ -27,7 +27,7 @@ DEV_ONLY_LLM_KEYS = ("BEDROCK_ENDPOINT_URL", "LLM_PORTKEY_API_KEY", "LLM_PORTKEY
 NO_LLM_KEYS = ("LLM_PORTKEY_API_KEY", "LLM_PORTKEY_GATEWAY_URL", "LLM_ANTHROPIC_API_KEY",
                "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE",
                "AWS_BEARER_TOKEN_BEDROCK")
-AUTH_ROUTES = ("auth-login", "auth-register", "auth-refresh", "auth-verify", "auth-oauth")
+AUTH_ROUTES = ("auth-login", "auth-register", "auth-refresh", "auth-verify", "auth-oauth", "auth-mfa")
 STACKS = (("dev", "development"), ("strict", "staging"), ("strict", "production"))
 
 
@@ -145,8 +145,9 @@ def test_mvp_039_alert_mails_go_to_the_ops_mailbox_in_mailpit(render, profile, e
     assert alertmanager["image"].startswith("prom/alertmanager:")
 
 
-# required in strict only: the dev mailpit offers no login
-STRICT_ONLY = {"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"}
+# required in strict only: the dev mailpit offers no login, and dev signs HS256, so it has no signing key and no keyset
+STRICT_ONLY = {"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD", "AUTH_PRIVATE_KEY_PEM", "AUTH_PUBLIC_KEYS_JSON",
+               "AUTH_ACTIVE_KID", "SERVICE_TOKEN_PRIVATE_KEY_PEM", "SERVICE_TOKEN_PUBLIC_KEYS_JSON"}
 
 
 @pytest.mark.parametrize(("profile", "environment"), STACKS)
@@ -173,6 +174,19 @@ def test_mvp_039_no_service_of_the_stack_has_a_fixed_name_or_a_public_port(rende
     """The resets of the overlay still work with the alert files in the list."""
     services = render(profile, environment)
     ports = [(name, p) for name, spec in services.items() for p in spec.get("ports") or []]
-    assert {name for name, _ in ports} == {"caddy", "mailpit", "fake-llm"}
+    assert {name for name, _ in ports} == {"caddy", "mailpit", "fake-llm", "loki"}   # loki: loki-e2e.yml (WS-04.14)
     assert all(p.get("host_ip") == "127.0.0.1" and not p.get("published") for _, p in ports)
     assert [name for name, spec in services.items() if spec.get("container_name")] == []
+
+
+@pytest.mark.parametrize(("profile", "environment"), STACKS)
+def test_mvp_037_only_a_strict_stack_is_backed_up_and_into_its_own_run_dir(render, profile, environment):
+    """WS-05.17: a dev run neither builds nor starts the agent. The on-demand containers are never part of an ``up``."""
+    services = render(profile, environment)
+    assert not {"backup", "pg-restore"} & set(services)
+    assert ("pg-backup" in services) is (profile == "strict")
+    if profile == "strict":
+        [target] = [v["source"] for v in services["pg-backup"]["volumes"] if v["target"] == "/backup-target"]
+        assert Path(target).name == "backup-target" and (Path(target).parent / "e2e.env").is_file()
+        assert services["pg-backup"]["environment"]["ENVIRONMENT"] == environment
+        assert not services["pg-backup"]["environment"].get("BACKUP_S3_URI")     # no run writes to a bucket

@@ -406,7 +406,7 @@ async def test_mvp_213_identity_logs_carry_the_error_type_only(monkeypatch):
             monkeypatch.undo()
             monkeypatch.setattr(state.jwt_service, "revoke_token", broken)
             assert (await c.post("/api/v1/auth/logout", headers=bearer(second["access_token"]))).status_code == 204
-            monkeypatch.setattr("solace_security.auth.AuthSettings", broken_settings)
+            monkeypatch.setattr(state.jwt_service, "jwks", broken_settings)
             assert (await c.get("/.well-known/jwks.json")).json() == {"keys": []}
     events = {entry["event"]: entry for entry in logs}
     for name in ("refresh_family_revoke_failed", "logout_token_blacklist_failed", "jwks_unavailable"):

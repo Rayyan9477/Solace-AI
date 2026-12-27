@@ -597,7 +597,11 @@ class _SlowDelete(_Store):
         async def save_completed_session(session, record, *, event=None, publish=None, is_erased=None):
             return None
 
-        return SimpleNamespace(delete_user_data=delete_user_data, save_completed_session=save_completed_session)
+        async def list_user_sessions(user_id, limit=10):
+            return []
+
+        return SimpleNamespace(delete_user_data=delete_user_data, save_completed_session=save_completed_session,
+                               list_user_sessions=list_user_sessions)
 
 
 async def _removal(erased: bool):

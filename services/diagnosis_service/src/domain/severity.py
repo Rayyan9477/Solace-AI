@@ -1,4 +1,7 @@
 """
+Library only (MVP-257): not reachable from any diagnosis route or the assessment chain in the MVP; hypothesis severity
+comes from criteria counts and DiagnosisRecordEntity.assessment_scores stays empty.
+
 Solace-AI Diagnosis Service - PHQ-9/GAD-7/PCL-5 Severity Assessment.
 
 Implements standardized clinical questionnaire scoring and severity mapping.

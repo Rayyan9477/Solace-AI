@@ -210,6 +210,19 @@ def test_c5_sms_without_its_account_settings_is_refused_in_strict_only(monkeypat
     assert _create(monkeypatch, "development", **sms) is not None
 
 
+@pytest.mark.parametrize("url", ["http://sms.test.invalid/2010-04-01", "https://", "sms.test.invalid", " "])
+def test_c5_an_sms_provider_without_https_is_refused_in_strict_only(monkeypatch, url) -> None:
+    """The account token goes to this address."""
+    sms = {"SMS_ENABLED": "true", **SMS_ACCOUNT, "SMS_PROVIDER_URL": url}
+    for environment in ("staging", "production"):
+        with pytest.raises(StartupDependencyError) as exc:
+            _create(monkeypatch, environment, **sms)
+        assert exc.value.component == "sms_channel" and "SMS_PROVIDER_URL" in exc.value.reason
+        assert "test.invalid" not in exc.value.reason and "synthetic" not in exc.value.reason
+    assert _create(monkeypatch, "development", **sms) is not None
+    assert _create(monkeypatch, "production", **{**sms, "SMS_ENABLED": "false"}) is not None
+
+
 @pytest.mark.parametrize("sms", [{"SMS_ENABLED": "true", **SMS_ACCOUNT}, {"SMS_ENABLED": "false"}])
 def test_c5_strict_accepts_sms_with_its_account_settings_or_switched_off(monkeypatch, sms) -> None:
     channel = _create(monkeypatch, "production", **sms).channel_registry.get_channel(ChannelType.SMS)

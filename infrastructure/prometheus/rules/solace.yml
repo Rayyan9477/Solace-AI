@@ -1,8 +1,10 @@
 # Solace-AI alert rules (MVP-036, WS-04.7). Unit tests: ../tests/solace_rules_test.yml (promtool).
 #
-# Labels: severity "page" on every rule; path "crisis" on the rules that watch the way from a detected crisis to
-# a clinician (Alertmanager repeats those every hour, the others every four hours).
-# Annotations may template only service, group, topic and channel: never a user id, an address or message text.
+# Labels: severity "page" on every rule but CrisisResourcesLocaleFallback, which is a "warning"; path "crisis" on the
+# rules that watch the way from a detected crisis to a clinician (Alertmanager repeats those every hour, the others
+# every four hours).
+# Annotations may template only service, group, topic, channel, mountpoint and reason (a fixed code): never a user id, an
+# address or message text.
 #
 # keep_firing_for: 1h on the counter rules. One failure is over for increase() after 5 minutes, and Alertmanager
 # never mails an alert that ended before it was first sent. The hour lets the alert outlive an outage of
@@ -241,6 +243,22 @@ groups:
           summary: "{{ $labels.service }} is down or not ready"
           runbook_url: docs/runbooks/alerting.md#servicenotready
 
+      # MVP-119. First arm: a background task has ended, so /live answers 503 and autoheal will restart the service. Second
+      # arm: the process is a new one. A hung process cannot be scraped, so only this arm sees it, after the restart; it
+      # also sees a crash and a deploy. The two go over into each other as one alert, and the hold covers the start.
+      - alert: ContainerUnhealthy
+        expr: |
+          (min by (service) (solace_background_task_up) == 0)
+          or
+          (max by (service) (changes(process_start_time_seconds{job="solace-services"}[15m])) > 0)
+        for: 1m
+        keep_firing_for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }} was restarted within the last 15 minutes, or one of its background tasks is dead"
+          runbook_url: docs/runbooks/alerting.md#containerunhealthy
+
       # D-26: while Redis is away auth routes answer 503 and the other routes are not limited
       - alert: RateLimitBackendErrors
         expr: |
@@ -307,6 +325,40 @@ groups:
           summary: "{{ $labels.service }} could not check whether a token is revoked in the last 5 minutes"
           runbook_url: docs/runbooks/alerting.md#tokenrevocationcheckerrors
 
+      # R-12-11, D-29: a user whose locale has no clinician-verified resources reached the crisis path and was shown the
+      # generic ones. Nobody waits for a clinician because of it, so it is a warning and not path "crisis".
+      - alert: CrisisResourcesLocaleFallback
+        expr: |
+          sum by (service, reason) (increase(solace_crisis_resources_fallback_total[5m])) > 0
+          or
+          sum by (service, reason) (
+            solace_crisis_resources_fallback_total
+            unless
+            solace_crisis_resources_fallback_total offset 5m
+          ) > 0
+        keep_firing_for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }} showed the generic crisis resources to somebody ({{ $labels.reason }})"
+          runbook_url: docs/runbooks/alerting.md#crisisresourceslocalefallback
+
+      - alert: CrisisResourcesLocaleFallback
+        expr: |
+          sum by (service, reason) (increase(solace_crisis_resources_fallback_total[5m])) > 0
+          or
+          sum by (service, reason) (
+            solace_crisis_resources_fallback_total
+            unless
+            solace_crisis_resources_fallback_total offset 5m
+          ) > 0
+        labels:
+          severity: warning
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} showed the generic crisis resources to somebody in the last 5 minutes ({{ $labels.reason }})"
+          runbook_url: docs/runbooks/alerting.md#crisisresourceslocalefallback
+
       # D-06: an ELEVATED assessment pages nobody, so the summary is the only notice a clinician gets. The service
       # tries an owed one at least once an hour, which is within the hour of keep_firing_for and the 5 minutes before it.
       - alert: MonitoringAlertDeliveryFailed
@@ -340,3 +392,156 @@ groups:
         annotations:
           summary: "{{ $labels.service }} could not deliver a risk monitoring summary to any clinician in the last 5 minutes"
           runbook_url: docs/runbooks/alerting.md#monitoringalertdeliveryfailed
+
+  # The alerts on log lines are rules of Loki (infrastructure/grafana/loki/rules). They fail in silence when the pipeline
+  # does: Alloy or Loki is down, Alloy cannot ask Docker for the containers, lines are dropped or wait because Loki does
+  # not take them, the ruler cannot evaluate, or the disk is full: Loki then still says yes to every line and holds it in
+  # memory only (MVP-114, WS-04.14).
+  # The retries have a short window: each restart of Loki causes some, and nothing is lost by them.
+  - name: solace-logs
+    rules:
+      - alert: LogPipelineDown
+        expr: |
+          max by (service) (up{job=~"loki|alloy"} == 0)
+          or
+          sum by (service) (increase(prometheus_sd_refresh_failures_total{job="alloy"}[10m])) > 0
+          or
+          sum by (service) (increase(loki_write_dropped_entries_total{job="alloy"}[10m])) > 0
+          or
+          sum by (service) (increase(loki_write_batch_retries_total{job="alloy"}[2m])) > 0
+          or
+          sum by (service) (increase(loki_prometheus_rule_evaluation_failures_total{job="loki"}[10m])) > 0
+          or
+          sum by (service) (increase(loki_ingester_wal_disk_full_failures_total{job="loki"}[10m])) > 0
+          or
+          sum by (service) (increase(loki_ingester_chunks_flush_failures_total{job="loki"}[10m])) > 0
+        for: 5m
+        keep_firing_for: 5m
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "The log pipeline is broken at {{ $labels.service }}: alerts on log lines cannot fire"
+          runbook_url: docs/runbooks/alerting.md#logpipelinedown
+
+  # Host, backups and audit trail (MVP-036, MVP-044, WS-04.12)
+  - name: solace-host
+    rules:
+      - alert: HostDiskUsage
+        expr: |
+          max by (mountpoint) (
+            1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs"}
+              / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs"}
+          ) > 0.80
+        for: 10m
+        keep_firing_for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "The disk of the host behind {{ $labels.mountpoint }} is more than 80% full"
+          runbook_url: docs/runbooks/alerting.md#hostdiskusage
+
+      - alert: NodeExporterDown
+        expr: up{job="node"} == 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "node-exporter is down: nobody watches the disks, the backups and the nightly audit check"
+          runbook_url: docs/runbooks/alerting.md#nodeexporterdown
+
+  # The stamps come from the text file of the backup agent. While they are gone the last ones count, for 30 minutes (the
+  # last WAL stamp is too old after 20 of them); then the second arm takes over. max() gives both arms the same (no) labels, so one alert goes on: no RESOLVED in between.
+  - name: solace-backup
+    rules:
+      - alert: BackupStale
+        expr: |
+          time() - max(last_over_time(solace_backup_last_success_timestamp_seconds{store="postgres_base"}[30m])) > 93600
+          or
+          max(absent_over_time(solace_backup_last_success_timestamp_seconds{store="postgres_base"}[30m]))
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "The last base backup of Postgres is older than 26 hours, or its age is unknown"
+          runbook_url: docs/runbooks/alerting.md#backupstale
+
+      - alert: WalArchiveStale
+        expr: |
+          time() - max(last_over_time(solace_backup_last_success_timestamp_seconds{store="postgres_wal"}[30m])) > 1200
+          or
+          max(absent_over_time(solace_backup_last_success_timestamp_seconds{store="postgres_wal"}[30m]))
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Postgres WAL has not reached the backup target for more than 20 minutes, or its age is unknown"
+          runbook_url: docs/runbooks/alerting.md#walarchivestale
+
+  - name: solace-audit
+    rules:
+      - alert: AuditWriteFailures
+        expr: |
+          sum by (service) (increase(solace_audit_write_failures_total[5m])) > 0
+          or
+          sum by (service) (
+            solace_audit_write_failures_total
+            unless
+            solace_audit_write_failures_total offset 5m
+          ) > 0
+        keep_firing_for: 1h
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }} could not write an audit row, so the audit trail has a gap"
+          runbook_url: docs/runbooks/alerting.md#auditwritefailures
+
+      - alert: AuditWriteFailures
+        expr: |
+          sum by (service) (increase(solace_audit_write_failures_total[5m])) > 0
+          or
+          sum by (service) (
+            solace_audit_write_failures_total
+            unless
+            solace_audit_write_failures_total offset 5m
+          ) > 0
+        labels:
+          severity: page
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} could not write an audit row in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#auditwritefailures
+
+      # user-service checks the chain when it starts and once a day; the nightly job writes the same gauge to a text file.
+      # Every other audited service exports it as NaN, which is neither == 0 nor absent, so the second arm asks for the
+      # last good value of user-service. min_over_time (it skips NaN) keeps a 0 for an hour: a cut tail is reported once,
+      # and a restart within the 30 minutes would hide it.
+      - alert: AuditChainVerifyFailed
+        expr: |
+          min(min_over_time(solace_audit_chain_verify_ok[1h])) == 0
+          or
+          absent_over_time((solace_audit_chain_verify_ok{service="user-service"} == 1)[26h:5m])
+        for: 30m
+        keep_firing_for: 1h
+        labels:
+          severity: page
+        annotations:
+          summary: "The audit chain is broken, or no check has confirmed it for 26 hours"
+          runbook_url: docs/runbooks/alerting.md#auditchainverifyfailed
+
+      # Silent until the nightly job has written its file once. A file that was deleted, or that node-exporter cannot read
+      # any more, grows old like one that stays: its last time counts for 14 days, read once an hour after the first 2 days.
+      # Prometheus keeps 15 days (its default), so a longer look back needs a longer retention.
+      - alert: AuditVerifyTextfileStale
+        expr: |
+          time() - max(
+            last_over_time(node_textfile_mtime_seconds{file=~".*solace_audit[.]prom"}[2d])
+            or
+            last_over_time(node_textfile_mtime_seconds{file=~".*solace_audit[.]prom"}[14d:1h])
+          ) > 93600
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "The nightly check of the audit chain has written no result for 26 hours"
+          runbook_url: docs/runbooks/alerting.md#auditverifytextfilestale

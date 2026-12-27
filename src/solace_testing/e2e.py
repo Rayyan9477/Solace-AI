@@ -5,24 +5,28 @@ The stack is the real images, built from this checkout and started by ``docker c
     docker compose -p solace-e2e-<lane> --project-directory <repo> --env-file <run dir>/e2e.env \\
         -f docker-compose.yml [-f docker-compose.prod.yml] -f docker-compose.test.yml \\
         -f docker-compose.observability.yml -f infrastructure/test/compose/alertmanager-e2e.yml \\
-        [-f infrastructure/test/compose/llm-dev.yml] up -d --build
+        -f infrastructure/test/compose/loki-e2e.yml \\
+        [-f docker-compose.backup.yml] [-f infrastructure/test/compose/llm-dev.yml] up -d --build
 
-The observability file adds Alertmanager, and ``alertmanager-e2e.yml`` lets it mail to mailpit (WS-05.9). ``llm-dev.yml``
-(dev profile only) points the LLM services at fake-llm as Bedrock; strict runs with the LLM off.
+The observability file adds Alertmanager, and ``alertmanager-e2e.yml`` lets it mail to mailpit (WS-05.9); it also adds
+the log pipeline, and ``loki-e2e.yml`` publishes Loki on a loopback port, ``Stack.urls["loki"]`` (WS-04.14). ``llm-dev.yml``
+(dev profile only) points the LLM services at fake-llm as Bedrock; strict runs with the LLM off. The backup file joins in
+strict only (WS-05.17): it backs Postgres up into ``<run dir>/backup-target``.
 
 * ``<run dir>`` (``SOLACE_E2E_RUN_DIR``, default ``%TEMP%/solace-e2e/<project>``) holds ``e2e.env`` and
   ``secrets/`` from ``python -m scripts.test.gen_e2e_env``: fresh secrets every run, never printed.
 * compose runs from a cleaned environment (:func:`_compose_env`): the pytest process's ``ENVIRONMENT=test`` or a
   developer's secrets can never reach interpolation, and only the generated env file is read.
 * Client traffic goes through the edge Caddy (``Stack.edge``) on Docker-assigned 127.0.0.1 ports. Internal access
-  is ``docker compose exec`` (``Stack.call``, ``Stack.sql``, ``Stack.kafka_lag``), so no internal port is ever
-  published, in either profile; ``Stack.urls`` are the in-network base URLs.
+  is ``docker compose exec`` (``Stack.call``, ``Stack.sql``, ``Stack.kafka_lag``), so no internal port but Loki's is
+  published, in either profile; ``Stack.urls`` are the in-network base URLs, but for ``loki``.
 * :func:`start_stack` runs inside ``hop("stack_up")``: generate the env, ``config --quiet`` (render errors before
   any build), ``up -d --build``, the migrate job exited 0, every MVP service answering ``/live`` 200 within
   180 s. A service may stay down only while ``tests/e2e/expected_failures.yaml`` expects its
   ``test_mvp_039_call_reaches_each_service[<service>]`` case to fail at hop ``service_live`` for this profile and
   the entry is not yet due (:func:`services_allowed_down`); that case then reports it.
-* :func:`stop_stack` removes the containers, volumes and the run dir unless ``SOLACE_E2E_KEEP`` is set.
+* :func:`stop_stack` removes the containers, volumes and the run dir unless ``SOLACE_E2E_KEEP`` is set, and fails when
+  something of the project is left.
 
 ``python -m solace_testing.e2e up|down|logs|ps [SERVICE]`` (scripts/test/e2e_stack.ps1) drives the same stack for
 an operator; ``up`` keeps it.
@@ -40,8 +44,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -49,6 +54,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import UUID, uuid4
 
 import httpx
+import jwt
+import pyotp
 import structlog
 import websockets
 
@@ -67,10 +74,14 @@ PROD_FILE = ROOT / "docker-compose.prod.yml"
 TEST_FILE = ROOT / "docker-compose.test.yml"
 OBSERVABILITY_FILE = ROOT / "docker-compose.observability.yml"  # Alertmanager (WS-04.7)
 ALERTMANAGER_FILE = ROOT / "infrastructure" / "test" / "compose" / "alertmanager-e2e.yml"  # only with OBSERVABILITY_FILE
+LOKI_FILE = ROOT / "infrastructure" / "test" / "compose" / "loki-e2e.yml"  # only with OBSERVABILITY_FILE
+BACKUP_FILE = ROOT / "docker-compose.backup.yml"  # strict profile only: a dev run neither builds nor needs the agent (WS-05.17)
 LLM_DEV_FILE = ROOT / "infrastructure" / "test" / "compose" / "llm-dev.yml"  # dev profile only: strict refuses it
 ENV_FILE_NAME = "e2e.env"
 SECRETS_DIR_NAME = "secrets"
-_SECRET_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*")   # a registry source; the certificate files have lower-case names
+BACKUP_TARGET_NAME = "backup-target"    # BACKUP_TARGET_DIR of a strict run; what is in it belongs to root
+# a registry source, NAME or NAME.<service>; the certificate files have lower-case names
+_SECRET_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*(?:\.[a-z][a-z0-9-]*)?")
 # Written by scripts/test/gen_e2e_env.py into every run dir it creates; only a dir holding it (or an empty one) is
 # ever deleted by the harness.
 RUN_MARKER = ".solace-e2e-run"
@@ -106,6 +117,7 @@ OVERLAY_APP_SERVICE_KEYS = frozenset({"secrets"})
 # caddy) and the app services' e2e CA mount.
 OVERLAY_ALLOWED_KEYS = OVERLAY_APP_ENV_KEYS | OVERLAY_USER_ENV_KEYS | OVERLAY_CADDY_ENV_KEYS | OVERLAY_APP_SERVICE_KEYS
 
+LOKI_PORT = 3100
 EDGE_API_PORT = 8080
 EDGE_AUTH_PORT = 8081
 MAILPIT_API_PORT = 8025
@@ -127,6 +139,8 @@ GEN_TIMEOUT_S = 300.0
 CONFIG_TIMEOUT_S = 120.0
 UP_TIMEOUT_S = 3600.0   # the first run builds every image
 DOWN_TIMEOUT_S = 600.0
+RM_TIMEOUT_S = 120.0
+DOWN_PAUSES_S = (2.0, 5.0)      # before the second and the third try to remove a project
 LIVE_TIMEOUT_S = 180.0
 AUX_READY_TIMEOUT_S = 60.0
 READY_POLL_S = 2.0
@@ -190,7 +204,23 @@ def _remove_run_dir(run_dir: Path) -> None:
     if not (run_dir / RUN_MARKER).is_file() and any(run_dir.iterdir()):
         raise RuntimeError(f"refusing to delete {run_dir}: it is not an e2e run dir (no {RUN_MARKER}); "
                            "point SOLACE_E2E_RUN_DIR at a new or earlier run dir")
+    _remove_backup_target(run_dir / BACKUP_TARGET_NAME)     # first: while something is left, the marker must stay
     shutil.rmtree(run_dir)
+
+
+def _remove_backup_target(target: Path) -> None:
+    """Delete the backups of a run. The container wrote them as root, so for any other user it also has to delete them."""
+    if not target.is_dir():
+        return
+    try:
+        shutil.rmtree(target)
+    except PermissionError:
+        image = f"solace/pg-backup:{os.environ.get('SOLACE_IMAGE_TAG') or 'dev'}"
+        name = f"solace-e2e-cleanup-{secrets.token_hex(4)}"
+        args = ["run", "--rm", "--name", name, "--network", "none", "-v", f"{target}:/backup-target", "--entrypoint", "find", image,
+                "/backup-target", "-mindepth", "1", "-delete"]
+        _run_container(["docker", *args], args, name, check=True, timeout=DOWN_TIMEOUT_S)
+        shutil.rmtree(target)
 
 
 @dataclass(frozen=True)
@@ -220,7 +250,9 @@ class StackConfig:
             # PROD_FILE stays second: compose silently ignores `!reset null` in the third or a later file (WS-05.21)
             files = [BASE_FILE, PROD_FILE, TEST_FILE] if self.profile == "strict" else [BASE_FILE, TEST_FILE]
             if OBSERVABILITY_FILE.is_file():
-                files += [OBSERVABILITY_FILE, ALERTMANAGER_FILE]
+                files += [OBSERVABILITY_FILE, ALERTMANAGER_FILE, LOKI_FILE]
+            if self.profile == "strict" and BACKUP_FILE.is_file():
+                files.append(BACKUP_FILE)
             if self.profile == "dev":
                 files.append(LLM_DEV_FILE)
             object.__setattr__(self, "compose_files", [str(f) for f in files])
@@ -284,24 +316,46 @@ def _tail(text: str, lines: int = 30) -> str:
 
 def _run(argv: list[str], args: Sequence[str], *, check: bool, timeout: float, input: str | None = None,
          hidden: Iterable[str] = (), cwd: Path = ROOT) -> subprocess.CompletedProcess:
+    command = f"{'docker compose' if argv[1] == 'compose' else 'docker'} {_describe(args)}"
     try:
         proc = subprocess.run(argv, cwd=cwd, env=_compose_env(), capture_output=True, text=True, encoding="utf-8",  # noqa: S603
                               errors="replace", timeout=timeout, input=input, check=False)
     except FileNotFoundError:
         raise ComposeError("the docker CLI is not on PATH") from None
     except subprocess.TimeoutExpired:
-        raise ComposeError(f"docker compose {_describe(args)} did not finish within {timeout:g}s") from None
+        raise ComposeError(f"{command} did not finish within {timeout:g}s") from None
     if check and proc.returncode != 0:
-        raise ComposeError(f"docker compose {_describe(args)} exited {proc.returncode}:\n"
+        raise ComposeError(f"{command} exited {proc.returncode}:\n"
                            f"{_scrub(_tail(proc.stderr or proc.stdout), hidden)}")
     return proc
 
 
+def _run_container(argv: list[str], args: Sequence[str], name: str, **kwargs: Any) -> subprocess.CompletedProcess:
+    """:func:`_run` for a command that starts the container ``name``, which is gone when this returns or raises: Docker
+    leaves it running, with its volumes, when only the client ends (a timeout, an interrupt, a lost daemon)."""
+    proc = None
+    try:
+        proc = _run(argv, args, **kwargs)
+        return proc
+    finally:
+        if proc is None or proc.returncode != 0:    # after a 0 the container has ended, and --rm has removed it
+            removal = ["rm", "-f", "-v", name]
+            try:
+                _run(["docker", *removal], removal, check=True, timeout=RM_TIMEOUT_S)
+            except ComposeError:    # it must not hide the first error; _remove_project looks again
+                _log.warning("e2e_container_not_removed", container=name)
+
+
 def _compose(config: StackConfig, args: Sequence[str], *, check: bool = True, timeout: float = COMPOSE_TIMEOUT_S,
              input: str | None = None) -> subprocess.CompletedProcess:
+    """``docker compose <args>`` for the project. ``run`` as the first word gets a container that cannot outlive the command."""
     hidden = _hidden_values(config.env_file)
-    argv = _compose_argv(config.project, config.env_file, config.compose_files) + list(args)
-    return _run(argv, args, check=check, timeout=timeout, input=input, hidden=hidden)
+    argv = _compose_argv(config.project, config.env_file, config.compose_files)
+    if args[0] == "run":
+        name = f"{config.project}-run-{secrets.token_hex(4)}"
+        return _run_container([*argv, "run", "--name", name, *args[1:]], args, name, check=check, timeout=timeout, input=input,
+                              hidden=hidden)
+    return _run([*argv, *args], args, check=check, timeout=timeout, input=input, hidden=hidden)
 
 
 def compose_config(files: Sequence[str | Path], env_file: Path, *, project: str = "solace-e2e-render") -> dict:
@@ -364,8 +418,10 @@ def _run_secrets(env_file: Path) -> dict[str, str]:
 
 
 def _hidden_values(env_file: Path) -> set[str]:
-    """Every value of the run that a message must never show."""
-    return {v for v in _run_secrets(env_file).values() if len(v) >= 8}
+    """Every value of the run that a message must never show; of a key also each line, because a log shows the lines
+    apart or joined by a written ``\\n``."""
+    values = {v for v in _run_secrets(env_file).values() if len(v) >= 8}
+    return values | {line for v in values for line in v.splitlines() if len(line) >= 8}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -592,6 +648,26 @@ def new_password() -> str:
     return _Secret(f"Aa1-{secrets.token_urlsafe(18)}")
 
 
+class Authenticator:
+    """The authenticator app of a test user (TOTP, D-08). user-service takes each code once, so each call gives a new one."""
+
+    def __init__(self, secret: str) -> None:
+        self._totp = pyotp.TOTP(secret)
+        self._last_step = 0
+
+    def __repr__(self) -> str:
+        return "<authenticator>"
+
+    def code(self) -> str:
+        """The next unused code. That of the next 30 seconds is taken already; for a later one this sleeps."""
+        step = max(int(time.time() // 30), self._last_step + 1)
+        early = (step - 1) * 30 - time.time()
+        if early > 0:
+            time.sleep(early + 0.5)
+        self._last_step = step
+        return _Secret(self._totp.generate_otp(step))
+
+
 @dataclass(frozen=True)
 class TestUser:
     __test__ = False  # not a pytest test class
@@ -601,6 +677,8 @@ class TestUser:
     password: str = field(repr=False)
     access_token: str = field(repr=False)
     role: str = "user"
+    authenticator: Authenticator | None = field(default=None, repr=False)     # of a user with a second factor
+    recovery_codes: tuple[str, ...] = field(default=(), repr=False)           # what enroll_second_factor was given
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -637,7 +715,7 @@ class Faults:
 
 @dataclass(eq=False)
 class Stack:
-    """A running stack. ``urls`` are in-network base URLs; Postgres is never published (``pg_superuser_dsn`` None)."""
+    """A running stack. ``urls`` are in-network base URLs, ``urls["loki"]`` a loopback one; Postgres is never published (``pg_superuser_dsn`` None)."""
 
     urls: dict[str, str]
     edge_url: str
@@ -659,7 +737,7 @@ class Stack:
         """Read the published ports again. Docker gives a container new ones when it starts, so after a stop and a start of
         the edge, mailpit or fake-llm every later test of the session needs this (WS-05.17)."""
         fresh = attach_stack(self.config)
-        for name in ("edge_url", "edge_auth_url", "mailpit_api", "fake_llm_control", "mail", "llm"):
+        for name in ("urls", "edge_url", "edge_auth_url", "mailpit_api", "fake_llm_control", "mail", "llm"):
             setattr(self, name, getattr(fresh, name))
 
     def compose(self, *args: str, check: bool = True, timeout: float = COMPOSE_TIMEOUT_S) -> subprocess.CompletedProcess:
@@ -773,13 +851,36 @@ def _generate_env(config: StackConfig) -> None:
         raise RuntimeError(f"python -m scripts.test.gen_e2e_env exited {proc.returncode}:\n{_tail(proc.stderr)}")
 
 
+def _labelled(project: str, *listing: str, field: str = "Name") -> list[str]:
+    """The names that ``docker <listing>`` gives for what belongs to the project."""
+    args = [*listing, "--filter", f"label=com.docker.compose.project={project}", "--format", f"{{{{.{field}}}}}"]
+    return _run(["docker", *args], args, check=True, timeout=RM_TIMEOUT_S).stdout.split()
+
+
 def _remove_project(config: StackConfig) -> None:
     """``docker compose -p <project> down -v --remove-orphans`` by project label alone (no files, no env file),
-    from a directory without compose files, so a stale or half-written run is removed too."""
+    from a directory without compose files, so a stale or half-written run is removed too.
+
+    ``down`` ignores the containers of ``compose run``, keeps what they use and still exits 0. So they are removed first, and
+    ComposeError names what is left at the end: the next run must not start on an old volume.
+    """
     config.run_dir.parent.mkdir(parents=True, exist_ok=True)
     args = ["down", "-v", "--remove-orphans"]
-    _run(["docker", "compose", "-p", config.project, *args], args, check=True, timeout=DOWN_TIMEOUT_S,
-         cwd=config.run_dir.parent)
+    for pause in (*DOWN_PAUSES_S, None):
+        one_offs = _labelled(config.project, "ps", "-a", "--filter", "label=com.docker.compose.oneoff=True", field="Names")
+        if one_offs:
+            removal = ["rm", "-f", "-v", *one_offs]     # no check: one that ends just now is being removed already
+            _run(["docker", *removal], removal, check=False, timeout=RM_TIMEOUT_S)
+        _run(["docker", "compose", "-p", config.project, *args], args, check=True, timeout=DOWN_TIMEOUT_S,
+             cwd=config.run_dir.parent)
+        left = [*(f"container {name}" for name in _labelled(config.project, "ps", "-a", field="Names")),
+                *(f"volume {name}" for name in _labelled(config.project, "volume", "ls")),
+                *(f"network {name}" for name in _labelled(config.project, "network", "ls"))]
+        if not left:
+            return
+        if pause is not None:
+            time.sleep(pause)
+    raise ComposeError(f"docker compose down left something of {config.project} behind: {', '.join(left)}")
 
 
 def _teardown(config: StackConfig, *, strict: bool) -> None:
@@ -887,6 +988,59 @@ def wait_ready(stack: Stack, service: str, timeout: float, *, status: int = 200)
         time.sleep(min(READY_POLL_S, left))
 
 
+# one line of autoheal, with the time that Docker gives it: "... (<container id>) found to be unhealthy - Restarting ..."
+_HEALING_RE = re.compile(r"(?P<at>\d{4}-\d\d-\d\dT\S+Z) .*\((?P<id>[0-9a-f]{12})\)"
+                         r"(?:(?P<asked> found to be unhealthy - Restarting container now)|: the restart failed)")
+_HEALTH_FORMAT = ('{{index .Config.Labels "com.docker.compose.service"}} {{.Id}} {{.State.StartedAt}} '
+                  "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}")
+
+
+def _not_healed(stack: Stack, services: Collection[str]) -> dict[str, str]:
+    """The services that Docker does not call healthy or that autoheal is restarting, and why."""
+    containers = stack.compose("ps", "-a", "-q", *services, timeout=60).stdout.split()
+    if not containers:
+        return dict.fromkeys(services, "no container")
+    args = ["inspect", "-f", _HEALTH_FORMAT, *containers]
+    # Docker first, then the log: autoheal says that it restarts a container right after it saw it unhealthy.
+    states = [line.split() for line in _run(["docker", *args], args, check=True, timeout=60).stdout.splitlines() if line]
+    log = stack.compose("logs", "--no-color", "--timestamps", "autoheal", timeout=60).stdout
+    asked = {match["id"]: match["at"] if match["asked"] else None for match in _HEALING_RE.finditer(log)}   # the last line counts
+    waiting = dict.fromkeys(set(services) - {service for service, *_ in states}, "no container")
+    for service, container, started, health in states:
+        at = asked.get(container[:12])
+        if health != "healthy":
+            waiting[service] = health
+        elif at and datetime.fromisoformat(at) > datetime.fromisoformat(started):
+            waiting[service] = "being restarted by autoheal"
+    return waiting
+
+
+def wait_healed(stack: Stack, services: Collection[str], timeout: float) -> None:
+    """Wait until Docker calls every one of ``services`` healthy and autoheal has no restart of one left to finish;
+    TimeoutError after ``timeout``.
+
+    For the time after a pause (WS-06.F9). The service answers at once, but Docker calls it unhealthy until the next good
+    check, and autoheal restarts what it finds unhealthy meanwhile. A restart that has begun shows nowhere but in the log of
+    autoheal: the container still runs, and can still answer, for as long as its stop takes. Two looks in a row have to
+    agree, in case autoheal looked just before the first one.
+    """
+    deadline = time.monotonic() + timeout
+    good = 0
+    while True:
+        try:
+            waiting = _not_healed(stack, services)
+        except ComposeError as exc:     # the type only, as wait_ready
+            waiting = dict.fromkeys(services, type(exc).__name__)
+        good = 0 if waiting else good + 1
+        if good == 2:
+            return
+        left = deadline - time.monotonic()
+        if left <= 0 and waiting:
+            service = min(waiting)
+            raise TimeoutError(f"{service}: not healed after {timeout:g}s (last: {waiting[service]})")
+        time.sleep(min(READY_POLL_S, max(left, 0.1)))
+
+
 def attach_stack(config: StackConfig) -> Stack:
     """The :class:`Stack` of a project that is running already."""
     edge = _published(config, "caddy", EDGE_API_PORT)
@@ -895,7 +1049,10 @@ def attach_stack(config: StackConfig) -> Stack:
     llm_root = _published(config, "fake-llm", FAKE_LLM_PORT)
     _wait_http(f"{mail_api}/readyz", "mailpit")
     _wait_http(f"{llm_root}/health", "fake-llm")
-    return Stack(urls={s: f"http://{s}:{p}" for s, p in SERVICE_PORTS.items()}, edge_url=edge, edge_auth_url=auth,
+    urls = {s: f"http://{s}:{p}" for s, p in SERVICE_PORTS.items()}
+    if str(LOKI_FILE) in config.compose_files:
+        urls["loki"] = _published(config, "loki", LOKI_PORT)   # for this process, unlike the others
+    return Stack(urls=urls, edge_url=edge, edge_auth_url=auth,
                  project=config.project, mailpit_api=mail_api, fake_llm_control=f"{llm_root}/__control",
                  pg_superuser_dsn=None, config=config, mail=_realinfra.SmtpSink(mail_api, *MAILPIT_SMTP),
                  llm=_realinfra.FakeLLMHandle(base_url=f"{llm_root}/v1", control_url=f"{llm_root}/__control"))
@@ -999,29 +1156,119 @@ def token_session_id(access_token: str) -> UUID | None:
     return _token_id(access_token, "sid")
 
 
-def _login_tokens(stack: Stack, email: str, password: str) -> dict[str, str]:
-    """Log in through the auth site and return the access and the refresh token.
+def _is_limited(response: httpx.Response, attempt: int) -> bool:
+    """Wait a 429 out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; True when the step may be sent again.
 
-    Behind the edge every client of a stack has the same address, so one login bucket (the limit
-    of the test overlay). A 429 is waited out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; any
-    other answer than 200 fails at once.
+    Behind the edge every client of a stack has the same address, so one bucket for each kind of step (the limit of the
+    test overlay).
+    """
+    if response.status_code != 429 or attempt == LOGIN_ATTEMPTS:
+        return False
+    retry_after = response.headers.get("Retry-After", "")
+    pause = min(max(float(retry_after), 1.0), 60.0) if retry_after.isdecimal() else LOGIN_PAUSE_S
+    _log.info("e2e_login_rate_limited", pause_s=pause, attempt=attempt)
+    time.sleep(pause)
+    return True
+
+
+def _secrets(body: dict[str, str]) -> dict[str, str]:
+    return {name: _Secret(value) for name, value in body.items()}
+
+
+def _login_post(stack: Stack, path: str, body: Callable[[], dict[str, str]] | None = None, **request: Any) -> httpx.Response:
+    """POST one step to the auth site and return its answer, whatever it is; a 429 is waited out.
+
+    ``body`` is made again for each attempt: after a long wait a code of before it does not work any more.
     """
     for attempt in range(1, LOGIN_ATTEMPTS + 1):
-        response = stack._edge_sync("POST", "/api/v1/auth/login", site="auth", json={"email": email, "password": password})
-        if response.status_code != 429 or attempt == LOGIN_ATTEMPTS:
+        response = stack._edge_sync("POST", f"/api/v1/auth/{path}", site="auth", json=_secrets(body()) if body else None, **request)
+        if not _is_limited(response, attempt):
             break
-        retry_after = response.headers.get("Retry-After", "")
-        pause = min(max(float(retry_after), 1.0), 60.0) if retry_after.isdecimal() else LOGIN_PAUSE_S
-        _log.info("e2e_login_rate_limited", pause_s=pause, attempt=attempt)
-        time.sleep(pause)
-    _expect(response, (200,), "login")
-    return token_pair(response)
+    return response
+
+
+def _login_step(stack: Stack, path: str, what: str, body: Callable[[], dict[str, str]] | None = None,
+                **request: Any) -> httpx.Response:
+    """:func:`_login_post` for a step that must succeed: any answer but 200 fails at once."""
+    response = _login_post(stack, path, body, **request)
+    _expect(response, (200,), what)
+    return response
+
+
+async def _signed_in_step(stack: Stack, user: TestUser, path: str, what: str, body: Callable[[], dict[str, str]] | None = None,
+                          **request: Any) -> httpx.Response:
+    """The same as :func:`_login_step` for a step in the user's session."""
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        # in a thread: a body with a code can wait for the code
+        sent = {"json": _secrets(await asyncio.to_thread(body))} if body else {}
+        response = await stack.edge("POST", f"/api/v1/auth/{path}", site="auth", token=user.access_token, **sent, **request)
+        if not await asyncio.to_thread(_is_limited, response, attempt):
+            break
+    _expect(response, (200,), what)
+    return response
+
+
+def login(stack: Stack, email: str, password: str) -> dict[str, Any]:
+    """What a login with the right password answers, as it is: the tokens, or ``mfa_required`` with the ``mfa_token`` for
+    :func:`mfa_verify`, or, for staff without a second factor, the ``enrollment_token``. The caller names the hop."""
+    body = _login_step(stack, "login", "login", lambda: {"email": email, "password": password}).json()
+    return {name: _Secret(value) if isinstance(value, str) else value for name, value in body.items()}
+
+
+def mfa_verify(stack: Stack, mfa_token: str, *, code: Callable[[], str] | None = None,
+               recovery_code: str | None = None) -> httpx.Response:
+    """Answer the challenge of a :func:`login` with a code or a recovery code. The caller looks at the status, because a
+    refusal can be the point, and reads the tokens with :func:`token_pair`.
+
+    ``code`` is asked for each attempt (``Authenticator.code``): behind a 429 the first one can be over.
+    """
+    if (code is None) == (recovery_code is None):
+        raise ValueError("give either a code or a recovery code")
+    return _login_post(stack, "mfa/verify", lambda: {
+        "mfa_token": mfa_token, **({"recovery_code": recovery_code} if code is None else {"code": code()})})
+
+
+def _login_tokens(stack: Stack, email: str, password: str, authenticator: Authenticator | None = None) -> dict[str, str]:
+    """Log in through the auth site and return the access and the refresh token. An account with a second factor gives a
+    code of its ``authenticator``; it is an error when the login does not ask for one, or asks a user who has none."""
+    answer = login(stack, email, password)
+    asked = "mfa_required" in answer
+    if authenticator is None:
+        if asked:
+            raise AssertionError("login: the account asks for a second factor, and this test user has none")
+        return _pair(answer)
+    if not asked:
+        raise AssertionError("login: the account has a second factor and was not asked for the second factor")
+    verified = mfa_verify(stack, answer["mfa_token"], code=authenticator.code)
+    _expect(verified, (200,), "second factor")
+    return token_pair(verified)
+
+
+def _login_and_enroll(stack: Stack, email: str, password: str) -> tuple[Authenticator, dict[str, str]]:
+    """The first login of a clinician or an admin: it gives no token before the second factor is set up (WS-08.16)."""
+    answer = login(stack, email, password)
+    if "enrollment_token" not in answer:
+        raise AssertionError("login: a clinician or admin was not asked to set up a second factor")
+    token = answer["enrollment_token"]
+    start = _login_step(stack, "mfa/enroll/start", "enroll start", token=token)
+    authenticator = Authenticator(start.json()["secret"])
+    confirm = _login_step(stack, "mfa/enroll/confirm", "enroll confirm", lambda: {"code": authenticator.code()}, token=token)
+    return authenticator, token_pair(confirm)
+
+
+def enroll_at_first_login(stack: Stack, user: TestUser) -> TestUser:
+    """The user of ``provision_clinician(enroll=False)`` with a second factor, signed in. The caller names the hop."""
+    authenticator, tokens = _login_and_enroll(stack, user.email, user.password)
+    return replace(user, access_token=tokens["access_token"], authenticator=authenticator)
+
+
+def _pair(body: Mapping[str, Any]) -> dict[str, str]:
+    return {name: _Secret(body[name]) for name in ("access_token", "refresh_token") if name in body}
 
 
 def token_pair(response: httpx.Response) -> dict[str, str]:
     """The two tokens of a login, a refresh or a Google sign-in, as far as the answer has them. Pytest does not show them."""
-    body = response.json()
-    return {name: _Secret(body[name]) for name in ("access_token", "refresh_token") if name in body}
+    return _pair(response.json())
 
 
 def _login(stack: Stack, email: str, password: str) -> str:
@@ -1031,7 +1278,18 @@ def _login(stack: Stack, email: str, password: str) -> str:
 
 async def sign_in(stack: Stack, user: TestUser) -> dict[str, str]:
     """A new sign-in of the user with their password: ``access_token`` and ``refresh_token``. The caller names the hop."""
-    return await asyncio.to_thread(_login_tokens, stack, user.email, user.password)
+    return await asyncio.to_thread(_login_tokens, stack, user.email, user.password, user.authenticator)
+
+
+async def enroll_second_factor(stack: Stack, user: TestUser) -> TestUser:
+    """Give a user who has none a second factor, and return the user with its authenticator: from now on it is asked for at
+    every login and reauth. This session goes on, and every other one of the user ends. The caller names the hop."""
+    # a session older than 5 minutes needs the proof, a younger one may send it
+    proof = await reauth(stack, user, "sensitive")
+    start = await _signed_in_step(stack, user, "mfa/enroll/start", "enroll start", headers={"X-Reauth-Token": proof})
+    authenticator = Authenticator(start.json()["secret"])
+    confirm = await _signed_in_step(stack, user, "mfa/enroll/confirm", "enroll confirm", lambda: {"code": authenticator.code()})
+    return replace(user, authenticator=authenticator, recovery_codes=tuple(map(_Secret, confirm.json()["recovery_codes"])))
 
 
 async def refresh_tokens(stack: Stack, refresh_token: str) -> dict[str, str]:
@@ -1097,9 +1355,13 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
 
 
 def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = True, backup: bool = False, *,
-                        role: str = "CLINICIAN", assign: UUID | None = None) -> TestUser:
+                        role: str = "CLINICIAN", assign: UUID | None = None, enroll: bool = True) -> TestUser:
     """Provision a privileged account with the IF-08 CLI in the user-service container, set its password through
-    the one-time link (``POST /api/v1/users/account-setup``) and log in. The caller names the hop."""
+    the one-time link (``POST /api/v1/users/account-setup``), log in and set the second factor up. The access token has
+    ``mfa: true``. The caller names the hop.
+
+    ``enroll=False`` stops before that login: the account has its password, no second factor and no token.
+    """
     if role not in ("CLINICIAN", "ADMIN"):
         raise ValueError(f"role must be CLINICIAN or ADMIN, not {role!r}")
     # exec skips the image's entry script, which loads the secrets from their files (IF-22)
@@ -1122,8 +1384,70 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
     password = new_password()
     _expect(stack._edge_sync("POST", "/api/v1/users/account-setup", site="auth",
                              json={"token": token, "new_password": password}), (200, 204), "account-setup")
-    token = _login(stack, email, password)
-    return TestUser(id=user_id, email=email, password=password, access_token=token, role=role.lower())
+    user = TestUser(id=user_id, email=email, password=password, access_token="", role=role.lower())
+    return enroll_at_first_login(stack, user) if enroll else user
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The forgotten password, and the tokens that nobody may forge (WS-05.18)
+# ---------------------------------------------------------------------------------------------------------------
+
+MAIL_TIMEOUT_S = 60.0
+
+
+def forgot_password(stack: Stack, email: str) -> str:
+    """Ask for a reset link as an app does, and return the one-time token of the mail that this request sent. It has to be a
+    new mail: an earlier one holds a token that ends now. The caller names the hop."""
+    before = mail_ids(stack, email)
+    _expect(_login_post(stack, "password/forgot", lambda: {"email": email}), (202,), "forgot password")
+    deadline = time.monotonic() + MAIL_TIMEOUT_S
+    while not (mails := pages_since(stack, email, before)):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"no mail with a reset link within {MAIL_TIMEOUT_S:g}s")
+        time.sleep(0.5)
+    query = parse_qs(urlsplit(extract_link(mails[0].text, "/reset-password")).query)
+    return _Secret(query["token"][0])
+
+
+def reset_password(stack: Stack, token: str, new_password: str) -> httpx.Response:
+    """Set the password that the token of a link allows. The caller looks at the status."""
+    return _login_post(stack, "password/reset", lambda: {"token": token, "new_password": new_password})
+
+
+def _signing_key(stack: Stack, name: str) -> str:
+    """A key of this run. Never print it."""
+    key = stack.secret_value(name) if stack.secret_exists(name) else ""
+    if not key.strip():
+        raise LookupError(f"this run has no {name} (a dev stack signs with HS256 and has no key files)")
+    return _Secret(key)
+
+
+def _claims(access_token: str) -> dict[str, Any]:
+    return jwt.decode(access_token, options={"verify_signature": False})
+
+
+def mint_hs256_user_token(stack: Stack, access_token: str) -> str:
+    """For negative tests only: the claims of a genuine access token, signed with the secret that every service holds."""
+    return _Secret(jwt.encode(_claims(access_token), _signing_key(stack, "AUTH_SECRET_KEY"), algorithm="HS256"))
+
+
+def mint_user_token_without_mfa(stack: Stack, access_token: str) -> str:
+    """For negative tests only: a genuine access token, but of a sign-in with the password alone. user-service never gives
+    staff one, so it is signed here with the user key of the run (strict only)."""
+    claims = {**_claims(access_token), "amr": ["pwd"], "mfa": False}
+    return _Secret(jwt.encode(claims, _signing_key(stack, "AUTH_PRIVATE_KEY_PEM"), algorithm="RS256",
+                              headers={"kid": stack.secret_value("AUTH_ACTIVE_KID")}))
+
+
+def mint_service_token_with_key(stack: Stack, signer_service: str, claimed_service: str, *, kid: str | None = None) -> str:
+    """For negative tests only: a token that says it is from ``claimed_service``, signed with the key of ``signer_service``
+    (strict only). ``kid`` is the key id in the header, the signer by default. Both names the same: a genuine one."""
+    now = int(time.time())
+    claims = {"sub": f"service:{claimed_service}", "type": "service", "jti": str(uuid4()), "iat": now, "exp": now + 300,
+              "iss": "solace-ai", "aud": "solace-ai-api", "roles": [], "permissions": [],
+              "metadata": {"service_name": claimed_service}}
+    return _Secret(jwt.encode(claims, _signing_key(stack, f"SERVICE_TOKEN_PRIVATE_KEY_PEM.{signer_service}"), algorithm="RS256",
+                              headers={"kid": kid or signer_service}))
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1412,16 +1736,19 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
 
 APP_ROLE = "solace_app"
 AUDIT_VERIFY = ("python", "-m", "solace_security.audit_runtime", "verify")
-SEED_TEXT = "I slept badly this week and I kept thinking about the work that waits for me on Monday"
+# At least 20 words, or the personality service finds no trait in it and stores no profile.
+SEED_TEXT = ("I slept badly this week and I kept thinking about the work that waits for me on Monday, "
+             "so today I feel tired and my friends notice it")
 SEED_CALL_TIMEOUT_S = 60.0      # a loaded machine; the services have their own, shorter limits
 SEED_EPISODE_TIMEOUT_S = 90.0
 
 
 async def reauth(stack: Stack, user: TestUser, purpose: str = "account_delete") -> str:
-    """The one-use token that proves the user's password for ``purpose`` (WS-08.8). The caller names the hop."""
-    response = await stack.edge("POST", "/api/v1/auth/reauth", site="auth", token=user.access_token,
-                                json={"password": user.password, "purpose": purpose})
-    _expect(response, (200,), "reauth")
+    """The one-use token for ``purpose``, for the user's password, or for a code when they have a second factor (WS-08.8,
+    WS-08.17). The caller names the hop."""
+    app = user.authenticator
+    response = await _signed_in_step(stack, user, "reauth", "reauth", lambda: {
+        **({"password": user.password} if app is None else {"code": app.code()}), "purpose": purpose})
     return _Secret(response.json()["reauth_token"])
 
 
@@ -1537,14 +1864,16 @@ def _last_json(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def audit_verify(stack: Stack) -> dict:
+def audit_verify(stack: Stack, *, expect_tip: tuple[int, str] | None = None) -> dict:
     """Check the whole audit chain with the command of WS-09.12: ``ok``, ``first_bad_seq``, and from its stderr line
-    ``reason``, ``checked`` and ``tip_seq``. An empty trail is ``ok`` too, so look at ``checked``.
+    ``reason``, ``checked``, ``tip_seq`` and ``tip_hash``. An empty trail is ``ok`` too, so look at ``checked``. With
+    ``expect_tip``, the ``(tip_seq, tip_hash)`` of an earlier run, it is not ``ok`` when that row is gone or another one.
 
     ComposeError when the command gave no result, or one that its exit code contradicts.
     """
     # exec skips the image's entry script, and without it the command has no key (IF-22)
-    proc = _compose(stack.config, ["exec", "-T", "user-service", ENTRY_SCRIPT, *AUDIT_VERIFY], check=False, timeout=300)
+    tip = [] if expect_tip is None else ["--expect-tip", f"{expect_tip[0]}:{expect_tip[1]}"]
+    proc = _compose(stack.config, ["exec", "-T", "user-service", ENTRY_SCRIPT, *AUDIT_VERIFY, *tip], check=False, timeout=300)
     result = _last_json(proc.stdout)
     if result is None or not isinstance(result.get("ok"), bool) or result["ok"] is not (proc.returncode == 0):
         raise ComposeError(f"audit verify exited {proc.returncode} without a result that fits:\n"
@@ -1728,6 +2057,19 @@ def wait_alert_quiet(stack: Stack, alertname: str, timeout: float, *, service: s
         time.sleep(min(ALERT_POLL_S, left))
 
 
+def wait_scraped(stack: Stack, service: str, timeout: float) -> None:
+    """Wait until Prometheus has scraped ``service``; TimeoutError after ``timeout``. ContainerUnhealthy compares two start
+    times, so a service that hangs before its first scrape is restarted without that alert."""
+    query = f'process_start_time_seconds{{job="solace-services",service="{service}"}}'
+    deadline = time.monotonic() + timeout
+    while not stack.compose("exec", "-T", "prometheus", "promtool", "query", "instant", "http://localhost:9090", query,
+                            timeout=60).stdout.strip():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(f"Prometheus has not scraped {service} within {timeout:g}s")
+        time.sleep(min(ALERT_POLL_S, left))
+
+
 def wait_for_alert(stack: Stack, alertname: str, timeout: float, *, seen: Collection[str] = frozenset(),
                    service: str | None = None, contains: str = "") -> MailMessage:
     """The first FIRING mail of ``alertname`` to an ops-* address that is not in ``seen``; TimeoutError after
@@ -1789,6 +2131,7 @@ __all__ = [
     "OVERLAY_SERVICES",
     "OVERLAY_USER_ENV_KEYS",
     "SERVICE_PORTS",
+    "Authenticator",
     "ComposeError",
     "Faults",
     "GoogleReturn",
@@ -1806,7 +2149,10 @@ __all__ = [
     "crisis_pseudonym",
     "delete_account",
     "erasure_status",
+    "enroll_at_first_login",
+    "enroll_second_factor",
     "extract_link",
+    "forgot_password",
     "give_consents",
     "google_answer",
     "google_callback",
@@ -1814,9 +2160,15 @@ __all__ = [
     "google_return",
     "google_sign_in",
     "load_compose_yaml",
+    "login",
     "mail_ids",
     "make_user",
+    "mfa_verify",
+    "mint_hs256_user_token",
+    "mint_service_token_with_key",
+    "mint_user_token_without_mfa",
     "new_email",
+    "new_password",
     "oidc_identity",
     "pages_for_episode",
     "pages_since",
@@ -1829,6 +2181,7 @@ __all__ = [
     "redis_keys_holding",
     "refresh_tokens",
     "require_docker",
+    "reset_password",
     "running_services",
     "seed_user_everywhere",
     "services_allowed_down",
@@ -1838,12 +2191,15 @@ __all__ = [
     "stack_exec",
     "start_stack",
     "stop_stack",
+    "token_pair",
     "token_session_id",
     "token_user_id",
     "wait_alert_quiet",
     "wait_for_alert",
     "wait_for_episode_page",
+    "wait_healed",
     "wait_ready",
+    "wait_scraped",
     "ws_refusal",
 ]
 

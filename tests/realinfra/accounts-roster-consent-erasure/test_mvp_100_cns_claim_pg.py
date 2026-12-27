@@ -79,6 +79,7 @@ def _app(us) -> tuple[FastAPI, SimpleNamespace]:
         user_repository=us.mod("infrastructure.postgres_repository").PostgresUserRepository(),
         jwt_service=tokens.JWTService(tokens.JWTConfig(secret_key=SECRET), blacklist=blacklist),
         session_revoker=auth.SessionRevoker(sessions, blacklist, access_token_ttl=timedelta(minutes=15)),
+        mfa_service=us.mod("mfa").MFAService(us.mod("infrastructure.mfa_repository").PostgresMFARepository()),
         rotation_store=auth.InMemoryRefreshRotationStore(), increment_stat=lambda name: None)
 
     @asynccontextmanager

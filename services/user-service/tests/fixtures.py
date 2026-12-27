@@ -149,6 +149,20 @@ class InMemoryUserRepository(UserRepository):
             user.updated_at = _now()
             return True
 
+    async def reset_password(self, user_id: UUID, new_hash: str, *, conn: Any = None) -> bool:
+        """Store the new password, unlock the account and mark the address verified."""
+        async with self._lock:
+            user = self._live(user_id)
+            if user is None:
+                return False
+            user.password_hash = new_hash
+            user.login_attempts, user.locked_until = 0, None
+            user.email_verified, user.email_verification_token = True, None
+            if user.status == AccountStatus.PENDING_VERIFICATION:
+                user.status = AccountStatus.ACTIVE
+            user.updated_at = _now()
+            return True
+
     async def mark_email_verified(self, user_id: UUID) -> User:
         """Mark the email address verified; only a pending account becomes active."""
         async with self._lock:
@@ -205,10 +219,11 @@ class InMemoryUserRepository(UserRepository):
             return True
 
     @asynccontextmanager
-    async def all_or_nothing(self, user_id: UUID, oauth_accounts: Any) -> AsyncIterator[None]:
-        """If the block fails, put the user's row and the links back, as the rollback of a transaction does."""
+    async def all_or_nothing(self, user_id: UUID, oauth_accounts: Any, mfa_factors: Any = None) -> AsyncIterator[None]:
+        """If the block fails, put the user's row, the links and the factor back, as the rollback of a transaction does."""
         row, on_backup = self._users[user_id].model_copy(), user_id in self._backup
         links = dict(getattr(oauth_accounts, "_links", {}))
+        factors, recovery = dict(getattr(mfa_factors, "_factors", {})), dict(getattr(mfa_factors, "_recovery", {}))
         try:
             yield
         except BaseException:
@@ -217,15 +232,20 @@ class InMemoryUserRepository(UserRepository):
                 self._backup.add(user_id)
             if links:
                 oauth_accounts._links = links
+            if factors:
+                mfa_factors._factors, mfa_factors._recovery = factors, recovery
             raise
 
-    async def anonymize_with_links(self, user_id: UUID, *, oauth_account_repository: Any) -> int | None:
-        """Scrub the user, then delete the links; both or neither."""
+    async def anonymize_with_links(
+        self, user_id: UUID, *, oauth_account_repository: Any = None, mfa_repository: Any = None,
+    ) -> dict[str, int] | None:
+        """Scrub the user, then delete the second factor and the links; all or none."""
         if user_id not in self._users:
             return None
-        async with self.all_or_nothing(user_id, oauth_account_repository):
+        async with self.all_or_nothing(user_id, oauth_account_repository, mfa_repository):
             await self.anonymize(user_id)
-            return await oauth_account_repository.delete_for_user(user_id, conn=object())
+            return {store: await repository.delete_for_user(user_id, conn=object()) for store, repository in (
+                ("identity_mfa", mfa_repository), ("oauth_accounts", oauth_account_repository)) if repository is not None}
 
     async def delete(self, user_id: UUID) -> bool:
         """Delete a user by ID (hard delete)."""
@@ -690,16 +710,19 @@ class InMemoryErasureRequestRepository(ErasureRequestRepository):
         publish: Callable[[Any], Awaitable[None]],
         user_repository: InMemoryUserRepository,
         oauth_account_repository: Any = None,
+        mfa_repository: Any = None,
     ) -> bool:
-        """Anonymise the user, delete the links, publish and store the request; a failure undoes what came before."""
+        """Anonymise the user, delete the links and the second factor, publish and store the request; a failure undoes what came before."""
         if user_repository._live(user_id) is None:
             return False
         self.last_conn = object()
-        async with user_repository.all_or_nothing(user_id, oauth_account_repository):
+        async with user_repository.all_or_nothing(user_id, oauth_account_repository, mfa_repository):
             await user_repository.anonymize(user_id, conn=self.last_conn)
             if oauth_account_repository is not None:
                 local_stores["oauth_accounts"] = await oauth_account_repository.delete_for_user(
                     user_id, conn=self.last_conn)
+            if mfa_repository is not None:
+                local_stores["identity_mfa"] = await mfa_repository.delete_for_user(user_id, conn=self.last_conn)
             await publish(self.last_conn)
         now = self.now()
         self.reasons[request_id], self.local_stores[request_id] = reason, dict(local_stores)

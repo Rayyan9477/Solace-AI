@@ -32,6 +32,8 @@ _CONTENT_TYPES = frozenset({  # memory service: what it stores itself, and its C
     "message", "fact", "session_summary", "user_message", "assistant_message", "system_message", "user_fact",
     "therapeutic_event", "crisis_event", "assessment_result"})
 _SEVERITIES = frozenset(level.value for level in SeverityLevel)
+# The name of a technique says how a person is treated, and an id leads to it in the catalogue: neither is ever sent.
+_NO_TECHNIQUE = frozenset({"withheld"})  # therapy service: what it writes instead
 
 
 def _category(value: Any) -> Any:
@@ -91,10 +93,10 @@ _RULES: dict[str, tuple[tuple[str, _Rule], ...]] = {
         ("instrument_code", _one_of(_INSTRUMENTS)), ("severity_category", _one_of(_SEVERITIES)),
         ("subscale_scores", _no_entries), ("clinical_flags[*]", _redacted)),
     "therapy.session.started": (("planned_focus[*]", _redacted),),
-    "therapy.intervention.delivered": (("selection_rationale", _no_entries),),
+    "therapy.intervention.delivered": (("technique", _one_of(_NO_TECHNIQUE)), ("selection_rationale", _no_entries)),
     "therapy.progress.milestone": (("milestone_description", _redacted), ("improvement_metrics", _no_entries)),
-    "homework.assigned": (("homework_description", _redacted),),
-    "treatment.response": (("notes", _blank),),
+    "homework.assigned": (("homework_description", _redacted), ("technique_name", _one_of(_NO_TECHNIQUE))),
+    "treatment.response": (("technique_name", _one_of(_NO_TECHNIQUE)), ("notes", _blank)),
     "memory.stored": (("content_type", _one_of(_CONTENT_TYPES)),),  # a client of the memory service names it
     # The memory service has its own classes for these two types.
     "memory.retrieved": (("query_text", _redacted),),

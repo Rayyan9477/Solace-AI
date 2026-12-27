@@ -389,8 +389,7 @@ class ContraindicationChecker:
 
         if user_id and not is_safe:
             logger.warning("contraindication_detected", user_id=str(user_id),
-                          technique=technique.value, safety_level=safety_level,
-                          contraindication_count=len(contraindications))
+                          safety_level=safety_level, contraindication_count=len(contraindications))
 
         return result
 

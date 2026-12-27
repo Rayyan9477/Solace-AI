@@ -268,6 +268,9 @@ class _Homework:
     def __init__(self) -> None:
         self.assigned: list[str] = []
 
+    def get_template(self, name):
+        return SimpleNamespace(name=name)
+
     def assign_homework(self, *, template_name, **kwargs):
         self.assigned.append(template_name)
 

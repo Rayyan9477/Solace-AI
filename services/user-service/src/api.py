@@ -25,7 +25,7 @@ import structlog
 from solace_security import audit_runtime
 from solace_security.audit import AuditEventType, AuditOutcome
 from solace_security.authorization import SubjectAccessChecker
-from solace_security.middleware import AuthenticatedUser, authorize_subject, require_roles
+from solace_security.middleware import AuthenticatedUser, authorize_subject, require_mfa_for_roles, require_roles
 from solace_security.middleware import get_current_user as get_principal
 
 from .domain.entities import UserPreferences, normalize_locale
@@ -56,6 +56,8 @@ router = APIRouter()
 R = TypeVar("R")
 
 _ACCOUNT_SETUP = "POST /api/v1/users/account-setup"  # the ``action`` of its audit rows (MVP-347)
+# D-08: next to ``require_roles("admin")`` on every admin route; it does not ask for the role itself.
+_ADMIN_MFA = Depends(require_mfa_for_roles("admin"))
 
 
 # --- Request/Response Models ---
@@ -262,7 +264,7 @@ async def _audit_refusal(
 ) -> AsyncIterator[None]:
     """Dependency of an admin change: a 403 leaves a DENIED row, before the answer and for a second at most.
 
-    It must come before the role check. The row names the actor as ``audit_phi_access`` does, and no patient: the caller may
+    It must come before ``_ADMIN_MFA``. The row names the actor as ``audit_phi_access`` does, and no patient: the caller may
     not touch their record. It is a write and not a change of the kind that ``_audit_change`` records.
     """
     try:
@@ -284,7 +286,7 @@ async def _audit_refusal(
 
 
 # For a route whose handler writes the row of the change itself.
-_ADMIN_CHANGE = [Depends(_audit_refusal)]
+_ADMIN_CHANGE = [Depends(_audit_refusal), _ADMIN_MFA]
 
 
 def preferences_to_response(prefs: UserPreferences) -> PreferencesResponse:
@@ -673,13 +675,14 @@ def _raise_on_call_error(result: UpdateUserResult) -> None:
     "/users/on-call-clinicians",
     response_model=OnCallListResponse,
     tags=["Clinicians"],
+    dependencies=[_ADMIN_MFA],
 )
 async def get_on_call_clinicians(
     _admin: AuthenticatedUser = Depends(require_roles("admin")),
     user_service: UserService = Depends(get_user_service),
 ) -> OnCallListResponse:
     """
-    Get the clinicians currently on call, with their contact details (admin only, MVP-103).
+    Get the clinicians currently on call, with their contact details (admin with MFA only, MVP-103).
 
     Services read the roster from ``/api/v1/internal/clinicians/on-call`` (IF-08).
     """
@@ -794,7 +797,7 @@ async def create_assignment(
     tags=["Admin"],
     # The patient is known once the handler has read the request; a refusal names nobody.
     dependencies=[Depends(audit_runtime.audit_phi_access(
-        "erasure_request", subject=lambda request: getattr(request.state, "erased_user_id", None)))],
+        "erasure_request", subject=lambda request: getattr(request.state, "erased_user_id", None))), _ADMIN_MFA],
 )
 async def get_erasure_request(
     request_id: UUID,

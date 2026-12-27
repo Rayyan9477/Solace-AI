@@ -17,7 +17,7 @@ from solace_security import service_auth
 import src.main as main
 from src.config import ServiceConfig, UserServiceSettings
 from src.events import UserDeletedEvent, to_kafka_event
-from runtime_fakes import fake_runtime
+from runtime_fakes import fake_runtime, strict_token_env
 
 MAIN_SRC = pathlib.Path(main.__file__).read_text(encoding="utf-8")
 
@@ -106,7 +106,7 @@ async def test_mvp_107_strict_event_bridge_failure_stops_startup(monkeypatch: py
     # What a strict composition needs before it reaches the bridge (WS-14.6).
     monkeypatch.setattr(service_auth, "_service_token_manager", None)
     monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
-    monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-signing-key-for-tests-0123456789")
+    strict_token_env(monkeypatch)
     monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment="production"))
     _lifespan_on_fake_runtime(monkeypatch, fake_runtime(redis=client, pg_pool=object(), environment="production"),
                               ConnectionError("broker down"))
@@ -130,7 +130,7 @@ def _strict_composition(monkeypatch: pytest.MonkeyPatch) -> None:
     """What a strict composition needs before it reaches the bridge (WS-14.6)."""
     monkeypatch.setattr(service_auth, "_service_token_manager", None)
     monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
-    monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-signing-key-for-tests-0123456789")
+    strict_token_env(monkeypatch)
     monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment="production"))
 
 

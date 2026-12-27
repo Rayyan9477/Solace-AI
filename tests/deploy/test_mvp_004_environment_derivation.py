@@ -1,5 +1,6 @@
 """MVP-004/MVP-247: every service gate variable is derived from ENVIRONMENT in both profiles, never a literal."""
 import re
+from pathlib import Path
 import pytest
 from deploy.env.compose_render import ComposeRenderError
 from tests.deploy.conftest import REPO
@@ -50,7 +51,7 @@ def test_strict_overlay_refuses_a_non_strict_ENVIRONMENT(render, environment):
 def test_strict_overlay_pins_the_environment_on_the_edge_and_every_app_service(render, environment):
     r = render("strict", environment=environment)
     name = f"strict-environment-{environment}"
-    assert r.config["configs"][name]["content"] == environment
+    assert Path(r.config["configs"][name]["file"]).read_text(encoding="utf-8").strip() == environment
     for service in STRICT_GATED:
         assert name in {c["source"] for c in r.services[service].get("configs", [])}, service
 

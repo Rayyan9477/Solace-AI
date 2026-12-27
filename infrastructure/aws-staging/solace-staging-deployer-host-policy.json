@@ -1,0 +1,251 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "HostUnscopedReads",
+      "Effect": "Allow",
+      "Action": [
+        "cloudwatch:DescribeAlarms",
+        "ec2:DescribeAddresses",
+        "ec2:DescribeSnapshots",
+        "ec2:DescribeTags",
+        "ec2:DescribeVolumeAttribute",
+        "ec2:DescribeVolumesModifications",
+        "route53:ListHostedZones"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "OpenTaggedSecurityGroup",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:AuthorizeSecurityGroupIngress",
+        "ec2:RevokeSecurityGroupIngress"
+      ],
+      "Resource": "arn:aws:ec2:us-east-1:253025918446:security-group/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "solace-staging"
+        }
+      }
+    },
+    {
+      "Sid": "CreateTaggedVolumeAndAddress",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:AllocateAddress",
+        "ec2:CreateVolume"
+      ],
+      "Resource": [
+        "arn:aws:ec2:us-east-1:253025918446:volume/*",
+        "arn:aws:ec2:us-east-1:253025918446:elastic-ip/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/Project": "solace-staging"
+        }
+      }
+    },
+    {
+      "Sid": "TagVolumeAndAddressOnCreate",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": [
+        "arn:aws:ec2:us-east-1:253025918446:volume/*",
+        "arn:aws:ec2:us-east-1:253025918446:elastic-ip/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/Project": "solace-staging",
+          "ec2:CreateAction": [
+            "CreateVolume",
+            "AllocateAddress"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "UseTaggedVolumeAndAddress",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:AssociateAddress",
+        "ec2:AttachVolume",
+        "ec2:CreateSnapshot",
+        "ec2:DeleteVolume",
+        "ec2:DetachVolume",
+        "ec2:DisassociateAddress",
+        "ec2:ModifyVolume",
+        "ec2:ReleaseAddress"
+      ],
+      "Resource": [
+        "arn:aws:ec2:us-east-1:253025918446:instance/*",
+        "arn:aws:ec2:us-east-1:253025918446:volume/*",
+        "arn:aws:ec2:us-east-1:253025918446:elastic-ip/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "solace-staging"
+        }
+      }
+    },
+    {
+      "Sid": "SnapshotOfTaggedVolume",
+      "Effect": "Allow",
+      "Action": "ec2:CreateSnapshot",
+      "Resource": "arn:aws:ec2:us-east-1::snapshot/*"
+    },
+    {
+      "Sid": "DisassociateFromInterface",
+      "Effect": "Allow",
+      "Action": "ec2:DisassociateAddress",
+      "Resource": "arn:aws:ec2:us-east-1:253025918446:network-interface/*"
+    },
+    {
+      "Sid": "BackupBucketLock",
+      "Effect": "Allow",
+      "Action": "s3:PutBucketObjectLockConfiguration",
+      "Resource": "arn:aws:s3:::solace-staging-*"
+    },
+    {
+      "Sid": "CreateTaggedKey",
+      "Effect": "Allow",
+      "Action": [
+        "kms:CreateKey",
+        "kms:TagResource"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/Project": "solace-staging"
+        },
+        "StringEqualsIfExists": {
+          "aws:ResourceTag/Project": "solace-staging"
+        }
+      }
+    },
+    {
+      "Sid": "RotateKeys",
+      "Effect": "Allow",
+      "Action": [
+        "kms:DescribeKey",
+        "kms:EnableKeyRotation",
+        "kms:GetKeyPolicy",
+        "kms:GetKeyRotationStatus",
+        "kms:ListResourceTags"
+      ],
+      "Resource": "arn:aws:kms:us-east-1:253025918446:key/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "solace-staging"
+        }
+      }
+    },
+    {
+      "Sid": "AlarmTopic",
+      "Effect": "Allow",
+      "Action": [
+        "sns:CreateTopic",
+        "sns:DeleteTopic",
+        "sns:GetDataProtectionPolicy",
+        "sns:GetTopicAttributes",
+        "sns:ListSubscriptionsByTopic",
+        "sns:ListTagsForResource",
+        "sns:TagResource",
+        "sns:Unsubscribe",
+        "sns:UntagResource"
+      ],
+      "Resource": "arn:aws:sns:us-east-1:253025918446:solace-staging-*"
+    },
+    {
+      "Sid": "AlarmMails",
+      "Effect": "Allow",
+      "Action": "sns:Subscribe",
+      "Resource": "arn:aws:sns:us-east-1:253025918446:solace-staging-*",
+      "Condition": {
+        "StringEquals": {
+          "sns:Protocol": "email"
+        }
+      }
+    },
+    {
+      "Sid": "HostAlarms",
+      "Effect": "Allow",
+      "Action": [
+        "cloudwatch:DeleteAlarms",
+        "cloudwatch:ListTagsForResource",
+        "cloudwatch:TagResource",
+        "cloudwatch:UntagResource"
+      ],
+      "Resource": "arn:aws:cloudwatch:us-east-1:253025918446:alarm:solace-staging-*"
+    },
+    {
+      "Sid": "HostAlarmActions",
+      "Effect": "Allow",
+      "Action": "cloudwatch:PutMetricAlarm",
+      "Resource": "arn:aws:cloudwatch:us-east-1:253025918446:alarm:solace-staging-*",
+      "Condition": {
+        "ForAllValues:StringLike": {
+          "cloudwatch:AlarmActions": [
+            "arn:aws:sns:us-east-1:253025918446:solace-staging-*",
+            "arn:aws:automate:us-east-1:ec2:recover",
+            "arn:aws:automate:us-east-1:ec2:reboot"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "AlarmActionsRole",
+      "Effect": "Allow",
+      "Action": "iam:CreateServiceLinkedRole",
+      "Resource": "arn:aws:iam::253025918446:role/aws-service-role/events.amazonaws.com/AWSServiceRoleForCloudWatchEvents",
+      "Condition": {
+        "StringEquals": {
+          "iam:AWSServiceName": "events.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "DnsZone",
+      "Effect": "Allow",
+      "Action": [
+        "route53:GetHostedZone",
+        "route53:ListResourceRecordSets"
+      ],
+      "Resource": "arn:aws:route53:::hostedzone/HOSTEDZONEIDNOTSET"
+    },
+    {
+      "Sid": "DnsAddressRecords",
+      "Effect": "Allow",
+      "Action": "route53:ChangeResourceRecordSets",
+      "Resource": "arn:aws:route53:::hostedzone/HOSTEDZONEIDNOTSET",
+      "Condition": {
+        "ForAllValues:StringEquals": {
+          "route53:ChangeResourceRecordSetsRecordTypes": [
+            "A"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "DnsChanges",
+      "Effect": "Allow",
+      "Action": "route53:GetChange",
+      "Resource": "arn:aws:route53:::change/*"
+    },
+    {
+      "Sid": "BackupsAreNotTheDeployers",
+      "Effect": "Deny",
+      "Action": [
+        "s3:BypassGovernanceRetention",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:PutObject",
+        "s3:PutObjectLegalHold",
+        "s3:PutObjectRetention"
+      ],
+      "Resource": "arn:aws:s3:::solace-staging-*backupbucket-*/*"
+    }
+  ]
+}

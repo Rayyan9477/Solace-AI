@@ -170,7 +170,7 @@ class InterventionDeliveryService:
                 )
                 queue.planned.append(plan)
                 self._stats["interventions_planned"] += 1
-                logger.debug("intervention_planned", plan_id=str(plan.plan_id), technique=technique.name)
+                logger.debug("intervention_planned", plan_id=str(plan.plan_id))
                 return plan
 
         return self._create_reflection_plan(session_id, user_id, context)
@@ -271,7 +271,7 @@ class InterventionDeliveryService:
 
         self._stats["interventions_delivered"] += 1
         logger.info("intervention_delivered", intervention_id=str(delivered.intervention_id),
-                    type=plan.intervention_type.value, duration=duration)
+                    duration=duration)
 
         return delivered
 

@@ -24,7 +24,8 @@ def _no_events(monkeypatch) -> Iterator[None]:
 
 def _as_admin() -> None:
     main.app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
-        user_id="00000000-0000-4000-8000-000000000001", token_type=TokenType.ACCESS, roles=["admin"], permissions=[])
+        user_id="00000000-0000-4000-8000-000000000001", token_type=TokenType.ACCESS, roles=["admin"], permissions=[],
+        mfa=True)
 
 
 def test_mvp_153_health_reflects_the_real_email_channel() -> None:

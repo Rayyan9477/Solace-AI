@@ -27,6 +27,7 @@ from ..domain.value_objects import ClinicianContact, ConsentRecord, ConsentType,
 if TYPE_CHECKING:
     import asyncpg
 
+    from .mfa_repository import MFARepository
     from .oauth_account_repository import OAuthAccountRepository
 
 logger = structlog.get_logger(__name__)
@@ -236,6 +237,23 @@ class UserRepository(ABC):
         pass
 
     @abstractmethod
+    async def reset_password(self, user_id: UUID, new_hash: str, *, conn: asyncpg.Connection | None = None) -> bool:
+        """
+        Store the password that the owner of the inbox chose (MVP-099): it lifts a lockout and verifies the address.
+
+        A PENDING_VERIFICATION account becomes ACTIVE, any other status stays. The caller has checked the proof.
+
+        Args:
+            user_id: User identifier
+            new_hash: New password (pre-hashed)
+            conn: Joins the open transaction of the caller, who then handles a database error
+
+        Returns:
+            True if written, False if the user does not exist or is deleted
+        """
+        pass
+
+    @abstractmethod
     async def mark_email_verified(self, user_id: UUID) -> User:
         """
         Mark the email address verified; a PENDING_VERIFICATION account becomes ACTIVE, any other status stays.
@@ -290,15 +308,17 @@ class UserRepository(ABC):
 
     @abstractmethod
     async def anonymize_with_links(
-        self, user_id: UUID, *, oauth_account_repository: OAuthAccountRepository,
-    ) -> int | None:
+        self, user_id: UUID, *, oauth_account_repository: OAuthAccountRepository | None = None,
+        mfa_repository: MFARepository | None = None,
+    ) -> dict[str, int] | None:
         """
-        ``anonymize``, and then delete the user's links to external accounts: both or neither.
+        ``anonymize``, and then delete the user's links to external accounts and their second factor: all or none.
 
         For an erasure without a request; ``ErasureRequestRepository.finalize`` does the same for one with a request.
 
         Returns:
-            Number of links deleted, or None if the row does not exist
+            Number of rows deleted by store, ``oauth_accounts`` and ``identity_mfa``, for each repository given; None if
+            the row does not exist
 
         Raises:
             RepositoryError: The database refused a statement. The text quotes nothing.
@@ -729,10 +749,11 @@ class ErasureRequestRepository(ABC):
         publish: Callable[[Any], Awaitable[None]],
         user_repository: UserRepository,
         oauth_account_repository: OAuthAccountRepository | None = None,
+        mfa_repository: MFARepository | None = None,
     ) -> bool:
         """
-        The last step of an erasure: anonymise the user, delete the links to external accounts, store the request and
-        publish ``user.deleted``, all or none.
+        The last step of an erasure: anonymise the user, delete the links to external accounts and the second factor, store
+        the request and publish ``user.deleted``, all or none.
 
         A database implementation locks the account first, and erases once more what a request that was still running
         stored after the store erase. Without expected services the request is complete at once.
@@ -748,6 +769,7 @@ class ErasureRequestRepository(ABC):
             user_repository: Store of the account
             oauth_account_repository: When given, ``local_stores`` gets ``oauth_accounts``, also for 0 links. An
                 in-memory implementation deletes the links there; SQL implementations delete the rows themselves
+            mfa_repository: The same for the second factor and the store ``identity_mfa``
 
         Returns:
             False if the user does not exist or is deleted; nothing is written or published then

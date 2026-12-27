@@ -25,6 +25,7 @@ from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtra
 from services.diagnosis_service.src.main import create_application
 from services.diagnosis_service.src.schemas import DiagnosisPhase, DifferentialDTO, HypothesisDTO
 from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
+from services.diagnosis_service.tests.runtime_fakes import ShowingCalibrator
 from services.diagnosis_service.tests.test_mvp_029_erasure_marker import _knows_nothing_of, _workers
 from solace_clinical import CATEGORIES
 from solace_clinical.phrases import load_phrase_set
@@ -109,8 +110,9 @@ def trail(monkeypatch) -> _Trail:
 
 
 def _user(user_id: UUID = UID, *roles: str, **fields) -> AuthenticatedUser:
+    """Staff signed in with a second factor (D-08) unless ``mfa`` says otherwise; a caller without ``roles`` did not."""
     return AuthenticatedUser(user_id=str(user_id), roles=list(roles) or ["user"],
-                             **{"token_type": TokenType.ACCESS, **fields})
+                             **{"token_type": TokenType.ACCESS, "mfa": bool(roles), **fields})
 
 
 async def _service(**parts) -> DiagnosisService:
@@ -244,6 +246,19 @@ async def test_mvp_120_the_clinician_of_a_patient_reaches_their_data_as_the_pati
         assert response.json()["session_id"] == str(session.session_id)
     if route == "challenge":
         assert response.json()["challenges"]
+
+
+@each_care_route
+async def test_mvp_344_the_clinician_of_a_patient_needs_mfa(assignments, trail, route) -> None:
+    checker, svc = assignments(assigned=True, acknowledged=True), await _service()
+    session = await _session(svc)
+    before = _trace(svc)
+    response = await _ask(svc, route, _user(OTHER, "clinician", mfa=False), session)
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == (MISMATCH if route in SESSION_ROUTES else SUBJECT_FORBIDDEN)
+    assert _trace(svc) == before and HYPOTHESIS not in response.text and checker.asked == 0
+    [(_event, row)] = trail.rows
+    assert (row["outcome"], row["subject_user_id"]) == (AuditOutcome.DENIED, str(UID))
 
 
 @each_care_route
@@ -558,7 +573,7 @@ def _assert_phi_free(logs: list[dict]) -> None:
 
 async def test_mvp_091_no_clinical_attributes_in_logs(assignments, every_level) -> None:
     """Every route once, with an ordinary turn that finds a hypothesis and a crisis turn."""
-    svc = await _service()
+    svc = await _service(calibrator=ShowingCalibrator())
     with structlog.testing.capture_logs() as logs:
         session = await _session(svc)
         for route in CARE_ROUTES:

@@ -1,7 +1,7 @@
 # Auth API contract (user-service)
 
 The sign-in contract for the web and mobile clients. The code is the contract (D-11) and this page describes it:
-`services/user-service/src/api_auth.py` and `oauth.py`. A task that adds or changes an auth route changes this page too;
+`services/user-service/src/api_auth.py`, `oauth.py`, `mfa.py` and `password_reset.py`. A task that adds or changes an auth route changes this page too;
 `services/user-service/tests/test_mvp_217_auth_contract_doc.py` compares the two.
 
 Base URL: `https://auth.<domain>`, locally `http://localhost:8001`. Bodies are JSON.
@@ -14,6 +14,8 @@ Base URL: `https://auth.<domain>`, locally `http://localhost:8001`. Bodies are J
 3. **Send one refresh at a time**, and store the new refresh token before you use the new access token.
 4. **If a refresh got no answer, send the same refresh token again within 30 seconds.** Later it counts as stolen.
 5. **A 503 means: keep the tokens and try again later.** A 401 from refresh means: log in again.
+6. **A sign-in that succeeds does not always give tokens.** Look at the body: `access_token`, `mfa_required` or
+   `mfa_enrollment_required`. See "Second factor".
 
 ## Errors
 
@@ -60,10 +62,10 @@ Read them for display only. The service checks the tokens; a client must not dec
 | `roles` | List of roles, for example `["user"]` |
 | `role` | The same role as text, for older readers |
 | `sid` | Session ID |
-| `amr` | How the user signed in: `["pwd"]` or `["google"]` |
+| `amr` | How the user signed in: `["pwd"]`, `["google"]`, `["pwd", "otp"]` or `["google", "otp"]`. `otp` is a code or a recovery code |
 | `cns` | Access token only. Whether the user gave every consent that chat needs: `{"ok": true, "version": "1.0"}`. `ok` is the answer at the time of the login or refresh, `version` the current version of the documents |
 | `loc` | Access token only. The locale of the profile, `ll` or `ll-CC`: `en-US` by default, `und` when it is unknown. It decides which crisis resources the user is shown |
-| `mfa` | Whether a second factor was completed. Always `false` until MFA exists |
+| `mfa` | Whether a second factor was completed at this sign-in. A refresh keeps it |
 | `jti` | Token ID |
 | `iss` | `solace-ai` |
 | `aud` | `solace-ai-api` |
@@ -138,6 +140,44 @@ nothing is sent, and the answer does not tell.
 
 Limit: 5 a minute.
 
+### `POST /api/v1/auth/password/forgot`
+
+For a user who forgot the password, or whose account is locked after wrong passwords. Body: `{"email": "..."}`. No login needed.
+
+Answer: `202`, always the same, whether the address has an account or not:
+
+```json
+{"status": "accepted"}
+```
+
+An account gets an email with a link that works once, for 30 minutes, at most 3 an hour. Each new link ends the older ones. The link opens
+the web app at `/reset-password?token=...`; the app asks for the new password and sends the next request. Say "If this address has an
+account, a link is on its way", and take the token out of the address bar (`history.replaceState`) before the page loads anything else.
+
+Limit: 5 a minute.
+
+### `POST /api/v1/auth/password/reset`
+
+Body: `token` of the emailed link and `new_password` (the rules of register).
+
+Answer: `200`. It gives no tokens, so log in next:
+
+```json
+{"status": "password_reset"}
+```
+
+- It logs out **every device** and ends every other reset link and set-password link of the account.
+- It verifies the address and lifts the lock after wrong passwords. A suspended account stays suspended.
+- It does not change the second factor: the next login asks for a code as before.
+
+| Status | Code | Meaning | What to do |
+|---|---|---|---|
+| 400 | `INVALID_RESET_TOKEN` | The link is unknown, expired or used, or there is a newer one | Offer a new link |
+| 422 | `VALIDATION_ERROR` | The new password is too weak. The link still works | Ask for another password |
+| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: the password could not be stored, or it was changed and some devices may still be logged in | Send the same request again. If that is a 400, offer a new link: another reset logs the devices out |
+
+Limit: 10 a minute, together with account-setup.
+
 ### `POST /api/v1/users/account-setup`
 
 Sets the first password of an account that an operator created (clinicians, administrators). Body: `token` of the one-time link
@@ -152,12 +192,19 @@ and `new_password`. Answer: `204`; log in next.
 
 Needs an access token. Body: `current_password` and `new_password` (the rules of register).
 
-Answer: `204`. It logs out **every device, this one included**, so log in again with the new password.
+Answer: `204`. It logs out **every device, this one included**, so log in again with the new password. A reset link that was not used
+yet stops working.
 
-| Status | Code | Meaning |
-|---|---|---|
-| 400 | `BAD_REQUEST` | The current password is wrong, or the password could not be changed |
-| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | The password was changed, but some devices may still be logged in. Send the same request again |
+The fifth wrong password within 15 minutes ends this session. Wrong passwords and codes of reauth count too. The user's other sessions go
+on, and the login is not locked.
+
+| Status | Code | Meaning | What to do |
+|---|---|---|---|
+| 400 | `INVALID_PASSWORD` | The current password is wrong | Ask again; do not refresh or log out |
+| 400 | `CHANGE_FAILED` | The password could not be stored, or the account or its password changed in the meantime | Try again later, or log in again |
+| 401 | `SESSION_REVOKED` | Too many wrong passwords. This session is ended | Log in, or offer the reset link |
+| 401 | `INVALID_TOKEN` | The access token names no session (it is from an old version) | Log in |
+| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: nothing could be checked and nothing was changed, or the password was changed and some devices may still be logged in | Send the same request again |
 
 Limit: 5 a minute.
 
@@ -208,7 +255,7 @@ Answer: `201` with the stored record.
 
 ### `POST /api/v1/auth/login`
 
-Body: `email` and `password`. Answer: `200` with a token pair.
+Body: `email` and `password`. Answer: `200` with a token pair, or with one of the two steps of "Second factor".
 
 | Status | Code | Meaning |
 |---|---|---|
@@ -242,8 +289,8 @@ Limit: 30 a minute.
 
 ### `POST /api/v1/auth/reauth`
 
-Asks the user again before a step that a stolen access token must not reach. Needs an access token. Body: `password` and `purpose`,
-which is `account_delete` or `sensitive` (the default). Answer: `200`:
+Asks the user again before a step that a stolen access token must not reach. Needs an access token. Body: `password`, or `code` for a
+user with a second factor, and `purpose`, which is `account_delete` or `sensitive` (the default). Answer: `200`:
 
 ```json
 {"reauth_token": "<jwt>", "expires_in": 300}
@@ -252,18 +299,22 @@ which is `account_delete` or `sensitive` (the default). Answer: `200`:
 Send the token in the header `X-Reauth-Token`. It is good for 300 seconds, in the same session, for that purpose only. It is no access
 token.
 
-- **Google:** an account that Google sign-in created has a password that nobody knows. When `amr` holds `google`, send the body without
+- **Google:** an account that Google sign-in created has a password that nobody knows, until its user sets one with a reset link. When `amr` holds `google`, send the body without
   `password` within 300 seconds of the sign-in; a refresh does not count as one. Later the answer is `REAUTH_REQUIRED`: send the user
   through the Google sign-in again and use the new session.
-- **Wrong passwords:** the fifth within 15 minutes ends this session. The user's other sessions go on, and the login is not locked.
-- `code` is for a second factor, which does not exist yet.
+- **Second factor:** a user who has one needs `code`, a code of the authenticator app or a recovery code. The password alone or a Google
+  sign-in alone is not enough. A code works once, so the code of the login does not work here: wait for the next one, at most 30 seconds.
+- **Wrong passwords and codes:** the fifth within 15 minutes ends this session, with those of `/mfa/recovery-codes` counted. The user's
+  other sessions go on, and the login is not locked.
 
 | Status | Code | Meaning | What to do |
 |---|---|---|---|
 | 400 | `PASSWORD_REQUIRED` | No password, and this session is not from a Google sign-in | Ask for the password |
+| 400 | `MFA_CODE_REQUIRED` | The account has a second factor, and no `code` was sent. It is not counted | Ask for the code |
 | 400 | `MFA_NOT_ENROLLED` | A `code` was sent, but the account has no second factor | Send the password only |
 | 401 | `INVALID_CREDENTIALS` | Wrong password | Ask again; do not refresh or log out |
-| 401 | `SESSION_REVOKED` | Too many wrong passwords. This session is ended | Log in |
+| 401 | `MFA_INVALID` | The code is wrong or was used already | Ask for the next code; do not refresh or log out |
+| 401 | `SESSION_REVOKED` | Too many wrong passwords or codes. This session is ended | Log in |
 | 401 | `REAUTH_REQUIRED` | The Google sign-in is too old | Sign in with Google again |
 | 401 | `ACCOUNT_UNAVAILABLE` | The account is suspended, deleted or not active. This session is ended | Log out |
 | 401 | `INVALID_TOKEN` | The access token names no session (it is from an old version) | Log in |
@@ -285,6 +336,141 @@ Needs an access token in `Authorization`. Stops that one token and leaves its se
 out, use logout. Answer: `204`.
 
 Limit: 30 a minute, together with logout.
+
+## Second factor
+
+A code of an authenticator app (TOTP, RFC 6238: 6 digits, 30 seconds). Clinicians and admins must have one; every other user may. A right
+password, or a Google sign-in, of such an account gives no tokens and no session. `login`, `exchange` and `link` answer `200` with one
+of these instead:
+
+```json
+{"mfa_required": true, "mfa_token": "<jwt>", "expires_in": 300}
+```
+
+The account has a second factor. Ask for the code and post it with the `mfa_token` to `/mfa/verify`.
+
+```json
+{"mfa_enrollment_required": true, "enrollment_token": "<jwt>", "expires_in": 600}
+```
+
+A clinician or an admin who has none yet. Send the `enrollment_token` as `Authorization: Bearer <token>` to `/mfa/enroll/start` and then to
+`/mfa/enroll/confirm`, which gives the tokens.
+
+Neither token is an access token. Both work for one sign-in, and stop working when the password changes or support resets the second
+factor. Keep them in memory only.
+
+The limit of 10 a minute is one for all four routes below, but it is not counted in the same way everywhere. `verify`, `recovery-codes`
+and the enrollment with an `enrollment_token` are counted for each client address, so people behind one address share it. The enrollment
+with an access token is counted for each user.
+
+### `POST /api/v1/auth/mfa/verify`
+
+Body: `mfa_token`, and either `code` (6 digits) or `recovery_code` (as it was shown; capitals, spaces and the dash do not matter).
+
+Answer: `200` with a token pair whose `mfa` is `true`.
+
+| Status | Code | Meaning | What to do |
+|---|---|---|---|
+| 401 | `MFA_INVALID` | The code is wrong or was used already, also at another sign-in | Ask for the next code |
+| 401 | `MFA_TOKEN_INVALID` | The `mfa_token` is expired or used, had five attempts, or the account or its password changed | Log in again |
+| 422 | `VALIDATION_ERROR` | Not exactly one of the two codes, or not in its form. It is not counted | Correct the input |
+| 429 | `MFA_LOCKED` | Ten attempts for this account within 15 minutes, whatever the token. Recovery codes are locked too | Wait for `Retry-After` seconds at most, then log in |
+| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | Could not be checked. The code, or the `mfa_token`, may be used up | Log in again later, with the next code |
+
+If the answer was lost, log in again and wait for the next code. Limit: 10 a minute for each client address,
+together with recovery-codes and with enroll/start and enroll/confirm when they are sent an `enrollment_token`.
+
+### `POST /api/v1/auth/mfa/enroll/start`
+
+Needs an `enrollment_token` or an access token in `Authorization`. An access token whose sign-in is more than 300 seconds old also needs the
+header `X-Reauth-Token` with a token of `POST /api/v1/auth/reauth` for the purpose `sensitive`, which is then used up.
+
+Answer: `200`. It is shown this once, so do not store it:
+
+```json
+{"otpauth_uri": "otpauth://totp/Solace-AI:ada%40example.com?secret=<base32>&issuer=Solace-AI", "secret": "<base32>"}
+```
+
+Show `otpauth_uri` as a QR code that the app draws itself, never through a web service, and `secret` for typing in. Nothing is on before
+`confirm`. A new `start` replaces the secret of the one before.
+
+| Status | Code | Meaning | What to do |
+|---|---|---|---|
+| 401 | `REAUTH_REQUIRED` | The sign-in is too old, and `X-Reauth-Token` is missing, used, expired or for another purpose | Reauth for `sensitive`, then send the request again |
+| 401 | `MFA_TOKEN_INVALID` | The `enrollment_token` is expired or used, or the account or its password changed | Log in again |
+| 401 | `ACCOUNT_UNAVAILABLE` | The account is suspended, deleted or not active | Log out |
+| 401 | `INVALID_TOKEN` | The access token names no session (it is from an old version) | Log in |
+| 409 | `MFA_ALREADY_ENROLLED` | The account has a second factor. It cannot be replaced here | Offer support, or `/mfa/recovery-codes` for new recovery codes |
+| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | Could not be stored or checked | Try again later |
+
+Limit: 10 a minute. With an access token it is counted for each user, together with confirm. With an `enrollment_token` it is counted
+for each client address, together with confirm, verify and recovery-codes.
+
+### `POST /api/v1/auth/mfa/enroll/confirm`
+
+Needs the same token as `start`. Body: `{"code": "<the first code of the app>"}`.
+
+Answer: `200`. The second factor is on from now on:
+
+```json
+{"recovery_codes": ["<xxxxx-xxxxx>", "..."]}
+```
+
+- **Show the ten recovery codes at once and ask the user to keep them.** They are shown this once, and nobody can show them again. Each works
+  once instead of a code. `/mfa/recovery-codes` makes new ones. A user who loses the phone and the codes needs support.
+- With an `enrollment_token` the answer also has `access_token`, `refresh_token`, `token_type` and `expires_in`. If they are missing, no
+  session could be started: show the recovery codes all the same, then log in with the next code.
+- With an access token the session goes on as it is, with `mfa` still `false`.
+- **Every other session of the user ends**, on every device: it was opened without the second factor. Those devices log in again, with a code.
+- `"other_sessions_ended": false` is there only when that failed, and some may go on. Tell the user, and offer the password change, which
+  ends every session.
+
+| Status | Code | Meaning | What to do |
+|---|---|---|---|
+| 401 | `MFA_INVALID` | The code is wrong, or no `start` came before. The factor stays off | Ask for the next code, or start again |
+| 401 | `MFA_TOKEN_INVALID` | The `enrollment_token` is expired or used, had five attempts, or the account or its password changed | Log in again |
+| 409 | `MFA_ALREADY_ENROLLED` | The account has a second factor | Log in with a code |
+| 429 | `MFA_LOCKED` | Five attempts in this session within 15 minutes | Wait for `Retry-After` seconds at most |
+| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | Could not be checked or stored. The factor may be on, and then every other session has ended if that was possible | Send it again later, or with an `enrollment_token` log in again. A `409`, or a login that asks for a code, says that the factor is on: offer the password change, which ends every session. Nobody can show its recovery codes: make new ones with `/mfa/recovery-codes` |
+
+Limit: 10 a minute. With an access token it is counted for each user, together with start. With an `enrollment_token` it is counted
+for each client address, together with start, verify and recovery-codes.
+
+### `POST /api/v1/auth/mfa/recovery-codes`
+
+Makes ten new recovery codes: for a user who has used most of them, lost them, or never saw them because the answer of `confirm` was
+lost. Needs an access token **and** a code. Body: `{"code": "<a code of the app, or a recovery code>"}`. The session alone is never
+enough, and neither is a reauth token.
+
+Answer: `200`. It is shown this once, so do not store it:
+
+```json
+{"recovery_codes": ["<xxxxx-xxxxx>", "..."]}
+```
+
+- **The old ones stop working at once**, all of them, together with the code that was sent. Say so before the user confirms, and ask
+  them to keep the new ones and throw the old ones away.
+- Nothing else changes: the app goes on as it is, and so does every session.
+- Send the request once. If two calls were both accepted, only the later set works, and the earlier call is answered with a `409`.
+- **Wrong codes:** the fifth within 15 minutes ends this session, with the wrong codes and passwords of reauth and of the password change
+  counted. The user's other sessions go on, and the login is not locked.
+
+| Status | Code | Meaning | What to do |
+|---|---|---|---|
+| 400 | `MFA_NOT_ENROLLED` | The account has no second factor. It is not counted | Offer the enrollment |
+| 401 | `MFA_INVALID` | The code is wrong or was used already, also at the login | Ask for the next code; do not refresh or log out |
+| 401 | `SESSION_REVOKED` | Too many wrong passwords or codes. This session is ended | Log in |
+| 401 | `ACCOUNT_UNAVAILABLE` | The account is suspended, deleted or not active | Log out |
+| 401 | `INVALID_TOKEN` | The access token names no session (it is from an old version) | Log in |
+| 409 | `RECOVERY_CODES_REPLACED` | Another call made newer codes in the meantime, perhaps on another device | Use those. If the user knows of no other call, offer the password change, then make new codes |
+| 429 | `MFA_LOCKED` | Five attempts in this session within 15 minutes, and not all of them could be checked, or the session could not be ended | Wait for `Retry-After` seconds at most |
+| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | Could not be checked or stored. The old codes may be gone | Send it again later, with the next code of the app. If a recovery code was sent and the repeat is a `401`, the old codes are gone: only a code of the app helps now |
+
+A user who has neither the app nor a recovery code cannot do this: support resets the second factor
+(`docs/runbooks/clinician-onboarding.md`, "A lost second factor").
+
+Limit: 10 a minute for each client address, whoever is signed in, together with verify and with enroll/start and enroll/confirm when
+they are sent an `enrollment_token`.
 
 ## Google sign-in
 
@@ -348,8 +534,8 @@ Limit: 30 a minute, together with start, exchange and link.
 
 ### `POST /api/v1/auth/oauth/google/exchange`
 
-Body: `{"code": "<code of the redirect>"}`. Answer: `200` with a token pair whose `amr` is `["google"]`. The code works once, whatever
-the answer is.
+Body: `{"code": "<code of the redirect>"}`. Answer: `200` with a token pair whose `amr` is `["google"]`, or with one of the two steps of
+"Second factor". The code works once, whatever the answer is.
 
 | Status | Code | Meaning | What to do |
 |---|---|---|---|
@@ -363,7 +549,8 @@ Limit: 30 a minute, together with start, callback and link.
 
 Links the Google account to the account with the same address, once its password proves whose it is. Body:
 `{"link_code": "<link_code of the redirect>", "password": "<the account's password>"}`. Answer: `200` with a token pair whose `amr` is
-`["google"]`. An account that was not verified yet is verified with it: Google has proved the address.
+`["google"]`, or with one of the two steps of "Second factor"; the link is stored then all the same. An account that was not verified yet is
+verified with it: Google has proved the address.
 
 The code works once, whatever the answer is, and for 5 minutes. After a wrong password start the Google sign-in again to get a new one. Only
 a 422 does not use it up.
@@ -377,8 +564,8 @@ a 422 does not use it up.
 
 A wrong password counts like one at login: five lock the account for 30 minutes.
 
-An account that somebody else registered with the user's address cannot be linked, because nobody can tell the user its password. Offer
-support.
+The password of an account that somebody else registered with the user's address is unknown to the user. Offer `/auth/password/forgot`: the
+mail goes to the user, the reset ends the other person's access, and the new password then links the Google account.
 
 Limit: 30 a minute, together with start, callback and exchange.
 
@@ -398,4 +585,6 @@ With Google sign-in on, staging and production do not start without the second a
 
 ### `GET /.well-known/jwks.json`
 
-Answer: `200` with the public keys that sign the tokens. `{"keys": []}` means that this environment signs with a shared secret.
+Answer: `200` with the public keys that check the tokens, each under its `kid`: the key that signs now and, during a rotation, the
+one before it. Staging and production always sign with RS256. `{"keys": []}` means a development environment that signs with a shared
+secret.

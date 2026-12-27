@@ -1,0 +1,48 @@
+# MVP-355: update pull requests for the pins this repository holds. Each one is reviewed and merged by a person,
+# and CI's supply-chain job (scripts/ci/supply_chain.py) gates it.
+#
+# Dependabot does not see these pins; a person raises them by hand: the Trivy image in that script, sops and age in
+# deploy/sops/tools.json, and uv (UV_VERSION in the workflows, and `COPY --from` in the Dockerfiles).
+version: 2
+updates:
+  # Only the .in files: Dependabot neither reads nor compiles a *.lock file, and those are what CI and the images
+  # install. Its pull request stays red (test_mvp_355_the_locks_satisfy_every_direct_requirement) until a person
+  # recompiles BOTH locks with the command in their headers and copies the changed blocks to
+  # deploy/sops/requirements.txt. It never proposes an update of a transitive package: for those there is only the
+  # audit of the locks in the supply-chain job.
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+
+  - package-ecosystem: docker
+    directories:
+      - /services/orchestrator_service
+      - /services/safety_service
+      - /services/therapy_service
+      - /services/diagnosis_service
+      - /services/memory_service
+      - /services/personality_service
+      - /services/user-service
+      - /services/notification-service
+      - /services/analytics-service
+      - /services/config_service
+      - /docker
+      - /deploy/backup
+      - /deploy/sops
+      - /infrastructure/test/fake-llm
+      - /infrastructure/test/stub-oidc
+    schedule:
+      interval: weekly
+
+  # the third-party images of the compose files, pinned by digest
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

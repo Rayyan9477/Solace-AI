@@ -1,11 +1,8 @@
 # Staging Bring-Up Runbook
 
-Purpose: stand up the full Solace-AI stack on a staging host so the infra-gated work
-(Stage 3 in `docs/REMAINING-WORK-PLAN.md`) can be verified: live image builds, crisis E2E,
-RLS + GDPR erasure on real Postgres, the LangGraph checkpointer fix, OAuth/WS, perf smoke.
+Purpose: stand up the full Solace-AI stack on a strict single host (staging or production).
 
-Grounded in the B.1/B.2 work: repo-root Docker build contexts, `docker-compose.yml` +
-`docker-compose.prod.yml`, the required-secret guards and the SOPS render (D-07).
+It rests on `docker-compose.yml` + `docker-compose.prod.yml`, the required-secret guards and the SOPS render (D-07).
 
 ---
 
@@ -48,6 +45,8 @@ ALERTMANAGER_SMTP_USERNAME=
 # DEPLOY.md, section 0.4; an empty value keeps the LLM off
 BEDROCK_MODEL_ID=REPLACE_AT_DEPLOY_FROM_LIST_FOUNDATION_MODELS
 LLM_PHI_EGRESS_APPROVED=false
+# an existing directory for the encrypted backups, best inside an external volume (docs/runbooks/backup-restore.md)
+BACKUP_TARGET_DIR=/mnt/solace-backup/postgres
 # the id of the master key in the SOPS file; it changes with a rotation (docs/runbooks/secrets.md)
 ENCRYPTION_KEY_ID=k1
 ```
@@ -57,16 +56,19 @@ a line cannot be read or a `REPLACE_AT_DEPLOY` is left. A login for the alert re
 `ALERTMANAGER_SMTP_USERNAME` here and the secret `ALERTMANAGER_SMTP_PASSWORD`. Google sign-in needs `GOOGLE_OAUTH_CLIENT_ID`,
 `GOOGLE_OAUTH_REDIRECT_URI` and `OAUTH_ALLOWED_REDIRECT_ORIGINS` here and the secret `GOOGLE_OAUTH_CLIENT_SECRET`.
 
-## 2. (Optional now / required for prod) RS256 JWT keys
-The default is HS256 and works out of the box. For RS256, use `new_jwt_key` of `docs/runbooks/secrets.md` ("Rotate a
-secret") on the operator's workstation. It puts the secret `AUTH_PRIVATE_KEY_PEM` into the SOPS file and shows the three
-lines for the settings file: `AUTH_ALGORITHM=RS256`, `AUTH_ACTIVE_KID` and `AUTH_PUBLIC_KEYS_JSON`.
+## 2. RS256 signing keys
+Strict signs user tokens with RS256 only; there is nothing to set. The ten signing keys (`AUTH_PRIVATE_KEY_PEM` of
+user-service and one `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>` of each service) are made together with the other secrets of
+the SOPS file, and `python -m deploy.render_secrets` derives the public keysets from them. A file from before they existed
+needs `new_signing_key` once for each of the ten; `--check` names the missing ones. Commands: `docs/runbooks/secrets.md`,
+"Create the file of an environment" and "Rotate a secret". The first start on RS256 ends every earlier session: all users
+have to log in again.
 
 ## 3. Build + start the stack
 In a root shell, in the repository root:
 ```bash
 export COMPOSE_ENV_FILES=/etc/solace/staging.env
-export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml
+export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
 docker compose build
 docker compose up -d --force-recreate   # also after every render: a plain `up -d` keeps the old secrets
 ```
@@ -79,6 +81,23 @@ and needs single quotes (MVP-117), because compose reads each `$` of an unquoted
 ```
 BASIC_AUTH_HASH='<caddy hash-password output>'
 ```
+
+## 3a. The LLM (D-04)
+Staging and production use Amazon Bedrock only: `LLM_PROVIDER=bedrock` is a fixed value of `docker-compose.prod.yml`, and no
+line of a settings file changes it. There is no Portkey key and no provider key to set. The host signs its calls with its
+instance role; never put AWS keys into a file.
+
+- `BEDROCK_REGION` is `us-east-1` unless the settings file says otherwise.
+- `BEDROCK_MODEL_ID` is never guessed. Choose it from what the account offers, and use the inference profile when the model
+  needs one (`infrastructure/aws-staging/DEPLOY.md`, sections 0.3 and 0.4, also has the ARNs that the role may invoke):
+
+  ```bash
+  aws bedrock list-foundation-models --region us-east-1 --query "modelSummaries[].modelId"
+  aws bedrock list-inference-profiles --region us-east-1 --query "inferenceProfileSummaries[].inferenceProfileId"
+  ```
+- `LLM_PHI_EGRESS_APPROVED` stays `false` until the owner turns it on. The AWS BAA is accepted in AWS Artifact and recorded
+  (`docs/mvp/OPEN-ITEMS.md`, X-02); turning the models on for real users is a separate decision of the owner
+  ([readiness review](release/PRR.md)). While it is `false` or the model id is empty, the replies use no model.
 
 ## 4. Migrations
 The `migrate` job applies them at every start, before the services, as `solace_migrator`. By hand:
@@ -93,27 +112,30 @@ In strict only Caddy publishes ports, so look at the containers: every service m
 ```bash
 docker compose ps -a
 ```
-In dev the services also answer on 127.0.0.1:
+To read what a service says about its dependencies, ask it inside its container, with the two exports of section 3:
 ```bash
-# 8000 orchestrator, 8001 user, 8002 safety, 8003 notification, 8004 diagnosis, 8005 memory, 8006 therapy,
-# 8007 personality, 8009 analytics; config_service (8008) is frozen and not in compose (D-19)
-for p in 8000 8001 8002 8003 8004 8005 8006 8007 8009; do
-  printf "port %s: " "$p"; curl -fsS "http://localhost:$p/ready" || echo "DOWN"; echo
-done
+docker compose exec orchestrator-service python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=5).read().decode())"
 ```
+The ports of the services are 8000 orchestrator, 8001 user, 8002 safety, 8003 notification, 8004 diagnosis, 8005 memory,
+8006 therapy, 8007 personality and 8009 analytics. config_service (8008) is frozen and not in compose (D-19). A service that
+is not ready answers `/ready` with an error status, which Python shows as `HTTPError`.
 
-## 6. Hand back to me — what I then drive (Stage 3)
-Once the stack is green, tell me and I will:
-1. Verify all 10 images built (REV-10/11) + fix any build gaps.
-2. Run the crisis E2E on real PG/Redis/Kafka/Weaviate.
-3. **Verify RLS** (a query as user A cannot see user B's rows once the GUC is set) and **GDPR erasure** across PG/Redis/Weaviate.
-4. Fix + verify the **orchestrator LangGraph checkpointer** (`AsyncPostgresSaver.setup()` needs live PG).
-5. OAuth live endpoints + WS reconnect replay; distributed rate-limit + G6 perf smoke.
-6. Add the real CI docker-build + integration gates.
+An external uptime monitor asks `/live` at `https://api.<DOMAIN>` and `https://auth.<DOMAIN>`: at the edge `/ready` and
+`/health` are 404 on purpose, because their answers name the dependencies.
+
+## 6. When the stack is green
+- Alerts: send the test alert and check the mail ([alerting runbook](runbooks/alerting.md)).
+- Backups: `docker compose run --rm backup status`, then a restore drill ([backup runbook](runbooks/backup-restore.md)).
+- Clinicians and the on-call list: [clinician onboarding](runbooks/clinician-onboarding.md). Without them a crisis page goes to
+  the fallback mailbox only.
+- Upgrade, rollback, teardown and the release gate: [deploy runbook](runbooks/deploy.md).
+- Before real users: [readiness review](release/PRR.md).
 
 ## Known gotchas
-- **Daemon must be up** — earlier work hit `npipe ... dockerDesktopLinuxEngine` when Docker Desktop wasn't running.
-- **`ENVIRONMENT` must be set** in the container env or SSL/audit-HMAC/encryption fail-loud gates behave inconsistently (REV-32). The prod override takes it from `/etc/solace/staging.env` and refuses any value but `staging` and `production`.
-- First build is slow (Python wheels incl. langgraph/weaviate); subsequent builds cache via Docker / GHCR.
-- PostgreSQL TLS in strict environments uses `verify-full` with root CA certificates generated via `python -m scripts.db.gen_certs --out /run/secrets/staging --san postgres` (D-15). A render keeps them; a reboot does not.
-- CI/CD container images can be built/pulled via GitHub Container Registry (`ghcr.io/${OWNER}/solace-<service>`) using `.github/workflows/cd.yml`.
+- **Daemon must be up**: `docker info` must answer before compose does anything.
+- **`ENVIRONMENT` is exactly `staging` or `production`.** The strict overlay takes it from the settings file and refuses any
+  other value, and a service does not start when its own environment and `ENVIRONMENT` disagree about being strict.
+- **`CORS_ALLOWED_ORIGINS` lists `https` origins that are not `localhost`** (and `USER_SERVICE_FRONTEND_URL` is `https` too).
+  A service refuses to start on anything else.
+- First build is slow (Python wheels); later builds use the cache.
+- PostgreSQL TLS in strict environments uses `verify-full` with the root certificate made by `python -m scripts.db.gen_certs --out /run/secrets/staging --san postgres` (D-15). A render keeps it; a reboot does not.

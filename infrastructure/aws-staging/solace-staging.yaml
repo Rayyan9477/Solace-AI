@@ -1,17 +1,20 @@
 AWSTemplateFormatVersion: "2010-09-09"
 
 Description: >
-  Solace-AI ephemeral staging host. A single EC2 instance (Amazon Linux 2023) with
-  Docker + Compose v2 for running the project docker-compose stack, reached via SSM
-  Session Manager (no inbound ports, no SSH key). Scoped to solace-staging-* resource
-  names so it matches the least-privilege deployer policy in
-  infrastructure/aws-staging/solace-staging-deployer-policy.json. Synthetic data only.
+  Solace-AI staging host. A single EC2 instance (Amazon Linux 2023) with Docker + Compose v2
+  for running the project docker-compose stack. Users reach Caddy on 80 and 443 at a fixed
+  address; operators use SSM Session Manager (no SSH port, no SSH key). The data has a volume
+  of its own, the encrypted backups go to a locked bucket, and the host alarms mail the person
+  on call. Scoped to solace-staging-* resource names so it matches the least-privilege deployer
+  policies in infrastructure/aws-staging. Synthetic data only.
 
 Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label: { default: Compute }
-        Parameters: [EnvironmentName, InstanceType, VolumeSizeGb, LatestAmiId]
+        Parameters: [EnvironmentName, InstanceType, VolumeSizeGb, DataVolumeSizeGb, LatestAmiId, PinnedAmiId]
+      - Label: { default: Edge and alarms }
+        Parameters: [DomainName, HostedZoneId, AllowedHttpCidr, OnCallEmail]
       - Label: { default: Host tools (pinned downloads) }
         Parameters:
           - DockerComposeVersion
@@ -47,12 +50,58 @@ Parameters:
     Default: 60
     MinValue: 40
     MaxValue: 200
-    Description: Root gp3 EBS size in GB (image layers + build cache need headroom).
+    Description: Root gp3 EBS size in GB (system, code and the local copy of the backups).
+
+  DataVolumeSizeGb:
+    Type: Number
+    Default: 100
+    MinValue: 50
+    MaxValue: 1000
+    Description: >
+      Size in GB of the data volume, mounted at /var/lib/docker (database, images, build cache).
+      It can grow later, never shrink.
 
   LatestAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
-    Description: Latest Amazon Linux 2023 x86_64 AMI (resolved from the public SSM parameter).
+    Description: >
+      Latest Amazon Linux 2023 x86_64 AMI (resolved from the public SSM parameter). CloudFormation
+      resolves it again at every update, so an update must set PinnedAmiId.
+
+  PinnedAmiId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^ami-[0-9a-f]{8,17}$"
+    Description: >
+      The image id of the running host. Empty when the stack is created; set it on every update
+      (DEPLOY.md section 2.1), or a newer image replaces the host. It must be an Amazon image.
+
+  DomainName:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$"
+    Description: >
+      The DOMAIN of the settings file. With HostedZoneId, A records for it and for its names api,
+      auth and grafana point at the host. Empty: no DNS record is made.
+
+  HostedZoneId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^Z[A-Z0-9]{1,31}$"
+    Description: The Route 53 public hosted zone of DomainName. Empty when its DNS is elsewhere.
+
+  AllowedHttpCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    AllowedPattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$"
+    Description: >
+      The addresses that may reach ports 80 and 443. The certificate check comes from anywhere on
+      port 80, so with a smaller range no certificate is issued or renewed.
+
+  OnCallEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s,]+@[^@\\s,]+\\.[^@\\s,]+$"
+    Description: The mailbox that gets the host alarms. It must confirm the mail that SNS sends.
 
   # Every *Sha256 default is copied from the checksum file published with that release on github.com.
   # Change a version and its checksum together: UserData stops on any mismatch.
@@ -119,6 +168,8 @@ Parameters:
 
 Conditions:
   HasBedrockModels: !Not [!Equals [!Join ["", !Ref BedrockInvokeResourceArns], ""]]
+  HasDns: !And [!Not [!Equals [!Ref DomainName, ""]], !Not [!Equals [!Ref HostedZoneId, ""]]]
+  HasPinnedAmi: !Not [!Equals [!Ref PinnedAmiId, ""]]
 
 Resources:
   InstanceRole:
@@ -192,6 +243,48 @@ Resources:
             Action: ssm:*
             Resource: !Sub "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:parameter/*"
 
+  # The backup agent runs in a container with this role. It can add and read backups but not delete one
+  # or shorten its lock, and it reaches the key only through S3.
+  BackupAccessPolicy:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      PolicyName: solace-staging-backup-access
+      RoleName: !Ref InstanceRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:GetObject
+            Resource: !Sub "${BackupBucket.Arn}/*"
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt BackupBucket.Arn
+          - Effect: Allow
+            Action:
+              - kms:GenerateDataKey
+              - kms:Decrypt
+            Resource: !GetAtt BackupKmsKey.Arn
+            Condition:
+              StringEquals: { "kms:ViaService": !Sub "s3.${AWS::Region}.amazonaws.com" }
+
+  # Not CloudWatchAgentServerPolicy: every container reaches this role, and that policy also writes logs
+  # and reads parameters.
+  HostMetricsPolicy:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      PolicyName: solace-staging-host-metrics
+      RoleName: !Ref InstanceRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: cloudwatch:PutMetricData
+            Resource: "*"
+            Condition:
+              StringEquals: { "cloudwatch:namespace": SolaceStaging }
+
   # Code archives (artifacts/<tree>.zip) and release-gate results (gate/<tree>/). CloudFormation
   # names it <stack name>-artifactbucket-<suffix>, inside the deployer policy's solace-staging-*.
   # Retained because a bucket that holds objects cannot be deleted; its objects expire by themselves.
@@ -241,6 +334,75 @@ Resources:
             Condition:
               Bool: { "aws:SecureTransport": "false" }
 
+  # Losing this key loses every backup, so it stays when the stack goes. No KeyPolicy: KMS then attaches
+  # its default one, which leaves the access to the IAM policies of this account.
+  BackupKmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: solace-staging database backups. Without this key no backup can be read. Never delete it.
+      EnableKeyRotation: true
+      Tags:
+        - { Key: Project, Value: solace-staging }
+        - { Key: Environment, Value: !Ref EnvironmentName }
+
+  # The encrypted Postgres backups (D-09). Object lock can be set only when a bucket is created.
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VersioningConfiguration: { Status: Enabled }
+      ObjectLockEnabled: true
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention: { Mode: GOVERNANCE, Days: 35 }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: "aws:kms"
+              KMSMasterKeyID: !GetAtt BackupKmsKey.Arn
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          # The agent deletes nothing here. After 35 days a backup gets a delete marker, and the old version
+          # goes a day later, when its lock is over (D-24: an erased account leaves the backups). The host must
+          # drop its local copy first (BACKUP_RETENTION_DAYS, DEPLOY.md 6.1), or it uploads the file again.
+          - Id: expire-after-35-days
+            Status: Enabled
+            ExpirationInDays: 35
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+      Tags:
+        - { Key: Project, Value: solace-staging }
+        - { Key: Environment, Value: !Ref EnvironmentName }
+
+  BackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref BackupBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyPlainHttp
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt BackupBucket.Arn
+              - !Sub "${BackupBucket.Arn}/*"
+            Condition:
+              Bool: { "aws:SecureTransport": "false" }
+
   InstanceProfile:
     Type: AWS::IAM::InstanceProfile
     Properties:
@@ -251,8 +413,24 @@ Resources:
   SecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: solace-staging egress-only (SSM Session Manager access, no inbound)
+      GroupDescription: solace-staging edge (HTTP and HTTPS to Caddy, no SSH, operators use SSM)
       VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref AllowedHttpCidr
+          Description: HTTP (the certificate check and the redirect to HTTPS)
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref AllowedHttpCidr
+          Description: HTTPS
+        - IpProtocol: udp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref AllowedHttpCidr
+          Description: HTTP/3
       SecurityGroupEgress:
         - IpProtocol: "-1"
           CidrIp: 0.0.0.0/0
@@ -265,7 +443,7 @@ Resources:
     Type: AWS::EC2::Instance
     Properties:
       InstanceType: !Ref InstanceType
-      ImageId: !Ref LatestAmiId
+      ImageId: !If [HasPinnedAmi, !Ref PinnedAmiId, !Ref LatestAmiId]
       IamInstanceProfile: !Ref InstanceProfile
       SubnetId: !Ref SubnetId
       SecurityGroupIds:
@@ -293,8 +471,35 @@ Resources:
           Fn::Sub: |
             #!/bin/bash
             set -euxo pipefail
+
+            # The data volume holds everything of docker. It is attached after the boot, and after the fixed
+            # address is in place, so waiting for it first also keeps that change out of the downloads below.
+            DATA=/dev/sdf
+            for _ in $(seq 180); do
+              if test -b "$DATA"; then break; fi
+              sleep 5
+            done
+            test -b "$DATA"
+            # blkid says 2 when it finds nothing; only then is the volume blank
+            FOUND=0
+            blkid -p "$DATA" || FOUND=$?
+            if [ "$FOUND" = 2 ]; then mkfs.xfs "$DATA"; fi
+            mkdir -p /var/lib/docker
+            grep -q ' /var/lib/docker ' /etc/fstab || echo \
+              "UUID=$(blkid -p -s UUID -o value "$DATA") /var/lib/docker xfs defaults,nofail 0 2" >>/etc/fstab
+            # Without the volume the host still boots, so that SSM works, but docker must not write to the root disk.
+            mkdir -p /etc/systemd/system/docker.service.d
+            cat >/etc/systemd/system/docker.service.d/data-volume.conf <<'UNIT'
+            [Unit]
+            RequiresMountsFor=/var/lib/docker
+            AssertPathIsMountPoint=/var/lib/docker
+            UNIT
+            systemctl daemon-reload
+            mount /var/lib/docker
+            mountpoint -q /var/lib/docker
+
             dnf update -y
-            dnf install -y docker git python3 python3-pip python3.12 awscli-2 tar gzip unzip
+            dnf install -y docker git python3 python3-pip python3.12 awscli-2 tar gzip unzip amazon-cloudwatch-agent
 
             # Decrypted secrets live only here: root-only, in memory, empty after every boot.
             grep -q ' /run/secrets tmpfs ' /etc/fstab || echo \
@@ -325,6 +530,91 @@ Resources:
             python3.12 --version
             aws --version
             /usr/local/bin/uv --version
+
+            # Memory and disk use for the alarms, which match these dimensions exactly. No logs leave the host.
+            cat >/opt/aws/amazon-cloudwatch-agent/etc/solace-host.json <<'JSON'
+            {
+              "agent": {"metrics_collection_interval": 60},
+              "metrics": {
+                "namespace": "SolaceStaging",
+                "append_dimensions": {"InstanceId": "${!aws:InstanceId}"},
+                "aggregation_dimensions": [["InstanceId"], ["InstanceId", "path"]],
+                "metrics_collected": {
+                  "mem": {"measurement": ["used_percent"]},
+                  "disk": {"measurement": ["used_percent"], "resources": ["/", "/var/lib/docker"], "drop_device": true}
+                }
+              }
+            }
+            JSON
+            /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/solace-host.json
+
+            # The nightly check of the audit chain (CR-13, DEPLOY.md section 6.6).
+            cat >/usr/local/sbin/solace-audit-verify <<'PYTHON'
+            #!/usr/bin/python3
+            """Verify the audit chain, and that the last row of the last good night is still there.
+
+            Rows cut off the end leave an intact chain, so the tip (number:hash) is kept here, outside the database.
+            Only a run that exits 0 and names a tip replaces it: the tip of a cut trail would hide the cut.
+            """
+            import json
+            import os
+            import pathlib
+            import subprocess
+            import sys
+
+            TIP = pathlib.Path("/var/lib/solace-audit/tip")
+            command = ["docker", "compose", "exec", "-T", "user-service", "/app/docker/entrypoint.sh", "python", "-m",
+                       "solace_security.audit_runtime", "verify", "--textfile", "/textfile/solace_audit.prom"]
+            if TIP.exists():
+                command += ["--expect-tip", TIP.read_text().strip()]
+            run = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            sys.stderr.write(run.stderr[-8000:] + run.stdout[-500:])
+            result = {}
+            for line in run.stderr.splitlines():
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("event") == "audit_chain_verify_cli":
+                    result = row
+            if run.returncode == 0 and result.get("tip_seq") is not None and result.get("tip_hash"):
+                os.umask(0o077)
+                new = TIP.with_suffix(".new")
+                new.write_text("%d:%s\n" % (result["tip_seq"], result["tip_hash"]))
+                os.replace(new, TIP)
+            sys.exit(run.returncode)
+            PYTHON
+            chmod 0755 /usr/local/sbin/solace-audit-verify
+            cat >/etc/systemd/system/solace-audit-verify.service <<'UNIT'
+            [Unit]
+            Description=Solace nightly check of the audit chain
+            After=docker.service
+
+            [Service]
+            Type=oneshot
+            WorkingDirectory=/opt/solace
+            Environment=COMPOSE_ENV_FILES=/etc/solace/${EnvironmentName}.env
+            Environment=COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
+            ExecCondition=/bin/sh -c 'docker compose ps -q --status running user-service | grep -q .'
+            ExecStart=/usr/local/sbin/solace-audit-verify
+            StateDirectory=solace-audit
+            StateDirectoryMode=0700
+            TimeoutStartSec=2h
+            UNIT
+            cat >/etc/systemd/system/solace-audit-verify.timer <<'UNIT'
+            [Unit]
+            Description=Solace nightly check of the audit chain
+
+            [Timer]
+            OnCalendar=*-*-* 03:20:00 UTC
+            Persistent=true
+
+            [Install]
+            WantedBy=timers.target
+            UNIT
+            systemctl daemon-reload
+            systemctl enable --now solace-audit-verify.timer
+
             cat >/etc/motd <<'MOTD'
             ============================================================
              Solace-AI ${EnvironmentName} host. SYNTHETIC DATA ONLY
@@ -336,6 +626,201 @@ Resources:
             MOTD
             touch /opt/solace-staging-ready
 
+  # The address survives a stop, a start and a new host, so DNS and the certificates stay valid.
+  ElasticIp:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - { Key: Name, Value: solace-staging }
+        - { Key: Project, Value: solace-staging }
+
+  ElasticIpAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt ElasticIp.AllocationId
+      InstanceId: !Ref Instance
+
+  DnsApex:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDns
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      TTL: "300"
+      ResourceRecords: [!Ref ElasticIp]
+
+  DnsApi:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDns
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub "api.${DomainName}"
+      Type: A
+      TTL: "300"
+      ResourceRecords: [!Ref ElasticIp]
+
+  DnsAuth:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDns
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub "auth.${DomainName}"
+      Type: A
+      TTL: "300"
+      ResourceRecords: [!Ref ElasticIp]
+
+  DnsGrafana:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDns
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub "grafana.${DomainName}"
+      Type: A
+      TTL: "300"
+      ResourceRecords: [!Ref ElasticIp]
+
+  # Everything of docker: the database, the volumes, the images. It outlives the instance, and leaves a
+  # snapshot when the stack goes.
+  DataVolume:
+    Type: AWS::EC2::Volume
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      AvailabilityZone: !GetAtt Instance.AvailabilityZone
+      Size: !Ref DataVolumeSizeGb
+      VolumeType: gp3
+      Encrypted: true
+      Tags:
+        - { Key: Name, Value: solace-staging-data }
+        - { Key: Project, Value: solace-staging }
+        - { Key: Environment, Value: !Ref EnvironmentName }
+
+  # After the address: UserData waits for this volume, and the change of address cuts open connections.
+  DataVolumeAttachment:
+    Type: AWS::EC2::VolumeAttachment
+    DependsOn: ElasticIpAssociation
+    Properties:
+      Device: /dev/sdf
+      InstanceId: !Ref Instance
+      VolumeId: !Ref DataVolume
+
+  # Host alarms (MVP-044). They come from AWS, so they also work when the stack or the host is down.
+  # The mails name the instance and the metric, never a user.
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Solace host alarm
+      Subscription:
+        - { Protocol: email, Endpoint: !Ref OnCallEmail }
+      Tags:
+        - { Key: Project, Value: solace-staging }
+
+  SystemCheckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >
+        The hardware under the host failed. AWS recovers the host on other hardware; the stack then
+        waits for its secrets (DEPLOY.md section 6.5).
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_System
+      Dimensions: [{ Name: InstanceId, Value: !Ref Instance }]
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Sub "arn:${AWS::Partition}:automate:${AWS::Region}:ec2:recover"
+        - !Ref AlarmTopic
+
+  InstanceCheckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >
+        The system of the host does not answer. AWS reboots it; the stack then waits for its secrets
+        (DEPLOY.md section 6.5).
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_Instance
+      Dimensions: [{ Name: InstanceId, Value: !Ref Instance }]
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Sub "arn:${AWS::Partition}:automate:${AWS::Region}:ec2:reboot"
+        - !Ref AlarmTopic
+
+  CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: CPU of the host above 90 percent for 15 minutes.
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{ Name: InstanceId, Value: !Ref Instance }]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 90
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref AlarmTopic]
+
+  # The next three come from the agent on the host. Missing data is an alarm: the agent or the host is dead.
+  MemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Memory of the host above 90 percent for 10 minutes, or no measurement at all.
+      Namespace: SolaceStaging
+      MetricName: mem_used_percent
+      Dimensions: [{ Name: InstanceId, Value: !Ref Instance }]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 90
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  RootDiskAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >
+        Root disk of the host (system and local copy of the backups) above 80 percent, or no
+        measurement at all.
+      Namespace: SolaceStaging
+      MetricName: disk_used_percent
+      Dimensions:
+        - { Name: InstanceId, Value: !Ref Instance }
+        - { Name: path, Value: / }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  DataDiskAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >
+        Data volume of the host (database, images) above 80 percent, or no measurement at all. A full
+        volume stops the database.
+      Namespace: SolaceStaging
+      MetricName: disk_used_percent
+      Dimensions:
+        - { Name: InstanceId, Value: !Ref Instance }
+        - { Name: path, Value: /var/lib/docker }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+
 Outputs:
   InstanceId:
     Description: EC2 instance id of the staging host.
@@ -343,6 +828,18 @@ Outputs:
   ArtifactBucketName:
     Description: Code archives go to artifacts/, release-gate results come back under gate/.
     Value: !Ref ArtifactBucket
+  PublicIp:
+    Description: Fixed address of the host. Point the A records at it when the DNS is not in Route 53.
+    Value: !Ref ElasticIp
+  BackupBucketName:
+    Description: BACKUP_S3_URI of the settings file is s3://<this>/postgres.
+    Value: !Ref BackupBucket
+  BackupKmsKeyArn:
+    Description: BACKUP_KMS_KEY_ID of the settings file. Losing this key loses every backup.
+    Value: !GetAtt BackupKmsKey.Arn
+  AlarmTopicArn:
+    Description: Host alarms go here. The mail subscription counts only after it was confirmed.
+    Value: !Ref AlarmTopic
   SsmSessionCommand:
     Description: Open a keyless shell on the host (requires the deployer policy).
     Value: !Sub "aws ssm start-session --target ${Instance} --region ${AWS::Region}"

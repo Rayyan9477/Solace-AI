@@ -213,7 +213,7 @@ class HomeworkManager:
         """
         template = self._templates.get(template_name)
         if not template:
-            logger.warning("template_not_found", template_name=template_name)
+            logger.warning("template_not_found")
             return None
         due_date = datetime.now(timezone.utc) + timedelta(days=due_days or self._settings.default_due_days)
         steps = [HomeworkStep(instruction=step, order=i) for i, step in enumerate(template.default_steps)]
@@ -231,7 +231,7 @@ class HomeworkManager:
             self._user_assignments[user_id] = []
         self._user_assignments[user_id].append(assignment.homework_id)
         self._stats["assigned"] += 1
-        logger.info("homework_assigned", homework_id=str(assignment.homework_id), template=template_name)
+        logger.info("homework_assigned", homework_id=str(assignment.homework_id))
         return assignment
 
     def create_custom_homework(

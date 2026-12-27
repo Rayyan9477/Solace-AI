@@ -39,6 +39,7 @@ def app(analytics_aggregator, report_service, analytics_consumer):
         user_id="test-user",
         token_type=TokenType.ACCESS,
         roles=["user", "admin"],
+        mfa=True,
         permissions=["analytics:read", "analytics:write"],
     )
     app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(

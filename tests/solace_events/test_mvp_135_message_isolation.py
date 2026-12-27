@@ -928,6 +928,8 @@ async def test_mvp_135_a_failed_start_closes_its_client(monkeypatch, fails_in):
     calls: list[str] = []
 
     class _Client:
+        _client = types.SimpleNamespace(cluster=types.SimpleNamespace(brokers=lambda: {1}))
+
         def __init__(self, **_: Any) -> None: ...
 
         async def start(self) -> None:
@@ -993,6 +995,8 @@ async def test_mvp_135_aiokafka_adapter_maps_seek_pause_resume_and_bounds_the_po
     calls: list[Any] = []
 
     class _Client:
+        _client = types.SimpleNamespace(cluster=types.SimpleNamespace(brokers=lambda: {1}))
+
         def __init__(self, **params: Any) -> None:
             calls.append(("value_deserializer", "value_deserializer" in params))
 

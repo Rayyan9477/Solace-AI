@@ -66,7 +66,7 @@ def test_strict_grafana_does_not_start_on_an_empty_password_file(tmp_path):
     (tmp_path / "secrets" / "GRAFANA_ADMIN_PASSWORD").write_text("", encoding="utf-8")
     strict = ComposeProject(f"solace-deploytest-{secrets.token_hex(4)}", tmp_path / "strict.env", files=PROFILES["strict"])
     try:
-        proc = strict.run("grafana", timeout=90)
+        proc = strict.run("grafana", check=False, timeout=90)
         assert proc.returncode != 0 and "names no password" in proc.stdout + proc.stderr
     finally:
         strict.down()

@@ -4,6 +4,11 @@
 > **Date**: December 30, 2025  
 > **Status**: Technical Blueprint
 
+> **This folder is design intent, not implementation status.** It says what was planned in 2025. What is built, and what
+> is not, is in the [issue register](../docs/MVP-ISSUE-REGISTER.md), the
+> [known limitations](../docs/KNOWN-LIMITATIONS.md) and the status block of the
+> [design summary](../docs/SYSTEM-DESIGN-SUMMARY.md).
+
 ---
 
 ## Overview
@@ -16,11 +21,11 @@ This folder contains the complete system architecture documentation for Solace-A
 
 | # | Module | Architecture | Diagrams | Status |
 |---|--------|-------------|----------|--------|
-| 00 | **System Integration** | [ARCHITECTURE.md](00-system-integration/ARCHITECTURE.md) | [DIAGRAMS.md](00-system-integration/DIAGRAMS.md) | ✅ Complete |
-| 01 | **Diagnosis & Insight** | [ARCHITECTURE.md](01-diagnosis-module/ARCHITECTURE.md) | [DIAGRAMS.md](01-diagnosis-module/DIAGRAMS.md) | ✅ Complete |
-| 02 | **Therapy** | [ARCHITECTURE.md](02-therapy-module/ARCHITECTURE.md) | [DIAGRAMS.md](02-therapy-module/DIAGRAMS.md) | ✅ Complete |
-| 03 | **Personality Detection** | [ARCHITECTURE.md](03-personality-module/ARCHITECTURE.md) | [DIAGRAMS.md](03-personality-module/DIAGRAMS.md) | ✅ Complete |
-| 04 | **Memory & Context** | [ARCHITECTURE.md](04-memory-module/ARCHITECTURE.md) | [DIAGRAMS.md](04-memory-module/DIAGRAMS.md) | ✅ Complete |
+| 00 | **System Integration** | [ARCHITECTURE.md](00-system-integration/ARCHITECTURE.md) | [DIAGRAMS.md](00-system-integration/DIAGRAMS.md) | Design written |
+| 01 | **Diagnosis & Insight** | [ARCHITECTURE.md](01-diagnosis-module/ARCHITECTURE.md) | [DIAGRAMS.md](01-diagnosis-module/DIAGRAMS.md) | Design written |
+| 02 | **Therapy** | [ARCHITECTURE.md](02-therapy-module/ARCHITECTURE.md) | [DIAGRAMS.md](02-therapy-module/DIAGRAMS.md) | Design written |
+| 03 | **Personality Detection** | [ARCHITECTURE.md](03-personality-module/ARCHITECTURE.md) | [DIAGRAMS.md](03-personality-module/DIAGRAMS.md) | Design written |
+| 04 | **Memory & Context** | [ARCHITECTURE.md](04-memory-module/ARCHITECTURE.md) | [DIAGRAMS.md](04-memory-module/DIAGRAMS.md) | Design written |
 
 ---
 

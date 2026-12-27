@@ -1,11 +1,12 @@
 # Solace-AI Known Limitations
 
-> **Date**: 2026-04-25 (end of Sprint 8)
+> **Date**: 2026-12-26 (MVP remediation, waves W0 to W5)
 > **Audience**: clinicians, frontend integrators, security reviewers
 
 This document is the canonical list of MVP scope cuts and known gaps.
-Every item here is a deliberate decision; nothing is hidden. Each
-deferred item has a target window in `docs/POST-MVP-BACKLOG.md`.
+Later work is collected in `docs/POST-MVP-BACKLOG.md`. What has to be true
+before real users, with its state, is the launch checklist
+[release/PRR.md](release/PRR.md).
 
 ---
 
@@ -57,7 +58,9 @@ resources (988, 741741, 911); a profile with the region US gets them in any
 language (`es-US`), in English, and so do the five US territories (PR, GU,
 VI, AS, MP). Any other locale gets a generic fallback:
 call the local emergency number, and the Find A Helpline directory. Each
-fallback that is shown counts in `solace_crisis_resources_fallback_total`.
+fallback that is shown counts in `solace_crisis_resources_fallback_total` and
+fires the alert `CrisisResourcesLocaleFallback`
+([alerting](runbooks/alerting.md#crisisresourceslocalefallback)).
 What this does not do:
 
 - `/api/v1/safety/check` and `/api/v1/safety/resources` always answer with
@@ -78,11 +81,9 @@ fallback still need the clinician's sign-off.
 
 ### 2.1 No voice input
 
-Whisper-V3-Turbo ASR, voice cloning, and voice-emotion analysis are
-descoped. The README mentions them as future features only. The
-multimodal fusion module (`personality_service/src/ml/multimodal.py`)
-is wired but the voice modality is fed a fixed mock embedding —
-documented in [CLINICAL-VALIDATION.md §7](CLINICAL-VALIDATION.md#7-personality-model).
+No speech recognition, voice cloning or voice-emotion analysis. The
+multimodal module of personality_service is not fed by any voice input
+([CLINICAL-VALIDATION.md §7](CLINICAL-VALIDATION.md#7-personality-model)).
 
 ### 2.2 No mobile / web frontend in this repo
 
@@ -95,16 +96,99 @@ REST + WebSocket API documented in
 Google OAuth ships in MVP. Apple Sign In requires an Apple Developer
 Program enrollment ($99/yr) the team chose to defer.
 
+### 2.4 Nobody sees the stepped-care referral in the pilot chat
+
+The therapy service sets the level of care of a treatment plan from the
+PHQ-9 score and the severity that the caller states, and takes the higher
+one. At level 4 (PHQ-9 of 20 or more, or SEVERE) the plan has
+`referral_required` and the first message of a session recommends a
+licensed clinician (D-05). In the chat this has no effect yet:
+
+- The orchestrator starts every session with an empty context, so each
+  plan stays at level 2 without a severity, and it does not show the first
+  message of the therapy service to the user.
+- A score or a severity that a later start states can raise the level of the
+  plan, never lower it, and nothing in the product can end a referral yet,
+  also not one that a wrong score has set. Nothing states a score today,
+  because no part of the product collects the questionnaire. The checks for
+  a worse or a better score in `treatment_planner.py` are not connected.
+- The orchestrator never ends a session. A session counts on its plan when
+  the user writes again after the pause that ends it (60 minutes by
+  default). A session after which the user never writes again is not
+  counted. The count moves no plan to its next phase.
+
+This does not touch the crisis path: every message is screened, whatever
+the level of the plan is.
+
+### 2.5 The pilot chat does not close sessions or count messages
+
+- The pilot chat never ends a therapy or memory session by itself. What
+  happens at the end of a session (summary, count on the plan) happens late
+  or not at all.
+- A therapy session stays 14 days in the encrypted session store (Redis), so
+  that the first message after a pause can still end it. Users are not told
+  this yet ([release/PRR.md](release/PRR.md)).
+- Archival of memories is off (`MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL=false`)
+  until the clinical sign-off. Memories still lose strength, but none is archived.
+- No service publishes `session.message.received`, so the analytics reports
+  count no messages.
+
+### 2.6 What the diagnosis and the review flag do not do
+
+- Nearly every diagnosis is LOW or withheld: the thresholds are provisional
+  and no clinician has checked them
+  ([CLINICAL-VALIDATION.md §4.6](CLINICAL-VALIDATION.md#46-from-symptoms-to-a-differential--provisional-pending-d-05-clinician-sign-off)).
+- A record can carry `requires_clinical_review`, but no person is told of
+  it: no service lists such records and no clinician gets a message. It is no
+  alert and must not be read as one.
+
+### 2.7 Crisis detection and paging
+
+- The crisis word list is provisional, in English, for the United States. No
+  clinician has signed it
+  ([CLINICAL-VALIDATION.md §11](CLINICAL-VALIDATION.md#11-crisis-lexicon-v1-risk-fusion-and-the-crisis-path--provisional-pending-d-05-clinician-sign-off)).
+- A REST chat or batch body that is not JSON, or cannot be decoded, is refused
+  and recorded in the audit trail, but its text is not screened and pages
+  nobody. The WebSocket does screen a frame that is no JSON, as raw text.
+- A flood of pages is throttled: from about 100 new crisis pages a minute, the
+  lookups of the on-call list and care team pass the request limit of
+  user-service. Those pages then go to the fallback mailbox, not to the
+  on-call clinicians.
+- Pages are mails. SMS is built but stays off (`SMS_ENABLED` stays `false`)
+  until a provider is under a BAA. Push notifications are not built.
+- A service that hangs within 15 seconds of its first start is restarted
+  by autoheal, and no mail reports it: the alert compares two start times and
+  has no first one yet.
+
+### 2.8 Data and accounts
+
+- The names of the techniques that a person practised are encrypted
+  (`skills_practiced`, `skills_acquired`, `skills_in_progress`), and no event
+  carries one.
+- Of a plan, a session and a questionnaire these are stored in clear, behind the
+  row rules only: the modality, phase, severity, care level, risk, the
+  response to the treatment (such as deteriorating or remission), the
+  questionnaire scores, the ratings of mood and alliance, the rating of a session,
+  the number of sessions and how often they are, the dates, and whether a plan is
+  active.
+- A clinician or admin who loses the phone of the second factor needs an
+  operator: a recovery code logs them in but does not move the second factor
+  to a new phone
+  ([clinician onboarding](runbooks/clinician-onboarding.md#a-lost-second-factor)).
+
 ---
 
 ## 3. Infrastructure and operations
 
-### 3.1 Single-VPS docker-compose deployment
+### 3.1 One host with docker compose
 
-Production on Hetzner CX32 (cheapest tier per user direction). No
-Kubernetes. No multi-AZ failover. RTO is "redeploy the archive and render
-the secrets again" which is on the order of minutes, not seconds. Acceptable for the
-demo phase; not a production posture for many concurrent users.
+Staging is one AWS host from `infrastructure/aws-staging/solace-staging.yaml`,
+running the whole stack with docker compose. No Kubernetes, no second zone, no
+failover. Losing the host means a new host and a render of the secrets. The
+database is on a data volume of its own, which outlives the instance; when that is
+lost too, it means a restore (targets: at most 15 minutes of changes lost, service
+back within 4 hours, D-09). Nothing has run on AWS yet
+([release/PRR.md](release/PRR.md)).
 
 ### 3.2 Secrets: SOPS + age files, no central secret service (D-07)
 
@@ -119,112 +203,162 @@ What remains:
   empty, and no container starts until an operator supplies the key and renders
   again. The crisis path is down until then.
 - **Every container can reach the instance role.** IMDSv2 runs with hop limit 2,
-  because the LLM services call Bedrock with that role. The role may only invoke the
-  chosen Bedrock models, use Session Manager and reach its artifact paths.
+  because the LLM services call Bedrock with that role. The role may invoke the
+  chosen Bedrock models, use Session Manager, read the code archives, write the
+  results of the release gate and send host metrics. It may also **list, read and add
+  backups** in the backup bucket, through its KMS key. So a service that is broken into
+  can download every database backup and add objects to the place that a restore reads.
+  The backups are encrypted with `BACKUP_ENCRYPTION_KEY`, which that service does not
+  have, and the role can not delete a backup or shorten its lock.
 - **Plaintext on the operator's workstation.** `sops edit` keeps the decrypted file in
   a temporary file while the editor is open. The commands of the runbook avoid it.
 - **No access log.** Nobody records who decrypted a file. Whoever has the key can read
   every secret of that environment, and every earlier version of the file.
-- **Four values cannot be rotated** without losing search or stored user data: the
-  search-hash salt and the three user-service keys. The runbook lists them.
+- **One value cannot be rotated:** `ENCRYPTION_SEARCH_HASH_SALT`. With a new one no
+  stored email would be found again, so nobody could log in.
+- **Three keys of user-service protect no stored data:** nothing reads
+  `FERNET_FIELD_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY` (their removal waits for
+  WS-12.13), and `FERNET_TOKEN_KEY` must only be there at the start. A leak of one
+  exposes no record. Do not replace them without need all the same: a restore of an
+  older backup then asks for the old value.
 
 ### 3.3 No mTLS between services
 
 Service-to-service auth uses bearer tokens (`solace_security.service_auth`)
 over plain HTTP within the docker network. Caddy-terminated TLS
-covers the public boundary. mTLS via Istio is planned post-MVP.
+covers the public boundary, and staging and production reach Postgres with verified TLS. mTLS
+between services (for example with Istio) is design intent only.
 
-### 3.4 HS256 JWT (not RS256)
+### 3.4 HS256 JWT in development only
 
-JWT signing uses HMAC-SHA256 with a shared secret. RS256 with
-asymmetric keys + JWKS rotation is planned post-MVP.
-> ⚠️ **UPDATED 2026-08-23:** RS256 issuer signing + JWKS is now **implemented and wired**, config-gated behind
-> the HS256 default (dual-accept). HS256 is still the shipping default; flipping validators to RS256-strict is a
-> staging rollout step. See `docs/PHASE-C-SECURITY-FINDINGS.md` P1-1.
+Staging and production sign user tokens with RS256 (the private key is in user-service alone) and service tokens with RS256
+and one key per service, and refuse HS256 for both. A service does not start there with other settings or with a missing or
+wrong key (MVP-209). `AUTH_ALGORITHM` and `AUTH_ACCEPT_LEGACY_HS256` are settings of development only. Plain development,
+which has no keys, still signs both with the shared `AUTH_SECRET_KEY`; with the
+generated files of `docker-compose.secrets.yml` it can check tokens as strict does (`docs/runbooks/secrets.md`).
 
-### 3.5 Row-level security on 3 of ~15 tables
+A service key has no overlap at a rotation: the whole stack starts again with the new keys. After a leak of a service token or key,
+rotate `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>` of that service. A new `AUTH_SECRET_KEY` revokes no token there: staging and
+production still ask for a value, but sign and accept nothing with it.
 
-Sprint 1 enabled RLS on `diagnosis_sessions`, `therapy_sessions`,
-`memory_records`. Other PHI-bearing tables (notification, audit,
-safety_events, etc.) rely on application-layer access checks. Full
-RLS rollout planned post-MVP.
+### 3.5 Row-level security has named exceptions
+
+The services connect as `solace_app`, which cannot bypass row level security,
+and it is forced on the tables that have a user id, with these exceptions
+(`RLS_DEFERRED` in `tests/migrations/test_chain_real_pg.py`, which fails when
+a table is added without row rules): `escalations`, `erasure_requests`,
+`notifications`, `oauth_accounts`, `crisis_alerts`, `risk_alert_windows`,
+`account_tokens`, `password_reset_tokens` and `event_dead_letter`. Their
+writers have no user context (consumers, sweeps, sign-in by token). There, the
+application code alone decides who sees what. The checkpoint tables of the
+orchestrator graph have no `user_id` column and no row rules either.
 
 ### 3.6 In-memory token blacklist fallback
 
-The middleware prefers `RedisTokenBlacklist` when `REDIS_URL` is
-set, but falls back to `InMemoryTokenBlacklist` if Redis is
-unavailable. In multi-worker deployments without Redis, token
-revocation does not propagate. Configure a Redis instance for
-multi-worker correctness.
+Staging and production use the Redis blacklist and refuse to start without
+it. Outside them, a missing `REDIS_URL` gives a per-process
+`InMemoryTokenBlacklist`: a revocation then does not reach other workers or
+services.
 
 ### 3.7 Deployments MUST set the bare `ENVIRONMENT` var (REV-32)
 
-Three shared PHI controls key off the process-wide `ENVIRONMENT`
-variable: PostgreSQL SSL enforcement (`get_effective_ssl_mode`), the
-audit HMAC-key requirement (`AuditSettings`), and the encryption
-dev-key ban (`EncryptionSettings`). Services separately read a
-prefixed variant (e.g. `THERAPY_ENVIRONMENT`). If a prod/staging
-deployment sets only the prefixed var, these three controls silently
-stay in development mode — SSL off, audit degradable to plain SHA-256,
-insecure dev keys usable. **Until the env sources are unified (D.1),
-production/staging must set `ENVIRONMENT=production` (or `=staging`)
-explicitly.** Tracked as REV-32; a deploy-time assertion lands at B.3.
-> ⚠️ **UPDATED 2026-08-23:** the deploy-time guard `ProductionGuards.assert_environment_consistency` is now
-> implemented + unit-tested, but is **not yet invoked at service startup (dead code)** — so this limitation still
-> holds in full at runtime. Wiring the startup call + integration test is a launch-blocking follow-up, verified at
-> Stage 3. The base-compose `*_ENVIRONMENT` literals were made overridable (Wave 1).
+Shared controls of health data (SSL to Postgres, the audit HMAC key, the ban
+of development keys) read the process-wide `ENVIRONMENT`. A service is strict
+when its own environment or `ENVIRONMENT` is `staging` or `production`, and the
+service runtime refuses to start a strict service whose `ENVIRONMENT` is blank
+or disagrees. The strict compose overlay takes `ENVIRONMENT` from the settings
+file and accepts `staging` and `production` only. What remains: a process that
+is started without the service runtime has no such check.
+
+### 3.8 Backups cover Postgres only, and are as far away as their target (D-09)
+
+Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
+[backup runbook](runbooks/backup-restore.md)). What remains:
+
+- **Redis, Kafka and Weaviate are not backed up.** On a new host Redis has forgotten
+  every revoked token, so the runbook rotates the signing key after a restore. Events
+  in Kafka are sent again from the outbox; Weaviate holds copies.
+- **Without the bucket the backups go with the host.** On the AWS staging host the
+  database is on the data volume and the local copy of the backups on the root disk.
+  On another host both are on the same disk unless `BACKUP_TARGET_DIR` is on a volume
+  of its own. The template also makes a backup bucket, but nothing is copied to it
+  before `BACKUP_S3_URI` and `BACKUP_KMS_KEY_ID` are in the settings file, with a
+  shorter `BACKUP_RETENTION_DAYS` (DEPLOY.md 6.1). The copy to a real bucket is not
+  proved: it is tested with a stand-in for the AWS CLI only, and the stack does not
+  exist yet (X-01).
+- **An erased account stays in the encrypted backups** for up to 35 days on the host and
+  about 37 days in the bucket, because S3 rounds each step up (D-24). A restore to an
+  earlier time brings it back; a person has to erase it again.
+- **Without `BACKUP_ENCRYPTION_KEY` no backup can be read.** The escrow for it is built
+  ([Escrow](runbooks/secrets.md#escrow)), but the escrow list is empty until the owner
+  names the two custodians (X-07). Until then the SOPS file and its history are the only
+  copies, and nothing can be shipped to the AWS host.
+- **Nobody is alerted when the monthly drill is skipped.**
 
 ---
 
 ## 4. Observability
 
-### 4.1 Sampling at 100% (demo only)
+### 4.1 No traces
 
-Jaeger tracing samples every request to make the clinician demo
-visually rich. Production deployment with real users should drop
-sampling to 1-5% to control storage cost.
+Jaeger runs in the stack, but no service sends it anything: compose gives no
+service the address of the collector. Follow a request by its correlation id in
+the logs.
 
-### 4.2 No Loki / Tempo log aggregation
+### 4.2 Logs: Loki on the same host
 
-Logs go to Docker JSON files with rotation (10 MB × 3 per service).
-No centralised log search. Use `docker logs <service>` or an SSH
-tail. Loki integration planned post-MVP.
+With `docker-compose.observability.yml`, Alloy sends the logs of the services
+to Loki, which keeps them 31 days and alerts on some log lines
+([alerting](runbooks/alerting.md#finding-logs)). Loki runs on the same host as
+the services: when the host is lost, the logs are lost with it. Whoever
+reaches Loki reads every line, user ids included.
 
 ### 4.3 No synthetic monitoring
 
-No external uptime monitoring (e.g. Pingdom, Uptime Robot).
-Operators rely on Caddy access logs and Prometheus alerts only.
-Planned post-MVP.
+No external uptime monitoring. Prometheus and Alertmanager run on the host
+that they watch, so nothing reports that they or the mail relay stopped. An
+outside monitor can ask `/live`; setting one up is an open item of
+[release/PRR.md](release/PRR.md).
 
 ---
 
 ## 5. Test coverage gaps
 
-### 5.1 Kafka integration tests require live broker
+### 5.1 The tests with real infrastructure need Docker
 
-`tests/solace_infrastructure/kafka/*` is excluded from the standard
-regression run because each test bootstraps a real Kafka client
-against `localhost:9092`. Run them in a docker-compose-up environment
-or with a `KAFKA_BOOTSTRAP_SERVERS` override.
+The standard run (`run_suites.py --tier unit`), with the tests of the Kafka code
+in `tests/solace_infrastructure`, needs no broker and no database. The tests that
+start containers are in other places:
 
-### 5.2 Pre-existing test flakes
+- `tests/realinfra`, `tests/migrations`, `tests/build`, `tests/solace_testing`
+  and `tests/e2e` run them when Docker is there, and skip them without it. Four
+  TLS cases of `tests/migrations/test_mvp_010_tls_real_pg.py` are not skipped:
+  without Docker they fail.
+- `tests/deploy` and `tests/bootstrap` skip theirs also with Docker, unless
+  `SOLACE_RUN_DOCKER_TESTS=1` or `SOLACE_REQUIRE_REALINFRA=1` is set. Among them
+  are the restore of a real Postgres and the tests of the alert rules.
 
-Three pre-existing test failures persist from before Sprint 0,
-unrelated to Sprints 1-8:
+`run_suites.py --tier realinfra`, which CI uses, runs the container tests of
+`tests/realinfra`, `tests/migrations`, `tests/build`, `tests/deploy`,
+`tests/bootstrap` and `tests/solace_testing`, and sets `SOLACE_RUN_DOCKER_TESTS`
+itself. `tests/e2e` needs the whole stack and has its own tier, which CI runs only
+on a manual dispatch. The release gate runs every suite. With
+`SOLACE_REQUIRE_REALINFRA=1` a test fails when Docker is missing, so a run that
+must prove something sets it.
 
-- `services/safety_service/tests/test_api.py::TestSafetyCheckEndpoint::test_safety_check_crisis_content`
-- `services/safety_service/tests/test_api.py::TestResourcesEndpoint::test_get_crisis_resources`
-- `services/safety_service/tests/test_entities.py::TestSafetyPlan::test_days_until_review`
+### 5.2 Quarantined and known failing tests
 
-These are tracked in `docs/BUG-BACKLOG.md` with `DISC-` IDs and will
-be closed in a post-MVP polish sprint.
+No test is marked as an expected failure. A test in `tests/build` refuses such a
+marker in a unit suite unless it is strict and names the task that ends it. The
+release gate runs a marked test as if it had no marker. Known failures are entries
+of the ledger (`docs/mvp/exec-state/ledger/progress.md`); `CLAUDE.md` names only
+the baseline that a new failure is compared with.
 
-### 5.3 No E2E HTTPS test against the deployed VPS
+### 5.3 No test against a deployed host
 
-The Sprint 8 plan includes a manual verification checklist
-(`docs/MVP-RETROSPECTIVE.md`) but does not yet have an automated
-suite that hits the live HTTPS URL. Planned for the deploy-day
-checklist.
+The end-to-end suites run on local Docker. No automated suite has hit a
+deployed HTTPS address: no host exists yet. The release gate on the AWS host
+([deploy runbook](runbooks/deploy.md)) has never run.
 
 ---
 
@@ -234,20 +368,20 @@ checklist.
 
 The seed data generator creates synthetic personas plus clinically-
 realistic vignettes derived from published case studies. No real
-patient data is in the repo, the database, or the demo VPS.
+patient data is in the repo or the database.
 
 ### 6.2 No data residency commitment
 
-The default VPS is in Hetzner Finland (cheapest EU). The deployment
-is GDPR-compliant in posture (encryption at rest, data minimisation,
-retention policies) but no formal data-processing agreement is
-provided. Production users must execute one before any onboarding.
+The AWS staging host is in `us-east-1`. Retention and erasure are built (D-23,
+D-24), but no legal review of them and no data-processing agreement with users
+is recorded (X-06).
 
-### 6.3 No HIPAA Business Associate Agreement
+### 6.3 No Business Associate Agreement of our own with customers
 
-Solace-AI is not currently signing BAAs. US patient PHI must not be
-processed via this MVP. Planned post-MVP once a covered entity has
-contracted for the service.
+The AWS BAA is accepted and recorded (`docs/mvp/OPEN-ITEMS.md`, X-02). It
+covers what AWS does for this project. Solace-AI signs no BAA with a covered
+entity, and no US patient data may be processed before the go-live gate
+(D-31) is recorded as passed.
 
 ---
 
@@ -258,7 +392,7 @@ contracted for the service.
 | Hyphenated project dir name `Solace-AI/` breaks `mypy --explicit-package-bases` | repo root | rename is a multi-tooling change, scoped post-MVP |
 | Pre-existing `E701` ruff violations in `severity.py` | `services/diagnosis_service/src/domain/severity.py` | one-line `if x: return y` patterns, cosmetic only |
 | Pre-existing `B017 pytest.raises(Exception)` | `services/safety_service/tests/test_value_objects.py` | replace with specific exception in polish sprint |
-| Pre-existing `B904` raise-from in `escalation.py:154` | safety_service | minor, single line |
+| Pre-existing `B904` raise-from | `keyword_detector.py`, `pattern_matcher.py` and `sentiment_analyzer.py` in `services/safety_service/src/ml` | minor, one line each |
 
 These are tracked in the backlog but do not block the demo.
 
@@ -268,26 +402,18 @@ These are tracked in the backlog but do not block the demo.
 
 To prevent confusion:
 
-- **Multi-provider LLM** is implemented (Portkey gateway, anthropic +
-  openai fallback) — see Sprint 7 tests.
-- **PHI encryption at rest** is wired in all 8 services and
-  exercised by `tests/integration/test_phi_at_rest.py`.
-  > ⚠️ **CORRECTED — see §9 (2026-07-21) and this note (2026-08-23).** This claim is an **overclaim**:
-  > `configure_phi_encryption()` is called in **6 clinical services** (diagnosis, memory, orchestrator,
-  > personality, safety, therapy), not "all 8". The other 4 (user, notification, analytics, config) persist
-  > **no** ClinicalBase PHI and are documented no-op exemptions. The accurate invariant is *persists ClinicalBase
-  > ⇒ calls `configure_phi_encryption` (6/6)*, locked by `test_phi_encryption_activation.py`.
-- **Audit chain integrity** (HMAC-signed) is exercised by
-  `tests/integration/test_audit_chain.py`.
-  > ⚠️ **CORRECTED — see §9 (2026-07-21) and this note (2026-08-23).** As shipped this is **restart-continuity
-  > only**: `configure_audit_logger` rehydrates `_last_hash` from the durable store so the chain survives a
-  > restart, but **cross-worker/concurrent atomic chaining (DB-side row lock) and per-service PHI-access audit
-  > emission remain open** to Stage 3. Do not read this bullet as full runtime audit-chain coverage.
-- **Crisis detection** runs all 4 layers including Layer 1 regex even
-  when ML keyword detection is active (C-12).
+- **The LLM route** of staging and production is Amazon Bedrock only (D-04);
+  Portkey is a choice of development with synthetic data.
+- **PHI encryption at rest** is wired in the services that persist clinical
+  records; `tests/integration/test_phi_encryption_activation.py` holds that.
+  2.8 lists what a therapy plan or session keeps in clear.
+- **Crisis screening** of a chat message does not depend on the LLM: the word
+  list screen and the page run first.
 - **Per-hypothesis Devil's Advocate** challenges (H-07) are applied
-  individually; the bug that applied a single total to all
-  hypotheses is closed.
+  individually.
+
+The older claims of this section, and what a review of 2026-07-21 found wrong
+in them, are kept in §9.
 
 ---
 
@@ -298,6 +424,7 @@ To prevent confusion:
 > `REV-` appendix in [BUG-BACKLOG.md](BUG-BACKLOG.md)) found that two
 > §8 "NOT limitations" claims above no longer hold in code. They are
 > corrected here rather than edited in place, to preserve the record.
+> §9 is history of 2026-07: for what holds today read §8.
 
 - **PHI encryption at rest is NOT wired in all 8 services.**
   `configure_phi_encryption()` is called in only 6 services

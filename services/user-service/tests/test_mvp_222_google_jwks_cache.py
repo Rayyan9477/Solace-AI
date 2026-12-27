@@ -17,7 +17,7 @@ import structlog
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from identity_testkit import build_identity_app, client_for, ticks_during
-from runtime_fakes import fake_runtime
+from runtime_fakes import fake_runtime, strict_token_env
 
 from src import identity_wiring
 from src import oauth as oauth_routes
@@ -583,6 +583,8 @@ async def test_mvp_222_strict_warns_once_about_an_endpoint_that_is_not_https(mon
     import fakeredis
 
     _set_env(monkeypatch, **{**ENDPOINT_ENV, "GOOGLE_OAUTH_TOKEN_URL": url})
+    if environment != "test":
+        strict_token_env(monkeypatch)
     with structlog.testing.capture_logs() as logs:
         state = await _start(environment=environment, redis=fakeredis.aioredis.FakeRedis(decode_responses=True))
     warnings = [e for e in logs if e["event"] == "google_oauth_endpoint_not_https"]

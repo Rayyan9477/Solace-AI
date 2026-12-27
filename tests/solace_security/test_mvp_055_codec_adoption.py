@@ -27,6 +27,7 @@ CODEC_MODULE = "solace_security.phi_codec"
 SEALS_AND_OPENS = ("encrypt", "decrypt")
 ADOPTERS = {
     "services/user-service/src/infrastructure/postgres_repository.py": ("WS-14", SEALS_AND_OPENS),
+    "services/user-service/src/mfa.py": ("WS-08", SEALS_AND_OPENS),
     "services/safety_service/src/domain/escalation.py": ("WS-12", SEALS_AND_OPENS),
     "services/diagnosis_service/src/infrastructure/postgres_repository.py": ("WS-16", SEALS_AND_OPENS),
     "services/diagnosis_service/src/infrastructure/redis_session_repository.py": ("WS-16", SEALS_AND_OPENS),
@@ -40,6 +41,12 @@ ADOPTERS = {
     # test_mvp_055_notification_keeps_crisis_records_under_the_codecs_pseudonym.
     "services/notification-service/src/main.py": ("WS-13", ()),
 }
+# The stores that only take sealed text: the adopter that seals it, and the one method that takes it. See
+# test_mvp_055_a_store_of_sealed_text_gets_nothing_else.
+SEALED_STORES = {
+    "services/user-service/src/infrastructure/mfa_repository.py": (
+        "services/user-service/src/mfa.py", "upsert_pending_factor"),
+}
 SAFETY_REPOSITORY = "services/safety_service/src/infrastructure/repository.py"
 WEAVIATE_REPOSITORY = "services/memory_service/src/infrastructure/weaviate_repo.py"
 CLICKHOUSE_REPOSITORY = "services/analytics-service/src/repository.py"
@@ -50,10 +57,12 @@ CLEAR_STORES = {
     CLICKHOUSE_REPOSITORY: "PHI in clear, never configured: see test_mvp_055_nothing_configures_clickhouse",
     "services/safety_service/src/infrastructure/database.py": "the catalogue of contraindication rules, no user data",
     "services/safety_service/src/db/contraindication_db.py": "the catalogue of contraindication rules, no user data",
+    "services/safety_service/src/infrastructure/risk_state_repository.py": "crisis levels, a time and a count; never a text",
     "services/notification-service/src/infrastructure/crisis_alert_repository.py": "ids, codes, hashes and times",
     "services/notification-service/src/infrastructure/delivery_repository.py": "ids, codes and hashes; no caller gives a title",
     "services/orchestrator_service/src/infrastructure/thread_registry.py": "ids and the channel",
     "services/user-service/src/infrastructure/oauth_account_repository.py": "ids; the email column is always NULL",
+    "services/user-service/src/password_reset.py": "the user's id, the hash of a one-time token, and times",
 }
 # Per adopter with the column ``encryption_key_id``: the places that write it, and the uses of the codec's key id.
 # Safety's two helpers read it, and its insert and its raise pass that value on as ``key_id``.
@@ -61,7 +70,9 @@ KEY_ID_WRITES_AND_STAMPS = {
     "services/user-service/src/infrastructure/postgres_repository.py": (3, 3),
     "services/safety_service/src/domain/escalation.py": (3, 4),
     "services/diagnosis_service/src/infrastructure/postgres_repository.py": (2, 2),
-    "services/therapy_service/src/infrastructure/postgres_repository.py": (3, 3),
+    # Three inserts. The upsert part of the plan's one is a text of its own (WS-15.18): it takes the stamp of the insert.
+    # And the update that seals the technique names of the rows from before (WS-15.F4).
+    "services/therapy_service/src/infrastructure/postgres_repository.py": (5, 4),
     "services/memory_service/src/infrastructure/postgres_repo.py": (1, 1),
     "services/personality_service/src/infrastructure/postgres_repository.py": (1, 1),
 }
@@ -290,9 +301,51 @@ def test_mvp_055_every_key_id_column_is_stamped_from_the_codec():
     trees = {relative: _adopter_tree(relative) for relative in ADOPTERS}
     counts = {relative: (_key_id_writes(tree), _key_id_stamps(tree)) for relative, tree in trees.items()}
     assert {relative: found for relative, found in counts.items() if found[0]} == KEY_ID_WRITES_AND_STAMPS
-    constant = [relative for relative, tree in trees.items()
-                if any(text == "primary" or "'primary'" in text for text in _texts(tree))]
-    assert constant == []
+    assert [relative for relative, tree in trees.items() if _holds_the_constant_key_id(tree)] == []
+
+
+def test_mvp_055_therapy_seals_and_opens_every_listed_column():
+    """A name in ``THERAPY_PHI_FIELDS`` proves nothing: each column goes through the codec in both directions. The names
+    of the techniques that a person practised are among them (WS-15.F4)."""
+    tree = _adopter_tree("services/therapy_service/src/infrastructure/postgres_repository.py")
+    fields, = (ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.AnnAssign)
+               and getattr(node.target, "id", None) == "THERAPY_PHI_FIELDS")
+    assert {"skills_acquired", "skills_in_progress"} <= set(fields["treatment_plans"])
+    assert "skills_practiced" in fields["therapy_sessions"]
+    repositories = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            tables = [ast.literal_eval(part.value) for part in node.body if isinstance(part, ast.Assign)
+                      and [ast.unparse(target) for target in part.targets] == ["TABLE"]]
+            repositories |= dict.fromkeys(tables, node)
+    for table, columns in fields.items():
+        found = {"encrypt": set(), "decrypt": set()}
+        for call in ast.walk(repositories[table]):
+            name = getattr(getattr(call, "func", None), "attr", "").removesuffix("_json").removeprefix("_")
+            if isinstance(call, ast.Call) and name in found:
+                found[name] |= {arg.value for arg in call.args if isinstance(arg, ast.Constant)}
+        assert found == {"encrypt": set(columns), "decrypt": set(columns)}, table
+
+
+def _holds_the_constant_key_id(tree: ast.Module) -> bool:
+    """Whether 'primary' stands anywhere as a value or in SQL. As the name of a dict entry it is a word of its own, such as
+    the primary hypothesis of a diagnosis: nothing is stamped with it."""
+    names = sum(getattr(key, "value", None) == "primary" for node in ast.walk(tree) if isinstance(node, ast.Dict)
+                for key in node.keys)
+    texts = list(_texts(tree))
+    return texts.count("primary") > names or any("'primary'" in text for text in texts)
+
+
+@pytest.mark.parametrize("source, found", [
+    ("row = {'encryption_key_id': 'primary'}", True),
+    ("store(key_id='primary')", True),
+    ("KEY = 'primary'", True),
+    ("sql = \"INSERT INTO t (encryption_key_id) VALUES ('primary')\"", True),
+    ("shown = {'primary': 'primary'}", True),
+    ("shown = {'primary': first}", False),
+])
+def test_mvp_055_the_constant_key_id_is_told_from_the_name_of_an_entry(source, found):
+    assert _holds_the_constant_key_id(ast.parse(source)) is found
 
 
 def test_mvp_055_every_module_that_seals_or_inserts_is_listed():
@@ -306,8 +359,31 @@ def test_mvp_055_every_module_that_seals_or_inserts_is_listed():
             sealing.add(relative)
         if _inserts(tree):
             inserting.add(relative)
-    assert sealing - set(ADOPTERS) == set()
-    assert inserting - set(ADOPTERS) == set(CLEAR_STORES)
+    assert sealing - set(ADOPTERS) == set(SEALED_STORES)
+    assert inserting - set(ADOPTERS) - set(SEALED_STORES) == set(CLEAR_STORES)
+
+
+@pytest.mark.parametrize("store", SEALED_STORES)
+def test_mvp_055_a_store_of_sealed_text_gets_nothing_else(store):
+    """The text comes straight from the codec, with the id of the key that sealed it, and only its adopter gives it."""
+    adopter, method = SEALED_STORES[store]
+    assert adopter in ADOPTERS and _key_id_writes(_tree(REPO / store)) == 1
+    users = {relative for relative, tree in _service_modules() if any(
+        getattr(node, "attr", None) == method or getattr(node, "value", None) == method for node in ast.walk(tree))}
+    assert users == {adopter}
+    given = []
+    for function in ast.walk(_adopter_tree(adopter)):
+        if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+            for call in ast.walk(function):
+                if isinstance(call, ast.Call) and getattr(call.func, "attr", None) == method:
+                    _, text, key_id = call.args
+                    sources = [ast.unparse(node.value.func) for node in ast.walk(function)
+                               if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                               and [ast.unparse(target) for target in node.targets] == [ast.unparse(text)]]
+                    bound = [node for node in ast.walk(function) if isinstance(node, ast.Name)
+                             and isinstance(node.ctx, ast.Store) and node.id == ast.unparse(text)]
+                    given.append((sources, len(bound), ast.unparse(key_id)))
+    assert given == [(["self._codec.encrypt"], 1, "self._codec.active_key_id")]
 
 
 @pytest.mark.parametrize("source", [

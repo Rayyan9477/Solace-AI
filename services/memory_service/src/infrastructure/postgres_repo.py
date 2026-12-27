@@ -14,11 +14,11 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 from uuid import UUID, uuid4
 
 import structlog
@@ -40,7 +40,9 @@ from sqlalchemy import (
     delete,
     func,
     insert,
+    or_,
     select,
+    tuple_,
     update,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -281,6 +283,15 @@ class MemoryRecordProtocol(Protocol):
     is_safety_critical: bool
 
 
+class UnsummarizedSession(NamedTuple):
+    """A session that a summary is missing for, see ``get_latest_unsummarized_session``."""
+    session_id: UUID
+    is_crisis: bool  # it has a safety-critical turn that no summary covers
+    has_summary: bool  # an older one, from before that turn
+    turns: int  # those that no summary covers, and the date of the newest of them
+    newest: datetime
+
+
 class PostgresRepository:
     """Async PostgreSQL repository for memory storage."""
 
@@ -427,6 +438,40 @@ class PostgresRepository:
                                 .where(memory_records.c.session_id == session_id)
                                 .order_by(memory_records.c.created_at.asc(), memory_records.c.id.asc())
                                 .limit(limit))
+
+    async def get_latest_unsummarized_session(self, user_id: UUID, *, exclude_session_id: UUID,
+                                              passed_over: Collection[UUID] = (),
+                                              looked_at: Collection[UnsummarizedSession] = (),
+                                              ) -> UnsummarizedSession | None:
+        """The user's session with the newest turn that has no summary; one with a crisis comes before all others.
+
+        ``exclude_session_id`` and ``passed_over`` are left out. A summary does not cover a safety-critical turn
+        that is newer than the last turn it was made of (its ``session_date``). Archived turns do not count: a
+        session that has faded away is not brought back. ``looked_at`` is sessions that this method gave before:
+        each is left out until a turn is added to it.
+        """
+        self._stats["queries"] += 1
+        summary = select(session_summaries.c.id).where(session_summaries.c.session_id == memory_records.c.session_id)
+        covered = summary.where(or_(~memory_records.c.is_safety_critical,
+                                    memory_records.c.created_at <= session_summaries.c.session_date)).exists()
+        is_crisis = func.bool_or(memory_records.c.is_safety_critical)
+        turns, newest = func.count(memory_records.c.id), func.max(memory_records.c.created_at)
+        stmt = (select(memory_records.c.session_id, is_crisis.label("is_crisis"),
+                       summary.exists().label("has_summary"), turns.label("turns"), newest.label("newest"))
+                .where(and_(memory_records.c.user_id == user_id, memory_records.c.tier == "tier_3_session",
+                            memory_records.c.session_id.is_not(None),
+                            memory_records.c.session_id.not_in([exclude_session_id, *passed_over]),
+                            memory_records.c.is_archived == False, ~covered))
+                .group_by(memory_records.c.session_id)
+                .order_by(is_crisis.desc(), newest.desc(), memory_records.c.session_id)
+                .limit(1))
+        if looked_at:
+            # The date alone is not enough: a turn that another process stores late can be dated before the newest
+            stmt = stmt.having(tuple_(memory_records.c.session_id, turns, newest).not_in(
+                [(s.session_id, s.turns, s.newest) for s in looked_at]))
+        async with self.session() as session:
+            row = (await session.execute(stmt)).fetchone()
+        return None if row is None else UnsummarizedSession(**row._mapping)
 
     async def update_retention_strength(self, record_id: UUID, new_strength: Decimal) -> bool:
         """Update retention strength for decay model."""
@@ -593,11 +638,13 @@ class PostgresRepository:
         """Apply exponential decay to all user records in batch.
 
         Uses the Ebbinghaus formula
-            retention = retention_strength * exp(-rate * days_since_last_access)
-        where ``rate`` is resolved PER CATEGORY from the same canonical table the
+            retention = exp(-rate * days_since_last_access), between 0 and 1
+        The stored strength is not part of it, so a repeat changes nothing (MVP-275).
+        Safety-critical records are never touched, whatever their category (MVP-276).
+        ``rate`` is resolved PER CATEGORY from the same canonical table the
         in-process DecayManager uses (A4): short_term 0.15, medium_term 0.05,
-        long_term 0.02 per day. Permanent/clinical/diagnosis categories carry a
-        rate of 0 (never decay -- REV-29) and, when ``exclude_permanent`` is set,
+        long_term 0.02 per day. The ``NEVER_DECAY_CATEGORIES`` carry a
+        rate of 0 (REV-29) and, when ``exclude_permanent`` is set,
         are also filtered out of the update entirely. ``decay_factor`` is retained
         for backward compatibility and used only as the fallback rate for any
         unrecognized category (matching DecayManager's medium-term default).
@@ -608,6 +655,7 @@ class PostgresRepository:
             conditions = [
                 memory_records.c.user_id == user_id,
                 memory_records.c.is_archived == False,
+                ~memory_records.c.is_safety_critical,
             ]
             if exclude_permanent:
                 conditions.append(
@@ -632,11 +680,25 @@ class PostgresRepository:
             ) / 86400.0
             stmt = update(memory_records).where(and_(*conditions)).values(
                 retention_strength=func.greatest(
-                    Decimal("0.0"),
-                    memory_records.c.retention_strength * func.exp(-rate_expr * days_elapsed),
-                )
+                    0.0, func.least(1.0, func.exp(-rate_expr * days_elapsed)))
             )
             result = await session.execute(stmt)
+            return result.rowcount
+
+    async def archive_below_threshold(self, user_id: UUID, threshold: Decimal) -> int:
+        """Archive the user's records whose stored strength is below ``threshold``, and return how many.
+
+        Safety-critical records and those of a category that never decays stay, whatever their strength.
+        """
+        self._stats["updates"] += 1
+        async with self.session() as session:
+            result = await session.execute(update(memory_records).where(and_(
+                memory_records.c.user_id == user_id,
+                memory_records.c.is_archived == False,
+                ~memory_records.c.is_safety_critical,
+                memory_records.c.retention_category.notin_(sorted(NEVER_DECAY_CATEGORIES)),
+                memory_records.c.retention_strength < float(threshold),
+            )).values(is_archived=True))
             return result.rowcount
 
     async def get_max_session_number(self, user_id: UUID) -> int | None:

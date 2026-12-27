@@ -4,6 +4,7 @@
 # --env-file instead of a dev .env, but a variable already set in the shell that runs compose
 # OVERRIDES that file, so run it from a clean environment:
 #   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml up -d
+# A real environment adds docker-compose.observability.yml (alerts) and docker-compose.backup.yml (backups).
 #
 # The env contract lives in deploy/env/env-contract.yaml (IF-02); .env.example is rendered from
 # it and tests/deploy/test_env_contract.py renders this overlay to enforce it.
@@ -29,7 +30,9 @@
 #     with exposed ports, 80 / 443 here instead of the dev 127.0.0.1:8088.
 #   - Restart policies so services come back after host reboot.
 #   - Log rotation (json-file driver, 10 MB x 3) to avoid runaway disk use.
-#   - Resource limits to prevent any one service from starving the VPS.
+#   - CPU and memory limits, so that no service starves the host. It needs 2 CPUs: Docker refuses a limit above their number.
+#   - A read-only root file system for the app services, migrate and caddy (MVP-354). Such a service must mount files only:
+#     compose refuses to start it with an inline `content` config, although `docker compose config` accepts that.
 #   - Closes the public ports on internal services; Caddy reaches them
 #     via the shared docker network. MVP-040: every service except caddy uses `ports: !reset []`
 #     (Compose 2.24+), because a plain `ports: []` merges with the base file's list instead of
@@ -43,8 +46,12 @@
 # container whose file is missing, and no container starts on an empty file of a required secret: the app services
 # check theirs with the config strict-require-secrets (below), the others in their own start command. An optional
 # secret is an empty file:
-#   ENCRYPTION_RETIRED_KEYS_JSON, AUDIT_HMAC_RETIRED_KEYS_JSON, AUTH_PRIVATE_KEY_PEM, GOOGLE_OAUTH_CLIENT_SECRET,
+#   ENCRYPTION_RETIRED_KEYS_JSON, AUDIT_HMAC_RETIRED_KEYS_JSON, AUTH_RETIRED_PUBLIC_KEYS_JSON, GOOGLE_OAUTH_CLIENT_SECRET,
 #   SMS_AUTH_TOKEN, ALERTMANAGER_SMTP_PASSWORD (empty: no relay login, so ALERTMANAGER_SMTP_USERNAME stays unset too).
+#
+# Signing keys (D-03, IF-04): user tokens are always RS256 here, signed with AUTH_PRIVATE_KEY_PEM, which user-service alone
+# mounts. Each service mounts its own SERVICE_TOKEN_PRIVATE_KEY_PEM.<service> as /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM
+# and no other one's. The public keysets and AUTH_ACTIVE_KID are files too, which the render derives from those keys.
 #
 # A changed file does NOT reach a running container: compose never compares file contents, so `up -d` reports Running
 # and every service keeps the old value, a revoked one included. After any change recreate the whole stack:
@@ -53,7 +60,8 @@
 #
 # Required settings (see .env.example for format and notes):
 #   ENVIRONMENT, DOMAIN, CADDY_ADMIN_EMAIL, CORS_ALLOWED_ORIGINS, SOLACE_SECRETS_DIR, EMAIL_SMTP_HOST,
-#   EMAIL_FROM_EMAIL, NOTIFICATION_FALLBACK_ONCALL_EMAIL, USER_SERVICE_FRONTEND_URL.
+#   EMAIL_FROM_EMAIL, NOTIFICATION_FALLBACK_ONCALL_EMAIL, USER_SERVICE_FRONTEND_URL;
+#   for docker-compose.backup.yml also BACKUP_TARGET_DIR.
 # With GOOGLE_OAUTH_CLIENT_ID set (Google sign-in on), also GOOGLE_OAUTH_REDIRECT_URI and
 # OAUTH_ALLOWED_REDIRECT_ORIGINS.
 #
@@ -96,13 +104,18 @@ x-strict-environment: &strict-environment
       target: /run/solace/strict-environment
 
 # Every database client (the nine app services and migrate): the CA that verifies postgres.
+# Their root file system is read-only (MVP-354): they write to /tmp (a tmpfs of the base file) and to named volumes only.
 x-strict-db-client: &strict-db-client
+  read_only: true
   secrets:
     - postgres-ca.crt
 
 # Every app service: the strict gate source and verified database TLS.
 x-app-strict-environment: &app-strict-env
   ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
+  # D-03, MVP-209: literals, so no env file can bring back user tokens that every holder of AUTH_SECRET_KEY can sign.
+  AUTH_ALGORITHM: RS256
+  AUTH_ACCEPT_LEGACY_HS256: "false"
   # D-15: literals, so no env file can weaken the TLS of any database client.
   POSTGRES_SSL_MODE: &strict-ssl-mode verify-full
   POSTGRES_SSL_ROOT_CERT: &strict-ssl-root-cert /run/secrets/postgres-ca.crt
@@ -117,6 +130,9 @@ x-llm-strict-environment: &llm-strict-env
 # development-only provider keys, which no strict container may mount.
 x-secret-mounts:
   - &s-auth {source: AUTH_SECRET_KEY, target: /run/secrets/AUTH_SECRET_KEY}
+  - &s-auth-public {source: AUTH_PUBLIC_KEYS_JSON, target: /run/secrets/AUTH_PUBLIC_KEYS_JSON}
+  - &s-auth-kid {source: AUTH_ACTIVE_KID, target: /run/secrets/AUTH_ACTIVE_KID}
+  - &s-service-public {source: SERVICE_TOKEN_PUBLIC_KEYS_JSON, target: /run/secrets/SERVICE_TOKEN_PUBLIC_KEYS_JSON}
   - &s-master {source: ENCRYPTION_MASTER_KEY, target: /run/secrets/ENCRYPTION_MASTER_KEY}
   - &s-salt {source: ENCRYPTION_SEARCH_HASH_SALT, target: /run/secrets/ENCRYPTION_SEARCH_HASH_SALT}
   - &s-retired {source: ENCRYPTION_RETIRED_KEYS_JSON, target: /run/secrets/ENCRYPTION_RETIRED_KEYS_JSON}
@@ -139,10 +155,10 @@ services:
   # dev loopback port, pins the sites to plain hosts (automatic HTTPS; no env file can turn them
   # into http:// addresses) and requires every Caddy source.
   caddy:
+    read_only: true   # it writes to its two volumes and to /tmp
     ports: !override
       - "80:80"
       - "443:443"
-      - "443:443/udp"
     environment:
       DOMAIN: ${DOMAIN:?DOMAIN must be set}
       CADDY_ADMIN_EMAIL: ${CADDY_ADMIN_EMAIL:?CADDY_ADMIN_EMAIL must be set}
@@ -157,6 +173,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: "0.5"
           memory: 256M
 
   # ---- App services: close host ports, add restart + log rotation ----
@@ -180,13 +197,16 @@ services:
       ORCHESTRATOR_CORS_ORIGINS: ${CORS_ALLOWED_ORIGINS:?CORS_ALLOWED_ORIGINS must be set}
       # PYSEC-2026-83: langgraph's strict msgpack checkpoint decoding is opt-in (WS-01.F2).
       LANGGRAPH_STRICT_MSGPACK: "true"
-    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+    configs: !override [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+                        {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
                         *strict-environment-mount, *require-secrets-mount]
     logging: *default-logging
     <<: [*default-restart, *strict-db-client]
     deploy:
       resources:
         limits:
+          cpus: "1.0"
           memory: 768M
 
   user-service:
@@ -203,11 +223,16 @@ services:
       # MVP-225: edge service behind Caddy's one hop; explicit origins are required in strict.
       TRUSTED_PROXY_HOPS: "1"
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?CORS_ALLOWED_ORIGINS must be set}
+    volumes:
+      # the nightly audit check writes /textfile/solace_audit.prom for node-exporter. The backup agent makes the volume
+      # writable for every uid (docker-compose.backup.yml); without that agent this service cannot write there.
+      - solace_textfile_metrics:/textfile
     logging: *default-logging
     <<: [*default-restart, *strict-db-client, *strict-app]
     deploy:
       resources:
         limits:
+          cpus: "1.0"
           memory: 512M
 
   safety-service:
@@ -220,7 +245,9 @@ services:
       LLM_PORTKEY_GATEWAY_URL: !reset null
       LLM_ANTHROPIC_API_KEY_FILE: !reset null
       SAFETY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
-    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+    configs: !override [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+                        {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
                         {source: SAFETY_REPO_POSTGRES_DSN, target: /run/secrets/SAFETY_REPO_POSTGRES_DSN},
                         *strict-environment-mount, *require-secrets-mount]
     logging: *default-logging
@@ -228,6 +255,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: "1.0"
           memory: 512M
 
   diagnosis-service:
@@ -240,13 +268,16 @@ services:
       LLM_PORTKEY_GATEWAY_URL: !reset null
       LLM_ANTHROPIC_API_KEY_FILE: !reset null
       DIAGNOSIS_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
-    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
+    configs: !override [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+                        {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
                         *strict-environment-mount, *require-secrets-mount]
     logging: *default-logging
     <<: [*default-restart, *strict-db-client]
     deploy:
       resources:
         limits:
+          cpus: "1.0"
           memory: 768M
 
   therapy-service:
@@ -259,13 +290,16 @@ services:
       LLM_PORTKEY_GATEWAY_URL: !reset null
       LLM_ANTHROPIC_API_KEY_FILE: !reset null
       THERAPY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
-    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
+    configs: !override [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+                        {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
                         *strict-environment-mount, *require-secrets-mount]
     logging: *default-logging
     <<: [*default-restart, *strict-db-client]
     deploy:
       resources:
         limits:
+          cpus: "1.0"
           memory: 768M
 
   memory-service:
@@ -281,6 +315,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: "1.0"
           memory: 768M
 
   personality-service:
@@ -293,7 +328,9 @@ services:
       LLM_PORTKEY_GATEWAY_URL: !reset null
       LLM_ANTHROPIC_API_KEY_FILE: !reset null
       PERSONALITY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
-    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
+    configs: !override [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
+                        {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
+                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
                         *strict-environment-mount, *require-secrets-mount]
     logging: *default-logging
     <<: [*default-restart, *strict-db-client]
@@ -301,6 +338,7 @@ services:
       resources:
         # RoBERTa model inflates memory footprint
         limits:
+          cpus: "1.0"
           memory: 1.5G
 
   notification-service:
@@ -328,6 +366,11 @@ services:
         target: /run/solace/strict-email
     logging: *default-logging
     <<: [*default-restart, *strict-db-client]
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
 
   analytics-service:
     ports: !reset []
@@ -339,6 +382,11 @@ services:
       ANALYTICS_SERVICE_ENV: ${ENVIRONMENT:?ENVIRONMENT must be set}
     logging: *default-logging
     <<: [*default-restart, *strict-db-client, *strict-app]
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
 
   # The schema job: solace_migrator over verified TLS (the base file holds its command and image).
   migrate:
@@ -349,14 +397,20 @@ services:
       POSTGRES_SSL_ROOT_CERT: *strict-ssl-root-cert
     logging: *default-logging
     <<: [*strict-db-client, *strict-environment]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
 
   # ---- Infra services: keep internal-only (no host port publication) ----
   postgres:
     ports: !reset []
     # D-15: the wrapper (the base file's entrypoint) copies /run/secrets/server.crt and server.key (owner postgres, key mode
     # 0600) into /var/lib/postgresql/tls, writes a hostssl-only pg_hba.conf (SOLACE_PG_TLS=required)
-    # and execs the image's docker-entrypoint.sh.
-    command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/var/lib/postgresql/tls/server.crt", "-c", "ssl_key_file=/var/lib/postgresql/tls/server.key"]
+    # and execs the image's docker-entrypoint.sh. The archive settings are those of the base file (MVP-037).
+    command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/var/lib/postgresql/tls/server.crt", "-c", "ssl_key_file=/var/lib/postgresql/tls/server.key",
+              "-c", "archive_mode=on", "-c", "archive_timeout=300", "-c", "archive_command=if [ -e /wal-spool/.enabled ] || { [ -e /wal-spool/.tail ] && [ ! -e /wal-spool/%f ] && ls /wal-spool | awk 'END { getline limit < \"/wal-spool/.tail\"; exit limit + 0 && NR >= limit + 0 }'; }; then test ! -f /wal-spool/%f && cp %p /wal-spool/%f.part && sync /wal-spool/%f.part && mv /wal-spool/%f.part /wal-spool/%f; fi"]
     environment:
       SOLACE_PG_TLS: required
     secrets:
@@ -367,6 +421,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: "2.0"
           memory: 1G
 
   redis:
@@ -376,6 +431,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: "0.5"
           memory: 512M
 
   weaviate:
@@ -385,6 +441,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: "0.5"
           memory: 1G
 
   # MVP-045: the broker's 512m heap (KAFKA_HEAP_OPTS in the base file) plus JVM overhead and the
@@ -396,6 +453,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: "1.0"
           memory: 1g
 
   zookeeper:
@@ -405,6 +463,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: "0.5"
           memory: 512m
 
   # ---- Observability: only reachable via Caddy's basic-auth frontend ----
@@ -417,76 +476,111 @@ services:
     entrypoint: ["sh", "-c", "if [ ! -s \"$$GF_SECURITY_ADMIN_PASSWORD__FILE\" ]; then echo 'grafana: GF_SECURITY_ADMIN_PASSWORD__FILE names no password' >&2; exit 1; fi; printf '%s' \"$$(cat \"$$GF_SECURITY_ADMIN_PASSWORD__FILE\")\" | grafana cli --homepath \"$$GF_PATHS_HOME\" --config \"$$GF_PATHS_CONFIG\" admin reset-admin-password --password-from-stdin >/dev/null 2>&1 || { echo 'grafana: resetting the admin password failed' >&2; exit 1; }; exec /run.sh"]
     logging: *default-logging
     <<: *default-restart
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
 
   jaeger:
     ports: !reset []
     logging: *default-logging
     <<: *default-restart
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
 
   prometheus:
     ports: !reset []
     logging: *default-logging
     <<: *default-restart
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 1G
 
-  # ---- Dev-profile tools: never published, even if a strict run adds --profile dev ----
+  # ---- Dev-profile tools: limited like the rest and never published, even if a strict run adds --profile dev ----
   mailhog:
     ports: !reset []
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
 
   kafka-ui:
     ports: !reset []
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
 
 networks:
   frontend:
     driver: bridge
 
-# WS-03.F1: the only two ENVIRONMENT values this overlay accepts (x-strict-environment above).
+volumes:
+  # the same volume as in docker-compose.backup.yml, which is not always loaded
+  solace_textfile_metrics:
+
+# The strict checks. Each is a file of the repository and not an inline `content`, which compose cannot give to a read-only
+# container (MVP-354).
 configs:
+  # WS-03.F1: the only two ENVIRONMENT values this overlay accepts (x-strict-environment above).
   strict-environment-staging:
-    content: staging
+    file: ./docker/strict/environment-staging
   strict-environment-production:
-    content: production
+    file: ./docker/strict/environment-production
   # MVP-042: the only email settings strict accepts (EMAIL_ENABLED, EMAIL_SMTP_TLS_MODE, EMAIL_SMTP_PORT).
   strict-email-true-starttls-587:
-    content: starttls
+    file: ./docker/strict/email-starttls
   strict-email-true-starttls-2587:
-    content: starttls
+    file: ./docker/strict/email-starttls
   strict-email-true-starttls-25:
-    content: starttls
+    file: ./docker/strict/email-starttls
   strict-email-true-tls-465:
-    content: tls
+    file: ./docker/strict/email-tls
   strict-email-true-tls-2465:
-    content: tls
-  # MVP-349: runs behind the image's entry script, in front of its command, and refuses a required secret file with
-  # nothing in it: without an SMTP login every crisis page fails at the relay, long after the deploy. A file that is
-  # not named here as optional is required (tests/deploy/test_mvp_349_dev_secrets.py compares the list with
-  # env-contract.yaml). It prints names only.
+    file: ./docker/strict/email-tls
+  # MVP-349: refuses a required secret file with nothing in it, before the service starts (see the script).
   strict-require-secrets:
-    content: |
-      set -eu
-      names=$$(env | sed -n 's|^\([A-Z][A-Z0-9_]*_FILE\)=/run/secrets/[A-Z0-9_]*$$|\1|p' | sort -u)
-      if [ -z "$$names" ]; then
-          echo "require-secrets: no secret file is configured" >&2
-          exit 1
-      fi
-      for name in $$names; do
-          eval "path=\$${$$name-}"
-          case "$${path##*/}" in
-              ENCRYPTION_RETIRED_KEYS_JSON | AUDIT_HMAC_RETIRED_KEYS_JSON | AUTH_PRIVATE_KEY_PEM) continue ;;
-              GOOGLE_OAUTH_CLIENT_SECRET | SMS_AUTH_TOKEN) continue ;;
-          esac
-          if ! grep -q '[^[:space:]]' "$$path"; then
-              echo "require-secrets: the file $${path##*/} in SOLACE_SECRETS_DIR holds no value" >&2
-              exit 1
-          fi
-      done
-      unset names name path
-      exec "$$@"
+    file: ./docker/strict/require-secrets.sh
   # MVP-349: every secret is one file of the SOLACE_SECRETS_DIR host directory. !override replaces the base file's
   # inline dev content; compose refuses a config with both.
   AUTH_SECRET_KEY: !override
     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUTH_SECRET_KEY
   AUTH_PRIVATE_KEY_PEM: !override
     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUTH_PRIVATE_KEY_PEM
+  AUTH_RETIRED_PUBLIC_KEYS_JSON: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUTH_RETIRED_PUBLIC_KEYS_JSON
+  AUTH_PUBLIC_KEYS_JSON: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUTH_PUBLIC_KEYS_JSON
+  AUTH_ACTIVE_KID: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUTH_ACTIVE_KID
+  SERVICE_TOKEN_PUBLIC_KEYS_JSON: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PUBLIC_KEYS_JSON
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service
+  SERVICE_TOKEN_PRIVATE_KEY_PEM.analytics-service: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.analytics-service
   ENCRYPTION_MASTER_KEY: !override
     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/ENCRYPTION_MASTER_KEY
   ENCRYPTION_SEARCH_HASH_SALT: !override
@@ -509,6 +603,8 @@ configs:
     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/POSTGRES_SUPERUSER_PASSWORD
   POSTGRES_MIGRATOR_PASSWORD: !override
     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/POSTGRES_MIGRATOR_PASSWORD
+  BACKUP_ENCRYPTION_KEY: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/BACKUP_ENCRYPTION_KEY
   DATABASE_URL: !override
     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/DATABASE_URL
   REDIS_PASSWORD: !override

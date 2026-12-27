@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
@@ -16,42 +17,53 @@ import yaml
 from deploy.env.registry import (
     APP_SERVICES,
     DEV_BLANK_SECRETS,
+    SERVICE_KEYS,
+    USER_KEY,
     RegistryError,
     derive_secrets,
     file_secret_sources,
     file_variable,
+    generate_value,
+    is_service_source,
     load_registry,
+    mount_path,
     secret_values_for_render,
     sources,
 )
+from scripts.db.images import POSTGRES_IMAGE
 from tests.deploy.conftest import REPO, _scrubbed_env
 from tests.deploy.test_env_contract import _ComposeLoader
 
 DEV_SECRETS = "docker-compose.secrets.yml"
 OBSERVABILITY = "docker-compose.observability.yml"
+BACKUP = "docker-compose.backup.yml"
 TLS_FILES = {"postgres-ca.crt", "server.crt", "server.key"}
 COMMITTED = ["dev-jwt-secret-key-minimum-32-chars", "dev-encryption-key-32-characters",
              "8kTaL3nRf9xQpZmVwYdE7gHjKbNcSuW2A5iO0tP4rXs=", "3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=",
              "solace-dev-key-change-in-production", "solace_app_dev_only", "solace_migrator_dev_only",
              "solace_superuser_dev_only", "solace_redis_dev_only", "dev-only-insecure-key-32-bytes!!",
              "dev-only-insecure-search-hash-salt", "dev-only-insecure-audit-chain-hmac-key"]
-DERIVED = {"REDIS_URL", "DATABASE_URL", "SAFETY_REPO_POSTGRES_DSN"}
+DERIVED = {"REDIS_URL", "DATABASE_URL", "SAFETY_REPO_POSTGRES_DSN", "AUTH_PUBLIC_KEYS_JSON", "AUTH_ACTIVE_KID",
+           "SERVICE_TOKEN_PUBLIC_KEYS_JSON"}
 # off unless the operator sets them: a generated value would switch a feature on (a login the dev mail sink
 # refuses, a Portkey route with a false key)
 OPTIONAL = {"LLM_PORTKEY_API_KEY", "LLM_ANTHROPIC_API_KEY", "SMS_AUTH_TOKEN", "GOOGLE_OAUTH_CLIENT_SECRET",
-            "AUTH_PRIVATE_KEY_PEM", "ALERTMANAGER_SMTP_PASSWORD", "ENCRYPTION_RETIRED_KEYS_JSON",
+            "AUTH_RETIRED_PUBLIC_KEYS_JSON", "ALERTMANAGER_SMTP_PASSWORD", "ENCRYPTION_RETIRED_KEYS_JSON",
             "AUDIT_HMAC_RETIRED_KEYS_JSON"}
 
 # (profile, fragments): plain dev, dev on generated files, strict; each with every service it can start
-STACKS = {"dev": ("dev", (OBSERVABILITY,)), "dev-generated": ("dev", (DEV_SECRETS, OBSERVABILITY)),
-          "strict": ("strict", (OBSERVABILITY,))}
+STACKS = {"dev": ("dev", (OBSERVABILITY, BACKUP)), "dev-generated": ("dev", (DEV_SECRETS, OBSERVABILITY, BACKUP)),
+          "strict": ("strict", (OBSERVABILITY, BACKUP))}
 
 
 @pytest.fixture(params=sorted(STACKS))
 def stack(request, render):
     profile, fragments = STACKS[request.param]
-    alert = {"ALERTMANAGER_EMAIL_TO": "ops@solace.example.invalid", "ALERTMANAGER_SMTP_SMARTHOST": "relay.invalid:587"}
-    return profile, render(profile, fragments=fragments, profiles=("*",), overrides=alert)
+    needed = {"ALERTMANAGER_EMAIL_TO": "ops@solace.example.invalid", "ALERTMANAGER_SMTP_SMARTHOST": "relay.invalid:587",
+              "BACKUP_TARGET_DIR": "/mnt/solace-backup/postgres"}
+    if request.param == "dev":   # the backup client's CA is a file in every profile
+        needed["SOLACE_SECRETS_DIR"] = "/no/generated/files"
+    return profile, render(profile, fragments=fragments, profiles=("*",), overrides=needed)
 
 
 def _raw(name):
@@ -65,7 +77,7 @@ def _secret_rows(registry, profile):
 # --- compose: strict has no fallback, dev keeps its documented defaults -------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["docker-compose.prod.yml", DEV_SECRETS, OBSERVABILITY])
+@pytest.mark.parametrize("name", ["docker-compose.prod.yml", DEV_SECRETS, OBSERVABILITY, BACKUP])
 def test_only_the_dev_compose_file_holds_a_working_secret(registry, name):
     text = (REPO / name).read_text(encoding="utf-8")
     for source in sources([v for v in registry if v.secret]):
@@ -82,7 +94,7 @@ def test_every_secret_is_one_file_of_the_secrets_directory(registry, name, profi
 
 
 def test_a_strict_secret_is_never_inline_content(render, registry):
-    strict = render("strict", fragments=(OBSERVABILITY,), profiles=("*",)).config["configs"]
+    strict = render("strict", fragments=(OBSERVABILITY, BACKUP), profiles=("*",)).config["configs"]
     names = set(sources(_secret_rows(registry, "strict")))
     assert names <= set(strict)
     assert [n for n in sorted(names) if set(strict[n]) != {"name", "file"}] == []
@@ -90,8 +102,8 @@ def test_a_strict_secret_is_never_inline_content(render, registry):
 
 def test_strict_ignores_a_secret_left_in_the_env_file(render, registry):
     # an operator's old .env.prod still holds values: strict must read the files, not that line
-    names = sorted({v.source for v in _secret_rows(registry, "strict")})
-    r = render("strict", fragments=(OBSERVABILITY,), profiles=("*",), env_only={n: "from-the-env-file" for n in names})
+    names = sorted({v.source for v in _secret_rows(registry, "strict") if not is_service_source(v.source)})   # no variable names
+    r = render("strict", fragments=(OBSERVABILITY, BACKUP), profiles=("*",), env_only={n: "from-the-env-file" for n in names})
     assert "from-the-env-file" not in str(r.config)
 
 
@@ -140,18 +152,20 @@ def test_each_container_mounts_exactly_its_secrets(stack, registry):
     for v in _secret_rows(registry, profile):
         for svc in v.services:
             assert svc in r.services, (svc, v.name)
-            assert r.services[svc]["environment"][file_variable(v)] == f"/run/secrets/{v.source}", (svc, v.name)
+            assert r.services[svc]["environment"][file_variable(v)] == mount_path(v), (svc, v.name)
             expected.setdefault(svc, set()).add(v.source)
             seen.add(svc)
-    assert {"postgres", "redis", "grafana", "caddy", "weaviate", "alertmanager", "migrate"} <= seen
+    assert {"postgres", "redis", "grafana", "caddy", "weaviate", "alertmanager", "migrate", "pg-backup", "pg-restore",
+            "backup"} <= seen
     for name in r.services:
         mounts = r.secret_mounts(name)
         assert {s for s in mounts if s not in TLS_FILES} == expected.get(name, set()), name
-        assert all(target == f"/run/secrets/{source}" for source, target in mounts.items()), name
+        own = {SERVICE_KEYS[name]: "/run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM"} if name in SERVICE_KEYS else {}
+        assert all(target == own.get(source, f"/run/secrets/{source}") for source, target in mounts.items()), name
 
 
 def test_strict_never_mounts_a_dev_only_secret(render):
-    r = render("strict", fragments=(OBSERVABILITY,), profiles=("*",))
+    r = render("strict", fragments=(OBSERVABILITY, BACKUP), profiles=("*",))
     for name, svc in r.services.items():
         assert not {"LLM_PORTKEY_API_KEY", "LLM_ANTHROPIC_API_KEY"} & set(r.secret_mounts(name)), name
         assert not {"LLM_PORTKEY_API_KEY_FILE", "LLM_ANTHROPIC_API_KEY_FILE"} & set(svc.get("environment") or {}), name
@@ -197,11 +211,13 @@ def _dockerfile(service):
 
 def _start(r, service, directory, change=None):
     """Run the service's own strict gate on the host, in front of ``echo started``, with one file changed."""
-    for name, value in (r.secret_files | (change or {})).items():
-        (directory / name).write_text(value, encoding="utf-8")
+    values = r.secret_files | (change or {})
+    for source, target in r.secret_mounts(service).items():
+        if source not in TLS_FILES:
+            (directory / target.rpartition("/")[2]).write_text(values[source], encoding="utf-8")
     here = directory.as_posix()
     script = directory / "gate.sh"
-    script.write_text(r.config["configs"]["strict-require-secrets"]["content"].replace("$$", "$").replace("/run/secrets", here), encoding="utf-8")
+    script.write_text(Path(r.config["configs"]["strict-require-secrets"]["file"]).read_text(encoding="utf-8").replace("/run/secrets", here), encoding="utf-8")
     env = {k: v.replace("/run/secrets", here) for k, v in r.services[service]["environment"].items() if v is not None}
     return subprocess.run(["sh", str(script), "echo", "started"], env=env | {"PATH": os.environ["PATH"]},  # noqa: S603, S607
                           capture_output=True, text=True, timeout=30, check=False)
@@ -231,7 +247,7 @@ def test_strict_refuses_an_empty_file_of_every_required_secret(render, registry,
         for empty in ("", "\n", " \t\r\n"):
             proc = _start(r, service, tmp_path, {source: empty})
             assert proc.returncode != 0 and "started" not in proc.stdout, (source, empty)
-            assert source in proc.stderr, source
+            assert source.partition(".")[0] in proc.stderr, source
             assert not [n for n, v in r.secret_files.items() if len(v) >= 8 and v in proc.stderr], source
 
 
@@ -260,7 +276,8 @@ def test_the_registry_names_the_files_an_operator_supplies(registry):
 def test_env_example_lists_no_derived_secret_and_says_where_strict_reads(registry):
     text = (REPO / ".env.example").read_text(encoding="utf-8")
     listed = {line.split("=", 1)[0] for line in text.splitlines() if "=" in line and not line.startswith("#")}
-    assert not DERIVED & listed and set(file_secret_sources(registry)) <= listed
+    supplied = {s for s in file_secret_sources(registry) if not is_service_source(s)}
+    assert not DERIVED & listed and supplied <= listed
     header = " ".join(text.split("\n\n", 1)[0].replace("#", " ").split())
     assert "never reads a secret from an env file: each one is the file of that name in SOLACE_SECRETS_DIR" in header
 
@@ -280,17 +297,24 @@ def test_env_example_never_asks_for_a_strict_secret_as_a_line(registry):
     assert "the file ALERTMANAGER_SMTP_PASSWORD" in comments["ALERTMANAGER_SMTP_USERNAME"]
 
 
-def test_derived_secrets_carry_their_password(registry):
-    values = {"REDIS_PASSWORD": "r-pw", "POSTGRES_MIGRATOR_PASSWORD": "m-pw", "POSTGRES_PASSWORD": "a-pw"}
-    assert derive_secrets(registry, values) == {
+@pytest.fixture(scope="module")
+def signing_keys():
+    """One key of each signer; the derived keysets need them all (test_mvp_209_key_provisioning.py checks those)."""
+    return {source: generate_value("pem") for source in (USER_KEY, *SERVICE_KEYS.values())}
+
+
+def test_derived_secrets_carry_their_password(registry, signing_keys):
+    values = signing_keys | {"REDIS_PASSWORD": "r-pw", "POSTGRES_MIGRATOR_PASSWORD": "m-pw", "POSTGRES_PASSWORD": "a-pw"}
+    derived = derive_secrets(registry, values)
+    assert set(derived) == DERIVED and {n: v for n, v in derived.items() if n in {"REDIS_URL", "DATABASE_URL", "SAFETY_REPO_POSTGRES_DSN"}} == {
         "REDIS_URL": "redis://:r-pw@redis:6379/0",
         "DATABASE_URL": "postgresql+asyncpg://solace_migrator:m-pw@postgres:5432/solace",
         "SAFETY_REPO_POSTGRES_DSN": "postgresql+asyncpg://solace_app:a-pw@postgres:5432/solace"}
 
 
-def test_a_derived_secret_without_its_password_is_refused(registry):
+def test_a_derived_secret_without_its_password_is_refused(registry, signing_keys):
     # never a URL with an empty password
-    values = {"REDIS_PASSWORD": "", "POSTGRES_MIGRATOR_PASSWORD": "m-pw"}
+    values = signing_keys | {"REDIS_PASSWORD": "", "POSTGRES_MIGRATOR_PASSWORD": "m-pw"}
     with pytest.raises(RegistryError, match="REDIS_URL.*REDIS_PASSWORD") as caught:
         derive_secrets(registry, values)
     assert "m-pw" not in str(caught.value)
@@ -358,7 +382,7 @@ def _read(directory):
 def test_generator_writes_every_secret_and_two_runs_differ(tmp_path, registry):
     names = _generate(tmp_path / "a")
     first = _read(tmp_path / "a")
-    assert set(names) == set(first) == {*sources(_secret_rows(registry, "dev")), "BASIC_AUTH_PASSWORD"}
+    assert set(names) == set(first) == {*sources(_secret_rows(registry, "dev")), "BASIC_AUTH_PASSWORD", "key-ids.json"}
     blank = {n for n, v in first.items() if not v}
     assert blank == OPTIONAL | DEV_BLANK_SECRETS
     _generate(tmp_path / "b")
@@ -687,7 +711,7 @@ def test_an_empty_secret_file_stops_the_container(generated_project, service, so
     # a strict render can no longer see an empty value, so the container that needs it must refuse it
     generated_project._profiles.add("vector")   # so that down() also removes weaviate's volume
     (generated_project.secrets_dir / source).write_text("", encoding="utf-8")
-    assert generated_project.run(service, timeout=90).returncode != 0
+    assert generated_project.run(service, check=False, timeout=90).returncode != 0
 
 
 @pytest.mark.integration
@@ -704,7 +728,7 @@ def test_the_postgres_wrapper_refuses_a_password_file_it_cannot_use(tmp_path, na
         del env[name]
     cmd = ["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh", "-v", f"{tmp_path / 'pw'}:/pw:ro",
            "-v", f"{REPO / 'scripts/db/pg_tls_entrypoint.sh'}:/wrapper.sh:ro", "--tmpfs", "/var/lib/postgresql/data",
-           *(a for k, v in env.items() for a in ("-e", f"{k}={v}")), "postgres:16-alpine", "/wrapper.sh", "postgres"]
+           *(a for k, v in env.items() for a in ("-e", f"{k}={v}")), POSTGRES_IMAGE, "/wrapper.sh", "postgres"]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)  # noqa: S603
     assert proc.returncode == 1 and f"{name}_FILE {message}" in proc.stderr, proc.stderr[-500:]
     assert "synthetic" not in proc.stdout + proc.stderr
@@ -752,7 +776,7 @@ def test_the_strict_gate_runs_behind_the_images_entrypoint(render, tmp_path, emp
     for source, target in r.secret_mounts("notification-service").items():
         if source not in TLS_FILES:
             (tmp_path / target.lstrip("/").removeprefix("run/")).write_text("" if source == empty else r.secret_files[source], encoding="utf-8")
-    (tmp_path / "gate").write_text(r.config["configs"]["strict-require-secrets"]["content"].replace("$$", "$"), encoding="utf-8")
+    (tmp_path / "gate").write_text(Path(r.config["configs"]["strict-require-secrets"]["file"]).read_text(encoding="utf-8"), encoding="utf-8")
     image = re.findall(r"^FROM (\S+) AS runtime$", _dockerfile("notification-service"), re.M)[0]
     cmd = ["docker", "run", "--rm", "--network", "none", "--user", "1000", "--entrypoint", "sh",   # no mode bit: the build sets it
            "-v", f"{REPO / 'docker/entrypoint.sh'}:{APP_ENTRYPOINT}:ro", "-v", f"{tmp_path / 'secrets'}:/run/secrets:ro",

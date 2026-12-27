@@ -13,6 +13,7 @@ import asyncio
 import ipaddress
 import secrets
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -58,7 +59,9 @@ if TYPE_CHECKING:
     from solace_events.service_plane import ServiceEventPlane
     from solace_infrastructure.gdpr.erasure import UserDataErasure
 
+    from ..infrastructure.mfa_repository import MFARepository
     from ..infrastructure.oauth_account_repository import OAuthAccountRepository
+    from ..password_reset import PasswordResetTokenStore
     from ..infrastructure.repository import (
         AccountTokenRepository,
         ConsentRepository,
@@ -305,11 +308,13 @@ class UserService:
         lockout_duration_minutes: int = 30,
         verification_token_expiry_hours: int = 24,
         account_token_repository: AccountTokenRepository | None = None,
-        http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+        http_client_factory: Callable[[], AbstractAsyncContextManager[httpx.AsyncClient]] | None = None,
         erasure_request_repository: ErasureRequestRepository | None = None,
         event_plane: ServiceEventPlane | None = None,
         erase_events: Callable[[UUID], Awaitable[int]] | None = None,
         oauth_account_repository: OAuthAccountRepository | None = None,
+        mfa_repository: MFARepository | None = None,
+        password_reset_store: PasswordResetTokenStore | None = None,
         strict: bool = False,
         consent_policy: ConsentPolicySettings | None = None,
     ) -> None:
@@ -327,12 +332,15 @@ class UserService:
             lockout_duration_minutes: Duration of account lockout
             verification_token_expiry_hours: Email verification token expiry
             account_token_repository: One-time tokens; without it no verification link can be issued
-            http_client_factory: Builds the client that sends verification emails
+            http_client_factory: The client of one email, as a context. ``main`` lends one client to all of them: without a
+                factory each email builds its own, and that holds every other request up
             erasure_request_repository: Erasure requests and what each service reported (MVP-029)
             event_plane: Publishes ``user.deleted`` in the transaction of the erasure request, and
                 ``user.consent_changed``
             erase_events: Deletes this service's event rows about a user
             oauth_account_repository: The links to external accounts, which begin and end with the account
+            mfa_repository: The second factors, which end with the account
+            password_reset_store: The password reset links, which are erased with the account
             strict: Refuse an erasure that the other services would not hear of
             consent_policy: The document version that the required consents must have
         """
@@ -351,6 +359,8 @@ class UserService:
         self._event_plane = event_plane
         self._erase_events = erase_events
         self._oauth_accounts = oauth_account_repository
+        self._mfa_factors = mfa_repository
+        self._password_resets = password_reset_store
         self._strict = strict
         self._consent_policy = consent_policy or ConsentPolicySettings()
 
@@ -721,6 +731,7 @@ class UserService:
                 self._user_repo,
                 self._prefs_repo,
                 account_token_repository=self._account_tokens,
+                password_reset_store=self._password_resets,
                 erase_events=self._erase_events,
             )
         return self._user_data_erasure
@@ -753,7 +764,8 @@ class UserService:
           (RETAINED for FK integrity + legal/audit retention). After a failure the
           account is therefore still live, and the same call again finishes the job.
         - The links to external accounts go in that last step as well: one can be the
-          user's only way in, so it stays while the account does (WS-14.F4).
+          user's only way in, so it stays while the account does (WS-14.F4). So does
+          the second factor: without it a password alone would open the account (MVP-344).
         - That last step, the erasure request and ``user.deleted``, which tells the
           other services to erase, commit together or not at all (MVP-029).
         - Without a request repository or an event plane no other service would hear
@@ -871,20 +883,22 @@ class UserService:
         ))
 
     async def _finish_local_erasure(self, user_id: UUID, stores: dict[str, int]) -> bool:
-        """Anonymise the user and delete the links together, without a request; False if the user is gone."""
-        if self._oauth_accounts is None:
+        """Anonymise the user and delete the links and the second factor together, without a request; False if the user is
+        gone."""
+        if self._oauth_accounts is None and self._mfa_factors is None:
             return await self._user_repo.anonymize(user_id)
-        links = await self._user_repo.anonymize_with_links(user_id, oauth_account_repository=self._oauth_accounts)
-        if links is None:
+        deleted = await self._user_repo.anonymize_with_links(
+            user_id, oauth_account_repository=self._oauth_accounts, mfa_repository=self._mfa_factors)
+        if deleted is None:
             return False
-        stores["oauth_accounts"] = links
+        stores.update(deleted)
         return True
 
     async def _finalize_erasure(
         self, user_id: UUID, request_id: UUID, reason: str, local_stores: dict[str, int],
     ) -> bool:
-        """Anonymise the user, delete the links, store the request and publish ``user.deleted`` together; False if the
-        user is gone."""
+        """Anonymise the user, delete the links and the second factor, store the request and publish ``user.deleted``
+        together; False if the user is gone."""
         event = UserDeletedKafkaEvent(
             user_id=user_id,
             reason=reason,
@@ -903,6 +917,7 @@ class UserService:
             publish=_publish,
             user_repository=self._user_repo,
             oauth_account_repository=self._oauth_accounts,
+            mfa_repository=self._mfa_factors,
         )
 
     async def handle_erasure_completed(self, event: BaseEvent) -> None:

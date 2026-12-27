@@ -5,7 +5,8 @@
 #   docker compose -p solace-e2e-<lane> --env-file <run dir>/e2e.env \
 #       -f docker-compose.yml [-f docker-compose.prod.yml] -f docker-compose.test.yml \
 #       -f docker-compose.observability.yml -f infrastructure/test/compose/alertmanager-e2e.yml \
-#       [-f infrastructure/test/compose/llm-dev.yml] up -d --build      (llm-dev.yml: the dev profile only)
+#       [-f docker-compose.backup.yml] [-f infrastructure/test/compose/llm-dev.yml] up -d --build
+#   (docker-compose.backup.yml: strict only; llm-dev.yml: dev only)
 # Alertmanager has its own fragment, because this file must also render without the observability file.
 # <run dir>/e2e.env and <run dir>/secrets/ come from python -m scripts.test.gen_e2e_env (fresh per-run secrets,
 # never committed, never printed). Compose reads only that env file, from a cleaned shell environment.
@@ -49,7 +50,7 @@ x-e2e-app-environment: &e2e-app-env
   LLM_PHI_EGRESS_APPROVED: "false"
   LLM_ENABLE_CACHING: "false"
   # auth rate limits (D-26, test traffic only): behind Caddy every test client shares one address, so one bucket
-  RATE_LIMIT_OVERRIDES_JSON: '{"auth-login": 500, "auth-register": 500, "auth-refresh": 500, "auth-verify": 500, "auth-oauth": 500}'
+  RATE_LIMIT_OVERRIDES_JSON: '{"auth-login": 500, "auth-register": 500, "auth-refresh": 500, "auth-verify": 500, "auth-oauth": 500, "auth-mfa": 500}'
   # notification
   NOTIFICATION_FALLBACK_ONCALL_EMAIL: fallback-oncall@test.invalid
   NOTIFICATION_ACK_BASE_URL: http://api.e2e.invalid

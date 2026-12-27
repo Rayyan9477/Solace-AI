@@ -358,8 +358,9 @@ class SafetyCheckClient:
         return await self._http.post(self._url, json=body, headers=headers)
 
     @staticmethod
-    def _failed(status: Literal["timeout", "error", "unauthorized"], reason: str, turn_id: UUID) -> RemoteCheck:
-        logger.error("safety_check_failed", status=status, reason=reason, turn_id=str(turn_id))
+    def _failed(status: Literal["timeout", "error", "unauthorized"], code: str, turn_id: UUID) -> RemoteCheck:
+        # ``error_type``: the log policy hides what is under ``reason``.
+        logger.error("safety_check_failed", status=status, error_type=code, turn_id=str(turn_id))
         return failed_check(status)
 
     async def aclose(self) -> None:

@@ -37,7 +37,7 @@ def h(monkeypatch):
     app = FastAPI()
     app.include_router(api.crisis_router)
     app.state.crisis_alerts, app.state.clock = repo, clock
-    caller = {"user_id": CLINICIAN, "roles": ["clinician"]}
+    caller = {"user_id": CLINICIAN, "roles": ["clinician"], "mfa": True}
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
         token_type=TokenType.ACCESS, permissions=[], **caller)
 
@@ -112,7 +112,8 @@ async def test_the_level_of_the_answer_can_be_confirmed(h) -> None:
     level = (await _ack(h, ep, json={"level": "HIGH"})).json()["detail"]["level"]
     h.calls.clear()
     done = await _ack(h, ep, json={"level": level})
-    assert (done.status_code, set(done.json())) == (200, {"alert_id", "status", "acknowledged_at"})
+    assert (done.status_code, set(done.json())) == (200, {"alert_id", "status", "acknowledged_at", "user_id"})
+    assert done.json()["user_id"] == str(ep.user_id)
     assert (await h.repo.get(ep.alert_id)).status == "acknowledged"
     assert [(kw["action"], kw["outcome"]) for _, kw in h.calls] == [("acknowledge", AuditOutcome.SUCCESS)]
     assert "x-advice" not in done.headers
@@ -136,7 +137,8 @@ async def test_without_a_level_it_works_as_before_and_says_to_send_it(h, request
     await contract.raise_level(h.repo, h.clock, ep)
     done = await _ack(h, ep, **request_)
     assert (done.status_code, done.json()["status"]) == (200, "acknowledged")
-    assert set(done.json()) == {"alert_id", "status", "acknowledged_at"}  # the body of before
+    assert set(done.json()) == {"alert_id", "status", "acknowledged_at", "user_id"}  # the body of before
+    assert done.json()["user_id"] == str(ep.user_id)
     assert "level" in done.headers["x-advice"]
     assert (await h.repo.get(ep.alert_id)).status == "acknowledged"
 
@@ -164,8 +166,12 @@ async def test_a_repeated_acknowledgement_with_the_level_changes_nothing(h, seco
     h.caller["user_id"] = second
     h.calls.clear()
     again = await _ack(h, ep, json={"level": "HIGH"})
-    assert (again.status_code, again.json()) == (200, first.json())
-    assert str((await h.repo.get(ep.alert_id)).acknowledged_by) == CLINICIAN and h.calls == []
+    # Only the clinician who has the alert is told the patient again, and that is a read (WS-13.16).
+    told = str(ep.user_id) if second == CLINICIAN else None
+    assert (again.status_code, again.json()) == (200, first.json() | {"user_id": told})
+    assert str((await h.repo.get(ep.alert_id)).acknowledged_by) == CLINICIAN
+    assert [(event_type, kw["action"], kw["subject_user_id"]) for event_type, kw in h.calls] == (
+        [(AuditEventType.PHI_READ, "acknowledge_repeat", told)] if told else [])
 
 
 @pytest.mark.parametrize("second", [CLINICIAN, OTHER], ids=["the same clinician", "another one"])

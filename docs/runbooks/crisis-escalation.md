@@ -3,7 +3,8 @@
 notification-service turns a HIGH or CRITICAL detection into an email page to a clinician and repeats it until somebody acknowledges it. This runbook explains what it does by itself and what a person must do.
 
 - Alerts about this path: [alerting.md](alerting.md). Accounts, on-call list and backups: [clinician-onboarding.md](clinician-onboarding.md).
-- **Pages are email only** until WS-13.17 adds SMS. A clinician on call must have mail notifications on, also at night.
+- **Pages are emails.** A clinician on call must have mail notifications on, also at night. When `SMS_ENABLED` is `true`, every clinician with a phone number on record also gets an SMS beside the mail of a CRITICAL page and of its re-pages. HIGH pages, updates and the fallback mailbox have no SMS.
+- The SMS only says that there is a page: `[Solace CRISIS CRITICAL] ref 1a2b3c4d - check email and acknowledge`. The link is in the mail. An SMS does not count as a delivered page: when the mail fails, the page stays pending, also when the provider took the SMS. The mail is then tried again without an end, the SMS only while it certainly did not go out (no connection, a 4xx or a 503 of the provider). After a late or lost answer or another server error nobody knows, so it is repeated twice at most: in the next sweep and once more after at least 3 minutes (then the log line `crisis_sms_not_repeated`). A clinician who has the SMS and no mail phones an operator, who finds the open alert by its reference ([Acknowledging a crisis alert](#acknowledging-a-crisis-alert)).
 - A page shows the level, category codes, the detection time and a short reference (`ref 1a2b3c4d`). The patient is named only with crisis-contact consent. Never copy a page, a link or a patient's details into a ticket or a chat; use the reference.
 
 **An open alert means that a person in danger may be waiting. Reach a clinician by phone first, then look for the cause.**
@@ -128,6 +129,7 @@ docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_typ
 | `NOTIFICATION_MAX_REPAGES` | 3 | Re-pages per page, 0 to 10. 0 switches re-paging off. |
 | `NOTIFICATION_ACK_BASE_URL` | `https://api.<DOMAIN>` in strict | The start of the acknowledgement link. It must reach Caddy from a clinician's phone. |
 | `EMAIL_SMTP_TLS_MODE` | `starttls` in strict | `starttls` (port 587, 2587 or 25) or `tls` (port 465 or 2465). Strict refuses `none`. |
+| `SMS_ENABLED` | `false` | `true` adds the SMS to CRITICAL pages. It needs a provider account under a BAA (D-12): `SMS_ACCOUNT_SID`, `SMS_AUTH_TOKEN` and `SMS_FROM_NUMBER`. Strict refuses to start when one is missing or `SMS_PROVIDER_URL` is not https. An SMS that fails fires [CrisisAlertDeliveryFailed](alerting.md#crisisalertdeliveryfailed) for the channel `sms`; the mail is not affected. |
 
 The three numbers are clinical decisions (D-06). They are fixed in `docker-compose.yml`, not in the env file. Change them only after the clinical lead agrees, then restart notification-service.
 

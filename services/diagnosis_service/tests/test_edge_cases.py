@@ -530,7 +530,7 @@ class TestFullDiagnosticWorkflow:
         await self.service.end_session(user_id, session1.session_id, True)
         session2 = await self.service.start_session(user_id, "followup", {}, session1.session_id)
         assert session2.session_number == 2
-        assert session2.loaded_context is True
+        assert session2.loaded_context is False  # MVP-256: without a repository nothing of it can be known
         history = await self.service.get_history(user_id, 10, True, True)
         assert len(history.sessions) == 1
         await self.service.shutdown()

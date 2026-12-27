@@ -130,7 +130,7 @@ class _Worker:
             pipe.immediate_execute_command = lambda *a, **k: make(immediate, *a, **k)
             pipe.execute = lambda *a, **k: make(execute, *a, **k)
             return pipe
-        for name in ("get", "exists"):
+        for name in ("get", "mget", "exists"):
             setattr(client, name, lambda *a, _real=getattr(client, name), **k: make(_real, *a, **k))
         client.pipeline = _pipeline
         records = world.uow.sessions
@@ -141,7 +141,8 @@ class _Worker:
             _shared().orchestrator, _shared().techniques, SessionManager(_shared().manager), AnsweringLLM(),
             crisis_publisher=lambda event: make(self._page), treatment_planner=_shared().planner, session_store=self.store, unit_of_work=SimpleNamespace(
                 treatment_plans=world.uow.treatment_plans,
-                sessions=SimpleNamespace(get=lambda *a: make(records.get, *a), save=lambda e: make(_save, e))))
+                sessions=SimpleNamespace(get=lambda *a: make(records.get, *a), save=lambda e: make(_save, e),
+                                         next_session_number=records.next_session_number)))
         if process is not None:
             for name in ("_session_manager", "_removed_sessions", "_erased_users", "_treatment_plans"):
                 setattr(self.orch, name, getattr(process.orch, name))

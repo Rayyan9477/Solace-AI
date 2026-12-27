@@ -1,0 +1,168 @@
+# Solace-AI backups (MVP-037, D-09): continuous WAL archiving and nightly base backups of Postgres, encrypted, on a
+# directory that is not on the database's volume; the restore; and the commands for operators and drills.
+#
+# Add it after the base files, for example:
+#   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.yml -f docker-compose.backup.yml up -d
+# Without this file nothing is backed up: Postgres archives its WAL only while the agent pg-backup runs.
+#
+# It adds services only. The archive settings of Postgres and its mount of pg_wal_spool are in the base files, so an `up`
+# without this file never recreates postgres. In dev it needs docker-compose.secrets.yml and the files of
+# python -m deploy.env.generate_dev_env, because the client verifies the server with postgres-ca.crt wherever it is strict.
+#
+#   pg-backup    the agent (always on)
+#   pg-restore   docker compose run --rm pg-restore [--backup-id ID] [--target-time TIME] [--timeline N] [--wipe] [--accept-loss] [--accept-key-mismatch]
+#   backup       docker compose run --rm backup backup-now | restore-latest | status | age-metric <seconds>
+#
+# BACKUP_TARGET_DIR is a directory of the host, best on an encrypted external volume. Compose never creates it: when that
+# volume is not mounted, the containers do not start, instead of filling the root disk. With BACKUP_S3_URI everything is
+# also copied to that bucket (SSE-KMS, the host's instance role). Runbook: docs/runbooks/backup-restore.md.
+
+x-hardening: &hardening
+  read_only: true
+  # root needs these to read the 0400 secrets of another uid, to give files to the postgres user and to become it
+  cap_drop: [ALL]
+  cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 200   # and the same number below, or compose refuses the file
+  # the gpg home and the database login never reach a disk; 0711, so that the postgres user can enter
+  tmpfs:
+    - /run/solace-backup:mode=0711
+    - /tmp
+  deploy:
+    resources:
+      limits:
+        cpus: "1.0"
+        memory: 1G
+        pids: 200
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-backup-environment: &backup-env
+  # anything but exactly development or test connects with verified TLS only (D-15)
+  ENVIRONMENT: ${ENVIRONMENT:-development}
+  BACKUP_ENCRYPTION_KEY_FILE: &key-file /run/secrets/BACKUP_ENCRYPTION_KEY
+  POSTGRES_SUPERUSER_PASSWORD_FILE: /run/secrets/POSTGRES_SUPERUSER_PASSWORD
+  BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-35}
+  BACKUP_S3_URI: ${BACKUP_S3_URI:-}
+  BACKUP_KMS_KEY_ID: ${BACKUP_KMS_KEY_ID:-}
+  ENCRYPTION_KEY_ID: &key-id ${ENCRYPTION_KEY_ID:-k1}
+
+x-mounts:
+  - &m-target
+    type: bind
+    source: ${BACKUP_TARGET_DIR:?BACKUP_TARGET_DIR must be set}
+    target: /backup-target
+    bind:
+      create_host_path: false
+  - &s-key {source: BACKUP_ENCRYPTION_KEY, target: /run/secrets/BACKUP_ENCRYPTION_KEY}
+  - &s-superuser {source: POSTGRES_SUPERUSER_PASSWORD, target: /run/secrets/POSTGRES_SUPERUSER_PASSWORD}
+  # which keys this host has, by ids: a manifest gets a copy, and a restore compares them (MVP-350). It holds no key
+  - &s-key-ids {source: key-ids.json, target: /run/solace/key-ids.json}
+x-secrets-group: &secrets-group ["${SOLACE_SECRETS_GID:-1000}"]
+
+services:
+  pg-backup:
+    <<: *hardening
+    build: &build
+      context: .
+      dockerfile: deploy/backup/Dockerfile
+    image: &image solace/pg-backup:${SOLACE_IMAGE_TAG:-dev}
+    pull_policy: build
+    # never changes: a new container of the agent recognises the lock that its killed predecessor left
+    hostname: pg-backup
+    environment:
+      <<: *backup-env
+      BACKUP_BASE_INTERVAL_SECONDS: ${BACKUP_BASE_INTERVAL_SECONDS:-86400}
+      BACKUP_WAL_PUSH_SECONDS: "30"
+    # no postgres_data: the agent reads all it needs over the replication protocol
+    volumes:
+      - pg_wal_spool:/wal-spool
+      - pg_wal_restore:/wal-restore # it ships what a restore kept there
+      - pg_backup_work:/work
+      - solace_textfile_metrics:/textfile
+      - *m-target
+    configs: [*s-key, *s-superuser, *s-key-ids]
+    secrets: [postgres-ca.crt]
+    group_add: *secrets-group
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # healthy while Postgres archives; how old the backups are is the metric's business (BackupStale, WalArchiveStale)
+    healthcheck:
+      test: ["CMD", "test", "-e", "/wal-spool/.enabled"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    # a clean stop ends the open WAL file, waits until Postgres has archived it (at most 40 s) and ships it
+    stop_grace_period: 60s
+    restart: unless-stopped
+    networks:
+      - data
+    logging: *default-logging
+
+  pg-restore:
+    <<: *hardening
+    profiles: ["restore"]
+    build: *build
+    image: *image
+    pull_policy: build
+    entrypoint: ["solace-restore"]
+    environment:
+      BACKUP_ENCRYPTION_KEY_FILE: *key-file
+      ENCRYPTION_KEY_ID: *key-id
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - pg_wal_restore:/wal-restore
+      - &m-spool pg_wal_spool:/wal-spool:ro # finished WAL that no agent has shipped yet
+      - <<: *m-target
+        read_only: true
+    configs: [*s-key, *s-key-ids]
+    group_add: *secrets-group
+    restart: "no"
+    networks:
+      - data
+    logging: *default-logging
+
+  # No depends_on, so `run` never starts postgres, and no build: pg-backup builds the image.
+  backup:
+    <<: *hardening
+    profiles: ["ops"]
+    image: *image
+    pull_policy: never
+    entrypoint: ["solace-backup-cli"]
+    environment:
+      <<: *backup-env
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - pg_wal_restore:/wal-restore
+      - *m-spool
+      - pg_backup_work:/work
+      - solace_textfile_metrics:/textfile
+      - *m-target
+    configs: [*s-key, *s-superuser, *s-key-ids]
+    secrets: [postgres-ca.crt]
+    group_add: *secrets-group
+    restart: "no"
+    networks:
+      - data
+    logging: *default-logging
+
+volumes:
+  pg_backup_work:
+  pg_wal_restore:
+  # node-exporter reads it (WS-04.12); every writer has its own file in it. The name is the contract of IF-18.
+  solace_textfile_metrics:
+
+configs:
+  key-ids.json:
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/key-ids.json
+
+secrets:
+  # the same definition as in docker-compose.prod.yml, so that this file also works with the dev files
+  postgres-ca.crt:
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/postgres-ca.crt

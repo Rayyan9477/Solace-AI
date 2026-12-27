@@ -10,18 +10,24 @@ import json
 import subprocess
 import time
 
+import jwt
 import pytest
 
-from deploy.env.registry import file_variable, load_registry
+from deploy.env.registry import KEY_DERIVATIONS, file_variable, load_registry, mount_path
 from solace_testing.e2e import MVP_SERVICES, ComposeError, make_user, new_email, provision_clinician
 from solace_testing.e2e_manifest import hop
 
 pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(900, func_only=True)]
 
 SECRET_ROWS = [row for row in load_registry() if row.secret and row.source and not row.retired]
-# every container of the stack that reads a secret (weaviate needs the vector profile, which the stack never sets)
-READERS = tuple(sorted({s for row in SECRET_ROWS for s in row.services} - {"weaviate"}))
+ALL_READERS = {s for row in SECRET_ROWS for s in row.services}
+# Readers that an `up` does not start: weaviate needs the vector profile, and an operator or a drill runs the other two.
+ON_DEMAND = ("backup", "pg-restore")
+NOT_STARTED = {"weaviate", *ON_DEMAND}
+READERS = tuple(sorted(ALL_READERS - NOT_STARTED))
+STRICT_READERS = {"pg-backup", *ON_DEMAND}       # docker-compose.backup.yml is a part of the strict stack only (WS-05.17)
 CADDY_VARIABLES = {"DOMAIN", "CADDY_ADMIN_EMAIL", "BASIC_AUTH_HASH_FILE", "CADDY_API_SITE", "CADDY_AUTH_SITE"}
+KEY_ID = "AUTH_ACTIVE_KID"   # public, in the header of every user token; user-service logs it when it starts
 FAULT_TIMEOUT_S = 120.0
 RECOVERY_TIMEOUT_S = 300.0   # a restarted service needed 134 s on a shared machine at load 42
 
@@ -31,8 +37,18 @@ def _docker(*args: str) -> str:
     return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=60, check=True).stdout  # noqa: S603, S607
 
 
+def _readers(stack) -> list[str]:
+    return [s for s in READERS if s not in STRICT_READERS or stack.config.profile == "strict"]
+
+
+def _per_reader(services):
+    """One case for each; pytest leaves those of the strict stack out in dev."""
+    return [pytest.param(s, marks=pytest.mark.profile("strict")) if s in STRICT_READERS else s for s in services]
+
+
 def _inspect(stack, service: str) -> dict:
-    (container,) = stack.compose("ps", "-a", "-q", service, timeout=60).stdout.split()
+    # every profile: without it ps does not know the containers on demand
+    (container,) = stack.compose("--profile", "*", "ps", "-a", "-q", service, timeout=60).stdout.split()
     return json.loads(_docker("inspect", container))[0]
 
 
@@ -43,27 +59,64 @@ def _values(stack) -> dict[str, str]:
     return {name: value for name, value in found.items() if len(value) >= 8}
 
 
-def test_no_container_carries_a_secret_value_in_its_config(e2e_stack):
+def _shown(values: dict[str, str], text: str) -> list[str]:
+    """The names of the values that ``text`` shows. A key counts by its lines: a log and a JSON text break it up."""
+    parts = {name: [line for line in value.splitlines() if len(line) >= 8 and not line.startswith("-----")]
+             for name, value in values.items()}
+    return [name for name, lines in parts.items() if any(line in text for line in lines)]
+
+
+@pytest.fixture(scope="module")
+def on_demand(e2e_stack):
+    """The containers that a backup command and a restore run in, made and never started."""
+    if e2e_stack.config.profile != "strict":
+        yield ()
+        return
+    try:
+        e2e_stack.compose("--profile", "*", "create", "--no-build", *ON_DEMAND, timeout=120)
+        yield ON_DEMAND
+    finally:     # they hold the volume of the database, which the drill removes
+        e2e_stack.compose("--profile", "*", "rm", "-f", *ON_DEMAND, timeout=120)
+
+
+def test_every_signer_of_a_strict_run_has_a_key(e2e_stack):
+    with hop("signing_keys"):
+        names = {row.source for row in SECRET_ROWS if row.format == "pem" or row.derive in KEY_DERIVATIONS}
+        strict = e2e_stack.config.profile == "strict"
+        assert len(names) == 13
+        assert [name for name in sorted(names) if (e2e_stack.secret_exists(name) and bool(e2e_stack.secret_value(name))) is not strict] == []
+
+
+def test_a_reader_is_left_out_only_while_the_stack_does_not_have_it(e2e_stack):
+    """A container that joins the stack must also join the checks below."""
+    with hop("readers_covered"):
+        services = set(e2e_stack.compose("config", "--services", timeout=60).stdout.split())
+        assert services >= set(_readers(e2e_stack))
+        assert services & NOT_STARTED == set()
+        assert services & ALL_READERS == set(_readers(e2e_stack))
+
+
+def test_no_container_carries_a_secret_value_in_its_config(e2e_stack, on_demand):
     with hop("no_secret_env"):
         values = _values(e2e_stack)
         assert len(values) >= 15
         leaks: dict[str, list[str]] = {}
-        for service in READERS:
+        for service in (*_readers(e2e_stack), *on_demand):
             found = _inspect(e2e_stack, service)
             # substrings, so a password inside a URL counts; Args and Config hold the command, labels and healthcheck
             shown = json.dumps([found["Config"], found["Args"], found["Path"]], ensure_ascii=False)
-            leaks[service] = [name for name, value in values.items() if value in shown]
+            leaks[service] = _shown(values, shown)
         assert {s: names for s, names in leaks.items() if names} == {}
 
 
-@pytest.mark.parametrize("service", READERS)
-def test_every_secret_is_named_by_its_file(e2e_stack, service):
+@pytest.mark.parametrize("service", _per_reader([*READERS, *ON_DEMAND]))
+def test_every_secret_is_named_by_its_file(e2e_stack, on_demand, service):
     with hop("name_file_contract"):
         env = dict(entry.split("=", 1) for entry in _inspect(e2e_stack, service)["Config"]["Env"])
         profile = e2e_stack.config.profile
         rows = [row for row in SECRET_ROWS if service in row.services and profile in row.profiles]
         assert rows, service
-        unnamed = [row.name for row in rows if env.get(file_variable(row)) != f"/run/secrets/{row.source}"]
+        unnamed = [row.name for row in rows if env.get(file_variable(row)) != mount_path(row)]
         assert unnamed == []
 
 
@@ -80,7 +133,12 @@ async def test_accounts_mail_and_the_clinician_command_work_on_file_secrets(e2e_
     """Register, verify by mail (strict: an SMTP login over STARTTLS) and log in; then the operator's command, which
     ``docker compose exec`` starts without the image's entry script."""
     with hop("account_on_file_secrets"):
-        assert (await make_user(e2e_stack)).access_token
+        token = (await make_user(e2e_stack)).access_token
+        header = jwt.get_unverified_header(token)
+        if e2e_stack.config.profile == "strict":   # and the key id is the one that every service got as a file
+            assert (header["alg"], header["kid"]) == ("RS256", e2e_stack.secret_value(KEY_ID))
+        else:
+            assert header["alg"] == "HS256"
     with hop("clinician_on_file_secrets"):   # off call: later suites count the pages of the on-call roster
         clinician = await asyncio.to_thread(provision_clinician, e2e_stack, new_email("clin"), "+15555550123", on_call=False)
         assert clinician.access_token
@@ -90,11 +148,11 @@ def test_no_secret_value_appears_in_any_log(e2e_stack):
     with hop("log_secret_scan"):
         for service in MVP_SERVICES:
             assert e2e_stack.call(service, "GET", "/ready").status in (200, 503), service
-        values = _values(e2e_stack)
+        values = {name: value for name, value in _values(e2e_stack).items() if name != KEY_ID}
         leaks = {}
-        for service in (*READERS, "mailpit"):
+        for service in (*_readers(e2e_stack), "mailpit"):
             text = e2e_stack.logs(service)   # a local that no assertion shows
-            leaks[service] = [name for name, value in values.items() if value in text]
+            leaks[service] = _shown(values, text)
         assert {s: names for s, names in leaks.items() if names} == {}
 
 

@@ -1,54 +1,45 @@
 # Solace-AI System Design Summary
 
-> ⚠️ **STATUS TABLE STALE (flagged 2026-07-21).** The design intent below is still useful, but the implementation-status annotations (dated 2026-04-11) drifted from code — e.g. PostgresEscalationRepository now exists yet the in-memory default is still active, the event plane is coded but never publishes, and the vector store is Weaviate (not ChromaDB). For verified current state see [SYSTEM-REVIEW-2026-07-21.md](SYSTEM-REVIEW-2026-07-21.md); for the fix plan see [ENTERPRISE-READINESS-REMEDIATION-PLAN.md](ENTERPRISE-READINESS-REMEDIATION-PLAN.md).
+> **What this file is.** A summary of the design documents of late 2025. Sections 1 to 14 are **design intent**: what
+> the design asked for, not what the code does. Only the block "Implementation Status" below describes the code.
+> For limits see [KNOWN-LIMITATIONS.md](KNOWN-LIMITATIONS.md), for the public API [API-HANDOFF.md](API-HANDOFF.md).
 
 > Synthesized from 22 design documents (~20,000+ lines) + 3 architecture diagrams.
-> Purpose: Unified reference for comparing design intent vs. codebase implementation.
-> **Last updated**: 2026-04-11 (implementation status annotations added)
+> **Status block updated**: 2026-12-26 (MVP remediation, W5)
 
-> ### 🟢 2026-08-23 — CORRECTION STAMP (five stale design-vs-code claims; body below preserved as history)
-> Verified against current code + `docs/API-HANDOFF.md`:
-> 1. **Vector store is Weaviate, not ChromaDB.** ChromaDB is a design-doc inconsistency only (see §14.1); the
->    codebase uses Weaviate. Any "or ChromaDB" phrasing below is historical.
-> 2. **RS256 JWT is now available (implemented + wired), config-gated behind the HS256 default.** The "HS256 today,
->    upgrade post-MVP" gap (§Key Gaps #2, §Tech Stack, §12) is closed in code; flipping validators to RS256-strict
->    is a staging rollout step. See `docs/PHASE-C-SECURITY-FINDINGS.md` P1-1.
-> 3. **The API response has NO `{status, data, meta}` envelope.** Per `docs/API-HANDOFF.md`, handlers return the
->    resource directly (the §11 "Response Envelope Format" block below is aspirational design, not the shipped API).
-> 4. **Devil's Advocate emits 4 bias types, not 6.** The "implementation has 6" notes (§5, §14.8) were reconciled to
->    the code count of **4** (REV-26).
-> 5. **Bayesian calibration uses N=3 samples**, not "N=3-5" (§5 Sample Consistency Method).
+> **Earlier corrections (2026-08-23), kept:** the vector store is Weaviate, not ChromaDB (§14.1); the API has no
+> `{status, data, meta}` envelope; the Devil's Advocate emits 4 bias types, not 6; Bayesian calibration uses N=3 samples.
 
 ---
 
-## Implementation Status (as of 2026-04-11)
+## Implementation Status (as of 2026-12-26)
 
-> Quick reference: how much of the design spec is actually implemented and working.
+Each row names what proves it. Anything that is only in sections 1 to 14 is design intent until a row here says otherwise.
 
-| Component | Design Status | Implementation Status | Gap Summary |
-|-----------|:---:|:---:|---|
-| **Orchestrator (LangGraph)** | Complete | Partial | Graph runs, supervisor routes. Assessment agent wired. Emotion agent stub. Style applicator removed. |
-| **Safety (4-Layer)** | Complete | Partial | L1-L4 detection implemented. Event publisher NOT wired. Regex bypassed when ML active (C-12). Escalation in-memory. |
-| **Diagnosis (AMIE 4-Step)** | Complete | Partial | 4-step chain works. Events never dispatched (C-14). Confidence thresholds wrong (C-15). Bayesian calibration broken. |
-| **Therapy (6 Modalities)** | Complete | Partial | CBT/DBT/ACT/MI/Mindfulness/SFBT coded. Planner wired (C-17 fixed). Remission unreachable (C-16). |
-| **Personality (OCEAN)** | Complete | Minimal | LIWC + LLM ensemble works. RoBERTa never called (H-21). MoEL empathy unused (H-24). Multimodal fusion dead. |
-| **Memory (5-Tier)** | Complete | Partial | Redis wired for T2. T4/T5 still dict-backed. Decay formula wrong (C-20/21). No embeddings (H-28). |
-| **Events (Kafka)** | Complete | Mostly Done | All 42 schemas defined. 12 topics configured. Publisher/consumer/DLQ/outbox all implemented. Services don't emit yet. |
-| **Security** | Complete | Partial | JWT works (per-worker). RBAC type mismatch (NEW-02). PHI encryption infra exists but never activated (H-57). HMAC crashes (NEW-01). |
-| **Infrastructure** | Complete | Mostly Done | PostgreSQL/Redis/Weaviate/Kafka clients work. ORM entities defined. Migrations incomplete (C-05-07). |
-| **Observability** | Complete | Implemented | Prometheus, Jaeger, Grafana dashboards, alerting rules all coded. |
-| **Testing** | Complete | Good | 70+ test files, 17 marker categories. Mocks/factories/contracts all present. |
-| **CI/CD** | Specified | Partial | GitHub Actions workflow exists. No integration tests or Docker build in pipeline. |
+| Area | What the code does | Proof |
+|---|---|---|
+| Chat and orchestration | REST and WebSocket chat through a LangGraph graph; the crisis screen runs first | `docs/api/orchestrator.md`, `services/orchestrator_service/tests` |
+| Crisis path | Word list and screen in `solace_clinical`, escalation records, mail pages to on-call clinicians with acknowledgement and re-paging | `docs/CLINICAL-VALIDATION.md` §11 (provisional), `docs/runbooks/crisis-escalation.md` |
+| Events | Transactional outbox to Kafka, dead letters | `tests/realinfra/event-plane` |
+| Sign-in | User tokens signed with RS256 only in staging and production, a public JWKS, MFA for staff. HS256 is a development setting (`AUTH_ACCEPT_LEGACY_HS256`, false in strict) | `docs/api/auth.md`, `tests/solace_security` |
+| Service to service | One RS256 key for each service, bearer tokens over HTTP inside the compose network | `tests/realinfra/service-auth-authz` |
+| Health data | AES-256-GCM for the clinical records; row level security forced, with named exceptions | `tests/integration/test_phi_encryption_activation.py`, `tests/migrations/test_chain_real_pg.py` |
+| Vector search | Weaviate is opt-in in development; a strict memory service refuses it (D-04) | `services/memory_service/src/main.py` |
+| LLM | Amazon Bedrock only in staging and production (D-04) | `docker-compose.prod.yml` |
+| Observability | Prometheus rules with Alertmanager mail, Loki with log alerts, Grafana and Jaeger | `docs/runbooks/alerting.md`, `tests/bootstrap/test_mvp_036_alert_rules.py` |
+| CI | Jobs for lint, IaC lint, unit and real-infrastructure suites, image builds that start each image, supply chain, and end-to-end on manual dispatch. No run of the new jobs is recorded yet | `.github/workflows/ci.yml`, `docs/release/PRR.md` |
+| Deployment | docker compose on one host; staging template for AWS, not yet created | `docs/runbooks/deploy.md` |
 
-### Key Design-vs-Reality Gaps
+### Design only
 
-1. **gRPC vs HTTP**: Design specifies gRPC + Protobuf. Reality uses HTTP/REST (FastAPI). Acceptable for MVP.
-2. **RS256 vs HS256**: Design specifies RS256 JWT. Reality uses HS256. Should upgrade post-MVP. — **[CORRECTED 2026-08-23: RS256 issuer signing is now implemented + wired, config-gated behind the HS256 default; flipping to RS256-strict is a staging rollout step, not new code.]**
-3. **mTLS**: Design specifies Istio mTLS. Reality uses service tokens over HTTP. Acceptable for MVP.
-4. **HashiCorp Vault**: Design specifies. Not implemented. Config service provides secret management.
-5. **Kubernetes**: Design specifies K8s. Docker Compose only. Acceptable for MVP.
-6. **Event Publishing**: 42 event schemas defined, 12 topics configured, but most services don't emit events yet.
-7. **PHI Encryption**: Full infrastructure exists (EncryptedFieldMixin, ClinicalBase, event listeners). Never activated at startup.
+| Named in the design | State |
+|---|---|
+| Kong | Design intent. Not built: Caddy is the edge (`Caddyfile`). |
+| Istio | Design intent. Not built: no service mesh. |
+| Kubernetes | Design intent. Not built: docker compose on one host. |
+| mTLS | Design intent. Not built: services use bearer tokens over HTTP inside the network. |
+| Vault | Design intent. Not built: SOPS and age files (D-07, `docs/runbooks/secrets.md`). |
+| gRPC and Protobuf | Design intent. Not built: HTTP and JSON. |
 
 ---
 
@@ -79,7 +70,7 @@
 
 **Inspirations**: Google AMIE (multi-agent reasoning), Woebot/Wysa (hybrid AI + FDA standards), MemGPT (memory hierarchy), Zep (temporal knowledge graph).
 
-**Tech Stack**:
+**Tech Stack** (design intent; what runs is in the status block above):
 - Language: Python 3.12+ / FastAPI 0.115+ / Uvicorn 0.32+
 - Orchestration: LangGraph 0.2+ / LangChain 0.3+
 - Validation: Pydantic 2.10+
@@ -559,6 +550,8 @@ Session end → Summary generation (Tier 3→4) → Fact extraction (→Tier 5) 
 
 ## 10. Infrastructure & Deployment
 
+> Design intent. What runs is in the status block and in `docs/runbooks/deploy.md`.
+
 ### Service Communication
 
 **Design specifies gRPC + Protobuf** for inter-service communication with:
@@ -604,20 +597,18 @@ GitHub Actions → Lint (Ruff/mypy/Black) → Unit Tests (>80%) → Docker Build
 
 ### External REST API
 
+What the edge forwards today (the contracts are in [api/orchestrator.md](api/orchestrator.md) and
+[api/auth.md](api/auth.md)). The design's assessment, profile, safety and clinician routes are not public or not there.
+
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
-| /api/v1/chat/message | POST | Send message, get response |
-| /api/v1/ws/chat | WS | WebSocket streaming |
-| /api/v1/session/start | POST | Start session |
-| /api/v1/session/end | POST | End session |
-| /api/v1/assessment/phq9 | POST | Submit PHQ-9 |
-| /api/v1/assessment/gad7 | POST | Submit GAD-7 |
-| /api/v1/profile | GET/PUT | User profile |
-| /api/v1/profile/personality | GET | OCEAN scores |
-| /api/v1/safety/status | GET | Current risk level |
-| /api/v1/safety/report | POST | Report concern |
-| /api/v1/clinician/sessions | GET | Clinician oversight |
-| /health, /ready, /live | GET | Health checks |
+| /api/v1/orchestrator/chat | POST | Send one message |
+| /api/v1/orchestrator/batch | POST | Send up to 10 messages |
+| /api/v1/orchestrator/sessions | POST | Create a conversation session |
+| /api/v1/orchestrator/ws/{session_id} | WS | Chat on a socket |
+| /api/v1/auth/login | POST | Sign in |
+| /api/v1/users/me | GET, PUT, DELETE | Profile and account deletion |
+| /live | GET | Liveness for monitors (`/ready` and `/health` are 404 at the edge) |
 
 ### Internal gRPC Contracts (Protobuf)
 
@@ -643,6 +634,8 @@ GitHub Actions → Lint (Ruff/mypy/Black) → Unit Tests (>80%) → Docker Build
 ---
 
 ## 12. Cross-Cutting Concerns
+
+> Design intent. What runs is in the status block: no mTLS, RS256 user and service tokens.
 
 ### Authentication & Authorization
 

@@ -293,7 +293,7 @@ async def test_mvp_198_a_worker_that_learns_late_of_an_old_erasure_keeps_the_new
     here._session_manager._user_session_counts[world.uid] = 5
     assert (await here.process_message(sid, world.uid, NORMAL, [])).success is True
     [kept] = here._session_manager.get_user_sessions(world.uid)
-    assert (kept.session_id, kept.messages[-1]["content"]) == (sid, NORMAL) and old.session_id != sid
+    assert (kept.session_id, kept.messages[-2]["content"]) == (sid, NORMAL) and old.session_id != sid
     assert here._session_manager.get_user_session_count(world.uid) == 1
 
 
@@ -559,6 +559,8 @@ async def test_mvp_192_other_copies_go_on(case) -> None:
         copy.updated_at -= timedelta(seconds=REMOVED_MARKER_TTL_SECONDS)
     if case == "never-stored":
         copy.version = 0
+    if case == "still-stored":  # by a worker without version keys: only the blob tells its time
+        await world.look._client.delete(world.look._version_key(sid))
     assert (await here.process_message(sid, world.uid, NORMAL, [])).success is True
     assert await world.look.get_session(sid) is not None
 

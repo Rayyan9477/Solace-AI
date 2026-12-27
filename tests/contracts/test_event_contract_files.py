@@ -26,7 +26,7 @@ PHI_SERVICES = {"orchestrator-service", "safety-service", "therapy-service", "di
 ERASURE_STORES = {
     "orchestrator-service": {"orchestrator_checkpoints", "orchestrator_threads"},
     "safety-service": {"escalations", "safety_assessments", "safety_plans", "safety_in_memory_state", "safety_events",
-                       "contraindication_checks"},
+                       "contraindication_checks", "safety_user_risk_state"},
     "therapy-service": {"treatment_plans", "therapy_sessions", "outcome_measures", "therapy_redis"},
     "diagnosis-service": {"diagnosis_postgres", "diagnosis_redis_session"},
     "memory-service": {"memory_postgres", "memory_redis"},

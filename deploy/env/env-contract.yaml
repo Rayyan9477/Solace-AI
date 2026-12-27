@@ -3,8 +3,11 @@
 # One row per container variable and service set. Fields (deploy/env/registry.py validates them):
 #   name                the variable the container sees
 #   source              the env-file / secrets-store key it is interpolated from; null = compose literal. For a
-#                       secret also its file: the container gets NAME_FILE=/run/secrets/<source>, never the value
-#   derive              only for a secret built from another one: the template, e.g. redis://:{REDIS_PASSWORD}@...
+#                       secret also its file: the container gets NAME_FILE=/run/secrets/<source>, never the value.
+#                       NAME.<service> is the secret NAME of that service alone, mounted there as /run/secrets/NAME;
+#                       only a file can hold it, never an env file
+#   derive              only for a secret built from others: a template, e.g. redis://:{REDIS_PASSWORD}@..., or the public
+#                       half of the signing keys: rsa-user-keyset, rsa-user-kid, rsa-service-keyset (registry.py)
 #   services            compose services that receive it
 #   profiles            dev (docker-compose.yml) and/or strict (+ docker-compose.prod.yml); default both;
 #                       [] = registered, but neither compose profile may set it (test overlay or dev shell only)
@@ -93,41 +96,76 @@ variables:
     required_in_strict: true
     dev_default: dev-jwt-secret-key-minimum-32-chars
     group: auth
-    notes: HS256 key for service tokens and, until W4, user tokens; at least 32 characters. Replaces the JWT_SECRET_KEY interpolation name (IF-22).
-  - {name: USER_SERVICE_JWT_SECRET_KEY, source: AUTH_SECRET_KEY, services: [user-service], secret: true, format: urlsafe48, required_in_strict: true, dev_default: dev-jwt-secret-key-minimum-32-chars, group: auth, notes: equals AUTH_SECRET_KEY until W4}
+    notes: HS256 key for user and service tokens in dev. Strict signs and accepts nothing with it, but still asks for a value; at least 32 characters. Replaces the JWT_SECRET_KEY interpolation name (IF-22).
+  - {name: USER_SERVICE_JWT_SECRET_KEY, source: AUTH_SECRET_KEY, services: [user-service], secret: true, format: urlsafe48, required_in_strict: true, dev_default: dev-jwt-secret-key-minimum-32-chars, group: auth, notes: equals AUTH_SECRET_KEY}
   - name: AUTH_ALGORITHM
     source: AUTH_ALGORITHM
     services: *app
     dev_default: HS256
-    strict_default: HS256
+    strict_default: RS256
     group: auth
-    notes: HS256 until the W4 RS256 cut-over.
+    notes: "development only: how user tokens are signed (D-03). Dev: HS256, or RS256 with the generated files of docker-compose.secrets.yml (with AUTH_ACCEPT_LEGACY_HS256=false to check as strict does). Strict is always RS256 and ignores this value"
+  # The public half of the signing keys. Public, but it has to fit the private keys, so the tools that write those write
+  # it too, as files; neither a settings file nor an operator supplies it.
   - name: AUTH_PUBLIC_KEYS_JSON
     source: AUTH_PUBLIC_KEYS_JSON
+    derive: rsa-user-keyset
     services: *app
+    secret: true
     format: json
+    required_in_strict: true
     group: auth
-    notes: "JSON {kid: public PEM} verification keyset; unused while AUTH_ALGORITHM=HS256."
+    notes: "JSON {kid: public PEM} of AUTH_PRIVATE_KEY_PEM and AUTH_RETIRED_PUBLIC_KEYS_JSON; every service verifies RS256 user tokens with it."
   - name: AUTH_ACTIVE_KID
     source: AUTH_ACTIVE_KID
+    derive: rsa-user-kid
     services: *app
+    secret: true
+    required_in_strict: true
     group: auth
-    notes: key id stamped into RS256 tokens; unused while AUTH_ALGORITHM=HS256.
+    notes: "the kid of RS256 user tokens: the first 16 hex characters of the SHA-256 of the public key of AUTH_PRIVATE_KEY_PEM (DER)."
+  - name: SERVICE_TOKEN_PUBLIC_KEYS_JSON
+    source: SERVICE_TOKEN_PUBLIC_KEYS_JSON
+    derive: rsa-service-keyset
+    services: *app
+    secret: true
+    format: json
+    required_in_strict: true
+    group: auth
+    notes: "JSON {service: public PEM} of the nine SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>; read from WS-07.10."
   - name: AUTH_ACCEPT_LEGACY_HS256
     source: AUTH_ACCEPT_LEGACY_HS256
     services: *app
     format: bool
     dev_default: "true"
-    strict_default: "true"
+    strict_default: "false"
     group: auth
-    notes: false from W4.
+    notes: "development only: whether an RS256 verifier still accepts HS256 user tokens. Strict is always false and ignores this value"
   - name: AUTH_PRIVATE_KEY_PEM
     source: AUTH_PRIVATE_KEY_PEM
     services: [user-service]
     secret: true
     format: pem
+    required_in_strict: true
     group: auth
     notes: RS256 issuer key (user-service only), one line with \n escapes; unused while AUTH_ALGORITHM=HS256.
+  - name: AUTH_RETIRED_PUBLIC_KEYS_JSON
+    source: AUTH_RETIRED_PUBLIC_KEYS_JSON
+    services: [user-service]
+    secret: true
+    format: json
+    group: auth
+    notes: "JSON {kid: public PEM} of the user key before the last rotation, so that its tokens still verify; empty after a compromise. Strict only, and no program reads it in a container: python -m deploy.render_secrets merges it into AUTH_PUBLIC_KEYS_JSON (docs/runbooks/secrets.md)."
+  # One key per service (IF-04): a stolen one signs service tokens of that service only. Dev without generated files has none.
+  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service, services: [orchestrator-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of orchestrator-service, kid orchestrator-service"}
+  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service, services: [user-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of user-service, kid user-service"}
+  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service, services: [safety-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of safety-service, kid safety-service"}
+  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service, services: [notification-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of notification-service, kid notification-service"}
+  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service, services: [diagnosis-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of diagnosis-service, kid diagnosis-service"}
+  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service, services: [memory-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of memory-service, kid memory-service"}
+  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service, services: [therapy-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of therapy-service, kid therapy-service"}
+  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service, services: [personality-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of personality-service, kid personality-service"}
+  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.analytics-service, services: [analytics-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of analytics-service, kid analytics-service"}
 
   # --- PHI and audit (IF-02) ------------------------------------------------------------------
   - name: ENCRYPTION_MASTER_KEY
@@ -179,7 +217,7 @@ variables:
     group: phi-audit
     notes: JSON array of retired AUDIT_HMAC_KEY values, verify-only (WS-09.11); empty means none. In a rotation every service gets the new key and this list in the same rollout.
   - {name: FERNET_TOKEN_KEY, source: FERNET_TOKEN_KEY, services: [user-service], secret: true, format: fernet, required_in_strict: true, dev_default: 8kTaL3nRf9xQpZmVwYdE7gHjKbNcSuW2A5iO0tP4rXs=, group: phi-audit, notes: user-service token encryption key until PHI codec adoption}
-  - {name: FERNET_FIELD_KEY, source: FERNET_FIELD_KEY, services: [user-service], secret: true, format: fernet, required_in_strict: true, dev_default: 3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=, group: phi-audit, notes: user-service field encryption key until PHI codec adoption}
+  - {name: FERNET_FIELD_KEY, source: FERNET_FIELD_KEY, services: [user-service], secret: true, format: fernet, required_in_strict: true, dev_default: 3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=, group: phi-audit, notes: "Unused: nothing reads it; removal waits for WS-12.13. Before: user-service field encryption key until PHI codec adoption"}
   - name: USER_SERVICE_FIELD_ENCRYPTION_KEY
     source: USER_SERVICE_FIELD_ENCRYPTION_KEY
     services: [user-service]
@@ -188,7 +226,7 @@ variables:
     required_in_strict: true
     dev_default: dev-encryption-key-32-characters
     group: phi-audit
-    notes: user-service field encryption key, at least 32 characters. Replaces the FIELD_ENCRYPTION_KEY interpolation name (IF-22).
+    notes: "Unused: nothing reads it; removal waits for WS-12.13. Before: user-service field encryption key, at least 32 characters. Replaces the FIELD_ENCRYPTION_KEY interpolation name (IF-22)."
 
   # --- database (IF-02 Postgres block, IF-03 roles; D-02 one database, D-15 verified TLS) -----
   - {name: POSTGRES_HOST, services: *app, dev_default: postgres, strict_default: postgres, group: database, notes: "the compose service; strict refuses a loopback or unset host (WS-02.5)"}
@@ -225,6 +263,15 @@ variables:
     dev_default: solace_superuser_dev_only
     group: database
     notes: the image superuser's password (init, ops and backups); never given to a service.
+  - name: POSTGRES_SUPERUSER_PASSWORD
+    source: POSTGRES_SUPERUSER_PASSWORD
+    services: [pg-backup, backup]
+    secret: true
+    format: urlsafe24
+    required_in_strict: true
+    dev_default: solace_superuser_dev_only
+    group: database
+    notes: the image superuser's password (init, ops and backups); never given to an app service. pg-restore needs no login.
   - {name: SOLACE_APP_PASSWORD, source: POSTGRES_PASSWORD, services: [postgres], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: database, notes: "init-db (infrastructure/init-db/01-roles.sh) creates solace_app with it"}
   - name: SOLACE_MIGRATOR_PASSWORD
     source: POSTGRES_MIGRATOR_PASSWORD
@@ -255,6 +302,31 @@ variables:
     group: database
     notes: "host directory holding one file per secret, mounted per service under /run/secrets/, plus the Postgres TLS files from python -m scripts.db.gen_certs --out DIR --san postgres (postgres-ca.crt, server.crt, server.key). Strict reads every secret there, for example /run/secrets/staging, which python -m deploy.render_secrets writes. Dev uses it only with docker-compose.secrets.yml and python -m deploy.env.generate_dev_env; blank in dev: ./.secrets/dev. Compose interpolation only."
   - {name: SOLACE_SECRETS_GID, source: SOLACE_SECRETS_GID, services: [compose], format: int, dev_default: "1000", strict_default: "1000", group: database, notes: "group that may read the secret files; every container that mounts one joins it (group_add). Compose interpolation only."}
+
+  # --- backup (docker-compose.backup.yml; MVP-037, D-09; docs/runbooks/backup-restore.md) -------------
+  - {name: ENVIRONMENT, source: ENVIRONMENT, services: [pg-backup, backup], required_in_strict: true, dev_default: development, group: environment, notes: "anything but development or test connects to postgres with verified TLS only (D-15)"}
+  - name: BACKUP_ENCRYPTION_KEY
+    source: BACKUP_ENCRYPTION_KEY
+    services: [pg-backup, pg-restore, backup]
+    secret: true
+    format: urlsafe48
+    required_in_strict: true
+    group: backup
+    notes: encrypts every backup and WAL file; without it no backup can be read, so keep a copy off the host. No dev default, the backup containers refuse an empty one.
+  - name: BACKUP_TARGET_DIR
+    source: BACKUP_TARGET_DIR
+    services: [compose]
+    required_in_strict: true
+    dev_default: ""
+    example: /mnt/solace-backup/postgres
+    group: backup
+    notes: "existing host directory (root, 0700) for the encrypted backups, on another disk than the database: a directory inside an encrypted external volume, so that it is missing, and the containers do not start, while the volume is not mounted. Compose interpolation only."
+  - {name: BACKUP_S3_URI, source: BACKUP_S3_URI, services: [pg-backup, backup], group: backup, notes: "s3://bucket/prefix that gets a copy of every backup, with the host's instance role; empty: the local target only. Needs BACKUP_KMS_KEY_ID"}
+  - {name: BACKUP_KMS_KEY_ID, source: BACKUP_KMS_KEY_ID, services: [pg-backup, backup], group: backup, notes: the KMS key of that bucket (SSE-KMS)}
+  - {name: ENCRYPTION_KEY_ID, source: ENCRYPTION_KEY_ID, services: [pg-backup, pg-restore, backup], dev_default: k1, strict_default: k1, group: backup, notes: "the id of the active master key goes into every manifest, and a restore compares it (key-ids.json)"}
+  - {name: BACKUP_RETENTION_DAYS, source: BACKUP_RETENTION_DAYS, services: [pg-backup, backup], format: int, dev_default: "35", strict_default: "35", group: backup, notes: "base backups on the local target are removed after this many days, never the newest one; the bucket has its own rule"}
+  - {name: BACKUP_BASE_INTERVAL_SECONDS, source: BACKUP_BASE_INTERVAL_SECONDS, services: [pg-backup], format: int, dev_default: "86400", strict_default: "86400", group: backup, notes: "time between two base backups; the alert BackupStale expects one within 26 hours"}
+  - {name: BACKUP_WAL_PUSH_SECONDS, services: [pg-backup], format: int, dev_default: "30", strict_default: "30", group: backup}
 
   # --- redis (IF-02 Redis block; MVP-118: requirepass always on, one REDIS_PASSWORD source) -------
   - name: REDIS_PASSWORD
@@ -410,7 +482,10 @@ variables:
   - {name: ORCHESTRATOR_AGENT_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "8", strict_default: "8", group: orchestrator}
   - {name: ORCHESTRATOR_SAFETY_CHECK_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "2", strict_default: "2", group: orchestrator}
   - {name: ORCHESTRATOR_WS_MAX_PER_USER, services: [orchestrator-service], format: int, dev_default: "3", strict_default: "3", group: orchestrator}
-  - {name: ORCHESTRATOR_TRUSTED_PROXY_HOPS, services: [orchestrator-service], format: int, dev_default: "0", strict_default: "1", group: legacy, notes: "equals TRUSTED_PROXY_HOPS; Caddy appends exactly one X-Forwarded-For hop (P2-12)"}
+  - {name: ORCHESTRATOR_WS_MAX_FRAME_BYTES, services: [orchestrator-service], format: int, dev_default: "8192", strict_default: "8192", group: orchestrator, notes: WS-11.16}
+  - {name: ORCHESTRATOR_WS_MESSAGES_PER_MINUTE, services: [orchestrator-service], format: int, dev_default: "30", strict_default: "30", group: orchestrator, notes: per user (WS-11.16)}
+  - {name: ORCHESTRATOR_MEMORY_NODE_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "3", strict_default: "3", group: orchestrator, notes: "1 to 10; any other value turns memory off with an error line per turn (WS-11.2)"}
+  - {name: ORCHESTRATOR_TRUSTED_PROXY_HOPS, services: [orchestrator-service], format: int, dev_default: "0", strict_default: "1", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13. Before: equals TRUSTED_PROXY_HOPS; Caddy appends exactly one X-Forwarded-For hop (P2-12)"}
   - {name: LANGGRAPH_STRICT_MSGPACK, services: [orchestrator-service], format: bool, dev_default: "true", strict_default: "true", group: orchestrator, notes: "langgraph's strict msgpack checkpoint decoding; the PYSEC-2026-83 fix is opt-in (WS-01.F2)"}
 
   - {name: ORCHESTRATOR_CRISIS_RESPONSE_BUDGET_SECONDS, services: [orchestrator-service], dev_default: "2.8", strict_default: "2.8", group: orchestrator, notes: "seconds, a decimal (WS-10.5)"}
@@ -428,10 +503,12 @@ variables:
   - {name: THERAPY_SESSION_STORE_MAX_MESSAGES, services: [therapy-service], format: int, dev_default: "50", strict_default: "50", group: clinical}
   - {name: THERAPY_ORCHESTRATOR_MAX_PROCESSING_TIME_MS, services: [therapy-service], format: int, dev_default: "7000", strict_default: "7000", group: clinical, notes: below ORCHESTRATOR_AGENT_TIMEOUT_SECONDS}
   - {name: THERAPY_ORCHESTRATOR_CONTEXT_ASSEMBLY_TIMEOUT_MS, services: [therapy-service], format: int, dev_default: "1500", strict_default: "1500", group: clinical}
-  - {name: DIAGNOSIS_SERVICE_MAX_REASONING_TIME_MS, services: [diagnosis-service], profiles: [], format: int, group: clinical, notes: "the code default applies (10000; 6000 once WS-16.5 keeps the crisis screen on a timeout). A timed-out turn drops its safety flags until then, so compose must not shorten it"}
+  - {name: DIAGNOSIS_SERVICE_MAX_REASONING_TIME_MS, services: [diagnosis-service], profiles: [], format: int, group: clinical, notes: "the code default applies (6000 since WS-16.5, which keeps the crisis screen on a timeout)"}
   - {name: DIAGNOSIS_SERVICE_ENABLE_ANTI_SYCOPHANCY, services: [diagnosis-service], format: bool, dev_default: "true", strict_default: "true", group: clinical}
   - {name: DIAGNOSIS_SERVICE_CRISIS_WATCH_TURNS, services: [diagnosis-service], format: int, dev_default: "3", strict_default: "3", group: clinical, notes: WS-16.6}
   - {name: DIAGNOSIS_SERVICE_CRISIS_WATCH_SECONDS, services: [diagnosis-service], format: int, dev_default: "1800", strict_default: "1800", group: clinical, notes: WS-16.6}
+  - {name: DIAGNOSIS_SERVICE_MIN_TURNS_PER_PHASE, services: [diagnosis-service], profiles: [], format: int, group: clinical, notes: "the code default applies (2); 1 to 20 (WS-16.15)"}
+  - {name: DIAGNOSIS_SERVICE_MAX_CACHED_SESSIONS, services: [diagnosis-service], profiles: [], format: int, group: clinical, notes: "the code default applies (1024): live sessions each process keeps in memory; those of running turns stay beyond it (WS-16.21)"}
   - {name: DIAGNOSIS_SESSION_STORE_SESSION_TTL, services: [diagnosis-service], format: int, dev_default: "86400", strict_default: "86400", group: clinical, notes: seconds}
   - {name: DIAGNOSIS_SESSION_STORE_MAX_MESSAGES, services: [diagnosis-service], format: int, dev_default: "50", strict_default: "50", group: clinical, notes: WS-16.9}
   - {name: DIAGNOSIS_SESSION_STORE_MAX_REASONING_STEPS, services: [diagnosis-service], format: int, dev_default: "8", strict_default: "8", group: clinical, notes: WS-16.9}
@@ -444,8 +521,16 @@ variables:
     dev_default: "false"
     strict_default: "false"
     group: memory
-    notes: Weaviate writes and vector retrieval (D-04); true needs the vector profile (docker compose --profile vector), otherwise retrieval stays keyword/BM25.
+    notes: Weaviate writes and vector retrieval (D-04), development only; a strict memory service refuses to start with true. In dev true needs the vector profile (docker compose --profile vector), otherwise retrieval stays keyword/BM25.
   - {name: MEMORY_EMBEDDINGS_PROVIDER, services: [memory-service], dev_default: none, strict_default: none, group: memory, notes: no embeddings provider in the MVP (D-04)}
+  - name: MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL
+    source: MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL
+    services: [memory-service]
+    format: bool
+    dev_default: "false"
+    strict_default: "false"
+    group: memory
+    notes: archives the ordinary memories that have faded; off until the clinical sign-off (D-05). Crisis and other safety-critical memories are never archived.
   - {name: WEAVIATE_HOST, services: [memory-service], dev_default: weaviate, strict_default: weaviate, group: memory}
   - {name: WEAVIATE_PORT, services: [memory-service], format: int, dev_default: "8080", strict_default: "8080", group: memory}
   - {name: WEAVIATE_GRPC_PORT, services: [memory-service], format: int, dev_default: "50051", strict_default: "50051", group: memory}
@@ -667,45 +752,46 @@ variables:
   - {name: SERVICE_PERSONALITY_SERVICE_URL, services: *app, format: url, dev_default: "http://personality-service:8007", strict_default: "http://personality-service:8007", group: peers}
   - {name: SERVICE_USER_SERVICE_URL, services: *app, format: url, dev_default: "http://user-service:8001", strict_default: "http://user-service:8001", group: peers}
   - {name: SAFETY_REPO_STORAGE_BACKEND, services: [safety-service], dev_default: postgres, strict_default: postgres, group: service}
+  - {name: PERSONALITY_SERVICE_MAX_CACHED_PROFILES, source: PERSONALITY_SERVICE_MAX_CACHED_PROFILES, services: [personality-service], format: int, dev_default: "300", strict_default: "300", group: service, notes: "profiles each process keeps in memory, up to about 1 MB each; at least 1; raise it only with the container memory limit"}
 
   # --- legacy aliases (identical values until the owning lane stops reading them; IF-02) -----
   # The compose files write each alias as a YAML alias of the IF-02 value it stands for.
   - {name: SECURITY_JWT_SECRET, source: AUTH_SECRET_KEY, services: [user-service], secret: true, format: urlsafe48, required_in_strict: true, dev_default: dev-jwt-secret-key-minimum-32-chars, group: legacy, notes: user-service SecurityConfig alias of AUTH_SECRET_KEY}
-  - {name: ESCALATION_NOTIFICATION_SERVICE_URL, services: [safety-service], format: url, dev_default: "http://notification-service:8003", strict_default: "http://notification-service:8003", group: legacy}
-  - {name: CLINICIAN_REGISTRY_USER_SERVICE_URL, services: [safety-service], format: url, dev_default: "http://user-service:8001", strict_default: "http://user-service:8001", group: legacy}
+  - {name: ESCALATION_NOTIFICATION_SERVICE_URL, services: [safety-service], format: url, dev_default: "http://notification-service:8003", strict_default: "http://notification-service:8003", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: CLINICIAN_REGISTRY_USER_SERVICE_URL, services: [safety-service], format: url, dev_default: "http://user-service:8001", strict_default: "http://user-service:8001", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
   - {name: NOTIFICATION_USER_SERVICE_URL, services: [notification-service], format: url, dev_default: "http://user-service:8001", strict_default: "http://user-service:8001", group: legacy}
-  - {name: THERAPY_CONTEXT_MEMORY_SERVICE_URL, services: [therapy-service], format: url, dev_default: "http://memory-service:8005", strict_default: "http://memory-service:8005", group: legacy}
+  - {name: THERAPY_CONTEXT_MEMORY_SERVICE_URL, services: [therapy-service], format: url, dev_default: "http://memory-service:8005", strict_default: "http://memory-service:8005", group: legacy, notes: "Unused: the service reads SERVICE_MEMORY_SERVICE_URL instead; removal waits for WS-12.13"}
   - {name: USER_SERVICE_THERAPY_SERVICE_URL, services: [user-service], format: url, dev_default: "http://therapy-service:8006", strict_default: "http://therapy-service:8006", group: legacy, retired: true}
-  - {name: USER_SERVICE_NOTIFICATION_SERVICE_URL, services: [user-service], format: url, dev_default: "http://notification-service:8003", strict_default: "http://notification-service:8003", group: legacy}
-  - {name: ORCHESTRATOR_SAFETY_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://safety-service:8002", strict_default: "http://safety-service:8002", group: legacy}
-  - {name: ORCHESTRATOR_THERAPY_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://therapy-service:8006", strict_default: "http://therapy-service:8006", group: legacy}
-  - {name: ORCHESTRATOR_DIAGNOSIS_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://diagnosis-service:8004", strict_default: "http://diagnosis-service:8004", group: legacy}
-  - {name: ORCHESTRATOR_PERSONALITY_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://personality-service:8007", strict_default: "http://personality-service:8007", group: legacy}
-  - {name: ORCHESTRATOR_ASSESSMENT_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://diagnosis-service:8004", strict_default: "http://diagnosis-service:8004", group: legacy, notes: the assessment agent calls diagnosis-service}
-  - {name: SERVICE_TREATMENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://therapy-service:8006", strict_default: "http://therapy-service:8006", group: legacy, notes: the orchestrator's treatment client calls therapy-service}
+  - {name: USER_SERVICE_NOTIFICATION_SERVICE_URL, services: [user-service], format: url, dev_default: "http://notification-service:8003", strict_default: "http://notification-service:8003", group: legacy, notes: "Unused: the service reads SERVICE_NOTIFICATION_SERVICE_URL instead; removal waits for WS-12.13"}
+  - {name: ORCHESTRATOR_SAFETY_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://safety-service:8002", strict_default: "http://safety-service:8002", group: legacy, notes: "Unused: the service reads SERVICE_SAFETY_SERVICE_URL instead; removal waits for WS-12.13"}
+  - {name: ORCHESTRATOR_THERAPY_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://therapy-service:8006", strict_default: "http://therapy-service:8006", group: legacy, notes: "Unused: the service reads SERVICE_THERAPY_SERVICE_URL instead; removal waits for WS-12.13"}
+  - {name: ORCHESTRATOR_DIAGNOSIS_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://diagnosis-service:8004", strict_default: "http://diagnosis-service:8004", group: legacy, notes: "Unused: the service reads SERVICE_DIAGNOSIS_SERVICE_URL instead; removal waits for WS-12.13"}
+  - {name: ORCHESTRATOR_PERSONALITY_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://personality-service:8007", strict_default: "http://personality-service:8007", group: legacy, notes: "Unused: the service reads SERVICE_PERSONALITY_SERVICE_URL instead; removal waits for WS-12.13"}
+  - {name: ORCHESTRATOR_ASSESSMENT_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://diagnosis-service:8004", strict_default: "http://diagnosis-service:8004", group: legacy, notes: "Unused: the service reads SERVICE_DIAGNOSIS_SERVICE_URL instead; removal waits for WS-12.13. Before: the assessment agent calls diagnosis-service"}
+  - {name: SERVICE_TREATMENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://therapy-service:8006", strict_default: "http://therapy-service:8006", group: legacy, notes: "Unused: no code uses the value; removal waits for WS-12.13. Before: the orchestrator's treatment client calls therapy-service"}
   - {name: SAFETY_REPO_POSTGRES_DSN, source: SAFETY_REPO_POSTGRES_DSN, derive: "postgresql+asyncpg://solace_app:{POSTGRES_PASSWORD}@postgres:5432/solace", services: [safety-service], secret: true, format: url, required_in_strict: true, dev_default: "postgresql+asyncpg://solace_app:solace_app_dev_only@postgres:5432/solace", group: legacy, notes: solace_app's DSN built from POSTGRES_PASSWORD}
   - {name: SAFETY_REPO_REDIS_URL, source: REDIS_URL, derive: "redis://:{REDIS_PASSWORD}@redis:6379/0", services: [safety-service], secret: true, format: url, required_in_strict: true, dev_default: "redis://:solace_redis_dev_only@redis:6379/0", group: legacy, notes: equals REDIS_URL}
-  - {name: SAFETY_KAFKA_ENABLED, services: [safety-service], format: bool, dev_default: "true", strict_default: "true", group: legacy}
-  - {name: SAFETY_KAFKA_BOOTSTRAP_SERVERS, services: [safety-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy}
-  - {name: SAFETY_EVENTS_KAFKA_BOOTSTRAP_SERVERS, services: [safety-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy}
+  - {name: SAFETY_KAFKA_ENABLED, services: [safety-service], format: bool, dev_default: "true", strict_default: "true", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: SAFETY_KAFKA_BOOTSTRAP_SERVERS, services: [safety-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy, notes: "Unused: only a start-up warning compares it; the broker is KAFKA_BOOTSTRAP_SERVERS; removal waits for WS-12.13"}
+  - {name: SAFETY_EVENTS_KAFKA_BOOTSTRAP_SERVERS, services: [safety-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy, notes: "Unused: the broker is KAFKA_BOOTSTRAP_SERVERS; removal waits for WS-12.13"}
   - {name: THERAPY_KAFKA_ENABLED, services: [therapy-service], format: bool, dev_default: "true", strict_default: "true", group: legacy}
   - {name: THERAPY_KAFKA_BOOTSTRAP_SERVERS, services: [therapy-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy, retired: true}
-  - {name: KAFKA_ENABLED, services: [notification-service], format: bool, dev_default: "true", strict_default: "true", group: legacy}
-  - {name: USER_KAFKA_ENABLE, services: [user-service], format: bool, dev_default: "true", strict_default: "true", group: legacy}
-  - {name: USER_KAFKA_BOOTSTRAP_SERVERS, services: [user-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy}
-  - {name: MEMORY_KAFKA_BOOTSTRAP_SERVERS, services: [memory-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy}
-  - {name: CONSUMER_KAFKA_ENABLED, services: [analytics-service], format: bool, dev_default: "true", strict_default: "true", group: legacy}
-  - {name: CONSUMER_KAFKA_BOOTSTRAP_SERVERS, services: [analytics-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy}
+  - {name: KAFKA_ENABLED, services: [notification-service], format: bool, dev_default: "true", strict_default: "true", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: USER_KAFKA_ENABLE, services: [user-service], format: bool, dev_default: "true", strict_default: "true", group: legacy, notes: "Unused: its value is only logged; removal waits for WS-12.13"}
+  - {name: USER_KAFKA_BOOTSTRAP_SERVERS, services: [user-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy, notes: "Unused: the broker is KAFKA_BOOTSTRAP_SERVERS; removal waits for WS-12.13"}
+  - {name: MEMORY_KAFKA_BOOTSTRAP_SERVERS, services: [memory-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy, notes: "Unused: the broker is KAFKA_BOOTSTRAP_SERVERS; removal waits for WS-12.13"}
+  - {name: CONSUMER_KAFKA_ENABLED, services: [analytics-service], format: bool, dev_default: "true", strict_default: "true", group: legacy, notes: "Unused: its value is only logged; removal waits for WS-12.13"}
+  - {name: CONSUMER_KAFKA_BOOTSTRAP_SERVERS, services: [analytics-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy, notes: "Unused: the broker is KAFKA_BOOTSTRAP_SERVERS; removal waits for WS-12.13"}
   - {name: USER_DB_HOST, services: [user-service], dev_default: postgres, strict_default: postgres, group: legacy, retired: true}
   - {name: USER_DB_PORT, services: [user-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy, retired: true}
   - {name: USER_DB_NAME, services: [user-service], dev_default: solace, strict_default: solace, group: legacy, retired: true}
   - {name: USER_DB_USER, services: [user-service], dev_default: solace_app, strict_default: solace_app, group: legacy, retired: true}
-  - {name: USER_DB_PASSWORD, source: POSTGRES_PASSWORD, services: [user-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: legacy}
+  - {name: USER_DB_PASSWORD, source: POSTGRES_PASSWORD, services: [user-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
   - {name: DIAGNOSIS_DB_HOST, services: [diagnosis-service], dev_default: postgres, strict_default: postgres, group: legacy, retired: true}
   - {name: DIAGNOSIS_DB_PORT, services: [diagnosis-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy, retired: true}
   - {name: DIAGNOSIS_DB_NAME, services: [diagnosis-service], dev_default: solace, strict_default: solace, group: legacy, retired: true}
   - {name: DIAGNOSIS_DB_USER, services: [diagnosis-service], dev_default: solace_app, strict_default: solace_app, group: legacy, retired: true}
-  - {name: DIAGNOSIS_DB_PASSWORD, source: POSTGRES_PASSWORD, services: [diagnosis-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: legacy}
+  - {name: DIAGNOSIS_DB_PASSWORD, source: POSTGRES_PASSWORD, services: [diagnosis-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
   - {name: MEMORY_DB_HOST, services: [memory-service], dev_default: postgres, strict_default: postgres, group: legacy}
   - {name: MEMORY_DB_PORT, services: [memory-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy}
   - {name: MEMORY_DB_DATABASE, services: [memory-service], dev_default: solace, strict_default: solace, group: legacy}
@@ -715,33 +801,33 @@ variables:
   - {name: THERAPY_DB_PORT, services: [therapy-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy, retired: true}
   - {name: THERAPY_DB_DATABASE, services: [therapy-service], dev_default: solace, strict_default: solace, group: legacy, retired: true}
   - {name: THERAPY_DB_USER, services: [therapy-service], dev_default: solace_app, strict_default: solace_app, group: legacy, retired: true}
-  - {name: THERAPY_DB_PASSWORD, source: POSTGRES_PASSWORD, services: [therapy-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: legacy}
+  - {name: THERAPY_DB_PASSWORD, source: POSTGRES_PASSWORD, services: [therapy-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
   - {name: PERSONALITY_DB_HOST, services: [personality-service], dev_default: postgres, strict_default: postgres, group: legacy, retired: true}
   - {name: PERSONALITY_DB_PORT, services: [personality-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy, retired: true}
   - {name: PERSONALITY_DB_NAME, services: [personality-service], dev_default: solace, strict_default: solace, group: legacy, retired: true}
   - {name: PERSONALITY_DB_USER, services: [personality-service], dev_default: solace_app, strict_default: solace_app, group: legacy, retired: true}
-  - {name: PERSONALITY_DB_PASSWORD, source: POSTGRES_PASSWORD, services: [personality-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: legacy}
-  - {name: USER_REDIS_HOST, services: [user-service], dev_default: redis, strict_default: redis, group: legacy}
-  - {name: USER_REDIS_PORT, services: [user-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy}
-  - {name: USER_REDIS_PASSWORD, source: REDIS_PASSWORD, services: [user-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy}
-  - {name: DIAGNOSIS_REDIS_HOST, services: [diagnosis-service], dev_default: redis, strict_default: redis, group: legacy}
-  - {name: DIAGNOSIS_REDIS_PORT, services: [diagnosis-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy}
-  - {name: DIAGNOSIS_REDIS_PASSWORD, source: REDIS_PASSWORD, services: [diagnosis-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy}
-  - {name: DIAGNOSIS_SESSION_REDIS_HOST, services: [diagnosis-service], dev_default: redis, strict_default: redis, group: legacy}
-  - {name: DIAGNOSIS_SESSION_REDIS_PORT, services: [diagnosis-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy}
-  - {name: DIAGNOSIS_SESSION_REDIS_PASSWORD, source: REDIS_PASSWORD, services: [diagnosis-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy}
+  - {name: PERSONALITY_DB_PASSWORD, source: POSTGRES_PASSWORD, services: [personality-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: USER_REDIS_HOST, services: [user-service], dev_default: redis, strict_default: redis, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: USER_REDIS_PORT, services: [user-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: USER_REDIS_PASSWORD, source: REDIS_PASSWORD, services: [user-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: DIAGNOSIS_REDIS_HOST, services: [diagnosis-service], dev_default: redis, strict_default: redis, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: DIAGNOSIS_REDIS_PORT, services: [diagnosis-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: DIAGNOSIS_REDIS_PASSWORD, source: REDIS_PASSWORD, services: [diagnosis-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: DIAGNOSIS_SESSION_REDIS_HOST, services: [diagnosis-service], dev_default: redis, strict_default: redis, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: DIAGNOSIS_SESSION_REDIS_PORT, services: [diagnosis-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: DIAGNOSIS_SESSION_REDIS_PASSWORD, source: REDIS_PASSWORD, services: [diagnosis-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
   - {name: MEMORY_REDIS_HOST, services: [memory-service], dev_default: redis, strict_default: redis, group: legacy}
   - {name: MEMORY_REDIS_PORT, services: [memory-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy}
   - {name: MEMORY_REDIS_PASSWORD, source: REDIS_PASSWORD, services: [memory-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy}
   - {name: REDIS_HOST, services: [memory-service], dev_default: redis, strict_default: redis, group: legacy, notes: memory-service's Redis cache}
   - {name: REDIS_PORT, services: [memory-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy}
   - {name: REDIS_PASSWORD, source: REDIS_PASSWORD, services: [memory-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy}
-  - {name: THERAPY_REDIS_HOST, services: [therapy-service], dev_default: redis, strict_default: redis, group: legacy}
-  - {name: THERAPY_REDIS_PORT, services: [therapy-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy}
-  - {name: THERAPY_REDIS_PASSWORD, source: REDIS_PASSWORD, services: [therapy-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy}
-  - {name: THERAPY_SESSION_REDIS_HOST, services: [therapy-service], dev_default: redis, strict_default: redis, group: legacy}
-  - {name: THERAPY_SESSION_REDIS_PORT, services: [therapy-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy}
-  - {name: THERAPY_SESSION_REDIS_PASSWORD, source: REDIS_PASSWORD, services: [therapy-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy}
-  - {name: PERSONALITY_REDIS_HOST, services: [personality-service], dev_default: redis, strict_default: redis, group: legacy}
-  - {name: PERSONALITY_REDIS_PORT, services: [personality-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy}
-  - {name: PERSONALITY_REDIS_PASSWORD, source: REDIS_PASSWORD, services: [personality-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy}
+  - {name: THERAPY_REDIS_HOST, services: [therapy-service], dev_default: redis, strict_default: redis, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: THERAPY_REDIS_PORT, services: [therapy-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: THERAPY_REDIS_PASSWORD, source: REDIS_PASSWORD, services: [therapy-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: THERAPY_SESSION_REDIS_HOST, services: [therapy-service], dev_default: redis, strict_default: redis, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: THERAPY_SESSION_REDIS_PORT, services: [therapy-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: THERAPY_SESSION_REDIS_PASSWORD, source: REDIS_PASSWORD, services: [therapy-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: PERSONALITY_REDIS_HOST, services: [personality-service], dev_default: redis, strict_default: redis, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: PERSONALITY_REDIS_PORT, services: [personality-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+  - {name: PERSONALITY_REDIS_PASSWORD, source: REDIS_PASSWORD, services: [personality-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_redis_dev_only, group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}

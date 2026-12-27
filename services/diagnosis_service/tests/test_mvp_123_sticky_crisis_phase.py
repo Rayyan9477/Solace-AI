@@ -37,7 +37,13 @@ from services.diagnosis_service.src.infrastructure.redis_session_repository impo
     build_session_store,
     merge_safety_flags,
 )
-from services.diagnosis_service.src.schemas import DiagnosisPhase, DifferentialDTO, HypothesisDTO
+from services.diagnosis_service.src.schemas import (
+    DiagnosisPhase,
+    DifferentialDTO,
+    HypothesisDTO,
+    SymptomDTO,
+    SymptomType,
+)
 from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher
 from solace_clinical.phrases import load_phrase_set
 from solace_common.enums import CrisisLevel
@@ -293,18 +299,26 @@ async def test_mvp_123_the_phase_of_the_request_is_ignored(claimed) -> None:
     assert svc._active_sessions[sid].phase is HISTORY
 
 
+class _Finding:
+    """A generator whose one hypothesis meets its minimum criteria."""
+
+    def __init__(self, missing_info=()) -> None:
+        self.missing_info = list(missing_info)
+
+    async def generate(self, symptoms, user_context):
+        hypothesis = HypothesisDTO(hypothesis_id=uuid4(), name="synthetic", confidence="0.9", meets_minimum_criteria=True,
+                                   criteria_met=[s.name for s in symptoms])
+        return SimpleNamespace(hypotheses=[hypothesis], missing_info=self.missing_info, hitop_scores={})
+
+
 @pytest.mark.asyncio
 async def test_mvp_123_the_reply_is_that_of_the_final_phase() -> None:
-    """Without a hypothesis the confidence is 0.5, so every turn moves the session one phase on."""
-
-    class _Empty:
-        async def generate(self, symptoms, user_context):
-            return SimpleNamespace(hypotheses=[], missing_info=[], hitop_scores={})
-
-    svc = _svc(DiagnosisServiceSettings(phase_transition_threshold=0.4), extractor=_Extractor(),
-               differential=_Empty())
+    """Every turn has a finding that meets its criteria, and one turn in a phase is enough: each moves one phase on."""
+    svc = _svc(DiagnosisServiceSettings(min_turns_per_phase=1), extractor=_Extractor(), differential=_Finding())
     uid, sid = await _started(svc)
     for phase in (HISTORY, DiagnosisPhase.ASSESSMENT, DiagnosisPhase.DIAGNOSIS, DiagnosisPhase.CLOSURE):
+        svc._active_sessions[sid].symptoms.append(SymptomDTO(  # so that the turn generates a differential
+            symptom_id=uuid4(), name=f"synthetic_{phase.value}", description="synthetic", symptom_type=SymptomType.SOMATIC))
         result = await _turn(svc, uid, sid, CALM)
         question = svc._generate_next_question(phase, DifferentialDTO(), {})
         assert result.phase is phase and result.next_question == question
@@ -313,18 +327,15 @@ async def test_mvp_123_the_reply_is_that_of_the_final_phase() -> None:
 
 @pytest.mark.asyncio
 async def test_mvp_123_a_confident_turn_does_not_leave_the_watch() -> None:
-    class _Confident:
-        async def generate(self, symptoms, user_context):
-            hypothesis = HypothesisDTO(hypothesis_id=uuid4(), name="synthetic", confidence="0.9")
-            return SimpleNamespace(hypotheses=[hypothesis], missing_info=["duration"], hitop_scores={})
-
-    svc = _svc(DiagnosisServiceSettings(phase_transition_threshold=0.0), extractor=_Extractor(),
-               differential=_Confident())
+    svc = _svc(DiagnosisServiceSettings(min_turns_per_phase=1), extractor=_Extractor(),
+               differential=_Finding(["duration"]))
     uid, sid = await _started(svc)
     await _turn(svc, uid, sid, CRISIS_TEXT)
     result = await _turn(svc, uid, sid, CALM)
     assert _asks_for_safety(result) and result.differential.primary.name == "synthetic"
-    assert svc._determine_next_phase(CRISIS, 1.0) is CRISIS
+    primary = result.differential.primary
+    assert primary.meets_minimum_criteria
+    assert svc._determine_next_phase(CRISIS, primary, turns_in_phase=9, finding=True) is CRISIS
 
 
 # --- 3. turns at the same time ------------------------------------------------------------------------------

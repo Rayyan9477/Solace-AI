@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import httpx
+import jwt
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
@@ -43,7 +44,9 @@ def service(cpm_default, phi_codec):
 
 @pytest_asyncio.fixture(loop_scope="session")
 async def call(service, monkeypatch) -> AsyncIterator[Call]:
-    """``await call(user_id, role, verb, path, json=None)``: a request with that user's own access token."""
+    """``await call(user_id, role, verb, path, json=None)``: a request with that user's own access token.
+
+    A clinician or an admin signed in with a second factor (D-08), which ``create_access_token`` cannot say."""
     manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
     monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
     app = FastAPI()
@@ -51,7 +54,9 @@ async def call(service, monkeypatch) -> AsyncIterator[Call]:
     app.state.memory_service = service
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://memory") as http:
         async def _call(user_id: UUID, role: str, verb: str, path: str, json: dict | None = None) -> httpx.Response:
-            token = manager.create_access_token(str(user_id), roles=[role])
+            claims = jwt.decode(manager.create_access_token(str(user_id), roles=[role]),
+                                options={"verify_signature": False})
+            token = jwt.encode({**claims, "mfa": role != "user"}, SECRET, algorithm="HS256")
             return await http.request(verb, BASE + path, json=json, headers={"Authorization": f"Bearer {token}"})
 
         yield _call

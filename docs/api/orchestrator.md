@@ -281,6 +281,7 @@ for your logs and support. New codes can appear: ignore the ones that you do not
 | `safety_service_unavailable` | The second safety check did not answer. The first one ran | Show the reply |
 | `llm_unavailable` | The language model did not answer. The reply is simpler | Show the reply |
 | `llm_timeout` | The language model was too slow | Show the reply |
+| `llm_bad_response` | The answer of the language model could not be read. The reply is simpler | Show the reply |
 | `therapy_unavailable` | The therapy part did not answer | Show the reply |
 | `therapy_turn_failed` | The therapy part failed on a message at risk. The reply is a safe one with the crisis resources | Show the reply and, if set, `crisis` |
 | `diagnosis_unavailable` | The diagnosis part did not answer | Show the reply |

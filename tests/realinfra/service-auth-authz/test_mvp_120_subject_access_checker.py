@@ -137,7 +137,8 @@ async def test_an_authorized_clinician_reads_the_patients_rows_under_rls(pg_migr
     await _assign(superuser, clinician, patient)
     for uid in (patient, other):
         await _insert(superuser, "user_preferences", user_id=uid, theme="dark")
-    principal = AuthenticatedUser(user_id=str(clinician), token_type=TokenType.ACCESS, roles=["clinician"])
+    principal = AuthenticatedUser(user_id=str(clinician), token_type=TokenType.ACCESS, roles=["clinician"],
+                                  mfa=True)
     set_current_user_id(str(clinician))
     assert await _themes_seen(patient) == []  # MVP-141: as the caller, RLS hides an assigned patient's rows
     with pytest.raises(HTTPException) as exc:

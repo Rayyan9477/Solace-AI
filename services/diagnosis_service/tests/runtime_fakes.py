@@ -1,9 +1,23 @@
 """Test doubles for the IF-01 ServiceRuntime, the event plane and the event dispatcher (helper module, not collected)."""
 from __future__ import annotations
 
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
+
+from services.diagnosis_service.src.domain.confidence import CalibrationResult, ConfidenceCalibrator, confidence_tier
+
+
+class ShowingCalibrator(ConfidenceCalibrator):
+    """The real calibrator, lifted so far that no hypothesis is withheld (MVP-130), not even with the whole penalty of the
+    advocate. For the tests that need hypotheses and are not about how certain they are."""
+
+    async def calibrate(self, hypothesis: Any, symptoms: Any, context: Any) -> CalibrationResult:
+        result = await super().calibrate(hypothesis, symptoms, context)
+        result.calibrated_confidence = Decimal("0.6") + result.calibrated_confidence * Decimal("0.3")
+        result.confidence_level = confidence_tier(result.calibrated_confidence)
+        return result
 
 
 class CapturingPublisher:

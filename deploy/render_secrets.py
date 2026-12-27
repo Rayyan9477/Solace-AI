@@ -1,7 +1,7 @@
 """Render the secrets of a strict environment from its SOPS file (D-07, MVP-348, WS-03.8).
 
     python -m deploy.render_secrets --env {staging,production} --sops-file F --out DIR    # needs SOPS_AGE_KEY_FILE
-    python -m deploy.render_secrets --check --env E --sops-file F                         # needs no key
+    python -m deploy.render_secrets --check --env E --sops-file F [--escrow-recipients L]  # needs no key
 
 The first form decrypts ``F`` with the pinned ``sops`` and writes ``DIR``, the ``SOLACE_SECRETS_DIR`` of
 docker-compose.prod.yml: one file per secret of deploy/env/env-contract.yaml, mode 0400, owned by the uid that reads
@@ -10,12 +10,19 @@ the directory of the last render stays as it is.
 
 - A required secret that is missing or blank stops the render. An optional one that is absent becomes an empty file,
   because compose cannot mount a file that does not exist; empty keeps the feature behind it off.
-- The URLs that hold a password (``derive`` in the registry) are built here; nobody supplies them.
+- What ``derive`` in the registry describes is built here; nobody supplies it: the URLs that hold a password, and the
+  public keysets and the key id that belong to the RS256 signing keys. A key that is not usable, or that two signers
+  share, stops the render.
 - The Postgres TLS files come from ``python -m scripts.db.gen_certs --out DIR``, not from SOPS. A render carries the
   ones it finds over, and drops every other file.
+- ``key-ids.json`` names the key material by ids, for the manifests of the backups (deploy/key_ids.py).
 
 ``--check`` reads the encrypted file without decrypting it: names that are missing or unknown, values in plaintext and
-a missing age recipient. Run it before you ship a file.
+a missing age recipient. The file must be encrypted to every escrow recipient of ``L``, so that it survives the loss of
+the deploy key, to the deploy key itself, and to nobody else. ``L`` is by default the ``escrow-recipients.txt`` of the directory
+that holds the SOPS files, and a list that is missing or empty fails the check. The deploy key is the one recipient in the
+rule of ``.sops.yaml`` for the file that is no custodian's. For an earlier version of a file, which may have an earlier deploy
+key, the check only counts: one recipient that is no custodian's. Run it before you ship a file.
 
 Both print names and counts only, never a value or the output of sops. Exit codes: 0 done; 1 refused or failed; 2 bad
 arguments. Runbook: docs/runbooks/secrets.md.
@@ -38,26 +45,34 @@ from typing import Protocol
 import yaml
 
 from deploy.env.registry import (
+    KEY_DERIVATIONS,
     EnvVar,
+    RegistryError,
     derive_secrets,
+    file_content,
     file_secret_sources,
     load_registry,
     secret_file_owner,
     sources,
     template_sources,
 )
+from deploy.key_ids import KEY_IDS_FILE, key_ids, key_ids_text, key_material
 
 STRICT_ENVIRONMENTS = ("staging", "production")
 TOOLS_PATH = Path(__file__).with_name("sops") / "tools.json"
 KEY_FILE_VARIABLE = "SOPS_AGE_KEY_FILE"
 SOPS_TIMEOUT_SECONDS = 60
 MOUNTINFO = Path("/proc/self/mountinfo")
+ESCROW_LIST = "escrow-recipients.txt"
+CREATION_RULES = ".sops.yaml"
 
 # written into the same directory by scripts/db/gen_certs.py
 TLS_KEY_FILE = "server.key"
 TLS_FILES = ("postgres-ca.crt", "server.crt", TLS_KEY_FILE)
 
 _ENCRYPTED = re.compile(r"ENC\[AES256_GCM,data:[^,\]]+,iv:[^,\]]+,tag:[^,\]]+,type:(?P<type>[a-z]+)\]")
+_AGE_RECIPIENT = re.compile(r"age1(?:pq1)?[02-9ac-hj-np-z]{58,}")   # native ones; a plugin's needs a program nobody pinned
+_OTHER_KEYS = ("kms", "gcp_kms", "hckms", "azure_kv", "hc_vault", "pgp", "key_groups")     # what SOPS writes beside ``age``
 _URL_SAFE = re.compile(r"[A-Za-z0-9._~-]+")
 
 
@@ -200,11 +215,15 @@ def _collect(rows: list[EnvVar], source: SecretSource) -> tuple[dict[str, str], 
             value = ""
             if any(row.required_in_strict for row in strict[name]):
                 missing.append(name)
-        given[name] = value
+        given[name] = file_content(strict[name][0].format, value)
     if missing:
         raise SecretMissingError(missing)
-    derived = derive_secrets(rows, given, "strict")
-    parts = {part for name in derived for part in template_sources(name, strict[name][0].derive or "")}
+    try:
+        derived = derive_secrets(rows, given, "strict")
+    except RegistryError as exc:   # names only
+        raise SecretRenderError(str(exc)) from None
+    templates = {name: strict[name][0].derive or "" for name in derived}
+    parts = {part for name, text in templates.items() if text not in KEY_DERIVATIONS for part in template_sources(name, text)}
     unsafe = sorted(part for part in parts if not _URL_SAFE.fullmatch(given[part]))
     if unsafe:
         raise SecretRenderError(f"not URL-safe, but part of a URL (use letters, digits, - and _): {', '.join(unsafe)}")
@@ -277,12 +296,17 @@ def render(environment: str, out_dir: Path, *, source: SecretSource, registry: I
     rows = list(registry) if registry is not None else load_registry()
     given, derived, empty = _collect(rows, source)
     owners = {name: secret_file_owner(rows, name) for name in (*given, *derived)}
+    try:
+        ids = key_ids_text(key_ids(given, key_material(rows)))
+    except ValueError as exc:   # names only
+        raise SecretRenderError(str(exc)) from None
 
     new = out.with_name(f"{out.name}.tmp-{secrets.token_hex(4)}")
     try:
         os.mkdir(new, 0o700)
         for name, value in (given | derived).items():
             _write(new / name, value.encode("utf-8"), owners[name] if own else None)
+        _write(new / KEY_IDS_FILE, ids.encode("utf-8"), 0 if own else None)
         kept = _carry_over(out, new, own=own)
         _swap(new, out)
     except (OSError, UnicodeError) as exc:
@@ -299,8 +323,50 @@ def render(environment: str, out_dir: Path, *, source: SecretSource, registry: I
     return RenderReport(names=list(given), derived=list(derived), out_dir=out, owners=owners, empty=empty, kept=kept)
 
 
-def check_encrypted(path: Path, registry: Iterable[EnvVar] | None = None) -> list[str]:
-    """What is wrong with the SOPS file at ``path``, by name and without decrypting it; empty when it can be shipped."""
+def read_escrow_recipients(path: Path) -> list[str]:
+    """The public age recipients of ``path``, one per line; ``#`` starts a comment line. ``ValueError`` when the list is
+    missing, empty or broken; it quotes no line, because somebody could have put a private key there."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"{path}: the list of escrow recipients cannot be read: {type(exc).__name__}") from None
+    found: list[str] = []
+    for number, line in enumerate(map(str.strip, lines), start=1):
+        if not line or line.startswith("#"):
+            continue
+        if not _AGE_RECIPIENT.fullmatch(line) or line in found:
+            raise ValueError(f"{path}: line {number} is not one new public age recipient")
+        found.append(line)
+    if not found:
+        raise ValueError(f"{path}: the list names no escrow recipient yet, so a lost deploy key would take every secret with it. The "
+                         "owner adds the public keys of the custodians (docs/runbooks/secrets.md, Escrow)")
+    return found
+
+
+def read_deploy_recipient(sops_file: Path, escrow_recipients: Iterable[str]) -> str:
+    """The public deploy key of ``sops_file``: the only recipient that is not in ``escrow_recipients`` in the first creation rule
+    for that file, in the ``.sops.yaml`` beside it. ``ValueError``, without quoting the rule, when there is not exactly one."""
+    path = sops_file.with_name(CREATION_RULES)
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        rule = next(r for r in document["creation_rules"] if re.search(r.get("path_regex") or "", sops_file.name))
+        listed = rule["age"].split(",") if isinstance(rule["age"], str) else rule["age"]
+        others = {str(r).strip() for r in listed} - set(escrow_recipients)
+    except (OSError, ValueError, yaml.YAMLError, re.error, RecursionError, LookupError, TypeError, AttributeError, StopIteration):
+        others = set()
+    if len(others) != 1 or not _AGE_RECIPIENT.fullmatch("".join(others)):
+        raise ValueError(f"{path}: it must have a rule for {sops_file.name} whose age recipients are the custodians and one other, the "
+                         "deploy key (docs/runbooks/secrets.md, Escrow)")
+    return others.pop()
+
+
+def check_encrypted(path: Path, registry: Iterable[EnvVar] | None = None, *, escrow_recipients: Sequence[str] = (),
+                    deploy_recipient: str | None = None) -> list[str]:
+    """What is wrong with the SOPS file at ``path``, by name and without decrypting it; empty when it can be shipped.
+
+    It must be encrypted to all ``escrow_recipients``, of which none is a problem too, and to exactly one more: the
+    ``deploy_recipient`` when it is given.
+    """
     rows = list(registry) if registry is not None else load_registry()
     strict = sources(rows, "strict")
     supplied = file_secret_sources(rows, "strict")
@@ -339,21 +405,50 @@ def check_encrypted(path: Path, registry: Iterable[EnvVar] | None = None) -> lis
                             else f"{name}: is no secret of a strict environment")
     problems += [f"{name}: missing" for name in supplied
                  if name not in seen and any(row.required_in_strict for row in strict[name])]
-    if not _has_age_recipient(metadata):
-        problems.append("sops: the file names no age recipient")
+    keys = _master_keys(metadata)
+    return problems + _recipient_problems(_age_recipients(keys), set(escrow_recipients), deploy_recipient) + [
+        f"sops: the file can also be opened with {kind}, which is neither the deploy key nor a listed custodian"
+        for kind in _OTHER_KEYS if keys.get(kind)]
+
+
+def _recipient_problems(recipients: set[str], escrow: set[str], deploy: str | None) -> list[str]:
+    if not recipients:
+        return ["sops: the file names no age recipient"]
+    if not escrow:
+        return ["sops: no escrow recipient is known, so the file cannot be checked for them"]
+    problems = [f"sops: the file is not encrypted to the escrow recipient {recipient}" for recipient in sorted(escrow - recipients)]
+    others = sorted(recipients - escrow)
+    if not others:
+        problems.append("sops: the file has no deploy recipient, only custodians can open it")
+    elif deploy is not None:
+        if deploy not in others:
+            problems.append(f"sops: the file is not encrypted to the deploy key {deploy}, so the operator cannot open it")
+        problems += [f"sops: the file is also encrypted to {other}, which is neither the deploy key nor a listed custodian"
+                     for other in others if other != deploy]
+    elif len(others) > 1:
+        problems.append(f"sops: only one recipient, the deploy key, may be missing in the escrow list, but {len(others)} are: {', '.join(others)}")
     return problems
 
 
-def _has_age_recipient(metadata: yaml.Node | None) -> bool:
+def _master_keys(metadata: yaml.Node | None) -> dict[str, object]:
+    """The ``sops`` block of the file; empty when it is missing or broken."""
     if metadata is None:
-        return False
+        return {}
     try:
         document = yaml.safe_load(yaml.serialize(metadata))
     except (yaml.YAMLError, RecursionError, ValueError):
-        return False
-    entries = document.get("age") if isinstance(document, dict) else None
-    return isinstance(entries, list) and bool(entries) and all(
-        isinstance(entry, dict) and str(entry.get("recipient") or "").startswith("age1") for entry in entries)
+        return {}
+    return document if isinstance(document, dict) else {}
+
+
+def _age_recipients(keys: Mapping[str, object]) -> set[str]:
+    """The recipients that can each open the file alone; none when an entry is broken. SOPS writes several key groups, of
+    which one is not enough, under ``key_groups`` and not here."""
+    entries = keys.get("age")
+    if not isinstance(entries, list) or not all(isinstance(entry, dict) and entry.get("enc") for entry in entries):
+        return set()
+    found = {str(entry.get("recipient") or "") for entry in entries}
+    return found if all(recipient.startswith("age1") for recipient in found) else set()
 
 
 def _build_source(args: argparse.Namespace) -> SecretSource:
@@ -366,6 +461,12 @@ def _belongs_to(path: Path, environment: str) -> bool:
         path.name.endswith(".sops.yaml") and path.parent.name == environment and path.parent.parent.name == "history")
 
 
+def _escrow_list(sops_file: Path) -> Path:
+    """The list in the directory of ``<env>.sops.yaml``, also for an earlier version of it below ``history/<env>/``."""
+    directory = sops_file.parent
+    return (directory.parent.parent if directory.parent.name == "history" else directory) / ESCROW_LIST
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m deploy.render_secrets", description=(__doc__ or "").split("\n")[0])
     parser.add_argument("--env", required=True, choices=STRICT_ENVIRONMENTS)
@@ -373,6 +474,8 @@ def _parser() -> argparse.ArgumentParser:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--out", type=Path, metavar="DIR", help="the secrets directory, for example /run/secrets/<env>")
     mode.add_argument("--check", action="store_true", help="look for problems without decrypting")
+    parser.add_argument("--escrow-recipients", type=Path, metavar="L",
+                        help=f"with --check: the public keys of the custodians (default: {ESCROW_LIST} beside the SOPS files)")
     return parser
 
 
@@ -386,10 +489,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = _parser().parse_args(argv)
     except SystemExit as exc:  # argparse: --help (0) or a usage error (2), already reported
         return exc.code if isinstance(exc.code, int) else 2
+    if args.escrow_recipients is not None and not args.check:
+        print("render_secrets: --escrow-recipients belongs to --check", file=sys.stderr)
+        return 2
     if not _belongs_to(args.sops_file, args.env):
         return _fail(f"{args.sops_file} is not the file of {args.env}: expected {args.env}.sops.yaml")
     if args.check:
-        problems = check_encrypted(args.sops_file)
+        try:
+            escrow = read_escrow_recipients(args.escrow_recipients or _escrow_list(args.sops_file))
+            current = args.sops_file.name == f"{args.env}.sops.yaml"
+            deploy = read_deploy_recipient(args.sops_file, escrow) if current else None
+        except ValueError as exc:
+            return _fail(str(exc))
+        problems = check_encrypted(args.sops_file, escrow_recipients=escrow, deploy_recipient=deploy)
         for problem in problems:
             _fail(problem)
         print(f"render_secrets: {args.sops_file.name}: {len(problems)} problems")

@@ -80,6 +80,11 @@ class HypothesisDTO(BaseModel):
     contra_evidence: list[str] = Field(default_factory=list)
     severity: SeverityLevel = SeverityLevel.MILD
     hitop_dimensions: dict[str, Decimal] = Field(default_factory=dict)
+    # All required symptoms of the disorder are there, and its minimum number of criteria. Only a rule can say so: an
+    # hypothesis of the LLM, or of an older stored session, stays False.
+    meets_minimum_criteria: bool = False
+    # The tier of the calibrated confidence (MVP-130). None: not calibrated.
+    confidence_level: ConfidenceLevel | None = None
 
 
 class DifferentialDTO(BaseModel):

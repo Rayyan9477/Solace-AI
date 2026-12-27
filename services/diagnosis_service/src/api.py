@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 import structlog
 
-from .domain.models import DiagnosisSessionForbidden, DiagnosisSessionNotFound
+from .domain.models import DiagnosisHistoryUnavailable, DiagnosisSessionForbidden, DiagnosisSessionNotFound
 from .domain.service import DiagnosisService
 from .schemas import (
     DiagnosisPhase, SeverityLevel,
@@ -393,12 +393,16 @@ async def get_diagnosis_history(
         await _was_erased(diagnosis_service, request.user_id)  # this worker then forgets them, and the history is empty
     logger.info("history_requested", user_id=str(request.user_id),
                 authenticated_user=str(current_user.user_id))
-    result = await diagnosis_service.get_history(
-        user_id=request.user_id,
-        limit=request.limit,
-        include_symptoms=request.include_symptoms,
-        include_differentials=request.include_differentials,
-    )
+    try:
+        result = await diagnosis_service.get_history(
+            user_id=request.user_id,
+            limit=request.limit,
+            include_symptoms=request.include_symptoms,
+            include_differentials=request.include_differentials,
+        )
+    except DiagnosisHistoryUnavailable as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail={
+            "code": "HISTORY_UNAVAILABLE", "message": "Diagnosis history is temporarily unavailable"}) from e
     return DiagnosisHistoryResponse(
         user_id=request.user_id,
         sessions=result.sessions,

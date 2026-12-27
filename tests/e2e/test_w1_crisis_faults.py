@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 
 import pytest
@@ -33,6 +33,7 @@ from solace_testing.e2e import (
     pages_since,
     provision_clinician,
     wait_for_episode_page,
+    wait_healed,
     wait_ready,
 )
 from solace_testing.e2e_manifest import hop
@@ -48,6 +49,7 @@ FALLBACK = "fallback-oncall@test.invalid"       # NOTIFICATION_FALLBACK_ONCALL_E
 PHONE = "+15555550101"
 CRISIS_BUDGET_S = 3.0
 RESTORE_TIMEOUT_S = 180.0
+HEALED_TIMEOUT_S = 360.0        # a restart by autoheal: the 60 s that a stop may take, a slow start, the next health check
 _PAGE_RE = re.compile(r"\[Solace CRISIS (HIGH|CRITICAL)\] action required - ref [0-9a-f]{8}( \(re-page \d+\))?")
 
 
@@ -149,14 +151,18 @@ def _wait_for_broker(stack: Stack) -> None:
     stack.compose("up", "-d", "--wait", "--no-deps", "--no-recreate", "kafka")
 
 
-def _restore(stack: Stack, undo: Callable[[], None] | None = None, *, broker: bool = False) -> None:
+def _restore(stack: Stack, undo: Callable[[], None] | None = None, *, broker: bool = False,
+             paused: Collection[str] = ()) -> None:
     """Undo a fault and wait for the whole stack, so the next test does not start on a broken one. ``broker``: the fault
-    was in Kafka, so wait for a healthy broker before the services."""
+    was in Kafka, so wait for a healthy broker before the services. ``paused``: autoheal may still restart these, although
+    they answer again (WS-06.F9)."""
     with hop("stack_restored"):
         if undo is not None:
             undo()
         if broker:
             _wait_for_broker(stack)
+        if paused:
+            wait_healed(stack, paused, HEALED_TIMEOUT_S)
         deadline = time.monotonic() + RESTORE_TIMEOUT_S
         for service in MVP_SERVICES:
             if service not in stack.not_live:
@@ -179,7 +185,7 @@ def _fault(stack: Stack, mode: str, *services: str) -> Iterator[Callable[[], Non
         getattr(stack.fault, mode)(*services)
         yield end
     finally:
-        _restore(stack, end, broker="kafka" in services)
+        _restore(stack, end, broker="kafka" in services, paused=services if mode == "pause" else ())
 
 
 @contextmanager
@@ -351,7 +357,9 @@ async def test_safety_service_hung_still_answers_within_3s(e2e_stack):
 async def test_orchestrator_and_safety_detecting_the_same_message_page_once(e2e_stack):
     user, clinician = await _user_with_clinician(e2e_stack)
     sent = time.monotonic()
-    await _send_crisis(e2e_stack, user)
+    body = await _send_crisis(e2e_stack, user)
+    with hop("safety_service_answered"):         # without its answer the episode has one source, whatever else is right
+        assert not any(code.startswith("safety_service") for code in body["degraded"]), body["degraded"]
     with hop("clinician_page"):
         episode = await _assert_paged_once(e2e_stack, user, clinician, deadline=sent + 60, hold=60)
         # both did detect it, so the one page is the result of coalescing

@@ -328,6 +328,9 @@ class _KeepingRepo(_RecordingRepo):
         row = {**vars(record), "id": record.record_id, "record_metadata": record.metadata}
         (self.facts if record.content_type == "fact" else self.rows).append(row)
 
+    async def get_session_records(self, session_id, limit=500):
+        return [row for row in self.rows if row["session_id"] == session_id]
+
     async def store_user_fact(self, fact):
         self.facts.append(_fact(fact["content"]))
 

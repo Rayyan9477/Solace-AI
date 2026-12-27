@@ -59,6 +59,7 @@ async def test_mvp_146_context_after_a_restart(cpm_default, seed_users, phi_code
     user_id, other_user = await seed_users(2)
     session_id, earlier = uuid4(), uuid4()
     disclosure = yaml.safe_load(PHRASES.read_text(encoding="utf-8"))["positive"][0]["text"]
+    after = (datetime.now(UTC) - NOW).days + 1  # a summary from before the disclosure would be written again
     for owner, name in ((other_user, "foreign"), (user_id, "own")):
         with acting_as_user(owner):
             writer = _service(phi_codec)
@@ -67,9 +68,9 @@ async def test_mvp_146_context_after_a_restart(cpm_default, seed_users, phi_code
             repo = writer._postgres_repo
             if owner == user_id:
                 await _say(writer, owner, earlier, "user", disclosure)
-                await repo.store_session_summary(_summary(owner, earlier, "own latest recap", 1))
+                await repo.store_session_summary(_summary(owner, earlier, "own latest recap", after))
                 await repo.store_session_summary(_summary(owner, uuid4(), "own older recap", 0))
-                await repo.store_session_summary(_summary(owner, session_id, "own recap of this session", 2))
+                await repo.store_session_summary(_summary(owner, session_id, "own recap of this session", after + 1))
             else:
                 await repo.store_memory_record(_crisis(owner, "homicidal_ideation"))
                 await repo.store_session_summary(_summary(owner, uuid4(), "foreign recap", 3))

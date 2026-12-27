@@ -9,6 +9,9 @@ from pathlib import Path
 import pytest, yaml
 
 REPO = Path(__file__).resolve().parents[2]
+# the references of the compose files, so that a test runs what compose runs
+ALERTMANAGER_IMAGE = "prom/alertmanager:v0.27.0@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5"
+PROMETHEUS_IMAGE = "prom/prometheus:v2.47.0@sha256:c5dd3503828713c4949ae1bccd1d8d69f382c33d441954674a6b78ebe69c3331"
 RULES = REPO / "infrastructure/prometheus/rules/solace.yml"
 RULE_TESTS = REPO / "infrastructure/prometheus/tests/solace_rules_test.yml"
 ALERTMANAGER_DIR = REPO / "infrastructure/alertmanager"
@@ -26,10 +29,12 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total", 
              # a renamed or unexported gauge would silence a crisis rule for ever
              "CrisisMetricMissing": "solace_crisis_alerts_unacknowledged"}
 CRISIS_PATH = {"CrisisAlertDeliveryFailed", "CrisisOutboxBacklog", "NotificationConsumerLag", "CrisisConsumerStalled", "DLQUnresolved",
-               "CrisisAlertsUnacknowledged", "CrisisEventPublishFailures", "CrisisMetricMissing", "TherapyTurnsFailedAtRisk"}
+               "CrisisAlertsUnacknowledged", "CrisisEventPublishFailures", "CrisisMetricMissing", "TherapyTurnsFailedAtRisk",
+               "LogPipelineDown"}   # WS-04.14: without the log pipeline no alert on a CRITICAL line fires
 HEALTHCHECK = ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/healthy"]
 COUNTER_ALERTS = ("CrisisAlertDeliveryFailed", "CrisisEventPublishFailures", "RateLimitBackendErrors", "TokenRevocationCheckErrors",
-                  "MonitoringAlertDeliveryFailed", "TherapyTurnsFailedAtRisk")
+                  "MonitoringAlertDeliveryFailed", "TherapyTurnsFailedAtRisk",
+                  "AuditWriteFailures", "CrisisResourcesLocaleFallback")   # the last two: WS-04.12
 
 def _all_rules():
     return [r for g in yaml.safe_load(RULES.read_text(encoding="utf-8"))["groups"] for r in g["rules"]]
@@ -122,7 +127,8 @@ def test_annotations_never_template_user_data():
 def test_annotations_template_only_infrastructure_labels():
     for rule in _all_rules():
         used = set(re.findall(r"\$labels\.(\w+)", yaml.safe_dump(rule["annotations"], width=10_000)))
-        assert used <= {"service", "group", "topic", "channel"}, rule["alert"]
+        # reason: a fixed code of the counter (unsupported_locale, unknown_locale), never the locale itself
+        assert used <= {"service", "group", "topic", "channel", "mountpoint", "reason"}, rule["alert"]
 
 def test_every_alert_has_a_runbook_section():
     doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8").lower()
@@ -166,9 +172,9 @@ def test_the_runbook_gives_the_whole_time_in_which_a_new_failure_can_go_unmailed
     # a failure during a mail outage has no such bound
     assert "mail outage" in texts["Work on an alert"] and "mail outage" in texts["CrisisAlertDeliveryFailed"]
 
-STRICT_FILES = ["docker-compose.yml", "docker-compose.prod.yml", "docker-compose.observability.yml"]
+STRICT_FILES = ["docker-compose.yml", "docker-compose.prod.yml", "docker-compose.observability.yml", "docker-compose.backup.yml"]
 
-def test_runbook_commands_use_the_production_env_file_and_all_three_compose_files():
+def test_runbook_commands_use_the_production_env_file_and_every_strict_compose_file():
     # without them `up` interpolates another .env and `docker compose ps alertmanager` answers "no such service"
     doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
     exports = dict(re.findall(r"^export (COMPOSE_\w+)=(\S+)$", doc, flags=re.M))
@@ -210,7 +216,7 @@ def test_fragment_adds_alertmanager_without_redefining_base_services():
     frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
     base = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
     am = frag["services"]["alertmanager"]
-    assert am["image"] == "prom/alertmanager:v0.27.0" and "ports" not in am
+    assert am["image"] == ALERTMANAGER_IMAGE and "ports" not in am
     for name, svc in frag["services"].items():
         if name in base["services"]:
             assert "image" not in svc and "build" not in svc, name
@@ -220,7 +226,8 @@ def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage
     base = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
     am = frag["services"]["alertmanager"]
     assert am["entrypoint"] == ["/bin/sh", "/etc/alertmanager-src/render-config.sh"] and "command" not in am
-    assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
+    # monitoring: Prometheus and the relay; logs: the ruler of Loki (WS-04.14)
+    assert am["networks"] == ["monitoring", "logs"] and "monitoring" in base["services"]["prometheus"]["networks"]
     assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
     assert "alertmanager_data" in frag["volumes"]
     assert am["tmpfs"] == ["/run/alertmanager:uid=65534,gid=65534,mode=0700"]
@@ -249,7 +256,7 @@ def test_render_script_has_unix_line_endings():
 @pytest.mark.realinfra
 def test_promtool_rule_unit_tests_pass():
     out = subprocess.run(["docker", "run", "--rm", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
-                          "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "test", "rules", "/etc/prometheus/tests/solace_rules_test.yml"],
+                          "--entrypoint", "promtool", PROMETHEUS_IMAGE, "test", "rules", "/etc/prometheus/tests/solace_rules_test.yml"],
                          capture_output=True, text=True, timeout=180)
     assert out.returncode == 0, out.stdout + out.stderr
 
@@ -268,7 +275,7 @@ def _alertmanager(env, script):
     args = ["docker", "run", "--rm", *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
     for name, value in env.items():
         args += ["-e", f"{name}={value}"]
-    return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
+    return subprocess.run([*args, "--entrypoint", "/bin/sh", ALERTMANAGER_IMAGE, "-c", script],
                           capture_output=True, text=True, timeout=180)
 
 @pytest.mark.integration
@@ -286,7 +293,7 @@ def test_alertmanager_starts_again_after_a_restart_of_its_container():
     name = f"alertmanager-restart-{uuid.uuid4().hex[:8]}"
     docker = partial(subprocess.run, capture_output=True, text=True, timeout=60)
     docker(["docker", "run", "-d", "--name", name, *_tmpfs(), "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro", *env,
-            "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "/etc/alertmanager-src/render-config.sh"], check=True)
+            "--entrypoint", "/bin/sh", ALERTMANAGER_IMAGE, "/etc/alertmanager-src/render-config.sh"], check=True)
     try:
         for start in ("first", "second", "third"):
             if start != "first":

@@ -22,12 +22,16 @@ from src.api_auth import auth_router
 from src.infrastructure.jwt_service import (
     JWTService, JWTConfig, TokenExpiredError, TokenInvalidError, InMemoryTokenBlacklist,
 )
+from src.infrastructure.mfa_repository import InMemoryMFARepository
 from src.infrastructure.password_service import PasswordService, PasswordConfig
 from src.infrastructure.token_service import create_token_service
 from src.infrastructure.encryption_service import create_encryption_service
 from src.domain.service import UserService
+from src.mfa import MFAService
+from src.password_reset import InMemoryPasswordResetTokenStore
 from src.auth import (
-    AuthenticationService, InMemoryRefreshRotationStore, SessionConfig, SessionManager, SessionRevoker,
+    AuthenticationService, InMemoryFailureCounter, InMemoryRefreshRotationStore, SessionConfig, SessionManager, SessionRevoker,
+    StepUpGuard,
 )
 
 from fixtures import (
@@ -77,6 +81,9 @@ def _build_test_app() -> FastAPI:
         state.session_manager = SessionManager(session_config)
         state.session_revoker = SessionRevoker(state.session_manager, blacklist, access_token_ttl=timedelta(minutes=15))
         state.rotation_store = InMemoryRefreshRotationStore()
+        state.step_up_guard = StepUpGuard(InMemoryFailureCounter(), state.session_revoker)
+        state.password_reset_store = InMemoryPasswordResetTokenStore()
+        state.mfa_service = MFAService(InMemoryMFARepository())
         state.auth_service = AuthenticationService(
             session_manager=state.session_manager,
             jwt_service=state.jwt_service,
@@ -391,7 +398,7 @@ class TestOnCallCliniciansRouting:
 
     def _auth_header(self, client: TestClient, role: str) -> dict[str, str]:
         token = client.app.state.service.jwt_service.generate_token_pair(
-            uuid4(), "oncall@example.com", role,
+            uuid4(), "oncall@example.com", role, amr=("pwd", "otp"), mfa=True,
         ).access_token
         return {"Authorization": f"Bearer {token}"}
 

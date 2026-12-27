@@ -21,7 +21,9 @@ def _index(registry, profile):
 
 # WS-04.7's fragment holds alertmanager; the strict renders also run with it once the file exists (WS-03.6)
 OBSERVABILITY = "docker-compose.observability.yml"
-STRICT_FRAGMENTS = [(), (OBSERVABILITY,)] if (REPO / OBSERVABILITY).is_file() else [()]
+BACKUP = "docker-compose.backup.yml"     # WS-03.9: pg-backup, and behind a profile pg-restore and backup
+STRICT_FRAGMENTS = [(), (OBSERVABILITY, BACKUP)]
+ON_DEMAND = ("ops", "restore")           # compose profiles of the fragments; nothing else uses these names
 
 def _fragments(profile):
     return STRICT_FRAGMENTS if profile == "strict" else [()]
@@ -51,7 +53,7 @@ def test_env_example_holds_no_secret_value(registry):
 def test_registered_variables_are_set_for_their_services(render, registry, profile, environment):
     idx = _index(registry, profile)
     for fragments in _fragments(profile):
-        r = render(profile, environment=environment, fragments=fragments)
+        r = render(profile, environment=environment, fragments=fragments, profiles=ON_DEMAND)
         missing = sorted((s, n) for s, names in idx.items() if s in r.services
                          for n in names if n not in r.services[s].get("environment", {}))
         assert not missing, fragments
@@ -60,9 +62,9 @@ def test_registered_variables_are_set_for_their_services(render, registry, profi
 def test_every_app_variable_is_registered(render, registry, profile):
     idx = _index(registry, profile)
     for fragments in _fragments(profile):
-        r = render(profile, fragments=fragments)
+        r = render(profile, fragments=fragments, profiles=ON_DEMAND)
         extra = {s: sorted(set(r.services[s].get("environment", {})) - idx.get(s, set()))
-                 for s in (*APP_SERVICES, "migrate", "caddy", "alertmanager") if s in r.services}
+                 for s in (*APP_SERVICES, "migrate", "caddy", "alertmanager", "pg-backup", "pg-restore", "backup") if s in r.services}
         assert {s: e for s, e in extra.items() if e} == {}, fragments
 
 class _ComposeLoader(yaml.SafeLoader):
@@ -97,7 +99,7 @@ def test_containers_are_project_scoped(render):
 
 def test_no_dev_default_survives_in_strict(render, registry):
     for fragments in STRICT_FRAGMENTS:
-        r = render("strict", fragments=fragments)
+        r = render("strict", fragments=fragments, profiles=ON_DEMAND)
         leaks = sorted((s, v.name) for v in registry if v.dev_default is not None and v.strict_default is None
                        and not v.retired and "strict" in v.profiles for s in v.services
                        if s in r.services and r.container_env(s).get(v.name) == v.dev_default)

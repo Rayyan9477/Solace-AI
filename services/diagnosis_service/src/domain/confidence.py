@@ -5,6 +5,7 @@ Implements Bayesian confidence calibration and consistency scoring.
 from __future__ import annotations
 import math
 import random
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Protocol
@@ -16,6 +17,120 @@ import structlog
 from ..schemas import HypothesisDTO, SymptomDTO, SeverityLevel, ConfidenceLevel
 
 logger = structlog.get_logger(__name__)
+
+
+_TIERS = (ConfidenceLevel.ESCALATE, ConfidenceLevel.LOW, ConfidenceLevel.MEDIUM, ConfidenceLevel.HIGH,
+          ConfidenceLevel.VERY_HIGH)  # ascending
+
+
+def confidence_tier(confidence: float | Decimal) -> ConfidenceLevel:
+    """The tier of a confidence (docs/CLINICAL-VALIDATION.md, 4.5):
+    >= 0.70 = HIGH, 0.50-0.70 = MEDIUM, 0.30-0.50 = LOW, < 0.30 = ESCALATE
+    """
+    value = float(confidence)
+    if value >= 0.70:
+        return ConfidenceLevel.HIGH
+    if value >= 0.50:
+        return ConfidenceLevel.MEDIUM
+    if value >= 0.30:
+        return ConfidenceLevel.LOW
+    return ConfidenceLevel.ESCALATE
+
+
+def level_of(hypothesis: HypothesisDTO) -> ConfidenceLevel:
+    """The level that a hypothesis has, or that of its confidence if that is lower or it has none."""
+    tier = confidence_tier(hypothesis.confidence)
+    return tier if hypothesis.confidence_level is None else min(hypothesis.confidence_level, tier, key=_TIERS.index)
+
+
+# How else the LLM and the advocate write the disorders of the generator. The first name that fits is taken.
+_OTHER_NAMES = tuple((re.compile(rf"\b(?:{others})\b"), name) for others, name in (
+    ("mdd|major depression", "major depressive disorder"),
+    ("gad|generalised anxiety disorder", "generalized anxiety disorder"),
+    ("social phobia", "social anxiety disorder"),
+    ("post ?traumatic stress disorder", "ptsd"),
+    ("adhd combined|attention deficit (?:hyperactivity )?disorder", "adhd"),
+    ("bipolar (?:(?:i|ii|1|2) )?disorder|(?:hypo)?mania|(?:hypo)?manic episodes?", "bipolar"),
+    ("alcoholism|alcohol (?:abuse|dependence|addiction)", "alcohol use disorder"),
+    ("(?:substance|drug) (?:abuse|dependence|addiction)", "substance use disorder"),
+    ("ocd", "obsessive compulsive disorder"),
+    ("bpd", "borderline personality disorder"),
+    ("dysthymia|dysthymic disorder", "persistent depressive disorder"),
+))
+_ANY_DISORDER = re.compile(r"\b(?:disorder|(?:agora)?phobia|bipolar|ptsd|adhd|depression)\b")
+
+
+def _plain_words(text: str) -> str:
+    """The words of a text in lower case, with one name for each disorder of the generator."""
+    words = " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+    for others, name in _OTHER_NAMES:
+        words = others.sub(name, words)
+    return words
+
+
+def _has_name(text: str, name: str) -> bool:
+    """Whether the ``text`` has the ``name``. Both are plain words."""
+    return f" {name} " in f" {text} "
+
+
+# Codes that lie side by side and stand for one disorder of the generator, or for a case of it: another episode, another
+# severity (F10.1 is a mild alcohol use disorder, F10.2 a severe one) or another substance (F11 to F19).
+_CODE_FAMILIES = {"F10": "F10", **{f"F1{n}": "F19" for n in range(1, 10)}, "F30": "F31", "F31": "F31", "F32": "F32",
+                  "F33": "F32", "F90": "F90"}
+
+
+def _code_family(code: str | None) -> str:
+    """The code without what only specifies it: see ``_CODE_FAMILIES``, and the last 0 of F43.10, which stands for
+    "unspecified"."""
+    code = code or ""
+    return _CODE_FAMILIES.get(code[:3]) or re.sub(r"(\.[0-9])0$", r"\1", code)
+
+
+def is_same_disorder(one: HypothesisDTO, other: HypothesisDTO) -> bool:
+    """Whether two hypotheses stand for one disorder: the name of one has that of the other in it, or the code of one is
+    a finer one than that of the other, or of the same family. The LLM words and codes a disorder in its own way."""
+    name, other_name = _plain_words(one.name), _plain_words(other.name)
+    if _has_name(name, other_name) or _has_name(other_name, name):
+        return True
+    code, other_code = _code_family(one.dsm5_code), _code_family(other.dsm5_code)
+    return bool(code and other_code) and (code.startswith(other_code) or other_code.startswith(code))
+
+
+def without_names(texts: list[str], names: list[str] | None) -> list[str]:
+    """The texts that have none of the ``names`` of disorders. None: nobody knows the names, so a text with any
+    disorder in it goes."""
+    if names is None:
+        return [text for text in texts if not _ANY_DISORDER.search(_plain_words(text))]
+    plain = [_plain_words(name) for name in names]
+    return [text for text in texts if not any(_has_name(_plain_words(text), name) for name in plain)]
+
+
+def _is_of_the_rules(hypothesis: HypothesisDTO) -> bool:
+    """Only a rule gives an ICD-11 code."""
+    return bool(hypothesis.icd11_code)
+
+
+def without_free_text(hypotheses: list[HypothesisDTO], symptoms: list[SymptomDTO]) -> list[HypothesisDTO]:
+    """The hypotheses with the evidence that a rule gives: what the ``symptoms`` say that meet a criterion. The model has
+    seen the names of all hypotheses of the rules, and its reasoning can name them in any words."""
+    return [h if _is_of_the_rules(h) else h.model_copy(update={
+        "supporting_evidence": [s.description for s in symptoms if s.name in h.criteria_met]}) for h in hypotheses]
+
+
+def without_escalated(hypotheses: list[HypothesisDTO],
+                      symptoms: list[SymptomDTO]) -> tuple[list[HypothesisDTO], Decimal | None]:
+    """The hypotheses that may be shown and recorded, each with its level, and the highest confidence of the ESCALATE
+    tier, which may not (MVP-130). None if nothing is of that tier.
+
+    A disorder is withheld, not one hypothesis of it: the LLM cannot bring back what the rules are too unsure of. It
+    cannot withhold what they show either. If anything is withheld, no free text of the LLM is left."""
+    levelled = [h.model_copy(update={"confidence_level": level_of(h)}) for h in hypotheses]
+    unsure = [h for h in levelled if h.confidence_level is ConfidenceLevel.ESCALATE]
+    if not unsure:
+        return levelled, None
+    shown = [h for h in levelled if h.confidence_level is not ConfidenceLevel.ESCALATE
+             and (_is_of_the_rules(h) or not any(is_same_disorder(h, u) for u in unsure))]
+    return without_free_text(shown, symptoms), max(h.confidence for h in unsure)
 
 
 class ConfidenceSettings(BaseSettings):
@@ -410,18 +525,8 @@ class ConfidenceCalibrator:
         return min(1.0, uncertainty)
 
     def _determine_confidence_level(self, confidence: float) -> ConfidenceLevel:
-        """Determine categorical confidence level.
-
-        Unified spec thresholds:
-        >= 0.70 = HIGH, 0.50-0.70 = MEDIUM, 0.30-0.50 = LOW, < 0.30 = ESCALATE
-        """
-        if confidence >= 0.70:
-            return ConfidenceLevel.HIGH
-        if confidence >= 0.50:
-            return ConfidenceLevel.MEDIUM
-        if confidence >= 0.30:
-            return ConfidenceLevel.LOW
-        return ConfidenceLevel.ESCALATE
+        """Determine categorical confidence level."""
+        return confidence_tier(confidence)
 
     def _determine_agreement_label(self, agreement: float) -> str:
         """Label sample-consistency agreement per the documented spec.

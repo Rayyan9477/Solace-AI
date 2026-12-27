@@ -22,7 +22,7 @@ from identity_testkit import (
     google_sign_in,
     seed_user,
 )
-from runtime_fakes import fake_runtime
+from runtime_fakes import fake_runtime, strict_token_env
 from structlog.testing import capture_logs
 
 from solace_infrastructure.gdpr.erasure import ErasureIncomplete
@@ -722,6 +722,8 @@ async def test_mvp_102_a_deleted_account_leaves_no_link_so_its_owner_can_start_a
 async def _wire(monkeypatch, **runtime: Any) -> ServiceState:
     for name in ("GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET"):  # off: old links must still be erased
         monkeypatch.delenv(name, raising=False)
+    if runtime.get("environment") == "production":
+        strict_token_env(monkeypatch)
     app = FastAPI()
     app.state.service = ServiceState()
     assert app.state.service.oauth_account_repository is None

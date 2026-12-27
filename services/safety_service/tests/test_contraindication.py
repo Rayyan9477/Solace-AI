@@ -5,6 +5,7 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
+from structlog.testing import capture_logs
 
 from services.safety_service.src.ml.contraindication import (
     ContraindicationChecker,
@@ -166,6 +167,21 @@ class TestContraindicationChecker:
         )
 
         assert result is not None
+
+    @pytest.mark.parametrize("technique", TherapyTechnique)
+    def test_ws_15_f4_the_log_of_a_user_does_not_name_the_technique(
+        self, checker: ContraindicationChecker, technique: TherapyTechnique
+    ) -> None:
+        """The log says how unsafe it is and how many contraindications there are; the result keeps the names."""
+        user_id = uuid4()
+        with capture_logs() as logs:
+            result = checker.check(technique, list(MentalHealthCondition), user_id=user_id)
+
+        assert result.technique is technique
+        assert [line for line in logs if line["event"] == "contraindication_detected"] == ([] if result.is_safe else [
+            {"event": "contraindication_detected", "log_level": "warning", "user_id": str(user_id),
+             "safety_level": result.safety_level, "contraindication_count": len(result.contraindications)}])
+        assert not [name.value for name in TherapyTechnique if name.value.lower() in str(logs).lower()]
 
     def test_check_with_context(self, checker: ContraindicationChecker) -> None:
         """Test check with additional context."""

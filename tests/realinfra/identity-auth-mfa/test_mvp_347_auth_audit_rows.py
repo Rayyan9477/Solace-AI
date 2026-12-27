@@ -113,12 +113,29 @@ async def test_mvp_347_parallel_guessing_on_postgres_is_one_lockout_and_a_failed
         pushed_out = [r for r in await rows() if r["event_type"] == "auth_token_revoked"]
         assert [(r["resource_id"], r["details"]["reason_code"]) for r in pushed_out] == [
             (claims(first["access_token"])["sid"], "session_limit")]
-        answers = await asyncio.gather(
-            *(c.post(LOGIN, json={"email": email, "password": WRONG}) for _ in range(8)))
+        # Every guess has read the open account before the first one is counted, or a late one is the last case below.
+        verify, all_read = state.password_service.verify_password_async, asyncio.Barrier(8)
+
+        async def verify_together(*args):
+            async with asyncio.timeout(30):
+                await all_read.wait()
+            return await verify(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(state.password_service, "verify_password_async", verify_together)
+            answers = await asyncio.gather(
+                *(c.post(LOGIN, json={"email": email, "password": WRONG}) for _ in range(8)))
         assert {r.status_code for r in answers} == {401}
+        found = await rows()
+        assert found_of(found, "auth_lockout") == [("failure", "bad_password")]
+        assert found_of(found, "auth_login_failed")[1:] == [("failure", "bad_password")] * 7
+        locked = await users.get_by_email(email)
+        assert locked.is_locked() and locked.login_attempts == 5
+        # A guess that finds the account locked is refused for that, and its password is not checked (WS-08.14).
+        assert (await c.post(LOGIN, json={"email": email, "password": WRONG})).status_code == 401
     found = await rows()
     assert found_of(found, "auth_lockout") == [("failure", "bad_password")]
-    assert found_of(found, "auth_login_failed")[1:] == [("failure", "bad_password")] * 7
+    assert found_of(found, "auth_login_failed")[8:] == [("denied", "account_unavailable")]
     assert (await audit_runtime.verify_chain()).ok is True
 
 

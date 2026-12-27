@@ -45,9 +45,10 @@ class _DatabaseDown:
 
 
 def _p(uid, *roles, via=None, token_type=None) -> AuthenticatedUser:
+    """With MFA done, so that a refusal here never comes from the missing factor (MVP-344)."""
     return AuthenticatedUser(user_id=str(uid),
                              token_type=token_type or (TokenType.SERVICE if via else TokenType.ACCESS),
-                             roles=list(roles), via_service=via)
+                             roles=list(roles), via_service=via, mfa=True)
 
 
 @pytest.fixture(autouse=True)

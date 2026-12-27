@@ -149,7 +149,9 @@ async def _login(env) -> str:
     api_auth = env.us.mod("api_auth")
     request = SimpleNamespace(client=None, headers={}, app=SimpleNamespace(
         exception_handlers={StarletteHTTPException: raised},
-        state=SimpleNamespace(service=SimpleNamespace(increment_stat=lambda name: None))))
+        state=SimpleNamespace(service=SimpleNamespace(
+            increment_stat=lambda name: None,
+            mfa_service=env.us.mod("mfa").MFAService(env.us.mod("infrastructure.mfa_repository").InMemoryMFARepository())))))
     pair = SimpleNamespace(access_token="a", refresh_token="r", token_type="bearer", expires_in=60)
     try:
         await api_auth.login(

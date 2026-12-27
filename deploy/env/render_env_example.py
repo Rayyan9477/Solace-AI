@@ -5,7 +5,8 @@
 
 One entry per source (env-file key), grouped under ``# --- <group> ---`` headings in registry
 order, each preceded by one comment line with the secret flag, the required-in-strict flag,
-the format and the notes. A derived secret has no entry: nobody supplies it. Secret sources are written blank, except a ``bcrypt`` secret, written
+the format and the notes. A derived secret has no entry: nobody supplies it. Nor has a
+secret of one service (``NAME.<service>``), which only a file can hold. Secret sources are written blank, except a ``bcrypt`` secret, written
 as ``''`` so the operator keeps the single quotes its $ signs need (MVP-117). Non-secret sources show
 their dev default (else their example). A value containing ``$`` or whitespace is single-quoted.
 """
@@ -16,7 +17,14 @@ import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-from deploy.env.registry import PROFILES, REGISTRY_PATH, EnvVar, load_registry, sources
+from deploy.env.registry import (
+    PROFILES,
+    REGISTRY_PATH,
+    EnvVar,
+    is_service_source,
+    load_registry,
+    sources,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
@@ -91,7 +99,7 @@ def render_env_example(registry: Iterable[EnvVar]) -> str:
     groups: dict[str, list[tuple[str, EnvVar, list[EnvVar]]]] = {}
     for source, rows in sources(list(registry)).items():
         primary = _primary(source, rows)
-        if primary.derive is not None:
+        if primary.derive is not None or is_service_source(source):
             continue
         groups.setdefault(primary.group, []).append((source, primary, rows))
     lines = list(HEADER)

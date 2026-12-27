@@ -31,7 +31,11 @@ from services.diagnosis_service.src.schemas import (
     SymptomType,
 )
 from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
-from services.diagnosis_service.tests.runtime_fakes import CapturingDispatcher, CapturingPublisher
+from services.diagnosis_service.tests.runtime_fakes import (
+    CapturingDispatcher,
+    CapturingPublisher,
+    ShowingCalibrator,
+)
 from solace_common.enums import CrisisLevel
 
 SMALL_TALK = "I'm fine, tell me a joke"
@@ -69,7 +73,7 @@ class _Deployment:
             DiagnosisServiceSettings(max_reasoning_time_ms=300 if isinstance(extractor, _SlowExtractor) else 6000),
             symptom_extractor=extractor, differential_generator=DifferentialGenerator(DifferentialSettings()),
             repository=self.repository, event_dispatcher=self.dispatcher, session_store=DiagnosisSessionStore(client=client),
-            event_publisher=self.publisher.publish)
+            event_publisher=self.publisher.publish, calibrator=ShowingCalibrator())
 
     def reader(self) -> DiagnosisService:
         """A worker whose extraction works."""

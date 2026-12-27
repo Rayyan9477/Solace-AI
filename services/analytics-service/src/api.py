@@ -60,6 +60,7 @@ from solace_security.authorization import Role
 from solace_security.middleware import (
     AuthenticatedService,
     AuthenticatedUser,
+    require_mfa_for_roles,
     require_roles,
     require_service_permission,
 )
@@ -72,6 +73,8 @@ router = APIRouter(prefix="/api/v1/analytics", tags=["analytics"])
 # The read routes are for staff only (MVP-234). Clinicians and users, on-behalf-of principals
 # included, get 403. Admins read no PHI here: these are counters (D-18, D-21).
 ANALYTICS_READ_ROLES = (Role.ADMIN.value, Role.SUPERADMIN.value)
+# They need a second factor too (D-08, R-18-06), on every read route.
+_STAFF_MFA = Depends(require_mfa_for_roles(*ANALYTICS_READ_ROLES))
 
 
 _analytics_aggregator: AnalyticsAggregator | None = None
@@ -187,6 +190,12 @@ class MetricsListResponse(BaseModel):
     metrics: list[MetricResponse]
     total: int
     query_time_ms: int
+    # What the answer can speak for: nothing before coverage_start is complete at this window.
+    # counted_from to counted_to is the part of the asked range that was read, with the stored windows
+    # at its edges counted whole. The two are equal when nothing of the range could be read.
+    coverage_start: datetime
+    counted_from: datetime
+    counted_to: datetime
 
 
 class DashboardResponse(BaseModel):
@@ -196,6 +205,8 @@ class DashboardResponse(BaseModel):
     crisis_events_last_24h: int
     event_totals: dict[str, int]
     generated_at: str
+    coverage_start: str
+    crisis_events_counted_from: str
 
 
 class ReportResponse(BaseModel):
@@ -344,7 +355,7 @@ class IngestEventResponse(BaseModel):
     message: str
 
 
-@router.get("/dashboard", response_model=DashboardResponse)
+@router.get("/dashboard", response_model=DashboardResponse, dependencies=[_STAFF_MFA])
 async def get_dashboard(
     current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
     aggregator: AnalyticsAggregator = Depends(get_aggregator),
@@ -364,10 +375,12 @@ async def get_dashboard(
         crisis_events_last_24h=metrics["crisis_events_last_24h"],
         event_totals=metrics["event_totals"],
         generated_at=metrics["generated_at"],
+        coverage_start=metrics["coverage_start"],
+        crisis_events_counted_from=metrics["crisis_events_counted_from"],
     )
 
 
-@router.post("/metrics/query", response_model=MetricsListResponse)
+@router.post("/metrics/query", response_model=MetricsListResponse, dependencies=[_STAFF_MFA])
 async def query_metrics(
     request: MetricQueryRequest,
     current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
@@ -396,6 +409,7 @@ async def query_metrics(
         end_time=query_end,
         labels=request.labels if request.labels else None,
     )
+    counted_from, counted_to = aggregator.store.counted_period(query_start, query_end, window_map[request.window])
 
     response_metrics = [
         MetricResponse(
@@ -420,10 +434,13 @@ async def query_metrics(
         metrics=response_metrics,
         total=len(response_metrics),
         query_time_ms=query_time,
+        coverage_start=aggregator.store.coverage_start(window_map[request.window]),
+        counted_from=counted_from,
+        counted_to=counted_to,
     )
 
 
-@router.get("/metrics/names", response_model=list[str])
+@router.get("/metrics/names", response_model=list[str], dependencies=[_STAFF_MFA])
 async def list_metric_names(
     current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
     aggregator: AnalyticsAggregator = Depends(get_aggregator),
@@ -433,7 +450,7 @@ async def list_metric_names(
     return await aggregator.store.get_metric_names()
 
 
-@router.get("/reports/types", response_model=ReportTypesResponse)
+@router.get("/reports/types", response_model=ReportTypesResponse, dependencies=[_STAFF_MFA])
 async def list_report_types(
     current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
     report_service: ReportService = Depends(get_report_service),
@@ -443,7 +460,7 @@ async def list_report_types(
     return ReportTypesResponse(available_types=[t.value for t in types])
 
 
-@router.post("/reports/generate", response_model=ReportResponse)
+@router.post("/reports/generate", response_model=ReportResponse, dependencies=[_STAFF_MFA])
 async def generate_report(
     report_type: str = Query(description="Type of report to generate"),
     start_time: datetime | None = Query(default=None, description="Start time (UTC)"),
@@ -488,7 +505,7 @@ async def generate_report(
     )
 
 
-@router.get("/reports/{report_type}", response_model=ReportResponse)
+@router.get("/reports/{report_type}", response_model=ReportResponse, dependencies=[_STAFF_MFA])
 async def get_report(
     report_type: str,
     period: Literal["hourly", "daily", "weekly", "monthly"] = Query(default="daily"),
@@ -574,7 +591,7 @@ async def ingest_event(
         )
 
 
-@router.get("/consumer/stats", response_model=ConsumerStatsResponse)
+@router.get("/consumer/stats", response_model=ConsumerStatsResponse, dependencies=[_STAFF_MFA])
 async def get_consumer_stats(
     current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
     consumer: AnalyticsConsumer = Depends(get_consumer),
@@ -584,7 +601,7 @@ async def get_consumer_stats(
     return ConsumerStatsResponse(**stats)
 
 
-@router.get("/stats", response_model=ServiceStatsResponse)
+@router.get("/stats", response_model=ServiceStatsResponse, dependencies=[_STAFF_MFA])
 async def get_service_stats(
     current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
     aggregator: AnalyticsAggregator = Depends(get_aggregator),

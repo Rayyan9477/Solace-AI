@@ -18,7 +18,7 @@ from fastapi import FastAPI
 import fixtures
 import src.domain.service as service_module
 import src.main as main
-from runtime_fakes import fake_runtime
+from runtime_fakes import fake_runtime, strict_token_env
 from solace_infrastructure.runtime import StartupDependencyError
 from solace_infrastructure.runtime.bootstrap import start_service_tokens
 from solace_security import service_auth
@@ -318,7 +318,7 @@ def strict_boot(monkeypatch):
     monkeypatch.setattr(service_auth, "_service_token_manager", None)
     monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment="production"))
     monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
-    monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-signing-key-for-tests-0123456789")
+    strict_token_env(monkeypatch)
     return lambda: _boot(
         fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), pg_pool=object(),
                      environment="production"))

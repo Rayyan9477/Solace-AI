@@ -16,18 +16,23 @@ Fixtures:
   manager, the schema-head check and the Redis client with fakes that append to ``calls``, sets
   ``REDIS_URL``, a random ``AUTH_SECRET_KEY`` (the runtime mints a service token) and valid
   ``ENCRYPTION_*`` and ``AUDIT_HMAC_*`` values (it loads the PHI codec, WS-04.8, and configures the
-  audit trail, WS-04.10), forgets both process-wide objects before and after, and returns the fake
+  audit trail, WS-04.10) and the RS256 token settings of strict (MVP-209; the fake guard gives the
+  starting service its own key, as its container mounts it), forgets both process-wide objects before and after, and returns the fake
   pool. The runtime modules are imported inside the fixture body, so collection never breaks before
   they exist.
+- ``token_keys`` (MVP-209): the public keysets of user and service tokens, and the private key of
+  each service in ``private``; made once per session.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import secrets
 import shutil
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -127,13 +132,25 @@ def strict_secrets(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     return values
 
 
+@pytest.fixture(scope="session")
+def token_keys() -> SimpleNamespace:
+    from solace_security.keys import generate_rsa_keypair
+    from solace_security.service_auth import ServiceIdentity
+    pairs = {s.value: generate_rsa_keypair(s.value) for s in ServiceIdentity}
+    return SimpleNamespace(
+        user_public=json.dumps({"u1": generate_rsa_keypair("u1")[1]}),
+        service_public=json.dumps({name: pair[1] for name, pair in pairs.items()}),
+        private={name: pair[0] for name, pair in pairs.items()},
+    )
+
+
 @pytest.fixture
 def calls():
     return []
 
 
 @pytest.fixture
-def fakes(monkeypatch, calls):
+def fakes(monkeypatch, calls, token_keys):
     from solace_infrastructure.runtime import bootstrap as bs, datastores as ds
     from solace_security.audit_runtime import reset_audit_runtime
     from solace_security.phi_codec import reset_phi_codec
@@ -175,8 +192,14 @@ def fakes(monkeypatch, calls):
     monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "")
     # The runtime replaces the process's token manager; put the old one back afterwards.
     monkeypatch.setattr("solace_security.service_auth._service_token_manager", None)
-    monkeypatch.setattr(bs.ProductionGuards, "assert_startup",
-                        classmethod(lambda cls, env, **kw: calls.append(("guards", tuple(sorted(kw["required_vars"]))))))
+    monkeypatch.setenv("AUTH_ALGORITHM", "RS256")
+    monkeypatch.setenv("AUTH_ACCEPT_LEGACY_HS256", "false")
+    monkeypatch.setenv("AUTH_PUBLIC_KEYS_JSON", token_keys.user_public)
+    monkeypatch.setenv("SERVICE_TOKEN_PUBLIC_KEYS_JSON", token_keys.service_public)
+    def guard(cls, env, *, service_name, required_vars):
+        calls.append(("guards", tuple(sorted(required_vars))))
+        monkeypatch.setenv("SERVICE_TOKEN_PRIVATE_KEY_PEM", token_keys.private[service_name])
+    monkeypatch.setattr(bs.ProductionGuards, "assert_startup", classmethod(guard))
     monkeypatch.setattr(bs, "configure_service_logging", lambda spec: calls.append("logging"))
     reset_phi_codec()
     reset_audit_runtime()

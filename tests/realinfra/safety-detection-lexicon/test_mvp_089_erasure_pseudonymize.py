@@ -17,8 +17,10 @@ from services.safety_service.src.domain.escalation import (
     EscalationManager,
     PostgresEscalationRepository,
 )
+from services.safety_service.src.domain.risk_state import RiskState
 from services.safety_service.src.domain.service import SafetyService, SafetyServiceSettings
 from services.safety_service.src.events import SafetyEventPublisher
+from services.safety_service.src.infrastructure import PostgresRiskStateRepository
 from services.safety_service.src.infrastructure.gdpr import (
     SafetyClinicalTablesEraser,
     build_user_data_erasure,
@@ -306,6 +308,7 @@ async def _seed_clinical(pg_migrated, user: uuid.UUID) -> None:
     await pg_migrated.superuser_fetch(
         "INSERT INTO users (id, created_at, updated_at, encryption_key_id, email, password_hash, display_name) "
         "VALUES ($1, $2, $2, 'none', $3, 'synthetic', 'Synthetic')", user, _NOW, f"{user}@test.invalid")
+    await PostgresRiskStateRepository().save(RiskState(user, "HIGH", _NOW, 1, ("HIGH",)))  # it has no id and no version
     with acting_as_user(user):
         for table, columns in _CLINICAL.items():
             row = {"id": uuid.uuid4(), "user_id": user, "created_at": _NOW, "updated_at": _NOW, **columns}
@@ -320,7 +323,7 @@ async def _seed_clinical(pg_migrated, user: uuid.UUID) -> None:
 
 async def _clinical_rows(pg_migrated, user: uuid.UUID) -> dict[str, int]:
     return {table: (await pg_migrated.superuser_fetch(
-        f"SELECT count(*) AS n FROM {table} WHERE user_id = $1", user))[0]["n"] for table in _CLINICAL}  # noqa: S608
+        f"SELECT count(*) AS n FROM {table} WHERE user_id = $1", user))[0]["n"] for table in (*_CLINICAL, "safety_user_risk_state")}  # noqa: S608
 
 
 async def test_mvp_089_a_deleted_user_leaves_only_pseudonymized_records(pg_migrated, service, plane) -> None:
@@ -339,8 +342,8 @@ async def test_mvp_089_a_deleted_user_leaves_only_pseudonymized_records(pg_migra
     stores = dict(report.stores)
     stores.pop("event_tables")
     assert stores.pop("safety_in_memory_state") > 0
-    assert stores == {"safety_assessments": 1, "safety_plans": 1, "safety_events": 1, "contraindication_checks": 1,
-                      "escalations": 1}
+    assert stores == {"safety_user_risk_state": 1, "safety_assessments": 1, "safety_plans": 1, "safety_events": 1,
+                      "contraindication_checks": 1, "escalations": 1}
     assert set((await _clinical_rows(pg_migrated, user)).values()) == {0}  # risk_factors went with its assessment
     assert set((await _clinical_rows(pg_migrated, other)).values()) == {1}
     assert (await _row(pg_migrated, turn))["user_id"] == crisis_pseudonym(user)
@@ -357,6 +360,6 @@ async def test_mvp_089_the_clinical_tables_are_erased_for_any_caller(pg_migrated
     await _seed_clinical(pg_migrated, user)
     with acting_as_user(uuid.uuid4() if caller == "other_user" else None):
         report = await _erasure(manager).erase(str(user))
-    assert report.total_deleted == 4
+    assert report.total_deleted == 5
     assert set((await _clinical_rows(pg_migrated, user)).values()) == {0}
     await pg_migrated.superuser_fetch("DELETE FROM users WHERE id = $1", user)

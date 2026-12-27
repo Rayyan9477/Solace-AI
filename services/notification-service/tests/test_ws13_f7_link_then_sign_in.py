@@ -40,7 +40,7 @@ def h(monkeypatch):
     app.state.crisis_alerts, app.state.clock = repo, clock
     who = {"id": CLINICIAN}
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
-        user_id=who["id"], token_type=TokenType.ACCESS, roles=["clinician"], permissions=[])
+        user_id=who["id"], token_type=TokenType.ACCESS, roles=["clinician"], permissions=[], mfa=True)
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
     return SimpleNamespace(repo=repo, clock=clock, client=client, who=who, rows=rows)
 
@@ -55,17 +55,20 @@ async def test_who_signs_in_after_the_link_is_recorded_and_audited_once(h) -> No
     await _by_link(h, ep)
     acked_at = h.clock()
     h.clock.advance(120)
-    for who in (CLINICIAN, CLINICIAN, OTHER):
+    # Who is recorded is told the patient, also when they ask again (WS-13.16); who comes later is not.
+    for who, told in ((CLINICIAN, str(ep.user_id)), (CLINICIAN, str(ep.user_id)), (OTHER, None)):
         h.who["id"] = who
         answer = await h.client.post(f"{ALERTS}/{ep.alert_id}/acknowledge", json={"level": "CRITICAL"})
-        assert (answer.status_code, answer.json()["status"]) == (200, "acknowledged")
+        assert (answer.status_code, answer.json()["status"], answer.json()["user_id"]) == (200, "acknowledged", told)
         assert answer.json()["acknowledged_at"] == acked_at.isoformat().replace("+00:00", "Z")
     stored = await h.repo.get(ep.alert_id)
     assert (str(stored.acknowledged_by), stored.acknowledged_at, stored.status) == (CLINICIAN, acked_at, "acknowledged")
     row = {"event_type": "crisis_alert_acknowledged", "outcome": "success", "action": "acknowledge",
            "resource_id": str(ep.alert_id), "subject_user_id": str(ep.user_id)}
     assert h.rows == [row | {"actor_type": "system", "actor_id": "ack_link"},
-                      row | {"actor_type": "user", "actor_id": CLINICIAN}]
+                      row | {"actor_type": "user", "actor_id": CLINICIAN},
+                      row | {"actor_type": "user", "actor_id": CLINICIAN, "event_type": "phi_read",
+                             "action": "acknowledge_repeat"}]
 
 
 async def test_a_level_that_is_not_the_current_one_records_nobody(h) -> None:

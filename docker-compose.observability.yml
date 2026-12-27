@@ -1,17 +1,43 @@
-# Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml.
+# Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml, and
+# node-exporter for the disks of the host, the backups and the nightly audit check (MVP-044, WS-04.12). And autoheal,
+# which restarts an app service whose /live check fails (MVP-119, WS-04.13): Docker itself restarts only what exits.
+# And Alloy and Loki, which keep the logs of the services for 31 days, also when a container is replaced, and alert on
+# the CRITICAL lines that no metric counts (MVP-114, WS-04.14).
 #
 # Add it after the base files, for example:
-#   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.yml up -d
-# Without this file Prometheus still evaluates the rules, but nobody is mailed.
+#   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.yml -f docker-compose.backup.yml up -d
+# Without this file Prometheus still evaluates the rules, but nobody is mailed, a hung service stays hung, and the logs
+# of a replaced container are gone.
 #
-# It adds services only and redefines no base service. The recipient and the relay have no default, so an alert
-# can never go to a placeholder address. The alertmanager environment is exactly the six ALERTMANAGER_* rows of
+# It adds services. Of the base services it only says that the app services depend on alloy, and that grafana and
+# prometheus join the network of the logs (at the end). The recipient and the relay have no default, so an alert can
+# never go to a placeholder address. The alertmanager environment is exactly the six ALERTMANAGER_* rows of
 # deploy/env/env-contract.yaml; the password is a file, like every secret (docker-compose.yml, SECRETS): in strict the
 # file ALERTMANAGER_SMTP_PASSWORD of SOLACE_SECRETS_DIR (empty: no login), never a line of the env file.
 # Runbook: docs/runbooks/alerting.md.
+
+# As x-hardening of docker-compose.yml (MVP-354); an anchor does not reach over files. Nothing here keeps a capability.
+# Compose refuses a pids_limit that deploy.resources.limits does not repeat.
+x-hardening: &hardening
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 256
+
 services:
   alertmanager:
-    image: prom/alertmanager:v0.27.0
+    <<: *hardening
+    # read_only: true in staging and production. Not in dev, where the password is inline in docker-compose.yml: compose
+    # does not start a read-only container with an inline config. Any other ENVIRONMENT has no such file and is refused.
+    extends:
+      file: docker/read-only/${ENVIRONMENT:-development}.yml
+      service: root-filesystem
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+          pids: 256
+    image: prom/alertmanager:v0.27.0@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5
     # renders the config from the environment, refuses an unusable one (exit 64), then execs alertmanager
     entrypoint: ["/bin/sh", "/etc/alertmanager-src/render-config.sh"]
     environment:
@@ -33,6 +59,7 @@ services:
       - /run/alertmanager:uid=65534,gid=65534,mode=0700
     networks:
       - monitoring
+      - logs   # Loki sends its alerts here
     # `docker compose ps alertmanager` shows a hung process as unhealthy
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/healthy"]
@@ -47,5 +74,253 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  node-exporter:
+    image: prom/node-exporter:v1.8.2@sha256:4032c6d5bfd752342c3e631c2f1de93ba6b86c41db6b167b9a35372c139e7706
+    # The proc and sys of the host, or it would list the mounts of its own container.
+    command:
+      - --path.rootfs=/host
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --collector.textfile.directory=/textfile
+    # /host shows it every file of the host, so it runs as a user that owns none and is in no group. Not as the 65534 of
+    # its image: that uid reads the relay password (SECRET_READER_UIDS in deploy/env/registry.py).
+    user: "65533:65533"
+    <<: *hardening
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+          pids: 256
+    volumes:
+      # Docker mounts "/" as rslave by itself, so a volume that is mounted later shows up too. Do not write rslave here:
+      # Docker then refuses to start on a host whose root mount is private, instead of falling back.
+      - /:/host:ro
+      # solace_backup.prom (docker-compose.backup.yml) and solace_audit.prom; every writer has its own file
+      - solace_textfile_metrics:/textfile:ro
+    networks:
+      - monitoring
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9100/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # The only container with the Docker socket. Our rules, not the switches of the image, decide what passes: see the file.
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
+    <<: *hardening
+    read_only: true
+    pids_limit: 64
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 64M
+          pids: 64
+    # the image's own entrypoint writes its rules over ours first
+    entrypoint: ["haproxy", "-db", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]
+    # root without a capability: it owns the socket, so it needs none
+    volumes:
+      - ./infrastructure/docker-socket-proxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - docker_proxy_sock:/sock
+    networks:
+      - socketproxy
+    # healthy: Docker answers through the proxy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2375/_ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Restarts a container of this project with the label solace.autoheal: "true" (the nine app services) that Docker calls
+  # unhealthy. Our loop, not the one of the image: see the file.
+  autoheal:
+    image: willfarrell/autoheal:1.2.0@sha256:31f580ef0279eaced5b38d631b08c474d70d8403c1c2fdd6ddcf2e879d5f3f7c
+    entrypoint: ["/bin/sh", "/autoheal.sh"]
+    <<: *hardening
+    read_only: true
+    pids_limit: 64
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 64M
+          pids: 64
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: solace.autoheal
+      # compose sets it: other stacks can run on this host
+      AUTOHEAL_PROJECT: ${COMPOSE_PROJECT_NAME:?set by docker compose}
+      AUTOHEAL_INTERVAL: "10"
+      AUTOHEAL_START_PERIOD: "90"
+      # The stop_grace_period of the app services, which a restart through the API ignores: safety-service and
+      # orchestrator-service hold crisis events in memory and write them while they stop. curl must wait longer than that.
+      AUTOHEAL_DEFAULT_STOP_TIMEOUT: "60"
+      CURL_TIMEOUT: "120"
+      # a unix socket, so it needs no network at all
+      DOCKER_SOCK: /sock/proxy.sock
+    # the stop signals that it has seen
+    tmpfs: ["/run/autoheal:size=1m"]
+    network_mode: none
+    volumes:
+      - docker_proxy_sock:/sock:ro
+      - ./infrastructure/autoheal/autoheal.sh:/autoheal.sh:ro
+    # longer than CURL_TIMEOUT: it stops only after the restarts that have begun
+    stop_grace_period: 130s
+    depends_on:
+      docker-socket-proxy:
+        condition: service_healthy
+    # healthy: it reaches Docker. The check of the image asks for a process named autoheal and finds itself.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-m", "4", "-o", "/dev/null", "--unix-socket", "/sock/proxy.sock", "http://localhost/containers/json?limit=1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # The logs (MVP-114). Neither has a login and neither publishes a port, so they are on a network of their own: whoever
+  # reaches Loki reads every line, user ids included, and can stop it with one request.
+  loki:
+    image: grafana/loki:3.1.1@sha256:e689cc634841c937de4d7ea6157f17e29cf257d6a320f1c293ab18d46cfea986
+    command: ["-config.file=/etc/loki/loki-config.yml"]
+    user: "10001:10001"
+    <<: *hardening
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1G
+          pids: 256
+    volumes:
+      - ./infrastructure/grafana/loki/loki-config.yml:/etc/loki/loki-config.yml:ro
+      # "fake" is the name of the only tenant when there is no login
+      - ./infrastructure/grafana/loki/rules:/etc/loki/rules/fake:ro
+      - loki_data:/loki
+    tmpfs: ["/tmp"]
+    networks:
+      - logs
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3100/ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Reads the logs through docker-socket-proxy: it has no Docker socket of its own.
+  alloy:
+    image: grafana/alloy:v1.4.2@sha256:625174f60ee3287a4ec9de7e818805f117376f1375169bc73482b41540697376
+    command:
+      - run
+      - /etc/alloy/config.alloy
+      - --storage.path=/var/lib/alloy/data
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --disable-reporting
+    # the user of the image, which runs as root unless told
+    user: "473:473"
+    <<: *hardening
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+          pids: 256
+    environment:
+      # compose sets it: other stacks can run on this host
+      SOLACE_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:?set by docker compose}
+    volumes:
+      - ./infrastructure/grafana/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      # how far it has read each container
+      - alloy_data:/var/lib/alloy/data
+    tmpfs: ["/tmp"]
+    networks:
+      - logs
+      - socketproxy
+    # service_started: neither may hold up the app services, which wait for alloy
+    depends_on:
+      loki:
+        condition: service_started
+      docker-socket-proxy:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/12345 && printf 'GET /-/ready HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # A service writes its last crisis lines while it stops, and compose stops what depends on something before that
+  # thing: so alloy and loki stop after these. A log pipeline that does not start never holds up a service.
+  user-service: &shipped
+    depends_on:
+      alloy:
+        condition: service_started
+        required: false
+  safety-service: *shipped
+  notification-service: *shipped
+  diagnosis-service: *shipped
+  memory-service: *shipped
+  therapy-service: *shipped
+  personality-service: *shipped
+  orchestrator-service: *shipped
+  analytics-service: *shipped
+
+  # next to the networks of docker-compose.yml: one reads the logs, the other asks whether the pipeline works
+  grafana:
+    networks: [logs]
+  prometheus:
+    networks: [logs]
+
+networks:
+  # loki, alloy and who needs them: grafana, prometheus and alertmanager. Nobody else, least of all caddy; no way out of
+  # the host.
+  logs:
+    internal: true
+  # docker-socket-proxy and who reads through it, nobody else; no way out of the host
+  socketproxy:
+    internal: true
+
 volumes:
   alertmanager_data:
+  # the socket of docker-socket-proxy for autoheal
+  docker_proxy_sock:
+  # 31 days of logs, and how far alloy has read
+  loki_data:
+  alloy_data:
+  # the same volume as in docker-compose.backup.yml, whose agent writes it (IF-18)
+  solace_textfile_metrics:

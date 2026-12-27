@@ -290,7 +290,7 @@ async def test_mvp_091_routes_of_a_user_write_audit_rows(trail, route) -> None:
 
 
 async def test_mvp_091_an_erasure_by_an_admin_names_the_erased_user(trail) -> None:
-    admin = _user(OTHER, roles=["admin"])
+    admin = _user(OTHER, roles=["admin"], mfa=True)
     assert (await _call_user_route(_Erases(), "erase", UID, principal=admin)).status_code == 200
     assert trail.rows == [_row("erase", 200, AuditOutcome.SUCCESS, subject=UID, actor=OTHER)]
 

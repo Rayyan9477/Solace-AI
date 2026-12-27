@@ -3,6 +3,7 @@ Solace-AI Personality Service - Domain Events.
 Event definitions for personality service domain events and event handling.
 """
 from __future__ import annotations
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -14,6 +15,9 @@ import structlog
 from .schemas import PersonalityTrait, AssessmentSource, CommunicationStyleType
 
 logger = structlog.get_logger(__name__)
+
+# The history is for tests and debugging only: the bus lives as long as the process.
+_MAX_EVENT_HISTORY = 1000
 
 
 class EventType(str, Enum):
@@ -210,7 +214,7 @@ class EventBus:
     def __init__(self) -> None:
         self._handlers: dict[EventType, list[EventHandler]] = {}
         self._global_handlers: list[EventHandler] = []
-        self._published_events: list[DomainEvent] = []
+        self._published_events: deque[DomainEvent] = deque(maxlen=_MAX_EVENT_HISTORY)
 
     def subscribe(self, event_type: EventType, handler: EventHandler) -> None:
         """Subscribe handler to specific event type."""
@@ -245,8 +249,8 @@ class EventBus:
             await self.publish(event)
 
     def get_published_events(self) -> list[DomainEvent]:
-        """Get all published events (for testing/debugging)."""
-        return self._published_events.copy()
+        """Get the last published events (for testing/debugging)."""
+        return list(self._published_events)
 
     def get_events_by_type(self, event_type: EventType) -> list[DomainEvent]:
         """Get published events filtered by type."""
@@ -255,6 +259,11 @@ class EventBus:
     def clear_published_events(self) -> None:
         """Clear published events history."""
         self._published_events.clear()
+
+    def forget_user(self, user_id: UUID) -> None:
+        """Drop the user's events from the history, for the user's erasure. Safe to repeat."""
+        self._published_events = deque(
+            (event for event in self._published_events if event.user_id != user_id), maxlen=_MAX_EVENT_HISTORY)
 
 
 class EventStore:

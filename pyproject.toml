@@ -129,7 +129,14 @@ omit = [
     "*/migrations/*",
 ]
 
+# MVP-243: scripts/ci/coverage_gate.py holds the report of `run_suites.py --tier unit --coverage OUTDIR` to
+# fail_under (the total) and to [tool.solace.coverage_floors] (safety-critical directories).
+# NOT MEASURED YET: fail_under = 100 cannot pass and stands until the total is measured on the final W5 tree
+# (rounded down). The two floors are the required minimum; raise each to its measured value, rounded down.
 [tool.coverage.report]
+fail_under = 100
+# services without __init__.py would otherwise drop their never-imported files from the total
+include_namespace_packages = true
 exclude_lines = [
     "pragma: no cover",
     "def __repr__",
@@ -139,3 +146,7 @@ exclude_lines = [
     "if TYPE_CHECKING:",
     "@abstractmethod",
 ]
+
+[tool.solace.coverage_floors]
+"services/safety_service/src" = 80
+"src/solace_clinical" = 80

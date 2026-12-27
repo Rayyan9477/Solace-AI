@@ -21,6 +21,8 @@ from solace_events.schemas import BaseEvent, CrisisDetectedEvent, EventMetadata
 logger = structlog.get_logger(__name__)
 
 SERVICE_NAME = "therapy-service"
+# Stands in an event for the name of a technique (WS-15.F4): a name can hint at the treatment, and no consumer needs one.
+WITHHELD = "withheld"
 
 
 class EventType(str, Enum):
@@ -99,13 +101,13 @@ class SessionPhaseChangedEvent(DomainEvent):
 
 @dataclass
 class SessionEndedEvent(DomainEvent):
-    """Event raised when a therapy session ends."""
+    """Event raised when a therapy session ends. ``skills_practiced`` has one ``WITHHELD`` for each skill."""
     event_type: EventType = field(default=EventType.SESSION_ENDED)
     aggregate_type: str = "therapy_session"
 
     @classmethod
     def create(cls, session_id: UUID, user_id: UUID, duration_minutes: int, techniques_count: int, skills_practiced: list[str]) -> SessionEndedEvent:
-        return cls(aggregate_id=session_id, user_id=user_id, payload={"duration_minutes": duration_minutes, "techniques_count": techniques_count, "skills_practiced": skills_practiced})
+        return cls(aggregate_id=session_id, user_id=user_id, payload={"duration_minutes": duration_minutes, "techniques_count": techniques_count, "skills_practiced": [WITHHELD] * len(skills_practiced)})
 
 
 @dataclass
@@ -236,7 +238,7 @@ def to_kafka_event(event: DomainEvent) -> Any:
             modality = TherapyModality.CBT
         return KafkaInterventionDelivered(
             **base, intervention_id=event.aggregate_id,
-            technique=event.payload.get("technique_name", "unknown"),
+            technique=WITHHELD,
             modality=modality,
             user_engagement_score=Decimal(str(event.payload.get("engagement_score", "0.5"))),
         )

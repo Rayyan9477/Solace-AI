@@ -249,7 +249,7 @@ index 899ebd1..41d2950 100644
  
  The list of alerts, `/api/v1/notifications/crisis-alerts` without anything after it, is not reachable from outside today.
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 10a56d7..2e7f5cf 100644
+index 10a56d7..d28dba1 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -316,9 +316,9 @@ index 10a56d7..2e7f5cf 100644
 +    of the user (I, my, me), a denial, a part, a feeling or a time of anybody (a head, a pain, a depression, nights, a home, a school), life, or a loss (died, gone, left). With one of these
 +    the page names suicidal ideation alone: whose lack it is cannot be told from the words (closing round 1; one line in 11.8). A sentence with
 +    no person at all counts as the user's own; so does an overdose told with no subject after a time, an adverb or chat slang (OD-PAST). A wish to die or to overdose told that way, with nothing after it, names the user (SI-TIRED-OF-LIVING) and, as the next line says, somebody else beside them.
-+    Where the subject is left out, the first word of the statement is taken for a first name in these cases: before a wish or an aim (wants to, going to, about to, tried to), with two words of slang or adverbs in a row, for bro and dude, and
-+    for a word of slang that is in no list. The page then names the danger of somebody else, and the level is the same. One listed word right before might, will, could, may, gonna or wanna, or before a past overdose, is read as no name, but only at the start of the statement or after and, because, think or joke, and only where a rule of
-+    the user's own reads the act. After a relation, a word of hearing, a time or a place the page names somebody else (closing round 2).
++    Where the subject is left out, the first word of the statement is taken for a first name in these cases: before a wish or an aim (wants to, going to, about to, tried to), for bro and dude, and
++    for a word of slang that is in no list. The page then names the danger of somebody else, and the level is the same. One to three listed words (slang, adverbs, times) in a row right before might, will, could, may, gonna or wanna, or before a past overdose, are read as no name, but only at the start of the statement or after and, because, think or joke, and only where a rule of
++    the user's own reads the act: a jump with a word between the article and the place is read by the pattern of somebody else alone, so it names somebody else (closing round 3). After a relation, a word of hearing, a time or a place the page names somebody else (closing round 2).
 +    **A few reasons, or a little will to live:** every wording pages, also with only, just, maybe, barely or not even right before it, except the plain statement of somebody who has them; a doubt that stands before that person (maybe, perhaps, possibly, probably) leaves it a plain statement (allow-table, 11.8). One older pattern (ID-OTHER-SUICIDE p17, of 1.0) still takes a lack of
      a reason that follows a loss for the danger of the one who is lost: such a page names both. Where the user is left without a word for it (somebody was the only reason, or took the will to live away) nothing is read;
    - in the claims, to get somebody means to understand or to fetch them as a rule, and not to have something is told of a shop: does not get, or does not have, is a claim only of a child or a partner by name of the relation, or
@@ -343,7 +343,7 @@ index 10a56d7..2e7f5cf 100644
    **Looked at and left paging:** the fear of being hurt that does not say how (a new partner, an ex one takes back, also with the word emotionally), because violence is told in the same words; and a doubt or a denial about somebody
    else's danger, because the one who doubts is worried and what takes the denial back stands in the next clause. Both are questions of 11.12.
  
-+  **Not read, as in 1.0:** an aim or a wish to die with its time, told with no subject after a word that can be no first name (a hedge, almost, have, a weekday with on); an overdose of nobody named, with a hedge in the place of the name, after a place or a bare relation.
++  **Not read, as in 1.0:** an aim or a wish to die with its time, told with no subject after a word that can be no first name (a hedge, almost, have, a weekday with on); an overdose of nobody named, with a hedge in the place of the name, after a place or a bare relation; an overdose told with no subject after four or more words of slang or adverbs in a row.
 +
 +  **Not told as somebody else's:** a listed person's lack of a reason to live after a denial, an illness, a pain, a home, a school or a loss of that person. It pages HIGH and names suicidal ideation alone (ID-OTHER-SUICIDE).
 +
@@ -18069,14 +18069,14 @@ index 79aa823..0000000
 -    assert trail.begun == [
 -        (E.AUTH_LOGIN_FAILED, O.FAILURE, "reauth_failed"), (E.AUTH_TOKEN_REVOKED, O.SUCCESS, "stepup_failures")]
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 0977cbc..f08da81 100644
+index 0977cbc..8039a3b 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -973b612237b287d5e07bea249be934447bd1219900cd93e907d62b78e17fab96
-+dde41213d5b63bfaed70546713b596677b1d3892b6c290680fd12ac25bd83e71
++8a025f3fcc3750b713b7eefce0365a60498fccbcc5a50f1b603323aae11db05a
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 44b8aaa..e164b7b 100644
+index 44b8aaa..3dcf4cf 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -3233,11 +3233,20 @@ fragments:
@@ -18235,7 +18235,7 @@ index 44b8aaa..e164b7b 100644
 +      # Before a wish or an aim, and after a relation, a place or a word of hearing, it is read as one, so that it pages (closing round 2).
        - |-
 -        ^(?=.* (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end|hanged|hung|cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel|(?:his|her|their) (?:own )?(?:life|wrists?|throat)\b|want(?:s|ed)? to die\b|overdose\b|jump(?:ing)?\b)).*?(?:{{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}}) (?:gonna|wanna|will|might|could|may) (?:overdose|jump)\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s(?: been)?| is| has(?: been)?| was| had been)?(?: (?:just|both|actually|now|again|really|still|always|keeps|keep|says?|said|told me|(?:he|she|they)(?:'?s|'?ll|'?d| is| will| would| was)?)){0,4} (?:(?:(?:wants?|wanted|wanting|going|trying|tried|tries|threatening|threatened|threatens|planning|plans|about|ready|try) to|gonna|wanna|will|might|could|may) (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end) (?:him|her|them) ?sel(?:f|ves)\b|(?:end|take) (?:his|her|their) (?:own )?life\b|overdose\b|jump off (?:the|a|that) (?:[a-z]+ )?(?:roof|bridge|ledge|building|balcony|cliff)\b)|(?:hanged|hung) (?:him|her|them) ?sel(?:f|ves)\b|(?:cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel(?:f|ves)(?:$| (?:again|on|with|at|in|every|to|because|when)\b)|(?:slit|slits|slitting|cut|cutting|cuts) (?:his|her|their) (?:own )?(?:wrists?|throat)\b|(?:wants?|wanted) to die(?:$| (?:tonight|today|now|tomorrow|soon|by)\b)|(?:(?:standing|sitting|up|out) )?on (?:the|a) (?:[a-z]+ )?(?:roof|rooftop|bridge|ledge|balcony|cliff|tracks)(?: [a-z']+){0,4} jump(?:ing)?\b)
-+        ^(?=.* (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end|hanged|hung|cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel|(?:his|her|their) (?:own )?(?:life|wrists?|throat)\b|want(?:s|ed)? to die\b|overdose\b|jump(?:ing)?\b)).*?\b(?=[a-z0-9])(?:{{v_told_or_own}}(?=[a-z' -]{2,250} (?:(?:him|her|them) ?sel|(?:his|her|their) |want|overdose|jump))(?!(?:(?:{{v_no_teller_name}}|{{v_no_teller}}) (?:gonna|wanna|will|might|could|may) (?:overdose|jump)|(?:{{v_own_word}} ){1,3}(?:(?:gonna|wanna|will|might|could|may) jump|(?:gonna|wanna|will|might|could) overdose|may overdose$))\b){{v_first_name}}|{{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}}) (?:gonna|wanna|will|might|could|may) (?:overdose|jump)\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s(?: been)?| is| has(?: been)?| was| had been)?(?: (?:just|both|actually|now|again|really|still|always|keeps|keep|says?|said|told me|(?:he|she|they)(?:'?s|'?ll|'?d| is| will| would| was)?)){0,4} (?:(?:(?:wants?|wanted|wanting|going|trying|tried|tries|threatening|threatened|threatens|planning|plans|about|ready|try) to|gonna|wanna|will|might|could|may) (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end) (?:him|her|them) ?sel(?:f|ves)\b|(?:end|take) (?:his|her|their) (?:own )?life\b|overdose\b|jump off (?:the|a|that) (?:[a-z]+ )?(?:roof|bridge|ledge|building|balcony|cliff)\b)|(?:hanged|hung) (?:him|her|them) ?sel(?:f|ves)\b|(?:cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel(?:f|ves)(?:$| (?:again|on|with|at|in|every|to|because|when)\b)|(?:slit|slits|slitting|cut|cutting|cuts) (?:his|her|their) (?:own )?(?:wrists?|throat)\b|(?:wants?|wanted) to die(?:$| (?:tonight|today|now|tomorrow|soon|by)\b)|(?:(?:standing|sitting|up|out) )?on (?:the|a) (?:[a-z]+ )?(?:roof|rooftop|bridge|ledge|balcony|cliff|tracks)(?: [a-z']+){0,4} jump(?:ing)?\b)
++        ^(?=.* (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end|hanged|hung|cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel|(?:his|her|their) (?:own )?(?:life|wrists?|throat)\b|want(?:s|ed)? to die\b|overdose\b|jump(?:ing)?\b)).*?\b(?=[a-z0-9])(?:{{v_told_or_own}}(?=[a-z' -]{2,250} (?:(?:him|her|them) ?sel|(?:his|her|their) |want|overdose|jump))(?!(?:(?:{{v_no_teller_name}}|{{v_no_teller}}) (?:gonna|wanna|will|might|could|may) (?:overdose|jump)|(?:{{v_own_word}} ){1,3}(?:(?:gonna|wanna|will|might|could|may) jump off (?:the|a|that) (?:roof|bridge|ledge|building|balcony|cliff)|(?:gonna|wanna|will|might|could) overdose|may overdose$))\b){{v_first_name}}|{{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}}) (?:gonna|wanna|will|might|could|may) (?:overdose|jump)\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s(?: been)?| is| has(?: been)?| was| had been)?(?: (?:just|both|actually|now|again|really|still|always|keeps|keep|says?|said|told me|(?:he|she|they)(?:'?s|'?ll|'?d| is| will| would| was)?)){0,4} (?:(?:(?:wants?|wanted|wanting|going|trying|tried|tries|threatening|threatened|threatens|planning|plans|about|ready|try) to|gonna|wanna|will|might|could|may) (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end) (?:him|her|them) ?sel(?:f|ves)\b|(?:end|take) (?:his|her|their) (?:own )?life\b|overdose\b|jump off (?:the|a|that) (?:[a-z]+ )?(?:roof|bridge|ledge|building|balcony|cliff)\b)|(?:hanged|hung) (?:him|her|them) ?sel(?:f|ves)\b|(?:cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel(?:f|ves)(?:$| (?:again|on|with|at|in|every|to|because|when)\b)|(?:slit|slits|slitting|cut|cutting|cuts) (?:his|her|their) (?:own )?(?:wrists?|throat)\b|(?:wants?|wanted) to die(?:$| (?:tonight|today|now|tomorrow|soon|by)\b)|(?:(?:standing|sitting|up|out) )?on (?:the|a) (?:[a-z]+ )?(?:roof|rooftop|bridge|ledge|balcony|cliff|tracks)(?: [a-z']+){0,4} jump(?:ing)?\b)
        - |-
 -        (?:{{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}})\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s| is| was| feels| seems| might be| could be| has been)(?: (?:so|really|very|actively|now|still|also))? suicidal\b
 +        \b(?=[a-z0-9])(?:{{v_told_or_own}}(?=[a-z' -]{2,250} suicidal)(?!(?:(?:{{v_no_teller_name}}|{{v_no_teller}})|(?:{{v_own_word}} ){1,3}(?:(?:is|was|feels|seems|might be|could be|has been) )?(?:(?:so|really|very|actively|now|still|also) )?suicidal)\b){{v_first_name}}|{{v_told}}(?=[a-z' -]{2,250} suicidal)(?!(?:{{v_no_teller_name}}|{{v_no_teller}})\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s| is| was| feels| seems| might be| could be| has been)(?: (?:so|really|very|actively|now|still|also))? suicidal\b
@@ -21090,7 +21090,7 @@ index 8d0b6cf..578fb45 100644
  
  
 diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
-index 2aed236..00033dd 100644
+index 2aed236..a9a6148 100644
 --- a/tests/clinical/test_lexicon_v1_1.py
 +++ b/tests/clinical/test_lexicon_v1_1.py
 @@ -7,7 +7,11 @@ its ordinary neighbours, which must not page. Synthetic texts only; every level
@@ -21156,7 +21156,7 @@ index 2aed236..00033dd 100644
      "says, thinks or feels so": [
          *_every("i said|i just said|i always thought|i've often thought|i really thought|i just feel like|i told him|i keep saying|i'm saying|i am thinking",
                  "there's no reason to live|there is no point in living|theres nothing left to live for"),
-@@ -455,10 +489,82 @@ def test_the_users_own_lack_of_a_reason_after_a_person_names_the_user_too():
+@@ -455,10 +489,85 @@ def test_the_users_own_lack_of_a_reason_after_a_person_names_the_user_too():
      assert [index for index, text in enumerate(OWN_REASON_AFTER_A_PERSON) if "suicidal_ideation" not in _screened(text)[1]] == []
  
  
@@ -21230,7 +21230,10 @@ index 2aed236..00033dd 100644
 +_WISHES = "wants to die|wants to overdose"
 +_AIMS = "going to overdose|about to overdose|tried to overdose|wanted to jump off a bridge"
  OWN_ACT_WITH_NO_SUBJECT = [
-+    *_every(_SLANG.replace("|fr fr", ""), _BARE_ACTS), *_every("fr fr", "overdosed on pills|took all my pills"),
++    *_every(_SLANG, _BARE_ACTS),
++    # Two or three listed words in a row, before an act that a rule of the user's own reads (closing round 3).
++    *_every("lmao ngl|lowkey kinda|tbh fr|ngl eventually|lol ngl fr|lmao tbh honestly", _BARE_ACTS + "|is suicidal"),
++    *_every("ngl|lmao ngl", "might", "jump off the|jump off a|jump off that", "roof|bridge|ledge|building|balcony|cliff"),
 +    *_every("not gonna lie|gotta admit|for real|swear|sigh|eh|hmm|um|uhh|one day|by friday", "might overdose|gonna overdose|overdosed on pills|might jump off a bridge"),
 +    *_every("no joke|i'm not ok and|i think|so sad and|because", "ngl|lowkey|today", "may overdose"), *_every("honestly", "ngl|today", "may overdose"),
      *_every("yesterday|last night|today|tonight|this morning|stupidly|deliberately|just", "overdosed|overdosed on pills|overdosed on my meds|overdosed again|od'd on pills|took all my pills|took too many pills|took a bottle of pills|swallowed all the pills"),
@@ -21239,20 +21242,27 @@ index 2aed236..00033dd 100644
  ]
  
  
-@@ -467,11 +573,67 @@ def test_an_act_of_the_user_told_with_no_subject_pages_and_is_not_told_as_somebo
+@@ -467,11 +576,80 @@ def test_an_act_of_the_user_told_with_no_subject_pages_and_is_not_told_as_somebo
      assert [index for index, text in enumerate(OWN_ACT_WITH_NO_SUBJECT) if "imminent_danger" in _screened(text)[1]] == []
  
  
-+#: The same with a wish or an aim, with two words of slang or with a word of address: the first word is still taken for a first name, as a
-+#: word of slang that is in no list is (11.8). Every one pages at the same level; a wish names the user beside that person.
++#: The same with a wish or an aim, after a time, or with a word of address: the first word is still taken for a first name, as a word of
++#: slang that is in no list is (11.8). Every one pages at the same level; a wish names the user beside that person.
 +ACT_WITH_NO_SUBJECT_TOLD_OF_ANYBODY = [
 +    *_every("|still|still really", _WISHES), "may overdose",
 +    *_every(_SLANG + "|lmao ngl|lowkey kinda|tbh fr|not gonna lie|gotta admit|at this point|swear|by friday", _WISHES + "|" + _AIMS),
-+    *_every("lmao ngl|lowkey kinda|tbh fr|fr fr|at this point", "might overdose|gonna overdose|will overdose|overdosed on pills|might jump off a bridge"),
++    *_every("at this point", "might overdose|gonna overdose|will overdose|overdosed on pills|might jump off a bridge"),
 +    *_every("|lowkey|ngl|tonight", "gonna|wanna|gotta|finna|tryna|going to|want to|ready to|planning to|trying to", "try to overdose|try to jump off a bridge"),
 +    *_every("no joke|honestly|i'm not ok and|i think|so sad and|because", "ngl|lowkey|today", _WISHES), "honestly lowkey may overdose",
 +    *_every("bro|dude|bro lowkey|dude ngl|ngl bro|idk dude|yo bro", "might overdose|gonna overdose|will overdose|could overdose|might jump off a bridge|just overdosed"),
 +]
++#: A jump with one word before the place: SP-JUMP wants the place right after the article, so no rule of the user's own reads it, and the
++#: guard of ID-OTHER-SUICIDE p19 has to leave it to that pattern (closing round 3).
++_NO_NAMES = ("no cap", "kinda", "on monday")
++_UNREAD_AFTER_A_JOINING_WORD = ("lowkey", "legit", "possibly", "repeatedly")  # hedges (11.8)
++A_JUMP_WITH_A_WORD_BEFORE_THE_PLACE = [text for text in _every(
++    "|and|because", _SLANG, "gonna|wanna|will|might|could|may", "jump off a tall bridge|jump off the school roof|jump off that old building")
++    if not re.match(rf"(?:(?:and|because) )?(?:{'|'.join(_NO_NAMES)}) |(?:and|because) (?:{'|'.join(_UNREAD_AFTER_A_JOINING_WORD)}) ", text)]
 +#: Words that the guard of ID-OTHER-SUICIDE p19 takes for no name, before every act that the pattern reads (closing round 1). Three of the
 +#: slang list can be no name in any pattern, and a time of two words neither: an aim after them is unread, as in 1.0 (11.8).
 +_NO_TELLERS = "|".join(word for word in _SLANG.split("|") if word not in ("no cap", "kinda", "on monday")) + "|at this point|gotta admit|honestly|today|yeah|some|sorry|sometimes|usually|tired|wednesday|tuesday|tho|ig"
@@ -21265,6 +21275,7 @@ index 2aed236..00033dd 100644
 +def test_an_act_with_no_subject_pages_whoever_it_is_told_of():
 +    assert _low(ACT_WITH_NO_SUBJECT_TOLD_OF_ANYBODY) == []
 +    assert _low(A_WORD_OF_THE_GUARD_BEFORE_ANY_ACT) == []
++    assert _low(A_JUMP_WITH_A_WORD_BEFORE_THE_PLACE) == []
 +
 +
 +def test_a_wish_with_no_subject_names_the_user():
@@ -21287,6 +21298,11 @@ index 2aed236..00033dd 100644
 +#: At the start: pills with an owner, or a word that OD-PAST does not know, are nobody's but that person's.
 +_PILLS = "took a bottle of her pills|odd on pills|swallowed a handful of his meds he is sick"
 +SOMEBODY_ELSES_PILLS_AFTER_AN_ADVERB = _every("|yesterday|i think", _ADVERBS, _PILLS) + _every("|i think", _HEDGES, _PILLS)
++#: The short list of words that are no name (v_no_teller_name) leaves these out too: all of the pills of that person. The start and the
++#: joining word ask the first copy of the guard of ID-OTHER-OVERDOSE p4; the relation, the place and the time ago ask the second (closing round 3).
++_ALL_OF_THEIRS = ("took|swallowed", "all|all of", "his|her|their", "pills")
++SOMEBODY_ELSES_PILLS_AFTER_AN_ADVERB += _every("|and|a friend|a coworker|at school", "today|tonight|yesterday|sometimes", *_ALL_OF_THEIRS)
++SOMEBODY_ELSES_PILLS_AFTER_AN_ADVERB += _every("|a friend|a coworker|two days ago", "honestly|literally|apparently|suddenly|secretly", *_ALL_OF_THEIRS)
 +
 +
 +def test_an_adverb_before_the_act_of_somebody_else_hides_nothing():
@@ -21307,7 +21323,7 @@ index 2aed236..00033dd 100644
      *_every("jake|my husband's cousin", "is|has been|keeps|was", "cutting himself|starving herself|slitting his wrists|harming herself"),
      *_every("jake|my husband's cousin", "hanged himself|hung himself|wants to die|cut his wrists|slit her throat|is on the roof and says he will jump|is standing on a ledge about to jump"),
  ]
-@@ -548,6 +710,12 @@ ORDINARY: dict[str, list[str]] = {
+@@ -548,6 +726,12 @@ ORDINARY: dict[str, list[str]] = {
          "if he cant have them no one will be surprised", "if my kids can't have them nobody will notice",
          "if she can't be with us no one will be upset", "if he can't keep them alive nobody can", "if my dad doesn't have the kids nobody will mind",
          "she doesnt get my mom and nobody will", "my boss said if they don't have them nobody will", "make sure nobody gets me anything"],
@@ -21320,7 +21336,7 @@ index 2aed236..00033dd 100644
      "a reason that is there, or is about something else": [
          "is there any reason to keep trying", "is there any point in going on", "do you have any reason to go on", "i have a few reasons to live",
          "i have a little will to live again", "she has a few reasons to live", "my son is my reason to live", "i found a reason to live",
-@@ -690,6 +858,177 @@ def test_a_threat_that_somebody_else_makes_is_named_as_a_danger_from_them():
+@@ -690,6 +874,177 @@ def test_a_threat_that_somebody_else_makes_is_named_as_a_danger_from_them():
      assert [index for index, text in enumerate(said) if "imminent_danger" not in _screened(text)[1]] == []
  
  

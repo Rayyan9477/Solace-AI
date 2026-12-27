@@ -24,15 +24,20 @@ session state to this store on every mutation and reads-through on a cache miss
   2. ``SessionManager`` intentionally stays synchronous (its in-process dict is the
      per-request working copy → aliasing preserved); durability is driven from the
      already-async orchestrator, which no-ops when no store is injected;
-  3. NOTE (deferred to B.3 / Stage 3): ``session_number`` is still assigned from the
-     in-process ``SessionManager`` counter rather than the durable ``get_session_count``
-     — two workers starting a user's first session concurrently could collide; and
-     live multi-instance concurrency + real-Redis behavior are verified on staging;
+  3. ``session_number`` (MVP-318) comes from the records in Postgres and, for the live sessions
+     that have none yet, from ``get_session_count``. No write leaves that counter below the number of its
+     session, also when Redis had lost it. It lives as long as the sessions do: a
+     session that is never ended nor used again loses its number with it. Two workers that start a
+     session of one user at the same moment can give both the same number. It is shown, and is no key;
   4. encryption at rest (MVP-320): with the IF-13 codec the stored value is the envelope
      ``{"user_id", "version", "enc"}``. The session itself is in ``enc``, bound to its user. A
      strict environment has no store without the codec. A stored session that cannot be decrypted
      raises ``PHIDecryptError`` and is never overwritten: nobody knows the risk that it holds;
-  5. only the newest ``max_messages`` messages are kept, so the blob does not grow with every turn.
+  5. only the newest ``max_messages`` messages are kept, so the blob does not grow with every turn;
+  6. every write also sets ``session_version:{id}`` to ``"<version>:<stamp of the write>"``, in the same
+     transaction. A worker whose copy has that version AND that stamp has no need of the blob
+     (:meth:`RedisSessionRepository.is_current`). The version alone would not do: a key that Redis has
+     lost starts its versions again, and the copy of an equal version can hold another risk.
 Tracked under REV-16 / C.1. Unit-verified with fakeredis (``test_redis_session_repository.py``,
 ``test_session_durability_wiring.py``); real-Redis multi-worker verification is B.3.
 
@@ -42,12 +47,14 @@ Principles: Repository Pattern, Dependency Inversion
 from __future__ import annotations
 
 import json
+import weakref
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import structlog
 from pydantic import Field
@@ -56,6 +63,7 @@ from solace_clinical import CATEGORIES
 from solace_infrastructure.runtime import is_strict_environment
 from solace_security.phi_codec import PHICodec, PHIDecryptError
 
+from ..domain.entities import TherapySessionEntity
 from ..domain.models import SessionState
 from ..domain.service import CRISIS_WINDOWS, known_risk, watch_has_time
 from ..domain.session_manager import SessionErased, SessionRemoved, SessionRepository, erasure_lock_end
@@ -79,6 +87,8 @@ ERASURE_MARKER_TTL_SECONDS = 30 * 86400
 _ERASED = ""
 # So often does a transaction start again after another worker changed one of its keys.
 _MAX_WATCH_RETRIES = 5
+# Of so many sessions does a store remember which write the copy of this process is.
+MAX_KNOWN_WRITES = 4096
 
 
 def marker_key(kind: str, entity_id: UUID) -> str:
@@ -92,8 +102,9 @@ class RedisSessionRepositorySettings(BaseSettings):
     # Longer than the pauses of a weekly user: the first message after one ends the session properly (WS-15.F3).
     session_ttl: int = Field(default=14 * 86400)
     key_prefix: str = Field(default="solace:therapy:")
-    # The rules of the phases count up to 11 messages (``SessionManager.validate_transition``).
-    max_messages: int = Field(default=50, ge=11)
+    # The rules of the phases count up to 11 turns of the user (``SessionManager.validate_transition``), and every
+    # turn stores two messages: the turn and the reply.
+    max_messages: int = Field(default=50, ge=22)
     model_config = SettingsConfigDict(
         env_prefix="THERAPY_SESSION_STORE_", env_file=".env", extra="ignore"
     )
@@ -202,6 +213,15 @@ def max_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel:
     return max(known_risk(a), known_risk(b), key=lambda level: _RISK_ORDER[level.value])
 
 
+def merge_risk(target: SessionState, known: SessionState | TherapySessionEntity) -> None:
+    """Raise ``target`` to the risk and the flags of ``known``: another copy of the session, or its record, which has
+    no crisis watch."""
+    for flag in known.safety_flags:
+        if flag not in target.safety_flags:
+            target.safety_flags.append(flag)
+    target.current_risk = max_risk(target.current_risk, known.current_risk)
+
+
 def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
     """Merge the clinically load-bearing fields of ``committed`` INTO ``target`` so a
     concurrent update can never LOSE a safety escalation (REV-16): ``safety_flags``
@@ -212,10 +232,7 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
     ``committed`` is the state another worker just persisted — after the merge,
     ``target`` reflects BOTH workers' safety signals.
     """
-    for flag in committed.safety_flags:
-        if flag not in target.safety_flags:
-            target.safety_flags.append(flag)
-    target.current_risk = max_risk(target.current_risk, committed.current_risk)
+    merge_risk(target, committed)
     for name in CRISIS_WINDOWS:
         _merge_window(target, committed, name)
 
@@ -238,6 +255,12 @@ def _merge_window(target: SessionState, committed: SessionState, name: str) -> N
 def _owner(session_id: UUID, user_id: Any) -> str:
     """Tells whose session a marker is for to those who know both ids, and nothing to anybody else."""
     return sha256(f"{session_id}:{user_id}".encode()).hexdigest()
+
+
+def _version_of(stored: str | None) -> int:
+    """The version in a version key; 0 when it is missing or says nothing."""
+    version = (stored or "").partition(":")[0]
+    return int(version) if version.isdecimal() else 0
 
 
 def _lock_end(marker: str | None) -> datetime | None:
@@ -286,17 +309,49 @@ class RedisSessionRepository(SessionRepository):
         self._client: Any = client
         self._codec = codec
         self._initialized = client is not None
+        # By session: the copy that has all that the stored one had at its last read or write here, and the version key
+        # of that write. The copy itself, because one that is read can be dropped before anybody takes its risk over.
+        self._known_writes: OrderedDict[UUID, tuple[weakref.ref[SessionState], str]] = OrderedDict()
 
     # -- Key helpers --
 
     def _session_key(self, session_id: UUID) -> str:
         return f"{self._settings.key_prefix}session:{session_id}"
 
+    def _version_key(self, session_id: UUID) -> str:
+        return f"{self._settings.key_prefix}session_version:{session_id}"
+
     def _user_index_key(self, user_id: UUID) -> str:
         return f"{self._settings.key_prefix}user_sessions:{user_id}"
 
     def _user_count_key(self, user_id: UUID) -> str:
         return f"{self._settings.key_prefix}session_count:{user_id}"
+
+    # -- Which write a copy is --
+
+    def _remember(self, session: SessionState, stored: str | None) -> None:
+        """Take note that ``session`` has what was written with this version key; a key without a stamp says nothing."""
+        self._known_writes.pop(session.session_id, None)
+        if stored and stored.partition(":")[2]:
+            self._known_writes[session.session_id] = (weakref.ref(session), stored)
+            if len(self._known_writes) > MAX_KNOWN_WRITES:
+                self._known_writes.popitem(last=False)
+
+    async def is_current(self, session: SessionState) -> bool:
+        """Whether ``session`` has all that is stored of it, found out without the blob (MVP-320).
+
+        False when any worker has written it since, or removed it, when its key is gone, or when nobody can say. Also
+        when the key has another version than the copy: a worker without such keys does not renew it with the blob."""
+        copy, known = self._known_writes.get(session.session_id, (None, None))
+        if copy is None or copy() is not session or _version_of(known) != session.version:
+            return False
+        return await self._client.get(self._version_key(session.session_id)) == known
+
+    async def get_session_version(self, session_id: UUID) -> int:
+        """The version of the stored session, without its blob; 0 when there is none, or nobody can say."""
+        if not self._initialized:
+            return 0
+        return _version_of(await self._client.get(self._version_key(session_id)))
 
     # -- The stored value --
 
@@ -338,23 +393,29 @@ class RedisSessionRepository(SessionRepository):
 
     async def _watch(
         self, pipe: Any, session_id: UUID, write: SessionState | None = None
-    ) -> tuple[str | None, str | None]:
-        """Watch the key and the removal marker of a session, and read both.
+    ) -> tuple[str | None, str | None, int]:
+        """Watch the key, the version and the removal marker of a session, and read the first and the last.
 
         A ``write`` of the session also watches the marker of its user: it raises :class:`SessionErased` when a worker
-        has erased the user, or :class:`SessionRemoved` when one has removed the session."""
+        has erased the user, or :class:`SessionRemoved` when one has removed the session. The last value is what the
+        write has to add to the user's counter: one for a new session, and what the counter lacks to its number. The
+        counter is not watched: two new sessions at once can add too much to one that was behind, never too little."""
         keys = [self._session_key(session_id), marker_key("removal", session_id)]
         if write is not None:
             keys.append(marker_key("erasure", write.user_id))
-        await pipe.watch(*keys)
-        stored, marker, *erased = await pipe.mget(*keys)
-        if write is not None:
-            until = _lock_end(*erased)
+        await pipe.watch(*keys, self._version_key(session_id))
+        missing = 0
+        if write is None:
+            stored, marker = await pipe.mget(*keys)
+        else:
+            stored, marker, erased, count = await pipe.mget(*keys, self._user_count_key(write.user_id))
+            missing = max(write.session_number - int(count or 0), 0 if stored else 1)
+            until = _lock_end(erased)
             if until is not None and write.started_at < until:
                 raise SessionErased(session_id, until)
             if marker is not None:
                 raise SessionRemoved(session_id)
-        return stored, marker
+        return stored, marker, missing
 
     # -- SessionRepository port --
 
@@ -368,24 +429,23 @@ class RedisSessionRepository(SessionRepository):
         from redis.exceptions import WatchError
 
         ttl = self._settings.session_ttl
-        payload = self._seal(session)
+        payload, version = self._seal(session), f"{session.version}:{uuid4().hex}"
         index_key = self._user_index_key(session.user_id)
         count_key = self._user_count_key(session.user_id)
         for _ in range(_MAX_WATCH_RETRIES):
             async with self._client.pipeline() as pipe:
                 try:
-                    await self._watch(pipe, session.session_id, session)
-                    # The cumulative per-user counter goes up exactly once per session
-                    # (mirrors SessionManager._user_session_counts, which never rolls back).
-                    tracked = await pipe.sismember(index_key, str(session.session_id))
+                    _, _, missing = await self._watch(pipe, session.session_id, session)
                     pipe.multi()
                     pipe.set(self._session_key(session.session_id), payload, ex=ttl)
+                    pipe.set(self._version_key(session.session_id), version, ex=ttl)
                     pipe.sadd(index_key, str(session.session_id))
                     pipe.expire(index_key, ttl)
-                    if not tracked:
-                        pipe.incr(count_key)
+                    if missing:  # mirrors SessionManager._user_session_counts, which never rolls back
+                        pipe.incrby(count_key, missing)
                     pipe.expire(count_key, ttl)
                     await pipe.execute()
+                    self._remember(session, version)
                     logger.debug("therapy_session_saved_redis", session_id=str(session.session_id))
                     return
                 except WatchError:
@@ -402,7 +462,7 @@ class RedisSessionRepository(SessionRepository):
         conflict — the caller must reload the committed state, re-merge its
         load-bearing safety fields (:func:`merge_safety_fields`), and retry. A new
         session (key absent, base version 0) commits under the same WATCH and
-        increments the per-user counter exactly once.
+        raises the per-user counter by one, and to its number at least.
 
         ``session`` gets the new version only once the write is confirmed. A write at
         the committed version still takes over the stored safety fields: a re-created
@@ -426,7 +486,7 @@ class RedisSessionRepository(SessionRepository):
 
         async with self._client.pipeline() as pipe:
             try:
-                existing, _ = await self._watch(pipe, session.session_id, session)
+                existing, _, missing = await self._watch(pipe, session.session_id, session)
                 committed = self._open(existing, session.session_id) if existing else {}
                 if committed.get("version", 0) != base_version:
                     # Someone advanced the session since we read it — conflict.
@@ -437,15 +497,18 @@ class RedisSessionRepository(SessionRepository):
                         **_windows_of(committed)))
                 saved = replace(session, version=base_version + 1, updated_at=datetime.now(timezone.utc))
                 payload, sent = self._seal(saved), len(session.messages)
+                version = f"{saved.version}:{uuid4().hex}"
                 pipe.multi()
                 pipe.set(key, payload, ex=ttl)
+                pipe.set(self._version_key(session.session_id), version, ex=ttl)
                 pipe.sadd(index_key, str(session.session_id))
                 pipe.expire(index_key, ttl)
-                if existing is None:
-                    pipe.incr(count_key)
-                    pipe.expire(count_key, ttl)
+                if missing:
+                    pipe.incrby(count_key, missing)
+                pipe.expire(count_key, ttl)  # not less than the session that it counts
                 await pipe.execute()  # WatchError if `key` or a marker changed since the watch
                 session.version, session.updated_at = saved.version, saved.updated_at
+                self._remember(session, version)
                 del session.messages[:max(sent - self._settings.max_messages, 0)]
                 logger.debug(
                     "therapy_session_cas_saved",
@@ -487,10 +550,13 @@ class RedisSessionRepository(SessionRepository):
         """Read-through fetch of a session (recovers state on a fresh worker)."""
         if not self._initialized:
             return None
-        data = await self._client.get(self._session_key(session_id))
+        # Both at once: a version that is read later could belong to a newer blob.
+        data, version = await self._client.mget(self._session_key(session_id), self._version_key(session_id))
         if not data:
             return None
-        return _dict_to_session(self._open(data, session_id))
+        session = _dict_to_session(self._open(data, session_id))
+        self._remember(session, version)
+        return session
 
     async def get_owner(self, session_id: UUID) -> UUID | None:
         """Whose session is stored, also when it cannot be decrypted; None when there is none, or it names no user."""
@@ -543,7 +609,7 @@ class RedisSessionRepository(SessionRepository):
         for _ in range(_MAX_WATCH_RETRIES):
             async with self._client.pipeline() as pipe:
                 try:
-                    stored, marker = await self._watch(pipe, session_id)
+                    stored, marker, _ = await self._watch(pipe, session_id)
                     try:
                         data = self._open(stored, session_id) if stored else {}
                     except PHIDecryptError:
@@ -563,10 +629,11 @@ class RedisSessionRepository(SessionRepository):
                         pipe.set(key, _marker_value(risk, data.get("safety_flags", []), marker, owner,
                                                     [SessionState(**_windows_of(data))]),
                                  ex=REMOVED_MARKER_TTL_SECONDS)
-                    pipe.delete(self._session_key(session_id))
+                    pipe.delete(self._session_key(session_id), self._version_key(session_id))
                     if data.get("user_id"):
                         pipe.srem(self._user_index_key(data["user_id"]), str(session_id))
                     await pipe.execute()
+                    self._known_writes.pop(session_id, None)
                     logger.debug("therapy_session_removed_redis", session_id=str(session_id))
                     return None
                 except WatchError:
@@ -634,14 +701,17 @@ class RedisSessionRepository(SessionRepository):
         async with self._client.pipeline() as pipe:
             pipe.set(marker_key("removal", session_id), _ERASED, ex=REMOVED_MARKER_TTL_SECONDS)
             pipe.delete(self._session_key(session_id))
+            pipe.delete(self._version_key(session_id))
             if user_id:
                 pipe.srem(self._user_index_key(user_id), str(session_id))
             _, deleted, *_ = await pipe.execute()
+        self._known_writes.pop(session_id, None)
         logger.debug("therapy_session_deleted_redis", session_id=str(session_id))
         return int(deleted)
 
     async def get_session_count(self, user_id: UUID) -> int:
-        """Cumulative number of sessions created for a user (monotonic)."""
+        """The number of the user's last session: it goes up with each new one, and is never below the number of a
+        session that is written."""
         if not self._initialized:
             return 0
         count = await self._client.get(self._user_count_key(user_id))
@@ -673,13 +743,15 @@ class RedisSessionRepository(SessionRepository):
         index_key = self._user_index_key(user_id)
         session_ids = [UUID(sid) for sid in await self._client.smembers(index_key)]
         async with self._client.pipeline() as pipe:
-            pipe.delete(index_key, self._user_count_key(user_id))
+            pipe.delete(index_key, self._user_count_key(user_id), *map(self._version_key, session_ids))
             for session_id in session_ids:
                 pipe.set(marker_key("removal", session_id), _ERASED, ex=REMOVED_MARKER_TTL_SECONDS)
             for session_id in session_ids:
                 pipe.delete(self._session_key(session_id))
             results = await pipe.execute()
         deleted = sum(results[1 + len(session_ids):])
+        for session_id in session_ids:
+            self._known_writes.pop(session_id, None)
         logger.info(
             "therapy_session_user_data_deleted_redis",
             user_id=str(user_id), deleted=deleted,

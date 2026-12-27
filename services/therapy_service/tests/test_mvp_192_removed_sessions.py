@@ -86,6 +86,34 @@ def _once(owner, name: str, *, before=None, after=None) -> None:
     setattr(owner, name, _call)
 
 
+def _at_read(store, *, before=None, after=None) -> None:
+    """:func:`_once` for the next read of a session: of its blob or, for a copy that is current, of its version alone."""
+    is_current, get_session = store.is_current, store.get_session
+
+    def _done() -> None:
+        store.is_current, store.get_session = is_current, get_session
+
+    async def _is_current(session):
+        if before:
+            _done()
+            await before()
+        if current := await is_current(session):
+            _done()
+            if after:
+                await after()
+        return current
+
+    async def _get_session(session_id):
+        _done()
+        if before:
+            await before()
+        result = await get_session(session_id)
+        if after:
+            await after()
+        return result
+    store.is_current, store.get_session = _is_current, _get_session
+
+
 def _at_exec(store, action) -> None:
     """Run ``action`` between the check of the next write and its EXEC."""
     client, pipeline = store._client, store._client.pipeline
@@ -117,7 +145,7 @@ def _assert_answered(result, text: str, how: str) -> None:
 async def test_a_session_removed_during_the_read_of_a_turn_stays_removed(when, how, text) -> None:
     worker = _Worker()
     await worker.start()
-    _once(worker.store, "get_session", **{when: lambda: worker.remove(how)})
+    _at_read(worker.store, **{when: lambda: worker.remove(how)})
     _assert_answered(await worker.turn(text), text, how)
     await worker.assert_gone()
 
@@ -351,7 +379,7 @@ async def test_a_crisis_message_that_came_before_the_end_is_recorded(point) -> N
             return uuid4()
         worker.orch._crisis_publisher = _publish
     else:
-        _once(worker.store, "get_session", after=lambda: worker.remove("end"))
+        _at_read(worker.store, after=lambda: worker.remove("end"))
     assert (await worker.turn(CRITICAL_TEXT)).risk_level == RiskLevel.CRITICAL
     record = await _record(worker)
     assert record.current_risk == RiskLevel.CRITICAL

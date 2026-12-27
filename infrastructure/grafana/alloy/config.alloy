@@ -1,0 +1,70 @@
+// Alloy (MVP-114, WS-04.14): reads the container logs through docker-socket-proxy (never the Docker socket) and sends
+// them to Loki. Only the lines of this compose project, and only of the services below: not postgres, kafka or caddy,
+// whose lines can hold statement text or a one-time token in a query string.
+// Labels: service and container. No content of a line is ever read here, so nothing of it can become a label.
+logging {
+	level = "warn"
+}
+
+discovery.docker "containers" {
+	host = "tcp://docker-socket-proxy:2375"
+	refresh_interval = "5s"
+
+	// The stopped ones too, so that how far each was read is not forgotten and a restart does not send it all again.
+	// Only a running container is read: one that ends for good within about 10 s of its start is never shipped.
+	filter {
+		name   = "status"
+		values = ["running", "restarting", "paused", "exited", "dead"]
+	}
+
+	filter {
+		name   = "label"
+		values = ["com.docker.compose.project=" + env("SOLACE_COMPOSE_PROJECT")]
+	}
+}
+
+discovery.relabel "containers" {
+	targets = discovery.docker.containers.targets
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+		regex         = env("SOLACE_COMPOSE_PROJECT")
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		regex         = "migrate|alertmanager|user-service|safety-service|notification-service|diagnosis-service|memory-service|therapy-service|personality-service|orchestrator-service|analytics-service"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		target_label  = "service"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "/(.*)"
+		target_label  = "container"
+	}
+}
+
+loki.source.docker "containers" {
+	host = "tcp://docker-socket-proxy:2375"
+	targets          = discovery.relabel.containers.output
+	refresh_interval = "5s"
+	forward_to       = [loki.write.loki.receiver]
+}
+
+loki.write "loki" {
+	endpoint {
+		url = "http://loki:3100/loki/api/v1/push"
+
+		// Without end: with a limit a batch is dropped, and its lines are never read again. Until Loki answers, the readers
+		// wait where they are. LogPipelineDown sees the retries. Docker rotates on meanwhile: what it rotates away before it
+		// is read never gets to Loki, and no metric counts it (docs/runbooks/alerting.md, Finding logs).
+		max_backoff_retries = 0
+		max_backoff_period  = "30s"
+	}
+}

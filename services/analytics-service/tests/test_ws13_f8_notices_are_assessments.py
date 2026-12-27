@@ -188,9 +188,9 @@ async def test_only_the_count_of_that_turn_gets_the_higher_level(analytics_consu
     events = [*others, _at(_notice(**ids), now), _at(_assessment("CRITICAL", detection_layer=3, **ids), now)]
     assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"ELEVATED": 3, "CRITICAL": 1}
     buckets = analytics_aggregator.store._buckets["safety.assessments"].values()
-    assert sorted((b.labels["risk_level"], b.labels["detection_layer"], b.count, int(b.sum_value), len(b.values))
-                  for b in buckets) == [("CRITICAL", "3", 1, 1, 1), ("ELEVATED", "1", 1, 1, 1),
-                                        ("ELEVATED", "1", 1, 1, 1), ("ELEVATED", "2", 1, 1, 1)]
+    assert sorted((b.labels["risk_level"], b.labels["detection_layer"], b.count, int(b.sum_value))
+                  for b in buckets) == [("CRITICAL", "3", 1, 1), ("ELEVATED", "1", 1, 1),
+                                        ("ELEVATED", "1", 1, 1), ("ELEVATED", "2", 1, 1)]
 
 
 @pytest.mark.asyncio
@@ -239,19 +239,54 @@ async def test_two_events_of_a_turn_that_are_handled_at_the_same_time_count_once
 @pytest.mark.asyncio
 async def test_a_higher_level_that_the_full_store_drops_does_not_remove_the_count(
         analytics_consumer, analytics_aggregator, monkeypatch) -> None:
+    """The cap holds for each label set (WS-18.18), so another turn fills the place of the higher level."""
     monkeypatch.setattr(analytics_aggregator, "_store", MetricsStore(max_windows_per_metric=1))
     ids, now = {"user": uuid4(), "turn": uuid4()}, datetime.now(timezone.utc)
-    events = (_at(_notice("LOW", **ids), now), _at(_assessment("CRITICAL", **ids), now - timedelta(minutes=5)))
-    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"LOW": 1}
+    events = (_at(_assessment("CRITICAL"), now), _at(_notice("LOW", **ids), now),
+              _at(_assessment("CRITICAL", **ids), now - timedelta(minutes=5)))
+    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"CRITICAL": 1, "LOW": 1}
     # the turn is remembered with the level that is counted, so a later event can still raise it
-    assert await _levels(analytics_consumer, analytics_aggregator, _at(_notice(**ids), now)) == {"ELEVATED": 1}
+    assert await _levels(analytics_consumer, analytics_aggregator, _at(_notice(**ids), now)) == {
+        "CRITICAL": 1, "ELEVATED": 1}
 
 
 @pytest.mark.asyncio
 async def test_a_count_that_the_full_store_has_dropped_is_not_taken_from_another_turn(
         analytics_consumer, analytics_aggregator, monkeypatch) -> None:
+    """The two windows that the cap keeps for ELEVATED (for each label set, WS-18.18) are the other two turns."""
     monkeypatch.setattr(analytics_aggregator, "_store", MetricsStore(max_windows_per_metric=2))
     ids, now = {"user": uuid4(), "turn": uuid4()}, datetime.now(timezone.utc)
     events = [_at(_notice(**ids), now - timedelta(minutes=9)), _at(_notice(), now - timedelta(minutes=6)),
               _at(_notice(), now - timedelta(minutes=3)), _at(_assessment("CRITICAL", **ids), now)]
-    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"ELEVATED": 1, "CRITICAL": 1}
+    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"ELEVATED": 2, "CRITICAL": 1}
+
+
+@pytest.mark.asyncio
+async def test_the_level_rises_after_the_minutes_were_folded_into_an_hour(analytics_consumer, analytics_aggregator) -> None:
+    ids, store, now = {"user": uuid4(), "turn": uuid4()}, analytics_aggregator.store, datetime.now(timezone.utc)
+    await _levels(analytics_consumer, analytics_aggregator, _at(_notice(**ids), now), _at(_notice(), now))
+    store._compact("safety.assessments", now + timedelta(hours=4))
+    assert {b.window.window_type.value for b in store._buckets["safety.assessments"].values()} == {"hour"}
+    late = _at(_assessment("CRITICAL", **ids), now)
+    assert await _levels(analytics_consumer, analytics_aggregator, late) == {"ELEVATED": 1, "CRITICAL": 1}
+
+
+@pytest.mark.asyncio
+async def test_a_turn_counts_once_when_its_level_is_counted_as_other(
+        analytics_consumer, analytics_aggregator, monkeypatch) -> None:
+    monkeypatch.setattr(analytics_aggregator, "_store", MetricsStore(max_label_sets_per_metric=1))
+    ids = {"user": uuid4(), "turn": uuid4()}
+    events = (_notice("LOW"), _notice("LOW", **ids), _notice(**ids))
+    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"LOW": 1, "other": 1}
+    assert await _levels(analytics_consumer, analytics_aggregator, _assessment("CRITICAL", **ids)) == {"LOW": 1, "other": 1}
+    stats = await analytics_aggregator.store.get_statistics()
+    assert stats["total_records"] - stats["records_evicted"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_level_without_counts_gives_its_place_in_the_store_back(
+        analytics_consumer, analytics_aggregator, monkeypatch) -> None:
+    monkeypatch.setattr(analytics_aggregator, "_store", MetricsStore(max_label_sets_per_metric=2))
+    ids = {"user": uuid4(), "turn": uuid4()}
+    events = (_notice("LOW", **ids), _assessment("CRITICAL", **ids), _notice())
+    assert await _levels(analytics_consumer, analytics_aggregator, *events) == {"CRITICAL": 1, "ELEVATED": 1}

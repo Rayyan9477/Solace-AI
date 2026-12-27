@@ -27,9 +27,9 @@ from solace_events.errors import NonRetryableEventError
 from solace_events.schemas import EVENT_REGISTRY, BaseEvent
 
 try:
-    from .aggregations import AnalyticsAggregator, MetricBucket, as_utc
+    from .aggregations import AnalyticsAggregator, as_utc
 except ImportError:
-    from aggregations import AnalyticsAggregator, MetricBucket, as_utc
+    from aggregations import AnalyticsAggregator, as_utc
 
 logger = structlog.get_logger(__name__)
 
@@ -250,15 +250,10 @@ class EventFilter:
 class _CountedTurn:
     """The assessment that was counted for a turn: where the store holds it, and what it stands for."""
     level: str
-    detection_layer: int
+    labels: dict[str, str]
     counted_at: datetime
     # A notice was counted, and the assessment that the safety service publishes for the same turn has not come yet.
     notice_only: bool
-
-    def is_in(self, bucket: MetricBucket) -> bool:
-        """Whether ``bucket`` is the one that ``track_safety_assessment`` counted this assessment in."""
-        labels = {"risk_level": self.level, "detection_layer": str(self.detection_layer)}
-        return bucket.labels == labels and bucket.window.contains(self.counted_at)
 
 
 class AnalyticsEventProcessor:
@@ -360,9 +355,10 @@ class AnalyticsEventProcessor:
             crisis_level = str(level or "NONE")
             await self._aggregator.track_crisis_event(crisis_level, detection_layer, timestamp=event.timestamp)
         elif event.event_type == "safety.escalation.triggered":
+            crisis_level = payload.get("crisis_level")
             await self._aggregator.track_escalation(
                 priority=str(payload.get("priority", "unknown")),
-                crisis_level=str(payload.get("crisis_level", "NONE")),
+                crisis_level=None if crisis_level is None else str(crisis_level),
                 timestamp=event.timestamp,
             )
         elif event.event_type == "safety.assessment.completed":
@@ -395,7 +391,9 @@ class AnalyticsEventProcessor:
                     return
                 # The store reads a time in the future as now.
                 counted_at = min(as_utc(event.timestamp), datetime.now(timezone.utc))
-                counted = _CountedTurn(level, detection_layer, counted_at, notice_only)
+                labels = self._aggregator.store.stored_labels(
+                    "safety.assessments", {"risk_level": level, "detection_layer": str(detection_layer)})
+                counted = _CountedTurn(level, labels, counted_at, notice_only)
                 if known is None or self._replace_count(known, counted):
                     known = counted
             else:
@@ -407,21 +405,19 @@ class AnalyticsEventProcessor:
     def _replace_count(self, lower: _CountedTurn, higher: _CountedTurn) -> bool:
         """Take the count of ``lower`` out of the store. Not when the store did not keep ``higher``: a turn is never lost."""
         store = self._aggregator.store
-        buckets = store._buckets.get("safety.assessments", {})
-        if not any(higher.is_in(bucket) for bucket in buckets.values()):
+        if store.find_bucket("safety.assessments", higher.labels, higher.counted_at) is None:
             return False
-        for key, bucket in buckets.items():
-            if lower.is_in(bucket):
-                bucket.count -= 1
-                bucket.sum_value -= bucket.values.pop()  # every value of a counter is 1
-                if not bucket.count:
-                    del buckets[key]
-                store._stats["records_evicted"] += 1  # it stays total_records minus what the store holds
-                break
+        store.remove_count("safety.assessments", lower.labels, lower.counted_at)
         return True
 
     async def _handle_therapy_event(self, event: AnalyticsEvent) -> None:
-        """Handle therapy-related events."""
+        """Count a started session and a delivered intervention, each from its own event."""
+        if event.event_type == "therapy.session.started":
+            await self._aggregator.track_therapy_session_started(timestamp=event.timestamp)
+            return
+        if event.event_type != "therapy.intervention.delivered":
+            logger.debug("therapy_event_not_counted", event_type=safe_event_type(event.event_type))
+            return
         modality = event.payload.get("modality", "unknown")
         technique = event.payload.get("technique", "unknown")
         engagement = event.payload.get("user_engagement_score")
@@ -525,8 +521,12 @@ class AnalyticsConsumer:
         self._consume_task = asyncio.create_task(self.consume_loop())
 
     async def stop(self) -> None:
-        """Stop the consumer."""
+        """Stop the consumer: end its task, then process what it had already taken."""
         self._running = False
+        if self._consume_task is not None:
+            self._consume_task.cancel()
+            # wait(), not await: the task's cancellation is expected, a cancel of stop() is not.
+            await asyncio.wait({self._consume_task})
         if self._batch:
             await self._process_batch()
         logger.info("analytics_consumer_stopped", metrics=self._metrics.to_dict())
@@ -609,9 +609,15 @@ class AnalyticsConsumer:
                     self._event_queue.get(),
                     timeout=self._config.batch_timeout_ms / 1000,
                 )
-                event = AnalyticsEvent.from_raw(event_data)
+                try:
+                    event = AnalyticsEvent.from_raw(event_data)
+                    wanted = self._filter.should_process(event)
+                except Exception as e:
+                    self._metrics.record_failure()
+                    logger.error("consume_loop_error", error_type=type(e).__name__)
+                    continue
 
-                if self._filter.should_process(event):
+                if wanted:
                     self._batch.append(event)
 
                 if len(self._batch) >= self._config.batch_size:
@@ -631,20 +637,24 @@ class AnalyticsConsumer:
         if not self._batch:
             return
 
-        batch = self._batch
-        self._batch = []
+        size = len(self._batch)
         self._metrics.batches_processed += 1
 
         start_time = datetime.now(timezone.utc)
         processed = 0
         failed = 0
 
-        for event in batch:
+        for _ in range(size):
+            # Taken one at a time, so that a stop part-way leaves the rest for stop() to process.
+            event = self._batch.pop(0)
             try:
                 await self._processor.process(event)
                 processing_time = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-                self._metrics.record_event(event.category, processing_time // max(1, len(batch)))
+                self._metrics.record_event(event.category, processing_time // size)
                 processed += 1
+            except asyncio.CancelledError:
+                self._metrics.record_failure()
+                raise
             except Exception as e:
                 self._metrics.record_failure()
                 failed += 1
@@ -653,7 +663,7 @@ class AnalyticsConsumer:
         total_time = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
         logger.info(
             "batch_processed",
-            batch_size=len(batch),
+            batch_size=size,
             processed=processed,
             failed=failed,
             total_time_ms=total_time,

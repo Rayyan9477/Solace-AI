@@ -15,7 +15,7 @@ def test_mvp_314_no_unguarded_service_route() -> None:
 
 
 @pytest.mark.parametrize("service, status_code", [
-    ("orchestrator-service", 200), ("therapy-service", 200), ("personality-service", 403), ("analytics-service", 403)])
+    ("orchestrator-service", 200), ("therapy-service", 403), ("personality-service", 403), ("analytics-service", 403)])
 async def test_mvp_314_only_a_service_that_may_read_diagnosis_gets_the_status(service, status_code) -> None:
     app = create_application()
     app.state.diagnosis_service = DiagnosisService()

@@ -3,8 +3,8 @@ Solace-AI Diagnosis Service - DSM-5-TR/HiTOP Differential Generation.
 Generates clinical hypotheses with confidence scores and dimensional mapping.
 """
 from __future__ import annotations
-import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -14,6 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
 from ..schemas import SymptomDTO, HypothesisDTO, SymptomType, SeverityLevel
+from .symptom_extractor import parse_llm_json
 
 if TYPE_CHECKING:
     from services.shared.infrastructure.llm_client import UnifiedLLMClient
@@ -35,9 +36,53 @@ DIFFERENTIAL_PROMPT = (
 )
 
 
+# The exclusions of the criteria that a symptom shows. The others (a medical condition, another diagnosis) have none in
+# the MVP, nor has "psychotic".
+EXCLUSION_SYMPTOMS: Mapping[str, frozenset[str]] = {
+    "bipolar_history": frozenset({"elevated_mood"}),
+    "bipolar": frozenset({"elevated_mood"}),
+    "substance_induced": frozenset({"substance_use"}),
+    "psychotic": frozenset(),
+}
+# The time of these is no minimum: from the stressor to the onset, and the window in which the criteria were met.
+_TIME_IS_NO_MINIMUM = frozenset({"adjustment_disorder", "alcohol_use_disorder", "substance_use_disorder"})
+_DURATION = re.compile(r"([0-9]{1,4})[\s_]+(day|week|month|year)s?\b")
+# Four weeks count as a month and twelve months as a year, so that the same time in another unit is not shorter.
+_DAYS = {"day": 1, "week": 7, "month": 28, "year": 336}
+
+# The only form of a code that a hypothesis of the LLM may have, and the severities that it may give.
+_LLM_CODE = re.compile(r"F[0-9]{2}(?:\.[0-9]{1,2})?")
+_SEVERITIES = {level.value.lower(): level for level in SeverityLevel}
+
+
+def _duration_days(text: str | None) -> int | None:
+    """The days of a stated duration ("for 3 weeks") or of a requirement ("2_weeks"). None if it names no number."""
+    match = _DURATION.search(text or "")
+    return int(match[1]) * _DAYS[match[2]] if match else None
+
+
 def _plain(name: str) -> str:
     """The name of a symptom without the differences in spelling that the LLM may bring in."""
     return re.sub(r"[\s_-]+", "_", name.strip().lower())
+
+
+def without_residual(hypotheses: list[HypothesisDTO]) -> list[HypothesisDTO]:
+    """The hypotheses without Adjustment Disorder if another disorder meets its criteria: it is a residual diagnosis
+    (DSM-5)."""
+    if any(h.meets_minimum_criteria for h in hypotheses):
+        return [h for h in hypotheses if not _is_adjustment(h)]
+    return hypotheses
+
+
+def ranked(hypotheses: list[HypothesisDTO]) -> list[HypothesisDTO]:
+    """The hypotheses in the order of a differential: those that meet their minimum criteria first, then by confidence.
+    A residual diagnosis that they exclude is dropped."""
+    return sorted(without_residual(hypotheses), key=lambda h: (h.meets_minimum_criteria, h.confidence), reverse=True)
+
+
+def _is_adjustment(hypothesis: HypothesisDTO) -> bool:
+    """By its code or its name: the LLM may give a finer code, or another wording."""
+    return (hypothesis.dsm5_code or "").startswith("F43.2") or "adjustment disorder" in hypothesis.name.lower()
 
 
 class DifferentialSettings(BaseSettings):
@@ -396,16 +441,19 @@ class DifferentialGenerator:
     async def generate(self, symptoms: list[SymptomDTO],
                        user_context: dict[str, Any]) -> DifferentialResult:
         """Generate differential diagnosis from symptoms. Without a symptom that meets a criterion of a disorder there
-        is no hypothesis of it, whatever its confidence, and without any symptom the LLM is not asked."""
+        is no hypothesis of it, whatever its confidence, and without any symptom the LLM is not asked. A disorder that
+        meets its minimum criteria is a hypothesis however low its confidence is: a residual one must not replace it."""
         self._stats["generations"] += 1
         result = DifferentialResult()
         symptom_names = {s.name for s in symptoms}
         hypotheses: list[tuple[str, float, dict[str, Any]]] = []
         for disorder, criteria in self._dsm5_criteria.items():
-            confidence, details = self._calculate_match_confidence(symptom_names, symptoms, criteria)
-            if details["criteria_met"] and confidence >= self._settings.min_confidence_threshold:
+            confidence, details = self._calculate_match_confidence(symptom_names, symptoms, disorder, criteria)
+            if details["meets_minimum_criteria"] or (
+                    details["criteria_met"] and confidence >= self._settings.min_confidence_threshold):
                 hypotheses.append((disorder, confidence, details))
-        hypotheses.sort(key=lambda x: x[1], reverse=True)
+        # As in ``ranked``: a disorder that meets its criteria is never cut off for one that does not.
+        hypotheses.sort(key=lambda x: (x[2]["meets_minimum_criteria"], x[1]), reverse=True)
         for disorder, confidence, details in hypotheses[:self._settings.max_hypotheses]:
             criteria = self._dsm5_criteria[disorder]
             severity = self._determine_severity(details["criteria_met_count"], criteria)
@@ -422,6 +470,7 @@ class DifferentialGenerator:
                 supporting_evidence=[s.description for s in symptoms if s.name in details["criteria_met"]],
                 severity=severity,
                 hitop_dimensions=self._calculate_hitop_scores(symptoms),
+                meets_minimum_criteria=details["meets_minimum_criteria"],
             )
             result.hypotheses.append(hypothesis)
 
@@ -466,48 +515,77 @@ class DifferentialGenerator:
                 task_type="diagnosis",
                 max_tokens=600,
             )
-            parsed = json.loads(response.strip())
-            given = {_plain(s.name): s.name for s in symptoms}
-            llm_hypotheses: list[HypothesisDTO] = []
-            for item in parsed["hypotheses"]:
-                confidence = float(item.get("confidence", 0.5))
-                if confidence < self._settings.min_confidence_threshold:
-                    continue
-                criteria = item.get("criteria_met")
-                # Only a symptom that the model was given can support a hypothesis. It may name others.
-                names = [_plain(c) for c in criteria if isinstance(c, str)] if isinstance(criteria, list) else []
-                criteria_met = [given[name] for name in dict.fromkeys(names) if name in given]
-                if not criteria_met:
-                    continue
-                llm_hypotheses.append(HypothesisDTO(
-                    hypothesis_id=uuid4(),
-                    name=item.get("name", "Unknown"),
-                    dsm5_code=item.get("dsm5_code", ""),
-                    icd11_code="",
-                    confidence=Decimal(str(round(confidence, 2))),
-                    confidence_interval=(
-                        Decimal(str(max(0, confidence - 0.15))),
-                        Decimal(str(min(1, confidence + 0.15))),
-                    ),
-                    criteria_met=criteria_met,
-                    criteria_missing=[],
-                    supporting_evidence=[item.get("reasoning", "")],
-                    severity=SeverityLevel.MODERATE,
-                    hitop_dimensions=self._calculate_hitop_scores(symptoms),
-                ))
-            logger.info("llm_differential_generated", count=len(llm_hypotheses))
-            return llm_hypotheses
-        except (json.JSONDecodeError, KeyError, ValueError) as e:
-            # Only the type is logged: the error's text may quote the answer.
-            logger.debug("llm_differential_parse_failed", error_type=type(e).__name__)
         except Exception as e:
+            # Only the type is logged: the error's text may quote the answer.
             logger.warning("llm_differential_failed", error_type=type(e).__name__)
-        result.degraded.append("llm_unavailable")
-        return []
+            result.degraded.append("llm_unavailable")
+            return []
+        parsed = parse_llm_json(response)
+        items = parsed.get("hypotheses") if isinstance(parsed, dict) else parsed
+        if not isinstance(items, list):
+            logger.warning("llm_differential_parse_failed")
+            result.degraded.append("llm_bad_response")
+            return []
+        given = {_plain(s.name): s.name for s in symptoms}
+        hitop_dimensions = self._calculate_hitop_scores(symptoms)
+        llm_hypotheses: list[HypothesisDTO] = []
+        skipped = 0
+        for item in items:
+            try:
+                hypothesis = self._hypothesis_of(item, given, hitop_dimensions)
+            except Exception:  # its text may quote the answer
+                skipped += 1
+                continue
+            if hypothesis is not None:
+                llm_hypotheses.append(hypothesis)
+        if skipped:
+            logger.warning("llm_differential_item_skipped", count=skipped)
+            result.degraded.append("llm_bad_response")
+        logger.info("llm_differential_generated", count=len(llm_hypotheses))
+        return llm_hypotheses
 
-    def _calculate_match_confidence(self, symptom_names: set[str], symptoms: list[SymptomDTO],
+    def _hypothesis_of(self, item: dict[str, Any], given: dict[str, str],
+                       hitop_dimensions: dict[str, Decimal]) -> HypothesisDTO | None:
+        """The hypothesis of one item of an answer, or None if the LLM is not sure enough or no symptom of ``given``
+        supports it. Raises if the item is invalid."""
+        confidence = float(item.get("confidence", 0.5))
+        if not 0 <= confidence <= 1:
+            raise ValueError("invalid item")
+        if confidence < self._settings.min_confidence_threshold:
+            return None
+        criteria = item.get("criteria_met")
+        # Only a symptom that the model was given can support a hypothesis. It may name others.
+        names = [_plain(c) for c in criteria if isinstance(c, str)] if isinstance(criteria, list) else []
+        criteria_met = [given[name] for name in dict.fromkeys(names) if name in given]
+        if not criteria_met:
+            return None
+        code = item.get("dsm5_code")
+        code = code.strip().upper() if isinstance(code, str) else ""
+        if not _LLM_CODE.fullmatch(code):
+            raise ValueError("invalid item")
+        severity = item.get("severity")
+        return HypothesisDTO(
+            hypothesis_id=uuid4(),
+            name=item.get("name", "Unknown"),
+            dsm5_code=code,
+            icd11_code="",  # the prompt does not ask for it, and nothing here could check it
+            confidence=Decimal(str(round(confidence, 2))),
+            confidence_interval=(
+                Decimal(str(max(0, confidence - 0.15))),
+                Decimal(str(min(1, confidence + 0.15))),
+            ),
+            criteria_met=criteria_met,
+            criteria_missing=[],
+            supporting_evidence=[item.get("reasoning", "")],
+            severity=(_SEVERITIES.get(_plain(severity), SeverityLevel.MODERATE) if isinstance(severity, str)
+                      else SeverityLevel.MODERATE),
+            hitop_dimensions=dict(hitop_dimensions),
+        )
+
+    def _calculate_match_confidence(self, symptom_names: set[str], symptoms: list[SymptomDTO], disorder: str,
                                      criteria: dict[str, Any]) -> tuple[float, dict[str, Any]]:
-        """Calculate confidence score for diagnosis match."""
+        """Calculate confidence score for diagnosis match. Too few criteria, a present exclusion and a stated duration
+        that is too short each lower it (D-05, MVP-126); none of them removes a disorder that meets its criteria."""
         required = set(criteria["required_symptoms"])
         supporting = set(criteria["supporting_symptoms"])
         all_criteria = required | supporting
@@ -525,11 +603,21 @@ class DifferentialGenerator:
         confidence = min(base_confidence + severity_boost, 0.95)
         if len(required_met) < len(required):
             confidence *= 0.7
+        if len(met) < criteria["min_criteria"]:
+            confidence *= len(met) / criteria["min_criteria"]
+        if any(EXCLUSION_SYMPTOMS.get(key, frozenset()) & symptom_names for key in criteria["exclusions"]):
+            confidence *= 0.5
+        if disorder not in _TIME_IS_NO_MINIMUM:
+            stated = [days for s in symptoms if s.name in met and (days := _duration_days(s.duration)) is not None]
+            needed = _duration_days(criteria["duration_requirement"])
+            if stated and needed is not None and max(stated) < needed:
+                confidence *= 0.7
         details = {
             "criteria_met": list(met),
             "criteria_missing": list(missing),
             "criteria_met_count": len(met),
             "required_met": list(required_met),
+            "meets_minimum_criteria": bool(required) and required <= met and len(met) >= criteria["min_criteria"],
         }
         return confidence, details
 

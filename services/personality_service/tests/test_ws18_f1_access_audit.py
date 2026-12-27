@@ -220,7 +220,7 @@ def test_the_spelling_of_an_id_does_not_take_the_person_out_of_a_refusal(recorde
 @pytest.mark.parametrize("spelling", SPELLINGS)
 def test_an_admin_deletion_names_the_target_in_every_spelling(recorded: list, spelling) -> None:
     route, orchestrator = ("DELETE", "/user/{user_id}"), _orchestrator()
-    assert _call(_app(orchestrator, user=_user(CALLER, roles=["admin"])), route, spelling).status_code == 204
+    assert _call(_app(orchestrator, user=_user(CALLER, roles=["admin"], mfa=True)), route, spelling).status_code == 204
     [target] = orchestrator.delete_user_data.await_args.args
     _assert_row(recorded, route, actor=("user", CALLER), subject=str(target),
                 outcome=AuditOutcome.SUCCESS, status_code=204)
@@ -310,7 +310,7 @@ def test_a_service_acting_for_a_user_on_a_user_route_is_the_actor(recorded: list
 
 def test_an_admin_deletion_names_the_target(recorded: list) -> None:
     route = ("DELETE", "/user/{user_id}")
-    assert _call(_app(user=_user(CALLER, roles=["admin"])), route).status_code == 204
+    assert _call(_app(user=_user(CALLER, roles=["admin"], mfa=True)), route).status_code == 204
     _assert_row(recorded, route, actor=("user", CALLER), subject=PATIENT,
                 outcome=AuditOutcome.SUCCESS, status_code=204)
 

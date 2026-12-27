@@ -1,0 +1,51 @@
+# cfn-guard rules for solace-staging.yaml (MVP-043, D-25). They hold for whatever the template gets later.
+#   cfn-guard validate -d infrastructure/aws-staging/solace-staging.yaml -r infrastructure/aws-staging/guard/solace-staging.guard
+
+let volumes = Resources.*[ Type == 'AWS::EC2::Volume' ]
+let instances = Resources.*[ Type == 'AWS::EC2::Instance' ]
+let groups = Resources.*[ Type == 'AWS::EC2::SecurityGroup' ]
+let ingress_rules = Resources.*[ Type == 'AWS::EC2::SecurityGroupIngress' ]
+let buckets = Resources.*[ Type == 'AWS::S3::Bucket' ]
+let keys = Resources.*[ Type == 'AWS::KMS::Key' ]
+
+rule every_ebs_volume_is_encrypted when %volumes !empty {
+    %volumes.Properties.Encrypted == true <<an EBS volume is not encrypted>>
+}
+
+rule every_instance_disk_is_encrypted when %instances !empty {
+    # without the mapping the root disk follows the setting of the account
+    %instances.Properties.BlockDeviceMappings !empty
+    %instances.Properties.BlockDeviceMappings[*].Ebs.Encrypted == true <<a disk of an instance is not encrypted>>
+}
+
+# Both rules name the protocol: with any other one, such as -1, EC2 ignores the ports and opens all of them.
+rule only_the_web_ports_are_open when %groups !empty {
+    %groups.Properties.SecurityGroupIngress[*] {
+        IpProtocol IN ['tcp', 'udp']
+        FromPort IN [80, 443] <<only 80 and 443 may be open, operators use SSM>>
+        FromPort == ToPort
+    }
+}
+
+rule no_other_ingress_rule_opens_a_port when %ingress_rules !empty {
+    %ingress_rules.Properties {
+        IpProtocol IN ['tcp', 'udp']
+        FromPort IN [80, 443] <<only 80 and 443 may be open, operators use SSM>>
+        FromPort == ToPort
+    }
+}
+
+rule every_bucket_is_private_versioned_and_encrypted when %buckets !empty {
+    %buckets.Properties {
+        PublicAccessBlockConfiguration.BlockPublicAcls == true
+        PublicAccessBlockConfiguration.BlockPublicPolicy == true
+        PublicAccessBlockConfiguration.IgnorePublicAcls == true
+        PublicAccessBlockConfiguration.RestrictPublicBuckets == true
+        VersioningConfiguration.Status == 'Enabled'
+        BucketEncryption.ServerSideEncryptionConfiguration[*].ServerSideEncryptionByDefault.SSEAlgorithm == 'aws:kms'
+    }
+}
+
+rule every_key_rotates when %keys !empty {
+    %keys.Properties.EnableKeyRotation == true
+}

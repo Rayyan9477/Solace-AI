@@ -6,11 +6,12 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import Counter, OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from itertools import islice
 from typing import Any, NamedTuple, NoReturn, TYPE_CHECKING
 from uuid import UUID, uuid4, uuid5
 from pydantic import Field, ValidationInfo, field_validator
@@ -24,23 +25,26 @@ from solace_events.service_plane import record_publish_failure
 from solace_infrastructure.runtime.metrics import CRISIS_DETECTED
 from solace_security.phi_codec import PHIDecryptError
 from ..schemas import (
-    DiagnosisPhase, ReasoningStep,
+    ConfidenceLevel, DiagnosisPhase, ReasoningStep, SeverityLevel,
     SymptomDTO, HypothesisDTO, DifferentialDTO, ReasoningStepResultDTO,
 )
+from .differential import ranked, without_residual
 from .models import (
-    SessionState, AssessmentResult, ExtractionResult, DifferentialResult,
+    DIALOGUE_PHASES, SessionState, AssessmentResult, ExtractionResult, DifferentialResult,
     SessionStartResult, SessionEndResult, HistoryResult, ChallengeResult,
-    DiagnosisSessionForbidden, DiagnosisSessionNotFound, SessionEndSuperseded, SessionErased,
+    DiagnosisHistoryUnavailable, DiagnosisSessionForbidden, DiagnosisSessionNotFound, SessionEndSuperseded, SessionErased,
 )
 from .advocate import DevilsAdvocate, AdvocateSettings
-from .confidence import ConfidenceCalibrator, ConfidenceSettings
+from .confidence import (
+    ConfidenceCalibrator, ConfidenceSettings, is_same_disorder, level_of, without_escalated, without_free_text,
+    without_names,
+)
 from .entities import DiagnosisRecordEntity, DiagnosisSessionEntity, HypothesisEntity, SymptomEntity
 from .erasure import ERASED_MARKER_TTL_SECONDS, build_user_data_erasure
 from .risk import (
     DiagnosisRiskScreen, raise_for_symptoms, reported_screen, screen_diagnosis_message, screen_off_loop,
 )
 from .symptom_extractor import fill_in, is_worse, restate
-from .value_objects import ConfidenceScore
 from ..events import (
     SERVICE_NAME, EventDispatcher, EventFactory, SymptomExtractedEvent, HypothesisGeneratedEvent,
     DiagnosisRecordedEvent, build_crisis_detected_event, to_kafka_event,
@@ -61,6 +65,8 @@ logger = structlog.get_logger(__name__)
 TURN_LIMIT_SECONDS = 7.0
 # The turn waits this long for one use of the session store, which has a 5 s timeout of its own per Redis call.
 STORE_WAIT_SECONDS = 1.5
+# The records of a history are read for so long. With the erasure marker before them this stays below the 8 s of a hop.
+HISTORY_WAIT_SECONDS = 5.0
 # The capture of a crisis event in the outbox is given up after this time: the reply waits for it.
 CRISIS_PUBLISH_SECONDS = 2.0
 # The stop waits this long for the pages that are left. It must fit into one shutdown step of the runtime (5 s).
@@ -71,6 +77,9 @@ MAX_END_SAVES = 5
 MAX_UNREAD_CRISES = 1000
 # So many erased users are remembered in this process (``_erased_here``). The marker in Redis has no such limit.
 MAX_ERASED_USERS = 10_000
+# What this process remembers of ended sessions: the newest entries of a user, and the users who were here last (MVP-255).
+MAX_HISTORY_ENTRIES = 20
+MAX_REMEMBERED_USERS = 1024
 
 # With this for ``before``, ``_forget_user`` forgets everything.
 _EVER = datetime.max.replace(tzinfo=timezone.utc)
@@ -78,6 +87,9 @@ _EVER = datetime.max.replace(tzinfo=timezone.utc)
 # What ``degraded`` says about a page that nobody may rely on (one vocabulary with therapy and the orchestrator).
 CRISIS_EVENT_PUBLISH_FAILED = "crisis_event_publish_failed"
 CRISIS_EVENT_UNPUBLISHED = "crisis_event_unpublished"
+
+# The diagnosis of a record whose findings were all withheld (MVP-130). It names no withheld hypothesis.
+UNDETERMINED = "undetermined"
 
 # What every turn in CRISIS asks, whatever else is missing.
 CRISIS_SAFETY_QUESTION = "I want to make sure you're safe right now. Can you tell me more about how you're feeling?"
@@ -87,11 +99,20 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _remember(users: dict[UUID, Any], user_id: UUID, value: Any) -> None:
+    """Set the value of the user, and forget the users who were here longest ago."""
+    users.pop(user_id, None)
+    users[user_id] = value
+    while len(users) > MAX_REMEMBERED_USERS:
+        del users[next(iter(users))]
+
+
 class _Began(NamedTuple):
-    """What a turn found when it began: the phase that it answers from, and the end of the crisis watch in its session.
-    An unknown session is in RAPPORT."""
+    """What a turn found when it began: the phase that it answers from, the end of the crisis watch in its session, and
+    the turns that the session has spent in that phase. An unknown session is in RAPPORT."""
     phase: DiagnosisPhase = DiagnosisPhase.RAPPORT
     watch_until: datetime | None = None
+    turns_in_phase: int = 0
 
 
 @dataclass
@@ -110,12 +131,16 @@ class DiagnosisServiceSettings(BaseSettings):
     enable_anti_sycophancy: bool = Field(default=True)
     min_confidence_threshold: float = Field(default=0.3)
     max_hypotheses: int = Field(default=5)
-    phase_transition_threshold: float = Field(default=0.7)
+    # The dialogue moves one phase on when a finding meets its criteria, and after so many turns in a phase (MVP-048).
+    min_turns_per_phase: int = Field(default=2, ge=1, le=20)
     enable_longitudinal_tracking: bool = Field(default=True)
     challenge_frequency: float = Field(default=0.3)
     # The crisis watch after a HIGH or CRITICAL turn (D-06). It ends when both have passed, so neither may be endless.
     crisis_watch_turns: int = Field(default=3, ge=0, le=100)
     crisis_watch_seconds: int = Field(default=1800, ge=0, le=86400)
+    # So many live sessions stay in the memory of the process; the store has the others (MVP-255). Those of the turns that
+    # are running stay beyond it.
+    max_cached_sessions: int = Field(default=1024, ge=1)
 
     @field_validator("crisis_watch_seconds")
     @classmethod
@@ -156,7 +181,9 @@ class DiagnosisService(ServiceBase):
         from ..infrastructure.redis_session_repository import DiagnosisSessionRedisSettings
         # How much of a session is kept, in memory as in the store.
         self._history_limits = getattr(session_store, "settings", None) or DiagnosisSessionRedisSettings()
+        # The session that was used last is the last one (``_evict_sessions``).
         self._active_sessions: dict[UUID, SessionState] = {}
+        self._in_use: Counter[UUID] = Counter()  # the calls that need the copy in memory of a session (``_using``)
         # By session and user: the crises of sessions that could not be read, until they can be. Under the lock too.
         self._unread_crises: dict[tuple[UUID, UUID], SessionState] = {}
         self._user_session_counts: dict[UUID, int] = {}
@@ -265,7 +292,45 @@ class DiagnosisService(ServiceBase):
                     # Of a session that was never stored, or without a store, this is the only copy.
                     session.updated_at = max(session.updated_at, asked)
                 self._settle_unread_crisis(session_id, session)
+                if session is not None:
+                    self._active_sessions[session_id] = self._active_sessions.pop(session_id)  # used last
+                    self._evict_sessions()
                 return session
+
+    @contextmanager
+    def _using(self, session_id: UUID) -> Iterator[None]:
+        """Keep the session in memory while the body runs, if it is there or comes meanwhile. A turn that reasons has
+        written nothing to it yet, and one that could not read the store has only this copy: ``_evict_sessions`` could
+        not see either. An end or an erasure takes it out all the same."""
+        self._in_use[session_id] += 1
+        try:
+            yield
+        finally:
+            self._in_use[session_id] -= 1
+            if not self._in_use[session_id]:
+                del self._in_use[session_id]
+
+    def _evict_sessions(self) -> None:
+        """Take the sessions that were used least recently out of memory, beyond the ``max_cached_sessions`` that were used
+        last. The next read brings them back from the store. So a session stays that the store does not have as it is
+        here, as this may be the only copy of a crisis, and without a store every session stays. One that a call is using
+        stays too (``_using``). The caller holds the session lock."""
+        over = len(self._active_sessions) - self._settings.max_cached_sessions
+        if over <= 0 or self._session_store is None:
+            return
+        from ..infrastructure.redis_session_repository import has_unstored
+        kept = 0
+        for session_id, session in list(islice(self._active_sessions.items(), over)):
+            if session_id in self._in_use:
+                continue
+            # ``has_unstored`` reads the whole session. While the store is down, the numbers alone say it for nearly all.
+            if (not session.write_id or session.messages_total != session.messages_stored
+                    or has_unstored(session, self._history_limits)):
+                kept += 1
+            else:
+                del self._active_sessions[session_id]  # not ``removed``: it has neither ended nor been erased
+        if kept:
+            logger.error("diagnosis_unstored_sessions_over_limit", count=kept)
 
     async def _has_ended(self, session: SessionState) -> bool:
         """Whether the row of an end is stored that is later than this copy of the session (``updated_at``). The store
@@ -495,61 +560,63 @@ class DiagnosisService(ServiceBase):
         start_time = time.perf_counter()
         turn_id = turn_id or uuid4()
         self._stats["assessments"] += 1
-        # Nothing below can drop the page of the screen. Step 1 adds what the extractor finds to ``raised``, so that a
-        # failure of the rest of the chain does not lose that either.
-        raised = await self._screen_and_raise(message, user_id, session_id, turn_id)
-        if self._erased_here(user_id):  # also when the store does not answer
-            await self._refuse_turn(session_id, user_id, raised, start_time)
-        # REV-16 read-through: recover the session from the durable store if it was
-        # created on another worker (or before a restart), so the IDOR check and
-        # _update_session operate on the real session instead of dropping the turn.
-        read = await self._read_session(session_id, turn_id, crisis=raised.screen.is_crisis)
-        session = self._own_session(session_id, user_id)
-        began, asking = _Began(), 0.0
-        # Only a store that answered can say that there is no such session.
-        if session is None and (read or self._is_foreign(session_id, user_id)):
-            await self._refuse_turn(session_id, user_id, raised, start_time)
-        if raised.screen.is_crisis:
-            result = self._with_risk(self._result_without_reasoning(session, start_time), raised.screen)
-        else:
-            began = self._begin(session, _now())
-            failure: Exception | None = None
-            try:
-                result = await self._reason(
-                    user_id, session_id, message, conversation_history, existing_symptoms, began.phase,
-                    current_differential, user_context, start_time, raised, turn_id)
-            except Exception as e:  # never of a crisis turn
-                failure = e
-            if not raised.screen.is_crisis:
-                # The user may have been erased meanwhile. The write asks again, in what is left of the store's time.
-                asked = time.perf_counter()
-                started_at = session.started_at if session is not None else _EVER
-                if await self._is_known_erased(user_id, STORE_WAIT_SECONDS / 2, started_at):
-                    await self._refuse_turn(session_id, user_id, raised, start_time)
-                asking = time.perf_counter() - asked
-            if failure is not None:
-                raise failure
-        session = await self._update_session(session_id, result, message=message, user_id=user_id, began=began,
-                                             crisis=raised.screen.is_crisis, read=read)
-        if self._is_foreign(session_id, user_id):
-            # It came into memory while the turn ran. Nothing was written to it.
-            await self._refuse_turn(session_id, user_id, raised, start_time)
-        if read:
-            await self._store_turn(session, turn_id, result, crisis=raised.screen.is_crisis,
-                                   seconds=STORE_WAIT_SECONDS - asking)
-        else:
-            # Another worker may have stored newer turns than the copy in memory has. A write would replace them;
-            # the next turn that can read the store merges this one.
-            logger.error("diagnosis_session_persist_skipped", session_id=str(session_id), turn_id=str(turn_id))
-            result.degraded += ["session_store_unavailable", "session_persist_failed"]
-        if "session_persist_failed" in result.degraded:
-            result.degraded += await self._unstored_turn_outcome(user_id, raised, start_time)
-        else:
-            result.degraded += await self._page_outcome(
-                raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
-        logger.debug("assessment_completed", user_id=str(user_id), turn_id=str(turn_id),
-                     time_ms=result.processing_time_ms)
-        return result
+        with self._using(session_id):
+            # Nothing below can drop the page of the screen. Step 1 adds what the extractor finds to ``raised``, so that a
+            # failure of the rest of the chain does not lose that either.
+            raised = await self._screen_and_raise(message, user_id, session_id, turn_id)
+            if self._erased_here(user_id):  # also when the store does not answer
+                await self._refuse_turn(session_id, user_id, raised, start_time)
+            # REV-16 read-through: recover the session from the durable store if it was
+            # created on another worker (or before a restart), so the IDOR check and
+            # _update_session operate on the real session instead of dropping the turn.
+            read = await self._read_session(session_id, turn_id, crisis=raised.screen.is_crisis)
+            session = self._own_session(session_id, user_id)
+            began, asking = _Began(), 0.0
+            # Only a store that answered can say that there is no such session.
+            if session is None and (read or self._is_foreign(session_id, user_id)):
+                await self._refuse_turn(session_id, user_id, raised, start_time)
+            if raised.screen.is_crisis:
+                result = self._with_risk(self._result_without_reasoning(session, start_time), raised.screen)
+            else:
+                began = self._begin(session, _now())
+                failure: Exception | None = None
+                try:
+                    result = await self._reason(
+                        user_id, session_id, message, conversation_history, existing_symptoms, began,
+                        current_differential, user_context, start_time, raised, turn_id)
+                except Exception as e:  # never of a crisis turn
+                    failure = e
+                if not raised.screen.is_crisis:
+                    # The user may have been erased meanwhile. The write asks again, in what is left of the store's
+                    # time.
+                    asked = time.perf_counter()
+                    started_at = session.started_at if session is not None else _EVER
+                    if await self._is_known_erased(user_id, STORE_WAIT_SECONDS / 2, started_at):
+                        await self._refuse_turn(session_id, user_id, raised, start_time)
+                    asking = time.perf_counter() - asked
+                if failure is not None:
+                    raise failure
+            session = await self._update_session(session_id, result, message=message, user_id=user_id, began=began,
+                                                 crisis=raised.screen.is_crisis, read=read)
+            if self._is_foreign(session_id, user_id):
+                # It came into memory while the turn ran. Nothing was written to it.
+                await self._refuse_turn(session_id, user_id, raised, start_time)
+            if read:
+                await self._store_turn(session, turn_id, result, crisis=raised.screen.is_crisis,
+                                       seconds=STORE_WAIT_SECONDS - asking)
+            else:
+                # Another worker may have stored newer turns than the copy in memory has. A write would replace them;
+                # the next turn that can read the store merges this one.
+                logger.error("diagnosis_session_persist_skipped", session_id=str(session_id), turn_id=str(turn_id))
+                result.degraded += ["session_store_unavailable", "session_persist_failed"]
+            if "session_persist_failed" in result.degraded:
+                result.degraded += await self._unstored_turn_outcome(user_id, raised, start_time)
+            else:
+                result.degraded += await self._page_outcome(
+                    raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
+            logger.debug("assessment_completed", user_id=str(user_id), turn_id=str(turn_id),
+                         time_ms=result.processing_time_ms)
+            return result
 
     async def _unstored_turn_outcome(self, user_id: UUID, raised: _RaisedRisk, start_time: float) -> list[str]:
         """``_page_outcome`` of a turn that was not stored. No write has met the marker of an erased user, so this asks
@@ -582,8 +649,9 @@ class DiagnosisService(ServiceBase):
         phase, until = session.phase, session.crisis_watch_until
         if (phase is DiagnosisPhase.CRISIS and until is not None
                 and session.crisis_watch_turns_left <= 0 and now >= until):
-            phase = session.phase_before_crisis or DiagnosisPhase.RAPPORT
-        return _Began(phase, until)
+            # The turns of the watch are no turns of the phase to which the session goes back.
+            return _Began(session.phase_before_crisis or DiagnosisPhase.RAPPORT, until)
+        return _Began(phase, until, session.turns_in_phase)
 
     def _start_crisis_watch(self, session: SessionState, now: datetime) -> None:
         session.crisis_watch_turns_left = self._settings.crisis_watch_turns
@@ -600,8 +668,8 @@ class DiagnosisService(ServiceBase):
             return DiagnosisPhase.CRISIS
         was_watched = began.phase is DiagnosisPhase.CRISIS
         if session.phase is not DiagnosisPhase.CRISIS:
-            # A turn whose watch another turn has ended meanwhile does not bring it back.
-            return session.phase if was_watched else next_phase
+            # If another turn has meanwhile ended the watch or moved the session on, this one does not take that back.
+            return next_phase if session.phase is began.phase else session.phase
         if began.watch_until != session.crisis_watch_until:
             return DiagnosisPhase.CRISIS  # a crisis came after this turn had begun: it is not one of the turns after it
         if session.crisis_watch_until is None:
@@ -698,7 +766,7 @@ class DiagnosisService(ServiceBase):
     async def _reason(self, user_id: UUID, session_id: UUID, message: str,
                       conversation_history: list[dict[str, str]],
                       existing_symptoms: list[SymptomDTO],
-                      current_phase: DiagnosisPhase,
+                      began: _Began,
                       current_differential: DifferentialDTO | None,
                       user_context: dict[str, Any],
                       start_time: float,
@@ -713,7 +781,7 @@ class DiagnosisService(ServiceBase):
             result = await self._within(
                 self._run_assessment_chain(
                     user_id, session_id, message, conversation_history,
-                    existing_symptoms, current_phase, current_differential,
+                    existing_symptoms, began, current_differential,
                     user_context, start_time, raised,
                 ),
                 seconds,
@@ -738,13 +806,13 @@ class DiagnosisService(ServiceBase):
             result.degraded = list(dict.fromkeys(raised.degraded))
             return self._with_risk(result, raised.screen)
         result = self._result_without_reasoning(self._own_session(session_id, user_id), start_time)
-        result.phase = current_phase
+        result.phase = began.phase
         result.extracted_symptoms = existing_symptoms
         result.symptoms_from_client = True
         result.response_text = "I need a moment to think through this more carefully. Could you tell me a bit more?"
         result.confidence_score = Decimal("0.3")
         result.degraded = list(dict.fromkeys([*raised.degraded, reason]))
-        if current_phase is DiagnosisPhase.CRISIS:
+        if began.phase is DiagnosisPhase.CRISIS:
             self._answer_in_crisis(result)
         return self._with_risk(result, raised.screen)
 
@@ -778,7 +846,7 @@ class DiagnosisService(ServiceBase):
         self, user_id: UUID, session_id: UUID, message: str,
         conversation_history: list[dict[str, str]],
         existing_symptoms: list[SymptomDTO],
-        current_phase: DiagnosisPhase,
+        began: _Began,
         current_differential: DifferentialDTO | None,
         user_context: dict[str, Any],
         start_time: float,
@@ -806,21 +874,29 @@ class DiagnosisService(ServiceBase):
         prior_symptoms = list(session.symptoms) if session else []
         working_symptoms = self._working_set(prior_symptoms, [*step1_result["symptoms"], *named_again], timing)
         # A turn without new clinical content leaves the differential of the session as it was. So does one that
-        # generates nothing, but what is missing is then that of the new set.
-        kept = session.differential if session and session.differential and session.differential.primary else None
+        # generates nothing, but what is missing is then that of the new set. A differential whose findings are all
+        # withheld is one too.
+        kept = session.differential if session is not None else None
+        if kept is not None and kept.primary is None and session.withheld_confidence is None:
+            kept = None
+        if kept is not None:
+            result.withheld_confidence = session.withheld_confidence
+            result.requires_clinical_review = session.requires_clinical_review
+        waiting = session is not None and session.finding_pending
         # A source that is not known counts as none: every symptom is then new to the differential.
         known = session.differential_symptoms if session else None
         generate = kept is None or not self._same_content(working_symptoms, known or [])
+        # Nobody has seen a finding that was withheld: when it is shown, its evidence is new.
+        known = known if kept is not None and kept.primary is not None else None
         step2_result: dict[str, Any] = {"hypotheses": [], "missing_info": [], "hitop_scores": {}}
         if generate:
-            step2_result = await self._step2_hypothesize(working_symptoms, user_context, user_id=user_id,
-                                                          session_id=session_id, previous=kept)
+            step2_result = await self._step2_hypothesize(working_symptoms, user_context, previous=kept)
         if step2_result["hypotheses"]:
             kept = None
         elif kept is not None:
             if generate:
                 kept = kept.model_copy(update={"missing_info": step2_result["missing_info"]})
-            step2_result.update(hypotheses=[kept.primary, *kept.alternatives], missing_info=kept.missing_info)
+            step2_result.update(hypotheses=self._hypotheses_of(kept), missing_info=kept.missing_info)
         raised.degraded += step2_result.get("degraded", [])
         reasoning_chain.append(ReasoningStepResultDTO(
             step=ReasoningStep.HYPOTHESIZE, input_summary=f"{len(working_symptoms)} symptoms",
@@ -831,26 +907,37 @@ class DiagnosisService(ServiceBase):
         step3_result = await self._step3_challenge(step2_result["hypotheses"], working_symptoms)
         # Forward missing_info from step 2 so step 4 can use it
         step3_result["missing_info"] = step2_result.get("missing_info", [])
+        if kept is not None and result.withheld_confidence is not None:
+            self._drop_advice(step3_result, None)  # the session does not say which names were withheld
         reasoning_chain.append(ReasoningStepResultDTO(
             step=ReasoningStep.CHALLENGE, input_summary=f"{len(step2_result['hypotheses'])} hypotheses",
             output_summary=f"Identified {len(step3_result['challenges'])} challenges",
             duration_ms=int((time.perf_counter() - step3_start) * 1000), details=step3_result,
         ))
         step4_start = time.perf_counter()
-        step4_result = await self._step4_synthesize(step2_result["hypotheses"], step3_result,
-                                                     current_phase, message, session=session,
-                                                     working_symptoms=working_symptoms, kept=kept)
+        step4_result = await self._step4_synthesize(
+            step2_result["hypotheses"], step3_result, began.phase, message, session=session,
+            working_symptoms=working_symptoms, kept=kept, kept_withheld=result.withheld_confidence,
+            turns_in_phase=began.turns_in_phase, waiting=waiting, known=known)
+        differential = step4_result["differential"]
+        withheld, finding = step4_result.pop("withheld", None), step4_result.pop("finding", waiting)
+        if kept is None:
+            result.withheld_confidence = withheld
+            result.requires_clinical_review = withheld is not None or self._is_low(differential.primary)
+            shown = await self._show_only(differential, reasoning_chain, working_symptoms, withheld)
+            await self._dispatch_hypotheses(shown, user_id, session_id)
         reasoning_chain.append(ReasoningStepResultDTO(
             step=ReasoningStep.SYNTHESIZE, input_summary="All previous steps",
             output_summary=f"Final confidence: {step4_result['confidence']:.2f}",
             duration_ms=int((time.perf_counter() - step4_start) * 1000), details=step4_result,
         ))
-        result.phase = self._determine_next_phase(current_phase, step4_result["confidence"],
-                                                   safety_flags=raised.screen.flags, kept=kept is not None)
+        result.phase = self._determine_next_phase(
+            began.phase, differential.primary, safety_flags=raised.screen.flags,
+            turns_in_phase=began.turns_in_phase, finding=finding)
         result.extracted_symptoms, result.timing = step1_result["symptoms"], timing
         if result.symptoms_from_client:
             result.extracted_symptoms = existing_symptoms
-        result.named_again, result.differential = named_again, step4_result["differential"]
+        result.named_again, result.differential = named_again, differential
         result.differential_symptoms = working_symptoms if generate else None
         result.reasoning_chain = reasoning_chain
         result.next_question = step4_result["next_question"]
@@ -858,6 +945,53 @@ class DiagnosisService(ServiceBase):
         result.confidence_score = Decimal(str(step4_result["confidence"]))
         result.processing_time_ms = int((time.perf_counter() - start_time) * 1000)
         return result
+
+    @staticmethod
+    def _hypotheses_of(differential: DifferentialDTO | None) -> list[HypothesisDTO]:
+        """The hypotheses of a differential, the primary one first."""
+        if differential is None:
+            return []
+        return ([differential.primary] if differential.primary else []) + differential.alternatives
+
+    @staticmethod
+    def _is_low(primary: HypothesisDTO | None) -> bool:
+        """Whether a primary hypothesis is so uncertain that a clinician has to look at it."""
+        return primary is not None and level_of(primary) in (ConfidenceLevel.LOW, ConfidenceLevel.ESCALATE)
+
+    async def _show_only(self, differential: DifferentialDTO, chain: list[ReasoningStepResultDTO],
+                         symptoms: list[SymptomDTO], withheld: Decimal | None) -> list[HypothesisDTO]:
+        """The hypotheses of step 2 that the ``differential`` still has. If any was ``withheld``, steps 2 and 3 of the
+        ``chain`` keep only what they say about the others, and nothing that names a withheld one: the advice of the
+        advocate is fixed, and the reasoning of the LLM is free."""
+        ids = {h.hypothesis_id for h in self._hypotheses_of(differential)}
+        hypothesize, challenge = chain[1], chain[2]
+        shown = [h for h in hypothesize.details["hypotheses"] if h.hypothesis_id in ids]
+        if withheld is not None:
+            names = [h.name for h in hypothesize.details["hypotheses"]
+                     if h.hypothesis_id not in ids and not any(is_same_disorder(h, s) for s in shown)]
+            hypothesize.details["hypotheses"] = without_free_text(shown, symptoms)
+            challenge.details = {**await self._step3_challenge(shown, symptoms),
+                                 "missing_info": challenge.details["missing_info"]}
+            self._drop_advice(challenge.details, names)
+        return shown
+
+    @staticmethod
+    def _drop_advice(challenges: dict[str, Any], names: list[str] | None) -> None:
+        """Take what names one of these disorders out of a result of step 3; None stands for any disorder."""
+        for key in ("challenges", "alternatives"):
+            challenges[key] = without_names(challenges[key], names)
+
+    async def _dispatch_hypotheses(self, hypotheses: list[HypothesisDTO], user_id: UUID, session_id: UUID) -> None:
+        """Tell the subscribers of this process which hypotheses the turn has generated."""
+        if self._event_dispatcher is None:
+            return
+        for h in hypotheses:
+            await self._dispatch(HypothesisGeneratedEvent(
+                user_id=user_id, session_id=session_id,
+                hypothesis_id=h.hypothesis_id, hypothesis_name=h.name,
+                confidence=h.confidence, dsm5_code=h.dsm5_code,
+                criteria_met_count=len(h.criteria_met),
+            ))
 
     @staticmethod
     def _working_set(prior: list[SymptomDTO], extracted: list[SymptomDTO], timing: dict[str, str]) -> list[SymptomDTO]:
@@ -878,6 +1012,35 @@ class DiagnosisService(ServiceBase):
         def content(symptoms: list[SymptomDTO]) -> dict[str, tuple[Any, ...]]:
             return {s.name.lower(): (s.severity, s.duration, s.onset, s.frequency, s.triggers) for s in symptoms}
         return content(one) == content(other)
+
+    @classmethod
+    def _replaces(cls, new: SessionState | AssessmentResult, held: SessionState, symptoms: list[SymptomDTO], *,
+                  otherwise: bool) -> bool:
+        """Which of two differentials stands when two turns have run at once: whether the ``new`` one replaces that of
+        ``held``. The one that was generated from all that the ``symptoms`` say does; ``held`` if both were. If neither
+        was, a withheld result is not replaced by one that withholds nothing. If both withhold something, the one that
+        shows only what the other shows too stands: it may have withheld the rest. ``otherwise`` decides what is left."""
+        new_is_whole, held_is_whole = [d.differential_symptoms is not None
+                                       and cls._same_content(d.differential_symptoms, symptoms) for d in (new, held)]
+        if new_is_whole or held_is_whole:
+            return not held_is_whole
+        new_withholds, held_withholds = [d.withheld_confidence is not None for d in (new, held)]
+        if new_withholds is not held_withholds:
+            return new_withholds
+        new_shows, held_shows = [{h.name.lower() for h in cls._hypotheses_of(d.differential)} for d in (new, held)]
+        if new_withholds and (new_shows < held_shows or held_shows < new_shows):
+            return new_shows < held_shows
+        return otherwise
+
+    @staticmethod
+    def _is_new_finding(hypotheses: list[HypothesisDTO], known: list[SymptomDTO] | None) -> bool:
+        """Whether the ``hypotheses`` have evidence that can move the session on: a disorder that meets its minimum
+        criteria has one that is none of the ``known`` symptoms, from which the differential before was generated. A
+        time, a severity, a symptom that is no such criterion and another choice of the hypotheses are none, though the
+        differential is generated again for them."""
+        names = {s.name.lower() for s in known or []}
+        return any(name.lower() not in names
+                   for h in hypotheses if h.meets_minimum_criteria for name in h.criteria_met)
 
     async def _step1_analyze(self, message: str, history: list[dict[str, str]],
                              existing: list[SymptomDTO],
@@ -1032,28 +1195,15 @@ class DiagnosisService(ServiceBase):
         return []
 
     async def _step2_hypothesize(self, symptoms: list[SymptomDTO], user_context: dict[str, Any],
-                                user_id: UUID | None = None,
-                                session_id: UUID | None = None,
                                 previous: DifferentialDTO | None = None) -> dict[str, Any]:
         """Step 2: Hypothesize - Generate differential diagnosis. A hypothesis of the ``previous`` one keeps its id."""
         if self._differential_generator:
             differential = await self._differential_generator.generate(symptoms, user_context)
-            result = {"hypotheses": self._with_known_ids(differential.hypotheses, previous),
-                      "missing_info": differential.missing_info,
-                      "hitop_scores": differential.hitop_scores,
-                      "degraded": getattr(differential, "degraded", [])}
-        else:
-            result = {"hypotheses": [], "missing_info": [], "hitop_scores": {}}
-        # Dispatch hypothesis generated events
-        if self._event_dispatcher and result["hypotheses"]:
-            for h in result["hypotheses"]:
-                await self._dispatch(HypothesisGeneratedEvent(
-                    user_id=user_id, session_id=session_id,
-                    hypothesis_id=h.hypothesis_id, hypothesis_name=h.name,
-                    confidence=h.confidence, dsm5_code=h.dsm5_code,
-                    criteria_met_count=len(h.criteria_met),
-                ))
-        return result
+            return {"hypotheses": self._with_known_ids(without_residual(differential.hypotheses), previous),
+                    "missing_info": differential.missing_info,
+                    "hitop_scores": differential.hitop_scores,
+                    "degraded": getattr(differential, "degraded", [])}
+        return {"hypotheses": [], "missing_info": [], "hitop_scores": {}}
 
     @staticmethod
     def _with_known_ids(hypotheses: list[HypothesisDTO], previous: DifferentialDTO | None) -> list[HypothesisDTO]:
@@ -1077,17 +1227,25 @@ class DiagnosisService(ServiceBase):
 
     @classmethod
     def _with_ids_of(cls, previous: DifferentialDTO | None, new: DifferentialDTO) -> DifferentialDTO:
-        """The ``new`` differential, which has a primary hypothesis, with the ids that its names had before."""
+        """The ``new`` differential with the ids that its names had before."""
+        if new.primary is None:
+            return new
         primary, *alternatives = cls._with_known_ids([new.primary, *new.alternatives], previous)
         return new.model_copy(update={"primary": primary, "alternatives": alternatives})
 
     @staticmethod
     def _answer_with_held(session: SessionState, result: AssessmentResult) -> None:
         """Answer with the differential that the session holds, if it is not that of the turn: ``/challenge`` knows no
-        other ids."""
+        other ids, and the session may have withheld meanwhile what the turn still shows."""
         held = session.differential
-        if held is not None and held.primary is not None and held != result.differential:
-            result.differential, result.confidence_score = held, held.primary.confidence
+        score = held.primary.confidence if held is not None and held.primary else session.withheld_confidence
+        if held is None or score is None or held == result.differential:
+            return
+        result.differential, result.confidence_score = held, score
+        if session.withheld_confidence is not None:
+            # What the turn has thought can name what is withheld by now. Copies: a step that is stored must not change.
+            result.reasoning_chain = [s if s.step is ReasoningStep.ANALYZE else s.model_copy(update={"details": {}})
+                                      for s in result.reasoning_chain]
 
     async def _step3_challenge(self, hypotheses: list[HypothesisDTO], symptoms: list[SymptomDTO]) -> dict[str, Any]:
         """Step 3: Challenge - Devil's Advocate adversarial review."""
@@ -1118,30 +1276,43 @@ class DiagnosisService(ServiceBase):
                                  phase: DiagnosisPhase, message: str,
                                  session: SessionState | None = None,
                                  working_symptoms: list[SymptomDTO] | None = None,
-                                 kept: DifferentialDTO | None = None) -> dict[str, Any]:
+                                 kept: DifferentialDTO | None = None, *, kept_withheld: Decimal | None = None,
+                                 turns_in_phase: int = 0, waiting: bool = True,
+                                 known: list[SymptomDTO] | None = None) -> dict[str, Any]:
         """Step 4: Synthesize - Integrate and generate response. A differential that the turn has ``kept`` is
-        calibrated already."""
+        calibrated and ranked already, and ``kept_withheld`` is the highest confidence that it withholds. A finding
+        moves the session on if it is ``waiting`` to do so, or if it is new to the ``known`` symptoms; a withheld one
+        does not (``_determine_next_phase``)."""
+        withheld = kept_withheld
         if kept is not None:
             differential, primary = kept, kept.primary
         else:
+            escalated: list[Decimal] = []
             calibrated = await self._calibrate_confidence(hypotheses, challenge_result, session=session,
-                                                           working_symptoms=working_symptoms)
+                                                           working_symptoms=working_symptoms, withheld=escalated)
+            withheld = max(escalated, default=None)
             primary = calibrated[0] if calibrated else None
             alternatives = calibrated[1:] if len(calibrated) > 1 else []
             differential = DifferentialDTO(primary=primary, alternatives=alternatives,
                                             missing_info=challenge_result.get("missing_info", []))
-        confidence = float(primary.confidence) if primary else 0.5
+        confidence = float(primary.confidence) if primary else 0.5 if withheld is None else float(withheld)
+        finding = waiting or self._is_new_finding(self._hypotheses_of(differential), known)
         # The reply is that of the phase in which the turn ends, not of the one in which it began.
-        phase = self._determine_next_phase(phase, confidence, kept=kept is not None)
+        phase = self._determine_next_phase(phase, primary, turns_in_phase=turns_in_phase, finding=finding)
         next_question = self._generate_next_question(phase, differential, challenge_result)
         response = self._generate_response(phase, differential, next_question)
         return {"differential": differential, "next_question": next_question,
-                "response": response, "confidence": confidence}
+                "response": response, "confidence": confidence, "withheld": withheld, "finding": finding}
 
     async def _calibrate_confidence(self, hypotheses: list[HypothesisDTO], challenges: dict[str, Any],
                                      session: SessionState | None = None,
-                                     working_symptoms: list[SymptomDTO] | None = None) -> list[HypothesisDTO]:
-        """Calibrate confidence scores using Bayesian calibrator and challenge results."""
+                                     working_symptoms: list[SymptomDTO] | None = None,
+                                     withheld: list[Decimal] | None = None) -> list[HypothesisDTO]:
+        """Calibrate confidence scores using Bayesian calibrator and challenge results, and rank the hypotheses.
+
+        Those of the ESCALATE tier are withheld (MVP-130, D-05), with what the LLM says of the same disorder: they are
+        not returned, and ``withheld`` gets the highest confidence of that tier. The advocate can lower the level that
+        the calibrator gives, and never raise it."""
         calibrated_hypotheses: list[HypothesisDTO] = []
         per_hypothesis_adjustments: dict[UUID, Decimal] = challenges.get("per_hypothesis_adjustments", {})
         # REV-30: prefer the current-turn-inclusive working symptom set so THIS
@@ -1158,16 +1329,15 @@ class DiagnosisService(ServiceBase):
             )
             # Apply per-hypothesis adjustment instead of total (H-07)
             hyp_adjustment = per_hypothesis_adjustments.get(h.hypothesis_id, Decimal("0.0"))
-            adjusted = max(Decimal("0.1"), cal_result.calibrated_confidence + hyp_adjustment)
+            adjusted = max(Decimal("0"), cal_result.calibrated_confidence + hyp_adjustment)
             adjusted = min(Decimal("0.95"), adjusted)
-            calibrated_hypotheses.append(HypothesisDTO(
-                hypothesis_id=h.hypothesis_id, name=h.name, dsm5_code=h.dsm5_code, icd11_code=h.icd11_code,
-                confidence=adjusted, confidence_interval=cal_result.confidence_interval,
-                criteria_met=h.criteria_met, criteria_missing=h.criteria_missing,
-                supporting_evidence=h.supporting_evidence, contra_evidence=h.contra_evidence,
-                severity=h.severity, hitop_dimensions=h.hitop_dimensions,
-            ))
-        return sorted(calibrated_hypotheses, key=lambda h: h.confidence, reverse=True)
+            calibrated_hypotheses.append(h.model_copy(update={
+                "confidence": adjusted, "confidence_interval": cal_result.confidence_interval,
+                "confidence_level": cal_result.confidence_level}))
+        shown, highest = without_escalated(ranked(calibrated_hypotheses), session_symptoms)
+        if withheld is not None and highest is not None:
+            withheld.append(highest)
+        return shown
 
     def _generate_next_question(self, phase: DiagnosisPhase, differential: DifferentialDTO, challenges: dict) -> str | None:
         """Generate next question based on phase and differential. In CRISIS nothing comes before the safety question."""
@@ -1192,21 +1362,21 @@ class DiagnosisService(ServiceBase):
         response = responses.get(phase, "I understand.")
         return f"{response} {next_question}" if next_question else response
 
-    def _determine_next_phase(self, current: DiagnosisPhase, confidence: float,
-                              safety_flags: list[str] | None = None, *, kept: bool = False) -> DiagnosisPhase:
-        """Determine next dialogue phase based on confidence and safety flags. The confidence of a differential that
-        the turn has ``kept`` has moved the session on before, and does not do so again."""
+    def _determine_next_phase(self, current: DiagnosisPhase, primary: HypothesisDTO | None, *,
+                              safety_flags: list[str] | None = None, turns_in_phase: int,
+                              finding: bool) -> DiagnosisPhase:
+        """The dialogue phase in which a turn ends. It is one further if the ``primary`` hypothesis meets its minimum
+        criteria and the session has spent its turns in the phase, this one included. Confidence moves nothing. A
+        ``finding`` has not moved the session on yet: small talk after it does not do so a second time."""
         # Safety flags override: escalate to CRISIS immediately. Only a crisis screen gives a turn any.
         if safety_flags:
             return DiagnosisPhase.CRISIS
-        phases = [DiagnosisPhase.RAPPORT, DiagnosisPhase.HISTORY, DiagnosisPhase.ASSESSMENT,
-                 DiagnosisPhase.DIAGNOSIS, DiagnosisPhase.CLOSURE]
-        idx = phases.index(current) if current in phases else 0
-        # No confidence leads out of CRISIS: only the crisis watch ends it, and it did so before the turn if it was over.
+        # No finding leads out of CRISIS: only the crisis watch ends it, and it did so before the turn if it was over.
         if current == DiagnosisPhase.CRISIS:
             return DiagnosisPhase.CRISIS
-        if not kept and confidence >= self._settings.phase_transition_threshold and idx < len(phases) - 1:
-            return phases[idx + 1]
+        if (finding and primary is not None and primary.meets_minimum_criteria
+                and turns_in_phase + 1 >= self._settings.min_turns_per_phase):
+            return DIALOGUE_PHASES[min(DIALOGUE_PHASES.index(current) + 1, len(DIALOGUE_PHASES) - 1)]
         return current
 
     async def _update_session(self, session_id: UUID, result: AssessmentResult,
@@ -1244,7 +1414,12 @@ class DiagnosisService(ServiceBase):
                 return None
             if session.user_id != user_id:
                 return None
-            session.phase = self._apply_crisis_watch(session, result.phase, began, crisis=crisis, now=_now())
+            before, wanted = session.phase, result.phase
+            session.phase = self._apply_crisis_watch(session, wanted, began, crisis=crisis, now=_now())
+            if session.phase is not before:
+                session.turns_in_phase = 0
+            elif session.phase is began.phase:  # else another turn has moved the session on: it is no turn of this phase
+                session.turns_in_phase += 1
             if session.phase is DiagnosisPhase.CRISIS:
                 self._answer_in_crisis(result)
             # Append user message and generated response to session messages (M-07)
@@ -1255,13 +1430,28 @@ class DiagnosisService(ServiceBase):
             session.symptoms = self._working_set(
                 session.symptoms, [*extracted, *result.named_again], result.timing)
             # Only by a differential that this turn has generated: neither a timeout nor small talk is a new finding.
-            # And not if another turn has meanwhile generated one from all the symptoms (MVP-124).
-            if (result.differential_symptoms is not None and result.differential.primary is not None
-                    and (session.differential_symptoms is None
-                         or not self._same_content(session.differential_symptoms, session.symptoms))):
+            # And not if another turn has meanwhile generated one from all the symptoms (MVP-124), or one that withholds
+            # what this turn, which has not seen all the symptoms either, still shows (``_replaces``).
+            # One whose findings are all withheld counts: else the diagnosis that it no longer supports would stay.
+            if (result.differential_symptoms is not None
+                    and (result.differential.primary is not None or result.withheld_confidence is not None)
+                    and self._replaces(result, session, session.symptoms, otherwise=True)):
+                primary = result.differential.primary
+                shown = session.differential is not None and session.differential.primary is not None
+                found = session.finding_pending or self._is_new_finding(
+                    self._hypotheses_of(result.differential), session.differential_symptoms if shown else None)
                 # A turn that ended meanwhile has given the caller ids: a hypothesis of both keeps the one of that reply.
                 session.differential = self._with_ids_of(session.differential, result.differential)
                 session.differential_symptoms = result.differential_symptoms
+                session.withheld_confidence = result.withheld_confidence
+                # Another turn may have asked for a clinician meanwhile. Only a turn that has seen all that the session
+                # says can take that back.
+                session.requires_clinical_review = result.requires_clinical_review or (
+                    session.requires_clinical_review
+                    and not self._same_content(result.differential_symptoms, session.symptoms))
+                session.finding_pending = found and primary is not None and primary.meets_minimum_criteria
+            if wanted is not began.phase and session.phase is wanted and not crisis:
+                session.finding_pending = False  # it has moved the session on
             self._answer_with_held(session, result)
             session.reasoning_history.extend(result.reasoning_chain)
             session.safety_flags.extend(f for f in result.safety_flags if f not in session.safety_flags)
@@ -1326,9 +1516,12 @@ class DiagnosisService(ServiceBase):
         result = DifferentialResult()
         if self._differential_generator:
             differential = await self._differential_generator.generate(symptoms, user_history)
+            # Not calibrated, so they get no level. What is too uncertain to show is withheld all the same (MVP-130).
+            shown, _ = without_escalated(ranked(differential.hypotheses), symptoms)
+            hypotheses = [h.model_copy(update={"confidence_level": None}) for h in shown]
             result.differential = DifferentialDTO(
-                primary=differential.hypotheses[0] if differential.hypotheses else None,
-                alternatives=differential.hypotheses[1:] if len(differential.hypotheses) > 1 else [],
+                primary=hypotheses[0] if hypotheses else None,
+                alternatives=hypotheses[1:],
                 missing_info=differential.missing_info)
             result.hitop_scores = differential.hitop_scores
             result.recommended_questions = differential.recommended_questions
@@ -1337,31 +1530,61 @@ class DiagnosisService(ServiceBase):
 
     async def start_session(self, user_id: UUID, session_type: str, initial_context: dict[str, Any],
                             previous_session_id: UUID | None) -> SessionStartResult:
-        """Start a new diagnosis session. Raises ``DiagnosisSessionNotFound`` for an erased user, who gets none."""
+        """Start a new diagnosis session. Raises ``DiagnosisSessionNotFound`` for an erased user, who gets none.
+
+        The number goes on from the stored sessions of the user (MVP-255). Two sessions that start at the same moment on
+        two workers can get the same one: it is only for the greeting. ``loaded_context`` says that ``previous_session_id``
+        is a stored session of this user (MVP-256)."""
         self._stats["sessions_started"] += 1
         await self._is_known_erased(user_id)  # what is left of a user who was erased elsewhere is not counted
+        stored, returning = await self._stored_before(user_id, previous_session_id)
         session = SessionState(user_id=user_id)
         async with self._session_lock:
             if self._erased_here(user_id):
                 raise DiagnosisSessionNotFound(session.session_id)
-            session_number = session.session_number = self._user_session_counts.get(user_id, 0) + 1
-            self._user_session_counts[user_id] = session_number
+            session_number = session.session_number = max(stored, self._user_session_counts.get(user_id, 0)) + 1
+            _remember(self._user_session_counts, user_id, session_number)
             self._active_sessions[session.session_id] = session
+            self._evict_sessions()
         # REV-16: persist the new session so a later assess on any worker (or after
         # a restart) recovers it via read-through instead of dropping the turn.
         await self._persist_session(session)
         if session.removed:  # the user was erased, here or on another worker
             raise DiagnosisSessionNotFound(session.session_id)
-        greeting = self._generate_greeting(session_number, previous_session_id is not None)
+        greeting = self._generate_greeting(session_number, returning)
         logger.info("session_started", user_id=str(user_id), session_id=str(session.session_id))
         return SessionStartResult(session_id=session.session_id, session_number=session_number,
                                   initial_phase=DiagnosisPhase.RAPPORT, greeting=greeting,
-                                  loaded_context=previous_session_id is not None)
+                                  loaded_context=returning)
+
+    async def _stored_before(self, user_id: UUID, previous_session_id: UUID | None) -> tuple[int, bool]:
+        """The highest session number of the user that is stored, and whether ``previous_session_id`` is a stored session of
+        theirs. The counter in Redis goes with its sessions; the rows of the sessions that ended stay. What cannot be
+        read counts as not there: a session starts all the same. The reads run at once, so that they take one wait."""
+        store, repository = self._session_store, self._repository
+        no_previous = repository is None or previous_session_id is None
+        count, rows, previous = await asyncio.gather(
+            self._read_at_start(user_id, None if store is None else store.get_session_count(user_id)),
+            self._read_at_start(user_id, None if repository is None else repository.list_user_sessions(user_id, limit=1)),
+            self._read_at_start(user_id, None if no_previous else repository.get_session(previous_session_id)))
+        return (max(count or 0, rows[0].session_number if rows else 0),
+                previous is not None and previous.user_id == user_id)
+
+    async def _read_at_start(self, user_id: UUID, call: Coroutine[Any, Any, Any] | None) -> Any:
+        """The result of one read, as the user. None if there is nothing to ask or no answer in time."""
+        if call is None:
+            return None
+        try:
+            with acting_as_user(user_id):
+                return await self._within(call, STORE_WAIT_SECONDS)
+        except Exception as e:
+            logger.warning("diagnosis_session_start_read_failed", user_id=str(user_id), error_type=type(e).__name__)
+            return None
 
     def _generate_greeting(self, session_number: int, has_previous: bool) -> str:
-        """Generate session greeting."""
+        """Generate session greeting. Nothing of an earlier session is loaded, so none may claim that it is remembered."""
         if has_previous:
-            return "Welcome back. I remember our previous conversation. How have you been since we last spoke?"
+            return "Welcome back. How have you been since we last spoke?"
         if session_number == 1:
             return "Hello, I'm here to help understand what you're experiencing. How are you feeling today?"
         return f"Welcome to session {session_number}. How have things been for you?"
@@ -1371,7 +1594,8 @@ class DiagnosisService(ServiceBase):
 
         The session row, the record and the outbox row of its ``diagnosis.completed`` event are saved in one
         transaction. If that fails this raises, the session stays, and the caller can end it again. A session without
-        symptoms or without a primary hypothesis is saved without a record and without an event.
+        symptoms or without a finding is saved without a record and without an event. If its findings were all
+        withheld, the record is "undetermined" and asks for a clinician.
 
         Turns go on until the session is removed. It is removed only as it was saved: if a turn has changed it
         meanwhile, here or on another worker, it is read and saved again. The ids of the row, of the record and of the
@@ -1471,11 +1695,13 @@ class DiagnosisService(ServiceBase):
         event = None
         if record is not None:
             # An end that is repeated has the ids of the first one: it updates the record, and consumers drop its event.
+            found = session.differential.primary is not None
             event = DiagnosisRecordedEvent(
                 event_id=uuid5(session.session_id, "diagnosis-recorded"),
                 user_id=session.user_id, session_id=session.session_id, record_id=record.id,
-                primary_diagnosis=record.primary_diagnosis, dsm5_code=record.dsm5_code, severity=record.severity,
-                confidence=record.confidence, requires_clinical_review=record.requires_clinical_review)
+                primary_diagnosis=record.primary_diagnosis if found else "", dsm5_code=record.dsm5_code,
+                severity=record.severity, confidence=record.confidence, confidence_level=record.confidence_level,
+                requires_clinical_review=record.requires_clinical_review)
             if self._event_publisher is None:
                 logger.warning("diagnosis_completed_event_unpublished", session_id=str(session.session_id))
         try:
@@ -1501,9 +1727,6 @@ class DiagnosisService(ServiceBase):
         """The ended session as it is stored."""
         user_id, session_id = session.user_id, session.session_id
         primary = session.differential.primary if session.differential else None
-        hypotheses = [primary] if primary else []
-        if session.differential:
-            hypotheses += session.differential.alternatives
         symptoms = [SymptomEntity(
             id=s.symptom_id, name=s.name, description=s.description, symptom_type=s.symptom_type, severity=s.severity,
             onset=s.onset, duration=s.duration, frequency=s.frequency, triggers=s.triggers,
@@ -1513,11 +1736,11 @@ class DiagnosisService(ServiceBase):
             id=session_id, user_id=user_id, session_number=session.session_number, phase=session.phase,
             symptoms=symptoms, hypotheses=[HypothesisEntity(
                 id=h.hypothesis_id, name=h.name, dsm5_code=h.dsm5_code, icd11_code=h.icd11_code,
-                confidence=h.confidence, confidence_level=ConfidenceScore.create(h.confidence).level,
+                confidence=h.confidence, confidence_level=level_of(h),
                 criteria_met=h.criteria_met, criteria_missing=h.criteria_missing,
                 supporting_evidence=h.supporting_evidence, contra_evidence=h.contra_evidence, severity=h.severity,
                 hitop_dimensions=h.hitop_dimensions, session_id=session_id,
-            ) for h in hypotheses],
+            ) for h in self._hypotheses_of(session.differential)],
             primary_hypothesis_id=primary.hypothesis_id if primary else None,
             messages=list(session.messages), safety_flags=list(dict.fromkeys(session.safety_flags)),
             started_at=session.started_at, ended_at=ended_at, is_active=False, summary=summary,
@@ -1527,25 +1750,34 @@ class DiagnosisService(ServiceBase):
         )
 
     def _completed_record(self, session: SessionState) -> DiagnosisRecordEntity | None:
-        """The diagnosis record of the ended session; None if it has no symptoms or no primary hypothesis."""
+        """The diagnosis record of the ended session; None if it has no symptoms or no finding. Findings that were all
+        withheld leave a record without their names: silence would hide that a clinician has to look (MVP-130)."""
         primary = session.differential.primary if session.differential else None
-        if primary is None or not session.symptoms:
+        if not session.symptoms or (primary is None and session.withheld_confidence is None):
             return None
+        record_id = uuid5(session.session_id, "diagnosis-record")
+        if primary is None:
+            return DiagnosisRecordEntity(
+                id=record_id, user_id=session.user_id, session_id=session.session_id, primary_diagnosis=UNDETERMINED,
+                confidence=session.withheld_confidence, confidence_level=ConfidenceLevel.ESCALATE.value,
+                # The worst that was said: a default would call the state of the patient mild.
+                severity=max((s.severity for s in session.symptoms), key=list(SeverityLevel).index),
+                symptom_summary=[s.name for s in session.symptoms],
+                recommendations=self._generate_recommendations(session), requires_clinical_review=True)
         return DiagnosisRecordEntity(
-            id=uuid5(session.session_id, "diagnosis-record"), user_id=session.user_id, session_id=session.session_id,
+            id=record_id, user_id=session.user_id, session_id=session.session_id,
             primary_diagnosis=primary.name, dsm5_code=primary.dsm5_code or None, icd11_code=primary.icd11_code or None,
-            confidence=primary.confidence, confidence_level=ConfidenceScore.create(primary.confidence).level.value,
+            confidence=primary.confidence, confidence_level=level_of(primary).value,
             severity=primary.severity, symptom_summary=[s.name for s in session.symptoms],
             supporting_evidence=primary.supporting_evidence,
             differential_diagnoses=[h.name for h in session.differential.alternatives],
             recommendations=self._generate_recommendations(session),
-            # Nothing decides yet whether a clinician has to look at it (WS-16.19). Unknown means yes.
-            requires_clinical_review=True,
+            requires_clinical_review=session.requires_clinical_review or self._is_low(primary),
         )
 
     def _generate_session_summary(self, session: SessionState) -> str:
         """Generate session summary."""
-        primary = session.differential.primary.name if session.differential and session.differential.primary else "undetermined"
+        primary = session.differential.primary.name if session.differential and session.differential.primary else UNDETERMINED
         return f"Session covered {len(session.symptoms)} symptoms. Primary working hypothesis: {primary}."
 
     def _generate_recommendations(self, session: SessionState) -> list[str]:
@@ -1557,38 +1789,54 @@ class DiagnosisService(ServiceBase):
 
     def _store_session_history(self, user_id: UUID, session: SessionState) -> None:
         """Store session in user history. A session that is saved again replaces its entry."""
-        history = self._user_history.setdefault(user_id, [])
-        history[:] = [entry for entry in history if entry["session_id"] != str(session.session_id)]
+        history = [entry for entry in self._user_history.get(user_id, [])
+                   if entry["session_id"] != str(session.session_id)]
+        record = self._completed_record(session)
         history.append({
             "session_id": str(session.session_id), "date": session.started_at.isoformat(),
             "phase": session.phase.value, "symptom_count": len(session.symptoms),
-            "differential": session.differential.model_dump() if session.differential else None})
+            "primary_diagnosis": record.primary_diagnosis if record else None,
+            "confidence": str(record.confidence) if record else None})
+        _remember(self._user_history, user_id, history[-MAX_HISTORY_ENTRIES:])
 
     async def get_history(self, user_id: UUID, limit: int, include_symptoms: bool, include_differentials: bool) -> HistoryResult:
-        """Get user diagnosis history."""
+        """Get user diagnosis history: the ``limit`` newest sessions, the newest first (MVP-254).
+
+        The stored records, and the sessions that ended in this process without a record. What is stored counts, also if
+        this process remembers the session. Raises ``DiagnosisHistoryUnavailable`` if the records cannot be read, or not
+        within ``HISTORY_WAIT_SECONDS``, and ``PHIDecryptError`` if they cannot be understood. The history of an erased user is empty."""
         await self._is_known_erased(user_id)
-        if user_id in self._user_history:  # what was erased is forgotten now
-            return HistoryResult(sessions=self._user_history[user_id][-limit:])
-        # Fall back to repository
-        if self._repository:
+        if self._erased_here(user_id):
+            return HistoryResult(sessions=[])
+        records: list[DiagnosisRecordEntity] = []
+        if self._repository is not None:
             try:
-                records = await self._repository.list_user_records(user_id, limit=limit)
-                sessions = [{
-                    "session_id": str(r.session_id), "date": r.created_at.isoformat(),
-                    "primary_diagnosis": r.primary_diagnosis, "confidence": str(r.confidence),
-                    "symptom_count": len(r.symptom_summary),
-                } for r in records]
-                return HistoryResult(sessions=sessions)
+                # The rows belong to the user. Anybody else would find none, and no error.
+                with acting_as_user(user_id):
+                    records = await self._within(
+                        self._repository.list_user_records(user_id, limit=limit), HISTORY_WAIT_SECONDS)
             except PHIDecryptError:
                 raise  # a history that cannot be read is not an empty one
             except Exception as e:
-                logger.warning("history_repo_load_failed", user_id=str(user_id), error_type=type(e).__name__)
-        return HistoryResult(sessions=[])
+                logger.error("history_repo_load_failed", user_id=str(user_id), error_type=type(e).__name__)
+                raise DiagnosisHistoryUnavailable from None  # the text of the error may quote the records
+            if self._erased_here(user_id):  # while the records were read
+                return HistoryResult(sessions=[])
+        sessions = {entry["session_id"]: entry for entry in self._user_history.get(user_id, [])}
+        for r in records:
+            session_id = str(r.session_id)
+            sessions[session_id] = {**sessions.get(session_id, {}),  # only it knows the phase
+                                    "session_id": session_id, "date": r.created_at.isoformat(),
+                                    "symptom_count": len(r.symptom_summary),
+                                    "primary_diagnosis": r.primary_diagnosis, "confidence": str(r.confidence)}
+        newest = sorted(sessions.values(), key=lambda entry: datetime.fromisoformat(entry["date"]), reverse=True)
+        return HistoryResult(sessions=newest[:limit])
 
     async def get_session_state(self, session_id: UUID, user_id: UUID | None = None) -> dict[str, Any]:
         """Get current session state. ``user_id`` is the caller, who must own the session; None checks no owner."""
-        read = await self._read_session(session_id)
-        session = await self._checked(self._active_sessions.get(session_id), session_id, user_id, "session_state")
+        with self._using(session_id):
+            read = await self._read_session(session_id)
+            session = await self._checked(self._active_sessions.get(session_id), session_id, user_id, "session_state")
         return {"session_id": str(session.session_id), "user_id": str(session.user_id),
                 "phase": session.phase.value, "symptom_count": len(session.symptoms),
                 "started_at": session.started_at.isoformat(),
@@ -1606,18 +1854,21 @@ class DiagnosisService(ServiceBase):
         against the session owner (REV-07 IDOR guard).
         """
         self._stats["challenges"] += 1
-        read = await self._read_session(session_id)
-        session = await self._checked(self._active_sessions.get(session_id), session_id, user_id, "challenge")
+        with self._using(session_id):
+            read = await self._read_session(session_id)
+            session = await self._checked(self._active_sessions.get(session_id), session_id, user_id, "challenge")
         degraded = [] if read else ["session_store_unavailable"]
         if not session.differential:
             return ChallengeResult(degraded=degraded)
-        hypotheses = ([session.differential.primary] if session.differential.primary else []) + session.differential.alternatives
-        target = next((h for h in hypotheses if h.hypothesis_id == hypothesis_id), None)
+        target = next((h for h in self._hypotheses_of(session.differential) if h.hypothesis_id == hypothesis_id), None)
         if not target:
             return ChallengeResult(degraded=degraded)
         advocate_result = await self._advocate.challenge_hypothesis(target, session.symptoms, {})
+        challenges = advocate_result.challenges
+        if session.withheld_confidence is not None:
+            challenges = without_names(challenges, None)  # the session does not say which names were withheld
         return ChallengeResult(
-            challenges=advocate_result.challenges,
+            challenges=challenges,
             counter_questions=advocate_result.counter_questions,
             bias_flags=advocate_result.bias_flags,
             degraded=degraded,

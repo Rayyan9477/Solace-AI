@@ -6,6 +6,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
+import json
 from typing import Any
 from uuid import UUID
 from pydantic import BaseModel, Field, field_validator
@@ -157,7 +158,10 @@ class TreatmentPlanDTO(BaseModel):
     plan_id: UUID
     user_id: UUID
     primary_diagnosis: str
-    severity: SeverityLevel
+    severity: SeverityLevel | None = Field(default=None, description="As the caller stated it; null when nobody did")
+    stepped_care_level: int = Field(
+        default=2, description="SteppedCareLevel, from the PHQ-9 score and the stated severity; 2 when neither is known")
+    referral_required: bool = Field(default=False, description="Level 4: a human clinician should lead the care (D-05)")
     primary_modality: TherapyModality
     adjunct_modalities: list[TherapyModality] = Field(default_factory=list)
     current_phase: int = 1
@@ -180,11 +184,24 @@ class SessionStateDTO(BaseModel):
     engagement_score: float = 0.0
 
 
+# Bounds of what a caller may send (MVP-323).
+MAX_MESSAGE_LENGTH = 10_000
+MAX_HISTORY_ENTRIES = 50
+MAX_CONTEXT_BYTES = 8192
+
+
 class SessionStartRequest(BaseModel):
     """Request to start a therapy session."""
     user_id: UUID
     treatment_plan_id: UUID
     context: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("context")
+    @classmethod
+    def _bounded_context(cls, context: dict[str, Any]) -> dict[str, Any]:
+        if len(json.dumps(context).encode()) > MAX_CONTEXT_BYTES:
+            raise ValueError(f"the context must not exceed {MAX_CONTEXT_BYTES} bytes as JSON")
+        return context
 
 
 class SessionStartResponse(BaseModel):
@@ -202,8 +219,8 @@ class MessageRequest(BaseModel):
     """Request to process user message in therapy session."""
     session_id: UUID
     user_id: UUID
-    message: str
-    conversation_history: list[dict[str, str]] = Field(default_factory=list)
+    message: str = Field(min_length=1, max_length=MAX_MESSAGE_LENGTH)
+    conversation_history: list[dict[str, str]] = Field(default_factory=list, max_length=MAX_HISTORY_ENTRIES)
     locale: str | None = Field(
         default=None, max_length=35,
         description="The user's locale: the relayed token claim from a service, a wish from a direct caller (D-29)",
@@ -215,7 +232,9 @@ class MessageRequest(BaseModel):
         """Refuse every other role: the model obeys a system message, and only our own code may write one."""
         if any(entry.get("role", "user") not in ("user", "assistant") for entry in history):
             raise ValueError("a history entry must have the role user or assistant")
-        return history
+        # A long earlier reply is cut, not refused: it would fail every later turn of its thread. Other keys go.
+        return [{key: value[:MAX_MESSAGE_LENGTH] for key, value in entry.items() if key in ("role", "content")}
+                for entry in history]
 
 
 class TherapyResponse(BaseModel):

@@ -113,18 +113,21 @@ async def test_ws13_f6_an_acknowledgement_that_was_committed_without_an_answer_i
     app.include_router(api.crisis_router)
     app.state.crisis_alerts, app.state.clock = PostgresCrisisAlertRepository(lossy_pool), clock
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
-        user_id=CLINICIAN, token_type=TokenType.ACCESS, roles=["clinician"], permissions=[])
+        user_id=CLINICIAN, token_type=TokenType.ACCESS, roles=["clinician"], permissions=[], mfa=True)
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         path = f"{ALERTS}/{episode.alert_id}/acknowledge"
         assert (await client.post(path)).status_code == 500
         assert (await repo.get(episode.alert_id)).status == "acknowledged"  # stored, whatever the caller was told
         app.state.crisis_alerts = repo
-        assert (await client.post(path)).status_code == 200                 # the repeat finds it done, and has no row
+        assert (await client.post(path)).status_code == 200                 # the repeat finds it done: a read that names the patient (WS-13.16)
     assert await _trail(db) == [{
         "event_type": "phi_write", "outcome": "error", "action": "acknowledge", "actor_type": "user",
         "actor_id": CLINICIAN, "resource_type": "crisis_alert", "resource_id": str(episode.alert_id),
-        "subject": str(episode.user_id), "details": {"reason_code": "change_unconfirmed"}}]
+        "subject": str(episode.user_id), "details": {"reason_code": "change_unconfirmed"}}, {
+        "event_type": "phi_read", "outcome": "success", "action": "acknowledge_repeat", "actor_type": "user",
+        "actor_id": CLINICIAN, "resource_type": "crisis_alert", "resource_id": str(episode.alert_id),
+        "subject": str(episode.user_id), "details": {}}]
 
 
 def _look(db, *argv: str, **env: str) -> subprocess.CompletedProcess[str]:

@@ -6,6 +6,7 @@ from uuid import UUID
 import httpx
 import pytest
 from structlog.testing import capture_logs
+from solace_security.phi_protection import phi_sanitizer_processor
 from services.orchestrator_service.src.events import session_uuid
 from services.orchestrator_service.src.langgraph import crisis_screen as cs
 
@@ -264,6 +265,28 @@ async def test_mvp_017_a_failed_check_logs_neither_the_message_nor_the_answer():
         await _check(raises, content="marker-7f3a")
         await _check(lambda r: httpx.Response(200, json={"level": "marker-7f3a"}))
     failed = [entry for entry in logs if entry["event"] == "safety_check_failed"]
-    assert [entry["reason"] for entry in failed] == ["http_422", "RuntimeError", "unreadable_level"]
+    assert [entry["error_type"] for entry in failed] == ["http_422", "RuntimeError", "unreadable_level"]
     assert all(entry["turn_id"] == str(TURN) for entry in failed)
     assert "marker-7f3a" not in repr(logs)
+
+
+@pytest.mark.asyncio
+async def test_ws06_f9_the_log_policy_lets_the_reason_of_a_failed_check_through():
+    """A refused connection read ``[REDACTED:free_text len=12]``: an operator could not tell it from a bad answer."""
+    def raising(error):
+        def answer(req):
+            raise error
+        return answer
+
+    with capture_logs() as logs:
+        await _check(raising(httpx.ConnectError("marker-7f3a to safety-service:8002")), content="marker-7f3a")
+        await _check(raising(httpx.ReadTimeout("marker-7f3a")), content="marker-7f3a")
+        await _check(lambda r: httpx.Response(503, text="marker-7f3a"))
+        await _check(lambda r: httpx.Response(401))
+        await _check(lambda r: httpx.Response(200, json={}))
+    written = [phi_sanitizer_processor(None, "error", dict(entry)) for entry in logs
+               if entry["event"] == "safety_check_failed"]
+    assert written == [{"event": "safety_check_failed", "log_level": "error", "status": status, "error_type": code,
+                        "turn_id": str(TURN)}
+                       for status, code in (("error", "ConnectError"), ("timeout", "ReadTimeout"), ("error", "http_503"),
+                                            ("unauthorized", "http_401"), ("error", "unreadable_level"))]

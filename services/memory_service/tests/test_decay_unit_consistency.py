@@ -68,6 +68,7 @@ class TestServiceCacheDecayInDays:
             content="a durable long-term memory",
             retention_category="long_term",
             created_at=datetime.now(timezone.utc) - timedelta(days=30),
+            accessed_at=datetime.now(timezone.utc) - timedelta(days=30),  # decay counts from the last access
             retention_strength=Decimal("1.0"),
         )
         service._tier_4_episodic[user_id] = [record]

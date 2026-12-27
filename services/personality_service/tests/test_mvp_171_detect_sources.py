@@ -186,8 +186,10 @@ async def test_mvp_171_failures_log_no_exception_text(monkeypatch) -> None:
     async def _fail(*args, **kwargs):
         raise ValueError(secret)
 
-    detector = TraitDetector(TraitDetectorSettings(), llm_client=_FakeLLM(error=RuntimeError(secret)))
+    detector = TraitDetector(TraitDetectorSettings(ensemble_weights_roberta=0.3),  # RoBERTa runs only when
+                             llm_client=_FakeLLM(error=RuntimeError(secret)))   # weighted and trained
     await detector.initialize()
+    monkeypatch.setattr(type(detector._roberta), "is_trained", True)
     monkeypatch.setattr(detector._text_detector._liwc, "process", _fail)
     monkeypatch.setattr(detector._roberta, "detect", _fail)
     with structlog.testing.capture_logs() as logs:

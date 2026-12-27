@@ -27,13 +27,16 @@ from solace_security.phi_codec import PHIDecryptError
 
 from ..events import SERVICE_NAME, build_crisis_detected_event, log_lost_crisis_event, publish_crisis_event
 from ..schemas import (
-    SessionPhase, TherapyModality, SeverityLevel, RiskLevel, TreatmentPhase,
+    SessionPhase, TherapyModality, SeverityLevel, RiskLevel, SteppedCareLevel, TreatmentPhase,
     TechniqueDTO, HomeworkDTO, TreatmentPlanDTO, SessionStateDTO, SessionSummaryDTO,
 )
 from .entities import TherapySessionEntity, TreatmentGoalEntity, TreatmentPlanEntity
 from .models import SessionStartResult, SessionState, TherapyMessageResult, SessionEndResult
 from .response_generator import ResponseGenerator
-from .session_manager import ERASURE_LOCK_SECONDS, SessionErased, SessionRemoved, erasure_lock_end
+from .session_manager import (
+    ERASURE_LOCK_SECONDS, SessionErased, SessionRemoved, count_user_turns, erasure_lock_end,
+)
+from .technique_selector import HIGH_SUICIDE_RISK
 from services.shared import ServiceBase
 from services.shared.infrastructure.llm_client import LLMUnavailableError
 
@@ -56,6 +59,8 @@ logger = structlog.get_logger(__name__)
 UNSPECIFIED_DIAGNOSIS = "unspecified"
 # Rule id reported when the screen itself failed; it is not a lexicon rule.
 SCREEN_ERROR_RULE_ID = "screen_error"
+# A session with one of these flags counts as at high suicide risk for the choice of technique, at any level (D-05).
+SUICIDE_RISK_FLAGS = frozenset({"suicidal_ideation", "suicide_plan", "self_harm", "overdose", "means_access"})
 MEMORY_CONTEXT_UNAVAILABLE = "memory_context_unavailable"
 CRISIS_EVENT_PUBLISH_FAILED = "crisis_event_publish_failed"
 CRISIS_EVENT_UNPUBLISHED = "crisis_event_unpublished"
@@ -93,6 +98,15 @@ FINAL_PERSIST_RESERVE_SECONDS = 1.0
 # A turn after a long pause waits this long for the end of the old session. The orchestrator then still has to start the
 # next one and to get the reply, all within the 10 s of its agent node.
 IDLE_END_SECONDS = 2.0
+
+# A start waits this long for the number of its session, and then fails.
+NUMBER_READ_SECONDS = 2.0
+
+# The hand-over of a risk waits at most this long for the counter of the user's sessions.
+HAND_ON_COUNT_SECONDS = 0.25
+
+# The PHQ-9 has nine items of 0 to 3.
+MAX_PHQ9_SCORE = 27
 
 # The plans live in ``treatment_plans`` (D-01); the process keeps only the ones used last.
 MAX_CACHED_PLANS = 1024
@@ -263,6 +277,53 @@ def _stated_diagnosis(context: dict[str, Any]) -> str:
     return UNSPECIFIED_DIAGNOSIS
 
 
+def _stated_severity(context: dict[str, Any]) -> SeverityLevel | None:
+    """The severity the caller stated, or None: a default would read as a finding. No error text quotes a value."""
+    severity = context.get("severity")
+    if severity is None:
+        return None
+    if isinstance(severity, str):
+        with contextlib.suppress(ValueError):
+            return SeverityLevel.from_string(severity)
+    raise ValueError("severity must name a severity level")
+
+
+def _stated_phq9(context: dict[str, Any]) -> int | None:
+    """The PHQ-9 score the caller stated, or None."""
+    score = context.get("phq9_score")
+    if score is not None and (type(score) is not int or not 0 <= score <= MAX_PHQ9_SCORE):  # a bool is an int too
+        raise ValueError(f"phq9_score must be a whole number from 0 to {MAX_PHQ9_SCORE}")
+    return score
+
+
+def _stated_modality(context: dict[str, Any]) -> TherapyModality:
+    """The modality the caller stated, or else CBT."""
+    modality = context.get("modality")
+    try:
+        return TherapyModality.CBT if modality is None else TherapyModality(modality)
+    except ValueError:
+        raise ValueError("modality must name a therapy modality") from None
+
+
+def _take_stated(plan: TreatmentPlanEntity, severity: SeverityLevel | None, phq9_score: int | None) -> bool:
+    """Bring what the caller of a later start stated into the plan; whether that changed it (D-05).
+
+    The level of care and the severity only go up: a lower score alone ends no referral."""
+    from .treatment_planner import TreatmentPlanner
+    known = [value for value in (plan.severity, severity) if value is not None]
+    highest = max(known, key=lambda value: TreatmentPlanner.care_level(value, None), default=None)
+    latest = plan.latest_phq9 if phq9_score is None else phq9_score
+    level = max(plan.stepped_care_level, TreatmentPlanner.care_level(severity, phq9_score))
+    if (highest, latest, level) == (plan.severity, plan.latest_phq9, plan.stepped_care_level):
+        return False
+    plan.severity, plan.latest_phq9 = highest, latest
+    if plan.update_stepped_care(level):
+        plan.session_frequency_per_week = TreatmentPlanner.session_frequency(level)
+    else:
+        plan.updated_at, plan.version = _now(), plan.version + 1
+    return True
+
+
 def _entity_from_planner(plan: TreatmentPlan, plan_id: UUID) -> TreatmentPlanEntity:
     """The planner's plan as the row to store, under ``plan_id`` and not under the planner's own id."""
     values = asdict(plan)
@@ -277,6 +338,7 @@ def _entity_from_dto(plan: TreatmentPlanDTO) -> TreatmentPlanEntity:
         user_id=plan.user_id,
         primary_diagnosis=plan.primary_diagnosis,
         severity=plan.severity,
+        stepped_care_level=SteppedCareLevel(plan.stepped_care_level),
         primary_modality=plan.primary_modality,
         adjunct_modalities=list(plan.adjunct_modalities),
         current_phase=next(phase for phase, number in _PHASE_NUMBERS.items() if number == plan.current_phase),
@@ -343,6 +405,8 @@ class TherapyOrchestrator(ServiceBase):
         self._treatment_plans: OrderedDict[UUID, TreatmentPlanDTO] = OrderedDict()  # least recently used first
         # The sessions of which this process has seen the removal marker; without a store, the ones that it has removed.
         self._removed_sessions: OrderedDict[UUID, None] = OrderedDict()
+        # The sessions that this process does not count on their plan any more: counted, being counted, or deleted.
+        self._counted_sessions: OrderedDict[UUID, None] = OrderedDict()
         # The users whose erasure this process knows of: what they began before that time is erased (``_erased_since``).
         self._erased_users: OrderedDict[UUID, datetime] = OrderedDict()
         # The crises that no session could take, by session and user: a copy with nothing but the risk and the watch.
@@ -384,7 +448,8 @@ class TherapyOrchestrator(ServiceBase):
         behavior is unchanged for the non-durable path. With a store:
           * cache MISS -> recover from the durable store (read-through) and
             hydrate the working cache;
-          * cache HIT  -> re-read the durable copy and ADOPT it when it is
+          * cache HIT  -> ask whether the cached copy is the last write (MVP-320), and
+            else re-read the durable copy and ADOPT it when it is
             strictly newer (``durable.version > cached.version``). P1-5 (Phase C
             gate): another worker may have advanced the session since this worker
             cached it, so acting on the stale (possibly risk-DOWNGRADED) cached
@@ -433,9 +498,23 @@ class TherapyOrchestrator(ServiceBase):
             return self._reconcile(session, durable)
         return None if self._is_unconfirmed(session) else session
 
+    async def _newest_copy(self, session: Any, *, timeout: float) -> Any:
+        """The session as another request, on any worker, has left it while this turn waited; ``session`` when nobody
+        has a newer one, or the store does not answer within ``timeout`` seconds."""
+        try:
+            newest = await self._load_session(session.session_id, timeout=timeout)
+        except Exception as e:
+            logger.warning("session_not_read_again", session_id=str(session.session_id), error_type=type(e).__name__)
+            newest = None
+        return newest or self._session_manager.get_session(session.session_id) or session
+
     async def _read_stored(self, session_id: UUID) -> tuple[Any, bool]:
-        """The stored copy of a session, and whether a worker has removed it or erased its user."""
-        durable = await _stored(self._session_store.get_session, session_id)
+        """The stored copy of a session, and whether a worker has removed it or erased its user. The cached copy stands
+        for the stored one when that has nothing more."""
+        durable = self._session_manager.get_session(session_id)
+        is_current = getattr(self._session_store, "is_current", None)
+        if durable is None or is_current is None or not await _stored(is_current, durable):
+            durable = await _stored(self._session_store.get_session, session_id)
         cached = self._session_manager.get_session(session_id)
         known = durable or cached
         if known is not None and await self._is_erased(known.user_id, known.started_at):
@@ -728,6 +807,8 @@ class TherapyOrchestrator(ServiceBase):
                 return True
             raised = replace(record, current_risk=max_risk(record.current_risk, risk),
                              safety_flags=[*record.safety_flags, *(f for f in flags if f not in record.safety_flags)])
+            if raised.next_session_focus and self._has_suicide_risk(raised):
+                raised.next_session_focus = self._next_focus(raised)  # it may name a skill
             if raised == record:
                 return True
             try:
@@ -749,26 +830,74 @@ class TherapyOrchestrator(ServiceBase):
         _keep_latest(self._treatment_plans, plan.plan_id, plan, MAX_CACHED_PLANS)
 
     async def _get_plan(
-        self, plan_id: UUID, user_id: UUID, *, timeout: float | None = None
+        self, plan_id: UUID, user_id: UUID, *, timeout: float | None = None, newest: bool = False
     ) -> TreatmentPlanDTO | None:
         """The user's treatment plan, from the cache or else from the repository (MVP-190).
 
         None when there is no such plan or it belongs to another user. ``timeout`` bounds the repository
         read in seconds; a read that fails or takes too long raises, because the plan may well exist.
+        ``newest`` asks the repository first: another worker may have counted a session on the plan.
         """
         plan = self._cached_plan(plan_id, user_id)
-        if plan is not None or self._unit_of_work is None:
+        if self._unit_of_work is None or (plan is not None and not newest):
             return plan
         began = datetime.now(timezone.utc)
         read = _stored(self._unit_of_work.treatment_plans.get, plan_id)
         entity = await (read if timeout is None else _within(read, timeout))
         if entity is None:
-            return None
+            return plan
         plan = self._treatment_plan_to_dto(entity, plan_id)
         if not self._erased_since(plan.user_id, began):
             self._cache_plan(plan)
         # Only the dev store, without row level security, returns another user's plan: cached, its id is taken.
         return plan if plan.user_id == user_id else None
+
+    async def _plan_to_start_on(self, plan_id: UUID, user_id: UUID) -> TreatmentPlanDTO | None:
+        """The user's plan as it is stored now: another worker may have raised its level of care. A start goes on with
+        the cached one when the repository does not answer."""
+        if self._cached_plan(plan_id, user_id) is None:
+            return await self._get_plan(plan_id, user_id)
+        try:
+            return await self._get_plan(
+                plan_id, user_id, timeout=CRISIS_SESSION_STORE_TIMEOUT_SECONDS, newest=True)
+        except Exception as e:
+            logger.warning("treatment_plan_not_read_again", plan_id=str(plan_id), error_type=type(e).__name__)
+            return self._cached_plan(plan_id, user_id)
+
+    async def _change_plan(
+        self, plan_id: UUID, change: Callable[[TreatmentPlanEntity], bool], *, ended_session: UUID | None = None
+    ) -> TreatmentPlanEntity | None:
+        """Let ``change`` alter the stored plan, and store it if that returns True. Returns the plan as it is then, None
+        when it has no row.
+
+        Postgres does it under a lock of the row, so that no other change is lost, and only once for an
+        ``ended_session``, whichever worker asks. The memory repositories have one process, and ``_counted_sessions``."""
+        plans = self._unit_of_work.treatment_plans
+        if hasattr(plans, "change"):
+            return await _stored(plans.change, plan_id, change, ended_session=ended_session)
+        plan = await _stored(plans.get, plan_id)
+        if plan is not None and change(plan):
+            await _stored(plans.save, plan)
+        return plan
+
+    async def _plan_with_stated(
+        self, plan: TreatmentPlanDTO, severity: SeverityLevel | None, phq9_score: int | None, began: datetime
+    ) -> TreatmentPlanDTO:
+        """The plan of a start that ``began`` then, with the severity and the score that its caller stated, also when it
+        was made long before. Raises when that cannot be stored, as for a new plan: a referral must not be lost."""
+        def change(entity: TreatmentPlanEntity) -> bool:
+            return (entity.user_id == plan.user_id and not self._erased_since(plan.user_id, began)
+                    and _take_stated(entity, severity, phq9_score))
+
+        entity = await self._change_plan(plan.plan_id, change) if self._unit_of_work else None
+        if entity is None or entity.user_id != plan.user_id:
+            entity = _entity_from_dto(plan)
+            change(entity)
+        stated = self._treatment_plan_to_dto(entity, plan.plan_id)
+        if stated.stepped_care_level > plan.stepped_care_level:
+            logger.info("therapy_care_level_raised", plan_id=str(plan.plan_id), old=plan.stepped_care_level,
+                        new=stated.stepped_care_level)
+        return stated
 
     async def _newest_plan(self, user_id: UUID) -> TreatmentPlanDTO | None:
         """The user's newest active plan in the repository."""
@@ -799,10 +928,24 @@ class TherapyOrchestrator(ServiceBase):
         plan = await self._newest_plan(user_id) or await self._get_plan(second_id, user_id)
         return plan, uuid4() if self._is_taken(second_id, user_id) else second_id
 
+    async def _add_plan(self, entity: TreatmentPlanEntity) -> TreatmentPlanEntity:
+        """Store a plan that has no row, and return it, or the user's plan that got this id meanwhile: a simultaneous
+        start can have stored it, with a referral. Raises ``UniqueViolationError`` when the id is another user's."""
+        plans = self._unit_of_work.treatment_plans
+        if hasattr(plans, "add"):
+            return await _stored(plans.add, entity)
+        stored = await _stored(plans.get, entity.plan_id)
+        if stored is None:
+            return await _stored(plans.save, entity)
+        if stored.user_id != entity.user_id:
+            raise UniqueViolationError("the id of the plan is taken")
+        return stored
+
     async def _store_new_plan(
         self, plan: TreatmentPlanDTO, entity: TreatmentPlanEntity, requested_id: UUID, began: datetime
     ) -> TreatmentPlanDTO:
-        """Store a new plan and return the user's plan to use: another one when the id is taken (MVP-193).
+        """Store a new plan and return the user's plan to use: another one when the id is taken (MVP-193), or when a
+        simultaneous start was faster.
 
         Row level security hides another user's row, so only the refused insert shows that its id is taken. The
         same refusal under a random id has another cause (no RLS user, no grant), and raises. Nothing more is stored
@@ -811,8 +954,8 @@ class TherapyOrchestrator(ServiceBase):
         second_id = uuid5(requested_id, str(entity.user_id))
         while True:
             try:
-                await _stored(self._unit_of_work.treatment_plans.save, entity)
-                return plan
+                stored = await self._add_plan(entity)
+                return plan if stored is entity else self._treatment_plan_to_dto(stored, stored.plan_id)
             except (InsufficientPrivilegeError, UniqueViolationError):
                 if entity.plan_id not in (requested_id, second_id):
                     raise
@@ -838,10 +981,11 @@ class TherapyOrchestrator(ServiceBase):
         start_time = time.perf_counter()
         if not self._session_manager:
             return SessionStartResult.failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
+        severity, phq9_score, modality = _stated_severity(context), _stated_phq9(context), _stated_modality(context)
         plan_id, began = treatment_plan_id, datetime.now(timezone.utc)
         if await self._is_known_erased(user_id):
             return SessionStartResult.failure("The user was erased", "SESSION_NOT_FOUND")
-        treatment_plan = await self._get_plan(plan_id, user_id)
+        treatment_plan = await self._plan_to_start_on(plan_id, user_id)
         if not treatment_plan and self._is_taken(plan_id, user_id):
             treatment_plan, plan_id = await self._plan_for_taken_id(plan_id, user_id)
         if not treatment_plan and not self._erased_since(user_id, began):
@@ -849,16 +993,16 @@ class TherapyOrchestrator(ServiceBase):
                 plan = self._treatment_planner.create_plan(
                     user_id=user_id,
                     diagnosis=_stated_diagnosis(context),
-                    severity=SeverityLevel(context.get("severity", SeverityLevel.MODERATE.value)) if isinstance(context.get("severity"), str) else context.get("severity", SeverityLevel.MODERATE),
-                    modality=TherapyModality(context.get("modality", TherapyModality.CBT.value)) if isinstance(context.get("modality"), str) else context.get("modality", TherapyModality.CBT),
-                    phq9_score=context.get("phq9_score"),
+                    severity=severity,
+                    modality=modality,
+                    phq9_score=phq9_score,
                     initial_goals=context.get("initial_goals"),
                 )
                 treatment_plan = self._treatment_plan_to_dto(plan, plan_id)
                 entity = _entity_from_planner(plan, plan_id)
             else:
                 treatment_plan = self._create_mock_treatment_plan(user_id, plan_id, context)
-                entity = _entity_from_dto(treatment_plan)
+                entity = replace(_entity_from_dto(treatment_plan), baseline_phq9=phq9_score, latest_phq9=phq9_score)
             # Stored before the session starts: the record of the session has a foreign key to it, so a
             # plan that cannot be stored fails the start and not, much later, the end.
             if self._unit_of_work:
@@ -866,16 +1010,24 @@ class TherapyOrchestrator(ServiceBase):
                     treatment_plan = await self._store_new_plan(treatment_plan, entity, treatment_plan_id, began)
                 except SessionErased as e:
                     self._refuse_user(user_id, e.until)
-        handed_on = await self._handed_on_sessions(user_id)
+        if (severity is not None or phq9_score is not None) and not self._erased_since(user_id, began):
+            # Also after a new plan was stored: the start may have got another one, which was there before.
+            try:
+                treatment_plan = await self._plan_with_stated(treatment_plan, severity, phq9_score, began)
+            except SessionErased as e:
+                self._refuse_user(user_id, e.until)
+        recorded = await self._number_after_records(user_id)
+        number = max(recorded, await self._number_after_counter(user_id, CRISIS_SESSION_STORE_TIMEOUT_SECONDS))
+        handed_on = await self._handed_on_sessions(user_id)  # last: nothing may wait between this and the session
         erased = SessionStartResult.failure("Treatment plan erased during the start", "TREATMENT_PLAN_NOT_FOUND")
         if self._erased_since(user_id, began):
             # The erasure deletes the plan's row: a session on it could answer no turn and could never be ended.
             return erased
         self._cache_plan(treatment_plan)
         session_id, session = (
-            self._take_handed_on(handed_on, treatment_plan.plan_id)
+            self._take_handed_on(handed_on, treatment_plan.plan_id, recorded, number)
             or self._session_manager.create_session(
-                user_id=user_id, treatment_plan_id=treatment_plan.plan_id, context=context))
+                user_id=user_id, treatment_plan_id=treatment_plan.plan_id, context=context, session_number=number))
         for other in handed_on:
             merge_safety_fields(session, other)
         if treatment_plan.plan_id != treatment_plan_id:
@@ -883,6 +1035,7 @@ class TherapyOrchestrator(ServiceBase):
         initial_message = ResponseGenerator.generate_initial_message(session.session_number, treatment_plan)
         suggested_agenda = ResponseGenerator.generate_suggested_agenda(treatment_plan, session.session_number)
         self._session_manager.transition_phase(session_id=session_id, target_phase=SessionPhase.OPENING, trigger="session_start")
+        session.agenda_items = list(suggested_agenda)
         # REV-16: persist the new session durably so a later message on any worker
         # (or after a restart) recovers it via read-through.
         await self._persist_session(session)
@@ -907,6 +1060,24 @@ class TherapyOrchestrator(ServiceBase):
             session_id=session_id, treatment_plan_id=treatment_plan.plan_id, session_number=session.session_number,
             initial_message=initial_message, suggested_agenda=suggested_agenda, loaded_context=True,
         )
+
+    async def _number_after_records(self, user_id: UUID) -> int:
+        """The number after the highest one in the user's records (MVP-318). Raises when they cannot be read within
+        ``NUMBER_READ_SECONDS``."""
+        if self._unit_of_work is None:
+            return 1
+        return await _within(_stored(self._unit_of_work.sessions.next_session_number, user_id), NUMBER_READ_SECONDS)
+
+    async def _number_after_counter(self, user_id: UUID, timeout: float) -> int:
+        """The number after the counter of the session store, which also knows the live sessions; 1 when it does not
+        answer within ``timeout`` seconds. Never raises."""
+        if not hasattr(self._session_store, "get_session_count"):
+            return 1
+        try:
+            return 1 + await _within(self._session_store.get_session_count(user_id), timeout)
+        except Exception as e:
+            logger.warning("therapy_session_count_not_read", error_type=type(e).__name__)
+            return 1
 
     async def process_message(
         self,
@@ -959,8 +1130,8 @@ class TherapyOrchestrator(ServiceBase):
         self._stats["messages_processed"] += 1
         start_time = time.perf_counter()
         resolved_locale = shown_locale(locale)
-        # A normal turn answers by ``deadline``, whatever the store, memory and the LLM do. Everything before
-        # the last write ends ``reserve`` earlier (half of the time, when a setting allows under 2 s).
+        # A normal turn answers by ``deadline``, whatever the store, memory and the LLM do. Everything up to
+        # the reply of the LLM ends ``reserve`` earlier (half of the time, when a setting allows under 2 s).
         time_allowed = self._settings.max_processing_time_ms / 1000
         deadline = start_time + time_allowed
         reserve = min(FINAL_PERSIST_RESERVE_SECONDS, time_allowed / 2)
@@ -1064,7 +1235,8 @@ class TherapyOrchestrator(ServiceBase):
             self._session_manager.transition_phase(session_id, SessionPhase.WORKING, trigger="user_goes_on")
         # Store the screened turn now: what follows can end the turn early, or wait while a
         # concurrent request replaces the cached session, and either would lose the risk.
-        if not await self._persist_session(session, timeout=time_left()):
+        stored = await self._persist_session(session, timeout=time_left())
+        if not stored:
             degraded.append(SESSION_PERSIST_FAILED)
 
         # Assemble context from Memory Service if enabled; the turn goes on without it
@@ -1100,9 +1272,15 @@ class TherapyOrchestrator(ServiceBase):
                 return failure("Treatment plan not found", "TREATMENT_PLAN_NOT_FOUND")
             # A session at risk is never left without an answer. The check-in needs nothing from the plan.
             degraded.append(TREATMENT_PLAN_UNAVAILABLE)
+            checkin = ResponseGenerator.generate_safety_checkin_response(crisis_resources(resolved_locale))
+            session = await self._newest_copy(session, timeout=(deadline - time.perf_counter()) / 2)
+            self._record_reply(session, checkin)
             self._count_watched_turn(session, turn)
+            if not await self._persist_session(session, timeout=deadline - time.perf_counter()):
+                if SESSION_PERSIST_FAILED not in degraded:
+                    degraded.append(SESSION_PERSIST_FAILED)
             return TherapyMessageResult(
-                response_text=ResponseGenerator.generate_safety_checkin_response(crisis_resources(resolved_locale)),
+                response_text=checkin,
                 current_phase=session.current_phase,
                 next_steps=ResponseGenerator.generate_safety_next_steps(),
                 processing_time_ms=int((time.perf_counter() - start_time) * 1000),
@@ -1116,6 +1294,7 @@ class TherapyOrchestrator(ServiceBase):
             message=message,
             treatment_plan=treatment_plan,
             conversation_history=conversation_history,
+            risk_confirmed=stored,
         )
 
         technique = technique_result.get("technique")
@@ -1139,9 +1318,19 @@ class TherapyOrchestrator(ServiceBase):
             response_text = ResponseGenerator.with_resources(response_text, crisis_resources(resolved_locale))
         if is_checkin:
             technique = None  # the check-in offers none, so neither the result nor the session may name one
+        if technique and HIGH_SUICIDE_RISK in technique.contraindications:
+            # The risk may have risen while the reply was written. This write brings in what another worker has
+            # stored; it leaves half of the time to the last write. A write that fails, or a session that another
+            # worker has taken away, leaves the risk unconfirmed, which counts as a risk.
+            confirmed = await self._persist_session(session, timeout=(deadline - time.perf_counter()) / 2)
+            if not confirmed or self._is_removed(session) or self._risk_contraindications(session):
+                # The reply is built around the technique, so it goes as well.
+                technique, is_checkin = None, True
+                response_text = ResponseGenerator.generate_safety_checkin_response(crisis_resources(resolved_locale))
         if technique:
             self._stats["techniques_applied"] += 1
-            self._session_manager.update_state(session_id, {"techniques_used": technique})
+            self._session_manager.update_state(
+                session_id, {"techniques_used": technique, "skills_practiced": technique.name})
 
         homework = None
         if self._settings.enable_homework_assignment and technique:
@@ -1157,6 +1346,7 @@ class TherapyOrchestrator(ServiceBase):
         self._session_manager.update_state(session_id, {"engagement_score": engagement})
 
         session = self._session_manager.get_session(session_id) or session  # it may have ended meanwhile
+        self._record_reply(session, response_text)
         self._count_watched_turn(session, turn)
 
         # REV-16: durably write-through the turn's accumulated state (messages,
@@ -1250,19 +1440,30 @@ class TherapyOrchestrator(ServiceBase):
         user into the one that the next start takes (:meth:`_take_handed_on`); it is made here when there is none.
 
         It lies in the store like any other session: encrypted, for as long, and gone with an erasure. Raises when it
-        cannot be stored, also within ``timeout`` seconds; then the next start on this worker still finds it."""
+        cannot be stored, also within ``timeout`` seconds; then the next start on this worker still finds it.
+
+        A new one gets the number after the counter, which is read at the same time as the sessions and does not hold
+        them up. One that is there, but that the store never got, gets it when its own was given out since. The records
+        are not read for it: the start does that, and sees to a number that was given twice."""
         from ..infrastructure.redis_session_repository import merge_safety_fields
         if known_risk(session.current_risk) == RiskLevel.NONE and not session.safety_flags:
             return
         began, look = time.perf_counter(), self._handed_on_sessions(session.user_id)
+        counted = _keep_running(self._number_after_counter(
+            session.user_id, HAND_ON_COUNT_SECONDS if timeout is None else min(HAND_ON_COUNT_SECONDS, timeout / 2)))
         try:
             handed_on = await (look if timeout is None else _within(look, timeout / 2))
         except TimeoutError:
             handed_on = []
         waiting = next((s for s in handed_on
                         if s.current_phase == SessionPhase.PRE_SESSION and s.session_id != session.session_id), None)
+        number = max(session.session_number + 1, await counted)
         if waiting is None:
-            _, waiting = self._session_manager.create_session(session.user_id, session.treatment_plan_id, {})
+            _, waiting = self._session_manager.create_session(
+                session.user_id, session.treatment_plan_id, {}, session_number=number)
+        elif (waiting.version == 0 and waiting.session_number < number
+                and waiting.current_phase == SessionPhase.PRE_SESSION):  # else a start has just told the user its number
+            waiting.session_number = self._session_manager.next_number(session.user_id, number)
         merge_safety_fields(waiting, session)
         left = None if timeout is None else timeout - (time.perf_counter() - began)
         if not await self._persist_session(waiting, timeout=left):
@@ -1273,7 +1474,10 @@ class TherapyOrchestrator(ServiceBase):
         their start; the answer of a start can also have been lost, and the next start must still find the risk.
 
         Never raises: a start goes on with what this worker has when the store does not answer. Another worker may have
-        started such a session, or ended it, so it comes as a copy that does not wait: only its risk may be used."""
+        started such a session, or ended it, so it comes as a copy that does not wait: only its risk may be used.
+
+        One that waits gets the next number here when another session has got the same: the store may not have counted
+        it, and a counter that was lost does not tell the caller."""
         def is_handed_on(session: SessionState | None) -> bool:
             return (session is not None and session.user_id == user_id and not session.messages
                     and (known_risk(session.current_risk) != RiskLevel.NONE or bool(session.safety_flags))
@@ -1282,11 +1486,16 @@ class TherapyOrchestrator(ServiceBase):
         def unconfirmed(session: SessionState) -> SessionState:
             return replace(session, current_phase=SessionPhase.OPENING)
 
-        known = self._session_manager.get_user_sessions(user_id)
+        def note(sessions: list[SessionState]) -> list[SessionState]:
+            for session in sessions:
+                self._session_manager.note_session_number(user_id, session.session_number)
+            return sessions
+
+        known = note(self._session_manager.get_user_sessions(user_id))  # these count also when the store is silent
         if self._session_store is not None:
             try:
-                known += await _within(
-                    self._session_store.get_active_sessions(user_id), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
+                known += note(await _within(
+                    self._session_store.get_active_sessions(user_id), CRISIS_SESSION_STORE_TIMEOUT_SECONDS))
             except Exception as e:
                 logger.error("therapy_handed_on_risk_not_read", error_type=type(e).__name__)
                 return [unconfirmed(session) for session in known if is_handed_on(session)]
@@ -1299,14 +1508,24 @@ class TherapyOrchestrator(ServiceBase):
                 session = self._session_manager.get_session(session_id)
                 session = session and unconfirmed(session)
             if is_handed_on(session):
+                if (session.current_phase == SessionPhase.PRE_SESSION
+                        and any(s.session_number == session.session_number and s.session_id != session_id for s in known)):
+                    session.session_number = self._session_manager.next_number(user_id, session.session_number + 1)
                 found.append(session)
         return found
 
-    @staticmethod
-    def _take_handed_on(handed_on: list[SessionState], plan_id: UUID) -> tuple[UUID, SessionState] | None:
-        """The session that waits for this start, now on its plan; None when there is none."""
+    def _take_handed_on(
+        self, handed_on: list[SessionState], plan_id: UUID, recorded: int, number: int
+    ) -> tuple[UUID, SessionState] | None:
+        """The session that waits for this start, now on its plan; None when there is none.
+
+        It keeps its number unless another session can have got that too: one with a record (``recorded`` is the number
+        after the highest), or, when the store never got the waiting one and so did not count it, any other. It then
+        gets ``number``, or the next that this process knows of."""
         for session in handed_on:
             if session.current_phase == SessionPhase.PRE_SESSION:
+                if session.session_number < (recorded if session.version else number):
+                    session.session_number = self._session_manager.next_number(session.user_id, number)
                 session.treatment_plan_id, session.started_at = plan_id, datetime.now(timezone.utc)
                 return session.session_id, session
         return None
@@ -1349,10 +1568,13 @@ class TherapyOrchestrator(ServiceBase):
             # session, must not succeed. The caller gets the error (500) and can retry.
             logger.error("session_persist_failed", session_id=str(session_id), error_type=type(e).__name__)
             raise
+        await self._count_session(session)
+        if self._erased_since(user_id, session.started_at):
+            return SessionEndResult.failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
         logger.info("session_end_completed", session_id=str(session_id), duration_minutes=duration_minutes)
         return SessionEndResult(
-            summary=ResponseGenerator.generate_session_summary(session, duration_minutes) if generate_summary else None,
-            duration_minutes=duration_minutes, recommendations=ResponseGenerator.generate_recommendations(session),
+            summary=self._summary(session, duration_minutes) if generate_summary else None,
+            duration_minutes=duration_minutes, recommendations=self._recommendations(session),
             session_number=session.session_number)
 
     async def _publish_ended(self, session: SessionState, ended_at: datetime) -> None:
@@ -1368,22 +1590,54 @@ class TherapyOrchestrator(ServiceBase):
             ))
 
     async def _follow_idle_end(self, session: SessionState, ended_at: datetime) -> None:
-        """What follows once a session that nobody asked to end is gone: its event, and its risk once more, because a
-        turn during the end can have raised it."""
+        """What follows once a session that nobody asked to end is gone: its event, its count on the plan, and its risk
+        once more, because a turn during the end can have raised it."""
         published = _keep_running(self._publish_ended(session, ended_at))
+        counted = _keep_running(self._count_session(session))
         try:
             await self._hand_on_risk(session)
         finally:
+            await counted
             await published
             self._forget_refused(session.user_id)  # the request may be over
+
+    async def _count_session(self, session: SessionState) -> None:
+        """Count a session that has ended, and the skills practiced in it, on its stored plan (MVP-204): once, however
+        often and wherever it is ended. Never raises: the session is gone. A count that failed comes with the next end."""
+        if self._unit_of_work is None or session.session_id in self._counted_sessions:
+            return
+        _keep_latest(self._counted_sessions, session.session_id, None, MAX_REMOVAL_MARKS)
+
+        def change(plan: TreatmentPlanEntity) -> bool:
+            if plan.user_id != session.user_id or self._erased_since(session.user_id, session.started_at):
+                return False
+            plan.record_session(session.skills_practiced)
+            return True
+
+        try:
+            plan = await self._change_plan(session.treatment_plan_id, change, ended_session=session.session_id)
+            if plan is None:
+                await self._is_known_erased(session.user_id)  # by another worker, that is where the plan went
+            elif plan.user_id == session.user_id and not self._erased_since(session.user_id, session.started_at):
+                self._cache_plan(self._treatment_plan_to_dto(plan, plan.plan_id))
+        except SessionErased as e:
+            self._refuse_user(session.user_id, e.until)
+        except BaseException as e:
+            self._counted_sessions.pop(session.session_id, None)
+            if not isinstance(e, Exception):  # the caller went away
+                raise
+            logger.error("therapy_session_not_counted", session_id=str(session.session_id), error_type=type(e).__name__)
 
     async def _end_removed_session(
         self, session_id: UUID, user_id: UUID, generate_summary: bool
     ) -> SessionEndResult:
-        """A second end succeeds: the answer of the first one may have been lost. It corrects the record.
+        """A second end succeeds: the answer of the first one may have been lost. It corrects the record, and counts the
+        session if the first one failed before that.
 
         Whose session it was is known from the cached copy or from the record; without both, or after an erasure,
         there is nothing to end."""
+        from ..infrastructure.redis_session_repository import merge_risk
+
         if await self._is_known_erased(user_id):
             return SessionEndResult.failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
         await self._record_kept_crises(session_id)
@@ -1396,13 +1650,23 @@ class TherapyOrchestrator(ServiceBase):
         erased = ours and not await self._raise_record(session_id)
         if ours:
             self._forget(session_id)
+            if record is not None and not erased:
+                # As corrected: its risk decides what the answer may advise.
+                record = await _stored(self._unit_of_work.sessions.get, session_id) or record
+                if cached is None:
+                    session = record
+                else:
+                    merge_risk(cached, record)
+        if ours and not erased:
+            await self._count_session(session)
+            erased = self._erased_since(user_id, session.started_at)
         if not ours or erased:
             return SessionEndResult.failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
         ended_at = record.ended_at if record is not None and record.ended_at else datetime.now(timezone.utc)
         duration_minutes = int((ended_at - session.started_at).total_seconds() / 60)
         summary = None
         if generate_summary and cached is not None:
-            summary = ResponseGenerator.generate_session_summary(cached, duration_minutes)
+            summary = self._summary(cached, duration_minutes)
         elif generate_summary:
             summary = SessionSummaryDTO(
                 session_id=session_id, user_id=user_id, session_number=record.session_number,
@@ -1410,7 +1674,7 @@ class TherapyOrchestrator(ServiceBase):
                 insights_gained=record.insights_gained, session_rating=record.session_rating,
                 summary_text=record.summary, next_session_focus=record.next_session_focus)
         return SessionEndResult(summary=summary, duration_minutes=duration_minutes,
-                                recommendations=ResponseGenerator.generate_recommendations(session),
+                                recommendations=self._recommendations(session),
                                 session_number=session.session_number)
 
     async def _record_and_remove(
@@ -1419,10 +1683,11 @@ class TherapyOrchestrator(ServiceBase):
         """Record the session, then remove it from the store, unless a turn was stored in between: then again.
 
         So the record has the risk of the last stored turn before the session goes. When this fails, or other turns
-        overtake every try, the session stays live. Returns the session as it was removed; ``SessionErased`` when its
-        user was erased meanwhile. The removal of an ``idle`` session is followed by :meth:`_follow_idle_end`, once and
-        whatever breaks after it, also when its reply is lost (:meth:`_mark_removed`)."""
-        from ..infrastructure.redis_session_repository import SessionPersistConflict
+        overtake every try, the session stays live. Returns the session as it was removed, with the risk of its record;
+        ``SessionErased`` when its user was erased meanwhile. The removal of an ``idle`` session is followed by
+        :meth:`_follow_idle_end`, once and whatever breaks after it, also when its reply is lost
+        (:meth:`_mark_removed`)."""
+        from ..infrastructure.redis_session_repository import SessionPersistConflict, merge_risk
         session_id, record, following = session.session_id, None, None
 
         def expect_removal() -> None:
@@ -1437,6 +1702,8 @@ class TherapyOrchestrator(ServiceBase):
             for _ in range(MAX_REMOVAL_TRIES):
                 record = await self._save_record(session, record, ended_at, generate_summary)
                 session = self._session_manager.get_session(session_id) or session
+                if record is not None:
+                    merge_risk(session, record)  # before the removal: what follows an idle end hands it on
                 if self._session_store is None:
                     break
                 expect_removal()
@@ -1494,8 +1761,9 @@ class TherapyOrchestrator(ServiceBase):
                 current_risk=max_risk(live.current_risk, record.current_risk if record else RiskLevel.NONE),
                 safety_flags=[*known, *(flag for flag in flags if flag not in known)],
                 summary=ResponseGenerator.generate_summary_text(live) if generate_summary else "",
-                next_session_focus=ResponseGenerator.generate_next_focus(live) if generate_summary else "",
             )
+            if generate_summary:
+                entity.next_session_focus = self._next_focus(entity)
             if entity == record:
                 break
             await _stored(self._unit_of_work.sessions.save, entity)
@@ -1508,7 +1776,7 @@ class TherapyOrchestrator(ServiceBase):
         plan = self._cached_plan(session.treatment_plan_id, session.user_id)
         if plan is not None and await _stored(self._unit_of_work.treatment_plans.get, plan.plan_id) is None:
             if not self._is_removed(session):  # else the row is gone because the user was erased
-                await _stored(self._unit_of_work.treatment_plans.save, _entity_from_dto(plan))
+                await self._add_plan(_entity_from_dto(plan))
 
     async def _record_refused_turn(self, session_id: UUID, user_id: UUID, screen: ScreenResult) -> bool:
         """Take the screen of a turn for a removed session, or for one that nobody can confirm, into its record; False
@@ -1681,8 +1949,10 @@ class TherapyOrchestrator(ServiceBase):
         alerts = sorted(screen.categories)
         self._stats["crisis_interventions"] += 1
         logger.warning("crisis_intervention_triggered", session_id=str(session_id), alert_count=len(alerts))
+        reply = ResponseGenerator.generate_crisis_response(crisis_resources(locale))
         if session is not None:
             self._session_manager.transition_phase(session_id, SessionPhase.CLOSING, trigger="crisis_protocol")
+            self._record_reply(session, reply)
             # REV-16: durably persist the crisis escalation (safety_flags + current_risk
             # set by _apply_screen, plus the CLOSING transition) with CAS-merge so a
             # concurrent write can never clobber it. A failure must not cost the user the reply:
@@ -1695,7 +1965,7 @@ class TherapyOrchestrator(ServiceBase):
         elif user_id is not None:
             self._keep_crisis(session_id, user_id, screen)
         return TherapyMessageResult(
-            response_text=ResponseGenerator.generate_crisis_response(crisis_resources(locale)),
+            response_text=reply,
             current_phase=session.current_phase if session is not None else SessionPhase.CLOSING,
             technique_applied=None, safety_alerts=alerts,
             next_steps=["Contact crisis services", "Ensure immediate safety", "Consider emergency services"],
@@ -1703,11 +1973,48 @@ class TherapyOrchestrator(ServiceBase):
             risk_level=screen.level, risk_categories=list(alerts), degraded=degraded,
         )
 
+    @staticmethod
+    def _record_reply(session: Any, text: str) -> None:
+        """Keep what the user was told in the session, next to what they said (MVP-206)."""
+        session.messages.append({"role": "assistant", "content": text})
+
     def _is_at_risk(self, session: Any) -> bool:
         """True when the session stands at ELEVATED or above. Reads the cached session as well: another request
         may have replaced it, with a higher risk, while this turn waited."""
         cached = self._session_manager.get_session(session.session_id) or session
         return any(level_rank(known_risk(s.current_risk)) >= level_rank(RiskLevel.ELEVATED) for s in (session, cached))
+
+    def _risk_contraindications(self, session: Any) -> list[str]:
+        """What the risk of the session forbids a technique (D-05). Reads the cached session as well."""
+        cached = self._session_manager.get_session(session.session_id) or session
+        return [HIGH_SUICIDE_RISK] if any(map(self._has_suicide_risk, (session, cached))) else []
+
+    @staticmethod
+    def _has_suicide_risk(session: Any) -> bool:
+        """Whether a session, or its record, counts as at high suicide risk (D-05): by its level or by a flag."""
+        return (level_rank(known_risk(session.current_risk)) >= level_rank(RiskLevel.ELEVATED)
+                or not SUICIDE_RISK_FLAGS.isdisjoint(session.safety_flags))
+
+    def _advisable(self, session: Any) -> Any:
+        """``session`` as the advice at its end may name it. A practiced skill is history: at high suicide risk no
+        advice names one, because only its name is kept, nor homework from a technique that the risk forbids."""
+        if not self._has_suicide_risk(session):
+            return session
+        forbidden = {technique.technique_id for technique in getattr(session, "techniques_used", ())
+                     if HIGH_SUICIDE_RISK in technique.contraindications}
+        homework = [h for h in session.homework_assigned if h.technique_id not in forbidden]
+        return replace(session, skills_practiced=[], homework_assigned=homework)
+
+    def _next_focus(self, session: Any) -> str:
+        return ResponseGenerator.generate_next_focus(self._advisable(session))
+
+    def _recommendations(self, session: Any) -> list[str]:
+        return ResponseGenerator.generate_recommendations(self._advisable(session))
+
+    def _summary(self, session: Any, duration_minutes: int) -> SessionSummaryDTO:
+        summary = ResponseGenerator.generate_session_summary(session, duration_minutes)
+        summary.next_session_focus = self._next_focus(session)
+        return summary
 
     def _needs_checkin(self, session: Any, level: RiskLevel) -> bool:
         """Whether a reply without the LLM or without a plan is the safety check-in. It follows the last turn at
@@ -1803,14 +2110,21 @@ class TherapyOrchestrator(ServiceBase):
         return text, LLM_TIMEOUT if reason == "timeout" else LLM_UNAVAILABLE, is_checkin
 
     async def _select_technique(
-        self, session: Any, message: str, treatment_plan: TreatmentPlanDTO, conversation_history: list[dict[str, str]]
+        self, session: Any, message: str, treatment_plan: TreatmentPlanDTO, conversation_history: list[dict[str, str]],
+        *, risk_confirmed: bool = True,
     ) -> dict[str, Any]:
-        """Select the technique that fits the turn. The caller records it once the reply offers it."""
+        """Select the technique that fits the turn. The caller records it once the reply offers it.
+
+        Without ``risk_confirmed`` the store did not answer, so another worker may know of a risk: it counts as one."""
         if not self._technique_selector:
             return {"technique": None, "reasoning": "Technique selector not available"}
         if session.current_phase not in [SessionPhase.WORKING, SessionPhase.CLOSING]:
             return {"technique": None, "reasoning": "Not in intervention phase"}
-        user_context = {"current_risk": session.current_risk, "contraindications": [], "preferences": {}, "personality": {}}
+        contraindications = self._risk_contraindications(session) if risk_confirmed else [HIGH_SUICIDE_RISK]
+        user_context = {
+            "current_risk": session.current_risk, "contraindications": contraindications,
+            "preferences": {}, "personality": {},
+        }
         selection = await self._technique_selector.select_technique(
             user_id=session.user_id, diagnosis=treatment_plan.primary_diagnosis, severity=treatment_plan.severity,
             modality=treatment_plan.primary_modality, session_phase=session.current_phase, user_context=user_context,
@@ -1822,7 +2136,7 @@ class TherapyOrchestrator(ServiceBase):
         """Attempt automatic phase transition if criteria met."""
         if not self._session_manager:
             return
-        message_count = len(session.messages)
+        message_count = count_user_turns(session)
         target_phase = None
         if session.current_phase == SessionPhase.OPENING and message_count >= 6:
             target_phase = SessionPhase.WORKING
@@ -1839,9 +2153,13 @@ class TherapyOrchestrator(ServiceBase):
         return (datetime.now(timezone.utc) - since).total_seconds()
 
     def _create_homework_assignment(self, technique: TechniqueDTO, session: Any) -> HomeworkDTO | None:
-        """Create homework assignment from technique, using HomeworkManager when available."""
+        """Create homework assignment from technique, using HomeworkManager when available.
+
+        None when the session already has it (MVP-324). The title tells: technique ids differ from process to process,
+        and two techniques can share a template."""
         if not technique.requires_homework:
             return None
+        assigned = {homework.title for homework in session.homework_assigned}
 
         # Use HomeworkManager if wired
         if self._homework_manager:
@@ -1856,7 +2174,10 @@ class TherapyOrchestrator(ServiceBase):
                 "Body Scan": "mindfulness_practice",
             }
             template_name = template_map.get(technique.name)
-            if template_name:
+            template = self._homework_manager.get_template(template_name) if template_name else None
+            if template:
+                if template.name in assigned:
+                    return None
                 assignment = self._homework_manager.assign_homework(
                     user_id=session.user_id,
                     template_name=template_name,
@@ -1874,6 +2195,9 @@ class TherapyOrchestrator(ServiceBase):
                     )
 
         # Fallback to inline creation
+        title = f"Practice: {technique.name}"
+        if title in assigned:
+            return None
         descriptions = {
             "Thought Record": "Complete a thought record when you notice a strong negative emotion. Identify the situation, thought, emotion, and evidence.",
             "Behavioral Activation": "Schedule and complete 3 pleasant activities this week. Rate your mood before and after each activity.",
@@ -1882,7 +2206,7 @@ class TherapyOrchestrator(ServiceBase):
             "Values Clarification": "Reflect on your top 3 values and write one way you can honor each value this week.",
         }
         return HomeworkDTO(
-            homework_id=uuid4(), title=f"Practice: {technique.name}",
+            homework_id=uuid4(), title=title,
             description=descriptions.get(technique.name, f"Practice the {technique.name} technique daily."),
             technique_id=technique.technique_id, due_date=None, completed=False,
         )
@@ -1894,6 +2218,8 @@ class TherapyOrchestrator(ServiceBase):
             user_id=plan.user_id,
             primary_diagnosis=plan.primary_diagnosis,
             severity=plan.severity,
+            stepped_care_level=plan.stepped_care_level.value,
+            referral_required=plan.stepped_care_level == SteppedCareLevel.INTENSIVE_REFERRAL,
             primary_modality=plan.primary_modality,
             adjunct_modalities=plan.adjunct_modalities,
             current_phase=_PHASE_NUMBERS[plan.current_phase],
@@ -1907,14 +2233,19 @@ class TherapyOrchestrator(ServiceBase):
         plan_id: UUID,
         context: dict[str, Any],
     ) -> TreatmentPlanDTO:
-        """Create mock treatment plan for demonstration."""
+        """Create the treatment plan of a service without a planner, from what the caller stated."""
+        from .treatment_planner import TreatmentPlanner
+        severity, modality = _stated_severity(context), _stated_modality(context)
+        level = TreatmentPlanner.care_level(severity, _stated_phq9(context))
         return TreatmentPlanDTO(
             plan_id=plan_id,
             user_id=user_id,
             primary_diagnosis=_stated_diagnosis(context),
-            severity=SeverityLevel.MODERATE,
-            primary_modality=TherapyModality.CBT,
-            adjunct_modalities=[TherapyModality.MINDFULNESS],
+            severity=severity,
+            stepped_care_level=level.value,
+            referral_required=level == SteppedCareLevel.INTENSIVE_REFERRAL,
+            primary_modality=modality,
+            adjunct_modalities=[] if modality == TherapyModality.MINDFULNESS else [TherapyModality.MINDFULNESS],
             current_phase=1,
             sessions_completed=0,
             skills_acquired=[],
@@ -1965,7 +2296,7 @@ class TherapyOrchestrator(ServiceBase):
         if not session:
             return None
 
-        return await self._get_plan(session.treatment_plan_id, session.user_id)
+        return await self._get_plan(session.treatment_plan_id, session.user_id, newest=True)
 
     async def assign_homework(
         self, session_id: UUID, homework: HomeworkDTO, user_id: UUID | None = None
@@ -2004,7 +2335,14 @@ class TherapyOrchestrator(ServiceBase):
         As in an end, the record has it before the session goes, and a turn in between starts the removal again. A session
         stays while its flags have no place, unless nobody can read the session either: then its user can still delete it."""
         self._unanswered_ends.pop(session_id, None)
-        readable = self._session_store is None or await self._remove_stored(session_id)
+        try:
+            readable = self._session_store is None or await self._remove_stored(session_id)
+        except (Exception, asyncio.CancelledError):
+            await self._look_for_removal(session_id)  # it can be gone although the reply was lost
+            if session_id in self._removed_sessions:
+                await self._leave_uncounted(session_id)
+            raise
+        await self._leave_uncounted(session_id)
         try:
             await self._record_kept_crises(session_id)
             await self._raise_record(session_id)
@@ -2012,6 +2350,18 @@ class TherapyOrchestrator(ServiceBase):
             if readable:
                 raise
         self._forget(session_id)
+
+    async def _leave_uncounted(self, session_id: UUID) -> None:
+        """A deleted session never counts on its plan, on no worker, although the record of a failed end lets a later end
+        succeed. Never raises: the delete does not depend on it."""
+        _keep_latest(self._counted_sessions, session_id, None, MAX_REMOVAL_MARKS)
+        mark = getattr(self._unit_of_work and self._unit_of_work.sessions, "leave_uncounted", None)
+        if mark is None:  # the memory repositories have one process
+            return
+        try:
+            await _stored(mark, session_id)
+        except Exception as e:
+            logger.error("therapy_deleted_session_not_marked", session_id=str(session_id), error_type=type(e).__name__)
 
     async def _remove_stored(self, session_id: UUID) -> bool:
         """Remove a session from the store, once a record that it may have holds the risk of the stored copy. False when

@@ -202,8 +202,8 @@ async def test_mvp_041_the_erasure_leaves_no_row_of_the_user_behind(users, pg_mi
     with acting_as_user(users.a):
         report = await erasure.erase(str(users.a))
     assert report.complete is True
-    assert report.deleted == {"safety_in_memory_state": 0, "safety_assessments": 1, "safety_plans": 1,
-                              "safety_events": 1, "contraindication_checks": 1, "escalations": 1}
+    assert report.deleted == {"safety_in_memory_state": 0, "safety_user_risk_state": 0, "safety_assessments": 1,
+                              "safety_plans": 1, "safety_events": 1, "contraindication_checks": 1, "escalations": 1}
     for table in (*TABLES, "escalations"):
         assert await _owner_rows(pg_migrated, table, users.a) == 0
     for table in TABLES:

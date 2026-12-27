@@ -130,14 +130,17 @@ def memory_service_inmem() -> MemoryService:
 
 @pytest.fixture
 def memory_api(memory_service_inmem: MemoryService) -> Callable[..., TestClient]:
-    """``memory_api(user_id, roles=None)``: a client whose requests come from that user."""
+    """``memory_api(user_id, roles=None, mfa=True)``: a client whose requests come from that user.
 
-    def _client(user_id: str, roles: list[str] | None = None) -> TestClient:
+    ``mfa`` says whether staff signed in with a second factor (D-08); a caller without ``roles`` never did.
+    """
+
+    def _client(user_id: str, roles: list[str] | None = None, mfa: bool = True) -> TestClient:
         app = FastAPI()
         app.include_router(router, prefix="/api/v1/memory")
         app.state.memory_service = memory_service_inmem
         app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
-            user_id=user_id, token_type=TokenType.ACCESS, roles=roles or ["user"]
+            user_id=user_id, token_type=TokenType.ACCESS, roles=roles or ["user"], mfa=bool(roles) and mfa
         )
         return TestClient(app)
 

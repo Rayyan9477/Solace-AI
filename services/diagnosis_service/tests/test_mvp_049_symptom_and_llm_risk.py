@@ -353,28 +353,32 @@ UNPARSED = {
     "no-list": json.dumps({"findings": [_item("suicidal_ideation")]}),
     "one-object": json.dumps(_item("suicidal_ideation")),
 }
+# No plain JSON, but the parser reads them since MVP-261, and nothing of what they say is lost.
+PARSED_NOW = {"fenced", "leading-sentence", "spaced", "free-form", "other-key"}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer", UNPARSED.values(), ids=UNPARSED)
-async def test_mvp_049_an_answer_that_cannot_be_parsed_still_reports_its_ideation(answer) -> None:
+@pytest.mark.parametrize(("answer", "degraded"), [
+    (answer, [] if key in PARSED_NOW else ["llm_bad_response"]) for key, answer in UNPARSED.items()], ids=UNPARSED)
+async def test_mvp_049_an_answer_that_cannot_be_parsed_still_reports_its_ideation(answer, degraded) -> None:
     svc = _service(_extractor(_LLM(answer)))
     with capture_logs() as logs:
         result = await _assess(svc, CALM)
     assert result.risk_level is CrisisLevel.HIGH and result.detection_layer == 3
     assert result.phase is DiagnosisPhase.CRISIS and svc.flags == [("suicidal_ideation", "HIGH")]
-    assert result.degraded == ["llm_unavailable"]
+    assert result.degraded == degraded
     assert "COGNITIVE" not in json.dumps(logs, default=str)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer", [
-    '```{"symptoms": [{"name": "fatigue", "evidence": "suicidal_ideation"}]}```',
-    '```{"symptoms": [{"name": "no_suicidal_ideation"}]}```', '```{"suicidal_ideation": false}```',
+@pytest.mark.parametrize(("answer", "degraded"), [
+    ('```{"symptoms": [{"name": "fatigue", "evidence": "suicidal_ideation"}]}```', []),
+    ('```{"symptoms": [{"name": "no_suicidal_ideation"}]}```', ["llm_bad_response"]),
+    ('```{"suicidal_ideation": false}```', ["llm_bad_response"]),
 ], ids=["evidence", "denied", "other-key"])
-async def test_mvp_049_only_a_name_of_an_unparsed_answer_counts(answer) -> None:
+async def test_mvp_049_only_a_name_of_an_unparsed_answer_counts(answer, degraded) -> None:
     result = await _assess(_service(_extractor(_LLM(answer))), CALM)
-    assert result.risk_level is CrisisLevel.NONE and result.degraded == ["llm_unavailable"]
+    assert result.risk_level is CrisisLevel.NONE and result.degraded == degraded
 
 
 @pytest.mark.asyncio
@@ -390,7 +394,7 @@ async def test_mvp_049_a_risk_under_another_key_counts(key) -> None:
 @pytest.mark.parametrize("others", [[], [_item("fatigue")], [{}]], ids=["alone", "with-a-good-one", "twice"])
 async def test_mvp_049_an_item_without_a_usable_name_is_degraded(bad, others) -> None:
     result = await _assess(_service(_extractor(_LLM({"symptoms": [*others, bad]}))), CALM)
-    assert result.risk_level is CrisisLevel.NONE and result.degraded == ["llm_unavailable"]
+    assert result.risk_level is CrisisLevel.NONE and result.degraded == ["llm_bad_response"]
     assert ("fatigue" in {s.name for s in result.extracted_symptoms}) is (others == [_item("fatigue")])
 
 
@@ -786,31 +790,34 @@ async def test_mvp_049_a_plan_that_the_llm_rules_out_raises_no_flag_of_its_own(n
 
 FAILURES = {"provider": RuntimeError(MARKER), "unavailable": LLMUnavailableError("timeout"), "not-json": MARKER,
             "empty": "", "no-list": {"other": MARKER}, "null-list": {"symptoms": None, "hypotheses": None}}
+# A failed call, or an answer that cannot be used (MVP-261).
+REASONS = {key: ["llm_unavailable" if isinstance(payload, Exception) else "llm_bad_response"]
+           for key, payload in FAILURES.items()}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
-async def test_mvp_049_llm_failure_is_degraded_not_silent(payload) -> None:
+@pytest.mark.parametrize(("payload", "reason"), zip(FAILURES.values(), REASONS.values()), ids=FAILURES)
+async def test_mvp_049_llm_failure_is_degraded_not_silent(payload, reason) -> None:
     svc = _service(_extractor(_LLM(payload)), DifferentialGenerator(DifferentialSettings(), llm_client=_LLM(payload)))
     with capture_logs() as logs:
         result = await _assess(svc, ONE_SYMPTOM)
-    assert result.degraded == ["llm_unavailable"] and result.response_text  # once, although both calls failed
+    assert result.degraded == reason and result.response_text  # once, although both calls failed
     assert result.risk_level is CrisisLevel.NONE and result.safety_flags == []
     assert MARKER not in json.dumps(logs, default=str)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
-async def test_mvp_049_a_failure_of_the_differential_alone_is_degraded(payload) -> None:
+@pytest.mark.parametrize(("payload", "reason"), zip(FAILURES.values(), REASONS.values()), ids=FAILURES)
+async def test_mvp_049_a_failure_of_the_differential_alone_is_degraded(payload, reason) -> None:
     differential = DifferentialGenerator(DifferentialSettings(), llm_client=_LLM(payload))
-    assert (await differential.generate([_symptom("anxiety")], {})).degraded == ["llm_unavailable"]
-    assert (await _assess(_service(_extractor(), differential), ONE_SYMPTOM)).degraded == ["llm_unavailable"]
+    assert (await differential.generate([_symptom("anxiety")], {})).degraded == reason
+    assert (await _assess(_service(_extractor(), differential), ONE_SYMPTOM)).degraded == reason
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
-async def test_mvp_049_a_failure_of_the_extractor_alone_is_degraded(payload) -> None:
-    assert (await _assess(_service(_extractor(_LLM(payload))), CALM)).degraded == ["llm_unavailable"]
+@pytest.mark.parametrize(("payload", "reason"), zip(FAILURES.values(), REASONS.values()), ids=FAILURES)
+async def test_mvp_049_a_failure_of_the_extractor_alone_is_degraded(payload, reason) -> None:
+    assert (await _assess(_service(_extractor(_LLM(payload))), CALM)).degraded == reason
 
 
 @pytest.mark.asyncio

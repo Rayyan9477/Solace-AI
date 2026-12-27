@@ -168,6 +168,10 @@ class TherapySessionRepository(Repository[TherapySessionEntity]):
         cutoff = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days)
         return [s for s in await self.get_by_user(user_id) if s.started_at >= cutoff]
 
+    async def next_session_number(self, user_id: UUID) -> int:
+        """The number that follows the highest one in the user's records (MVP-318)."""
+        return max((s.session_number for s in self._storage.values() if s.user_id == user_id), default=0) + 1
+
     async def count_by_plan(self, plan_id: UUID) -> int:
         """Count sessions for a treatment plan."""
         return len(self._plan_index.get(plan_id, []))

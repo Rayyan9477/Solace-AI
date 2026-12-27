@@ -33,7 +33,7 @@ issue ID so traceability to `docs/MVP-ISSUES.md` is preserved.
 
 | ID | Item |
 |----|------|
-| RS256 JWT | Replace HMAC HS256 with asymmetric RS256, JWKS rotation |
+| RS256 JWT | Done in the MVP (WS-07.10, WS-08.19): strict signs and accepts RS256 only, with a JWKS and one key per service |
 | mTLS | Istio service mesh with mutual TLS for service-to-service |
 | HashiCorp Vault | Secret rotation + auditable issuance for all service credentials |
 | Kubernetes | Migration off docker-compose for multi-AZ failover |
@@ -60,6 +60,8 @@ issue ID so traceability to `docs/MVP-ISSUES.md` is preserved.
 | Voice cloning / celebrity voice | Already in README — descoped from MVP, may stay descoped on ethical grounds |
 | Automated personality drift detection | Long-horizon per-user trait evolution alerts |
 | Self-serve clinician onboarding | Practice setup wizard, payment, BAA e-sign |
+| Memory search: word forms, negations, other languages | `/retrieve` ranks with BM25 on whole words (`services/memory_service/src/infrastructure/hybrid_search.py`). It has no stemming ("sleep" does not find "sleeping", "scared of him" does not find "he scares me"). The substring match runs only when the ranking finds nothing. Its common-word list is English only and drops negations, contracted ones too. Parked by WS-17.16 (hand-offs of WS-17.10): only comfort is at stake, because the crisis history has its own section in the context and does not use this search |
+| Memory service: limit on protected records in the process | Permanent and safety-critical records are never evicted from the process cache, so a user can grow their own cache through `/store`. Parked by WS-17.16 (hand-off of WS-17.7): to evict the only copy of a crisis record is worse than memory growth |
 
 ---
 

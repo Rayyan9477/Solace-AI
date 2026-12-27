@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from structlog.testing import capture_logs
 
 from solace_common.request_context import acting_as_user
 from solace_events.schemas import (
@@ -327,3 +328,97 @@ async def test_mvp_029_a_database_error_rolls_back_and_quotes_nothing(us, svc, s
     assert "reason" not in str(failed.value) and failed.value.__cause__ is None
     assert dict(await superuser_conn.fetchrow("SELECT * FROM users WHERE id = $1", uid)) == before
     assert (await _rows(superuser_conn, uid))["user_preferences"] == 1
+
+
+# --- The second factor (R-10, WS-08.17) ---
+
+
+async def _factor_rows(conn, uid) -> tuple[int, int]:
+    return (await conn.fetchval("SELECT count(*) FROM user_mfa_factors WHERE user_id = $1", uid),
+            await conn.fetchval("SELECT count(*) FROM mfa_recovery_codes WHERE user_id = $1", uid))
+
+
+@pytest_asyncio.fixture(loop_scope="session", params=["fanout", "local"])
+async def mfa_svc(request, us, plane):
+    """With a request that tells the other services, and as development without an event plane erases."""
+    return await _svc(us, plane if request.param == "fanout" else None,
+                      mfa_repository=us.mod("infrastructure.mfa_repository").PostgresMFARepository())
+
+
+async def _enrolled_account(svc, *, codes: int = 10):
+    uid = await _account(svc)
+    assert await svc._mfa_factors.upsert_pending_factor(uid, "enc:v1:test-k1:synthetic", "test-k1")
+    assert await svc._mfa_factors.confirm_factor(
+        uid, 1, [uuid4().hex * 2 for _ in range(codes)], secret_ciphertext="enc:v1:test-k1:synthetic")
+    return uid
+
+
+async def test_mvp_344_an_erasure_removes_and_counts_the_factor_of_this_user_only(mfa_svc, superuser_conn) -> None:
+    uid, other, admin = await _enrolled_account(mfa_svc), await _enrolled_account(mfa_svc), await _account(mfa_svc)
+    with capture_logs() as logs, acting_as_user(admin):  # row level security must not hide the rows from an admin's request
+        result = await mfa_svc.delete_user(uid, reason="admin_request")
+    assert result.success is True
+    assert await _factor_rows(superuser_conn, uid) == (0, 0) and await _factor_rows(superuser_conn, other) == (1, 10)
+    assert [e["stores"]["identity_mfa"] for e in logs if e["event"] == "gdpr_erasure_audit"] == [1]
+    if result.erasure_request_id is not None:
+        stored = await superuser_conn.fetchval("SELECT local_stores FROM erasure_requests WHERE id = $1", result.erasure_request_id)
+        assert stored["identity_mfa"] == 1
+
+
+async def test_mvp_344_an_erasure_that_fails_leaves_the_factor(mfa_svc, superuser_conn) -> None:
+    """A clinician whose account lives on without its factor could be enrolled again by whoever has the password."""
+    uid = await _enrolled_account(mfa_svc)
+    await superuser_conn.execute("REVOKE DELETE ON mfa_recovery_codes FROM solace_app")
+    try:
+        assert (await mfa_svc.delete_user(uid)).success is False
+    finally:
+        await superuser_conn.execute("GRANT DELETE ON mfa_recovery_codes TO solace_app")
+    assert await _factor_rows(superuser_conn, uid) == (1, 10)
+    assert await superuser_conn.fetchval("SELECT deleted_at FROM users WHERE id = $1", uid) is None
+    assert (await mfa_svc.delete_user(uid)).success is True and await _factor_rows(superuser_conn, uid) == (0, 0)
+
+
+# --- The password reset links (R-10, WS-08.18) ---
+
+
+@pytest_asyncio.fixture(loop_scope="session", params=["fanout", "local"])
+async def reset_svc(request, us, plane):
+    return await _svc(us, plane if request.param == "fanout" else None,
+                      password_reset_store=us.mod("password_reset").PostgresPasswordResetTokenStore())
+
+
+async def _reset_rows(conn, uid) -> int:
+    return await conn.fetchval("SELECT count(*) FROM password_reset_tokens WHERE user_id = $1", uid)
+
+
+async def _issue_reset_link(svc, uid) -> None:
+    await svc._password_resets.issue(uid, uuid4().hex * 2, datetime.now(UTC) + timedelta(minutes=30))
+
+
+async def test_mvp_099_an_erasure_removes_and_counts_the_reset_links_of_this_user_only(reset_svc, superuser_conn) -> None:
+    uid, other = await _account(reset_svc), await _account(reset_svc)
+    for user_id in (uid, uid, other):
+        await _issue_reset_link(reset_svc, user_id)
+    with capture_logs() as logs:
+        result = await reset_svc.delete_user(uid)
+    assert result.success is True
+    assert (await _reset_rows(superuser_conn, uid), await _reset_rows(superuser_conn, other)) == (0, 1)
+    assert [e["stores"]["identity_reset_tokens"] for e in logs if e["event"] == "gdpr_erasure_audit"] == [2]
+
+
+async def test_mvp_099_a_link_asked_for_during_the_erasure_goes_with_it(us, plane, superuser_conn, monkeypatch) -> None:
+    svc = await _svc(us, plane, password_reset_store=us.mod("password_reset").PostgresPasswordResetTokenStore())
+    uid = await _account(svc)
+    await _issue_reset_link(svc, uid)
+    finalize = svc._erasure_requests.finalize
+
+    async def _late(*args, **kwargs):
+        await _issue_reset_link(svc, uid)
+        assert await _reset_rows(superuser_conn, uid) == 1
+        return await finalize(*args, **kwargs)
+
+    monkeypatch.setattr(svc._erasure_requests, "finalize", _late)
+    result = await svc.delete_user(uid)
+    assert result.success is True and await _reset_rows(superuser_conn, uid) == 0
+    stored = await superuser_conn.fetchval("SELECT local_stores FROM erasure_requests WHERE id = $1", result.erasure_request_id)
+    assert stored["identity_reset_tokens"] == 2

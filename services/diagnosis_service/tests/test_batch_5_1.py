@@ -332,7 +332,7 @@ class TestDiagnosisService:
         await self.service.end_session(user_id, result1.session_id, False)
         result2 = await self.service.start_session(user_id, "assessment", {}, result1.session_id)
         assert result2.session_number == 2
-        assert result2.loaded_context is True
+        assert result2.loaded_context is False  # MVP-256: without a repository nothing of it can be known
         await self.service.shutdown()
 
     @pytest.mark.asyncio

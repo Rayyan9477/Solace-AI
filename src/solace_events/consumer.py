@@ -11,6 +11,7 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection, Coroutine, TypeVar
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -56,6 +57,10 @@ _POLL_TIMEOUT_MS = 1000
 # the partition was paused, so a long poll would delay them after the resume.
 _BUSY_POLL_TIMEOUT_MS = 100
 _POLL_ERROR_PAUSE_SECONDS = 1.0
+# WS-06.F9: once every poll has raised for this long, a new client takes over. aiokafka rides out an outage of the broker
+# without a poll error, so errors for this long mean that it does not recover. With the time for the handlers in hand it is
+# still below ``CONSUMER_POLL_MAX_AGE_SECONDS``.
+_POLL_ERRORS_GIVE_UP_SECONDS = 15.0
 # Bounds the exponent of the redelivery backoff (a partition can stay uncommittable for days).
 _MAX_COUNTED_REDELIVERIES = 32
 
@@ -176,29 +181,34 @@ class OffsetTracker:
     ) -> int | None:
         """Mark offset as processed, return committable offset if available.
 
-        Walks contiguous processed offsets from the lowest tracked to find the
-        highest safe commit point.
+        Walks contiguous processed offsets from the last commit point (the lowest tracked offset before the first
+        commit), never past one still pending. Processed offsets below the commit point are dropped (MVP-265).
         """
         async with self._lock:
             key = (topic, partition)
             if key not in self._pending:
                 return None
-            self._pending[key].discard(offset)
-            self._processed[key].add(offset)
-            if not self._pending[key]:
-                committable = self._max_offset.get(key, offset) + 1
-                self._offsets[key] = committable
-                return committable
-            # Walk contiguous processed offsets from the start
+            pending = self._pending[key]
             processed = self._processed[key]
-            cursor = self._min_offset[key]
+            pending.discard(offset)
+            if not pending:
+                committable = self._max_offset.get(key, offset) + 1
+                self._offsets[key] = self._min_offset[key] = committable
+                processed.clear()
+                return committable
+            start = self._offsets.get(key, self._min_offset[key])
+            if offset >= start:  # a redelivery below the commit point is already covered by it
+                processed.add(offset)
+            cursor = start
             while cursor in processed:
                 cursor += 1
-            prev_committed = self._offsets.get(key, self._min_offset[key])
-            if cursor > prev_committed:
-                self._offsets[key] = cursor
-                return cursor
-            return None
+            # A redelivered offset is pending again, possibly below ``start``.
+            cursor = min(cursor, min(pending))
+            if cursor <= start:
+                return None
+            processed.difference_update(range(start, cursor))
+            self._offsets[key] = self._min_offset[key] = cursor
+            return cursor
 
     async def get_committed(self, topic: str, partition: int) -> int | None:
         """Get last committed offset for partition."""
@@ -208,6 +218,72 @@ class OffsetTracker:
     def get_all_committed(self) -> dict[tuple[str, int], int]:
         """Get all committed offsets."""
         return self._offsets.copy()
+
+
+class KafkaClientDeadError(Exception):
+    """The aiokafka client does not recover any more: only a new one helps (WS-06.F9). It quotes no address.
+
+    ``part`` is the background task that ended, or "poll" when every poll raises.
+    """
+
+    def __init__(self, part: str, error_type: str) -> None:
+        super().__init__(f"{part}: {error_type}")
+        self.part, self.error_type = part, error_type
+
+
+class NoBrokerKnownError(ConnectionError):
+    """The broker answered, but named no broker, itself included: it is still booting."""
+
+
+# The tasks that an aiokafka client needs for as long as it is open. It never starts one of them again, and says so at best
+# with an error of every later call. test_ws06_f9_dead_kafka_client.py holds the names to the installed version.
+_CONSUMER_TASKS = {"group": "_coordinator._coordination_task", "fetch": "_fetcher.error_future",
+                  "metadata": "_client._sync_task"}
+_PRODUCER_TASKS = {"sender": "_sender.sender_task", "metadata": "client._sync_task"}
+
+
+def _client_background(client: Any, names: dict[str, str]) -> dict[str, asyncio.Task[Any]]:
+    """The background tasks of a started client. One that is not found is not watched: the consumer still has to run."""
+    background = {}
+    for part, name in names.items():
+        try:
+            task = attrgetter(name)(client)
+        except AttributeError:
+            task = None
+        if task is None:
+            logger.warning("kafka_client_task_not_watched", client_part=part)
+        else:
+            background[part] = task
+    return background
+
+
+def _dead_client_error(background: dict[str, asyncio.Task[Any]]) -> KafkaClientDeadError | None:
+    """Why the client cannot recover, or None while all its background tasks run."""
+    for part, task in background.items():
+        if task.done():
+            error = None if task.cancelled() else task.exception()
+            # aiokafka wraps what happened in a KafkaError.
+            return KafkaClientDeadError(part, type(error.__cause__ or error).__name__ if error else "TaskEnded")
+    return None
+
+
+def _require_known_broker(client: Any) -> None:
+    """Refuse an ``AIOKafkaClient`` that started without learning a broker.
+
+    Its consumer ends its group task at the first look for the coordinator, and its producer has nobody to ask once the
+    connection it started on is gone. A client that knows a broker never forgets the last one.
+    """
+    if not client.cluster.brokers():
+        raise NoBrokerKnownError("the broker's metadata has no broker yet")
+
+
+async def _close_client(client: Any) -> None:
+    """Close an ``AIOKafkaClient``. Its own ``close()`` raises before the connections when its metadata task has died."""
+    try:
+        await client.close()
+    except Exception:
+        for connection in list(client._conns.values()):
+            connection.close()
 
 
 _kafka_client: ContextVar[object] = ContextVar("solace_events_kafka_client", default=None)
@@ -417,6 +493,7 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
         self._consumer_settings = consumer_settings
         self._consumer: Any = None
         self._client_tasks: Any = None  # of the current client, never of the one before it
+        self._background: dict[str, asyncio.Task[Any]] = {}  # what it cannot work without (WS-06.F9)
         self._topics: list[str] = []
 
     async def start(self) -> None:
@@ -436,6 +513,8 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
         self._client_tasks = _KafkaClientTasks()
         try:
             await self._client_tasks.run(self._consumer.start())
+            _require_known_broker(self._consumer._client)
+            self._background = _client_background(self._consumer, _CONSUMER_TASKS)
         except BaseException:  # a retried start must not leak one client per attempt
             with contextlib.suppress(Exception):  # nor hide why it ended, least of all a cancellation
                 await self.stop()
@@ -445,10 +524,11 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
     async def stop(self) -> None:
         """Stop the consumer. A broker that does not answer cannot hold it up."""
         consumer, self._consumer = self._consumer, None
+        self._background = {}
         if not consumer:
             return
         if not await self._client_tasks.stop(
-            consumer.stop(), lambda: consumer._client.close(), _ADAPTER_STOP_TIMEOUT_SECONDS
+            consumer.stop(), lambda: _close_client(consumer._client), _ADAPTER_STOP_TIMEOUT_SECONDS
         ):  # the group drops this member when its session times out
             logger.warning("kafka_consumer_stop_timed_out", group_id=self._consumer_settings.group_id)
         logger.info("Kafka consumer stopped")
@@ -479,13 +559,27 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
     async def poll(
         self, timeout_ms: int = 1000
     ) -> list[tuple[str, int, int, Any]]:
-        """Poll for messages. Each value is the record's raw bytes (``None`` for a tombstone)."""
+        """Poll for messages. Each value is the record's raw bytes (``None`` for a tombstone).
+
+        Raises ``KafkaClientDeadError`` as soon as a background task of the client has ended, also while the poll waits:
+        a client without its fetcher answers every poll with no messages, and one without its metadata task can wait
+        for ever.
+        """
         if not self._consumer:
             return []
         messages: list[tuple[str, int, int, Any]] = []
-        data = await self._consumer.getmany(
+        fetching = asyncio.ensure_future(self._consumer.getmany(
             timeout_ms=timeout_ms, max_records=self._consumer_settings.max_poll_records
-        )
+        ))
+        try:
+            await asyncio.wait({fetching, *self._background.values()}, return_when=asyncio.FIRST_COMPLETED)
+            dead = _dead_client_error(self._background)
+            if dead is not None:
+                raise dead
+            data = fetching.result()
+        finally:
+            fetching.cancel()
+            await _wait_quietly([fetching], timeout=1.0)
         for tp, records in data.items():
             for record in records:
                 messages.append((tp.topic, tp.partition, record.offset, record.value))
@@ -670,6 +764,8 @@ class EventConsumer:
     - Each partition with polled messages gets one worker, which handles them in offset order and commits each one
       on its own. The partition is paused meanwhile and the others are still polled, so a retried message holds up
       only its own partition. At most ``max_inflight_partitions`` messages (one per partition) are handled at once.
+    - A Kafka client that cannot recover ends it with ``KafkaClientDeadError``; ``start()`` then makes a new one. The
+      handler attempts in hand get the same time as at ``stop()``. What is not committed by then is redelivered.
     - After a ``RETRY`` or a failed commit the partition is sought back to its first uncommitted offset and resumed
       after the retry backoff. No later message of the partition is committed first: redelivery, never loss.
     - ``stop()`` lets the handler attempts in hand finish, for at most 4 s, and commits the messages that succeeded.
@@ -737,6 +833,8 @@ class EventConsumer:
         self._loop_task: asyncio.Task[None] | None = None
         self._poll_task: asyncio.Task[list[tuple[str, int, int, Any]]] | None = None
         self._last_commit = time.monotonic()
+        self._polls_fail_since: float | None = None  # the first error since the last good poll
+        self._first_poll_monotonic: float | None = None  # the first good poll of the client of the moment
         self._dead_letter_handler: DeadLetterCallback | None = None
 
     @property
@@ -751,6 +849,11 @@ class EventConsumer:
     def broker_silent_seconds(self) -> float:
         """How long no broker has answered. ``metrics.last_poll_at`` moves on during an outage."""
         return self._consumer.broker_silent_seconds()
+
+    def polled_well_seconds(self) -> float:
+        """How long after its first good poll the client of the moment had its last one. Errors since do not count."""
+        first, last = self._first_poll_monotonic, self._metrics.last_poll_monotonic
+        return 0.0 if first is None or last is None else last - first
 
     async def lag(self) -> dict[str, int]:
         """Per topic, the messages the group has not committed yet; their sum goes to ``metrics.current_lag``."""
@@ -792,6 +895,7 @@ class EventConsumer:
             await self._consumer.stop()
             raise
         self._topics = topic_names
+        self._polls_fail_since = self._first_poll_monotonic = None
         self._stopping.clear()
         self._running = True
         logger.info("Event consumer started", topics=topic_names)
@@ -834,7 +938,11 @@ class EventConsumer:
         logger.info("Event consumer stopped")
 
     async def consume_loop(self) -> None:
-        """Poll, and hand each partition's messages to its own worker, until ``stop()``. See the class docstring."""
+        """Poll, and hand each partition's messages to its own worker, until ``stop()``. See the class docstring.
+
+        Raises:
+            KafkaClientDeadError: the client has to be replaced; ``stop()`` and ``start()`` do that.
+        """
         self._loop_task = asyncio.current_task()
         try:
             while self._running:
@@ -845,6 +953,9 @@ class EventConsumer:
                     if _cancel_requested():
                         raise
                     continue  # stop() cancelled the poll
+                except KafkaClientDeadError:
+                    await self._finish_before_restart()
+                    raise
                 if self._running:
                     await self._dispatch(messages)
                     await self._maybe_commit_periodic()
@@ -852,15 +963,34 @@ class EventConsumer:
         finally:
             await self._finish_workers(abandon=True)
 
+    async def _finish_before_restart(self) -> None:
+        """Let the handler attempts in hand end as at ``stop()``: the next client gets what they did not commit."""
+        self._running = False
+        self._stopping.set()
+        try:
+            await asyncio.wait_for(self._finish_workers(abandon=False), timeout=_STOP_DRAIN_SECONDS)
+        except TimeoutError:
+            logger.warning("consumer_restart_abandons_running_handlers", consumer_group=self._consumer_group)
+            await self._finish_workers(abandon=True)
+        self._unconfirmed.clear()  # a commit through the dead client could take another 30 s
+
     async def _poll(self) -> list[tuple[str, int, int, Any]]:
-        """One poll. An error is logged and answered with no messages after a pause: it never ends the loop."""
+        """One poll. An error is logged and answered with no messages after a pause.
+
+        It ends the loop only when the client is dead, or no poll was good for ``_POLL_ERRORS_GIVE_UP_SECONDS``.
+        """
         try:
             messages = await self._consumer.poll(
                 timeout_ms=_BUSY_POLL_TIMEOUT_MS if self._workers else _POLL_TIMEOUT_MS
             )
             self._metrics.last_poll_at = datetime.now(timezone.utc)
             self._metrics.last_poll_monotonic = time.monotonic()
+            if self._first_poll_monotonic is None:
+                self._first_poll_monotonic = self._metrics.last_poll_monotonic
+            self._polls_fail_since = None
             return messages
+        except KafkaClientDeadError:
+            raise
         except asyncio.CancelledError:
             if _cancel_requested():
                 raise
@@ -868,6 +998,11 @@ class EventConsumer:
         except Exception as exc:
             error_type = type(exc).__name__
         logger.error("consumer_poll_failed", error_type=error_type, consumer_group=self._consumer_group)
+        now = time.monotonic()
+        if self._polls_fail_since is None:
+            self._polls_fail_since = now
+        elif now - self._polls_fail_since >= _POLL_ERRORS_GIVE_UP_SECONDS:
+            raise KafkaClientDeadError("poll", error_type)
         await asyncio.sleep(_POLL_ERROR_PAUSE_SECONDS)
         return []
 

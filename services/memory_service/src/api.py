@@ -106,13 +106,13 @@ async def _authorize(current_user: AuthenticatedUser, subject_user_id: UUID) -> 
 
 
 def _authorize_deletion(current_user: AuthenticatedUser, subject_user_id: UUID) -> None:
-    """403 unless the caller is the subject or an admin; then the subject is the RLS user.
+    """403 unless the caller is the subject or an admin with MFA (D-08); then the subject is the RLS user.
 
     An assigned clinician passes ``can_access_subject`` for every verb, so it does not decide here.
     """
     subject = str(subject_user_id)
     _requested_subject.set(subject)
-    if subject != str(current_user.user_id) and not current_user.has_role(Role.ADMIN.value):
+    if subject != str(current_user.user_id) and not current_user.has_role_with_mfa(Role.ADMIN.value):
         raise _forbidden()
     set_subject_context(subject)
 

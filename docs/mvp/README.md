@@ -23,8 +23,8 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **276 / 334** (active 57, blocked 0, deferred 0).
-- Register entries fixed: **283 / 351**.
+- Tasks done: **330 / 334** (active 3, blocked 0, deferred 0).
+- Register entries fixed: **346 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 
 <!-- mvp:summary:end -->

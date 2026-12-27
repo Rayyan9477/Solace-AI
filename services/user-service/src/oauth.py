@@ -50,7 +50,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
@@ -58,7 +58,7 @@ from solace_security.audit import AuditEventType, AuditOutcome
 from solace_security.audit_runtime import bounded
 
 from .api import TokenResponse
-from .api_deps import identity_backend_or_503, in_strict_environment, request_ip
+from .api_deps import identity_backend_or_503, in_strict_environment, no_store, request_ip
 from .auth import (
     SignInProgress,
     audit_auth_event,
@@ -85,6 +85,7 @@ from .infrastructure.oauth_google import (
     verify_id_token_async,
 )
 from .infrastructure.repository import EntityNotFoundError, ExternalIdentity
+from .mfa import SignInResponse, audit_step, step_up, step_up_since
 
 logger = structlog.get_logger(__name__)
 
@@ -410,11 +411,6 @@ def _id_token_verifier(svc: Any) -> Callable[..., Any]:
     return functools.partial(verify_id_token_async, jwks=jwks)
 
 
-def no_store(response: Response) -> None:
-    """Route dependency for an answer that carries a token: no cache may keep it."""
-    response.headers["Cache-Control"] = "no-store"
-
-
 class OAuthExchangeRequest(BaseModel):
     """The one-time code of a Google sign-in."""
 
@@ -614,12 +610,13 @@ async def _finish_callback(
 
 @oauth_router.post(
     "/auth/oauth/google/exchange",
-    response_model=TokenResponse,
+    response_model=SignInResponse,
     dependencies=[Depends(no_store)],
     tags=["OAuth"],
 )
-async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Request) -> TokenResponse:
-    """Exchange the one-time code of the callback for the standard token pair, identical to password login.
+async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Request) -> SignInResponse:
+    """Exchange the one-time code of the callback for the standard token pair, identical to password login, or for the
+    same step to a second factor (MVP-344).
 
     The code works once, whatever the answer. The account is read again: it can have ended since the callback.
     """
@@ -641,24 +638,31 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
         if not _sign_in_allowed(user, user_id):
             await audit_login_refused("account_unavailable", action=_EXCHANGE, user_id=user_id)
             raise _account_unavailable()
-        return await _sign_in(
-            svc, request, user, amr=tuple(payload["amr"]), operation="google_exchange", refused=_account_unavailable,
+        amr = tuple(payload["amr"])
+        answer = await _sign_in(
+            svc, request, user, amr=amr, operation="google_exchange", refused=_account_unavailable,
             action=_EXCHANGE, progress=progress,
         )
+        if not isinstance(answer, TokenResponse):
+            progress.row_begun = True
+            await audit_step(answer, AuditEventType.AUTH_OAUTH_LOGIN, action=_EXCHANGE, user_id=user_id, amr=amr)
+        return answer
 
 
 @oauth_router.post(
     "/auth/oauth/google/link",
-    response_model=TokenResponse,
+    response_model=SignInResponse,
     dependencies=[Depends(no_store)],
     tags=["OAuth"],
 )
-async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) -> TokenResponse:
+async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) -> SignInResponse:
     """Link the Google identity of a callback to the account with its address, once the password proves the account.
 
     Google proved the address and the password proves the account, so a pending account becomes active. The code works
     once, whatever the answer. As at login, a blocked account and a wrong password have the same answer, and a wrong
     password counts towards the lock.
+
+    The password proves the account for the link; a second factor is asked for after it, and the link stays (MVP-344).
     """
     # Imported here: api_auth imports this module.
     from .api_auth import _constant_time_dummy_verify, _hash_of_password_now, _invalid_credentials
@@ -723,7 +727,7 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
                 await audit_login_refused(reason, action=_LINK, user_id=user_id)
                 raise refused
             logger.info("google_oauth_account_linked", user_id=str(user_id))
-            return await _sign_in(
+            answer = await _sign_in(
                 svc, request, user, amr=(_GOOGLE,), operation="google_link", refused=_invalid_credentials,
                 action=_LINK, progress=progress, password_hash=password_hash, reason_code="account_linked",
             )
@@ -742,6 +746,15 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
             elif not linked and refused is None:
                 await _audit_unless_absent(exc, is_linked, functools.partial(write_row, AuditOutcome.ERROR))
             raise
+        if not isinstance(answer, TokenResponse):
+            await _audit_link_without_session(user_id)
+        return answer
+
+
+async def _audit_link_without_session(user_id: UUID) -> None:
+    """Write the row of a link that is stored for good, although no session began."""
+    await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.PARTIAL, action=_LINK,
+                           user_id=user_id, reason_code="account_linked")
 
 
 @dataclass
@@ -783,13 +796,18 @@ async def _take_code(code_store: Any, code: str, *, flow: str, operation: str, a
 async def _sign_in(
     svc: Any, request: Request, user: Any, *, amr: tuple[str, ...], operation: str,
     refused: Callable[[], HTTPException], action: str, progress: SignInProgress, password_hash: str | None = None,
-    reason_code: str | None = None,
-) -> TokenResponse:
-    """Start a Google session and issue the normal Solace tokens (mirror the password-login path).
+    reason_code: str | None = None, mfa: bool = False,
+) -> SignInResponse:
+    """Start a session and issue the normal Solace tokens (mirror the password-login path).
 
     ``password_hash`` is given when a password was proven: a change of it since then refuses the sign-in as well.
+    ``mfa`` says that a second factor was proven just now, also after a password. Without it the answer is the step to one
+    when the account needs it (MVP-344); nothing is started or counted then, and the caller writes the row.
     """
     user_id = user.user_id
+    proven = user if password_hash is None else user.model_copy(update={"password_hash": password_hash})
+    if not mfa and (step := await step_up(svc, proven, amr=amr, operation=operation)) is not None:
+        return step
     with identity_backend_or_503(operation, user_id=user_id):
         progress.session_begun = True
         session = await open_session(
@@ -818,11 +836,15 @@ async def _sign_in(
             progress.row_begun = True
             await audit_login_refused("account_unavailable", action=action, user_id=user_id)
         raise
+    if not mfa and (step := await step_up_since(
+            svc, proven, session.session_id, amr=amr, operation=operation)) is not None:
+        return step
 
     token_pair = await issue_token_pair(
         svc.jwt_service, svc.user_service, user,
         session_id=session.session_id,
         amr=amr,
+        mfa=mfa,
         not_after=svc.session_manager.ends_at(session),
     )
     try:
@@ -830,10 +852,12 @@ async def _sign_in(
     except Exception:  # stat counter is best-effort
         pass
 
-    logger.info("google_oauth_login_succeeded", user_id=str(user.user_id))
+    by_google = _GOOGLE in amr
+    logger.info("google_oauth_login_succeeded" if by_google else "user_logged_in", user_id=str(user.user_id))
     request.state.sign_in_row_begun = progress.row_begun = True
-    await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.SUCCESS, action=action, user_id=user_id,
-                           reason_code=reason_code, session_id=session.session_id, amr=amr, mfa=False)
+    await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN if by_google else AuditEventType.AUTH_LOGIN_SUCCEEDED,
+                           outcome=AuditOutcome.SUCCESS, action=action, user_id=user_id,
+                           reason_code=reason_code, session_id=session.session_id, amr=amr, mfa=mfa)
     return TokenResponse(
         access_token=token_pair.access_token,
         refresh_token=token_pair.refresh_token,

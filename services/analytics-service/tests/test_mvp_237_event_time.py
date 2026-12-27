@@ -23,6 +23,12 @@ from solace_security.middleware import AuthenticatedUser, get_current_user  # no
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
+@pytest.fixture
+def metrics_store() -> MetricsStore:
+    """Minute buckets kept for the whole retention: these tests read the minute of an old event."""
+    return MetricsStore(max_windows_per_metric=100, minute_resolution_hours=168)
+
+
 def _raw(event_type: str, stamp: str, **payload) -> dict:
     return {"event_type": event_type, "user_id": str(uuid4()), "session_id": str(uuid4()),
             "metadata": {"event_id": str(uuid4()), "timestamp": stamp, "correlation_id": str(uuid4()),
@@ -39,7 +45,7 @@ def _client(analytics_aggregator, report_service, analytics_consumer) -> TestCli
     app.include_router(router)
     set_dependencies(analytics_aggregator, report_service, analytics_consumer)
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
-        user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=["admin"])
+        user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=["admin"], mfa=True)
     return TestClient(app, raise_server_exceptions=False)
 
 
@@ -115,8 +121,8 @@ async def test_mvp_237_eviction_counts_the_records_and_not_the_buckets() -> None
     now = datetime.now(timezone.utc)
     for _ in range(10):
         await store.record("m", Decimal(1), timestamp=now - timedelta(minutes=5), labels={"level": "HIGH"})
-    await store.record("m", Decimal(1), timestamp=now)
-    await store.record("m", Decimal(1), timestamp=now - timedelta(minutes=5), labels={"level": "LOW"})
+    for minute in (1, 0):  # the cap is per label set (WS-18.18): the same set fills it
+        await store.record("m", Decimal(1), timestamp=now - timedelta(minutes=minute), labels={"level": "HIGH"})
     stats = await store.get_statistics()
     assert stats["total_records"] == 12 and stats["records_evicted"] == 10 and stats["records_dropped"] == 0
 
@@ -153,7 +159,7 @@ async def test_mvp_241_other_zones_are_converted_before_bucketing() -> None:
 
 
 async def test_mvp_241_the_store_reads_naive_times_as_utc() -> None:
-    store = MetricsStore()
+    store = MetricsStore(minute_resolution_hours=168)
     at = (datetime.now(timezone.utc) - timedelta(days=2)).replace(hour=10, minute=15, second=0, microsecond=0)
     naive = at.replace(tzinfo=None)
     await store.record("m", Decimal(1), timestamp=naive)

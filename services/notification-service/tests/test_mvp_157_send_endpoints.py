@@ -190,6 +190,15 @@ def test_mvp_157_nothing_attempted_is_a_failure_and_leaves_no_record(body) -> No
     assert deliveries.records() == []
 
 
+def test_mvp_288_a_request_with_the_webhook_channel_is_400_and_sends_nothing() -> None:
+    app, deliveries = _app()
+    body = {"recipients": [{"email": ADDRESS}], "channels": ["email", "webhook"], **CONTENT}
+    with patch.object(EmailChannel, "send", return_value=_result(True)) as send:
+        r = TestClient(app).post(BASE + "/send", json=body)
+    assert (r.status_code, r.json()["detail"]) == (400, "Unsupported channel type: webhook")
+    assert not send.called and deliveries.records() == []
+
+
 def test_mvp_157_one_delivery_of_two_is_accepted_and_both_are_recorded() -> None:
     subject = uuid4()
     app, deliveries = _app()
@@ -250,29 +259,19 @@ def test_mvp_157_a_store_that_hangs_holds_neither_the_mail_nor_the_answer(stuck,
     assert r.status_code == 202 and send.call_count == 1 and r.elapsed.total_seconds() < 5
 
 
-def test_mvp_157_without_solace_security_the_send_routes_deny() -> None:
-    """The fallback stubs of ``api.py`` raise instead of letting a caller through."""
+def test_mvp_157_without_solace_security_there_are_no_send_routes() -> None:
+    """``api.py`` has no fallback stubs (MVP-289): without the package it does not load, so no send is served."""
     root = Path(__file__).resolve().parents[3]
     code = (
-        "import sys, warnings; warnings.simplefilter('ignore')\n"
+        "import sys\n"
         f"sys.path[:0] = [{str(root / 'services/notification-service')!r}, {str(root / 'src')!r}]\n"
         "sys.modules['solace_security'] = None\n"
-        "from fastapi import FastAPI\n"
-        "from fastapi.testclient import TestClient\n"
-        "from src import api\n"
-        "class Service:\n"
-        "    def __getattr__(self, name): raise SystemExit('the stub let the call through')\n"
-        "app = FastAPI(); app.include_router(api.router); app.state.notification_service = Service()\n"
-        "client = TestClient(app)\n"
-        "bodies = {'email': {'to_email': 'a@example.com'}, 'sms': {'to_phone': '+15550100123'},\n"
-        "          'push': {'device_token': 'device-token-1'}, 'send': {'recipients': [{'email': 'a@example.com'}]}}\n"
-        "for path, body in bodies.items():\n"
-        "    try: client.post(f'/api/v1/notifications/{path}', json={'template_type': 'welcome', **body})\n"
-        "    except NotImplementedError: print('denied', path)\n")
+        "try:\n    from src import api\n"
+        "except ImportError as exc:\n    print('refused', exc.name.partition('.')[0])\n")
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)  # noqa: S603
     assert done.returncode == 0, done.stderr[-2000:]
-    assert [line for line in done.stdout.splitlines() if line.startswith("denied")] == [
-        "denied email", "denied sms", "denied push", "denied send"]
+    assert done.stdout.splitlines()[-1] == "refused solace_security"
+
 
 
 # ---------------------------------------------------------------------- the real app and real tokens

@@ -5,9 +5,11 @@ Each registry row describes one container variable for one set of services:
 - ``name``: the variable the container sees; ``services``: the compose services that get it;
 - ``source``: the env-file / secrets-store key it is interpolated from (None: a compose literal). For a
   secret it is also the name of its file under ``/run/secrets``: the container gets ``file_variable(row)``
-  (``NAME_FILE``) and never the value (IF-22);
-- ``derive``: for a secret that only wraps another one (a URL with a password), the template that builds
-  it, for example ``redis://:{REDIS_PASSWORD}@redis:6379/0``; nobody supplies such a source;
+  (``NAME_FILE``) and never the value (IF-22). A secret that each service has its own value of is ``NAME.<service>``:
+  only that service mounts the file, as ``/run/secrets/NAME`` (``mount_path``). An env file cannot hold such a name;
+- ``derive``: for a secret that is built from others, and that nobody supplies. Either a template, for example
+  ``redis://:{REDIS_PASSWORD}@redis:6379/0``, or one of ``KEY_DERIVATIONS``: the public half of the RS256 signing keys,
+  which is public but always has to fit the private one, so it arrives as a file next to it;
 - ``profiles``: ``dev`` (docker-compose.yml) and/or ``strict`` (+ docker-compose.prod.yml);
 - ``secret``, ``format`` (one of ``FORMATS``), ``required_in_strict`` (the strict overlay uses
   ``${SOURCE:?...}``), ``dev_default`` (the committed dev fallback or literal, None when the value
@@ -19,6 +21,8 @@ The same ``name`` may appear in several rows with different services or sources.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import secrets
@@ -85,7 +89,21 @@ DEV_BLANK_SECRETS: frozenset[str] = frozenset({"EMAIL_SMTP_USERNAME", "EMAIL_SMT
 # get this format when synthetic_values is asked for them.
 EXTRA_SOURCE_FORMAT = "urlsafe48"
 
+# The RS256 signing keys (IF-04, D-03): one of user-service for user tokens, one of each service for service tokens.
+USER_KEY = "AUTH_PRIVATE_KEY_PEM"
+RETIRED_USER_KEYS = "AUTH_RETIRED_PUBLIC_KEYS_JSON"   # {key id: public PEM}, optional: user keys that still verify
+SERVICE_KEYS: dict[str, str] = {service: f"SERVICE_TOKEN_PRIVATE_KEY_PEM.{service}" for service in APP_SERVICES}
+MIN_RSA_BITS = 2048
+
+# What ``derive`` may say instead of a template, and the private keys that each one needs.
+KEY_DERIVATIONS: dict[str, tuple[str, ...]] = {
+    "rsa-user-keyset": (USER_KEY,),                       # {key id: public PEM}, with the retired user keys
+    "rsa-user-kid": (USER_KEY,),                          # the key id of the user key
+    "rsa-service-keyset": tuple(SERVICE_KEYS.values()),   # {service: public PEM}
+}
+
 _NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_SERVICE_SOURCE = re.compile(r"^([A-Z][A-Z0-9_]*)\.([a-z][a-z0-9-]*)$")
 _BCRYPT_ALPHABET = "./" + string.ascii_uppercase + string.ascii_lowercase + string.digits
 
 
@@ -142,7 +160,9 @@ def _as_tuple(value: Any, what: str, where: str) -> tuple[str, ...]:
 
 
 def template_sources(source: str, template: str) -> list[str]:
-    """The sources that the ``derive`` template of ``source`` names; at least one."""
+    """The sources that the ``derive`` value of ``source`` needs; at least one."""
+    if template in KEY_DERIVATIONS:
+        return list(KEY_DERIVATIONS[template])
     try:
         names = [name for _, name, _, _ in string.Formatter().parse(template) if name is not None]
     except ValueError as exc:
@@ -164,8 +184,9 @@ def _row(raw: Any, index: int) -> EnvVar:
         raise RegistryError(f"{where}: name must be an upper-case env name")
     where = f"{where} ({name})"
     source = raw.get("source")
-    if source is not None and (not isinstance(source, str) or not _NAME.match(source)):
-        raise RegistryError(f"{where}: source must be an upper-case env name or null")
+    own = _SERVICE_SOURCE.fullmatch(source) if isinstance(source, str) else None
+    if source is not None and not own and (not isinstance(source, str) or not _NAME.match(source)):
+        raise RegistryError(f"{where}: source must be an upper-case env name, NAME.<service> or null")
     kwargs: dict[str, Any] = {"name": name, "source": source,
                               "services": _as_tuple(raw.get("services"), "services", where)}
     if "profiles" in raw:
@@ -194,6 +215,8 @@ def _row(raw: Any, index: int) -> EnvVar:
         raise RegistryError(f"{where}: group is required")
     if row.secret and (row.strict_default is not None or row.example is not None):
         raise RegistryError(f"{where}: a secret has no committed strict_default or example")
+    if own and not (row.secret and own[1] == name and row.services == (own[2],)):
+        raise RegistryError(f"{where}: {source} must be the secret {own[1]} of {own[2]} alone")
     if row.derive is not None and not (row.secret and row.source):
         raise RegistryError(f"{where}: derive is for a secret with a source")
     if row.required_in_strict and row.source is None:
@@ -251,6 +274,16 @@ def file_variable(row: EnvVar) -> str:
     return f"{row.name}__FILE" if row.name.startswith("GF_") else f"{row.name}_FILE"
 
 
+def is_service_source(source: str) -> bool:
+    """Whether ``source`` is ``NAME.<service>``, the file of one service, which no env file can name."""
+    return _SERVICE_SOURCE.fullmatch(source) is not None
+
+
+def mount_path(row: EnvVar) -> str:
+    """Where a container finds the file of a secret: ``/run/secrets/<source>``, without the service of ``NAME.<service>``."""
+    return "/run/secrets/" + (row.source or row.name).partition(".")[0]
+
+
 def _secret_heads(registry: Iterable[EnvVar], profile: str | None) -> dict[str, list[EnvVar]]:
     return {s: rows for s, rows in sources(registry, profile).items() if rows[0].secret}
 
@@ -260,19 +293,105 @@ def file_secret_sources(registry: Iterable[EnvVar], profile: str | None = None) 
     return [source for source, rows in _secret_heads(registry, profile).items() if rows[0].derive is None]
 
 
+def file_content(fmt: str, value: str) -> str:
+    """``value`` as its secret file holds it. A ``pem`` may come on one line with ``\\n`` escapes (an env file or a SOPS
+    file); its file has real line breaks, so every reader sees one form."""
+    return value.replace("\\n", "\n") if fmt == "pem" else value
+
+
+# The key functions work with the cryptography package alone, because the tools image that renders on a strict host
+# (deploy/sops/Dockerfile) has no jwt and no structlog for solace_security.keys. No message may quote a key.
+
+
+def _public_pem(public_key: Any) -> str:
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    return public_key.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+
+
+def _key_id(public_key: Any) -> str:
+    """The ``kid`` of a user key: the first 16 hex characters of the SHA-256 of its DER SubjectPublicKeyInfo. It is never
+    chosen by hand, so it always fits the key and a new key always has a new one."""
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    return hashlib.sha256(public_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).hexdigest()[:16]
+
+
+def _public_half(source: str, private_pem: str) -> Any:
+    """The public key of the private key that ``source`` holds; anything but a usable RSA key is refused."""
+    from cryptography.exceptions import UnsupportedAlgorithm
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+    try:
+        key = load_pem_private_key(file_content("pem", private_pem).encode("utf-8"), password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        raise RegistryError(f"{source} holds no private key in PEM form without a passphrase") from None
+    if not isinstance(key, rsa.RSAPrivateKey) or key.key_size < MIN_RSA_BITS:
+        raise RegistryError(f"{source} must hold an RSA key of at least {MIN_RSA_BITS} bits")
+    return key.public_key()
+
+
+def _retired_user_keys(text: str) -> dict[str, str]:
+    """The keyset of ``RETIRED_USER_KEYS``. Every service trusts it and user-service publishes it, so each entry must be
+    a public RSA key under its own key id."""
+    from cryptography.exceptions import UnsupportedAlgorithm
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+    if not text.strip():
+        return {}
+    keyset: dict[str, str] = {}
+    try:
+        entries = json.loads(text)
+        if not isinstance(entries, dict):
+            raise ValueError
+        for kid, pem in entries.items():
+            key = load_pem_public_key(file_content("pem", pem).encode("utf-8"))
+            if not isinstance(key, rsa.RSAPublicKey) or key.key_size < MIN_RSA_BITS or kid != _key_id(key):
+                raise ValueError
+            keyset[kid] = _public_pem(key)
+    except (ValueError, TypeError, AttributeError, UnsupportedAlgorithm):
+        raise RegistryError(f"{RETIRED_USER_KEYS} must be a JSON object of public RSA keys, each under its own key id") from None
+    return keyset
+
+
+def _derive_from_keys(kind: str, values: Mapping[str, str]) -> str:
+    if kind == "rsa-user-kid":
+        return _key_id(_public_half(USER_KEY, values[USER_KEY]))
+    retired = _retired_user_keys(values.get(RETIRED_USER_KEYS) or "")
+    if kind == "rsa-user-keyset":
+        user = _public_half(USER_KEY, values[USER_KEY])
+        return json.dumps({_key_id(user): _public_pem(user)} | retired)
+    keyset = {service: _public_pem(_public_half(source, values[source])) for service, source in SERVICE_KEYS.items()}
+    # whoever holds a key can sign everything that is checked with it, so no key may have two names
+    named = [(SERVICE_KEYS[service], pem) for service, pem in keyset.items()]
+    named += [(RETIRED_USER_KEYS, pem) for pem in retired.values()]
+    if values.get(USER_KEY):
+        named.append((USER_KEY, _public_pem(_public_half(USER_KEY, values[USER_KEY]))))
+    holder: dict[str, str] = {}
+    for source, pem in named:
+        first = holder.setdefault(pem, source)
+        if first != source and {first, source} != {USER_KEY, RETIRED_USER_KEYS}:
+            raise RegistryError(f"{first} and {source} hold the same key; every signer needs its own")
+    return json.dumps(keyset)
+
+
+def derive_value(source: str, template: str, values: Mapping[str, str]) -> str:
+    """The value of the ``derive`` source ``source``, built from ``values``; a missing or empty ingredient is refused."""
+    names = template_sources(source, template)
+    missing = [name for name in names if not values.get(name)]
+    if missing:
+        raise RegistryError(f"{source} is derived from {', '.join(missing)}, which has no value")
+    if template in KEY_DERIVATIONS:
+        return _derive_from_keys(template, values)
+    return template.format(**{name: values[name] for name in names})
+
+
 def derive_secrets(registry: Iterable[EnvVar], values: Mapping[str, str], profile: str | None = None) -> dict[str, str]:
-    """The value of every ``derive`` source, built from ``values``; a missing or empty ingredient is refused."""
-    out: dict[str, str] = {}
-    for source, rows in _secret_heads(registry, profile).items():
-        template = rows[0].derive
-        if template is None:
-            continue
-        names = template_sources(source, template)
-        missing = [name for name in names if not values.get(name)]
-        if missing:
-            raise RegistryError(f"{source} is derived from {', '.join(missing)}, which has no value")
-        out[source] = template.format(**{name: values[name] for name in names})
-    return out
+    """``derive_value`` of every ``derive`` source of ``profile``."""
+    return {source: derive_value(source, rows[0].derive, values)
+            for source, rows in _secret_heads(registry, profile).items() if rows[0].derive is not None}
 
 
 def secret_file_owner(registry: Iterable[EnvVar], source: str) -> int:
@@ -305,9 +424,9 @@ def secret_values_for_render(
     for source in file_secret_sources(rows, profile):
         users = sources(rows, profile)[source]
         if source in given:
-            out[source] = given[source]
+            out[source] = file_content(users[0].format, given[source])
         elif source not in blank and any(r.required_in_strict for r in users):
-            out[source] = generate_value(users[0].format)
+            out[source] = file_content(users[0].format, generate_value(users[0].format))
         else:
             out[source] = ""
     return out | derive_secrets(rows, out, profile)
@@ -321,7 +440,7 @@ def _pem_private_key() -> str:
     pem = key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
     ).decode("ascii")
-    # Single-lined with literal \n escapes (solace_security.keys._normalize_pem restores them).
+    # Single-lined with literal \n escapes, as a SOPS or env file holds it (``file_content`` restores them).
     return pem.strip().replace("\n", "\\n")
 
 

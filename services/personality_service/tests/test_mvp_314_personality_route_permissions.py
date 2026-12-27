@@ -198,7 +198,7 @@ def _bearer(service: str, on_behalf_of: str | None = None) -> dict[str, str]:
 
 
 @pytest.mark.parametrize(("service", "allowed"), [
-    ("orchestrator-service", {*WRITES, *READS}), ("therapy-service", set(READS)), ("memory-service", set())])
+    ("orchestrator-service", {*WRITES, *READS}), ("therapy-service", set()), ("memory-service", set())])
 @pytest.mark.usefixtures("jwt_manager")
 def test_mvp_314_the_matrix_decides_which_service_may_call(service, allowed) -> None:
     headers = _bearer(service)

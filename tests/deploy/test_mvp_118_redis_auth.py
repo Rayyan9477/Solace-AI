@@ -103,7 +103,7 @@ def test_redis_with_a_password_that_is_not_url_safe_fails_closed(compose_project
     from deploy.env.compose_render import format_env_file
     with compose_project.env_file.open("a", encoding="utf-8", newline="\n") as handle:
         handle.write(format_env_file({"REDIS_PASSWORD": bad}))
-    proc = compose_project.run("redis", timeout=90)  # a server that starts instead of refusing never exits
+    proc = compose_project.run("redis", check=False, timeout=90)  # a server that starts instead of refusing never exits
     out = proc.stdout + proc.stderr
     assert proc.returncode != 0
     assert "REDIS_PASSWORD must be URL-safe" in out

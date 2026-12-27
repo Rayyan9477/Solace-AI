@@ -3,8 +3,8 @@ Unit tests for Therapy Service Main Application.
 Tests FastAPI application configuration and endpoints.
 """
 from __future__ import annotations
-import pytest
 from fastapi.testclient import TestClient
+from prometheus_client import REGISTRY
 
 from services.therapy_service.src.main import (
     SPEC, app, TherapyServiceAppSettings, create_application
@@ -82,14 +82,20 @@ class TestRootEndpoints:
 class TestMiddleware:
     """Tests for middleware functionality."""
 
-    @pytest.mark.xfail(reason="Pre-existing flake (order-dependent), quarantined Sprint 0.1; fixed in Sprint 0.2 (see docs/EXECUTION-PLAN.md)", strict=False)
     def test_request_tracking_headers(self) -> None:
-        """Test request tracking headers are added."""
+        """The runtime puts the three ids on every response and measures the request (IF-01)."""
         client = TestClient(app, raise_server_exceptions=False)
+        labels = {"service": SPEC.service_name, "route": "/"}
+
+        def measured() -> float:
+            return REGISTRY.get_sample_value("solace_http_request_duration_seconds_count", labels) or 0.0
+
+        before = measured()
         response = client.get("/")
         assert "x-request-id" in response.headers
         assert "x-correlation-id" in response.headers
-        assert "x-process-time-ms" in response.headers
+        assert "x-turn-id" in response.headers
+        assert measured() == before + 1
 
     def test_custom_request_id_preserved(self) -> None:
         """Test custom request ID is preserved."""

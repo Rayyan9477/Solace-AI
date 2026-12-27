@@ -10,9 +10,14 @@ owed until a clinician has it. A page that nobody acknowledged goes to the backu
 to the clinicians of an ordinary page. The worst case of ``handle_detection`` is one roster lookup and two
 tiers, about 20 s, or 22 s when the audit trail hangs; the consumer cancels a handler after 30 s.
 
-Logs name the alert reference, the recipient role and error types; never an address, a user id or event text. Every
-attempt to deliver a page leaves one audit row (IF-14), which also names the alert and the patient by id. An audit
-that fails or hangs never stops a page, and all the waits for it share one small budget.
+With an SMS channel, the mail of a CRITICAL page has an SMS beside it (MVP-152). Only the mail decides whether a
+clinician has the page, because the link is only there. The SMS starts with its mail and has the same time limit, but it
+is a task of its own that no pass waits for: a provider that hangs holds up no recipient, no other patient's detection
+and no slot of a sweep. ``end_texts`` ends the ones in hand on shutdown.
+
+Logs name the alert reference, the recipient role and error types; never an address, a phone number, a user id or
+event text. Every attempt to deliver a page leaves one audit row (IF-14), which also names the alert and the patient
+by id. An audit that fails or hangs never stops a page, and all the waits for it share one small budget.
 
 Architecture Layer: Domain
 """
@@ -23,6 +28,7 @@ import time
 from collections.abc import Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
 
@@ -35,7 +41,7 @@ from solace_security.audit_runtime import audit, bounded
 
 from .alert_metrics import CRISIS_ALERT_DELIVERY_TOTAL, CRISIS_ALERT_LATENCY_SECONDS, CRISIS_ALERTS_UNACKNOWLEDGED
 from .alert_settings import AlertSettings
-from .channels import ChannelType, DeliveryResult
+from .channels import ChannelRegistry, ChannelType, DeliveryResult, SMSChannel
 from .episodes import CrisisEpisode, EpisodeAction, decide_episode
 from .recipients import AlertRecipient, CareTeam, Clinician, RosterUnavailable
 from .templates import RenderedTemplate, TemplateType, _one_line
@@ -65,11 +71,18 @@ COUNT_TIMEOUT_SECONDS = 5.0
 # would add up over a sweep or a burst of detections. After that a row is written by its own task and nobody waits.
 AUDIT_WAIT_SECONDS = 1.0
 AUDIT_WAIT_WINDOW_SECONDS = 15.0
+# How long a shutdown waits for the SMS in hand; under the runtime's 5 s for one shutdown step.
+SMS_STOP_SECONDS = 4.0
+# How often one clinician can get the SMS of one page while its mail keeps failing. An attempt counts unless the provider
+# certainly did not take it: after a late or lost answer nobody knows, and an SMS every 15 s gets the number muted.
+# The last one waits for SLOW_RETRY_INTERVAL_SECONDS, so a short outage of the provider cannot use up all of them.
+MAX_POSSIBLE_TEXTS = 3
+_NOT_TAKEN = frozenset({"ConnectError", "ConnectTimeout", "PoolTimeout", "ProxyError", "HTTPStatusError",
+                        "SMSContentRefused", "ChannelNotConfigured", "ChannelUnavailable"})
 _MAX_LISTED = 10_000
 ACK_TOKEN_TTL_SECONDS = 86_400
 ACK_PATH = "/api/v1/notifications/crisis-alerts/ack/"
 
-NONE_REPORTED = "none reported"
 NOT_CLASSIFIED = "not classified (open the patient record)"
 
 _CHANNEL = ChannelType.EMAIL
@@ -85,7 +98,7 @@ class CrisisSignal:
     """One HIGH or CRITICAL detection, reduced to ids, codes and times.
 
     ``indicators_dropped`` is true when the producer sent something that is not a category code. It may be message
-    text, so it is only counted, but "none reported" would then be wrong.
+    text, so it is only counted.
     """
 
     user_id: UUID
@@ -154,6 +167,9 @@ class Roster(Protocol):
 class Notifier(Protocol):
     """The part of ``NotificationService`` the pager uses."""
 
+    @property
+    def channel_registry(self) -> ChannelRegistry: ...
+
     def render(self, template_type: TemplateType, variables: Mapping[str, Any]) -> RenderedTemplate: ...
 
     async def deliver_one(self, channel_type: ChannelType, target: str, rendered: RenderedTemplate, *,
@@ -208,6 +224,9 @@ class CrisisPager:
     The delivery records make a retry skip who already has the page, but they are not a lock, so ``_in_flight`` keeps
     two passes of this process off the same page. Across replicas a page can be sent twice; it is never lost. Updates
     have no such record per recipient; ``_updated`` remembers it here, and a restart can repeat one mail.
+
+    ``_texts`` holds the SMS in hand, so no pass starts a second one beside it, and ``_maybe_texted`` has the times of
+    the ones that the provider took or may have taken (``MAX_POSSIBLE_TEXTS``). A restart forgets them too.
     """
 
     def __init__(
@@ -232,6 +251,9 @@ class CrisisPager:
         self._last_tried: dict[tuple[UUID, int], float] = {}  # monotonic: a set clock must not hold up a page (WS-13.F8)
         self._fast_until: dict[tuple[UUID, int], float] = {}  # monotonic, from the first try of this process
         self._updated: dict[UUID, dict[str, datetime]] = {}  # per episode, when each recipient hash got an update
+        # Both per episode, page and recipient hash
+        self._texts: dict[tuple[UUID, int, str], asyncio.Task[None]] = {}
+        self._maybe_texted: dict[tuple[UUID, int, str], list[float]] = {}  # monotonic, as _last_tried
         self._audit_window_start = float("-inf")  # monotonic
         self._audit_waited = 0.0  # seconds in this window, by every sweep and detection together
 
@@ -271,8 +293,7 @@ class CrisisPager:
             if action is EpisodeAction.UPDATE:
                 result = await self._deliver_update(episode)
             else:
-                nothing_sent = action is EpisodeAction.OPEN and not signal.indicators_dropped
-                result = await self._deliver_page(episode, without_codes=NONE_REPORTED if nothing_sent else NOT_CLASSIFIED)
+                result = await self._deliver_page(episode)
         finally:
             if reserved is not None:
                 self._in_flight.discard(reserved)
@@ -301,6 +322,7 @@ class CrisisPager:
             self._fast_until = {key: at for key, at in self._fast_until.items() if key in waiting or key in self._in_flight}
             alive = {alert_id for alert_id, _ in (*waiting, *self._in_flight)}
             self._updated = {alert_id: sent for alert_id, sent in self._updated.items() if alert_id in alive}
+            self._maybe_texted = {key: times for key, times in self._maybe_texted.items() if key[0] in alive}
         now = self._clock()
         due = [key for key, episode in waiting.items() if self._retry_due(key, episode, now)]
         due.sort(key=lambda key: self._last_tried.get(key, float("-inf")))
@@ -328,6 +350,18 @@ class CrisisPager:
         sent = await asyncio.gather(*(self._repage(e.alert_id, e.ref, slots, stopping) for e in due))
         await self.count_unacknowledged()
         return sum(sent)
+
+    async def end_texts(self) -> None:
+        """For the shutdown, after the last pass: wait ``SMS_STOP_SECONDS`` for the SMS in hand, then cancel the rest."""
+        texts = list(self._texts.values())
+        if not texts:
+            return
+        _, unfinished = await asyncio.wait(texts, timeout=SMS_STOP_SECONDS)
+        for text in unfinished:
+            text.cancel()
+        await asyncio.gather(*texts, return_exceptions=True)
+        if unfinished:
+            logger.warning("crisis_sms_cut_off", count=len(unfinished))
 
     async def count_unacknowledged(self) -> None:
         """Set the gauge from the store. Never raises.
@@ -441,7 +475,7 @@ class CrisisPager:
                     if episode.repage_count and episode.status == "open":
                         result = await self._deliver_repage(episode, retry=True)
                     else:
-                        result = await self._deliver_page(episode, without_codes=NOT_CLASSIFIED, retry=True)
+                        result = await self._deliver_page(episode, retry=True)
                 for error in result.errors:
                     self._log_retry_error(alert_ref, error)
                 return result.clinicians > 0
@@ -457,13 +491,13 @@ class CrisisPager:
     def _log_retry_error(alert_ref: str, error: Exception) -> None:
         logger.error("crisis_page_retry_failed", alert_ref=alert_ref, error_type=type(error).__name__)
 
-    async def _deliver_page(self, episode: CrisisEpisode, *, without_codes: str, retry: bool = False) -> _Result:
+    async def _deliver_page(self, episode: CrisisEpisode, *, retry: bool = False) -> _Result:
         """One pass of page ``pages_requested``: the primary tier, and when no clinician has it, everybody else."""
         self._note_try((episode.alert_id, episode.pages_requested), retry=retry)
         people = await self._look_up(episode.user_id)
         first = self._first_tier(episode, people)
         second = self._everybody_else(people.on_call, people.backups, first, retry=retry)
-        mail = _Mail(episode, episode.pages_requested, _content(episode, people.team, without_codes))
+        mail = _Mail(episode, episode.pages_requested, _content(episode, people.team))
         result = await self._send_in_tiers(mail, first, second, people.errors)
         await self._settle_page(episode, result, reached=episode.pages_requested if result.clinicians else 0)
         return result
@@ -490,7 +524,7 @@ class CrisisPager:
         self._note_try((episode.alert_id, episode.pages_requested), retry=retry)
         people = await self._look_up(episode.user_id)
         fallback = self._fallback()
-        mail = _Mail(episode, episode.pages_requested, _content(episode, people.team, NOT_CLASSIFIED),
+        mail = _Mail(episode, episode.pages_requested, _content(episode, people.team),
                      page_note=f" (re-page {episode.repage_count})")
         first = _once([*people.backups, *(self._first_tier(episode, people) if retry else ()), *fallback])
         second = _once(people.on_call, already=first) if retry else []
@@ -499,8 +533,7 @@ class CrisisPager:
         fallback_has_it = any(mailbox.hash in result.reached for mailbox in fallback)
         clinician_knows = result.clinicians > 0 or _clinician_had_the_page(episode)
         nobody_else_exists = not people.backups and not fallback
-        if (backup_has_it or (fallback_has_it and clinician_knows)
-                or (nobody_else_exists and result.clinicians > 0)):
+        if backup_has_it or (fallback_has_it and clinician_knows) or (nobody_else_exists and result.clinicians > 0):
             reached = episode.pages_requested
         else:
             # A primary clinician has the content now; the page stays pending for the backups and the mailbox.
@@ -543,7 +576,7 @@ class CrisisPager:
         people = await self._look_up(episode.user_id)
         first = _once(people.named(episode.acknowledged_by) or people.primary)
         second = self._everybody_else([*people.primary, *people.on_call], people.backups, first, retry=retry)
-        mail = _Mail(episode, None, _content(episode, people.team, NOT_CLASSIFIED))
+        mail = _Mail(episode, None, _content(episode, people.team))
         result = await self._send_in_tiers(mail, first, second, people.errors)
         if not result.clinicians:
             logger.error("crisis_update_undelivered", alert_ref=episode.ref, fallback_delivered=result.fallback)
@@ -583,7 +616,11 @@ class CrisisPager:
         return result
 
     async def _send_to_all(self, mail: _Mail, recipients: list[AlertRecipient], result: _Result) -> None:
-        """Send to every recipient at once and add up; one recipient's unexpected error does not stop the others."""
+        """Send to every recipient at once and add up; one recipient's unexpected error does not stop the others.
+
+        The SMS start at the same time, and nobody waits for them.
+        """
+        self._start_texts(mail, recipients)
         sent = await asyncio.gather(*(self._send(mail, recipient) for recipient in recipients), return_exceptions=True)
         for recipient, delivered in zip(recipients, sent, strict=True):
             if isinstance(delivered, Exception):
@@ -595,7 +632,41 @@ class CrisisPager:
                 else:
                     result.clinicians += 1
 
-    async def _send(self, mail: _Mail, recipient: AlertRecipient) -> bool:
+    def _has_sms(self, mail: _Mail) -> bool:
+        """CRITICAL pages and their re-pages, when an SMS channel is registered (D-12)."""
+        return (mail.page_seq is not None and mail.episode.max_level == CrisisLevel.CRITICAL.value
+                and self._notifier.channel_registry.get_channel(ChannelType.SMS) is not None)
+
+    def _start_texts(self, mail: _Mail, recipients: list[AlertRecipient]) -> None:
+        """The SMS of this page to everybody with a phone number, without the ones in hand or sent often enough."""
+        if mail.page_seq is None or not self._has_sms(mail):
+            return
+        for recipient in recipients:
+            key = (mail.episode.alert_id, mail.page_seq, recipient.hash)
+            if recipient.phone_e164 and key not in self._texts and self._may_text(self._maybe_texted.get(key, [])):
+                self._texts[key] = asyncio.create_task(self._send_sms(mail, recipient))
+                self._texts[key].add_done_callback(partial(self._text_ended, key))
+
+    def _may_text(self, times: list[float]) -> bool:
+        """False when the provider may have taken enough SMS, or when the last one allowed has to wait."""
+        if len(times) < MAX_POSSIBLE_TEXTS - 1:
+            return True
+        return len(times) < MAX_POSSIBLE_TEXTS and self._monotonic() - times[-1] >= SLOW_RETRY_INTERVAL_SECONDS
+
+    def _text_ended(self, key: tuple[UUID, int, str], _task: asyncio.Task[None]) -> None:
+        del self._texts[key]
+
+    async def _send_sms(self, mail: _Mail, recipient: AlertRecipient) -> None:
+        """The SMS beside one page mail. It never raises and its result goes to nobody (MVP-152).
+
+        It cannot stand for the mail: the acknowledgement link is only there, and the provider's answer means "queued".
+        """
+        try:
+            await self._send(mail, recipient, ChannelType.SMS)
+        except Exception as exc:
+            logger.error("crisis_sms_failed", alert_ref=mail.episode.ref, error_type=type(exc).__name__)
+
+    async def _send(self, mail: _Mail, recipient: AlertRecipient, channel: ChannelType = _CHANNEL) -> bool:
         """One attempt to one recipient, or none when they already have this page or update. True: they have it."""
         episode, is_page = mail.episode, mail.page_seq is not None
         kind = "crisis_page" if is_page else "crisis_update"
@@ -606,31 +677,36 @@ class CrisisPager:
         try:
             try:
                 claim = await self._deliveries.claim(
-                    kind=kind, channel=_CHANNEL.value, template_id=template.value, alert_id=episode.alert_id,
+                    kind=kind, channel=channel.value, template_id=template.value, alert_id=episode.alert_id,
                     page_seq=mail.page_seq, recipient_hash=recipient.hash, recipient_role=recipient.role,
                     subject_user_id=episode.user_id, now=self._clock())
                 if claim.already_delivered:
                     attempted = False
                     return True
-                variables = dict(mail.variables)
-                if is_page:
-                    variables["ack_url"] = await self._ack_url(episode, recipient)
-                    if recipient.role in ("backup", "fallback"):
-                        variables["page_note"] = mail.page_note
-                rendered = self._notifier.render(template, variables)
+                if channel is ChannelType.SMS:
+                    target, rendered, metadata = recipient.phone_e164 or "", *_sms(episode)
+                else:
+                    target, metadata = recipient.address, None
+                    rendered = await self._render_mail(template, mail, recipient)
                 started = time.monotonic()
                 result = await self._notifier.deliver_one(
-                    _CHANNEL, recipient.address, rendered, timeout_seconds=CRISIS_DELIVERY_TIMEOUT_SECONDS)
+                    channel, target, rendered, timeout_seconds=CRISIS_DELIVERY_TIMEOUT_SECONDS, metadata=metadata)
             except Exception:
-                _count_failed()
+                _count_failed(channel)
                 raise
             delivered = result.success
             duration_ms = int((time.monotonic() - started) * 1000)
             reached = "fallback_delivered" if recipient.role == "fallback" else "delivered"
             outcome = reached if delivered else "failed"
-            CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome=outcome, channel=_CHANNEL.value).inc()
+            CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome=outcome, channel=channel.value).inc()
             logger.info(f"{kind}_attempt", alert_ref=episode.ref, page_seq=mail.page_seq, recipient_role=recipient.role,
-                        outcome=outcome, error_type=result.error_message)
+                        channel=channel.value, outcome=outcome, error_type=result.error_message)
+            if mail.page_seq is not None and channel is ChannelType.SMS and result.error_message not in _NOT_TAKEN:
+                # Before the record: when that fails, this is all that keeps the sweeps from repeating the SMS.
+                times = self._maybe_texted.setdefault((episode.alert_id, mail.page_seq, recipient.hash), [])
+                times.append(self._monotonic())
+                if not delivered and len(times) == MAX_POSSIBLE_TEXTS:
+                    logger.warning("crisis_sms_not_repeated", alert_ref=episode.ref, page_seq=mail.page_seq)
             if delivered and not is_page:
                 self._updated.setdefault(episode.alert_id, {})[recipient.hash] = self._clock()
             await self._deliveries.record_attempt(
@@ -643,8 +719,16 @@ class CrisisPager:
         finally:
             # After the record, which keeps a retry from sending the page twice.
             if mail.page_seq is not None and attempted:
-                row = _audit_page(episode, mail.page_seq, recipient, delivered=delivered)
+                row = _audit_page(episode, mail.page_seq, recipient, channel, delivered=delivered)
                 await self._write_audit_row(row, may_wait=may_wait)
+
+    async def _render_mail(self, template: TemplateType, mail: _Mail, recipient: AlertRecipient) -> RenderedTemplate:
+        variables = dict(mail.variables)
+        if mail.page_seq is not None:
+            variables["ack_url"] = await self._ack_url(mail.episode, recipient)
+            if recipient.role in ("backup", "fallback"):
+                variables["page_note"] = mail.page_note
+        return self._notifier.render(template, variables)
 
     async def _write_audit_row(self, row: Coroutine[Any, Any, None], *, may_wait: bool) -> None:
         """Start ``row`` and wait for it as long as the shared budget of this window allows."""
@@ -673,18 +757,26 @@ def _taken_over(episode: CrisisEpisode) -> bool:
     return episode.status == "acknowledged" and _clinician_had_the_page(episode)
 
 
-async def _audit_page(episode: CrisisEpisode, page_seq: int, recipient: AlertRecipient, *, delivered: bool) -> None:
+def _sms(episode: CrisisEpisode) -> tuple[RenderedTemplate, dict[str, str]]:
+    """The compact text and what the channel builds it from. Never the mail: that one can name the patient."""
+    metadata = {"template_type": TemplateType.CRISIS_ALERT.value, "level": episode.max_level, "alert_ref": episode.ref}
+    text = SMSChannel._format_crisis_sms(metadata)
+    return RenderedTemplate(template_type=TemplateType.CRISIS_ALERT, subject="", body=text), metadata
+
+
+async def _audit_page(episode: CrisisEpisode, page_seq: int, recipient: AlertRecipient, channel: ChannelType, *,
+                      delivered: bool) -> None:
     """One row per attempt, ids and codes only: never the address, its hash or the link."""
     await audit(
         AuditEventType.CRISIS_ALERT_SENT if delivered else AuditEventType.CRISIS_ALERT_FAILED,
         actor_id="notification-service", actor_type="service", action="page",
         outcome=AuditOutcome.SUCCESS if delivered else AuditOutcome.FAILURE,
         resource_type="crisis_alert", resource_id=str(episode.alert_id), subject_user_id=str(episode.user_id),
-        details={"channel": _CHANNEL.value, "role": recipient.role, "level": episode.max_level, "attempt": page_seq})
+        details={"channel": channel.value, "role": recipient.role, "level": episode.max_level, "attempt": page_seq})
 
 
-def _count_failed() -> None:
-    CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome="failed", channel=_CHANNEL.value).inc()
+def _count_failed(channel: ChannelType = _CHANNEL) -> None:
+    CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome="failed", channel=channel.value).inc()
 
 
 def _recipients(clinicians: Iterable[Clinician], role: Any) -> list[AlertRecipient]:
@@ -703,15 +795,15 @@ def _once(recipients: Iterable[AlertRecipient], *, already: Iterable[AlertRecipi
     return unique
 
 
-def _content(episode: CrisisEpisode, team: CareTeam | None, without_codes: str) -> dict[str, str]:
-    """The lines a page and an update share. ``without_codes`` is the text when the episode has no category."""
+def _content(episode: CrisisEpisode, team: CareTeam | None) -> dict[str, str]:
+    """The lines a page and an update share."""
     if episode.first_detected_at is not None:
         detected_at = _utc_text(episode.first_detected_at)
     else:
         detected_at = f"{_utc_text(episode.opened_at)} (when the alert was opened; the detection time is unknown)"
     return {
         "level": episode.max_level,
-        "categories": ", ".join(episode.categories) or without_codes,
+        "categories": ", ".join(episode.categories) or NOT_CLASSIFIED,
         "sources": ", ".join(episode.sources),
         "detected_at": detected_at,
         "alert_id": str(episode.alert_id),

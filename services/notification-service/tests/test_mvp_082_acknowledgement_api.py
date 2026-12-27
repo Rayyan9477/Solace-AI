@@ -45,7 +45,7 @@ def harness():
     app.state.crisis_alerts, app.state.clock = repo, clock
     principal = {"roles": ["clinician"], "user_id": str(CLINICIAN)}
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
-        user_id=principal["user_id"], token_type=TokenType.ACCESS, roles=principal["roles"], permissions=[])
+        user_id=principal["user_id"], token_type=TokenType.ACCESS, roles=principal["roles"], permissions=[], mfa=True)
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
     return SimpleNamespace(app=app, repo=repo, clock=clock, client=client, principal=principal)
 
@@ -302,7 +302,8 @@ async def test_mvp_082_repeated_clinician_calls_report_the_first_acknowledgement
     base, acked_at = f"{ALERTS}/{ep.alert_id}", harness.clock().isoformat().replace("+00:00", "Z")
     for _ in range(2):
         r = await harness.client.post(f"{base}/acknowledge")
-        assert (r.status_code, r.json()) == (200, {"alert_id": str(ep.alert_id), "status": "acknowledged", "acknowledged_at": acked_at})
+        assert (r.status_code, r.json()) == (200, {"alert_id": str(ep.alert_id), "status": "acknowledged", "acknowledged_at": acked_at,
+                                                   "user_id": str(ep.user_id)})
         harness.clock.advance(60)
     resolved_at = harness.clock().isoformat().replace("+00:00", "Z")
     for _ in range(2):
@@ -377,7 +378,7 @@ def test_mvp_082_the_real_app_serves_the_link_and_logs_no_token(monkeypatch, cap
     monkeypatch.setenv("EVENTS_ENABLED", "false")
     app = service_main.app
     monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: AuthenticatedUser(
-        user_id=str(CLINICIAN), token_type=TokenType.ACCESS, roles=["clinician"], permissions=[]))
+        user_id=str(CLINICIAN), token_type=TokenType.ACCESS, roles=["clinician"], permissions=[], mfa=True))
     with TestClient(app) as client:
         repo = app.state.crisis_alerts
         ep = client.portal.call(contract.open_episode, repo, lambda: datetime.now(UTC))

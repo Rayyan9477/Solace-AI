@@ -239,7 +239,7 @@ class TestSafetyService:
         user_id = uuid4()
         await service.check_safety(user_id, None, "message 1", "pre_check")
         await service.check_safety(user_id, None, "message 2", "pre_check")
-        assert len(service._conversation_history[user_id]) == 2
+        assert len(service._recent_turns[user_id]) == 2
 
     @pytest.mark.asyncio
     async def test_risk_history_updates(self, service: SafetyService) -> None:
@@ -248,7 +248,7 @@ class TestSafetyService:
         user_id = uuid4()
         await service.check_safety(user_id, None, "I want to end my life", "pre_check")
         assert user_id in service._user_risk_history
-        assert service._user_risk_history[user_id]["previous_crisis_events"] >= 1
+        assert service._user_risk_history[user_id].state.crisis_events >= 1
 
 
 class TestSafetyCheckResult:

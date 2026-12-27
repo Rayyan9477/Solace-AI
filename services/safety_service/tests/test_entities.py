@@ -184,14 +184,18 @@ class TestSafetyPlan:
         basic_plan.add_emergency_contact(contact2)
         assert basic_plan.emergency_contacts[0].name == "C2"
 
-    @pytest.mark.xfail(reason="Pre-existing flake (order-dependent), quarantined Sprint 0.1; fixed in Sprint 0.2 (see docs/EXECUTION-PLAN.md)", strict=False)
     def test_days_until_review(self) -> None:
-        """Test days until review calculation."""
-        plan = SafetyPlan(
-            user_id=uuid4(),
-            next_review_due=datetime.now(UTC) + timedelta(days=5),
-        )
-        assert plan.days_until_review == 5
+        """Whole days that are left, rounded down, so never more time than there is; 0 when the review is overdue."""
+        now = datetime.now(UTC)
+
+        def days(left: timedelta) -> int | None:
+            return SafetyPlan(user_id=uuid4(), next_review_due=now + left).days_until_review
+
+        assert days(timedelta(days=5, hours=1)) == 5
+        assert days(timedelta(days=4, hours=23)) == 4
+        assert days(timedelta(hours=23)) == 0
+        assert days(timedelta(days=-3)) == 0
+        assert SafetyPlan(user_id=uuid4()).days_until_review is None
 
 
 class TestSafetyAssessment:

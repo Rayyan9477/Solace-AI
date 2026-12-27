@@ -277,6 +277,9 @@ async def test_mvp_144_a_crisis_fact_is_kept_like_the_message_it_came_from(recor
 
 async def test_mvp_144_a_crisis_fact_that_is_not_stored_is_not_cached() -> None:
     class _NoFacts:
+        async def get_session_records(self, session_id, limit=500) -> list:
+            return []
+
         async def store_memory_record(self, record) -> None:
             if record.content_type == "fact":
                 raise RuntimeError("write rejected")
@@ -307,6 +310,7 @@ async def test_mvp_144_a_crisis_summary_is_never_decayed_or_evicted() -> None:
     assert not leaked
 
     summary.created_at = datetime.now(UTC) - timedelta(days=400)
+    summary.accessed_at = summary.created_at  # decay counts from the last access
     await service.consolidate(user_id, session_id, False, False, False, True)
     assert summary.retention_strength == Decimal("1.0")
     for i in range(4):
@@ -327,8 +331,10 @@ async def test_mvp_144_an_ordinary_summary_keeps_its_marks() -> None:
 
 
 _PIPELINE = ConsolidationPipeline()
-# Each label the pipeline can write into a summary by itself, with a word of the user that brings it there
-LABELS = {label: words[0] for table in (_PIPELINE._topic_keywords, _PIPELINE._therapeutic_techniques)
+# Each label the pipeline can write into a summary by itself, with who says the word that brings it there: a
+# topic comes from any message, a technique only from the assistant's (WS-17.15)
+LABELS = {label: (role, words[0]) for role, table in (("user", _PIPELINE._topic_keywords),
+                                                      ("assistant", _PIPELINE._therapeutic_techniques))
           for label, words in table.items()}
 
 
@@ -336,8 +342,9 @@ LABELS = {label: words[0] for table in (_PIPELINE._topic_keywords, _PIPELINE._th
 async def test_mvp_144_a_label_of_the_pipeline_is_not_crisis_content(label) -> None:
     service, user_id, session_id = _service(), uuid4(), uuid4()
     service._consolidation_pipeline = ConsolidationPipeline()
+    role, word = LABELS[label]
     for _ in range(3):
-        message = await _say(service, user_id, session_id, f"a synthetic note, {LABELS[label]}")
+        message = await _say(service, user_id, session_id, f"a synthetic note, {word}", role=role)
         assert message.is_safety_critical is False
     with capture_logs() as logs:
         await service.consolidate(user_id, session_id, False, True, False, False)
@@ -351,8 +358,9 @@ async def test_mvp_144_a_label_of_the_pipeline_is_not_crisis_content(label) -> N
 async def test_mvp_144_a_crisis_summary_has_no_category_from_a_label() -> None:
     service, user_id, session_id = _service(), uuid4(), uuid4()
     service._consolidation_pipeline = ConsolidationPipeline()
-    for text in (CRISIS[0], "a synthetic note, sad", "a synthetic note, thinking of my boss"):
-        await _say(service, user_id, session_id, text)
+    for role, text in (("user", CRISIS[0]), ("user", "a synthetic note, sad"),
+                       ("assistant", "a synthetic note, thinking of my boss")):
+        await _say(service, user_id, session_id, text, role=role)
     await service.consolidate(user_id, session_id, False, True, False, False)
     [summary] = service._tier_4_episodic[user_id]
     assert all(label in summary.content for label in ("depression", "work_stress", "cognitive_restructuring"))

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 import time
 from pathlib import Path
@@ -132,8 +131,8 @@ async def test_an_empty_list_leaves_the_row_of_the_request_only(h) -> None:
     assert len(h.calls) == 1
 
 
-@pytest.mark.parametrize("changed,status", [({"roles": ["user"]}, 403), ({"user_id": "not-an-id"}, 403)],
-                         ids=["role", "no-id"])
+@pytest.mark.parametrize("changed,status", [({"roles": ["user"]}, 403), ({"mfa": False}, 403), ({"user_id": "not-an-id"}, 403)],
+                         ids=["role", "mfa", "no-id"])
 async def test_a_refused_list_leaves_one_denied_row_and_no_patient(h, changed, status) -> None:
     h.caller.update(changed)
     [ep] = await _open(h)
@@ -301,20 +300,58 @@ async def test_a_full_list_counts_no_loss(h) -> None:
 # --- A repeated acknowledgement ---------------------------------------------------------------------------------------------
 
 
-async def test_a_repeated_acknowledgement_names_nobody_and_has_no_row(h) -> None:
-    """This answer holds no patient yet; the one that names them (WS-13.16) brings the row of the repeat with it."""
+async def test_a_repeat_that_names_the_patient_is_a_read_and_not_a_second_acknowledgement(h) -> None:
     [ep] = await _open(h)
     path = f"{ALERTS}/{ep.alert_id}/acknowledge"
-    answers = [(await h.client.post(path)).json() for _ in range(2)]
-    assert str(ep.user_id) not in json.dumps(answers)
-    assert [kw["action"] for _, kw in h.calls] == ["acknowledge"]
+    for _ in range(2):
+        assert (await h.client.post(path)).json()["user_id"] == str(ep.user_id)
+    assert [event_type for event_type, _ in h.calls] == [ACKNOWLEDGED, READ]
+    assert h.calls[1][1] == {
+        "actor_id": CLINICIAN, "actor_type": "user", "action": "acknowledge_repeat", "outcome": AuditOutcome.SUCCESS,
+        "resource_type": "crisis_alert", "resource_id": str(ep.alert_id), "subject_user_id": str(ep.user_id)}
+
+
+async def test_the_repeat_links_the_patient_that_the_first_row_could_not_name(h, monkeypatch) -> None:
+    [ep] = await _open(h)
+    path = f"{ALERTS}/{ep.alert_id}/acknowledge"
+
+    async def down(_alert_id):
+        raise ConnectionError("synthetic")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(h.repo, "get", down)
+        assert (await h.client.post(path)).json()["user_id"] is None
+    await h.client.post(path)
+    assert [kw["subject_user_id"] for _, kw in h.calls] == [None, str(ep.user_id)]
+
+
+@pytest.mark.parametrize("second", [{"user_id": OTHER}, {"roles": ["admin"]}], ids=["another-clinician", "admin"])
+async def test_a_repeat_that_names_nobody_has_no_row(h, second) -> None:
+    [ep] = await _open(h)
+    await h.client.post(f"{ALERTS}/{ep.alert_id}/acknowledge")
+    h.caller.update(second)
+    assert (await h.client.post(f"{ALERTS}/{ep.alert_id}/acknowledge")).json()["user_id"] is None
+    assert [event_type for event_type, _ in h.calls] == [ACKNOWLEDGED]
+
+
+async def test_a_hanging_trail_holds_the_repeat_back_for_a_second_at_most(h) -> None:
+    [ep] = await _open(h)
+    await h.client.post(f"{ALERTS}/{ep.alert_id}/acknowledge")
+
+    async def hangs(*_args, **_kw):
+        await asyncio.sleep(60)
+
+    h.audit_with(hangs)
+    started = time.monotonic()
+    assert (await h.client.post(f"{ALERTS}/{ep.alert_id}/acknowledge")).json()["user_id"] == str(ep.user_id)
+    assert time.monotonic() - started < 3
 
 
 # --- A refusal --------------------------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("step", ["acknowledge", "resolve"])
-@pytest.mark.parametrize("changed", [{"roles": ["user"]}], ids=["role"])
+@pytest.mark.parametrize("changed", [{"roles": ["user"]}, {"mfa": False}], ids=["role", "mfa"])
 async def test_a_refused_change_leaves_one_denied_row_with_the_actor(h, step, changed) -> None:
     h.caller.update(changed)
     [ep] = await _open(h)

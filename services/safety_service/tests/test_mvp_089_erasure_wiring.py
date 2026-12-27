@@ -53,8 +53,8 @@ from solace_testing.contracts import load_event_contracts, verify_event_producer
 U, V = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"), UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
 FIELD = "escalations.reason"
 EVENTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "events"
-STORES = ("safety_in_memory_state", "safety_assessments", "safety_plans", "safety_events", "contraindication_checks",
-          "escalations")
+STORES = ("safety_in_memory_state", "safety_user_risk_state", "safety_assessments", "safety_plans", "safety_events",
+          "contraindication_checks", "escalations")
 
 
 @pytest.fixture(autouse=True)
@@ -81,7 +81,7 @@ class _Tables:
     async def _none(self, user_id):
         return 0
 
-    delete_assessments = delete_plans = delete_events = delete_contraindication_checks = _none
+    delete_risk_state = delete_assessments = delete_plans = delete_events = delete_contraindication_checks = _none
 
 
 def _erasure(repo, purge):
@@ -135,7 +135,7 @@ class _Connection:
 
 
 @pytest.mark.parametrize("method, table", [
-    ("delete_assessments", "safety_assessments"), ("delete_plans", "safety_plans"), ("delete_events", "safety_events"),
+    ("delete_risk_state", "safety_user_risk_state"), ("delete_assessments", "safety_assessments"), ("delete_plans", "safety_plans"), ("delete_events", "safety_events"),
     ("delete_contraindication_checks", "contraindication_checks")])
 async def test_mvp_089_a_clinical_table_is_erased_as_the_user(method, table):
     """The tables are under FORCE RLS, where a DELETE in another context finds nothing and looks fine."""
@@ -224,8 +224,8 @@ def service(repo, publisher, detector, monkeypatch):
 
 def _users_in_memory(service):
     return {
-        "history": set(service._conversation_history), "risk": set(service._user_risk_history),
-        "cache": set(service._assessment_cache), "turns": set(service._recent_turns),
+        "risk": set(service._user_risk_history), "cache": set(service._assessment_cache),
+        "turns": set(service._recent_turns),
         "readings": {user for _, user, _ in service._turn_readings},
     }
 
@@ -234,7 +234,7 @@ async def test_mvp_089_in_memory_state_is_purged(service, repo):
     for user in (U, V):
         await service.check_safety(user, uuid4(), "synthetic", "pre_check", turn_id=uuid4())
     assert all(users == {U, V} for users in _users_in_memory(service).values())
-    assert await service.purge_user_count(str(U)) == 5
+    assert await service.purge_user_count(str(U)) == 4
     assert all(users == {V} for users in _users_in_memory(service).values()), _users_in_memory(service)
     assert await service.purge_user_count(str(U)) == 0
     await repo.pseudonymize_user(V)  # the caches come after the escalations
@@ -509,7 +509,7 @@ def test_mvp_089_safety_does_not_use_the_retired_phi_listeners():
 
 
 def test_mvp_089_the_service_erases_a_deleted_user(adopted_dev_app):  # noqa: F811 - the fixture
-    """The real app on a mock broker. It has no Postgres, so the four tables fail and the erasure is not reported."""
+    """The real app on a mock broker. It has no Postgres, so the five tables fail and the erasure is not reported."""
     main = adopted_dev_app
     group = erasure_group_id("safety-service")
     with TestClient(main.app) as client:
@@ -523,15 +523,15 @@ def test_mvp_089_the_service_erases_a_deleted_user(adopted_dev_app):  # noqa: F8
 
         service = main.app.state.safety_service
         for user in (U, V):  # without a check, which loads the lexicon
-            service._update_conversation_history(user, "synthetic", uuid4())
+            service._recent_words(user, "synthetic", uuid4())
         event = UserDeletedKafkaEvent(user_id=U, metadata=EventMetadata(source_service="user-service"))
         [handler] = plane._groups[group].handlers["user.deleted"]
         with pytest.raises(RetryableEventError) as failure:
             client.portal.call(handler, event)
         text = str(failure.value)
-        assert all(name in text for name in STORES[1:5]), text
+        assert all(name in text for name in STORES[1:6]), text
         assert not any(name in text for name in ("escalations", "in_memory", "caches", "event_tables")), text
-        assert set(service._conversation_history) == {V}
+        assert set(service._recent_turns) == {V}
 
 
 def test_mvp_089_the_caches_are_purged_by_the_service(adopted_dev_app, monkeypatch):  # noqa: F811 - the fixture

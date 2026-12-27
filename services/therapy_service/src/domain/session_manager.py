@@ -43,12 +43,13 @@ class SessionErased(SessionRemoved):
         self.until = until or erasure_lock_end()
 
 
-class SessionRepository(ABC):
-    """Repository interface for persistent session storage.
+def count_user_turns(session: SessionState) -> int:
+    """How often the user has spoken. The phase rules count this: the replies in ``messages`` are not engagement."""
+    return sum(1 for message in session.messages if message.get("role") == "user")
 
-    TODO: Implement PostgreSQL persistence — current in-memory dict is volatile.
-    Sessions are lost on restart. DB migration deferred to separate PR.
-    """
+
+class SessionRepository(ABC):
+    """Repository interface for persistent session storage."""
 
     @abstractmethod
     async def save_session(self, session: SessionState) -> None: ...
@@ -84,20 +85,18 @@ class SessionManager:
     clinical criteria, user engagement, and safety considerations.
     """
 
-    def __init__(self, settings: SessionManagerSettings | None = None,
-                 repository: SessionRepository | None = None) -> None:
+    def __init__(self, settings: SessionManagerSettings | None = None) -> None:
         self._settings = settings or SessionManagerSettings()
-        self._repository = repository  # TODO: plug in persistence implementation
         self._active_sessions: dict[UUID, SessionState] = {}
         self._user_session_counts: dict[UUID, int] = {}
-        logger.info("session_manager_initialized", settings_applied=True,
-                     persistent_storage=repository is not None)
+        logger.info("session_manager_initialized", settings_applied=True)
 
     def create_session(
         self,
         user_id: UUID,
         treatment_plan_id: UUID,
         context: dict[str, Any],
+        session_number: int | None = None,
     ) -> tuple[UUID, SessionState]:
         """
         Create new therapy session.
@@ -106,12 +105,13 @@ class SessionManager:
             user_id: User identifier
             treatment_plan_id: Associated treatment plan
             context: Initial session context
+            session_number: The number that the stores give it (MVP-318). It gets a higher one when this process has
+                given that number meanwhile, and without one the next that this process knows of
 
         Returns:
             Tuple of (session_id, session_state)
         """
-        session_number = self._user_session_counts.get(user_id, 0) + 1
-        self._user_session_counts[user_id] = session_number
+        session_number = self.next_number(user_id, session_number or 1)
 
         session = SessionState(
             user_id=user_id,
@@ -130,6 +130,16 @@ class SessionManager:
         )
 
         return session.session_id, session
+
+    def next_number(self, user_id: UUID, at_least: int) -> int:
+        """Give out a number that is higher than all that this process knows of the user."""
+        number = max(at_least, self._user_session_counts.get(user_id, 0) + 1)
+        self.note_session_number(user_id, number)
+        return number
+
+    def note_session_number(self, user_id: UUID, session_number: int) -> None:
+        """Take note of a number that a session of the user has: the next one is higher."""
+        self._user_session_counts[user_id] = max(session_number, self._user_session_counts.get(user_id, 0))
 
     def get_session(self, session_id: UUID) -> SessionState | None:
         """
@@ -312,9 +322,7 @@ class SessionManager:
                 criteria_met.append("min_duration_met")
             if session.mood_rating is not None:
                 criteria_met.append("mood_check_completed")
-            if len(session.agenda_items) > 0:
-                criteria_met.append("agenda_set")
-            if len(session.messages) >= 4:
+            if count_user_turns(session) >= 4:
                 criteria_met.append("engagement_established")
             if session.current_risk == RiskLevel.NONE or session.current_risk == RiskLevel.LOW:
                 criteria_met.append("safety_cleared")
@@ -354,7 +362,7 @@ class SessionManager:
             return {"allowed": True, "criteria_met": ["user_goes_on"]}
 
         if current == SessionPhase.CLOSING and target_phase == SessionPhase.POST_SESSION:
-            if len(session.insights_gained) > 0 or len(session.messages) > 10:
+            if len(session.insights_gained) > 0 or count_user_turns(session) > 10:
                 criteria_met.append("session_reviewed")
             if len(session.homework_assigned) > 0 or session.session_rating is not None:
                 criteria_met.append("closure_activities_completed")
@@ -396,10 +404,8 @@ class SessionManager:
         """
         score = 0.0
 
-        if len(session.messages) > 0:
-            user_messages = len([m for m in session.messages if m.get("role") == "user"])
-            message_ratio = min(user_messages / max(len(session.messages), 1), 1.0)
-            score += message_ratio * 0.3
+        if count_user_turns(session) > 0:
+            score += 0.3
 
         avg_length = sum(len(m.get("content", "")) for m in session.messages if m.get("role") == "user")
         avg_length = avg_length / max(len([m for m in session.messages if m.get("role") == "user"]), 1)
@@ -496,5 +502,5 @@ class SessionManager:
         return len(self._active_sessions)
 
     def get_user_session_count(self, user_id: UUID) -> int:
-        """Get total session count for user."""
+        """The highest session number of the user that this process knows of."""
         return self._user_session_counts.get(user_id, 0)

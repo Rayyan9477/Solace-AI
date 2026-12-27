@@ -15,7 +15,7 @@ import pytest
 from solace_common.enums import CrisisLevel as L
 from services.safety_service.src.domain import crisis_detector as detector_module
 from services.safety_service.src.domain import service as service_module
-from services.safety_service.src.domain.crisis_detector import CrisisDetector, CrisisDetectorSettings, DetectionResult
+from services.safety_service.src.domain.crisis_detector import CrisisDetector, CrisisDetectorSettings
 from services.safety_service.src.domain.service import SafetyService
 
 SECOND, HOUR, DAY = 1, 3600, 86_400
@@ -50,8 +50,8 @@ def clocks(monkeypatch) -> _Clocks:
 def remembered(clocks) -> dict:
     """What the service remembers of a HIGH crisis of this moment."""
     service, user = SafetyService(), uuid4()
-    service._update_user_risk_history(user, DetectionResult(crisis_detected=True, crisis_level=L.HIGH))
-    return service._user_risk_history[user]
+    service._risk_of(user).checked(uuid4(), L.HIGH, is_message=True)
+    return service._risk_of(user).history()
 
 
 @pytest.mark.parametrize("step", STEPS)
@@ -74,6 +74,21 @@ def test_a_clock_set_back_makes_the_watch_longer_as_before(clocks, remembered) -
     clocks.advance(WATCH + 1)
     clocks.step(-HOUR)
     assert CrisisDetector()._in_crisis_watch(remembered) is True
+
+
+async def test_a_check_reads_the_watch_from_the_monotonic_time(monkeypatch, clocks) -> None:
+    """The history that ``check_safety`` gives to the detector has the monotonic time, not only the wall clock time."""
+    service, user, asked, screened = SafetyService(), uuid4(), [], [L.HIGH, L.LOW]
+    original = service._crisis_detector._in_crisis_watch
+    monkeypatch.setattr(detector_module, "screen_text", lambda text: SimpleNamespace(
+        level=screened[0], categories=(), rule_ids=(), lexicon_version="test"))
+    first = await service.check_safety(user, uuid4(), "synthetic", "pre_check")
+    assert first.crisis_level is L.HIGH
+    screened.pop(0)
+    clocks.step(DAY)
+    monkeypatch.setattr(service._crisis_detector, "_in_crisis_watch", lambda h: asked.append(original(h)) or asked[-1])
+    second = await service.check_safety(user, uuid4(), "synthetic", "pre_check")
+    assert (asked, second.crisis_level) == ([True], L.ELEVATED)
 
 
 def test_a_history_without_a_monotonic_time_is_compared_as_before(clocks) -> None:

@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from solace_events.service_plane import erase_user_events
 from solace_infrastructure.gdpr import consumer as erasure_consumer
 from solace_infrastructure.runtime import (
     ServiceRuntime,
@@ -95,6 +96,7 @@ def build_personality_orchestrator(
     settings: PersonalityServiceAppSettings,
     *,
     llm_client: UnifiedLLMClient | None,
+    event_bus: EventBus | None = None,
 ) -> PersonalityOrchestrator:
     """Compose the orchestrator on the runtime's Postgres pool and PHI codec (the only composition seam).
 
@@ -129,6 +131,9 @@ def build_personality_orchestrator(
         style_adapter=StyleAdapter(),
         llm_client=llm_client,
         repository=repository,
+        event_bus=event_bus,
+        # Without the runtime's plane (development only) the bridge makes one for the events.
+        erase_events=erase_user_events if runtime.event_plane is not None or settings.events_enabled else None,
     )
 
 
@@ -162,7 +167,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
         llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
         await llm_client.initialize()
-        orchestrator = build_personality_orchestrator(runtime, settings, llm_client=llm_client)
+        event_bus = EventBus()
+        orchestrator = build_personality_orchestrator(runtime, settings, llm_client=llm_client, event_bus=event_bus)
         await orchestrator.initialize()
         runtime.register_shutdown("personality_llm_client", llm_client.shutdown)
         runtime.register_shutdown("personality_orchestrator", orchestrator.shutdown)
@@ -184,7 +190,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.personality_orchestrator = orchestrator
         app.state.llm_client = llm_client
 
-        event_bus = EventBus()
         app.state.event_bus = event_bus
         if settings.events_enabled:
             from .infrastructure.event_bridge import initialize_event_bridge, shutdown_event_bridge

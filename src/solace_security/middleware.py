@@ -20,18 +20,19 @@ Usage:
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextvars import Token
 from functools import lru_cache
 from typing import Any, NoReturn
 from uuid import UUID
 
+import jwt
 import structlog
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.dependencies.models import Dependant
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from starlette.routing import Mount
 
 from .auth import (
@@ -69,7 +70,7 @@ class AuthenticatedUser(BaseModel):
     permissions: list[str] = Field(default_factory=list, description="User permissions")
     session_id: str | None = Field(default=None, description="Session ID if present")
     amr: list[str] = Field(default_factory=list, description="Authentication methods")
-    mfa: bool = Field(default=False, description="MFA completed")
+    mfa: StrictBool = Field(default=False, description="MFA completed")
     cns: dict | None = Field(default=None, description="Consent claim")
     locale: str | None = Field(
         default=None,
@@ -117,6 +118,10 @@ class AuthenticatedUser(BaseModel):
     def has_any_role(self, roles: list[str]) -> bool:
         """Check if user has any of the specified roles."""
         return bool(set(self.roles) & set(roles))
+
+    def has_role_with_mfa(self, *roles: str) -> bool:
+        """Check if user has any of the specified roles and signed in with a second factor (D-08)."""
+        return self.mfa is True and self.has_any_role(list(roles))
 
     def has_all_permissions(self, permissions: list[str]) -> bool:
         """Check if user has all specified permissions (direct or via role)."""
@@ -374,6 +379,16 @@ def _obo_user(payload: TokenPayload, jwt_manager: JWTManager) -> AuthenticatedUs
     )
 
 
+def _mfa_claim_is_true(verified_token: str) -> bool:
+    """Whether the ``mfa`` claim is the JSON value ``true``, as the user service reads it (D-08).
+
+    ``TokenPayload.mfa`` is a lax boolean: a signed ``1`` or ``"true"`` is already ``True`` there. Only
+    for a token that ``JWTManager`` has just accepted: the signature is not checked a second time.
+    """
+    claims = jwt.decode(verified_token, options={"verify_signature": False})
+    return claims.get("mfa") is True
+
+
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
@@ -409,6 +424,8 @@ async def get_current_user(
 
     if payload.type == TokenType.ACCESS:
         user = AuthenticatedUser.from_payload(payload)
+        if user.mfa and not _mfa_claim_is_true(token):
+            user = user.model_copy(update={"mfa": False})
     elif payload.type == TokenType.SERVICE:
         user = _obo_user(payload, jwt_manager)
     else:
@@ -517,7 +534,8 @@ def require_roles(*roles: str) -> Callable:
         *roles: Role names that the user must have (at least one)
 
     Returns:
-        FastAPI dependency function
+        FastAPI dependency function. It carries ``__solace_roles__``, so that a check of the routes
+        can find a staff route without ``require_mfa_for_roles``.
 
     Example:
         @router.delete("/users/{user_id}")
@@ -543,7 +561,48 @@ def require_roles(*roles: str) -> Callable:
             )
         return user
 
+    _check_roles.__solace_roles__ = roles  # type: ignore[attr-defined]
     return _check_roles
+
+
+def require_mfa_for_roles(*roles: str) -> Callable[..., Awaitable[AuthenticatedUser]]:
+    """
+    Create a dependency that refuses a user with any of the roles who has no second factor (D-08).
+
+    It requires no role: a principal that holds none of ``roles`` passes, an on-behalf-of one
+    included. Take it next to ``require_roles``. It carries ``__solace_mfa_roles__``.
+
+    Args:
+        *roles: Role names that need ``mfa=true`` in the token (at least one)
+
+    Returns:
+        FastAPI dependency function; it raises 403 with code ``MFA_REQUIRED``
+
+    Raises:
+        ValueError: no role was named; a guard that checks nothing is refused.
+
+    Example:
+        @router.get("/admin/roster", dependencies=[Depends(require_mfa_for_roles("admin"))])
+        async def roster(admin: AuthenticatedUser = Depends(require_roles("admin"))):
+            ...
+    """
+    if not roles:
+        raise ValueError("require_mfa_for_roles needs at least one role")
+
+    async def _check_mfa(
+        user: AuthenticatedUser = Depends(get_current_user),
+    ) -> AuthenticatedUser:
+        if user.has_any_role(list(roles)) and not user.has_role_with_mfa(*roles):
+            logger.warning("mfa_required", user_id=user.user_id, mfa_roles=roles)
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "MFA_REQUIRED",
+                        "message": "Multi-factor authentication is required for this account"},
+            )
+        return user
+
+    _check_mfa.__solace_mfa_roles__ = roles  # type: ignore[attr-defined]
+    return _check_mfa
 
 
 def require_permissions(*permissions: str) -> Callable:
@@ -650,9 +709,9 @@ async def can_access_subject(
     """Whether ``principal`` may reach the PHI of ``subject_user_id`` (IF-04, D-21).
 
     True for the user themself, also through an on-behalf-of token, without a lookup. True for a
-    clinician with their own access token when the user is assigned to them, or when they acknowledged a
-    crisis episode of that user in the last ``CLINICIAN_ACK_ACCESS_HOURS``. False for every other role,
-    admins included, and when either id is not a UUID. ``checker`` defaults to
+    clinician with their own access token and a second factor (D-08) when the user is assigned to them,
+    or when they acknowledged a crisis episode of that user in the last ``CLINICIAN_ACK_ACCESS_HOURS``.
+    False for every other role, admins included, and when either id is not a UUID. ``checker`` defaults to
     ``PostgresSubjectAccessChecker()``; a failed lookup raises and is never an answer.
 
     The answer does not depend on the verb: an assigned clinician passes for every one. A route that
@@ -671,6 +730,8 @@ async def can_access_subject(
         or principal.via_service is not None
     ):
         reason = "role"
+    elif principal.mfa is not True:
+        reason = "mfa"
     else:
         if checker is None:
             checker = PostgresSubjectAccessChecker()

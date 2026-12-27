@@ -51,6 +51,7 @@ _STAFF = "contact data of clinicians on call, no patient"
 _PROBE = "a probe, the metrics or the API description of the shared runtime"
 NO_ROW = {
     ("POST", f"{V1}/auth/resend-verification"): "signs nobody in and always answers the same; the link that it mails has its row",
+    ("POST", f"{V1}/auth/password/forgot"): "signs nobody in and always answers the same; the link that it mails has its row",
     ("GET", f"{V1}/users/on-call-clinicians"): _STAFF,
     ("GET", f"{V1}/internal/clinicians/on-call"): _STAFF,
     ("GET", "/.well-known/jwks.json"): "the public keys",
@@ -66,10 +67,10 @@ AUDITED = {
         ME, PREFERENCES, f"{V1}/users/{{user_id}}/on-call", f"{V1}/admin/clinicians/{{user_id}}/on-call")),
     ("DELETE", ME),
     *((("POST", path)) for path in (
-        REGISTER, VERIFY, f"{ME}/password", f"{ME}/consent", SETUP, f"{V1}/admin/assignments",
+        REGISTER, VERIFY, f"{ME}/password", f"{ME}/consent", f"{V1}/users/account-setup", f"{V1}/admin/assignments",
         *(f"{V1}/auth/{name}" for name in (
-            "login", "refresh", "reauth", "logout", "revoke-token", "oauth/google/exchange",
-            "oauth/google/link")))),
+            "login", "refresh", "reauth", "logout", "revoke-token", "password/reset", "oauth/google/exchange",
+            "oauth/google/link", "mfa/verify", "mfa/enroll/start", "mfa/enroll/confirm", "mfa/recovery-codes")))),
 }
 
 
@@ -155,11 +156,11 @@ async def world(monkeypatch):
         assert not any(text in repr(call) for text in ("@", "example.com", PASSWORD, "Zoe", "zz-private")), call
 
 
-def _token(*roles: str, sub: str) -> dict[str, str]:
+def _token(*roles: str, sub: str, mfa: bool = True) -> dict[str, str]:
     now = int(time.time())
     return bearer(jwt.encode({"sub": sub, "type": "access", "jti": str(uuid4()), "iat": now, "exp": now + 600,
-                              "iss": "solace-ai", "aud": "solace-ai-api", "roles": list(roles), "mfa": True,
-                              "amr": ["pwd", "otp"]}, SECRET, algorithm="HS256"))
+                              "iss": "solace-ai", "aud": "solace-ai-api", "roles": list(roles), "mfa": mfa,
+                              "amr": ["pwd", "otp"] if mfa else ["pwd"]}, SECRET, algorithm="HS256"))
 
 
 def _through(service: str, *, sub: str) -> dict[str, str]:
@@ -253,14 +254,14 @@ async def test_the_state_of_an_erasure_names_the_admin_and_the_patient(world) ->
     assert "safety_plans" not in repr(call)
 
 
-@pytest.mark.parametrize(("roles", "known", "status"), [
-    (("clinician",), True, 403), (("admin",), False, 404),
-], ids=["role", "unknown"])
-async def test_a_refused_look_at_an_erasure_is_a_denied_row_without_a_patient(world, roles, known, status) -> None:
+@pytest.mark.parametrize(("roles", "mfa", "known", "status"), [
+    (("clinician",), True, True, 403), (("admin",), False, True, 403), (("admin",), True, False, 404),
+], ids=["role", "mfa", "unknown"])
+async def test_a_refused_look_at_an_erasure_is_a_denied_row_without_a_patient(world, roles, mfa, known, status) -> None:
     patient, request_id = await _erased(world)
     caller = str(uuid4())
     response = await world.client.get(
-        f"{ERASURE}/{request_id if known else uuid4()}", headers=_token(*roles, sub=caller))
+        f"{ERASURE}/{request_id if known else uuid4()}", headers=_token(*roles, sub=caller, mfa=mfa))
     assert response.status_code == status
     [call] = world.spy.calls
     assert (call["event_type"], call["outcome"], call["details"]["status_code"]) == (E.PHI_READ, O.DENIED, status)
@@ -290,8 +291,8 @@ async def test_a_deletion_whose_last_step_fails_is_partial_and_names_what_is_gon
     assert (call["event_type"], call["outcome"], call["action"]) == (E.ACCOUNT_DELETED, O.PARTIAL, "delete_user")
     assert _who(call) == ("user", str(user.user_id), str(user.user_id))
     details = dict(call["details"])
-    # What goes with the last step was undone.
-    assert details.pop("stores") == "account_tokens,clinician_assignments,user_preferences"
+    # The links and the second factor go with the last step, which was undone.
+    assert details.pop("stores") == "account_tokens,clinician_assignments,identity_reset_tokens,user_preferences"
     assert details.pop("count") >= 1 and UUID(details.pop("erasure_request_id"))
     assert details == {"reason_code": "last_step_failed"}
     assert await world.state.user_repository.get_by_id(user.user_id) is not None
@@ -303,7 +304,7 @@ async def test_a_store_that_fails_makes_the_deletion_partial_and_is_not_listed_a
     assert (await world.svc.delete_user(user.user_id, reason="admin_request")).error_code == "DELETE_FAILED"
     [call] = world.spy.calls
     assert (call["outcome"], call["actor_type"], call["actor_id"]) == (O.PARTIAL, "system", "user-service")
-    assert call["details"] == {"stores": "account_tokens,user_preferences", "count": 0,
+    assert call["details"] == {"stores": "account_tokens,identity_reset_tokens,user_preferences", "count": 0,
                                "reason_code": "store_failed"}
     assert "synthetic-secret" not in repr(call)
 
@@ -372,7 +373,7 @@ async def test_a_deletion_that_is_cancelled_in_its_last_step_is_partial(world, m
     assert _who(call) == ("user", str(user.user_id), str(user.user_id))
     details = dict(call["details"])
     assert UUID(details.pop("erasure_request_id"))  # the commit may have worked
-    assert details == {"stores": "account_tokens,clinician_assignments,user_preferences", "count": 0,
+    assert details == {"stores": "account_tokens,clinician_assignments,identity_reset_tokens,user_preferences", "count": 0,
                        "reason_code": "cancelled"}
     [line] = [line for line in logs if line["event"] == "user_deletion_failed"]
     assert line["error_type"] == "CancelledError"
@@ -458,7 +459,7 @@ async def test_the_repeat_of_an_erasure_leaves_a_row_with_the_patient(world) -> 
         E.ACCOUNT_ERASED_IN_SERVICE, O.SUCCESS, "repeat_erasure", "user_data")
     assert _who(call) == ("service", "user-service", patient)
     assert call["details"] == {
-        "service": "user-service", "stores": "account_tokens,clinician_assignments,user_preferences",
+        "service": "user-service", "stores": "account_tokens,clinician_assignments,identity_reset_tokens,user_preferences",
         "count": 0, "erasure_request_id": str(request_id), "attempt": 1}
 
 
@@ -476,7 +477,7 @@ async def test_a_repeat_in_which_a_store_fails_is_partial(world, monkeypatch) ->
     assert await _repeat(world, hours=2) == 0
     [call] = world.spy.calls
     assert (call["outcome"], call["subject_user_id"], call["details"]["stores"]) == (
-        O.PARTIAL, patient, "account_tokens,clinician_assignments")
+        O.PARTIAL, patient, "account_tokens,clinician_assignments,identity_reset_tokens")
     assert call["details"]["reason_code"] == "store_failed"
 
 
@@ -529,12 +530,13 @@ def test_the_cases_here_are_all_the_audited_changes_that_need_a_role() -> None:
         (method, path) for method, path, _ in CHANGES}
 
 
-@pytest.mark.parametrize("roles", [("clinician",), ("user",)], ids=["clinician", "user"])
+@pytest.mark.parametrize(("roles", "mfa"), [(("clinician",), True), (("user",), True), (("admin",), False)],
+                         ids=["clinician", "user", "admin-without-mfa"])
 @pytest.mark.parametrize(("method", "path", "body"), CHANGES, ids=["on-call", "old-on-call", "assignment"])
-async def test_a_refused_change_by_staff_leaves_one_denied_row_with_the_actor(world, method, path, body, roles) -> None:
+async def test_a_refused_change_by_staff_leaves_one_denied_row_with_the_actor(world, method, path, body, roles, mfa) -> None:
     caller, clinician = str(uuid4()), str(uuid4())
     response = await world.client.request(
-        method, path.format(user_id=clinician), json=body, headers=_token(*roles, sub=caller))
+        method, path.format(user_id=clinician), json=body, headers=_token(*roles, sub=caller, mfa=mfa))
     assert response.status_code == 403
     [call] = world.spy.calls
     assert (call["event_type"], call["outcome"], call["action"], call["resource_type"], call["resource_id"]) == (
@@ -711,7 +713,7 @@ async def test_a_refused_link_leaves_one_anonymous_denied_row(world, case) -> No
         body = {"token": token, "user_id": uid}
     assert (await world.client.post(VERIFY, json=body)).status_code == 400
     [call] = world.spy.calls
-    assert (call["event_type"], call["outcome"], call["details"]) == (  # as a refused set-password link
+    assert (call["event_type"], call["outcome"], call["details"]) == (  # as a refused set-password or reset link
         E.AUTH_LOGIN_FAILED, O.DENIED, {"reason_code": "email_verification_refused"})
     assert _who(call) == ("user", "anonymous", None)
     assert uid not in repr(call) and body["token"] not in repr(call)

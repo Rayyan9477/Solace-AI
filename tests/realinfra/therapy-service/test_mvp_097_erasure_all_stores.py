@@ -279,14 +279,15 @@ async def test_mvp_198_a_request_that_waits_for_its_transaction_writes_nothing_a
     here, there = _worker(client, phi_codec), _worker(client, phi_codec)
     with acting_as_user(str(user)):
         sid = (await here.start_session(user, uuid4(), {})).session_id
-        repo = here._unit_of_work.sessions if call == "end" else here._unit_of_work.treatment_plans
-        save, meanwhile = repo.save, [there.erase_user_data]
+        repo, name = ((here._unit_of_work.sessions, "save") if call == "end"
+                      else (here._unit_of_work.treatment_plans, "add"))
+        save, meanwhile = getattr(repo, name), [there.erase_user_data]
 
         async def _save(row):
             while meanwhile:
                 await meanwhile.pop()(user)
             return await save(row)
-        repo.save = _save
+        setattr(repo, name, _save)
         result = await (here.end_session(sid, user) if call == "end" else here.start_session(user, uuid4(), {}))
         assert (result.success, result.error_code) == (
             False, "SESSION_NOT_FOUND" if call == "end" else "TREATMENT_PLAN_NOT_FOUND")

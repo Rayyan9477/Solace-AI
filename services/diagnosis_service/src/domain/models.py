@@ -14,6 +14,10 @@ from ..schemas import (
     DiagnosisPhase, SymptomDTO, HypothesisDTO, DifferentialDTO, ReasoningStepResultDTO,
 )
 
+# The phases of a dialogue in their order. CRISIS is not one of them: a session enters and leaves it at any point.
+DIALOGUE_PHASES = (DiagnosisPhase.RAPPORT, DiagnosisPhase.HISTORY, DiagnosisPhase.ASSESSMENT, DiagnosisPhase.DIAGNOSIS,
+                   DiagnosisPhase.CLOSURE)
+
 
 class DiagnosisSessionNotFound(LookupError):
     """There is no session with this id: it was never started, or it has ended, expired or been erased.
@@ -49,6 +53,14 @@ class SessionErased(RuntimeError):
         self.refused_for = refused_for
 
 
+class DiagnosisHistoryUnavailable(RuntimeError):
+    """The stored records of the user could not be read. What this process remembers is no answer either: half a history
+    looks like a whole one."""
+
+    def __init__(self) -> None:
+        super().__init__("the diagnosis history cannot be read")
+
+
 @dataclass
 class SessionState:
     """Active diagnosis session state."""
@@ -61,6 +73,10 @@ class SessionState:
     # What the differential was generated from. If the symptoms are others by now (two turns at once), the next turn
     # generates again. None: not known, as in a session that an older version stored; it counts as other symptoms.
     differential_symptoms: list[SymptomDTO] | None = None
+    # The highest confidence among the hypotheses that the differential withholds (MVP-130); None if it withholds none.
+    withheld_confidence: Decimal | None = None
+    # A clinician has to look at the session: something was withheld, or the primary hypothesis is of the LOW tier.
+    requires_clinical_review: bool = False
     messages: list[dict[str, str]] = field(default_factory=list)
     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     reasoning_history: list[ReasoningStepResultDTO] = field(default_factory=list)
@@ -70,6 +86,10 @@ class SessionState:
     crisis_watch_turns_left: int = 0
     crisis_watch_until: datetime | None = None
     phase_before_crisis: DiagnosisPhase | None = None
+    # The pace of the phases (MVP-048): the turns that have ended in this phase since it began, and whether the
+    # differential meets its criteria and has not moved the session on yet. It does so once.
+    turns_in_phase: int = 0
+    finding_pending: bool = False
     # REV-16 durability: optimistic-concurrency version (bumped on each durable
     # save), used by the Redis write-through CAS to detect and merge concurrent
     # updates to the load-bearing safety_flags.
@@ -131,6 +151,9 @@ class AssessmentResult:
     named_again: list[SymptomDTO] = field(default_factory=list)  # known to client and session, and in the message
     # What this turn has generated its differential from. None: the differential is the one that the session had.
     differential_symptoms: list[SymptomDTO] | None = None
+    # Of ``differential``: as in ``SessionState``.
+    withheld_confidence: Decimal | None = None
+    requires_clinical_review: bool = False
     # The turn has no extraction: ``extracted_symptoms`` is the client's list, which may come from another session.
     symptoms_from_client: bool = False
 

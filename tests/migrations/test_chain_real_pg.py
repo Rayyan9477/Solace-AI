@@ -240,6 +240,7 @@ RLS_DEFERRED: frozenset[str] = frozenset({
     "crisis_alerts",            # non-RLS by design (IF-03), slot 015 (WS-13.3): consumers, sweeps and link clicks have no user context; no message text
     "risk_alert_windows",       # non-RLS by design (IF-03), slot 015 (WS-13.3): consumers and the digest sweep have no user context; no message text
     "account_tokens",           # slot 012 (WS-14.4): looked up by token hash before authentication, so no user context
+    "password_reset_tokens",    # slot 013 (WS-08.15): looked up by token hash before authentication, so no user context
     "event_dead_letter",        # non-RLS by design (IF-03): slot 010 (WS-06.1); written by consumers and reapers outside any user context
 })
 # SECURITY DEFINER functions in public, by regprocedure signature, each with why it cannot leak rows. Empty today.

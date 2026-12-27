@@ -288,6 +288,7 @@ class _FakeClient:
     def __init__(self) -> None:
         self.closed = False
         self._conns: dict[Any, Any] = {}
+        self.cluster = SimpleNamespace(brokers=lambda: {1})
 
     async def close(self) -> None:
         self.closed = True

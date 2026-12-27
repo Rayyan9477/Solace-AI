@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
+import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -19,6 +21,7 @@ from fastapi import FastAPI
 import src.main as main
 from solace_infrastructure.runtime import StartupDependencyError
 from solace_infrastructure.runtime import bootstrap
+from solace_security.keys import generate_rsa_keypair
 from solace_security.phi_codec import PHIConfigError, reset_phi_codec
 from src.domain.channels import ChannelRegistry
 from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository, PostgresCrisisAlertRepository
@@ -32,6 +35,17 @@ SETTINGS_ENV = {
     "NOTIFICATION_FALLBACK_ONCALL_EMAIL": "fallback-oncall@test.invalid", "NOTIFICATION_ACK_BASE_URL": "https://api.clinic.test",
     "SERVICE_USER_SERVICE_URL": "http://user-service:8001",
 }
+
+
+@functools.cache
+def _token_env() -> dict[str, str]:
+    """The RS256 keys that the real bracket asks for in strict (MVP-209)."""
+    user_public = generate_rsa_keypair("u1")[1]
+    private, public, name = generate_rsa_keypair("notification-service")
+    return {
+        "AUTH_ALGORITHM": "RS256", "AUTH_ACCEPT_LEGACY_HS256": "false", "AUTH_PUBLIC_KEYS_JSON": json.dumps({"u1": user_public}),
+        "SERVICE_TOKEN_PRIVATE_KEY_PEM": private, "SERVICE_TOKEN_PUBLIC_KEYS_JSON": json.dumps({name: public}),
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -84,7 +98,7 @@ def _environment(monkeypatch, service_env: str, bare_env: str) -> None:
     monkeypatch.setenv("ENVIRONMENT", bare_env)
     monkeypatch.setattr(main.SETTINGS.service, "env", service_env)
     monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment=service_env))
-    for name, value in SETTINGS_ENV.items():
+    for name, value in (SETTINGS_ENV | _token_env()).items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv(SALT, "unit-test-search-salt-0123456789abcdef")
 

@@ -22,9 +22,10 @@ from src.infrastructure.jwt_service import JWTConfig, JWTService
 SECRET = "test-secret-key-32-bytes-long!!!"
 
 
-def _token(sub, role: str) -> dict[str, str]:
-    """An access token as this service issues it at login."""
-    pair = JWTService(JWTConfig(secret_key=SECRET)).generate_token_pair(sub, "caller@test.invalid", role)
+def _token(sub, role: str, *, mfa: bool | None = None) -> dict[str, str]:
+    """An access token as this service issues it at login: staff have the second factor unless ``mfa`` is False (D-08)."""
+    pair = JWTService(JWTConfig(secret_key=SECRET)).generate_token_pair(
+        sub, "caller@test.invalid", role, mfa=role != "user" if mfa is None else mfa)
     return {"Authorization": f"Bearer {pair.access_token}"}
 
 
@@ -92,6 +93,14 @@ def test_mvp_120_user_lookup_is_subject_scoped(world, who, role, status) -> None
     else:
         assert response.json()["user_id"] == str(world.patient.user_id)
         assert world.reads == [(str(world.patient.user_id), str(world.patient.user_id))]  # read as the data owner
+
+
+def test_mvp_344_an_assigned_clinician_without_mfa_cannot_read_the_patient(world) -> None:
+    refused = _get(world, world.patient.user_id, _token(world.assigned, "clinician", mfa=False))
+    assert (refused.status_code, refused.json()["detail"]["code"]) == (403, "SUBJECT_FORBIDDEN")
+    assert world.reads == []
+    own = _get(world, world.patient.user_id, _token(world.patient.user_id, "clinician", mfa=False))
+    assert own.status_code == 200  # their own profile needs no second factor
 
 
 @pytest.mark.parametrize(("hours_ago", "status"), [(71, 200), (72, 200), (73, 403)])

@@ -22,10 +22,15 @@
 # so TCP clients must use TLS (the unix socket stays open to the init scripts, pg_isready and docker exec psql):
 #     local   all  all       trust
 #     hostssl all  all  all  scram-sha-256
+#     hostssl replication postgres samenet scram-sha-256
 #     host    all  all  all  reject
 # and the container stops with exit 1 when the files are missing. In either mode it also stops when only one of
 # the two files is present, when they cannot be read or installed, or when SOLACE_PG_TLS has another value.
-# With SOLACE_PG_TLS=optional and neither file, the server starts exactly as the plain image would.
+# With SOLACE_PG_TLS=optional the hba file holds the image's own rules (loopback trusted, every other TCP client by
+# password), so TLS is never asked for; and with neither file the server has no TLS, as in the plain image.
+#
+# Both hba files have one rule more than the image: the superuser may replicate (pg_basebackup, WS-03.9) from a network
+# of the container, with its password. They are outside PGDATA, so an existing data directory gets the rule too.
 #
 # Every setting is appended after the caller's arguments, so it wins over any earlier -c of the same name. Nothing
 # here prints certificate or key material or a password. Plain POSIX sh: the image's /bin/sh is busybox ash.
@@ -77,17 +82,14 @@ for _solace_name in server.crt server.key; do
     fi
 done
 
-if [ -z "$_solace_have" ]; then
-    if [ "$_solace_mode" = required ]; then
-        _solace_fail "SOLACE_PG_TLS=required but $_solace_src has neither server.crt nor server.key (missing:$_solace_missing); generate them with scripts/db/gen_certs.py"
-    fi
-    exec docker-entrypoint.sh "$@"
+if [ -z "$_solace_have" ] && [ "$_solace_mode" = required ]; then
+    _solace_fail "SOLACE_PG_TLS=required but $_solace_src has neither server.crt nor server.key (missing:$_solace_missing); generate them with scripts/db/gen_certs.py"
 fi
-if [ -n "$_solace_missing" ]; then
+if [ -n "$_solace_have" ] && [ -n "$_solace_missing" ]; then
     _solace_fail "$_solace_src has$_solace_have but not$_solace_missing; mount server.crt and server.key together"
 fi
 
-for _solace_name in server.crt server.key; do
+for _solace_name in $_solace_have; do
     if [ ! -f "$_solace_src/$_solace_name" ] || [ ! -r "$_solace_src/$_solace_name" ]; then
         _solace_fail "$_solace_src/$_solace_name is not a readable file"
     fi
@@ -96,28 +98,39 @@ done
 _solace_umask=$(umask)
 umask 077
 mkdir -p "$_solace_dst" || _solace_fail "cannot create $_solace_dst"
-for _solace_name in server.crt server.key; do
+for _solace_name in $_solace_have; do
     rm -f "$_solace_dst/$_solace_name" &&
         cp "$_solace_src/$_solace_name" "$_solace_dst/$_solace_name" ||
         _solace_fail "cannot copy $_solace_name to $_solace_dst"
 done
-chmod 0700 "$_solace_dst" &&
+chmod 0700 "$_solace_dst" || _solace_fail "cannot set the mode of $_solace_dst"
+if [ -n "$_solace_have" ]; then
     chmod 0644 "$_solace_dst/server.crt" &&
-    chmod 0600 "$_solace_dst/server.key" ||
-    _solace_fail "cannot set the modes of $_solace_dst"
-set -- "$@" -c ssl=on -c "ssl_cert_file=$_solace_dst/server.crt" -c "ssl_key_file=$_solace_dst/server.key"
+        chmod 0600 "$_solace_dst/server.key" ||
+        _solace_fail "cannot set the modes of $_solace_dst"
+    set -- "$@" -c ssl=on -c "ssl_cert_file=$_solace_dst/server.crt" -c "ssl_key_file=$_solace_dst/server.key"
+fi
 
+rm -f "$_solace_dst/pg_hba.conf" || _solace_fail "cannot replace $_solace_dst/pg_hba.conf"
 if [ "$_solace_mode" = required ]; then
-    rm -f "$_solace_dst/pg_hba.conf" || _solace_fail "cannot replace $_solace_dst/pg_hba.conf"
     printf '%s\n' \
         '# Written by solace-pg-entrypoint (SOLACE_PG_TLS=required): TCP clients must use TLS.' \
         'local   all  all       trust' \
         'hostssl all  all  all  scram-sha-256' \
-        'host    all  all  all  reject' >"$_solace_dst/pg_hba.conf" &&
-        chmod 0600 "$_solace_dst/pg_hba.conf" ||
-        _solace_fail "cannot write $_solace_dst/pg_hba.conf"
-    set -- "$@" -c "hba_file=$_solace_dst/pg_hba.conf"
-fi
+        'hostssl replication postgres samenet scram-sha-256' \
+        'host    all  all  all  reject'
+else
+    printf '%s\n' \
+        '# Written by solace-pg-entrypoint (SOLACE_PG_TLS=optional): the rules of the image, and replication.' \
+        'local   all          all                    trust' \
+        'host    all          all      127.0.0.1/32  trust' \
+        'host    all          all      ::1/128       trust' \
+        'host    all          all      all           scram-sha-256' \
+        'host    replication  postgres samenet       scram-sha-256'
+fi >"$_solace_dst/pg_hba.conf" &&
+    chmod 0600 "$_solace_dst/pg_hba.conf" ||
+    _solace_fail "cannot write $_solace_dst/pg_hba.conf"
+set -- "$@" -c "hba_file=$_solace_dst/pg_hba.conf"
 
 # As root the image's entrypoint steps down to the postgres user, which must own the copies.
 if [ "$(id -u)" = 0 ]; then

@@ -50,12 +50,12 @@ def _make_orchestrator(repository) -> PersonalityOrchestrator:
     )
 
 
-def _build_app(orchestrator, *, user_id: str, roles=None):
+def _build_app(orchestrator, *, user_id: str, roles=None, mfa=False):
     app = FastAPI()
     app.include_router(router, prefix="/api/v1/personality")
     app.state.personality_orchestrator = orchestrator
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
-        user_id=user_id, token_type=TokenType.ACCESS, roles=roles or ["user"],
+        user_id=user_id, token_type=TokenType.ACCESS, roles=roles or ["user"], mfa=mfa,
     )
     return app
 
@@ -119,12 +119,26 @@ class TestDeleteUserEndpoint:
         asyncio.run(repo.save_profile(EntityProfile(user_id=target)))
 
         orchestrator = _make_orchestrator(repo)
-        app = _build_app(orchestrator, user_id=OTHER_USER_ID, roles=["admin"])
+        app = _build_app(orchestrator, user_id=OTHER_USER_ID, roles=["admin"], mfa=True)
         client = TestClient(app)
         resp = client.delete(f"/api/v1/personality/user/{TEST_USER_ID}")
 
         assert resp.status_code == 204
         assert asyncio.run(repo.get_profile_by_user(target)) is None
+
+    def test_mvp_344_an_admin_without_mfa_deletes_nobody_elses_data(self) -> None:
+        repo = InMemoryPersonalityRepository()
+        target, admin = UUID(TEST_USER_ID), UUID(OTHER_USER_ID)
+        for uid in (target, admin):
+            asyncio.run(repo.save_profile(EntityProfile(user_id=uid)))
+
+        app = _build_app(_make_orchestrator(repo), user_id=OTHER_USER_ID, roles=["admin"], mfa=False)
+        client = TestClient(app)
+        assert client.delete(f"/api/v1/personality/user/{TEST_USER_ID}").status_code == 403
+        assert asyncio.run(repo.get_profile_by_user(target)) is not None
+        # Their own data needs no second factor.
+        assert client.delete(f"/api/v1/personality/user/{OTHER_USER_ID}").status_code == 204
+        assert asyncio.run(repo.get_profile_by_user(admin)) is None
 
 
 # --------------------------------------------------------------------------- #

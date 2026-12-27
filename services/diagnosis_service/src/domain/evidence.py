@@ -1,4 +1,7 @@
 """
+Library only (MVP-257): not reachable from any diagnosis route or the assessment chain in the MVP; hypothesis severity
+comes from criteria counts and DiagnosisRecordEntity.assessment_scores stays empty.
+
 Solace-AI Diagnosis Service - Evidence-Based Hypothesis Support.
 Evaluates and scores clinical evidence supporting diagnostic hypotheses.
 """

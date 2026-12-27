@@ -1,4 +1,7 @@
 """
+Library only (MVP-257): not reachable from any diagnosis route or the assessment chain in the MVP; hypothesis severity
+comes from criteria counts and DiagnosisRecordEntity.assessment_scores stays empty.
+
 Solace-AI Diagnosis Service - DSM-5-TR/ICD-11 Clinical Code Mapping.
 Provides comprehensive clinical code lookup, validation, and crosswalk.
 """

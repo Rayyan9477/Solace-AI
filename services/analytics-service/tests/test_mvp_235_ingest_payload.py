@@ -222,7 +222,7 @@ def test_mvp_235_unusable_label_reaches_neither_store_nor_log(
 ) -> None:
     app = _app(analytics_aggregator, report_service, analytics_consumer, GRANT)
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
-        user_id=str(uuid4()), token_type="access", roles=["admin"], permissions=[])
+        user_id=str(uuid4()), token_type="access", roles=["admin"], mfa=True, permissions=[])
     client = TestClient(app, raise_server_exceptions=False)
     headers = {"content-type": "application/json"}
 

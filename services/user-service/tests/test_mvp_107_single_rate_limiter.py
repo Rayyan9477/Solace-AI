@@ -29,8 +29,10 @@ from solace_testing import e2e
 from src.auth import SessionConfig, SessionManager
 from src.domain.service import UserService
 from src.infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService
+from src.infrastructure.mfa_repository import InMemoryMFARepository
 from src.infrastructure.password_service import PasswordConfig, PasswordService
 from src.infrastructure.token_service import create_token_service
+from src.mfa import MFAService
 
 LOGIN = "/api/v1/auth/login"
 RESEND = "/api/v1/auth/resend-verification"
@@ -132,6 +134,7 @@ def _in_memory_state() -> main.ServiceState:
         password_service=state.password_service,
     )
     state.session_manager = SessionManager(SessionConfig(secret_key=SECRET))
+    state.mfa_service = MFAService(InMemoryMFARepository())
     state.initialized = True
     return state
 

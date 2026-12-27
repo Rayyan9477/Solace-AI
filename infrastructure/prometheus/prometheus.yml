@@ -1,9 +1,13 @@
 # Solace-AI Prometheus configuration (MVP-036).
 #
-# One job, solace-services, scrapes the nine MVP services on their real ports. Each target
+# The job solace-services scrapes the nine MVP services on their real ports. Each target
 # carries a `service` label equal to the service_name of that service's ServiceRuntimeSpec,
 # which is also the `service` label on its solace_* metrics. Alert rules (WS-04.7) select on
 # job="solace-services" and `service`.
+#
+# A second job, node, scrapes node-exporter (docker-compose.observability.yml) for the disks of the host and for the
+# text files of the backups and of the nightly audit check (WS-04.12).
+# The jobs loki and alloy watch the log pipeline, on which the alerts on log lines depend (WS-04.14).
 #
 # Not scraped:
 # - config-service is not an MVP service (decision D-19);
@@ -54,3 +58,20 @@ scrape_configs:
       - targets: ["analytics-service:8009"]
         labels:
           service: analytics-service
+
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  # the log pipeline (docker-compose.observability.yml, WS-04.14): without it the alerts on log lines fail in silence
+  - job_name: loki
+    static_configs:
+      - targets: ["loki:3100"]
+        labels:
+          service: loki
+
+  - job_name: alloy
+    static_configs:
+      - targets: ["alloy:12345"]
+        labels:
+          service: alloy

@@ -44,8 +44,8 @@ def _app(aggregator, reports, consumer, **principal) -> FastAPI:
     return app
 
 
-def _client(roles, aggregator, reports, consumer) -> TestClient:
-    return TestClient(_app(aggregator, reports, consumer, token_type=TokenType.ACCESS, roles=roles))
+def _client(roles, aggregator, reports, consumer, mfa=True) -> TestClient:
+    return TestClient(_app(aggregator, reports, consumer, token_type=TokenType.ACCESS, roles=roles, mfa=mfa))
 
 
 @pytest.mark.parametrize("method,path,body", READS)
@@ -84,5 +84,28 @@ def test_mvp_234_every_route_but_ingest_refuses_a_user_before_anything_else(meth
 
 
 def test_mvp_234_staff_reach_the_503_of_an_uninitialised_service() -> None:
-    client = TestClient(_app(None, None, None, token_type=TokenType.ACCESS, roles=["admin"]))
+    client = TestClient(_app(None, None, None, token_type=TokenType.ACCESS, roles=["admin"], mfa=True))
     assert client.get("/api/v1/analytics/dashboard").status_code == 503
+
+
+@pytest.mark.parametrize("roles", [["admin"], ["superadmin"], ["user", "admin"]], ids="+".join)
+@pytest.mark.parametrize("method,path", EVERY_OTHER_ROUTE)
+def test_mvp_344_staff_without_mfa_are_refused_on_every_route_but_ingest(method, path, roles) -> None:
+    """Taken from the router, so a new route cannot be missed (R-18-06). No services are set: the check runs first."""
+    client = TestClient(_app(None, None, None, token_type=TokenType.ACCESS, roles=roles, mfa=False))
+    response = client.request(method, path)
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "MFA_REQUIRED"
+
+
+@pytest.mark.parametrize("route", [r for r in router.routes if isinstance(r, APIRoute) and r.path != INGEST],
+                         ids=lambda r: r.path)
+def test_mvp_344_the_mfa_guard_covers_the_roles_of_the_role_guard(route) -> None:
+    calls, open_ = [], list(route.dependant.dependencies)
+    while open_:
+        dependant = open_.pop()
+        calls.append(dependant.call)
+        open_ += dependant.dependencies
+    asked, covered = ({role for call in calls for role in getattr(call, marker, ())}
+                      for marker in ("__solace_roles__", "__solace_mfa_roles__"))
+    assert asked == {"admin", "superadmin"} and asked <= covered

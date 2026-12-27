@@ -50,15 +50,21 @@ from .agents.chat_agent import configure_chat_agent_llm
 from .api import (
     CRISIS_ANSWER_SECONDS,
     MAX_MESSAGE_LENGTH,
+    NOT_SCREENED_FAILED,
+    NOT_SCREENED_NO_MESSAGE,
+    NOT_SCREENED_NO_PLACE,
     PAGE_SEARCH_SECONDS,
     RATE_LIMIT_EXCEEDED,
     _AuditTrail,
     _background,
     _crisis_of_refused,
-    _in_background,
+    _on_message,
     _sent_messages,
+    _trail,
+    _trail_of,
     finish_audit_rows,
     finish_memory_writes,
+    note_messages_left_at_stop,
     router,
 )
 from .config import ServiceEndpoints
@@ -361,7 +367,8 @@ def create_application() -> FastAPI:
         _ScreenPlaces(MAX_SMALL_REFUSED_SCREENS),
         _LargeBodyPace(),
     )
-    set_refused_message_hook(app, screen_refused, max_body_bytes=SPEC.max_request_body_bytes)
+    set_refused_message_hook(app, screen_refused, max_body_bytes=SPEC.max_request_body_bytes,
+                             on_failure=_note_not_screened)
     return app
 
 
@@ -418,7 +425,8 @@ async def _screen_rate_limited_message(
     screened: there is no user to page for. One short message is always screened, which is cheap.
     Anything more needs a place: in ``large`` before a body over ``SMALL_REFUSED_BODY_BYTES`` is
     read, else in ``small``. It is kept until the screen ends, which can be after the 429.
-    A 429 that shows a crisis starts its audit row, and does not wait for it.
+    A 429 that shows a crisis starts its audit row, and does not wait for it. So does one whose message was not
+    screened: its critical log line names nobody.
 
     Returns:
         ``crisis`` for the 429: the crisis object, or None for a message that calls for nothing.
@@ -428,19 +436,23 @@ async def _screen_rate_limited_message(
         user = await get_current_user(request, await _bearer_scheme(request))
     except HTTPException:
         return {}
+    # The limiter runs before the router. It calls the hook only for the paths of /chat and /batch, which hold no id.
+    trail = request.state.refused_message_trail = _AuditTrail(user, request.method, request.url.path.rstrip("/"))
+    _trail.set(trail)
     says_small = _is_small(request)
     give_back = None if says_small else large.take(str(user.user_id))
     try:
         body = await (read_body() if give_back else read_body(SMALL_REFUSED_BODY_BYTES))
         if body is None and not says_small and not give_back:
-            _log_no_place()
+            _log_no_place(trail)
             return {}
         answer_by = time.monotonic() + CRISIS_ANSWER_SECONDS
         graph_builder = getattr(request.app.state, "graph_builder", None)
-        screen = _in_background(
+        screen = _on_message(
             _screen_refused_body(
                 None if give_back else small, pace, graph_builder, user.user_id, body, answer_by, locale=user.locale
-            )
+            ),
+            user.user_id,
         )
         if give_back:
             screen.add_done_callback(lambda _, ended=give_back: ended())
@@ -454,14 +466,12 @@ async def _screen_rate_limited_message(
         in_time = screen.done()
     finally:  # also when the client leaves
         if not in_time:
-            screen.add_done_callback(_log_late_failure)
+            screen.add_done_callback(partial(_log_late_failure, trail))
     if not in_time:
         logger.warning("chat_refused_message_still_screening")
         return {}
     answer = screen.result()  # raises what the screen raised; the limiter logs it
     if answer.get("crisis"):
-        # The limiter runs before the router. It calls the hook only for the paths of /chat and /batch, which hold no id.
-        trail = _AuditTrail(user, request.method, request.url.path.rstrip("/"))
         trail.shown_crisis(RATE_LIMIT_EXCEEDED, status.HTTP_429_TOO_MANY_REQUESTS)
         trail.write()
     return answer
@@ -487,12 +497,14 @@ async def _screen_refused_body(
     messages = _sent_messages(body)
     if not messages:
         logger.warning("chat_refused_body_not_screened", reason="no_message_found")
+        if body != b"":
+            _trail_of(user_id).missed(NOT_SCREENED_NO_MESSAGE, status.HTTP_429_TOO_MANY_REQUESTS)
         return {}
     give_back = None
     if small and (len(messages) > 1 or len(messages[0][0]) > MAX_MESSAGE_LENGTH):
         give_back = small.take(str(user_id))
         if not give_back:
-            _log_no_place()
+            _log_no_place(_trail_of(user_id))
             return {}
     try:
         crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by, locale=locale)
@@ -502,18 +514,33 @@ async def _screen_refused_body(
     return {"crisis": crisis.to_dict() if crisis else None}
 
 
-def _log_no_place() -> None:
-    """Critical: it may have been a crisis message that now pages nobody."""
+def _log_no_place(trail: _AuditTrail) -> None:
+    """Critical: it may have been a crisis message that now pages nobody. The user is in the audit trail only."""
     logger.critical("chat_refused_message_not_screened", reason="too_many_screens")
+    trail.missed(NOT_SCREENED_NO_PLACE, status.HTTP_429_TOO_MANY_REQUESTS)
 
 
-def _log_late_failure(screen: asyncio.Task[dict[str, Any]]) -> None:
+def _log_late_failure(trail: _AuditTrail, screen: asyncio.Task[dict[str, Any]]) -> None:
     """Critical, when a screen that nobody waits for any more has failed: the limiter does not see it.
 
     The class name only: the text of the exception may quote the message.
     """
     if not screen.cancelled() and (exc := screen.exception()):
         logger.critical("chat_refused_message_not_screened", reason="failed", error_type=type(exc).__name__)
+        _note_failed(trail)
+
+
+def _note_not_screened(request: Request) -> None:
+    """The limiter has logged that the message of ``request`` was not screened: keep whose it was, if that is known."""
+    trail = getattr(request.state, "refused_message_trail", None)
+    if trail is not None:
+        _note_failed(trail)
+
+
+def _note_failed(trail: _AuditTrail) -> None:
+    """One row for a message, although its search, the late screen and the limiter can each report it."""
+    if not trail.has_missed:
+        trail.missed(NOT_SCREENED_FAILED, status.HTTP_429_TOO_MANY_REQUESTS)
 
 
 async def _finish_refused_screens() -> None:
@@ -527,6 +554,7 @@ async def _finish_refused_screens() -> None:
         await asyncio.wait(set(_background), timeout=left)
     if _background:
         logger.critical("chat_refused_messages_left_at_stop", tasks=len(_background))
+        note_messages_left_at_stop()
 
 
 app = create_application()

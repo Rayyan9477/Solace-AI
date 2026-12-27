@@ -49,6 +49,7 @@ async def async_client() -> AsyncIterator[httpx.AsyncClient]:
         settings=DiagnosisServiceSettings(),
         symptom_extractor=extractor,
         differential_generator=generator,
+        repository=InMemoryDiagnosisRepository(),  # MVP-256: only a stored session is welcomed back
     )
     await service.initialize()
 

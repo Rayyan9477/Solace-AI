@@ -16,6 +16,7 @@ import structlog
 import yaml
 
 from deploy.env.registry import (
+    SERVICE_KEYS,
     file_secret_sources,
     load_registry,
     secret_values_for_render,
@@ -32,7 +33,8 @@ DEPLOY = (REPO / "infrastructure/aws-staging/DEPLOY.md").read_text(encoding="utf
 BRINGUP = (REPO / "docs/STAGING-BRINGUP.md").read_text(encoding="utf-8")
 LIMITATIONS = (REPO / "docs/KNOWN-LIMITATIONS.md").read_text(encoding="utf-8")
 SECRETS_RUNBOOK = (REPO / "docs/runbooks/secrets.md").read_text(encoding="utf-8")
-STRICT_FILES = "docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml"
+STRICT_FILES = "docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml"
+BACKUP_RUNBOOK = (REPO / "docs/runbooks/backup-restore.md").read_text(encoding="utf-8")
 SETTINGS_FILE = re.compile(r"/etc/solace/(?:staging|production)\.env\b")
 
 
@@ -79,7 +81,7 @@ def test_the_key_is_written_only_after_the_log_check_and_destroyed_after_the_ren
         assert option in render, option
 
 
-@pytest.mark.parametrize("text", [DEPLOY, SECRETS_RUNBOOK, BRINGUP], ids=["DEPLOY", "secrets", "STAGING-BRINGUP"])
+@pytest.mark.parametrize("text", [DEPLOY, SECRETS_RUNBOOK, BRINGUP, BACKUP_RUNBOOK], ids=["DEPLOY", "secrets", "STAGING-BRINGUP", "backup"])
 def test_no_documented_command_can_make_docker_create_a_missing_file_as_a_directory(text):
     # `-v` creates a missing source as a root-owned directory; `--mount type=bind` refuses it
     for source in re.findall(r"(?:^|\s)(?:-v|--volume)[ =]\"?([^:\s\"]+):", text):
@@ -253,10 +255,13 @@ def test_the_certificate_renewal_needs_no_key_and_leaves_no_trace_of_one(_sops_t
 ENC = "ENC[AES256_GCM,data:{},iv:BBBB,tag:CCCC,type:str]"
 
 
+ESCROW = "age1" + "e" * 58     # a synthetic recipient, not a real key
+
+
 def _sops_file(data="AAAA", **change):
     rows = sources(load_registry(), "strict")
     doc = {s: ENC.format(data) for s in file_secret_sources(load_registry(), "strict") if any(r.required_in_strict for r in rows[s])}
-    return yaml.safe_dump(doc | change | {"sops": {"age": [{"recipient": "age1" + "q" * 58, "enc": "synthetic"}]}})
+    return yaml.safe_dump(doc | change | {"sops": {"age": [{"recipient": r, "enc": "synthetic"} for r in ("age1" + "q" * 58, ESCROW)]}})
 
 
 LINUX = {"core.autocrlf": "false"}
@@ -281,6 +286,8 @@ WINDOWS = {"core.autocrlf": "true"}         # the default of Git for Windows, an
 def test_only_a_tree_with_the_checked_secrets_is_uploaded(tmp_path, in_tree, on_disk, ships, config, disk_newline):
     repo, file = tmp_path / "repo", tmp_path / "repo/deploy/secrets/staging.sops.yaml"
     file.parent.mkdir(parents=True)
+    file.with_name("escrow-recipients.txt").write_text(ESCROW + "\n", encoding="utf-8")
+    file.with_name(".sops.yaml").write_text("creation_rules:\n  - path_regex: staging\\.sops\\.yaml$\n    age: age1" + "q" * 58 + f",{ESCROW}\n", encoding="utf-8")
     (repo / "README").write_text("synthetic\ntext\n", encoding="utf-8", newline=disk_newline)
     (tmp_path / "attributes").write_text("* text=auto\n", encoding="utf-8")
     env = {k: v for k, v in _scrubbed_env().items() if not k.startswith("GIT_")} | {"PYTHONPATH": str(REPO), "PROFILE": "none"}
@@ -352,17 +359,33 @@ def test_the_secrets_runbook_warns_about_every_key_that_cannot_change():
 def test_the_rotation_table_covers_every_secret_of_the_file(registry):
     # a re-key after a compromise replaces every value "with the table above"
     section = SECRETS_RUNBOOK.split("\n### Rotate a secret\n", 1)[1].split("\n### ", 1)[0]
-    named = {n for line in section.splitlines() if line.startswith("| `") for n in re.findall(r"`(\w+)`", line.split("|")[1])}
+    named = {n for line in section.splitlines() if line.startswith("| `") for n in re.findall(r"`([\w.<>]+)`", line.split("|")[1])}
+    assert "SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>" in named
+    named = named - {"SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>"} | set(SERVICE_KEYS.values())
     assert named == set(file_secret_sources(registry, "strict"))
+
+
+def test_the_shared_secret_row_does_not_claim_to_revoke_a_token():
+    """Strict signs and accepts nothing with it (WS-07.10): whoever rotates it after a leak has revoked nothing."""
+    rows = {line.split("`")[1]: line for line in SECRETS_RUNBOOK.splitlines() if line.startswith("| `")}
+    shared = rows["AUTH_SECRET_KEY"]
+    assert "Service tokens only" not in shared and "**Revokes no token**" in shared
+    assert "`SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>`" in shared and "`AUTH_PRIVATE_KEY_PEM`" in shared
+    assert "After a leak" in rows["SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>"]
 
 
 def test_the_signing_key_row_says_what_a_compromise_needs():
     row = next(line for line in SECRETS_RUNBOOK.splitlines() if line.startswith("| `AUTH_PRIVATE_KEY_PEM`"))
-    for needle in ("new_jwt_key", "AUTH_ACTIVE_KID", "AUTH_PUBLIC_KEYS_JSON", "/etc/solace/staging.env", "compromise", "at once"):
+    for needle in ("new_jwt_key", "AUTH_RETIRED_PUBLIC_KEYS_JSON", "new_signing_key AUTH_PRIVATE_KEY_PEM", "compromise", "at once"):
         assert needle in row, needle
+    # the key id and the keyset follow the key: a setting for them would do nothing in strict
+    assert "/etc/solace/staging.env" not in row
+    rekey = SECRETS_RUNBOOK.split("\n### Re-key after a compromise\n", 1)[1].split("\n## ", 1)[0]
+    assert "never with `new_jwt_key`" in " ".join(rekey.split())
 
 
-@pytest.mark.parametrize("name", ["docs/runbooks/secrets.md", "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md"])
+@pytest.mark.parametrize("name", ["docs/runbooks/secrets.md", "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md",
+                                  "docs/runbooks/backup-restore.md"])
 def test_no_documented_command_prints_a_secret(name):
     blocks = "\n".join(re.findall(r"^ *```bash\n(.*?)^ *```$", (REPO / name).read_text(encoding="utf-8"), re.M | re.S))
     assert not re.search(r"print\(['\"][A-Z_]+=", blocks)
@@ -373,7 +396,8 @@ def test_no_documented_command_prints_a_secret(name):
         assert not re.search(r"\bcat /run/(?:secrets|solace-age)", line) or "PASSWORD=" in line, line
 
 
-@pytest.mark.parametrize("name", ["docs/runbooks/secrets.md", "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md"])
+@pytest.mark.parametrize("name", ["docs/runbooks/secrets.md", "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md",
+                                  "docs/runbooks/backup-restore.md"])
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 def test_every_documented_bash_block_parses(name):
     text = (REPO / name).read_text(encoding="utf-8")
@@ -407,7 +431,7 @@ def test_the_settings_file_of_the_runbook_renders_the_strict_stack(render, regis
     base = set(render("strict").env) - secret
     config = render("strict", environment="staging", overrides={k: v for k, v in settings.items() if k != "SOLACE_SECRETS_DIR"},
                     drop=tuple(sorted(base - set(settings) - {"SOLACE_SECRETS_DIR"})),
-                    fragments=("docker-compose.observability.yml",)).config
+                    fragments=("docker-compose.observability.yml", "docker-compose.backup.yml")).config
     assert config["services"]["safety-service"]["environment"]["ENVIRONMENT"] == "staging"
     assert set(secret_values_for_render(registry, "strict")) <= set(config["configs"])
 
@@ -426,7 +450,8 @@ def test_the_scan_refuses_the_settings_block_until_the_operator_has_chosen(tmp_p
 
 @pytest.mark.parametrize("name", [
     "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md", "docs/KNOWN-LIMITATIONS.md", "docs/runbooks/alerting.md",
-    "docs/runbooks/secrets.md", "docker-compose.prod.yml", "docker-compose.observability.yml"])
+    "docs/runbooks/secrets.md", "docs/runbooks/backup-restore.md", "docker-compose.prod.yml", "docker-compose.observability.yml",
+    "docker-compose.backup.yml"])
 def test_no_deploy_text_names_the_retired_env_file(name):
     text = (REPO / name).read_text(encoding="utf-8")
     assert not re.search(r"\.?env\.prod", text)
@@ -434,10 +459,57 @@ def test_no_deploy_text_names_the_retired_env_file(name):
         assert SETTINGS_FILE.search(text)
 
 
-def test_the_two_runbooks_start_the_same_three_files():
-    # without the third one nobody is mailed when an alert fires (docs/runbooks/alerting.md)
-    for text in (DEPLOY, BRINGUP):
+def test_the_runbooks_start_the_same_four_files():
+    # without the third one nobody is mailed when an alert fires (docs/runbooks/alerting.md), without the fourth nothing
+    # is backed up (docs/runbooks/backup-restore.md)
+    for text in (DEPLOY, BRINGUP, BACKUP_RUNBOOK):
         assert f"export COMPOSE_FILE={STRICT_FILES}" in text and "export COMPOSE_ENV_FILES=/etc/solace/staging.env" in text
+
+
+# --- backups (WS-03.9, WS-03.16) ---------------------------------------------------------------------------------
+
+
+def _step(text, heading):
+    return " ".join(re.split(r"\n#{2,3} ", text.split(f"\n### {heading}", 1)[1], maxsplit=1)[0].split())
+
+
+def test_the_deploy_runbook_makes_the_backup_target_before_the_first_start():
+    # compose never creates it, so the first `up` fails without it
+    code = _section(DEPLOY, "6.")
+    assert code.index("install -d -m 0700 /mnt/solace-backup/postgres") < code.index("docker compose up -d --wait postgres")
+    _, settings = _settings_block()
+    assert settings["BACKUP_TARGET_DIR"] == "/mnt/solace-backup/postgres"
+
+
+def test_no_app_starts_on_a_restored_database_before_four_checks():
+    text = _step(BACKUP_RUNBOOK, "Before the services start again")
+    for needle in ("event_outbox", "page", "erased", "again", "Database passwords", "secrets.md", "Redis", "AUTH_PRIVATE_KEY_PEM", "revoked"):
+        assert needle in text, needle
+    # AUTH_SECRET_KEY signs no user token in strict (D-03): its rotation would let the revoked sessions live, and so would
+    # a planned rotation of the user key, which keeps the old one valid
+    assert "AUTH_SECRET_KEY" not in text and "never with `new_jwt_key`" in text
+    order = BACKUP_RUNBOOK
+    assert order.index("\n### Before the services start again") < order.index("docker compose up -d --force-recreate")
+
+
+def test_the_backup_runbook_names_every_command_exit_code_and_promise():
+    for needle in ("backup-now", "restore-latest", "status", "age-metric", "pg-restore", "--target-time", "--backup-id", "--wipe",
+                   "BackupStale", "WalArchiveStale", "15 minutes", "4 hours", "35 days", "every month", "BACKUP_ENCRYPTION_KEY",
+                   "docker compose stop pg-backup", "Kafka", "Weaviate", "D-24"):
+        assert needle in BACKUP_RUNBOOK, needle
+    for code in ("0", "1", "2", "3", "64"):
+        assert re.search(rf"^\| `{code}` \|", BACKUP_RUNBOOK, re.M), code
+
+
+def test_no_backup_command_removes_a_volume_by_the_whole_stack():
+    # `down -v` deletes every volume of the project, the WAL that waits for its backup included
+    assert "down -v" not in "\n".join(re.findall(r"^ *```bash\n(.*?)^ *```$", BACKUP_RUNBOOK, re.M | re.S))
+
+
+def test_limitations_name_what_the_backup_does_not_cover():
+    text = _limitation("### 3.8")
+    for needle in ("Redis", "Kafka", "Weaviate", "same disk", "S3", "35 days", "erased", "BACKUP_ENCRYPTION_KEY", "backup-restore.md"):
+        assert needle in text, needle
 
 
 # --- the limitations ----------------------------------------------------------------------------------------------
@@ -505,3 +577,11 @@ def test_no_log_line_of_a_429_ties_a_locale_to_a_request(capsys, monkeypatch):
 def test_registry_example_points_at_the_tmpfs():
     row = next(v for v in load_registry() if v.name == "SOLACE_SECRETS_DIR")
     assert row.example == "/run/secrets/staging" and "/run/solace/secrets" not in row.notes
+
+
+def test_the_backup_runbook_keeps_the_archived_files_of_an_older_key():
+    # WS-03.9-R3-CRITICAL-1: only the file under the old key fits the base backups from before the rotation.
+    [row] = [line for line in BACKUP_RUNBOOK.splitlines() if line.startswith("| `is not shipped: the archived")]
+    older = row.split("older than the last key rotation", 1)[1].split("Its own key cannot open it", 1)[0]
+    assert "Leave it in `wal/`" in older and "ove it out" not in older
+    assert "keep it until a restore is proved" in row

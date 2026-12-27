@@ -72,6 +72,9 @@ class _FailingRepo:
     async def save_completed_session(self, session, record, *, event=None, publish=None, is_erased=None):
         raise RuntimeError(f"DB pool exhausted {MARKER}")
 
+    async def list_user_sessions(self, user_id, limit=10):
+        return []
+
 
 def _service_with_repo(repo, **parts) -> DiagnosisService:
     return DiagnosisService(

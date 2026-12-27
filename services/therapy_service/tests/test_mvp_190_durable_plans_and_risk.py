@@ -181,7 +181,7 @@ async def test_mvp_190_two_starts_of_one_user_at_the_same_time_both_succeed() ->
 
     async def _slow_get(entity_id):
         plan = await get(entity_id)
-        await asyncio.sleep(next(turns))
+        await asyncio.sleep(next(turns, 0.0))  # then also the look before each plan is stored (WS-15.18)
         return plan
 
     uow.treatment_plans.get = _slow_get
@@ -459,22 +459,27 @@ async def test_mvp_196_a_cached_plan_without_a_row_is_stored_before_the_session(
             return save(entity)
         repo.save = _recording
     await orch.end_session(start.session_id, uid)
-    assert order == ["plan", "session"]
+    assert order == ["plan", "session", "plan"]  # the last one counts the session on it (WS-15.18)
     plan = await uow.treatment_plans.get(plan_id)
     assert (plan.user_id, plan.primary_diagnosis, plan.severity, plan.primary_modality) == (
         uid, "Panic disorder", SeverityLevel.SEVERE, TherapyModality.DBT)
     assert (plan.current_phase, plan.total_sessions_completed, plan.skills_acquired) == (
-        TreatmentPhase.CONSOLIDATION, 9, ["grounding"])
+        TreatmentPhase.CONSOLIDATION, 10, ["grounding"])
 
 
-async def test_mvp_196_ending_a_session_never_rewrites_a_stored_plan() -> None:
+async def test_mvp_196_ending_a_session_never_replaces_a_stored_plan() -> None:
+    """It only counts the session on it: ``_plan_with_progress`` has 9, and nothing else changes (WS-15.18)."""
     uow, uid, plan_id = create_unit_of_work("memory"), uuid4(), uuid4()
     before = _plan_with_progress(uid, plan_id)
     await uow.treatment_plans.save(before)
     orch = _orch(uow, fakeredis.FakeServer())
     start = await orch.start_session(uid, plan_id, {})
     await orch.end_session(start.session_id, uid)
-    assert await uow.treatment_plans.get(plan_id) is before
+    after = await uow.treatment_plans.get(plan_id)
+    assert after is before
+    assert (after.primary_diagnosis, after.severity, after.primary_modality, after.current_phase) == (
+        "Panic disorder", SeverityLevel.SEVERE, TherapyModality.DBT, TreatmentPhase.CONSOLIDATION)
+    assert (after.total_sessions_completed, after.skills_acquired, after.version) == (10, ["grounding"], 8)
 
 
 async def test_mvp_196_a_failed_record_is_logged_without_the_error_text() -> None:

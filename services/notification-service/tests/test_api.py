@@ -184,6 +184,7 @@ class TestChannelEndpoints:
             token_type=TokenType.ACCESS,
             roles=["user", "admin"],
             permissions=["notifications:read", "notifications:write"],
+            mfa=True,
         )
         app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
             service_name="test-service",

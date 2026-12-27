@@ -15,6 +15,9 @@ from services.personality_service.src.domain.service import (
     PersonalityProfile, ProfileStore,
 )
 
+LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
+             "relax with friends and talk about the new ideas we discovered together")
+
 
 class TestProfileStore:
     """Tests for ProfileStore."""
@@ -119,7 +122,7 @@ class TestPersonalityOrchestrator:
         user_id = uuid4()
         request = DetectPersonalityRequest(
             user_id=user_id,
-            text="I work hard to achieve my goals. Organization and planning are important to me.",
+            text=LONG_TEXT,
         )
         await orchestrator.detect_personality(request)
         profile = await orchestrator.get_profile(user_id)
@@ -134,11 +137,11 @@ class TestPersonalityOrchestrator:
         user_id = uuid4()
         request1 = DetectPersonalityRequest(
             user_id=user_id,
-            text="I enjoy spending time with friends and family. Social gatherings make me happy.",
+            text=LONG_TEXT,
         )
         request2 = DetectPersonalityRequest(
             user_id=user_id,
-            text="I feel anxious sometimes. Uncertainty makes me worry about the future.",
+            text=LONG_TEXT,
         )
         await orchestrator.detect_personality(request1)
         await orchestrator.detect_personality(request2)
@@ -154,7 +157,7 @@ class TestPersonalityOrchestrator:
         user_id = uuid4()
         detect_request = DetectPersonalityRequest(
             user_id=user_id,
-            text="I think deeply about complex problems. Understanding different perspectives is fascinating.",
+            text=LONG_TEXT,
         )
         await orchestrator.detect_personality(detect_request)
         style_request = GetStyleRequest(user_id=user_id)
@@ -234,7 +237,7 @@ class TestPersonalityOrchestrator:
         user_id = uuid4()
         request = DetectPersonalityRequest(
             user_id=user_id,
-            text="I enjoy creative activities and exploring new ideas. Art and music inspire me.",
+            text=LONG_TEXT,
         )
         await orchestrator.detect_personality(request)
         status = await orchestrator.get_status()

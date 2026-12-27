@@ -18,6 +18,7 @@ class MemoryServiceSettings(BaseSettings):
     session_memory_ttl_hours: int = Field(default=24, description="Session memory TTL")
     enable_auto_consolidation: bool = Field(default=True, description="Auto-consolidate on session end")
     enable_decay: bool = Field(default=True, description="Enable Ebbinghaus decay model")
+    enable_decay_archival: bool = Field(default=False, description="Archive the ordinary memories that have faded (D-05)")
     max_history_per_user: int = Field(default=100, description="Max sessions per user")
     context_assembly_timeout_ms: int = Field(default=100, description="Context assembly timeout")
     retrieval_result_limit: int = Field(default=50, description="Max retrieval results")

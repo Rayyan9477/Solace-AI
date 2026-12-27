@@ -84,7 +84,8 @@ from solace_infrastructure.runtime.metrics import (
 )
 from solace_infrastructure.runtime.spec import ServiceRuntimeSpec, StartupDependencyError
 from solace_security.audit_runtime import AuditConfigError, configure_service_audit
-from solace_security.auth import AuthSettings
+from solace_security.auth import SERVICE_KEYS_REQUIRED, AuthSettings, require_strict_token_settings
+from solace_security.keys import TokenKeyConfigError, token_key_config_reason
 from solace_security.middleware import build_token_blacklist, configure_token_blacklist
 from solace_security.phi_codec import PHICodec, PHIConfigError, get_phi_codec
 from solace_security.production_guards import ProductionGuards
@@ -615,19 +616,29 @@ def start_service_tokens(
     new token when the last one is about to expire. Outside strict a failure logs one warning,
     makes that check fail, and returns None.
 
+    A strict service, also one that is strict only through its own environment variable, needs RS256
+    user tokens and a service key of its own (D-03, MVP-209).
+
     Raises:
-        StartupDependencyError: in strict, when no token can be minted.
+        StartupDependencyError: in strict, when no token can be minted or the shared secret could still
+            sign one. It names the variable to fix.
     """
     try:
         # Settings built here, not by the manager on first use: it logs a settings error with its
         # text, which quotes the rejected key.
+        settings = AuthSettings()
+        if spec_is_strict(spec):
+            require_strict_token_settings(settings)
         manager = initialize_service_auth(
-            auth_settings=AuthSettings(),
+            auth_settings=settings,
             service_settings=ServiceAuthSettings(service_name=spec.service_name),
         )
+        if spec_is_strict(spec) and not manager.signs_with_service_key:
+            raise TokenKeyConfigError(SERVICE_KEYS_REQUIRED)
         manager.get_or_create_token(spec.service_name)
     except Exception as exc:
         error = type(exc).__name__
+        reason = token_key_config_reason(exc)  # names variables, never a value
     else:
 
         async def _mint() -> tuple[bool, str]:
@@ -637,14 +648,14 @@ def start_service_tokens(
         runtime.register_readiness_check(SERVICE_TOKENS_COMPONENT, _mint, critical=True)
         return manager
     if spec_is_strict(spec):
-        _log.error("service_auth_unavailable", error_type=error)
+        _log.error("service_auth_unavailable", error_type=error, reason=reason)
         raise StartupDependencyError(
-            SERVICE_TOKENS_COMPONENT, "no service token could be minted; check AUTH_SECRET_KEY"
+            SERVICE_TOKENS_COMPONENT, reason or "no service token could be minted; check AUTH_SECRET_KEY"
         ) from None
     _log.warning(
         "service_auth_unavailable",
         error_type=error,
-        hint="Set AUTH_SECRET_KEY; calls to other services fail without it",
+        hint=f"{reason or 'Set AUTH_SECRET_KEY'}; calls to other services fail without it",
     )
 
     async def _failed() -> tuple[bool, str]:

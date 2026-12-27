@@ -280,7 +280,7 @@ def test_mvp_327_routes_answer_with_a_code_and_a_fixed_message(method, path, bod
     app.dependency_overrides[get_user_service] = lambda: svc
     app.dependency_overrides[get_session_revoker] = lambda: None  # a failed change ends no session (WS-14.17)
     app.dependency_overrides[security_middleware.get_current_user] = lambda: security_middleware.AuthenticatedUser(
-        user_id=str(uid), token_type="access", roles=["admin"])  # the on-call route is admin-only (WS-14.8)
+        user_id=str(uid), token_type="access", roles=["admin"], mfa=True)  # the on-call route is admin-only (WS-14.8)
     with TestClient(app) as client:
         for code, (status, message) in expected.items():
             svc.code = code

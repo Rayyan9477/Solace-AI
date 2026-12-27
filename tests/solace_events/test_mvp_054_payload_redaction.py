@@ -154,15 +154,17 @@ TABLE: list[tuple[BaseEvent, dict[str, Any]]] = [
     (TherapySessionStartedEvent(**_U, session_number=1, planned_focus=[TEXT, "maria"]),
      {"planned_focus[*]": "redacted"}),
     (InterventionDeliveredEvent(**_U, intervention_id=uuid4(), technique="journaling", modality=TherapyModality.CBT,
-                                selection_rationale={TEXT: Decimal("0.5")}), {"selection_rationale": {}}),
+                                selection_rationale={TEXT: Decimal("0.5")}),
+     {"technique": "redacted", "selection_rationale": {}}),
     (ProgressMilestoneEvent(**_U, milestone_type="goal", milestone_description=TEXT, sessions_to_milestone=1,
                             improvement_metrics={TEXT: Decimal("0.5")}),
      {"milestone_description": "redacted", "improvement_metrics": {}}),
     (MemoryStoredEvent(**_U, memory_id=uuid4(), memory_tier=MemoryTier.SESSION, content_type=TEXT,
                        retention_category=RetentionCategory.SHORT_TERM), {"content_type": "redacted"}),
     (HomeworkAssignedEvent(**_U, homework_description=TEXT, technique_name="journaling"),
-     {"homework_description": "redacted"}),
-    (TreatmentResponseEvent(**_U, technique_name="journaling", response_rating=3, notes=TEXT), {"notes": ""}),
+     {"homework_description": "redacted", "technique_name": "redacted"}),
+    (TreatmentResponseEvent(**_U, technique_name="journaling", response_rating=3, notes=TEXT),
+     {"technique_name": "redacted", "notes": ""}),
     (NotificationFailedKafkaEvent(**_U, notification_id=uuid4(), channel="email", error_message=TEXT),
      {"error_message": "redacted"}),
 ]
@@ -258,7 +260,9 @@ async def test_mvp_054_an_event_of_another_import_root_is_redacted_too(use_outbo
     DiagnosisCompletedEvent(**_U, assessment_id=uuid4(), stepped_care_level=2,
                             assessment_instruments_used=["PHQ-9", "GAD-7", "PHQ-15", "PCL-5", "C-SSRS", "AUDIT", "MDQ",
                                                          "ASRS"]),
-    InterventionDeliveredEvent(**_U, intervention_id=uuid4(), technique="journaling", modality=TherapyModality.CBT),
+    InterventionDeliveredEvent(**_U, intervention_id=uuid4(), technique="withheld", modality=TherapyModality.CBT),
+    HomeworkAssignedEvent(**_U, homework_description="", technique_name="withheld"),
+    TreatmentResponseEvent(**_U, technique_name="withheld", response_rating=3),
     MemoryStoredEvent(**_U, memory_id=uuid4(), memory_tier=MemoryTier.SESSION, content_type="message",
                       retention_category=RetentionCategory.SHORT_TERM),
 ], ids=lambda e: e.event_type)
@@ -370,6 +374,30 @@ def test_mvp_054_every_content_type_that_the_memory_service_names_is_kept():
     kept = {name for name in stored | members
             if redact_payload("memory.stored", {"content_type": name}) == ({"content_type": name}, [])}
     assert kept == stored | members
+
+
+_TECHNIQUE = [("therapy.intervention.delivered", "technique"), ("homework.assigned", "technique_name"),
+              ("treatment.response", "technique_name")]
+
+
+@pytest.mark.parametrize(("event_type", "field"), _TECHNIQUE)
+@pytest.mark.parametrize("name", ["Thought Record", "grounding", "GROUNDING_TECHNIQUES", "withheld\n", "Withheld",
+                                  "withheld: grounding", "6f1e2d3c-0000-4000-8000-000000000005"])
+def test_ws_15_f4_no_name_of_a_technique_and_no_id_of_one_stays(event_type, field, name):
+    assert redact_payload(event_type, {field: name}) == ({field: "redacted"}, [field])
+
+
+async def test_ws_15_f4_what_the_therapy_service_sends_passes_as_it_is():
+    """The real event of its bridge: another word there turns this red."""
+    from services.therapy_service.src.events import InterventionCompletedEvent, to_kafka_event
+
+    event = to_kafka_event(InterventionCompletedEvent.create(uuid4(), uuid4(), uuid4(), "Zebra Technique", 0.8))
+    pub, store = await _publisher("therapy-service")
+    before = _redactions("therapy-service", event.event_type)
+    await pub.publish(event)
+    (record,) = store._records.values()
+    assert record.event_payload == event.to_dict() and record.event_payload["technique"] == "withheld"
+    assert _redactions("therapy-service", event.event_type) == before
 
 
 def test_mvp_054_an_unknown_event_type_is_unchanged():
@@ -494,7 +522,6 @@ CODES_ONLY: dict[str, set[str]] = {
     "safety.assessment.completed": {"recommended_action", "risk_factors[*].factor_type"},
     "safety.crisis.detected": {"escalation_action"},
     "safety.trajectory.alert": {"alert_type"},
-    "therapy.intervention.delivered": {"technique"},
     "therapy.progress.milestone": {"milestone_type"},
     "memory.context.assembled": {"sources_used[*]"},
     "personality.style.generated": {"target_module"},
@@ -507,8 +534,7 @@ CODES_ONLY: dict[str, set[str]] = {
     "user.consent_changed": {"consent_type"},
     "system.health": {"service_name"},
     "system.error": {"error_code"},
-    "homework.assigned": {"technique_name", "due_date"},
-    "treatment.response": {"technique_name"},
+    "homework.assigned": {"due_date"},
 }
 
 

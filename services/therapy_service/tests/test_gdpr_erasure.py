@@ -331,8 +331,8 @@ class _FakeOrchestrator:
         return self._report
 
 
-def _user(user_id, roles=()) -> AuthenticatedUser:
-    return AuthenticatedUser(user_id=str(user_id), token_type=TokenType.ACCESS, roles=list(roles))
+def _user(user_id, roles=(), mfa=False) -> AuthenticatedUser:
+    return AuthenticatedUser(user_id=str(user_id), token_type=TokenType.ACCESS, roles=list(roles), mfa=mfa)
 
 
 def _client(orchestrator, user) -> TestClient:
@@ -378,12 +378,27 @@ def test_endpoint_admin_can_erase_other_user() -> None:
     user_id = uuid4()
     report = ErasureReport(user_id=str(user_id), deleted={"therapy_redis": 1}, complete=True)
     orch = _FakeOrchestrator(report=report)
-    client = _client(orch, _user(uuid4(), roles=["admin"]))
+    client = _client(orch, _user(uuid4(), roles=["admin"], mfa=True))
 
     resp = client.delete(f"/api/v1/therapy/users/{user_id}")
 
     assert resp.status_code == 200
     assert orch.called_with == user_id
+
+
+@pytest.mark.parametrize("role", ["admin", "superadmin"])
+def test_mvp_344_an_admin_without_mfa_erases_nobody_else(role) -> None:
+    user_id, admin = uuid4(), uuid4()
+    orch = _FakeOrchestrator(report=ErasureReport(user_id=str(user_id), complete=True))
+    client = _client(orch, _user(admin, roles=[role], mfa=False))
+
+    resp = client.delete(f"/api/v1/therapy/users/{user_id}")
+
+    assert resp.status_code == 403
+    assert orch.called_with is None
+    # Their own data needs no second factor.
+    assert client.delete(f"/api/v1/therapy/users/{admin}").status_code == 200
+    assert orch.called_with == admin
 
 
 def test_endpoint_reports_partial_erasure_as_conflict() -> None:

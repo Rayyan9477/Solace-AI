@@ -874,6 +874,8 @@ async def test_ws06_f2_the_client_does_not_number_its_batches(monkeypatch):
     made: dict[str, Any] = {}
 
     class _Client:
+        client = SimpleNamespace(cluster=SimpleNamespace(brokers=lambda: {1}))
+
         def __init__(self, **params: Any) -> None:
             made.update(params)
 

@@ -1,0 +1,295 @@
+# Alerts on log lines (MVP-114, WS-04.14), evaluated by the ruler of Loki: CRITICAL and ERROR events that no metric
+# counts. Only the nine app services, migrate and alertmanager are shipped to Loki (infrastructure/grafana/alloy).
+#
+# Each matches the parsed field `event`, so that a request id or a path that holds an event name pages nobody. `json`
+# makes a label of every field of the line: the sum by (service) drops them all, so no user id reaches a mail.
+#
+# Each alert has two parts, as the counter rules of Prometheus have (infrastructure/prometheus/rules/solace.yml): the
+# first holds for an hour after the last line, which also covers a line that was shipped late and a restart of Loki; the
+# second, failing="now", ends 5 minutes after the last line and mails again for a new one.
+#
+# They see JSON lines only, which staging and production always write. A dev service with DEBUG on writes plain text.
+groups:
+  - name: solace-logs
+    rules:
+      - alert: CrisisRecordLost
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "safety_crisis_record_lost" | json | event="safety_crisis_record_lost" [1h])) > 0
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} lost the record of a crisis: a person must take it over by hand"
+          runbook_url: docs/runbooks/alerting.md#crisisrecordlost
+
+      - alert: CrisisRecordLost
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "safety_crisis_record_lost" | json | event="safety_crisis_record_lost" [5m])) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} lost the record of a crisis: a person must take it over by hand, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#crisisrecordlost
+
+      - alert: CrisisRecordRetryFull
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "safety_crisis_record_retry_full" | json | event="safety_crisis_record_retry_full" [1h])) > 0
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} cannot keep the record of a crisis for a retry: a person must take it over by hand"
+          runbook_url: docs/runbooks/alerting.md#crisisrecordretryfull
+
+      - alert: CrisisRecordRetryFull
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "safety_crisis_record_retry_full" | json | event="safety_crisis_record_retry_full" [5m])) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} cannot keep the record of a crisis for a retry: a person must take it over by hand, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#crisisrecordretryfull
+
+      - alert: CrisisPublishRetryAbandoned
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "(orchestrator|therapy|diagnosis)_crisis_publish_retry_abandoned" | json | event=~"(orchestrator|therapy|diagnosis)_crisis_publish_retry_abandoned" [1h])) > 0
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} stopped while a crisis event was not sent: nobody was paged for it"
+          runbook_url: docs/runbooks/alerting.md#crisispublishretryabandoned
+
+      - alert: CrisisPublishRetryAbandoned
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "(orchestrator|therapy|diagnosis)_crisis_publish_retry_abandoned" | json | event=~"(orchestrator|therapy|diagnosis)_crisis_publish_retry_abandoned" [5m])) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} stopped while a crisis event was not sent: nobody was paged for it, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#crisispublishretryabandoned
+
+      - alert: CrisisPublishRetryFull
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "(orchestrator|therapy|diagnosis)_crisis_publish_retry_full" | json | event=~"(orchestrator|therapy|diagnosis)_crisis_publish_retry_full" [1h])) > 0
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} cannot keep a crisis event for a retry: nobody is paged for it"
+          runbook_url: docs/runbooks/alerting.md#crisispublishretryfull
+
+      - alert: CrisisPublishRetryFull
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "(orchestrator|therapy|diagnosis)_crisis_publish_retry_full" | json | event=~"(orchestrator|therapy|diagnosis)_crisis_publish_retry_full" [5m])) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} cannot keep a crisis event for a retry: nobody is paged for it, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#crisispublishretryfull
+
+      - alert: CrisisPublishRetryBroken
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "(orchestrator|therapy|diagnosis)_crisis_publish_retry_error" | json | event=~"(orchestrator|therapy|diagnosis)_crisis_publish_retry_error" [1h])) > 0
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} cannot send the crisis events that wait for a retry"
+          runbook_url: docs/runbooks/alerting.md#crisispublishretrybroken
+
+      - alert: CrisisPublishRetryBroken
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "(orchestrator|therapy|diagnosis)_crisis_publish_retry_error" | json | event=~"(orchestrator|therapy|diagnosis)_crisis_publish_retry_error" [5m])) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} cannot send the crisis events that wait for a retry, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#crisispublishretrybroken
+
+      - alert: CrisisEventNotPublished
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "orchestrator_crisis_event_(not_published|build_failed)" | json | event=~"orchestrator_crisis_event_(not_published|build_failed)" [1h])) > 0
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} found a crisis and could not make its event: nobody was paged for it"
+          runbook_url: docs/runbooks/alerting.md#crisiseventnotpublished
+
+      - alert: CrisisEventNotPublished
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "orchestrator_crisis_event_(not_published|build_failed)" | json | event=~"orchestrator_crisis_event_(not_published|build_failed)" [5m])) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} found a crisis and could not make its event: nobody was paged for it, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#crisiseventnotpublished
+
+      - alert: CrisisWatchNotKept
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "therapy_crisis_not_kept" | json | event="therapy_crisis_not_kept" [1h])) > 0
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} forgot the risk of a message: the next ones are not read with extra care"
+          runbook_url: docs/runbooks/alerting.md#crisiswatchnotkept
+
+      - alert: CrisisWatchNotKept
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "therapy_crisis_not_kept" | json | event="therapy_crisis_not_kept" [5m])) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} forgot the risk of a message: the next ones are not read with extra care, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#crisiswatchnotkept
+
+      - alert: CrisisScreenFailed
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "crisis_screen_failed" | json | event="crisis_screen_failed" [1h])) > 0
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} could not screen a text for crisis"
+          runbook_url: docs/runbooks/alerting.md#crisisscreenfailed
+
+      - alert: CrisisScreenFailed
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "crisis_screen_failed" | json | event="crisis_screen_failed" [5m])) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} could not screen a text for crisis, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#crisisscreenfailed
+
+      - alert: RefusedMessageNotScreened
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "(chat|rate_limit)_refused_message_not_screened" | json | event=~"(chat|rate_limit)_refused_message_not_screened" [1h])) > 0
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} refused a message and did not screen it for crisis"
+          runbook_url: docs/runbooks/alerting.md#refusedmessagenotscreened
+
+      - alert: RefusedMessageNotScreened
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "(chat|rate_limit)_refused_message_not_screened" | json | event=~"(chat|rate_limit)_refused_message_not_screened" [5m])) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} refused a message and did not screen it for crisis, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#refusedmessagenotscreened
+
+      - alert: RefusedMessageNotPaged
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "orchestrator_refused_message_(not_paged|screen_failed)" | json | event=~"orchestrator_refused_message_(not_paged|screen_failed)" [1h])) > 0
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} refused a message and could not page for it"
+          runbook_url: docs/runbooks/alerting.md#refusedmessagenotpaged
+
+      - alert: RefusedMessageNotPaged
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "orchestrator_refused_message_(not_paged|screen_failed)" | json | event=~"orchestrator_refused_message_(not_paged|screen_failed)" [5m])) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} refused a message and could not page for it, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#refusedmessagenotpaged
+
+      - alert: RefusedMessagesLeftAtStop
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "chat_refused_messages_left_at_stop" | json | event="chat_refused_messages_left_at_stop" [1h])) > 0
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} stopped while refused messages were still being screened"
+          runbook_url: docs/runbooks/alerting.md#refusedmessagesleftatstop
+
+      - alert: RefusedMessagesLeftAtStop
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "chat_refused_messages_left_at_stop" | json | event="chat_refused_messages_left_at_stop" [5m])) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} stopped while refused messages were still being screened, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#refusedmessagesleftatstop
+
+      - alert: UserPiiUnreadable
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "user_pii_unreadable" | json | event="user_pii_unreadable" [1h])) > 0
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} cannot read the details of a user: a page or a clinician can be missing"
+          runbook_url: docs/runbooks/alerting.md#userpiiunreadable
+
+      - alert: UserPiiUnreadable
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "user_pii_unreadable" | json | event="user_pii_unreadable" [5m])) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} cannot read the details of a user: a page or a clinician can be missing, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#userpiiunreadable
+
+      - alert: CareTeamPatientUnreadable
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "care_team_patient_unreadable" | json | event="care_team_patient_unreadable" [1h])) > 0
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} cannot read a patient of a care team: a clinician does not see them"
+          runbook_url: docs/runbooks/alerting.md#careteampatientunreadable
+
+      - alert: CareTeamPatientUnreadable
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "care_team_patient_unreadable" | json | event="care_team_patient_unreadable" [5m])) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} cannot read a patient of a care team: a clinician does not see them, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#careteampatientunreadable
+
+      - alert: ErasedAccountSessionsNotRevoked
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "erased_account_sessions_not_revoked" | json | event="erased_account_sessions_not_revoked" [1h])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }} erased an account and did not end its sessions"
+          runbook_url: docs/runbooks/alerting.md#erasedaccountsessionsnotrevoked
+
+      - alert: ErasedAccountSessionsNotRevoked
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "erased_account_sessions_not_revoked" | json | event="erased_account_sessions_not_revoked" [5m])) > 0
+        labels:
+          severity: page
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} erased an account and did not end its sessions, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#erasedaccountsessionsnotrevoked
+
+      # more than 5 in 10 minutes; one is a passing fault
+      - alert: ConsentClaimUnavailable
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "consent_claim_unavailable" | json | event="consent_claim_unavailable" [10m])) > 5
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }} cannot read consent: chat is closed for everybody who signs in or refreshes"
+          runbook_url: docs/runbooks/alerting.md#consentclaimunavailable
+
+      - alert: ConsentClaimUnavailable
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "consent_claim_unavailable" | json | event="consent_claim_unavailable" [5m])) > 0
+        labels:
+          severity: page
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} cannot read consent: chat is closed for everybody who signs in or refreshes, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#consentclaimunavailable

@@ -1,4 +1,4 @@
-"""Slot 014: safety (escalation decision columns, per-user RLS on the safety tables).
+"""Slot 014: safety (escalation decision columns, per-user RLS on the safety tables, risk state of each user).
 
 Revision ID: 014_safety
 Revises: 013_identity_mfa
@@ -70,11 +70,28 @@ def upgrade() -> None:
         op.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
         op.execute(f"CREATE POLICY {table}_by_user ON {table} "
                    f"USING ({_NULLIF_PREDICATE}) WITH CHECK ({_NULLIF_PREDICATE})")
+    # MVP-175: the crisis watch of a user outlives a restart. No CHECK on the levels: a refused row would lose the watch.
+    op.create_table(
+        "safety_user_risk_state",
+        sa.Column("user_id", postgresql.UUID(as_uuid=True),
+                  sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+        sa.Column("last_crisis_level", sa.String(16), nullable=True),
+        sa.Column("last_crisis_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("crisis_events", sa.Integer(), nullable=False, server_default=sa.text("0")),
+        sa.Column("recent_levels", postgresql.ARRAY(sa.String(16)), nullable=False, server_default=sa.text("'{}'")),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
+    )
+    op.execute("ALTER TABLE safety_user_risk_state ENABLE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE safety_user_risk_state FORCE ROW LEVEL SECURITY")
+    op.execute("CREATE POLICY safety_user_risk_state_by_user ON safety_user_risk_state "
+               f"USING ({_NULLIF_PREDICATE}) WITH CHECK ({_NULLIF_PREDICATE})")
 
 
 def downgrade() -> None:
     if not _is_postgres():
         return
+    op.execute("DROP POLICY safety_user_risk_state_by_user ON safety_user_risk_state")
+    op.drop_table("safety_user_risk_state")
     for table in reversed(_RLS_TABLES):
         op.execute(f"DROP POLICY {table}_by_user ON {table}")
         op.execute(f"ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY")

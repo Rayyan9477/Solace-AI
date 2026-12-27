@@ -17,7 +17,7 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Header, HTTPException, Request, status
+from fastapi import Header, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 import structlog
 
@@ -84,6 +84,11 @@ def request_ip(request: Request) -> str | None:
     """
     address = client_ip(request)
     return None if address == "unknown" or len(address) > _MAX_IP_LENGTH else address
+
+
+def no_store(response: Response) -> None:
+    """Route dependency for an answer that carries a token: no cache may keep it."""
+    response.headers["Cache-Control"] = "no-store"
 
 
 def request_user_agent(request: Request) -> str | None:

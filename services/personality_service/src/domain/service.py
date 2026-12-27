@@ -6,7 +6,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import time
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, TYPE_CHECKING
@@ -27,12 +28,13 @@ if TYPE_CHECKING:
     from ..infrastructure.repository import PersonalityRepositoryPort
 
 from ..schemas import (
-    PersonalityTrait, AssessmentSource, EmotionCategory, OceanScoresDTO, StyleParametersDTO,
+    PersonalityTrait, AssessmentSource, EmotionCategory, OceanScoresDTO, StyleParametersDTO, TraitScoreDTO,
     EmotionStateDTO, EmpathyComponentsDTO, ProfileSummaryDTO,
     DetectPersonalityRequest, DetectPersonalityResponse,
     GetStyleRequest, GetStyleResponse,
     AdaptResponseRequest, AdaptResponseResponse,
 )
+from ..events import EventBus, ProfileUpdatedEvent
 from .errors import ProfileErasedError, ProfilePersistenceError, ProfileVersionConflictError
 from .trait_detector import TraitDetector, TraitDetectorSettings
 from .style_adapter import StyleAdapter, StyleAdapterSettings
@@ -40,10 +42,15 @@ from .style_adapter import StyleAdapter, StyleAdapterSettings
 logger = structlog.get_logger(__name__)
 
 _ERASURE_STORE = "personality_postgres"
+# The name that the ``user.deleted`` consumer reports the same rows under.
+_ERASURE_EVENT_ROWS = "event_tables"
 # A write loses an attempt only when another process stored the same user's profile in between.
 _MAX_WRITE_ATTEMPTS = 5
 # A timer of the event loop may fire a millisecond early (uvloop counts in whole ones).
 _EXPIRY_TIMER_MARGIN_SECONDS = 1.0
+# The bound counts profiles, not bytes: one with a full history (100 assessments) takes up to about 1 MB, and the
+# production container has 1.5 GB, most of it for the RoBERTa model. Raise it only together with that limit.
+_DEFAULT_MAX_CACHED_PROFILES = 300
 
 
 class PersonalityServiceSettings(BaseSettings):
@@ -53,6 +60,7 @@ class PersonalityServiceSettings(BaseSettings):
     min_assessment_interval_seconds: int = Field(default=60)
     profile_update_threshold: float = Field(default=0.15)
     max_profile_history: int = Field(default=100)
+    max_cached_profiles: int = Field(default=_DEFAULT_MAX_CACHED_PROFILES, ge=1)
     enable_llm_detection: bool = Field(default=True)
     model_config = SettingsConfigDict(env_prefix="PERSONALITY_SERVICE_", env_file=".env", extra="ignore")
 
@@ -73,20 +81,27 @@ class PersonalityProfile:
 
 
 class ProfileStore:
-    """In-memory profile cache.
+    """In-memory profile cache of at most ``max_profiles``: the least recently read or saved one goes first.
 
     ``save`` and ``delete`` do not lock: the caller holds ``user_lock`` around the whole
     read, change, persist and cache sequence. The lock is not reentrant and covers this process only.
 
     An entry older than ``ttl_seconds`` is dropped: by the next ``get`` or ``save`` of any user, or by a timer
     about a second later if there is none. An erasure reaches only one process, and nobody asks for that user
-    again, so the copy of another one must not live on. None is for a store that holds the only copy.
+    again, so the copy of another one must not live on. None is for a store that holds the only copy; what
+    the bound then drops is lost (a run without a repository, which strict environments refuse).
     """
 
-    def __init__(self, *, ttl_seconds: float | None = None, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        max_profiles: int = _DEFAULT_MAX_CACHED_PROFILES,
+        ttl_seconds: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_profiles = max_profiles
         self._ttl_seconds = ttl_seconds
         self._clock = clock
-        self._profiles: dict[UUID, PersonalityProfile] = {}
+        self._profiles: OrderedDict[UUID, PersonalityProfile] = OrderedDict()  # the longest unused first
         self._cache_timestamps: dict[UUID, float] = {}  # the oldest first
         # Weak: a lock lives only while a call holds it or waits for it.
         self._locks: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
@@ -101,14 +116,19 @@ class ProfileStore:
     def get(self, user_id: UUID) -> PersonalityProfile | None:
         """Get profile by user ID, or None if there is none or it has expired."""
         self._drop_expired()
-        return self._profiles.get(user_id)
+        profile = self._profiles.get(user_id)
+        if profile is not None:
+            self._profiles.move_to_end(user_id)
+        return profile
 
     async def save(self, profile: PersonalityProfile) -> PersonalityProfile:
         """Save profile. The caller holds the user's lock."""
-        self._drop(profile.user_id)  # so that its new timestamp comes last
+        self._drop(profile.user_id)  # so that it and its new timestamp come last
         self._profiles[profile.user_id] = profile
         self._cache_timestamps[profile.user_id] = self._clock()
         self._drop_expired()
+        while len(self._profiles) > self._max_profiles:
+            self._drop(next(iter(self._profiles)))
         if self._ttl_seconds is not None:
             asyncio.get_running_loop().call_later(
                 self._ttl_seconds + _EXPIRY_TIMER_MARGIN_SECONDS, self._drop_expired)
@@ -176,6 +196,8 @@ class PersonalityOrchestrator(ServiceBase):
         llm_client: UnifiedLLMClient | None = None,
         repository: PersonalityRepositoryPort | None = None,
         moel_generator: Any | None = None,
+        event_bus: EventBus | None = None,
+        erase_events: Callable[[UUID], Awaitable[int]] | None = None,
     ) -> None:
         self._settings = settings or PersonalityServiceSettings()
         self._trait_detector = trait_detector or TraitDetector(
@@ -185,8 +207,11 @@ class PersonalityOrchestrator(ServiceBase):
         self._style_adapter = style_adapter or StyleAdapter()
         self._moel_generator = moel_generator  # MoEL empathy (ml/empathy.py), optional for MVP
         self._profile_store = ProfileStore(
+            max_profiles=self._settings.max_cached_profiles,
             ttl_seconds=self._settings.profile_cache_ttl_seconds if repository is not None else None)
         self._repository = repository
+        self._event_bus = event_bus
+        self._erase_events = erase_events  # deletes the event rows of a user
         # The users whose erasure this process has seen. The store's tombstone is what lasts.
         self._erased: set[UUID] = set()
         self._initialized = False
@@ -256,7 +281,7 @@ class PersonalityOrchestrator(ServiceBase):
             # behind the database. The next read loads what is really there.
             await self._profile_store.delete(profile.user_id)
             if isinstance(e, ProfileErasedError):  # another process erased the user
-                self._erased.add(profile.user_id)
+                await self.purge_user_state(profile.user_id)
             if not isinstance(e, Exception) or isinstance(e, ProfileErasedError | ProfileVersionConflictError):
                 raise
             logger.error("profile_persist_failed", user_id=str(profile.user_id), error_type=type(e).__name__)
@@ -334,8 +359,12 @@ class PersonalityOrchestrator(ServiceBase):
     async def detect_personality(self, request: DetectPersonalityRequest) -> DetectPersonalityResponse:
         """Detect personality traits from text.
 
+        A detection without evidence answers with neutral scores and does not touch the store.
+
         Raises:
-            ProfileErasedError: the user's data has been erased, before or during the detection.
+            ProfileErasedError: the user's data has been erased, before or during the detection. An erasure
+                that this process has not seen (another process, or before a restart) is found only when
+                there is an assessment to store.
         """
         self._refuse_erased(request.user_id)
         start_time = time.perf_counter()
@@ -353,7 +382,10 @@ class PersonalityOrchestrator(ServiceBase):
         evidence = []
         if request.include_evidence:
             evidence = self._extract_evidence(ocean_scores)
-        await self._apply_assessment(request.user_id, ocean_scores)
+        if contributors:
+            await self._apply_assessment(request.user_id, ocean_scores)
+        else:  # no evidence: the neutral answer must not move the profile
+            self._refuse_erased(request.user_id)  # an erasure that came during the detection
         processing_time_ms = (time.perf_counter() - start_time) * 1000
         logger.info("personality_detected", user_id=str(request.user_id), confidence=ocean_scores.overall_confidence, processing_time_ms=round(processing_time_ms, 2))
         return DetectPersonalityResponse(
@@ -467,18 +499,25 @@ class PersonalityOrchestrator(ServiceBase):
         The cache of this process goes first and unconditionally: it holds PHI. If a repository is
         configured, its rows are then erased as the TARGET user (C.2 RLS: an admin's own id would hide
         them) under the fail-loud contract: a failing deleter raises :class:`ErasureIncomplete`, so a
-        partial erasure is never reported as complete. Returns the :class:`ErasureReport`, or ``None``
-        for the in-memory-only fallback.
+        partial erasure is never reported as complete. The event rows about the user go after that, under
+        the same contract; the ``user.deleted`` consumer erases them by itself, so ``build_erasure`` does not
+        cover them. Returns the :class:`ErasureReport`, or ``None`` when nothing but memory held the data.
 
         No profile can be stored for the user again: every later write raises ``ProfileErasedError``,
         here at once, also if the erase failed, and everywhere once the store holds the tombstone.
         """
         if self._repository is None:
             await self.purge_user_state(user_id)
-            logger.info("user_data_erased_memory_only", user_id=str(user_id))
-            return None
+            if self._erase_events is None:
+                logger.info("user_data_erased_memory_only", user_id=str(user_id))
+                return None
+            erasure = UserDataErasure()
+        else:
+            erasure = self.build_erasure()
+        if self._erase_events is not None:
+            erasure.register(_ERASURE_EVENT_ROWS, self._erase_event_rows)
         with acting_as_user(user_id):
-            report = await self.build_erasure().erase(str(user_id), audit_emit=audit_emit)
+            report = await erasure.erase(str(user_id), audit_emit=audit_emit)
         logger.info(
             "user_data_erased",
             user_id=str(user_id),
@@ -506,6 +545,12 @@ class PersonalityOrchestrator(ServiceBase):
         erasure.register(_ERASURE_STORE, _erase_profile)
         return erasure
 
+    async def _erase_event_rows(self, user_id: str) -> int:
+        target = UUID(user_id)
+        # An event that is being captured for this user is stored first, and is then deleted too.
+        async with self._profile_store.user_lock(target):
+            return await self._erase_events(target)
+
     async def purge_user_state(self, user_id: UUID) -> None:
         """Forget the user in this process, and refuse them from now on. Safe to repeat.
 
@@ -514,6 +559,8 @@ class PersonalityOrchestrator(ServiceBase):
         """
         self._erased.add(user_id)
         await self._profile_store.delete(user_id)
+        if self._event_bus is not None:
+            self._event_bus.forget_user(user_id)
 
     async def _get_or_create_profile(self, user_id: UUID) -> PersonalityProfile:
         """A profile the caller may change: the stored one, or a new one. The caller holds the user's lock.
@@ -538,6 +585,8 @@ class PersonalityOrchestrator(ServiceBase):
 
         If another process stored the user's profile after this one read it, the assessment is applied again
         to the newer profile.
+
+        What was stored is then published once (see ``_publish_profile_updated``).
         """
         async with self._profile_store.user_lock(user_id):
             for _ in range(_MAX_WRITE_ATTEMPTS):
@@ -549,9 +598,23 @@ class PersonalityOrchestrator(ServiceBase):
                 except ProfileVersionConflictError:
                     continue
                 await self._cache_profile(profile)
+                await self._publish_profile_updated(profile)
                 return
         logger.error("profile_write_conflicts", user_id=str(user_id), attempts=_MAX_WRITE_ATTEMPTS)
         raise ProfilePersistenceError("the stored personality profile kept changing")
+
+    async def _publish_profile_updated(self, profile: PersonalityProfile) -> None:
+        """Tell the bus that the profile changed: ids and counts only, never trait values (MVP-302).
+
+        The caller holds the user's lock, so the event is captured before an erasure of this process deletes
+        the user's event rows. Nothing is published for an erased user. The bus logs a failing subscriber and
+        goes on: the assessment stays stored.
+        """
+        if self._event_bus is None or profile.user_id in self._erased:
+            return
+        await self._event_bus.publish(ProfileUpdatedEvent.create(
+            profile.profile_id, profile.user_id,
+            assessment_count=profile.assessment_count, version=profile.version))
 
     def _refuse_erased(self, user_id: UUID) -> None:
         if user_id in self._erased:
@@ -563,8 +626,9 @@ class PersonalityOrchestrator(ServiceBase):
             profile.ocean_scores = scores
             profile.assessment_count = 1
         else:
-            profile.ocean_scores = self._aggregate_scores(profile.ocean_scores, scores)
             profile.assessment_count += 1
+            profile.ocean_scores = self._aggregate_scores(
+                profile.ocean_scores, scores, sample_count=profile.assessment_count)
         # B-5: record EVERY assessment (including the first). Previously the first
         # assessment was never appended, leaving len(history) == assessment_count - 1,
         # so stability/trend computation silently missed the earliest data point.
@@ -577,16 +641,38 @@ class PersonalityOrchestrator(ServiceBase):
         profile.updated_at = datetime.now(timezone.utc)
         return profile
 
-    def _aggregate_scores(self, current: OceanScoresDTO, new: OceanScoresDTO) -> OceanScoresDTO:
-        """Aggregate scores using exponential moving average."""
+    def _aggregate_scores(
+        self, current: OceanScoresDTO, new: OceanScoresDTO, *, sample_count: int
+    ) -> OceanScoresDTO:
+        """Aggregate scores using exponential moving average, with one ``TraitScoreDTO`` per trait.
+
+        The bounds come from the aggregate confidence; up to three evidence markers, the new ones first.
+        """
         alpha = 0.3
+        values = {
+            trait: current.get_trait(trait) * (1 - alpha) + new.get_trait(trait) * alpha
+            for trait in PersonalityTrait
+        }
+        confidence = min(0.9, current.overall_confidence * 0.7 + new.overall_confidence * 0.3)
+        margin = 0.15 * (1 - confidence)
+        markers: dict[PersonalityTrait, dict[str, None]] = {trait: {} for trait in PersonalityTrait}
+        for trait_score in (*new.trait_scores, *current.trait_scores):
+            markers[trait_score.trait].update(dict.fromkeys(trait_score.evidence_markers))
         return OceanScoresDTO(
-            openness=current.openness * (1 - alpha) + new.openness * alpha,
-            conscientiousness=current.conscientiousness * (1 - alpha) + new.conscientiousness * alpha,
-            extraversion=current.extraversion * (1 - alpha) + new.extraversion * alpha,
-            agreeableness=current.agreeableness * (1 - alpha) + new.agreeableness * alpha,
-            neuroticism=current.neuroticism * (1 - alpha) + new.neuroticism * alpha,
-            overall_confidence=min(0.9, current.overall_confidence * 0.7 + new.overall_confidence * 0.3),
+            **{trait.value: value for trait, value in values.items()},
+            assessed_at=new.assessed_at,
+            overall_confidence=confidence,
+            trait_scores=[
+                TraitScoreDTO(
+                    trait=trait,
+                    value=value,
+                    confidence_lower=max(0.0, value - margin),
+                    confidence_upper=min(1.0, value + margin),
+                    sample_count=sample_count,
+                    evidence_markers=list(markers[trait])[:3],
+                )
+                for trait, value in values.items()
+            ],
         )
 
     def _compute_stability(self, profile: PersonalityProfile) -> float:

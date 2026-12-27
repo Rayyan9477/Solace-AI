@@ -194,7 +194,8 @@ class NotificationService:
         """
         Send a notification to all recipients across specified channels.
 
-        With a delivery repository, every recipient and channel that is tried leaves one record.
+        With a delivery repository, every recipient and channel that is tried leaves one record. A recipient without a
+        target for a requested channel counts as a failed delivery, so the status is never ``delivered`` then.
 
         Args:
             request: Notification request with template, recipients, and channels;
@@ -229,6 +230,7 @@ class NotificationService:
             )
 
         delivery_tasks = []
+        without_target: list[ChannelType] = []
         for recipient in request.recipients:
             for channel_type in request.channels:
                 target = recipient.get_channel_target(channel_type)
@@ -242,11 +244,14 @@ class NotificationService:
                                 "request_id": str(request.request_id),
                                 "user_id": str(recipient.user_id) if recipient.user_id else None,
                                 "priority": request.priority.value,
+                                "template_type": request.template_type.value,
                             },
                             kind=str(request.metadata.get("kind", "api")),
                             subject_user_id=recipient.user_id,
                         )
                     )
+                else:
+                    without_target.append(channel_type)
 
         if not delivery_tasks:
             logger.warning("notification_no_valid_targets",
@@ -261,10 +266,14 @@ class NotificationService:
                 error_message="No valid delivery targets found",
             )
 
+        if without_target:
+            logger.warning("notification_targets_missing", request_id=str(request.request_id),
+                           channels=sorted({c.value for c in without_target}), missing=len(without_target))
+
         results = await asyncio.gather(*delivery_tasks, return_exceptions=True)
         delivery_results = []
         successful = 0
-        failed = 0
+        failed = len(without_target)
 
         for result in results:
             if isinstance(result, DeliveryResult):

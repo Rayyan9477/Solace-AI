@@ -90,9 +90,11 @@ async def test_a_change_without_an_answer_leaves_one_error_row(h, monkeypatch, w
     assert audit_runtime.sanitize_details(kw["details"]) == kw["details"] == {"reason_code": "change_unconfirmed"}
     assert path.rsplit("/", 1)[1] not in repr(h.calls) or way != "link"
 
-    h.calls.clear()  # the repeat finds the alert taken over, and has no row (WS-13.15)
+    h.calls.clear()  # the repeat finds the alert taken over, and has no row of a change (WS-13.15)
     assert (await h.client.post(path)).status_code == 200
-    assert h.calls == []
+    # The clinician who has the alert is told the patient again, which is a read (WS-13.16).
+    assert [(event_type, kw["action"], kw["subject_user_id"]) for event_type, kw in h.calls] == (
+        [(AuditEventType.PHI_READ, "acknowledge_repeat", str(episode.user_id))] if way == "acknowledge" else [])
 
 
 @pytest.mark.parametrize("way", WAYS)

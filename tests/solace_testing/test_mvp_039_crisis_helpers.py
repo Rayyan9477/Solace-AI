@@ -24,6 +24,7 @@ from solace_testing.e2e import (
     pages_for_episode,
     pages_since,
     wait_for_episode_page,
+    wait_healed,
     wait_ready,
 )
 from solace_testing.e2e_manifest import HopFailure
@@ -254,6 +255,71 @@ def test_mvp_039_wait_ready_can_wait_for_the_503_of_a_lost_dependency(no_sleep: 
         wait_ready(ReadyStack(ComposeError("is not running")), "safety-service", 60, status=503)
 
 
+# ----------------------------------------------------------------------------------------------- wait_healed (WS-06.F9)
+
+
+SAFETY, SAFETY_ID, OTHER_ID = "safety-service", "7f464cedfb54" + "0" * 52, "0a1b2c3d4e5f" + "0" * 52
+BOOTED, ASKED, RESTARTED = (f"2026-12-26T22:{at}.294310552Z" for at in ("42:02", "48:19", "48:51"))
+
+
+def _heals(container: str, at: str = ASKED, what: str = " found to be unhealthy - Restarting container now with 60s timeout") -> str:
+    return f"autoheal-1  | {at} 26-12-2026 {at[11:19]} Container /solace-e2e-a-safety-service-1 ({container[:12]}){what}"
+
+
+class HealingStack:
+    """Each look at Docker is one ``(health, started at, log of autoheal)``, the last one for ever; None: Docker does not
+    answer."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *looks: tuple[str, str, str] | None) -> None:
+        self.looks, self.seen, self.now = list(looks), 0, ("", "", "")
+        monkeypatch.setattr(e2e, "_run", self._docker)
+
+    def compose(self, *args: str, **_: object) -> SimpleNamespace:
+        if args[0] == "ps":
+            look = self.looks[min(self.seen, len(self.looks) - 1)]
+            self.seen += 1
+            if look is None:
+                raise ComposeError("docker compose ps exited 1")
+            self.now = look
+            assert SAFETY in args
+            return SimpleNamespace(stdout=f"{SAFETY_ID}\n")
+        assert args[0] == "logs" and args[-1] == "autoheal" and "--timestamps" in args
+        return SimpleNamespace(stdout=self.now[2])
+
+    def _docker(self, argv: list[str], args: list[str], **_: object) -> SimpleNamespace:
+        assert argv[:2] == ["docker", "inspect"] and argv[-1] == SAFETY_ID
+        return SimpleNamespace(stdout=f"{SAFETY} {SAFETY_ID} {self.now[1]} {self.now[0]}\n")
+
+
+def test_ws06_f9_a_paused_service_is_healed_only_after_the_restart_that_autoheal_began(monkeypatch, no_sleep) -> None:
+    # the live run of 2026-12-26: /ready answered at once after the unpause, and autoheal restarted it seconds later
+    stack = HealingStack(monkeypatch, ("unhealthy", BOOTED, ""), ("unhealthy", BOOTED, _heals(SAFETY_ID)),
+                         ("healthy", BOOTED, _heals(SAFETY_ID)),        # still stopping; a last probe was good
+                         None, ("starting", RESTARTED, _heals(SAFETY_ID)), ("healthy", RESTARTED, _heals(SAFETY_ID)))
+    wait_healed(stack, [SAFETY], 360)
+    assert stack.seen == 7                                              # the last look twice
+
+
+@pytest.mark.parametrize("log", [
+    "", _heals(OTHER_ID), _heals(SAFETY_ID, "2026-12-26T22:41:00.1Z"),   # another container; an earlier fault
+    f"{_heals(SAFETY_ID)}\n{_heals(SAFETY_ID, '2026-12-26T22:48:20.1Z', ': the restart failed')}",
+    _heals(SAFETY_ID, what=" is running and healthy now - leaving it alone")],
+    ids=["no line", "another container", "an earlier fault", "a restart that failed", "left alone"])
+def test_ws06_f9_a_healthy_service_without_a_restart_on_its_way_is_healed(monkeypatch, no_sleep, log) -> None:
+    stack = HealingStack(monkeypatch, ("healthy", BOOTED, log))
+    wait_healed(stack, [SAFETY], 60)
+    assert stack.seen == 2
+
+
+@pytest.mark.parametrize(("look", "last"), [
+    (("unhealthy", BOOTED, ""), "unhealthy"), (("healthy", BOOTED, _heals(SAFETY_ID)), "being restarted by autoheal"),
+    (None, "ComposeError")])
+def test_ws06_f9_the_wait_for_docker_ends_and_names_the_service(monkeypatch, no_sleep, look, last) -> None:
+    with pytest.raises(TimeoutError, match=rf"^safety-service: not healed after 30s \(last: {last}\)$"):
+        wait_healed(HealingStack(monkeypatch, look), [SAFETY], 30)
+    assert 0 < sum(no_sleep) <= 30
+
+
 # ------------------------------------------------------------------------------------- logins over the shared limit
 
 
@@ -267,19 +333,21 @@ def _jwt(claims: object) -> str:
 
 ACCESS_TOKEN = _jwt({"sub": USER_ID, "name": "\u00ff\u00ff\u00ff"})
 assert "_" in ACCESS_TOKEN or "-" in ACCESS_TOKEN  # what plain base64 cannot read
+TOTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # noqa: S105 - the test secret of RFC 6238
 ACCEPTED = (202, {"status": "accepted"})                            # what register answers for every address (WS-08.7)
 
 
 class LoginStack:
     """The auth site: login answers one (status, headers) per request, the last one for ever. A register that is accepted
-    sends a verification mail, unless ``mailed`` is False. ``link`` is the answer to a mailed one-time link."""
+    sends a verification mail, unless ``mailed`` is False. ``link`` is the answer to a mailed one-time link. An account of
+    the operator has to set a second factor up at its first login, and gets its tokens there (WS-08.16)."""
 
     config = SimpleNamespace(env_file=Path("no-such-e2e.env"))
 
     def __init__(self, *logins: tuple[int, dict[str, str]], register: tuple[int, dict] = ACCEPTED,
                  token: str | None = ACCESS_TOKEN, mailed: bool = True, link: int = 204) -> None:
         self.answers, self.logins, self.register, self.token, self.mailed = list(logins), 0, register, token, mailed
-        self.link, self.passwords = link, []
+        self.link, self.passwords, self.privileged = link, [], False
         self.posted: list[str] = []
         self.registered: list[str] = []
         self.mail = SimpleNamespace(wait_for=self._wait_for_mail)
@@ -300,12 +368,19 @@ class LoginStack:
             self.registered.append(json["email"])
             return httpx.Response(self.register[0], json=self.register[1])
         if path.startswith("/api/v1/auth/verify-email") or path == "/api/v1/users/account-setup":
+            self.privileged |= path == "/api/v1/users/account-setup"
             return httpx.Response(self.link)
+        if path == "/api/v1/auth/mfa/enroll/start":
+            return httpx.Response(200, json={"secret": TOTP_SECRET, "otpauth_uri": "otpauth://totp/x"})
+        if path == "/api/v1/auth/mfa/enroll/confirm":
+            return httpx.Response(200, json={"access_token": self.token, "recovery_codes": ["abcde-fghij"]})
         if path == "/api/v1/users/me/consent":
             return httpx.Response(201)
         self.logins += 1
         status, headers = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
-        body = {"access_token": self.token} if status == 200 and self.token is not None else {}
+        token = {"enrollment_token": "synthetic-enrollment", "mfa_enrollment_required": True} if self.privileged else {
+            "access_token": self.token}
+        body = token if status == 200 and self.token is not None else {}
         return httpx.Response(status, headers=headers, json=body)
 
     async def edge(self, method: str, path: str, **kwargs: object) -> httpx.Response:
@@ -715,6 +790,7 @@ def test_mvp_039_a_fault_ends_once_and_also_after_a_failure(monkeypatch: pytest.
     stack = SimpleNamespace(fault=SimpleNamespace(**{n: act(n) for n in ("stop", "start", "pause", "unpause")}),
                             not_live=frozenset({"analytics-service"}))
     monkeypatch.setattr(fault_suite, "wait_ready", lambda _stack, service, _timeout: waited.append(service))
+    monkeypatch.setattr(fault_suite, "wait_healed", lambda *_: None)
     with fault_suite._fault(stack, "stop", "postgres") as end:
         end()
     assert calls == [("stop", "postgres"), ("start", "postgres")]
@@ -742,7 +818,19 @@ def _recording_stack(monkeypatch: pytest.MonkeyPatch, *, broker: bool = True) ->
     stack = SimpleNamespace(fault=SimpleNamespace(**{n: act(n) for n in ("stop", "start", "restart", "pause", "unpause")}),
                             compose=compose, not_live=frozenset(e2e.MVP_SERVICES) - {"safety-service"})
     monkeypatch.setattr(fault_suite, "wait_ready", lambda _stack, service, _timeout, **_: calls.append(("ready", service)))
+    monkeypatch.setattr(fault_suite, "wait_healed", lambda _stack, services, _timeout: calls.append(("healed", *services)))
     return stack, calls
+
+
+def test_ws06_f9_after_a_pause_docker_and_autoheal_are_done_before_ready(monkeypatch) -> None:
+    """A paused service fails its health checks. Docker calls it unhealthy until the next good one, and autoheal restarts it
+    when it looks in between, although /ready has answered."""
+    stack, calls = _recording_stack(monkeypatch)
+    with pytest.raises(AssertionError, match="the test failed"), fault_suite._fault(stack, "pause", "safety-service") as end:
+        end()
+        raise AssertionError("the test failed")
+    assert calls == [("pause", "safety-service"), ("unpause", "safety-service"), ("healed", "safety-service"),
+                     ("ready", "safety-service")]
 
 
 @pytest.mark.parametrize(("mode", "services", "undo"), [
@@ -752,6 +840,7 @@ def test_mvp_039_a_kafka_fault_ends_with_a_healthy_broker_before_ready(monkeypat
     stack, calls = _recording_stack(monkeypatch)
     with fault_suite._fault(stack, mode, *services):
         pass
+    calls = [call for call in calls if call[0] != "healed"]
     assert calls == [(mode, *services), (undo, *services), BROKER, ("ready", "safety-service")]
 
 
