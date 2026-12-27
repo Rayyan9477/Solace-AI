@@ -58,10 +58,10 @@ index 3c17c69..8e56673 100644
    names the two custodians (X-07). Until then the SOPS file and its history are the only
 diff --git a/docs/mvp/exec-state/reports/WS-03.F7-report.md b/docs/mvp/exec-state/reports/WS-03.F7-report.md
 new file mode 100644
-index 0000000..3376b7b
+index 0000000..c4a9425
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.F7-report.md
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,183 @@
 +# WS-03.F7 report: after a restore or a rollback nobody is lost and nothing old comes back
 +
 +## What was built
@@ -215,8 +215,38 @@ index 0000000..3376b7b
 +Hand-off: `deploy/backup/solace-restore.sh` (not a declared file) offers both timelines as equal choices, and says nothing when the target
 +knows the newer one. It could refuse, or warn, when `recovered_to` or the start of the followed timeline shows that the asked time was
 +left behind by an earlier restore.
++
++## Fix round 3
++
++The one finding is closed. Base of the round: the tree of `WS-03.F7:fix2-head`.
++
++| Finding | What changed |
++|---|---|
++| R2-CRITICAL-1 | "A second restore in the same incident" now decides by the moment when the first restore was **made**, in a table of three rows: before its time (leave the option out), between its time and that moment (`--timeline <n>`), after that moment (leave it out, or the newer number). It warns against "none for everything" after the refusal on the old timeline, and says how to find the number after more than one restore (`completed_at` and `timeline` in `manifest.json`). |
++
++The same limit is now in every other place with the rule: the bullet under "Commands", the paragraph about `--timeline`, and the row
++`the present database is on timeline ...`. Two more places led to the same mistake: the row `the target time is later than the last
++archived change` offered "none" without a condition, and point 2 of the checklist sent every early `recovered_to` to the older
++timeline. The rule for `begins_too_late` stays: `since=` of a joined list is the earliest one, so it is always before the first restore.
++The text now gives this reason.
++
++**RED** on the runbook of before: the new case in `test_mvp_352_deploy_runbook.py` 1 failed, 101 passed, 2 skipped. **GREEN:** 102 passed,
++2 skipped. The new case in `test_ws03_f7_second_restore.py` runs the finding with real containers: the old timeline refuses the time; without
++the option the restore gives rows 1 and 10; the old timeline without a time gives rows 1 and 2 with exit 0 and an early `recovered_to`;
++the number from the manifest repairs that. It has no RED, because it proves facts about `solace-restore`. Its first run failed on a wrong
++field name in the test itself (`finished_at`, now `completed_at`).
++
++**Regression** (with `SOLACE_REQUIRE_REALINFRA=1`): test_mvp_352 and test_mvp_242 182 passed; services/user-service/tests 2923 passed;
++tests/realinfra/identity-auth-mfa 105 passed; tests/realinfra/accounts-roster-consent-erasure 231 passed; tests/scripts 342 passed, 27 skipped;
++the restore test and test_mvp_037 (backup_restore, backup_cli) 24 passed.
++
++Not verified: a time in the first minutes after a restore, before the agent has finished its new base backup. There the manifest names the
++older timeline; the restore then refuses the time, or `recovered_to` is too early, and the runbook says what to do in both cases.
++
++Hand-off, added to that of round 2: the refusal in `deploy/backup/solace-restore.sh` offers "none for everything" also when a newer timeline
++exists. It could name the newer one instead.
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index 7e12a61..1fdcb36 100644
+index 7e12a61..1be3e90 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
 @@ -42,8 +42,12 @@ As root, in the repository root (`/opt/solace` on the AWS host), once in each sh
@@ -245,7 +275,7 @@ index 7e12a61..1fdcb36 100644
  - `backup age-metric <seconds>` is for drills of the two alerts. It only makes the stamps older. First run
    `docker compose stop pg-backup`, because the running agent stamps again within 30 s.
  
-@@ -81,11 +87,88 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -81,11 +87,92 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
  
  - **The volume or the host is lost:** restore everything.
  - **Wrong data was written or deleted:** choose a time just before it. Every change after that time is lost, new crisis
@@ -317,28 +347,32 @@ index 7e12a61..1fdcb36 100644
 +one never had what the first restore left behind, and the old one has nothing of what was written since. So compare the time
 +that you want with two others: the time to which the first restore went, and the moment when you made it.
 +
++The table is for **one** earlier restore. If you have restored more than once, a wrong one included, each of them began a timeline of
++its own: do not use the table, and always give `--timeline <n>`. The number is the `timeline` in the `manifest.json` of the newest base
++backup whose `completed_at` is before the time that you want.
++
 +| What you want back | The option |
 +|---|---|
 +| A time before the one to which the first restore went | Leave it out. When the restore asks for a number, either will do. |
 +| A time between that one and the moment when you made the first restore, or everything up to that moment | **`--timeline <n>`**, the older number: the one that the first restore of this incident printed, `restoring ..., timeline <n>`. |
 +| A time after you made the first restore, or everything up to now | **Leave it out.** When the restore asks for a number, take the newer one. |
-+
-+The wrong timeline **can give a wrong database without an error**:
  
 -  ```bash
 -  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT user_id, requested_at FROM erasure_requests ORDER BY requested_at DESC LIMIT 200"
 -  ```
++The wrong timeline **can give a wrong database without an error**:
++
 +- On the new one, a time from the second row is accepted, and you get the same too early database again.
 +- On the old one, a time from the third row is refused as `later than the last archived change`. Do not take "none" then: that gives
 +  the database of the moment before the first restore, with its mistakes, and without everything that was written since.
 +
 +So look at the last line of the restore: `recovered_to` must be close to the time that you want. If it is not, restore once more, with
-+the right timeline; nothing on the target is lost by it. After more than one restore, take the number of the newest base backup that was
-+complete before the time that you want: `completed_at` and `timeline` in its `manifest.json`.
++the right timeline; nothing on the target is lost by it. That is then more than one restore, so take the number from the manifest, as
++above the table.
  
  ### Restore on the same host
  
-@@ -125,8 +208,12 @@ full, the restore says `cannot write ... to the volume pg_wal_restore` and has c
+@@ -125,8 +212,12 @@ full, the restore says `cannot write ... to the volume pg_wal_restore` and has c
  newer base backup, which needs less WAL. Do not delete the old data volume for it: it may hold the last changes.
  
  **`--timeline <n>`** follows an older timeline. Every restore starts a new one, and by default the next restore follows the
@@ -353,7 +387,7 @@ index 7e12a61..1fdcb36 100644
  
  ### When the keys do not fit
  
-@@ -160,31 +247,204 @@ the audit trail would no longer verify. A signing key that differs is only repor
+@@ -160,31 +251,204 @@ the audit trail would no longer verify. A signing key that differs is only repor
  
  ### Before the services start again
  
@@ -391,29 +425,19 @@ index 7e12a61..1fdcb36 100644
 +
 +**2. See what is left to do.** The command compares the restored database with the list. It exits 4 while something is left to do
 +(`todo=yes`), and 0 when nothing is. Its lines with `todo=no` are for a person to know.
- 
- ```bash
--docker compose up -d --wait postgres
++
++```bash
 +docker compose exec -T postgres psql -U postgres -d solace < scripts/db/crisis_events.sql
 +docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - --target-time <TARGET_TIME> < /etc/solace/restore-list.json
- ```
- 
--1. **Old crisis events.** Rows that waited in `event_outbox` at the restored time are sent at the first start, and page
--   clinicians for crises that may be over. Look at them as in DEPLOY.md, section 6.4, and decide with the clinical lead.
--2. **Erased accounts.** Accounts erased after the restored time are back. Erase each one of the saved list again before
--   users can log in. Without a list, ask support which deletions were confirmed since then.
--3. **Database passwords.** When one was rotated after the restored time, the roles have the old one again: run
--   "Database passwords" of `secrets.md`.
--4. **Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so rotate the key that
--   signs the user tokens (`AUTH_PRIVATE_KEY_PEM`) and render again. Do it as after a compromise ("Rotate a secret" of
--   `secrets.md`), never with `new_jwt_key`, which keeps the old tokens valid. Every user then has to log in again.
++```
++
 +- **Without a list** (a restore of everything), run this in its place, here and in point 8. It needs no file, and names the erasures
 +  that are not confirmed, and whether nobody is on call:
 +  `docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --no-list`
 +- `<TARGET_TIME>` is the `--target-time` of the restore. **Look first that `recovered_to`, in the last line of the restore, is close to
 +  it.** The command only knows the time that you type. When `recovered_to` is much earlier although people used the app until
-+  `<TARGET_TIME>`, the restore followed the wrong timeline: do not go on, and restore again with the one that the table of
-+  [a second restore](#a-second-restore-in-the-same-incident) gives for this time.
++  `<TARGET_TIME>`, the restore followed the wrong timeline: do not go on, and restore again. That is more than one restore, so give
++  `--timeline` with the number from the manifest ([a second restore](#a-second-restore-in-the-same-incident)).
 +- `check=list state=begins_too_late`: the list begins after that time, and nothing knows what was changed between the two. Do not go
 +  on. Restore once more, in either case **with `--timeline <n>`**, the number that the first restore of this incident printed
 +  (`restoring ..., timeline <n>`), because the time that `since=` names is before that restore:
@@ -450,8 +474,7 @@ index 7e12a61..1fdcb36 100644
 +old on-call list. Point 5 starts the services with the new key. Every user then has to log in again.
 +
 +**5. Start the services, but neither Caddy nor the one that pages.**
- 
--Then start everything:
++
 +```bash
 +docker compose config --services | grep -vxE 'caddy|notification-service' | xargs docker compose up -d --force-recreate
 +docker compose ps -a
@@ -461,9 +484,8 @@ index 7e12a61..1fdcb36 100644
 +
 +**6. Old passwords and second factors.** The restore brought back every password and second factor that was replaced since then,
 +also one that was replaced because somebody else had it.
- 
- ```bash
--docker compose up -d --force-recreate
++
++```bash
 +docker compose run --rm --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane < /etc/solace/restore-list.json
 +docker compose run --rm --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane --confirm < /etc/solace/restore-list.json
 +```
@@ -540,17 +562,29 @@ index 7e12a61..1fdcb36 100644
 +within about an hour. An account that the restored database does not know shows `no_account`, which is no error.
 +
 +**9. One test page.** Tell the people on call by phone that it comes. It looks like a real page, and it is about nobody:
-+
-+```bash
+ 
+ ```bash
+-docker compose up -d --wait postgres
 +as_admin "$V1/users/on-call-clinicians"
 +docker compose run --rm --no-deps -T user-service python -m scripts.send_test_page --operator ops.jane --confirm
-+```
-+
+ ```
+ 
+-1. **Old crisis events.** Rows that waited in `event_outbox` at the restored time are sent at the first start, and page
+-   clinicians for crises that may be over. Look at them as in DEPLOY.md, section 6.4, and decide with the clinical lead.
+-2. **Erased accounts.** Accounts erased after the restored time are back. Erase each one of the saved list again before
+-   users can log in. Without a list, ask support which deletions were confirmed since then.
+-3. **Database passwords.** When one was rotated after the restored time, the roles have the old one again: run
+-   "Database passwords" of `secrets.md`.
+-4. **Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so rotate the key that
+-   signs the user tokens (`AUTH_PRIVATE_KEY_PEM`) and render again. Do it as after a compromise ("Rotate a secret" of
+-   `secrets.md`), never with `new_jwt_key`, which keeps the old tokens valid. Every user then has to log in again.
 +Go on when a primary has the page. The link in it works only once Caddy runs, so let them acknowledge it then.
-+
+ 
+-Then start everything:
 +**10. Start Caddy,** and look whether the database is backed up again:
-+
-+```bash
+ 
+ ```bash
+-docker compose up -d --force-recreate
 +docker compose up -d --force-recreate caddy
  docker compose run --rm backup status
  ```
@@ -572,16 +606,16 @@ index 7e12a61..1fdcb36 100644
  
  ## The drill, every month
  
-@@ -222,7 +482,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
+@@ -222,7 +486,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
  | `the upload of ... to S3 failed` | It is repeated. Look at the instance role, the KMS key and the bucket. |
  | `Postgres does not answer` | Look at `docker compose ps postgres`. |
  | `... only on its own volume` | The agent could not get the last WAL from Postgres when it stopped. The data volume has the only copy: do not remove it. `pg-restore --wipe` uses it. |
 -| `the target time is later than the last archived change` | Choose an earlier time, or none. |
-+| `the target time is later than the last archived change` | Choose an earlier time, or none. But when your time is after an earlier restore was made, and you gave its older `--timeline`, take neither: leave `--timeline` out ([which timeline](#a-second-restore-in-the-same-incident)). |
++| `the target time is later than the last archived change` | Choose an earlier time, or none. But when your time is after an earlier restore was made, and you gave its older `--timeline`, take neither: leave `--timeline` out ([which timeline](#a-second-restore-in-the-same-incident)); after more than one restore, a wrong one included, give the number from the manifest instead. |
  | `the WAL file ... is missing, and the database is known to have gone further` | The archiving was off for a time (the agent was stopped for more than an hour), or the file was lost. Start from a newer base backup, or use `--accept-loss`. |
  | `the WAL file ... cannot be decrypted` | It is damaged, or from after a key rotation. With a `--target-time` before the rotation it is not needed. Otherwise use the key of that time, or `--accept-loss`. |
  | `cannot write ... to the volume pg_wal_restore` | The disk is full. See "Disk space" above. `--accept-loss` does not help, and no backup is damaged. |
-@@ -231,7 +491,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
+@@ -231,7 +495,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
  | `cannot write to the volume pg_wal_spool` | The disk was full when `pg-backup` stopped. Nothing is lost: Postgres keeps the WAL that it cannot copy, but on the same disk. Free some space and start `pg-backup`. |
  | `the history file ... is missing or cannot be decrypted` | A later restore was made under another key. Use `--timeline` with the number of the base backup (`timeline` in its `manifest.json`). |
  | `... is not on the way to timeline ...` | A later restore went back to a time before that base backup was complete. Take another one, or `--timeline`. |
@@ -2823,10 +2857,10 @@ index 36a98e8..e865839 100644
      text = _part("Rollback")
      copy = "cp -a /opt/solace.failed/deploy/secrets/. /opt/solace/deploy/secrets/"
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
-index 9b4e328..b157f8f 100644
+index 9b4e328..a790848 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
-@@ -512,9 +512,345 @@ def test_limitations_name_what_the_backup_does_not_cover():
+@@ -512,9 +512,360 @@ def test_limitations_name_what_the_backup_does_not_cover():
          assert needle in text, needle
  
  
@@ -2957,6 +2991,21 @@ index 9b4e328..b157f8f 100644
 +    # the check of the restored time must not send to the older one for every time
 +    [look] = [part for part in re.split(r"\n(?=- )", _points()[2]) if "Look first that" in part]
 +    assert "`--timeline <n>`" not in look and "a-second-restore-in-the-same-incident" in look
++
++
++def test_after_more_than_one_restore_the_number_comes_from_the_manifest():
++    """Every restore begins a timeline of its own, a wrong one too. Then "the newer one" of the table is the wrong one, and the
++    question that the script asks without the option leads back to it (WS-03.F7-R3-CRITICAL-1)."""
++    second = _raw_step(BACKUP_RUNBOOK, "Choose the point").split("#### A second restore", 1)[1]
++    before_the_table = " ".join(second.split("\n| What you want back", 1)[0].split())
++    assert "The table is for **one** earlier restore" in before_the_table and "a wrong one included" in before_the_table
++    rule = before_the_table.split("The table is for **one** earlier restore", 1)[1]
++    assert "always give `--timeline <n>`" in rule and "`completed_at`" in rule and "`manifest.json`" in rule
++    # A wrong restore has just been made at both places, so neither may send the operator to the table.
++    [look] = [part for part in re.split(r"\n(?=- )", _points()[2]) if "Look first that" in part]
++    [refused] = [line for line in BACKUP_RUNBOOK.splitlines() if line.startswith("| `the target time is later than the last arch")]
++    for text in (" ".join(look.split()), refused):
++        assert "more than one restore" in text and "the table" not in text
 +
 +
 +SECRETS_RUNBOOK = (REPO / "docs/runbooks/secrets.md").read_text(encoding="utf-8")

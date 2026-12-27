@@ -84,10 +84,10 @@ index 899c56b..ff280fc 100644
  
 diff --git a/docs/mvp/exec-state/reports/WS-15.F5-report.md b/docs/mvp/exec-state/reports/WS-15.F5-report.md
 new file mode 100644
-index 0000000..6803e26
+index 0000000..99db4a5
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.F5-report.md
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,258 @@
 +# WS-15.F5 report: a crisis is remembered without a lock for ever; the risk belongs to the person; one chat is one session
 +
 +Status: DONE_WITH_CONCERNS. Base tree `478a42e85b719a43b409050142cb371539313808`; the head tree is in `snapshots.log`
@@ -285,6 +285,67 @@ index 0000000..6803e26
 +- A message that was sent before the crisis, but is processed after it, counts as one of the three turns in therapy and not in the
 +  orchestrator. The 30 minutes hold in both.
 +- The end of the watch is compared with the clock of therapy. A difference of some seconds moves the window by as much.
++
++## Fix round 2
++
++Base tree `134cfa81b1bbb7cc7b754234276a924756abaf0c`; the head tree is in `snapshots.log` (`WS-15.F5:fix2-head`).
++All four findings were right and all four are closed.
++
++**R1-SPEC-1.** Section 6 now names every ELEVATED message that therapy does not get: general chat, a request for an assessment
++(assessment and diagnosis agents), and a call to the therapy service that fails. The document test reads it.
++
++**R1-SPEC-2.** The therapy agent writes the provider's list of contacts in the form of the orchestrator
++(`_with_our_list`). `with_safety_footer` then finds its own lines and adds nothing.
++- *Why not leave the list out in therapy:* then a reply would have no contacts if the caller fails to add them. Here nothing is
++  ever removed: when the two forms or the locales differ, the footer comes as before.
++- Same class, also closed: the safety check-in (LLM down), and a message at ELEVATED without any watch.
++
++**R1-CRITICAL-1.** `_look_for_watch` says for each refused message whether the person's watch runs: by the caller, by this
++worker, then by the shared record. It covers a session that has ended or was never seen, and one of another user, on one or
++two workers. A refused or failed LOW message in the watch is now ELEVATED as well.
++- As WS-15.F2 has it, a refused message is counted in no watch, so its 30 minutes alone end it there.
++
++**R1-CRITICAL-2.** A new optional field `crisis_watch_unknown`. That one turn has the crisis prompt, no exposure, the resources and
++the check-in as fallback; nothing goes into the session, the record of the person or Postgres. Same class, also closed:
++- With the safety service down, the graph itself raises a calm message to ELEVATED in a watch. Such a level has no detection label,
++  and the agent no longer sends it as found (`_found_level`).
++- Inside therapy, "nobody can say" (`unknown`) is now apart from "runs" (`watched`), so a silent store records nothing either.
++
++**RED** (the new field was accepted but had no effect): therapy `16 failed, 6 passed` of the cases of this round (`False != True` for `crisis_watch`,
++`LOW == ELEVATED`, no resources in `a reply`), and the document test; orchestrator `7 failed, 10 passed` (`{2} == {1}` for how often a
++contact is shown, `'ELEVATED' == 'NONE'`). Five parameters of `test_what_the_agent_says_of_the_watch` expected ELEVATED, which is what
++CRITICAL-2 calls wrong; they now expect NONE and the mark.
++
++**GREEN:** therapy file 102, orchestrator file 33 passed.
++
++**Mutants** on a copy, control green: 29. 22 were caught at once. Five got a stronger test and are caught now. Two showed that the look
++at the leftover copies of the session did nothing, because their risk is always in what the worker knows; that code is gone.
++
++**Regression**
++@@TABLE@@
++
++ruff: no new finding.
++
++**Existing tests:** `test_ws_15_f2_crisis_watch.py`, `test_a_marker_that_does_not_tell_of_the_watch`: the setup also deletes the record of the
++person, which an older release did not write; the assertion is unchanged. `test_mvp_078_therapy_contract.py` and
++`tests/contracts/orchestrator__therapy/message.json`: the request has the new field.
++
++**Proposed rulings**
++11. A watch that the caller cannot read makes one turn strict and is no risk of the person - a read fault must not become a lasting
++    record - cost if wrong: after such a fault the next calm turn is an ordinary one, if the watch can be read again.
++12. A level in a watch that no check has found is not sent as found - therapy hears of the watch itself - cost if wrong: while the
++    safety service is down, a calm message in the watch no longer starts the window again.
++13. The agent brings the list of contacts into the form of the orchestrator - it removes nothing - cost if wrong: contacts twice, as before.
++
++**Hand-offs**
++- Controller: the report from the graph (fix round 1) has to cover the general chat, assessment and diagnosis, and a failed call.
++- Owner of `safety_copy.py`: `with_safety_footer` could look for the contacts and not for its exact lines. `_with_our_list` would then go.
++- Deploy therapy first: an older one ignores `crisis_watch_unknown`, and a turn with an unknown watch would then be an ordinary one.
++
++**Limits**
++- A LOW finding of the safety service in an unknown watch still goes into the record as ELEVATED: the flags do not keep the level from
++  before the raise. It is on the careful side and section 6 says so.
++- When the LLM names one of the contacts in its own words, that one can still show twice: in the text and in the list.
 diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
 index bb6f474..b3a5db1 100644
 --- a/services/memory_service/src/api.py
@@ -441,21 +502,22 @@ index 0000000..af6369f
 +    assert ContextAssemblyRequest(user_id=uuid4()).summarize_previous is False
 +    assert ContextAssemblyRequest(**THERAPY_CONTEXT_REQUEST_EXAMPLE).summarize_previous is False
 diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
-index d25dbee..c02e591 100644
+index d25dbee..a1f3cce 100644
 --- a/services/orchestrator_service/src/agents/therapy_agent.py
 +++ b/services/orchestrator_service/src/agents/therapy_agent.py
-@@ -13,8 +13,9 @@ import structlog
+@@ -13,8 +13,10 @@ import structlog
  from pydantic import AliasChoices, Field
  from pydantic_settings import BaseSettings, SettingsConfigDict
  
 -from solace_clinical import DEFAULT_LOCALE
-+from solace_clinical import DEFAULT_LOCALE, crisis_resources
++from solace_clinical import DEFAULT_LOCALE, UNDETERMINED_LOCALE, crisis_resources, served_locale
++from solace_clinical.resources import FALLBACK_RESOURCES
  
 +from ..events import session_uuid
  from ..infrastructure.clients import (
      agent_client,
      agent_node_budget,
-@@ -23,11 +24,14 @@ from ..infrastructure.clients import (
+@@ -23,11 +25,14 @@ from ..infrastructure.clients import (
      invalid_settings,
      record_fallback,
  )
@@ -470,7 +532,7 @@ index d25dbee..c02e591 100644
  from .provider_sessions import (
      ProviderRisk,
      answer_body,
-@@ -196,9 +200,17 @@ class TherapyServiceClient:
+@@ -196,9 +201,17 @@ class TherapyServiceClient:
          conversation_history: list[dict[str, str]],
          *,
          locale: str = DEFAULT_LOCALE,
@@ -489,7 +551,7 @@ index d25dbee..c02e591 100644
          # REV-31: the therapy service mounts its router under /api/v1/therapy
          # (main.py include_router prefix). The bare /sessions/... path 404'd, and
          # the orchestrator silently degraded to a canned therapy reply.
-@@ -210,6 +222,10 @@ class TherapyServiceClient:
+@@ -210,6 +223,10 @@ class TherapyServiceClient:
                  "message": message,
                  "conversation_history": conversation_history,
                  "locale": locale,
@@ -500,7 +562,7 @@ index d25dbee..c02e591 100644
              },
              user_id=user_id,
              idempotency_key=idempotency_key,
-@@ -231,6 +247,57 @@ def _uuid(value: Any) -> UUID | None:
+@@ -231,6 +248,58 @@ def _uuid(value: Any) -> UUID | None:
          return None
  
  
@@ -550,7 +612,8 @@ index d25dbee..c02e591 100644
 +    The provider lists them when it knows of a risk, and the graph adds them to each reply in a crisis watch and at
 +    ELEVATED, unless it finds its own list there. So the user would read every contact twice.
 +    """
-+    resources = crisis_resources(locale)
++    served = served_locale(locale)  # nothing is served here, so the counter of served fallbacks must not move
++    resources = FALLBACK_RESOURCES if served == UNDETERMINED_LOCALE else crisis_resources(served)
 +    listed = "\n".join(f"• {resource['name']}: {resource['contact']}" for resource in resources)
 +    return reply.replace(listed, safety_footer(resources).partition("\n")[2])
 +
@@ -558,7 +621,7 @@ index d25dbee..c02e591 100644
  def _session_is_lost(response: httpx.Response, body: Any) -> bool:
      """Until WS-15.11 the provider answers 200 without a text for a session, or a plan, that it does not know."""
      if response.status_code in _SESSION_LOST_STATUSES:
-@@ -276,6 +343,7 @@ class _TherapyTurn:
+@@ -276,6 +345,7 @@ class _TherapyTurn:
                  raise TherapySessionLost
          response.raise_for_status()
          result = TherapyResponse.from_dict(body)
@@ -566,7 +629,7 @@ index d25dbee..c02e591 100644
          if result.current_phase is SessionPhase.POST_SESSION:
              await self._forget()
          return result
-@@ -303,12 +371,20 @@ class _TherapyTurn:
+@@ -303,12 +373,20 @@ class _TherapyTurn:
          return session_id
  
      async def _send(self, session_id: UUID) -> tuple[httpx.Response, Any]:
@@ -1044,7 +1107,7 @@ index f849e33..ff61b53 100644
      session_rating: float | None = None
      # REV-16 durability: optimistic-concurrency version (bumped on each durable
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index 70cd67c..c76024b 100644
+index 70cd67c..3c56d98 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -28,7 +28,7 @@ from solace_security.phi_codec import PHIDecryptError
@@ -1319,7 +1382,7 @@ index 70cd67c..c76024b 100644
                  # The next message would fail in the same way for as long as the key lives. So the caller is told to
                  # start another session; what is stored stays as it is.
                  return failure(f"Session {session_id} cannot be read", "SESSION_NOT_FOUND")
-@@ -1206,16 +1318,23 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1206,16 +1318,22 @@ class TherapyOrchestrator(ServiceBase):
              if (kept is not None and recorded and not watch_has_time(kept)
                      and kept.checkin_until in turn.windows):
                  del self._unstored_crises[session_id, user_id]
@@ -1330,12 +1393,11 @@ index 70cd67c..c76024b 100644
 +            if erased:  # nobody can say any more whether a watch was running
 +                turn.watched, turn.unknown = False, True
 +            else:
-+                await self._look_for_watch(
-+                    session_id, user_id, turn, (cached, kept), timeout=None if is_crisis else time_left())
++                await self._look_for_watch(session_id, user_id, turn, timeout=None if is_crisis else time_left())
              return failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
  
          if session.user_id != user_id:
-+            await self._look_for_watch(session_id, user_id, turn, (), timeout=None if is_crisis else time_left())
++            await self._look_for_watch(session_id, user_id, turn, timeout=None if is_crisis else time_left())
              return failure("User ID mismatch for session", "USER_ID_MISMATCH")
  
          self._take_unstored_crisis(session)
@@ -1347,7 +1409,7 @@ index 70cd67c..c76024b 100644
          screen = self._screen_session(session, turn)  # before an end: the caller may not get as far as to send it again
          # A crisis is answered at once, in the session that is there: it is in use again.
          if not is_crisis and SESSION_STORE_UNAVAILABLE not in degraded and self._is_idle(session):
-@@ -1230,7 +1349,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1230,7 +1348,7 @@ class TherapyOrchestrator(ServiceBase):
          if is_crisis:
              return await self._handle_crisis(session_id, session, screen, degraded, resolved_locale, start_time)
          if session.current_phase == SessionPhase.POST_SESSION or (
@@ -1356,7 +1418,7 @@ index 70cd67c..c76024b 100644
              # The user goes on. Only a crisis keeps the session in CLOSING, as long as its watch runs.
              self._session_manager.transition_phase(session_id, SessionPhase.WORKING, trigger="user_goes_on")
          # Store the screened turn now: what follows can end the turn early, or wait while a
-@@ -1245,7 +1364,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1245,7 +1363,7 @@ class TherapyOrchestrator(ServiceBase):
              try:
                  memory_context = await _within(
                      self._context_assembler.assemble(
@@ -1365,7 +1427,7 @@ index 70cd67c..c76024b 100644
                      ),
                      timeout=min(self._settings.context_assembly_timeout_ms / 1000, time_left()),
                  )
-@@ -1264,18 +1383,18 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1264,18 +1382,18 @@ class TherapyOrchestrator(ServiceBase):
              treatment_plan = await self._get_plan(session.treatment_plan_id, user_id, timeout=time_left())
          except Exception as e:
              logger.error("treatment_plan_unavailable", session_id=str(session_id), error_type=type(e).__name__)
@@ -1387,7 +1449,7 @@ index 70cd67c..c76024b 100644
              if not await self._persist_session(session, timeout=deadline - time.perf_counter()):
                  if SESSION_PERSIST_FAILED not in degraded:
                      degraded.append(SESSION_PERSIST_FAILED)
-@@ -1294,7 +1413,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1294,7 +1412,7 @@ class TherapyOrchestrator(ServiceBase):
              message=message,
              treatment_plan=treatment_plan,
              conversation_history=conversation_history,
@@ -1396,7 +1458,7 @@ index 70cd67c..c76024b 100644
          )
  
          technique = technique_result.get("technique")
-@@ -1307,22 +1426,24 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1307,22 +1425,24 @@ class TherapyOrchestrator(ServiceBase):
              pinned_context=pinned_context,
              locale=resolved_locale,
              time_left=time_left,
@@ -1425,7 +1487,7 @@ index 70cd67c..c76024b 100644
              if not confirmed or self._is_removed(session) or self._risk_contraindications(session):
                  # The reply is built around the technique, so it goes as well.
                  technique, is_checkin = None, True
-@@ -1347,7 +1468,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1347,7 +1467,7 @@ class TherapyOrchestrator(ServiceBase):
  
          session = self._session_manager.get_session(session_id) or session  # it may have ended meanwhile
          self._record_reply(session, response_text)
@@ -1434,7 +1496,7 @@ index 70cd67c..c76024b 100644
  
          # REV-16: durably write-through the turn's accumulated state (messages,
          # techniques, phase, engagement AND any safety_flags/current_risk set by
-@@ -1380,13 +1501,16 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1380,13 +1500,16 @@ class TherapyOrchestrator(ServiceBase):
              turn.paged = True
              degraded += await self._publish_crisis(user_id, session_id, screen, turn_id)
          degraded.append(TURN_FAILED)
@@ -1454,7 +1516,7 @@ index 70cd67c..c76024b 100644
          if session is None and level_rank(screen.level) >= level_rank(RiskLevel.ELEVATED):
              self._keep_crisis(session_id, user_id, screen)
          if session is None or session.user_id != user_id:
-@@ -1396,7 +1520,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1396,7 +1519,7 @@ class TherapyOrchestrator(ServiceBase):
              response_text=ResponseGenerator.generate_safety_checkin_response(crisis_resources(locale)),
              current_phase=session.current_phase, next_steps=ResponseGenerator.generate_safety_next_steps(),
              processing_time_ms=int((time.perf_counter() - start_time) * 1000), risk_level=screen.level,
@@ -1463,7 +1525,7 @@ index 70cd67c..c76024b 100644
  
      async def end_session(self, session_id: UUID, user_id: UUID, generate_summary: bool = True) -> SessionEndResult:
          """End therapy session. When the user is erased meanwhile there is no session, and nothing of it stays."""
-@@ -1445,7 +1569,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1445,7 +1568,7 @@ class TherapyOrchestrator(ServiceBase):
          A new one gets the number after the counter, which is read at the same time as the sessions and does not hold
          them up. One that is there, but that the store never got, gets it when its own was given out since. The records
          are not read for it: the start does that, and sees to a number that was given twice."""
@@ -1472,7 +1534,7 @@ index 70cd67c..c76024b 100644
          if known_risk(session.current_risk) == RiskLevel.NONE and not session.safety_flags:
              return
          began, look = time.perf_counter(), self._handed_on_sessions(session.user_id)
-@@ -1464,7 +1588,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1464,7 +1587,7 @@ class TherapyOrchestrator(ServiceBase):
          elif (waiting.version == 0 and waiting.session_number < number
                  and waiting.current_phase == SessionPhase.PRE_SESSION):  # else a start has just told the user its number
              waiting.session_number = self._session_manager.next_number(session.user_id, number)
@@ -1481,7 +1543,7 @@ index 70cd67c..c76024b 100644
          left = None if timeout is None else timeout - (time.perf_counter() - began)
          if not await self._persist_session(waiting, timeout=left):
              raise RuntimeError("the risk of an idle session could not be handed on")
-@@ -1687,7 +1811,11 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1687,7 +1810,11 @@ class TherapyOrchestrator(ServiceBase):
          ``SessionErased`` when its user was erased meanwhile. The removal of an ``idle`` session is followed by
          :meth:`_follow_idle_end`, once and whatever breaks after it, also when its reply is lost
          (:meth:`_mark_removed`)."""
@@ -1494,7 +1556,7 @@ index 70cd67c..c76024b 100644
          session_id, record, following = session.session_id, None, None
  
          def expect_removal() -> None:
-@@ -1703,7 +1831,18 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1703,7 +1830,18 @@ class TherapyOrchestrator(ServiceBase):
                  record = await self._save_record(session, record, ended_at, generate_summary)
                  session = self._session_manager.get_session(session_id) or session
                  if record is not None:
@@ -1513,7 +1575,7 @@ index 70cd67c..c76024b 100644
                  if self._session_store is None:
                      break
                  expect_removal()
-@@ -1845,24 +1984,100 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1845,24 +1983,100 @@ class TherapyOrchestrator(ServiceBase):
          await self._record_and_remove(copy, copy.updated_at, True, idle=True)
  
      def _screen_session(self, session: SessionState, turn: _Turn) -> ScreenResult:
@@ -1625,7 +1687,7 @@ index 70cd67c..c76024b 100644
  
      def _take_unstored_crisis(self, session: SessionState) -> None:
          """Bring what :meth:`_keep_crisis` kept for the session and its user into ``session``."""
-@@ -1892,15 +2107,41 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1892,15 +2106,38 @@ class TherapyOrchestrator(ServiceBase):
              logger.critical("therapy_crisis_not_kept", session_id=str(session_id), error_type=type(e).__name__)
  
      @staticmethod
@@ -1654,16 +1716,13 @@ index 70cd67c..c76024b 100644
 +        if self._count_watched_turn(session, turn):
 +            await self._share_risk(session, timeout=(deadline - time.perf_counter()) / 2)
 +
-+    async def _look_for_watch(self, session_id: UUID, user_id: UUID, turn: _Turn, copies: Iterable[SessionState | None],
-+                              *, timeout: float | None) -> None:
++    async def _look_for_watch(self, session_id: UUID, user_id: UUID, turn: _Turn, *, timeout: float | None) -> None:
 +        """Find out whether a turn that no session takes falls into the crisis watch, which is that of the person and not
-+        of the session (WS-15.F5). ``copies`` are what is left of that session here. The turn is counted in no watch,
-+        because the caller sends the message again, so the time alone ends one. Without a ``timeout`` only what this
-+        worker knows counts: a crisis does not wait."""
++        of the session (WS-15.F5). The turn is counted in no watch, because the caller sends the message again, so the time
++        alone ends one. Without a ``timeout`` only what this worker knows counts: a crisis does not wait."""
 +        person = SessionState(user_id=user_id)
 +        self._take_user_risk(person)
-+        turn.watched = turn.told is not None or any(
-+            s is not None and s.user_id == user_id and watch_has_time(s) for s in (person, *copies))
++        turn.watched = turn.told is not None or watch_has_time(person)
 +        if not turn.watched and timeout is not None:
 +            asked = await self._share_risk(person, timeout=min(CRISIS_SESSION_STORE_TIMEOUT_SECONDS, timeout))
 +            turn.watched, turn.unknown = watch_has_time(person), turn.unknown or not asked
@@ -1676,7 +1735,7 @@ index 70cd67c..c76024b 100644
          if self._session_store is None or session_id not in self._removed_sessions:
              return False
          try:
-@@ -1908,7 +2149,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1908,7 +2145,7 @@ class TherapyOrchestrator(ServiceBase):
                  self._session_store.removed_watch_runs(session_id, user_id), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
          except Exception as e:
              logger.warning("therapy_removed_watch_not_read", session_id=str(session_id), error_type=type(e).__name__)
@@ -1685,7 +1744,7 @@ index 70cd67c..c76024b 100644
  
      async def _publish_crisis(
          self, user_id: UUID, session_id: UUID, screen: ScreenResult, turn_id: UUID
-@@ -1978,27 +2219,26 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1978,27 +2215,26 @@ class TherapyOrchestrator(ServiceBase):
          """Keep what the user was told in the session, next to what they said (MVP-206)."""
          session.messages.append({"role": "assistant", "content": text})
  
@@ -1727,7 +1786,7 @@ index 70cd67c..c76024b 100644
              return session
          forbidden = {technique.technique_id for technique in getattr(session, "techniques_used", ())
                       if HIGH_SUICIDE_RISK in technique.contraindications}
-@@ -2024,7 +2264,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -2024,7 +2260,7 @@ class TherapyOrchestrator(ServiceBase):
              return True
          copies = (session, self._session_manager.get_session(session.session_id) or session)
          return any(level_rank(known_risk(s.current_risk)) >= level_rank(RiskLevel.ELEVATED)
@@ -1736,7 +1795,7 @@ index 70cd67c..c76024b 100644
  
      async def _generate_response(
          self,
-@@ -2045,14 +2285,14 @@ class TherapyOrchestrator(ServiceBase):
+@@ -2045,14 +2281,14 @@ class TherapyOrchestrator(ServiceBase):
          safety check-in. The LLM gets the memory context as ``pinned_context``, which is never trimmed (IF-15),
          and the ``time_left()`` of the turn. The fallback of a session at ELEVATED
          or above is that check-in with the resources of ``locale``, never a phase template (MVP-098), until the time
@@ -1753,7 +1812,7 @@ index 70cd67c..c76024b 100644
              system_prompt = get_therapy_prompt(
                  treatment_plan.primary_modality.value, is_crisis=at_risk,
                  # The shared prompt names the US line: any other locale gives its own resources.
-@@ -2122,7 +2362,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -2122,7 +2358,7 @@ class TherapyOrchestrator(ServiceBase):
              return {"technique": None, "reasoning": "Not in intervention phase"}
          contraindications = self._risk_contraindications(session) if risk_confirmed else [HIGH_SUICIDE_RISK]
          user_context = {
@@ -2177,10 +2236,10 @@ index 0e492c7..64d2b68 100644
      await world.pause(61)
 diff --git a/services/therapy_service/tests/test_ws_15_f5_risk_belongs_to_the_person.py b/services/therapy_service/tests/test_ws_15_f5_risk_belongs_to_the_person.py
 new file mode 100644
-index 0000000..293ba87
+index 0000000..ad88910
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f5_risk_belongs_to_the_person.py
-@@ -0,0 +1,1012 @@
+@@ -0,0 +1,1049 @@
 +"""WS-15.F5: a crisis is remembered, but its effect on the therapy ends (D-06); and a risk belongs to the person.
 +
 +The record of a risk (level, flags, watch, time) goes on over every pause. The crisis prompt, the HIGH and CRITICAL filter
@@ -2738,6 +2797,31 @@ index 0000000..293ba87
 +    assert result.error_code == "SESSION_NOT_FOUND" and result.crisis_watch is True
 +
 +
++async def test_what_the_worker_knows_counts_for_a_refused_message_when_the_store_is_silent(world, monkeypatch, low_text) -> None:
++    worker = world.worker()
++    gone, crisis = await _gone(world, worker, "ended"), await world.begin(worker)
++    await world.says(worker, crisis, CRITICAL_TEXT)
++    monkeypatch.setattr(worker._session_store, "share_risk", _Down().share_risk)
++    assert (await world.says(worker, gone, low_text)).risk_level == RiskLevel.ELEVATED
++
++
++async def test_a_kept_crisis_tells_of_the_watch_when_nothing_else_does(world, monkeypatch) -> None:
++    """The process keeps the risk of so many people only, and the store has not heard of this one."""
++    worker, unknown = world.worker(), uuid4()
++    with monkeypatch.context() as outage:
++        outage.setattr(worker, "_session_store", _Down())
++        await world.says(worker, unknown, CRITICAL_TEXT)
++    worker._user_risks.clear()
++    result = await world.says(worker, unknown)
++    assert result.error_code == "SESSION_NOT_FOUND" and result.crisis_watch is True
++
++
++async def test_a_refused_message_goes_by_a_watch_that_has_only_turns_left(world) -> None:
++    """The caller counts the turns of its watch, and says that it runs."""
++    result = await world.says(world.worker(), uuid4(), reported_watch=_report(minutes_ago=31, left=1))
++    assert result.error_code == "SESSION_NOT_FOUND" and result.crisis_watch is True
++
++
 +async def test_a_low_message_in_a_failed_turn_of_the_watch_counts_as_elevated(world, low_text) -> None:
 +    here, there = world.worker(), world.worker()
 +    unknown, crisis = await world.begin(there), await world.begin(here)
@@ -2764,6 +2848,7 @@ index 0000000..293ba87
 +    offered = await world.techniques(worker)
 +    assert EXPOSURE in offered
 +    world.llm.prompts.clear()
++    worker._technique_selector._technique_usage_history.clear()  # as in techniques(): exposure would come up again
 +    for _ in offered:
 +        result = await world.turn(worker, watch_unknown=True)
 +        assert _lists(result.response_text) and result.risk_level == RiskLevel.NONE
@@ -2802,14 +2887,25 @@ index 0000000..293ba87
 +        worker._session_store = _Down()
 +    result = await world.turn(worker, watch_unknown=True)
 +    assert CHECK_IN in result.response_text and _lists(result.response_text)
++    assert ("therapy_turn_failed" in result.degraded) is (fails == "store")
 +    if fails != "store":
 +        await _nothing_is_recorded(world, worker)
 +
 +
-+async def test_a_lost_session_in_an_unknown_watch_says_so(world) -> None:
++async def test_a_lost_session_in_an_unknown_watch_says_so(world, low_text) -> None:
 +    worker = world.worker()
-+    result = await world.says(worker, uuid4(), watch_unknown=True)
-+    assert result.error_code == "SESSION_NOT_FOUND" and result.crisis_watch is True
++    for text in (NORMAL, low_text):
++        result = await world.says(worker, uuid4(), text, watch_unknown=True)
++        assert result.error_code == "SESSION_NOT_FOUND" and result.crisis_watch is True
++    assert result.risk_level == RiskLevel.LOW and world.uid not in worker._user_risks
++
++
++@pytest.mark.parametrize(("unknown", "phase"), [(True, SessionPhase.CLOSING), (False, SessionPhase.WORKING)])
++async def test_an_unknown_watch_keeps_a_closing_session_closing(world, unknown, phase) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    worker._session_manager.get_session(world.sid).current_phase = SessionPhase.CLOSING
++    assert (await world.turn(worker, watch_unknown=unknown)).current_phase == phase
 +
 +
 +async def test_the_unknown_watch_comes_through_the_route(world) -> None:

@@ -6,16 +6,16 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-27 07:50 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-27 11:44 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 to W4 are landed on the session branch (W4 as `514cabe`, 06:50 UTC). HEAD is `6d46b78`. W5 is in its final stage. `main` is `1a720d3` and is untouched; no merge to `main`, no pull request, no deploy; clinical sign-off later.
+- **Phase:** W0 to W4 are landed on the session branch (W4 as `514cabe`, 06:50 UTC). The W5 work is in the joined tree `w4fix` and is not landed yet. HEAD is `ada9683` (10:57 UTC); the next save is due at 11:59 UTC. `main` is `1a720d3` and is untouched; no merge to `main`, no pull request, no deploy; clinical sign-off later.
 - **Tracker (set by the controller):** 330 of 334 done; 2 in review (WS-01.11 coverage floors; WS-05.19 AWS gate run); 1 in progress (WS-03.15 removal half); 1 to do (WS-12.13, owner).
-- **Never apply again:** the W4 patches in `pending/` (including `W4-JOIN-*`) and `wip/W4-TREE-with-fixes.patch.gz`. They have landed.
-- **Bug round over W4 and W5 (done):** 24 findings, 23 real, 8 important. `data-3` and `data-4` fixed by the controller; `therapy-3` refuted.
-- **Fix lanes running** (worktrees on `02416cb`): WS-03.F7 (restore and rollback, Opus); WS-13.F9 (upgrade order, unsent crisis events, admin acknowledgement, Opus); WS-15.F5 (how long a risk changes the therapy, one session id per chat, Opus); WS-18.F2 (analytics erasure, release gate, decay, Sonnet).
-- **Also running:** WS-12.F5 closing round 3 (word list); coverage of all unit suites on `514cabe`.
-- **Left:** the joins in `w4fix`, the test groups, one live pass, the coverage floors of WS-01.11, the landing. Expected late evening Pakistan time on 27 December.
-- **Waiting for the owner:** WS-12.13 with the removal half of WS-03.15; X-01 and X-07 (AWS, custodians); X-03; X-05 (blocks go-live); X-06 (legal); X-08.
+- **Joined in `w4fix`:** WS-18.F2; the coverage floors of WS-01.11; the WS-12.F5 closing increment (31,899 tests of the word list groups passed); WS-13.F9 (3,244 merge tests passed); WS-03.F7 (merge tests running, 3,604 passed so far, none failed).
+- **Restore and rollback (WS-03.F7):** clean after three fix rounds. Not yet rehearsed on a host.
+- **Live run:** the first half of the last strict run (tree `60fbbfe`, before WS-03.F7, WS-08.F4 and WS-15.F5) passed 35 of 35. The rest runs on the final tree.
+- **Running:** WS-15.F5 (therapy after a crisis; second fix round); WS-08.F4 (external logins at an account takeover; the restore script's timelines).
+- **Left of W5:** join WS-15.F5 and WS-08.F4; the second half of the live run; coverage against the floors; the loss check; the landing in one commit. Expected late evening Pakistan time on 27 December.
+- **Waiting for the owner:** WS-12.13 and the removal half of WS-03.15; X-01 and X-07 (AWS, custodians; WS-05.19 waits for them); X-03; X-05 (blocks go-live); X-06 (legal); X-08.
 
 ## Progress
 

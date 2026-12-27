@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-27 (11:44 UTC): W5 joined in `w4fix` (WS-18.F2, WS-01.11 floors, WS-12.F5 increment, WS-13.F9, WS-03.F7 merging); first half of the last strict live run 35 of 35
+- HEAD `ada9683` (10:57 UTC). Pushed today: `6d46b78` (07:50), `d07983b` (08:53), `c6bd5a2` (09:55), `ada9683` (10:57). The next save is due at 11:59 UTC.
+- Tracker (set by the controller): 330 of 334 done; 2 in review; 1 in progress; 1 to do.
+- Joined in `w4fix`, in order: WS-18.F2 (`cec22a2`); coverage floors of WS-01.11; WS-12.F5 closing increment (`e180995`; 31,899 tests of the word list groups passed); WS-13.F9 (`60fbbfe`; 3,244 merge tests passed, 0 failed); WS-03.F7 (`7004245`; merge tests running, 3,604 passed so far, none failed). The W5 work is not landed yet.
+- WS-03.F7: clean after three fix rounds; the last minor point was which timeline applies after more than one restore. Not yet rehearsed on a host: the restore checklist and the rollback.
+- First half of the last strict live run (tree `60fbbfe`): 35 of 35 passed. Still to run on the final tree: boot, crisis, chat, faults, dev profile.
+- Running: WS-15.F5 (therapy after a crisis; second fix round); WS-08.F4 (external logins at an account takeover; restore timelines; `briefs/WS-08.F4-brief.md`).
+- Left of W5: join both; the second half of the live run; coverage against the floors; the loss check; the landing in one commit. WS-05.19 waits for AWS (X-01, X-07). WS-12.13 and the removal half of WS-03.15 wait for the owner.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-27 (07:50 UTC): bug round over W4 and W5 done; four fix lanes running; HEAD `6d46b78`
 - HEAD `6d46b78` (W4 landing; bug round over W4 and W5; coverage measurement). Tracker (set by the controller): 330 of 334 done; 2 in review; 1 in progress; 1 to do.
 - Bug round over W4 and W5 done: 7 finders, 7 skeptics; 24 findings, 23 real, 8 important (`reviews/w4-w5-bug-round-2026-12-27.json`). `data-3` and `data-4` fixed by the controller (test faults of the landing); `therapy-3` refuted.
