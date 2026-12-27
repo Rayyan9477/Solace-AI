@@ -441,7 +441,7 @@ index d2fb9e6..d8e5a5f 100644
  	$(PYTHON) scripts/ci/clean_checkout.py --tree $(TREE) --require-registry-match
  
 diff --git a/README.md b/README.md
-index 0b4547f..30ba642 100644
+index 0b4547f..7749db0 100644
 --- a/README.md
 +++ b/README.md
 @@ -1,262 +1,108 @@
@@ -763,8 +763,8 @@ index 0b4547f..30ba642 100644
 -- **[System Design Blueprint](system-design/README.md)**: In-depth technical specifications and Mermaid diagrams for all 5 core modules.
 -- **[Staging Bring-Up Runbook](docs/STAGING-BRINGUP.md)**: Instructions for deploying strict single-host staging and production stacks.
 -- **[MVP Remediation Hub](docs/mvp/README.md)**: Tracking hub for the MVP program, including decisions ([DECISIONS.md](docs/mvp/DECISIONS.md)), task tracker ([TRACKER.md](docs/mvp/TRACKER.md)), and open items ([OPEN-ITEMS.md](docs/mvp/OPEN-ITEMS.md)).
-+The container tests of `tests/deploy`, `tests/bootstrap` and `tests/solace_testing` are in no tier: run each of these directories with the
-+command for a single file and `SOLACE_REQUIRE_REALINFRA=1` in front of it.
++The realinfra tier includes the container tests of `tests/deploy`, `tests/bootstrap` and `tests/solace_testing`, among its other
++directories. With `--require-realinfra` a run without Docker fails.
  
 ----
 +## Where to read
@@ -5485,7 +5485,7 @@ index 10a56d7..899c56b 100644
  19. (D-05) The bare keyword of case index 1 in `test_rev25_reconcile.py` is HIGH and no longer CRITICAL, the test id
      `rope-chair` no longer pages, and a `clinical_negative` word alone no longer pages. Is each of these right?
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 7a0adad..95ee85a 100644
+index 7a0adad..9236727 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
 @@ -1,11 +1,12 @@
@@ -5629,7 +5629,7 @@ index 7a0adad..95ee85a 100644
  
  ### 3.2 Secrets: SOPS + age files, no central secret service (D-07)
  
-@@ -119,112 +197,166 @@ What remains:
+@@ -119,112 +197,162 @@ What remains:
    empty, and no container starts until an operator supplies the key and renders
    again. The crisis path is down until then.
  - **Every container can reach the instance role.** IMDSv2 runs with hop limit 2,
@@ -5822,8 +5822,11 @@ index 7a0adad..95ee85a 100644
  
 -Three pre-existing test failures persist from before Sprint 0,
 -unrelated to Sprints 1-8:
-+`run_suites.py --tier realinfra`, which CI uses, runs only `tests/realinfra`,
-+`tests/migrations` and `tests/build`. The release gate runs every suite. With
++`run_suites.py --tier realinfra`, which CI uses, runs the container tests of
++`tests/realinfra`, `tests/migrations`, `tests/build`, `tests/deploy`,
++`tests/bootstrap` and `tests/solace_testing`, and sets `SOLACE_RUN_DOCKER_TESTS`
++itself. `tests/e2e` needs the whole stack and has its own tier, which CI runs only
++on a manual dispatch. The release gate runs every suite. With
 +`SOLACE_REQUIRE_REALINFRA=1` a test fails when Docker is missing, so a run that
 +must prove something sets it.
  
@@ -5834,33 +5837,26 @@ index 7a0adad..95ee85a 100644
  
 -These are tracked in `docs/BUG-BACKLOG.md` with `DISC-` IDs and will
 -be closed in a post-MVP polish sprint.
-+Two tests are marked as expected failures:
++No test is marked as an expected failure. A test in `tests/build` refuses such a
++marker in a unit suite unless it is strict and names the task that ends it. The
++release gate runs a marked test as if it had no marker. Known failures are entries
++of the ledger (`docs/mvp/exec-state/ledger/progress.md`); `CLAUDE.md` names only
++the baseline that a new failure is compared with.
  
 -### 5.3 No E2E HTTPS test against the deployed VPS
-+- `services/safety_service/tests/test_entities.py`,
-+  `TestSafetyPlan::test_days_until_review`
-+- `services/therapy_service/tests/test_main.py`,
-+  `TestMiddleware::test_request_tracking_headers`
++### 5.3 No test against a deployed host
  
 -The Sprint 8 plan includes a manual verification checklist
 -(`docs/MVP-RETROSPECTIVE.md`) but does not yet have an automated
 -suite that hits the live HTTPS URL. Planned for the deploy-day
 -checklist.
-+Their marker calls them flaky, but both fail when they run alone. The release gate
-+runs them as if they had no marker, so both have to be fixed before it can pass.
-+Other known failures are entries of the ledger
-+(`docs/mvp/exec-state/ledger/progress.md`); `CLAUDE.md` names only the baseline
-+that a new failure is compared with.
-+
-+### 5.3 No test against a deployed host
-+
 +The end-to-end suites run on local Docker. No automated suite has hit a
 +deployed HTTPS address: no host exists yet. The release gate on the AWS host
 +([deploy runbook](runbooks/deploy.md)) has never run.
  
  ---
  
-@@ -234,20 +366,20 @@ checklist.
+@@ -234,20 +362,20 @@ checklist.
  
  The seed data generator creates synthetic personas plus clinically-
  realistic vignettes derived from published case studies. No real
@@ -5890,7 +5886,7 @@ index 7a0adad..95ee85a 100644
  
  ---
  
-@@ -258,7 +390,7 @@ contracted for the service.
+@@ -258,7 +386,7 @@ contracted for the service.
  | Hyphenated project dir name `Solace-AI/` breaks `mypy --explicit-package-bases` | repo root | rename is a multi-tooling change, scoped post-MVP |
  | Pre-existing `E701` ruff violations in `severity.py` | `services/diagnosis_service/src/domain/severity.py` | one-line `if x: return y` patterns, cosmetic only |
  | Pre-existing `B017 pytest.raises(Exception)` | `services/safety_service/tests/test_value_objects.py` | replace with specific exception in polish sprint |
@@ -5899,7 +5895,7 @@ index 7a0adad..95ee85a 100644
  
  These are tracked in the backlog but do not block the demo.
  
-@@ -268,26 +400,18 @@ These are tracked in the backlog but do not block the demo.
+@@ -268,26 +396,18 @@ These are tracked in the backlog but do not block the demo.
  
  To prevent confusion:
  
@@ -5937,7 +5933,7 @@ index 7a0adad..95ee85a 100644
  
  ---
  
-@@ -298,6 +422,7 @@ To prevent confusion:
+@@ -298,6 +418,7 @@ To prevent confusion:
  > `REV-` appendix in [BUG-BACKLOG.md](BUG-BACKLOG.md)) found that two
  > §8 "NOT limitations" claims above no longer hold in code. They are
  > corrected here rather than edited in place, to preserve the record.
@@ -12107,10 +12103,10 @@ index 7698952..0000000
 \ No newline at end of file
 diff --git a/docs/release/PRR.md b/docs/release/PRR.md
 new file mode 100644
-index 0000000..781f499
+index 0000000..347679b
 --- /dev/null
 +++ b/docs/release/PRR.md
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,96 @@
 +# Production-readiness review (D-31)
 +
 +What has to be true before real users and real health data. Until then only synthetic data is used.
@@ -12171,14 +12167,13 @@ index 0000000..781f499
 +
 +## Rollback steps
 +
-+On the host, as root, after a release that must be taken back (DEPLOY.md sections 5 and 6):
++The steps are in the [Rollback section of the deploy runbook](../runbooks/deploy.md#rollback); there is no second copy here.
++Two things that a reader of this checklist has to know:
 +
-+1. With `COMPOSE_ENV_FILES` and `COMPOSE_FILE` set as in DEPLOY.md 6.5, take a backup: `docker compose run --rm backup backup-now`.
-+2. `docker compose down` (never `-v`: the volumes hold the database).
-+3. `mv /opt/solace /opt/solace.failed && mv /opt/solace.old /opt/solace`.
-+4. Render the secrets again (DEPLOY.md 6.3) if the secrets file differs, then build and start (DEPLOY.md 6.5).
-+5. Migrations are not undone by these steps. If the older release does not work with the newer schema, restore the database
-+   to a point before the release (`docs/runbooks/backup-restore.md`), which loses the changes after that point.
++- Never render the older secrets file, also not after a later reboot: it brings back values that may have been revoked, and
++  passwords that the database no longer has.
++- A release that changed the database schema is taken back with a restore, with `--target-time` from before the first start
++  of the new release. Every change after that time is lost, new crisis episodes included.
 +
 +- [ ] The rollback steps above were rehearsed on the host. Ruling: [proposed, not in the ledger yet] waits for the staging host - they have never run, and the older release on a newer schema is untested - a bad release cannot be taken back in time.
 +
@@ -13114,10 +13109,10 @@ index d5d0796..c5969be 100644
  
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
 new file mode 100644
-index 0000000..3cbe377
+index 0000000..60114c8
 --- /dev/null
 +++ b/docs/runbooks/deploy.md
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,203 @@
 +# Deploy runbook
 +
 +The order of work on a strict host (staging or production): bring-up, upgrade, rollback, teardown and the release gate.
@@ -13224,7 +13219,8 @@ index 0000000..3cbe377
 +
 +   The same revision in both: leave step 4 out. Do not compare the files in `migrations/versions` instead: after a corrected
 +   release they need not show what an earlier start applied. Do not guess either: if Postgres does not answer, get it running first
-+   (`docker compose logs postgres` names the cause).
++   (`docker compose logs postgres` names the cause). If the new release itself keeps it from running, go
++   [the other way](#when-the-new-release-keeps-postgres-from-starting).
 +
 +   Two different revisions: do step 4. It loses every change since the upgrade, new crisis episodes included. Save the list of
 +   the accounts that were erased since then now, while the database still runs ([Choose the point](backup-restore.md#choose-the-point)).
@@ -13275,6 +13271,25 @@ index 0000000..3cbe377
 +
 +   After a restore, `status` fails until the agent has made a new base backup. Repeat it until it exits 0.
 +
++### When the new release keeps Postgres from starting
++
++Step 1 cannot be answered then. Do step 3 first: it stops the stack and puts the release before back into `/opt/solace`. Then
++start only its database, ask it, and take the backup of step 2 and the list of the erased accounts now, before step 4 or 5:
++
++```bash
++cd /opt/solace
++export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>
++docker compose up -d --wait postgres
++docker compose exec -T postgres psql -U postgres -d solace -tAc "SELECT version_num FROM alembic_version"
++grep "^SCHEMA_HEAD" /opt/solace/src/solace_infrastructure/database/schema_check.py
++docker compose run --rm backup backup-now
++docker compose exec -T postgres psql -U postgres -d solace -c "SELECT user_id, requested_at FROM erasure_requests ORDER BY requested_at DESC LIMIT 200"
++```
++
++The same revision in both: go on with step 5. Two different revisions: go on with step 4, then step 5. If Postgres does not
++start with the release before either, the release is not the cause: `docker compose logs postgres` names it. Never remove the
++volume.
++
 +These steps have not been rehearsed on a host (open in the [readiness review](../release/PRR.md)).
 +
 +## Teardown
@@ -13302,7 +13317,7 @@ index 0000000..3cbe377
 +[readiness review](../release/PRR.md), and only those of a run that ended with `GATE PASSED`. `-Rehearsal` runs on local
 +Docker and never counts.
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index 868a441..c5f8317 100644
+index 868a441..34bc406 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
 @@ -8,6 +8,9 @@ re-keys them for staging and production (D-07, IF-22, MVP-348, MVP-349).
@@ -13514,7 +13529,7 @@ index 868a441..c5f8317 100644
  ### Render on the host
  
  [DEPLOY.md](../../infrastructure/aws-staging/DEPLOY.md), section 6, has the commands: check that the session is not
-@@ -219,36 +347,52 @@ print(json.dumps(generate_value({v.source: v.format for v in load_registry()}[sy
+@@ -219,37 +347,53 @@ print(json.dumps(generate_value({v.source: v.format for v in load_registry()}[sy
  new_value REDIS_PASSWORD
  ```
  
@@ -13580,10 +13595,12 @@ index 868a441..c5f8317 100644
  | `POSTGRES_PASSWORD`, `POSTGRES_MIGRATOR_PASSWORD`, `POSTGRES_SUPERUSER_PASSWORD` | `new_value` | Also change the database: [Database passwords](#database-passwords). |
  | `ENCRYPTION_MASTER_KEY`, `ENCRYPTION_RETIRED_KEYS_JSON` | the block below | Old records stay readable through `ENCRYPTION_RETIRED_KEYS_JSON`. Never drop an old key while a record or a backup needs it. |
  | `AUDIT_HMAC_KEY`, `AUDIT_HMAC_RETIRED_KEYS_JSON` | [Rotate the audit key](#rotate-the-audit-key) | Older audit rows stay verifiable through `AUDIT_HMAC_RETIRED_KEYS_JSON`. **Never change the key without it**, and do not use `new_value` alone. |
+-| `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | There is no way to keep the old value next to the new one: search or stored user data would be lost. After a compromise the owner decides. |
 +| `BACKUP_ENCRYPTION_KEY` | `new_value` | The agent takes a new base backup at the next start. **Older backups still need the old key**: keep the old version of the file in `deploy/secrets/history/`, its age key and the escrow bundles of that time for at least 35 days. A restore with the old key needs a `--target-time` before the rotation, or `--accept-loss` ([backup runbook](backup-restore.md)). |
- | `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | There is no way to keep the old value next to the new one: search or stored user data would be lost. After a compromise the owner decides. |
++| `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | Only `ENCRYPTION_SEARCH_HASH_SALT` protects stored data: with a new one no stored email is found again. Nothing reads `FERNET_FIELD_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY` (their removal waits for WS-12.13), and nothing is stored under `FERNET_TOKEN_KEY` (user-service only needs a valid one to start). These three are left alone all the same: the restore of an older backup asks for the old value ([When the keys do not fit](backup-restore.md#when-the-keys-do-not-fit)). After a compromise the owner decides. |
  
  The PHI master key. `OLD_ID` is the current `ENCRYPTION_KEY_ID` of the settings file (`k1` when it is not set):
+ 
 @@ -267,8 +411,10 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
  
  Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
@@ -13793,7 +13810,7 @@ index 0000000..c51b403
 +for job in $restarts; do wait "$job"; done
 +exit 0
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
-index b0ab048..eaedd05 100644
+index b0ab048..318f936 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
 +++ b/infrastructure/aws-staging/DEPLOY.md
 @@ -6,8 +6,10 @@ cost-capped; **synthetic data only** until the go-live gate (D-31) is recorded a
@@ -13970,7 +13987,24 @@ index b0ab048..eaedd05 100644
  ```
  
  ### 0.3 Owner actions before real-user traffic
-@@ -334,6 +429,14 @@ Pick any `SubnetId` from the list.
+@@ -312,11 +407,13 @@ inference-profile ARN plus every ARN of the last command). Wildcards are refused
+ 
+ - The preflight only reads: `DescribeStacks`, `DescribeInstanceInformation`, and the
+   `iam:SimulatePrincipalPolicy` call that the user's existing IAM read-only access allows.
+-- The checkpoint tree's archive goes to `artifacts/<tree>.zip` in the bucket of the `ArtifactBucketName`
+-  output. The host may read `artifacts/` but never write to it.
++- The gate runs from a commit: the archive of that commit goes to `artifacts/<commit id>.zip` in the bucket of the
++  `ArtifactBucketName` output. The host may read `artifacts/` but never write to it.
+ - The gate runs through `aws ssm send-command` with the `AWS-RunShellScript` document. Results come
+-  back from `gate/<tree>/`: the host writes `gate/<tree>/results/` and `gate/<tree>/ssm-output/`.
++  back from `gate/<commit id>/`: the host writes `gate/<commit id>/results/` and `gate/<commit id>/ssm-output/`.
+   Everything in the bucket expires after 14 days, so copy what must be kept.
++- What to record after a run, and what else has to be true before real users, is the readiness checklist
++  [`docs/release/PRR.md`](../../docs/release/PRR.md).
+ - If the policies are still not attached at W5 entry, the gate stops for the owner. It never falls back
+   to local Docker.
+ 
+@@ -334,6 +431,14 @@ Pick any `SubnetId` from the list.
  
  The `solace-staging-boundary` policy of section 0.1 must exist first: the template's role names it.
  
@@ -13985,7 +14019,7 @@ index b0ab048..eaedd05 100644
  ```bash
  aws cloudformation create-stack \
    --stack-name solace-staging \
-@@ -343,6 +446,9 @@ aws cloudformation create-stack \
+@@ -343,6 +448,9 @@ aws cloudformation create-stack \
        ParameterKey=SubnetId,ParameterValue=<SUBNET_ID> \
        ParameterKey=InstanceType,ParameterValue=m5.xlarge \
        ParameterKey=EnvironmentName,ParameterValue=staging \
@@ -13995,7 +14029,7 @@ index b0ab048..eaedd05 100644
    --tags Key=Project,Value=solace-staging \
    --profile "$PROFILE" --region us-east-1
  
-@@ -360,6 +466,72 @@ such stack at a time. Keep the stack name and the `Project` tag: the deployer po
+@@ -360,6 +468,72 @@ such stack at a time. Keep the stack name and the `Project` tag: the deployer po
  Once section 0.4 has settled the model, add its ARNs (a comma inside a value is written `\,`):
  `ParameterKey=BedrockInvokeResourceArns,ParameterValue="<ARN_1>\,<ARN_2>"`.
  
@@ -14068,7 +14102,7 @@ index b0ab048..eaedd05 100644
  ## 3. (Optional) cost-guardrail budget
  
  ```bash
-@@ -381,17 +553,34 @@ aws ssm start-session --target "$INSTANCE" --profile "$PROFILE" --region us-east
+@@ -381,17 +555,34 @@ aws ssm start-session --target "$INSTANCE" --profile "$PROFILE" --region us-east
  ```
  Wait for `/opt/solace-staging-ready` to exist (UserData finished installing Docker):
  `sudo cloud-init status --wait` then `test -f /opt/solace-staging-ready && echo ready`. If the file is
@@ -14106,7 +14140,7 @@ index b0ab048..eaedd05 100644
  
  ```bash
  TREE=<TREE_ID>
-@@ -446,6 +635,23 @@ docker run --rm --network none -v /opt/solace:/src:ro -v /etc/solace:/etc/solace
+@@ -446,6 +637,23 @@ docker run --rm --network none -v /opt/solace:/src:ro -v /etc/solace:/etc/solace
  It must print `no secret holds a value` and exit 0. It names every secret that has a value, every line that it cannot
  read and every value that you still have to choose, such as `BEDROCK_MODEL_ID` (section 0.4). Do not go on before.
  
@@ -14130,7 +14164,7 @@ index b0ab048..eaedd05 100644
  ### 6.2 The age key
  
  First make sure that nothing records the session, on the workstation:
-@@ -498,13 +704,20 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+@@ -498,13 +706,20 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
  
  ### 6.4 Before the first start
  
@@ -14152,7 +14186,7 @@ index b0ab048..eaedd05 100644
    docker compose up -d --wait postgres
    docker compose exec -T postgres psql -U postgres -d solace -c "SELECT status, topic, count(*), min(created_at), max(created_at) FROM event_outbox WHERE source_service = 'orchestrator-service' AND status IN ('PENDING', 'PUBLISHING') GROUP BY 1, 2"
    ```
-@@ -518,16 +731,40 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+@@ -518,16 +733,40 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
  ```bash
  cd /opt/solace
  export COMPOSE_ENV_FILES=/etc/solace/staging.env
@@ -14197,7 +14231,7 @@ index b0ab048..eaedd05 100644
  
  ## 7. Hand back -- what Claude then drives (Stage 3)
  
-@@ -539,16 +776,53 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
+@@ -539,16 +778,53 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
  
  ## 8. Teardown (when verification is done)
  
@@ -14255,7 +14289,7 @@ index b0ab048..eaedd05 100644
  
  To revoke the deployer grant, with admin credentials. If the user's access keys may have leaked, switch them off
  first. That stops everything else that uses these keys, so the owner makes a new key for that work afterwards. Do
-@@ -560,7 +834,7 @@ aws iam update-access-key --user-name MedCodex-Local --access-key-id "$KEY_ID" -
+@@ -560,7 +836,7 @@ aws iam update-access-key --user-name MedCodex-Local --access-key-id "$KEY_ID" -
  ```
  Then detach the policies, before the checks below, so that no new role can appear:
  ```bash
@@ -14264,7 +14298,7 @@ index b0ab048..eaedd05 100644
    aws iam detach-user-policy --user-name MedCodex-Local \
      --policy-arn "arn:aws:iam::253025918446:policy/$policy" --profile "$ADMIN"
  done
-@@ -597,20 +871,34 @@ aws ec2 describe-instances --profile "$ADMIN" --region us-east-1 --output table
+@@ -597,20 +873,34 @@ aws ec2 describe-instances --profile "$ADMIN" --region us-east-1 --output table
    --query "Reservations[].Instances[].[InstanceId,LaunchTime,IamInstanceProfile.Arn]"
  ```
  
@@ -14304,7 +14338,7 @@ index b0ab048..eaedd05 100644
  Delete the stack if it still exists; a new stack gets a new bucket. A policy that differs must go at once,
  because it may let another account in:
  ```bash
-@@ -618,5 +906,27 @@ BUCKET=solace-staging-unexpected
+@@ -618,5 +908,27 @@ BUCKET=solace-staging-unexpected
  aws s3api delete-bucket-policy --bucket "$BUCKET" --profile "$ADMIN"
  ```
  
@@ -17206,6 +17240,41 @@ index 0000000..10682ee
 +
 +if __name__ == "__main__":
 +    sys.exit(main())
+diff --git a/scripts/ci/run_suites.py b/scripts/ci/run_suites.py
+index 456234a..0ec7f8b 100644
+--- a/scripts/ci/run_suites.py
++++ b/scripts/ci/run_suites.py
+@@ -27,7 +27,8 @@ def build_command(path: str, tier: str) -> list[str]:
+     if tier == "unit":
+         cmd += ["-m", "not realinfra and not e2e"]
+     elif tier == "realinfra":
+-        cmd += ["-m", "realinfra"]
++        # some container tests carry only the mark e2e; no folder of this tier starts the whole stack (WS-03.F6)
++        cmd += ["-m", "realinfra or e2e"]
+     elif tier == "e2e":
+         cmd += ["-m", "e2e"]
+     elif tier == "clinical":
+@@ -45,6 +46,8 @@ def child_env(tier: str, *, profile: str | None, require_realinfra: bool) -> dic
+     env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{ROOT / 'src'}"
+     if tier == "e2e" and profile:
+         env["SOLACE_E2E_PROFILE"] = profile
++    if tier == "realinfra":  # tests/deploy and tests/bootstrap skip their container tests without it
++        env["SOLACE_RUN_DOCKER_TESTS"] = "1"
+     if require_realinfra:
+         env["SOLACE_REQUIRE_REALINFRA"] = "1"
+     return env
+diff --git a/scripts/ci/suites.py b/scripts/ci/suites.py
+index e7f8b70..ca0277a 100644
+--- a/scripts/ci/suites.py
++++ b/scripts/ci/suites.py
+@@ -46,4 +46,6 @@ _PATHS = (
+ 
+ SUITES: tuple[Suite, ...] = tuple(Suite(p) for p in _PATHS)
+ 
+-REALINFRA_PATHS = ("tests/realinfra", "tests/migrations", "tests/build")
++# every folder with container tests that need no whole stack; tests/e2e has the tier of its own
++REALINFRA_PATHS = ("tests/realinfra", "tests/migrations", "tests/build", "tests/deploy", "tests/bootstrap",
++                   "tests/solace_testing")
 diff --git a/scripts/ci/supply_chain.py b/scripts/ci/supply_chain.py
 new file mode 100644
 index 0000000..9e0e67a
@@ -38506,6 +38575,36 @@ index 48d9406..b10c0e9 100644
          )
          # Before the closers below: with them the erasure consumer registers a stop of the event plane, which must run
          # after the service has written its open crisis records (closers run in reverse order).
+diff --git a/services/safety_service/tests/test_entities.py b/services/safety_service/tests/test_entities.py
+index 582c6d6..af51b99 100644
+--- a/services/safety_service/tests/test_entities.py
++++ b/services/safety_service/tests/test_entities.py
+@@ -184,14 +184,18 @@ class TestSafetyPlan:
+         basic_plan.add_emergency_contact(contact2)
+         assert basic_plan.emergency_contacts[0].name == "C2"
+ 
+-    @pytest.mark.xfail(reason="Pre-existing flake (order-dependent), quarantined Sprint 0.1; fixed in Sprint 0.2 (see docs/EXECUTION-PLAN.md)", strict=False)
+     def test_days_until_review(self) -> None:
+-        """Test days until review calculation."""
+-        plan = SafetyPlan(
+-            user_id=uuid4(),
+-            next_review_due=datetime.now(UTC) + timedelta(days=5),
+-        )
+-        assert plan.days_until_review == 5
++        """Whole days that are left, rounded down, so never more time than there is; 0 when the review is overdue."""
++        now = datetime.now(UTC)
++
++        def days(left: timedelta) -> int | None:
++            return SafetyPlan(user_id=uuid4(), next_review_due=now + left).days_until_review
++
++        assert days(timedelta(days=5, hours=1)) == 5
++        assert days(timedelta(days=4, hours=23)) == 4
++        assert days(timedelta(hours=23)) == 0
++        assert days(timedelta(days=-3)) == 0
++        assert SafetyPlan(user_id=uuid4()).days_until_review is None
+ 
+ 
+ class TestSafetyAssessment:
 diff --git a/services/safety_service/tests/test_gdpr_erasure.py b/services/safety_service/tests/test_gdpr_erasure.py
 index ea9867c..5848d34 100644
 --- a/services/safety_service/tests/test_gdpr_erasure.py
@@ -42378,6 +42477,44 @@ index 9f753c6..bbef2bf 100644
  def test_endpoint_reports_partial_erasure_as_conflict() -> None:
      user_id = uuid4()
      partial = ErasureReport(
+diff --git a/services/therapy_service/tests/test_main.py b/services/therapy_service/tests/test_main.py
+index 34bf8cc..a039412 100644
+--- a/services/therapy_service/tests/test_main.py
++++ b/services/therapy_service/tests/test_main.py
+@@ -3,8 +3,8 @@ Unit tests for Therapy Service Main Application.
+ Tests FastAPI application configuration and endpoints.
+ """
+ from __future__ import annotations
+-import pytest
+ from fastapi.testclient import TestClient
++from prometheus_client import REGISTRY
+ 
+ from services.therapy_service.src.main import (
+     SPEC, app, TherapyServiceAppSettings, create_application
+@@ -82,14 +82,20 @@ class TestRootEndpoints:
+ class TestMiddleware:
+     """Tests for middleware functionality."""
+ 
+-    @pytest.mark.xfail(reason="Pre-existing flake (order-dependent), quarantined Sprint 0.1; fixed in Sprint 0.2 (see docs/EXECUTION-PLAN.md)", strict=False)
+     def test_request_tracking_headers(self) -> None:
+-        """Test request tracking headers are added."""
++        """The runtime puts the three ids on every response and measures the request (IF-01)."""
+         client = TestClient(app, raise_server_exceptions=False)
++        labels = {"service": SPEC.service_name, "route": "/"}
++
++        def measured() -> float:
++            return REGISTRY.get_sample_value("solace_http_request_duration_seconds_count", labels) or 0.0
++
++        before = measured()
+         response = client.get("/")
+         assert "x-request-id" in response.headers
+         assert "x-correlation-id" in response.headers
+-        assert "x-process-time-ms" in response.headers
++        assert "x-turn-id" in response.headers
++        assert measured() == before + 1
+ 
+     def test_custom_request_id_preserved(self) -> None:
+         """Test custom request ID is preserved."""
 diff --git a/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py b/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
 index c0e4105..5fa9680 100644
 --- a/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
@@ -58450,6 +58587,245 @@ index 0000000..554959c
 +def test_mvp_269_the_broker_creates_no_topic_itself(render, profile) -> None:  # noqa: F811
 +    broker = render(profile).services["kafka"]["environment"]
 +    assert broker["KAFKA_AUTO_CREATE_TOPICS_ENABLE"] == "false"
+diff --git a/tests/build/test_ws03_f6_container_tiers.py b/tests/build/test_ws03_f6_container_tiers.py
+new file mode 100644
+index 0000000..c08e516
+--- /dev/null
++++ b/tests/build/test_ws03_f6_container_tiers.py
+@@ -0,0 +1,117 @@
++"""WS-03.F6: every test that starts containers is in a tier of ``run_suites.py``, with the setting that it waits for.
++
++The container tests of ``tests/deploy``, ``tests/bootstrap`` and ``tests/solace_testing`` were in no tier, so no CI
++job ran them.
++"""
++from __future__ import annotations
++
++import ast
++from pathlib import Path
++
++import pytest
++
++from scripts.ci.run_suites import build_command, child_env, tier_paths
++
++ROOT = Path(__file__).resolve().parents[2]
++CONTAINER_MARKS = {"realinfra", "e2e"}
++CHANGES = {"rename", "replace", "unlink", "rmdir", "remove", "rmtree", "move", "write_text", "write_bytes", "touch", "chmod"}
++
++
++def _marks(source: str) -> set[str]:
++    """The container marks that a file puts on its tests, wherever it does so. Code held in a string does not count."""
++    return {n.attr for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Attribute) and n.attr in CONTAINER_MARKS
++            and getattr(n.value, "attr", getattr(n.value, "id", "")) == "mark"}
++
++
++def _folder_marks(conftest: Path) -> set[str]:
++    """The container marks that a conftest puts on every test below it, as tests/realinfra and tests/e2e do."""
++    source = conftest.read_text(encoding="utf-8")
++    named = {a.value for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "add_marker"
++             for a in n.args if isinstance(a, ast.Constant)}
++    return _marks(source) | named & CONTAINER_MARKS
++
++
++def _container_tests(root: Path = ROOT) -> dict[str, set[str]]:
++    found = {}
++    for top in ("services", "tests", "infrastructure", "src"):
++        folders = {conftest.parent: _folder_marks(conftest) for conftest in (root / top).rglob("conftest.py")}
++        for file in (f for pattern in ("test_*.py", "*_test.py") for f in (root / top).rglob(pattern)):   # python_files of pytest.ini
++            if marks := _marks(file.read_text(encoding="utf-8")).union(*(folders.get(p, ()) for p in file.parents)):
++                found[file.relative_to(root).as_posix()] = marks
++    return found
++
++
++def _selected(tier: str, path: str) -> set[str]:
++    """The marks that ``tier`` selects in its suite ``path``."""
++    command = build_command(path, tier)
++    return set(command[command.index("-m", 3) + 1].split(" or ")) & CONTAINER_MARKS
++
++
++def _left_out(found: dict[str, set[str]]) -> list[str]:
++    left_out = []
++    for file, marks in sorted(found.items()):
++        run = set()
++        for tier in ("realinfra", "e2e"):
++            run.update(*(_selected(tier, p) for p in tier_paths(tier) if file.startswith(f"{p}/")), set())
++        left_out += [f"{file} ({mark})" for mark in sorted(marks - run)]
++    return left_out
++
++
++def _changed_by_hand(source: str) -> list[int]:
++    """The lines where a test itself changes a file of the backup target. The agent's container runs as root, so its
++    files belong to root, and the CI runner is another user: only a container may change them."""
++    tree = ast.parse(source)
++    targets = {name.id for node in ast.walk(tree) if isinstance(node, ast.Dict) for key, value in zip(node.keys, node.values, strict=True)
++               if getattr(key, "value", None) == "BACKUP_TARGET_DIR" for name in ast.walk(value) if isinstance(name, ast.Name)} - {"str"}
++    return sorted({node.lineno for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
++                   and node.func.attr in CHANGES and targets & {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}})
++
++
++def test_every_container_test_is_selected_by_a_tier() -> None:
++    found = _container_tests()
++    assert len(found) > 50
++    assert _left_out(found) == []
++
++
++@pytest.mark.parametrize("hook", ["item.add_marker(pytest.mark.realinfra)", "item.add_marker('realinfra')",
++                                  "item.add_marker(pytest.mark.e2e(reason='x'))", "mark = pytest.mark.e2e; item.add_marker(mark)"])
++def test_a_folder_that_its_conftest_marks_is_found(tmp_path, hook) -> None:
++    # as tests/realinfra and tests/e2e do it: the test files themselves show no mark
++    folder = tmp_path / "tests/system"
++    (folder / "deeper").mkdir(parents=True)
++    (folder / "conftest.py").write_text(f"import pytest\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        {hook}\n",
++                                        encoding="utf-8")
++    for file in ("test_new.py", "deeper/below_test.py"):
++        (folder / file).write_text("def test_x():\n    pass\n", encoding="utf-8")
++    (tmp_path / "tests/test_beside.py").write_text("def test_x():\n    pass\n", encoding="utf-8")
++    mark = "e2e" if "e2e" in hook else "realinfra"
++    assert _left_out(_container_tests(tmp_path)) == [f"tests/system/deeper/below_test.py ({mark})", f"tests/system/test_new.py ({mark})"]
++
++
++def test_no_container_test_changes_the_files_of_the_backup_agent_itself() -> None:
++    sources = {file: (ROOT / file).read_text(encoding="utf-8") for file in _container_tests()}
++    assert sum("BACKUP_TARGET_DIR" in source for source in sources.values()) >= 4
++    assert [f"{file}:{line}" for file, source in sources.items() for line in _changed_by_hand(source)] == []
++
++
++@pytest.mark.parametrize("change", ["(target / 'wal' / x).rename(aside)", "aside.rename(target / x)", "(target / f'wal/{x}').unlink()",
++                                    "shutil.rmtree(target / 'base')", "os.remove(target / x)", "(target / x).write_bytes(b'')"])
++def test_a_change_by_hand_is_seen(change) -> None:
++    used = "env = {'BACKUP_TARGET_DIR': str(target)}\n"
++    assert _changed_by_hand(used + change) == [2]
++    assert _changed_by_hand(change) == [] == _changed_by_hand(used + "(target / x).read_bytes(); target.mkdir()")
++
++
++def test_the_realinfra_tier_sets_what_the_opt_in_folders_wait_for(monkeypatch) -> None:
++    for name in ("SOLACE_RUN_DOCKER_TESTS", "SOLACE_REQUIRE_REALINFRA"):
++        monkeypatch.delenv(name, raising=False)
++    waiting = {c.parent.relative_to(ROOT).as_posix() for c in (ROOT / "tests").glob("*/conftest.py")
++               if "SOLACE_RUN_DOCKER_TESTS" in c.read_text(encoding="utf-8")}
++    assert waiting and waiting <= set(tier_paths("realinfra"))
++    assert child_env("realinfra", profile=None, require_realinfra=False).get("SOLACE_RUN_DOCKER_TESTS") == "1"
++    # the unit tier starts no containers of these folders
++    assert "SOLACE_RUN_DOCKER_TESTS" not in child_env("unit", profile=None, require_realinfra=False)
++
++
++def test_the_realinfra_tier_does_not_take_the_suites_of_the_whole_stack() -> None:
++    assert not [p for p in tier_paths("realinfra") if p.startswith("tests/e2e")]
+diff --git a/tests/build/test_ws03_f6_published_ports.py b/tests/build/test_ws03_f6_published_ports.py
+new file mode 100644
+index 0000000..d992c74
+--- /dev/null
++++ b/tests/build/test_ws03_f6_published_ports.py
+@@ -0,0 +1,45 @@
++"""WS-03.F6: the two suites of the whole stack hold one rule for published ports, shown here on a fake ``ps``.
++
++``loki-e2e.yml`` publishes Loki for the tests. Loki has no login, so only the loopback address is accepted.
++"""
++from __future__ import annotations
++
++import json
++from types import SimpleNamespace
++
++import pytest
++
++from solace_testing.e2e import MVP_SERVICES
++from tests.e2e import test_mvp_039_stack_selftest as selftest
++from tests.e2e import test_w0_boot_smoke as boot_smoke
++
++
++def _row(service: str, url: str | None = None) -> dict:
++    ports = [{"URL": url, "PublishedPort": 3100}] if url is not None else []
++    return {"Service": service, "Name": f"p-{service}-1", "Publishers": ports}
++
++
++def _stack(*extra: dict) -> SimpleNamespace:
++    rows = [_row(s) for s in MVP_SERVICES] + [_row("caddy", "127.0.0.1"), _row("mailpit", "127.0.0.1"), *extra]
++    out = "\n".join(json.dumps(r) for r in rows)
++    return SimpleNamespace(project="p", compose=lambda *args: SimpleNamespace(stdout=out))
++
++
++def _checks(stack: SimpleNamespace):
++    yield lambda: selftest.test_mvp_039_no_fixed_container_names_and_only_test_ports_published(stack)
++    yield lambda: boot_smoke._assert_only_edge_published(boot_smoke._ps_rows(stack))
++
++
++def test_both_suites_accept_loki_on_the_loopback_address() -> None:
++    for check in _checks(_stack(_row("loki", "127.0.0.1"))):
++        check()
++
++
++@pytest.mark.parametrize("extra", [
++    _row("loki", "0.0.0.0"), _row("loki", "::"), _row("loki", ""),  # noqa: S104  # open to the network
++    _row("postgres", "127.0.0.1"),
++], ids=["loki-ipv4", "loki-ipv6", "loki-unknown", "postgres"])
++def test_both_suites_refuse_any_other_published_port(extra: dict) -> None:
++    for check in _checks(_stack(extra)):
++        with pytest.raises(AssertionError):
++            check()
+diff --git a/tests/build/test_ws03_f6_xfail_guard.py b/tests/build/test_ws03_f6_xfail_guard.py
+new file mode 100644
+index 0000000..1326077
+--- /dev/null
++++ b/tests/build/test_ws03_f6_xfail_guard.py
+@@ -0,0 +1,59 @@
++"""WS-03.F6: an expected failure of a unit suite is strict and names the task that ends it.
++
++A marker that is not strict stays green when its test passes and when it fails, so it hides both. The two that were
++called flakes failed every time they ran alone.
++"""
++from __future__ import annotations
++
++import ast
++import re
++from collections.abc import Iterator
++from pathlib import Path
++
++from scripts.ci.suites import SUITES
++
++ROOT = Path(__file__).resolve().parents[2]
++TASK_ID = re.compile(r"\b(?:WS-\d+\.\w+|MVP-\d+)\b")
++
++
++def _is_xfail_mark(node: ast.AST) -> bool:
++    """``pytest.mark.xfail``, or ``mark.xfail`` where ``mark`` was imported. Code held in a string is not a node."""
++    return (isinstance(node, ast.Attribute) and node.attr == "xfail"
++            and getattr(node.value, "attr", getattr(node.value, "id", "")) == "mark")
++
++
++def _bad_marks(source: str) -> Iterator[int]:
++    """The line of every xfail mark that is not ``strict=True`` or whose literal reason names no task."""
++    tree = ast.parse(source)
++    calls = {id(n.func): n for n in ast.walk(tree) if isinstance(n, ast.Call)}
++    for node in ast.walk(tree):
++        if not _is_xfail_mark(node):
++            continue
++        call = calls.get(id(node))
++        given = {k.arg: k.value.value for k in call.keywords if isinstance(k.value, ast.Constant)} if call else {}
++        if given.get("strict") is not True or not TASK_ID.search(str(given.get("reason", ""))):
++            yield node.lineno
++
++
++def test_the_guard_finds_every_form_of_a_mark_that_hides_a_result() -> None:
++    bad = ["@pytest.mark.xfail\ndef test_a(): pass",
++           "@pytest.mark.xfail(reason='WS-1.1 later', strict=False)\ndef test_a(): pass",
++           "@pytest.mark.xfail(reason='WS-1.1 later')\ndef test_a(): pass",
++           "@pytest.mark.xfail(reason='flake', strict=True)\ndef test_a(): pass",
++           "@pytest.mark.xfail(strict=True)\ndef test_a(): pass",
++           "pytestmark = pytest.mark.xfail(reason='flake')",
++           "pytestmark = [mark.xfail]",
++           "CASES = [pytest.param(1, marks=pytest.mark.xfail(strict=True))]",
++           "def test_a(request): request.node.add_marker(pytest.mark.xfail(reason='flake'))"]
++    for source in bad:
++        assert list(_bad_marks(source)), source
++    assert not list(_bad_marks("@pytest.mark.xfail(reason='WS-12.6: the fix', strict=True)\ndef test_a(): pass"))
++    assert not list(_bad_marks("CODE = '@pytest.mark.xfail'"))
++
++
++def test_every_xfail_of_a_unit_suite_is_strict_and_names_a_task() -> None:
++    files = [f for s in SUITES for f in ([ROOT / s.path] if s.path.endswith(".py") else (ROOT / s.path).rglob("*.py"))]
++    assert len(files) > 300
++    found = [f"{f.relative_to(ROOT).as_posix()}:{line}" for f in files
++             for line in _bad_marks(f.read_text(encoding="utf-8"))]
++    assert found == []
 diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
 index efe31a8..010e7e6 100644
 --- a/tests/clinical/test_ws12_f2_clinical_record.py
@@ -59354,10 +59730,10 @@ index 0000000..d56ac1c
 +    assert p.run("backup", "age-metric", "soon", check=False).returncode == 64
 diff --git a/tests/deploy/test_mvp_037_backup_restore.py b/tests/deploy/test_mvp_037_backup_restore.py
 new file mode 100644
-index 0000000..477ab91
+index 0000000..79a8737
 --- /dev/null
 +++ b/tests/deploy/test_mvp_037_backup_restore.py
-@@ -0,0 +1,469 @@
+@@ -0,0 +1,475 @@
 +"""MVP-037: Postgres is backed up continuously and encrypted off the data volume; a destroyed volume is restored
 +to the last archived transaction within the RTO, and the backup holds no plaintext."""
 +import json
@@ -59476,6 +59852,12 @@ index 0000000..477ab91
 +        assert time.monotonic() < deadline, "WAL segment never reached the backup target"
 +        time.sleep(2)
 +    return segment
++
++
++def _change_target(p, target, *command):
++    """Move or remove a file of the agent in a container: it belongs to root, and on a CI runner this process is not root."""
++    p._docker_run(command[0], ["run", "--rm", "--network", "none", "--entrypoint", command[0], "-v", f"{target}:/backup-target",
++                               POSTGRES_IMAGE, *command[1:]])
 +
 +
 +def _manifests(target):
@@ -59649,10 +60031,10 @@ index 0000000..477ab91
 +    assert late and (target / "wal/00000002.history.gpg").is_file()
 +    p._check("docker compose stop", p._call(["stop"], timeout=300))
 +    # without one of them the older timeline is known to be incomplete
-+    (target / "wal" / late[0]).rename(target / "aside")
++    _change_target(p, target, "mv", f"/backup-target/wal/{late[0]}", "/backup-target/aside")
 +    refused = p.run("pg-restore", "--wipe", "--timeline", "1", profiles=["restore"], check=False)
 +    assert refused.returncode == 1 and late[0][:24] in refused.stderr and "Nothing was changed" in refused.stderr
-+    (target / "aside").rename(target / "wal" / late[0])
++    _change_target(p, target, "mv", "/backup-target/aside", f"/backup-target/wal/{late[0]}")
 +    for args, rows in (["--target-time", moments[1]], [(1,), (2,), (3,)]), ([], [(1,), (2,), (3,), (4,)]):
 +        p.run("pg-restore", "--wipe", "--timeline", "1", *args, profiles=["restore"])
 +        p.up(["postgres"])
@@ -59776,7 +60158,7 @@ index 0000000..477ab91
 +    for row in (1, 2, 3):
 +        p.execute(f"INSERT INTO backup_drill VALUES ({row}, 'x')")
 +        segments.append(_wait_for_wal(p, target))
-+    (target / f"wal/{segments[1]}.gpg").unlink()
++    _change_target(p, target, "rm", f"/backup-target/wal/{segments[1]}.gpg")
 +    p._check("docker compose kill", p._call(["kill", "pg-backup"], timeout=120))
 +    p.destroy_volume("postgres", "postgres_data")
 +    refused = p.run("backup", "restore-latest", check=False)
@@ -62801,10 +63183,10 @@ index 0000000..dc421de
 +        assert "RS256" in text and "AUTH_ACCEPT_LEGACY_HS256=false" in text, text
 diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
 new file mode 100644
-index 0000000..116ddc2
+index 0000000..c7b2fec
 --- /dev/null
 +++ b/tests/deploy/test_mvp_242_docs_truth.py
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,518 @@
 +"""MVP-242/MVP-308: the README, design summary, bring-up and deploy runbooks and the limitations describe the delivered system.
 +
 +Legacy settings that nothing uses are marked in the env contract, not removed: by the owner's rule nothing is deleted only
@@ -63059,9 +63441,12 @@ index 0000000..116ddc2
 +def test_limitations_name_every_quarantined_test():
 +    text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 5.2")
 +    found = sorted(_quarantined())
-+    assert found
 +    for file, name in found:
 +        assert file in text and name in text, (file, name)
++    # and it says so when there is none, so that a marker that goes leaves no old name behind (WS-03.F6)
++    assert ("No test is marked as an expected failure" in text) is not bool(found)
++    if not found:
++        assert "test_days_until_review" not in text and "test_request_tracking_headers" not in text
 +    assert "isted by name in `CLAUDE.md`" not in text and "ledger/progress.md" in text
 +
 +
@@ -63087,17 +63472,21 @@ index 0000000..116ddc2
 +
 +
 +def test_limitations_say_which_container_tests_wait_for_a_variable():
-+    """Docker alone does not start them, and the realinfra tier leaves them out: nobody may take them for covered."""
++    """Docker alone does not start them: the realinfra tier sets the variable for them (WS-03.F6)."""
 +    text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 5.1")
 +    waiting = {p.parent.relative_to(REPO).as_posix() for p in (REPO / "tests").glob("*/conftest.py")
 +               if "SOLACE_RUN_DOCKER_TESTS" in p.read_text(encoding="utf-8")}
-+    assert waiting == {"tests/bootstrap", "tests/deploy"} and not waiting & set(REALINFRA_PATHS)
++    assert waiting == {"tests/bootstrap", "tests/deploy"} and waiting <= set(REALINFRA_PATHS)
 +    sentence, = (s for s in re.split(r"(?<=[.:]) ", text) if "`SOLACE_RUN_DOCKER_TESTS=1`" in s)
 +    for needle in (*waiting, "SOLACE_REQUIRE_REALINFRA=1", "with Docker"):
 +        assert needle in sentence, needle
-+    assert re.search(r"`run_suites.py --tier realinfra`[^:]*, runs only `tests/realinfra`, `tests/migrations` and `tests/build`", text)
++    tier, = (s for s in re.split(r"(?<=[.:]) ", text) if "`run_suites.py --tier realinfra`" in s)
++    for path in REALINFRA_PATHS:
++        assert f"`{path}`" in tier, path
++    assert "`SOLACE_RUN_DOCKER_TESTS`" in tier and "in no tier" not in text
 +    readme = _section(_read("README.md"), "\n## Tests")
-+    assert re.search(r"`tests/deploy`, `tests/bootstrap` and `tests/solace_testing` are in no tier[^.]*`SOLACE_REQUIRE_REALINFRA=1`", readme)
++    assert "in no tier" not in readme
++    assert re.search(r"realinfra tier[^.]*`tests/deploy`, `tests/bootstrap` and `tests/solace_testing`", readme)
 +
 +
 +def test_limitations_name_the_container_tests_that_fail_without_docker():
@@ -63265,6 +63654,57 @@ index 0000000..116ddc2
 +    assert "refuses" in notes["WEAVIATE_ENABLED"] and "strict" in notes["WEAVIATE_ENABLED"].lower()
 +    for name in ("AUTH_ALGORITHM", "AUTH_ACCEPT_LEGACY_HS256"):
 +        assert notes[name].startswith("development only"), name
++
++
++def test_the_checklist_points_at_the_one_copy_of_the_rollback():
++    """Its own steps rendered the older secrets and restored with no target time (WS-03.F6)."""
++    text = _read("docs/release/PRR.md").split("\n## Rollback steps", 1)[1].split("\n## ", 1)[0]
++    assert "(../runbooks/deploy.md#rollback)" in text
++    assert not re.search(r"^ *\d+\. ", text, re.M) and "Render the secrets again" not in text
++    flat = _flat(text)
++    assert re.search(r"[Nn]ever render the older secrets file", flat)
++    assert re.search(r"`--target-time`[^.]*before the first start of the new release", flat)
++    assert "- [ ] The rollback steps above were rehearsed on the host. Ruling:" in text
++
++
++def test_the_rollback_goes_on_when_the_new_release_keeps_postgres_from_starting():
++    """Step 1 asks a running database, and a faulty release can be what keeps it from running (WS-03.F6)."""
++    rollback = _part("Rollback")
++    title = "### When the new release keeps Postgres from starting"
++    assert "(#when-the-new-release-keeps-postgres-from-starting)" in rollback.split("\n2. ", 1)[0]
++    way = rollback.split(f"\n{title}\n", 1)[1].split("\n### ", 1)[0]
++    flat = _flat(way)
++    assert re.search(r"[Dd]o step 3 first", flat) and re.search(r"before step 4 or 5", flat)
++    block = [line for lines in _blocks(way) for line in lines]
++    order = ["cd /opt/solace", "export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>", "docker compose up -d --wait postgres",
++             "SELECT version_num FROM alembic_version", 'grep "^SCHEMA_HEAD" /opt/solace/src/',
++             "docker compose run --rm backup backup-now", "FROM erasure_requests"]
++    at = [next(i for i, line in enumerate(block) if needle in line) for needle in order]
++    assert at == sorted(at), block
++    # the release before is in /opt/solace by now, and /opt/solace.old is gone
++    assert not any("/opt/solace.old" in line or "--force-recreate" in line for line in block)
++    # nothing but the database starts, and it is a service that waits for no other
++    services = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
++    assert "depends_on" not in services["postgres"]
++    path = "src/solace_infrastructure/database/schema_check.py"
++    assert (REPO / path).is_file() and f"/opt/solace/{path}" in way
++
++
++def test_the_secrets_runbook_says_which_of_the_fixed_keys_protects_stored_data():
++    row, = (line for line in _read("docs/runbooks/secrets.md").splitlines()
++            if line.startswith("|") and "**Do not change**" in line)
++    why = row.split("**Do not change**", 1)[1]
++    assert "Only `ENCRYPTION_SEARCH_HASH_SALT` protects stored data" in why
++    assert re.search(r"[Nn]othing reads `FERNET_FIELD_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY`", why)
++    assert re.search(r"nothing is stored under `FERNET_TOKEN_KEY`", why)
++    assert re.search(r"older backup asks for", why) and "stored user data would be lost" not in why
++
++
++def test_the_host_runbook_runs_the_gate_from_a_commit_and_names_the_checklist():
++    section = _read("infrastructure/aws-staging/DEPLOY.md").split("\n### 0.5 ", 1)[1].split("\n## ", 1)[0]
++    assert "checkpoint tree" not in section and "<tree>" not in section
++    assert "artifacts/<commit id>.zip" in section and "gate/<commit id>/" in section
++    assert "docs/release/PRR.md" in section
 diff --git a/tests/deploy/test_mvp_250_caddy_edge.py b/tests/deploy/test_mvp_250_caddy_edge.py
 index f68ebb9..0bc988a 100644
 --- a/tests/deploy/test_mvp_250_caddy_edge.py
@@ -65070,6 +65510,28 @@ index 66cc6f1..f8d9ea4 100644
  SITE_ENV = {"CADDY_API_SITE": "http://api.localhost:8088", "CADDY_AUTH_SITE": "http://auth.localhost:8088",
              "DOMAIN": "localhost", "CADDY_ADMIN_EMAIL": "dev-ops@example.invalid",
              "BASIC_AUTH_HASH": "$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG"}
+diff --git a/tests/e2e/test_mvp_039_stack_selftest.py b/tests/e2e/test_mvp_039_stack_selftest.py
+index 37179f6..50b5301 100644
+--- a/tests/e2e/test_mvp_039_stack_selftest.py
++++ b/tests/e2e/test_mvp_039_stack_selftest.py
+@@ -25,6 +25,7 @@ from solace_testing.e2e import (
+     require_docker,
+ )
+ from solace_testing.e2e_manifest import hop
++from tests.e2e.test_w0_boot_smoke import unexpected_publishers
+ 
+ REPO = Path(__file__).resolve().parents[2]
+ 
+@@ -32,8 +33,7 @@ REPO = Path(__file__).resolve().parents[2]
+ def test_mvp_039_no_fixed_container_names_and_only_test_ports_published(e2e_stack):
+     ps = [json.loads(l) for l in e2e_stack.compose("ps", "--format", "json").stdout.splitlines() if l.strip()]
+     assert ps and all(p["Name"].startswith(e2e_stack.project) for p in ps)
+-    published = {p["Service"] for p in ps for pub in p.get("Publishers") or [] if pub.get("PublishedPort")}
+-    assert published <= {"caddy", "mailpit", "fake-llm"}
++    assert not unexpected_publishers(ps), unexpected_publishers(ps)
+     assert all(pub["URL"] in ("127.0.0.1", "") for p in ps for pub in p.get("Publishers") or [] if pub.get("PublishedPort"))
+ 
+ 
 diff --git a/tests/e2e/test_mvp_114_logs_survive_recreate.py b/tests/e2e/test_mvp_114_logs_survive_recreate.py
 new file mode 100644
 index 0000000..2ee83d6
@@ -66166,7 +66628,7 @@ index 0000000..2cf26f6
 +        assert lines[at + 1] == stop
 +    assert "exit $LASTEXITCODE" in script and "D:\\" not in script and script.isascii()
 diff --git a/tests/e2e/test_w0_boot_smoke.py b/tests/e2e/test_w0_boot_smoke.py
-index f91562c..8c753d1 100644
+index f91562c..4f6477f 100644
 --- a/tests/e2e/test_w0_boot_smoke.py
 +++ b/tests/e2e/test_w0_boot_smoke.py
 @@ -21,6 +21,8 @@ DB_SERVICES = ("orchestrator-service", "user-service", "safety-service", "notifi
@@ -66178,17 +66640,24 @@ index f91562c..8c753d1 100644
  
  
  def _poll(fetch: Callable, *, until: Callable[[object], bool], timeout: float, interval: float = 3.0):
-@@ -60,7 +62,8 @@ def _assert_only_edge_published(ps: list[dict]) -> None:
+@@ -60,8 +62,14 @@ def _assert_only_edge_published(ps: list[dict]) -> None:
      listed = {p["Service"] for p in ps}
      missing = (set(MVP_SERVICES) | {"caddy"}) - listed
      assert not missing, f"ps does not list: {sorted(missing)}"
 -    published = {p["Service"] for p in ps for pub in p.get("Publishers") or [] if pub.get("PublishedPort")}
-+    published = {p["Service"] for p in ps for pub in p.get("Publishers") or [] if pub.get("PublishedPort")
-+                 and not (p["Service"] in LOOPBACK_ONLY and pub.get("URL") == "127.0.0.1")}
-     assert published <= PUBLISHERS_ALLOWED, sorted(published - PUBLISHERS_ALLOWED)
+-    assert published <= PUBLISHERS_ALLOWED, sorted(published - PUBLISHERS_ALLOWED)
++    assert not unexpected_publishers(ps), unexpected_publishers(ps)
++
++
++def unexpected_publishers(ps: list[dict]) -> list[str]:
++    """The services that publish a host port that no suite of the whole stack allows. One rule for all of them."""
++    return sorted({p["Service"] for p in ps for pub in p.get("Publishers") or [] if pub.get("PublishedPort")
++                   and p["Service"] not in PUBLISHERS_ALLOWED
++                   and not (p["Service"] in LOOPBACK_ONLY and pub.get("URL") == "127.0.0.1")})
  
  
-@@ -127,6 +130,11 @@ def test_w0_published_check_requires_the_expected_services_in_ps():
+ def _ps_rows(stack, *args: str) -> list[dict]:
+@@ -127,6 +135,11 @@ def test_w0_published_check_requires_the_expected_services_in_ps():
          _assert_only_edge_published([r for r in full if r["Service"] != "caddy"])
      with pytest.raises(AssertionError):
          _assert_only_edge_published(full + [row("postgres", 5432)])

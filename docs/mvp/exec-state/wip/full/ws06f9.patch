@@ -52626,7 +52626,7 @@ index 79aa823..962a01a 100644
 +    assert time.monotonic() - started < _ONE_WAIT
 +    assert [row[:2] for row in trail.begun] == [(request.row[0], O.ERROR)]
 diff --git a/src/solace_events/consumer.py b/src/solace_events/consumer.py
-index 7c92e07..5b7feed 100644
+index 7c92e07..812bd02 100644
 --- a/src/solace_events/consumer.py
 +++ b/src/solace_events/consumer.py
 @@ -11,6 +11,7 @@ from contextvars import ContextVar, copy_context
@@ -52642,8 +52642,8 @@ index 7c92e07..5b7feed 100644
  _BUSY_POLL_TIMEOUT_MS = 100
  _POLL_ERROR_PAUSE_SECONDS = 1.0
 +# WS-06.F9: once every poll has raised for this long, a new client takes over. aiokafka rides out an outage of the broker
-+# without a poll error, so such a row means that it does not recover. Together with the time for the handlers in hand it is
-+# below ``CONSUMER_POLL_MAX_AGE_SECONDS``.
++# without a poll error, so errors for this long mean that it does not recover. With the time for the handlers in hand it is
++# still below ``CONSUMER_POLL_MAX_AGE_SECONDS``.
 +_POLL_ERRORS_GIVE_UP_SECONDS = 15.0
  # Bounds the exponent of the redelivery backoff (a partition can stay uncommittable for days).
  _MAX_COUNTED_REDELIVERIES = 32
@@ -52697,7 +52697,7 @@ index 7c92e07..5b7feed 100644
  
      async def get_committed(self, topic: str, partition: int) -> int | None:
          """Get last committed offset for partition."""
-@@ -210,6 +220,68 @@ class OffsetTracker:
+@@ -210,6 +220,72 @@ class OffsetTracker:
          return self._offsets.copy()
  
  
@@ -52728,9 +52728,13 @@ index 7c92e07..5b7feed 100644
 +    background = {}
 +    for part, name in names.items():
 +        try:
-+            background[part] = attrgetter(name)(client)
++            task = attrgetter(name)(client)
 +        except AttributeError:
++            task = None
++        if task is None:
 +            logger.warning("kafka_client_task_not_watched", client_part=part)
++        else:
++            background[part] = task
 +    return background
 +
 +
@@ -52766,7 +52770,7 @@ index 7c92e07..5b7feed 100644
  _kafka_client: ContextVar[object] = ContextVar("solace_events_kafka_client", default=None)
  # Clean-ups in progress: the event loop itself keeps only weak references.
  _client_cleanups: set[asyncio.Task[None]] = set()
-@@ -417,6 +489,7 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
+@@ -417,6 +493,7 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
          self._consumer_settings = consumer_settings
          self._consumer: Any = None
          self._client_tasks: Any = None  # of the current client, never of the one before it
@@ -52774,7 +52778,7 @@ index 7c92e07..5b7feed 100644
          self._topics: list[str] = []
  
      async def start(self) -> None:
-@@ -436,6 +509,8 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
+@@ -436,6 +513,8 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
          self._client_tasks = _KafkaClientTasks()
          try:
              await self._client_tasks.run(self._consumer.start())
@@ -52783,7 +52787,7 @@ index 7c92e07..5b7feed 100644
          except BaseException:  # a retried start must not leak one client per attempt
              with contextlib.suppress(Exception):  # nor hide why it ended, least of all a cancellation
                  await self.stop()
-@@ -445,10 +520,11 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
+@@ -445,10 +524,11 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
      async def stop(self) -> None:
          """Stop the consumer. A broker that does not answer cannot hold it up."""
          consumer, self._consumer = self._consumer, None
@@ -52796,7 +52800,7 @@ index 7c92e07..5b7feed 100644
          ):  # the group drops this member when its session times out
              logger.warning("kafka_consumer_stop_timed_out", group_id=self._consumer_settings.group_id)
          logger.info("Kafka consumer stopped")
-@@ -479,13 +555,27 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
+@@ -479,13 +559,27 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
      async def poll(
          self, timeout_ms: int = 1000
      ) -> list[tuple[str, int, int, Any]]:
@@ -52827,7 +52831,7 @@ index 7c92e07..5b7feed 100644
          for tp, records in data.items():
              for record in records:
                  messages.append((tp.topic, tp.partition, record.offset, record.value))
-@@ -670,6 +760,8 @@ class EventConsumer:
+@@ -670,6 +764,8 @@ class EventConsumer:
      - Each partition with polled messages gets one worker, which handles them in offset order and commits each one
        on its own. The partition is paused meanwhile and the others are still polled, so a retried message holds up
        only its own partition. At most ``max_inflight_partitions`` messages (one per partition) are handled at once.
@@ -52836,7 +52840,7 @@ index 7c92e07..5b7feed 100644
      - After a ``RETRY`` or a failed commit the partition is sought back to its first uncommitted offset and resumed
        after the retry backoff. No later message of the partition is committed first: redelivery, never loss.
      - ``stop()`` lets the handler attempts in hand finish, for at most 4 s, and commits the messages that succeeded.
-@@ -737,6 +829,7 @@ class EventConsumer:
+@@ -737,6 +833,7 @@ class EventConsumer:
          self._loop_task: asyncio.Task[None] | None = None
          self._poll_task: asyncio.Task[list[tuple[str, int, int, Any]]] | None = None
          self._last_commit = time.monotonic()
@@ -52844,7 +52848,7 @@ index 7c92e07..5b7feed 100644
          self._dead_letter_handler: DeadLetterCallback | None = None
  
      @property
-@@ -792,6 +885,7 @@ class EventConsumer:
+@@ -792,6 +889,7 @@ class EventConsumer:
              await self._consumer.stop()
              raise
          self._topics = topic_names
@@ -52852,7 +52856,7 @@ index 7c92e07..5b7feed 100644
          self._stopping.clear()
          self._running = True
          logger.info("Event consumer started", topics=topic_names)
-@@ -834,7 +928,11 @@ class EventConsumer:
+@@ -834,7 +932,11 @@ class EventConsumer:
          logger.info("Event consumer stopped")
  
      async def consume_loop(self) -> None:
@@ -52865,7 +52869,7 @@ index 7c92e07..5b7feed 100644
          self._loop_task = asyncio.current_task()
          try:
              while self._running:
-@@ -845,6 +943,9 @@ class EventConsumer:
+@@ -845,6 +947,9 @@ class EventConsumer:
                      if _cancel_requested():
                          raise
                      continue  # stop() cancelled the poll
@@ -52875,7 +52879,7 @@ index 7c92e07..5b7feed 100644
                  if self._running:
                      await self._dispatch(messages)
                      await self._maybe_commit_periodic()
-@@ -852,15 +953,32 @@ class EventConsumer:
+@@ -852,15 +957,32 @@ class EventConsumer:
          finally:
              await self._finish_workers(abandon=True)
  
@@ -52909,7 +52913,7 @@ index 7c92e07..5b7feed 100644
          except asyncio.CancelledError:
              if _cancel_requested():
                  raise
-@@ -868,6 +986,11 @@ class EventConsumer:
+@@ -868,6 +990,11 @@ class EventConsumer:
          except Exception as exc:
              error_type = type(exc).__name__
          logger.error("consumer_poll_failed", error_type=error_type, consumer_group=self._consumer_group)
@@ -66300,10 +66304,10 @@ index 0000000..e185400
 +        await svc.get_history(owner, 3, True, True)
 diff --git a/tests/realinfra/event-plane/test_ws06_f9_consumer_restarts.py b/tests/realinfra/event-plane/test_ws06_f9_consumer_restarts.py
 new file mode 100644
-index 0000000..fbe38f9
+index 0000000..2b3d121
 --- /dev/null
 +++ b/tests/realinfra/event-plane/test_ws06_f9_consumer_restarts.py
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,155 @@
 +"""WS-06.F9 on a real broker: consumers that start while it boots, and the same ones after ``docker restart``.
 +
 +The broker of the session cannot do this: Docker gives it another port when it starts again. So this module has its own,
@@ -66331,7 +66335,12 @@ index 0000000..fbe38f9
 +from solace_events import service_plane
 +from solace_events.config import KafkaSettings, ProducerSettings
 +from solace_events.consumer import create_consumer
-+from solace_events.publisher import AIOKafkaProducerAdapter, EventPublisher, InMemoryOutboxStore, OutboxPoller
++from solace_events.publisher import (
++    AIOKafkaProducerAdapter,
++    EventPublisher,
++    InMemoryOutboxStore,
++    OutboxPoller,
++)
 +from solace_events.schemas import CrisisDetectedEvent, CrisisLevel
 +from solace_events.service_plane import _ConsumerGroup
 +from solace_testing.realinfra import IMAGE_REFS
@@ -70225,10 +70234,10 @@ index b7fa975..09d70fb 100644
  
 diff --git a/tests/solace_events/test_ws06_f9_dead_kafka_client.py b/tests/solace_events/test_ws06_f9_dead_kafka_client.py
 new file mode 100644
-index 0000000..9037aa4
+index 0000000..f131a5a
 --- /dev/null
 +++ b/tests/solace_events/test_ws06_f9_dead_kafka_client.py
-@@ -0,0 +1,545 @@
+@@ -0,0 +1,602 @@
 +"""WS-06.F9: a consumer or producer whose aiokafka client died inside starts over with a new one.
 +
 +``_Broker`` speaks the few requests that the real aiokafka classes of the lock need, as Kafka 0.10.0 does, so the clients
@@ -70251,9 +70260,18 @@ index 0000000..9037aa4
 +from aiokafka.coordinator.protocol import ConsumerProtocolMemberAssignment
 +from aiokafka.errors import KafkaError
 +from aiokafka.protocol.admin import ApiVersionRequest_v0
-+from aiokafka.protocol.commit import GroupCoordinatorRequest_v0, OffsetCommitRequest_v2, OffsetFetchRequest_v1
++from aiokafka.protocol.commit import (
++    GroupCoordinatorRequest_v0,
++    OffsetCommitRequest_v2,
++    OffsetFetchRequest_v1,
++)
 +from aiokafka.protocol.fetch import FetchRequest_v2
-+from aiokafka.protocol.group import HeartbeatRequest_v0, JoinGroupRequest_v0, LeaveGroupRequest_v0, SyncGroupRequest_v0
++from aiokafka.protocol.group import (
++    HeartbeatRequest_v0,
++    JoinGroupRequest_v0,
++    LeaveGroupRequest_v0,
++    SyncGroupRequest_v0,
++)
 +from aiokafka.protocol.metadata import MetadataRequest_v0, MetadataRequest_v1
 +from aiokafka.protocol.offset import OffsetRequest_v0
 +from aiokafka.protocol.produce import ProduceRequest_v2
@@ -70264,9 +70282,18 @@ index 0000000..9037aa4
 +from solace_events import service_plane
 +from solace_events.config import KafkaSettings, ProducerSettings
 +from solace_events.consumer import EventConsumer, MockKafkaConsumerAdapter, create_consumer
-+from solace_events.publisher import AIOKafkaProducerAdapter, EventPublisher, InMemoryOutboxStore, OutboxPoller, OutboxStatus
++from solace_events.errors import EventPublishError
++from solace_events.publisher import (
++    AIOKafkaProducerAdapter,
++    EventPublisher,
++    InMemoryOutboxStore,
++    MockKafkaProducerAdapter,
++    OutboxPoller,
++    OutboxStatus,
++)
 +from solace_events.schemas import CrisisDetectedEvent, CrisisLevel
 +from solace_events.service_plane import _ConsumerGroup
++from solace_security.phi_protection import phi_sanitizer_processor
 +
 +TOPIC, CRISIS, GROUP = "solace.safety", "safety.crisis.detected", "g-06-f9"
 +_REQUESTS = {(cls.API_KEY, cls.API_VERSION): cls for cls in (
@@ -70454,7 +70481,8 @@ index 0000000..9037aa4
 +            await _wait_until(lambda: reader.handled == [event_id])
 +            await _wait_until(lambda: broker.committed == 1)
 +            assert reader.group.problem() is None
-+    assert "127.0.0.1" not in repr(_downs(logs))
++    # the client is not used at all, or its group task would end
++    assert {down["error_type"] for down in _downs(logs)} == {"NoBrokerKnownError"}
 +
 +
 +async def _kill_group_task(broker: _Broker, client: Any) -> None:
@@ -70495,6 +70523,20 @@ index 0000000..9037aa4
 +    (down,) = _downs(logs)  # once per restart
 +    assert (down["client_part"], down["attempt"]) == (part, 1)
 +    assert "127.0.0.1" not in repr(down) and "synthetic" not in repr(down)
++    assert phi_sanitizer_processor(None, "error", dict(down)) == down  # the log policy hides nothing of it
++
++
++async def test_ws06_f9_a_client_that_dies_while_the_poll_waits_for_its_partitions_is_replaced(broker):
++    """Such a poll has no limit, and without its metadata task the client can wait in it for ever."""
++    broker.errors[JoinGroupRequest_v0] = 14  # the group is loading
++    with capture_logs() as logs:
++        async with _Reader(broker) as reader:
++            await _wait_until(lambda: broker.joins > 2)
++            await _kill_metadata_task(broker, reader.client)
++            await _wait_until(lambda: _downs(logs))
++            broker.errors.clear()
++            event_id = broker.write(_crisis())
++            await _wait_until(lambda: reader.handled == [event_id])
 +
 +
 +@pytest.mark.parametrize("request_class,task", [(HeartbeatRequest_v0, "_heartbeat_task"),
@@ -70748,10 +70790,34 @@ index 0000000..9037aa4
 +        finally:
 +            await poller.stop()
 +            await publisher.stop()
-+    (down,) = [entry for entry in logs if entry["event"] == "kafka_producer_down"]
++    (down,) = (entry for entry in logs if entry["event"] == "kafka_producer_down")
 +    assert (down["client_part"], down["attempt"]) == (part, 1)
 +    assert "127.0.0.1" not in repr(down) and "synthetic" not in repr(down)
 +    await _wait_until(lambda: broker.connections == 0)
++
++
++async def test_ws06_f9_a_publisher_without_an_outbox_replaces_a_dead_client_too():
++    class _Producer(MockKafkaProducerAdapter):
++        starts, dead = 0, False
++
++        async def start(self) -> None:
++            self.starts, self.dead = self.starts + 1, False
++            await super().start()
++
++        def dead_client(self) -> Any:
++            return consumer_module.KafkaClientDeadError("sender", "KafkaError") if self.dead else None
++
++    producer = _Producer()
++    publisher = EventPublisher(producer, use_outbox=False)
++    publisher._connect_backoff_base = 0.02
++    await publisher.start()
++    producer.dead = True
++    with pytest.raises(EventPublishError, match="not connected"):
++        await publisher.publish(_crisis())
++    await _wait_until(lambda: publisher.is_connected)
++    await publisher.publish(_crisis())
++    assert producer.starts == 2 and len(producer.get_messages()) == 1
++    await publisher.stop()
 +
 +
 +async def test_ws06_f9_a_producer_that_dies_again_and_again_is_replaced_ever_more_slowly(broker):

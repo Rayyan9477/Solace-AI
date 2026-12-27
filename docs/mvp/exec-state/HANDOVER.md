@@ -2,17 +2,19 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-## 1. Where things stand (22:26 UTC, 2026-12-26)
+## 1. Where things stand (23:25 UTC, 2026-12-26)
 
-- **Pushed on the session branch:** `1568902` (21:22 UTC) and `db116d0` (22:24 UTC; HEAD). `main` is `1a720d3`; do not touch it. [git log; controller]
+- **HEAD:** `6732e0b` (23:25 UTC, "one Kafka bug explains both red live tests"). `main` is `1a720d3`; do not touch it. [git log; controller]
 - **W1 to W3:** complete on the branch; the clean-up landed (`223ab09`). [controller]
-- **W4 tree `w4fix`, head `9f71d21`:** joined WS-17.16, WS-11.F5, WS-16.21 and WS-16.22. Their merge tests: 0 failed (WS-16.21/22: 9047 + 43 + 187 passed). [controller]
-- **Big W4 live run (strict, commit `ac2abcf`):** boot 61 passed, logs 1, chat 29, enterprise 9; faults 13 passed and **1 FAILED**: `test_orchestrator_and_safety_detecting_the_same_message_page_once`. The clinician was paged once, but the episode had only the orchestrator as its source, not the safety service. **Cause open.** Two repeats with full container logs are queued. Restart, autoheal and self parts still run. [controller]
-- **The W4 landing waits for:** that cause, the word list, and the second part of the test round. [controller]
-- **Running:** WS-12.F5 closing round 2 (word list); WS-15.20; WS-01.11 (code half); WS-03.15 (docs half). **Not started:** WS-15.F4 (after WS-15.20). WS-12.13 waits for the owner. [controller]
-- **Two rulings the owner can change:** the pilot admits users in the US only until X-09 is done; SMS stays off until a BAA is recorded. The launch checklist is `docs/release/PRR.md` in the W4 tree. [controller]
+- **Cause of the two red live tests (found):** aiokafka's group task dies when Kafka answers without a broker while it boots, and our consumer then polls the dead client forever. This also affects the landed W1 to W3 code. Seen in 2 of 7 restart runs and in 1 of 4 runs with Kafka down at boot. **Fix: WS-06.F9** (Opus, worktree `ws06f9`). **It blocks the W4 landing.** [controller]
+- **The missing safety source** in the crisis test was test timing only: autoheal restarts the unpaused container (part B of the same task). After the fix: 10 restart runs and 5 boot runs without the bug. [controller]
+- **Big W4 live run (strict, `ac2abcf`), in total:** 127 passed, 3 failed: the two above, and the port check of the self test, an outdated test, in WS-03.F6. [controller]
+- **Joined in the W4 tree:** WS-03.15 docs half (`1cdbac7`); WS-15.20 (`ead29e3`; merge tests 8678 passed, 0 failed); `test_mvp_055` corrected (two outdated pins). [controller]
+- **Running:** WS-06.F9; WS-12.F5 closing round 2 (word list); WS-01.11 fix round 1; WS-03.F6 (open points of WS-03.15); WS-15.F4 (seal technique names). **Not started:** only WS-12.13, which waits for the owner. [controller]
+- **Tracker notes requested by the controller (not made by the scribe):** WS-15.20 to `review` ("clean, held until the W5 landing"); WS-03.15 to `in-progress` ("docs half clean and held; removal half waits with WS-12.13"). The scribe does not write `TRACKER.md`; the controller sets them. [scribe]
+- **Two rulings the owner can change:** the pilot admits users in the US only until X-09 is done; SMS stays off until a BAA is recorded. Launch checklist: `docs/release/PRR.md` in the W4 tree. [controller]
 - **Owner:** no merge to `main` now; clinical sign-off later. ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time. [owner, via controller]
-- **Tracker, 22:26 UTC:** done 276 of 334; held (review) 54; in progress 3; not started 1. Pending patches: 198 files in `exec-state/pending/`. [tracker; ls pending]
+- **Tracker, 23:25 UTC:** done 276 of 334; held (review) 54; in progress 3; not started 1. Pending patches: 198 files in `exec-state/pending/`. [tracker; ls pending]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
 
 ## 2. How to resume in a new session
@@ -41,14 +43,15 @@ The live list is `docs/mvp/exec-state/tools/cloud/controller/lanes.txt`. Lanes s
 - **Controller join patches** (`W4-JOIN-*.patch`): see section 1. They land with W4.
 - **Landed history:** the patches of tasks now on the branch stay in `pending/` as history. Do not apply them again.
 
-## 5. Next steps (in the owner's order)
+## 5. Next steps (W4)
 
-1. WS-15.F3 (clinical-2), then all joins into `w3bug` through `w123/qmerge.sh`.
-2. The testing round: full regression; all of `tests/realinfra`; all of `tests/e2e` in strict.
-3. Land on the branch.
-4. Then W4: the held W4 lanes; WS-03.17 (last round); WS-01.10, WS-01.13, WS-04.14 and WS-05.18 (not started); one more strict live pass of `w4b`; the W4 landing.
-5. Before staging: the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md` (after WS-03.10). The owner names the two custodians (X-07) for the key escrow drill.
-6. Before the pilot: WS-08.F1 (lost second factor) must be landed; WS-07.11 is the second factor for staff. Before launch: seal `skills_practiced` (`ledger/handoffs.md`).
+1. WS-06.F9 (aiokafka dead group task; part B of the crisis test timing): lands and joins the W4 tree. It blocks the W4 landing. Check: 10 restart runs and 5 boot runs without the bug.
+2. WS-03.F6 (port check of the self test; open points of WS-03.15) and WS-01.11 fix round 1.
+3. WS-12.F5 closing round 2 (word list). WS-15.F4 (seal technique names).
+4. The second part of the W4 test round; a last strict live run of the whole tree; the W4 landing.
+5. WS-12.13 waits for the owner (removal half of WS-03.15 waits with it).
+6. Before staging: the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md`. The owner names the two custodians (X-07) for the key escrow drill.
+7. Before launch: seal `skills_practiced` (`ledger/handoffs.md`); the launch checklist is `docs/release/PRR.md` in the W4 tree.
 
 ## 6. Waiting for the owner (other work continues)
 

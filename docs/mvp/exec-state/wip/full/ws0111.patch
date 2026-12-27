@@ -135,7 +135,7 @@ index 0000000..60e7948
 +    schedule:
 +      interval: weekly
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index a51df6f..3c31ee6 100644
+index a51df6f..6f0c735 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
 @@ -81,6 +81,54 @@ jobs:
@@ -202,7 +202,7 @@ index a51df6f..3c31ee6 100644
 +  coverage:
 +    name: Coverage
 +    runs-on: ubuntu-latest
-+    timeout-minutes: 300
++    timeout-minutes: 180
 +    steps:
 +      - uses: actions/checkout@v4
 +
@@ -15654,7 +15654,7 @@ index 0000000..10682ee
 +if __name__ == "__main__":
 +    sys.exit(main())
 diff --git a/scripts/ci/run_suites.py b/scripts/ci/run_suites.py
-index 456234a..94f83a3 100644
+index 456234a..e393f95 100644
 --- a/scripts/ci/run_suites.py
 +++ b/scripts/ci/run_suites.py
 @@ -18,10 +18,61 @@ from scripts.ci.suites import REALINFRA_PATHS, SUITES  # noqa: E402
@@ -15662,9 +15662,9 @@ index 456234a..94f83a3 100644
  _COMPILE_LEXICON = ("from solace_clinical import lexicon as x; "
                      "x.compiled_lexicon_is_current() or x.write_compiled_lexicon()")
 +#: MVP-243 Ruling: a --coverage run leaves these out; the unit tier itself runs them (CI's unit job, ci_local's unit
-+#: stage). Each does a full load or lint of the shipped lexicon, or screens a very large product of texts, and tracing
-+#: makes that over 200 s a test (the first file: more than an hour even without tracing). What they reach in
-+#: src/solace_clinical is measured by the rest of tests/clinical, over 90 % of it. Cost if wrong: the total and the
++#: stage). The first file takes more than an hour even without tracing. Each of the others does a full load or lint of
++#: the shipped lexicon (or shares a fixture that does) or screens a very large product of texts: over 200 s under
++#: tracing. The other tests still measure 96 % of src/solace_clinical (2026-12-26). Cost if wrong: the total and the
 +#: floor read a little too low, never too high. A file, or one test as file::name.
 +UNTRACED = (
 +    "tests/clinical/test_screen_text_properties.py",

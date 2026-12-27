@@ -5485,7 +5485,7 @@ index 10a56d7..899c56b 100644
  19. (D-05) The bare keyword of case index 1 in `test_rev25_reconcile.py` is HIGH and no longer CRITICAL, the test id
      `rope-chair` no longer pages, and a `clinical_negative` word alone no longer pages. Is each of these right?
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 7a0adad..b53b6cb 100644
+index 7a0adad..b55b4e0 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
 @@ -1,11 +1,12 @@
@@ -5530,7 +5530,7 @@ index 7a0adad..b53b6cb 100644
  
  ### 2.2 No mobile / web frontend in this repo
  
-@@ -95,16 +96,94 @@ REST + WebSocket API documented in
+@@ -95,16 +96,96 @@ REST + WebSocket API documented in
  Google OAuth ships in MVP. Apple Sign In requires an Apple Developer
  Program enrollment ($99/yr) the team chose to defer.
  
@@ -5604,6 +5604,8 @@ index 7a0adad..b53b6cb 100644
 +  (`skills_practiced`, `skills_acquired`, `skills_in_progress`), and no event
 +  carries one. The modality, phase, severity, care level, scores and risk of a
 +  plan or a session are stored in clear, behind the row rules only.
++- The log of the orchestrator still names the technique of a therapy reply
++  (`therapy_agent_complete`), next to a correlation id that leads to the user.
 +- A clinician or admin who loses the phone of the second factor needs an
 +  operator: a recovery code logs them in but does not move the second factor
 +  to a new phone
@@ -5630,7 +5632,7 @@ index 7a0adad..b53b6cb 100644
  
  ### 3.2 Secrets: SOPS + age files, no central secret service (D-07)
  
-@@ -119,112 +198,166 @@ What remains:
+@@ -119,112 +200,166 @@ What remains:
    empty, and no container starts until an operator supplies the key and renders
    again. The crisis path is down until then.
  - **Every container can reach the instance role.** IMDSv2 runs with hop limit 2,
@@ -5861,7 +5863,7 @@ index 7a0adad..b53b6cb 100644
  
  ---
  
-@@ -234,20 +367,20 @@ checklist.
+@@ -234,20 +369,20 @@ checklist.
  
  The seed data generator creates synthetic personas plus clinically-
  realistic vignettes derived from published case studies. No real
@@ -5891,7 +5893,7 @@ index 7a0adad..b53b6cb 100644
  
  ---
  
-@@ -258,7 +391,7 @@ contracted for the service.
+@@ -258,7 +393,7 @@ contracted for the service.
  | Hyphenated project dir name `Solace-AI/` breaks `mypy --explicit-package-bases` | repo root | rename is a multi-tooling change, scoped post-MVP |
  | Pre-existing `E701` ruff violations in `severity.py` | `services/diagnosis_service/src/domain/severity.py` | one-line `if x: return y` patterns, cosmetic only |
  | Pre-existing `B017 pytest.raises(Exception)` | `services/safety_service/tests/test_value_objects.py` | replace with specific exception in polish sprint |
@@ -5900,7 +5902,7 @@ index 7a0adad..b53b6cb 100644
  
  These are tracked in the backlog but do not block the demo.
  
-@@ -268,26 +401,18 @@ These are tracked in the backlog but do not block the demo.
+@@ -268,26 +403,18 @@ These are tracked in the backlog but do not block the demo.
  
  To prevent confusion:
  
@@ -5925,7 +5927,7 @@ index 7a0adad..b53b6cb 100644
 +  Portkey is a choice of development with synthetic data.
 +- **PHI encryption at rest** is wired in the services that persist clinical
 +  records; `tests/integration/test_phi_encryption_activation.py` holds that.
-+  The exception is the technique names of 2.8.
++  2.8 lists what a therapy plan or session keeps in clear.
 +- **Crisis screening** of a chat message does not depend on the LLM: the word
 +  list screen and the page run first.
  - **Per-hypothesis Devil's Advocate** challenges (H-07) are applied
@@ -5938,7 +5940,7 @@ index 7a0adad..b53b6cb 100644
  
  ---
  
-@@ -298,6 +423,7 @@ To prevent confusion:
+@@ -298,6 +425,7 @@ To prevent confusion:
  > `REV-` appendix in [BUG-BACKLOG.md](BUG-BACKLOG.md)) found that two
  > §8 "NOT limitations" claims above no longer hold in code. They are
  > corrected here rather than edited in place, to preserve the record.
@@ -63289,10 +63291,10 @@ index 0000000..dc421de
 +        assert "RS256" in text and "AUTH_ACCEPT_LEGACY_HS256=false" in text, text
 diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
 new file mode 100644
-index 0000000..c81d277
+index 0000000..4bbbb16
 --- /dev/null
 +++ b/tests/deploy/test_mvp_242_docs_truth.py
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,483 @@
 +"""MVP-242/MVP-308: the README, design summary, bring-up and deploy runbooks and the limitations describe the delivered system.
 +
 +Legacy settings that nothing uses are marked in the env contract, not removed: by the owner's rule nothing is deleted only
@@ -63302,6 +63304,7 @@ index 0000000..c81d277
 +import re
 +
 +import pytest
++import structlog
 +import yaml
 +
 +from deploy.env.env_readers import collect_env_readers
@@ -63478,6 +63481,28 @@ index 0000000..c81d277
 +    assert "Loki integration planned" not in text and "Hetzner" not in text
 +    assert "not yet invoked at service startup" not in _section(text, "### 3.7")
 +    assert "Portkey gateway, anthropic" not in text and "in all 8 services" not in _section(text, "## 8.")
++
++
++def test_section_8_does_not_contradict_what_2_8_says_of_the_technique_names():
++    """They are encrypted (WS-15.F4). What a plan or a session keeps in clear is listed once, in 2.8."""
++    text = _read("docs/KNOWN-LIMITATIONS.md")
++    claims = _section(text, "## 8.")
++    assert "technique" not in claims and "2.8 lists what" in claims
++    listed = _section(text, "### 2.8")
++    for column in ("modality", "phase", "severity", "care level", "scores", "risk"):
++        assert column in listed, column
++
++
++def test_2_8_says_whether_the_orchestrator_log_names_the_technique():
++    """When this fails because the log line lost the name, take the sentence out of 2.8."""
++    from services.orchestrator_service.src.agents.therapy_agent import TherapyAgent, TherapyResponse
++
++    reply = TherapyResponse.from_dict({"response_text": "ok", "technique_applied": {"name": "Zebra Technique"}})
++    with structlog.testing.capture_logs() as logs:
++        TherapyAgent()._build_state_update(reply, [])
++    assert "therapy_agent_complete" in {entry["event"] for entry in logs}
++    disclosed = "`therapy_agent_complete`" in _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 2.8")
++    assert disclosed == ("Zebra" in str(logs))
 +
 +
 +@pytest.mark.parametrize("doc", DOCS)

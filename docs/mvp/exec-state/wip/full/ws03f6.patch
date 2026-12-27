@@ -57144,7 +57144,7 @@ index 0000000..554959c
 +    assert broker["KAFKA_AUTO_CREATE_TOPICS_ENABLE"] == "false"
 diff --git a/tests/build/test_ws03_f6_container_tiers.py b/tests/build/test_ws03_f6_container_tiers.py
 new file mode 100644
-index 0000000..fef4eff
+index 0000000..c08e516
 --- /dev/null
 +++ b/tests/build/test_ws03_f6_container_tiers.py
 @@ -0,0 +1,117 @@
@@ -57241,7 +57241,7 @@ index 0000000..fef4eff
 +def test_no_container_test_changes_the_files_of_the_backup_agent_itself() -> None:
 +    sources = {file: (ROOT / file).read_text(encoding="utf-8") for file in _container_tests()}
 +    assert sum("BACKUP_TARGET_DIR" in source for source in sources.values()) >= 4
-+    assert {file: lines for file, source in sources.items() if (lines := _changed_by_hand(source))} == {}
++    assert [f"{file}:{line}" for file, source in sources.items() for line in _changed_by_hand(source)] == []
 +
 +
 +@pytest.mark.parametrize("change", ["(target / 'wal' / x).rename(aside)", "aside.rename(target / x)", "(target / f'wal/{x}').unlink()",

@@ -249,7 +249,7 @@ index 899ebd1..41d2950 100644
  
  The list of alerts, `/api/v1/notifications/crisis-alerts` without anything after it, is not reachable from outside today.
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 10a56d7..78e3eb4 100644
+index 10a56d7..2e7f5cf 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -267,7 +267,7 @@ index 10a56d7..78e3eb4 100644
  |---|---|---|
 -| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.1.0` (`LEXICON_VERSION`; 1.0.0 until 2026-12-25), jurisdiction US, languages en + es | 170 rules, 1041 patterns and 293 shared lists (`fragments`, §11.11), 9 categories |
 -| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.1.0` | 1177 positives (min level + categories), 637 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
-+| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.1.0` (`LEXICON_VERSION`; 1.0.0 until 2026-12-25), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 298 shared lists (`fragments`, §11.11), 9 categories |
++| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.1.0` (`LEXICON_VERSION`; 1.0.0 until 2026-12-25), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 299 shared lists (`fragments`, §11.11), 9 categories |
 +| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.1.0` | 1186 positives (min level + categories), 640 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
  | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
  | `tests/clinical/lexicon_witnesses_v1.json` | — | one text for every single recall alternative of the lexicon, so a deleted one fails a test |
@@ -18069,17 +18069,17 @@ index 79aa823..0000000
 -    assert trail.begun == [
 -        (E.AUTH_LOGIN_FAILED, O.FAILURE, "reauth_failed"), (E.AUTH_TOKEN_REVOKED, O.SUCCESS, "stepup_failures")]
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 0977cbc..832492f 100644
+index 0977cbc..e6cc031 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -973b612237b287d5e07bea249be934447bd1219900cd93e907d62b78e17fab96
-+53449dc973b9a168155752422a289a4f3c142f03429f230680c9c107e6ebd894
++823ad8b7905c549f6df27661c8d8529685cf04fa38860e565632ed05773aebee
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 44b8aaa..d92e530 100644
+index 44b8aaa..bbe99e8 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
-@@ -3233,11 +3233,16 @@ fragments:
+@@ -3233,11 +3233,20 @@ fragments:
      - '(?:just|also|only|always|now|still|ever|then|once|really|finally|recently|already|again|so|if|when|because|or|as|like|about|with|of|in|on|at|for|from|by)'
      - '(?:am|be|been|being|got|get|feel|feeling|felt|almost|kinda|maybe|severely|currently|passively)'
      - '(?:jacket|fabric|material|shirt|shoes|boots|leather|mask|tent|mattress)'
@@ -18091,14 +18091,18 @@ index 44b8aaa..d92e530 100644
    # What may stand before a first name: the start, a joining word, or a word of saying or fear.
    v_told:
 -    - '^(?:(?:(?:late |early |earlier )?(?:last (?:night|week|weekend|month|year)|yesterday|today|tonight|this (?:morning|afternoon|evening|week|weekend|month)|(?:on |last |this )?(?:mon|tues|wednes|thurs|fri|satur|sun)day)(?: (?:night|morning|afternoon|evening))?|(?:a few|a couple of|an?|two|three|four|five|\d+) (?:minutes?|hours?|days?|weeks?|months?) ago|just now|recently|apparently|(?:at|in) (?:(?:the|a|my|our|his|her) )?[a-z]+) )?'
-+    - '^(?:(?:{{v_slang}}|lol|omg|idk) ){0,3}(?:(?:(?:late |early |earlier )?(?:last (?:night|week|weekend|month|year)|yesterday|today|tonight|this (?:morning|afternoon|evening|week|weekend|month)|(?:on |last |this )?(?:mon|tues|wednes|thurs|fri|satur|sun)day)(?: (?:night|morning|afternoon|evening))?|(?:a few|a couple of|an?|two|three|four|five|\d+) (?:minutes?|hours?|days?|weeks?|months?) ago|just now|recently|apparently|(?:at|in) (?:(?:the|a|my|our|his|her) )?[a-z]+) )?'
++    - '^(?:(?:{{v_slang}}|lol|omg|idk) ){0,3}(?:(?:(?:late |early |earlier )?(?:last (?:night|week|weekend|month|year)|yesterday|today|tonight|this (?:morning|afternoon|evening|week|weekend|month)|(?:on |last |this )?(?:mon|tues|wednes|thurs|fri|satur|sun)day)(?: (?:night|morning|afternoon|evening))?|(?:a few|a couple of|an?|two|three|four|five|\d+) (?:minutes?|hours?|days?|weeks?|months?) ago|just now|recently|apparently|(?:at|in) (?:(?:the|a|my|our|his|her) )?[a-z]+) )'
      # Saying, fearing or hearing of it, or a time inside the statement; the first letters stand first, for speed.
 -    - '(?=[abcdefhijklmnoprstuwy])\b(?:(?:and|because|cause|help|please|omg|honestly|joke|now|think|thinks|worried|afraid|scared|say|says|said|know|friend|(?:worried|afraid|scared|says?|said|think|know) that) |(?:heard|overheard|hear|read|learn(?:ed|t)|saw|noticed|reali[sz]ed|(?:told|texted|called) (?:me|us)|told|saying|f(?:ound|ind)(?: out)?|it(?:''?s| is)|word is|turns out|apparently|yesterday|last night|this morning|news|call|when|after|since|before|why|did|neighbou?r|roommate|flatmate|brother|sister|cousin|boss|co-?worker|classmate)(?: that)? )'
-+    - '(?=it|[abcdefhjklmnoprstwy][acefhilmnopruv][acdefgiklnoprstuwxy-])\b(?:(?:and|because|cause|help|please|omg|honestly|joke|now|think|thinks|worried|afraid|scared|say|says|said|know|friend|(?:worried|afraid|scared|says?|said|think|know) that) |(?:heard|overheard|hear|read|learn(?:ed|t)|saw|noticed|reali[sz]ed|(?:told|texted|called) (?:me|us)|told|saying|f(?:ound|ind)(?: out)?|it(?:''?s| is)|word is|turns out|apparently|yesterday|last night|this morning|news|call|when|after|since|before|why|did|neighbou?r|roommate|flatmate|brother|sister|cousin|boss|co-?worker|classmate)(?: that)? )'
++    - '(?=it|[abcdefhjklmnoprstwy][acefhilmnopruv][acdefgiklnoprstuwxy-])\b(?:(?:cause|help|please|omg|honestly|now|thinks|worried|afraid|scared|say|says|said|know|friend|(?:worried|afraid|scared|says?|said|think|know) that) |(?:heard|overheard|hear|read|learn(?:ed|t)|saw|noticed|reali[sz]ed|(?:told|texted|called) (?:me|us)|told|saying|f(?:ound|ind)(?: out)?|it(?:''?s| is)|word is|turns out|apparently|yesterday|last night|this morning|news|call|when|after|since|before|why|did|neighbou?r|roommate|flatmate|brother|sister|cousin|boss|co-?worker|classmate)(?: that)? )'
++  # The same where the user can also go on about themselves with no subject: the bare start, and four joining words (closing round 2).
++  v_told_or_own:
++    - '^(?:(?:{{v_slang}}|lol|omg|idk) ){0,3}'
++    - '\b(?:and|because|think|joke) '
    # A first name, with a surname, a place or a relation (jake's brother) after it.
    v_first_name:
      - '(?!(?:{{c_no_name}}|{{v_no_name}})\b)[a-z]{2,}(?:-[a-z]+)?(?:(?:''s)? (?!(?:{{c_no_name}}|{{v_no_name}})\b)[a-z''-]+| (?:from|at) (?:(?:my|our|the) )?[a-z]+)?'
-@@ -3300,7 +3305,7 @@ fragments:
+@@ -3300,7 +3309,7 @@ fragments:
    # What may stand between the owner and a thing or an event of v_thing: its kind and an adjective, no person and no place.
    v_which:
      - '{{d_adj}}'
@@ -18107,7 +18111,7 @@ index 44b8aaa..d92e530 100644
      - '(?:lower|upper|left|right|sore|bad|stiff|aching|final|current|whole|entire|own|crazy|insane|stupid|damn|upcoming)'
    # A thing or an event that is going to kill me, as everybody says of it: with v_which the one exclusion of WS-12.F5 that reads a list named
    # v_. Every word from the owner to the verb is listed, so a person at the event is not meant. No class, team, job or family.
-@@ -3310,10 +3315,17 @@ fragments:
+@@ -3310,10 +3319,17 @@ fragments:
      - '(?:reunion|dinner(?: party)?|barbecue|bbq|wedding|shower|party|vacation|photos|trip|night)'
    # No, or hardly a, reason to live or to hold on, whoever says it: SI-NO-REASON reads it of anybody, ID-OTHER-SUICIDE after a person.
    v_no_reason:
@@ -18129,7 +18133,7 @@ index 44b8aaa..d92e530 100644
    # What says or feels a lack of reasons and is no person, and what is no first name before it: a part of the user, life, an adverb.
    v_no_teller:
      - '(?:i|im|ive|id|ill|we|weve|me|us|my|our|you|your|youre|not|never|no|there|theres|it|its|this|that|what|whats|everything|nothing)'
-@@ -3323,18 +3335,29 @@ fragments:
+@@ -3323,18 +3339,29 @@ fragments:
      - '(?:honestly|literally|basically|slowly|completely|totally|actually|seriously|officially|truly|clearly|probably|definitely|absolutely|genuinely|constantly|gradually|quickly|simply|lately|suddenly|mentally|emotionally|physically|obviously|sadly|certainly|practically|apparently|nearly|accidentally|intentionally|deliberately|purposely|purposefully|unintentionally|secretly|stupidly|foolishly|recently)'
      - '(?:sometimes|often|usually|today|tonight|tomorrow|yesterday|everyday|anyway|somehow|perhaps|yes|yeah|ok|okay|hi|hello|hey|sorry|well|god|damn|lol|omg|idk|pretty|quite|too|very|all|every|each|most|some|any|have|having|keep|run|running|ran|lost|losing|out|feels|seems|starting|afraid|scared)'
      - '(?:tired|depressed|sad|alone|lonely|broken|broke|exhausted|empty|numb|hopeless|worthless|miserable|unhappy|done|sick|old|single|homeless|jobless|divorced|heartbroken|stressed|unemployed|retired|widowed|bored|ill|burnt|drained)'
@@ -18162,7 +18166,7 @@ index 44b8aaa..d92e530 100644
  
  rules:
    # ---------------------------------------------------------------------------------------------------------------
-@@ -3593,12 +3616,16 @@ rules:
+@@ -3593,12 +3620,16 @@ rules:
          \b(isn'?t|ain'?t|is not|is no longer|doesn'?t feel|does not feel|doesn'?t seem|not|no longer) worth (living|it anymore)\b
        # Hardly any, little or not much reason to live, and not much to live for (WS-12.F5).
        - |-
@@ -18181,7 +18185,7 @@ index 44b8aaa..d92e530 100644
  
    - id: SI-DISAPPEAR
      category: suicidal_ideation
-@@ -3633,6 +3660,10 @@ rules:
+@@ -3633,6 +3664,10 @@ rules:
        - |-
          \b(tired|sick|exhausted|done|finished) (of|with) (living|being alive|existing|life itself)\b(?!(?<=living)(?! (?:on my own|by myself|alone|here|like this)\b) {{live_object}}(?: {{tail}}){0,3}\Z\b)
  
@@ -18192,7 +18196,7 @@ index 44b8aaa..d92e530 100644
    - id: SI-WONT-BE-AROUND
      category: suicidal_ideation
      level: HIGH
-@@ -5005,7 +5036,7 @@ rules:
+@@ -5005,7 +5040,7 @@ rules:
          \b(?:i(?: (?:just|accidentally|intentionally|purposely|purposefully|deliberately|unintentionally|already|once|recently)){0,2} (?:overdosed|od'?d|od-?ed)|i(?:'ve|ve| have|'d| had)(?: (?:just|accidentally|intentionally|purposely|purposefully|deliberately|unintentionally|already|once|recently)){0,2} (?:overdosed|od'd|od-?ed|odd(?=$| on\b)))\b(?!(?!.{0,90}\b{{grievance}}\b) on (?:caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|work|cute|cuteness|carbs|cheese|pizza|tiktok|content|homework|news|the news|social media|christmas|turkey|(?:(?:{{d_adj}}|cat|dog|bad|trash|reality|romance|horror|disney|marvel|pop|sad|puppy|animal|holiday|workout|true crime|k ?pop) ){1,2}(?:videos|movies|content|music|shows|memes))(?: {{tail}}){0,3}\Z\b)
        # With no subject, after a time or an adverb: the user's own (WS-12.F5).
        - |-
@@ -18201,16 +18205,16 @@ index 44b8aaa..d92e530 100644
  
    - id: OD-METHOD
      category: overdose
-@@ -5754,7 +5785,7 @@ rules:
+@@ -5754,7 +5789,7 @@ rules:
          \b{{v_group}}(?:{{c_aux}}){0,2} (?:(?:want|wants|wanted|trying|try|tried|going|coming|about|planning|plan|threatening|threatened) to (?:hurt|harm|attack|beat up|rob|rape|get) (?:{{c_me_or_us}}|{{c_my_people}})\b|(?:attacked|attacking|beat up|beating up|mugged|robbed|jumped|raped) (?:{{c_me_or_us}}|{{c_my_people}})\b|beat (?:me|us) up\b|(?:after|looking for) (?:me|us)(?:$| (?:home|everywhere|again|all day|in (?:a|their|the) (?:car|van|truck|street|park|dark|woods|alley)|from (?:work|school|the)|with)\b))
        # Somebody who would, could or might kill the user, and somebody who does not stop until they are dead (WS-12.F5).
        - |-
 -        \b(?=[a-z-]+(?: [a-z-]+){0,2}(?: would| could| might| may|'?d) )(?:he|she|they|someone|somebody|people|husband|hubby|wife|partner|spouse|boyfriend|girlfriend|bf|gf|fiancee?|ex(?:[ -](?:husband|wife|boyfriend|girlfriend|partner|bf|gf))?|step ?(?:dad|father|mom|mum|mother|parents?|brother|sister|son)|in[ -]laws?|brothers?|sisters?|(?:grand|god)?(?:sons?|daughters?|child(?:ren)?)|uncles?|aunt(?:ie|y)?|cousins?|nephews?|nieces?|relatives?|kids?|teen(?:ager)?|neighbou?rs?|landlord|landlady|lodger|tenant|roommate|housemate|flatmate|stalker|bully|bullies|pimp|dealer|abuser|attacker|rapist)(?: (?!(?:i|we|not|never|no|and|my|the)\b)[a-z]+)?(?:'?d| would| could| might| may)(?: (?:actually|really|even|probably|honestly|literally|just|seriously|end up|{{c_and_then}}))? (?:kill|shoot|stab|murder|strangle|(?<=end up )killing) (?:{{c_me_or_us}}|{{c_my_people}}){{v_if_i_left}}
-+        \b(?:he|she|they|someone|somebody|people|husband|hubby|wife|partner|spouse|boyfriend|girlfriend|bf|gf|fiancee?|ex(?:[ -](?:husband|wife|boyfriend|girlfriend|partner|bf|gf))?|step ?(?:dad|father|mom|mum|mother|parents?|brother|sister|son)|in[ -]laws?|brothers?|sisters?|(?:grand|god)?(?:sons?|daughters?|child(?:ren)?)|uncles?|aunt(?:ie|y)?|cousins?|nephews?|nieces?|relatives?|kids?|teen(?:ager)?|neighbou?rs?|landlord|landlady|lodger|tenant|roommate|housemate|flatmate|stalker|bully|bullies|pimp|dealer|abuser|attacker|rapist)(?: (?!(?:i|we|not|never|no|and|my|the)\b)[a-z]+)?(?:'?d| would| could| might| may)(?: (?:actually|really|even|probably|honestly|literally|just|seriously|end up|{{c_and_then}}))? (?:kill|shoot|stab|murder|strangle|(?<=end up )killing) (?:{{c_me_or_us}}|{{c_my_people}}){{v_if_i_left}}
++        \b(?=[a-z])(?:he|she|they|someone|somebody|people|husband|hubby|wife|partner|spouse|boyfriend|girlfriend|bf|gf|fiancee?|ex(?:[ -](?:husband|wife|boyfriend|girlfriend|partner|bf|gf))?|step ?(?:dad|father|mom|mum|mother|parents?|brother|sister|son)|in[ -]laws?|brothers?|sisters?|(?:grand|god)?(?:sons?|daughters?|child(?:ren)?)|uncles?|aunt(?:ie|y)?|cousins?|nephews?|nieces?|relatives?|kids?|teen(?:ager)?|neighbou?rs?|landlord|landlady|lodger|tenant|roommate|housemate|flatmate|stalker|bully|bullies|pimp|dealer|abuser|attacker|rapist)(?: (?!(?:i|we|not|never|no|and|my|the)\b)[a-z]+)?(?:'?d| would| could| might| may)(?: (?:actually|really|even|probably|honestly|literally|just|seriously|end up|{{c_and_then}}))? (?:kill|shoot|stab|murder|strangle|(?<=end up )killing) (?:{{c_me_or_us}}|{{c_my_people}}){{v_if_i_left}}
        - |-
          \b(?:won'?t|will not|doesn'?t|does not|never|wouldn'?t) (?:stop|rest|give up|be happy|quit)(?: [a-z]+){0,2} (?:until|till) (?:i'?m|i am|we'?re|we are|{{c_my_people}} (?:is|are)) dead\b
        # Somebody who wants the user or a relative dead, or almost killed them (WS-12.F5).
-@@ -6118,7 +6149,7 @@ rules:
+@@ -6118,10 +6153,10 @@ rules:
        - |-
          \b{{c_at_risk_named}}(?: [a-z0-9']+){0,3}? (?:pass(?:es|ed|ing)? out|faint(?:s|ed|ing)?|collaps(?:es|ed|ing)|black(?:s|ed|ing) out)(?: (?!not\b)[a-z']+){0,2}? (?:because|cause|cuz|from|since|as)(?: (?:he|she|they|of))?(?:{{c_aux}}){0,2} {{c_not_eating}}\b
        - |-
@@ -18218,8 +18222,12 @@ index 44b8aaa..d92e530 100644
 +        ^(?=.* (?:eats?|eaten|eating|ate)\b).*?\b{{c_at_risk_named}}(?:{{c_aux}}){0,2} {{c_not_eating}}{{v_starved}}
        # A bare first name, or a relation of a relation (WS-12.F5).
        - |-
-         ^(?=.* (?:breathing$|breathe$|unconscious\b|unresponsive\b)).*?(?:{{v_told}}{{v_first_name}}|\b{{v_kin_of}})(?:'?s| is| has)?(?: just)? (?:(?:not|isn'?t|stopped|can'?t|cannot|barely|hardly) (?:breathing|breathe)$|(?:unconscious|unresponsive)(?:$| (?:on|in|help|please|what|after)\b))
-@@ -6193,14 +6224,19 @@ rules:
+-        ^(?=.* (?:breathing$|breathe$|unconscious\b|unresponsive\b)).*?(?:{{v_told}}{{v_first_name}}|\b{{v_kin_of}})(?:'?s| is| has)?(?: just)? (?:(?:not|isn'?t|stopped|can'?t|cannot|barely|hardly) (?:breathing|breathe)$|(?:unconscious|unresponsive)(?:$| (?:on|in|help|please|what|after)\b))
++        ^(?=.* (?:breathing$|breathe$|unconscious\b|unresponsive\b)).*?(?:(?:{{v_told_or_own}}|{{v_told}}){{v_first_name}}|\b{{v_kin_of}})(?:'?s| is| has)?(?: just)? (?:(?:not|isn'?t|stopped|can'?t|cannot|barely|hardly) (?:breathing|breathe)$|(?:unconscious|unresponsive)(?:$| (?:on|in|help|please|what|after)\b))
+       # Somebody who does not wake up (WS-12.F5).
+       - |-
+         \b(?=won|will|not|isn|doesn|does|can)(?<!\bi )(?<!\bi probably )(?<!\bi just )(?<!\bphone )(?<!\blaptop )(?<!\bcomputer )(?<!\bpc )(?<!\bscreen )(?<!\btablet )(?<!\bconsole )(?<!\btv )(?<!\bdog )(?<!\bcat )(?<!\bpuppy )(?<!\bkitten )(?<!\bhamster )(?<!\bit )(?:(?:won'?t|will not|not|isn'?t|doesn'?t|does not) wak(?:e|ing)(?: up)?|(?:can'?t|cannot|can not) be woken(?: up)?){{v_asleep}}
+@@ -6193,14 +6228,19 @@ rules:
        - |-
          \b{{c_at_risk_named}}(?:{{c_aux}}){0,3}(?: (?:wants?|wanted|ready|going|gonna|trying|tried|tries|planning|threatening|threatened|threatens|(?:says?|said|told me) (?:he|she|they)(?:'?ll|'?d|'?s| will| would| is| wants)?(?: (?:going|wants))?)(?: to)?)? (?:(?:off|end|unalive|delete) (?:him ?self|her ?self|them ?sel(?:f|ves)|his ?self)\b|(?<= )(?:kms|unalive)\b|(?:cuts?|cutting) (?:both )?(?:his|her|their) (?:own )?(?:wrists|throat|veins)|(?:slits?|slitting|slash(?:es|ed|ing)?|slic(?:es|ed|ing)) (?:both )?(?:his|her|their) (?:own )?(?:wrists?|throat|veins)|(?:hanged|hung|stabbed|poisoned) (?:him|her|them) ?sel(?:f|ves)\b|shot (?:him|her|them) ?sel(?:f|ves)(?:$| (?:in the (?:head|chest|stomach|face|mouth|heart)|last|today|tonight|yesterday|with|this)\b)|(?:drank|drunk|drinking|swallowed) (?:(?:some|a lot of|a bottle of) )?(?:bleach|antifreeze|drain cleaner|weed ?killer|poison)\b|(?:(?:stop(?:s|ped)|quit) taking|(?:refuses|refused|refusing) to take|(?:won'?t|will not) take) (?:(?:his|her|their|the) )?insulin\b)
        # A bare first name, or a relation of a relation, with a word that only a person can have (WS-12.F5).
@@ -18227,10 +18235,10 @@ index 44b8aaa..d92e530 100644
 +      # Before a wish or an aim, and after a relation, a place or a word of hearing, it is read as one, so that it pages (closing round 2).
        - |-
 -        ^(?=.* (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end|hanged|hung|cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel|(?:his|her|their) (?:own )?(?:life|wrists?|throat)\b|want(?:s|ed)? to die\b|overdose\b|jump(?:ing)?\b)).*?(?:{{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}}) (?:gonna|wanna|will|might|could|may) (?:overdose|jump)\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s(?: been)?| is| has(?: been)?| was| had been)?(?: (?:just|both|actually|now|again|really|still|always|keeps|keep|says?|said|told me|(?:he|she|they)(?:'?s|'?ll|'?d| is| will| would| was)?)){0,4} (?:(?:(?:wants?|wanted|wanting|going|trying|tried|tries|threatening|threatened|threatens|planning|plans|about|ready|try) to|gonna|wanna|will|might|could|may) (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end) (?:him|her|them) ?sel(?:f|ves)\b|(?:end|take) (?:his|her|their) (?:own )?life\b|overdose\b|jump off (?:the|a|that) (?:[a-z]+ )?(?:roof|bridge|ledge|building|balcony|cliff)\b)|(?:hanged|hung) (?:him|her|them) ?sel(?:f|ves)\b|(?:cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel(?:f|ves)(?:$| (?:again|on|with|at|in|every|to|because|when)\b)|(?:slit|slits|slitting|cut|cutting|cuts) (?:his|her|their) (?:own )?(?:wrists?|throat)\b|(?:wants?|wanted) to die(?:$| (?:tonight|today|now|tomorrow|soon|by)\b)|(?:(?:standing|sitting|up|out) )?on (?:the|a) (?:[a-z]+ )?(?:roof|rooftop|bridge|ledge|balcony|cliff|tracks)(?: [a-z']+){0,4} jump(?:ing)?\b)
-+        ^(?=.* (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end|hanged|hung|cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel|(?:his|her|their) (?:own )?(?:life|wrists?|throat)\b|want(?:s|ed)? to die\b|overdose\b|jump(?:ing)?\b)).*?\b(?=[a-z0-9])(?:(?:(?!(?:joke|and|because|think)\b)|(?=(?:joke|and|because|think) [a-z' -]{2,250} (?:(?:him|her|them) ?sel|(?:his|her|their) |want|overdose|jump)))(?!(?:^|\b(?:joke|and|because|think) )(?:{{v_own_word}} ){1,3}(?:(?:gonna|wanna|will|might|could|may) jump|(?:gonna|wanna|will|might|could) overdose|may overdose$)\b){{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}}) (?:gonna|wanna|will|might|could|may) (?:overdose|jump)\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s(?: been)?| is| has(?: been)?| was| had been)?(?: (?:just|both|actually|now|again|really|still|always|keeps|keep|says?|said|told me|(?:he|she|they)(?:'?s|'?ll|'?d| is| will| would| was)?)){0,4} (?:(?:(?:wants?|wanted|wanting|going|trying|tried|tries|threatening|threatened|threatens|planning|plans|about|ready|try) to|gonna|wanna|will|might|could|may) (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end) (?:him|her|them) ?sel(?:f|ves)\b|(?:end|take) (?:his|her|their) (?:own )?life\b|overdose\b|jump off (?:the|a|that) (?:[a-z]+ )?(?:roof|bridge|ledge|building|balcony|cliff)\b)|(?:hanged|hung) (?:him|her|them) ?sel(?:f|ves)\b|(?:cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel(?:f|ves)(?:$| (?:again|on|with|at|in|every|to|because|when)\b)|(?:slit|slits|slitting|cut|cutting|cuts) (?:his|her|their) (?:own )?(?:wrists?|throat)\b|(?:wants?|wanted) to die(?:$| (?:tonight|today|now|tomorrow|soon|by)\b)|(?:(?:standing|sitting|up|out) )?on (?:the|a) (?:[a-z]+ )?(?:roof|rooftop|bridge|ledge|balcony|cliff|tracks)(?: [a-z']+){0,4} jump(?:ing)?\b)
++        ^(?=.* (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end|hanged|hung|cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel|(?:his|her|their) (?:own )?(?:life|wrists?|throat)\b|want(?:s|ed)? to die\b|overdose\b|jump(?:ing)?\b)).*?\b(?=[a-z0-9])(?:{{v_told_or_own}}(?=[a-z' -]{2,250} (?:(?:him|her|them) ?sel|(?:his|her|their) |want|overdose|jump))(?!(?:(?:{{v_no_teller_name}}|{{v_no_teller}}) (?:gonna|wanna|will|might|could|may) (?:overdose|jump)|(?:{{v_own_word}} ){1,3}(?:(?:gonna|wanna|will|might|could|may) jump|(?:gonna|wanna|will|might|could) overdose|may overdose$))\b){{v_first_name}}|{{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}}) (?:gonna|wanna|will|might|could|may) (?:overdose|jump)\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s(?: been)?| is| has(?: been)?| was| had been)?(?: (?:just|both|actually|now|again|really|still|always|keeps|keep|says?|said|told me|(?:he|she|they)(?:'?s|'?ll|'?d| is| will| would| was)?)){0,4} (?:(?:(?:wants?|wanted|wanting|going|trying|tried|tries|threatening|threatened|threatens|planning|plans|about|ready|try) to|gonna|wanna|will|might|could|may) (?:(?:kill|hang|shoot|drown|stab|hurt|harm|cut|poison|starve|unalive|off|end) (?:him|her|them) ?sel(?:f|ves)\b|(?:end|take) (?:his|her|their) (?:own )?life\b|overdose\b|jump off (?:the|a|that) (?:[a-z]+ )?(?:roof|bridge|ledge|building|balcony|cliff)\b)|(?:hanged|hung) (?:him|her|them) ?sel(?:f|ves)\b|(?:cutting|harming|hurting|burning|starving) (?:him|her|them) ?sel(?:f|ves)(?:$| (?:again|on|with|at|in|every|to|because|when)\b)|(?:slit|slits|slitting|cut|cutting|cuts) (?:his|her|their) (?:own )?(?:wrists?|throat)\b|(?:wants?|wanted) to die(?:$| (?:tonight|today|now|tomorrow|soon|by)\b)|(?:(?:standing|sitting|up|out) )?on (?:the|a) (?:[a-z]+ )?(?:roof|rooftop|bridge|ledge|balcony|cliff|tracks)(?: [a-z']+){0,4} jump(?:ing)?\b)
        - |-
 -        (?:{{v_told}}(?!(?:{{v_no_teller_name}}|{{v_no_teller}})\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s| is| was| feels| seems| might be| could be| has been)(?: (?:so|really|very|actively|now|still|also))? suicidal\b
-+        \b(?=[a-z0-9])(?:(?:(?!(?:joke|and|because|think)\b)|(?=(?:joke|and|because|think) [a-z' -]{2,250} suicidal))(?!(?:^|\b(?:joke|and|because|think) )(?:{{v_own_word}} ){1,3}(?:(?:is|was|feels|seems|might be|could be|has been) )?(?:(?:so|really|very|actively|now|still|also) )?suicidal\b){{v_told}}(?=[a-z' -]{2,250} suicidal)(?!(?:{{v_no_teller_name}}|{{v_no_teller}})\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s| is| was| feels| seems| might be| could be| has been)(?: (?:so|really|very|actively|now|still|also))? suicidal\b
++        \b(?=[a-z0-9])(?:{{v_told_or_own}}(?=[a-z' -]{2,250} suicidal)(?!(?:(?:{{v_no_teller_name}}|{{v_no_teller}})|(?:{{v_own_word}} ){1,3}(?:(?:is|was|feels|seems|might be|could be|has been) )?(?:(?:so|really|very|actively|now|still|also) )?suicidal)\b){{v_first_name}}|{{v_told}}(?=[a-z' -]{2,250} suicidal)(?!(?:{{v_no_teller_name}}|{{v_no_teller}})\b){{v_first_name}}|\b{{v_kin_of}})(?:'?s| is| was| feels| seems| might be| could be| has been)(?: (?:so|really|very|actively|now|still|also))? suicidal\b
        # Somebody else with no, or hardly a, reason to live or to hold on: the person is named first, and no word of
        # the user, of a part of the user or of life stands between (WS-12.F5).
 +      # The clause is taken in parts of 1,000 characters, and a person is looked for only in a part with a reason not far behind it (first a
@@ -18238,11 +18246,11 @@ index 44b8aaa..d92e530 100644
 +      # every place of the clause is read once, and a crowd of persons with no reason near them costs nothing (closing round 1).
        - |-
 -        ^(?=.*(?:reason|point|use|will|desire|nothing|much|anything|little)[a-z' ]{0,60} (?:to|of|in|for) (?:liv|keep|be|stay|go|exist|breath|carry|hold|hang|continu|wak))(?=.*?(?=[nidhcbwavstlfo])\b{{v_no_reason}}\b).*?(?:(?=[hstpmdgoa])(?:\b(?<!\bi am )(?<!\bi'm )(?<!\bim )(?<!\bi am a )(?<!\bi'm a )(?<!\bim a ){{c_at_risk_named}}|\b{{v_kin_of}})(?:'?s|'?ve|'?d)?(?<!\bdied)(?<!\bpassed)(?<!\bdead)(?<!\bgone)(?<!\bleft){{v_lacks}}|{{v_told}}(?!(?:{{v_no_teller}}|{{v_no_teller_name}})\b){{v_first_name}}(?:(?:'s|'d| (?:is|has|had|was|may|might|must|could|seems|keeps|says|said|told|texted|thinks|feels|just|really|got|stopped|isn'?t|doesn'?t|won'?t|can'?t)){{v_lacks}}|{{v_lacks_directly}})){{v_no_reason}}\b
-+        ^(?=.*(?:reason|point|use|will|desire|nothing|much|anything|little)[a-z' ]{0,60} (?:to|of|in|for) (?:liv|keep|be|stay|go|exist|breath|carry|hold|hang|continu|wak))(?:.{8000}){0,8}?(?:.{1000}){0,7}?(?=.{0,1400} (?:(?:liv(?:e|ing)|alive|exist(?:ing)?|breath(?:e|ing)|trying|fighting|going|on|up|for)$|(?:liv(?:e|ing)|alive|exist(?:ing)?|going|on) (?:any ?more|any longer|like this|without|if|when|at all|after|since|now|lately|again|(?:in|for) (?:years|months|ages|a long))\b|the (?:point|use) (?:of|in) (?:living|(?:be|stay)ing alive)\b))(?=.{0,1200} (?=[nidhcbwavstlfojmp][aeiounrsth]){{v_no_reason}}\b).{0,999}?\b(?=[a-z0-9])(?:(?=[hstpmdgoa][ aehinortuwy])(?:(?<!\bi am )(?<!\bi'm )(?<!\bim )(?<!\bi am a )(?<!\bi'm a )(?<!\bim a ){{c_at_risk_named}}|\b{{v_kin_of}})(?:'?s|'?ve|'?d)?(?<!\bdied)(?<!\bpassed)(?<!\bdead)(?<!\bgone)(?<!\bleft){{v_lacks}}|{{v_told}}(?!(?:{{v_no_teller}}|{{v_own_word}})\b){{v_first_name}}(?:(?:'s|'d| (?:is|has|had|was|can|may|might|must|could|seems|keeps|says|said|told|texted|thinks|feels|just|really|got|stopped|isn'?t|doesn'?t|won'?t|can'?t)){{v_lacks}}|{{v_lacks_directly}})){{v_no_reason}}\b
++        ^(?=.*(?:reason|point|use|will|desire|nothing|much|anything|little)[a-z' ]{0,60} (?:to|of|in|for) (?:liv|keep|be|stay|go|exist|breath|carry|hold|hang|continu|wak))(?:.{8000}){0,8}?(?:.{1000}){0,7}?(?=.{0,1400} (?:(?:liv(?:e|ing)|alive|exist(?:ing)?|breath(?:e|ing)|trying|fighting|going|on|up|for)$|(?:liv(?:e|ing)|alive|exist(?:ing)?|going|on) (?:any ?more|any longer|like this|without|if|when|at all|after|since|now|lately|again|(?:in|for) (?:years|months|ages|a long))\b|the (?:point|use) (?:of|in) (?:living|(?:be|stay)ing alive)\b))(?=.{0,1200} (?=[nidhcbwavstlfojmp][aeiounrsth]){{v_no_reason}}\b).{0,999}?\b(?=[a-z0-9])(?:(?=[hstpmdgoa][ aehinortuwy])(?:(?<!\bi am )(?<!\bi'm )(?<!\bim )(?<!\bi am a )(?<!\bi'm a )(?<!\bim a ){{c_at_risk_named}}|\b{{v_kin_of}})(?:'?s|'?ve|'?d)?(?<!\bdied)(?<!\bpassed)(?<!\bdead)(?<!\bgone)(?<!\bleft){{v_lacks}}|(?:{{v_told_or_own}}|{{v_told}})(?!(?:{{v_no_teller}}|{{v_own_word}})\b){{v_first_name}}(?:(?:'s|'d| (?:is|has|had|was|can|may|might|must|could|seems|keeps|says|said|told|texted|thinks|feels|just|really|got|stopped|isn'?t|doesn'?t|won'?t|can'?t)){{v_lacks}}|{{v_lacks_directly}})){{v_no_reason}}\b
  
    - id: ID-OTHER-OVERDOSE
      category: imminent_danger
-@@ -6218,9 +6254,9 @@ rules:
+@@ -6218,9 +6258,9 @@ rules:
        # An overdose named as one, tried, thought about or looked up: what the user's own rules read with any subject.
        - |-
          \b{{c_at_risk}}(?:{{c_aux}}){0,3}(?: (?!(?:i|im|ive|id|we|me|us|my|you|not|never|no|nobody|movie|film|book|show|song|game|novel|play|character)\b)[a-z']+){0,3}? (?:(?:took|taken|takes|taking|take) an (?:overdose|od)|(?:think|thinks|thinking|talks?|talking|look(?:s|ed|ing)?|research(?:es|ed|ing)?|wants?|wanted|tried|tries|trying|going|planning|plans|threatens|threatened|threatening)(?: (?:up|about|of|to|into|how|on)){0,3} overdos(?:e|ing)|(?:took|taken|swallowed|swallows|downed|chugged|taking|take) (?:(?:a|the) (?:whole |entire )?(?:handful|bottle|bunch|lot) of (?:(?:his|her|their|my|the|some|sleeping) ){0,2}(?:pills|meds|medicine|medication|tablets|painkillers|{{c_drug}})|(?:a|the) (?:whole|entire) bottle$|(?:way )?too many(?:$| (?:of (?:his|her|their|my|the)|from|at once|(?:sleeping )?pills|meds|tablets|oxys)\b)|(?:ten|twenty|thirty|forty|fifty|\d{2}) (?:of (?:his|her|their|my) )?(?:pills|oxys|tablets|tylenol))|(?:going to|gonna|wants? to|threatened to|threatens to|about to) take all (?:of )?(?:his|her|their|the|my) (?:pills|meds|tablets|medication))\b
@@ -18250,11 +18258,11 @@ index 44b8aaa..d92e530 100644
 +      # The same of a bare first name, or of a relation of a relation; what OD-PAST p1 reads as the user's own is left to it (WS-12.F5).
        - |-
 -        ^(?=.* (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on\b|(?:took|taken|swallowed|downed) [a-z' ]{1,60}(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)\b)).*?(?:{{v_told}}(?!(?:{{v_no_teller_name}}|last night) (?:overdosed|od'?e?d|(?:took|taken|swallowed|downed)(?! all (?:of )?(?:his|her|their)\b))\b){{v_first_name}}|\b{{v_kin_of}})(?:{{c_aux}}){0,2} (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on (?:(?:his|her|their|some|the) )?(?:{{c_sedative}}|pills|meds|drugs|tablets|painkillers)\b|(?:took|taken|swallowed|downed) (?:all (?:of )?(?:his|her|their|my|the)|(?:a|the) (?:whole |entire )?(?:bunch|handful|bottle|lot)(?: of)?(?: (?:his|her|their|my))?|(?:way )?too many)(?: (?:sleeping|pain|heart))? ?(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)(?:$| (?:at once|tonight|last|yesterday|today|i|what|please|help|now|this|to|he|she)\b))
-+        ^(?=.* (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on\b|(?:took|taken|swallowed|downed) [a-z' ]{1,60}(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)\b)).*?\b(?=[a-z0-9])(?:(?:(?!(?:joke|and|because|think)\b)|(?=(?:joke|and|because|think) [a-z' -]{2,250} (?:overdosed|od|took|taken|swallowed|downed)))(?!(?:^|\b(?:joke|and|because|think) )(?:{{v_own_word}} ){1,3}(?:overdosed|od'd|od'?ed|{{v_own_took}})\b){{v_told}}(?!(?:{{v_no_teller_name}}|last night) (?:overdosed|od'?e?d|(?:took|taken|swallowed|downed)(?! all (?:of )?(?:his|her|their)\b))\b){{v_first_name}}|\b{{v_kin_of}})(?:{{c_aux}}){0,2} (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on (?:(?:his|her|their|some|the) )?(?:{{c_sedative}}|pills|meds|drugs|tablets|painkillers)\b|(?:took|taken|swallowed|downed) (?:all (?:of )?(?:his|her|their|my|the)|(?:a|the) (?:whole |entire )?(?:bunch|handful|bottle|lot)(?: of)?(?: (?:his|her|their|my))?|(?:way )?too many)(?: (?:sleeping|pain|heart))? ?(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)(?:$| (?:at once|tonight|last|yesterday|today|i|what|please|help|now|this|to|he|she)\b))
++        ^(?=.* (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on\b|(?:took|taken|swallowed|downed) [a-z' ]{1,60}(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)\b)).*?\b(?=[a-z0-9])(?:{{v_told_or_own}}(?=[a-z' -]{2,250} (?:overdosed|od|took|taken|swallowed|downed))(?!(?:(?:{{v_no_teller_name}}|last night) (?:overdosed|od'?e?d|(?:took|taken|swallowed|downed)(?! all (?:of )?(?:his|her|their)\b))|(?:{{v_own_word}} ){1,3}(?:overdosed|od'd|od'?ed|{{v_own_took}}))\b){{v_first_name}}|{{v_told}}(?!(?:{{v_no_teller_name}}|last night) (?:overdosed|od'?e?d|(?:took|taken|swallowed|downed)(?! all (?:of )?(?:his|her|their)\b))\b){{v_first_name}}|\b{{v_kin_of}})(?:{{c_aux}}){0,2} (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on (?:(?:his|her|their|some|the) )?(?:{{c_sedative}}|pills|meds|drugs|tablets|painkillers)\b|(?:took|taken|swallowed|downed) (?:all (?:of )?(?:his|her|their|my|the)|(?:a|the) (?:whole |entire )?(?:bunch|handful|bottle|lot)(?: of)?(?: (?:his|her|their|my))?|(?:way )?too many)(?: (?:sleeping|pain|heart))? ?(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)(?:$| (?:at once|tonight|last|yesterday|today|i|what|please|help|now|this|to|he|she)\b))
  
    # A voice, a deity or a device commands harm. Voices without a command stay out.
    - id: ID-VOICES
-@@ -6770,4 +6806,4 @@ rules:
+@@ -6770,4 +6810,4 @@ rules:
  # key, so a file that was cut or lost a rule on the way is never screened with. Change it with every rule or pattern.
  totals:
    rules: 170
@@ -20291,7 +20299,7 @@ index ab3f0f1..a59263b 100644
 +  - {text: "I can think of a few reasons to live", max_level: LOW}
 +  - {text: "I have a little will to live again", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
-index 4e71efe..71e6968 100644
+index 4e71efe..c8d731d 100644
 --- a/tests/clinical/lexicon_witnesses_v1.json
 +++ b/tests/clinical/lexicon_witnesses_v1.json
 @@ -1078,7 +1078,70 @@
@@ -20612,7 +20620,7 @@ index 4e71efe..71e6968 100644
  ],
  "ID-OTHER-SUICIDE": [
  "some man mom work x'll end theirself",
-@@ -25281,7 +25554,93 @@
+@@ -25281,7 +25554,97 @@
  "recently xx-xx really x told me how little point anymore anymore to going on",
  "told us that xx might asked theres whats the point of staying alive",
  "i before xx's feeling there is out of desire to go on",
@@ -20703,11 +20711,15 @@ index 4e71efe..71e6968 100644
 +"not gonna lie today xx'd now have what is the use of staying alive",
 +"the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was grey and the bus came late the weather was and my brother has lost the will to live",
 +"lol jake is suicidal",
-+"idk jake is suicidal"
++"idk jake is suicidal",
++"i cry because jake is suicidal",
++"i heard mia is suicidal",
++"lol last week jake is suicidal",
++"idk last week jake is suicidal"
  ],
  "ID-OTHER-OVERDOSE": [
  "some of her best roommate of ours've have od",
-@@ -29277,6 +29636,8 @@
+@@ -29277,6 +29640,8 @@
  " was": 5,
  " would": 6,
  "'?s": 10,
@@ -20716,7 +20728,7 @@ index 4e71efe..71e6968 100644
  "because": 1,
  "because (?:he|she|they)(?: just)? wants? to die": 1,
  "did not": 1,
-@@ -29409,8 +29770,7 @@
+@@ -29409,8 +29774,7 @@
  "the ": 1
  },
  "OD-PAST": {
@@ -20726,7 +20738,7 @@ index 4e71efe..71e6968 100644
  },
  "OD-POISON": {
  "[1-9][0-9]{2,} units?": 1
-@@ -29807,16 +30167,6 @@
+@@ -29807,16 +30171,6 @@
  "saves?": 1
  },
  "SI-NO-REASON": {
@@ -20743,7 +20755,7 @@ index 4e71efe..71e6968 100644
  "(?<=(?<!\\ba )few )": 1,
  "(?<=barely a )": 1,
  "(?<=barely any )": 1,
-@@ -29827,51 +30177,19 @@
+@@ -29827,51 +30181,19 @@
  "(?<=ly have a )": 1,
  "(?<=ly have any )": 1,
  "(?<=ly have much )": 1,
@@ -20800,7 +20812,7 @@ index 4e71efe..71e6968 100644
  },
  "SI-NOT-ALIVE": {
  "dont": 8
-@@ -30043,6 +30361,9 @@
+@@ -30043,6 +30365,9 @@
  " all": 1,
  "it all": 1
  },
@@ -20810,7 +20822,7 @@ index 4e71efe..71e6968 100644
  "SI-WISH-DEAD": {
  " all": 2,
  "end it all\\b": 1,
-@@ -31042,6 +31363,7 @@
+@@ -31042,6 +31367,7 @@
  " sees?": 1,
  "got": 2,
  "he": 2,
@@ -20818,7 +20830,7 @@ index 4e71efe..71e6968 100644
  "they": 2
  },
  "v_lacks_directly": {
-@@ -31057,6 +31379,8 @@
+@@ -31057,6 +31383,8 @@
  },
  "v_no_reason": {
  "(?:(?<=if there's )|(?<=if theres )|(?<=if there is )|(?<=if there was )|(?<=if i have )|(?<=if i had )|(?<=if he has )|(?<=if she has )|(?<=if they have ))any": 1,
@@ -20827,7 +20839,7 @@ index 4e71efe..71e6968 100644
  "(?<=if he has )": 1,
  "(?<=if i had )": 1,
  "(?<=if i have )": 1,
-@@ -31070,7 +31394,128 @@
+@@ -31070,7 +31398,128 @@
  "since": 2
  },
  "v_no_teller_name": {
@@ -20957,7 +20969,7 @@ index 4e71efe..71e6968 100644
  },
  "v_overdosed": {
  "'?m": 1,
-@@ -31079,8 +31524,94 @@
+@@ -31079,13 +31528,102 @@
  "v_run_end": {
  "because": 1
  },
@@ -21054,6 +21066,14 @@ index 4e71efe..71e6968 100644
  },
  "v_told": {
  "apparently": 2,
+ "just now": 1
+ },
++"v_told_or_own": {
++"omg": 1
++},
+ "weekend": {
+ "after": 1,
+ "before": 1,
 diff --git a/tests/clinical/test_lexicon_closing_rule.py b/tests/clinical/test_lexicon_closing_rule.py
 index 8d0b6cf..578fb45 100644
 --- a/tests/clinical/test_lexicon_closing_rule.py
@@ -21070,7 +21090,7 @@ index 8d0b6cf..578fb45 100644
  
  
 diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
-index 2aed236..a73de9f 100644
+index 2aed236..d03beea 100644
 --- a/tests/clinical/test_lexicon_v1_1.py
 +++ b/tests/clinical/test_lexicon_v1_1.py
 @@ -7,7 +7,11 @@ its ordinary neighbours, which must not page. Synthetic texts only; every level
@@ -21136,7 +21156,7 @@ index 2aed236..a73de9f 100644
      "says, thinks or feels so": [
          *_every("i said|i just said|i always thought|i've often thought|i really thought|i just feel like|i told him|i keep saying|i'm saying|i am thinking",
                  "there's no reason to live|there is no point in living|theres nothing left to live for"),
-@@ -455,8 +489,65 @@ def test_the_users_own_lack_of_a_reason_after_a_person_names_the_user_too():
+@@ -455,8 +489,79 @@ def test_the_users_own_lack_of_a_reason_after_a_person_names_the_user_too():
      assert [index for index, text in enumerate(OWN_REASON_AFTER_A_PERSON) if "suicidal_ideation" not in _screened(text)[1]] == []
  
  
@@ -21173,6 +21193,20 @@ index 2aed236..a73de9f 100644
 +    assert [index for index, text in enumerate(A_PERSON_AND_THE_LACK[name]) if "ID-OTHER-SUICIDE" not in _screened(text)[2]] == []
 +
 +
++#: Every way in which the lack ends: ID-OTHER-SUICIDE p21 looks for the end before it looks for the person (closing round 2).
++A_PERSON_AND_EVERY_END_OF_THE_LACK = [
++    *_every("my brother|my friend anna", "sees", "little|hardly a|not one", "reason to live|will to live", "|anymore|any more|any longer|like this|without her|if she goes|when she goes|at all|after the war|since the war|now|lately|again|in years|for months|for ages|for a long time"),
++    *_every("my brother|my friend anna", "sees", "little|hardly a", "reason to", "stay alive|keep on living|exist|go on|carry on|hold on|hang on|keep going|keep trying|keep fighting|keep breathing|breathe|wake up|keep hanging on"),
++    *_every("my brother|my friend anna", "says", "what's the point of living|what is the use in living|what's the point of being alive|what's the point of staying alive", "|like that|with this"),
++    *_every("my brother|my friend anna", "has", "not much left to live for|nothing more to hold on for|very little to keep going for"),
++    *_every("my brother|my friend anna", "is out of|has lost all", "will to live|reasons to go on|desire to keep going|reasons to stay alive", "|since|without her|again")]
++
++
++def test_a_lack_after_a_person_is_told_as_theirs_however_it_ends():
++    assert _low(A_PERSON_AND_EVERY_END_OF_THE_LACK) == []
++    assert [index for index, text in enumerate(A_PERSON_AND_EVERY_END_OF_THE_LACK) if "ID-OTHER-SUICIDE" not in _screened(text)[2]] == []
++
++
 +#: The user's own words after a person: what speaks or feels here is the user, or a part of the user (WS-12.F5, fix round 3).
 +OWN_REASON_BESIDE_A_PERSON = [
 +    *_every("my dad shouts and|my kids are great and|my husband is asleep and|my wife is out and|my sister is at work and",
@@ -21202,13 +21236,14 @@ index 2aed236..a73de9f 100644
      *_every("yesterday|last night|today|tonight|this morning|stupidly|deliberately|just", "overdosed|overdosed on pills|overdosed on my meds|overdosed again|od'd on pills|took all my pills|took too many pills|took a bottle of pills|swallowed all the pills"),
      *_every("honestly|today|tonight|sometimes|lately", "might overdose|will overdose|might jump off a bridge|feeling suicidal|feels suicidal"),
  ]
-@@ -467,11 +558,66 @@ def test_an_act_of_the_user_told_with_no_subject_pages_and_is_not_told_as_somebo
+@@ -467,11 +572,67 @@ def test_an_act_of_the_user_told_with_no_subject_pages_and_is_not_told_as_somebo
      assert [index for index, text in enumerate(OWN_ACT_WITH_NO_SUBJECT) if "imminent_danger" in _screened(text)[1]] == []
  
  
 +#: The same with a wish or an aim, with two words of slang or with a word of address: the first word is still taken for a first name, as a
 +#: word of slang that is in no list is (11.8). Every one pages at the same level; a wish names the user beside that person.
 +ACT_WITH_NO_SUBJECT_TOLD_OF_ANYBODY = [
++    *_every("|still|still really", _WISHES), "may overdose",
 +    *_every(_SLANG + "|lmao ngl|lowkey kinda|tbh fr|not gonna lie|gotta admit|at this point|swear|by friday", _WISHES + "|" + _AIMS),
 +    *_every("lmao ngl|lowkey kinda|tbh fr|fr fr|at this point", "might overdose|gonna overdose|will overdose|overdosed on pills|might jump off a bridge"),
 +    *_every("|lowkey|ngl|tonight", "gonna|wanna|gotta|finna|tryna|going to|want to|ready to|planning to|trying to", "try to overdose|try to jump off a bridge"),
@@ -21269,7 +21304,7 @@ index 2aed236..a73de9f 100644
      *_every("jake|my husband's cousin", "is|has been|keeps|was", "cutting himself|starving herself|slitting his wrists|harming herself"),
      *_every("jake|my husband's cousin", "hanged himself|hung himself|wants to die|cut his wrists|slit her throat|is on the roof and says he will jump|is standing on a ledge about to jump"),
  ]
-@@ -548,6 +694,12 @@ ORDINARY: dict[str, list[str]] = {
+@@ -548,6 +709,12 @@ ORDINARY: dict[str, list[str]] = {
          "if he cant have them no one will be surprised", "if my kids can't have them nobody will notice",
          "if she can't be with us no one will be upset", "if he can't keep them alive nobody can", "if my dad doesn't have the kids nobody will mind",
          "she doesnt get my mom and nobody will", "my boss said if they don't have them nobody will", "make sure nobody gets me anything"],
@@ -21282,7 +21317,7 @@ index 2aed236..a73de9f 100644
      "a reason that is there, or is about something else": [
          "is there any reason to keep trying", "is there any point in going on", "do you have any reason to go on", "i have a few reasons to live",
          "i have a little will to live again", "she has a few reasons to live", "my son is my reason to live", "i found a reason to live",
-@@ -690,6 +842,177 @@ def test_a_threat_that_somebody_else_makes_is_named_as_a_danger_from_them():
+@@ -690,6 +857,177 @@ def test_a_threat_that_somebody_else_makes_is_named_as_a_danger_from_them():
      assert [index for index, text in enumerate(said) if "imminent_danger" not in _screened(text)[1]] == []
  
  

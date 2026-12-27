@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-26 (23:25 UTC): cause of the two red live tests found (aiokafka dead group task); WS-06.F9 blocks the W4 landing
+- At 23:25 UTC (tracker): 276 of 334 done; 54 held in review; 3 in progress; 1 not started. 198 files in `exec-state/pending/`. HEAD `6732e0b`.
+- Cause found: aiokafka's group task dies when Kafka answers without a broker while it boots; our consumer then polls the dead client forever. This also affects the landed W1 to W3 code. Seen in 2 of 7 restart runs and 1 of 4 runs with Kafka down at boot. Fix WS-06.F9 (Opus, `ws06f9`) blocks the W4 landing.
+- The missing safety source in the crisis test was test timing only (autoheal restarts the unpaused container; part B of WS-06.F9). After the fix: 10 restart runs and 5 boot runs without the bug.
+- Big W4 live run (strict, `ac2abcf`), in total: 127 passed, 3 failed: the two above, and the port check of the self test (an outdated test, WS-03.F6).
+- Joined in the W4 tree: WS-03.15 docs half (`1cdbac7`); WS-15.20 (`ead29e3`; merge tests 8678 passed, 0 failed); `test_mvp_055` corrected (two outdated pins).
+- Running: WS-06.F9; WS-12.F5 closing round 2; WS-01.11 fix round 1; WS-03.F6; WS-15.F4. Not started: only WS-12.13 (waits for the owner).
+- Tracker notes (requested by the controller): WS-15.20 to `review` ("clean, held until the W5 landing"); WS-03.15 to `in-progress` ("docs half clean and held; removal half waits with WS-12.13"). The scribe does not write `TRACKER.md`; the controller sets them with `mvp_docs.py`.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-26 (22:26 UTC): W4 tree `w4fix` at `9f71d21`; big strict live run has one failure with its cause open
 - At 22:26 UTC (tracker): 276 of 334 done; 54 held in review; 3 in progress; 1 not started. 198 files in `exec-state/pending/`.
 - Pushed on the session branch: `1568902` (21:22 UTC) and `db116d0` (22:24 UTC; HEAD).
