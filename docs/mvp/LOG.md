@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-27 (05:34 UTC): WS-06.F9 joined; final W4 live run 61 of 61; word list ruling for the W4 landing
+- At 05:34 UTC (tracker): 276 of 334 done; 56 held in review; 1 in progress; 1 not started. 198 files in `exec-state/pending/`. HEAD `9b4b7e4`.
+- WS-06.F9 joined (`caadc11`; merge tests 3965 passed). Live proof: 10 of 10 restarts and 5 of 5 boots with Kafka down.
+- Container restart at 03:41 UTC: nothing lost; runs started again. The Docker init script cannot raise its file limit in the new container; `dockerd` is started directly: `nohup setsid /usr/bin/dockerd -p /var/run/docker.pid`. Recorded in HANDOVER section 2.
+- Final W4 live run (strict, `d0151a2`): crisis 14, recall 1, negatives 3, chat and consent 17, faults 14, restart 2, autoheal 1, enterprise 9: 61 of 61 passed. Before it, all passed: dev boot 25, dev logs 1, dev chat 12, strict self 13, boot 61, chat and privacy 22.
+- WS-12.F5 (word list): the re-review of closing round 2 found one important loss (`X2-SAFE-1`). Ruling: W4 lands with the word list on the branch (`0af051b`); the increment follows on its own.
+- Test round part 3: all groups so far 0 failed. The groups that read the word list and the crisis live parts run once more on the exact landing tree (`4de8144`).
+- Next: the W4 landing on the session branch (it carries the finished W5 tasks too); then the coverage floors; the final W5 checks; the word list increment.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-27 (02:29 UTC): W4 tree at `361b47e`; WS-06.F9 proven in live runs; W4 test round part 2 green
 - At 02:29 UTC (tracker): 276 of 334 done; 56 held in review; 1 in progress; 1 not started. 198 files in `exec-state/pending/`. HEAD `298f2e4`.
 - Pushed: `6732e0b` (23:25 UTC), `c62c699` (00:26), `df9801a` (01:27) and the save of 02:28 UTC.

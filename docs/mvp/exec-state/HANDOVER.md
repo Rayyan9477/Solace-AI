@@ -2,23 +2,24 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-## 1. Where things stand (02:29 UTC, 2026-12-27)
+## 1. Where things stand (05:34 UTC, 2026-12-27)
 
-- **HEAD:** `298f2e4` (the latest commit). Pushed: `6732e0b` (23:25 UTC), `c62c699` (00:26), `df9801a` (01:27) and the save of 02:28 UTC. `main` is `1a720d3`; do not touch it. [git log; controller]
+- **HEAD:** `9b4b7e4` (the latest commit; the Kafka fix joined and proven, the final word list in the last landing batch). `main` is `1a720d3`; do not touch it. [git log; controller]
 - **W1 to W3:** complete on the branch; the clean-up landed (`223ab09`). [controller]
-- **W4 tree (head `361b47e`):** joined since the last batch: WS-03.F6; WS-01.11 code half (coverage gate; floors are measured on the final W5 tree by the controller, and its CI job is red on purpose until then); WS-15.F4 (technique names sealed; merge tests 14080 passed). [controller]
-- **Test round of the W4 tree, part 2:** 34 groups, 19,979 passed, 0 failed. Container tests that CI now runs: `tests/deploy` 1192, `tests/bootstrap` 942, `tests/solace_testing` 1332; all green after one wording fix. [controller]
-- **WS-06.F9 (the Kafka client that died):** code final. Review round 1 left one minor point, a race in its own new test, now in fix round 2. Live proof: 8 of 8 restarts and 4 of 4 boots with Kafka down passed; 3 runs left. [controller]
-- **WS-12.F5:** closing round 2, the last long test run. [controller]
-- **Left for the W4 landing:** join WS-06.F9 and WS-12.F5; the crisis parts live with the final word list; the last part of the test round; landing on the session branch. [controller]
+- **WS-06.F9 joined** (`caadc11`; merge tests 3965 passed). Live proof: 10 of 10 restarts and 5 of 5 boots with Kafka down. [controller]
+- **Final W4 live run (strict, `d0151a2`):** crisis 14, recall 1, negatives 3, chat and consent 17, faults 14, restart 2, autoheal 1, enterprise 9: **61 of 61 passed.** Before it, all passed: dev boot 25, dev logs 1, dev chat 12, strict self 13, boot 61, chat and privacy 22. [controller]
+- **WS-12.F5 (word list):** the re-review of closing round 2 found one important loss (`X2-SAFE-1`). **Ruling:** W4 lands with the word list that is on the branch (`0af051b`); the increment follows on its own. [controller; ruling]
+- **Test round part 3:** all groups so far 0 failed (bootstrap 942, contracts, build, deploy-sops, `solace_security` 5587, services, real-database groups). The groups that read the word list and the crisis live parts run once more on the exact landing tree (`4de8144`). [controller]
+- **Next:** the W4 landing on the session branch (it carries the finished W5 tasks too); then the coverage floors; the final W5 checks; the word list increment. [controller]
+- **Container restart at 03:41 UTC:** nothing lost; runs started again. Docker's init script cannot raise its file limit in the new container, so `dockerd` is started directly (see HANDOVER section 2, item 2). [controller]
 - **Owner:** no merge to `main` now; clinical sign-off later. ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time. [owner, via controller]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
-- **Tracker (the controller's; the scribe does not write it), 02:29 UTC:** done 276 of 334; review 56; in progress 1; not started 1. Pending patches: 198 files in `exec-state/pending/`. [tracker; ls pending]
+- **Tracker (the controller's; the scribe does not write it), 05:34 UTC:** done 276 of 334; review 56; in progress 1; not started 1. Pending patches: 198 files in `exec-state/pending/`. [tracker; ls pending]
 
 ## 2. How to resume in a new session
 
 1. Read this file, the top entries of `docs/mvp/LOG.md`, `docs/mvp/TRACKER.md`, `docs/mvp/exec-state/tools/cloud/controller/lanes.txt` (the live lane list), and the last 250 lines of `exec-state/ledger/progress.md` (long lines; cut them).
-2. `git status`, `git log --oneline -5`, then `ps` and `docker ps`. If Docker is down: `service docker start`. Then `echo 262144 > /sys/fs/cgroup/cpu/docker/cpu.shares`.
+2. `git status`, `git log --oneline -5`, then `ps` and `docker ps`. If Docker is down: `service docker start` normally; after a container restart the init script cannot raise the file limit, so start the daemon directly: `nohup setsid /usr/bin/dockerd -p /var/run/docker.pid`. Then `echo 262144 > /sys/fs/cgroup/cpu/docker/cpu.shares`.
 3. If `.venv/bin/python` is missing: `bash scripts/cloud/setup.sh` (3 to 5 minutes). [CLAUDE.md]
 4. Tests (CLAUDE.md): `export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false`, then `.venv/bin/python -m pytest <path> -o "addopts=" -p no:logging -q`. At most four pytest processes at a time. Real infrastructure needs `SOLACE_REQUIRE_REALINFRA=1` and Docker on. Remove images by tag only.
 5. Sync the shared venv only when no pytest runs: `uv pip sync --python .venv/bin/python --require-hashes requirements-dev.lock`. [ledger, WS-01.F5]
@@ -43,12 +44,13 @@ The live list is `docs/mvp/exec-state/tools/cloud/controller/lanes.txt`. Lanes s
 
 ## 5. Next steps (W4 landing)
 
-1. Fix round 2 of WS-06.F9 (a race in its own new test) and its review; the last 3 live runs. Then join WS-06.F9 into the W4 tree.
-2. WS-12.F5 closing round 2 (the last long test run); join it. Then the crisis parts live with the final word list.
-3. The last part of the W4 test round; the landing on the session branch (the controller's).
-4. WS-12.13 waits for the owner (the removal half of WS-03.15 waits with it). The coverage floors of WS-01.11 are measured on the final W5 tree by the controller.
-5. Before staging: the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md`. The owner names the two custodians (X-07) for the key escrow drill.
-6. Before launch: seal `skills_practiced` (`ledger/handoffs.md`); the launch checklist is `docs/release/PRR.md` in the W4 tree.
+1. The W4 landing on the session branch (the controller's): it carries the finished W5 tasks too. The landing tree is `4de8144`; the groups that read the word list and the crisis live parts run once more on it.
+2. The coverage floors of WS-01.11: measured on the final W5 tree by the controller (its CI job is red on purpose until then).
+3. The final W5 checks.
+4. The word list increment (WS-12.F5 follow-on for the important loss `X2-SAFE-1`), on its own, after the W4 landing.
+5. WS-12.13 waits for the owner (the removal half of WS-03.15 waits with it).
+6. Before staging: the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md`. The owner names the two custodians (X-07) for the key escrow drill.
+7. Before launch: seal `skills_practiced` (`ledger/handoffs.md`); the launch checklist is `docs/release/PRR.md` in the W4 tree.
 
 ## 6. Waiting for the owner (other work continues)
 

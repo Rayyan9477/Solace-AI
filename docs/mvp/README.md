@@ -6,16 +6,17 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-27 02:29 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-27 05:34 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W1, W2 and W3 are complete on the branch (W3 at `f34d8ec`; clean-up at `223ab09`). W4 is in its final stage in the tree `w4fix` (head `361b47e`). HEAD is `298f2e4`. `main` is `1a720d3` and is untouched; no merge to `main` now; clinical sign-off later.
-- **Joined in the W4 tree since the last batch:** WS-03.F6; WS-01.11 code half (coverage gate; the controller measures the floors on the final W5 tree, and its CI job is red on purpose until then); WS-15.F4 (technique names sealed; merge tests 14080 passed).
-- **Test round of the W4 tree, part 2:** 34 groups, 19,979 passed, 0 failed. Container tests now run in CI: `tests/deploy` 1192, `tests/bootstrap` 942, `tests/solace_testing` 1332; all green.
-- **WS-06.F9 (the Kafka client that died):** code final; a race in its own new test is in fix round 2. Live proof: 8 of 8 restarts and 4 of 4 boots with Kafka down passed; 3 runs left.
-- **WS-12.F5:** closing round 2, the last long test run.
-- **Left for the W4 landing:** join WS-06.F9 and WS-12.F5; the crisis parts live with the final word list; the last part of the test round; landing on the session branch.
+- **Phase:** W1, W2 and W3 are complete on the branch (W3 at `f34d8ec`; clean-up at `223ab09`). W4 is in its landing stage. HEAD is `9b4b7e4`. `main` is `1a720d3` and is untouched; no merge to `main` now; clinical sign-off later.
+- **Kafka fix:** WS-06.F9 joined (`caadc11`; merge tests 3965 passed). Live proof: 10 of 10 restarts, 5 of 5 boots with Kafka down.
+- **Final W4 live run (strict, `d0151a2`):** 61 of 61 passed (crisis 14, recall 1, negatives 3, chat and consent 17, faults 14, restart 2, autoheal 1, enterprise 9). Before it, all passed (dev boot 25, dev logs 1, dev chat 12, strict self 13, boot 61, chat and privacy 22).
+- **Word list:** W4 lands with the word list on the branch (`0af051b`). One important loss found by the re-review (`X2-SAFE-1`); the increment follows on its own after the landing.
+- **Test round part 3:** all groups so far 0 failed. The groups that read the word list and the crisis live parts run once more on the landing tree (`4de8144`).
+- **Next:** the W4 landing on the session branch (it carries the finished W5 tasks); the coverage floors (WS-01.11); the final W5 checks; the word list increment.
+- **Container restart at 03:41 UTC:** nothing lost. `dockerd` is started directly (`nohup setsid /usr/bin/dockerd -p /var/run/docker.pid`), because the init script cannot raise the file limit in the new container.
 - **Owner:** no merge to `main` now; clinical sign-off later. ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time.
-- **Tracker (the controller's), 02:29 UTC:** 276 of 334 done; 56 held in review; 1 in progress; 1 not started. 198 files in `exec-state/pending/`.
+- **Tracker (the controller's), 05:34 UTC:** 276 of 334 done; 56 held in review; 1 in progress; 1 not started. 198 files in `exec-state/pending/`.
 - **Waiting for the owner:** X-07 (two custodians for the key escrow drill; public age recipients for SOPS); WS-12.13 (deletes about 20 unused files); X-05 (named on-call clinicians; blocks go-live); AWS details and clinician names at the end of W5; clinical sign-off later; X-06 (legal); merge to `main`.
 
 ## Progress
