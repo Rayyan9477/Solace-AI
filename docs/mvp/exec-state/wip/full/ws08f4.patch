@@ -1556,7 +1556,7 @@ index 7e12a61..4befdd3 100644
  - After a crash of the agent the WAL waits in `pg_wal_spool` and is shipped when it is back. After a regular stop only the next
    16 WAL files do (a little over an hour), whatever waited there before. Later ones are lost for a restore, so do not stop it for long. The next start
 diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
-index e0e0f96..1f18f79 100644
+index e0e0f96..5f26ce6 100644
 --- a/docs/runbooks/clinician-onboarding.md
 +++ b/docs/runbooks/clinician-onboarding.md
 @@ -138,6 +138,12 @@ attacker who has that password. So **prove who is asking**, each time, also when
@@ -1598,7 +1598,7 @@ index e0e0f96..1f18f79 100644
 +links stay too, and each still opens the account. The last line says how many there are. If somebody else may have been in the account,
 +use `compromised`: it removes them.
 +
-+The audit rows count the links in `stores`:
++The audit rows count the links (`stores: oauth_accounts=<n>`):
 +
 +| Row | `stores` | Meaning |
 +|---|---|---|
@@ -7613,7 +7613,7 @@ index 36a98e8..a8f0acf 100644
 +                if e["name"] == "MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL")["notes"]
 +    assert "has no effect" in note
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
-index 9b4e328..d27e7de 100644
+index 9b4e328..dbbe176 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
 @@ -4,6 +4,7 @@ import ast
@@ -7632,7 +7632,7 @@ index 9b4e328..d27e7de 100644
      SERVICE_KEYS,
      file_secret_sources,
      load_registry,
-@@ -512,9 +514,408 @@ def test_limitations_name_what_the_backup_does_not_cover():
+@@ -512,9 +514,416 @@ def test_limitations_name_what_the_backup_does_not_cover():
          assert needle in text, needle
  
  
@@ -8026,6 +8026,14 @@ index 9b4e328..d27e7de 100644
 +    assert "Google" in old and "`google_links`" in old and re.search(r"link[^.]*again[^.]*new password", old)
 +
 +
++def test_the_runbook_says_when_the_google_links_stay_and_how_to_read_the_rows():
++    lost = " ".join(_raw_step(ONBOARDING, "A lost second factor").split())
++    [stays] = re.findall(r"\*\*One exception:\*\* an account without a second factor\.(.*?)The audit rows count", lost)
++    assert "`lost_device`" in stays and "`nothing_to_do`" in stays and "links stay" in stays and "`compromised`: it removes them" in stays
++    assert re.search(r"first, `partial` \| `oauth_accounts=<n>` \| So many links were there", lost)
++    assert re.search(r"last, `error` \| `oauth_accounts`, no number \|[^|]*may be gone", lost)
++
++
 +def test_limitations_say_what_no_command_can_do_after_a_restore():
 +    text = _limitation("### 3.8")
 +    [rest] = re.findall(r"No command can[^:]*:(.*?)(?= - \*\*)", text)
@@ -8041,7 +8049,7 @@ index 9b4e328..d27e7de 100644
  def _limitation(title):
      return " ".join(re.split(r"\n#{2,3} ", LIMITATIONS.split(title, 1)[1], maxsplit=1)[0].split())
  
-@@ -585,3 +986,216 @@ def test_the_backup_runbook_keeps_the_archived_files_of_an_older_key():
+@@ -585,3 +994,216 @@ def test_the_backup_runbook_keeps_the_archived_files_of_an_older_key():
      older = row.split("older than the last key rotation", 1)[1].split("Its own key cannot open it", 1)[0]
      assert "Leave it in `wal/`" in older and "ove it out" not in older
      assert "keep it until a restore is proved" in row

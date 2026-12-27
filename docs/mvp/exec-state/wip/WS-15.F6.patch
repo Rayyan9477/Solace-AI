@@ -87,6 +87,123 @@ index daea4c5..e5e884b 100644
  - No memory decay runs in the pilot: every memory keeps its full strength, and
    none is archived. Decay runs only when a caller of the memory service asks for
    it (`POST /consolidate` with `apply_decay`, or `/session/end` with
+diff --git a/docs/mvp/exec-state/reports/WS-15.F6-report.md b/docs/mvp/exec-state/reports/WS-15.F6-report.md
+new file mode 100644
+index 0000000..b69109d
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-15.F6-report.md
+@@ -0,0 +1,111 @@
++# WS-15.F6 report: therapy hears of every risk that the orchestrator saw
++
++Status: DONE_WITH_CONCERNS. Base tree `6e185c27ee7a951c2562b99398873ebaf896dfb0`; the head tree is in `snapshots.log`
++(`WS-15.F6:head`). No git writes. Synthetic data only. Crisis content is cited by level and category code.
++
++## What changed
++
++**The report (orchestrator).** `src/infrastructure/risk_reports.py`, used by the graph at one place (`_report_risk`).
++- Reported: a level of ELEVATED or above as the checks found it, or one of the five flags of section 6 at any level, unless therapy
++  answered the message and so knows both. So also: a call to therapy that fails, a graph that fails or times out, a client that
++  leaves, a level or a flag above what therapy got, and a refused message.
++- A HIGH or CRITICAL message is reported right after its screen, before the graph; any other one when the graph has ended.
++- Body: user, id of the chat, level, category codes, time of the message.
++- Beside the turn: a task with 3 attempts of 2 s and pauses of 0.5 and 1.5 s. At most 64 open, 8 of one person. A stop waits 4 s,
++  after the last pages (`runtime.register_shutdown("therapy_risk_reports", ...)`).
++- Lost: one ERROR line `therapy_risk_report_lost` (level and error type), counted in `solace_orchestrator_agent_fallback_total`
++  with `agent="therapy_risk_report"`. 404: one warning per process, no retry, no ERROR. 410 (erased): an info line.
++
++**The route (therapy).** `POST /api/v1/internal/therapy/risk-reports`: 200 `{"recorded": true}`, 410 `USER_ERASED`, 503 when Redis does not
++answer, 403, 401, 422. It never answers 404. It needs the service token of the orchestrator, on behalf of the user that the body
++names; the route checks the name of the service as well as the permission. The prefix is one that Caddy never routes. Each
++request leaves an audit row of ids.
++
++**The record.** `take_risk_report` goes through `_share_risk` with the time of the message. The same or an older time moves nothing.
++A time in the future counts as now. The erasure marker is asked first, and again in the write.
++
++**The session of the chat (ruling 2).** It counts as the session of the risk when it was there at the time of the message, as with the
++watch. So that this also holds when its next message comes late, the record of the person names the chats and times (at most 50), and
++the session its chat.
++
++## Files
++- Orchestrator: `src/infrastructure/risk_reports.py` (new), `src/langgraph/graph_builder.py`, `src/langgraph/state_schema.py` (`found_level`,
++  moved from the agent), `src/agents/therapy_agent.py`, `src/agents/provider_sessions.py` (one property)
++- Therapy: `src/api.py`, `src/main.py`, `src/schemas.py`, `src/domain/service.py`, `src/domain/models.py`,
++  `src/infrastructure/redis_session_repository.py`
++- `docs/CLINICAL-VALIDATION.md` (6 and two sentences of 11.10), `docs/KNOWN-LIMITATIONS.md` 2.5, `docs/runbooks/deploy.md` (Upgrade)
++- `tests/contracts/orchestrator__therapy/risk_report.json`
++- New tests: `services/therapy_service/tests/test_ws_15_f6_reported_risks.py` (66),
++  `services/orchestrator_service/tests/test_ws_15_f6_risk_reports.py` (72; two cases go through the real graph to the real therapy
++  service), `tests/realinfra/therapy-service/test_ws_15_f6_reported_risk_redis.py` (2, written after the code),
++  two cases in `tests/deploy/test_mvp_242_docs_truth.py`
++- Existing tests, set-up only: `test_mvp_022_contract_orchestrator_therapy.py` (service principal, and it now asks for the new contract),
++  `test_ws_15_f3_session_ends_and_begins.py` (`_shift`), `test_mvp_320_session_blob_encrypted.py` (the two new fields)
++- Existing tests, **expected value** follows the requirement (please look at these):
++  - `test_ws_15_f5_risk_belongs_to_the_person.py`: three sentences of section 6 that ruling 6 takes away are no longer asked for. The new
++    test asks for the new ones.
++  - `tests/security/test_mvp_314_service_routes_guarded.py`: `service:write:therapy` is now asked for by a route; its holder is the
++    orchestrator, as before.
++
++## RED and GREEN
++- Therapy, old code: `59 failed, 11 passed` (no `take_risk_report`, and 404 for the route). The 11 include cases that must hold before and after.
++- Orchestrator, with a reporter that does nothing: `50 failed, 16 passed`, such as `[] == ['ELEVATED']` for the general chat, assessment,
++  diagnosis, a failed call and a client that left.
++- Documents: 3 failed.
++- GREEN: 66, 72 and 2 passed.
++- Mutants on a copy, control green: 56. 47 were caught at once. Nine survived and are caught now: seven by new or stronger tests, one
++  by a case for a message from before an erasure whose lock is over, one by a test of WS-15.F5.
++
++**Ruling 7.** `test_the_answer_is_the_same_and_waits_for_nothing`: with a therapy service that hangs, is down, or answers 500, 404 or 403, the
++text, the crisis object and the degraded codes are those of a graph without any report, the time differs by less than 0.5 s
++(one attempt alone waits 2 s), and with the hanging one the report is still open when the answer is there. `safety_copy.py` is untouched.
++
++## Regression
++| Suite | Result |
++|---|---|
++| `services/therapy_service/tests` | 3048 passed |
++| `services/orchestrator_service/tests` | 9046 passed |
++| `tests/realinfra/therapy-service` (real Postgres and Redis) | 106 passed |
++| `tests/contracts`, `test_ws12_f2_clinical_record.py`, `test_mvp_242_docs_truth.py` | 380 passed |
++| `tests/deploy/test_mvp_352_deploy_runbook.py` | 117 passed, 3 skipped |
++| `tests/integration`, `tests/alignment`, `tests/build`, `test_mvp_314_service_routes_guarded.py` | 953 passed, 13 skipped, 11 failed: see "Not verified" |
++| `test_service_conformance.py`, `tests/solace_testing` | 1370 passed |
++
++The first full run of therapy had 1 failure, mine: `test_mvp_320_the_test_session_has_a_value_in_every_field` (each field of a session must be
++stored). The two new fields are stored now, and the therapy suite, the real stores, the contracts and the three orchestrator files on
++therapy ran again after that. No orchestrator source changed after its full run.
++
++ruff: no new finding.
++
++## Proposed rulings
++1. A refused message (rate limit, expired token, no consent) is reported like a turn - the brief says "each turn", but the person can go on in
++   another chat a minute later, and such a message pages already - cost if wrong: two lines in `crisis_for_refused_message`; until
++   then therapy keeps level and codes of a person who has not consented.
++2. In a crisis watch a LOW message is reported as ELEVATED, as the therapy agent sends it - one function for both ways (`found_level`), and D-06
++   counts it so - cost if wrong: one window more after a LOW message.
++3. The time of a reported HIGH or CRITICAL message is the start of the orchestrator's watch, some moments (2.8 s at most) after the message -
++   then the watch with the next message is the same risk for therapy and starts nothing again - cost if wrong: one line.
++4. The record of the person names the chats of the reported risks - else a therapy session whose next message comes after the window would not
++   count as the session of the risk - cost if wrong: one field.
++5. The reporter has no circuit breaker and a pool of its own - faults of the agents must not keep back a crisis, and number and time are
++   limited - cost if wrong: up to 3 requests more for each crisis during an outage.
++6. A flag that only the safety service found is reported also when therapy got the message - the message carries a level and no
++   flags - cost if wrong: one more request in such a turn.
++7. A lost report is counted in the fallback metric of the agents - brief: "if the service has one" - no alert reads it - cost if wrong: a label.
++
++## Hand-offs
++- Clinician (X-15, X-04): the shorter question at the end of the first rule of section 6.
++- Whoever owns the alerts (WS-04): decide whether `therapy_risk_report` in `solace_orchestrator_agent_fallback_total` needs one.
++- The controller: ruling 1, the case without consent.
++
++## Limits and concerns
++- Between the crisis and the report, normally less than a second, another chat goes on as before. A report that is lost leaves what section 6 says.
++- A lost report of an ELEVATED or a refused message is made up by nothing.
++- A message that was not screened (section 11.10, refused messages) is not reported.
++- A crisis that is reported while another chat's message is in work changes that reply only when it offers exposure (as in WS-15.F5).
++
++## Not verified
++- No full stack, no built image, no real LLM. No live run with real tokens between the two services: the route ran with real tokens in process, and
++  the reporter with a stand-in for its token.
++- 11 cases of `tests/build` are red in this worktree: `test_mvp_211_container_entry.py::test_f4_built_image_...` (10; the image build stops at the
++  installation of the packages, before any file of this task) and `test_mvp_008_git_visibility.py[.venv/x]` (`.venv` is a link here).
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
 index 243bb56..a8f0e86 100644
 --- a/docs/runbooks/deploy.md
@@ -1279,14 +1396,14 @@ index 6193780..aa6e2ba 100644
 +        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="The report could not be stored")
 +    return RiskReportResponse()
 diff --git a/services/therapy_service/src/domain/models.py b/services/therapy_service/src/domain/models.py
-index ff61b53..cb13a1f 100644
+index ff61b53..63ff503 100644
 --- a/services/therapy_service/src/domain/models.py
 +++ b/services/therapy_service/src/domain/models.py
 @@ -46,6 +46,11 @@ class SessionState:
      # A risk was seen in this session itself, and not only in another one of the person. It then changes the therapy until
      # the session ends, and in every other session until the time of the check-in is over (WS-15.F5).
      risk_seen_here: bool = False
-+    # Under which id the memory service has the turns of this chat, as the last message said. Not stored.
++    # Under which id the memory service has the turns of this chat, as the last message said.
 +    chat_session_id: UUID | None = None
 +    # Of a person, not of a session: in which of their chats the orchestrator saw a risk that therapy got no message of,
 +    # and when (WS-15.F6). A session that was there in such a chat is the one in which the risk was seen.
@@ -1412,7 +1529,7 @@ index 7b7e10a..c648063 100644
          return answered
  
 diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
-index e55a823..07c6991 100644
+index e55a823..0680016 100644
 --- a/services/therapy_service/src/infrastructure/redis_session_repository.py
 +++ b/services/therapy_service/src/infrastructure/redis_session_repository.py
 @@ -94,6 +94,8 @@ _ERASED = ""
@@ -1424,7 +1541,37 @@ index e55a823..07c6991 100644
  
  
  def marker_key(kind: str, entity_id: UUID) -> str:
-@@ -245,10 +247,16 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
+@@ -153,6 +155,8 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
+         "checkin_turns_left": session.checkin_turns_left,
+         "checkin_until": session.checkin_until.isoformat() if session.checkin_until else None,
+         "risk_seen_here": session.risk_seen_here,
++        "chat_session_id": str(session.chat_session_id) if session.chat_session_id else None,
++        "risk_chats": {str(chat): at.isoformat() for chat, at in session.risk_chats.items()},
+         "engagement_score": session.engagement_score,
+         "session_rating": session.session_rating,
+         "version": session.version,
+@@ -171,6 +175,11 @@ def _windows_of(data: dict[str, Any]) -> dict[str, Any]:
+     return fields
+ 
+ 
++def _risk_chats_of(data: dict[str, Any]) -> dict[UUID, datetime]:
++    """In which chats the risk of a stored value was seen, and when. One of an older version names none."""
++    return {UUID(chat): datetime.fromisoformat(at) for chat, at in data.get("risk_chats", {}).items()}
++
++
+ def _dict_to_session(data: dict[str, Any]) -> SessionState:
+     """Reconstruct a ``SessionState`` from its serialized form."""
+     return SessionState(
+@@ -192,6 +201,8 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
+         current_risk=known_risk(data.get("current_risk")),
+         safety_flags=data.get("safety_flags", []),
+         **_windows_of(data),
++        chat_session_id=UUID(data["chat_session_id"]) if data.get("chat_session_id") else None,
++        risk_chats=_risk_chats_of(data),
+         engagement_score=data.get("engagement_score", 0.0),
+         session_rating=data.get("session_rating"),
+         version=data.get("version", 0),
+@@ -245,10 +256,16 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
  
  
  def take_risk(target: SessionState, known: SessionState) -> None:
@@ -1442,7 +1589,7 @@ index e55a823..07c6991 100644
  
  
  def _merge_window(target: SessionState, committed: SessionState, name: str) -> None:
-@@ -729,10 +737,13 @@ class RedisSessionRepository(SessionRepository):
+@@ -729,10 +746,12 @@ class RedisSessionRepository(SessionRepository):
      # -- The risk of a person --
  
      def _seal_risk(self, risk: SessionState) -> str:
@@ -1450,21 +1597,18 @@ index e55a823..07c6991 100644
 +        """The stored value of what ``share_risk`` keeps of a person: codes, times and the ids of chats, and nothing of what
 +        they said."""
          data = _session_to_dict(risk, 0)
--        text = json.dumps({name: value for name, value in data.items()
+         text = json.dumps({name: value for name, value in data.items()
 -                           if name in ("current_risk", "safety_flags") or name.startswith(tuple(CRISIS_WINDOWS))})
-+        text = json.dumps({
-+            **{name: value for name, value in data.items()
-+               if name in ("current_risk", "safety_flags") or name.startswith(tuple(CRISIS_WINDOWS))},
-+            "risk_chats": {str(chat): at.isoformat() for chat, at in risk.risk_chats.items()}})
++                           if name in ("current_risk", "safety_flags", "risk_chats")
++                           or name.startswith(tuple(CRISIS_WINDOWS))})
          return text if self._codec is None else self._codec.encrypt(text, field=RISK_FIELD, owner_id=risk.user_id)
  
      def _open_risk(self, stored: str | None, user_id: UUID) -> tuple[SessionState | None, bool]:
-@@ -747,6 +758,8 @@ class RedisSessionRepository(SessionRepository):
+@@ -747,6 +766,7 @@ class RedisSessionRepository(SessionRepository):
              for name, value in _windows_of(data).items():
                  setattr(risk, name, value)
              risk.current_risk, risk.safety_flags = known_risk(data["current_risk"]), list(data["safety_flags"])
-+            risk.risk_chats = {
-+                UUID(chat): datetime.fromisoformat(at) for chat, at in data.get("risk_chats", {}).items()}
++            risk.risk_chats = _risk_chats_of(data)
          except (KeyError, TypeError, ValueError, AttributeError, PHIDecryptError) as e:
              logger.error("therapy_user_risk_unreadable", error_type=type(e).__name__)
              risk, readable = SessionState(user_id=user_id, current_risk=RiskLevel.HIGH), False
@@ -1562,6 +1706,18 @@ index 599bbc6..6e163df 100644
      app.dependency_overrides[therapy_api.get_therapy_orchestrator] = lambda: orch
      results = verify_provider(app, CONTRACTS, auth_headers=lambda consumer: dict(HEADERS))
      assert len(results) == len(contracts)
+diff --git a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
+index 849e71f..436288f 100644
+--- a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
++++ b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
+@@ -99,6 +99,7 @@ def _full_session(**values) -> SessionState:
+         "current_risk": RiskLevel.HIGH, "safety_flags": ["self_harm"], "engagement_score": 0.5, "session_rating": 4.0,
+         "crisis_watch_turns_left": 2, "crisis_watch_until": datetime(2026, 1, 1, 12, 30, tzinfo=UTC),
+         "checkin_turns_left": 1, "checkin_until": datetime(2026, 1, 1, 12, 45, tzinfo=UTC), "risk_seen_here": True,
++        "chat_session_id": uuid4(), "risk_chats": {uuid4(): datetime(2026, 1, 1, 12, 0, tzinfo=UTC)},
+         **values})
+ 
+ 
 diff --git a/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py b/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
 index 64d2b68..52a108f 100644
 --- a/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
@@ -1593,7 +1749,7 @@ index 8bc9a06..cb51fdd 100644
                   "crisis instructions, only grounding and distress-tolerance techniques as at HIGH or CRITICAL (on a CBT plan "
 diff --git a/services/therapy_service/tests/test_ws_15_f6_reported_risks.py b/services/therapy_service/tests/test_ws_15_f6_reported_risks.py
 new file mode 100644
-index 0000000..d6db87b
+index 0000000..5f4e0d5
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f6_reported_risks.py
 @@ -0,0 +1,532 @@
@@ -1718,9 +1874,9 @@ index 0000000..d6db87b
 +    assert await _report(world, worker, RiskLevel.LOW, ["hopelessness"]) == "recorded"
 +    assert await _keys(world) == [] and worker._user_risks == {}
 +    await _report(world, worker)
-+    before = await _record(world)
++    before = await world.look._client.get(world.look._risk_key(world.uid))
 +    await _report(world, worker, RiskLevel.LOW, ["hopelessness"], chat=OTHER_CHAT)
-+    assert await _record(world) == before
++    assert await world.look._client.get(world.look._risk_key(world.uid)) == before
 +
 +
 +async def test_a_report_needs_no_session_and_makes_none(world) -> None:

@@ -258,10 +258,10 @@ index 8b2ccc6..a172a4f 100644
  ### Settings of the operator
 diff --git a/docs/mvp/exec-state/reports/WS-08.F4-report.md b/docs/mvp/exec-state/reports/WS-08.F4-report.md
 new file mode 100644
-index 0000000..ee7df0c
+index 0000000..9187110
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-08.F4-report.md
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,133 @@
 +# WS-08.F4 report: an account that was taken over is closed on every side
 +
 +## 1. External accounts
@@ -384,7 +384,10 @@ index 0000000..ee7df0c
 +**GREEN and regression**
 +- services/user-service/tests: 2989 passed.
 +- tests/realinfra/identity-auth-mfa: 118 passed.
-+@@DEPLOY@@
++- With containers (own image tag, removed again): test_ws03_f7_second_restore (one new case) and test_mvp_037_backup_restore: 22 passed.
++- test_mvp_037_backup_scripts, test_ws08_f4_timelines, test_mvp_352 and test_mvp_242: 441 passed, 1 failed. The failure was a phrase of the
++  runbook that I had taken out (`stores: oauth_accounts=`); it is back. Then test_mvp_352 and test_mvp_242 again: 201 passed, 3 skipped (the
++  live cases, without `SOLACE_REQUIRE_REALINFRA`; they passed in the run before). The new runbook case was red on the runbook of before.
 +- Mutations on a copy: 11 of 11 caught.
 +
 +**Rulings proposed**
@@ -504,7 +507,7 @@ index 1be3e90..4befdd3 100644
  - After a crash of the agent the WAL waits in `pg_wal_spool` and is shipped when it is back. After a regular stop only the next
    16 WAL files do (a little over an hour), whatever waited there before. Later ones are lost for a restore, so do not stop it for long. The next start
 diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
-index 436cf3a..1f18f79 100644
+index 436cf3a..5f26ce6 100644
 --- a/docs/runbooks/clinician-onboarding.md
 +++ b/docs/runbooks/clinician-onboarding.md
 @@ -165,9 +165,27 @@ has to give it again), deletes the second factor with its recovery codes, and wr
@@ -521,7 +524,7 @@ index 436cf3a..1f18f79 100644
 +links stay too, and each still opens the account. The last line says how many there are. If somebody else may have been in the account,
 +use `compromised`: it removes them.
 +
-+The audit rows count the links in `stores`:
++The audit rows count the links (`stores: oauth_accounts=<n>`):
 +
 +| Row | `stores` | Meaning |
 +|---|---|---|
@@ -1446,7 +1449,7 @@ index 0000000..88b4949
 +
 +    asyncio.run(talk())
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
-index ecec1bd..d27e7de 100644
+index ecec1bd..dbbe176 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
 @@ -567,7 +567,7 @@ DEPLOY_RUNBOOK = (REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8")
@@ -1477,7 +1480,7 @@ index ecec1bd..d27e7de 100644
  def test_no_procedure_that_the_checklist_sends_to_starts_everything():
      """Their last step starts Caddy and the pager: with the erased accounts, the old passwords and the old on-call list."""
      followed = 0
-@@ -868,6 +880,42 @@ def test_limitations_do_not_promise_that_kafka_events_are_sent_again():
+@@ -868,6 +880,50 @@ def test_limitations_do_not_promise_that_kafka_events_are_sent_again():
      assert re.search(r"consent[^.]*withdr[ae]wn?[^.]*granted again", text)
  
  
@@ -1503,6 +1506,14 @@ index ecec1bd..d27e7de 100644
 +    assert re.search(r"link[^.]*again[^.]*password", lost) and "stores: oauth_accounts=" in lost
 +    old = " ".join(_points()[6].split())
 +    assert "Google" in old and "`google_links`" in old and re.search(r"link[^.]*again[^.]*new password", old)
++
++
++def test_the_runbook_says_when_the_google_links_stay_and_how_to_read_the_rows():
++    lost = " ".join(_raw_step(ONBOARDING, "A lost second factor").split())
++    [stays] = re.findall(r"\*\*One exception:\*\* an account without a second factor\.(.*?)The audit rows count", lost)
++    assert "`lost_device`" in stays and "`nothing_to_do`" in stays and "links stay" in stays and "`compromised`: it removes them" in stays
++    assert re.search(r"first, `partial` \| `oauth_accounts=<n>` \| So many links were there", lost)
++    assert re.search(r"last, `error` \| `oauth_accounts`, no number \|[^|]*may be gone", lost)
 +
 +
 +def test_limitations_say_what_no_command_can_do_after_a_restore():

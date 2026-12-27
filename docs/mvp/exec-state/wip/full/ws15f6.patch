@@ -5749,7 +5749,7 @@ index c7e3aee..aa6e2ba 100644
 +        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="The report could not be stored")
 +    return RiskReportResponse()
 diff --git a/services/therapy_service/src/domain/models.py b/services/therapy_service/src/domain/models.py
-index f849e33..cb13a1f 100644
+index f849e33..63ff503 100644
 --- a/services/therapy_service/src/domain/models.py
 +++ b/services/therapy_service/src/domain/models.py
 @@ -43,6 +43,14 @@ class SessionState:
@@ -5759,7 +5759,7 @@ index f849e33..cb13a1f 100644
 +    # A risk was seen in this session itself, and not only in another one of the person. It then changes the therapy until
 +    # the session ends, and in every other session until the time of the check-in is over (WS-15.F5).
 +    risk_seen_here: bool = False
-+    # Under which id the memory service has the turns of this chat, as the last message said. Not stored.
++    # Under which id the memory service has the turns of this chat, as the last message said.
 +    chat_session_id: UUID | None = None
 +    # Of a person, not of a session: in which of their chats the orchestrator saw a risk that therapy got no message of,
 +    # and when (WS-15.F6). A session that was there in such a chat is the one in which the risk was seen.
@@ -6594,7 +6594,7 @@ index ed36b2e..3a3b592 100644
              "token_budget": token_budget or self._settings.default_token_budget,
              "include_safety_context": self._settings.include_safety_context,
 diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
-index e4ccc8e..07c6991 100644
+index e4ccc8e..0680016 100644
 --- a/services/therapy_service/src/infrastructure/redis_session_repository.py
 +++ b/services/therapy_service/src/infrastructure/redis_session_repository.py
 @@ -37,7 +37,10 @@ session state to this store on every mutation and reads-through on a cache miss
@@ -6636,15 +6636,17 @@ index e4ccc8e..07c6991 100644
  
  
  def marker_key(kind: str, entity_id: UUID) -> str:
-@@ -147,6 +154,7 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
+@@ -147,6 +154,9 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
          "crisis_watch_until": session.crisis_watch_until.isoformat() if session.crisis_watch_until else None,
          "checkin_turns_left": session.checkin_turns_left,
          "checkin_until": session.checkin_until.isoformat() if session.checkin_until else None,
 +        "risk_seen_here": session.risk_seen_here,
++        "chat_session_id": str(session.chat_session_id) if session.chat_session_id else None,
++        "risk_chats": {str(chat): at.isoformat() for chat, at in session.risk_chats.items()},
          "engagement_score": session.engagement_score,
          "session_rating": session.session_rating,
          "version": session.version,
-@@ -155,8 +163,9 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
+@@ -155,8 +165,9 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
  
  
  def _windows_of(data: dict[str, Any]) -> dict[str, Any]:
@@ -6656,7 +6658,28 @@ index e4ccc8e..07c6991 100644
      for name in CRISIS_WINDOWS:
          until = data.get(f"{name}_until")
          fields[f"{name}_turns_left"] = data.get(f"{name}_turns_left", 0)
-@@ -226,15 +235,28 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
+@@ -164,6 +175,11 @@ def _windows_of(data: dict[str, Any]) -> dict[str, Any]:
+     return fields
+ 
+ 
++def _risk_chats_of(data: dict[str, Any]) -> dict[UUID, datetime]:
++    """In which chats the risk of a stored value was seen, and when. One of an older version names none."""
++    return {UUID(chat): datetime.fromisoformat(at) for chat, at in data.get("risk_chats", {}).items()}
++
++
+ def _dict_to_session(data: dict[str, Any]) -> SessionState:
+     """Reconstruct a ``SessionState`` from its serialized form."""
+     return SessionState(
+@@ -185,6 +201,8 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
+         current_risk=known_risk(data.get("current_risk")),
+         safety_flags=data.get("safety_flags", []),
+         **_windows_of(data),
++        chat_session_id=UUID(data["chat_session_id"]) if data.get("chat_session_id") else None,
++        risk_chats=_risk_chats_of(data),
+         engagement_score=data.get("engagement_score", 0.0),
+         session_rating=data.get("session_rating"),
+         version=data.get("version", 0),
+@@ -226,15 +244,28 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
      """Merge the clinically load-bearing fields of ``committed`` INTO ``target`` so a
      concurrent update can never LOSE a safety escalation (REV-16): ``safety_flags``
      becomes a union and ``current_risk`` is taken as the higher (never downgraded).
@@ -6688,7 +6711,7 @@ index e4ccc8e..07c6991 100644
  
  
  def _merge_window(target: SessionState, committed: SessionState, name: str) -> None:
-@@ -327,6 +349,9 @@ class RedisSessionRepository(SessionRepository):
+@@ -327,6 +358,9 @@ class RedisSessionRepository(SessionRepository):
      def _user_count_key(self, user_id: UUID) -> str:
          return f"{self._settings.key_prefix}session_count:{user_id}"
  
@@ -6698,7 +6721,7 @@ index e4ccc8e..07c6991 100644
      # -- Which write a copy is --
  
      def _remember(self, session: SessionState, stored: str | None) -> None:
-@@ -709,6 +734,81 @@ class RedisSessionRepository(SessionRepository):
+@@ -709,6 +743,79 @@ class RedisSessionRepository(SessionRepository):
          logger.debug("therapy_session_deleted_redis", session_id=str(session_id))
          return int(deleted)
  
@@ -6708,10 +6731,9 @@ index e4ccc8e..07c6991 100644
 +        """The stored value of what ``share_risk`` keeps of a person: codes, times and the ids of chats, and nothing of what
 +        they said."""
 +        data = _session_to_dict(risk, 0)
-+        text = json.dumps({
-+            **{name: value for name, value in data.items()
-+               if name in ("current_risk", "safety_flags") or name.startswith(tuple(CRISIS_WINDOWS))},
-+            "risk_chats": {str(chat): at.isoformat() for chat, at in risk.risk_chats.items()}})
++        text = json.dumps({name: value for name, value in data.items()
++                           if name in ("current_risk", "safety_flags", "risk_chats")
++                           or name.startswith(tuple(CRISIS_WINDOWS))})
 +        return text if self._codec is None else self._codec.encrypt(text, field=RISK_FIELD, owner_id=risk.user_id)
 +
 +    def _open_risk(self, stored: str | None, user_id: UUID) -> tuple[SessionState | None, bool]:
@@ -6726,8 +6748,7 @@ index e4ccc8e..07c6991 100644
 +            for name, value in _windows_of(data).items():
 +                setattr(risk, name, value)
 +            risk.current_risk, risk.safety_flags = known_risk(data["current_risk"]), list(data["safety_flags"])
-+            risk.risk_chats = {
-+                UUID(chat): datetime.fromisoformat(at) for chat, at in data.get("risk_chats", {}).items()}
++            risk.risk_chats = _risk_chats_of(data)
 +        except (KeyError, TypeError, ValueError, AttributeError, PHIDecryptError) as e:
 +            logger.error("therapy_user_risk_unreadable", error_type=type(e).__name__)
 +            risk, readable = SessionState(user_id=user_id, current_risk=RiskLevel.HIGH), False
@@ -6780,7 +6801,7 @@ index e4ccc8e..07c6991 100644
      async def get_session_count(self, user_id: UUID) -> int:
          """The number of the user's last session: it goes up with each new one, and is never below the number of a
          session that is written."""
-@@ -730,7 +830,7 @@ class RedisSessionRepository(SessionRepository):
+@@ -730,7 +837,7 @@ class RedisSessionRepository(SessionRepository):
  
          First sets the marker of the user (:meth:`erased_until`): from then on every write of
          any worker is refused, so nothing comes after what this deletes. Then deletes, in one step,
@@ -6789,7 +6810,7 @@ index e4ccc8e..07c6991 100644
          counter — so nothing keyed to this user survives in Redis. Each session leaves
          its removal marker, without clinical data. Safe to repeat. Returns the
          number of session records removed (bookkeeping keys are not counted).
-@@ -743,7 +843,8 @@ class RedisSessionRepository(SessionRepository):
+@@ -743,7 +850,8 @@ class RedisSessionRepository(SessionRepository):
          index_key = self._user_index_key(user_id)
          session_ids = [UUID(sid) for sid in await self._client.smembers(index_key)]
          async with self._client.pipeline() as pipe:
@@ -6986,15 +7007,16 @@ index e6e9f30..1d97f29 100644
      stored = await store.get_session(start.session_id)
      assert stored.current_risk == CrisisLevel.ELEVATED
 diff --git a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
-index 0ba7c8c..849e71f 100644
+index 0ba7c8c..436288f 100644
 --- a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
 +++ b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
-@@ -98,7 +98,7 @@ def _full_session(**values) -> SessionState:
+@@ -98,7 +98,8 @@ def _full_session(**values) -> SessionState:
          "messages": [{"role": "user", "content": MARK}], "phase_history": [{"trigger": MARK}],
          "current_risk": RiskLevel.HIGH, "safety_flags": ["self_harm"], "engagement_score": 0.5, "session_rating": 4.0,
          "crisis_watch_turns_left": 2, "crisis_watch_until": datetime(2026, 1, 1, 12, 30, tzinfo=UTC),
 -        "checkin_turns_left": 1, "checkin_until": datetime(2026, 1, 1, 12, 45, tzinfo=UTC),
 +        "checkin_turns_left": 1, "checkin_until": datetime(2026, 1, 1, 12, 45, tzinfo=UTC), "risk_seen_here": True,
++        "chat_session_id": uuid4(), "risk_chats": {uuid4(): datetime(2026, 1, 1, 12, 0, tzinfo=UTC)},
          **values})
  
  
@@ -8165,7 +8187,7 @@ index 0000000..cb51fdd
 +    assert "lasts for the rest of the session" not in section
 diff --git a/services/therapy_service/tests/test_ws_15_f6_reported_risks.py b/services/therapy_service/tests/test_ws_15_f6_reported_risks.py
 new file mode 100644
-index 0000000..d6db87b
+index 0000000..5f4e0d5
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f6_reported_risks.py
 @@ -0,0 +1,532 @@
@@ -8290,9 +8312,9 @@ index 0000000..d6db87b
 +    assert await _report(world, worker, RiskLevel.LOW, ["hopelessness"]) == "recorded"
 +    assert await _keys(world) == [] and worker._user_risks == {}
 +    await _report(world, worker)
-+    before = await _record(world)
++    before = await world.look._client.get(world.look._risk_key(world.uid))
 +    await _report(world, worker, RiskLevel.LOW, ["hopelessness"], chat=OTHER_CHAT)
-+    assert await _record(world) == before
++    assert await world.look._client.get(world.look._risk_key(world.uid)) == before
 +
 +
 +async def test_a_report_needs_no_session_and_makes_none(world) -> None:
