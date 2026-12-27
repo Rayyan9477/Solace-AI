@@ -15,12 +15,62 @@ index 693bb39..1fb52b8 100644
    user-service: &shipped
      depends_on:
        alloy:
+diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
+index ac8a89b..ad16a87 100644
+--- a/docker-compose.prod.yml
++++ b/docker-compose.prod.yml
+@@ -54,7 +54,9 @@
+ # and no other one's. The public keysets and AUTH_ACTIVE_KID are files too, which the render derives from those keys.
+ #
+ # A changed file does NOT reach a running container: compose never compares file contents, so `up -d` reports Running
+-# and every service keeps the old value, a revoked one included. After any change recreate the whole stack:
++# and every service keeps the old value, a revoked one included. After any change recreate the whole stack. When it
++# runs, first stop the services in order (docs/runbooks/deploy.md#stop-the-services-in-order): this command alone stops the
++# database before them, and a crisis of that moment would be lost.
+ #   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate
+ # (with every other -f file of the stack). The Postgres roles keep their passwords: change those in the database too.
+ #
+diff --git a/docker-compose.yml b/docker-compose.yml
+index f625158..fd365dd 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -38,7 +38,8 @@
+ #   docker-compose.prod.yml      strict: files only, no default and no value from an env file
+ # They are compose configs and not compose secrets, because a compose secret cannot have a default.
+ # A changed secret (in .env, in a file, or by adding an overlay) does NOT reach a running container: compose never
+-# compares the content of a config, so `up -d` reports Running and the old value stays. Recreate the whole stack:
++# compares the content of a config, so `up -d` reports Running and the old value stays. Recreate the whole stack
++# (a strict one only after docs/runbooks/deploy.md#stop-the-services-in-order):
+ #   docker compose up -d --force-recreate    # after `docker compose down -v` for a database password (dev only)
+ # `docker compose exec` skips the entry script: put /app/docker/entrypoint.sh before a command that needs one.
+ #
+diff --git a/docs/STAGING-BRINGUP.md b/docs/STAGING-BRINGUP.md
+index d95b247..4384739 100644
+--- a/docs/STAGING-BRINGUP.md
++++ b/docs/STAGING-BRINGUP.md
+@@ -65,12 +65,15 @@ needs `new_signing_key` once for each of the ten; `--check` names the missing on
+ have to log in again.
+ 
+ ## 3. Build + start the stack
++**When the stack runs already, build, then [stop the services in order](runbooks/deploy.md#stop-the-services-in-order), and only
++then start**, after a render too. The start alone stops the database before the services, and a crisis of that moment would be lost.
++
+ In a root shell, in the repository root:
+ ```bash
+ export COMPOSE_ENV_FILES=/etc/solace/staging.env
+ export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
+ docker compose build
+-docker compose up -d --force-recreate   # also after every render: a plain `up -d` keeps the old secrets
++docker compose up -d --force-recreate   # after a render too: a plain `up -d` keeps the old secrets
+ ```
+ 
+ For a plain internal test without TLS, the dev compose file works too (`docker compose up -d --build` without the two
 diff --git a/docs/mvp/exec-state/reports/WS-13.F9-report.md b/docs/mvp/exec-state/reports/WS-13.F9-report.md
 new file mode 100644
-index 0000000..5961dc9
+index 0000000..14e8dff
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-13.F9-report.md
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,239 @@
 +# WS-13.F9 report: no crisis page is lost at an upgrade, and the operator always finds the person
 +
 +Status: DONE_WITH_CONCERNS (two files outside the declared files still show the recreate alone, see the hand-offs).
@@ -236,6 +286,30 @@ index 0000000..5961dc9
 +(all 22 in `test_mvp_043`).
 +
 +Not verified: the patch did not run against a real strict stack (it changes comments and one document).
++
++## Fix round 3
++
++| Finding | Result |
++|---|---|
++| R2-CRITICAL-1 ("that document") | Closed. `deploy.md` names and links `STAGING-BRINGUP.md` in the same sentence as section 3. For the class: a new test requires that each section number in `deploy.md` names its document, and that this document has a section with that number. |
++| R0-SPEC-3 and R0-CRITICAL-3 (the same gap) | **Still open.** Both findings are correct, but `docs/STAGING-BRINGUP.md` and `docker-compose.prod.yml` are not in the declared files of this round either, so they were not edited. The controller must declare them, with `docker-compose.yml`, or apply the patch under "Fix round 2". |
++
++RED (before the change of `deploy.md`): 2 failed,
++`test_the_runbook_says_that_the_other_start_commands_are_for_a_stack_that_does_not_run` ("section 3 of [STAGING-BRINGUP.md]" is missing) and
++`test_every_section_number_of_the_runbook_names_its_document` ("section 3 of which document?"). After it: 2 passed.
++Mutations on a copy, all 3 caught: a section number without a document, a section number that the document does not have, and
++"section 3 of the readiness review".
++
++The patch of round 2 was tried again on a copy of this tree. It applies unchanged. With its test part alone
++`test_the_services_stop_before_a_running_stack_is_recreated` fails at `('BRINGUP', '3. Build + start the stack')`; with all of it
++`test_mvp_352`, `test_mvp_242`, `test_env_contract`, `test_mvp_348` and `test_mvp_354` gave 298 passed, 9 skipped (without
++`SOLACE_REQUIRE_REALINFRA`). The scratch copy had no repository, so `git init` ran in it once for `git apply`; that copy is deleted, and no
++git write touched this worktree.
++
++GREEN, with `SOLACE_REQUIRE_REALINFRA=1`: `test_mvp_352`, `test_mvp_242` and `test_mvp_043` 227 passed, 22 skipped; `test_mvp_036` 199 passed;
++`test_mvp_114` 53 passed; `tests/realinfra/notification-alert-delivery` 120 passed; `services/notification-service/tests` 1653 passed, 1 skipped.
++
++Not verified: no stack ran for this round; it changes one sentence of a document and its tests.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index ac1f846..b74144c 100644
 --- a/docs/runbooks/alerting.md
@@ -447,16 +521,16 @@ index c5969be..46996ad 100644
  
  ## Configuration
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
-index 60114c8..5d0b038 100644
+index 60114c8..174b7bf 100644
 --- a/docs/runbooks/deploy.md
 +++ b/docs/runbooks/deploy.md
 @@ -5,6 +5,10 @@ The commands of the AWS host are in [DEPLOY.md](../../infrastructure/aws-staging
  checks of any strict host in [STAGING-BRINGUP.md](../STAGING-BRINGUP.md). None of this has run on AWS yet. What has to be
  true before real users is the [readiness review](../release/PRR.md).
  
-+The start command in section 3 of that document and the one at the top of `docker-compose.prod.yml` are for a stack that does not
-+run. For one that runs, after a render too, first [stop the services in order](#stop-the-services-in-order): the command alone can
-+lose a crisis.
++The start command in section 3 of [STAGING-BRINGUP.md](../STAGING-BRINGUP.md) and the one at the top of `docker-compose.prod.yml`
++are for a stack that does not run. For one that runs, after a render too, first
++[stop the services in order](#stop-the-services-in-order): the command alone can lose a crisis.
 +
  Open a shell on the AWS host through Session Manager (no SSH), with the id of the instance from DEPLOY.md section 4:
  
@@ -1384,7 +1458,7 @@ index 36a98e8..f8b7a8e 100644
      assert "--target-time YYYY-MM-DDTHH:MM:SSZ" in _read("deploy/backup/solace-restore.sh")
  
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
-index 9b4e328..c022ade 100644
+index 9b4e328..60151e0 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
 @@ -4,6 +4,7 @@ import ast
@@ -1403,7 +1477,7 @@ index 9b4e328..c022ade 100644
      SERVICE_KEYS,
      file_secret_sources,
      load_registry,
-@@ -585,3 +587,197 @@ def test_the_backup_runbook_keeps_the_archived_files_of_an_older_key():
+@@ -585,3 +587,216 @@ def test_the_backup_runbook_keeps_the_archived_files_of_an_older_key():
      older = row.split("older than the last key rotation", 1)[1].split("Its own key cannot open it", 1)[0]
      assert "Leave it in `wal/`" in older and "ove it out" not in older
      assert "keep it until a restore is proved" in row
@@ -1432,7 +1506,7 @@ index 9b4e328..c022ade 100644
 +    other = {("deploy", "Rollback"), ("secrets", "Dev: your own generated secrets (optional)"),
 +             ("secrets", "Clean the keys out of a working-tree `.env` (owner, once)")}
 +    seen = set()
-+    for name, text in (("deploy", DEPLOY_RUNBOOK), ("DEPLOY", DEPLOY), ("secrets", SECRETS_RUNBOOK)):
++    for name, text in (("deploy", DEPLOY_RUNBOOK), ("DEPLOY", DEPLOY), ("secrets", SECRETS_RUNBOOK), ("BRINGUP", BRINGUP)):
 +        for title, part in _sections(text):
 +            command = re.search(rf"^ *{RECREATE}|`{RECREATE}`", part, re.M)
 +            if command is None or title == STOP_SECTION:
@@ -1442,18 +1516,37 @@ index 9b4e328..c022ade 100644
 +                link = "(#stop-the-services-in-order)" if name == "deploy" else STOP_LINK
 +                assert link in part[:command.start()], (name, title)
 +    assert seen >= other | {("deploy", "Upgrade"), ("DEPLOY", "6.5 Start"), ("secrets", "Change a secret on a running stack"),
-+                            ("secrets", "Rotate a secret"), ("secrets", "Rotate the audit key"), ("secrets", "Database passwords")}
++                            ("secrets", "Rotate a secret"), ("secrets", "Rotate the audit key"), ("secrets", "Database passwords"),
++                            ("BRINGUP", "3. Build + start the stack")}
 +    down = dict(_sections(DEPLOY_RUNBOOK))["Rollback"]
 +    assert down.index("docker compose down") < down.index(RECREATE)
++    for name in ("docker-compose.yml", "docker-compose.prod.yml"):       # the comments that show the command
++        head, found, _ = (REPO / name).read_text(encoding="utf-8").partition(" up -d --force-recreate")
++        assert found and "docs/runbooks/" + STOP_LINK in head, name
 +
 +
 +def test_the_runbook_says_that_the_other_start_commands_are_for_a_stack_that_does_not_run():
 +    """The page sends the operator to the bring-up document, whose section 3 starts a stack that nobody has stopped."""
 +    intro = " ".join(DEPLOY_RUNBOOK.split("\n## ", 1)[0].split())
 +    assert "](../STAGING-BRINGUP.md)" in intro
-+    said, = re.findall(r"[^.]*section 3[^.]*`docker-compose\.prod\.yml`[^.]*\.", intro)
++    said, = (sentence for sentence in re.split(r"(?<=\.) ", intro) if "section 3" in sentence)
++    assert "section 3 of [STAGING-BRINGUP.md](../STAGING-BRINGUP.md)" in said and "`docker-compose.prod.yml`" in said
 +    assert "stack that does not run" in said
 +    assert "after a render too" in intro and "(#stop-the-services-in-order)" in intro.split(said, 1)[1]
++    assert RECREATE in dict(_sections(BRINGUP))["3. Build + start the stack"]
++
++
++def test_every_section_number_of_the_runbook_names_its_document():
++    """This page has no numbered sections, and three of the documents that it names could be "that document"."""
++    text, documents = " ".join(DEPLOY_RUNBOOK.split()), {"DEPLOY": DEPLOY, "STAGING-BRINGUP": BRINGUP}
++    number = r"\d+(?:\.\d+)*"
++    found = re.findall(rf"(?:(DEPLOY|STAGING-BRINGUP)\.md,? )?\bsections? ({number})(?: (?:to|and) ({number}))?"
++                       r"(?: of \[(DEPLOY|STAGING-BRINGUP)\.md\])?", text)
++    assert len(found) == len(re.findall(r"\bsections? \d", text)) > 5
++    for before, first, last, after in found:
++        assert before or after, f"section {first} of which document?"
++        for wanted in filter(None, (first, last)):
++            assert re.search(rf"^#{{2,3}} {re.escape(wanted)}\.? ", documents[before or after], re.M), (before or after, wanted)
 +
 +
 +def test_the_order_is_written_down_once():
