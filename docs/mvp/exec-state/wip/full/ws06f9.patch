@@ -70286,10 +70286,10 @@ index b7fa975..09d70fb 100644
  
 diff --git a/tests/solace_events/test_ws06_f9_dead_kafka_client.py b/tests/solace_events/test_ws06_f9_dead_kafka_client.py
 new file mode 100644
-index 0000000..819b591
+index 0000000..21b32e0
 --- /dev/null
 +++ b/tests/solace_events/test_ws06_f9_dead_kafka_client.py
-@@ -0,0 +1,740 @@
+@@ -0,0 +1,749 @@
 +"""WS-06.F9: a consumer or producer whose aiokafka client died inside starts over with a new one.
 +
 +``_Broker`` speaks the few requests that the real aiokafka classes of the lock need, as Kafka 0.10.0 does, so the clients
@@ -70374,6 +70374,7 @@ index 0000000..819b591
 +        self.committed = -1
 +        self.booting = False  # answers, but with no broker in its metadata, as Kafka does for a moment
 +        self.errors: dict[type, int] = {}  # the error code of each answer to a request of this class
++        self.metadata_takes = 0.0  # seconds
 +        self.fetch_answers_wrong_partition = False
 +        self.produced = 0
 +        self.joins = 0
@@ -70422,6 +70423,8 @@ index 0000000..819b591
 +        error = self.errors.get(kind, 0)
 +        if kind is ApiVersionRequest_v0:
 +            return reply(0, [(18, 0, 0)])
++        if kind in (MetadataRequest_v0, MetadataRequest_v1):
++            await asyncio.sleep(self.metadata_takes)
 +        if kind is MetadataRequest_v0:
 +            return reply([] if self.booting else [(1, "127.0.0.1", self.port)], [])
 +        if kind is MetadataRequest_v1:
@@ -70506,6 +70509,11 @@ index 0000000..819b591
 +    def client(self) -> Any:
 +        """The real ``AIOKafkaConsumer`` of the moment."""
 +        return self.group.consumer._consumer._consumer
++
++    def coordinator_task(self, name: str) -> Any:
++        """None until there is one: the adapter holds its client before aiokafka has made the coordinator."""
++        coordinator = self.client and self.client._coordinator
++        return coordinator and getattr(coordinator, name)
 +
 +    async def __aenter__(self) -> _Reader:
 +        self._before = asyncio.all_tasks()
@@ -70599,9 +70607,10 @@ index 0000000..819b591
 +async def test_ws06_f9_a_task_that_aiokafka_only_reports_by_poll_errors_ends_the_loop_too(broker, request_class, task):
 +    """One answer with an unknown error ends the task for good. The group task goes on, and every poll raises."""
 +    broker.errors[request_class] = -1
++    broker.metadata_takes = 0.05  # so that the test always sees a client that has not started yet
 +    with capture_logs() as logs:
 +        async with _Reader(broker) as reader:
-+            await _wait_until(lambda: reader.client and (t := getattr(reader.client._coordinator, task)) and t.done())
++            await _wait_until(lambda: (t := reader.coordinator_task(task)) and t.done())
 +            broker.errors.clear()
 +            assert not reader.client._coordinator._coordination_task.done()
 +            event_id = broker.write(_crisis())

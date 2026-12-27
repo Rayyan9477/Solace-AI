@@ -40474,9 +40474,18 @@ index 9de2885..8706779 100644
      primary_modality: TherapyModality = TherapyModality.CBT
      adjunct_modalities: list[TherapyModality] = field(default_factory=list)
 diff --git a/services/therapy_service/src/domain/homework.py b/services/therapy_service/src/domain/homework.py
-index 6c272f3..9f6cbf2 100644
+index 6c272f3..062709e 100644
 --- a/services/therapy_service/src/domain/homework.py
 +++ b/services/therapy_service/src/domain/homework.py
+@@ -213,7 +213,7 @@ class HomeworkManager:
+         """
+         template = self._templates.get(template_name)
+         if not template:
+-            logger.warning("template_not_found", template_name=template_name)
++            logger.warning("template_not_found")
+             return None
+         due_date = datetime.now(timezone.utc) + timedelta(days=due_days or self._settings.default_due_days)
+         steps = [HomeworkStep(instruction=step, order=i) for i, step in enumerate(template.default_steps)]
 @@ -231,7 +231,7 @@ class HomeworkManager:
              self._user_assignments[user_id] = []
          self._user_assignments[user_id].append(assignment.homework_id)
@@ -40487,7 +40496,7 @@ index 6c272f3..9f6cbf2 100644
  
      def create_custom_homework(
 diff --git a/services/therapy_service/src/domain/interventions.py b/services/therapy_service/src/domain/interventions.py
-index de3106b..b65ccd6 100644
+index de3106b..c642b34 100644
 --- a/services/therapy_service/src/domain/interventions.py
 +++ b/services/therapy_service/src/domain/interventions.py
 @@ -170,7 +170,7 @@ class InterventionDeliveryService:
@@ -40499,6 +40508,15 @@ index de3106b..b65ccd6 100644
                  return plan
  
          return self._create_reflection_plan(session_id, user_id, context)
+@@ -271,7 +271,7 @@ class InterventionDeliveryService:
+ 
+         self._stats["interventions_delivered"] += 1
+         logger.info("intervention_delivered", intervention_id=str(delivered.intervention_id),
+-                    type=plan.intervention_type.value, duration=duration)
++                    duration=duration)
+ 
+         return delivered
+ 
 diff --git a/services/therapy_service/src/domain/response_generator.py b/services/therapy_service/src/domain/response_generator.py
 index c6c5a71..221f3c1 100644
 --- a/services/therapy_service/src/domain/response_generator.py
@@ -45516,10 +45534,10 @@ index 3e0e0b1..0e492c7 100644
  
 diff --git a/services/therapy_service/tests/test_ws_15_f4_technique_names.py b/services/therapy_service/tests/test_ws_15_f4_technique_names.py
 new file mode 100644
-index 0000000..897b1b9
+index 0000000..dd1d2bf
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f4_technique_names.py
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,193 @@
 +"""WS-15.F4: the name of a technique that a person practised is in no event and in no log line, and the command that seals
 +the rows from before says what it did. The rows themselves are tested on the real Postgres. Synthetic data only."""
 +from __future__ import annotations
@@ -45534,7 +45552,11 @@ index 0000000..897b1b9
 +
 +from services.therapy_service.src import api as therapy_api
 +from services.therapy_service.src.domain.homework import HomeworkManager
-+from services.therapy_service.src.domain.interventions import InterventionDeliveryService
++from services.therapy_service.src.domain.interventions import (
++    InterventionDeliveryService,
++    InterventionPlan,
++    InterventionType,
++)
 +from services.therapy_service.src.domain.modalities import InterventionContext
 +from services.therapy_service.src.domain.service import TherapyOrchestrator
 +from services.therapy_service.src.domain.session_manager import SessionManager
@@ -45624,6 +45646,36 @@ index 0000000..897b1b9
 +    assert plan is not None and plan.technique is not None
 +    assert "intervention_planned" in {entry["event"] for entry in logs}
 +    assert plan.technique.name not in str(logs)
++
++
++@pytest.mark.parametrize("kind", list(InterventionType))
++def test_ws_15_f4_a_delivered_intervention_is_logged_without_its_kind(kind) -> None:
++    """Some kinds are the skill itself. The result still says which one it was."""
++    service, context = InterventionDeliveryService(), InterventionContext(
++        user_id=uuid4(), session_phase=SessionPhase.WORKING, severity=SeverityLevel.SEVERE, current_concern=WORRY)
++    plan = InterventionPlan(session_id=uuid4(), user_id=context.user_id, intervention_type=kind)
++    with structlog.testing.capture_logs() as logs:
++        delivered = service.deliver_intervention(plan.session_id, plan, WORRY, context)
++    line, = (entry for entry in logs if entry["event"] == "intervention_delivered")
++    assert delivered.intervention_type is kind and line["intervention_id"] == str(delivered.intervention_id)
++    assert set(line) == {"event", "log_level", "intervention_id", "duration"}
++
++
++def test_ws_15_f4_no_line_of_a_planned_and_delivered_grounding_names_it() -> None:
++    service, context = InterventionDeliveryService(), InterventionContext(
++        user_id=uuid4(), session_phase=SessionPhase.WORKING, severity=SeverityLevel.SEVERE, current_concern=WORRY)
++    session = uuid4()
++    with structlog.testing.capture_logs() as logs:
++        plan = service.plan_intervention(session, context.user_id, context)
++        delivered = service.deliver_intervention(session, plan, WORRY, context)
++    assert delivered.intervention_type is InterventionType.GROUNDING and logs
++    assert "grounding" not in str(logs).lower()
++
++
++def test_ws_15_f4_a_homework_template_that_does_not_exist_is_not_named() -> None:
++    with structlog.testing.capture_logs() as logs:
++        assert HomeworkManager().assign_homework(uuid4(), "zebra_template") is None
++    assert "template_not_found" in {entry["event"] for entry in logs} and "zebra" not in str(logs)
 +
 +
 +# ---- The command ----

@@ -5550,7 +5550,7 @@ index 10a56d7..899c56b 100644
  19. (D-05) The bare keyword of case index 1 in `test_rev25_reconcile.py` is HIGH and no longer CRITICAL, the test id
      `rope-chair` no longer pages, and a `clinical_negative` word alone no longer pages. Is each of these right?
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 7a0adad..9236727 100644
+index 7a0adad..3c17c69 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
 @@ -1,11 +1,12 @@
@@ -5595,7 +5595,7 @@ index 7a0adad..9236727 100644
  
  ### 2.2 No mobile / web frontend in this repo
  
-@@ -95,16 +96,93 @@ REST + WebSocket API documented in
+@@ -95,16 +96,99 @@ REST + WebSocket API documented in
  Google OAuth ships in MVP. Apple Sign In requires an Apple Developer
  Program enrollment ($99/yr) the team chose to defer.
  
@@ -5665,9 +5665,15 @@ index 7a0adad..9236727 100644
 +
 +### 2.8 Data and accounts
 +
-+- The technique names of a therapy session
-+  (`therapy_sessions.skills_practiced`, and the event of a session end) are
-+  stored in clear, behind the row rules only. A name can hint at a treatment.
++- The names of the techniques that a person practised are encrypted
++  (`skills_practiced`, `skills_acquired`, `skills_in_progress`), and no event
++  carries one.
++- Of a plan, a session and a questionnaire these are stored in clear, behind the
++  row rules only: the modality, phase, severity, care level, risk, the
++  response to the treatment (such as deteriorating or remission), the
++  questionnaire scores, the ratings of mood and alliance, the rating of a session,
++  the number of sessions and how often they are, the dates, and whether a plan is
++  active.
 +- A clinician or admin who loses the phone of the second factor needs an
 +  operator: a recovery code logs them in but does not move the second factor
 +  to a new phone
@@ -5694,7 +5700,7 @@ index 7a0adad..9236727 100644
  
  ### 3.2 Secrets: SOPS + age files, no central secret service (D-07)
  
-@@ -119,112 +197,162 @@ What remains:
+@@ -119,112 +203,162 @@ What remains:
    empty, and no container starts until an operator supplies the key and renders
    again. The crisis path is down until then.
  - **Every container can reach the instance role.** IMDSv2 runs with hop limit 2,
@@ -5921,7 +5927,7 @@ index 7a0adad..9236727 100644
  
  ---
  
-@@ -234,20 +362,20 @@ checklist.
+@@ -234,20 +368,20 @@ checklist.
  
  The seed data generator creates synthetic personas plus clinically-
  realistic vignettes derived from published case studies. No real
@@ -5951,7 +5957,7 @@ index 7a0adad..9236727 100644
  
  ---
  
-@@ -258,7 +386,7 @@ contracted for the service.
+@@ -258,7 +392,7 @@ contracted for the service.
  | Hyphenated project dir name `Solace-AI/` breaks `mypy --explicit-package-bases` | repo root | rename is a multi-tooling change, scoped post-MVP |
  | Pre-existing `E701` ruff violations in `severity.py` | `services/diagnosis_service/src/domain/severity.py` | one-line `if x: return y` patterns, cosmetic only |
  | Pre-existing `B017 pytest.raises(Exception)` | `services/safety_service/tests/test_value_objects.py` | replace with specific exception in polish sprint |
@@ -5960,7 +5966,7 @@ index 7a0adad..9236727 100644
  
  These are tracked in the backlog but do not block the demo.
  
-@@ -268,26 +396,18 @@ These are tracked in the backlog but do not block the demo.
+@@ -268,26 +402,18 @@ These are tracked in the backlog but do not block the demo.
  
  To prevent confusion:
  
@@ -5985,7 +5991,7 @@ index 7a0adad..9236727 100644
 +  Portkey is a choice of development with synthetic data.
 +- **PHI encryption at rest** is wired in the services that persist clinical
 +  records; `tests/integration/test_phi_encryption_activation.py` holds that.
-+  The exception is the technique names of 2.8.
++  2.8 lists what a therapy plan or session keeps in clear.
 +- **Crisis screening** of a chat message does not depend on the LLM: the word
 +  list screen and the page run first.
  - **Per-hypothesis Devil's Advocate** challenges (H-07) are applied
@@ -5998,7 +6004,7 @@ index 7a0adad..9236727 100644
  
  ---
  
-@@ -298,6 +418,7 @@ To prevent confusion:
+@@ -298,6 +424,7 @@ To prevent confusion:
  > `REV-` appendix in [BUG-BACKLOG.md](BUG-BACKLOG.md)) found that two
  > §8 "NOT limitations" claims above no longer hold in code. They are
  > corrected here rather than edited in place, to preserve the record.
@@ -12168,10 +12174,10 @@ index 7698952..0000000
 \ No newline at end of file
 diff --git a/docs/release/PRR.md b/docs/release/PRR.md
 new file mode 100644
-index 0000000..347679b
+index 0000000..479b1e2
 --- /dev/null
 +++ b/docs/release/PRR.md
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,97 @@
 +# Production-readiness review (D-31)
 +
 +What has to be true before real users and real health data. Until then only synthetic data is used.
@@ -12250,7 +12256,8 @@ index 0000000..347679b
 +- [ ] X-08: the Bedrock model id is chosen from what the account offers and set at deploy (D-04). Ruling: owner action, done at the end of W5 and before the launch (progress.md 2026-12-24T13:40:41); waits for X-01 - never guessed - the LLM features stay off.
 +- [ ] Before the first start on a database with data, the waiting orchestrator rows of `event_outbox` are looked at (WS-03.8). Ruling: [proposed, not in the ledger yet] owner step at the deploy - no such database exists yet - old events are published or lost unseen.
 +- [ ] Replacing the host on purpose was practised on AWS (DEPLOY.md 2.1). Ruling: [proposed, not in the ledger yet] waits for the staging host - nobody has tried it - an update that needs a new host fails while users are on it.
-+- [ ] The technique names in `therapy_sessions.skills_practiced` are encrypted like the other session content, or it is ruled that they stay readable in the database (hand-off on WS-15.20). Ruling: [proposed, not in the ledger yet] open - they are stored in clear, behind the row rules only - a name can hint at a treatment.
++- [x] The names of the techniques that a person practised are encrypted like the other session content, and no event carries one (WS-15.F4): `tests/realinfra/therapy-service/test_ws_15_f4_technique_names_pg.py`, `services/therapy_service/tests/test_ws_15_f4_technique_names.py`.
++- [ ] After the first start on a database with data, the therapy rows from before WS-15.F4 are sealed: `docker compose exec -T therapy-service /app/docker/entrypoint.sh python -m services.therapy_service.src.seal_technique_names` ends with `failed=0`. Ruling: [proposed, not in the ledger yet] owner step at the deploy - no such database exists yet - names in old rows stay readable in the database until their next write.
 +
 +## Gate runs
 +
@@ -34757,6 +34764,19 @@ index 1afa6ec..0596a06 100644
  
  
  async def test_a_level_that_is_not_the_current_one_records_nobody(h) -> None:
+diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
+index 382da9f..d25dbee 100644
+--- a/services/orchestrator_service/src/agents/therapy_agent.py
++++ b/services/orchestrator_service/src/agents/therapy_agent.py
+@@ -416,7 +416,7 @@ class TherapyAgent:
+         logger.info(
+             "therapy_agent_complete",
+             phase=result.current_phase.value,
+-            technique=technique_data.get("name") if technique_data else None,
++            technique_applied=technique_data is not None,
+             homework_assigned=len(result.homework_assigned),
+         )
+         state_update: dict[str, Any] = {
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
 index 2a2fcce..dfb9f5d 100644
 --- a/services/orchestrator_service/src/api.py
@@ -35957,6 +35977,83 @@ index 0000000..02e184f
 +    after, slower = in_virtual_time(work)
 +    assert after == before and seconds < 0.05 and slower < 0.05
 +    assert 1 <= asked < len(store.records)  # the second run has asked the store too
+diff --git a/services/orchestrator_service/tests/test_ws_15_f4_technique_log.py b/services/orchestrator_service/tests/test_ws_15_f4_technique_log.py
+new file mode 100644
+index 0000000..3711b64
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws_15_f4_technique_log.py
+@@ -0,0 +1,71 @@
++"""WS-15.F4: the log says that a therapy reply had a technique, and not which. Synthetic data only."""
++from __future__ import annotations
++
++from uuid import UUID
++
++import httpx
++import pytest
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src.agents import chat_agent, configure_agent_runtime
++from services.orchestrator_service.src.agents.therapy_agent import TherapyAgent, TherapyResponse
++from services.orchestrator_service.src.infrastructure import clients
++from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph import graph_builder
++from solace_common.request_context import acting_as_user
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++THREAD = "3c5e7a90-0000-4000-8000-000000000009"
++TURN = "4b6f1c2a-0000-4000-8000-000000000002"
++SID = "7d2b9c1e-0000-4000-8000-000000000003"
++TECHNIQUE = {"technique_id": "6f1e2d3c-0000-4000-8000-000000000005", "name": "Zebra Technique", "modality": "CBT",
++             "category": "relaxation", "description": "Zebra description"}
++HOMEWORK = {"homework_id": "6f1e2d3c-0000-4000-8000-000000000006", "title": "Practice: Zebra Technique",
++            "description": "Zebra homework", "technique_id": TECHNIQUE["technique_id"]}
++
++
++@pytest.mark.parametrize("technique", [TECHNIQUE, None], ids=["applied", "none"])
++def test_ws_15_f4_the_log_of_a_therapy_reply_does_not_name_the_technique(technique) -> None:
++    reply = TherapyResponse.from_dict({"response_text": "ok", "technique_applied": technique})
++    with capture_logs() as logs:
++        update = TherapyAgent()._build_state_update(reply, [])
++    line, = (entry for entry in logs if entry["event"] == "therapy_agent_complete")
++    assert "zebra" not in str(logs).lower() and TECHNIQUE["technique_id"] not in str(logs)
++    assert line["technique_applied"] is (technique is not None)
++    # the caller still gets the name
++    applied = update["agent_results"][0]["metadata"]["technique_applied"]
++    assert (applied and applied["name"]) == (technique and technique["name"])
++
++
++async def test_ws_15_f4_no_log_line_of_a_whole_turn_names_the_technique(monkeypatch, calm_screen) -> None:
++    async def headers(target, *, on_behalf_of=None):
++        return {"Authorization": f"Bearer {target}"}
++
++    async def therapy(request: httpx.Request) -> httpx.Response:
++        if request.url.path.endswith("/start"):
++            return httpx.Response(201, json={
++                "session_id": SID, "user_id": USER, "session_number": 1, "current_phase": "opening",
++                "initial_message": "Hello", "suggested_agenda": ["Zebra agenda"]})
++        return httpx.Response(200, json={
++            "session_id": SID, "user_id": USER, "response_text": "Let us try the Zebra Technique.",
++            "current_phase": "working", "technique_applied": TECHNIQUE, "homework_assigned": [HOMEWORK],
++            "safety_alerts": [], "next_steps": ["Practice the Zebra Technique"], "processing_time_ms": 12})
++
++    monkeypatch.setattr(clients, "service_auth_headers", headers)
++    monkeypatch.setattr(graph_builder, "get_supervisor_llm_client", lambda: None)
++    monkeypatch.setattr(chat_agent, "_llm_client", None)
++    monkeypatch.setattr(chat_agent, "_cached_chat_agent", None)
++    threads = InMemoryThreadRegistry()
++    configure_agent_runtime(clients=ServiceClientFactory(transport=httpx.MockTransport(therapy)), threads=threads)
++    builder = graph_builder.OrchestratorGraphBuilder(graph_builder.GraphBuilderSettings(enable_checkpointing=False))
++    builder.compile()
++    with acting_as_user(USER), capture_logs() as logs:
++        await threads.bind_or_verify(thread_id=THREAD, user_id=USER, session_id="s1", channel="rest")
++        result = await builder.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", turn_id=UUID(TURN),
++                                        channel="rest", message="I need coping strategies")
++    assert "Zebra Technique" in str(result)  # the person still gets it
++    line, = (entry for entry in logs if entry["event"] == "therapy_agent_complete")
++    assert line["technique_applied"] is True and line["homework_assigned"] == 1
++    assert [entry["event"] for entry in logs
++            if "zebra" in str(entry).lower() or TECHNIQUE["technique_id"] in str(entry)] == []
 diff --git a/services/personality_service/src/api.py b/services/personality_service/src/api.py
 index 005c55b..818f52d 100644
 --- a/services/personality_service/src/api.py
@@ -38911,6 +39008,54 @@ index 48d9406..b10c0e9 100644
          )
          # Before the closers below: with them the erasure consumer registers a stop of the event plane, which must run
          # after the service has written its open crisis records (closers run in reverse order).
+diff --git a/services/safety_service/src/ml/contraindication.py b/services/safety_service/src/ml/contraindication.py
+index 1082399..e7602f3 100644
+--- a/services/safety_service/src/ml/contraindication.py
++++ b/services/safety_service/src/ml/contraindication.py
+@@ -389,8 +389,7 @@ class ContraindicationChecker:
+ 
+         if user_id and not is_safe:
+             logger.warning("contraindication_detected", user_id=str(user_id),
+-                          technique=technique.value, safety_level=safety_level,
+-                          contraindication_count=len(contraindications))
++                          safety_level=safety_level, contraindication_count=len(contraindications))
+ 
+         return result
+ 
+diff --git a/services/safety_service/tests/test_contraindication.py b/services/safety_service/tests/test_contraindication.py
+index 118f317..def00c2 100644
+--- a/services/safety_service/tests/test_contraindication.py
++++ b/services/safety_service/tests/test_contraindication.py
+@@ -5,6 +5,7 @@ from decimal import Decimal
+ from uuid import uuid4
+ 
+ import pytest
++from structlog.testing import capture_logs
+ 
+ from services.safety_service.src.ml.contraindication import (
+     ContraindicationChecker,
+@@ -167,6 +168,21 @@ class TestContraindicationChecker:
+ 
+         assert result is not None
+ 
++    @pytest.mark.parametrize("technique", TherapyTechnique)
++    def test_ws_15_f4_the_log_of_a_user_does_not_name_the_technique(
++        self, checker: ContraindicationChecker, technique: TherapyTechnique
++    ) -> None:
++        """The log says how unsafe it is and how many contraindications there are; the result keeps the names."""
++        user_id = uuid4()
++        with capture_logs() as logs:
++            result = checker.check(technique, list(MentalHealthCondition), user_id=user_id)
++
++        assert result.technique is technique
++        assert [line for line in logs if line["event"] == "contraindication_detected"] == ([] if result.is_safe else [
++            {"event": "contraindication_detected", "log_level": "warning", "user_id": str(user_id),
++             "safety_level": result.safety_level, "contraindication_count": len(result.contraindications)}])
++        assert not [name.value for name in TherapyTechnique if name.value.lower() in str(logs).lower()]
++
+     def test_check_with_context(self, checker: ContraindicationChecker) -> None:
+         """Test check with additional context."""
+         context = {"session_number": 1, "severity_score": 0.8}
 diff --git a/services/safety_service/tests/test_entities.py b/services/safety_service/tests/test_entities.py
 index 582c6d6..af51b99 100644
 --- a/services/safety_service/tests/test_entities.py
@@ -40702,7 +40847,7 @@ index 25762c4..58726c3 100644
      detector = CrisisDetector()
      history = {"last_crisis_level": "HIGH", "last_crisis_time": clocks.wall.isoformat()}
 diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
-index 839939f..a184fa2 100644
+index 839939f..c7e3aee 100644
 --- a/services/therapy_service/src/api.py
 +++ b/services/therapy_service/src/api.py
 @@ -36,11 +36,11 @@ from solace_security.middleware import (
@@ -40719,6 +40864,15 @@ index 839939f..a184fa2 100644
  
  
  logger = structlog.get_logger(__name__)
+@@ -354,7 +354,7 @@ async def process_message(
+             "message_processed",
+             session_id=str(session_id),
+             phase=result.current_phase.value,
+-            technique=result.technique_applied.name if result.technique_applied else None,
++            technique_applied=result.technique_applied is not None,
+             processing_time_ms=result.processing_time_ms
+         )
+ 
 @@ -690,9 +690,9 @@ async def erase_user_data(
      store fails, a partial erasure is reported as 409 (never as success).
      """
@@ -40754,6 +40908,50 @@ index 9de2885..8706779 100644
      stepped_care_level: SteppedCareLevel = SteppedCareLevel.MEDIUM_INTENSITY
      primary_modality: TherapyModality = TherapyModality.CBT
      adjunct_modalities: list[TherapyModality] = field(default_factory=list)
+diff --git a/services/therapy_service/src/domain/homework.py b/services/therapy_service/src/domain/homework.py
+index 6c272f3..062709e 100644
+--- a/services/therapy_service/src/domain/homework.py
++++ b/services/therapy_service/src/domain/homework.py
+@@ -213,7 +213,7 @@ class HomeworkManager:
+         """
+         template = self._templates.get(template_name)
+         if not template:
+-            logger.warning("template_not_found", template_name=template_name)
++            logger.warning("template_not_found")
+             return None
+         due_date = datetime.now(timezone.utc) + timedelta(days=due_days or self._settings.default_due_days)
+         steps = [HomeworkStep(instruction=step, order=i) for i, step in enumerate(template.default_steps)]
+@@ -231,7 +231,7 @@ class HomeworkManager:
+             self._user_assignments[user_id] = []
+         self._user_assignments[user_id].append(assignment.homework_id)
+         self._stats["assigned"] += 1
+-        logger.info("homework_assigned", homework_id=str(assignment.homework_id), template=template_name)
++        logger.info("homework_assigned", homework_id=str(assignment.homework_id))
+         return assignment
+ 
+     def create_custom_homework(
+diff --git a/services/therapy_service/src/domain/interventions.py b/services/therapy_service/src/domain/interventions.py
+index de3106b..c642b34 100644
+--- a/services/therapy_service/src/domain/interventions.py
++++ b/services/therapy_service/src/domain/interventions.py
+@@ -170,7 +170,7 @@ class InterventionDeliveryService:
+                 )
+                 queue.planned.append(plan)
+                 self._stats["interventions_planned"] += 1
+-                logger.debug("intervention_planned", plan_id=str(plan.plan_id), technique=technique.name)
++                logger.debug("intervention_planned", plan_id=str(plan.plan_id))
+                 return plan
+ 
+         return self._create_reflection_plan(session_id, user_id, context)
+@@ -271,7 +271,7 @@ class InterventionDeliveryService:
+ 
+         self._stats["interventions_delivered"] += 1
+         logger.info("intervention_delivered", intervention_id=str(delivered.intervention_id),
+-                    type=plan.intervention_type.value, duration=duration)
++                    duration=duration)
+ 
+         return delivered
+ 
 diff --git a/services/therapy_service/src/domain/response_generator.py b/services/therapy_service/src/domain/response_generator.py
 index c6c5a71..221f3c1 100644
 --- a/services/therapy_service/src/domain/response_generator.py
@@ -41824,7 +42022,7 @@ index 7b32b5e..2db13ea 100644
 +        """The highest session number of the user that this process knows of."""
          return self._user_session_counts.get(user_id, 0)
 diff --git a/services/therapy_service/src/domain/technique_selector.py b/services/therapy_service/src/domain/technique_selector.py
-index cdd2808..8c5b92a 100644
+index cdd2808..6185dac 100644
 --- a/services/therapy_service/src/domain/technique_selector.py
 +++ b/services/therapy_service/src/domain/technique_selector.py
 @@ -15,6 +15,8 @@ from ..schemas import TherapyModality, SeverityLevel, RiskLevel, TechniqueDTO, S
@@ -41872,6 +42070,15 @@ index cdd2808..8c5b92a 100644
              return {"selected": None, "alternatives": [], "reasoning": "No suitable techniques for criteria"}
  
          stage2_scores = self._stage2_personalization(stage1_candidates, user_id, user_context)
+@@ -126,7 +128,7 @@ class TechniqueSelector:
+ 
+         logger.info(
+             "technique_selected",
+-            technique=stage4_result["selected"].name if stage4_result["selected"] else None,
++            selected=stage4_result["selected"] is not None,
+             alternatives_count=len(stage4_result["alternatives"])
+         )
+ 
 @@ -135,11 +137,16 @@ class TechniqueSelector:
      def _stage1_clinical_filter(
          self,
@@ -42081,11 +42288,68 @@ index b619745..991412f 100644
              logger.info("stepped_care_adjusted", plan_id=str(plan_id), old=old_level.value, new=new_stepped_care.value)
          return {
              "success": True,
+diff --git a/services/therapy_service/src/events.py b/services/therapy_service/src/events.py
+index 248f00b..bd2d66a 100644
+--- a/services/therapy_service/src/events.py
++++ b/services/therapy_service/src/events.py
+@@ -21,6 +21,8 @@ from solace_events.schemas import BaseEvent, CrisisDetectedEvent, EventMetadata
+ logger = structlog.get_logger(__name__)
+ 
+ SERVICE_NAME = "therapy-service"
++# Stands in an event for the name of a technique (WS-15.F4): a name can hint at the treatment, and no consumer needs one.
++WITHHELD = "withheld"
+ 
+ 
+ class EventType(str, Enum):
+@@ -99,13 +101,13 @@ class SessionPhaseChangedEvent(DomainEvent):
+ 
+ @dataclass
+ class SessionEndedEvent(DomainEvent):
+-    """Event raised when a therapy session ends."""
++    """Event raised when a therapy session ends. ``skills_practiced`` has one ``WITHHELD`` for each skill."""
+     event_type: EventType = field(default=EventType.SESSION_ENDED)
+     aggregate_type: str = "therapy_session"
+ 
+     @classmethod
+     def create(cls, session_id: UUID, user_id: UUID, duration_minutes: int, techniques_count: int, skills_practiced: list[str]) -> SessionEndedEvent:
+-        return cls(aggregate_id=session_id, user_id=user_id, payload={"duration_minutes": duration_minutes, "techniques_count": techniques_count, "skills_practiced": skills_practiced})
++        return cls(aggregate_id=session_id, user_id=user_id, payload={"duration_minutes": duration_minutes, "techniques_count": techniques_count, "skills_practiced": [WITHHELD] * len(skills_practiced)})
+ 
+ 
+ @dataclass
+@@ -236,7 +238,7 @@ def to_kafka_event(event: DomainEvent) -> Any:
+             modality = TherapyModality.CBT
+         return KafkaInterventionDelivered(
+             **base, intervention_id=event.aggregate_id,
+-            technique=event.payload.get("technique_name", "unknown"),
++            technique=WITHHELD,
+             modality=modality,
+             user_engagement_score=Decimal(str(event.payload.get("engagement_score", "0.5"))),
+         )
 diff --git a/services/therapy_service/src/infrastructure/postgres_repository.py b/services/therapy_service/src/infrastructure/postgres_repository.py
-index a67b214..84384fb 100644
+index a67b214..6912368 100644
 --- a/services/therapy_service/src/infrastructure/postgres_repository.py
 +++ b/services/therapy_service/src/infrastructure/postgres_repository.py
-@@ -27,6 +27,7 @@ from typing import Any, ClassVar, TypeVar
+@@ -7,7 +7,8 @@ writes are refused.
+ 
+ ``THERAPY_PHI_FIELDS`` is encrypted at rest with the IF-13 codec, bound to ``table.column`` and the
+ row's ``user_id``. A JSONB column in it holds one JSON string: the encrypted ``json.dumps`` of its
+-value. A stored value that cannot be read raises ``PHIDecryptError``; it is never read as empty.
++value. A stored value that cannot be read raises ``PHIDecryptError``; it is never read as empty. The names of
++techniques (``_ONCE_CLEAR``) stood in clear before WS-15.F4: such a list is still read, and the next write seals it.
+ 
+ No row of a user is written after their erasure (MVP-198): every write asks for the marker of the erasure
+ (``erased_until``, in Redis) under a lock that the deletes take too, and raises ``SessionErased``.
+@@ -19,7 +20,7 @@ from __future__ import annotations
+ 
+ import json
+ import re
+-from collections.abc import Awaitable, Callable
++from collections.abc import Awaitable, Callable, Iterable
+ from dataclasses import replace
+ from datetime import datetime, timedelta, timezone
+ from decimal import Decimal
+@@ -27,6 +28,7 @@ from typing import Any, ClassVar, TypeVar
  from uuid import UUID
  
  import structlog
@@ -42093,20 +42357,37 @@ index a67b214..84384fb 100644
  
  from solace_infrastructure.database import ConnectionPoolManager
  from solace_security.phi_codec import PHICodec, PHIDecryptError
-@@ -59,6 +60,12 @@ from .repository import Repository
+@@ -59,16 +61,27 @@ from .repository import Repository
  logger = structlog.get_logger(__name__)
  _J = TypeVar("_J", list, dict)
  
+-# Encrypted at rest. Scores, phases, modalities, skills_* (technique names) and current_risk stay readable.
 +# ``treatment_plans.severity`` is NOT NULL: this stands for a severity that nobody has stated.
 +_NO_SEVERITY = "unspecified"
 +# The key in ``therapy_sessions.change_history`` of the time at which an ended session was counted on its plan, or
 +# was deleted: from then on it is not counted.
 +_COUNTED = "counted_on_plan_at"
 +
- # Encrypted at rest. Scores, phases, modalities, skills_* (technique names) and current_risk stay readable.
++# Encrypted at rest, the names of the techniques (skills_*) included. Severity, scores, ratings, phases, modalities, the care
++# level, response_status, current_risk, counts and dates stay readable: docs/KNOWN-LIMITATIONS.md 2.8 lists them.
  THERAPY_PHI_FIELDS: dict[str, tuple[str, ...]] = {
      "treatment_plans": (
-@@ -89,6 +96,7 @@ class _PostgresRepository:
+         "primary_diagnosis", "secondary_diagnoses", "treatment_goals", "termination_reason", "contraindications",
++        "skills_acquired", "skills_in_progress",
+     ),
+     "therapy_sessions": (
+-        "agenda_items", "topics_covered", "insights_gained", "safety_flags", "summary", "next_session_focus",
++        "agenda_items", "topics_covered", "skills_practiced", "insights_gained", "safety_flags", "summary",
++        "next_session_focus",
+     ),
+     "outcome_measures": ("notes", "subscale_scores"),
+ }
++# The columns of THERAPY_PHI_FIELDS that a release before WS-15.F4 wrote as a clear list, in strict too.
++_ONCE_CLEAR = ("skills_acquired", "skills_in_progress", "skills_practiced")
+ # Keeps the writes for a user and their erasure apart, until the transaction is over. The writes share it.
+ _ERASURE_LOCK = "hashtext('therapy_erasure:' || $1::text)"
+ # Taken after that one, by the writes of the same session record.
+@@ -89,6 +102,7 @@ class _PostgresRepository:
              raise ValueError(f"Invalid schema name: {schema}")
          self._codec = codec
          self._erased_until = erased_until
@@ -42114,7 +42395,71 @@ index a67b214..84384fb 100644
          self._table = f"{schema}.{self.TABLE}"  # table name from config, not user input
  
      def _acquire(self):
-@@ -174,22 +182,63 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
+@@ -139,11 +153,18 @@ class _PostgresRepository:
+     def _decrypt(self, row: dict[str, Any], column: str) -> str | None:
+         return self._codec.decrypt(row[column], field=f"{self.TABLE}.{column}", owner_id=row["user_id"])
+ 
+-    def _decrypt_json(self, row: dict[str, Any], column: str, kind: type[_J]) -> _J:
+-        """Decrypt a JSONB PHI column. Clear JSON goes through the codec too, which refuses it in strict."""
++    def _plain_text(self, row: dict[str, Any], column: str) -> str:
++        """The text of a PHI column, for a JSONB one its JSON. Clear JSON goes through the codec too, which refuses it in
++        strict; only a clear list of a column in ``_ONCE_CLEAR`` is taken as it is."""
+         stored = row[column]
+         text = stored if isinstance(stored, str) else json.dumps(stored)
+-        text = self._decrypt({**row, column: text}, column)
++        if isinstance(stored, list) and column in _ONCE_CLEAR:
++            return text
++        return self._decrypt({**row, column: text}, column)
++
++    def _decrypt_json(self, row: dict[str, Any], column: str, kind: type[_J]) -> _J:
++        """Decrypt a JSONB PHI column."""
++        text = self._plain_text(row, column)
+         try:
+             value = json.loads(text)
+         except ValueError:  # it holds the whole plaintext, so it is not chained
+@@ -152,6 +173,41 @@ class _PostgresRepository:
+             raise PHIDecryptError(f"malformed JSON for field {self.TABLE}.{column}")
+         return value
+ 
++    async def seal_clear_names(self, user_id: UUID) -> tuple[int, int]:
++        """Seal the technique names that the user's rows hold in clear (WS-15.F4). The number of rows that are sealed now,
++        and of those that could not be: they stay as they were.
++
++        A row whose key id is not the active one is encrypted anew as a whole, because the id speaks for every column.
++        This only updates, under the lock of the row: it brings no erased row back and loses no other change."""
++        names = [column for column in THERAPY_PHI_FIELDS[self.TABLE] if column in _ONCE_CLEAR]
++        clear = " OR ".join(f"jsonb_typeof({column}) = 'array'" for column in names)
++        sealed = failed = 0
++        async with self._acquire() as conn:
++            found = await conn.fetch(f"SELECT id FROM {self._table} WHERE user_id = $1 AND ({clear})", user_id)
++        for row_id in [row["id"] for row in found]:
++            try:
++                async with self._transaction() as conn:
++                    row = await conn.fetchrow(
++                        f"SELECT * FROM {self._table} WHERE id = $1 AND ({clear}) FOR UPDATE", row_id)
++                    if row is None:  # erased, or written by the service meanwhile
++                        continue
++                    same_key = row["encryption_key_id"] == self._codec.active_key_id
++                    await self._write_sealed(conn, dict(row), names if same_key else THERAPY_PHI_FIELDS[self.TABLE])
++                sealed += 1
++            except Exception as e:
++                failed += 1
++                logger.error("therapy_technique_names_not_sealed", table=self.TABLE, row_id=str(row_id),
++                             error_type=type(e).__name__)
++        return sealed, failed
++
++    async def _write_sealed(self, conn: Any, row: dict[str, Any], columns: Iterable[str]) -> None:
++        """Encrypt ``columns`` of a stored row with the active key."""
++        values = {column: self._encrypt(column, self._plain_text(row, column), row["user_id"])
++                  for column in columns if row[column] is not None}
++        assignments = ", ".join(f"{column} = ${number}" for number, column in enumerate(values, 3))
++        await conn.execute(f"UPDATE {self._table} SET encryption_key_id = $2, {assignments} WHERE id = $1",
++                           row["id"], self._codec.active_key_id, *values.values())
++
+ 
+ # ---------------------------------------------------------------------------
+ # Treatment Plan Repository
+@@ -174,22 +230,63 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
      async def save(self, plan: TreatmentPlanEntity) -> TreatmentPlanEntity:
          """Save or update treatment plan. Without an answer about an erasure it is saved: an erasure is not complete
          without Redis either, and without a plan the user could start no session during an outage."""
@@ -42194,7 +42539,7 @@ index a67b214..84384fb 100644
                  primary_diagnosis = EXCLUDED.primary_diagnosis,
                  secondary_diagnoses = EXCLUDED.secondary_diagnoses,
                  severity = EXCLUDED.severity,
-@@ -216,45 +265,60 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
+@@ -216,45 +313,60 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
                  termination_reason = EXCLUDED.termination_reason,
                  version = EXCLUDED.version,
                  encryption_key_id = EXCLUDED.encryption_key_id
@@ -42269,8 +42614,8 @@ index a67b214..84384fb 100644
 +            plan.session_frequency_per_week,
 +            plan.response_status.value,
 +            self._encrypt_json("treatment_goals", [self._goal_to_dict(g) for g in plan.goals], plan.user_id),
-+            plan.skills_acquired,
-+            plan.skills_in_progress,
++            self._encrypt_json("skills_acquired", plan.skills_acquired, plan.user_id),
++            self._encrypt_json("skills_in_progress", plan.skills_in_progress, plan.user_id),
 +            self._encrypt_json("contraindications", plan.contraindications, plan.user_id),
 +            plan.baseline_phq9,
 +            plan.latest_phq9,
@@ -42292,7 +42637,7 @@ index a67b214..84384fb 100644
  
      async def delete(self, plan_id: UUID) -> bool:
          """Delete treatment plan."""
-@@ -381,7 +445,7 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
+@@ -381,7 +493,7 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
              user_id=row["user_id"],
              primary_diagnosis=self._decrypt(row, "primary_diagnosis"),
              secondary_diagnoses=self._decrypt_json(row, "secondary_diagnoses", list),
@@ -42301,7 +42646,27 @@ index a67b214..84384fb 100644
              stepped_care_level=SteppedCareLevel(int(row["stepped_care_level"])),
              primary_modality=TherapyModality(row["primary_modality"]),
              adjunct_modalities=[TherapyModality(m) for m in row["adjunct_modalities"]],
-@@ -525,6 +589,15 @@ class PostgresTherapySessionRepository(_PostgresRepository, Repository[TherapySe
+@@ -391,8 +503,8 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
+             session_frequency_per_week=row["session_frequency_per_week"],
+             response_status=ResponseStatus(row["response_status"]),
+             goals=[self._dict_to_goal(g) for g in self._decrypt_json(row, "treatment_goals", list)],
+-            skills_acquired=row["skills_acquired"],
+-            skills_in_progress=row["skills_in_progress"],
++            skills_acquired=self._decrypt_json(row, "skills_acquired", list),
++            skills_in_progress=self._decrypt_json(row, "skills_in_progress", list),
+             contraindications=self._decrypt_json(row, "contraindications", list),
+             baseline_phq9=row["baseline_phq9"],
+             latest_phq9=row["latest_phq9"],
+@@ -494,7 +606,7 @@ class PostgresTherapySessionRepository(_PostgresRepository, Repository[TherapySe
+                 session.mood_rating_end,
+                 self._encrypt_json("agenda_items", session.agenda_items, session.user_id),
+                 self._encrypt_json("topics_covered", session.topics_covered, session.user_id),
+-                session.skills_practiced,
++                self._encrypt_json("skills_practiced", session.skills_practiced, session.user_id),
+                 self._encrypt_json("insights_gained", session.insights_gained, session.user_id),
+                 session.current_risk.value,
+                 self._encrypt_json("safety_flags", session.safety_flags, session.user_id),
+@@ -525,6 +637,15 @@ class PostgresTherapySessionRepository(_PostgresRepository, Repository[TherapySe
                      f"UPDATE {self._table} SET current_risk = $2, updated_at = $3 WHERE id = $1",
                      session_id, max_risk(risk, stored["current_risk"]).value, datetime.now(timezone.utc))
  
@@ -42317,7 +42682,7 @@ index a67b214..84384fb 100644
      async def delete(self, session_id: UUID) -> bool:
          """Delete therapy session."""
          query = f"DELETE FROM {self._table} WHERE id = $1"
-@@ -606,6 +679,12 @@ class PostgresTherapySessionRepository(_PostgresRepository, Repository[TherapySe
+@@ -606,6 +727,12 @@ class PostgresTherapySessionRepository(_PostgresRepository, Repository[TherapySe
              rows = await conn.fetch(query, user_id, cutoff)
              return [self._row_to_entity(dict(row)) for row in rows]
  
@@ -42330,6 +42695,15 @@ index a67b214..84384fb 100644
      async def count_by_plan(self, plan_id: UUID) -> int:
          """Count sessions for a treatment plan."""
          query = f"SELECT COUNT(*) FROM {self._table} WHERE treatment_plan_id = $1"
+@@ -707,7 +834,7 @@ class PostgresTherapySessionRepository(_PostgresRepository, Repository[TherapySe
+             topics_covered=self._decrypt_json(row, "topics_covered", list),
+             interventions=[],
+             homework_assigned=[],
+-            skills_practiced=row["skills_practiced"],
++            skills_practiced=self._decrypt_json(row, "skills_practiced", list),
+             insights_gained=self._decrypt_json(row, "insights_gained", list),
+             current_risk=RiskLevel(row["current_risk"]),
+             safety_flags=self._decrypt_json(row, "safety_flags", list),
 diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
 index 66c7b02..e4ccc8e 100644
 --- a/services/therapy_service/src/infrastructure/redis_session_repository.py
@@ -42767,6 +43141,116 @@ index 4bff378..c1bef10 100644
  
  
  class TherapyResponse(BaseModel):
+diff --git a/services/therapy_service/src/seal_technique_names.py b/services/therapy_service/src/seal_technique_names.py
+new file mode 100644
+index 0000000..d8d05b0
+--- /dev/null
++++ b/services/therapy_service/src/seal_technique_names.py
+@@ -0,0 +1,104 @@
++"""Seal the technique names that rows from before WS-15.F4 hold in clear, once, after the release with it has started.
++
++    docker compose exec -T therapy-service /app/docker/entrypoint.sh \\
++        python -m services.therapy_service.src.seal_technique_names
++
++An operator runs it on the host (docs/release/PRR.md). It goes through the users one by one, as each of them, because
++the row rules hide every row from anybody else. The service may run meanwhile, and a second run does no harm: the work is
++over when both numbers are 0. A release from before WS-15.F4 cannot read a sealed name.
++
++Stdout is exactly two lines, ``sealed=<rows>`` and ``failed=<rows>``. Everything else goes to stderr: JSON logs with the
++table and the id of each row that could not be sealed, and on failure one last ``seal_technique_names: ...`` line.
++
++Exit codes: 0 every row is sealed; 1 failed, or some rows are still in clear.
++"""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import os
++import sys
++
++import structlog
++
++from solace_common.request_context import acting_as_user
++from solace_infrastructure.database import ConnectionPoolManager
++from solace_infrastructure.postgres import DatabaseConfigError
++from solace_infrastructure.runtime import ServiceRuntimeSpec
++from solace_infrastructure.runtime.logging import configure_service_logging
++from solace_security.phi_codec import PHICodec, PHIConfigError, get_phi_codec
++from solace_security.production_guards import (
++    ProductionGuards,
++    ProductionSecurityError,
++    is_strict_environment,
++)
++
++from .infrastructure.postgres_repository import (
++    PostgresTherapySessionRepository,
++    PostgresTreatmentPlanRepository,
++)
++
++SERVICE_NAME = "therapy-service"
++_REQUIRED_SECRETS = ("POSTGRES_PASSWORD", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT")
++# Errors whose text names settings only, never their values.
++_SAFE_ERRORS = (DatabaseConfigError, PHIConfigError, ProductionSecurityError)
++
++
++async def seal_all(codec: PHICodec) -> tuple[int, int]:
++    """Seal the rows of every user on the default pool: the number of rows that are sealed now, and of those that failed."""
++    repositories = PostgresTreatmentPlanRepository(codec), PostgresTherapySessionRepository(codec)
++    async with ConnectionPoolManager.acquire() as conn:
++        users = [row["id"] for row in await conn.fetch("SELECT id FROM users")]
++    sealed = failed = 0
++    for user in users:
++        with acting_as_user(user):
++            for repository in repositories:
++                done, left = await repository.seal_clear_names(user)
++                sealed, failed = sealed + done, failed + left
++    return sealed, failed
++
++
++def _environment() -> str:
++    return os.environ.get("THERAPY_ENVIRONMENT") or "development"
++
++
++async def _run() -> tuple[int, int]:
++    # As service start-up does: a strict environment refuses unsafe settings, and a bad key stops the run here.
++    ProductionGuards.assert_startup(_environment(), service_name=SERVICE_NAME, required_vars=_REQUIRED_SECRETS)
++    codec = get_phi_codec(strict=is_strict_environment(_environment()))
++    try:
++        return await seal_all(codec)
++    finally:
++        await ConnectionPoolManager.close_all_pools()
++
++
++def _configure_stderr_logging() -> None:
++    """The services' JSON logging, on stderr."""
++    configure_service_logging(ServiceRuntimeSpec(service_name=SERVICE_NAME, environment=_environment(), handles_phi=True))
++    # structlog's default factory keeps the process's original stdout; main() redirects sys.stdout for the rest.
++    structlog.configure(logger_factory=structlog.PrintLoggerFactory(sys.stderr))
++
++
++def main(*, configure_logging: bool = False) -> int:
++    """Run the command and return its exit code."""
++    try:
++        # Nothing a library prints may join the two result lines.
++        with contextlib.redirect_stdout(sys.stderr):
++            if configure_logging:
++                _configure_stderr_logging()
++            sealed, failed = asyncio.run(_run())
++    except _SAFE_ERRORS as exc:
++        print(f"seal_technique_names: {' '.join(str(exc).split())}", file=sys.stderr)
++        return 1
++    except (KeyboardInterrupt, asyncio.CancelledError):
++        print("seal_technique_names: interrupted; run it again", file=sys.stderr)
++        return 1
++    except Exception as exc:  # the text can quote a connection string: class name only
++        print(f"seal_technique_names: failed ({type(exc).__name__}); run it again", file=sys.stderr)
++        return 1
++    print(f"sealed={sealed}\nfailed={failed}", flush=True)
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main(configure_logging=True))
 diff --git a/services/therapy_service/tests/test_gdpr_erasure.py b/services/therapy_service/tests/test_gdpr_erasure.py
 index 9f753c6..bbef2bf 100644
 --- a/services/therapy_service/tests/test_gdpr_erasure.py
@@ -45521,6 +46005,205 @@ index 3e0e0b1..0e492c7 100644
      started = await worker.start_session(world.uid, uuid4(), {})
      assert started.success and started.session_id != waiting.session_id
  
+diff --git a/services/therapy_service/tests/test_ws_15_f4_technique_names.py b/services/therapy_service/tests/test_ws_15_f4_technique_names.py
+new file mode 100644
+index 0000000..dd1d2bf
+--- /dev/null
++++ b/services/therapy_service/tests/test_ws_15_f4_technique_names.py
+@@ -0,0 +1,193 @@
++"""WS-15.F4: the name of a technique that a person practised is in no event and in no log line, and the command that seals
++the rows from before says what it did. The rows themselves are tested on the real Postgres. Synthetic data only."""
++from __future__ import annotations
++
++import asyncio
++import json
++from uuid import uuid4
++
++import httpx
++import pytest
++import structlog
++
++from services.therapy_service.src import api as therapy_api
++from services.therapy_service.src.domain.homework import HomeworkManager
++from services.therapy_service.src.domain.interventions import (
++    InterventionDeliveryService,
++    InterventionPlan,
++    InterventionType,
++)
++from services.therapy_service.src.domain.modalities import InterventionContext
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.events import (
++    InterventionCompletedEvent,
++    SessionEndedEvent,
++    to_kafka_event,
++)
++from services.therapy_service.src.main import create_application
++from services.therapy_service.src.schemas import SessionPhase, SeverityLevel
++from solace_clinical import screen_text
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from solace_security.phi_codec import PHIConfigError
++
++NAME = "Zebra Technique"
++WORRY = "I keep thinking that everything will go wrong at work"
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    screen_text("warm up")
++
++
++# ---- The events ----
++
++def test_ws_15_f4_the_end_of_a_session_says_how_many_skills_and_not_which() -> None:
++    event = SessionEndedEvent.create(uuid4(), uuid4(), 45, 3, [NAME, f"{NAME} 2"])
++    assert "Zebra" not in json.dumps(event.to_dict())
++    assert len(event.payload["skills_practiced"]) == 2 and event.payload["techniques_count"] == 3
++
++
++def test_ws_15_f4_a_delivered_intervention_leaves_the_service_without_its_name() -> None:
++    """What analytics counts stays: the event itself, its modality and its engagement."""
++    kafka = to_kafka_event(InterventionCompletedEvent.create(uuid4(), uuid4(), uuid4(), NAME, 0.8))
++    assert "Zebra" not in json.dumps(kafka.to_dict())
++    assert (kafka.event_type, kafka.technique, str(kafka.modality), str(kafka.user_engagement_score)) == (
++        "therapy.intervention.delivered", "withheld", "CBT", "0.8")
++
++
++# ---- The logs ----
++
++def _names() -> set[str]:
++    return {technique.name for technique in TechniqueSelector()._technique_library.values()}
++
++
++async def test_ws_15_f4_no_log_line_of_a_session_names_its_technique() -> None:
++    user, homework = uuid4(), HomeworkManager()
++    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                               homework_manager=homework)
++    await orch.initialize()
++    app = create_application()
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(user), token_type=TokenType.ACCESS, roles=["user"])
++    app.dependency_overrides[therapy_api.get_therapy_orchestrator] = lambda: orch
++    applied, templates = [], set(homework._templates)
++    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
++    with structlog.testing.capture_logs() as logs:
++        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
++            started = (await client.post("/api/v1/therapy/sessions/start", json={
++                "user_id": str(user), "treatment_plan_id": str(uuid4()), "context": {"diagnosis": "Depression"}})).json()
++            sid = started["session_id"]
++            orch._session_manager.get_session(next(iter(orch._session_manager._active_sessions))).current_phase = (
++                SessionPhase.WORKING)
++            for _ in range(3):
++                reply = await client.post(f"/api/v1/therapy/sessions/{sid}/message", json={
++                    "session_id": sid, "user_id": str(user), "message": WORRY, "conversation_history": []})
++                applied += [reply.json()["technique_applied"]["name"]] if reply.json()["technique_applied"] else []
++            await client.post(f"/api/v1/therapy/sessions/{sid}/end", json={"session_id": sid, "user_id": str(user)})
++        for template in templates:
++            homework.assign_homework(user, template)
++    assert applied and {"technique_selected", "message_processed", "homework_assigned", "session_ended"} <= {
++        entry["event"] for entry in logs}
++    named = [entry["event"] for entry in logs
++             if any(name in str(value) for name in _names() for value in entry.values())
++             or templates & {str(value) for value in entry.values()}]
++    assert named == []
++    assert {entry["technique_applied"] for entry in logs if entry["event"] == "message_processed"} <= {True, False}
++
++
++async def test_ws_15_f4_a_planned_intervention_is_logged_without_its_name() -> None:
++    service = InterventionDeliveryService()
++    with structlog.testing.capture_logs() as logs:
++        plan = service.plan_intervention(uuid4(), uuid4(), InterventionContext(
++            user_id=uuid4(), session_phase=SessionPhase.WORKING, severity=SeverityLevel.MILD, current_concern=WORRY))
++    assert plan is not None and plan.technique is not None
++    assert "intervention_planned" in {entry["event"] for entry in logs}
++    assert plan.technique.name not in str(logs)
++
++
++@pytest.mark.parametrize("kind", list(InterventionType))
++def test_ws_15_f4_a_delivered_intervention_is_logged_without_its_kind(kind) -> None:
++    """Some kinds are the skill itself. The result still says which one it was."""
++    service, context = InterventionDeliveryService(), InterventionContext(
++        user_id=uuid4(), session_phase=SessionPhase.WORKING, severity=SeverityLevel.SEVERE, current_concern=WORRY)
++    plan = InterventionPlan(session_id=uuid4(), user_id=context.user_id, intervention_type=kind)
++    with structlog.testing.capture_logs() as logs:
++        delivered = service.deliver_intervention(plan.session_id, plan, WORRY, context)
++    line, = (entry for entry in logs if entry["event"] == "intervention_delivered")
++    assert delivered.intervention_type is kind and line["intervention_id"] == str(delivered.intervention_id)
++    assert set(line) == {"event", "log_level", "intervention_id", "duration"}
++
++
++def test_ws_15_f4_no_line_of_a_planned_and_delivered_grounding_names_it() -> None:
++    service, context = InterventionDeliveryService(), InterventionContext(
++        user_id=uuid4(), session_phase=SessionPhase.WORKING, severity=SeverityLevel.SEVERE, current_concern=WORRY)
++    session = uuid4()
++    with structlog.testing.capture_logs() as logs:
++        plan = service.plan_intervention(session, context.user_id, context)
++        delivered = service.deliver_intervention(session, plan, WORRY, context)
++    assert delivered.intervention_type is InterventionType.GROUNDING and logs
++    assert "grounding" not in str(logs).lower()
++
++
++def test_ws_15_f4_a_homework_template_that_does_not_exist_is_not_named() -> None:
++    with structlog.testing.capture_logs() as logs:
++        assert HomeworkManager().assign_homework(uuid4(), "zebra_template") is None
++    assert "template_not_found" in {entry["event"] for entry in logs} and "zebra" not in str(logs)
++
++
++# ---- The command ----
++
++@pytest.fixture
++def command():
++    """The one-time command (``python -m services.therapy_service.src.seal_technique_names``)."""
++    from services.therapy_service.src import seal_technique_names
++    return seal_technique_names
++
++
++@pytest.fixture(autouse=True)
++def _own_event_loop_policy():
++    """``asyncio.run`` leaves the policy without a loop; other tests still need theirs."""
++    policy = asyncio.get_event_loop_policy()
++    asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
++    yield
++    asyncio.set_event_loop_policy(policy)
++
++
++@pytest.mark.parametrize(("found", "code", "out"), [
++    ((3, 0), 0, "sealed=3\nfailed=0\n"), ((0, 0), 0, "sealed=0\nfailed=0\n"), ((3, 1), 1, "sealed=3\nfailed=1\n")])
++def test_ws_15_f4_the_command_prints_the_two_counts(command, monkeypatch, capsys, found, code, out) -> None:
++    async def run() -> tuple[int, int]:
++        return found
++
++    monkeypatch.setattr(command, "_run", run)
++    assert command.main() == code
++    assert capsys.readouterr().out == out
++
++
++@pytest.mark.parametrize(("error", "message"), [
++    (PHIConfigError("ENCRYPTION_MASTER_KEY is not set"), "ENCRYPTION_MASTER_KEY is not set"),
++    (RuntimeError(f"row of {NAME}"), "failed (RuntimeError)")])
++def test_ws_15_f4_a_failed_run_quotes_only_errors_that_name_settings(command, monkeypatch, capsys, error, message) -> None:
++    async def run() -> tuple[int, int]:
++        raise error
++
++    monkeypatch.setattr(command, "_run", run)
++    assert command.main() == 1
++    printed = capsys.readouterr()
++    assert printed.out == "" and message in printed.err and "Zebra" not in printed.err
++
++
++def test_ws_15_f4_a_strict_run_refuses_an_unsafe_setting_before_it_opens_a_pool(command, monkeypatch, capsys) -> None:
++    async def no_pool(*_args) -> None:
++        raise AssertionError("a pool was opened")
++
++    monkeypatch.setenv("THERAPY_ENVIRONMENT", "production")
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    monkeypatch.setenv("POSTGRES_PASSWORD", "")
++    monkeypatch.setattr(command.ConnectionPoolManager, "get_pool", no_pool)
++    assert command.main() == 1
++    printed = capsys.readouterr()
++    assert printed.out == "" and "POSTGRES_PASSWORD" in printed.err
 diff --git a/services/therapy_service/tests/test_ws_15_w4_join.py b/services/therapy_service/tests/test_ws_15_w4_join.py
 new file mode 100644
 index 0000000..4439658
@@ -54538,6 +55221,33 @@ index 7c92e07..1cefb6c 100644
  
      async def get_committed(self, topic: str, partition: int) -> int | None:
          """Get last committed offset for partition."""
+diff --git a/src/solace_events/payload_policy.py b/src/solace_events/payload_policy.py
+index a12a70d..a81c826 100644
+--- a/src/solace_events/payload_policy.py
++++ b/src/solace_events/payload_policy.py
+@@ -32,6 +32,8 @@ _CONTENT_TYPES = frozenset({  # memory service: what it stores itself, and its C
+     "message", "fact", "session_summary", "user_message", "assistant_message", "system_message", "user_fact",
+     "therapeutic_event", "crisis_event", "assessment_result"})
+ _SEVERITIES = frozenset(level.value for level in SeverityLevel)
++# The name of a technique says how a person is treated, and an id leads to it in the catalogue: neither is ever sent.
++_NO_TECHNIQUE = frozenset({"withheld"})  # therapy service: what it writes instead
+ 
+ 
+ def _category(value: Any) -> Any:
+@@ -91,10 +93,10 @@ _RULES: dict[str, tuple[tuple[str, _Rule], ...]] = {
+         ("instrument_code", _one_of(_INSTRUMENTS)), ("severity_category", _one_of(_SEVERITIES)),
+         ("subscale_scores", _no_entries), ("clinical_flags[*]", _redacted)),
+     "therapy.session.started": (("planned_focus[*]", _redacted),),
+-    "therapy.intervention.delivered": (("selection_rationale", _no_entries),),
++    "therapy.intervention.delivered": (("technique", _one_of(_NO_TECHNIQUE)), ("selection_rationale", _no_entries)),
+     "therapy.progress.milestone": (("milestone_description", _redacted), ("improvement_metrics", _no_entries)),
+-    "homework.assigned": (("homework_description", _redacted),),
+-    "treatment.response": (("notes", _blank),),
++    "homework.assigned": (("homework_description", _redacted), ("technique_name", _one_of(_NO_TECHNIQUE))),
++    "treatment.response": (("technique_name", _one_of(_NO_TECHNIQUE)), ("notes", _blank)),
+     "memory.stored": (("content_type", _one_of(_CONTENT_TYPES)),),  # a client of the memory service names it
+     # The memory service has its own classes for these two types.
+     "memory.retrieved": (("query_text", _redacted),),
 diff --git a/src/solace_infrastructure/runtime/bootstrap.py b/src/solace_infrastructure/runtime/bootstrap.py
 index 9876c9a..588ff32 100644
 --- a/src/solace_infrastructure/runtime/bootstrap.py
@@ -63862,10 +64572,10 @@ index 0000000..dc421de
 +        assert "RS256" in text and "AUTH_ACCEPT_LEGACY_HS256=false" in text, text
 diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
 new file mode 100644
-index 0000000..c7b2fec
+index 0000000..36a98e8
 --- /dev/null
 +++ b/tests/deploy/test_mvp_242_docs_truth.py
-@@ -0,0 +1,518 @@
+@@ -0,0 +1,566 @@
 +"""MVP-242/MVP-308: the README, design summary, bring-up and deploy runbooks and the limitations describe the delivered system.
 +
 +Legacy settings that nothing uses are marked in the env contract, not removed: by the owner's rule nothing is deleted only
@@ -64017,7 +64727,7 @@ index 0000000..c7b2fec
 +    ("not JSON", "not screened", "WebSocket"),
 +    ("100 new crisis pages a minute", "fallback mailbox"),
 +    ("provisional", "English", "United States"),
-+    ("skills_practiced", "in clear"),
++    ("skills_practiced", "are encrypted", "modality", "in clear"),
 +    ("Push notifications are not built",),
 +    ("SMS_ENABLED", "stays `false`"),
 +    ("second factor", "operator"),
@@ -64051,6 +64761,54 @@ index 0000000..c7b2fec
 +    assert "Loki integration planned" not in text and "Hetzner" not in text
 +    assert "not yet invoked at service startup" not in _section(text, "### 3.7")
 +    assert "Portkey gateway, anthropic" not in text and "in all 8 services" not in _section(text, "## 8.")
++
++
++def test_section_8_does_not_contradict_what_2_8_says_of_the_technique_names():
++    """They are encrypted (WS-15.F4). What a plan or a session keeps in clear is listed once, in 2.8."""
++    text = _read("docs/KNOWN-LIMITATIONS.md")
++    claims = _section(text, "## 8.")
++    assert "technique" not in claims and "2.8 lists what" in claims
++
++
++# The words of 2.8 for every column that therapy writes in clear. None: a key or a version, nothing about the person.
++_THERAPY_IN_CLEAR = {
++    "treatment_plans": {
++        "id": None, "user_id": None, "version": None, "encryption_key_id": None,
++        "severity": "severity", "stepped_care_level": "care level", "primary_modality": "modality",
++        "adjunct_modalities": "modality", "current_phase": "phase", "phase_sessions_completed": "number of sessions",
++        "total_sessions_completed": "number of sessions", "session_frequency_per_week": "how often",
++        "response_status": "response to the treatment", "baseline_phq9": "questionnaire scores",
++        "latest_phq9": "questionnaire scores", "baseline_gad7": "questionnaire scores", "latest_gad7": "questionnaire scores",
++        "created_at": "dates", "updated_at": "dates", "target_completion": "dates", "review_date": "dates",
++        "is_active": "whether a plan is active",
++    },
++    "therapy_sessions": {
++        "id": None, "user_id": None, "treatment_plan_id": None, "version": None, "encryption_key_id": None,
++        "session_number": "number of sessions", "current_phase": "phase", "started_at": "dates", "ended_at": "dates",
++        "created_at": "dates", "updated_at": "dates", "mood_rating_start": "mood", "mood_rating_end": "mood",
++        "current_risk": "risk", "session_rating": "rating of a session", "alliance_score": "alliance",
++    },
++    "outcome_measures": {
++        "id": None, "user_id": None, "session_id": None, "encryption_key_id": None,
++        "instrument": "questionnaire scores", "raw_score": "questionnaire scores", "recorded_at": "dates",
++    },
++}
++
++
++@pytest.mark.parametrize("table", _THERAPY_IN_CLEAR)
++def test_2_8_names_everything_that_therapy_stores_in_clear(table):
++    """The columns come from the INSERT of the repository: a new one is sealed, or gets its words here and in 2.8."""
++    from services.therapy_service.src.infrastructure.postgres_repository import THERAPY_PHI_FIELDS
++
++    source = _read("services/therapy_service/src/infrastructure/postgres_repository.py")
++    repository = source.split(f'    TABLE = "{table}"\n', 1)[1].split("\nclass ", 1)[0]
++    insert, = re.findall(r"INSERT INTO \{self\._table\} \(([^)]+)\)", repository)
++    words = _THERAPY_IN_CLEAR[table]
++    assert set(re.findall(r"\w+", insert)) - set(THERAPY_PHI_FIELDS[table]) == set(words)
++    clear, = re.findall(r"- ([^`]*? stored in clear[^`]*?)(?= - |$)", _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 2.8"))
++    assert "behind the row rules only" in clear
++    missing = {column for column, word in words.items() if word and word not in clear}
++    assert not missing
 +
 +
 +@pytest.mark.parametrize("doc", DOCS)
@@ -70606,6 +71364,42 @@ index 262f4f2..bd04309 100644
      set_current_user_id(str(clinician))
      assert await _themes_seen(patient) == []  # MVP-141: as the caller, RLS hides an assigned patient's rows
      with pytest.raises(HTTPException) as exc:
+diff --git a/tests/realinfra/therapy-service/test_mvp_096_repositories_real_pg.py b/tests/realinfra/therapy-service/test_mvp_096_repositories_real_pg.py
+index cf5d4d1..3408a09 100644
+--- a/tests/realinfra/therapy-service/test_mvp_096_repositories_real_pg.py
++++ b/tests/realinfra/therapy-service/test_mvp_096_repositories_real_pg.py
+@@ -49,9 +49,9 @@ pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
+ OLD_KEY, NEW_KEY = b"\x01" * 32, b"\x02" * 32
+ PHI_COLUMNS = {  # every clinical free-text or item-level column; JSONB ones hold one encrypted string
+     "treatment_plans": {"primary_diagnosis", "secondary_diagnoses", "treatment_goals", "termination_reason",
+-                        "contraindications"},
+-    "therapy_sessions": {"agenda_items", "topics_covered", "insights_gained", "safety_flags", "summary",
+-                         "next_session_focus"},
++                        "contraindications", "skills_acquired", "skills_in_progress"},
++    "therapy_sessions": {"agenda_items", "topics_covered", "skills_practiced", "insights_gained", "safety_flags",
++                         "summary", "next_session_focus"},
+     "outcome_measures": {"notes", "subscale_scores"},
+ }
+ 
+@@ -108,7 +108,8 @@ def _full_plan(user_id: UUID) -> TreatmentPlanEntity:
+         goals=[TreatmentGoalEntity(description="PHI-MARK goal", status=GoalStatus.IN_PROGRESS, progress_percentage=40,
+                                    milestones=["m1", "m2"], completed_milestones=["m1"], notes=["PHI-MARK goal note"],
+                                    target_date=now + timedelta(days=30))],
+-        skills_acquired=["grounding"], skills_in_progress=["defusion"], contraindications=["PHI-MARK contraindication"],
++        skills_acquired=["PHI-MARK grounding"], skills_in_progress=["PHI-MARK defusion"],
++        contraindications=["PHI-MARK contraindication"],
+         baseline_phq9=21, latest_phq9=12, baseline_gad7=15, latest_gad7=8,
+         target_completion=now + timedelta(days=84), review_date=now + timedelta(days=28), is_active=False,
+         termination_reason="PHI-MARK reason", version=7)
+@@ -119,7 +120,7 @@ def _full_session(user_id: UUID, plan_id: UUID, **changes) -> TherapySessionEnti
+     return replace(TherapySessionEntity(
+         user_id=user_id, treatment_plan_id=plan_id, session_number=4, current_phase=SessionPhase.POST_SESSION,
+         started_at=now - timedelta(minutes=50), ended_at=now, mood_rating_start=3, mood_rating_end=6,
+-        agenda_items=["PHI-MARK agenda"], topics_covered=["PHI-MARK topic"], skills_practiced=["grounding"],
++        agenda_items=["PHI-MARK agenda"], topics_covered=["PHI-MARK topic"], skills_practiced=["PHI-MARK grounding"],
+         insights_gained=["PHI-MARK insight"], current_risk=RiskLevel.HIGH, safety_flags=["PHI-MARK flag"],
+         session_rating=4.5, alliance_score=0.75, summary="PHI-MARK summary", next_session_focus="PHI-MARK focus",
+         version=5), **changes)
 diff --git a/tests/realinfra/therapy-service/test_mvp_097_erasure_all_stores.py b/tests/realinfra/therapy-service/test_mvp_097_erasure_all_stores.py
 index 292f692..d334ddb 100644
 --- a/tests/realinfra/therapy-service/test_mvp_097_erasure_all_stores.py
@@ -71119,6 +71913,373 @@ index 0000000..2f281a1
 +    assert await store._client.exists(*keys) == 0 and await store.is_current(session) is False
 +    with pytest.raises(SessionRemoved):
 +        await store.save_session_cas_merge(session)
+diff --git a/tests/realinfra/therapy-service/test_ws_15_f4_technique_names_pg.py b/tests/realinfra/therapy-service/test_ws_15_f4_technique_names_pg.py
+new file mode 100644
+index 0000000..b7ddc6a
+--- /dev/null
++++ b/tests/realinfra/therapy-service/test_ws_15_f4_technique_names_pg.py
+@@ -0,0 +1,361 @@
++"""WS-15.F4 on the real Postgres: no row and no event names a technique that a person practised, rows from before stay
++readable, and one command seals them. Synthetic data only."""
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import subprocess
++import sys
++from dataclasses import replace
++from datetime import UTC, datetime
++from pathlib import Path
++from urllib.parse import unquote, urlsplit
++from uuid import UUID, uuid4
++
++import asyncpg
++import fakeredis.aioredis
++import pytest
++import pytest_asyncio
++from structlog.testing import capture_logs
++
++from services.therapy_service.src.domain.entities import TherapySessionEntity, TreatmentPlanEntity
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.events import (
++    EventBus,
++    InterventionCompletedEvent,
++)
++from services.therapy_service.src.infrastructure.event_bridge import (
++    initialize_event_bridge,
++    shutdown_event_bridge,
++)
++from services.therapy_service.src.infrastructure.redis_session_repository import RedisSessionRepository
++from services.therapy_service.src.infrastructure.repository import create_unit_of_work
++from services.therapy_service.src.schemas import SessionPhase
++from solace_clinical import screen_text
++from solace_common.request_context import acting_as_user
++from solace_events.config import KafkaSettings
++from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++from solace_security.phi_codec import PHICodec, PHIDecryptError
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++REPO = Path(__file__).resolve().parents[3]
++PRACTISED, ACQUIRED, LEARNING = "Zebra Practised", "Zebra Acquired", "Zebra Learning"
++NAME_COLUMNS = {"treatment_plans": ("skills_acquired", "skills_in_progress"), "therapy_sessions": ("skills_practiced",)}
++IN_CLEAR = {
++    "treatment_plans": "UPDATE treatment_plans SET skills_acquired = $2::text::jsonb, "
++                       "skills_in_progress = $3::text::jsonb WHERE id = $1",
++    "therapy_sessions": "UPDATE therapy_sessions SET skills_practiced = $2::text::jsonb WHERE id = $1"}
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    screen_text("warm up")
++
++
++@pytest.fixture
++def command():
++    """The one-time command (``python -m services.therapy_service.src.seal_technique_names``)."""
++    from services.therapy_service.src import seal_technique_names
++    return seal_technique_names
++
++
++def _codec(key_id: str = "test-k2") -> PHICodec:
++    """Strict: clear text is refused in every other column."""
++    return PHICodec(active_key_id=key_id, keys={"test-k1": b"\x01" * 32, "test-k2": b"\x02" * 32},
++                    search_salt=b"cd" * 16, allow_plaintext=False)
++
++
++async def _insert_user(pg) -> UUID:
++    uid = uuid4()
++    await pg.superuser_fetch(
++        "INSERT INTO users (id, created_at, updated_at, encryption_key_id, email, password_hash, display_name) "
++        "VALUES ($1, now(), now(), 'test-key', $2, 'x', 'Test User')", uid, f"{uid}@test.invalid")
++    return uid
++
++
++async def _stored(pg, user: UUID, codec: PHICodec) -> tuple[TreatmentPlanEntity, TherapySessionEntity]:
++    """A plan and a session of ``user``, written by the service."""
++    uow = create_unit_of_work("postgres", codec=codec)
++    plan = TreatmentPlanEntity(user_id=user, primary_diagnosis="Synthetic", skills_acquired=[ACQUIRED],
++                               skills_in_progress=[LEARNING], contraindications=["synthetic"])
++    session = TherapySessionEntity(
++        user_id=user, treatment_plan_id=plan.plan_id, skills_practiced=[PRACTISED], summary="Synthetic summary",
++        current_phase=SessionPhase.POST_SESSION, ended_at=datetime.now(UTC))
++    with acting_as_user(user):
++        await uow.treatment_plans.save(plan)
++        await uow.sessions.save(session)
++    return plan, session
++
++
++async def _put_in_clear(pg, plan: TreatmentPlanEntity, session: TherapySessionEntity) -> None:
++    """As a release before WS-15.F4 wrote the two rows."""
++    await pg.superuser_fetch(IN_CLEAR["treatment_plans"], plan.plan_id, json.dumps(plan.skills_acquired),
++                             json.dumps(plan.skills_in_progress))
++    await pg.superuser_fetch(IN_CLEAR["therapy_sessions"], session.session_id, json.dumps(session.skills_practiced))
++
++
++async def _row(pg, table: str, row_id: UUID) -> dict:
++    return dict((await pg.superuser_fetch(f"SELECT * FROM {table} WHERE id = $1", row_id))[0])  # noqa: S608
++
++
++async def _text(pg, table: str, row_id: UUID) -> str:
++    """The whole row as text, every column of it, as a dump holds it."""
++    [row] = await pg.superuser_fetch(f"SELECT t::text AS row FROM {table} t WHERE id = $1", row_id)  # noqa: S608
++    return row["row"]
++
++
++def _open(codec: PHICodec, table: str, row: dict, column: str, owner: UUID) -> list[str]:
++    return json.loads(codec.decrypt(row[column], field=f"{table}.{column}", owner_id=owner))
++
++
++# ---- What the service writes ----
++
++async def test_ws_15_f4_no_column_of_a_row_names_a_technique(pg_migrated) -> None:
++    user, codec = await _insert_user(pg_migrated), _codec()
++    plan, session = await _stored(pg_migrated, user, codec)
++    plan_text = await _text(pg_migrated, "treatment_plans", plan.plan_id)
++    session_text = await _text(pg_migrated, "therapy_sessions", session.session_id)
++    assert "Zebra" not in plan_text and "Zebra" not in session_text
++    plan_row = await _row(pg_migrated, "treatment_plans", plan.plan_id)
++    session_row = await _row(pg_migrated, "therapy_sessions", session.session_id)
++    assert _open(codec, "treatment_plans", plan_row, "skills_acquired", user) == [ACQUIRED]
++    assert _open(codec, "treatment_plans", plan_row, "skills_in_progress", user) == [LEARNING]
++    assert _open(codec, "therapy_sessions", session_row, "skills_practiced", user) == [PRACTISED]
++    uow = create_unit_of_work("postgres", codec=codec)
++    with acting_as_user(user):
++        assert await uow.treatment_plans.get(plan.plan_id) == plan
++        assert await uow.sessions.get(session.session_id) == session
++
++
++@pytest.mark.parametrize(("table", "column"), [(t, c) for t, columns in NAME_COLUMNS.items() for c in columns])
++async def test_ws_15_f4_the_names_open_only_for_their_owner_and_column(pg_migrated, table, column) -> None:
++    """A name in another user's row, or in another column, is refused as its neighbours are: never read as empty."""
++    owner, other, codec = await _insert_user(pg_migrated), await _insert_user(pg_migrated), _codec()
++    rows = {user: await _stored(pg_migrated, user, codec) for user in (owner, other)}
++    uow = create_unit_of_work("postgres", codec=codec)
++    index, repo = (0, uow.treatment_plans) if table == "treatment_plans" else (1, uow.sessions)
++    ids = {user: pair[0].plan_id if index == 0 else pair[1].session_id for user, pair in rows.items()}
++    value = (await _row(pg_migrated, table, ids[owner]))[column]
++    with pytest.raises(PHIDecryptError):
++        codec.decrypt(value, field=f"{table}.{column}", owner_id=other)
++    await pg_migrated.superuser_fetch(
++        f"UPDATE {table} SET {column} = (SELECT {column} FROM {table} WHERE id = $2) WHERE id = $1",  # noqa: S608
++        ids[other], ids[owner])
++    with acting_as_user(other), pytest.raises(PHIDecryptError):
++        await repo.get(ids[other])
++    neighbour = "contraindications" if index == 0 else "topics_covered"
++    await pg_migrated.superuser_fetch(
++        f"UPDATE {table} SET {column} = {neighbour} WHERE id = $1", ids[owner])  # noqa: S608
++    with acting_as_user(owner), pytest.raises(PHIDecryptError):
++        await repo.get(ids[owner])
++
++
++# ---- A row from before ----
++
++async def test_ws_15_f4_a_row_in_clear_is_read_and_then_written_sealed(pg_migrated) -> None:
++    user, codec = await _insert_user(pg_migrated), _codec()
++    plan, session = await _stored(pg_migrated, user, codec)
++    await _put_in_clear(pg_migrated, plan, session)
++    assert PRACTISED in await _text(pg_migrated, "therapy_sessions", session.session_id)
++    uow = create_unit_of_work("postgres", codec=codec)
++
++    def practise(stored: TreatmentPlanEntity) -> bool:
++        stored.record_session(["Zebra New"])
++        return True
++
++    with acting_as_user(user):
++        assert await uow.sessions.get(session.session_id) == session
++        assert await uow.treatment_plans.get(plan.plan_id) == plan
++        changed = await uow.treatment_plans.change(plan.plan_id, practise)
++        await uow.sessions.save(replace(session, skills_practiced=[PRACTISED, "Zebra New"]))
++        assert (await uow.sessions.get(session.session_id)).skills_practiced == [PRACTISED, "Zebra New"]
++        assert await uow.treatment_plans.get(plan.plan_id) == replace(changed, _events=[])
++    assert (changed.skills_acquired, changed.skills_in_progress) == ([ACQUIRED], [LEARNING, "Zebra New"])
++    assert "Zebra" not in await _text(pg_migrated, "treatment_plans", plan.plan_id)
++    assert "Zebra" not in await _text(pg_migrated, "therapy_sessions", session.session_id)
++
++
++async def test_ws_15_f4_only_a_clear_list_of_names_is_read_in_strict(pg_migrated) -> None:
++    """Clear text of another shape, or in another column, is refused as before."""
++    user, codec = await _insert_user(pg_migrated), _codec()
++    _, session = await _stored(pg_migrated, user, codec)
++    uow = create_unit_of_work("postgres", codec=codec)
++    for column, clear in (("skills_practiced", '"Zebra text"'), ("skills_practiced", '{"Zebra": 1}'),
++                          ("topics_covered", '["Zebra topic"]')):
++        with acting_as_user(user):
++            await uow.sessions.save(session)
++            await pg_migrated.superuser_fetch(
++                f"UPDATE therapy_sessions SET {column} = $2::text::jsonb WHERE id = $1",  # noqa: S608
++                session.session_id, clear)
++            with pytest.raises(PHIDecryptError) as refused:
++                await uow.sessions.get(session.session_id)
++        assert "Zebra" not in str(refused.value)
++
++
++# ---- The one-time step ----
++
++async def test_ws_15_f4_the_step_seals_the_rows_of_every_user_and_changes_nothing_else(pg_migrated, command) -> None:
++    codec, rows = _codec(), {}
++    _, left = await command.seal_all(codec)  # what other tests left in this database
++    for _ in range(2):
++        user = await _insert_user(pg_migrated)
++        rows[user] = await _stored(pg_migrated, user, codec)
++        await _put_in_clear(pg_migrated, *rows[user])
++    before = {user: (await _row(pg_migrated, "treatment_plans", plan.plan_id),
++                     await _row(pg_migrated, "therapy_sessions", session.session_id))
++              for user, (plan, session) in rows.items()}
++    assert await command.seal_all(codec) == (4, left)
++    uow = create_unit_of_work("postgres", codec=codec)
++    for user, (plan, session) in rows.items():
++        for table, row_id, old in (("treatment_plans", plan.plan_id, before[user][0]),
++                                   ("therapy_sessions", session.session_id, before[user][1])):
++            assert "Zebra" not in await _text(pg_migrated, table, row_id)
++            new = await _row(pg_migrated, table, row_id)
++            assert {name for name in new if new[name] != old[name]} == set(NAME_COLUMNS[table])
++        with acting_as_user(user):
++            assert await uow.treatment_plans.get(plan.plan_id) == plan
++            assert await uow.sessions.get(session.session_id) == session
++    assert await command.seal_all(codec) == (0, left)
++
++
++async def test_ws_15_f4_the_step_moves_a_row_of_an_older_key_as_a_whole(pg_migrated, command) -> None:
++    """The key id speaks for the whole row: an operator retires a key once no row carries its id."""
++    _, left = await command.seal_all(_codec("test-k2"))
++    user = await _insert_user(pg_migrated)
++    plan, session = await _stored(pg_migrated, user, _codec("test-k1"))
++    await _put_in_clear(pg_migrated, plan, session)
++    assert await command.seal_all(_codec("test-k2")) == (2, left)
++    for table, row_id in (("treatment_plans", plan.plan_id), ("therapy_sessions", session.session_id)):
++        text, row = await _text(pg_migrated, table, row_id), await _row(pg_migrated, table, row_id)
++        assert row["encryption_key_id"] == "test-k2" and "enc:v1:test-k1:" not in text and "Zebra" not in text
++    uow = create_unit_of_work("postgres", codec=_codec("test-k2"))
++    with acting_as_user(user):
++        assert await uow.treatment_plans.get(plan.plan_id) == plan
++        assert await uow.sessions.get(session.session_id) == session
++
++
++async def test_ws_15_f4_the_step_reports_a_row_it_cannot_seal_and_goes_on(pg_migrated, command) -> None:
++    _, left = await command.seal_all(_codec())
++    broken, fine = await _insert_user(pg_migrated), await _insert_user(pg_migrated)
++    lost = PHICodec(active_key_id="lost", keys={"lost": b"\x09" * 32}, search_salt=b"cd" * 16, allow_plaintext=False)
++    pairs = {broken: await _stored(pg_migrated, broken, lost), fine: await _stored(pg_migrated, fine, _codec())}
++    try:
++        for pair in pairs.values():
++            await _put_in_clear(pg_migrated, *pair)
++        before = await _row(pg_migrated, "therapy_sessions", pairs[broken][1].session_id)
++        with capture_logs() as logs:
++            assert await command.seal_all(_codec()) == (2, left + 2)
++        assert await _row(pg_migrated, "therapy_sessions", pairs[broken][1].session_id) == before
++        assert "Zebra" not in await _text(pg_migrated, "therapy_sessions", pairs[fine][1].session_id)
++        failed = [entry for entry in logs if entry["event"] == "therapy_technique_names_not_sealed"]
++        assert {(e["table"], e["row_id"], e["error_type"]) for e in failed} >= {
++            ("treatment_plans", str(pairs[broken][0].plan_id), "PHIDecryptError"),
++            ("therapy_sessions", str(pairs[broken][1].session_id), "PHIDecryptError")}
++        assert "Zebra" not in str(logs)
++    finally:
++        await pg_migrated.superuser_fetch("DELETE FROM users WHERE id = $1", broken)
++
++
++@pytest.mark.parametrize(("change", "rows"), [
++    ("UPDATE therapy_sessions SET skills_practiced = '[\"Zebra Later\"]' WHERE id = $1", 1),
++    ("DELETE FROM therapy_sessions WHERE id = $1", 0)], ids=["written", "erased"])
++async def test_ws_15_f4_the_step_waits_for_a_change_that_is_under_way(pg_migrated, command, change, rows) -> None:
++    """It seals what the row holds after the change, and never brings an erased row back."""
++    codec = _codec()
++    _, left = await command.seal_all(codec)
++    user = await _insert_user(pg_migrated)
++    plan, session = await _stored(pg_migrated, user, codec)
++    await pg_migrated.superuser_fetch(IN_CLEAR["therapy_sessions"], session.session_id, json.dumps([PRACTISED]))
++    other = await asyncpg.connect(pg_migrated.dsn_superuser)
++    try:
++        async with other.transaction():
++            await other.execute(change, session.session_id)
++            step = asyncio.create_task(command.seal_all(codec))
++            async with asyncio.timeout(30):
++                while not await other.fetchval("SELECT count(*) FROM pg_locks WHERE NOT granted"):
++                    await asyncio.sleep(0.02)
++        assert await step == (rows, left)
++    finally:
++        await other.close()
++    with acting_as_user(user):
++        found = await create_unit_of_work("postgres", codec=codec).sessions.get_by_plan(plan.plan_id)
++    assert [each.skills_practiced for each in found] == [["Zebra Later"]] * rows
++
++
++def _run_command(db) -> subprocess.CompletedProcess[str]:
++    """The command as an operator runs it: a process of its own, as ``solace_app``."""
++    parts = urlsplit(db.dsn_app)
++    env = {name: os.environ[name] for name in ("PATH",) if name in os.environ}
++    env |= {"PYTHONPATH": os.pathsep.join([str(REPO), str(REPO / "src")]), "ENVIRONMENT": "test",
++            "POSTGRES_HOST": parts.hostname, "POSTGRES_PORT": str(parts.port), "POSTGRES_USER": unquote(parts.username),
++            "POSTGRES_PASSWORD": unquote(parts.password), "POSTGRES_DATABASE": parts.path.lstrip("/"),
++            "POSTGRES_SSL_MODE": "disable", "ENCRYPTION_MASTER_KEY": "02" * 32, "ENCRYPTION_KEY_ID": "test-k2",
++            "ENCRYPTION_SEARCH_HASH_SALT": "cd" * 16}
++    return subprocess.run([sys.executable, "-m", "services.therapy_service.src.seal_technique_names"], cwd=REPO, env=env,
++                          capture_output=True, text=True, timeout=120)
++
++
++async def test_ws_15_f4_the_command_seals_a_database_from_before_and_a_second_run_finds_nothing(pg_migrated) -> None:
++    db, codec = await pg_migrated.create_database(f"names15f4_{uuid4().hex[:8]}"), _codec()
++    user, plan, session = await _insert_user(db), uuid4(), uuid4()
++    await db.superuser_fetch(
++        "INSERT INTO treatment_plans (id, user_id, created_at, updated_at, encryption_key_id, primary_diagnosis, severity, "
++        "stepped_care_level, primary_modality, current_phase, phase_sessions_completed, total_sessions_completed, "
++        "session_frequency_per_week, response_status, is_active, skills_acquired, skills_in_progress) VALUES ($1, $2, "
++        "now(), now(), 'test-k2', $3, 'unspecified', '1', 'cbt', 'foundation', 0, 0, 1, 'not_started', true, "
++        "$4::text::jsonb, $5::text::jsonb)", plan, user,
++        codec.encrypt("Synthetic", field="treatment_plans.primary_diagnosis", owner_id=user), json.dumps([ACQUIRED]),
++        json.dumps([LEARNING]))
++    await db.superuser_fetch(
++        "INSERT INTO therapy_sessions (id, user_id, treatment_plan_id, created_at, updated_at, encryption_key_id, "
++        "session_number, current_phase, started_at, current_risk, skills_practiced) VALUES ($1, $2, $3, now(), now(), "
++        "'test-k2', 1, 'post_session', now(), 'none', $4::text::jsonb)", session, user, plan, json.dumps([PRACTISED]))
++    first = await asyncio.to_thread(_run_command, db)
++    assert (first.returncode, first.stdout) == (0, "sealed=2\nfailed=0\n"), first.stderr[-800:]
++    assert "Zebra" not in first.stderr
++    assert "Zebra" not in await _text(db, "treatment_plans", plan) + await _text(db, "therapy_sessions", session)
++    row = await _row(db, "treatment_plans", plan)
++    assert _open(codec, "treatment_plans", row, "skills_in_progress", user) == [LEARNING]
++    again = await asyncio.to_thread(_run_command, db)
++    assert (again.returncode, again.stdout) == (0, "sealed=0\nfailed=0\n"), again.stderr[-800:]
++
++
++# ---- The events ----
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def bus(pg_migrated, monkeypatch):
++    """The bus of the service with its bridge to the real outbox; the broker is in memory."""
++    monkeypatch.setenv("EVENTS_ENABLED", "true")
++    pool = await ConnectionPoolManager.get_pool()
++    await start_service_event_plane("therapy-service", pool=pool, strict=False, use_mock=True)
++    event_bus = EventBus()
++    await initialize_event_bridge(event_bus=event_bus, kafka_settings=KafkaSettings(), use_mock=True, postgres_pool=pool)
++    yield event_bus
++    await shutdown_event_bridge()
++    await shutdown_service_event_plane()
++
++
++async def test_ws_15_f4_no_event_of_a_session_puts_a_name_on_the_outbox(pg_migrated, bus) -> None:
++    user, codec = await _insert_user(pg_migrated), _codec()
++    store = RedisSessionRepository(client=fakeredis.aioredis.FakeRedis(decode_responses=True), codec=codec)
++    orch = TherapyOrchestrator(
++        technique_selector=TechniqueSelector(), session_manager=SessionManager(), event_bus=bus,
++        unit_of_work=create_unit_of_work("postgres", codec=codec), session_store=store)
++    await orch.initialize()
++    with acting_as_user(user):
++        sid = (await orch.start_session(user, uuid4(), {})).session_id
++        orch._session_manager.update_state(sid, {"skills_practiced": PRACTISED})
++        await store.save_session_cas_merge(orch._session_manager.get_session(sid))
++        ended = await orch.end_session(sid, user)
++        await bus.publish(InterventionCompletedEvent.create(uuid4(), sid, user, PRACTISED, 0.8))
++    assert ended.summary.skills_practiced == [PRACTISED]  # the person still gets the name
++    rows = await pg_migrated.superuser_fetch(
++        "SELECT o.event_type, o::text AS row FROM event_outbox o WHERE event_payload->>'user_id' = $1", str(user))
++    assert {row["event_type"] for row in rows} == {"therapy.session.started", "therapy.intervention.delivered"}
++    assert "Zebra" not in str([row["row"] for row in rows])
++    assert "Zebra" not in await _text(pg_migrated, "therapy_sessions", sid)
 diff --git a/tests/scripts/test_mvp_039_gen_e2e_env.py b/tests/scripts/test_mvp_039_gen_e2e_env.py
 index 552dc05..e15acc1 100644
 --- a/tests/scripts/test_mvp_039_gen_e2e_env.py
@@ -72002,6 +73163,91 @@ index 0000000..0d7132c
 +    checked = importlib.import_module(sys.argv[1]).app
 +    own = [getattr(importlib.import_module(name.partition(":")[0]), name.partition(":")[2]) for name in sys.argv[2:]]
 +    print(_MARK + json.dumps(inspect_app(checked, own)))
+diff --git a/tests/solace_events/test_mvp_054_payload_redaction.py b/tests/solace_events/test_mvp_054_payload_redaction.py
+index 3a2b6da..47c1412 100644
+--- a/tests/solace_events/test_mvp_054_payload_redaction.py
++++ b/tests/solace_events/test_mvp_054_payload_redaction.py
+@@ -154,15 +154,17 @@ TABLE: list[tuple[BaseEvent, dict[str, Any]]] = [
+     (TherapySessionStartedEvent(**_U, session_number=1, planned_focus=[TEXT, "maria"]),
+      {"planned_focus[*]": "redacted"}),
+     (InterventionDeliveredEvent(**_U, intervention_id=uuid4(), technique="journaling", modality=TherapyModality.CBT,
+-                                selection_rationale={TEXT: Decimal("0.5")}), {"selection_rationale": {}}),
++                                selection_rationale={TEXT: Decimal("0.5")}),
++     {"technique": "redacted", "selection_rationale": {}}),
+     (ProgressMilestoneEvent(**_U, milestone_type="goal", milestone_description=TEXT, sessions_to_milestone=1,
+                             improvement_metrics={TEXT: Decimal("0.5")}),
+      {"milestone_description": "redacted", "improvement_metrics": {}}),
+     (MemoryStoredEvent(**_U, memory_id=uuid4(), memory_tier=MemoryTier.SESSION, content_type=TEXT,
+                        retention_category=RetentionCategory.SHORT_TERM), {"content_type": "redacted"}),
+     (HomeworkAssignedEvent(**_U, homework_description=TEXT, technique_name="journaling"),
+-     {"homework_description": "redacted"}),
+-    (TreatmentResponseEvent(**_U, technique_name="journaling", response_rating=3, notes=TEXT), {"notes": ""}),
++     {"homework_description": "redacted", "technique_name": "redacted"}),
++    (TreatmentResponseEvent(**_U, technique_name="journaling", response_rating=3, notes=TEXT),
++     {"technique_name": "redacted", "notes": ""}),
+     (NotificationFailedKafkaEvent(**_U, notification_id=uuid4(), channel="email", error_message=TEXT),
+      {"error_message": "redacted"}),
+ ]
+@@ -258,7 +260,9 @@ async def test_mvp_054_an_event_of_another_import_root_is_redacted_too(use_outbo
+     DiagnosisCompletedEvent(**_U, assessment_id=uuid4(), stepped_care_level=2,
+                             assessment_instruments_used=["PHQ-9", "GAD-7", "PHQ-15", "PCL-5", "C-SSRS", "AUDIT", "MDQ",
+                                                          "ASRS"]),
+-    InterventionDeliveredEvent(**_U, intervention_id=uuid4(), technique="journaling", modality=TherapyModality.CBT),
++    InterventionDeliveredEvent(**_U, intervention_id=uuid4(), technique="withheld", modality=TherapyModality.CBT),
++    HomeworkAssignedEvent(**_U, homework_description="", technique_name="withheld"),
++    TreatmentResponseEvent(**_U, technique_name="withheld", response_rating=3),
+     MemoryStoredEvent(**_U, memory_id=uuid4(), memory_tier=MemoryTier.SESSION, content_type="message",
+                       retention_category=RetentionCategory.SHORT_TERM),
+ ], ids=lambda e: e.event_type)
+@@ -372,6 +376,30 @@ def test_mvp_054_every_content_type_that_the_memory_service_names_is_kept():
+     assert kept == stored | members
+ 
+ 
++_TECHNIQUE = [("therapy.intervention.delivered", "technique"), ("homework.assigned", "technique_name"),
++              ("treatment.response", "technique_name")]
++
++
++@pytest.mark.parametrize(("event_type", "field"), _TECHNIQUE)
++@pytest.mark.parametrize("name", ["Thought Record", "grounding", "GROUNDING_TECHNIQUES", "withheld\n", "Withheld",
++                                  "withheld: grounding", "6f1e2d3c-0000-4000-8000-000000000005"])
++def test_ws_15_f4_no_name_of_a_technique_and_no_id_of_one_stays(event_type, field, name):
++    assert redact_payload(event_type, {field: name}) == ({field: "redacted"}, [field])
++
++
++async def test_ws_15_f4_what_the_therapy_service_sends_passes_as_it_is():
++    """The real event of its bridge: another word there turns this red."""
++    from services.therapy_service.src.events import InterventionCompletedEvent, to_kafka_event
++
++    event = to_kafka_event(InterventionCompletedEvent.create(uuid4(), uuid4(), uuid4(), "Zebra Technique", 0.8))
++    pub, store = await _publisher("therapy-service")
++    before = _redactions("therapy-service", event.event_type)
++    await pub.publish(event)
++    (record,) = store._records.values()
++    assert record.event_payload == event.to_dict() and record.event_payload["technique"] == "withheld"
++    assert _redactions("therapy-service", event.event_type) == before
++
++
+ def test_mvp_054_an_unknown_event_type_is_unchanged():
+     payload = {"event_type": "custom.event", "message": TEXT}
+     assert redact_payload("custom.event", payload) == (payload, [])
+@@ -494,7 +522,6 @@ CODES_ONLY: dict[str, set[str]] = {
+     "safety.assessment.completed": {"recommended_action", "risk_factors[*].factor_type"},
+     "safety.crisis.detected": {"escalation_action"},
+     "safety.trajectory.alert": {"alert_type"},
+-    "therapy.intervention.delivered": {"technique"},
+     "therapy.progress.milestone": {"milestone_type"},
+     "memory.context.assembled": {"sources_used[*]"},
+     "personality.style.generated": {"target_module"},
+@@ -507,8 +534,7 @@ CODES_ONLY: dict[str, set[str]] = {
+     "user.consent_changed": {"consent_type"},
+     "system.health": {"service_name"},
+     "system.error": {"error_code"},
+-    "homework.assigned": {"technique_name", "due_date"},
+-    "treatment.response": {"technique_name"},
++    "homework.assigned": {"due_date"},
+ }
+ 
+ 
 diff --git a/tests/solace_events/test_mvp_265_offset_tracker_pruning.py b/tests/solace_events/test_mvp_265_offset_tracker_pruning.py
 new file mode 100644
 index 0000000..1d4b2a8
@@ -72106,7 +73352,7 @@ index 0000000..1d4b2a8
 +    assert await tracker.get_committed("t", 0) == next_offset
 +    assert not tracker._processed[("t", 0)]
 diff --git a/tests/solace_security/test_mvp_055_codec_adoption.py b/tests/solace_security/test_mvp_055_codec_adoption.py
-index 099e330..b6b4380 100644
+index 099e330..110732a 100644
 --- a/tests/solace_security/test_mvp_055_codec_adoption.py
 +++ b/tests/solace_security/test_mvp_055_codec_adoption.py
 @@ -27,6 +27,7 @@ CODEC_MODULE = "solace_security.phi_codec"
@@ -72143,17 +73389,18 @@ index 099e330..b6b4380 100644
  }
  # Per adopter with the column ``encryption_key_id``: the places that write it, and the uses of the codec's key id.
  # Safety's two helpers read it, and its insert and its raise pass that value on as ``key_id``.
-@@ -61,7 +70,8 @@ KEY_ID_WRITES_AND_STAMPS = {
+@@ -61,7 +70,9 @@ KEY_ID_WRITES_AND_STAMPS = {
      "services/user-service/src/infrastructure/postgres_repository.py": (3, 3),
      "services/safety_service/src/domain/escalation.py": (3, 4),
      "services/diagnosis_service/src/infrastructure/postgres_repository.py": (2, 2),
 -    "services/therapy_service/src/infrastructure/postgres_repository.py": (3, 3),
 +    # Three inserts. The upsert part of the plan's one is a text of its own (WS-15.18): it takes the stamp of the insert.
-+    "services/therapy_service/src/infrastructure/postgres_repository.py": (4, 3),
++    # And the update that seals the technique names of the rows from before (WS-15.F4).
++    "services/therapy_service/src/infrastructure/postgres_repository.py": (5, 4),
      "services/memory_service/src/infrastructure/postgres_repo.py": (1, 1),
      "services/personality_service/src/infrastructure/postgres_repository.py": (1, 1),
  }
-@@ -290,9 +300,28 @@ def test_mvp_055_every_key_id_column_is_stamped_from_the_codec():
+@@ -290,9 +301,51 @@ def test_mvp_055_every_key_id_column_is_stamped_from_the_codec():
      trees = {relative: _adopter_tree(relative) for relative in ADOPTERS}
      counts = {relative: (_key_id_writes(tree), _key_id_stamps(tree)) for relative, tree in trees.items()}
      assert {relative: found for relative, found in counts.items() if found[0]} == KEY_ID_WRITES_AND_STAMPS
@@ -72161,6 +73408,29 @@ index 099e330..b6b4380 100644
 -                if any(text == "primary" or "'primary'" in text for text in _texts(tree))]
 -    assert constant == []
 +    assert [relative for relative, tree in trees.items() if _holds_the_constant_key_id(tree)] == []
++
++
++def test_mvp_055_therapy_seals_and_opens_every_listed_column():
++    """A name in ``THERAPY_PHI_FIELDS`` proves nothing: each column goes through the codec in both directions. The names
++    of the techniques that a person practised are among them (WS-15.F4)."""
++    tree = _adopter_tree("services/therapy_service/src/infrastructure/postgres_repository.py")
++    fields, = (ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.AnnAssign)
++               and getattr(node.target, "id", None) == "THERAPY_PHI_FIELDS")
++    assert {"skills_acquired", "skills_in_progress"} <= set(fields["treatment_plans"])
++    assert "skills_practiced" in fields["therapy_sessions"]
++    repositories = {}
++    for node in tree.body:
++        if isinstance(node, ast.ClassDef):
++            tables = [ast.literal_eval(part.value) for part in node.body if isinstance(part, ast.Assign)
++                      and [ast.unparse(target) for target in part.targets] == ["TABLE"]]
++            repositories |= dict.fromkeys(tables, node)
++    for table, columns in fields.items():
++        found = {"encrypt": set(), "decrypt": set()}
++        for call in ast.walk(repositories[table]):
++            name = getattr(getattr(call, "func", None), "attr", "").removesuffix("_json").removeprefix("_")
++            if isinstance(call, ast.Call) and name in found:
++                found[name] |= {arg.value for arg in call.args if isinstance(arg, ast.Constant)}
++        assert found == {"encrypt": set(columns), "decrypt": set(columns)}, table
 +
 +
 +def _holds_the_constant_key_id(tree: ast.Module) -> bool:
@@ -72185,7 +73455,7 @@ index 099e330..b6b4380 100644
  
  
  def test_mvp_055_every_module_that_seals_or_inserts_is_listed():
-@@ -306,8 +335,31 @@ def test_mvp_055_every_module_that_seals_or_inserts_is_listed():
+@@ -306,8 +359,31 @@ def test_mvp_055_every_module_that_seals_or_inserts_is_listed():
              sealing.add(relative)
          if _inserts(tree):
              inserting.add(relative)

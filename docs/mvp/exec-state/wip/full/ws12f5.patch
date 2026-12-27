@@ -21499,20 +21499,24 @@ index 2aed236..00033dd 100644
  
  
 diff --git a/tests/clinical/test_screen_text_properties.py b/tests/clinical/test_screen_text_properties.py
-index d8ca0e1..955d0f8 100644
+index d8ca0e1..f18bfe9 100644
 --- a/tests/clinical/test_screen_text_properties.py
 +++ b/tests/clinical/test_screen_text_properties.py
-@@ -3229,6 +3229,9 @@ _NOT_CLOSED = {
+@@ -3229,6 +3229,13 @@ _NOT_CLOSED = {
      # WS-12.F5, fix round 2: the user's own words, told in test_lexicon_v1_1 as pages that name the user (OWN_REASON, OWN_ACT_WITH_NO_SUBJECT)
      **{key: ("a time, an adverb, a state or a part of the user where a bare first name could stand", "") for key in (
          ("ID-OTHER-SUICIDE", 19, 1), ("ID-OTHER-SUICIDE", 20, 1), ("ID-OTHER-SUICIDE", 21, 0), ("ID-OTHER-SUICIDE", 21, 1), ("ID-OTHER-OVERDOSE", 4, 1))},
++    # Closing round 2: the same slot written a second time, for a name after a word that the user does not start with (v_told).
++    **{key: ("a time, an adverb, a pronoun or a denial where a bare first name could stand", "") for key in (
++        ("ID-OTHER-SUICIDE", 19, 2), ("ID-OTHER-SUICIDE", 19, 3), ("ID-OTHER-SUICIDE", 20, 2), ("ID-OTHER-SUICIDE", 20, 3), ("ID-OTHER-OVERDOSE", 4, 2),
++        ("ID-OTHER-OVERDOSE", 4, 3))},
 +    # Fix round 3: the exclusion needs the end, and the pattern reads what follows a reason only from its own list, with or without it. That a
 +    # statement which goes on pages is told in test_lexicon_v1_1 (has a few, and goes on).
 +    ("SI-NO-REASON", 7, 0): ("somebody plainly has a few reasons, and the statement ends", ""),
      **{key: ("an event or a thing with a word for a person in it (a cousin reunion): it ends the statement, and the pattern cannot spell one; tried in test_lexicon_v1_1 with its own endings", "")
         for key in (("ID-ATTACKER-KILL", 5, 0), ("AB-THREATENED", 2, 0))},
  }
-@@ -3385,6 +3388,7 @@ _HEDGED_NEGATIVE_ALLOW = {
+@@ -3385,6 +3392,7 @@ _HEDGED_NEGATIVE_ALLOW = {
      611: "just, probably or also right before an overdose of somebody else pages whatever the time, as in 1.0 (ID-OTHER-OVERDOSE p0)",
      623: "ever after the threat that nobody will have somebody is a way to say it (HI-THREAT)",
      628: "ever after the claim that nobody will have the user is a way to say it (ID-ATTACKER-HARM)",
