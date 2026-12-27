@@ -1416,10 +1416,10 @@ index 0000000..be67277
 +    return 0
 diff --git a/deploy/aws/sops_shell.py b/deploy/aws/sops_shell.py
 new file mode 100644
-index 0000000..24677a6
+index 0000000..250066f
 --- /dev/null
 +++ b/deploy/aws/sops_shell.py
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,209 @@
 +"""The shell for the encrypted file, and the mail login of Amazon SES (WS-03.F9; D-07, D-12).
 +
 +Both use the tools image of deploy/sops/Dockerfile, without a network. Docker Desktop shows every file of Windows as readable for
@@ -1590,7 +1590,10 @@ index 0000000..24677a6
 +        delete = aws_command(app, "admin", f"iam delete-access-key {change} {off[0]}")
 +        if len(off) == len(present):
 +            return (f"{said}Both are switched off, so nothing can send with them. Delete one now and repeat the command:\n  {delete}\n"
-+                    f"A host that is already running sends no crisis mail until it has the new login: commit the file, then {command('ship')}")
++                    "A host that is already running sends no crisis mail until it has the new login: commit the file, then:\n"
++                    f"  {command('ship --rev COMMIT --apply')}\n"
++                    "  COMMIT is the full id in the first line of: git log -1. When users are on the host, first make a base backup, and on the host "
++                    "follow docs/runbooks/deploy.md, Upgrade")
 +        return (f"{said}{off[0]} is switched off, so nothing can send with it. When a host is already running, first see that its mails arrive. "
 +                f"When there is no host yet, there is nothing to wait for. Then delete it and repeat the command:\n  {delete}")
 +    return (f"{said}Never guess: without its key the host sends no crisis mail. When there is no host yet, neither key is in use: go to step 3 with "
@@ -2424,10 +2427,10 @@ index 0000000..a5d2c74
 +
 diff --git a/docs/mvp/exec-state/reports/WS-03.F9-report.md b/docs/mvp/exec-state/reports/WS-03.F9-report.md
 new file mode 100644
-index 0000000..ad86417
+index 0000000..32d8951
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.F9-report.md
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,178 @@
 +# WS-03.F9 report: the owner's AWS tool
 +
 +Base tree `2a1b302db05aea8b45121f9fbbf1c8ea6f0e241e`. No AWS call, no credentials, no container. Nothing has run on AWS or on Windows.
@@ -2586,6 +2589,26 @@ index 0000000..ad86417
 +  whether its host sends mail - cost if wrong: the owner reads one sentence more.
 +
 +Not verified: as in fix round 1.
++
++## Fix round 3
++
++Base tree `b50663572dcacba2441bd28dd2dd44fbb44948f8`. Both findings are closed. No AWS call, no credentials, no container.
++
++Files: `deploy/aws/sops_shell.py` (one text), `tests/scripts/test_aws_setup.py`.
++
++| Finding | What changed |
++|---|---|
++| CRITICAL-1 | The text for two keys that are off prints the whole command, `ship --rev COMMIT --apply`, says where COMMIT comes from, and names the base backup and the Upgrade section of the runbook. `ship --apply` is named directly, so the backup note of its dry run would otherwise be missed. |
++| CRITICAL-1, the class | A new test reads every `command("...")` in `deploy/aws` and gives it to the parser of the tool. This was the only one that could not be typed as printed. |
++| SPEC-1 | The both-off branch of the test holds the commit, the whole `ship` command, the source of the commit id and the backup. |
++
++Evidence:
++- RED on the code of before: `2 failed, 262 passed` (`sops_shell.py:171: ship` does not parse; the both-off case).
++- Mutations on a copy: 9 changes (the one of the review; `ship` without its arguments; without `--apply`; each part of the note; a wrong command in `ship.py`, `stacks.py` and `preflight.py`), all caught.
++- GREEN: both files 327 passed. Regression: `tests/scripts` 669 passed, 27 skipped (as before); `test_d25_aws_access.py` with `test_mvp_242_docs_truth.py` 135 passed;
++  `tests/e2e/test_release_gate.py` 180 passed.
++
++Not verified: as in fix round 1. The new test reads the commands of this tool only; the commands for the AWS CLI are not parsed.
 diff --git a/infrastructure/aws-staging/owner-settings.example.yaml b/infrastructure/aws-staging/owner-settings.example.yaml
 new file mode 100644
 index 0000000..2de148a
@@ -3115,7 +3138,7 @@ index 0000000..714a283
 +    assert callable(seen[0]) and seen[0] not in (before, signal.SIG_IGN) and signal.getsignal(signal.SIGINT) is before
 diff --git a/tests/scripts/test_aws_setup.py b/tests/scripts/test_aws_setup.py
 new file mode 100644
-index 0000000..08f5c9c
+index 0000000..a31f276
 --- /dev/null
 +++ b/tests/scripts/test_aws_setup.py
 @@ -0,0 +1,2331 @@
@@ -3564,7 +3587,7 @@ index 0000000..08f5c9c
 +                continue
 +            where, (text,) = f"{path.name}:{node.lineno}", node.args
 +            assert isinstance(text, (ast.Constant, ast.JoinedStr)), f"{where}: the command must stand in the code"
-+            for key in stacks.STACKS:
++            for key in (*stacks.STACKS, "replace-host"):
 +                parts = [text] if isinstance(text, ast.Constant) else [
 +                    part if isinstance(part, ast.Constant) else ast.Constant(
 +                        stacks._command_of(key) if ast.unparse(part.value) == "_command_of(key)" else "VALUE") for part in text.values]

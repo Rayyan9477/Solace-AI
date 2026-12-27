@@ -235,7 +235,7 @@ index 899ebd1..9c24551 100644
  ---
  
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index b5e6572..5178eb6 100644
+index b5e6572..f83a816 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
 @@ -163,6 +163,10 @@ the level of the plan is.
@@ -244,8 +244,8 @@ index b5e6572..5178eb6 100644
    on-call clinicians.
 +- The public crisis-alert routes allow 60 requests a minute for one address
 +  (links) or one user (by id). A flood from very many addresses can still make
-+  the links answer "try again"; the pages go out, and a clinician who signs in
-+  can acknowledge by id.
++  the links answer "try again" and the pages come later. A clinician who signs
++  in can still acknowledge by id.
  - Pages are mails. SMS is built but stays off (`SMS_ENABLED` stays `false`)
    until a provider is under a BAA. Push notifications are not built.
  - A service that hangs within 15 seconds of its first start is restarted
@@ -276,6 +276,55 @@ index 4cf8460..ab4f09b 100644
  | 503 | `RATE_LIMIT_UNAVAILABLE` | Requests cannot be counted, so sign-in is closed. Paths under `/api/v1/auth/` and the password change only | Wait for `Retry-After` seconds |
  | 503 | `IDENTITY_BACKEND_UNAVAILABLE` | The session store cannot be reached. Nothing was signed in or out for certain | Keep the tokens and try again |
  | 503 | `HTTP_503` | The service is starting or stopping | Try again |
+diff --git a/docs/mvp/exec-state/reports/WS-13.F11-report.md b/docs/mvp/exec-state/reports/WS-13.F11-report.md
+new file mode 100644
+index 0000000..1c222d0
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-13.F11-report.md
+@@ -0,0 +1,43 @@
++# WS-13.F11: the public edge of notification-service
++
++Base tree `bb6db7260b796bdec8f23dee7af2f86fc0ff9af4`.
++
++## What changed
++
++- **Published paths (HUNT-identity-1, HUNT-authorization-3).** `ServiceRuntimeSpec` has `public_paths` and `max_public_body_bytes`: the paths of a non-edge service that the edge publishes. They get CORS (setting `CORS_ALLOWED_ORIGINS`, strict refuses to start without it), the limiter and a body limit of their own. notification-service sets `/api/v1/notifications/crisis-alerts`; it stays `edge=False`, so its internal routes and its error bodies are as before. `X-Advice` is exposed. Compose (dev, prod) and the env contract pass `CORS_ALLOWED_ORIGINS` and `TRUSTED_PROXY_HOPS`.
++- **Limits (HUNT-overload-2).** The shared limiter counts the published paths only: 60 a minute for the links (always by address) and 60 for list, acknowledge and resolve (by the user of a valid bearer, else by address). Both stay open when Redis fails. A 429 of these routes is held back for 2 s. The two store calls of the link routes share two turns, so they hold two database connections at most; a link without a turn in 5 s answers "try again" (503).
++- **Bodies (HUNT-overload-1).** Limits: 8 KB on the crisis-alert routes, 64 KB in user-service, 1 MB for the orchestrator (its batch needs it) and for the internal mail routes. For all three public services the unread bodies of callers without a valid bearer are bounded: 16 for an address, and in all as many as fit in 64 MB. The refusal is 429 `TOO_MANY_OPEN_REQUESTS`; a chat message without a valid bearer gets the 401 that it gets anyway. A valid bearer needs no place, so a chat message is never refused by this.
++- **List (AUD-WS-13-3).** The Caddyfile routes the bare path `/api/v1/notifications/crisis-alerts` too.
++- **CI (AUD-WS-01-3).** New `.github/workflows/docs.yml`: a change of documents only runs the unit suites, with the secret scan, in one job.
++- **Documents.** API-HANDOFF (list, resolve row of WS-13.F10, limits, CORS, error form), auth.md, crisis-escalation runbook, KNOWN-LIMITATIONS 2.7, PRODUCT-OVERVIEW.
++
++The domain and the handlers of notification-service are untouched.
++
++## RED
++
++- `test_ws13_f11_published_services.py` on the real apps: `/crisis-alerts` preflight `(405, None) == (200, ...)`; 450 unfinished bodies of 990 KB: notification-service 94 MB + **432 MB**, user-service 105 MB + **426 MB**.
++- `test_ws13_f11_links_leave_connections_pg.py`: `assert 8 == 2` (connections held by a flood of links).
++- `test_ws13_f11_public_edge.py`: 6 failed (no CORS headers, 422 in place of 413); `test_ws13_f11_public_paths.py`: 20 failed, 9 errors; `test_ws13_f11_crisis_alert_limits.py`: 11 failed.
++- Deploy: 7 failed (`KeyError: 'CORS_ALLOWED_ORIGINS'`, no route for the bare path); `test_mvp_038`: no docs.yml; `test_mvp_072`: 1 failed.
++
++## GREEN
++
++- The same probe: at most 88 MB more for notification-service, 104 MB for user-service, 193 MB for the orchestrator (limit 768 MB), with 1 and with 450 addresses, bodies of 990 KB and 65 KB.
++- The flood test of the finder on real Postgres, 1000 connections from one address, the store part of a detection: finder's median 2720 ms, now **2 ms** (max 577 ms). Without the 2 s delay of the 429 it was 5347 ms: a quick refusal lets the flood send faster, and the pager shares the event loop. With the connection cap alone 23 ms.
++- Through the repository's Caddyfile in the pinned image to the real app: preflight, list, acknowledge, resolve, the limit by the address that Caddy reports, and a readable 413: 3 passed.
++REGRESSION_PLACEHOLDER
++
++## Proposed rulings
++
++1. By-id routes are limited by the user of a valid bearer, else by address; the links always by address - a flood from a clinic's network must not lock out the clinician who signs in there - cost if wrong: an attacker with many real accounts gets 60 requests a minute for each.
++2. `public_paths` instead of `edge=True` - the error bodies and the internal routes stay as they are - cost if wrong: the staff app reads two error forms (documented in API-HANDOFF).
++3. A 429 of the crisis-alert routes is held back for 2 s - without it the limiter made a detection slower than no limiter - cost if wrong: a refused clinician waits 2 s for the answer.
++4. The bound on unread bodies covers the orchestrator too, and a chat message without a valid bearer then gets 401, not 429 - same fault, and the app renews the token and sends the message again - cost if wrong: such a request loses a more exact message ("token expired").
++5. The size limits are in the apps, the 1 MB of the Caddyfile stays - the app refuses by Content-Length before it reads, and Caddy streams - cost if wrong: Caddy passes up to 1 MB on to an app that refuses it.
++6. The documents workflow runs every unit suite and no list of files - a list goes out of date - cost if wrong: some CI minutes.
++
++## Not verified
++
++- `tests/e2e/test_ws13_f11_browser_access.py` (list, acknowledge, resolve with an Origin header) is only collected: it needs the e2e stack.
++- docs.yml has not run on GitHub.
++- The kill by the 512 MB limit was not repeated in a container; the memory was read from the process.
 diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
 index 0b87f1a..58cce1a 100644
 --- a/docs/runbooks/crisis-escalation.md
@@ -298,9 +347,18 @@ index 0b87f1a..58cce1a 100644
  Send the level that you saw with the acknowledgement, as `{"level": "HIGH"}` or `{"level": "CRITICAL"}`. If the alert is at another level, open or acknowledged by link only, nothing is acknowledged: the answer is HTTP 409 `ALERT_LEVEL_CHANGED` with the current level. Check the patient again, then send that level. A request without `level` still acknowledges, whatever the level is by then. A level that cannot be read is refused with HTTP 422.
  
 diff --git a/services/notification-service/src/infrastructure/crisis_alert_repository.py b/services/notification-service/src/infrastructure/crisis_alert_repository.py
-index 5a2a4ee..7c810fa 100644
+index 5a2a4ee..3681f5c 100644
 --- a/services/notification-service/src/infrastructure/crisis_alert_repository.py
 +++ b/services/notification-service/src/infrastructure/crisis_alert_repository.py
+@@ -10,7 +10,7 @@ from __future__ import annotations
+ import asyncio
+ import secrets
+ from collections.abc import AsyncIterator, Callable, Sequence
+-from contextlib import AbstractAsyncContextManager, asynccontextmanager
++from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+ from dataclasses import dataclass, fields, replace
+ from datetime import datetime, timedelta
+ from typing import Any, Protocol
 @@ -34,6 +34,10 @@ from .delivery_repository import require_recipient_hash
  _EPISODE_LEVELS = frozenset({"HIGH", "CRITICAL"})
  _EPISODE_STATUSES = frozenset({"open", "acknowledged", "resolved"})
@@ -312,7 +370,7 @@ index 5a2a4ee..7c810fa 100644
  
  
  def _require_storable(episode: CrisisEpisode) -> None:
-@@ -294,6 +298,17 @@ class PostgresCrisisAlertRepository:
+@@ -294,6 +298,15 @@ class PostgresCrisisAlertRepository:
  
      def __init__(self, pool: Any) -> None:
          self._pool = pool
@@ -321,16 +379,14 @@ index 5a2a4ee..7c810fa 100644
 +    @asynccontextmanager
 +    async def _link_turn(self) -> AsyncIterator[None]:
 +        """One of the ``LINK_CONNECTIONS`` turns. ``TimeoutError`` when none is free within ``LINK_WAIT_SECONDS``."""
-+        async with asyncio.timeout(LINK_WAIT_SECONDS):
-+            await self._link_turns.acquire()
-+        try:
++        async with AsyncExitStack() as held:
++            async with asyncio.timeout(LINK_WAIT_SECONDS):  # for the turn only, not for what is done in it
++                await held.enter_async_context(self._link_turns)
 +            yield
-+        finally:
-+            self._link_turns.release()
  
      @asynccontextmanager
      async def transaction(self) -> AsyncIterator[Any]:
-@@ -355,7 +370,7 @@ class PostgresCrisisAlertRepository:
+@@ -355,7 +368,7 @@ class PostgresCrisisAlertRepository:
          return int(deleted.split()[-1])
  
      async def peek_ack_token(self, raw: str, *, now: datetime) -> CrisisEpisode | None:
@@ -339,7 +395,7 @@ index 5a2a4ee..7c810fa 100644
              return _episode(await conn.fetchrow(
                  _SELECT_EPISODE + " JOIN crisis_alert_ack_tokens t USING (alert_id) "
                  "WHERE t.token_hash = $1 AND t.expires_at > $2 AND (t.used_at IS NULL OR status <> 'open')",
-@@ -363,7 +378,7 @@ class PostgresCrisisAlertRepository:
+@@ -363,7 +376,7 @@ class PostgresCrisisAlertRepository:
  
      async def acknowledge_with_token(self, raw: str, *, now: datetime, shown_level: str | None = None) -> AckResult:
          token_hash = hash_ack_token(raw)
@@ -910,7 +966,7 @@ index 237a8db..6eda966 100644
  
  class StartupDependencyError(RuntimeError):
 diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
-index 4eaa41b..7848daf 100644
+index 4eaa41b..ab68756 100644
 --- a/src/solace_security/rate_limit.py
 +++ b/src/solace_security/rate_limit.py
 @@ -28,6 +28,7 @@ It stays decoupled from both the limiter implementation and the auth stack:
@@ -1115,7 +1171,7 @@ index 4eaa41b..7848daf 100644
              trusted_proxy_hops=hops,
              route_resolver=lambda request: classify_route(request.url.path)[0],
              auth_route_predicate=lambda path: classify_route(path)[1],
-+            only_paths=() if spec.edge else spec.public_paths,
++            only_paths=getattr(spec, "public_paths", ()),  # empty for an edge service: all of it counts
          ),
      )
      logger.info(
@@ -1987,7 +2043,7 @@ index 0000000..97a7547
 +    assert (await repo.peek_ack_token(raw, now=clock())).alert_id == episode.alert_id
 diff --git a/tests/solace_security/test_ws13_f11_crisis_alert_limits.py b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
 new file mode 100644
-index 0000000..80e1f05
+index 0000000..9d0d2a2
 --- /dev/null
 +++ b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
 @@ -0,0 +1,130 @@
@@ -2116,7 +2172,7 @@ index 0000000..80e1f05
 +    monkeypatch.setattr(rate_limit, "CRISIS_ALERT_REFUSAL_SECONDS", 30.0)
 +    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"chat-message": 1}')
 +    app = FastAPI()
-+    install_rate_limiting(app, SimpleNamespace(service_name="orchestrator-service", environment="development", edge=True), force=True)
++    install_rate_limiting(app, SimpleNamespace(service_name="orchestrator-service", environment="development"), force=True)
 +    began = time.monotonic()
 +    answers = [TestClient(app).post("/api/v1/orchestrator/chat", headers=ADDRESS) for _ in range(2)]
 +    assert answers[-1].status_code == 429 and "crisis_resources" in answers[-1].json()

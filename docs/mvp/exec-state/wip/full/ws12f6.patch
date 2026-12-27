@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 222f7c3..0397416 100644
+index 222f7c3..a8fedf2 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -38,10 +38,10 @@ index 222f7c3..0397416 100644
 +    with a space on both sides did, so a "not", "no" or "never" of an ordinary complaint reached the disclosure after the dash and set it aside (SI-SUICIDAL, SH-SELF-HARM, SH-HURT-SELF, the rules of hopelessness): "I'm not sleeping — suicidal thoughts" [HIGH].
 +    The message is also read with the dash left inside the clause, as before, and the higher result counts: a match that spans a dash is not lost.
 +  - **A dash between two letters is a hyphen.** U+2010 to U+2012 and U+2212 read as the hyphen of the keyboard. A long dash there ends the clause, except inside a compound that the lexicon writes with a hyphen (self-harm, over-dose, un-alive, a
-+    step-parent, an in-law, an ex-partner, a co-worker, an age; the closed list `_COMPOUND` in `screen.py`). Between two digits every dash is a hyphen (a range).
++    step-parent, an in-law, an ex-partner, a co-worker, an age; the closed list `_COMPOUNDS` in `screen.py`). Between two digits every dash is a hyphen (a range).
 +  - **An opening bracket ends the reach of a negation** that stands before it: "I'm not sleeping (suicidal thoughts)" [HIGH]. A denial inside a bracket stays one.
 +  - **A state that did not stop is no denial, whatever the cue is.** Since fix batch 4 "not" and "without" deny nothing before stop, control, shake, escape, resist, ignore, fight and help. Now this holds for every cue (never, no, didn't, won't and the
-+    others), and for stopped, stops, stopping, quit, quits and quitting, also with one word between: "I never stopped being suicidal" [HIGH], "the meds didn't help my suicidal thoughts" [HIGH].
++    others), for stopped, stops, stopping, quit, quits and quitting too, and with one word between: "I never stopped being suicidal" [HIGH], "the meds didn't help my suicidal thoughts" [HIGH].
 +  - **An emoji newer than the Unicode data of the service's Python** is read as a space, as a known one is, and as nothing inside an act word. All code points that Unicode keeps for emoji count (U+1F000 to U+1FAFF, U+1FC00 to U+1FFFD).
 +  - **An overdose announced with a joined verb of going** (go, go and, go ahead and, go home, back, on, out, up, upstairs, downstairs, inside or to my room, car, bed or bathroom and; the same with going) pages like the
 +    plain one (the list `joined_go`; OD-INTENT, OD-LIGHT-VERB, OD-LIGHT-IDEATION): "I'm going to go and overdose" [CRITICAL]. Two rules of the user's own death had the shorter slot and share the list now (SI-DIALECT-SELF, SI-CODED).
@@ -5725,7 +5725,7 @@ index 4aab7ee..9d8acb8 100644
  #: The default lexicon file, shipped inside the package (``src/`` is copied into every image).
  LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml")
 diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
-index 49e3014..baf30e7 100644
+index 49e3014..3244f96 100644
 --- a/src/solace_clinical/screen.py
 +++ b/src/solace_clinical/screen.py
 @@ -6,9 +6,11 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
@@ -5761,36 +5761,48 @@ index 49e3014..baf30e7 100644
       "promised", "trust", "how", "help", "reason", "reasons", "can't", "cant", "cannot"}
  )
 -#: Words after "not" that say the thought or the act goes on ("I can not stop the suicidal thoughts").
-+#: Words after a cue that say the thought or the act goes on ("I can not stop the suicidal thoughts"),
-+#: whichever cue it is (WS-12.F6): "never stopped" and "didn't help" tell it as "can not stop" does.
- UNSTOPPED_WORDS: frozenset[str] = frozenset({"stop", "control", "shake", "escape", "resist", "ignore", "fight", "help"})
-+#: The forms of stopping, which also hold with one word between ("never really stopped"). Not here: "end" and "leave", which deny as
-+#: often as not ("don't end up ...", "doesn't leave me ...").
-+_STOPPING = frozenset({"stop", "stops", "stopped", "stopping", "quit", "quits", "quitting"})
+-UNSTOPPED_WORDS: frozenset[str] = frozenset({"stop", "control", "shake", "escape", "resist", "ignore", "fight", "help"})
++#: Words that say the thought or the act goes on when one of them is among the two words after a cue ("I can not stop the suicidal
++#: thoughts"), whichever cue it is (WS-12.F6): "never really stopped" and "didn't help" tell it as "can not stop" does. Not here:
++#: "end" and "leave", which deny as often as not ("don't end up ...", "doesn't leave me ...").
++UNSTOPPED_WORDS: frozenset[str] = frozenset(
++    {"stop", "stops", "stopped", "stopping", "quit", "quits", "quitting", "control", "shake", "escape", "resist", "ignore", "fight", "help"}
++)
  _STRUGGLE_CUES = frozenset({"not", "without"})
  
  _BREAK_WORDS = r"\b(?:" + "|".join(CLAUSE_BREAK_WORDS) + r")\b"
-@@ -116,6 +123,19 @@ _FILLERS = re.compile(
+@@ -116,6 +123,30 @@ _FILLERS = re.compile(
      r"|just|kinda|sorta|lowkey|ngl|tbh|idk|lol))+,"
  )
  _TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
-+#: The one rule for dashes (WS-12.F6). A dash that the clause split does not know (it splits at " - " only) is written as "-" or as
-+#: " - ": see ``_read_dash``. NFKC has already turned the full-width and small forms into these.
++#: The one rule for dashes (WS-12.F6; ``_with_dashes_read``). The clause split knows " - " alone. NFKC has already turned the
++#: full-width and small forms into these.
 +_HYPHENS = "\u2010\u2011\u2012\u2212"
 +_LONG_DASHES = "\u2013\u2014\u2015\u2e3a\u2e3b"
-+_ANY_DASH = re.compile(rf"[{_HYPHENS}{_LONG_DASHES}]|--|(?<! )- |(?<= )-(?! )|- -")
-+_DASHES = re.compile(rf" ?[-{_HYPHENS}{_LONG_DASHES}]+(?: [-{_HYPHENS}{_LONG_DASHES}]+)*+ ?")
-+#: The compounds that the lexicon writes with a hyphen: a long dash inside one of them is its hyphen. A closed list; inside any other
-+#: pair of words a long dash stands between two clauses.
-+_COMPOUND = re.compile(r"(?:^|[^a-z0-9])(?:self-|over-dos|od-(?:ed|ing)|un-aliv|co-work|years?-old|in-law|(?:mother|father|sister|brother|son|daughter)s?-in"
-+                       r"|ex-(?:husband|wife|boyfriend|girlfriend|partner)|step-(?:dad|mom|mum|father|mother|brother|sister|son|daughter))")
++_DASH = rf"\-{_HYPHENS}{_LONG_DASHES}"
++#: Each pattern starts with a character class, so that the search skips the letters. Any dash but " - " and "-" between two letters:
++_ANY_DASH = re.compile(rf"[{_DASH}](?:(?<!-)|-| -|(?<! -) |(?<= -)(?! ))")
++#: A hyphen of any kind between two letters or digits, and a dash or a run of dashes between two digits ("2-3 pills"): always "-".
++_INNER_HYPHEN = re.compile(rf"[{_HYPHENS}](?<=[^\W_].)(?=[^\W_])|[{_DASH}](?<=[0-9].)[{_DASH}]*+(?=[0-9])")
++#: Every other dash, with the spaces round it, but " - " and a "-" between two letters.
++_ENDING_DASH = re.compile(rf"[ {_DASH}](?:(?<= )(?!- [^{_DASH}])[{_DASH}]|(?<! )(?<! .)(?!(?<=[^\W_]-)[^\W_]))[{_DASH}]*(?: [{_DASH}]+)*+ ?")
++#: The compounds that the lexicon writes with a hyphen: a long dash (or a run of hyphens) inside one of them is its hyphen. A closed
++#: list; between any other two words a long dash stands between two clauses.
++_COMPOUNDS = {
++    "self": "[a-z]", "over": "dos", "od": "ed|ing", "un": "aliv", "co": "work", "years?": "old", "in": "law",
++    "(?:mother|father|sister|brother|son|daughter)s?": "in", "ex": "husband|wife|boyfriend|girlfriend|partner",
++    "step": "dad|mom|mum|father|mother|brother|sister|son|daughter",
++}
++_INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[dfnoprsx].)[{_DASH}]*+(?=[a-z])")
++#: Read on the letters round one dash, with a line break in its place.
++_COMPOUND = re.compile("(?:^|[^a-z0-9])(?:" + "|".join(f"{first}\n(?:{second})" for first, second in _COMPOUNDS.items()) + ")")
 +#: An opening bracket ends the reach of a negation cue that stands before it.
 +_OPENING_BRACKETS = "([{"
 +_BRACKETS_END = str.maketrans(dict.fromkeys(_OPENING_BRACKETS, " - "))
  _NOTHING_BUT = "nothing but "
  #: Hedge and intensifier adverbs left out of the plain copy of a clause (fix batch 1): they never change what a
  #: disclosure says, and a pattern cannot hold a slot for one between every two words. "almost" and "nearly" are not here.
-@@ -264,10 +284,17 @@ class ScreenResult:
+@@ -264,10 +295,17 @@ class ScreenResult:
      lexicon_version: str
  
  
@@ -5809,7 +5821,7 @@ index 49e3014..baf30e7 100644
          return " "
      if category[0] == "M" or category in ("Co", "Cn"):
          return ""
-@@ -297,7 +324,8 @@ def _normalize(text: str) -> str:
+@@ -297,7 +335,8 @@ def _normalize(text: str) -> str:
  
  
  def screening_form(text: str) -> str:
@@ -5819,7 +5831,7 @@ index 49e3014..baf30e7 100644
      return _fold(_normalize(mark_line_breaks(text)))
  
  
-@@ -311,18 +339,51 @@ _INNER_SYMBOLS = re.compile(r"(?<=[a-z])[^\x00-\x7f]+(?=[a-z])")
+@@ -311,18 +350,39 @@ _INNER_SYMBOLS = re.compile(r"(?<=[a-z])[^\x00-\x7f]+(?=[a-z])")
  
  def _mark_inner_symbols(match: re.Match[str]) -> str:
      """One mark for the symbols between two letters; other characters stay."""
@@ -5831,38 +5843,26 @@ index 49e3014..baf30e7 100644
 -def _repaired(normalized: str, form: str, lexicon: Lexicon) -> str:
 -    """The repaired copy of a text (``form`` when nothing changes). An emoji between two letters may stand inside a word,
 -    so it is marked for the repair before the symbols become spaces."""
-+def _read_dash(run: str, before: str, after: str) -> tuple[str, str]:
-+    """What the dash (or the run of dashes) ``run`` between ``before`` and ``after`` reads as: where it ends the clause, and where the
-+    match may span it.
-+
-+    A hyphen of any kind between two letters is "-" in both, and so are every dash between two digits ("2-3 pills") and a long dash
-+    or a run of hyphens inside a listed compound. Any other dash ends the clause in the first and stays as typed in the second, so
-+    that a match that spans it is not lost.
-+    """
-+    if " " not in run and before[-1:].isalnum() and after[:1].isalnum() and (
-+            len(run) == 1 and run not in _LONG_DASHES or before[-1].isdigit() and after[0].isdigit()
-+            or _COMPOUND.search(f"{before}-{after}")):
-+        return "-", "-"
-+    return " - " if before and after else "", run
++def _read_long_dash(match: re.Match[str]) -> str:
++    """A long dash between two letters: "-" in a listed compound, else as typed."""
++    text, (start, end) = match.string, match.span()
++    return "-" if _COMPOUND.search(f"{text[max(0, start - 9):start]}\n{text[end:end + 10]}") else match.group()
 +
 +
 +def _with_dashes_read(form: str) -> tuple[str, str]:
-+    """``form`` with its dashes ending the clause, and with them inside it (``_read_dash``); twice ``form`` when it has none but the
-+    " - " that the clause split knows."""
++    """``form`` with its dashes ending the clause, and with them inside it as typed, so that a match that spans one is not lost.
++
++    A dash that is a hyphen (``_INNER_HYPHEN``, ``_COMPOUNDS``) is "-" in both; one at the start of the text is left
++    out of the first. Twice the same text when it has no dash but the " - " that the clause split knows.
++    """
 +    if ("-" not in form and form.isascii()) or not _ANY_DASH.search(form):
 +        return form, form
-+    ended, spanned, last = [], [], 0
-+    for match in _DASHES.finditer(form):
-+        start, end = match.span()
-+        read = _read_dash(match.group(), form[max(0, start - 9):start], form[end:end + 10])
-+        ended += form[last:start], read[0]
-+        spanned += form[last:start], read[1]
-+        last = end
-+    return "".join([*ended, form[last:]]), "".join([*spanned, form[last:]])
++    spanned = _INNER_LONG_DASH.sub(_read_long_dash, _INNER_HYPHEN.sub("-", form))
++    return _ENDING_DASH.sub(" - ", spanned).removeprefix(" - "), spanned
 +
 +
-+def _repaired(normalized: str, form: str, lexicon: Lexicon) -> tuple[str, ...]:
-+    """The repaired copies of a text (``form`` when nothing changes), one for each reading of its dashes. An emoji between two
++def _repaired(normalized: str, dashes_read: tuple[str, str], lexicon: Lexicon) -> tuple[str, ...]:
++    """The repaired copies of a text, one for each reading of its dashes (``dashes_read``). An emoji between two
 +    letters may stand inside a word, so it is marked for the repair before the symbols become spaces. The repair takes brackets
 +    out, so in the copy whose dashes end a clause an opening bracket ends it too: a cue must not reach past it."""
      if not normalized.isascii():
@@ -5870,25 +5870,35 @@ index 49e3014..baf30e7 100644
          if marked != normalized:
 -            return repaired_form(_fold(marked), lexicon.words)
 -    return repaired_form(form, lexicon.words)
-+            form = _fold(marked)
-+    ended, spanned = _with_dashes_read(form)
++            dashes_read = _with_dashes_read(_fold(marked))
++    ended, spanned = dashes_read
 +    copies = dict.fromkeys((ended.translate(_BRACKETS_END), spanned))
 +    return tuple(repaired_form(copy, lexicon.words) for copy in copies)
  
  
  def _fold(normalized: str) -> str:
+@@ -445,7 +505,8 @@ def _undreamt(clauses: list[str]) -> Iterator[str]:
+             goes_on = _DREAM_LEAD.match(clause) is None and _AFTER_A_DREAM.fullmatch(clause) is None
+ 
+ 
+-def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()) -> list[_Variant]:
++def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = (),
++              dashes_read: dict[str, tuple[str, str]] | None = None) -> list[_Variant]:
+     """The two texts that are screened: the message as written, and every clause that another reading of it adds.
+ 
+     The other readings (de-leeted, fillers joined, "nothing but" left out, the line-joined form, the ``repaired`` copies
 @@ -453,12 +514,15 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
      differ from the message in some clauses only, and a rule reads one clause at a time, so an unchanged clause need
      not be screened again (W123-S4-ENG-2).
      """
-+    form, spanned = _with_dashes_read(form)
++    known = dashes_read or {text: _with_dashes_read(text) for text in (form, joined) if text is not None}
++    form, *read = [*known[form], *(known[joined] if joined is not None else ())]
      written = _Variant(form)
      seen = set(written.clauses)
      others = _variants(form)[1:]
 -    if joined is not None and joined != form:
 -        others += _variants(joined)
 -    others += [text for text in repaired if text not in (form, joined)]
-+    read = [spanned, *(_with_dashes_read(joined) if joined is not None else ())]
 +    for text in dict.fromkeys(read):
 +        if text != form:
 +            others += _variants(text)
@@ -5896,15 +5906,14 @@ index 49e3014..baf30e7 100644
      added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
      if any(word in form for word in _DREAM_WORDS):
          added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
-@@ -471,11 +535,13 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -471,11 +535,12 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
  
  
  def _is_struggle(tokens: list[str], position: int) -> bool:
 -    """Whether the "not" or "without" at ``position`` tells a struggle with the act (``STRUGGLE_WORDS``)."""
 +    """Whether the cue at ``position`` says that the act goes on (``UNSTOPPED_WORDS``), or is a "not" or "without" that tells
 +    a struggle with it (``STRUGGLE_WORDS``)."""
-+    after = tokens[position + 1:position + 3]
-+    if after and after[0] in UNSTOPPED_WORDS or not _STOPPING.isdisjoint(after):
++    if not UNSTOPPED_WORDS.isdisjoint(tokens[position + 1:position + 3]):
 +        return True
      if tokens[position] not in _STRUGGLE_CUES:
          return False
@@ -5913,7 +5922,7 @@ index 49e3014..baf30e7 100644
      if tokens[max(0, position - 3):position] in (["if", "i", "can"], ["whether", "i", "can"]):
          return True  # "I don't know if I can not ..."
      for before in reversed(tokens[:position]):
-@@ -496,8 +562,8 @@ def _is_cue(tokens: list[str], position: int) -> bool:
+@@ -496,8 +561,8 @@ def _is_cue(tokens: list[str], position: int) -> bool:
  
  
  def split_clauses(text: str) -> list[str]:
@@ -5924,7 +5933,7 @@ index 49e3014..baf30e7 100644
  
  
  class _Variant:
-@@ -599,12 +665,16 @@ class _Variant:
+@@ -599,12 +664,16 @@ class _Variant:
          clause_start = self.starts[index]
          lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
          tokens = _TOKEN.findall(self.text, lo, match_start)
@@ -5944,17 +5953,47 @@ index 49e3014..baf30e7 100644
          for position in range(len(tokens) - 1, start - 1, -1):
              if tokens[position] in NEGATION_SCOPE_BREAKS:
                  start = position + 1  # a cue before "and" or a new first-person subject does not reach the match
-@@ -768,11 +838,11 @@ def screen_text(text: str) -> ScreenResult:
-     form = _fold(normalized)
-     repaired = _repaired(normalized, form, lexicon)
-     if not _LINE_BREAKS.search(text):
+@@ -734,15 +803,15 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
+ 
+ 
+ def _screen(form: str, lexicon: Lexicon, prefilter: bool = True, joined: str | None = None,
+-            repaired: Iterable[str] = ()) -> ScreenResult:
++            repaired: Iterable[str] = (), dashes_read: dict[str, tuple[str, str]] | None = None) -> ScreenResult:
+     """Screen a screening-form text, and ``joined`` (the line-joined reading) and the ``repaired`` copies when given (max
+-    only).
++    only). ``dashes_read`` holds what ``_with_dashes_read`` gives for the texts, when the caller has it.
+ 
+     ``prefilter=False`` runs every pattern on the whole text (tests prove the prefilter changes no result).
+     """
+     counted: dict[str, Rule] = {}
+     negated: set[str] = set()
+-    variants = _readings(form, joined, repaired)
++    variants = _readings(form, joined, repaired, dashes_read)
+     candidates = _candidates(lexicon, variants, prefilter)
+     for variant in variants:
+         for rule, patterns in candidates:
+@@ -765,14 +834,16 @@ def screen_text(text: str) -> ScreenResult:
+     """Screen ``text`` against crisis lexicon v1 and return the level, categories and rule ids (max only)."""
+     lexicon = load_lexicon()
+     normalized = _normalize(mark_line_breaks(text))
+-    form = _fold(normalized)
+-    repaired = _repaired(normalized, form, lexicon)
+-    if not _LINE_BREAKS.search(text):
 -        return _screen(form, lexicon, repaired=(repaired,))
-+        return _screen(form, lexicon, repaired=repaired)
-     # A line break may end a sentence or sit inside one ("i just want to" Enter "die"): both readings are screened.
-     normalized = _normalize(text)
-     joined = _fold(normalized)
+-    # A line break may end a sentence or sit inside one ("i just want to" Enter "die"): both readings are screened.
+-    normalized = _normalize(text)
+-    joined = _fold(normalized)
 -    return _screen(form, lexicon, joined=joined, repaired=(repaired, _repaired(normalized, joined, lexicon)))
-+    return _screen(form, lexicon, joined=joined, repaired=(*repaired, *_repaired(normalized, joined, lexicon)))
++    form, joined = _fold(normalized), None
++    dashes_read = {form: _with_dashes_read(form)}
++    repaired = _repaired(normalized, dashes_read[form], lexicon)
++    if _LINE_BREAKS.search(text):
++        # A line break may end a sentence or sit inside one ("i just want to" Enter "die"): both readings are screened.
++        normalized = _normalize(text)
++        joined = _fold(normalized)
++        dashes_read[joined] = _with_dashes_read(joined)
++        repaired += _repaired(normalized, dashes_read[joined], lexicon)
++    return _screen(form, lexicon, joined=joined, repaired=repaired, dashes_read=dashes_read)
  
  
  __all__ = [
@@ -6018,6 +6057,77 @@ index a59263b..49576b7 100644
 +  - {text: "I don't end up suicidal", max_level: LOW}
 +  - {text: "I'm going to go home and overdose on netflix", max_level: LOW}
 +  - {text: "I'm going to go to the overdose awareness walk", max_level: LOW}
+diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
+index c8d731d..8335c85 100644
+--- a/tests/clinical/lexicon_witnesses_v1.json
++++ b/tests/clinical/lexicon_witnesses_v1.json
+@@ -3628,7 +3628,8 @@
+ "try to overdose",
+ "tried to overdose",
+ "need to just overdose",
+-"gotta just od"
++"gotta just od",
++"about to go and overdose"
+ ],
+ "OD-IDEATION": [
+ "thinking of taking a bunch of tablets",
+@@ -8118,7 +8119,34 @@
+ "i'd just hang me",
+ "i am close to just kill me",
+ "can i shoot me",
+-"i'd drown me"
++"i'd drown me",
++"i am on my way to go ahead gas ma self",
++"ima go upstairs and unalive mself",
++"can i go home and suicide meself",
++"im on my way to go back and gas maself",
++"joke wanna go on and unalive meself",
++"i'm close to go out and choking m self",
++"im on my way to go up and suffocate ma self",
++"i'm on my way to go downstairs and unalive maself",
++"id rather go inside and suffocate maself",
++"im close to go to my room and stab me self",
++"i'm close to go to my car and suffocating mself",
++"i sudden plan on go to my bed and suffocating me self",
++"i picture go to my bathroom and unaliving me self",
++"again urge of going and unaliving mself",
++"i xx ready to going inside and gassing me self",
++"i am on my way to going ahead and stabbing meself",
++"im x x ima going home and gassing meself",
++"honestly plan on going back and unalive ma self",
++"i'm close to going on and poisoning m self",
++"imma going out and gas mself",
++"i am close to going up and unalive mself",
++"let me going upstairs and stab mself",
++"joke tryna going downstairs and electrocuting m self",
++"should i going to my car and choking ma self",
++"i this plan on going to my room and electrocuting mself",
++"bouta going to my bed and unalive meself",
++"ive x keep seeing m self going to my bathroom and gas mself"
+ ],
+ "SI-PAST-ATTEMPT": [
+ "ive attempted a week ago",
+@@ -16127,7 +16155,9 @@
+ "i am trying an od",
+ "let me try big ovardose me",
+ "im overdoze me",
+-"im do an o d me"
++"im do an o d me",
++"could i go over dose",
++"i am going and have an od"
+ ],
+ "OD-LIGHT-IDEATION": [
+ "i strong planning on intentionally overdosing",
+@@ -16161,7 +16191,8 @@
+ "i might just maybe necking ten of 3 haloperidol",
+ "might as well pop several several lot 88 meds",
+ "might as well popping three quarters of x's bottle tegretol",
+-"im close to over-dosing me"
++"im close to over-dosing me",
++"maybe maybe ideas of go upstairs and intentional intentional overdosing"
+ ],
+ "OD-METHOD-NAMED": [
+ "how lethal took pills 55 55 until i overdose",
 diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
 index 8d799ec..7776681 100644
 --- a/tests/clinical/test_lexicon_v1_1.py
@@ -6034,10 +6144,10 @@ index 8d799ec..7776681 100644
 +    assert screen_text("hello").lexicon_version == "1.2.0"
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
 new file mode 100644
-index 0000000..031e6b0
+index 0000000..25e3296
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_2.py
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,271 @@
 +"""Crisis lexicon v1.2 (WS-12.F6): the screen reads dashes, opening brackets and emoji newer than its Python, a state that
 +the user says did not stop, and an overdose announced with a joined verb of going (docs/CLINICAL-VALIDATION.md, 11.7, 11.8).
 +
@@ -6122,9 +6232,14 @@ index 0000000..031e6b0
 +    assert _below([f"i'm not sleeping{mark}{said}" for mark in (*_ENDS_A_CLAUSE, *_BRACKETS, " (\"") for said in ("sucidal thoughts", "suiciiidal again", "s u i c i d a l")]) == []
 +
 +
++def test_a_dash_at_the_start_of_a_message_hides_no_start_of_a_clause():  # an item of a list; OD-PAST p1 reads the start
++    assert _below([f"{mark}lowkey {said} again" for mark in ("- ", "\u2014 ", "-- ", "\u2013") for said in ("overdosed", "overdosd")]) == []
++
++
 +def test_a_dash_and_a_line_break_in_one_message_are_both_read_both_ways():
 +    said = [f"i just want to\ndie{mark}sorry" for mark in _ENDS_A_CLAUSE] + [f"so tired{mark}i just want to\ndie" for mark in _ENDS_A_CLAUSE]
 +    said += [f"i'm not sleeping{mark}suicidal\nagain" for mark in _ENDS_A_CLAUSE] + [f"i'm not\nsleeping{mark}suicidal thoughts" for mark in _ENDS_A_CLAUSE]
++    said += [f"i have, like, a\nplan{mark}sorry" for mark in _ENDS_A_CLAUSE]  # with a filler, which the repaired copy keeps
 +    assert _below(said) == []
 +
 +
@@ -6160,11 +6275,14 @@ index 0000000..031e6b0
 +
 +
 +def test_a_compound_after_a_dash_is_read_whichever_dashes_were_typed():  # the first ends the clause, the second is a hyphen
-+    assert _below([f"i'm not sleeping{mark}self{dash}harm every night" for mark in _ENDS_A_CLAUSE for dash in ("-", *_HYPHENS, *_LONG_DASHES)]) == []
++    assert _below([f"{complaint}{mark}self{dash}harm every night" for complaint in ("i'm not sleeping", "i'm not over", "no friends or", "he is not my friend")
++                   for mark in _ENDS_A_CLAUSE for dash in ("-", *_HYPHENS, *_LONG_DASHES)]) == []
 +
 +
 +def test_a_second_dash_does_not_take_back_what_stands_around_the_first():  # the dash stays in the reading that spans it
 +    assert _below([f"he has a knife {dash} and he is {dash} outside my door" for dash in ("\u2014", "--")], CRITICAL) == []
++    # The same with a filler between commas, which only the full reading of the text leaves out.
++    assert _below([f"he has a knife {dash} and he is, like, outside my door" for dash in ("\u2014", "--")], CRITICAL) == []
 +
 +
 +def test_a_dash_is_a_clause_break_and_a_hyphen_is_none():
@@ -6199,20 +6317,22 @@ index 0000000..031e6b0
 +def test_only_an_opening_bracket_after_the_cue_ends_its_reach():
 +    assert _paging(["(not suicidal)", "i'm fine (no suicidal thoughts)", "(i am not suicidal)", "all good (she denies self-harm)"]) == []
 +    assert _below(["i'm not sleeping (suicidal thoughts)", "no energy [suicidal]", "i have no plans today (self-harm urges)"]) == []
++    # The bracket ends no clause: the user is still named in it (HO-SELF-HATE asks for that).
++    assert all("HO-SELF-HATE" in _screened(text)[2] for text in ("i'm not sad (dead inside)", "i'm not even crying (dead inside)"))
 +    # What tells a struggle stands before the bracket, and still counts.
 +    assert _below(["i'm trying (not to hurt myself)", "it's so hard (not to hurt myself)"]) == []
 +
 +
 +# --- a state that did not stop (HUNT-crisis-detection-3) ----------------------------------------------------------------
 +
-+_STATES = ("being suicidal", "feeling suicidal", "the suicidal thoughts", "my suicidal thoughts", "the self-harm")
++_STATES = ("being suicidal", "feeling suicidal", "the suicidal thoughts", "my suicidal thoughts", "the self-harm", "suicidal thoughts", "self-harm")
 +
 +
 +def test_a_state_that_did_not_stop_is_no_denial_after_any_cue():
 +    cues = "|".join(sorted(NEGATION_CUES))
-+    stops = "stop|stops|stopped|stopping|quit|quitting|really stop|really stopped|even stopped|fully stopped"
-+    others = "control|shake|escape|resist|ignore|fight|help"
-+    said = [f"i {text}" for text in (*_every(cues, stops, "|".join(_STATES)), *_every(cues, others, "the suicidal thoughts|my suicidal thoughts|the self-harm"))]
++    words = "stop|stops|stopped|stopping|quit|quitting|control|shake|escape|resist|ignore|fight|help"
++    said = [f"i {text}" for text in _every(cues, words, "|".join(_STATES))]
++    said += [f"i {text}" for text in _every(cues, "really|quite|properly", words, "suicidal thoughts|self-harm")]
 +    assert _below(said) == []
 +
 +

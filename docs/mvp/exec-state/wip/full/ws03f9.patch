@@ -1416,10 +1416,10 @@ index 0000000..be67277
 +    return 0
 diff --git a/deploy/aws/sops_shell.py b/deploy/aws/sops_shell.py
 new file mode 100644
-index 0000000..24677a6
+index 0000000..250066f
 --- /dev/null
 +++ b/deploy/aws/sops_shell.py
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,209 @@
 +"""The shell for the encrypted file, and the mail login of Amazon SES (WS-03.F9; D-07, D-12).
 +
 +Both use the tools image of deploy/sops/Dockerfile, without a network. Docker Desktop shows every file of Windows as readable for
@@ -1590,7 +1590,10 @@ index 0000000..24677a6
 +        delete = aws_command(app, "admin", f"iam delete-access-key {change} {off[0]}")
 +        if len(off) == len(present):
 +            return (f"{said}Both are switched off, so nothing can send with them. Delete one now and repeat the command:\n  {delete}\n"
-+                    f"A host that is already running sends no crisis mail until it has the new login: commit the file, then {command('ship')}")
++                    "A host that is already running sends no crisis mail until it has the new login: commit the file, then:\n"
++                    f"  {command('ship --rev COMMIT --apply')}\n"
++                    "  COMMIT is the full id in the first line of: git log -1. When users are on the host, first make a base backup, and on the host "
++                    "follow docs/runbooks/deploy.md, Upgrade")
 +        return (f"{said}{off[0]} is switched off, so nothing can send with it. When a host is already running, first see that its mails arrive. "
 +                f"When there is no host yet, there is nothing to wait for. Then delete it and repeat the command:\n  {delete}")
 +    return (f"{said}Never guess: without its key the host sends no crisis mail. When there is no host yet, neither key is in use: go to step 3 with "
@@ -2951,7 +2954,7 @@ index 0000000..714a283
 +    assert callable(seen[0]) and seen[0] not in (before, signal.SIG_IGN) and signal.getsignal(signal.SIGINT) is before
 diff --git a/tests/scripts/test_aws_setup.py b/tests/scripts/test_aws_setup.py
 new file mode 100644
-index 0000000..08f5c9c
+index 0000000..a31f276
 --- /dev/null
 +++ b/tests/scripts/test_aws_setup.py
 @@ -0,0 +1,2331 @@
@@ -3400,7 +3403,7 @@ index 0000000..08f5c9c
 +                continue
 +            where, (text,) = f"{path.name}:{node.lineno}", node.args
 +            assert isinstance(text, (ast.Constant, ast.JoinedStr)), f"{where}: the command must stand in the code"
-+            for key in stacks.STACKS:
++            for key in (*stacks.STACKS, "replace-host"):
 +                parts = [text] if isinstance(text, ast.Constant) else [
 +                    part if isinstance(part, ast.Constant) else ast.Constant(
 +                        stacks._command_of(key) if ast.unparse(part.value) == "_command_of(key)" else "VALUE") for part in text.values]

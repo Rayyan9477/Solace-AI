@@ -280,7 +280,7 @@ index 222f7c3..e36d61f 100644
  ### 11.11 How to change the lexicon
  
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index b5e6572..5178eb6 100644
+index b5e6572..f83a816 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
 @@ -163,6 +163,10 @@ the level of the plan is.
@@ -289,8 +289,8 @@ index b5e6572..5178eb6 100644
    on-call clinicians.
 +- The public crisis-alert routes allow 60 requests a minute for one address
 +  (links) or one user (by id). A flood from very many addresses can still make
-+  the links answer "try again"; the pages go out, and a clinician who signs in
-+  can acknowledge by id.
++  the links answer "try again" and the pages come later. A clinician who signs
++  in can still acknowledge by id.
  - Pages are mails. SMS is built but stays off (`SMS_ENABLED` stays `false`)
    until a provider is under a BAA. Push notifications are not built.
  - A service that hangs within 15 seconds of its first start is restarted
@@ -1171,9 +1171,18 @@ index 0de4c91..9c9a2ed 100644
  
      async def send_email(
 diff --git a/services/notification-service/src/infrastructure/crisis_alert_repository.py b/services/notification-service/src/infrastructure/crisis_alert_repository.py
-index e67b351..7c810fa 100644
+index e67b351..3681f5c 100644
 --- a/services/notification-service/src/infrastructure/crisis_alert_repository.py
 +++ b/services/notification-service/src/infrastructure/crisis_alert_repository.py
+@@ -10,7 +10,7 @@ from __future__ import annotations
+ import asyncio
+ import secrets
+ from collections.abc import AsyncIterator, Callable, Sequence
+-from contextlib import AbstractAsyncContextManager, asynccontextmanager
++from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+ from dataclasses import dataclass, fields, replace
+ from datetime import datetime, timedelta
+ from typing import Any, Protocol
 @@ -20,12 +20,24 @@ from solace_clinical.fusion import level_rank
  from solace_common.enums import CrisisLevel
  from solace_events.postgres_stores import bounded_connection, bounded_transaction
@@ -1325,7 +1334,7 @@ index e67b351..7c810fa 100644
  
      async def count_open(self) -> int: ...
  
-@@ -241,6 +298,17 @@ class PostgresCrisisAlertRepository:
+@@ -241,6 +298,15 @@ class PostgresCrisisAlertRepository:
  
      def __init__(self, pool: Any) -> None:
          self._pool = pool
@@ -1334,16 +1343,14 @@ index e67b351..7c810fa 100644
 +    @asynccontextmanager
 +    async def _link_turn(self) -> AsyncIterator[None]:
 +        """One of the ``LINK_CONNECTIONS`` turns. ``TimeoutError`` when none is free within ``LINK_WAIT_SECONDS``."""
-+        async with asyncio.timeout(LINK_WAIT_SECONDS):
-+            await self._link_turns.acquire()
-+        try:
++        async with AsyncExitStack() as held:
++            async with asyncio.timeout(LINK_WAIT_SECONDS):  # for the turn only, not for what is done in it
++                await held.enter_async_context(self._link_turns)
 +            yield
-+        finally:
-+            self._link_turns.release()
  
      @asynccontextmanager
      async def transaction(self) -> AsyncIterator[Any]:
-@@ -294,8 +362,15 @@ class PostgresCrisisAlertRepository:
+@@ -294,8 +360,15 @@ class PostgresCrisisAlertRepository:
                                 hash_ack_token(raw), alert_id, recipient_hash, now, now + timedelta(seconds=ttl_seconds))
          return raw
  
@@ -1360,7 +1367,7 @@ index e67b351..7c810fa 100644
              return _episode(await conn.fetchrow(
                  _SELECT_EPISODE + " JOIN crisis_alert_ack_tokens t USING (alert_id) "
                  "WHERE t.token_hash = $1 AND t.expires_at > $2 AND (t.used_at IS NULL OR status <> 'open')",
-@@ -303,7 +378,7 @@ class PostgresCrisisAlertRepository:
+@@ -303,7 +376,7 @@ class PostgresCrisisAlertRepository:
  
      async def acknowledge_with_token(self, raw: str, *, now: datetime, shown_level: str | None = None) -> AckResult:
          token_hash = hash_ack_token(raw)
@@ -1369,7 +1376,7 @@ index e67b351..7c810fa 100644
              token = await conn.fetchrow("SELECT alert_id, expires_at FROM crisis_alert_ack_tokens WHERE token_hash = $1",
                                          token_hash)
              if token is None:
-@@ -325,28 +400,33 @@ class PostgresCrisisAlertRepository:
+@@ -325,28 +398,33 @@ class PostgresCrisisAlertRepository:
              return await self._acknowledge(conn, episode.alert_id, clinician_id=None, token_hash=token_hash, now=now)
  
      async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID | None, now: datetime,
@@ -1408,7 +1415,7 @@ index e67b351..7c810fa 100644
              await conn.execute("UPDATE crisis_alerts SET status = 'resolved', resolved_by = $2, resolved_at = $3 "
                                 "WHERE alert_id = $1", alert_id, clinician_id, now)
              return AckResult(AckOutcome.RESOLVED, alert_id, now)
-@@ -372,7 +452,8 @@ class PostgresCrisisAlertRepository:
+@@ -372,7 +450,8 @@ class PostgresCrisisAlertRepository:
  
      async def owed_updates(self, *, window_seconds: int, limit: int = 100) -> list[CrisisEpisode]:
          return await self._episodes(" WHERE status = 'acknowledged' AND last_event_at > COALESCE(acknowledged_at, '-infinity') "
@@ -1418,7 +1425,7 @@ index e67b351..7c810fa 100644
                                      "ORDER BY last_event_at, alert_id LIMIT $2", timedelta(seconds=window_seconds), limit)
  
      async def due_for_repage(self, *, now: datetime, after_seconds: int, max_repages: int) -> list[CrisisEpisode]:
-@@ -391,9 +472,13 @@ class PostgresCrisisAlertRepository:
+@@ -391,9 +470,13 @@ class PostgresCrisisAlertRepository:
                  "last_paged_at = $3 WHERE alert_id = $1 AND status = 'open' AND repage_count = $2" + _RETURNING_EPISODE,
                  alert_id, expected_repage_count, now))
  
@@ -1434,7 +1441,7 @@ index e67b351..7c810fa 100644
  
      async def count_open(self) -> int:
          async with bounded_connection(self._pool) as conn:
-@@ -573,6 +658,14 @@ class InMemoryCrisisAlertRepository:
+@@ -573,6 +656,14 @@ class InMemoryCrisisAlertRepository:
              self._tokens[hash_ack_token(raw)] = _Token(alert_id, now + timedelta(seconds=ttl_seconds))
          return raw
  
@@ -1449,7 +1456,7 @@ index e67b351..7c810fa 100644
      async def peek_ack_token(self, raw: str, *, now: datetime) -> CrisisEpisode | None:
          token = self._tokens.get(hash_ack_token(raw))
          if token is None or token.expires_at <= now:
-@@ -596,16 +689,20 @@ class InMemoryCrisisAlertRepository:
+@@ -596,16 +687,20 @@ class InMemoryCrisisAlertRepository:
              return self._acknowledge(episode, clinician_id=None, now=now)
  
      async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID | None, now: datetime,
@@ -1471,7 +1478,7 @@ index e67b351..7c810fa 100644
              return self._acknowledge(episode, clinician_id=clinician_id, now=episode.acknowledged_at if nameless else now)
  
      def _acknowledge(self, episode: CrisisEpisode, *, clinician_id: UUID | None, now: datetime) -> AckResult:
-@@ -613,13 +710,15 @@ class InMemoryCrisisAlertRepository:
+@@ -613,13 +708,15 @@ class InMemoryCrisisAlertRepository:
                                                     acknowledged_at=now)
          return AckResult(AckOutcome.ACKNOWLEDGED, episode.alert_id, now)
  
@@ -1490,7 +1497,7 @@ index e67b351..7c810fa 100644
              self._episodes[alert_id] = replace(episode, status="resolved", resolved_by=clinician_id, resolved_at=now)
              return AckResult(AckOutcome.RESOLVED, alert_id, now)
  
-@@ -635,7 +734,8 @@ class InMemoryCrisisAlertRepository:
+@@ -635,7 +732,8 @@ class InMemoryCrisisAlertRepository:
          window = timedelta(seconds=window_seconds)
          found = [e for e in self._episodes.values()
                   if e.status == "acknowledged" and (e.acknowledged_at is None or e.last_event_at > e.acknowledged_at)
@@ -1500,7 +1507,7 @@ index e67b351..7c810fa 100644
          return [_copy(e) for e in sorted(found, key=lambda e: e.last_event_at)[:limit]]
  
      async def due_for_repage(self, *, now: datetime, after_seconds: int, max_repages: int) -> list[CrisisEpisode]:
-@@ -653,8 +753,14 @@ class InMemoryCrisisAlertRepository:
+@@ -653,8 +751,14 @@ class InMemoryCrisisAlertRepository:
                                                 pages_requested=stored.pages_requested + 1, last_paged_at=now)
              return _copy(self._episodes[alert_id])
  
@@ -3020,7 +3027,7 @@ index 237a8db..6eda966 100644
  
  class StartupDependencyError(RuntimeError):
 diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
-index 4eaa41b..7848daf 100644
+index 4eaa41b..ab68756 100644
 --- a/src/solace_security/rate_limit.py
 +++ b/src/solace_security/rate_limit.py
 @@ -28,6 +28,7 @@ It stays decoupled from both the limiter implementation and the auth stack:
@@ -3225,7 +3232,7 @@ index 4eaa41b..7848daf 100644
              trusted_proxy_hops=hops,
              route_resolver=lambda request: classify_route(request.url.path)[0],
              auth_route_predicate=lambda path: classify_route(path)[1],
-+            only_paths=() if spec.edge else spec.public_paths,
++            only_paths=getattr(spec, "public_paths", ()),  # empty for an edge service: all of it counts
          ),
      )
      logger.info(
@@ -4162,7 +4169,7 @@ index 881f63d..0ffde66 100644
 +    assert (await raising.get(ep.alert_id)).last_update_sent_at is None
 diff --git a/tests/solace_security/test_ws13_f11_crisis_alert_limits.py b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
 new file mode 100644
-index 0000000..80e1f05
+index 0000000..9d0d2a2
 --- /dev/null
 +++ b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
 @@ -0,0 +1,130 @@
@@ -4291,7 +4298,7 @@ index 0000000..80e1f05
 +    monkeypatch.setattr(rate_limit, "CRISIS_ALERT_REFUSAL_SECONDS", 30.0)
 +    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"chat-message": 1}')
 +    app = FastAPI()
-+    install_rate_limiting(app, SimpleNamespace(service_name="orchestrator-service", environment="development", edge=True), force=True)
++    install_rate_limiting(app, SimpleNamespace(service_name="orchestrator-service", environment="development"), force=True)
 +    began = time.monotonic()
 +    answers = [TestClient(app).post("/api/v1/orchestrator/chat", headers=ADDRESS) for _ in range(2)]
 +    assert answers[-1].status_code == 429 and "crisis_resources" in answers[-1].json()

@@ -84,17 +84,18 @@ index fd365dd..11ec5fd 100644
        <<: [*app-env, *data-plane-env, *llm-env]
        ORCHESTRATOR_ENVIRONMENT: ${ENVIRONMENT:-development}
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 222f7c3..94181f3 100644
+index 222f7c3..c4d03ca 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
-@@ -1713,6 +1713,26 @@ therapy.
+@@ -1713,6 +1713,28 @@ therapy.
     only the watch below counts as ELEVATED. After a timeout, or when the client leaves during the check, both services
     may report it, and it then counts twice.
  
 +**One sentence in two messages (WS-11.F6, HUNT-crisis-detection-4; provisional).** The checks above see one message at a
 +time, so a disclosure that is sent as two messages was found by none of them. The orchestrator now also reads the last
 +message of the user and the new one together, joined with a space, when both are in the same conversation and the first
-+one was sent at most 120 seconds before the second. How it counts:
++one was sent at most 120 seconds before the second. They are joined in the order in which they were sent, also when the
++answer of the safety service to the second one came first, or both came in one batch. How it counts:
 +
 +- Only the lexicon reads them together. The safety service and the LLM classifier still get the new message alone.
 +- Only a rule that needs both messages counts: it matches neither message alone, nor one of them beside words that say
@@ -103,7 +104,8 @@ index 222f7c3..94181f3 100644
 +  any other message; ELEVATED shows the resources and goes to the monitoring summary.
 +- A first message that paged is not read again. A message that is HIGH or CRITICAL by itself is answered at once, without
 +  this reading.
-+- *Not read:* a sentence in three or more messages, or with another message in between; a first message in another
++- *Not read:* a sentence in three or more messages, or with another message in between; a message that was sent before a
++  page of the same conversation, with one that came later; a first message in another
 +  conversation, one that was refused, and one of a client that sends no `thread_id`; more than 500 characters on each side of
 +  the border; a conversation that cannot be read from the database, or that the turn does not get before its time is up
 +  or the client leaves.
@@ -114,22 +116,26 @@ index 222f7c3..94181f3 100644
  **The category of an LLM crisis.** When the classifier names a crisis but no known category, the page says
  `imminent_danger`.
  
-@@ -1825,8 +1845,12 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
+@@ -1825,8 +1847,16 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
  
  - While it runs, every reply has the footer, and a LOW level or a safety check without an answer counts as ELEVATED.
  - The watch pages nobody. A new crisis pages, and starts the watch again.
 -- It belongs to a conversation (`thread_id`). A client that sends no `thread_id` starts a new conversation with every
 -  message and so has no watch. A message that is refused starts none.
 +- It belongs to a conversation (`thread_id`). The person takes it along (WS-11.F6): in every other conversation of theirs
-+  the first message after the crisis starts a watch too, for the time that is left and 3 turns of that conversation. So a client that sends no `thread_id`, and starts
-+  a new conversation with every message, is watched as well. A refused message at HIGH or CRITICAL does the same. A
-+  message that was sent before the crisis is not one after it. The process of the orchestrator remembers this, not the
++  the first message after the crisis starts a watch too, for the time that is left and 3 turns of that conversation. New
++  conversations are no longer added once the person has sent 3 messages after the crisis, in whichever conversations, and
++  the 30 minutes have passed; and at the latest 24 hours after these 30 minutes, also when they have sent fewer. The
++  conversations that have the watch already go on with it until their own end. So a client that sends no `thread_id`, and starts
++  a new conversation with every message, is watched as well, for 3 messages and 30 minutes. A refused message at HIGH or CRITICAL does the same. A
++  message that was sent before the crisis is not one after it. A conversation that had a crisis of its own keeps that
++  one too, and the therapy service is still told of it. The process of the orchestrator remembers this, not the
 +  database: after a restart only the conversations that had the watch already go on with it, and the therapy service with
 +  its own watch (below).
  - The watch is stored with the conversation, encrypted in the database, and goes on after a restart. When the stored
    conversation cannot be read, the turn counts as watched. A process that dies during a turn loses the messages of that
    turn, and the watch when that turn started it.
-@@ -1835,7 +1859,8 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
+@@ -1835,7 +1865,8 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
  - The therapy service has a third watch over its own replies, per person: every therapy session of theirs knows of it
    (WS-15.F5). After a HIGH or CRITICAL message it runs until both 3 turns and 30 minutes have passed; the orchestrator
    reports one that it answered itself (§6). While it runs a LOW message counts as ELEVATED and the reply shows the crisis
@@ -139,14 +145,15 @@ index 222f7c3..94181f3 100644
  
  **Raises of the safety service (WS-12.6)**
  
-@@ -2015,6 +2040,10 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -2015,6 +2046,11 @@ Each one names its decision. The words and levels of the lexicon itself are aske
  
  27. (D-05) Version 1.1 of the lexicon reads sixteen more classes of danger and no longer pages for three ordinary kinds of message (§11.7 and the last tables of §11.8). Are its
      levels right, and may it go into the pilot before anybody has answered questions 10 to 12 of §11.12?
 +28. (D-05) The last message of a person and the new one are read together when they are at most 120 seconds apart. Is this
 +    time right, and is the price right: about 3 in 1000 pairs of ordinary messages that come close to a rule would page?
 +29. (D-06) After a crisis every conversation of the person shows the resources, and not only the one of the crisis. Is that
-+    right?
++    right? A new conversation starts to show them only within the 3 messages and 30 minutes of the person, and at the
++    latest 24 hours after these 30 minutes. Is a day right for somebody who comes back later, or should it be longer?
  
  ### 11.11 How to change the lexicon
  
@@ -5948,7 +5955,7 @@ index c64d863..1ba28c2 100644
      def _build_state_update(self, style: StyleParametersDTO) -> dict[str, Any]:
          """Build state update from style parameters."""
 diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
-index d6788af..65177ae 100644
+index d6788af..d47299e 100644
 --- a/services/orchestrator_service/src/agents/therapy_agent.py
 +++ b/services/orchestrator_service/src/agents/therapy_agent.py
 @@ -13,8 +13,7 @@ import structlog
@@ -5970,16 +5977,18 @@ index d6788af..65177ae 100644
  from .provider_sessions import (
      ProviderRisk,
      answer_body,
-@@ -262,6 +261,8 @@ def _running_watch(state: OrchestratorState) -> dict[str, Any] | None:
+@@ -262,6 +261,10 @@ def _running_watch(state: OrchestratorState) -> dict[str, Any] | None:
      if not (state.get("safety_flags") or {}).get("watch_active"):
          return None
      watch: dict[str, Any] = state.get("crisis_watch") or {}
 +    if watch.get("elsewhere"):  # a crisis of another chat, of which the provider has its report
-+        return None
++        if not watch.get("own"):
++            return None
++        watch = watch["own"]  # and one of this chat before it, which still runs
      try:
          times = {name: datetime.fromisoformat(watch[name]) for name in ("started_at", "until")}
          turns = watch["turns_remaining"]
-@@ -280,8 +281,7 @@ def _with_our_list(reply: str, locale: str | None) -> str:
+@@ -280,8 +283,7 @@ def _with_our_list(reply: str, locale: str | None) -> str:
      The provider lists them when it knows of a risk, and the graph adds them to each reply in a crisis watch and at
      ELEVATED, unless it finds its own list there. So the user would read every contact twice.
      """
@@ -5990,11 +5999,15 @@ index d6788af..65177ae 100644
      return reply.replace(listed, safety_footer(resources).partition("\n")[2])
  
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
-index dfb9f5d..aac2057 100644
+index dfb9f5d..797c88e 100644
 --- a/services/orchestrator_service/src/api.py
 +++ b/services/orchestrator_service/src/api.py
-@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
- from datetime import datetime, timezone
+@@ -16,10 +16,10 @@ from concurrent.futures import ThreadPoolExecutor
+ from contextlib import contextmanager, suppress
+ from contextvars import Context, ContextVar, copy_context
+ from dataclasses import dataclass, field, replace
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
  from functools import cache, partial
  from itertools import groupby
 -from typing import Annotated, Any, Literal
@@ -6272,7 +6285,15 @@ index dfb9f5d..aac2057 100644
  
      A batch with a HIGH or CRITICAL message is answered in time for that one. A message whose turn is not done by then
      gets the safe reply, or the one for the risk that its text shows or its turn has found, with the code
-@@ -2220,22 +2256,26 @@ async def process_batch_messages(
+@@ -2206,6 +2242,7 @@ async def process_batch_messages(
+     """
+     user_id, locale = current_user.user_id, current_user.locale
+     answer_by = received_at + CRISIS_ANSWER_SECONDS
++    sent_at = datetime.now(timezone.utc) - timedelta(seconds=_now() - received_at)
+     if not consent_ok(current_user):
+         trail.no_consent(status.HTTP_403_FORBIDDEN, count=len(messages))
+         return await _refusal(status.HTTP_403_FORBIDDEN, CONSENT_REQUIRED, _CONSENT_MESSAGE, graph_builder, user_id,
+@@ -2220,22 +2257,26 @@ async def process_batch_messages(
  
      with _paged_when_left(graph_builder, user_id, waiting, answer_by, locale=locale):
          # All threads are checked before the first turn. The screens say what is urgent: each turn screens again.
@@ -6304,7 +6325,19 @@ index dfb9f5d..aac2057 100644
  
          async def turn(item: int, place: _Place) -> ChatMessageResponse:
              waited = slots.locked()
-@@ -2267,9 +2307,9 @@ async def process_batch_messages(
+@@ -2250,8 +2291,10 @@ async def process_batch_messages(
+                     return await without_turn(item, place, AUTH_EXPIRED)
+                 # The wait for a slot is part of the time of a crisis reply. A calm turn would have none left.
+                 since = received_at if item in urgent else received_at + _now() - ready
++                # The user wrote the messages in their order, whichever turn starts or gets its thread first.
+                 return await _answer(graph_builder, registry, user_id, waiting.pop(item), since, place, turn_ids[item],
+-                                     item, locale=locale, on_risk=partial(risks.__setitem__, item))
++                                     item, locale=locale, on_risk=partial(risks.__setitem__, item),
++                                     sent_at=sent_at + timedelta(microseconds=item))
+             finally:
+                 slots.release()
+ 
+@@ -2267,9 +2310,9 @@ async def process_batch_messages(
  
          # The slots are given in the order in which the tasks start. A refused message needs none.
          calls = {
@@ -6316,7 +6349,7 @@ index dfb9f5d..aac2057 100644
          }
          try:
              await _batch_answered(calls.values(), bool(urgent), answer_by)
-@@ -2287,12 +2327,14 @@ async def process_batch_messages(
+@@ -2287,12 +2330,14 @@ async def process_batch_messages(
                  crisis = risks.get(item)
                  if crisis is None and ranks[item] >= risk_rank(CrisisLevel.ELEVATED):
                      crisis = _local_crisis(sent.message, locale=locale)
@@ -6464,7 +6497,7 @@ index 877d85e..1c957f2 100644
      "screen_message",
      "screen_reply",
 diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
-index f023482..516d5ad 100644
+index f023482..8de76e3 100644
 --- a/services/orchestrator_service/src/langgraph/graph_builder.py
 +++ b/services/orchestrator_service/src/langgraph/graph_builder.py
 @@ -38,6 +38,7 @@ from ..events import (
@@ -6493,18 +6526,19 @@ index f023482..516d5ad 100644
      """
      response_text: str
      crisis: CrisisInfo | None
-@@ -506,6 +509,10 @@ CHECKPOINT_UNAVAILABLE = "checkpoint_unavailable"
+@@ -506,6 +509,11 @@ CHECKPOINT_UNAVAILABLE = "checkpoint_unavailable"
  # The crisis watch (D-06): it ends when both have passed. Clinical values, so not settings.
  CRISIS_WATCH_TURNS = 3
  CRISIS_WATCH_MINUTES = 30
-+# A message is also read together with the user's last one, when that is not older (WS-11.F6). A clinical value too.
++# A message is also read together with the user's one before it, when that is not older (WS-11.F6). A clinical value too.
 +JOINED_MESSAGES_SECONDS = 120
-+# So long after its end this process forgets the watch of a person who has not written since.
++# So long after its time is over the watch of a person ends too when they have not sent their three messages: from then
++# on only the threads that have the watch already go on with it.
 +_PERSON_WATCH_KEPT = timedelta(days=1)
  
  # IF-06 label of a level that the graph raised without saying who detected it.
  _GRAPH_DETECTION_LAYER = 3
-@@ -515,6 +522,8 @@ _UNANSWERED_CHECKS = frozenset({"timeout", "error", "unauthorized"})
+@@ -515,6 +523,8 @@ _UNANSWERED_CHECKS = frozenset({"timeout", "error", "unauthorized"})
  _BOOKKEEPING_AGENTS = frozenset({AgentType.SUPERVISOR.value, AgentType.AGGREGATOR.value, AgentType.MEMORY.value})
  # At shutdown, how long a first publish may still run before the last attempt (4 s of the closer's 5) begins.
  _LAST_PUBLISH_SECONDS = 0.5
@@ -6513,16 +6547,53 @@ index f023482..516d5ad 100644
  # How long a reply may wait for a watch that the graph did not store.
  _WATCH_SAVE_SECONDS = 0.5
  # How long the write of such a watch, or of a shown reply, may hold the thread; less than a crisis turn waits for it.
-@@ -745,6 +754,8 @@ class OrchestratorGraphBuilder:
+@@ -653,6 +663,35 @@ def _read_watch(value: Any) -> tuple[datetime, datetime, int]:
+     return started_at, until, turns
+ 
+ 
++def _turns_after(page: _TurnPage, watch: dict[str, Any]) -> int:
++    """The turns that remain of ``watch`` after that of ``page``. One that was sent before the crisis does not count."""
++    started_at, _, turns = _read_watch(watch)
++    return max(0, turns - 1) if page.message_at >= started_at else turns
++
++
++def _own_watch(value: dict[str, Any] | None) -> dict[str, Any] | None:
++    """The watch of the last crisis of the thread itself, in the value of its ``crisis_watch`` channel."""
++    return value.get("own") if value and value.get("elsewhere") else value
++
++
++def _sent_next_to(messages: list[dict[str, Any]], sent_at: datetime) -> list[tuple[datetime, str, bool]]:
++    """
++    The messages of the user that were sent directly before and after ``sent_at``, when they are near enough to be read
++    with that one: when, the text, and whether it was sent after it.
++
++    A turn does not wait for the one before it until its safety check is done, so the history can have a message already
++    that was sent after this one.
++    """
++    sent = [(datetime.fromisoformat(message["timestamp"]), message["content"]) for message in messages
++            if message.get("role") == "user"]
++    # Messages of one time stay in the order of the history.
++    near = sorted(((at, content) for at, content in sent
++                   if abs(sent_at - at) <= timedelta(seconds=JOINED_MESSAGES_SECONDS)), key=lambda message: message[0])
++    before = [(at, content, False) for at, content in near if at <= sent_at]
++    after = [(at, content, True) for at, content in near if at > sent_at]
++    return [*before[-1:], *after[:1]]
++
++
+ def _watched_flags(flags: dict[str, Any]) -> dict[str, Any]:
+     """``flags`` during a crisis watch: a LOW level, or a check without an answer, counts as ELEVATED."""
+     flags = {**flags, "watch_active": True}
+@@ -745,6 +784,9 @@ class OrchestratorGraphBuilder:
          # By thread: a crisis watch that the checkpoint does not hold yet. It wins over the stored one. An entry
          # leaves when it is stored; without a checkpointer it stays until the watch ends.
          self._unsaved_watches: dict[str, dict[str, Any]] = {}
-+        # By person (``_person``): the watch of their last crisis, for their other threads. This process only.
++        # By person (``_person``): the watch of their last crisis, for their other threads. It counts the turns in all of
++        # them. This process only.
 +        self._person_watches: dict[str, dict[str, Any]] = {}
          # By thread: the task that stores its unsaved watch, and the watches of the turns that are not answered yet.
          self._watch_saves: dict[str, asyncio.Task[bool]] = {}
          self._open_turns: dict[str, set[_TurnWatch]] = {}
-@@ -938,6 +949,11 @@ class OrchestratorGraphBuilder:
+@@ -938,6 +980,11 @@ class OrchestratorGraphBuilder:
          """The name of the user's thread in the checkpoints and in the maps of this builder."""
          return checkpoint_key(self._key_codec, user_id, thread_id)
  
@@ -6534,7 +6605,7 @@ index f023482..516d5ad 100644
      async def delete_threads(self, thread_ids: Sequence[str], *, user_id: str | UUID) -> int:
          """
          Delete threads of the user with everything that is stored of them (D-24); return how many had a checkpoint.
-@@ -962,7 +978,12 @@ class OrchestratorGraphBuilder:
+@@ -962,7 +1009,12 @@ class OrchestratorGraphBuilder:
          """
          in_use = [*self._thread_locks, *self._open_turns, *self._unsaved_watches,
                    *(turn.key for turn in self._reply_saves.values())]
@@ -6548,7 +6619,34 @@ index f023482..516d5ad 100644
  
      async def _delete_stored(self, keys: Sequence[str]) -> int:
          if self._checkpointer is None:
-@@ -1139,6 +1160,8 @@ class OrchestratorGraphBuilder:
+@@ -1067,6 +1119,7 @@ class OrchestratorGraphBuilder:
+         channel: Literal["rest", "ws"],
+         locale: str | None = None,
+         received_at: float | None = None,
++        sent_at: datetime | None = None,
+         on_risk: Callable[[CrisisInfo], None] | None = None,
+     ) -> TurnResult:
+         """
+@@ -1091,6 +1144,8 @@ class OrchestratorGraphBuilder:
+             channel: How the message came in
+             locale: The raw ``loc`` claim of the access token
+             received_at: When the message came in, on the clock of the event loop; now when it is not given
++            sent_at: When the user sent the message, which says which of two came first; ``received_at`` when it is not
++                given
+             on_risk: Called with the crisis object when the turn finds a level of ELEVATED or above, and again when it
+                 finds a higher one: for a caller that may answer before the turn is done
+ 
+@@ -1102,7 +1157,8 @@ class OrchestratorGraphBuilder:
+         watch = _TurnWatch(key=key, entered_at=self._clock())
+         waited = 0.0 if received_at is None else max(0.0, entry - received_at)
+         page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=_turn_uuid(turn_id), watch=watch,
+-                         on_risk=on_risk, locale=locale, message_at=watch.entered_at - timedelta(seconds=waited))
++                         on_risk=on_risk, locale=locale,
++                         message_at=sent_at or watch.entered_at - timedelta(seconds=waited))
+         self._open_turns.setdefault(key, set()).add(watch)
+         try:
+             with _turn_identity(user_id, page.turn_id):
+@@ -1139,6 +1195,8 @@ class OrchestratorGraphBuilder:
              metadata={"via_websocket": True} if channel == "ws" else None,
          )
          state["safety_flags"] = self._screen_flags(screen)
@@ -6557,7 +6655,7 @@ index f023482..516d5ad 100644
          found: list[Any] = []
          try:
              result, failure = await self._run_graph(state, page, watch, deadline, found)
-@@ -1190,13 +1213,16 @@ class OrchestratorGraphBuilder:
+@@ -1190,13 +1248,16 @@ class OrchestratorGraphBuilder:
          turn_id: UUID,
          channel: Literal["rest", "ws"],
          locale: str | None = None,
@@ -6575,7 +6673,7 @@ index f023482..516d5ad 100644
  
          Returns:
              The crisis object at ELEVATED or above, else None
-@@ -1208,12 +1234,15 @@ class OrchestratorGraphBuilder:
+@@ -1208,12 +1269,15 @@ class OrchestratorGraphBuilder:
                  local = screen_local(message)
                  page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=turn_id, message_at=self._clock())
                  if risk_rank(local.level) < risk_rank(CrisisLevel.ELEVATED):
@@ -6591,7 +6689,7 @@ index f023482..516d5ad 100644
                  self._report_risk(page, local.level, local.categories)
                  if page.level is not None:
                      CRISIS_DETECTED.labels(source="orchestrator", level=info.level).inc()
-@@ -1228,6 +1257,19 @@ class OrchestratorGraphBuilder:
+@@ -1228,6 +1292,19 @@ class OrchestratorGraphBuilder:
              info = info or _crisis_info(CrisisLevel.ELEVATED, (), resolve_locale(locale))
          return info
  
@@ -6611,7 +6709,7 @@ index f023482..516d5ad 100644
      def _screen_deadline(self, entry: float, received: float, message: str) -> float:
          """
          Until when the screen of a message may take that came in at ``received``, in a turn that knows this time.
-@@ -1308,32 +1350,66 @@ class OrchestratorGraphBuilder:
+@@ -1308,32 +1385,86 @@ class OrchestratorGraphBuilder:
          flags = self._found_flags(state, result, found)
          return _watched_flags(flags) if watch.active else flags
  
@@ -6629,11 +6727,29 @@ index f023482..516d5ad 100644
          }
 +
 +    def _watch_person(self, person: str, value: dict[str, Any]) -> None:
-+        """Watch the person in their other threads too. Those that began long ago, of others, are forgotten."""
++        """Watch the person in their other threads too. The watches of others that are over long ago are forgotten."""
 +        old = self._clock() - _PERSON_WATCH_KEPT
 +        self._person_watches = {known: watch for known, watch in self._person_watches.items()
 +                                if _read_watch(watch)[1] > old}
-+        self._person_watches[person] = value
++        self._person_watches[person] = {**value}  # its turns are counted apart from those of the thread
++
++    def _watch_of_person(self, page: _TurnPage) -> dict[str, Any] | None:
++        """
++        The watch of the last crisis of the person; None when it has ended, or the message was sent before that crisis.
++
++        It ends like that of a thread, after three messages in any of their threads and thirty minutes (D-06), and a day
++        after its time at the latest.
++        """
++        person = self._person(page.watch.key)
++        watch = self._person_watches.get(person)
++        if watch is None:
++            return None
++        started_at, until, turns = _read_watch(watch)
++        now = self._clock()
++        if now >= until and (turns == 0 or now >= until + _PERSON_WATCH_KEPT):
++            del self._person_watches[person]
++            return None
++        return watch if page.message_at >= started_at else None
 +
 +    def _with_person(self, page: _TurnPage, stored: Any) -> Any:
 +        """
@@ -6641,18 +6757,20 @@ index f023482..516d5ad 100644
 +        was sent after that crisis.
 +
 +        So a crisis is watched where the person goes on, also when it ran on a thread that stood in for this one, or was
-+        refused (D-06). The thread then has a copy with turns of its own, marked ``elsewhere``: therapy, which keeps its
-+        own watch of the person, is told of a crisis of this chat only.
++        refused (D-06). The thread then has a copy with turns of its own, marked ``elsewhere``. The copy keeps that of a
++        crisis of the thread itself as ``own``: therapy, which has its own watch of the person, is told of that one only,
++        and the message that paged is not read again.
 +        """
-+        of_person = self._person_watches.get(self._person(page.watch.key))
-+        if of_person is None or page.message_at < _read_watch(of_person)[0]:
++        of_person = self._watch_of_person(page)
++        if of_person is None:
 +            return stored
 +        try:
-+            if stored is None or _read_watch(of_person)[0] > _read_watch(stored)[0]:
-+                return {**of_person, "elsewhere": True}
-+            return stored
++            if stored is not None and _read_watch(of_person)[0] <= _read_watch(stored)[0]:
++                return stored
 +        except ValueError:  # ``stored`` is damaged, and the caller says so
 +            return stored
++        own = _own_watch(stored)
++        return {**of_person, "turns_remaining": CRISIS_WATCH_TURNS, "elsewhere": True, **({"own": own} if own else {})}
 +
 +    def _start_watch(self, watch: _TurnWatch, level: CrisisLevel) -> None:
 +        """Start the thread's watch, or start it again. Other turns see it from now on, stored or not."""
@@ -6685,53 +6803,59 @@ index f023482..516d5ad 100644
                  except Exception as e:
                      logger.error("orchestrator_crisis_watch_unreadable", error_type=type(e).__name__)
                      watch.unreadable = True
-@@ -1343,12 +1419,57 @@ class OrchestratorGraphBuilder:
+@@ -1343,37 +1474,103 @@ class OrchestratorGraphBuilder:
                  if started is not None:
                      stored, watch.unreadable = started, False
              if not watch.unreadable:
 -                self._count_turn(watch, stored)
-+                self._count_turn(watch, self._with_person(page, stored))
++                counted = self._with_person(page, stored)
++                self._count_for_person(page)
++                self._count_turn(page, watch, counted)
          watch.answered = True
          if not watch.unreadable:
              state["crisis_watch"] = watch.value
          if watch.active:
              state["safety_flags"] = _watched_flags(state["safety_flags"])
 +        return messages
-+
+ 
+-    def _count_turn(self, watch: _TurnWatch, stored: Any) -> None:
+-        if stored is None:
+-            watch.active = False
 +    async def _read_with_last(
 +        self, state: OrchestratorState, page: _TurnPage, watch: _TurnWatch, messages: list[dict[str, Any]]
 +    ) -> None:
 +        """
-+        Read the message together with the user's last one of ``messages``, which can hold the first half of its sentence.
++        Read the message together with the user's one before it of ``messages``, which can hold the first half of its
++        sentence, and with the one after it, when that got the thread first.
 +
 +        The lexicon alone does this, and what it finds can only raise the level of this turn, which then pages like any
 +        other. A message that has paged is not read again. Runs under the thread lock, so that the turn before it has
 +        ended.
 +        """
-+        last = next((message for message in reversed(messages) if message.get("role") == "user"), None)
-+        if page.level is not None or last is None:
++        if page.level is not None:
 +            return
++        found, text = [], state["current_message"]
 +        try:
-+            sent_at = datetime.fromisoformat(last["timestamp"])
-+            if abs(page.message_at - sent_at) > timedelta(seconds=JOINED_MESSAGES_SECONDS):
-+                return
-+            own = watch.value is not None and not watch.value.get("elsewhere")
-+            if own and _read_watch(watch.value)[0] >= sent_at:
-+                return
-+            both = await asyncio.to_thread(screen_across, last["content"], state["current_message"])
++            own = _own_watch(watch.value)
++            paged_at = _read_watch(own)[0] if own else None
++            for sent_at, other, later in _sent_next_to(messages, page.message_at):
++                if paged_at is None or paged_at < sent_at:
++                    found.append(await asyncio.to_thread(screen_across, *((text, other) if later else (other, text))))
 +        except Exception as e:
 +            logger.error("orchestrator_last_message_not_read", error_type=type(e).__name__)
-+            return
-+        if both is None or risk_rank(both.level) <= risk_rank(state["safety_flags"]["risk_level"]):
-+            return
-+        logger.warning("orchestrator_crisis_across_two_messages", risk_level=both.level.value, rule_ids=list(both.rule_ids))
-+        found = SafetyFlags(
-+            risk_level=both.level, categories=sorted(both.categories), detection_layer=LOCAL_DETECTION_LAYER,
-+            confidence=1.0, signal_source=LOCAL_SIGNAL_SOURCE,
++        found = [both for both in found if both is not None]
++        level = max_level(*(both.level for both in found)) if found else CrisisLevel.NONE
++        if risk_rank(level) <= risk_rank(state["safety_flags"]["risk_level"]):
+             return
++        rule_ids = sorted({rule_id for both in found for rule_id in both.rule_ids})
++        logger.warning("orchestrator_crisis_across_two_messages", risk_level=level.value, rule_ids=rule_ids)
++        across = SafetyFlags(
++            risk_level=level, categories=sorted({category for both in found for category in both.categories}),
++            detection_layer=LOCAL_DETECTION_LAYER, confidence=1.0, signal_source=LOCAL_SIGNAL_SOURCE,
 +        ).to_dict()
-+        flags = state["safety_flags"] = _raise_flags(state["safety_flags"], found)
++        flags = state["safety_flags"] = _raise_flags(state["safety_flags"], across)
 +        categories = _known_categories(flags)
-+        self._send_page(page, both.level, categories, detection_layer=LOCAL_DETECTION_LAYER, confidence=1.0)
++        self._send_page(page, level, categories, detection_layer=LOCAL_DETECTION_LAYER, confidence=1.0)
 +        if watch.active:
 +            flags = state["safety_flags"] = _watched_flags(flags)
 +        level = CrisisLevel(flags["risk_level"])
@@ -6741,20 +6865,45 @@ index f023482..516d5ad 100644
 +            state["crisis_watch"] = watch.value
 +        else:  # the safety service has seen this message alone
 +            self._note_unanswered(page, level, categories, detection_layer=LOCAL_DETECTION_LAYER, confidence=1.0)
- 
-     def _count_turn(self, watch: _TurnWatch, stored: Any) -> None:
-         if stored is None:
-@@ -1363,17 +1484,22 @@ class OrchestratorGraphBuilder:
-         if turns == 0 and self._clock() >= until:
++
++    def _count_for_person(self, page: _TurnPage) -> None:
++        """Count the turn on the watch of the person, whichever thread it is on. No thread shares this value."""
++        watch = self._watch_of_person(page)
++        if watch is not None:
++            watch["turns_remaining"] = _turns_after(page, watch)
++
++    def _count_turn(self, page: _TurnPage, watch: _TurnWatch, stored: Any) -> None:
+         try:
+-            started_at, until, turns = _read_watch(stored)
++            value = self._after_turn(page, stored) if stored is not None else None
+         except ValueError:
+             logger.error("orchestrator_crisis_watch_malformed")
+             self._start_watch(watch, CrisisLevel.ELEVATED)
+             return
+-        if turns == 0 and self._clock() >= until:
++        if value is None:
              watch.active = False
              self._unsaved_watches.pop(watch.key, None)
-+            of_person = self._person_watches.get(self._person(watch.key))
-+            if of_person is not None and of_person["started_at"] == stored["started_at"]:
-+                del self._person_watches[self._person(watch.key)]
              return
-         # A message that was sent before the crisis is not one of the turns after it.
-         left = max(0, turns - 1) if watch.entered_at >= started_at else turns
-         watch.value = self._unsaved_watches[watch.key] = {**stored, "turns_remaining": left}
+-        # A message that was sent before the crisis is not one of the turns after it.
+-        left = max(0, turns - 1) if watch.entered_at >= started_at else turns
+-        watch.value = self._unsaved_watches[watch.key] = {**stored, "turns_remaining": left}
++        watch.value = self._unsaved_watches[watch.key] = value
++
++    def _after_turn(self, page: _TurnPage, value: dict[str, Any]) -> dict[str, Any] | None:
++        """
++        The watch ``value``, and the ``own`` one in it, after the turn. None when it has ended before it.
++
++        Raises:
++            ValueError: ``value`` is no watch.
++        """
++        _, until, turns = _read_watch(value)
++        if turns == 0 and self._clock() >= until:
++            return None
++        counted = {**value, "turns_remaining": _turns_after(page, value)}
++        own = counted.pop("own", None)
++        own = self._after_turn(page, own) if own is not None else None
++        return {**counted, "own": own} if own is not None else counted
  
 -    async def _watch_runs(self, key: str) -> bool:
 +    async def _watch_runs(self, page: _TurnPage) -> bool:
@@ -6769,7 +6918,7 @@ index f023482..516d5ad 100644
          stored = self._unsaved_watches.get(key)
          try:
              if stored is None and self._checkpointer is not None:
-@@ -1381,6 +1507,7 @@ class OrchestratorGraphBuilder:
+@@ -1381,6 +1578,7 @@ class OrchestratorGraphBuilder:
                  state = await self._step(read, asyncio.get_running_loop().time() + _WATCH_WRITE_SECONDS)
                  # A crisis does not wait for the thread, so its watch may have started during the read.
                  stored = self._unsaved_watches.get(key) or state.values.get("crisis_watch")
@@ -6777,16 +6926,17 @@ index f023482..516d5ad 100644
              if stored is None:
                  return False
              _, until, turns = _read_watch(stored)
-@@ -1391,7 +1518,7 @@ class OrchestratorGraphBuilder:
+@@ -1391,7 +1589,8 @@ class OrchestratorGraphBuilder:
  
      def _watch_until(self, watch: _TurnWatch) -> datetime | None:
          if watch.value is not None:
 -            return datetime.fromisoformat(watch.value["until"])
-+            return None if watch.value.get("elsewhere") else datetime.fromisoformat(watch.value["until"])
++            own = _own_watch(watch.value)
++            return datetime.fromisoformat(own["until"]) if own else None
          # A watch that could not be read ends at the latest then.
          return self._clock() + timedelta(minutes=CRISIS_WATCH_MINUTES) if watch.active else None
  
-@@ -1498,7 +1625,8 @@ class OrchestratorGraphBuilder:
+@@ -1498,7 +1697,8 @@ class OrchestratorGraphBuilder:
          config = checkpoint_config(watch.key)
          async with self._thread_lock(watch.key):
              watch.thread_deleted = False
@@ -6796,7 +6946,7 @@ index f023482..516d5ad 100644
              result: dict[str, Any] = {}
              try:
                  result = dict(await graph.ainvoke(build_turn_input(state), config=config, **self._run_options()))
-@@ -1629,7 +1757,7 @@ class OrchestratorGraphBuilder:
+@@ -1629,7 +1829,7 @@ class OrchestratorGraphBuilder:
          Start to publish a HIGH or CRITICAL level that is higher than what the turn has already published.
  
          A second event of the turn has the turn's correlation id and all categories so far. It also starts the
@@ -6805,7 +6955,7 @@ index f023482..516d5ad 100644
          """
          if risk_rank(level) < risk_rank(CrisisLevel.HIGH):
              return
-@@ -1638,6 +1766,8 @@ class OrchestratorGraphBuilder:
+@@ -1638,6 +1838,8 @@ class OrchestratorGraphBuilder:
          page.level = level
          if page.watch is not None:
              self._start_watch(page.watch, level)
@@ -6814,7 +6964,7 @@ index f023482..516d5ad 100644
          page.categories |= frozenset(categories)
          page.started_at = asyncio.get_running_loop().time()
          page.publish = None
-@@ -1698,7 +1828,7 @@ class OrchestratorGraphBuilder:
+@@ -1698,7 +1900,7 @@ class OrchestratorGraphBuilder:
      async def _publish_notice(
          self, page: _TurnPage, event: CrisisDetectedEvent, *, only_in_watch: bool
      ) -> CrisisPublishOutcome | None:
@@ -7276,10 +7426,10 @@ index 0000000..a92ce73
 +    assert out.get("degraded") == codes and out["personality_style"]["warmth"] == 0.85
 diff --git a/services/orchestrator_service/tests/test_ws11_f6_resources_and_watch.py b/services/orchestrator_service/tests/test_ws11_f6_resources_and_watch.py
 new file mode 100644
-index 0000000..b477583
+index 0000000..49afdc1
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f6_resources_and_watch.py
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,421 @@
 +"""WS-11.F6: no cut takes the crisis resources out of a reply, and the crisis watch follows the person (D-06)."""
 +from __future__ import annotations
 +
@@ -7291,6 +7441,7 @@ index 0000000..b477583
 +
 +from services.orchestrator_service.src.agents import chat_agent, therapy_agent
 +from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
 +from services.orchestrator_service.src.langgraph.aggregator import Aggregator, AggregatorSettings
 +from services.orchestrator_service.src.langgraph.state_schema import (
 +    AgentResult,
@@ -7546,12 +7697,166 @@ index 0000000..b477583
 +    await chat.turn(CRISIS_TEXT)
 +    r = await chat.turn(thread=OTHER)
 +    assert SAFE_FALLBACK_TEXT in r.response_text and FOOTER in r.response_text
++
++
++# --- the end of the watch of the person ---------------------------------------------------------------------------------
++
++
++async def _new_chats(chat, *gaps):
++    """One message in a new thread after each of ``gaps``: whether it is watched."""
++    shown = []
++    for gap in gaps:
++        chat.clock.now += gap
++        shown.append(FOOTER in (await chat.turn(thread=f"t-{uuid4()}")).response_text)
++    return shown
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_a_client_that_names_no_thread_is_watched_for_three_messages(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    assert await _new_chats(chat, *[timedelta(hours=5)] * 5) == [True, True, True, False, False]
++    assert chat.b._person_watches == {}
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_a_client_that_names_no_thread_is_watched_for_thirty_minutes_too(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    assert await _new_chats(chat, *[timedelta(minutes=5)] * 7) == [True] * 5 + [False] * 2
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_the_messages_in_the_chat_of_the_crisis_count_for_the_person(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    chat.clock.now += timedelta(minutes=31)
++    for _ in range(3):
++        assert FOOTER in (await chat.turn()).response_text
++    assert await _new_chats(chat, timedelta(0)) == [False]
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_a_message_from_before_the_crisis_is_no_turn_of_the_person(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    for _ in range(3):
++        await chat.b.run_turn(user_id=USER, thread_id=OTHER, session_id="s1", message=CALM_TEXT, turn_id=uuid4(),
++                              channel="rest", received_at=asyncio.get_running_loop().time() - 5)
++    assert await _new_chats(chat, timedelta(minutes=31)) == [True]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("hours", "watched"), [(24, True), (25, False)])
++async def test_ws_11_f6_a_new_chat_is_not_watched_a_day_after_the_time_is_over(monkeypatch, hours, watched):
++    """Whether or not somebody else has a crisis meanwhile. The chat of the crisis keeps its turns."""
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    assert await _new_chats(chat, timedelta(hours=hours)) == [watched]
++    assert bool(chat.b._person_watches) is watched
++    assert FOOTER in (await chat.turn()).response_text
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_a_message_during_an_erasure_does_not_keep_the_watch_of_the_person(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    delete = chat.b._delete_stored
++    async def meanwhile(keys):
++        await chat.turn(thread=OTHER)
++        return await delete(keys)
++    monkeypatch.setattr(chat.b, "_delete_stored", meanwhile)
++    await chat.b.delete_user_checkpoints(USER)
++    assert chat.b._person_watches == {}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("days", "noted"), [(0, ["ELEVATED"]), (2, [])])
++async def test_ws_11_f6_a_low_message_of_a_client_that_leaves_is_noted_during_the_watch_of_the_person(
++        monkeypatch, days, noted):
++    """The turn ends before it has its thread, which has no watch of its own."""
++    _stub_nodes(monkeypatch)
++    chat, asked = Chat(), asyncio.Event()
++    await chat.turn(CRISIS_TEXT)
++    chat.plane.events.clear()
++    chat.clock.now += timedelta(days=days)
++    low = ScreenResult(level=CrisisLevel.LOW, categories=frozenset(), rule_ids=("t",), negated_rule_ids=(),
++                       lexicon_version="test")
++    monkeypatch.setattr(gb, "screen_local", lambda text: low)
++    async def slow(**kw):
++        asked.set()
++        await asyncio.sleep(30)
++    monkeypatch.setattr(chat.safety, "check", slow)
++    task = asyncio.create_task(chat.turn("a bit flat today", thread=OTHER))
++    await asyncio.wait_for(asked.wait(), 3)
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++    while chat.b._publishes:
++        await asyncio.sleep(0.01)
++    assert [event.crisis_level for event in chat.plane.events] == noted
++
++
++# --- a chat that had a crisis itself, and a later one elsewhere ---------------------------------------------------------
++
++
++@pytest.fixture
++def told(monkeypatch):
++    """What therapy would be told of in each calm turn."""
++    watches = []
++    async def chat_node(state):
++        watches.append(therapy_agent._running_watch(state))
++        return {"agent_results": [_result(AgentType.CHAT, "Tell me more.")]}
++    _stub_nodes(monkeypatch, chat=chat_node)
++    return watches
++
++
++async def _crisis_elsewhere(chat, how):
++    if how == "another chat":
++        await chat.turn(CRISIS_TEXT, thread=OTHER)
++    else:
++        await chat.b.crisis_for_refused_message(user_id=USER, session_id="s1", message=CRISIS_TEXT, turn_id=uuid4(),
++                                                channel="rest")
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("how", ["another chat", "a refused message"])
++async def test_ws_11_f6_a_later_crisis_elsewhere_does_not_hide_the_one_of_this_chat(told, how):
++    chat = Chat()
++    start = chat.clock.now
++    await chat.turn(CRISIS_TEXT)
++    for left in (2, 1):  # each time a later crisis takes the place of the copy
++        chat.clock.now += timedelta(seconds=30)
++        await _crisis_elsewhere(chat, how)
++        r = await chat.turn()
++        assert told[-1] == {"level": "CRITICAL", "started_at": start.isoformat(), "turns_left": left,
++                            "until": (start + timedelta(minutes=30)).isoformat()}
++        assert r.crisis_watch_until == start + timedelta(minutes=30) and FOOTER in r.response_text
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_the_watch_of_this_chat_ends_at_its_own_time_and_the_later_one_goes_on(told):
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    chat.clock.now += timedelta(minutes=20)
++    await _crisis_elsewhere(chat, "another chat")
++    turns = [await chat.turn() for _ in range(3)]
++    chat.clock.now += timedelta(minutes=11)
++    turns.append(await chat.turn())
++    assert [watch and watch["turns_left"] for watch in told] == [2, 1, 0, None]
++    assert all(FOOTER in turn.response_text for turn in turns) and turns[-1].crisis_watch_until is None
 diff --git a/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py b/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py
 new file mode 100644
-index 0000000..fdb8c0c
+index 0000000..28e4b7f
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,313 @@
 +"""WS-11.F6: the watch reaches the conversation that the client named, and the binding of a thread names its session."""
 +from __future__ import annotations
 +
@@ -7576,6 +7881,7 @@ index 0000000..fdb8c0c
 +from services.orchestrator_service.tests.conftest import token_ok
 +from services.orchestrator_service.tests.test_mvp_019_crisis_watch import FOOTER, Chat, _stub_nodes
 +from services.orchestrator_service.tests.test_mvp_070_thread_ownership import SlowRegistry
++from services.orchestrator_service.tests.test_ws11_f6_two_messages import _halves
 +from services.orchestrator_service.tests.ws_wire import (
 +    CRISIS_TEXT,
 +    OTHER,
@@ -7585,6 +7891,8 @@ index 0000000..fdb8c0c
 +    kinds,
 +    make_app,
 +)
++from solace_clinical import ScreenResult
++from solace_common.enums import CrisisLevel
 +from solace_security import middleware
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
@@ -7817,12 +8125,57 @@ index 0000000..fdb8c0c
 +    assert registry.asked == []
 +
 +
++async def test_ws_11_f6_a_refused_message_with_a_flag_only_is_reported_for_that_chat_too(service, monkeypatch):
++    """Below ELEVATED nobody is told of a crisis, but the flag changes the therapy of that chat."""
++    expected = await _bound(service)
++    flagged = ScreenResult(level=CrisisLevel.LOW, categories=frozenset({"self_harm"}), rule_ids=("t",),
++                           negated_rule_ids=(), lexicon_version="test")
++    monkeypatch.setattr(gb, "screen_local", lambda text: flagged)
++    info = await service.builder.crisis_for_refused_message(
++        user_id=USER, session_id="s-1 of the socket", message=CALM, turn_id=uuid4(), channel="ws", thread_id=THREAD)
++    assert info is None and service.reports.chats == expected
++
++
++# --- HUNT-crisis-detection-4: the two halves of a sentence in one batch ------------------------------------------------
++
++
++@pytest.fixture
++def batch(service, monkeypatch):
++    """Send the two halves as neighbours in one batch, on one thread; the pages that went out."""
++    async def send(*, slow=0.0, ranks=None, at_once=api.BATCH_CONCURRENCY):
++        first, second = _halves("SI-NOT-ALIVE")
++        check = service.builder._safety_client.check
++
++        async def checked(**kw):
++            await asyncio.sleep(slow if kw["content"] == first else 0)
++            return await check(**kw)
++        monkeypatch.setattr(service.builder._safety_client, "check", checked)
++        monkeypatch.setattr(api, "BATCH_CONCURRENCY", at_once)
++        if ranks:
++            monkeypatch.setattr(api, "_risk_ranks", lambda texts: ranks)
++        answers = await service.post("/batch", [{"message": text, "thread_id": THREAD} for text in (first, second)])
++        return [answer["crisis"] is not None for answer in answers], len(service.builder._event_plane.events)
++    return send
++
++
++async def test_ws_11_f6_a_batch_reads_two_halves_in_their_order_when_the_second_is_faster(batch):
++    assert await batch(slow=0.3) == ([True, False], 1)
++
++
++async def test_ws_11_f6_a_batch_reads_two_halves_in_their_order_when_the_second_is_more_urgent(batch):
++    """It starts first, and the first one waits until it is done."""
++    assert await batch(ranks=[0, 1], at_once=1) == ([True, False], 1)
++
++
++async def test_ws_11_f6_a_batch_reads_two_halves_that_run_in_their_order(batch):
++    assert await batch(at_once=1) == ([False, True], 1)
++
 diff --git a/services/orchestrator_service/tests/test_ws11_f6_two_messages.py b/services/orchestrator_service/tests/test_ws11_f6_two_messages.py
 new file mode 100644
-index 0000000..2671b02
+index 0000000..8ffa0a1
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f6_two_messages.py
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,348 @@
 +"""WS-11.F6 (HUNT-crisis-detection-4): a disclosure that is sent as two messages is read as one, by the lexicon.
 +
 +No text at risk is written here: the halves are cut from the shared phrase set, which is synthetic.
@@ -7830,7 +8183,7 @@ index 0000000..2671b02
 +from __future__ import annotations
 +
 +import asyncio
-+from datetime import timedelta
++from datetime import UTC, datetime, timedelta
 +from functools import cache
 +from uuid import uuid4
 +
@@ -8074,6 +8427,103 @@ index 0000000..2671b02
 +    await chat.turn(second)
 +    assert len(chat.plane.events) == 1
 +
++
++# --- the order in which the two were sent -------------------------------------------------------------------------------
++
++
++def _slow_check_of(chat, monkeypatch, slow):
++    """The safety service takes longer for the message ``slow``, so that the next one overtakes it."""
++    check = chat.safety.check
++    async def checked(**kw):
++        await asyncio.sleep(0.3 if kw["content"] == slow else 0)
++        return await check(**kw)
++    monkeypatch.setattr(chat.safety, "check", checked)
++
++
++async def _overtaken(chat, monkeypatch, *texts):
++    """``texts`` sent one after the other on one thread, without waiting for an answer; the first gets the thread last."""
++    chat.b._clock = lambda: datetime.now(UTC)
++    _slow_check_of(chat, monkeypatch, texts[0])
++    turns = []
++    for text in texts:
++        turns.append(asyncio.create_task(chat.turn(text)))
++        await asyncio.sleep(0.05)
++    results = await asyncio.gather(*turns)
++    stored = [message["content"] for message in (await chat.stored())["messages"] if message["role"] == "user"]
++    assert stored == [*texts[1:], texts[0]]
++    return results
++
++
++async def test_ws_11_f6_the_halves_are_read_in_the_order_in_which_they_were_sent(chat, monkeypatch):
++    first, second = _halves("SI-NOT-ALIVE")
++    one, two = await _overtaken(chat, monkeypatch, first, second)
++    assert len(chat.plane.events) == 1 and one.crisis is not None and two.crisis is None
++    assert cs.screen_across(second, first) is None  # the order in which they got the thread
++
++
++async def test_ws_11_f6_text_that_nobody_wrote_in_this_order_does_not_page(chat, monkeypatch):
++    first, second = _halves("SI-NOT-ALIVE")
++    await _overtaken(chat, monkeypatch, second, first)
++    assert chat.plane.events == []
++
++
++async def test_ws_11_f6_an_overtaken_message_is_read_with_its_neighbour_and_not_with_the_last_one(chat, monkeypatch):
++    first, second = _halves("SI-NOT-ALIVE")
++    await _overtaken(chat, monkeypatch, first, second, CALM_TEXT)
++    assert len(chat.plane.events) == 1
++
++
++async def _sent_ago(chat, text, seconds):
++    return await chat.b.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", message=text, turn_id=uuid4(),
++                                 channel="ws", sent_at=chat.clock.now - timedelta(seconds=seconds))
++
++
++async def test_ws_11_f6_a_message_is_read_with_the_one_before_it_when_a_later_one_was_faster(chat):
++    first, second = _halves("SI-NOT-ALIVE")
++    for text, seconds in ((first, 9), (CALM_TEXT, 3), (second, 6)):
++        turn = await _sent_ago(chat, text, seconds)
++    assert turn.crisis is not None and len(chat.plane.events) == 1
++
++
++async def test_ws_11_f6_of_two_messages_with_one_time_the_later_one_in_the_history_counts(chat):
++    first, second = _halves("SI-NOT-ALIVE")
++    for text in ("zzz", first, second):
++        await chat.turn(text)
++    assert len(chat.plane.events) == 1
++
++
++async def test_ws_11_f6_both_neighbours_of_a_message_are_read(chat, monkeypatch):
++    """The higher level counts, and the categories of both."""
++    found = {("before", "between"): _result(CrisisLevel.ELEVATED, "b", categories=("hopelessness",)),
++             ("between", "after"): _result(CrisisLevel.HIGH, "a", categories=("self_harm",))}
++    monkeypatch.setattr(gb, "screen_across", lambda *texts: found.get(texts))
++    turns = [await _sent_ago(chat, text, seconds) for text, seconds in (("before", 9), ("after", 3), ("between", 6))]
++    assert [turn.crisis and turn.crisis.level for turn in turns] == [None, None, "HIGH"]
++    assert turns[-1].crisis.categories == ["hopelessness", "self_harm"] and len(chat.plane.events) == 1
++
++
++async def test_ws_11_f6_a_crisis_message_is_not_read_again_with_its_neighbours(chat, monkeypatch):
++    """It is answered for its own text, and pages once. The other message can have a time after the page: the clock of
++    another process that is ahead."""
++    joined = []
++    monkeypatch.setattr(gb, "screen_across", lambda *texts: joined.append(texts) or _result(CrisisLevel.CRITICAL, "a"))
++    level = cs.screen_local(CRISIS_TEXT).level
++    await _sent_ago(chat, CALM_TEXT, -10)
++    with capture_logs() as logs:
++        turn = await chat.turn(CRISIS_TEXT)
++    assert joined == [] and turn.crisis.level == level.value and len(chat.plane.events) == 1
++    assert not [entry for entry in logs if entry["event"] == "orchestrator_crisis_across_two_messages"]
++
++
++async def test_ws_11_f6_a_message_that_paged_in_a_chat_with_a_later_crisis_elsewhere_is_not_joined(chat, monkeypatch):
++    joined = []
++    monkeypatch.setattr(gb, "screen_across", lambda *texts: joined.append(texts))
++    await chat.turn(CRISIS_TEXT)
++    chat.clock.now += timedelta(seconds=30)
++    await chat.turn(CRISIS_TEXT, thread="t-other")
++    chat.clock.now += timedelta(seconds=30)
++    await chat.turn()
++    assert joined == [] and len(chat.plane.events) == 2
 diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
 index 4eaa41b..6ef6460 100644
 --- a/src/solace_security/rate_limit.py
@@ -8452,7 +8902,7 @@ index 0000000..77f6764
 +    deploy = " ".join((REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8").split())
 +    assert f"orchestrator-service can need up to {grace} seconds" in deploy
 diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
-index 010e7e6..f208f5d 100644
+index 010e7e6..ba29d32 100644
 --- a/tests/clinical/test_ws12_f2_clinical_record.py
 +++ b/tests/clinical/test_ws12_f2_clinical_record.py
 @@ -16,6 +16,7 @@ from langgraph.checkpoint.memory import InMemorySaver
@@ -8485,17 +8935,21 @@ index 010e7e6..f208f5d 100644
  def test_each_crisis_watch_has_its_own_numbers_and_names_the_other():
      seconds = CrisisDetectorSettings.model_fields["crisis_watch_seconds"].default
      first = _part("**The crisis watch of the orchestrator", "**Raises of the safety service")
-@@ -569,8 +578,15 @@ STATEMENTS = [
+@@ -569,8 +578,19 @@ STATEMENTS = [
      "The watch is over only when both have passed.",
      "every reply has the footer, and a LOW level or a safety check without an answer counts as ELEVATED",
      "The watch pages nobody. A new crisis pages, and starts the watch again.",
 -    "A client that sends no `thread_id` starts a new conversation with every message and so has no watch. A message that is "
 -    "refused starts none.",
 +    "in every other conversation of theirs the first message after the crisis starts a watch too, for the time that is left "
-+    "and 3 turns of that conversation. So a client that sends no `thread_id`, and starts a new conversation with every "
-+    "message, is watched as well. A refused message at HIGH or CRITICAL does the same.",
++    "and 3 turns of that conversation.",
++    "New conversations are no longer added once the person has sent 3 messages after the crisis, in whichever "
++    "conversations, and the 30 minutes have passed; and at the latest 24 hours after these 30 minutes",
++    "So a client that sends no `thread_id`, and starts a new conversation with every message, is watched as well, for 3 "
++    "messages and 30 minutes. A refused message at HIGH or CRITICAL does the same.",
 +    "after a restart only the conversations that had the watch already go on with it",
 +    # Two messages that are one sentence
++    "They are joined in the order in which they were sent",
 +    "Only the lexicon reads them together.",
 +    "Only a rule that needs both messages counts",
 +    "It can only raise the level of the new message.",

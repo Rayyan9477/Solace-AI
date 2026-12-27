@@ -69,10 +69,21 @@ index 899ebd1..da8c599 100644
  ---
  
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index b5e6572..dd96189 100644
+index b5e6572..08b198e 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
-@@ -323,10 +323,11 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
+@@ -184,6 +184,10 @@ the level of the plan is.
+   operator: a recovery code logs them in but does not move the second factor
+   to a new phone
+   ([clinician onboarding](runbooks/clinician-onboarding.md#a-lost-second-factor)).
++- The phone number of a clinician or admin is set when the account is made. They
++  cannot change it in the app, on purpose, and no command changes it yet: pages
++  are emails and still arrive, the extra SMS goes to the old number
++  ([clinician onboarding](runbooks/clinician-onboarding.md#a-clinician-with-a-new-phone-number)).
+ - Linking a Google account asks for the password only, and the link stays when the
+   second factor is not given; a sign-in with it still asks for that factor. A person
+   cannot see or remove a single link yet, only all of them with a new password.
+@@ -323,10 +327,11 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
    on-call list.** The runbook ends the old credentials, with the links to Google accounts,
    and corrects the list before Caddy starts. The people concerned find that the password is
    refused, and "Forgot password" helps.
@@ -173,10 +184,10 @@ index 4cf8460..a78c165 100644
  Without a valid sign-in there is no address to go back to, so these two are JSON and no redirect:
 diff --git a/docs/mvp/exec-state/reports/WS-14.F7-report.md b/docs/mvp/exec-state/reports/WS-14.F7-report.md
 new file mode 100644
-index 0000000..b529204
+index 0000000..2b3cec9
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-14.F7-report.md
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,139 @@
 +# WS-14.F7 report: admission, age, care team, phone, on call
 +
 +Base tree `1a3262cb3019beac20588af45ef01347614df977`; the head tree is in the lane result and `snapshots.log`. All five points and all six
@@ -209,7 +220,7 @@ index 0000000..b529204
 +  `tests/realinfra/accounts-roster-consent-erasure/test_ws14_f7_{admission,phone_and_assignments}_pg.py`
 +- Existing tests, setup or the list that the change extends: user-service `fixtures`, `runtime_fakes`, `test_mvp_100_consent_gate`,
 +  `test_mvp_103_admin_mfa`, `test_mvp_217_registration_contract`, `test_ws03_f7_after_a_restore`, `test_ws13_f5_access_and_account_audit`;
-+  `tests/migrations/test_mvp_001_*`, `test_mvp_041_slot_chain`; `tests/bootstrap/test_mvp_036_alert_rules`; `tests/solace_testing/*`;
++  `tests/migrations/test_mvp_001_*`, `test_mvp_041_slot_chain`; `tests/bootstrap/test_mvp_036_alert_rules`; `tests/solace_security/test_mvp_055_codec_adoption`; `tests/solace_testing/*`;
 +  `test_ws03_f7_restore_checklist_real_pg`. `test_mvp_105_audit_events` lists the background tasks of the service: the new one is added
 +- End-to-end, for the live run: `tests/e2e/test_w3_consent_oauth.py`, `tests/e2e/test_w3_privacy.py`, and every test that uses `make_user`
 +
@@ -225,7 +236,20 @@ index 0000000..b529204
 +
 +## GREEN and regression
 +
-+@@REGRESSION@@
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 3124 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` | 262 passed; one case added since, its file 26 passed |
++| `tests/realinfra/identity-auth-mfa` | 132 passed |
++| `tests/migrations` (containers) | 145 passed |
++| `tests/contracts`, `tests/security` | 247 passed |
++| `tests/deploy` | 1187 passed, 117 skipped (they need `SOLACE_REQUIRE_REALINFRA=1`) |
++| `tests/bootstrap` | 770 passed, 185 skipped (the same); `test_mvp_036_alert_rules` with containers 198 passed, 1 failed on the syntax of a new promtool case, corrected; `promtool test rules` then SUCCESS |
++| `tests/solace_security` | 5586 passed, 1 failed: the list of modules that insert rows did not know `admission_repository`; added, its file 72 passed |
++| `tests/solace_events` 2279, `tests/solace_testing` 1353, `tests/solace_infrastructure` 1054, orchestrator `-k consent` 63 | all passed |
++
++Eleven mutations on a copy, each caught: the admission in the insert, the delete at an erasure, its user, both halves of the policy, the audit row,
++the staff number, the reason of an erasure, a failed count, the bare `ENVIRONMENT`, the warning. The third one survived at first and got its own case.
 +
 +## Rulings (proposed)
 +
@@ -259,6 +283,50 @@ index 0000000..b529204
 +- The end-to-end tests did not run here, nor a strict stack with the new setting.
 +- The timing of a refusal is shown by equal database trips and equal hashing, not by a measurement.
 +- Nobody reviewed the wording of the age statement or of the signup page (X-06).
++
++## Fix round 1
++
++| Finding | State |
++|---|---|
++| R0-MINOR-1 withdrawal beside a registration | Fixed |
++| R0-SPEC-1 the number of staff | **Open for the controller**: a Ruling is needed. The refusal stays as built; what it means for a clinician is now written down |
++| R0-SPEC-2 deploy runbook | Hand-off with the exact text below; `docs/runbooks/deploy.md` is not a file of this lane |
++
++**MINOR-1.** A registration and a withdrawal of the same address now take turns on an advisory lock of its blind index: shared in
++`ADMISSION_SCOPE_SQL` (so the number of trips to the database is the same as before), exclusive at the start of `withdraw()`. Only after
++the lock does the withdrawal read whether there is an account, and delete the row, each in a statement of its own. So a registration either
++has its account and is counted, or waits and is refused. This holds for `--number` and `--addresses`. An address that is `not_on_the_list`
++now shows `account=`, and the last line counts those accounts too; a number that is gone leads to no address, so it shows none, and the
++runbook says so. The comment that claimed too much is corrected.
++
++RED, on Postgres: 6 failed. A registration from inside the audit callback got its account while the withdrawal said there was none (by number
++and by address); a withdrawal beside a stored, uncommitted account said `has_account` False (by number and by address); a second withdrawal
++had no `account`; the file of addresses likewise.
++
++**SPEC-1.** I disagree with taking the refusal out, and the ruling is not mine to accept. The reason stands: the number is where the extra SMS
++of a page goes and what an operator calls back on before a reset of the second factor. The gap that the finding names is real, so the
++onboarding runbook ("A clinician with a new phone number") and the known limitations now say what happens and what to do. If the controller
++decides for ruling 3 to the letter: take the two lines at `PHONE_SET_BY_OPERATOR` out of `update_user`, with the code in `api.py`, the row in
++`docs/api/auth.md`, the two texts above and `test_ws14_f7_a_staff_number_is_the_operators_to_set`.
++
++Changed in this round: `postgres_repository.py`, `admission_repository.py`, `scripts/admissions.py`, `docs/runbooks/clinician-onboarding.md`,
++`docs/KNOWN-LIMITATIONS.md`, `test_ws14_f7_admission_pg.py`. One expected value changed there: an unknown address in a file now has `account=none`.
++
++Ruling to log: Ruling: the phone number of a clinician or admin is set by an operator only, an exception to ruling 3 of WS-14.F7 - pages (SMS)
++go to it and the proof before a second-factor reset relies on it, so a stolen session must not move it - a clinician with a new number gets
++the SMS on the old one until the command exists; the mail still arrives.
++
++Hand-offs:
++
++- `docs/runbooks/deploy.md`, "Bring-up", a new step 5 after step 4: "5. Admit the addresses of the pilot with `scripts.admissions`
++  ([clinician onboarding, step 5](clinician-onboarding.md#5-admit-the-people-of-the-pilot)). Until then nobody can register: everybody gets
++  the usual answer, but no account and no mail." The same in "Upgrade" for the first release with `REGISTRATION_ADMISSION=list`: admit
++  the addresses after the migration and before the people are told to register.
++- `docs/STAGING-BRINGUP.md`, section 6, after the line on clinicians: "- Who may register: admit the addresses of the pilot
++  ([clinician onboarding, step 5](runbooks/clinician-onboarding.md#5-admit-the-people-of-the-pilot)). Without that nobody gets an account."
++- An operator command that changes the number of a clinician or admin: `scripts.set_staff_phone --user-id UUID --phone E164 --operator NAME
++  [--confirm]`, for the roles CLINICIAN and ADMIN only, with an audit row that has no number, and without the row no change. It can write
++  with `PostgresUserRepository.update_profile(phone_number=...)`. Then the runbook section and the known limitation change with it.
 diff --git a/docs/release/PRR.md b/docs/release/PRR.md
 index 479b1e2..d8f6858 100644
 --- a/docs/release/PRR.md
@@ -334,7 +402,7 @@ index c6251a5..3798fd5 100644
  For a new ADMIN, after the first three lines of the block above, which define `api`, `as_admin` and `V1`. The password is set with the
  token of the link, and the answer of the login has an `enrollment_token`. The answer of `enroll/start` has the `secret` for the
 diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
-index e139d6e..3ac45aa 100644
+index e139d6e..e59f3d8 100644
 --- a/docs/runbooks/clinician-onboarding.md
 +++ b/docs/runbooks/clinician-onboarding.md
 @@ -1,4 +1,4 @@
@@ -343,7 +411,7 @@ index e139d6e..3ac45aa 100644
  
  Only an operator creates CLINICIAN and ADMIN accounts, with a command inside the user-service container (D-13). No
  public route does it. Clinicians on the on-call roster get the crisis pages, so treat this as a safety procedure.
-@@ -96,12 +96,33 @@ authenticator app. If the admin cannot do that, crisis pages still go out to the
+@@ -96,12 +96,40 @@ authenticator app. If the admin cannot do that, crisis pages still go out to the
  | Put on call as a backup | the same with `{"on_call": true, "backup": true}` |
  | Take off call | the same with `{"on_call": false, "backup": false}` |
  | Assign a patient | `POST /api/v1/admin/assignments` `{"clinician_id": "...", "user_id": "..."}` |
@@ -374,10 +442,17 @@ index e139d6e..3ac45aa 100644
 +   take the account over as [`compromised`](#a-lost-second-factor): that ends every session and makes the password unusable. No command
 +   suspends an account.
 +
++### A clinician with a new phone number
++
++The app refuses the change with 403 and `PHONE_SET_BY_OPERATOR`: whoever got into a session could otherwise move the number. No command
++changes it yet either. Pages still arrive, because they are emails. The extra SMS (only with `SMS_ENABLED=true`) goes to the old
++number, so tell the engineering team the same day. Write the new number into the clinic's own records at once: you call back on it
++before you reset [a lost second factor](#a-lost-second-factor).
++
  ## 4. Second factor
  
  Clinicians and admins set up a second factor (MFA) at their first login. The login gives them no access before that: the app
-@@ -208,3 +229,41 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
+@@ -208,3 +236,44 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
  
  A patient who lost their second factor gets the same checks and the same command. They then log in with the password alone,
  and can set a new second factor up in the app.
@@ -405,7 +480,10 @@ index e139d6e..3ac45aa 100644
 +- `list` shows each `number`, when and by whom it was admitted, and whether the address has an account.
 +- **`withdraw` does not close an account.** It only stops a registration that has not happened yet. A line with `account=exists` says
 +  that the person goes on. To close the account they delete it in the app; the operator's command `scripts.erase_accounts --user-id`
-+  erases it for good.
++  erases it for good. An address that is `not_on_the_list` shows its account too, a number does not: use the file of
++  addresses to ask again.
++- Somebody who registers while you withdraw the address either has the account by then, and the line says `account=exists`, or is
++  refused.
 +- Whoever deletes their account is off the list too, and has to be admitted again before they can come back.
 +- One line that is no address stops the whole run, and nothing is changed. Every change is in the audit trail with your operator name
 +  and the number.
@@ -612,10 +690,10 @@ index 0000000..2c1c82f
 +    op.drop_table("registration_admissions")
 diff --git a/scripts/admissions.py b/scripts/admissions.py
 new file mode 100644
-index 0000000..da4ec27
+index 0000000..c778573
 --- /dev/null
 +++ b/scripts/admissions.py
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,244 @@
 +"""Say who may register: admit addresses, withdraw them, and list the admissions by number (WS-14.F7).
 +
 +    python -m scripts.admissions admit --addresses FILE --operator NAME
@@ -633,8 +711,9 @@ index 0000000..da4ec27
 +The database keeps a blind index of each address, who admitted it and when, and no address. So no output names one: ``admit``
 +gives for each ``line`` of the file its ``number``, and whoever keeps the file keeps the two together. ``result`` is ``admitted``,
 +``already_admitted``, ``withdrawn`` or ``not_on_the_list``, and ``account`` says whether the address has an account (``exists``,
-+``none``). **A withdrawal does not close an account**; the last line says how many go on. An account that is erased takes its
-+admission with it.
++``none``). A withdrawal says it for an address that is ``not_on_the_list`` too, but not for a number, which then leads to no
++address any more. **A withdrawal does not close an account**; the last line says how many go on. A registration that runs at the
++same moment either has its account by then or is refused. An account that is erased takes its admission with it.
 +
 +Every change has its audit row (``admit_registration``, ``withdraw_registration``) with the number, and without the row it is not
 +made. Everything but the result lines goes to stderr.
@@ -738,8 +817,8 @@ index 0000000..da4ec27
 +    return " ".join(f"{name}={value}" for name, value in facts.items() if value is not None)
 +
 +
-+def _account(admission: Admission) -> str:
-+    return "exists" if admission.has_account else "none"
++def _account(admission: Admission) -> str | None:
++    return {True: "exists", False: "none", None: None}[admission.has_account]
 +
 +
 +async def _audit(action: str, operator: str, number: int) -> None:
@@ -769,18 +848,16 @@ index 0000000..da4ec27
 +
 +    admissions, done = PostgresAdmissionRepository(operator), []
 +    for named, shown in what:
-+        admission = await admissions.withdraw(**named, audit=audit)
-+        if admission is None:
-+            show(_facts(**shown, result="not_on_the_list"))
-+            continue
-+        done.append(admission)
-+        show(_facts(**(shown | {"number": admission.number}), result="withdrawn", account=_account(admission)))
-+    open_accounts = sum(admission.has_account for admission in done)
-+    message = f"{len(done)} admissions are withdrawn"
-+    if open_accounts:
-+        message += (f"; {open_accounts} of them {'has an account, which stays' if open_accounts == 1 else 'have accounts, which stay'} "
-+                    "open: a withdrawal closes none")
-+    return message
++        done.append(admission := await admissions.withdraw(**named, audit=audit))
++        if admission.changed:
++            shown = shown | {"number": admission.number}
++        show(_facts(**shown, result="withdrawn" if admission.changed else "not_on_the_list", account=_account(admission)))
++    message, ending = f"{sum(admission.changed for admission in done)} admissions are withdrawn", ""
++    for changed, whose in ((True, "of them"), (False, "of the addresses that are not on the list")):
++        if count := sum(admission.changed is changed and admission.has_account is True for admission in done):
++            message += f"; {count} {whose} {'has an account, which stays' if count == 1 else 'have accounts, which stay'} open"
++            ending = ": a withdrawal closes none"
++    return message + ending
 +
 +
 +async def _list(show: Show) -> str:
@@ -1722,10 +1799,10 @@ index 2d372b3..a56c092 100644
      Email address value object with validation.
 diff --git a/services/user-service/src/infrastructure/admission_repository.py b/services/user-service/src/infrastructure/admission_repository.py
 new file mode 100644
-index 0000000..c774851
+index 0000000..b2c39d7
 --- /dev/null
 +++ b/services/user-service/src/infrastructure/admission_repository.py
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,105 @@
 +"""
 +Solace-AI User Service - the addresses that may register (WS-14.F7).
 +
@@ -1748,7 +1825,7 @@ index 0000000..c774851
 +from solace_infrastructure.database import ConnectionPoolManager
 +from solace_security.phi_codec import get_phi_codec
 +
-+from .postgres_repository import email_search_hash
++from .postgres_repository import ADMISSION_WITHDRAWAL_LOCK_SQL, email_search_hash
 +
 +# Writes the audit row of a change, by its number. It runs inside the transaction: without the row nothing changes.
 +WriteAudit = Callable[[int], Awaitable[None]]
@@ -1756,10 +1833,13 @@ index 0000000..c774851
 +
 +@dataclass(frozen=True)
 +class Admission:
-+    """One row. ``has_account``: a live account has this address. ``changed`` is False when there was nothing to do."""
++    """One row. ``has_account``: a live account has this address. ``changed`` is False when there was nothing to do.
 +
-+    number: int
-+    has_account: bool
++    After a withdrawal that found no row ``number`` is None, and so is ``has_account`` if nobody can tell the address.
++    """
++
++    number: int | None
++    has_account: bool | None
 +    changed: bool = True
 +    admitted_by: str = ""
 +    admitted_at: datetime | None = None
@@ -1798,16 +1878,28 @@ index 0000000..c774851
 +            await audit(number)
 +            return await self._find(conn, number=number)
 +
-+    async def withdraw(self, *, number: int | None = None, email: str | None = None, audit: WriteAudit) -> Admission | None:
-+        """Take the row of a number or an address off the list; None if it is not there. No account changes."""
++    async def withdraw(self, *, number: int | None = None, email: str | None = None, audit: WriteAudit) -> Admission:
++        """Take the row of a number or an address off the list; ``changed`` is False if it is not there. No account changes.
++
++        A registration of the address is either finished before, and ``has_account`` counts it, or it waits and is refused.
++        """
 +        email_hash = None if email is None else email_search_hash(email, get_phi_codec())
 +        async with self._transaction() as conn:
-+            found = await self._find(conn, number=number, email_hash=email_hash)
-+            if found is None or await conn.fetchval(
-+                    "DELETE FROM registration_admissions WHERE number = $1 RETURNING number", found.number) is None:
-+                return None
-+            await audit(found.number)
-+            return found
++            if email_hash is None:
++                email_hash = await conn.fetchval("SELECT email_hash FROM registration_admissions WHERE number = $1", number)
++                if email_hash is None:
++                    return Admission(None, None, changed=False)
++            await conn.execute(ADMISSION_WITHDRAWAL_LOCK_SQL, email_hash)
++            # Only now, in statements of their own: what committed during the wait is seen.
++            has_account = await conn.fetchval(
++                "SELECT EXISTS (SELECT 1 FROM users WHERE email_hash = $1 AND deleted_at IS NULL)", email_hash)
++            withdrawn = await conn.fetchval(
++                "DELETE FROM registration_admissions WHERE email_hash = $1 AND number = coalesce($2, number) RETURNING number",
++                email_hash, number)
++            if withdrawn is None:
++                return Admission(None, has_account, changed=False)
++            await audit(withdrawn)
++            return Admission(withdrawn, has_account)
 +
 +    async def list_all(self) -> list[Admission]:
 +        """Every row, by number."""
@@ -1817,7 +1909,7 @@ index 0000000..c774851
 +                "FROM registration_admissions a ORDER BY a.number")
 +        return [Admission(**dict(row)) for row in rows]
 diff --git a/services/user-service/src/infrastructure/postgres_repository.py b/services/user-service/src/infrastructure/postgres_repository.py
-index be2ecda..85b1d70 100644
+index be2ecda..04b3cdb 100644
 --- a/services/user-service/src/infrastructure/postgres_repository.py
 +++ b/services/user-service/src/infrastructure/postgres_repository.py
 @@ -48,6 +48,7 @@ from ..domain.entities import User, UserPreferences
@@ -1836,13 +1928,17 @@ index be2ecda..85b1d70 100644
      ConsentRepository,
      DuplicateEntityError,
      EntityNotFoundError,
-@@ -141,6 +143,15 @@ USER_INSERT_SQL = """
+@@ -141,6 +143,19 @@ USER_INSERT_SQL = """
      RETURNING *
  """
  
-+# The same for an address on the list only (WS-14.F7). One statement, so that a refusal takes as long as a known address,
-+# stores nothing, and cannot miss a withdrawal. Row level security shows it the one row that ADMISSION_SCOPE_SQL names.
-+ADMISSION_SCOPE_SQL = "SELECT set_config('app.admission_email_hash', $1, true)"
++# The same for an address on the list only (WS-14.F7). One statement, so that a refusal takes as long as a known address and
++# stores nothing. Row level security shows it the one row that ADMISSION_SCOPE_SQL names. That statement also locks the
++# address until the commit, against ADMISSION_WITHDRAWAL_LOCK_SQL. The EXISTS alone would miss a withdrawal that is not
++# committed yet, and the withdrawal would miss the new account. A lock on the row itself needs UPDATE, which is revoked.
++ADMISSION_SCOPE_SQL = ("SELECT set_config('app.admission_email_hash', $1::text, true), "
++                       "pg_advisory_xact_lock_shared(hashtextextended($1::text, 0))")
++ADMISSION_WITHDRAWAL_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))"
 +_USER_VALUES = USER_INSERT_SQL.split("VALUES (")[1].split(")")[0]
 +ADMITTED_USER_INSERT_SQL = USER_INSERT_SQL.replace(f"VALUES ({_USER_VALUES})", f"""
 +    SELECT {_USER_VALUES.replace("$22", "$22::varchar")}
@@ -1852,7 +1948,7 @@ index be2ecda..85b1d70 100644
  # The CASE reads the stored status, so a suspension made since the caller's read stays.
  MARK_EMAIL_VERIFIED_SQL = """
      UPDATE {schema}.users SET
-@@ -263,12 +274,17 @@ class PostgresUserRepository(UserRepository):
+@@ -263,12 +278,17 @@ class PostgresUserRepository(UserRepository):
          preferences_repository: UserPreferencesRepository,
          external_identity: ExternalIdentity | None = None,
          oauth_account_repository: OAuthAccountRepository | None = None,
@@ -1871,7 +1967,7 @@ index be2ecda..85b1d70 100644
                  await conn.fetchrow(
                      PREFERENCES_INSERT_SQL.format(schema=self._schema),
                      *_preferences_insert_args(preferences),
-@@ -334,6 +350,7 @@ class PostgresUserRepository(UserRepository):
+@@ -334,6 +354,7 @@ class PostgresUserRepository(UserRepository):
          locale: str | None = None,
          avatar_url: str | None = None,
          bio: str | None = None,
@@ -1879,7 +1975,7 @@ index be2ecda..85b1d70 100644
      ) -> User:
          """Write the given profile columns in PostgreSQL.
  
-@@ -342,9 +359,11 @@ class PostgresUserRepository(UserRepository):
+@@ -342,9 +363,11 @@ class PostgresUserRepository(UserRepository):
          """
          codec = get_phi_codec()
          plain = {"timezone": timezone, "locale": locale, "avatar_url": avatar_url}
@@ -1892,7 +1988,7 @@ index be2ecda..85b1d70 100644
          read = f"""
              SELECT id, encryption_key_id, {", ".join(USER_PII_FIELDS)} FROM {self._table}
              WHERE id = $1 AND deleted_at IS NULL
-@@ -462,12 +481,18 @@ class PostgresUserRepository(UserRepository):
+@@ -462,12 +485,18 @@ class PostgresUserRepository(UserRepository):
      async def anonymize(self, user_id: UUID, *, conn: asyncpg.Connection | None = None) -> bool:
          """Scrub the user's personal data in PostgreSQL. The values are those of ``User.soft_delete``.
  
@@ -1912,7 +2008,7 @@ index be2ecda..85b1d70 100644
              UPDATE {self._table} SET
                  email = $3,
                  email_hash = $4,
-@@ -488,9 +513,10 @@ class PostgresUserRepository(UserRepository):
+@@ -488,9 +517,10 @@ class PostgresUserRepository(UserRepository):
              RETURNING id
          """
          change = self._change if conn is None else conn.fetchrow
@@ -1926,7 +2022,7 @@ index be2ecda..85b1d70 100644
  
      async def anonymize_with_links(
          self, user_id: UUID, *, oauth_account_repository: OAuthAccountRepository | None = None,
-@@ -621,6 +647,20 @@ class PostgresUserRepository(UserRepository):
+@@ -621,6 +651,20 @@ class PostgresUserRepository(UserRepository):
              result = await conn.execute(query, clinician_id, patient_id)
              return result == "DELETE 1"
  
@@ -3364,13 +3460,14 @@ index ce884fa..4883e85 100644
  
 diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f7_admission_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f7_admission_pg.py
 new file mode 100644
-index 0000000..1bfd638
+index 0000000..e6c7bc0
 --- /dev/null
 +++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f7_admission_pg.py
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,372 @@
 +"""WS-14.F7 on the migrated schema: the list of the pilot, the accounts that it lets in, and the operator command."""
 +from __future__ import annotations
 +
++import asyncio
 +import hashlib
 +import json
 +import os
@@ -3516,6 +3613,54 @@ index 0000000..1bfd638
 +    assert (again.returncode, _facts(again.stdout.strip())) == (0, {"number": first["number"], "result": "not_on_the_list"})
 +
 +
++@pytest.mark.parametrize("by", ["number", "email"])
++async def test_ws14_f7_a_registration_waits_for_an_open_withdrawal_and_is_refused(
++        us, cpm_default, superuser_conn, by) -> None:
++    """The withdrawal says that there is no account, so none may come out of a registration that ran beside it."""
++    svc, email, started = _service(us), _address(), []
++    admissions = us.mod("infrastructure.admission_repository").PostgresAdmissionRepository("op.one")
++
++    async def written(_number) -> None:
++        pass
++
++    async def register_meanwhile(_number) -> None:  # the row is deleted, and the delete is not committed
++        started.append(asyncio.create_task(_register(svc, email)))
++        await asyncio.wait(started, timeout=1)
++
++    number = (await admissions.admit(email, audit=written)).number
++    withdrawn = await admissions.withdraw(**{by: {"number": number, "email": email}[by]}, audit=register_meanwhile)
++    registered = await asyncio.wait_for(started[0], 30)
++    accounts = await superuser_conn.fetchval("SELECT count(*) FROM users WHERE email_hash = $1", _hash(email))
++    assert (withdrawn.changed, withdrawn.has_account, registered.error_code, accounts) == (True, False, "NOT_ADMITTED", 0)
++
++
++@pytest.mark.parametrize("by", ["number", "email"])
++async def test_ws14_f7_a_withdrawal_waits_for_an_open_registration_and_counts_its_account(us, cpm_default, by) -> None:
++    repo, email = us.mod("infrastructure.repository"), _address()
++    svc, stored, finish = _service(us), asyncio.Event(), asyncio.Event()
++    admissions = us.mod("infrastructure.admission_repository").PostgresAdmissionRepository("op.one")
++    link = svc._oauth_accounts.link
++
++    async def slow_link(*args, **kwargs):  # the account is stored, and not committed
++        stored.set()
++        await finish.wait()
++        return await link(*args, **kwargs)
++
++    async def written(_number) -> None:
++        pass
++
++    svc._oauth_accounts.link = slow_link
++    number = (await admissions.admit(email, audit=written)).number
++    registration = asyncio.create_task(
++        _register(svc, email, external_identity=repo.ExternalIdentity("google", f"sub-{uuid4().hex}")))
++    await asyncio.wait_for(stored.wait(), 30)
++    withdrawal = asyncio.create_task(admissions.withdraw(**{by: {"number": number, "email": email}[by]}, audit=written))
++    await asyncio.wait([withdrawal], timeout=1)
++    finish.set()
++    registered, withdrawn = await asyncio.wait_for(asyncio.gather(registration, withdrawal), 30)
++    assert (registered.success, withdrawn.changed, withdrawn.has_account) == (True, True, True)
++
++
 +async def test_ws14_f7_an_erased_account_takes_its_admission_with_it(us, pg_migrated, cpm_default, superuser_conn) -> None:
 +    """The blind index would keep the erased address linkable (as ``users.email_hash`` would)."""
 +    svc, email, other = _service(us), _address(), _address()
@@ -3526,6 +3671,16 @@ index 0000000..1bfd638
 +                                      [_hash(email), _hash(other)])
 +    assert [row["email_hash"] for row in left] == [_hash(other)]
 +    assert (await _register(svc, email)).error_code == "NOT_ADMITTED"
++
++
++async def test_ws14_f7_the_anonymisation_alone_takes_it_too(us, pg_migrated, cpm_default, superuser_conn) -> None:
++    """Without a request of the user nobody has set who acts, and the row would be hidden from the delete."""
++    svc, email = _service(us), _address()
++    _admit(pg_migrated, email)
++    user = (await _register(svc, email)).user
++    assert await svc._user_repo.anonymize(user.user_id) is True
++    assert await superuser_conn.fetchval(
++        "SELECT count(*) FROM registration_admissions WHERE email_hash = $1", _hash(email)) == 0
 +
 +
 +async def test_ws14_f7_an_erasure_that_the_others_hear_of_takes_the_admission_too(
@@ -3612,8 +3767,23 @@ index 0000000..1bfd638
 +    out = _run(pg_migrated, "withdraw", "--addresses", "-", "--operator", "op.two", stdin=f"{email}\n{_address()}\n")
 +    assert [_facts(line) for line in out.stdout.splitlines()] == [
 +        {"line": "1", "number": admitted["number"], "result": "withdrawn", "account": "none"},
-+        {"line": "2", "result": "not_on_the_list"}]
++        {"line": "2", "result": "not_on_the_list", "account": "none"}]
 +    assert (await _register(_service(us), email)).error_code == "NOT_ADMITTED"
++
++
++async def test_ws14_f7_withdrawing_an_address_again_still_says_that_it_has_an_account(us, pg_migrated, cpm_default) -> None:
++    """The account outlives its admission, and ``list`` no longer has the row: this is the only place left to ask."""
++    email = _address()
++    _admit(pg_migrated, email)
++    assert (await _register(_service(us), email)).success
++    for result in ("withdrawn", "not_on_the_list"):
++        out = _run(pg_migrated, "withdraw", "--addresses", "-", "--operator", "op.two", stdin=email)
++        assert out.returncode == 0, out.stderr[-500:]
++        facts = _facts(out.stdout.strip())
++        assert (facts["result"], facts["account"]) == (result, "exists")
++    assert out.stderr.splitlines()[-1] == (
++        "admissions: 0 admissions are withdrawn; 1 of the addresses that are not on the list has an "
++        "account, which stays open: a withdrawal closes none")
 +
 +
 +async def test_ws14_f7_a_file_with_one_bad_line_admits_nobody(pg_migrated, superuser_conn) -> None:
