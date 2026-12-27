@@ -1,93 +1,11 @@
-# Self-contained patches, saved 2026-12-27 06:55 UTC
+# Self-contained patches, saved 2026-12-27 07:50 UTC
 
-Restore: `git worktree add --detach <dir> <base>`, then `git apply --index --binary <patch>` in it. No other patch is needed.
+Restore: `git worktree add --detach <dir> <base>`, then `git apply --index --binary <patch>` in it. No other patch is needed. A patch in this folder that the table does not name belongs to a lane that landed with W4 (514cabe) or before: never apply it.
 
 | Worktree | Base (on the pushed branch) | Lines |
 |---|---|---|
-| w4b | 223ab0991 | 77228 |
-| ws12f4 | 223ab0991 | 49761 |
-| ws0710 | 223ab0991 | 64943 |
-| ws1215 | 223ab0991 | 65268 |
-| ws1615 | 223ab0991 | 64400 |
-| ws0314 | 223ab0991 | 57827 |
-| ws0313 | 223ab0991 | 63411 |
-| ws1316 | 223ab0991 | 63109 |
-| ws13f5 | 223ab0991 | 60970 |
-| ws11f4 | 223ab0991 | 60588 |
-| w3e2e | 223ab0991 | 33183 |
-| ws0412 | 223ab0991 | 63746 |
-| ws0310 | 223ab0991 | 65352 |
-| ws0709 | 223ab0991 | 64560 |
-| ws0413 | 223ab0991 | 68032 |
-| ws1519 | 223ab0991 | 67820 |
-| ws1816 | 223ab0991 | 67340 |
-| ws0517 | 223ab0991 | 69928 |
-| ws0312 | 223ab0991 | 68734 |
-| ws13f6 | 223ab0991 | 29550 |
-| ws0311 | 223ab0991 | 70276 |
-| ws0317 | 223ab0991 | 68220 |
-| ws1317 | 223ab0991 | 70399 |
-| ws1620 | 223ab0991 | 69917 |
-| == |  | 0 |
-| owner |  | 0 |
-| order |  | 0 |
-| 25 |  | 0 |
-| Dec |  | 0 |
-| 22:45 |  | 0 |
-| UTC: |  | 0 |
-| follow-ups, |  | 0 |
-| testing |  | 0 |
-| round, |  | 0 |
-| bug |  | 0 |
-| round |  | 0 |
-| on |  | 0 |
-| W1 |  | 0 |
-| to |  | 0 |
-| W3 |  | 0 |
-| first; |  | 0 |
-| no |  | 0 |
-| new |  | 0 |
-| W4/W5 |  |  |
-| lane |  | 0 |
-| until |  | 0 |
-| then |  | 0 |
-| == |  | 0 |
-| ws06f3 | 223ab0991 | 27605 |
-| ws15f2 | 223ab0991 | 27824 |
-| ws13f4 | 223ab0991 | 29249 |
 | ws12f5 | 223ab0991 | 25901 |
-| w3fu | 514cabed7 | 100576 |
-| w3fu | 514cabed7 | 100576 |
-| ws13f7 | 223ab0991 | 24387 |
-| ws14f5 | 223ab0991 | 24552 |
-| ws03f4 | 223ab0991 | 25361 |
-| ws10f2 | 223ab0991 | 25149 |
-| ws16f3 | 223ab0991 | 25425 |
-| ws15f3b | 223ab0991 | 15691 |
-| ws14f6 | 223ab0991 | 20308 |
-| ws06f4 | 223ab0991 | 22287 |
-| ws04f5 | 223ab0991 | 16502 |
-| ws13f8 | 223ab0991 | 12496 |
-| ws03f5 | 223ab0991 | 13733 |
-| w4fix | 223ab0991 | 72605 |
-| ws0414 | 223ab0991 | 53430 |
-| ws0110 | 223ab0991 | 53020 |
-| ws0518 | 223ab0991 | 52913 |
-| ws0113 | 5a3694674 | 53334 |
-| ws1619 | 5a3694674 | 56533 |
-| ws1817 | 5a3694674 | 55130 |
-| ws0613 | 5a3694674 | 54699 |
-| ws1715 | bff475de2 | 56733 |
-| ws1518 | bff475de2 | 56595 |
-| ws0519 | bff475de2 | 57070 |
-| ws1216 | 7fe8bdb15 | 57885 |
-| ws1318 | 7fe8bdb15 | 57746 |
-| ws11f5 | fbd044bf3 | 61267 |
-| ws1716 | fbd044bf3 | 62142 |
-| ws1621 | fbd044bf3 | 64823 |
-| ws1520 | fbd044bf3 | 67657 |
-| ws0111 | 84d058970 | 66716 |
-| ws0315 | 84d058970 | 71869 |
-| ws03f6 | db116d007 | 72338 |
-| ws06f9 | db116d007 | 73753 |
-| ws15f4 | db116d007 | 74798 |
+| ws03f7 | 02416cb71 | 3269 |
+| ws13f9 | 02416cb71 | 1752 |
+| ws15f5 | 02416cb71 | 1926 |
+| ws18f2 | 02416cb71 | 1399 |

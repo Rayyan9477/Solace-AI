@@ -1,0 +1,2731 @@
+diff --git a/docker-compose.backup.yml b/docker-compose.backup.yml
+index 4f610e1..b291b53 100644
+--- a/docker-compose.backup.yml
++++ b/docker-compose.backup.yml
+@@ -128,12 +128,14 @@ services:
+       - data
+     logging: *default-logging
+ 
+-  # No depends_on, so `run` never starts postgres, and no build: pg-backup builds the image.
++  # No depends_on, so `run` never starts postgres. It builds, like pg-restore: a shell without SOLACE_IMAGE_TAG would else
++  # run the scripts of whatever release was built as `dev`, or stop without an image, in the middle of an incident (WS-03.F7).
+   backup:
+     <<: *hardening
+     profiles: ["ops"]
++    build: *build
+     image: *image
+-    pull_policy: never
++    pull_policy: build
+     entrypoint: ["solace-backup-cli"]
+     environment:
+       <<: *backup-env
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index 3c17c69..6519388 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -276,8 +276,11 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
+ [backup runbook](runbooks/backup-restore.md)). What remains:
+ 
+ - **Redis, Kafka and Weaviate are not backed up.** On a new host Redis has forgotten
+-  every revoked token, so the runbook rotates the signing key after a restore. Events
+-  in Kafka are sent again from the outbox; Weaviate holds copies.
++  every revoked token, so the runbook rotates the signing key after a restore. Only
++  events that had not reached Kafka are sent again from the outbox. One that Kafka had
++  and no service had dealt with is lost with the host: `scripts/db/crisis_events.sql`
++  lists the crisis events among them, and a person has to follow them up. Weaviate holds
++  copies.
+ - **Without the bucket the backups go with the host.** On the AWS staging host the
+   database is on the data volume and the local copy of the backups on the root disk.
+   On another host both are on the same disk unless `BACKUP_TARGET_DIR` is on a volume
+@@ -288,7 +291,13 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
+   exist yet (X-01).
+ - **An erased account stays in the encrypted backups** for up to 35 days on the host and
+   about 37 days in the bucket, because S3 rounds each step up (D-24). A restore to an
+-  earlier time brings it back; a person has to erase it again.
++  earlier time brings it back; a person has to erase it again, with
++  `scripts.erase_accounts` and the list that was written before the restore. When the
++  old database is lost, there is no list of the last minutes.
++- **A restore to an earlier time brings back old passwords, second factors and the
++  on-call list.** The runbook ends the old credentials and corrects the list before
++  Caddy starts. No mail tells the people concerned; they find that the password is
++  refused, and "Forgot password" helps.
+ - **Without `BACKUP_ENCRYPTION_KEY` no backup can be read.** The escrow for it is built
+   ([Escrow](runbooks/secrets.md#escrow)), but the escrow list is empty until the owner
+   names the two custodians (X-07). Until then the SOPS file and its history are the only
+diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
+index 7e12a61..0bc332a 100644
+--- a/docs/runbooks/backup-restore.md
++++ b/docs/runbooks/backup-restore.md
+@@ -42,8 +42,12 @@ As root, in the repository root (`/opt/solace` on the AWS host), once in each sh
+ ```bash
+ export COMPOSE_ENV_FILES=/etc/solace/staging.env
+ export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
++export SOLACE_IMAGE_TAG=<PRESENT_TAG>     # the tag of the release that runs; "docker compose images" shows it
+ ```
+ 
++The commands of this runbook build their image from the present directory first. So they always run the scripts of the release in
++it, also in a shell without the tag.
++
+ ```bash
+ docker compose run --rm backup status
+ docker compose run --rm backup backup-now
+@@ -81,11 +85,41 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+ 
+ - **The volume or the host is lost:** restore everything.
+ - **Wrong data was written or deleted:** choose a time just before it. Every change after that time is lost, new crisis
+-  episodes included. So first save the list of the accounts that were erased since then, because the restore brings them back:
++  episodes included, and what was taken away since then comes back: erased accounts, old passwords and second factors, the on-call
++  list of that time.
++
++**So write down what changed since then, before you restore.** Stop Caddy first, so that nobody can add to it. The command only
++reads, and needs nothing but Postgres:
++
++```bash
++docker compose stop caddy
++( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TARGET_TIME> > /etc/solace/restore-list.json )
++docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
++```
+ 
+-  ```bash
+-  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT user_id, requested_at FROM erasure_requests ORDER BY requested_at DESC LIMIT 200"
+-  ```
++- `<TARGET_TIME>` is the time of the restore, as `2026-12-25T09:30:00Z`. The last line counts what was found. When it says
++  `failed`, or names bad arguments, there is no list: remove the file and repeat it.
++- The third command reads the file back. It may name differences, but it must not say `the list cannot be read`.
++- An existing file is never replaced, because after the restore the same command would write an almost empty one. For another
++  restore move the old one away.
++- The file holds ids, times and flags: the erased accounts, the accounts whose password or second factor changed, the on-call list
++  with the care teams, and the crisis alerts and events. No name, address, text, password or secret is in it, but it says who was
++  in a crisis. It stays in `/etc/solace`, for root only, and the last point below says when to delete it.
++- The audit trail does not see this reading. Write your name and the time into the incident record.
++
++**When the old database is gone** (the host or the volume is lost), there is nobody to ask before the restore. A restore of
++everything brings back all changes up to the last archived one, so erasures, passwords and the on-call list are those of that moment,
++`recovered_to`. Nothing older comes back, and no list is needed. What is not in it are the changes of the last moments, 15 minutes at
++most. Nothing on the host knows them, so ask:
++
++- support, which deletions were confirmed and which passwords were changed after `recovered_to`, and the operators, which second
++  factors they reset. Give these ids to the commands below with `--user-id` in the place of `--list -`;
++- the clinical lead, who has been on call since then, and which patients were assigned;
++- the people on call and whoever reads the fallback mailbox, which pages came after `recovered_to`. An alert that is in a page and
++  not in the database is a crisis that only this mail knows of.
++
++To go back to an earlier time after such a loss, restore everything first, start only Postgres, write the list from it, and then
++restore to the earlier time.
+ 
+ ### Restore on the same host
+ 
+@@ -160,31 +194,135 @@ the audit trail would no longer verify. A signing key that differs is only repor
+ 
+ ### Before the services start again
+ 
+-Start only the database, then go through the four points. **Do not start the other services before that.**
++Go through the points in this order, as root in `/opt/solace`. **Do not start anything else before its point, and Caddy last**: until
++then no person can reach the restored accounts. The commands are safe to repeat. Without `--confirm` those that change something only
++say what they would do, so look at that first. `ops.jane` stands for your operator name, which goes into the audit trail.
++
++Every `docker compose` command needs the variables of [Commands](#commands). After a rollback the tag is that of the older release.
++
++**1. Start only the database, and see what is waiting.**
+ 
+ ```bash
+ docker compose up -d --wait postgres
++docker compose exec -T postgres psql -U postgres -d solace < scripts/db/crisis_events.sql
++docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
++```
++
++The last command compares the restored database with the list. It exits 4 while something is left to do (`todo=yes`), and 0 when
++nothing is. Its lines with `todo=no` are for a person to know. Without a list (a restore of everything) leave it out, here and below.
++
++**2. Old crisis events.** Go through the three tables and the lines with `check=crisis` together with the clinical lead, who
++decides about each one:
++
++- *First table:* these rows of `event_outbox` and `event_dead_letter`, of every service, page clinicians at the start, also for crises that
++  may be over. The ones that failed for good page nobody.
++- *Second table:* these events were sent to Kafka, and no service dealt with them. Nothing sends them again. **Assume a crisis that nobody was told
++  about:** give the user id to the clinician on call by phone.
++- *Third table, and `state=open_again`:* these alerts are open, some of them again. Each is sent to the backups and the fallback mailbox in the first minute.
++  Tell them before point 8, and let a clinician acknowledge those that are over.
++- `state=lost`: the database does not know this crisis any more. The clinical lead makes sure that somebody follows it up.
++
++**3. Database passwords.** When one was rotated after the restored time, the roles have the old one again: run
++"Database passwords" of `secrets.md`.
++
++**4. Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so rotate the key that
++signs the user tokens (`AUTH_PRIVATE_KEY_PEM`) and render again. Do it as after a compromise ("Rotate a secret" of
++`secrets.md`), never with `new_jwt_key`, which keeps the old tokens valid. Every user then has to log in again.
++
++**5. Start the services, but neither Caddy nor the one that pages.**
++
++```bash
++docker compose config --services | grep -vxE 'caddy|notification-service' | xargs docker compose up -d --force-recreate
++docker compose ps -a
+ ```
+ 
+-1. **Old crisis events.** Rows that waited in `event_outbox` at the restored time are sent at the first start, and page
+-   clinicians for crises that may be over. Look at them as in DEPLOY.md, section 6.4, and decide with the clinical lead.
+-2. **Erased accounts.** Accounts erased after the restored time are back. Erase each one of the saved list again before
+-   users can log in. Without a list, ask support which deletions were confirmed since then.
+-3. **Database passwords.** When one was rotated after the restored time, the roles have the old one again: run
+-   "Database passwords" of `secrets.md`.
+-4. **Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so rotate the key that
+-   signs the user tokens (`AUTH_PRIVATE_KEY_PEM`) and render again. Do it as after a compromise ("Rotate a secret" of
+-   `secrets.md`), never with `new_jwt_key`, which keeps the old tokens valid. Every user then has to log in again.
++Go on when `user-service` is `healthy`. From now on nobody is paged for a crisis until point 8, so do not stop in between.
+ 
+-Then start everything:
++**6. Old passwords and second factors.** The restore brought back every password and second factor that was replaced since then, also
++one that was replaced because somebody else had it.
+ 
+ ```bash
+-docker compose up -d --force-recreate
++docker compose run --rm --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane < /etc/solace/restore-list.json
++docker compose run --rm --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane --confirm < /etc/solace/restore-list.json
++```
++
++These accounts then open only with a new link of "Forgot password". It must end with exit code 0 before Caddy starts. That no mail can
++go out yet is no reason to leave one out. An account that the restored database does not know shows `no_account`: it is done.
++
++**7. The on-call list and the care teams.** The restored ones are of the restored time: a page could go to somebody who is off duty, and
++their mailbox would accept it. `check=roster` and `check=care_team` say what differs. Correct it with the routes of the
++[onboarding runbook](clinician-onboarding.md#3-on-call-backup-and-patients), from inside, because Caddy is still down. Sign in as an ADMIN; paste the
++answers when you are asked:
++
++```bash
++api() { docker compose exec -T user-service curl -sS -H 'Content-Type: application/json' "$@"; echo; }
++as_admin() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | api -K - "$@"; }
++V1=http://127.0.0.1:8001/api/v1
++read -rsp '{"email": "...", "password": "..."}: ' LOGIN; echo
++printf '%s' "$LOGIN" | api -d @- "$V1/auth/login"
++read -rsp '{"mfa_token": "...", "code": "<code of the app>"}: ' FACTOR; echo
++printf '%s' "$FACTOR" | api -d @- "$V1/auth/mfa/verify"
++read -rsp 'access_token, without the quotes: ' TOKEN; echo
++```
++
++```bash
++as_admin -X PUT -d '{"on_call": true, "backup": false}' "$V1/admin/clinicians/<USER_ID>/on-call"      # wants=primary
++as_admin -X PUT -d '{"on_call": false, "backup": false}' "$V1/admin/clinicians/<USER_ID>/on-call"     # wants=off
++as_admin -d '{"clinician_id": "<CLINICIAN_ID>", "user_id": "<USER_ID>"}' "$V1/admin/assignments"      # state=missing
++as_admin "$V1/users/on-call-clinicians"
++```
++
++- Put the right people on call before you take anyone off. Then read the list: the right people, at least two, with the
++  right addresses. An address that was changed since the restored time is the old one again.
++- `state=account_missing`: this clinician was provisioned after the restored time and needs a new account
++  ([onboarding](clinician-onboarding.md#1-create-the-account)), and then the same duty and patients. Until then put somebody else on call.
++- An ADMIN of point 6 cannot sign in. Use another one, or create one with `--role ADMIN`. The token of its link sets the password with
++  `api -d @- "$V1/users/account-setup"`, and the first login sets up the second factor.
++- `state=active_again` is an account that had been suspended. No command suspends one: give it to the engineering team, and do not start Caddy
++  before it is done. `state=not_in_the_list` needs a look, and no command removes an assignment either.
++
++**8. Erased accounts.** Accounts that were erased after the restored time are back, with everything that they had. Erase each one again. The
++other services do their part when they get the event, and that includes the one that pages. So start it now:
++
++```bash
++docker compose run --rm --no-deps -T user-service python -m scripts.erase_accounts --list - --operator ops.jane < /etc/solace/restore-list.json
++docker compose run --rm --no-deps -T user-service python -m scripts.erase_accounts --list - --operator ops.jane --confirm < /etc/solace/restore-list.json
++docker compose up -d --force-recreate notification-service
++docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
++```
++
++**Repeat the last command until it exits 0.** Then every service has confirmed every erasure, and nothing is left of points 6 and 7. A line
++`state=waiting` names the services that have not confirmed: look at their logs. An erasure that was under way at the restored
++time is repeated by itself within about an hour. An account that the restored database does not know shows `no_account`, which is no error.
++
++**9. One test page.** Tell the people on call by phone that it comes. It looks like a real page, and it is about nobody:
++
++```bash
++as_admin "$V1/users/on-call-clinicians"
++docker compose run --rm --no-deps -T user-service python -m scripts.send_test_page --operator ops.jane --confirm
++```
++
++Go on when a primary has the page. The link in it works only once Caddy runs, so let them acknowledge it then.
++
++**10. Start Caddy,** and look whether the database is backed up again:
++
++```bash
++docker compose up -d --force-recreate caddy
+ docker compose run --rm backup status
+ ```
+ 
+ The agent takes a new base backup at once, because the database is on a new timeline. `status` fails until that is done, so
+-repeat it. Do not close the incident before it exits 0: until then a second loss may not be recoverable.
++repeat it. Do not close the incident before it exits 0: until then a second loss may not be recoverable. The nightly check of the
++audit trail finds that its last row is gone: do what DEPLOY.md, section 6.6, says about a restore.
++
++**11. Tell the people, and delete the list.** Phone the clinicians and admins of point 6: they use "Forgot password" and then set up a new second
++factor. No mail tells the patients of point 6 by itself, and no command shows their addresses. Their old password is refused, and "Forgot password" on
++the same page helps, so tell support what to answer. When the clinical lead has followed up the crises of point 2, delete the
++file, a week after the restore at the latest:
++
++```bash
++shred -u /etc/solace/restore-list.json
++```
+ 
+ ## The drill, every month
+ 
+diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
+index e0e0f96..1e42433 100644
+--- a/docs/runbooks/clinician-onboarding.md
++++ b/docs/runbooks/clinician-onboarding.md
+@@ -138,6 +138,12 @@ attacker who has that password. So **prove who is asking**, each time, also when
+ 4. If any of this fails, do not reset. If you think that somebody else has the phone or the password, the reason is
+    `compromised`. If they may have the mailbox as well, read "What the clinician does next", point 1, before you run anything.
+ 
++**Is somebody else in play? The new password comes before the reset.** When somebody else may have the password, ask the clinician to set a new one at
++once, with "Forgot password", also while you still make the checks above. It needs no second factor, ends every session, and leaves the
++second factor on, so the old password opens nothing from then on. Only then, before anybody logs in, run the command with the reason `compromised`. The
++other way round, the reset would take off the one thing that kept that person out. The command guards against it: with `compromised` it makes the password
++unusable too, in the same step.
++
+ **The command.** Without `--confirm` it changes nothing: it shows the account and what it would do. Read `user_id`, `role`,
+ `status` and `on_call`, then run it again with `--confirm`.
+ 
+@@ -156,7 +162,8 @@ docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.
+ It writes a first audit row, ends every session of the account on every device, uses up the open password reset links and
+ the set-password link of step 1, ends every sign-in that has begun (somebody who passed the password step before the reset
+ has to give it again), deletes the second factor with its recovery codes, and writes a last audit row. Without the audit
+-trail or the session store it deletes nothing. It does not change the password.
++trail or the session store it deletes nothing. With `compromised` it also makes the password unusable, whichever one it is: only a new link of
++"Forgot password" opens the account then. For the other reasons the password stays as it is.
+ 
+ | Exit code | Meaning | Action |
+ |---|---|---|
+@@ -169,11 +176,10 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
+ 
+ **What the clinician does next,** while you are still on that call:
+ 
+-1. For `compromised`, or whenever somebody else may know the password: set a new password first, with "Forgot password". Ask
+-   for that link **after** the reset, because the reset ends the links that are out: those of "Forgot password" and the
+-   set-password link of a new account. If the mailbox may be in other hands too, do not reset: whoever has it could set the
+-   password and then the second factor. Take the account off call, create a new one with another address (step 1), and tell
+-   the engineering team at once to close the old one.
++1. For `compromised`: set a password with a new link of "Forgot password", also when they set one before the reset. The reset made it
++   unusable, and it ended the links that were out: those of "Forgot password" and the set-password link of a new account. If the
++   mailbox may be in other hands too, do not reset: whoever has it could set the password and then the second factor. Take the
++   account off call, create a new one with another address (step 1), and tell the engineering team at once to close the old one.
+ 2. Log in with the password. The app asks at once for a new second factor, as in step 4. Until this is done the password
+    alone opens the account to whoever has it first, so do not hang up before.
+ 3. Keep the ten new recovery codes, not on the phone, and throw the old ones away.
+diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
+index 60114c8..9668c9d 100644
+--- a/docs/runbooks/deploy.md
++++ b/docs/runbooks/deploy.md
+@@ -107,9 +107,21 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+    (`docker compose logs postgres` names the cause). If the new release itself keeps it from running, go
+    [the other way](#when-the-new-release-keeps-postgres-from-starting).
+ 
+-   Two different revisions: do step 4. It loses every change since the upgrade, new crisis episodes included. Save the list of
+-   the accounts that were erased since then now, while the database still runs ([Choose the point](backup-restore.md#choose-the-point)).
+-2. Take a backup of the state you are leaving:
++   Two different revisions: do step 4. It loses every change since the upgrade, new crisis episodes included, and brings back
++   what was taken away since then: erased accounts, old passwords and second factors, the old on-call list. The older release must
++   have the commands that correct this. When there is no `/opt/solace.old/scripts/restore_list.py`, do not go back to it: correct
++   the new release instead, with a further migration ([Upgrade](#upgrade)).
++2. Two different revisions: write down what changed since the first start of the new release, while the database still runs and
++   nobody can add to it. [Choose the point](backup-restore.md#choose-the-point) explains the file and how to check it.
++
++   ```bash
++   cd /opt/solace
++   export SOLACE_IMAGE_TAG=<NEW_TAG>
++   docker compose stop caddy
++   ( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TIME_BEFORE_THE_START> > /etc/solace/restore-list.json )
++   ```
++
++   In both cases take a backup of the state you are leaving:
+ 
+    ```bash
+    cd /opt/solace
+@@ -141,9 +153,11 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+    ```
+ 
+    Without `--target-time` the restore goes on to the last change, also with `--backup-id`, and so applies the migration again.
+-   Then go through [Before the services start again](backup-restore.md#before-the-services-start-again): old crisis events, erased
+-   accounts, database passwords, revoked tokens. If the restore refuses, the same page explains its message.
+-5. Start the older release:
++   Then go through [Before the services start again](backup-restore.md#before-the-services-start-again), from the first point to the
++   last: old crisis events, database passwords, revoked tokens, old passwords and second factors, the on-call list, erased
++   accounts. It starts the older release in the order that this needs, Caddy last, so skip step 5. If the restore refuses, the same page
++   explains its message.
++5. **Without a restore:** start the older release:
+ 
+    ```bash
+    cd /opt/solace
+@@ -154,12 +168,10 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+    docker compose run --rm backup status
+    ```
+ 
+-   After a restore, `status` fails until the agent has made a new base backup. Repeat it until it exits 0.
+-
+ ### When the new release keeps Postgres from starting
+ 
+ Step 1 cannot be answered then. Do step 3 first: it stops the stack and puts the release before back into `/opt/solace`. Then
+-start only its database, ask it, and take the backup of step 2 and the list of the erased accounts now, before step 4 or 5:
++start only its database, ask it, and take the backup and the list of step 2 now, before step 4 or 5:
+ 
+ ```bash
+ cd /opt/solace
+@@ -168,10 +180,12 @@ docker compose up -d --wait postgres
+ docker compose exec -T postgres psql -U postgres -d solace -tAc "SELECT version_num FROM alembic_version"
+ grep "^SCHEMA_HEAD" /opt/solace/src/solace_infrastructure/database/schema_check.py
+ docker compose run --rm backup backup-now
++( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TIME_BEFORE_THE_START> > /etc/solace/restore-list.json )
++# only when that command does not run: at least the accounts that were erased, for --user-id of scripts.erase_accounts
+ docker compose exec -T postgres psql -U postgres -d solace -c "SELECT user_id, requested_at FROM erasure_requests ORDER BY requested_at DESC LIMIT 200"
+ ```
+ 
+-The same revision in both: go on with step 5. Two different revisions: go on with step 4, then step 5. If Postgres does not
++The same revision in both: go on with step 5. Two different revisions: go on with step 4. If Postgres does not
+ start with the release before either, the release is not the cause: `docker compose logs postgres` names it. Never remove the
+ volume.
+ 
+diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
+index 318f936..be80efb 100644
+--- a/infrastructure/aws-staging/DEPLOY.md
++++ b/infrastructure/aws-staging/DEPLOY.md
+@@ -721,9 +721,9 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+   export COMPOSE_ENV_FILES=/etc/solace/staging.env
+   export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
+   docker compose up -d --wait postgres
+-  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT status, topic, count(*), min(created_at), max(created_at) FROM event_outbox WHERE source_service = 'orchestrator-service' AND status IN ('PENDING', 'PUBLISHING') GROUP BY 1, 2"
++  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT source_service, event_type, status, count(*), min(created_at), max(created_at) FROM event_outbox WHERE topic = 'solace.safety' AND status IN ('PENDING', 'PUBLISHING') GROUP BY 1, 2, 3"
+   ```
+-  When rows are listed, stop. The owner and the clinical lead decide what happens to them, and somebody checks whether
++  All services send at their first start: `orchestrator-service`, `safety-service`, `therapy-service` and `diagnosis-service`. When rows are listed, stop. The owner and the clinical lead decide what happens to them, and somebody checks whether
+   the people behind them were helped. On an empty database there is no such table.
+ - **Who watches the watcher.** Nothing outside the stack notices when Prometheus, Alertmanager or the mail relay stops.
+   Before real users come, the owner sets up an external check that raises an alarm when a regular signal stays away.
+diff --git a/scripts/account_batch.py b/scripts/account_batch.py
+new file mode 100644
+index 0000000..d9ea6c2
+--- /dev/null
++++ b/scripts/account_batch.py
+@@ -0,0 +1,137 @@
++"""What the operator commands for several accounts share (WS-03.F7): ``erase_accounts`` and ``end_credentials``.
++
++The accounts come from ``--user-id``, given once or more, or from a list of ``scripts.restore_list`` (``--list FILE``, ``-`` for
++stdin). They are worked on one after the other, and each one gets a line of ``name=value`` parts on stdout as soon as it is done.
++One that fails does not stop the next. Ctrl-C lets the account in hand finish and begins no other.
++
++Exit codes: 0 done, or a dry run; 1 at least one account failed, or interrupted; 2 bad arguments or no list.
++"""
++from __future__ import annotations
++
++import argparse
++import asyncio
++import contextlib
++import sys
++from collections.abc import Awaitable, Callable, Mapping, Sequence
++from dataclasses import dataclass, field
++from typing import Any
++from uuid import UUID
++
++import structlog
++
++from scripts.provision_clinician import (
++    _SAFE_ERRORS,
++    EXIT_ERROR,
++    EXIT_OK,
++    EXIT_USAGE,
++    _configure_stderr_logging,
++)
++from scripts.reset_mfa import _HINTS, ResetCliError, _operator, _Parser
++from scripts.restore_list import load_list
++
++logger = structlog.get_logger(__name__)
++
++
++@dataclass(frozen=True)
++class Outcome:
++    """What became of one account. ``message`` is for stderr."""
++
++    result: str
++    failed: bool = False
++    facts: Mapping[str, str] = field(default_factory=dict)
++    message: str = ""
++
++
++@dataclass(frozen=True)
++class Command:
++    """A command: its name, the accounts that it takes from a list, and what it says at the end."""
++
++    name: str
++    description: str
++    listed: Callable[[Mapping[str, Any]], Sequence[str]]
++    dry_run: str  # what --confirm would do
++    done: str
++    run_one: Callable[[UUID, Any, argparse.Namespace], Awaitable[Outcome]]  # never raises for one account's sake
++
++
++ServiceFactory = Callable[[], Awaitable[tuple[Any, Callable[[], Awaitable[None]]]]]
++
++
++class _BatchParser(_Parser):
++    hints = {**_HINTS, "--list": "must be a file, or - for stdin"}
++
++
++def build_parser(command: Command) -> argparse.ArgumentParser:
++    """The command line."""
++    parser = _BatchParser(prog=command.name, allow_abbrev=False, description=command.description)
++    parser.add_argument("--user-id", type=UUID, action="append", metavar="UUID", help="an account; can be repeated")
++    parser.add_argument("--list", metavar="FILE", help="or the accounts of a list of scripts.restore_list; - for stdin")
++    parser.add_argument("--operator", required=True, type=_operator, help="who runs this; it goes into the audit trail")
++    parser.add_argument("--confirm", action="store_true", help="do it; without this nothing is changed")
++    return parser
++
++
++def _accounts(command: Command, args: argparse.Namespace) -> list[UUID]:
++    if (args.user_id is None) == (args.list is None):
++        raise ResetCliError(EXIT_USAGE, "name the accounts with either --user-id or --list")
++    ids = args.user_id if args.list is None else [UUID(one) for one in command.listed(load_list(args.list))]
++    return list(dict.fromkeys(ids))
++
++
++async def _run(command: Command, args: argparse.Namespace, ids: Sequence[UUID], factory: ServiceFactory,
++               show: Callable[[str], None]) -> tuple[int, str]:
++    tools, close = await factory()
++    outcomes: list[Outcome] = []
++    interrupted = False
++    try:
++        for user_id in ids:
++            work = asyncio.ensure_future(command.run_one(user_id, tools, args))
++            try:
++                await asyncio.shield(work)
++            except asyncio.CancelledError:  # Ctrl-C: asyncio.run cancels this task
++                interrupted = True
++                await asyncio.wait({work})
++            outcome = work.result()
++            outcomes.append(outcome)
++            show(" ".join([f"user_id={user_id}", f"result={outcome.result}",
++                           *(f"{name}={value}" for name, value in outcome.facts.items())]))
++            if outcome.failed:
++                logger.error("account_failed", command=command.name, user_id=str(user_id), reason=outcome.message)
++            if interrupted:
++                break
++    finally:
++        try:
++            await close()
++        except (Exception, asyncio.CancelledError) as exc:  # what was done must be reported
++            logger.warning("account_batch_close_failed", command=command.name, error_type=type(exc).__name__)
++    failed = [outcome for outcome in outcomes if outcome.failed]
++    if interrupted and len(outcomes) < len(ids):
++        return EXIT_ERROR, f"interrupted after {len(outcomes)} of {len(ids)} accounts: run it again"
++    if failed:
++        return EXIT_ERROR, f"{len(failed)} of {len(ids)} accounts are not done: {failed[0].message}; run it again"
++    if not ids:
++        return EXIT_OK, "no account is on the list"
++    return EXIT_OK, command.done if args.confirm else f"nothing was changed. With --confirm this will {command.dry_run}"
++
++
++def main(command: Command, argv: Sequence[str] | None, factory: ServiceFactory, *, configure_logging: bool = False) -> int:
++    """Run a command and return its exit code (``--help`` exits instead)."""
++    stdout = sys.stdout
++    try:
++        args = build_parser(command).parse_args(argv)
++        ids = _accounts(command, args)
++        with contextlib.redirect_stdout(sys.stderr):  # nothing a library prints may join the result lines
++            if configure_logging:
++                _configure_stderr_logging()
++            code, message = asyncio.run(_run(
++                command, args, ids, factory, lambda line: print(line, file=stdout, flush=True)))
++    except ResetCliError as exc:
++        code, message = exc.exit_code, str(exc)
++    except _SAFE_ERRORS as exc:
++        code, message = EXIT_ERROR, " ".join(str(exc).split())
++    except (KeyboardInterrupt, asyncio.CancelledError):  # before the first account, or a second Ctrl-C
++        code, message = EXIT_ERROR, "interrupted; an account may be half done: run it again"
++    except Exception as exc:  # the text can quote the input or a connection string: class name only
++        code, message = EXIT_ERROR, f"failed ({type(exc).__name__}); see the lines of the accounts that are done, and run it again"
++    print(f"{command.name}: {message}", file=sys.stderr)
++    return code
+diff --git a/scripts/db/crisis_events.sql b/scripts/db/crisis_events.sql
+new file mode 100644
+index 0000000..7859653
+--- /dev/null
++++ b/scripts/db/crisis_events.sql
+@@ -0,0 +1,35 @@
++-- After a restore, and before any service starts: which crisis events nobody has dealt with (WS-03.F7).
++--
++--     docker compose exec -T postgres psql -U postgres -d solace < scripts/db/crisis_events.sql
++--
++-- It only reads, and shows ids, times and codes, never a text. See "Before the services start again" in
++-- docs/runbooks/backup-restore.md. The clinical lead decides about every row. The two event types are those that page a clinician
++-- (CRISIS_PAGE_EVENT_TYPES of solace_events.retention).
++
++-- 1. Events that go out at the first start, of every service.
++SELECT 'waits for the start' AS crisis_event, source_service AS service, event_type, event_id, aggregate_id AS user_id, created_at
++FROM event_outbox
++WHERE event_type IN ('safety.crisis.detected', 'safety.escalation.triggered') AND status IN ('PENDING', 'PUBLISHING')
++UNION ALL
++SELECT CASE WHEN is_retriable THEN 'failed, waits for the start' ELSE 'failed for good, nobody was paged' END,
++       consumer_group, event_type, event_id, user_id, dlq_entry_at
++FROM event_dead_letter
++WHERE NOT resolved AND (event_type IN ('safety.crisis.detected', 'safety.escalation.triggered')
++                        OR (event_type IS NULL AND original_topic = 'solace.safety'))
++ORDER BY created_at;
++
++-- 2. Events that went to Kafka, or could not be sent, and that notification-service never dealt with. Nothing sends them again. On
++-- a host that still has its Kafka volume some of them may be read there after the start.
++SELECT CASE status WHEN 'FAILED' THEN 'could not be sent' ELSE 'sent, and nobody handled it' END AS crisis_event,
++       source_service AS service, event_type, event_id, aggregate_id AS user_id, created_at
++FROM event_outbox AS e
++WHERE event_type IN ('safety.crisis.detected', 'safety.escalation.triggered') AND status IN ('PUBLISHED', 'FAILED')
++  AND NOT EXISTS (SELECT 1 FROM processed_events AS p
++                  WHERE p.event_id = e.event_id AND p.consumer_group = 'solace-group-notifications')
++  AND NOT EXISTS (SELECT 1 FROM crisis_alerts AS a WHERE a.user_id = e.aggregate_id
++                  AND a.correlation_ids @> ARRAY[(e.event_payload->'metadata'->>'correlation_id')::uuid])
++  AND NOT EXISTS (SELECT 1 FROM event_dead_letter AS d WHERE d.event_id = e.event_id AND NOT d.resolved)
++ORDER BY created_at;
++
++-- 3. Alerts that are open, which notification-service sends again in its first minute.
++SELECT alert_id, user_id, max_level, opened_at, last_paged_at, repage_count FROM crisis_alerts WHERE status = 'open' ORDER BY opened_at;
+diff --git a/scripts/end_credentials.py b/scripts/end_credentials.py
+new file mode 100644
+index 0000000..e80ccce
+--- /dev/null
++++ b/scripts/end_credentials.py
+@@ -0,0 +1,66 @@
++"""Make the password and the second factor of accounts unusable after a restore (WS-03.F7).
++
++    python -m scripts.end_credentials (--user-id UUID... | --list FILE) --operator NAME [--confirm]
++
++A restore to an earlier time brings back every password and second factor that was replaced since, also one that was replaced
++because somebody else had it. An operator runs this inside the user-service container before Caddy starts: see
++docs/runbooks/backup-restore.md. It takes ``credentials`` of the list, without the accounts that are erased.
++
++For each account it does what ``scripts.reset_mfa --reason compromised`` does, with ``restored`` as the reason in the audit
++trail: the sessions and the links that set a password end, the second factor goes, and the password becomes one that nobody
++knows. Afterwards only a new link of "Forgot password" opens the account, and clinicians and admins enroll a new factor. No
++mail is sent, and none is waited for. The status, the data and a link to a Google account stay.
++
++Stdout has one line for each account: ``user_id``, ``result`` (``dry_run``, ``reset``, ``sessions_ended`` for one without a second
++factor, ``no_account``, ``failed``), ``role`` and ``on_call``. See ``scripts.account_batch`` for the rest and the exit codes.
++"""
++from __future__ import annotations
++
++import argparse
++from collections.abc import Mapping, Sequence
++from typing import Any
++from uuid import UUID
++
++from scripts import account_batch, reset_mfa
++from scripts.account_batch import Command, Outcome
++from scripts.reset_mfa import EXIT_NOT_FOUND, RESTORED, ResetCliError, ResetTools
++
++
++def _listed(listed: Mapping[str, Any]) -> list[str]:
++    erased = {row["user_id"] for row in listed["erased"]}
++    return [row["user_id"] for row in listed["credentials"] if row["user_id"] not in erased]
++
++
++async def _end(user_id: UUID, tools: ResetTools, args: argparse.Namespace) -> Outcome:
++    named = argparse.Namespace(user_id=user_id, email=None, reason=RESTORED, operator=args.operator, confirm=args.confirm)
++    try:
++        report = await reset_mfa.reset(named, tools)
++    except ResetCliError as exc:
++        if exc.exit_code == EXIT_NOT_FOUND:
++            return Outcome("no_account")
++        raise
++    except Exception as exc:  # the text can quote a row: class name only
++        return Outcome("failed", failed=True, message=f"the account could not be read ({type(exc).__name__})")
++    user = report.account.user
++    return Outcome(report.result, failed=report.exit_code != 0, message=report.message,
++                   facts={"role": user.role.value, "on_call": "yes" if user.is_on_call else "no"})
++
++
++COMMAND = Command(
++    name="end_credentials", description="Make the password and the second factor of accounts unusable after a restore.",
++    listed=_listed, run_one=_end,
++    dry_run="end every session, delete the second factor and make the password of each account unusable, so that only a new "
++            "link of \"Forgot password\" opens it",
++    done="these accounts open only with a new link of \"Forgot password\" now. Tell the people; clinicians and admins enroll a new "
++         "second factor at the next login")
++
++
++def main(argv: Sequence[str] | None = None, *, service_factory: account_batch.ServiceFactory | None = None,
++         configure_logging: bool = False) -> int:
++    """Run the command and return its exit code (``--help`` exits instead)."""
++    return account_batch.main(COMMAND, argv, service_factory or reset_mfa.default_service_factory,
++                              configure_logging=configure_logging)
++
++
++if __name__ == "__main__":
++    raise SystemExit(main(configure_logging=True))
+diff --git a/scripts/erase_accounts.py b/scripts/erase_accounts.py
+new file mode 100644
+index 0000000..cf7bcc6
+--- /dev/null
++++ b/scripts/erase_accounts.py
+@@ -0,0 +1,144 @@
++"""Erase accounts for good, for an operator: above all those that a restore brought back (WS-03.F7).
++
++    python -m scripts.erase_accounts (--user-id UUID... | --list FILE) --operator NAME [--confirm]
++
++An operator runs it inside the user-service container: see docs/runbooks/backup-restore.md. It takes ``erased`` of a list of
++``scripts.restore_list``. No route does this, or a stolen admin session could erase anybody.
++
++For each account: an audit row with the operator's name; then ``UserService.delete_user`` as a user's own deletion does it, with
++``admin_request`` as the reason: this service's data goes, and ``user.deleted`` is stored together with the last step, so that every
++other service erases as well; then the sessions end. Without the audit row nothing is erased. The other services erase once they
++run, and ``scripts.restore_list --compare`` says when all of them have.
++
++An account that is not there, because it is erased already or the restored database never knew it, is told and is no error:
++the command can be repeated. Its sessions end all the same, in case an earlier run could not end them.
++
++Stdout has one line for each account: ``user_id``, ``result`` (``would_erase``, ``erased``, ``erased_sessions_left``,
++``no_account``, ``failed``), and ``role`` and ``erasure_request_id`` where there is one. See ``scripts.account_batch`` for the rest
++and the exit codes.
++"""
++from __future__ import annotations
++
++import argparse
++from collections.abc import Awaitable, Callable, Sequence
++from dataclasses import dataclass
++from typing import Any
++from uuid import UUID
++
++import structlog
++
++from scripts import account_batch, reset_mfa
++from scripts.account_batch import Command, Outcome
++from scripts.provision_clinician import SERVICE_NAME
++from solace_events.service_plane import erase_user_events, start_service_event_plane
++from solace_infrastructure.database import ConnectionPoolManager
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.phi_codec import PHIDecryptError
++from src.auth import SessionRevoker
++from src.domain.service import UserService
++from src.infrastructure.oauth_account_repository import PostgresOAuthAccountRepository
++from src.infrastructure.postgres_repository import (
++    PostgresErasureRequestRepository,
++    PostgresUserPreferencesRepository,
++)
++from src.infrastructure.repository import UserRepository
++
++logger = structlog.get_logger(__name__)
++
++_REASON = "admin_request"  # one of the two that ``user.deleted`` knows
++
++
++@dataclass(frozen=True)
++class EraseTools:
++    """What the command works on. ``write_audit`` takes the arguments of ``AuditWriter.write`` and raises when it fails."""
++
++    users: UserRepository
++    service: UserService
++    revoker: SessionRevoker
++    write_audit: Callable[..., Awaitable[Any]]
++    publish: Callable[..., Awaitable[Any]] | None = None  # of the event plane; ``scripts.send_test_page`` uses it
++
++
++async def _role(tools: EraseTools, user_id: UUID) -> str | None:
++    """The role of the account, or None when there is none."""
++    try:
++        user = await tools.users.get_by_id(user_id)
++    except PHIDecryptError:  # it is erased like any other
++        return "unreadable"
++    return None if user is None else user.role.value
++
++
++async def _erase(user_id: UUID, tools: EraseTools, args: argparse.Namespace) -> Outcome:
++    def failed(step: str, exc: Exception | None = None, result: str = "failed", **facts: str) -> Outcome:
++        # The text of an error can quote a row or a connection string: class name only.
++        return Outcome(result, failed=True, message=step + (f" ({type(exc).__name__})" if exc else ""), facts=facts)
++
++    try:
++        role = await _role(tools, user_id)
++    except Exception as exc:
++        return failed("the account could not be read", exc)
++    if not args.confirm:
++        return Outcome("no_account") if role is None else Outcome("would_erase", facts={"role": role})
++    facts, result = {}, "no_account"
++    if role is not None:
++        facts["role"] = role
++        try:
++            await tools.write_audit(
++                AuditEventType.ADMIN_ACTION, actor_id=args.operator, actor_type="system", action="erase_account",
++                outcome=AuditOutcome.PARTIAL, resource_type="user_account", resource_id=str(user_id),
++                subject_user_id=str(user_id), details={"reason_code": _REASON})
++        except Exception as exc:
++            return failed("the audit row could not be written, and nothing was erased", exc, **facts)
++        erased = await tools.service.delete_user(user_id, reason=_REASON)  # never raises; writes the row of the result
++        if erased.success:
++            facts["erasure_request_id"], result = str(erased.erasure_request_id), "erased"
++        elif erased.error_code != "USER_NOT_FOUND":  # else somebody else was faster
++            return failed("the account is not erased, or only in part", **facts)
++    try:
++        await tools.revoker.revoke_all(user_id, reason="account_deleted")
++    except Exception as exc:
++        return failed("the account is gone, but its sessions could not be ended", exc, f"{result}_sessions_left", **facts)
++    return Outcome(result, facts=facts)
++
++
++COMMAND = Command(
++    name="erase_accounts", description="Erase accounts for good, for example those that a restore brought back.",
++    listed=lambda listed: [row["user_id"] for row in listed["erased"]], run_one=_erase,
++    dry_run="erase each account here and in every other service, for good, and end its sessions",
++    done="done here. The other services erase as soon as they run: wait until scripts.restore_list --compare names no erasure")
++
++
++async def default_service_factory() -> tuple[EraseTools, Callable[[], Awaitable[None]]]:
++    """The user service of the running container with its event plane, and the closer. An event plane that would keep the
++    events in memory is refused in every environment: no other service would hear of the erasure."""
++    tools, close_stores = await reset_mfa.default_service_factory()
++    try:
++        plane = await start_service_event_plane(
++            SERVICE_NAME, pool=await ConnectionPoolManager.get_pool("default"), strict=True)
++    except BaseException:
++        await close_stores()
++        raise
++
++    async def close() -> None:
++        try:
++            await plane.stop()
++        finally:
++            await close_stores()
++
++    service = UserService(
++        user_repository=tools.users, preferences_repository=PostgresUserPreferencesRepository(),
++        account_token_repository=tools.account_links, erasure_request_repository=PostgresErasureRequestRepository(),
++        event_plane=plane, erase_events=erase_user_events, oauth_account_repository=PostgresOAuthAccountRepository(),
++        mfa_repository=tools.factors, password_reset_store=tools.reset_links, strict=True)
++    return EraseTools(users=tools.users, service=service, revoker=tools.revoker, write_audit=tools.write_audit,
++                      publish=plane.publish), close
++
++
++def main(argv: Sequence[str] | None = None, *, service_factory: account_batch.ServiceFactory | None = None,
++         configure_logging: bool = False) -> int:
++    """Run the command and return its exit code (``--help`` exits instead)."""
++    return account_batch.main(COMMAND, argv, service_factory or default_service_factory, configure_logging=configure_logging)
++
++
++if __name__ == "__main__":
++    raise SystemExit(main(configure_logging=True))
+diff --git a/scripts/reset_mfa.py b/scripts/reset_mfa.py
+index 4a7c920..a623943 100644
+--- a/scripts/reset_mfa.py
++++ b/scripts/reset_mfa.py
+@@ -10,9 +10,12 @@ Without ``--confirm`` it only shows the account and what it would do. With it, i
+ session and refresh token ends; the open links that set a password (a password reset, a new account) are used up; sign-ins
+ that wait for their second step end; the factor and its recovery codes are deleted; the sessions that began meanwhile end;
+ a last audit row. The first steps come first because without them nothing may be deleted. Afterwards a clinician or an admin
+-sets up a new factor at the next login, and a patient logs in with the password alone. The password stays as it is.
++sets up a new factor at the next login, and a patient logs in with the password alone.
+ 
+-An account without a second factor is left alone, except for ``compromised``: its sessions and links end all the same.
++``compromised`` also makes the password unusable, in one transaction with the deletion (WS-03.F7): without the factor it would
++open the account to whoever knows it. Then only a new link of "Forgot password" does. For the other reasons the password stays.
++
++An account without a second factor is left alone, except for ``compromised``: its sessions, links and password end all the same.
+ 
+ Stdout has ``name=value`` lines: ``user_id``, ``role``, ``status``, ``on_call``, ``second_factor``, ``open_sessions`` and
+ ``result`` (``dry_run``, ``reset``, ``sessions_ended``, ``nothing_to_do``, ``failed``). Everything else goes to stderr:
+@@ -29,6 +32,7 @@ import asyncio
+ import contextlib
+ import os
+ import re
++import secrets
+ import sys
+ import time
+ from collections.abc import Awaitable, Callable, Sequence
+@@ -62,6 +66,7 @@ from src.config import ServiceConfig, UserServiceSettings
+ from src.domain.entities import User
+ from src.identity_wiring import build_session_security
+ from src.infrastructure.mfa_repository import MFARepository, PostgresMFARepository
++from src.infrastructure.password_service import PasswordService
+ from src.infrastructure.postgres_repository import (
+     PostgresAccountTokenRepository,
+     PostgresUserRepository,
+@@ -75,7 +80,10 @@ logger = structlog.get_logger(__name__)
+ EXIT_NOT_FOUND = 3
+ REQUIRED_SECRETS = (*_REQUIRED_SECRETS, "REDIS_URL")
+ REASONS = ("lost_device", "lost_codes", "compromised")
+-_ENDS_SESSIONS_ANYWAY = "compromised"
++_COMPROMISED = "compromised"
++RESTORED = "restored"  # not a choice of this command: ``scripts.end_credentials`` gives it after a restore
++# Somebody else may have the password: it goes too, also where there is no second factor.
++_CLOSES_PASSWORD = frozenset({_COMPROMISED, RESTORED})
+ _AUDIT_TIMEOUT_SECONDS = 5.0
+ _OPERATOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # the audit trail holds no addresses
+ 
+@@ -91,7 +99,13 @@ _PLAN = ("write an audit row, end every session and every sign-in that has begun
+          "the set-password link, and delete the second factor with its recovery codes")
+ _ENROLL_NOW = ("The password alone opens the account now: a clinician or an admin must log in and enroll a new second factor at "
+                "once")
+-_REPEAT = "run it again with --reason compromised --confirm, which ends the sessions also without a second factor"
++_PLAN_PASSWORD = ("; and make the password unusable, so that only a new link of \"Forgot password\" opens the account. Does somebody "
++                  "else know the password? Then the person sets a new one with \"Forgot password\" before you go on, which locks "
++                  "that person out at once, and asks for another link afterwards")
++_NEW_PASSWORD_NOW = ("The password is unusable: the person must ask for a new link with \"Forgot password\" now and set a new one; a "
++                     "clinician or an admin must then log in and enroll a new second factor at once")
++_REPEAT = ("run it again with --reason compromised --confirm, which ends the sessions also without a second factor and makes the "
++           "password unusable")
+ 
+ 
+ class ResetCliError(Exception):
+@@ -141,12 +155,14 @@ class Report:
+ class _Parser(argparse.ArgumentParser):
+     """An argument parser whose errors never repeat what the operator typed."""
+ 
++    hints = _HINTS
++
+     def error(self, message: str) -> NoReturn:
+         option = re.match(r"argument (--[a-z-]+):", message)
+         if message.startswith("the following arguments are required: "):
+             safe = message
+-        elif option and option[1] in _HINTS:
+-            safe = f"{option[1]} {_HINTS[option[1]]}"
++        elif option and option[1] in self.hints:
++            safe = f"{option[1]} {self.hints[option[1]]}"
+         else:
+             safe = "unrecognized arguments"
+         raise ResetCliError(EXIT_USAGE, safe)
+@@ -199,6 +215,8 @@ async def _wait_until_after(second: int) -> None:
+ async def _reset(args: argparse.Namespace, tools: ResetTools, account: Account) -> Report:
+     """Do it. Never raises: the report says how far it came and what is left to do."""
+     user_id, ended = account.user.user_id, 0
++    closes_password = args.reason in _CLOSES_PASSWORD
++    next_step = _NEW_PASSWORD_NOW if closes_password else _ENROLL_NOW
+ 
+     async def audit(outcome: AuditOutcome, **details: int) -> None:
+         await tools.write_audit(
+@@ -236,7 +254,11 @@ async def _reset(args: argparse.Namespace, tools: ResetTools, account: Account)
+         return await failed(e, f"the sign-ins that have begun could not be ended ({why(e)}); the sessions have ended, and the "
+                                "second factor was not touched: run it again")
+     try:
+-        await tools.factors.delete_for_user(user_id)
++        if closes_password:
++            unusable = await PasswordService().hash_password_async(secrets.token_urlsafe(32))
++            await tools.users.close_credentials(user_id, unusable, mfa_repository=tools.factors)
++        else:
++            await tools.factors.delete_for_user(user_id)
+     except Exception as e:
+         return await failed(e, f"the second factor could not be deleted, or it may be deleted and the answer was lost "
+                                f"({why(e)}): run it again without --confirm; if it shows second_factor=yes, repeat the "
+@@ -256,8 +278,8 @@ async def _reset(args: argparse.Namespace, tools: ResetTools, account: Account)
+         await audit(AuditOutcome.SUCCESS, count=ended)
+     except Exception as e:
+         return Report(account, result, f"{done}, but the last audit row could not be written ({why(e)}): the first one has "
+-                                       f"the outcome 'partial'. Report that. {_ENROLL_NOW}", EXIT_ERROR)
+-    return Report(account, result, f"{done}. {_ENROLL_NOW}")
++                                       f"the outcome 'partial'. Report that. {next_step}", EXIT_ERROR)
++    return Report(account, result, f"{done}. {next_step}")
+ 
+ 
+ async def reset(args: argparse.Namespace, tools: ResetTools) -> Report:
+@@ -270,11 +292,13 @@ async def reset(args: argparse.Namespace, tools: ResetTools) -> Report:
+         account = await _look_up(args, tools)
+     except asyncio.CancelledError:  # Ctrl-C: asyncio.run cancels this task
+         raise ResetCliError(EXIT_ERROR, "interrupted; nothing was changed") from None
+-    if not account.enrolled and args.reason != _ENDS_SESSIONS_ANYWAY:
++    if not account.enrolled and args.reason not in _CLOSES_PASSWORD:
+         return Report(account, "nothing_to_do", "this account has no second factor; nothing was changed, and its sessions go "
+-                                                f"on. To end them, use --reason {_ENDS_SESSIONS_ANYWAY}")
++                                                f"on. To end them, use --reason {_COMPROMISED}, which also makes the password "
++                                                "unusable")
+     if not args.confirm:
+-        return Report(account, "dry_run", f"nothing was changed. With --confirm this will {_PLAN}")
++        plan = _PLAN + (_PLAN_PASSWORD if args.reason in _CLOSES_PASSWORD else "")
++        return Report(account, "dry_run", f"nothing was changed. With --confirm this will {plan}")
+     # A Ctrl-C must not stop it half way: it ends within the time limits of its stores.
+     work = asyncio.ensure_future(_reset(args, tools, account))
+     try:
+diff --git a/scripts/restore_list.py b/scripts/restore_list.py
+new file mode 100644
+index 0000000..75b165d
+--- /dev/null
++++ b/scripts/restore_list.py
+@@ -0,0 +1,363 @@
++"""What a restore of the database would lose or bring back: write it down before, compare with it afterwards (WS-03.F7).
++
++    python -m scripts.restore_list --since 2026-12-25T09:30:00Z > restore-list.json       before the restore
++    python -m scripts.restore_list --compare - < restore-list.json                         after it, as often as you like
++
++An operator runs it inside the user-service container; see docs/runbooks/backup-restore.md. Both ways only read. Every query of
++one run sees the same moment. It needs Postgres alone, so ``docker compose run --no-deps`` works while nothing else runs.
++
++``--since`` is the ``--target-time`` of the restore. The list on stdout (JSON) has
++
++    erased       the accounts whose erasure was asked for since then. The restore brings them back: ``erase_accounts``
++    credentials  the accounts whose password, second factor or recovery codes changed since then. The restore brings the old
++                 ones back: ``end_credentials``. ``credentials_without_an_account`` counts the changes whose answer was lost, for
++                 which the audit trail names nobody
++    staff        every clinician and admin, with status and on-call duty; ``care_teams`` who is assigned to whom
++    alerts       the crisis alerts that are open or changed since then, and ``events`` the crisis events published since then
++
++It takes in five minutes more than asked: a change can have begun before the target time and be committed after it. **It holds
++ids, times and flags only**, never a hash, a secret, a name, an address or a text. Ids of people in a crisis are health data
++all the same: keep the file readable for root only, and delete it when the runbook says so. ``kind`` and ``format`` are checked
++when it is read, and one that is cut off is refused.
++
++``--compare`` prints one line for each difference: ``todo=yes`` is work that a command or a route of the runbook does, and
++``todo=no`` is something that a person has to know. The last line of stderr counts both.
++
++Exit codes: 0 written, or nothing left to do; 1 failed; 2 bad arguments or no list; 4 something is left to do.
++"""
++from __future__ import annotations
++
++import argparse
++import asyncio
++import contextlib
++import json
++import re
++import sys
++from collections.abc import Collection, Iterable, Mapping, Sequence
++from dataclasses import dataclass
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from typing import Any
++from uuid import UUID
++
++import structlog
++
++from scripts.provision_clinician import (
++    _SAFE_ERRORS,
++    EXIT_ERROR,
++    EXIT_OK,
++    EXIT_USAGE,
++    SERVICE_NAME,
++    _configure_stderr_logging,
++)
++from scripts.reset_mfa import _COMPROMISED, RESTORED, ResetCliError, _Parser
++from solace_events.retention import CRISIS_PAGE_EVENT_TYPES
++from solace_infrastructure.database import ConnectionPoolManager
++from solace_security.production_guards import ProductionGuards
++from src.config import ServiceConfig
++
++logger = structlog.get_logger(__name__)
++
++EXIT_LEFT_TO_DO = 4
++KIND, FORMAT = "solace-restore-list", 1
++MARGIN = timedelta(minutes=5)
++_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")  # as solace-restore takes it
++# The lists, and which of their fields name an account.
++_LISTS = {"erased": ("user_id",), "credentials": ("user_id",), "staff": ("user_id",), "care_teams": ("clinician_id", "user_id"),
++          "alerts": ("alert_id", "user_id"), "events": ("event_id", "user_id")}
++
++# What an outcome of 'error' or 'partial' says is unknown: it may have changed. 'denied' and 'failure' changed nothing.
++# A recovery code that was used is one that works again after the restore.
++_CREDENTIALS_SQL = """
++    SELECT subject_user_id AS user_id, max(occurred_at) AS changed_at, count(*) AS changes FROM audit_events
++    WHERE occurred_at >= $1 AND outcome IN ('success', 'partial', 'error')
++      AND (event_type IN ('auth_password_reset', 'auth_password_changed', 'auth_mfa_enrolled')
++           OR (event_type = 'admin_action' AND action = 'reset_mfa')
++           OR (event_type = 'security_event' AND details->>'reason_code' = 'recovery_codes_replaced')
++           OR (event_type = 'auth_login_succeeded' AND details->>'reason_code' = 'recovery_code'))
++    GROUP BY 1 ORDER BY 2
++"""
++_CLOSED_SQL = """
++    SELECT DISTINCT subject_user_id AS user_id FROM audit_events
++    WHERE occurred_at >= $1 AND event_type = 'admin_action' AND action = 'reset_mfa' AND outcome = 'success'
++      AND details->>'reason_code' = ANY($2::text[])
++"""
++_ERASED_SQL = ("SELECT user_id, max(requested_at) AS requested_at FROM erasure_requests WHERE requested_at >= $1 "
++               "GROUP BY 1 ORDER BY 2")
++_STAFF_SQL = """
++    SELECT id AS user_id, role, status, CASE WHEN NOT is_on_call THEN 'off' WHEN is_backup THEN 'backup' ELSE 'primary' END AS duty
++    FROM users WHERE role IN ('clinician', 'admin') AND deleted_at IS NULL ORDER BY created_at, id
++"""
++_CARE_TEAMS_SQL = ("SELECT clinician_id, patient_id AS user_id FROM clinician_patient_assignments "
++                   "ORDER BY assigned_at, clinician_id, patient_id")
++_ALERTS_SQL = """
++    SELECT alert_id, user_id, max_level AS level, status, opened_at, acknowledged_at, resolved_at FROM crisis_alerts
++    WHERE status = 'open' OR greatest(opened_at, last_event_at, acknowledged_at, resolved_at) >= $1 ORDER BY opened_at
++"""
++_EVENTS_SQL = """
++    SELECT e.event_id, e.aggregate_id AS user_id, e.source_service AS service, e.event_type AS type, e.created_at,
++           EXISTS (SELECT 1 FROM crisis_alerts a WHERE a.user_id = e.aggregate_id
++                   AND a.correlation_ids @> ARRAY[(e.event_payload->'metadata'->>'correlation_id')::uuid]) AS paged
++    FROM event_outbox e WHERE e.event_type = ANY($2::text[]) AND e.created_at >= $1 ORDER BY e.created_at
++"""
++# For each user the newest request, with the services that have not reported.
++_REQUESTS_SQL = """
++    SELECT DISTINCT ON (r.user_id) r.user_id, r.id, CASE WHEN r.status = 'complete' THEN '{}'::text[] ELSE ARRAY(
++        SELECT unnest(r.expected_services) EXCEPT
++        SELECT c.service_name FROM erasure_service_completions c WHERE c.request_id = r.id ORDER BY 1) END AS waiting
++    FROM erasure_requests r WHERE r.status = 'fanout' OR r.user_id = ANY($1::uuid[]) ORDER BY r.user_id, r.requested_at DESC
++"""
++
++
++# --- The list ---
++
++
++def load_list(source: str) -> dict[str, Any]:
++    """The list of a file, or of stdin for ``-``.
++
++    Raises:
++        ResetCliError: It cannot be read, or it is no complete list. The message quotes nothing of it.
++    """
++    try:
++        listed = json.loads(sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8"))
++        if listed["kind"] != KIND or listed["format"] != FORMAT:
++            raise ValueError
++        datetime.fromisoformat(listed["written_at"])
++        for name, ids in _LISTS.items():
++            for row in listed[name]:
++                for field in ids:
++                    row[field] = str(UUID(row[field]))
++    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
++        raise ResetCliError(EXIT_USAGE, f"the list cannot be read, or it is not a complete one of scripts.restore_list "
++                                        f"({type(e).__name__}); nothing was changed") from None
++    return listed
++
++
++def _plain(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
++    return [{name: value.isoformat() if isinstance(value, datetime) else str(value) if isinstance(value, UUID) else value
++             for name, value in row.items()} for row in rows]
++
++
++async def write_list(conn: Any, since: datetime) -> dict[str, Any]:
++    """What changed since a moment, read in the caller's transaction."""
++    start = since - MARGIN
++    erased = _plain(await conn.fetch(_ERASED_SQL, start))
++    gone = {row["user_id"] for row in erased}
++    changed = _plain(await conn.fetch(_CREDENTIALS_SQL, start))
++    return {
++        "kind": KIND, "format": FORMAT, "since": since.isoformat(),
++        "written_at": (await conn.fetchval("SELECT now()")).isoformat(),
++        "erased": erased,
++        "credentials": [{"user_id": row["user_id"], "changed_at": row["changed_at"]} for row in changed
++                        if row["user_id"] is not None and row["user_id"] not in gone],
++        "credentials_without_an_account": sum(row["changes"] for row in changed if row["user_id"] is None),
++        "staff": _plain(await conn.fetch(_STAFF_SQL)), "care_teams": _plain(await conn.fetch(_CARE_TEAMS_SQL)),
++        "alerts": _plain(await conn.fetch(_ALERTS_SQL, start)),
++        "events": _plain(await conn.fetch(_EVENTS_SQL, start, sorted(CRISIS_PAGE_EVENT_TYPES))),
++    }
++
++
++# --- The comparison ---
++
++
++@dataclass(frozen=True)
++class State:
++    """The restored database, as far as the list needs it. Ids are text."""
++
++    live: Collection[str]  # the accounts of the list that exist and are not erased
++    requests: Mapping[str, tuple[str, Sequence[str]]]  # user: the newest erasure request, and who has not confirmed it
++    closed: Collection[str]  # whose credentials were ended since the list was written
++    staff: Sequence[Mapping[str, str]]
++    care_teams: Collection[tuple[str, str]]
++    alerts: Mapping[str, str]  # alert: status
++    events: Collection[str]
++
++
++@dataclass(frozen=True)
++class Finding:
++    """One difference. ``todo``: a command or a route of the runbook corrects it."""
++
++    todo: bool
++    check: str
++    facts: Mapping[str, str]
++
++    def line(self) -> str:
++        """The line on stdout."""
++        return " ".join([f"todo={'yes' if self.todo else 'no'}", f"check={self.check}",
++                         *(f"{name}={value}" for name, value in self.facts.items())])
++
++
++def _erasures(listed: Mapping[str, Any], state: State) -> Iterable[Finding]:
++    erased = [row["user_id"] for row in listed["erased"]]
++    for user_id in erased:
++        if user_id in state.live:
++            yield Finding(True, "erasure", {"user_id": user_id, "state": "live"})
++    # Also one that the restored moment caught half way: the other services may have their data of the person back.
++    for user_id, (request_id, waiting) in state.requests.items():
++        if waiting and user_id not in state.live:
++            yield Finding(True, "erasure", {"user_id": user_id, "state": "waiting", "request_id": request_id,
++                                            "services": ",".join(waiting)})
++
++
++def _credentials(listed: Mapping[str, Any], state: State) -> Iterable[Finding]:
++    done = {*state.closed, *(row["user_id"] for row in listed["erased"])}
++    for row in listed["credentials"]:
++        if row["user_id"] in state.live and row["user_id"] not in done:
++            yield Finding(True, "credentials", {"user_id": row["user_id"], "state": "open"})
++
++
++def _staff(listed: Mapping[str, Any], state: State) -> Iterable[Finding]:
++    now = {one["user_id"]: one for one in state.staff}
++    known = {one["user_id"] for one in listed["staff"]}
++    for one in listed["staff"]:
++        user_id, there = one["user_id"], now.get(one["user_id"])
++        if there is None:
++            yield Finding(False, "roster", {"user_id": user_id, "state": "account_missing", "role": one["role"],
++                                            "wants": one["duty"]})
++            continue
++        if there["duty"] != one["duty"]:
++            yield Finding(True, "roster", {"user_id": user_id, "state": "differs", "has": there["duty"], "wants": one["duty"]})
++        if there["status"] != one["status"]:
++            again = there["status"] == "active"
++            yield Finding(again, "account", {"user_id": user_id, "state": f"{there['status']}_again", "wants": one["status"]})
++    for user_id, one in now.items():
++        if user_id not in known and one["duty"] != "off":
++            yield Finding(False, "roster", {"user_id": user_id, "state": "not_in_the_list", "has": one["duty"]})
++    if (any(one["duty"] != "off" for one in listed["staff"])
++            and not any(one["duty"] == "primary" and one["status"] == "active" for one in state.staff)):
++        yield Finding(True, "roster", {"state": "no_primary_on_call"})
++
++
++def _care_teams(listed: Mapping[str, Any], state: State) -> Iterable[Finding]:
++    wanted = [(row["clinician_id"], row["user_id"]) for row in listed["care_teams"]]
++    for clinician_id, user_id in wanted:
++        if (clinician_id, user_id) not in state.care_teams:
++            both = clinician_id in state.live and user_id in state.live
++            yield Finding(both, "care_team", {"clinician_id": clinician_id, "user_id": user_id,
++                                              "state": "missing" if both else "account_missing"})
++    for clinician_id, user_id in sorted(set(state.care_teams) - set(wanted)):
++        yield Finding(False, "care_team", {"clinician_id": clinician_id, "user_id": user_id, "state": "not_in_the_list"})
++
++
++def _crises(listed: Mapping[str, Any], state: State) -> Iterable[Finding]:
++    for alert in listed["alerts"]:
++        there, was = state.alerts.get(alert["alert_id"]), alert["status"]
++        if there is None or (there == "open" and was != "open"):
++            yield Finding(False, "crisis", {"alert_id": alert["alert_id"], "user_id": alert["user_id"], "level": alert["level"],
++                                            "state": "open_again" if there else "lost", "was": was})
++    for event in listed["events"]:
++        if not event["paged"] and event["event_id"] not in state.events:
++            yield Finding(False, "crisis", {"event_id": event["event_id"], "user_id": event["user_id"], "state": "lost",
++                                            "was": "not_paged"})
++
++
++def compare(listed: Mapping[str, Any], state: State) -> list[Finding]:
++    """What the restored database still has to be corrected in, in the order of the runbook."""
++    return [finding for part in (_erasures, _credentials, _staff, _care_teams, _crises) for finding in part(listed, state)]
++
++
++async def read_state(conn: Any, listed: Mapping[str, Any]) -> State:
++    """The restored database, read in the caller's transaction."""
++    named = {row[field] for name in ("erased", "credentials", "staff", "care_teams") for row in listed[name]
++             for field in _LISTS[name]}
++    accounts, written_at = [UUID(one) for one in named], datetime.fromisoformat(listed["written_at"])
++    erased = [UUID(row["user_id"]) for row in listed["erased"]]
++    alerts = [UUID(row["alert_id"]) for row in listed["alerts"]]
++    events = [UUID(row["event_id"]) for row in listed["events"]]
++    return State(
++        live={str(row["id"]) for row in await conn.fetch(
++            "SELECT id FROM users WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL", accounts)},
++        requests={str(row["user_id"]): (str(row["id"]), row["waiting"]) for row in await conn.fetch(_REQUESTS_SQL, erased)},
++        closed={str(row["user_id"]) for row in await conn.fetch(_CLOSED_SQL, written_at, [RESTORED, _COMPROMISED])},
++        staff=_plain(await conn.fetch(_STAFF_SQL)),
++        care_teams={(str(row["clinician_id"]), str(row["user_id"])) for row in await conn.fetch(_CARE_TEAMS_SQL)},
++        alerts={str(row["alert_id"]): row["status"] for row in await conn.fetch(
++            "SELECT alert_id, status FROM crisis_alerts WHERE alert_id = ANY($1::uuid[])", alerts)},
++        events={str(row["event_id"]) for row in await conn.fetch(
++            "SELECT event_id FROM event_outbox WHERE event_id = ANY($1::uuid[])", events)})
++
++
++# --- The command ---
++
++
++class _ListParser(_Parser):
++    hints = {"--since": "must be a UTC time of the past, as in 2026-12-25T09:30:00Z", "--compare": "must be a file, or - for stdin"}
++
++
++def _time(value: str) -> datetime:
++    if not _TIME.fullmatch(value):
++        raise ValueError
++    moment = datetime.fromisoformat(value)
++    if moment > datetime.now(UTC):
++        raise ValueError
++    return moment
++
++
++def build_parser() -> argparse.ArgumentParser:
++    """The command line."""
++    parser = _ListParser(prog="restore_list", allow_abbrev=False,
++                         description="Write down what a restore would lose or bring back, or compare with it afterwards.")
++    parser.add_argument("--since", type=_time, metavar="TIME", help="the target time of the restore; the list goes to stdout")
++    parser.add_argument("--compare", metavar="FILE", help="the list, or - for stdin; says what is left to do")
++    return parser
++
++
++async def _read(work: Any) -> Any:
++    """``work(conn)`` in one read-only transaction on the service's pool."""
++    ProductionGuards.assert_startup(ServiceConfig().env, service_name=SERVICE_NAME, required_vars=("POSTGRES_PASSWORD",))
++    try:
++        pool = await ConnectionPoolManager.get_pool("default")
++        async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
++            return await work(conn)
++    finally:
++        await ConnectionPoolManager.close_all_pools()
++
++
++def _count(listed: Mapping[str, Any]) -> str:
++    parts = [f"{len(listed[name])} {name.replace('_', ' ')}" for name in _LISTS]
++    unnamed = listed["credentials_without_an_account"]
++    if unnamed:
++        parts.append(f"and {unnamed} changes of a password or a factor for which the audit trail names no account: look for the "
++                     "people who asked for help then")
++    return ", ".join(parts)
++
++
++def _run(args: argparse.Namespace) -> tuple[int, str, str]:
++    """Exit code, stdout and the message."""
++    if args.since is not None:
++        listed = asyncio.run(_read(lambda conn: write_list(conn, args.since)))
++        return EXIT_OK, json.dumps(listed, indent=1), f"written: {_count(listed)}"
++    listed = load_list(args.compare)
++    findings = compare(listed, asyncio.run(_read(lambda conn: read_state(conn, listed))))
++    left = sum(finding.todo for finding in findings)
++    message = f"{left} left to do, {len(findings) - left} to know"
++    return (EXIT_LEFT_TO_DO if left else EXIT_OK), "\n".join(finding.line() for finding in findings), message
++
++
++def main(argv: Sequence[str] | None = None, *, configure_logging: bool = False) -> int:
++    """Run the command and return its exit code (``--help`` exits instead)."""
++    stdout, text = sys.stdout, ""
++    try:
++        args = build_parser().parse_args(argv)
++        if (args.since is None) == (args.compare is None):
++            raise ResetCliError(EXIT_USAGE, "give either --since or --compare")
++        with contextlib.redirect_stdout(sys.stderr):  # nothing a library prints may join the list
++            if configure_logging:
++                _configure_stderr_logging()
++            code, text, message = _run(args)
++    except ResetCliError as exc:
++        code, message = exc.exit_code, str(exc)
++    except _SAFE_ERRORS as exc:
++        code, message = EXIT_ERROR, " ".join(str(exc).split())
++    except (KeyboardInterrupt, asyncio.CancelledError):
++        code, message = EXIT_ERROR, "interrupted; there is no list"
++    except Exception as exc:  # the text can quote a row or a connection string: class name only
++        code, message = EXIT_ERROR, f"failed ({type(exc).__name__})"
++    if text:
++        print(text, file=stdout, flush=True)
++    print(f"restore_list: {message}", file=sys.stderr)
++    return code
++
++
++if __name__ == "__main__":
++    raise SystemExit(main(configure_logging=True))
+diff --git a/scripts/send_test_page.py b/scripts/send_test_page.py
+new file mode 100644
+index 0000000..68ac158
+--- /dev/null
++++ b/scripts/send_test_page.py
+@@ -0,0 +1,115 @@
++"""Page whoever is on call once, to see that a page arrives (WS-03.F7).
++
++    python -m scripts.send_test_page --operator NAME [--confirm]
++
++An operator runs it inside the user-service container, after they have told the people on call by phone: the page looks like a
++real one, also in its SMS. See docs/runbooks/backup-restore.md.
++
++It stores one CRITICAL detection about a user id that nobody has in the outbox of user-service, and from there it goes the way
++of a real one: Kafka, notification-service, the on-call roster, the mail relay. Nobody with that id has a care team, so the
++primaries on call get it. It names no patient and no category. The alert is open, is sent again and raises the alerts of the
++runbook like any other until somebody acknowledges it.
++
++Stdout has ``user_id`` and ``result`` (``dry_run``, ``sent``, ``failed``). ``sent`` says that the event is stored, not that a mail
++has arrived: ask the people.
++
++Exit codes: 0 stored, or a dry run; 1 failed; 2 bad arguments.
++"""
++from __future__ import annotations
++
++import argparse
++import asyncio
++import contextlib
++import sys
++from collections.abc import Awaitable, Callable, Sequence
++from dataclasses import dataclass
++from typing import Any
++from uuid import uuid4
++
++from scripts import erase_accounts
++from scripts.provision_clinician import (
++    _SAFE_ERRORS,
++    EXIT_ERROR,
++    EXIT_OK,
++    SERVICE_NAME,
++    _configure_stderr_logging,
++)
++from scripts.reset_mfa import ResetCliError, _operator, _Parser
++from solace_events.schemas import CrisisDetectedEvent, EventMetadata
++from solace_security.audit import AuditEventType, AuditOutcome
++
++
++@dataclass(frozen=True)
++class PageTools:
++    """``write_audit`` takes the arguments of ``AuditWriter.write``. Both raise when they fail."""
++
++    publish: Callable[[CrisisDetectedEvent], Awaitable[Any]]
++    write_audit: Callable[..., Awaitable[Any]]
++
++
++ServiceFactory = Callable[[], Awaitable[tuple[PageTools, Callable[[], Awaitable[None]]]]]
++
++
++def build_parser() -> argparse.ArgumentParser:
++    """The command line."""
++    parser = _Parser(prog="send_test_page", allow_abbrev=False, description="Page whoever is on call once, as a test.")
++    parser.add_argument("--operator", required=True, type=_operator, help="who runs this; it goes into the audit trail")
++    parser.add_argument("--confirm", action="store_true", help="do it; without this nobody is paged")
++    return parser
++
++
++async def _send(operator: str, factory: ServiceFactory) -> str:
++    """The user id of the page."""
++    tools, close = await factory()
++    try:
++        event = CrisisDetectedEvent(
++            user_id=uuid4(), crisis_level="CRITICAL", trigger_indicators=[], detection_layer=1, confidence="1",
++            escalation_action="test_page", metadata=EventMetadata(source_service=SERVICE_NAME))
++        await tools.write_audit(
++            AuditEventType.ADMIN_ACTION, actor_id=operator, actor_type="system", action="send_test_page",
++            outcome=AuditOutcome.SUCCESS, resource_type="crisis_page", resource_id=str(event.user_id))
++        await tools.publish(event)
++        return str(event.user_id)
++    finally:
++        await close()
++
++
++async def default_service_factory() -> tuple[PageTools, Callable[[], Awaitable[None]]]:
++    """The event plane and the audit trail of the running user-service."""
++    tools, close = await erase_accounts.default_service_factory()
++    return PageTools(publish=tools.publish, write_audit=tools.write_audit), close
++
++
++def main(argv: Sequence[str] | None = None, *, service_factory: ServiceFactory | None = None,
++         configure_logging: bool = False) -> int:
++    """Run the command and return its exit code (``--help`` exits instead)."""
++    stdout, facts = sys.stdout, "result=failed"
++    try:
++        args = build_parser().parse_args(argv)
++        if not args.confirm:
++            code, facts = EXIT_OK, "result=dry_run"
++            message = "nobody was paged. With --confirm everybody who is on call as a primary gets a page like a real one"
++        else:
++            with contextlib.redirect_stdout(sys.stderr):  # nothing a library prints may join the facts
++                if configure_logging:
++                    _configure_stderr_logging()
++                user_id = asyncio.run(_send(args.operator, service_factory or default_service_factory))
++            code, facts = EXIT_OK, f"user_id={user_id}\nresult=sent"
++            message = "the page is on its way. Ask the people on call for it, and let one of them acknowledge it"
++    except ResetCliError as exc:
++        code, message = exc.exit_code, str(exc)
++        facts = "" if code != EXIT_ERROR else facts
++    except _SAFE_ERRORS as exc:
++        code, message = EXIT_ERROR, " ".join(str(exc).split())
++    except (KeyboardInterrupt, asyncio.CancelledError):
++        code, message = EXIT_ERROR, "interrupted; the page may have gone out"
++    except Exception as exc:  # the text can quote a connection string: class name only
++        code, message = EXIT_ERROR, f"failed ({type(exc).__name__}); the page did not go out"
++    if facts:
++        print(facts, file=stdout, flush=True)
++    print(f"send_test_page: {message}", file=sys.stderr)
++    return code
++
++
++if __name__ == "__main__":
++    raise SystemExit(main(configure_logging=True))
+diff --git a/services/user-service/src/infrastructure/postgres_repository.py b/services/user-service/src/infrastructure/postgres_repository.py
+index d1ca462..d24b9ba 100644
+--- a/services/user-service/src/infrastructure/postgres_repository.py
++++ b/services/user-service/src/infrastructure/postgres_repository.py
+@@ -392,6 +392,23 @@ class PostgresUserRepository(UserRepository):
+         return await change(query, user_id, new_hash, AccountStatus.PENDING_VERIFICATION.value,
+                             AccountStatus.ACTIVE.value) is not None
+ 
++    async def close_credentials(
++        self, user_id: UUID, unusable_hash: str, *, mfa_repository: MFARepository,
++    ) -> int | None:
++        """Replace the password and delete the second factor in one PostgreSQL transaction."""
++        query = f"""
++            UPDATE {self._table} SET password_hash = $2, updated_at = now()
++            WHERE id = $1 AND deleted_at IS NULL
++            RETURNING id
++        """
++        # As the user: the second factor is under row level security.
++        with acting_as_user(user_id):
++            async with self._changes(ConnectionPoolManager.transaction(self._pool_name)) as conn:
++                # First: the update waits for an enrollment that holds the account, and the delete then sees its rows.
++                if await conn.fetchrow(query, user_id, unusable_hash) is None:
++                    return None
++                return await mfa_repository.delete_for_user(user_id, conn=conn)
++
+     async def mark_email_verified(self, user_id: UUID) -> User:
+         """Mark the email address verified in PostgreSQL."""
+         row = await self._change(MARK_EMAIL_VERIFIED_SQL.format(schema=self._schema), user_id,
+diff --git a/services/user-service/src/infrastructure/repository.py b/services/user-service/src/infrastructure/repository.py
+index 2de0955..bf03aa9 100644
+--- a/services/user-service/src/infrastructure/repository.py
++++ b/services/user-service/src/infrastructure/repository.py
+@@ -253,6 +253,29 @@ class UserRepository(ABC):
+         """
+         pass
+ 
++    @abstractmethod
++    async def close_credentials(
++        self, user_id: UUID, unusable_hash: str, *, mfa_repository: MFARepository,
++    ) -> int | None:
++        """
++        Replace the password and delete the second factor with its recovery codes, both or neither (WS-03.F7).
++
++        For an operator who has to take credentials away that somebody else may have. The status, a lockout and the
++        verified address stay as they are.
++
++        Args:
++            user_id: User identifier
++            unusable_hash: The hash of a password that nobody knows
++            mfa_repository: Deletes the factor in the same transaction
++
++        Returns:
++            Number of factors deleted, or None if the user does not exist or is deleted
++
++        Raises:
++            RepositoryError: The database refused a statement. The text quotes nothing.
++        """
++        pass
++
+     @abstractmethod
+     async def mark_email_verified(self, user_id: UUID) -> User:
+         """
+diff --git a/services/user-service/tests/fixtures.py b/services/user-service/tests/fixtures.py
+index 920f89a..7d296a1 100644
+--- a/services/user-service/tests/fixtures.py
++++ b/services/user-service/tests/fixtures.py
+@@ -163,6 +163,16 @@ class InMemoryUserRepository(UserRepository):
+             user.updated_at = _now()
+             return True
+ 
++    async def close_credentials(self, user_id: UUID, unusable_hash: str, *, mfa_repository: Any) -> int | None:
++        """Delete the second factor, then replace the password: a deletion that fails leaves both."""
++        user = self._live(user_id)
++        if user is None:
++            return None
++        deleted = await mfa_repository.delete_for_user(user_id)
++        async with self._lock:
++            user.password_hash, user.updated_at = unusable_hash, _now()
++        return deleted
++
+     async def mark_email_verified(self, user_id: UUID) -> User:
+         """Mark the email address verified; only a pending account becomes active."""
+         async with self._lock:
+diff --git a/services/user-service/tests/test_mvp_344_reset_mfa_cli.py b/services/user-service/tests/test_mvp_344_reset_mfa_cli.py
+index 194cb65..5e470fa 100644
+--- a/services/user-service/tests/test_mvp_344_reset_mfa_cli.py
++++ b/services/user-service/tests/test_mvp_344_reset_mfa_cli.py
+@@ -240,6 +240,52 @@ def test_mvp_344_the_set_password_link_of_a_new_account_ends_too(reason) -> None
+     assert not world.setup_link_works(token)
+ 
+ 
++# --- A password that somebody else knows (WS-03.F7) ---
++
++
++async def _forgotten(c, world: World, new: str) -> int:
++    """The person uses the link that "Forgot password" mails, and nothing else."""
++    await world.state.password_reset.request_reset(EMAIL)
++    answer = await c.post("/api/v1/auth/password/reset",
++                          json={"token": world.state.reset_mailer.sent[-1][1], "new_password": new})
++    return answer.status_code
++
++
++@pytest.mark.parametrize("enrolled", [True, False])
++def test_ws03_f7_compromised_makes_the_old_password_unusable_and_only_a_mailed_link_opens_the_account(enrolled) -> None:
++    """Before this, whoever knew the password put a factor of their own on the account while the mail was on its way."""
++    world = World(enrolled=enrolled)
++    held = world.asks(lambda c: login(c, email=EMAIL))
++    code, _out, err = world.reset("compromised", "--confirm")
++    assert code == 0 and "Forgot password" in err[-1] and "password alone opens" not in err[-1]
++    assert world.asks(lambda c: c.post(LOGIN, json=ME)).status_code == 401
++    assert not world.has_factor()
++    if not enrolled:
++        assert _error(world.asks(lambda c: c.post(START, headers=bearer(held["enrollment_token"])))) == (401, "MFA_TOKEN_INVALID")
++    assert world.asks(lambda c: _forgotten(c, world, "Another-Horse-10")) == 200
++    assert world.asks(lambda c: c.post(LOGIN, json=ME)).status_code == 401
++    assert "enrollment_token" in world.asks(lambda c: login(c, email=EMAIL, password="Another-Horse-10"))
++
++
++@pytest.mark.parametrize("reason", ["lost_device", "lost_codes"])
++def test_ws03_f7_the_other_reasons_leave_the_password_alone(reason) -> None:
++    world = World()
++    assert world.reset(reason, "--confirm")[0] == 0
++    assert world.asks(lambda c: c.post(LOGIN, json=ME)).status_code == 200
++
++
++def test_ws03_f7_the_dry_run_of_compromised_says_the_order_and_that_the_password_goes() -> None:
++    world = World()
++    said = world.reset("compromised")[2][-1]
++    assert "Forgot password" in said and "unusable" in said and "before" in said
++    assert world.asks(lambda c: c.post(LOGIN, json=ME)).status_code == 200
++    assert "unusable" not in world.reset("lost_device")[2][-1]
++
++
++def test_ws03_f7_a_way_to_end_the_sessions_that_closes_the_password_says_so() -> None:
++    assert "password" in World(enrolled=False).reset("lost_device")[2][-1]
++
++
+ # --- A sign-in that began before the reset ---
+ 
+ 
+@@ -295,6 +341,8 @@ def test_mvp_344_a_second_reset_ends_the_sign_ins_since_the_first_one_and_nobody
+     world = World(enrolled=False)
+     asyncio.run(seed_user(world.state, email="other@example.com", role=UserRole.ADMIN))
+     assert world.reset("compromised", "--confirm")[0] == 0
++    asyncio.run(world.state.user_repository.reset_password(  # by the mailed link: the reset made the old one unusable
++        world.user.user_id, world.state.password_service.hash_password(PASSWORD)))
+     between, other = (world.asks(lambda c, who=who: login(c, email=who))["enrollment_token"]
+                       for who in (EMAIL, "other@example.com"))
+     assert world.reset("compromised", "--confirm")[0] == 0
+@@ -310,7 +358,7 @@ def _reset_while_the_session_begins(world: World, monkeypatch) -> list[cli.Repor
+         monkeypatch.setattr(world.state.session_manager, "create_session", create)
+         tools, _close = await world.factory()
+         args_ = cli.build_parser().parse_args(
+-            ["--user-id", world.uid, "--reason", "compromised", "--operator", "ops.jane", "--confirm"])
++            ["--user-id", world.uid, "--reason", "lost_device", "--operator", "ops.jane", "--confirm"])  # keeps the password
+         reports.append(await cli.reset(args_, tools))
+         return await create(*args, **kwargs)
+ 
+@@ -494,14 +542,18 @@ def test_mvp_344_sessions_that_may_be_left_after_the_deletion_are_told_with_the_
+     assert world.reset("compromised", "--confirm")[1]["result"] == "sessions_ended" and world.open_sessions() == 0
+ 
+ 
+-@pytest.mark.parametrize("enrolled, result, done", [
+-    (True, "reset", "is deleted"), (False, "sessions_ended", "no second factor")])
+-def test_mvp_344_a_missing_last_row_is_told_and_leaves_only_the_enrollment_to_do(enrolled, result, done) -> None:
++_LEFT_TO_DO = {"lost_device": "The password alone opens the account now", "compromised": "The password is unusable"}  # WS-03.F7
++
++
++@pytest.mark.parametrize("reason, enrolled, result, done", [
++    ("lost_device", True, "reset", "is deleted"), ("compromised", True, "reset", "is deleted"),
++    ("compromised", False, "sessions_ended", "no second factor")])
++def test_mvp_344_a_missing_last_row_is_told_and_leaves_only_the_enrollment_to_do(reason, enrolled, result, done) -> None:
+     world = World(enrolled=enrolled)
+     world.audit_fails_at = 1
+-    code, out, err = world.reset("compromised", "--confirm")
++    code, out, err = world.reset(reason, "--confirm")
+     assert (code, out["result"]) == (1, result) and "audit" in err[-1] and done in err[-1]
+-    assert "The password alone opens the account now" in err[-1] and "enroll a new second factor at once" in err[-1]
++    assert _LEFT_TO_DO[reason] in err[-1] and "enroll a new second factor at once" in err[-1]
+     assert "nothing else" not in err[-1]
+     assert not world.has_factor() and world.open_sessions() == 0
+ 
+diff --git a/services/user-service/tests/test_ws03_f7_after_a_restore.py b/services/user-service/tests/test_ws03_f7_after_a_restore.py
+new file mode 100644
+index 0000000..dcc1e86
+--- /dev/null
++++ b/services/user-service/tests/test_ws03_f7_after_a_restore.py
+@@ -0,0 +1,404 @@
++"""WS-03.F7: the commands of an operator after a restore: erase again, close old credentials, compare with the list."""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import io
++import json
++import signal
++from uuid import UUID, uuid4
++
++import pytest
++from fixtures import InMemoryErasureRequestRepository
++from identity_testkit import (
++    PASSWORD,
++    build_identity_state,
++    login,
++    build_identity_app,
++    client_for,
++    install_audit_spy,
++    seed_totp,
++    seed_user,
++)
++
++from scripts import end_credentials, erase_accounts, reset_mfa, restore_list
++from solace_events.errors import EventPublishError
++from solace_security.audit import AuditEventType as E
++from solace_security.audit import AuditOutcome as O
++from solace_security.phi_codec import PHIDecryptError
++from src.domain.service import UserService
++from src.domain.value_objects import UserRole
++
++WHO = ("--operator", "ops.jane")
++
++
++@pytest.fixture(autouse=True)
++def _own_event_loop_policy():
++    """``asyncio.run`` (here and in the commands) leaves the policy without a loop; other suites' tests still need theirs."""
++    policy = asyncio.get_event_loop_policy()
++    asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
++    yield
++    asyncio.set_event_loop_policy(policy)
++
++
++@pytest.fixture(autouse=True)
++def _no_waiting(monkeypatch) -> None:
++    async def go_on(second: int) -> None:
++        return None
++
++    monkeypatch.setattr(reset_mfa, "_wait_until_after", go_on)
++
++
++class _Plane:
++    def __init__(self) -> None:
++        self.published: list = []
++        self.down = False
++
++    async def publish(self, event, *, conn=None):
++        if self.down:
++            raise EventPublishError("synthetic-secret")
++        self.published.append(event)
++        return event.metadata.event_id
++
++
++class World:
++    """Two accounts with sessions, and the commands on the same stores."""
++
++    def __init__(self) -> None:
++        self.app, self.state = build_identity_app(build_identity_state())
++        self.plane, self.requests = _Plane(), InMemoryErasureRequestRepository()
++        self.rows: list[tuple] = []
++        self.audit_down = False
++        self.closed = 0
++        self.users = [asyncio.run(seed_user(self.state, email=email, role=role)) for email, role in (
++            ("one@example.com", UserRole.USER), ("doc@example.com", UserRole.CLINICIAN))]
++        self.ids = [str(user.user_id) for user in self.users]
++        for user in self.users:
++            asyncio.run(self.state.session_manager.create_session(user=user))
++        asyncio.run(seed_totp(self.state, self.users[1]))
++
++    async def _write_audit(self, event_type, **fields) -> None:
++        if self.audit_down:
++            raise ConnectionError("synthetic-secret")
++        self.rows.append((event_type, fields))
++
++    async def _close(self) -> None:
++        self.closed += 1
++
++    async def credentials(self):
++        return reset_mfa.ResetTools(
++            users=self.state.user_repository, factors=self.state.mfa_repository, reset_links=self.state.password_reset_store,
++            account_links=self.state.account_token_repository, blacklist=self.state.token_blacklist,
++            sessions=self.state.session_manager, revoker=self.state.session_revoker, write_audit=self._write_audit), self._close
++
++    async def erasure(self):
++        service = UserService(
++            user_repository=self.state.user_repository, preferences_repository=self.state.preferences_repository,
++            erasure_request_repository=self.requests, event_plane=self.plane, mfa_repository=self.state.mfa_repository,
++            oauth_account_repository=self.state.oauth_account_repository, strict=True)
++        return erase_accounts.EraseTools(users=self.state.user_repository, service=service,
++                                         revoker=self.state.session_revoker, write_audit=self._write_audit), self._close
++
++    def run(self, module, *argv: str) -> tuple[int, list[dict[str, str]], str]:
++        out, err = io.StringIO(), io.StringIO()
++        factory = self.erasure if module is erase_accounts else self.credentials
++        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
++            code = module.main([*argv, *WHO], service_factory=factory)
++        text = out.getvalue() + err.getvalue()
++        assert not [x for x in ("@example.com", "Test User", "synthetic-secret", "Traceback") if x in text], text
++        return code, [dict(part.split("=", 1) for part in line.split()) for line in out.getvalue().splitlines()], \
++            err.getvalue().splitlines()[-1]
++
++    def opens(self, index: int) -> bool:
++        async def talk() -> int:
++            async with client_for(self.app) as c:
++                return (await c.post("/api/v1/auth/login", json={
++                    "email": self.users[index].email, "password": PASSWORD})).status_code
++
++        return asyncio.run(talk()) == 200
++
++    def sessions(self, index: int) -> int:
++        return len(asyncio.run(self.state.session_manager.get_user_sessions(self.users[index].user_id)))
++
++
++def _ids(*ids: str) -> list[str]:
++    return [part for one in ids for part in ("--user-id", one)]
++
++
++def _list(**changes) -> dict:
++    return {"kind": "solace-restore-list", "format": 1, "since": "2026-12-25T09:30:00+00:00",
++            "written_at": "2026-12-25T15:00:00+00:00", "erased": [], "credentials": [], "credentials_without_an_account": 0,
++            "staff": [], "care_teams": [], "alerts": [], "events": [], **changes}
++
++
++def _file(tmp_path, **changes) -> str:
++    path = tmp_path / "list.json"
++    path.write_text(json.dumps(_list(**changes)), encoding="utf-8")
++    return str(path)
++
++
++# --- erase_accounts ---
++
++
++def test_without_confirm_nothing_is_erased() -> None:
++    world, stranger = World(), str(uuid4())
++    code, out, said = world.run(erase_accounts, *_ids(*world.ids, stranger))
++    assert code == 0 and [(o["user_id"], o["result"]) for o in out] == [
++        (world.ids[0], "would_erase"), (world.ids[1], "would_erase"), (stranger, "no_account")]
++    assert out[1]["role"] == "clinician" and "--confirm" in said and "nothing was changed" in said
++    assert world.opens(0) and world.rows == [] and world.plane.published == [] and world.closed == 1
++
++
++def test_each_account_is_erased_with_the_event_an_operators_row_and_its_sessions(monkeypatch) -> None:
++    world, stranger, spy = World(), str(uuid4()), install_audit_spy(monkeypatch)
++    code, out, said = world.run(erase_accounts, *_ids(*world.ids, stranger), "--confirm")
++    assert code == 0 and [o["result"] for o in out] == ["erased", "erased", "no_account"]
++    assert [(str(e.user_id), e.event_type, e.reason) for e in world.plane.published] == [
++        (one, "user.deleted", "admin_request") for one in world.ids]
++    assert [o["erasure_request_id"] for o in out[:2]] == [str(e.metadata.correlation_id) for e in world.plane.published]
++    assert not world.opens(0) and world.sessions(0) == world.sessions(1) == 0
++    who = {"actor_id": "ops.jane", "actor_type": "system", "action": "erase_account", "resource_type": "user_account"}
++    assert world.rows == [(E.ADMIN_ACTION, {**who, "outcome": O.PARTIAL, "resource_id": one, "subject_user_id": one,
++                                            "details": {"reason_code": "admin_request"}}) for one in world.ids]
++    assert [c["outcome"] for c in spy.calls if c["event_type"] is E.ACCOUNT_DELETED] == [O.SUCCESS, O.SUCCESS]
++    assert "restore_list --compare" in said  # the other services erase later, and somebody has to look
++
++
++def test_a_second_run_finds_no_account_and_is_no_error() -> None:
++    world = World()
++    assert world.run(erase_accounts, *_ids(world.ids[0]), "--confirm")[0] == 0
++    code, [out], _said = world.run(erase_accounts, *_ids(world.ids[0]), "--confirm")
++    assert (code, out["result"]) == (0, "no_account") and len(world.plane.published) == 1
++
++
++def test_an_account_that_cannot_be_erased_is_told_and_the_next_one_still_goes() -> None:
++    world = World()
++    world.plane.down = True
++    code, out, said = world.run(erase_accounts, *_ids(*world.ids), "--confirm")
++    assert code == 1 and [o["result"] for o in out] == ["failed", "failed"] and "again" in said and world.opens(0)
++    world.plane.down = False
++    assert world.run(erase_accounts, *_ids(*world.ids), "--confirm")[0] == 0 and not world.opens(0)
++
++
++def test_without_the_operators_row_nothing_is_erased() -> None:
++    world = World()
++    world.audit_down = True
++    code, [out], _said = world.run(erase_accounts, *_ids(world.ids[0]), "--confirm")
++    assert (code, out["result"]) == (1, "failed") and world.opens(0) and world.plane.published == []
++
++
++def test_sessions_that_could_not_be_ended_are_ended_by_the_next_run(monkeypatch) -> None:
++    """The account is gone by then, so a run that did nothing for an unknown account would never end them."""
++    world = World()
++
++    async def down(*args, **kwargs):
++        raise ConnectionError("synthetic-secret")
++
++    with monkeypatch.context() as outage:
++        outage.setattr(world.state.session_manager, "revoke_all_user_sessions", down)
++        code, [out], said = world.run(erase_accounts, *_ids(world.ids[0]), "--confirm")
++    assert (code, out["result"]) == (1, "erased_sessions_left") and "again" in said and world.sessions(0) == 1
++    assert world.run(erase_accounts, *_ids(world.ids[0]), "--confirm")[0] == 0 and world.sessions(0) == 0
++
++
++def test_an_account_whose_details_cannot_be_read_is_erased_like_any_other(monkeypatch) -> None:
++    world = World()
++
++    async def unreadable(user_id):
++        raise PHIDecryptError("synthetic-secret")
++
++    monkeypatch.setattr(world.state.user_repository, "get_by_id", unreadable)
++    code, [out], _said = world.run(erase_accounts, *_ids(world.ids[0]), "--confirm")
++    assert (code, out["result"], out["role"]) == (0, "erased", "unreadable")
++
++
++def test_ctrl_c_lets_the_account_in_hand_finish_and_starts_no_other(monkeypatch) -> None:
++    world = World()
++    original = world.requests.finalize
++
++    async def interrupted(*args, **kwargs):
++        asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGINT)
++        await asyncio.sleep(0.05)
++        return await original(*args, **kwargs)
++
++    monkeypatch.setattr(world.requests, "finalize", interrupted)
++    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
++    try:
++        code, out, said = world.run(erase_accounts, *_ids(*world.ids), "--confirm")
++    finally:
++        signal.signal(signal.SIGINT, previous)
++    assert code == 1 and [o["result"] for o in out] == ["erased"] and "1 of 2" in said and "again" in said
++    assert world.opens(1)
++
++
++# --- end_credentials ---
++
++
++def test_restored_credentials_open_nothing_afterwards_and_a_mailed_link_does() -> None:
++    world, stranger = World(), str(uuid4())
++    code, out, said = world.run(end_credentials, *_ids(*world.ids, stranger))
++    assert code == 0 and [o["result"] for o in out] == ["dry_run", "dry_run", "no_account"] and "--confirm" in said
++    assert world.opens(0) and world.rows == []
++
++    code, out, said = world.run(end_credentials, *_ids(*world.ids, stranger), "--confirm")
++    assert code == 0 and [o["result"] for o in out] == ["sessions_ended", "reset", "no_account"]
++    assert "Forgot password" in said and not world.opens(0) and not world.opens(1)
++    assert asyncio.run(world.state.mfa_repository.get_factor(world.users[1].user_id)) is None
++    assert world.sessions(0) == world.sessions(1) == 0
++    assert {(f["action"], f["actor_id"], f["details"]["reason_code"]) for _t, f in world.rows} == {
++        ("reset_mfa", "ops.jane", "restored")}
++
++    async def forgotten() -> dict:
++        await world.state.password_reset.request_reset("doc@example.com")
++        async with client_for(world.app) as c:
++            assert (await c.post("/api/v1/auth/password/reset", json={
++                "token": world.state.reset_mailer.sent[-1][1], "new_password": "Another-Horse-10"})).status_code == 200
++            return await login(c, email="doc@example.com", password="Another-Horse-10")
++
++    assert "enrollment_token" in asyncio.run(forgotten())
++
++
++def test_an_account_whose_credentials_stay_makes_the_run_fail() -> None:
++    world = World()
++    world.audit_down = True
++    code, out, said = world.run(end_credentials, *_ids(*world.ids), "--confirm")
++    assert code == 1 and [o["result"] for o in out] == ["failed", "failed"] and "again" in said and world.opens(0)
++
++
++# --- the accounts, from the command line or the list ---
++
++
++def test_the_list_names_the_accounts_of_each_command(tmp_path) -> None:
++    world = World()
++    path = _file(tmp_path, erased=[{"user_id": world.ids[0], "requested_at": "2026-12-25T12:00:00+00:00"}],
++                 credentials=[{"user_id": one, "changed_at": "2026-12-25T12:00:00+00:00"} for one in world.ids])
++    assert [o["user_id"] for o in world.run(erase_accounts, "--list", path)[1]] == [world.ids[0]]
++    # one that is erased needs no other password
++    assert [o["user_id"] for o in world.run(end_credentials, "--list", path)[1]] == [world.ids[1]]
++
++
++def test_the_list_can_come_through_stdin(monkeypatch) -> None:
++    """The file is on the host, and the command runs in a container."""
++    world = World()
++    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_list(erased=[{"user_id": world.ids[0]}]))))
++    assert [o["user_id"] for o in world.run(erase_accounts, "--list", "-")[1]] == [world.ids[0]]
++
++
++def test_an_empty_list_is_done_at_once(tmp_path) -> None:
++    code, out, said = World().run(erase_accounts, "--list", _file(tmp_path), "--confirm")
++    assert (code, out) == (0, []) and "no account" in said
++
++
++@pytest.mark.parametrize("text", ["", "{", "[]", "{}", json.dumps(_list(format=2)), json.dumps(_list())[:-20],
++                                  json.dumps(_list(erased=[{"user_id": "one@example.com"}])),
++                                  json.dumps({k: v for k, v in _list().items() if k != "erased"})])
++def test_a_list_that_is_cut_off_or_no_list_is_refused(tmp_path, text) -> None:
++    """An empty one is what a failed run leaves behind: it must not read as "nobody was erased"."""
++    world, path = World(), tmp_path / "list.json"
++    path.write_text(text, encoding="utf-8")
++    code, out, said = world.run(erase_accounts, "--list", str(path), "--confirm")
++    assert (code, out) == (2, []) and "list" in said and world.closed == 0
++
++
++@pytest.mark.parametrize("argv", [(), ("--user-id", "one@example.com"), ("--user-id", str(uuid4()), "--list", "x"),
++                                  ("--list", "/nowhere/list.json"), ("--user-id", str(uuid4()), "leftover@example.com")])
++@pytest.mark.parametrize("module", [erase_accounts, end_credentials])
++def test_bad_arguments_reach_no_store(module, argv) -> None:
++    world = World()
++    code, out, said = world.run(module, *argv, "--confirm")
++    assert (code, out, world.closed) == (2, [], 0) and "leftover" not in said
++
++
++def test_an_operator_has_to_be_named() -> None:
++    err = io.StringIO()
++    with contextlib.redirect_stderr(err):
++        assert erase_accounts.main(["--user-id", str(uuid4()), "--confirm"]) == 2
++    assert "--operator" in err.getvalue()
++
++
++# --- restore_list: what is left to do ---
++
++A, B, C, P = (str(UUID(int=n)) for n in range(1, 5))
++
++
++def _staff(user_id: str, duty: str = "off", *, role: str = "clinician", status: str = "active") -> dict:
++    return {"user_id": user_id, "role": role, "status": status, "duty": duty}
++
++
++def _state(**changes) -> restore_list.State:
++    return restore_list.State(**{"live": frozenset(), "requests": {}, "closed": frozenset(), "staff": [], "care_teams": set(),
++                                 "alerts": {}, "events": frozenset(), **changes})
++
++
++def _found(listed: dict, state: restore_list.State) -> list[str]:
++    return [finding.line() for finding in restore_list.compare(listed, state)]
++
++
++def test_an_erased_account_is_open_until_every_service_has_confirmed() -> None:
++    listed = _list(erased=[{"user_id": one} for one in (A, B, C)])
++    state = _state(live=frozenset({A}), requests={B: (P, ("memory-service", "safety-service")), C: (P, ())})
++    assert _found(listed, state) == [
++        f"todo=yes check=erasure user_id={A} state=live",
++        f"todo=yes check=erasure user_id={B} state=waiting request_id={P} services=memory-service,safety-service"]
++
++
++def test_an_erasure_that_the_restored_time_caught_half_way_is_waited_for_too() -> None:
++    assert _found(_list(), _state(requests={B: (P, ("memory-service",))})) == [
++        f"todo=yes check=erasure user_id={B} state=waiting request_id={P} services=memory-service"]
++
++
++def test_credentials_are_open_until_they_are_closed_after_the_list() -> None:
++    listed = _list(erased=[{"user_id": C}], credentials=[{"user_id": one} for one in (A, B, C, P)])
++    state = _state(live=frozenset({A, B}), closed=frozenset({B}))
++    assert _found(listed, state) == [f"todo=yes check=credentials user_id={A} state=open"]
++
++
++def test_the_roster_is_compared_both_ways() -> None:
++    listed = _list(staff=[_staff(A), _staff(B, "primary"), _staff(C, "backup"), _staff(P, "backup")])
++    state = _state(live=frozenset({A, B, C}), staff=[_staff(A, "primary"), _staff(B), _staff(C, "backup")])
++    assert _found(listed, state) == [
++        f"todo=yes check=roster user_id={A} state=differs has=primary wants=off",
++        f"todo=yes check=roster user_id={B} state=differs has=off wants=primary",
++        f"todo=no check=roster user_id={P} state=account_missing role=clinician wants=backup"]
++
++
++def test_nobody_on_call_is_open_also_when_the_accounts_are_missing() -> None:
++    listed = _list(staff=[_staff(A, "primary")])
++    assert _found(listed, _state())[-1] == "todo=yes check=roster state=no_primary_on_call"
++    assert not _found(_list(), _state())
++
++
++def test_a_suspended_account_that_the_restore_made_active_again_is_open() -> None:
++    listed = _list(staff=[_staff(A, status="suspended"), _staff(B)])
++    state = _state(live=frozenset({A, B}), staff=[_staff(A), _staff(B, status="suspended")])
++    assert _found(listed, state) == [f"todo=yes check=account user_id={A} state=active_again wants=suspended",
++                                     f"todo=no check=account user_id={B} state=suspended_again wants=active"]
++
++
++def test_the_care_teams_are_compared() -> None:
++    listed = _list(care_teams=[{"clinician_id": A, "user_id": P}, {"clinician_id": B, "user_id": P}])
++    state = _state(live=frozenset({A, P}), care_teams={(C, P)})
++    assert _found(listed, state) == [
++        f"todo=yes check=care_team clinician_id={A} user_id={P} state=missing",
++        f"todo=no check=care_team clinician_id={B} user_id={P} state=account_missing",
++        f"todo=no check=care_team clinician_id={C} user_id={P} state=not_in_the_list"]
++
++
++def test_the_crises_that_the_restore_lost_or_opened_again_are_named() -> None:
++    def alert(alert_id: str, status: str) -> dict:
++        return {"alert_id": alert_id, "user_id": P, "level": "CRITICAL", "status": status}
++
++    listed = _list(alerts=[alert(A, "acknowledged"), alert(B, "resolved"), alert(C, "open")],
++                   events=[{"event_id": A, "user_id": P, "paged": False}, {"event_id": B, "user_id": P, "paged": True}])
++    assert _found(listed, _state(alerts={A: "open", C: "open"})) == [
++        f"todo=no check=crisis alert_id={A} user_id={P} level=CRITICAL state=open_again was=acknowledged",
++        f"todo=no check=crisis alert_id={B} user_id={P} level=CRITICAL state=lost was=resolved",
++        f"todo=no check=crisis event_id={A} user_id={P} state=lost was=not_paged"]
++
++
++@pytest.mark.parametrize("argv", [(), ("--since", "yesterday"), ("--since", "2026-12-25 09:30"), ("--since", "2999-01-01T00:00:00Z"),
++                                  ("--since", "2026-12-25T09:30:00Z", "--compare", "-"), ("--compare", "/nowhere")])
++def test_restore_list_refuses_bad_arguments(argv, capsys) -> None:
++    assert restore_list.main(list(argv)) == 2
++    out, err = capsys.readouterr()
++    assert out == "" and err.splitlines()[-1].startswith("restore_list: ")
+diff --git a/services/user-service/tests/test_ws03_f7_send_test_page.py b/services/user-service/tests/test_ws03_f7_send_test_page.py
+new file mode 100644
+index 0000000..0bc38a6
+--- /dev/null
++++ b/services/user-service/tests/test_ws03_f7_send_test_page.py
+@@ -0,0 +1,81 @@
++"""WS-03.F7: one page to whoever is on call, over the whole way of a real one, with nobody behind it."""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import io
++
++import pytest
++
++from scripts import send_test_page
++from solace_events.errors import EventPublishError
++from solace_events.schemas import CrisisDetectedEvent
++from solace_security.audit import AuditEventType as E
++
++
++@pytest.fixture(autouse=True)
++def _own_event_loop_policy():
++    policy = asyncio.get_event_loop_policy()
++    asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
++    yield
++    asyncio.set_event_loop_policy(policy)
++
++
++class _World:
++    def __init__(self, *, plane_down: bool = False, audit_down: bool = False) -> None:
++        self.events, self.rows, self.closed = [], [], 0
++        self.plane_down, self.audit_down = plane_down, audit_down
++
++    async def factory(self):
++        async def publish(event):
++            if self.plane_down:
++                raise EventPublishError("synthetic-secret")
++            self.events.append(event)
++
++        async def write_audit(event_type, **fields):
++            if self.audit_down:
++                raise ConnectionError("synthetic-secret")
++            self.rows.append((event_type, fields))
++
++        async def close():
++            self.closed += 1
++
++        return send_test_page.PageTools(publish=publish, write_audit=write_audit), close
++
++    def run(self, *argv: str) -> tuple[int, dict[str, str], str]:
++        out, err = io.StringIO(), io.StringIO()
++        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
++            code = send_test_page.main(list(argv), service_factory=self.factory)
++        assert "synthetic-secret" not in out.getvalue() + err.getvalue()
++        return code, dict(line.split("=", 1) for line in out.getvalue().splitlines()), err.getvalue().splitlines()[-1]
++
++
++def test_the_page_is_a_critical_detection_about_nobody() -> None:
++    world, other = _World(), _World()
++    code, out, said = world.run("--operator", "ops.jane", "--confirm")
++    [event] = world.events
++    assert code == 0 and isinstance(event, CrisisDetectedEvent) and event.crisis_level == "CRITICAL"
++    assert event.trigger_indicators == [] and event.metadata.source_service == "user-service"
++    assert out == {"user_id": str(event.user_id), "result": "sent"} and "acknowledge" in said
++    [(kind, row)] = world.rows
++    assert (kind, row["action"], row["actor_id"], row["resource_id"]) == (
++        E.ADMIN_ACTION, "send_test_page", "ops.jane", str(event.user_id))
++    other.run("--operator", "ops.jane", "--confirm")
++    assert other.events[0].user_id != event.user_id  # a second one within the window would be folded into the first
++
++
++def test_without_confirm_nobody_is_paged() -> None:
++    world = _World()
++    code, out, said = world.run("--operator", "ops.jane")
++    assert (code, out) == (0, {"result": "dry_run"}) and "--confirm" in said and (world.events, world.rows, world.closed) == ([], [], 0)
++
++
++@pytest.mark.parametrize("down", ["plane_down", "audit_down"])
++def test_a_page_that_did_not_go_is_told(down) -> None:
++    world = _World(**{down: True})
++    code, out, _said = world.run("--operator", "ops.jane", "--confirm")
++    assert (code, out) == (1, {"result": "failed"}) and world.events == [] and world.closed == 1
++
++
++def test_an_operator_has_to_be_named() -> None:
++    assert _World().run("--confirm")[0] == 2
+diff --git a/tests/deploy/test_mvp_037_backup_cli.py b/tests/deploy/test_mvp_037_backup_cli.py
+index d56ac1c..1080d6e 100644
+--- a/tests/deploy/test_mvp_037_backup_cli.py
++++ b/tests/deploy/test_mvp_037_backup_cli.py
+@@ -23,7 +23,10 @@ def test_backup_cli_is_on_demand_never_starts_postgres_and_is_confined(render):
+     assert svc["cap_drop"] == ["ALL"] and set(svc.get("cap_add", [])) <= CAPS
+     assert "no-new-privileges:true" in svc["security_opt"] and svc["deploy"]["resources"]["limits"]["cpus"]
+     assert svc["deploy"] == r.services["pg-backup"]["deploy"]
+-    assert not svc.get("build") and svc["pull_policy"] == "never"     # solace/pg-backup is no name to ask a registry for
++    # solace/pg-backup is no name to ask a registry for. Built, like pg-restore: without SOLACE_IMAGE_TAG in the shell the tag
++    # is dev, and an image of that name can be months old (WS-03.F7)
++    agent = r.services["pg-backup"]
++    assert (svc["build"], svc["pull_policy"], svc["image"]) == (agent["build"], "build", agent["image"])
+     assert "backup" not in render("strict", fragments=[BACKUP]).services
+ 
+ 
+diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
+index 36a98e8..e865839 100644
+--- a/tests/deploy/test_mvp_242_docs_truth.py
++++ b/tests/deploy/test_mvp_242_docs_truth.py
+@@ -465,6 +465,20 @@ def test_the_rollback_restores_to_the_time_before_the_migration():
+     assert "migrations/versions" in text and (REPO / "migrations/versions").is_dir()
+ 
+ 
++def test_a_rollback_with_a_restore_starts_the_services_in_the_order_of_the_backup_runbook():
++    """A plain start of everything would open Caddy with the erased accounts and the old passwords alive (WS-03.F7)."""
++    text = _part("Rollback")
++    steps = re.split(r"\n(?=\d\. )", text.split("\n### ", 1)[0])
++    schema, leave, restore, start = steps[1], steps[2], steps[4], steps[5]
++    assert "/opt/solace.old/scripts/restore_list.py" in schema     # the older release must have the commands
++    assert (leave.index("docker compose stop caddy") < leave.index("scripts.restore_list --since <TIME_BEFORE_THE_START>")
++            < leave.index("backup backup-now")) and "backup-restore.md#choose-the-point" in leave
++    assert "--force-recreate" not in restore and re.search(r"[Ss]kip step 5", _flat(restore))
++    assert _flat(start).startswith("5. **Without a restore:**")
++    way = text.split("\n### When the new release keeps Postgres from starting\n", 1)[1]
++    assert "scripts.restore_list --since <TIME_BEFORE_THE_START>" in way and "umask 077" in way
++
++
+ def test_the_rollback_keeps_the_newer_secrets():
+     text = _part("Rollback")
+     copy = "cp -a /opt/solace.failed/deploy/secrets/. /opt/solace/deploy/secrets/"
+diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
+index 9b4e328..972ac9b 100644
+--- a/tests/deploy/test_mvp_352_deploy_runbook.py
++++ b/tests/deploy/test_mvp_352_deploy_runbook.py
+@@ -512,9 +512,164 @@ def test_limitations_name_what_the_backup_does_not_cover():
+         assert needle in text, needle
+ 
+ 
++# --- after a restore (WS-03.F7) ------------------------------------------------------------------------------------
++
++LIST = "/etc/solace/restore-list.json"
++ONBOARDING = (REPO / "docs/runbooks/clinician-onboarding.md").read_text(encoding="utf-8")
++
++
++def _raw_step(text, heading):
++    return re.split(r"\n#{2,3} ", text.split(f"\n### {heading}", 1)[1], maxsplit=1)[0]
++
++
++def _in_order(text, *needles):
++    at = -1
++    for needle in needles:
++        found = text.find(needle, at + 1)
++        assert found > at, f"{needle!r} is missing, or comes too early"
++        at = found
++
++
++def test_what_a_restore_loses_is_written_down_before_it_and_while_nobody_can_change_it():
++    choose = _raw_step(BACKUP_RUNBOOK, "Choose the point")
++    _in_order(choose, "docker compose stop caddy", "scripts.restore_list --since", "scripts.restore_list --compare")
++    assert LIST in choose and "ids, times and flags" in " ".join(choose.split())
++    # when the old database is gone
++    flat = " ".join(choose.split())
++    assert "15 minutes" in flat and re.search(r"[Rr]estore everything first", flat) and "fallback mailbox" in flat
++
++
++def _as_operator(tmp_path, block, docker):
++    """Run a block of the runbook with another ``docker`` and with /etc/solace and /opt/solace in ``tmp_path``."""
++    (tmp_path / "etc").mkdir(exist_ok=True)
++    (tmp_path / "opt/scripts/db").mkdir(parents=True, exist_ok=True)
++    script = f"docker() {{\n{docker}\n}}\n" + block.replace("/etc/solace", f"{tmp_path}/etc").replace("/opt/solace", f"{tmp_path}/opt")
++    return subprocess.run(["bash", "-c", script], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)  # noqa: S603, S607
++
++
++def test_the_list_is_for_root_only_and_a_second_run_does_not_replace_it(tmp_path):
++    """After the restore the same command would write an empty list over the only copy."""
++    block = _bash_block(_raw_step(BACKUP_RUNBOOK, "Choose the point"), "restore_list --since")
++    block = block.replace("<TARGET_TIME>", "2026-12-25T09:30:00Z")
++    first = _as_operator(tmp_path, block, """case "$*" in *--since*) echo '{"first": 1}';; esac""")
++    path = tmp_path / "etc/restore-list.json"
++    assert path.read_text(encoding="utf-8") == '{"first": 1}\n', first.stderr
++    assert path.stat().st_mode & 0o777 == 0o600
++    _as_operator(tmp_path, block, """case "$*" in *--since*) echo '{"second": 1}';; esac""")
++    assert "first" in path.read_text(encoding="utf-8")
++
++
++def test_the_checklist_after_a_restore_goes_in_the_order_that_leaves_nothing_old_alive():
++    text = _raw_step(BACKUP_RUNBOOK, "Before the services start again")
++    _in_order(text, "docker compose up -d --wait postgres", "scripts/db/crisis_events.sql", "Database passwords",
++              "AUTH_PRIVATE_KEY_PEM", "grep -vxE 'caddy|notification-service'", "scripts.end_credentials", "/on-call",
++              "scripts.erase_accounts", "up -d --force-recreate notification-service", "scripts.restore_list --compare",
++              "/users/on-call-clinicians", "scripts.send_test_page", "up -d --force-recreate caddy", "Forgot password", "shred -u")
++    # nothing starts Caddy before that, not even by itself
++    started = [line for line in text.splitlines() if re.search(r"docker compose .*\bup\b", line)]
++    assert [line for line in started if "caddy" not in line and not re.search(r"\b(postgres|notification-service)\b", line)] == []
++    for name, service in yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))["services"].items():
++        assert not {"caddy", "notification-service"} & set(service.get("depends_on") or {}), name
++
++
++def test_the_services_that_start_first_are_all_but_caddy_and_the_pager(tmp_path):
++    block = _bash_block(_raw_step(BACKUP_RUNBOOK, "Before the services start again"), "grep -vxE")
++    log = tmp_path / "log"
++    stub = tmp_path / "bin/docker"   # xargs runs a program, not a function
++    stub.parent.mkdir()
++    stub.write_text(f"#!/bin/sh\ncase \"$*\" in *--services*) printf 'caddy\\nuser-service\\nnotification-service\\npostgres\\n';;"
++                    f" *) echo \"$*\" >> {log};; esac\n", encoding="utf-8")
++    stub.chmod(0o755)
++    res = _as_operator(tmp_path, f"export PATH={stub.parent}:$PATH; {block}", 'command docker "$@"')
++    assert "compose up -d --force-recreate user-service postgres" in log.read_text(encoding="utf-8"), res.stderr
++
++
++def test_the_roster_is_corrected_through_the_routes_and_no_token_is_on_a_command_line(tmp_path):
++    """The block of the runbook against a server that writes down what it gets."""
++    from http.server import BaseHTTPRequestHandler, HTTPServer
++    from threading import Thread
++    seen = []
++
++    class Handler(BaseHTTPRequestHandler):
++        def _answer(self):
++            body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
++            seen.append((self.command, self.path, self.headers.get("Authorization"), json.loads(body) if body else None))
++            self.send_response(204)
++            self.end_headers()
++
++        do_GET = do_PUT = do_POST = _answer
++
++        def log_message(self, *args):
++            pass
++
++    server = HTTPServer(("127.0.0.1", 0), Handler)
++    Thread(target=server.serve_forever, daemon=True).start()
++    try:
++        text = _raw_step(BACKUP_RUNBOOK, "Before the services start again")
++        signs_in, changes = _bash_block(text, "/auth/login"), _bash_block(text, "/admin/clinicians/")
++        script = (signs_in + changes).replace("<USER_ID>", "u1").replace("<CLINICIAN_ID>", "c1").replace(
++            "http://127.0.0.1:8001", f"http://127.0.0.1:{server.server_port}")
++        typed = {"LOGIN": '{"synthetic": "login"}', "FACTOR": '{"synthetic": "factor"}', "TOKEN": "synthetic-token"}
++        script = re.sub(r"\bread -\w+ '[^']*' (\w+)", lambda m: f"{m[1]}='{typed[m[1]]}'", script)
++        log = tmp_path / "argv"
++        res = _as_operator(tmp_path, script, f'echo "$*" >> {log}\nshift 4\n"$@"')
++    finally:
++        server.shutdown()
++        server.server_close()
++    assert res.returncode == 0, res.stderr
++    assert [(method, path) for method, path, _, _ in seen] == [
++        ("POST", "/api/v1/auth/login"), ("POST", "/api/v1/auth/mfa/verify"),
++        ("PUT", "/api/v1/admin/clinicians/u1/on-call"), ("PUT", "/api/v1/admin/clinicians/u1/on-call"),
++        ("POST", "/api/v1/admin/assignments"), ("GET", "/api/v1/users/on-call-clinicians")]
++    assert [body for *_, body in seen[:2]] == [json.loads(typed["LOGIN"]), json.loads(typed["FACTOR"])]
++    assert {token for _, _, token, _ in seen[2:]} == {"Bearer synthetic-token"}
++    assert seen[2][3] == {"on_call": True, "backup": False} and seen[4][3] == {"clinician_id": "c1", "user_id": "u1"}
++    assert "Bearer" not in log.read_text(encoding="utf-8") and "synthetic" not in log.read_text(encoding="utf-8")
++
++
++@pytest.mark.parametrize("name", ["docs/runbooks/backup-restore.md", "docs/runbooks/deploy.md", "docs/runbooks/clinician-onboarding.md"])
++def test_every_operator_command_of_the_runbooks_exists_with_its_flags(name):
++    text = (REPO / name).read_text(encoding="utf-8").replace("\\\n", " ")
++    calls = re.findall(r"^ *(?!#)[^\n#]*\b(scripts\.[a-z_]+)((?: +[^\n|#]*)?)$", "\n".join(
++        re.findall(r"^ *```bash\n(.*?)^ *```$", text, re.M | re.S)), re.M)
++    assert calls
++    for module, argv in calls:
++        source = REPO / f"{module.replace('.', '/')}.py"
++        assert source.is_file(), module
++        code = source.read_text(encoding="utf-8")
++        if "account_batch" in code:
++            code += (REPO / "scripts/account_batch.py").read_text(encoding="utf-8")
++        for flag in re.findall(r"(?<!\S)--[a-z-]+", argv):
++            assert f'"{flag}"' in code, (module, flag)
++
++
++def test_the_first_start_shows_the_waiting_crisis_events_of_every_service():
++    section = _section(DEPLOY, "6.")
++    query = next(line for line in section.splitlines() if "FROM event_outbox" in line)
++    assert "source_service" in query and "source_service =" not in query, query
++
++
++def test_with_a_known_password_the_new_password_comes_before_the_reset():
++    """The reset takes the second factor off, and it alone kept somebody with the password out."""
++    lost = _raw_step(ONBOARDING, "A lost second factor")
++    first = " ".join(lost.split("**The command.**", 1)[0].split())
++    assert re.search(r"somebody else (?:has|may have|knows)[^.]*password[^.]*\. .*\"Forgot password\".*before", first)
++    after = " ".join(lost.split("**What the clinician does next,**", 1)[1].split())
++    assert "Ask for that link **after** the reset, because" not in after
++    assert "unusable" in lost and "It does not change the password." not in " ".join(lost.split())
++
++
+ # --- the limitations ----------------------------------------------------------------------------------------------
+ 
+ 
++def test_limitations_do_not_promise_that_kafka_events_are_sent_again():
++    """A row is PUBLISHED once the broker has it, and nothing ever sends such a row again."""
++    text = _limitation("### 3.8")
++    assert "Events in Kafka are sent again from the outbox" not in text
++    assert re.search(r"had not reached Kafka[^.]*sent[^.]*\.", text) and "crisis_events.sql" in text
++    assert "scripts.erase_accounts" in text
++
++
+ def _limitation(title):
+     return " ".join(re.split(r"\n#{2,3} ", LIMITATIONS.split(title, 1)[1], maxsplit=1)[0].split())
+ 
+diff --git a/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py b/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py
+new file mode 100644
+index 0000000..058605c
+--- /dev/null
++++ b/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py
+@@ -0,0 +1,414 @@
++"""WS-03.F7: a Postgres that goes back to an earlier time, and the checklist of docs/runbooks/backup-restore.md on it.
++
++``pg_dump`` at the moment to go back to stands for the restore of that moment. The commands run as in the user-service image."""
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import subprocess
++import sys
++import time
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from types import SimpleNamespace
++from urllib.parse import unquote, urlsplit
++from uuid import UUID, uuid4
++
++import asyncpg
++import pyotp
++import pytest
++import pytest_asyncio
++import redis.asyncio as aioredis
++from identity_testkit import (
++    PASSWORD,
++    SECRET,
++    MFAService,
++    PostgresAccountTokenRepository,
++    PostgresErasureRequestRepository,
++    PostgresMFARepository,
++    PostgresOAuthAccountRepository,
++    PostgresPasswordResetTokenStore,
++    PostgresUserPreferencesRepository,
++    PostgresUserRepository,
++    RedisFailureCounter,
++    RedisRefreshRotationStore,
++    UserRole,
++    UserService,
++    api_router,
++    bearer,
++    build_identity_app,
++    client_for,
++    reauth_headers,
++    redis_sessions,
++    seed_user,
++)
++
++from solace_events.schemas import (
++    CrisisDetectedEvent,
++    EventMetadata,
++    UserErasureCompletedKafkaEvent,
++)
++from solace_events.service_plane import (
++    erase_user_events,
++    shutdown_service_event_plane,
++    start_service_event_plane,
++)
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager, init_connection
++from solace_security import audit_runtime, middleware
++from solace_security.auth import AuthSettings, JWTManager
++from solace_security.middleware import build_token_blacklist
++from solace_security.phi_codec import get_phi_codec, reset_phi_codec
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++REPO = Path(__file__).resolve().parents[3]
++SERVICE = REPO / "services" / "user-service"  # from the repository root ``src`` would be the shared package
++SQL = REPO / "scripts/db/crisis_events.sql"
++AUTH = "/api/v1/auth"
++AUDIT_KEY = "synthetic-audit-key-" * 2
++NEW_PASSWORD = "Another-Horse-10"  # noqa: S105 - synthetic
++GROUP = "solace-group-notifications"
++
++
++@pytest.fixture(autouse=True)
++def codec(monkeypatch, tmp_path):
++    monkeypatch.chdir(tmp_path)  # the audit settings read a .env from the working directory
++    for name, value in {"ENCRYPTION_MASTER_KEY": "ab" * 32, "ENCRYPTION_SEARCH_HASH_SALT": "synthetic-salt-for-tests-only-32b",
++                        "ENCRYPTION_KEY_ID": "k1", "AUDIT_HMAC_KEY": AUDIT_KEY, "AUDIT_HMAC_RETIRED_KEYS_JSON": "[]"}.items():
++        monkeypatch.setenv(name, value)
++    reset_phi_codec()
++    audit_runtime.reset_audit_runtime()
++    yield get_phi_codec()
++    reset_phi_codec()
++    audit_runtime.reset_audit_runtime()
++
++
++class Host:
++    """One database at a time behind the service's default pool, and what an operator does with it."""
++
++    def __init__(self, pg_migrated, redis_url: str, monkeypatch) -> None:
++        self._server, self._redis_url, self._patch = pg_migrated._server, redis_url, monkeypatch
++        self.redis = aioredis.from_url(redis_url, decode_responses=True)
++        self.database, self.pool, self.su, self.state, self.app = "", None, None, None, None
++
++    async def use(self, database: str) -> None:
++        """Start the identity routes on this database, on the one Redis of the host."""
++        await self.leave()
++        self.database = database
++        self.pool = await asyncpg.create_pool(self._server.dsn("app", database), min_size=1, max_size=4, init=init_connection)
++        self.su = await asyncpg.connect(self._server.dsn("superuser", database))
++        await init_connection(self.su)
++        self._patch.setitem(ConnectionPoolManager._pools, "default", self.pool)
++        await audit_runtime.configure_service_audit("user-service", self.pool)
++        plane = await start_service_event_plane("user-service", pool=self.pool, strict=False, use_mock=True)
++        users, factors, links = PostgresUserRepository(), PostgresMFARepository(), PostgresPasswordResetTokenStore()
++        account_links, prefs = PostgresAccountTokenRepository(), PostgresUserPreferencesRepository()
++        blacklist = build_token_blacklist(self.redis)
++        self._patch.setattr(middleware, "_get_jwt_manager", lambda: JWTManager(
++            AuthSettings(secret_key=SECRET), token_blacklist=blacklist))
++        service = UserService(
++            user_repository=users, preferences_repository=prefs, account_token_repository=account_links,
++            erasure_request_repository=PostgresErasureRequestRepository(), event_plane=plane, erase_events=erase_user_events,
++            oauth_account_repository=PostgresOAuthAccountRepository(), mfa_repository=factors, password_reset_store=links)
++        self.app, self.state = build_identity_app(
++            user_repository=users, preferences_repository=prefs, mfa_repository=factors, mfa_service=MFAService(factors),
++            token_blacklist=blacklist, session_manager=redis_sessions(self.redis), account_token_repository=account_links,
++            failure_counter=RedisFailureCounter(self.redis), rotation_store=RedisRefreshRotationStore(self.redis),
++            reset_store=links, user_service=service)
++        self.app.include_router(api_router, prefix="/api/v1")
++
++    async def leave(self) -> None:
++        if self.pool is not None:
++            await shutdown_service_event_plane("user-service")
++            audit_runtime.reset_audit_runtime()
++            await self.su.close()
++            await self.pool.close()
++            self.pool = None
++
++    async def _in_container(self, script: str) -> None:
++        code, output = await asyncio.to_thread(self._server.container.exec, ["sh", "-ec", script])
++        assert code == 0, output.decode()[-800:]
++
++    async def dump(self) -> None:
++        await self._in_container(f"pg_dump -U postgres -Fc {self.database} > /tmp/f7.dump")
++
++    async def restore_into(self, database: str) -> None:
++        await self._in_container(
++            f"createdb -U postgres -O solace_migrator {database}; pg_restore -U postgres -d {database} /tmp/f7.dump; "
++            f"psql -U postgres -c 'GRANT CONNECT, TEMPORARY ON DATABASE {database} TO solace_app'; rm /tmp/f7.dump")
++
++    async def command(self, module: str, *argv: str, stdin: str = "", **env: str) -> SimpleNamespace:
++        """An operator's command in the container of user-service."""
++        parts = urlsplit(self._server.dsn("app", self.database))
++        environment = {name: os.environ[name] for name in (
++            "PATH", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT", "ENCRYPTION_KEY_ID", "USER_SERVICE_JWT_SECRET_KEY",
++            "SECURITY_JWT_SECRET") if name in os.environ}
++        environment.update(
++            PYTHONPATH=os.pathsep.join([str(SERVICE), str(REPO), str(REPO / "src")]), ENVIRONMENT="test",
++            POSTGRES_HOST=parts.hostname, POSTGRES_PORT=str(parts.port), POSTGRES_USER=unquote(parts.username),
++            POSTGRES_PASSWORD=unquote(parts.password), POSTGRES_DATABASE=self.database, POSTGRES_SSL_MODE="disable",
++            REDIS_URL=self._redis_url, AUDIT_HMAC_KEY=AUDIT_KEY, AUDIT_HMAC_RETIRED_KEYS_JSON="[]",
++            KAFKA_BOOTSTRAP_SERVERS="kafka.test.invalid:9092", **env)
++        run = await asyncio.to_thread(subprocess.run, [sys.executable, "-m", f"scripts.{module}", *argv], cwd=SERVICE,
++                                      env=environment, input=stdin, capture_output=True, text=True, timeout=180)
++        text = run.stdout + run.stderr
++        assert "Traceback" not in text and AUDIT_KEY not in text and "@example.com" not in text, text[-1500:]
++        assert all(isinstance(json.loads(line), dict) for line in run.stderr.splitlines()[:-1]), run.stderr[-800:]
++        return SimpleNamespace(code=run.returncode, out=run.stdout.splitlines(), text=run.stdout, said=run.stderr.splitlines()[-1])
++
++    async def somebody(self, role: UserRole, *, enrolled: bool = False, **fields) -> SimpleNamespace:
++        email = f"f7-{uuid4().hex[:10]}@example.com"
++        user = await seed_user(self.state, email=email, role=role, **fields)
++        secret = None
++        if enrolled:
++            secret = await self.enroll(user.user_id)
++        return SimpleNamespace(id=user.user_id, email=email, secret=secret)
++
++    async def enroll(self, user_id: UUID) -> str:
++        service = MFAService(PostgresMFARepository())
++        _uri, secret = await service.begin_enrollment(user_id, "user@example.com")
++        assert await service.confirm_enrollment(user_id, pyotp.TOTP(secret).at(time.time() - 30)) is not None
++        return secret
++
++    async def sign_in(self, who: SimpleNamespace, password: str, secret: str | None = None) -> dict | int:
++        """The last answer of the login, or the status of a refusal."""
++        async with client_for(self.app) as c:
++            r = await c.post(f"{AUTH}/login", json={"email": who.email, "password": password})
++            if r.status_code == 200 and secret is not None and "mfa_token" in r.json():
++                r = await c.post(f"{AUTH}/mfa/verify", json={"mfa_token": r.json()["mfa_token"],
++                                                             "code": pyotp.TOTP(secret).now()})
++        return r.json() if r.status_code == 200 else r.status_code
++
++    async def forgotten(self, who: SimpleNamespace, password: str) -> None:
++        await self.state.password_reset.request_reset(who.email)
++        async with client_for(self.app) as c:
++            r = await c.post(f"{AUTH}/password/reset", json={
++                "token": self.state.reset_mailer.sent[-1][1], "new_password": password})
++        assert r.status_code == 200, r.text
++
++    async def admin(self, who: SimpleNamespace, password: str = PASSWORD):
++        """Somebody who sends requests with the token of this admin."""
++        token = (await self.sign_in(who, password, who.secret))["access_token"]
++
++        async def send(method: str, path: str, body: dict | None = None):
++            async with client_for(self.app) as c:
++                r = await c.request(method, f"/api/v1{path}", json=body, headers=bearer(token))
++            assert r.is_success, r.text
++            return r.json() if r.content else None
++
++        return send
++
++    async def crisis(self, user_id: UUID, service: str, status: str) -> CrisisDetectedEvent:
++        """A crisis event of a service, as its outbox holds it."""
++        event = CrisisDetectedEvent(
++            user_id=user_id, crisis_level="CRITICAL", trigger_indicators=["SI-ACTIVE"], detection_layer=1, confidence="0.9",
++            escalation_action="page", metadata=EventMetadata(source_service=service))
++        await self.su.execute(
++            "INSERT INTO event_outbox (id, source_service, event_id, event_type, event_payload, aggregate_id, topic, partition_key,"
++            " status, published_at) VALUES ($1, $2, $3, $4, $5, $6, 'solace.safety', $6::uuid::text, $7::text,"
++            " CASE WHEN $7::text = 'PUBLISHED' THEN now() END)",
++            uuid4(), service, event.metadata.event_id, event.event_type, event.to_dict(), user_id, status)
++        return event
++
++    async def alert(self, event: CrisisDetectedEvent, status: str = "open") -> UUID:
++        alert_id = uuid4()
++        await self.su.execute(
++            "INSERT INTO crisis_alerts (alert_id, user_id, max_level, status, correlation_ids) VALUES ($1, $2, 'CRITICAL', $3, $4)",
++            alert_id, event.user_id, status, [event.metadata.correlation_id])
++        return alert_id
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def host(pg_migrated, redis_url, monkeypatch):
++    before = await pg_migrated.create_database(f"f7_{uuid4().hex[:8]}")
++    one = Host(pg_migrated, redis_url, monkeypatch)
++    await one.use(before.database)
++    try:
++        yield one
++    finally:
++        await one.leave()
++        await one.redis.aclose()
++
++
++async def test_ws03_f7_after_a_restore_the_checklist_leaves_nobody_behind_and_nothing_old_alive(host) -> None:
++    # --- 11:00: the moment that the restore goes back to
++    erased, stolen, patient, untouched = [await host.somebody(UserRole.USER) for _ in range(4)]
++    phone = await host.somebody(UserRole.CLINICIAN, enrolled=True)
++    dr_a = await host.somebody(UserRole.CLINICIAN, is_on_call=True)
++    dr_b = await host.somebody(UserRole.CLINICIAN)
++    admin = await host.somebody(UserRole.ADMIN, enrolled=True)
++    await host.su.execute("INSERT INTO clinician_patient_assignments (id, clinician_id, patient_id, assigned_at) "
++                          "VALUES ($1, $2, $3, now())", uuid4(), dr_a.id, patient.id)
++    handled = await host.alert(await host.crisis(patient.id, "safety-service", "PUBLISHED"))
++    before = host.database
++    await host.dump()
++    await asyncio.sleep(1.1)
++    target_time = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
++    await asyncio.sleep(1.1)
++
++    # --- until 15:00: an erasure, a stolen password, a stolen phone, a shift change, an acknowledged and a new crisis
++    async with client_for(host.app) as c:
++        tokens = await host.sign_in(erased, PASSWORD)
++        r = await c.delete("/api/v1/users/me", headers=await reauth_headers(c, tokens))
++        assert r.status_code == 202, r.text
++    await host.forgotten(stolen, NEW_PASSWORD)
++    await host.forgotten(phone, NEW_PASSWORD)
++    run = await host.command("reset_mfa", "--user-id", str(phone.id), "--reason", "lost_device", "--operator", "ops.jane", "--confirm")
++    assert run.code == 0, run.said
++    phone.new_secret = await host.enroll(phone.id)
++    send = await host.admin(admin)
++    await send("PUT", f"/admin/clinicians/{dr_b.id}/on-call", {"on_call": True, "backup": False})
++    await send("PUT", f"/admin/clinicians/{dr_a.id}/on-call", {"on_call": False, "backup": False})
++    await send("POST", "/admin/assignments", {"clinician_id": str(dr_b.id), "user_id": str(patient.id)})
++    await host.su.execute("UPDATE crisis_alerts SET status = 'acknowledged', acknowledged_at = now() WHERE alert_id = $1", handled)
++    new_event = await host.crisis(untouched.id, "therapy-service", "PUBLISHED")
++    lost = await host.alert(new_event)
++    never_paged = await host.crisis(stolen.id, "diagnosis-service", "PUBLISHED")
++
++    # --- before the restore: the one file
++    rows = await host.su.fetchval("SELECT count(*) FROM audit_events")
++    run = await host.command("restore_list", "--since", target_time)
++    assert run.code == 0 and "1 erased" in run.said, run.said
++    assert await host.su.fetchval("SELECT count(*) FROM audit_events") == rows  # it only reads
++    listed = json.loads(run.text)
++    assert [row["user_id"] for row in listed["erased"]] == [str(erased.id)]
++    assert {row["user_id"] for row in listed["credentials"]} == {str(stolen.id), str(phone.id)}
++    assert {row["user_id"]: row["duty"] for row in listed["staff"]} == {
++        str(phone.id): "off", str(dr_a.id): "off", str(dr_b.id): "primary", str(admin.id): "off"}
++    assert {row["event_id"]: row["paged"] for row in listed["events"]}[str(never_paged.metadata.event_id)] is False
++    private = [who.email for who in (erased, stolen, phone, dr_a, dr_b, admin)] + ["Test User", "$argon2", "enc:v1", "SI-ACTIVE"]
++    assert not [one for one in private if one in run.text]
++
++    # --- the restore: everything old is back
++    after = f"f7_{uuid4().hex[:8]}"
++    await host.restore_into(after)
++    await host.use(after)
++    assert "access_token" in await host.sign_in(erased, PASSWORD) and "access_token" in await host.sign_in(stolen, PASSWORD)
++    assert "access_token" in await host.sign_in(phone, PASSWORD, phone.secret)
++    the_list = run.text
++    run = await host.command("restore_list", "--compare", "-", stdin=the_list)
++    assert run.code == 4
++    todo = [line for line in run.out if line.startswith("todo=yes")]
++    assert set(todo) == {
++        f"todo=yes check=erasure user_id={erased.id} state=live",
++        f"todo=yes check=credentials user_id={stolen.id} state=open", f"todo=yes check=credentials user_id={phone.id} state=open",
++        f"todo=yes check=roster user_id={dr_a.id} state=differs has=primary wants=off",
++        f"todo=yes check=roster user_id={dr_b.id} state=differs has=off wants=primary",
++        f"todo=yes check=care_team clinician_id={dr_b.id} user_id={patient.id} state=missing"}
++    assert {f"todo=no check=crisis alert_id={handled} user_id={patient.id} level=CRITICAL state=open_again was=acknowledged",
++            f"todo=no check=crisis alert_id={lost} user_id={untouched.id} level=CRITICAL state=lost was=open",
++            f"todo=no check=crisis event_id={never_paged.metadata.event_id} user_id={stolen.id} state=lost was=not_paged",
++            } == set(run.out) - set(todo)
++
++    # --- the old credentials
++    who = ("--list", "-", "--operator", "ops.jane")
++    assert (await host.command("end_credentials", *who, stdin=the_list)).code == 0  # a dry run
++    assert "access_token" in await host.sign_in(stolen, PASSWORD)
++    run = await host.command("end_credentials", *who, "--confirm", stdin=the_list)
++    assert run.code == 0, run.said
++    assert [await host.sign_in(one, PASSWORD) for one in (stolen, phone)] == [401, 401]
++    assert "access_token" in await host.sign_in(untouched, PASSWORD)
++
++    # --- the roster, with the routes that there are
++    send = await host.admin(admin)
++    await send("PUT", f"/admin/clinicians/{dr_b.id}/on-call", {"on_call": True, "backup": False})
++    await send("PUT", f"/admin/clinicians/{dr_a.id}/on-call", {"on_call": False, "backup": False})
++    await send("POST", "/admin/assignments", {"clinician_id": str(dr_b.id), "user_id": str(patient.id)})
++    assert [one["user_id"] for one in (await send("GET", "/users/on-call-clinicians"))["clinicians"]] == [str(dr_b.id)]
++
++    # --- the erasure, which is not over before every service has confirmed it
++    run = await host.command("erase_accounts", *who, "--confirm", stdin=the_list)
++    assert run.code == 0 and " result=erased " in run.out[0], run.out + [run.said]
++    request_id = UUID(run.out[0].rsplit("erasure_request_id=", 1)[1])
++    assert await host.sign_in(erased, PASSWORD) == 401
++    event = await host.su.fetchrow("SELECT source_service, event_payload FROM event_outbox WHERE event_type = 'user.deleted'"
++                                   " AND aggregate_id = $1", erased.id)
++    assert event["source_service"] == "user-service" and event["event_payload"]["reason"] == "admin_request"
++    assert await host.su.fetchval("SELECT count(*) FROM audit_events WHERE action = 'erase_account' AND actor_id = 'ops.jane'"
++                                  " AND subject_user_id = $1", erased.id) == 1
++    run = await host.command("restore_list", "--compare", "-", stdin=the_list)
++    [line] = [line for line in run.out if line.startswith("todo=yes")]
++    assert run.code == 4 and f"user_id={erased.id} state=waiting request_id={request_id} services=" in line
++    for service in line.rsplit("=", 1)[1].split(","):
++        await host.state.user_service.handle_erasure_completed(UserErasureCompletedKafkaEvent(
++            user_id=erased.id, service_name=service, erasure_request_id=request_id, stores={"rows": 1},
++            completed_at=datetime.now(UTC)))
++    run = await host.command("restore_list", "--compare", "-", stdin=the_list)
++    assert run.code == 0 and run.said.startswith("restore_list: 0 left to do"), run.out
++
++    # --- everybody can go on: a new password from the mailbox, and a new factor
++    await host.forgotten(phone, "Third-Horse-11")
++    assert "enrollment_token" in await host.sign_in(phone, "Third-Horse-11")
++    run = await host.command("erase_accounts", *who, "--confirm", stdin=the_list)  # and a repeat harms nobody
++    assert run.code == 0 and run.out == [f"user_id={erased.id} result=no_account"]
++    assert (await host.command("restore_list", "--compare", "-", stdin=the_list)).code == 0
++    assert before != host.database
++
++
++async def test_ws03_f7_the_password_and_the_factor_go_together_or_not_at_all(host) -> None:
++    doctor = await host.somebody(UserRole.CLINICIAN, enrolled=True)
++    argv = ("--user-id", str(doctor.id), "--reason", "compromised", "--operator", "ops.jane", "--confirm")
++    await host.su.execute("REVOKE DELETE ON user_mfa_factors FROM solace_app")
++    try:
++        assert (await host.command("reset_mfa", *argv)).code == 1
++        assert "mfa_token" in await host.sign_in(doctor, PASSWORD)  # neither is gone
++    finally:
++        await host.su.execute("GRANT DELETE ON user_mfa_factors TO solace_app")
++    assert (await host.command("reset_mfa", *argv)).code == 0
++    assert await host.sign_in(doctor, PASSWORD) == 401
++    assert await host.su.fetchval("SELECT count(*) FROM user_mfa_factors WHERE user_id = $1", doctor.id) == 0
++
++
++async def test_ws03_f7_without_an_event_plane_the_command_erases_nobody(host) -> None:
++    """In memory, ``user.deleted`` would be gone with the command, and seven services would keep the data."""
++    person = await host.somebody(UserRole.USER)
++    run = await host.command("erase_accounts", "--user-id", str(person.id), "--operator", "ops.jane", "--confirm",
++                             EVENTS_ENABLED="false")
++    assert run.code == 1 and run.out == [] and "access_token" in await host.sign_in(person, PASSWORD)
++
++
++async def test_ws03_f7_the_crisis_queries_name_the_events_of_every_service(host) -> None:
++    services = ("orchestrator-service", "safety-service", "therapy-service", "diagnosis-service")
++    people = [uuid4() for _ in services]
++    waiting = [await host.crisis(one, service, "PENDING") for one, service in zip(people, services, strict=True)]
++    unhandled = [await host.crisis(one, service, "PUBLISHED") for one, service in zip(people, services, strict=True)]
++    with_alert = await host.crisis(people[0], "safety-service", "PUBLISHED")
++    alert_id = await host.alert(with_alert)
++    digest = await host.crisis(people[1], "safety-service", "PUBLISHED")  # below HIGH: handled, and no alert
++    await host.su.execute("INSERT INTO processed_events (event_id, consumer_group) VALUES ($1, $2)", digest.metadata.event_id, GROUP)
++    dead = await host.crisis(people[2], "therapy-service", "PUBLISHED")
++    await host.su.execute(
++        "INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, event_type, event_id, user_id,"
++        " error_message, error_type, is_retriable) VALUES ($1, $2, 'solace.safety', 'x', $3, $4, $5, 'x', 'X', false)",
++        uuid4(), GROUP, dead.event_type, dead.metadata.event_id, people[2])
++    statements = [part for part in SQL.read_text(encoding="utf-8").split(";\n") if "SELECT" in part]
++    wait, nobody, alerts = [await host.su.fetch(one) for one in statements]
++    assert {(row["service"], row["event_id"]) for row in wait} == {
++        *((service, event.metadata.event_id) for service, event in zip(services, waiting, strict=True)),
++        (GROUP, dead.metadata.event_id)}
++    assert {(row["service"], row["event_id"]) for row in nobody} == {
++        (service, event.metadata.event_id) for service, event in zip(services, unhandled, strict=True)}
++    assert [(row["alert_id"], row["user_id"]) for row in alerts] == [(alert_id, people[0])]
++    # they run in psql as the runbook gives them, and show no text of a person
++    code, output = await asyncio.to_thread(host._server.container.exec, ["sh", "-c", (
++        f"psql -v ON_ERROR_STOP=1 -U postgres -d {host.database} <<'END'\n{SQL.read_text(encoding='utf-8')}\nEND")])
++    assert code == 0 and b"SI-ACTIVE" not in output and str(alert_id).encode() in output
++
++
++async def test_ws03_f7_a_list_takes_in_what_was_committed_just_before_its_time(host) -> None:
++    person = await host.somebody(UserRole.USER)
++    await host.forgotten(person, NEW_PASSWORD)
++    soon = (datetime.now(UTC) + timedelta(seconds=-1)).strftime("%Y-%m-%dT%H:%M:%SZ")
++    await asyncio.sleep(1.1)
++    run = await host.command("restore_list", "--since", soon)
++    assert [row["user_id"] for row in json.loads(run.text)["credentials"]] == [str(person.id)]
++
++
++async def test_ws03_f7_the_test_page_goes_through_the_outbox_like_a_real_one(host) -> None:
++    run = await host.command("send_test_page", "--operator", "ops.jane", "--confirm")
++    assert run.code == 0, run.said
++    user_id = UUID(run.out[0].removeprefix("user_id="))
++    row = await host.su.fetchrow("SELECT source_service, topic, event_type, event_payload FROM event_outbox"
++                                 " WHERE aggregate_id = $1", user_id)
++    assert (row["source_service"], row["topic"], row["event_type"]) == ("user-service", "solace.safety", "safety.crisis.detected")
++    assert row["event_payload"]["crisis_level"] == "CRITICAL"

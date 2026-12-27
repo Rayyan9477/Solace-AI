@@ -1,0 +1,861 @@
+diff --git a/.env.example b/.env.example
+index 6f48554..fae6a83 100644
+--- a/.env.example
++++ b/.env.example
+@@ -114,7 +114,7 @@ LLM_PHI_EGRESS_APPROVED=false
+ # --- memory ---
+ # secret: no | required in strict: no | format: bool | Weaviate writes and vector retrieval (D-04), development only; a strict memory service refuses to start with true. In dev true needs the vector profile (docker compose --profile vector), otherwise retrieval stays keyword/BM25.
+ WEAVIATE_ENABLED=false
+-# secret: no | required in strict: no | format: bool | archives the ordinary memories that have faded; off until the clinical sign-off (D-05). Crisis and other safety-critical memories are never archived.
++# secret: no | required in strict: no | format: bool | archives the ordinary memories that have faded; off until the clinical sign-off (D-05). Crisis and other safety-critical memories are never archived. It has no effect by itself: nothing in the pilot triggers decay, so true needs a trigger added with it.
+ MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL=false
+ # secret: yes | required in strict: as a file | format: urlsafe48 | Weaviate API key; Weaviate holds PHI-derived embeddings (P2-16).
+ WEAVIATE_API_KEY=
+diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
+index d38839b..8656863 100644
+--- a/deploy/env/env-contract.yaml
++++ b/deploy/env/env-contract.yaml
+@@ -530,7 +530,7 @@ variables:
+     dev_default: "false"
+     strict_default: "false"
+     group: memory
+-    notes: archives the ordinary memories that have faded; off until the clinical sign-off (D-05). Crisis and other safety-critical memories are never archived.
++    notes: "archives the ordinary memories that have faded; off until the clinical sign-off (D-05). Crisis and other safety-critical memories are never archived. It has no effect by itself: nothing in the pilot triggers decay, so true needs a trigger added with it."
+   - {name: WEAVIATE_HOST, services: [memory-service], dev_default: weaviate, strict_default: weaviate, group: memory}
+   - {name: WEAVIATE_PORT, services: [memory-service], format: int, dev_default: "8080", strict_default: "8080", group: memory}
+   - {name: WEAVIATE_GRPC_PORT, services: [memory-service], format: int, dev_default: "50051", strict_default: "50051", group: memory}
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index 3c17c69..e63c145 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -128,8 +128,13 @@ the level of the plan is.
+ - A therapy session stays 14 days in the encrypted session store (Redis), so
+   that the first message after a pause can still end it. Users are not told
+   this yet ([release/PRR.md](release/PRR.md)).
++- No memory decay runs in the pilot: every memory keeps its full strength, and
++  none is archived. Decay runs only when a caller of the memory service asks for
++  it (`POST /consolidate` with `apply_decay`, or `/session/end` with
++  consolidation), and no service, script or schedule calls either route.
+ - Archival of memories is off (`MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL=false`)
+-  until the clinical sign-off. Memories still lose strength, but none is archived.
++  until the clinical sign-off. Setting it to `true` has no effect by itself:
++  whoever turns it on has to add something that triggers decay too.
+ - No service publishes `session.message.received`, so the analytics reports
+   count no messages.
+ 
+diff --git a/services/analytics-service/src/erasure.py b/services/analytics-service/src/erasure.py
+index 3112ccd..66dd666 100644
+--- a/services/analytics-service/src/erasure.py
++++ b/services/analytics-service/src/erasure.py
+@@ -1,5 +1,10 @@
+ """REV-17: analytics-service GDPR right-to-erasure wiring.
+ 
++On ``user.deleted`` (``register_account_erasure``, WS-18.F2) the running service deletes the event rows that its
++consumer groups hold about the user, above all dead letters, and reports ``user.erasure.completed``. That is all it holds
++about a person: the counters name nobody, and no event store is wired. It writes no audit row, because the service has
++no audit trail; user-service records the report. What follows is about the ClickHouse store, which nothing wires today.
++
+ The analytics service persists one user-tagged store: the ClickHouse
+ ``analytics_events`` table (raw per-user events, including their payloads). This
+ module registers that store's delete (``AnalyticsRepository.delete_user_data``)
+@@ -22,14 +27,36 @@ is deferred to Stage 3 (staging); unit tests assert the constructed
+ """
+ from __future__ import annotations
+ 
++from datetime import UTC, datetime
+ from typing import TYPE_CHECKING, Callable, Optional
+ from uuid import UUID
+ 
++import structlog
++
++from solace_common.request_context import acting_as_user
++from solace_events.errors import EventPlaneNotStartedError, EventPublishError, RetryableEventError
++from solace_events.schemas import BaseEvent, EventMetadata, UserErasureCompletedKafkaEvent
++from solace_events.service_plane import erase_user_events, record_publish_failure
+ from solace_infrastructure.gdpr import ErasureReport, UserDataErasure
++from solace_infrastructure.gdpr.consumer import (
++    ERASE_BUDGET_SECONDS,
++    EVENT_TABLES,
++    REPORT_BUDGET_SECONDS,
++    USER_DELETED,
++    USER_EVENTS_TOPIC,
++    erasure_group_id,
++)
++from solace_infrastructure.gdpr.erasure import run_within
+ 
+ if TYPE_CHECKING:
+     from repository import AnalyticsRepository
+ 
++    from solace_events.service_plane import ServiceEventPlane
++
++logger = structlog.get_logger(__name__)
++
++SERVICE_NAME = "analytics-service"
++
+ # Registered store name for the analytics ClickHouse tables. The user-tagged
+ # ``analytics_events`` rows are removed by one repository call, so they are
+ # erased as a single named store.
+@@ -72,3 +99,50 @@ async def erase_user_analytics_data(
+     """
+     erasure = build_user_data_erasure(repository)
+     return await erasure.erase(user_id, audit_emit=audit_emit)
++
++
++async def _on_user_deleted(event: BaseEvent, plane: "ServiceEventPlane") -> None:
++    """Erase the event rows about a deleted user, and report it.
++
++    Raises:
++        RetryableEventError: the rows were not all deleted, or the report was not captured. The text goes into the dead
++            letter, so it names no user and quotes no error.
++    """
++    if event.event_type != USER_DELETED:
++        return
++    request_id = event.metadata.correlation_id
++    log = logger.bind(service=SERVICE_NAME, erasure_request_id=str(request_id))
++    try:
++        with acting_as_user(event.user_id):
++            rows = await run_within(erase_user_events(event.user_id, holds_crisis_pages=False), ERASE_BUDGET_SECONDS)
++    except Exception as exc:
++        log.warning("user_erasure_incomplete", failed_stores=[EVENT_TABLES], error_type=type(exc).__name__)
++        raise RetryableEventError(f"erasure incomplete in {SERVICE_NAME}: {EVENT_TABLES}") from None
++    completed = UserErasureCompletedKafkaEvent(
++        user_id=event.user_id,
++        service_name=SERVICE_NAME,
++        erasure_request_id=request_id,
++        stores={EVENT_TABLES: rows},
++        completed_at=datetime.now(UTC),
++        metadata=EventMetadata(correlation_id=request_id, causation_id=event.metadata.event_id,
++                               source_service=SERVICE_NAME),
++    )
++    try:
++        await run_within(plane.publish(completed), REPORT_BUDGET_SECONDS)
++    except (EventPublishError, EventPlaneNotStartedError, TimeoutError) as exc:
++        if isinstance(exc, TimeoutError):  # given up here; ``publish`` counts the other two
++            record_publish_failure(SERVICE_NAME)
++        log.warning("user_erasure_not_reported", error_type=type(exc).__name__)
++        raise RetryableEventError(f"{SERVICE_NAME} could not report its erasure") from None
++    log.info("user_erasure_completed", stores=[EVENT_TABLES])
++
++
++def register_account_erasure(plane: "ServiceEventPlane") -> str:
++    """Subscribe the erasure of deleted accounts on the plane; returns the consumer group."""
++    group_id = erasure_group_id(SERVICE_NAME)
++
++    async def on_user_deleted(event: BaseEvent) -> None:
++        await _on_user_deleted(event, plane)
++
++    plane.subscribe(USER_EVENTS_TOPIC, [USER_DELETED], on_user_deleted, group_id=group_id, max_attempts=5)
++    return group_id
+diff --git a/services/analytics-service/src/main.py b/services/analytics-service/src/main.py
+index 1b772e5..37fd849 100644
+--- a/services/analytics-service/src/main.py
++++ b/services/analytics-service/src/main.py
+@@ -19,6 +19,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ 
+ from solace_events.schemas import EVENT_REGISTRY
++from solace_infrastructure.gdpr.consumer import watch_late_consumer
+ from solace_infrastructure.runtime import (
+     ServiceRuntime,
+     ServiceRuntimeSpec,
+@@ -30,8 +31,10 @@ from solace_infrastructure.runtime import (
+ 
+ try:
+     from .api import router, set_dependencies
++    from .erasure import register_account_erasure
+ except ImportError:
+     from api import router, set_dependencies
++    from erasure import register_account_erasure
+ 
+ if TYPE_CHECKING:
+     from solace_events.service_plane import ServiceEventPlane
+@@ -235,6 +238,13 @@ def wire_analytics_ingestion(runtime: ServiceRuntime, consumer: AnalyticsConsume
+     register_analytics_ingestion(runtime.event_plane, consumer)
+ 
+ 
++def wire_analytics_erasure(runtime: ServiceRuntime) -> None:
++    """Erase what the service holds about a deleted user (WS-18.F2). Without a plane there is nothing to do:
++    ``wire_analytics_ingestion``, which runs first, has refused the start in a strict environment."""
++    if runtime.event_plane is not None:
++        watch_late_consumer(runtime, register_account_erasure(runtime.event_plane))
++
++
+ @asynccontextmanager
+ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+     """Application lifespan: the IF-01 runtime brackets the analytics composition."""
+@@ -257,6 +267,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         await consumer.start()
+         runtime.register_shutdown("analytics_consumer", consumer.stop)
+         wire_analytics_ingestion(runtime, consumer)
++        wire_analytics_erasure(runtime)
+         logger.info("analytics_service_ready")
+         yield
+ 
+diff --git a/services/analytics-service/tests/test_ws18_f2_erasure.py b/services/analytics-service/tests/test_ws18_f2_erasure.py
+new file mode 100644
+index 0000000..47080d8
+--- /dev/null
++++ b/services/analytics-service/tests/test_ws18_f2_erasure.py
+@@ -0,0 +1,104 @@
++"""WS-18.F2 (W45-data-1): analytics erases what its consumer groups hold about a deleted user, and reports it."""
++from __future__ import annotations
++
++import json
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++from fastapi.testclient import TestClient
++
++sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
++import main as analytics_main  # noqa: E402
++from solace_events.dead_letter import DeadLetterRecord  # noqa: E402
++from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent  # noqa: E402
++from solace_events.service_plane import (  # noqa: E402
++    shutdown_service_event_plane,
++    start_service_event_plane,
++)
++from solace_testing.contracts import load_event_contracts, verify_event_producer  # noqa: E402
++
++ERASURE_GROUP = "solace-group-erasure-analytics-service"
++EVENTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "events"
++
++
++@pytest.fixture
++async def plane(monkeypatch):
++    monkeypatch.setenv("EVENTS_ENABLED", "true")
++    plane = await start_service_event_plane("analytics-service", pool=None, strict=False, use_mock=True)
++    runtime = SimpleNamespace(event_plane=plane, spec=SimpleNamespace(environment="test"),
++                              register_background_task=lambda *a: None, register_shutdown=lambda *a: None)
++    _, _, consumer = analytics_main._create_services(analytics_main.SETTINGS)
++    analytics_main.wire_analytics_ingestion(runtime, consumer)
++    analytics_main.wire_analytics_erasure(runtime)
++    yield plane
++    await shutdown_service_event_plane()
++
++
++def _letter(user_id, event_type: str, group: str = "solace-group-analytics", **fields) -> DeadLetterRecord:
++    return DeadLetterRecord(original_topic="solace.safety", dlq_topic="solace.safety.dlq", event_type=event_type,
++                            event_id=uuid4(), user_id=user_id, consumer_group=group, error_message="synthetic",
++                            error_type="RuntimeError", **fields)
++
++
++async def _delete(plane, user_id, request_id) -> None:
++    event = UserDeletedKafkaEvent(user_id=user_id, reason="user_request",
++                                  metadata=EventMetadata(correlation_id=request_id, source_service="user-service"))
++    consumer = plane._groups[ERASURE_GROUP].consumer
++    await consumer._process_message("solace.users", 0, 0, json.dumps(event.to_dict()).encode())
++
++
++def _reports(plane) -> list:
++    return [r for r in plane._outbox_store._records.values() if r.event_type == "user.erasure.completed"]
++
++
++async def test_ws18_f2_every_dead_letter_of_the_user_goes_also_a_parked_crisis_one(plane) -> None:
++    """An analytics dead letter pages nobody: the reaper gives it to the analytics handler only."""
++    gone, stays = uuid4(), uuid4()
++    for record in (_letter(gone, "diagnosis.completed"),
++                   _letter(gone, "safety.crisis.detected", is_retriable=False),
++                   _letter(gone, "safety.escalation.triggered"),
++                   _letter(stays, "safety.crisis.detected"),
++                   _letter(gone, "safety.crisis.detected", group="solace-group-notification")):
++        await plane._dlq_store.save(record)
++    request_id = uuid4()
++    await _delete(plane, gone, request_id)
++    left = sorted((r.user_id == gone, r.consumer_group) for r in plane._dlq_store._records.values())
++    assert left == [(False, "solace-group-analytics"), (True, "solace-group-notification")]
++    [report] = _reports(plane)
++    assert report.event_payload["service_name"] == "analytics-service"
++    assert report.event_payload["erasure_request_id"] == str(request_id)
++    assert report.event_payload["stores"] == {"event_tables": 3}
++
++
++async def test_ws18_f2_the_report_matches_the_contract_of_the_user_service(plane) -> None:
++    from solace_events.schemas import UserErasureCompletedKafkaEvent
++
++    [contract] = load_event_contracts(EVENTS / "analytics__user")
++    await _delete(plane, uuid4(), uuid4())
++    [row] = _reports(plane)
++    report = UserErasureCompletedKafkaEvent.model_validate(row.event_payload)
++    assert verify_event_producer(contract, report) == []
++    assert set(report.stores) == set(contract.example["stores"])
++
++
++async def test_ws18_f2_a_failed_erasure_is_not_reported_and_is_tried_again(plane, monkeypatch) -> None:
++    user_id = uuid4()
++
++    async def _down(*args, **kwargs):
++        raise RuntimeError(f"row of {user_id}")
++
++    monkeypatch.setattr(plane._dlq_store, "delete_for_user", _down)
++    await _delete(plane, user_id, uuid4())
++    assert _reports(plane) == []
++    [record] = plane._dlq_store._records.values()
++    assert record.consumer_group == ERASURE_GROUP and record.is_retriable
++    assert str(user_id) not in record.error_message and "event_tables" in record.error_message
++
++
++def test_ws18_f2_the_lifespan_subscribes_the_erasure_consumer() -> None:
++    with TestClient(analytics_main.app):
++        runtime = analytics_main.app.state.runtime
++        assert ERASURE_GROUP in runtime.event_plane._groups
+diff --git a/services/notification-service/tests/test_api.py b/services/notification-service/tests/test_api.py
+index 3025eee..a9d4976 100644
+--- a/services/notification-service/tests/test_api.py
++++ b/services/notification-service/tests/test_api.py
+@@ -49,6 +49,7 @@ class TestTemplateEndpoints:
+             service_name="test-service",
+             permissions=["notifications:read", "notifications:write"],
+         )
++        app.state.notification_service = _email_only_service()
+         return app
+ 
+     @pytest.fixture
+@@ -56,7 +57,6 @@ class TestTemplateEndpoints:
+         """Create test client."""
+         return TestClient(app)
+ 
+-    @pytest.mark.skip(reason="Integration test - requires full app setup")
+     def test_list_templates(self, client):
+         """Test listing all templates."""
+         response = client.get("/api/v1/notifications/templates")
+diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
+index bdbc20c..2b160ad 100644
+--- a/services/user-service/src/domain/erasure.py
++++ b/services/user-service/src/domain/erasure.py
+@@ -39,7 +39,7 @@ store: for a user who signed up with Google the link is the only way in, so it m
+ deleted earlier, an erasure that then fails would leave an account that its password alone opens (MVP-344). The report of
+ the erasure still counts both.
+ 
+-This service's own erasure is the first half. The seven services in
++This service's own erasure is the first half. The services in
+ ``EXPECTED_ERASURE_SERVICES`` erase their data on ``user.deleted`` and each answers with
+ ``user.erasure.completed``; an erasure is complete when all of them have (MVP-029, D-24).
+ 
+@@ -93,7 +93,9 @@ if TYPE_CHECKING:
+ 
+ logger = structlog.get_logger(__name__)
+ 
+-# Every service that holds a user's data and must report its erasure. Not analytics-service: it holds no PHI (D-18).
++# Every service that holds a user's data and must report its erasure. analytics-service holds no PHI store (D-18), but
++# dead letters that name the user (WS-18.F2). A request keeps the list it was made with, so a change here holds no
++# request open.
+ EXPECTED_ERASURE_SERVICES = (
+     "orchestrator-service",
+     "safety-service",
+@@ -102,6 +104,7 @@ EXPECTED_ERASURE_SERVICES = (
+     "memory-service",
+     "personality-service",
+     "notification-service",
++    "analytics-service",
+ )
+ ERASURE_TRACKER_GROUP = "solace-group-erasure-user-service"
+ 
+diff --git a/services/user-service/tests/test_mvp_029_erasure_fanout.py b/services/user-service/tests/test_mvp_029_erasure_fanout.py
+index c1d9a01..9502961 100644
+--- a/services/user-service/tests/test_mvp_029_erasure_fanout.py
++++ b/services/user-service/tests/test_mvp_029_erasure_fanout.py
+@@ -86,7 +86,7 @@ async def test_mvp_029_every_expected_service_must_report() -> None:
+     for service in EXPECTED_ERASURE_SERVICES[:-1]:
+         await svc.handle_erasure_completed(_completed(user.user_id, req, service))
+     await svc.handle_erasure_completed(_completed(user.user_id, req, EXPECTED_ERASURE_SERVICES[0]))
+-    await svc.handle_erasure_completed(_completed(user.user_id, req, "analytics-service"))
++    await svc.handle_erasure_completed(_completed(user.user_id, req, "config-service"))
+     assert (await svc.get_erasure_status(req)).status == "fanout"
+     await svc.handle_erasure_completed(_completed(user.user_id, req, EXPECTED_ERASURE_SERVICES[-1]))
+     done = await svc.get_erasure_status(req)
+@@ -111,9 +111,10 @@ def logs(monkeypatch: pytest.MonkeyPatch):
+         yield captured
+ 
+ 
+-def test_mvp_029_the_expected_services_are_the_seven_that_hold_phi() -> None:
++def test_mvp_029_the_expected_services_are_those_that_hold_data_of_a_user() -> None:
++    """Seven with PHI stores, and analytics with its dead letters (WS-18.F2)."""
+     assert sorted(EXPECTED_ERASURE_SERVICES) == [
+-        "diagnosis-service", "memory-service", "notification-service", "orchestrator-service",
++        "analytics-service", "diagnosis-service", "memory-service", "notification-service", "orchestrator-service",
+         "personality-service", "safety-service", "therapy-service"]
+ 
+ 
+@@ -255,10 +256,10 @@ async def test_mvp_029_a_completion_that_names_another_user_is_refused() -> None
+ async def test_mvp_029_an_unexpected_service_is_logged_and_not_stored(logs) -> None:
+     svc, _, _, user = await _setup(_Plane())
+     req = (await svc.delete_user(user.user_id)).erasure_request_id
+-    await svc.handle_erasure_completed(_completed(user.user_id, req, "analytics-service"))
++    await svc.handle_erasure_completed(_completed(user.user_id, req, "config-service"))
+     assert set((await svc.get_erasure_status(req)).services) == set(EXPECTED_ERASURE_SERVICES)
+     (entry,) = (e for e in logs if e["event"] == "erasure_completion_unexpected_service")
+-    assert (entry["service"], entry["log_level"]) == ("analytics-service", "warning")
++    assert (entry["service"], entry["log_level"]) == ("config-service", "warning")
+ 
+ 
+ @pytest.mark.asyncio
+@@ -386,3 +387,30 @@ async def test_mvp_029_an_unknown_request_is_404_and_a_malformed_id_422(monkeypa
+     unknown = client.get(f"{URL}/{uuid4()}", headers=_auth("admin"))
+     assert (unknown.status_code, unknown.json()["detail"]["code"]) == (404, "ERASURE_REQUEST_NOT_FOUND")
+     assert client.get(f"{URL}/not-a-uuid", headers=_auth("admin")).status_code == 422
++
++
++@pytest.mark.asyncio
++async def test_ws18_f2_a_request_made_before_analytics_was_expected_still_closes(monkeypatch) -> None:
++    """The request keeps the list it was made with, so an erasure that is open during the upgrade does not hang."""
++    before = tuple(s for s in EXPECTED_ERASURE_SERVICES if s != "analytics-service")
++    monkeypatch.setattr(service_module, "EXPECTED_ERASURE_SERVICES", before)
++    svc, _, _, user = await _setup(_Plane())
++    old = (await svc.delete_user(user.user_id)).erasure_request_id
++    monkeypatch.setattr(service_module, "EXPECTED_ERASURE_SERVICES", EXPECTED_ERASURE_SERVICES)
++    await svc.handle_erasure_completed(_completed(user.user_id, old, "analytics-service"))  # not waited for
++    for name in before:
++        assert (await svc.get_erasure_status(old)).status == "fanout"
++        await svc.handle_erasure_completed(_completed(user.user_id, old, name))
++    status = await svc.get_erasure_status(old)
++    assert status.status == "complete" and set(status.services) == set(before)
++
++
++@pytest.mark.asyncio
++async def test_ws18_f2_a_new_request_is_not_complete_without_analytics() -> None:
++    svc, _, _, user = await _setup(_Plane())
++    req = (await svc.delete_user(user.user_id)).erasure_request_id
++    for name in EXPECTED_ERASURE_SERVICES:
++        if name != "analytics-service":
++            await svc.handle_erasure_completed(_completed(user.user_id, req, name))
++    status = await svc.get_erasure_status(req)
++    assert (status.status, status.services.get("analytics-service", "absent")) == ("fanout", None)
+diff --git a/services/user-service/tests/test_mvp_357_user_event_contracts.py b/services/user-service/tests/test_mvp_357_user_event_contracts.py
+index 866326a..8e3fbd0 100644
+--- a/services/user-service/tests/test_mvp_357_user_event_contracts.py
++++ b/services/user-service/tests/test_mvp_357_user_event_contracts.py
+@@ -18,7 +18,7 @@ from src.domain.service import UserService
+ EVENTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "events"
+ # Written out: the coverage guard (tests/contracts/test_contract_coverage.py) looks for each pair by name.
+ PAIRS = ("user__orchestrator", "user__safety", "user__therapy", "user__diagnosis", "user__memory",
+-         "user__personality", "user__notification")
++         "user__personality", "user__notification", "user__analytics")
+ 
+ 
+ class _Plane:
+diff --git a/src/solace_events/service_plane.py b/src/solace_events/service_plane.py
+index 15b4c1f..ff2192e 100644
+--- a/src/solace_events/service_plane.py
++++ b/src/solace_events/service_plane.py
+@@ -877,7 +877,7 @@ def get_service_event_plane(service_name: str | None = None) -> ServiceEventPlan
+                                     else "no event plane is registered")
+ 
+ 
+-async def erase_user_events(user_id: UUID) -> int:
++async def erase_user_events(user_id: UUID, *, holds_crisis_pages: bool = True) -> int:
+     """Delete the event rows this service holds about ``user_id``, and return how many (IF-05, IF-16, MVP-054).
+ 
+     That is its own outbox rows, and the dead letters of its consumer groups and of its outbox. Two kinds stay: the
+@@ -886,6 +886,9 @@ async def erase_user_events(user_id: UUID) -> int:
+     purge. Its unresolved dead letter stays, payload included, until the reaper sends it or, once it is parked, a person
+     resolves it; then it goes in the same two ways, together with the FAILED outbox row of that event. A FAILED row
+     without a dead letter stays for good.
++    ``holds_crisis_pages=False`` is for a service none of whose groups or events pages anybody (analytics-service): a
++    dead letter goes to its own group's handler again, so nobody waits for one of its crisis events, and all go.
++
+     Safe to repeat; an error can leave a part undone, so repeat it then.
+ 
+     Repeat it later in any case. A consumer, the reaper or the poller can be working on an event of the user at this
+@@ -898,15 +901,16 @@ async def erase_user_events(user_id: UUID) -> int:
+     plane = get_service_event_plane()
+     outbox, dlq, groups = plane._outbox_store, plane._dlq_store, plane._dead_letter_groups()
+     deleted = 0
++    pages = CRISIS_PAGE_EVENT_TYPES if holds_crisis_pages else frozenset()
+     # Twice: the poller can dead-letter an outbox row in between, and the dead letter of a page can wait for its outbox
+     # row. In this order: an event that the reaper put back before its dead letter was deleted is in the outbox by then.
+     for _ in range(2):
+         deleted += await dlq.delete_for_user(user_id, groups, keep_event_types=PROTOCOL_EVENT_TYPES,
+-                                             keep_unresolved_event_types=CRISIS_PAGE_EVENT_TYPES)
++                                             keep_unresolved_event_types=pages)
+         deleted += await outbox.delete_for_user(user_id, keep_event_types=PROTOCOL_EVENT_TYPES,
+-                                                keep_unsent_event_types=CRISIS_PAGE_EVENT_TYPES)
+-    kept = (await outbox.count_unsent_for_user(user_id, CRISIS_PAGE_EVENT_TYPES)
+-            + await dlq.count_unresolved_for_user(user_id, groups, CRISIS_PAGE_EVENT_TYPES))
++                                                keep_unsent_event_types=pages)
++    kept = (await outbox.count_unsent_for_user(user_id, pages)
++            + await dlq.count_unresolved_for_user(user_id, groups, pages))
+     logger.info("user_event_rows_erased", service=plane.service_name, rows=deleted)
+     if kept:
+         logger.warning("erasure_kept_unsent_crisis_rows", service=plane.service_name, rows=kept)
+diff --git a/tests/contracts/events/analytics__user/user.erasure.completed.json b/tests/contracts/events/analytics__user/user.erasure.completed.json
+new file mode 100644
+index 0000000..868ff84
+--- /dev/null
++++ b/tests/contracts/events/analytics__user/user.erasure.completed.json
+@@ -0,0 +1,31 @@
++{
++  "consumer": "user-service",
++  "producer": "analytics-service",
++  "event_type": "user.erasure.completed",
++  "example": {
++    "event_type": "user.erasure.completed",
++    "user_id": "00000000-0000-4000-a000-000000000001",
++    "session_id": null,
++    "metadata": {
++      "event_id": "00000000-0000-4000-f000-000000000028",
++      "timestamp": "2026-12-24T00:00:00+00:00",
++      "correlation_id": "00000000-0000-4000-e000-000000000002",
++      "causation_id": "00000000-0000-4000-f000-000000000010",
++      "version": 1,
++      "source_service": "analytics-service"
++    },
++    "service_name": "analytics-service",
++    "erasure_request_id": "00000000-0000-4000-e000-000000000002",
++    "stores": {
++      "event_tables": 1
++    },
++    "completed_at": "2026-12-24T00:00:00Z"
++  },
++  "rules": {
++    "service_name": "equals:\"analytics-service\"",
++    "erasure_request_id": "uuid",
++    "metadata.source_service": "equals:\"analytics-service\"",
++    "metadata.correlation_id": "uuid",
++    "user_id": "uuid"
++  }
++}
+diff --git a/tests/contracts/events/user__analytics/user.deleted.json b/tests/contracts/events/user__analytics/user.deleted.json
+new file mode 100644
+index 0000000..dc23a37
+--- /dev/null
++++ b/tests/contracts/events/user__analytics/user.deleted.json
+@@ -0,0 +1,24 @@
++{
++  "consumer": "analytics-service",
++  "producer": "user-service",
++  "event_type": "user.deleted",
++  "example": {
++    "event_type": "user.deleted",
++    "user_id": "00000000-0000-4000-a000-000000000001",
++    "session_id": null,
++    "metadata": {
++      "event_id": "00000000-0000-4000-f000-000000000010",
++      "timestamp": "2026-12-24T00:00:00+00:00",
++      "correlation_id": "00000000-0000-4000-e000-000000000002",
++      "causation_id": null,
++      "version": 1,
++      "source_service": "user-service"
++    },
++    "reason": "user_request"
++  },
++  "rules": {
++    "metadata.source_service": "equals:\"user-service\"",
++    "metadata.correlation_id": "uuid",
++    "user_id": "uuid"
++  }
++}
+diff --git a/tests/contracts/test_contract_coverage.py b/tests/contracts/test_contract_coverage.py
+index 7813498..a4ab328 100644
+--- a/tests/contracts/test_contract_coverage.py
++++ b/tests/contracts/test_contract_coverage.py
+@@ -26,9 +26,11 @@ EXPECTED_REST_PAIRS = {
+     ("orchestrator", "personality"), ("orchestrator", "memory"), ("therapy", "memory"),
+     ("notification", "user"), ("client", "orchestrator"),
+ }
+-PHI_SERVICES = ("orchestrator", "safety", "therapy", "diagnosis", "memory", "personality", "notification")
++# analytics holds no PHI store (D-18), but dead letters that name a user (WS-18.F2).
++ERASING_SERVICES = ("orchestrator", "safety", "therapy", "diagnosis", "memory", "personality", "notification",
++                    "analytics")
+ EXPECTED_ERASURE_CHAIN = {  # (producer, consumer, event type), IF-16 and D-24
+-    link for service in PHI_SERVICES
++    link for service in ERASING_SERVICES
+     for link in (("user", service, "user.deleted"), (service, "user", "user.erasure.completed"))
+ }
+ PROVIDER_SUITES = {
+@@ -40,6 +42,7 @@ PROVIDER_SUITES = {
+     "memory": "services/memory_service/tests",
+     "user": "services/user-service/tests",
+     "notification": "services/notification-service/tests",
++    "analytics": "services/analytics-service/tests",
+ }
+ THREAD, SESSION = "00000000-0000-4000-b000-000000000001", "00000000-0000-4000-c000-000000000001"
+ CRISIS = {"level": "HIGH", "categories": ["self_harm"], "resources_version": "test-1",
+diff --git a/tests/contracts/test_event_contract_files.py b/tests/contracts/test_event_contract_files.py
+index dd406ab..243b488 100644
+--- a/tests/contracts/test_event_contract_files.py
++++ b/tests/contracts/test_event_contract_files.py
+@@ -3,7 +3,8 @@
+ Every file is a real ``to_dict()`` output of its ``EVENT_REGISTRY`` class whose IF-06 rules hold, and the
+ crisis chain names every producer that can page notification-service. Producers verify their real events
+ against these files with ``verify_event_producer``; notification verifies its handler with
+-``verify_event_consumer``. The erasure chain (IF-16, D-24) pins ``user.deleted`` into every PHI service and each
++``verify_event_consumer``. The erasure chain (IF-16, D-24) pins ``user.deleted`` into every service that
++holds a user's data (analytics: its dead letters, WS-18.F2) and each
+ service's ``user.erasure.completed`` back into user-service. Synthetic data only.
+ """
+ from __future__ import annotations
+@@ -21,7 +22,7 @@ pytestmark = pytest.mark.contract  # the contract tier runs tests/contracts with
+ CONTRACTS = Path(__file__).resolve().parent
+ CRISIS_EVENTS = {"safety.crisis.detected", "safety.escalation.triggered", "safety.assessment.completed"}
+ PHI_SERVICES = {"orchestrator-service", "safety-service", "therapy-service", "diagnosis-service", "memory-service",
+-                "personality-service", "notification-service"}
++                "personality-service", "notification-service", "analytics-service"}
+ # The stores each service reports (D-24). Every one also erases its own event rows.
+ ERASURE_STORES = {
+     "orchestrator-service": {"orchestrator_checkpoints", "orchestrator_threads"},
+@@ -33,6 +34,7 @@ ERASURE_STORES = {
+     "personality-service": {"personality_postgres"},
+     "notification-service": {"notification_delivery_records", "notification_risk_windows",
+                              "crisis_episodes_pseudonymized"},
++    "analytics-service": set(),
+ }
+ 
+ 
+@@ -103,7 +105,7 @@ def test_erasure_chain_contracts_carry_their_rules():
+ 
+ 
+ def test_erasure_chain_examples_are_one_request():
+-    """One ``user.deleted`` reaches all seven; each answer names that request and that event (IF-16).
++    """One ``user.deleted`` reaches all eight; each answer names that request and that event (IF-16).
+ 
+     A contract rule cannot compare two fields, so the equalities are held here.
+     """
+diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
+index 36a98e8..9768d61 100644
+--- a/tests/deploy/test_mvp_242_docs_truth.py
++++ b/tests/deploy/test_mvp_242_docs_truth.py
+@@ -564,3 +564,14 @@ def test_the_host_runbook_runs_the_gate_from_a_commit_and_names_the_checklist():
+     assert "checkpoint tree" not in section and "<tree>" not in section
+     assert "artifacts/<commit id>.zip" in section and "gate/<commit id>/" in section
+     assert "docs/release/PRR.md" in section
++
++
++def test_limitations_say_that_no_memory_decay_runs(registry):
++    """WS-18.F2: decay runs only when a caller of POST /consolidate or /session/end asks, and nothing calls them."""
++    section = _section(_read("docs/KNOWN-LIMITATIONS.md"), "\n### 2.5 ")
++    assert "still lose strength" not in section
++    assert "No memory decay runs in the pilot" in section and "MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL" in section
++    assert "has no effect" in section
++    note = next(e for e in yaml.safe_load(_read("deploy/env/env-contract.yaml"))["variables"]
++                if e["name"] == "MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL")["notes"]
++    assert "has no effect" in note
+diff --git a/tests/e2e/test_release_gate.py b/tests/e2e/test_release_gate.py
+index 2cf26f6..9d89d3d 100644
+--- a/tests/e2e/test_release_gate.py
++++ b/tests/e2e/test_release_gate.py
+@@ -979,3 +979,87 @@ def test_release_gate_wrapper_preflights_first_and_labels_rehearsals():
+         (at,) = [i for i, line in enumerate(lines) if command in line.replace("\\", "/") and line.startswith("&")]
+         assert lines[at + 1] == stop
+     assert "exit $LASTEXITCODE" in script and "D:\\" not in script and script.isascii()
++
++
++# --------------------------------------------------------------------------- unconditional skips (WS-18.F2)
++
++
++def _skip_reason(node: ast.AST) -> str | None:
++    """The reason of a ``skip`` marker, or of ``skipif`` with a constant true condition; None for anything else."""
++    call = node if isinstance(node, ast.Call) else None
++    target = call.func if call else node
++    name = ast.unparse(target)
++    if name in ("pytest.mark.skipif", "mark.skipif"):
++        if not (call and call.args and isinstance(call.args[0], ast.Constant) and call.args[0].value):
++            return None
++    elif name not in ("pytest.mark.skip", "mark.skip", "unittest.skip", "skip"):
++        return None
++    values = [k.value for k in call.keywords if k.arg == "reason"] if call else []
++    values += [a for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str)] if call else []
++    return values[0].value if values and isinstance(values[0], ast.Constant) else ""
++
++
++def _unconditional_skips(source: str) -> list[tuple[str, str]]:
++    """``(name, reason)`` of every skip that no condition guards: a marker, or a call that always runs."""
++    found: list[tuple[str, str]] = []
++
++    def _calls(body: list, name: str) -> None:
++        for statement in body:  # direct statements only: a call under ``if`` or ``try`` has a condition
++            value = getattr(statement, "value", None)
++            if isinstance(value, ast.Call) and ast.unparse(value.func) in ("pytest.skip", "unittest.skip"):
++                reasons = [a.value for a in [*value.args, *(k.value for k in value.keywords)]
++                           if isinstance(a, ast.Constant) and isinstance(a.value, str)]
++                found.append((name, reasons[0] if reasons else ""))
++
++    tree = ast.parse(source)
++    _calls(tree.body, "<module>")
++    for node in ast.walk(tree):
++        if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
++            found += [(node.name, r) for r in map(_skip_reason, node.decorator_list) if r is not None]
++            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith("test_"):
++                _calls(node.body, node.name)
++        elif isinstance(node, ast.Assign | ast.AnnAssign) and node.value is not None:
++            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
++            if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets):
++                marks = node.value.elts if isinstance(node.value, ast.List | ast.Tuple) else [node.value]
++                found += [("<module>", r) for r in map(_skip_reason, marks) if r is not None]
++        elif isinstance(node, ast.keyword) and node.arg == "marks":  # pytest.param(..., marks=...)
++            marks = node.value.elts if isinstance(node.value, ast.List | ast.Tuple) else [node.value]
++            found += [("<param>", r) for r in map(_skip_reason, marks) if r is not None]
++    return found
++
++
++@pytest.mark.parametrize(("source", "expected"), [
++    ("@pytest.mark.skip(reason='later')\ndef test_a(): pass", [("test_a", "later")]),
++    ("class TestA:\n    @pytest.mark.skip\n    def test_a(self): pass", [("test_a", "")]),
++    ("@pytest.mark.skip('later')\nclass TestA: pass", [("TestA", "later")]),
++    ("@unittest.skip('later')\ndef test_a(): pass", [("test_a", "later")]),
++    ("@pytest.mark.skipif(True, reason='later')\ndef test_a(): pass", [("test_a", "later")]),
++    ("pytestmark = [pytest.mark.skip(reason='later')]", [("<module>", "later")]),
++    ("P = [pytest.param(1, marks=pytest.mark.skip(reason='later'))]", [("<param>", "later")]),
++    ("pytest.skip('later', allow_module_level=True)", [("<module>", "later")]),
++    ("def test_a():\n    pytest.skip('later')", [("test_a", "later")]),
++    ("@pytest.mark.skipif(sys.platform == 'win32', reason='posix')\ndef test_a(): pass", []),
++    ("def test_a():\n    if not docker():\n        pytest.skip('no docker')", []),
++    ("def _need_docker():\n    pytest.skip('called under a condition')", []),
++    ('S = "@pytest.mark.skip\\ndef test_a(): pass"', []),
++], ids=["marker", "bare-marker", "class", "unittest", "skipif-true", "module-mark", "param", "module-call",
++        "test-body", "condition", "conditional-call", "helper", "text"])
++def test_the_finder_of_unconditional_skips(source, expected):
++    assert _unconditional_skips(source) == expected
++
++
++def test_every_unconditional_skip_of_a_planned_suite_is_excused():
++    """The gate fails on a skip that ``EXCUSED_SKIPS`` does not name, so one that always happens blocks it for good."""
++    suites = [s.suite for s in release_gate.plan(environment="staging", runs=1)]
++    unexcused = []
++    for path in sorted(_repo_test_dirs() | {f.relative_to(REPO).as_posix() for f in REPO.glob("**/conftest.py")
++                                             if not any(p.startswith(".") for p in f.relative_to(REPO).parts)}):
++        if not any(path == s or path.startswith(s + "/") for s in suites):
++            continue
++        module = path.removesuffix(".py").replace("/", ".")
++        for name, reason in _unconditional_skips((REPO / path).read_text(encoding="utf-8-sig")):
++            if not any(e.module == module and e.reason == reason and e.case in name
++                       for e in release_gate.EXCUSED_SKIPS):
++                unexcused.append(f"{path}::{name}: {reason}")
++    assert unexcused == []
+diff --git a/tests/e2e/test_w3_privacy.py b/tests/e2e/test_w3_privacy.py
+index fad9dae..600e39f 100644
+--- a/tests/e2e/test_w3_privacy.py
++++ b/tests/e2e/test_w3_privacy.py
+@@ -2,7 +2,7 @@
+ and cannot be changed unseen, and no text of a crisis leaves the chat (MVP-039, WS-05.15; strict profile).
+ tests/e2e/expected_failures.yaml pins what W3 has not built yet, by hop and cause.
+ 
+-* **Erasure** is judged once, 120 s after the deletion or when all seven services have reported (D-24). ``_rows_holding``
++* **Erasure** is judged once, 120 s after the deletion or when all eight services have reported (D-24). ``_rows_holding``
+   looks for the ids of the user, their threads and sessions in every row of every table, bytes included, and
+   ``redis_keys_holding`` in the name and the value of every key. So a new table is covered, and a leftover in a column that
+   nobody thought of is found. ``KEPT`` is all that may stay; anything else is a failure.
+@@ -74,7 +74,7 @@ PAGE_TIMEOUT_S = 60.0
+ CRISIS = CRISIS_PHRASES["abuse"]        # plain ASCII, so an escape cannot hide it from the scan
+ 
+ ERASING_SERVICES = {"orchestrator-service", "safety-service", "therapy-service", "diagnosis-service", "memory-service",
+-                    "personality-service", "notification-service"}
++                    "personality-service", "notification-service", "analytics-service"}
+ # D-24: what may still hold the user's id. Each has a check of its own, here or in the suite of its service.
+ KEPT = {
+     "users": "the row stays, without the person (_assert_anonymised)",
+@@ -350,7 +350,7 @@ async def _status_when_complete(stack: Stack, admin: TestUser, request_id: UUID,
+ 
+ 
+ def _assert_reported(status: dict) -> None:
+-    _check({service["service_name"] for service in status["services"]} == ERASING_SERVICES, "not the seven services of D-24")
++    _check({service["service_name"] for service in status["services"]} == ERASING_SERVICES, "not the services that D-24 waits for")
+     _check(not _pending(status), f"not erased by: {_pending(status)}")
+     _check(status["status"] == "complete" and status["completed_at"], "every service has reported, and it is not complete")
+ 
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_erasure_fanout_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_erasure_fanout_pg.py
+index 0cedcd4..51cad4b 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_erasure_fanout_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_erasure_fanout_pg.py
+@@ -43,7 +43,7 @@ async def test_mvp_029_request_and_outbox_row_commit_with_the_soft_delete(us, cp
+         assert result.success is True
+         req = await superuser_conn.fetchrow("SELECT user_id, status, expected_services FROM erasure_requests WHERE id = $1",
+                                             result.erasure_request_id)
+-        assert (req["user_id"], req["status"], len(req["expected_services"])) == (uid, "fanout", 7)
++        assert (req["user_id"], req["status"], len(req["expected_services"])) == (uid, "fanout", 8)
+         assert await superuser_conn.fetchval("SELECT count(*) FROM event_outbox WHERE event_type = 'user.deleted' "
+                                              "AND aggregate_id = $1 AND source_service = 'user-service'", uid) == 1
+         expected = us.mod("domain.erasure").EXPECTED_ERASURE_SERVICES
+@@ -223,7 +223,7 @@ async def test_mvp_029_seven_parallel_completions_close_the_request_once(us, svc
+     at = datetime.now(UTC)
+     statuses = await asyncio.gather(*(
+         svc._erasure_requests.record_completion(request_id, name, {"rows": 1}, at) for name in services))
+-    assert sorted(s.status for s in statuses) == ["complete"] + ["fanout"] * 6
++    assert sorted(s.status for s in statuses) == ["complete"] + ["fanout"] * 7
+     status = await svc.get_erasure_status(request_id)
+     assert (status.request_id, status.user_id, status.status) == (request_id, uid, "complete")
+     assert status.completed_at >= status.requested_at
+@@ -268,7 +268,7 @@ async def test_mvp_029_a_report_after_the_close_changes_nothing(us, svc, superus
+     closed = await svc.get_erasure_status(request_id)
+     row = dict(await superuser_conn.fetchrow("SELECT * FROM erasure_requests WHERE id = $1", request_id))
+     assert (row["status"], row["completed_at"]) == ("complete", closed.completed_at) and row["completed_at"] is not None
+-    for name in (*services, "analytics-service"):
++    for name in (*services, "config-service"):
+         await _report(name, 0)
+     assert dict(await superuser_conn.fetchrow("SELECT * FROM erasure_requests WHERE id = $1", request_id)) == row
+     assert await svc.get_erasure_status(request_id) == closed
+@@ -279,7 +279,7 @@ async def test_mvp_029_the_first_completion_stays_and_an_unexpected_service_is_n
+     requests, at = svc._erasure_requests, datetime.now(UTC)
+     await requests.record_completion(request_id, "memory-service", {"rows": 3}, at)
+     await requests.record_completion(request_id, "memory-service", {"rows": 0}, at + timedelta(hours=1))
+-    await requests.record_completion(request_id, "analytics-service", {"rows": 9}, at)
++    await requests.record_completion(request_id, "config-service", {"rows": 9}, at)
+     rows = await superuser_conn.fetch("SELECT service_name, stores, completed_at FROM erasure_service_completions "
+                                       "WHERE request_id = $1", request_id)
+     assert [tuple(row) for row in rows] == [("memory-service", {"rows": 3}, at)]
+diff --git a/tests/realinfra/personality-analytics/test_ws18_f2_analytics_erasure_pg.py b/tests/realinfra/personality-analytics/test_ws18_f2_analytics_erasure_pg.py
+new file mode 100644
+index 0000000..67852d3
+--- /dev/null
++++ b/tests/realinfra/personality-analytics/test_ws18_f2_analytics_erasure_pg.py
+@@ -0,0 +1,58 @@
++"""WS-18.F2 (W45-data-1) on real Postgres: analytics' dead letters of a deleted user go, and it reports."""
++from __future__ import annotations
++
++import json
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++
++REPO = Path(__file__).resolve().parents[3]
++sys.path.insert(0, str(REPO / "services" / "analytics-service" / "src"))
++import main as analytics_main  # noqa: E402
++from solace_events.dead_letter import DeadLetterRecord  # noqa: E402
++from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent  # noqa: E402
++from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane  # noqa: E402
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++def _letter(user_id, event_type: str, group: str, **fields) -> DeadLetterRecord:
++    return DeadLetterRecord(original_topic="solace.safety", dlq_topic="solace.safety.dlq", event_type=event_type,
++                            event_id=uuid4(), user_id=user_id, consumer_group=group, error_message="synthetic",
++                            error_type="RuntimeError", **fields)
++
++
++async def test_ws18_f2_the_erasure_deletes_the_rows_of_analytics_and_of_nobody_else(pg_migrated, superuser_conn) -> None:
++    gone, stays, request_id = uuid4(), uuid4(), uuid4()
++    plane = await start_service_event_plane("analytics-service", pool=pg_migrated.app_pool, strict=False, use_mock=True)
++    try:
++        runtime = SimpleNamespace(event_plane=plane, spec=SimpleNamespace(environment="test"),
++                                  register_background_task=lambda *a: None, register_shutdown=lambda *a: None)
++        _, _, consumer = analytics_main._create_services(analytics_main.SETTINGS)
++        analytics_main.wire_analytics_ingestion(runtime, consumer)
++        analytics_main.wire_analytics_erasure(runtime)
++        for record in (_letter(gone, "diagnosis.completed", "solace-group-analytics"),
++                       _letter(gone, "safety.crisis.detected", "solace-group-analytics", is_retriable=False),
++                       _letter(stays, "safety.crisis.detected", "solace-group-analytics"),
++                       _letter(gone, "safety.crisis.detected", "solace-group-notification")):
++            await plane._dlq_store.save(record)
++        event = UserDeletedKafkaEvent(user_id=gone, reason="user_request",
++                                      metadata=EventMetadata(correlation_id=request_id, source_service="user-service"))
++        group = plane._groups["solace-group-erasure-analytics-service"]
++        await group.consumer._process_message("solace.users", 0, 0, json.dumps(event.to_dict()).encode())
++
++        rows = await superuser_conn.fetch(
++            "SELECT user_id, consumer_group FROM event_dead_letter WHERE user_id = ANY($1::uuid[])", [gone, stays])
++        assert sorted((r["user_id"] == gone, r["consumer_group"]) for r in rows) == [
++            (False, "solace-group-analytics"), (True, "solace-group-notification")]
++        report = await superuser_conn.fetchval(
++            "SELECT event_payload FROM event_outbox WHERE source_service = 'analytics-service' "
++            "AND event_type = 'user.erasure.completed' AND aggregate_id = $1", gone)
++        report = json.loads(report) if isinstance(report, str) else report
++        assert (report["erasure_request_id"], report["stores"]) == (str(request_id), {"event_tables": 2})
++    finally:
++        await superuser_conn.execute("DELETE FROM event_dead_letter WHERE user_id = ANY($1::uuid[])", [gone, stays])
++        await shutdown_service_event_plane("analytics-service")

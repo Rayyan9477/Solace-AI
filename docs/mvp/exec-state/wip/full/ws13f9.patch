@@ -1,0 +1,1752 @@
+diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
+index 693bb39..1fb52b8 100644
+--- a/docker-compose.observability.yml
++++ b/docker-compose.observability.yml
+@@ -284,8 +284,10 @@ services:
+         max-size: "10m"
+         max-file: "3"
+ 
+-  # A service writes its last crisis lines while it stops, and compose stops what depends on something before that
+-  # thing: so alloy and loki stop after these. A log pipeline that does not start never holds up a service.
++  # A service writes its last crisis lines while it stops. In `stop` and `down` compose stops what depends on something
++  # before that thing: so alloy and loki stop after these. `up --force-recreate` does the opposite: it takes alloy, loki
++  # and the database away first, while these still run. So stop these before it (docs/runbooks/deploy.md, "Stop the
++  # services in order"). A log pipeline that does not start never holds up a service.
+   user-service: &shipped
+     depends_on:
+       alloy:
+diff --git a/docs/mvp/exec-state/reviews/w4-w5-bug-round-2026-12-27.json b/docs/mvp/exec-state/reviews/w4-w5-bug-round-2026-12-27.json
+new file mode 100644
+index 0000000..784d72f
+--- /dev/null
++++ b/docs/mvp/exec-state/reviews/w4-w5-bug-round-2026-12-27.json
+@@ -0,0 +1,516 @@
++[
++ {
++  "k": "identity",
++  "real": [
++   {
++    "id": "W45-identity-1",
++    "severity": "important",
++    "where": "docs/runbooks/clinician-onboarding.md, \"A lost second factor\", \"What the clinician does next\" point 1 (with scripts/reset_mfa.py: _PLAN, _ENROLL_NOW; services/user-service/src/mfa.py step_up)",
++    "problem": "For `compromised`, \"or whenever somebody else may know the password\", the runbook tells the operator to run reset_mfa first and to ask for the \"Forgot password\" link only after it. The reset deletes the second factor while the known password still works. login() then gives whoever holds that password an enrollment_token, and enroll/start plus enroll/confirm turn it into a clinician session with mfa=true. The other order is safe: a password reset needs no second factor and leaves the factor in place, so the password can be changed before the factor is taken off. The reason the runbook gives (\"the reset ends the links that are out\") does not matter once the link has been used.",
++    "failure_scenario": "An attacker has a clinician's password, and only the second factor stops them. The clinician reports it and the operator runs `reset_mfa --reason compromised --confirm` as written. While the reset mail is requested, delivered and used, the attacker logs in with the old password and enrolls their own authenticator. They hold an mfa=true clinician token that opens the assigned patients' records and the crisis alerts. The clinician then sets a new password, which ends the attacker's session, but the attacker's factor stays on the account. The clinician is locked out until a second reset. Clinicians on call are affected too.",
++    "evidence": "In-process probe with the repo's identity_testkit and the real reset_mfa command: /tmp/claude-0/s/817651089420/scratchpad/lanes/w45bugs/identity/test_probe_order.py. Runbook order: result=reset; attacker login 200 ['enrollment_token', ...]; attacker token {'roles': ['clinician'], 'mfa': True, 'amr': ['pwd','otp']}; the owner's password reset 200; the owner's login returns mfa_required (the attacker's factor). Reverse order (password link used first, then reset_mfa): the attacker's login is 401 and the owner gets the enrollment step. The WS-08.F1 report notes only the general point that the password alone opens the account until enrollment. No ruling or known limitation covers this order for a password that is known to be compromised.",
++    "fix": "Turn point 1 round for `compromised` or a known password. Before the reset, the clinician uses \"Forgot password\" and sets a new password; the old factor stays on and all sessions end. Only then does the operator run reset_mfa, and the clinician logs in and enrolls. Say the same in the command's dry-run text for --reason compromised. Better still, let reset_mfa with `compromised` also replace the password hash with a random one, so that only a new mailed link opens the account.",
++    "verdict": {
++     "id": "W45-identity-1",
++     "real": true,
++     "severity": "important",
++     "reason": "Reproduced: I ran the finder's probe on 514cabe (2 passed). In the other order (password link used first, then reset_mfa --reason compromised) the old password gets 401 and the owner gets the enrollment step. The runbook order test also passed: after the reset the old password gave an enrollment token and then a clinician token with mfa=true, and after the owner's password reset their login asked for a factor that is not theirs. The runbook (\"What the clinician does next\", point 1) orders exactly this for `compromised` or a known password: ask for the Forgot-password link AFTER the reset. Its reason, that the reset ends open links, does not hold for a link that has already been used. No guard was found: reset_mfa leaves the password as it is, and its last line only says that the password alone opens the account. The WS-08.F1 report and the runbook admit the general window and answer it with \"stay on the call\". That does not help here, because the attacker already has the password while the mail is still under way. No ruling covers the order; the only related one says that the set-password link ends for every reason. The attacker has to log in within minutes, but this branch exists for an active compromise, and the result is staff access to patient data. The fix is a change of order in the document."
++    }
++   },
++   {
++    "id": "W45-identity-2",
++    "severity": "important",
++    "where": "docs/runbooks/backup-restore.md, \"Choose the point\" and \"Before the services start again\" (points 1 to 4); docs/runbooks/deploy.md, \"Rollback\" step 4, which points there",
++    "problem": "Passwords (users.password_hash), second factors and recovery codes (user_mfa_factors, mfa_recovery_codes) are kept in Postgres only. A restore to an earlier time therefore brings back every password and second factor that was replaced since then because it was compromised. The checklist covers old crisis events, erased accounts, database passwords and revoked tokens. It never mentions user credentials, and neither do KNOWN-LIMITATIONS 3.8 or the ledger. The record of who changed them (the audit rows auth_password_reset, auth_password_changed and admin_action reset_mfa) is in the same database and is rolled back too. The only list the operator is told to save first is erasure_requests. The backup runbook and the second factor were built in separate tasks, and this falls between them.",
++    "failure_scenario": "At 10:00 a clinician's phone and password are stolen; the operator resets the factor and the clinician sets a new password and a new factor. At 15:00 a release with a schema change is rolled back with `--target-time` from before 10:00. All four points are followed and the services start. The stolen password and the stolen phone open the clinician account again with mfa=true, the clinician's new phone and password no longer work, and nobody is told. The same happens to a patient who reset a password that somebody else knew.",
++    "evidence": "Code path: PostgresUserRepository.reset_password and replace_password_hash write public.users; PostgresMFARepository writes public.user_mfa_factors and public.mfa_recovery_codes (migration 013). Nothing about these changes is stored outside Postgres. backup-restore.md lines 161 to 177 hold exactly the four points named above. A grep for factor, password reset or MFA together with restore over docs/runbooks, docs/release, DEPLOY.md, KNOWN-LIMITATIONS and the ledger finds no mention.",
++    "fix": "In \"Choose the point\", also save the accounts whose credentials changed since the target time: the audit rows auth_password_reset, auth_password_changed, auth_mfa_enrolled, and admin_action with action reset_mfa. Add a fifth point to \"Before the services start again\" that makes the restored credentials of those accounts unusable before login opens: set password_hash to an unusable value, and for resets with reason compromised or lost_device delete the restored factor. Then tell those people to use \"Forgot password\" and to enroll again. Name it in deploy.md step 4 as well.",
++    "verdict": {
++     "id": "W45-identity-2",
++     "real": true,
++     "severity": "minor",
++     "reason": "Confirmed by reading; no restore was run. Password hashes, factors and recovery codes are only in Postgres. The checklist in backup-restore.md has four points (old events, erased accounts, database passwords, revoked tokens) and none names user credentials. A search of the runbooks, docs/release, KNOWN-LIMITATIONS and the ledger found no ruling or limit that does. Severity lowered: it needs a credential compromise that was handled, followed by a point-in-time restore to before it. A full restore loses at most 15 minutes, and a release rollback normally goes back hours. The runbook also says in general that every change after that time is lost, and point 4 already ends the old sessions when it is followed. The changed accounts can still be found afterwards: deploy.md step 2 takes a backup of the state being left, and the later WAL stays on the target. One more checklist point (list the accounts from the audit rows, make their restored credentials unusable) closes it."
++    }
++   },
++   {
++    "id": "W45-identity-3",
++    "severity": "important",
++    "where": "docs/runbooks/backup-restore.md, \"Before the services start again\" point 2; services/user-service/src/domain/service.py delete_user",
++    "problem": "After a restore the operator must \"erase each one of the saved list again before users can log in\", while the same section says not to start the other services yet. No command, script or route does this. UserService.delete_user has one caller, DELETE /api/v1/users/me, which needs the user's own access token and an X-Reauth-Token made with that user's password, Google sign-in or second factor. The value `admin_request` is accepted as a reason, but nothing passes it. scripts/ holds only provision_clinician, reset_mfa and seed_demo_data. The repeat task does not help: the erasure_requests rows made after the restored time are gone too.",
++    "failure_scenario": "A person deletes their account at 12:00. At 14:00 the database is restored to 11:00. The operator has the saved user_id and the runbook step but nothing to run. The account is live again with its old password, and its conversations, diagnoses and crisis records are back in the seven other services' tables. The operator either opens the service with the erased person's health data in it, or deletes by hand in SQL without the fan-out and the audit row.",
++    "evidence": "`grep -rn \"delete_user(\" services scripts deploy src --include=*.py` outside tests finds only the call at api_auth.py:1274 with reason=\"user_request\", the definition at domain/service.py:751 and a docstring example in middleware.py. `admin_request` appears in code only in ERASURE_REASONS and the delete_user docstring. KNOWN-LIMITATIONS 3.8 says that a person has to erase the account again, but not that there is no way to do it.",
++    "fix": "Add an operator command next to scripts/reset_mfa.py that takes user ids, calls delete_user(reason=\"admin_request\"), ends the sessions, and writes the request and user.deleted to the outbox so that the other services erase once they start. Name that command in point 2, with the order: postgres up, command, then the services.",
++    "verdict": {
++     "id": "W45-identity-3",
++     "real": true,
++     "severity": "important",
++     "reason": "Confirmed by reading and search. Outside the tests, UserService.delete_user has one caller, DELETE /users/me (api_auth.py:1274, reason user_request), which needs the user's own session and a single-use X-Reauth-Token. Nothing passes `admin_request`, and scripts/ has only provision_clinician, reset_mfa and seed_demo_data for accounts. The repeated-erasure job works from erasure_requests rows, and those made after the restored time are rolled back too. So point 2 of \"Before the services start again\" (erase each account of the saved list before users can log in) cannot be carried out as written, and the same section forbids starting the other services before it is done. KNOWN-LIMITATIONS 3.8 says only that \"a person has to erase it again\"; it does not say that no tool exists, so it does not cover this. The readiness brief of WS-03.9 asked for these erasures to be repeated and no task built the means. A schema rollback in deploy.md leads the operator to this step. The result is that health data reported as erased is live again with a working login, or is deleted by hand in SQL without the fan-out to the other services and without the audit row."
++    }
++   }
++  ],
++  "checked": [
++   "Ran nine of the user-service test files, all green: MFA login step-up (81), enrollment (91), new recovery codes (34), reset_mfa command (75), password reset (56), password change guard (31), RS256 strict issuer (35), half-way sign-in audit (88), admin MFA (16). The Postgres and Redis container tests and the live stack were not run; those parts were checked by reading only.",
++   "Password reset: the token is stored only as a hash, works once for 30 minutes, and is used up in the same transaction as the new password, with the account locked first. A newer link ends the older ones. Suspended accounts keep their status, open set-password links end, all sessions end afterwards, and the token is refused after an erasure.",
++   "Password change: the current password is checked before the new one is hashed, wrong guesses count per session together with reauth, open reset links end before the change, and a repeat after a 503 ends the remaining sessions.",
++   "Races between a login, a Google exchange or an mfa/verify and a password change, deletion, suspension, enrollment or factor reset: the account and the factor are read again after the session exists, and the session is revoked when they differ.",
++   "Step-up tokens: bound to type, issuer algorithm and password hash, single use, five attempts for each token and ten for each account counted before the check. They are not accepted as access tokens, and reset_mfa ends them second by second.",
++   "TOTP and recovery codes: a time step cannot be replayed, recovery codes work once, confirm accepts only the ciphertext the code was checked against, a replacement uses the proof up in one transaction, and a store or decrypt failure is a 503 and never \"no factor\".",
++   "reset_mfa: audit row first, sessions, links, step-up tokens, factor, sessions again. It builds its session settings from the same configuration as the service, refuses a missing Redis or an in-memory revocation store, and is in the user-service image.",
++   "Sessions and refresh rotation: the Redis script lets one of several parallel calls rotate, a retry in the grace period gets the same child, a later reuse ends only that session, an ended session cannot be revived by a refresh, and the revocation key outlives the access tokens.",
++   "User token keys: strict refuses HS256, legacy acceptance, a missing keyset, a key pair that does not match, and a key shared with a service. The planned rotation keeps the old public key and the compromise procedure drops it. The key id is derived in the same way in the renderer and in generate_jwt_keys.py.",
++   "Service tokens: with service keys a process can sign only its own identity, the kid must match the subject, permissions come from the receiver's matrix, on-behalf-of needs the grant, and every start-up caller passes its own service name. The four removed grants have no caller.",
++   "MFA on staff routes: the user-service admin routes, analytics reads, notification crisis alerts and channel list, and access to another person's record all need mfa=true in the token. The acknowledgement link in a crisis page still works without a login, as intended.",
++   "Google sign-in: state, PKCE, nonce and browser cookie are bound together, one-time codes are kept apart by flow, an account with the same address is linked only with its password, and an enrolled or staff account gets the second-factor step on exchange and link.",
++   "Lockout: the database counts atomically, unknown and blocked accounts burn a dummy password check, an address reset lifts the lock, and the lockout audit row is written once.",
++   "Erasure of identity data: the factor, the recovery codes and the Google links go in the last transaction with the account, reset tokens are deleted both as a store and as late rows, and inserts that race with it are refused by the account lock.",
++   "CORS of the edge runtime allows every request header, so browsers can send X-Reauth-Token; the narrower CORS setting in the user-service config is not used by the app.",
++   "The password reset mail: its variables fit the notification template, the send route is granted to user-service, and the link uses the same frontend base URL as the verification link."
++  ]
++ },
++ {
++  "k": "deploy",
++  "real": [
++   {
++    "id": "W45-deploy-1",
++    "severity": "important",
++    "where": "docs/runbooks/backup-restore.md, 'Before the services start again', point 1 (reached also from docs/runbooks/deploy.md, Rollback step 4), with the query in infrastructure/aws-staging/DEPLOY.md section 6.4",
++    "problem": "After a restore the operator must look for old crisis events before the services start. The runbook sends them to the query of DEPLOY.md 6.4, which reads only rows with source_service = 'orchestrator-service'. safety-service, therapy-service and diagnosis-service write crisis events to the same outbox and the same topic, and notification-service pages for all of them. The runbook also never mentions crisis_alerts: an alert that was acknowledged or resolved after the restored time is 'open' again, and the re-pager sends it at its first sweep.",
++    "failure_scenario": "A bad migration is rolled back with pg-restore --target-time. At the restored time a safety-service crisis row was still PENDING, and two alerts were open that clinicians acknowledged an hour later. The operator starts only Postgres and runs the query as told. It returns nothing, so they start everything. safety-service claims and sends its row, and the re-pager mails the backups on call and the fallback mailbox about the two alerts. Clinicians are paged for crises that are over, the acknowledgements are gone, and nobody was warned.",
++    "evidence": "Probe on a real migrated Postgres 16 at head (lanes/w45bugs/p1/test_probe.py, 2 passed). I inserted one PENDING safety.crisis.detected row each for safety-, therapy- and diagnosis-service and ran the query text taken from DEPLOY.md: 'RUNBOOK ANSWER: []'. PostgresOutboxStore(source_service=...).get_pending then claimed the row for each of the three services on topic solace.safety. Second case: an open CRITICAL alert last paged 2 days ago. The query again returned [], and PostgresCrisisAlertRepository.due_for_repage(after_seconds=900, max_repages=3) returned that alert. The consumer has no filter on the sender (services/notification-service/src/consumers.py handle_safety_event). backup-restore.md and deploy.md contain no mention of crisis_alerts or open alerts.",
++    "fix": "In backup-restore.md give the restore its own queries. (a) event_outbox without the source_service filter, for topic 'solace.safety' and grouped by source_service. (b) crisis_alerts WHERE status = 'open', with alert_id, max_level, opened_at, last_paged_at and repage_count. Before the restore, save the alerts that were acknowledged or resolved since the target time, next to the list of erased accounts. Say what the clinical lead decides for each row. Remove the source_service filter in DEPLOY.md 6.4 too. Add a docs test that runs the query against rows of all four services.",
++    "verdict": {
++     "id": "W45-deploy-1",
++     "real": true,
++     "severity": "minor",
++     "reason": "Reproduced. I re-ran the probe on a migrated Postgres 16 (2 passed). The DEPLOY.md 6.4 query returned [] while safety-, therapy- and diagnosis-service each claimed their PENDING safety.crisis.detected row on solace.safety. An open CRITICAL alert was also due for a re-page at the first sweep. The filter comes from hand-off WS-03.8, which covered only the first deployment, when only the orchestrator rows had never been sent. Point 1 of the restore runbook reuses it for a case it does not fit, and nothing there mentions crisis_alerts. No ruling or known limit covers this. I lower the severity because the error is on the safe side: too many pages, never a missing one. Re-pages stop after 3. Each page carries 'Detected at'. crisis-escalation.md already says that pending or due pages go out at once after a restart, and how to treat a page about an older crisis (check the record, then acknowledge). An outbox row that is PENDING at the exact restored time is also a short window. The fix is cheap: drop the source filter and add a query for open alerts."
++    }
++   },
++   {
++    "id": "W45-deploy-2",
++    "severity": "important",
++    "where": "docs/runbooks/backup-restore.md, 'Before the services start again', point 2, and docs/runbooks/deploy.md, Rollback steps 1 and 4",
++    "problem": "The runbook says 'Erase each one of the saved list again before users can log in'. No operator can do that. The only caller of UserService.delete_user is DELETE /api/v1/users/me, which needs the user's own access token and a fresh X-Reauth-Token of that session. There is no admin route and no script. The runbook also puts the step at a time when only Postgres runs, while an erasure needs user-service, Kafka and seven other services. KNOWN-LIMITATIONS 3.8 says 'a person has to erase it again', but not that no means exists.",
++    "failure_scenario": "A user deletes the account at 10:00. At 14:00 the release is rolled back with a restore to 09:50. The account, chats, crisis episodes and diagnoses are back, and the old password works again. The erasure_requests row is gone, so the repeats after 1 h and 23 h do not run either. The operator has the saved user_id and no command for it. They must start the service with the erased person's health data live, or delete rows by hand in eight services' tables.",
++    "evidence": "grep for 'delete_user(' over services/user-service/src, scripts and src finds one caller: services/user-service/src/api_auth.py:1274, inside the route DELETE /users/me, which refuses without x_reauth_token and session_id. The only admin route about erasure is GET /admin/erasure-requests/{request_id} (services/user-service/src/api.py:795). scripts/ holds only provision_clinician, reset_mfa, seed_demo_data and generate_jwt_keys. Neither the runbooks nor PRR.md name a command.",
++    "fix": "Add an operator command in the user-service container, in the style of scripts/reset_mfa.py: python -m scripts.erase_account --user-id UUID --reason restore --operator NAME --confirm. It should call UserService.delete_user with the event plane, end the sessions and write the audit row. In the runbook, start postgres, redis, kafka and the services without caddy, run the command for each id of the list, check GET /admin/erasure-requests, and only then start caddy.",
++    "verdict": {
++     "id": "W45-deploy-2",
++     "real": true,
++     "severity": "important",
++     "reason": "Confirmed by the full code path. UserService.delete_user has one caller, api_auth.py:1274, in the self-service DELETE /users/me. That route needs the user's own session and a single-use X-Reauth-Token. The admin routes are only on-call, assignments and GET erasure-requests/{id}. The scripts folder has provision_clinician, reset_mfa, seed_demo_data and generate_jwt_keys, and no erase command. The runbook orders 'Erase each one of the saved list again' while only Postgres runs. An erasure needs user-service and the user.deleted fan-out over Kafka to the other services. KNOWN-LIMITATIONS 3.8 says a person has to erase the account again, but not that no means exists, so the limit does not cover this. Rollback step 4 of deploy.md leads straight into it after any schema rollback. The result is that health data of an erased person is live again and their old password works, with no supported way to correct it."
++    }
++   },
++   {
++    "id": "W45-deploy-3",
++    "severity": "important",
++    "where": "docs/runbooks/backup-restore.md, 'Before the services start again' (its four points), and docs/runbooks/deploy.md, Rollback step 4",
++    "problem": "The on-call roster and the care-team assignments are in Postgres (users.is_on_call, users.is_backup, clinician_patient_assignments), so a restore to an earlier time also brings back the roster of that time. The list of what to check covers outbox events, erased accounts, database passwords and revoked tokens. It never says to check who is on call, neither before nor after the services start.",
++    "failure_scenario": "Dr A was taken off call at the morning shift change and Dr B was put on call. At noon the database is restored to a time before that. A is on call again and B is not. The next crisis page goes to A, who is off duty. Their mail server accepts it, so the page counts as delivered, no alert fires and the fallback mailbox gets nothing until the first re-page 15 minutes later. A clinician provisioned after the restored time does not exist any more and cannot log in or acknowledge.",
++    "evidence": "Code path: the roster query reads 'is_on_call = true' from the users table (services/user-service/src/infrastructure/postgres_repository.py:531 and 648). crisis-escalation.md says that the primaries on call are paged when a patient has no care team, and that an accepted mail counts as delivered. A grep for 'on-call' and 'roster' in backup-restore.md and deploy.md finds only the lines that tell the clinical lead about the downtime.",
++    "fix": "Add a fifth point. Before the restore, save the roster and the assignments with a query on users (user_id, is_on_call, is_backup) and clinician_patient_assignments. After the restore and before caddy and notification-service start, compare them and correct the differences. Afterwards read GET /api/v1/users/on-call-clinicians, check that it names at least two people, and send a test page. Name the clinicians who were provisioned since the restored time: they need a new account.",
++    "verdict": {
++     "id": "W45-deploy-3",
++     "real": true,
++     "severity": "important",
++     "reason": "Confirmed by reading the full path. The roster and the care team are read only from Postgres: list_on_call_roster and find_on_call_clinicians use users.is_on_call and is_backup, and list_care_team uses clinician_patient_assignments. A restore with --target-time therefore brings back the old roster, contact addresses, account states and assignments. The four points of 'Before the services start again' and Rollback step 4 name only outbox events, erased accounts, database passwords and revoked tokens. No ruling or known limit covers it. clinician-onboarding.md asks to read the on-call list after every change, but nothing says that a restore is such a change. This fails on the unsafe side: a mail accepted for an off-duty clinician counts as delivered, so the person really on call is not paged. The next step is the re-page after 15 minutes, to the backups of the same old roster and the fallback mailbox. The mailbox and CrisisAlertsUnacknowledged limit the harm but do not remove it. The case needs a restore plus a roster change in between, which is realistic for a restore that goes back over a shift change."
++    }
++   },
++   {
++    "id": "W45-deploy-4",
++    "severity": "minor",
++    "where": "docs/runbooks/backup-restore.md 'Commands' (also secrets.md, alerting.md 'Set up' and DEPLOY.md 6.5) against docs/runbooks/deploy.md 'Upgrade'; docker-compose.backup.yml, service backup",
++    "problem": "deploy.md gives every release its own SOLACE_IMAGE_TAG. backup-restore.md says to set two variables 'once in each shell' and does not mention the tag. The service backup has pull_policy: never and the image solace/pg-backup:${SOLACE_IMAGE_TAG:-dev}. The first bring-up of DEPLOY.md 6.5 uses the tag dev, so in a shell without the tag every backup command silently runs the scripts of the first release, or fails when there is no dev image.",
++    "failure_scenario": "The host runs release r7. The database is lost, and an operator opens a new shell, sets the two exports of the backup runbook and runs 'docker compose run --rm backup restore-latest'. That starts solace/pg-backup:dev, the backup scripts of the first bring-up months ago, on backups that r7 wrote. When the old image has been pruned, the command stops with a missing image, during the incident. 'backup status' and 'backup-now' have the same problem.",
++    "evidence": "docker-compose.backup.yml: pg-backup and pg-restore have pull_policy build, and backup has pull_policy never on the same tagged image. Probe: a compose file with only that image and pull_policy line, run without the variable, started the solace/pg-backup:dev that was on this machine, without a warning. A grep for SOLACE_IMAGE_TAG finds it only in deploy.md, never in backup-restore.md, secrets.md, alerting.md, DEPLOY.md or STAGING-BRINGUP.md.",
++    "fix": "Keep the tag on the host and not in a shell: let the upgrade and the rollback write SOLACE_IMAGE_TAG into /etc/solace/staging.env, which COMPOSE_ENV_FILES reads everywhere, and drop the exports. Or give the service backup the same build block and pull_policy build as pg-restore, and add the export to the command blocks of the other runbooks.",
++    "verdict": {
++     "id": "W45-deploy-4",
++     "real": true,
++     "severity": "minor",
++     "reason": "Confirmed by reading. The service backup has pull_policy never on solace/pg-backup:${SOLACE_IMAGE_TAG:-dev}. backup-restore.md says to set two exports 'once in each shell' and never names the tag. There is a partial guard: deploy.md, end of 'Upgrade', says to set the same SOLACE_IMAGE_TAG in every later shell, also after a reboot, because compose otherwise takes dev. The effect is also narrower than the finding suggests. The application services, pg-backup and pg-restore have pull_policy build, so only the commands of the service backup (status, backup-now, restore-latest) can run an old image. pg-restore, which the restore sections use, always builds the present code. A missing dev image fails with a clear message. It is a real gap for an operator who follows only the backup runbook, and minor is the right severity."
++    }
++   }
++  ],
++  "checked": [
++   "Backup agent, restore script and backup CLI, read in full: gap and tail handling at stop and start, history files, WAL kept from the old data directory, pruning against D-24, S3 upload order, key-id comparison in the manifests, exit codes. No fault found. tests/deploy/test_mvp_037_backup_scripts.py 204 passed; tests/deploy/test_mvp_037_backup_cli.py 1 passed, 2 skipped (its container cases did not run here)",
++   "Upgrade and rollback order in deploy.md: base backup before the upgrade, the time of the first start as target time, directory swaps, newer SOPS files kept, the correction path and the path when Postgres does not start. The target time stays reachable with the WAL that the stop ships. tests/deploy/test_mvp_352_deploy_runbook.py 80 passed, 2 skipped",
++   "archive_command is the same in docker-compose.yml and docker-compose.prod.yml, and Postgres, the backup image and scripts/db/images.py pin the same digest",
++   "Migrations 013 and 014 were edited in place under recorded rulings (slots are filled once, databases at head are recreated), so this is no finding. Row security is forced on the new user tables, and a database migrated to head works with the app role",
++   "Secrets: renderer, --check, key-ids.json, escrow export, verify and recover, creation and re-key of the SOPS file, rotation of the master key, audit key, user key and database passwords, read against the scripts. sops is not installed here, so no SOPS command was run",
++   "Autoheal and the Docker socket proxy: allowed paths, no exec, archive or create, bodies and upgrades refused, stop signals respected, scope limited to its own compose project, 60 s grace equal to the services' stop grace",
++   "Caddyfile: never-routed prefixes, body limit and timeouts, no HTTP/3, log fields removed, dashboards behind basic auth without passing it on",
++   "Strict overlay: only caddy publishes ports, read-only root file systems, empty-secret check, ENVIRONMENT and mail settings refused when wrong, RS256 literals; the network of pg-backup is not internal, so it can reach S3 and the instance metadata",
++   "CloudFormation template with DEPLOY.md: data volume mount guard, boundary and backup policy, object lock and lifecycle against the 33-day local retention, alarms with missing data as breaching, nightly audit timer. Read only, nothing was called in AWS",
++   "Alert rules for backups, audit, log pipeline and unhealthy containers against alerting.md: metric names, limits (26 h and 20 min) and commands agree with the agent and the CLI",
++   "Release gate: skips fail unless excused, equal counts, commit check of the unpacked archive, container tests run because SOLACE_REQUIRE_REALINFRA is set, results per attempt. tests/e2e/test_release_gate.py 139 passed",
++   "Supply-chain gate, coverage gate and IaC lint fail closed when a report or a tool is missing",
++   "reset_mfa.py against clinician-onboarding.md: order of steps, exit codes and messages agree",
++   "PRR.md: its open items are marked open and cite rulings or are labelled as proposed; nothing is ticked without a named file"
++  ]
++ },
++ {
++  "k": "events",
++  "real": [
++   {
++    "id": "W45-events-1",
++    "severity": "important",
++    "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/w4fix/docs/runbooks/deploy.md:36,61-66 (Upgrade step 3); the same command in infrastructure/aws-staging/DEPLOY.md 6.5 and docs/runbooks/secrets.md:43; docker-compose.observability.yml:371-388 (comment on the depends_on alloy); docs/runbooks/alerting.md:213; services/safety_service/src/domain/service.py:1060-1088",
++    "problem": "The documented upgrade and secret rotation is `docker compose up -d --force-recreate` on the running stack. Compose recreates in dependency order: Postgres, Redis, Kafka, Loki and Alloy are stopped and removed first, while the nine app services still run. The app services are stopped next, with no database. Nothing starts before all of them are replaced. safety-service and the three EventPublishRetriers hold an unstored crisis in memory only, and their last attempt at the stop then fails. The CRITICAL line that reports the loss goes to a container that is removed at once, and Alloy, which should ship it, is already gone. The comment in the fragment ('compose stops what depends on something before that thing: so alloy and loki stop after these') is true for `stop` and `down`, not for this command. alerting.md:213 forbids exactly this: do not stop, restart or redeploy these services while the database is down. The upgrade text only says that nobody is paged meanwhile. It does not say that a crisis is lost.",
++    "failure_scenario": "An operator upgrades or rotates a secret. Compose stops Postgres. The orchestrator and safety-service still run, because Caddy depends on the orchestrator and goes last. A user sends a crisis message in the seconds before the app containers are stopped. The record and the outbox write fail, and the crisis waits in memory. Compose stops the service, the final flush meets no database, and safety_crisis_record_lost or *_crisis_publish_retry_abandoned is logged. That container and its log are removed. Prometheus, Loki, Alloy and Alertmanager are being replaced too, so there is no CrisisRecordLost and no CrisisEventPublishFailures mail. Nobody is paged, and nothing shows that a person was missed.",
++    "evidence": "1) The AWS stack pins compose v5.8.1 (solace-staging.yaml:108-110), the same version as here. I ran its own planner (pkg/compose reconcile, from the published module source) in a Go test. Services: loki; alloy after loki; postgres; migrate after postgres; safety-service after migrate and alloy. All were running, with RecreateForce. Plan: #10 Stop postgres, #11 Remove postgres, #6/#7 Stop and Remove alloy, then [8,16] -> #17 Create safety-service, #18 Stop, #19 Remove. StartContainer nodes begin at #21. executor.go of that version says that no start node is dispatched before the whole create phase has succeeded. Only `depends_on.restart: true` makes compose stop dependents first (planStopDependents), and grep finds none in the compose files. 2) Probe of SafetyService._flush_pending_records with a refused database and one synthetic CRITICAL decision: three safety_crisis_record_failed lines, then safety_crisis_record_lost, and one entry still pending. 3) The tests prove less than this path needs: test_a_line_written_while_the_stack_stops_is_shipped uses `stop`, and tests/e2e/test_mvp_114_logs_survive_recreate.py recreates one service with --no-deps. I ran no real stack.",
++    "fix": "In deploy.md, DEPLOY.md 6.5 and secrets.md, put a stop before the recreate. For example: `docker compose stop caddy`, then stop the nine app services while Postgres, Kafka, Loki and Alloy are up. Check that no *_lost or *_abandoned line appeared, then run `docker compose up -d --force-recreate`. A plain `docker compose stop` first also gives the right order. Correct the comment in the fragment, and let the runbook test require the stop before each --force-recreate of a running stack.",
++    "verdict": {
++     "id": "W45-events-1",
++     "real": true,
++     "severity": "important",
++     "reason": "Stands. I read the compose v5.8.1 source, the version pinned for AWS and installed here. reconcileContainers visits services in dependency order. planRecreateContainer does create, stop, remove, rename for each one, and infrastructureDeps makes a dependent wait for its dependencies' nodes. planStopDependents acts only on depends_on.restart: true, which no compose file here sets. executor.go says the create phase is a hard barrier before any start. So Postgres, Kafka, Redis, Loki and Alloy are stopped before the app services, and orchestrator goes after safety, therapy and the others. The window is not closed by Redis being down: decode_token_async accepts ACCESS and SERVICE tokens when revocation cannot be checked, so chat still accepts messages. I re-ran the flush probe with a refused database: three safety_crisis_record_failed lines, then safety_crisis_record_lost, with one entry left. The comment at docker-compose.observability.yml:287-288 is wrong for this command, and alerting.md CrisisEventPublishFailures step 5 forbids this order. deploy.md only says nobody is paged meanwhile, not that a crisis is lost. I found no ruling or known limit: the WS-03.7 ruling covers why --force-recreate is used, not the stop order. The window is short, but it opens at every upgrade and secret rotation, and the loss is silent. I ran no real stack; this rests on the planner source and the probe."
++    }
++   },
++   {
++    "id": "W45-events-2",
++    "severity": "important",
++    "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/w4fix/docs/runbooks/backup-restore.md:169-170 (Before the services start again, point 1), which sends the operator to infrastructure/aws-staging/DEPLOY.md:716-727 (section 6.4)",
++    "problem": "After a restore or a rollback the operator must look at crisis events that wait in event_outbox before the services start. The only query given filters on source_service = 'orchestrator-service'. That filter was made for the first deploy of a version that began to send the orchestrator's rows. After a restore the rows of every service are sent, and safety-service, the main publisher of crisis events, is not in the answer. Neither are therapy-service and diagnosis-service. The text says that when rows are listed the operator stops, so an empty answer reads as 'nothing waits'.",
++    "failure_scenario": "Postgres is restored to a moment when Kafka was down, or a schema rollback goes back to a time with a backlog. event_outbox holds PENDING safety.crisis.detected rows with source_service 'safety-service'. The operator runs the query, gets no rows and starts the stack. The poller of safety-service sends the old events. Clinicians are paged for crises that are over or were already handled, or a real page that nobody got goes out late. The clinical lead was never asked, and nobody checked whether those people were helped, which is what the step is for.",
++    "evidence": "DEPLOY.md query: `... FROM event_outbox WHERE source_service = 'orchestrator-service' AND status IN ('PENDING', 'PUBLISHING') GROUP BY 1, 2`. PostgresOutboxStore.get_pending (src/solace_events/postgres_stores.py:543-560) claims rows per source_service, and each of the services runs its own poller, so rows of all services go out. safety-service writes its crisis events through the same outbox (_record_and_publish, services/safety_service/src/domain/service.py). tests/deploy/test_mvp_352_deploy_runbook.py:331-333 only checks that the words event_outbox and orchestrator-service are present.",
++    "fix": "Put a query of its own into backup-restore.md, without the source_service filter: SELECT source_service, event_type, status, count(*), min(created_at), max(created_at) ... WHERE status IN ('PENDING','PUBLISHING') GROUP BY 1, 2, 3. Add the unresolved rows of event_dead_letter, which the reaper sends again as well. Let the test check that the query does not name a single service.",
++    "verdict": {
++     "id": "W45-events-2",
++     "real": true,
++     "severity": "minor",
++     "reason": "The defect is real. backup-restore.md point 1 has no query of its own and sends the operator to DEPLOY.md 6.4. That query filters on source_service = 'orchestrator-service'. Outbox rows are claimed per source_service and safety-service writes its crisis events under its own name, so the main publisher's waiting rows are not shown, nor are those of therapy-service and diagnosis-service. An empty answer reads as an all-clear. The test only checks that two words are present. I lower the severity because the result fails safe: the unseen rows are sent and page a clinician, so no crisis is missed. The harm is stale pages and a skipped decision by the clinical lead, and only when the restore point falls inside an outbox backlog. The one-line query fix should still be made, because this is a safety step."
++    }
++   },
++   {
++    "id": "W45-events-3",
++    "severity": "important",
++    "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/w4fix/docs/KNOWN-LIMITATIONS.md:277-280 and docs/runbooks/backup-restore.md:6-8,162-178",
++    "problem": "KNOWN-LIMITATIONS 3.8 says about a new host: 'Events in Kafka are sent again from the outbox.' That is not so. The outbox row becomes PUBLISHED as soon as the broker has acknowledged it, and nothing ever sends a PUBLISHED row again. An event that was in Kafka and not yet handled by notification-service is lost with the host. The restore runbook promises that its section 'Before the services start again' says what the missing Kafka backup means, but the four points there do not mention these events.",
++    "failure_scenario": "notification-service is down or stuck (CrisisConsumerStalled) while safety-service goes on. Its crisis events reach Kafka and are marked PUBLISHED. Then the host is lost. Postgres is restored on a new host with an empty Kafka. The events are not sent, crisis_alerts has no row for them, and no clinician is paged. The operator has read that they are sent again, so nobody looks for them.",
++    "evidence": "PostgresOutboxStore.get_pending selects only status IN ('PENDING','PUBLISHING') (src/solace_events/postgres_stores.py:547-556), and mark_published sets PUBLISHED on the broker's ack (595-600). A search of src, scripts and deploy finds PUBLISHED only in mark, purge and erasure code, and nothing sets such a row back. Probe with the in-memory store, which has the same contract: after mark_published, get_pending(stale_after_seconds=0) returns 0 rows and pending_stats is (0, 0.0).",
++    "fix": "Correct the sentence: only events that had not reached Kafka are sent again. Add a fifth point to 'Before the services start again' for a new host or a lost kafka_data volume. It lists the PUBLISHED rows of safety.crisis.detected and safety.escalation.triggered whose correlation_id is not in crisis_alerts.correlation_ids, and gives them to the clinical lead.",
++    "verdict": {
++     "id": "W45-events-3",
++     "real": true,
++     "severity": "important",
++     "reason": "Stands. KNOWN-LIMITATIONS 3.8 says 'Events in Kafka are sent again from the outbox'. get_pending claims only PENDING and PUBLISHING rows, mark_published sets PUBLISHED, and I found no code that sets such a row back; the other uses are purge, erasure and metrics. An event that Kafka acknowledged but notification-service had not handled is therefore lost with the host or the kafka volume. The known-limits entry cannot excuse this, because the entry itself is the false statement. backup-restore.md also says of Kafka 'the outbox is in Postgres' and promises that its later section explains the consequence, but none of the four points mentions these events. It needs a host loss together with a consumer lag or stall, so it is rare. The result is a crisis page that is never sent, while the document tells the operator that it will be."
++    }
++   },
++   {
++    "id": "W45-events-4",
++    "severity": "important",
++    "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/w4fix/infrastructure/grafana/loki/rules/solace.yml (second ConsentClaimUnavailable rule, the last of the file); tests/bootstrap/test_mvp_114_log_shipping.py:228-229; docs/runbooks/alerting.md:615-624",
++    "problem": "The alert ConsentClaimUnavailable is meant for more than 5 lines in 10 minutes ('one is a passing fault'). Its failing=\"now\" twin has the threshold `[5m])) > 0`, the same severity 'page' and the same text. Alertmanager has one route to the operations mailbox for all alerts, so a single line sends the mail that the threshold was made to prevent. The mail is false: it says that chat is closed for everybody.",
++    "failure_scenario": "One login or refresh finds the consent read slower than 1 second (CONSENT_READ_TIMEOUT_SECONDS), for example during a base backup. user-service writes one consent_claim_unavailable line, and only that user needs a refresh. Within about a minute the mailbox gets 'FIRING ConsentClaimUnavailable ... cannot read consent: chat is closed for everybody who signs in or refreshes', and the runbook says to escalate at once. It comes back with each slow login, in the mailbox that also carries the crisis alerts.",
++    "evidence": "First rule: `... event=\"consent_claim_unavailable\" [10m])) > 5`. Twin: `... event=\"consent_claim_unavailable\" [5m])) > 0` with severity: page and failing: now. In alertmanager.yml.tmpl the only sub-route changes repeat_interval for path=\"crisis\", so both rules go to ops-email. The log line is written per user in consent_claim_for (services/user-service/src/auth.py:1050). The test pins the > 0, and its live case sends 6 lines, so it never tries one line. The runbook still says 'more than 5 users in 10 minutes'. I found no Ruling for this threshold.",
++    "fix": "Give the twin the condition of the first rule as well, for example the [5m] > 0 expression `and on (service)` the [10m] > 5 expression, or drop the twin for this alert, because its first part holds for 10 minutes only. Add a case with one line that must send nothing.",
++    "verdict": {
++     "id": "W45-events-4",
++     "real": true,
++     "severity": "minor",
++     "reason": "Real. The first rule needs more than 5 lines in 10 minutes and its comment says 'one is a passing fault'. The failing=now twin has [5m] > 0 with severity page and no hold, and Alertmanager has one receiver, so a single line sends the mail. consent_claim_for logs one line per user after a 1 second read timeout. The WS-04.14 readiness brief asked for 'more than 5 in 10 min', and I found no ruling for a lower threshold. The test pins the > 0, and its live case sends more than five lines, so it never tries one. Severity is minor: it is a false operations mail without path=crisis, it needs a consent read slower than 1 second or a failed one, and it hides or loses no crisis alert. The cost is noise and a wrong 'closed for everybody' text."
++    }
++   },
++   {
++    "id": "W45-events-5",
++    "severity": "minor",
++    "where": "/tmp/claude-0/s/817651089420/scratchpad/wt/w4fix/docs/runbooks/alerting.md: ContainerUnhealthy step 5 and its Escalate line (new with W4), DLQUnresolved (line 183-185), CrisisOutboxBacklog (Escalate, line 147)",
++    "problem": "therapy-service and diagnosis-service also publish crisis events and also hold unsent ones in memory. The section CrisisEventPublishFailures says so and names all four services. The section ContainerUnhealthy, written with autoheal in W4, says that only safety-service and orchestrator-service hold such events and sends the operator to the check for 'these two'. DLQUnresolved and CrisisOutboxBacklog likewise count only those two as a possible undelivered crisis page, and send the rest to 'the owner of the service'.",
++    "failure_scenario": "therapy-service hangs or is killed while a crisis event waits in its retrier, and autoheal restarts it. The operator follows ContainerUnhealthy, reads that only two other services can have lost an event, and does not search the *_crisis_event_publish_failed lines of therapy-service. Or DLQUnresolved fires for outbox:therapy-service with a safety.crisis.detected row that never reached Kafka, and it goes to the owner of the service instead of the on-call clinical lead.",
++    "evidence": "services/therapy_service/src/main.py:207 and services/diagnosis_service/src/main.py:160 each build an EventPublishRetrier with log_prefix therapy_crisis and diagnosis_crisis. It is in memory only, and its flush logs _abandoned only when the process stops in order. ServiceEventPlane._dead_letter_groups adds outbox:<service> for each of them. alerting.md, CrisisEventPublishFailures step 5, names all four; ContainerUnhealthy step 5 says 'safety-service and orchestrator-service hold in memory ... For these two do step 6'. No document or test mentions outbox:therapy-service or outbox:diagnosis-service.",
++    "fix": "Name the four services in all three sections, and in the Escalate lines of ContainerUnhealthy, DLQUnresolved and CrisisOutboxBacklog. A small test can compare the lists with the services that build an EventPublishRetrier or publish safety.crisis.detected.",
++    "verdict": {
++     "id": "W45-events-5",
++     "real": true,
++     "severity": "minor",
++     "reason": "Real, and correctly rated minor. therapy_service main.py:207 and diagnosis_service main.py:160 each build an in-memory EventPublishRetrier for crisis events. CrisisEventPublishFailures steps 5 and 6 name all four services. ContainerUnhealthy step 5, which is new, says only safety-service and orchestrator-service hold such events and limits step 6 to 'these two'. DLQUnresolved and CrisisOutboxBacklog also name only those two for a possible undelivered page and for escalation; both texts are older than W4. The harm is limited: the linked step 6 names all four services once the operator opens it, CrisisEventPublishFailures fires separately for a failed publish, and DLQUnresolved still mails and goes to the owner of the service."
++    }
++   }
++  ],
++  "checked": [
++   "Consumer restart (WS-06.F9), read in full: a dead group, fetch or metadata task ends the loop; handlers in hand get 4 s; uncommitted messages are redelivered to a new client; seek-back, pause and commit bookkeeping is reset; stop() during a restart or a backoff ends cleanly. The backoff and the 'not ready' after two lost clients agree with ServiceNotReady. No defect found.",
++   "tests/solace_events/test_ws06_f9_dead_kafka_client.py: 31 passed in 35 s.",
++   "Producer replacement: no row is claimed while the client is replaced; stop() cancels the reconnect; sends that go past a held-up flush cost at most one retry each; the backoff ends at the first send that works.",
++   "Outbox: claim, release, stale reclaim, retry budget and dead letter before FAILED; the metric samplers go on while the broker hangs; the retention purge leaves unsent rows and unresolved dead letters alone.",
++   "Payload policy: technique names are replaced before the outbox row is stored, therapy-service sends the same fixed word, and analytics still counts the event.",
++   "Every event name in the Loki rules exists in the code. The publish-retry names are built from log_prefix and match for the orchestrator, therapy and diagnosis.",
++   "Loki and Alloy: only the nine services, migrate and alertmanager are shipped; the aggregation keeps only the label service, so no user id reaches a mail; LogPipelineDown covers both processes, retries, drops, a full disk and rule failures.",
++   "The rule, alert and runbook tests of tests/bootstrap/test_mvp_114_log_shipping.py without containers: 26 passed, 3 skipped.",
++   "Each solace_* metric used in the Prometheus rules is exported by the code, by the backup scripts or by the nightly audit job.",
++   "Alertmanager: one receiver, crisis alerts repeated every hour, and the mails hold only the fixed labels.",
++   "Autoheal and the socket proxy: the stop time of 60 s fits the grace period of the services, a container that is being stopped is left alone, and the proxy allows only the needed paths.",
++   "safety-service at shutdown: crisis records are tried before the risk states, and each open one is named in the log.",
++   "Crisis paging with the new SMS task, which is off in the pilot: it holds up no mail, and only the mail decides whether a page is delivered.",
++   "Audit reason codes and columns used in the runbook queries for refused messages exist in the orchestrator code and in the audit migration.",
++   "Not run: a real stack, a real broker outage, and the container tests of Loki, Alloy and Alertmanager. The analytics retention change was read only in part."
++  ]
++ },
++ {
++  "k": "crisis",
++  "real": [
++   {
++    "id": "W45-crisis-1",
++    "severity": "important",
++    "where": "services/notification-service/src/crisis_lookup.py:67-70 (view dead-letters); docs/runbooks/crisis-escalation.md:92-101 and 119; docs/runbooks/alerting.md:173-185 (DLQUnresolved) and 136-147 (CrisisOutboxBacklog)",
++    "problem": "The only documented way to find the person behind an undelivered crisis event shows the consumer's dead letters only. The dead-letters view and the psql fallback both filter consumer_group = 'solace-group-notifications'. A crisis event that safety-service or orchestrator-service could not send is stored under 'outbox:safety-service' or 'outbox:orchestrator-service'. DLQUnresolved pages for those groups too, and alerting.md tells the operator to assume an undelivered crisis page. The lookup then shows no row and does not say that other groups were left out.",
++    "failure_scenario": "Kafka is down or the solace.safety topic is missing. A user has a CRITICAL turn. The event uses up its outbox retries and goes to event_dead_letter with consumer_group 'outbox:safety-service' and the user id. No episode exists, because notification-service never saw the event, so open-alerts shows nothing either. DLQUnresolved fires for group outbox:safety-service. The operator runs crisis_lookup dead-letters (or the psql query) and gets an empty list. They either conclude that nobody is waiting, or cannot give the on-call clinician a user id. The reaper sends the event once Kafka works again, so the page is late and not lost for good. During the outage, phoning by hand is the only safety net, and it has no name to work with.",
++    "evidence": "Exact code path, not run (this reviewer had read and search tools only). publisher.py:1540-1555 (_route_to_dlq) saves the DeadLetterRecord with user_id=record.aggregate_id, event_type and consumer_group=f\"outbox:{record.source_service}\". solace.yml:97-98: DLQUnresolved is 'sum by (group) (solace_dlq_unresolved) > 0', with no group filter. alerting.md:183: for outbox:safety-service and outbox:orchestrator-service 'assume an undelivered crisis page too'. crisis_lookup.py:69 and crisis-escalation.md:119 both have WHERE consumer_group = 'solace-group-notifications' AND NOT resolved. A search of docs/KNOWN-LIMITATIONS.md and the ledger found no limit or ruling about this.",
++    "fix": "In the view and in the psql fallback, also select the outbox groups for the crisis event type, for example: consumer_group = 'solace-group-notifications' OR (consumer_group LIKE 'outbox:%' AND event_type = 'safety.crisis.detected'). Add consumer_group to the columns. Link the command from DLQUnresolved in alerting.md. Consider the same for crisis rows still waiting in event_outbox (CrisisOutboxBacklog), which no command shows. Add a test that saves an outbox:safety-service row and expects it in the output, with its PHI_READ row.",
++    "verdict": {
++     "id": "W45-crisis-1",
++     "real": true,
++     "severity": "important",
++     "reason": "Confirmed by reading the full path; I did not run it against a real database. publisher.py _route_to_dlq stores an unsent event under consumer_group 'outbox:<source_service>' with user_id = aggregate_id. The dead-letters view and the psql fallback both filter on 'solace-group-notifications' only. Neither the command nor the runbook says that other groups are left out; the module docstring calls the output 'the unresolved dead letters'. DLQUnresolved has no group filter, so it does page for these groups, and alerting.md tells the operator to assume an undelivered crisis page. With the defaults (10 tries, backoff 2 s to 30 s) an event reaches the dead letters after a few minutes of failed sends, so this occurs in an ordinary Kafka outage or with a missing topic. notification-service never saw the event, so open-alerts is empty too. No ruling or known limit covers it. Mitigations: the reaper requeues the event by itself, the runbook sends the operator to the clinical lead at once, and the user id is in log lines (safety_crisis_recorded, orchestrator_crisis_event_emitted). The DLQUnresolved and CrisisOutboxBacklog sections do not point to those logs, although the newer sections do ('From a user id to help'). An empty list that reads as 'nobody is waiting' on the crisis path is important. The view itself is from W3 (WS-13.F6) and W4/W5 did not change it. The gap for rows still in event_outbox is a suggestion, not part of the defect."
++    }
++   },
++   {
++    "id": "W45-crisis-2",
++    "severity": "minor",
++    "where": "services/notification-service/src/infrastructure/crisis_alert_repository.py:327-334 (in-memory twin 591-601); services/notification-service/src/api.py:491-507 and 775; docs/runbooks/crisis-escalation.md:38-51",
++    "problem": "An admin who acknowledges by id takes the single acknowledged_by place, although an admin can never get the 72 h record access that depends on it. After that, no clinician can be recorded on the alert. The runbook offers the call to 'a clinician or admin login' and says that 'the first clinician who does it gets the access'. It does not warn that an admin's call uses up that place.",
++    "failure_scenario": "The clinician on call, who is not assigned to the patient, confirms by link, so acknowledged_by is NULL. An admin or operator who watches the alert then acknowledges it by id, as the table in the runbook allows. The clinician signs in and does step 3. They get HTTP 200 'acknowledged' with user_id null, and the patient record answers 403 SUBJECT_FORBIDDEN. The runbook tells them 'a colleague was first: ask them', but that colleague is an admin and has no access either. The same happens when an admin is the first to acknowledge an open alert by id. The way out is an assignment by an admin, which costs time during a crisis.",
++    "evidence": "Exact code path, not run (read and search tools only). _require_alert_staff = require_roles('clinician', 'admin') feeds _clinician_id, and the repository gets only the UUID and no role. For a nameless episode acknowledge() runs UPDATE crisis_alerts SET acknowledged_by = $2. The next caller is no longer _by_nobody, so _closed() answers ALREADY_ACKNOWLEDGED. authorization.py:409-412 grants access only WHERE acknowledged_by = $2, and middleware.py:727-732 refuses every role except clinician. The notification tests that I found pin only that an admin may acknowledge and is not told the patient; none covers the clinician who comes afterwards. My search of the ledger found no ruling on it.",
++    "fix": "Let a caller without the clinician role acknowledge without filling acknowledged_by (the audit row already names them), so that _by_nobody stays true and a clinician can still be recorded. Leave a link-acknowledged alert unchanged for an admin. Say so in the runbook. Test: link, then admin by id, then clinician by id; the clinician must be stored and get the access.",
++    "verdict": {
++     "id": "W45-crisis-2",
++     "real": true,
++     "severity": "minor",
++     "reason": "Reproduced through the real API with the in-memory repository, in both orders: link, then admin by id, then clinician by id; and admin first on an open alert. The clinician gets HTTP 200 'acknowledged' with user_id null, and acknowledged_by holds the admin. The Postgres twin has the same logic. authorization.py grants the 72 h access only when acknowledged_by is the caller, and middleware.py refuses every role except clinician, so the admin's place gives nobody access. This contradicts the docstring and the runbook ('the first clinician who does it gets the access'). The WS-13.F7 rulings do not cover an admin who takes the place, and no test does. Minor: it needs an admin to acknowledge by id before the clinician, the page did go out and somebody has taken it over, and an assignment by an admin (named in the runbook) restores access."
++    }
++   },
++   {
++    "id": "W45-crisis-3",
++    "severity": "minor",
++    "where": "docs/runbooks/alerting.md:147 (CrisisOutboxBacklog) and 183-185 (DLQUnresolved)",
++    "problem": "Both runbook sections name only safety-service and orchestrator-service as services whose unsent events can be a crisis page. therapy-service and diagnosis-service also publish safety.crisis.detected through their own outbox. For them the DLQUnresolved text sends the operator to 'the owner of the service' and not to the on-call clinical lead.",
++    "failure_scenario": "therapy-service or diagnosis-service finds a HIGH or CRITICAL crisis in a turn, and its outbox cannot send the event. The alert names outbox:therapy-service. The operator follows the text and tells the service owner, and no clinician is told. Normally the orchestrator pages for the same turn, so this costs a page only when that service is the only one that found the crisis, or when the orchestrator's event is stuck too.",
++    "evidence": "Exact code path, not run (read and search tools only). services/therapy_service/src/events.py:256-284 and services/diagnosis_service/src/events.py:153-163 build CrisisDetectedEvent, documented there as the event 'which pages a clinician'. publisher.py:1548 stores a failed event under outbox:<source_service>. alerting.md:185 reads 'at once for solace-group-notifications and those two, otherwise to the owner of the service'. The CrisisEventPublishFailures section of the same file already names all four services.",
++    "fix": "Name all four publishers in both sections (safety, orchestrator, therapy, diagnosis). Add a doc test that derives the list from the services that build CrisisDetectedEvent.",
++    "verdict": {
++     "id": "W45-crisis-3",
++     "real": true,
++     "severity": "minor",
++     "reason": "Confirmed by reading. therapy-service and diagnosis-service both build CrisisDetectedEvent with their own source_service, so an unsent one ends under outbox:therapy-service or the diagnosis equivalent. The DLQUnresolved text sends every group other than notifications, safety and orchestrator to 'the owner of the service', and CrisisOutboxBacklog names only safety and orchestrator. CrisisEventPublishFailures in the same file names all four services, so the document contradicts itself. No ruling or known limit covers it. Minor: the orchestrator or safety-service normally pages for the same turn, a broker outage normally raises the alert for those services too, the general rule at the top of alerting.md says to tell the clinical lead first for a crisis alert, and the reaper sends the event again."
++    }
++   }
++  ],
++  "checked": [
++   "LIMIT OF THIS REVIEW: only read and search tools were available. No test, probe, container or git diff was run. Everything below was checked by reading the code, not by running it. templates.py, service.py and alert_metrics.py of notification-service were not read.",
++   "Safety risk state (WS-12.15, WS-12.16): the merge rule is the same in Python and SQL; a state that was never loaded is not saved over the stored one; save retries, erasure marks, load limits, pool share and time to live fit together. No bug found.",
++   "Safety crisis record: the record and its events are written in one transaction; there is one automatic decision per turn and a rise pages again; late commits and timeouts are caught by the unique index; at a stop the retry and flush run before the event plane closes.",
++   "Orchestrator chat, WebSocket and batch: messages refused for consent, foreign thread, 422, 429, batch, WebSocket limits, an expired token or a closing socket are screened and paged once, apart from the documented limits. The page outlives a client that leaves. The publish retrier keeps pages first.",
++   "Orchestrator graph state: the safety-flag reducer keeps the higher level and the crisis flags, an unreadable level counts as HIGH, turn channels are reset with Overwrite, and crisis_watch persists between turns.",
++   "Episodes and paging: open, fold, rise, duplicate, update and used-up re-pages; save under a row lock; claim of a re-page; pending pages after a restart; a repeated event is a duplicate and the sweep still sends its page. An update for an acknowledged_by who is not on the roster goes to the primary tier, so an admin acknowledgement loses no update.",
++   "Acknowledgement by link and by id: tokens work once and are stored as a hash; the level is checked under the episode lock; a rise answers 409; a used link cannot silence a reopened episode; the by-id routes need a second factor and the link routes need no login; Caddy exposes the link, acknowledge and resolve routes and not the list.",
++   "Record access (D-21): own data, assignment with a second factor, or an acknowledgement in the last 72 hours; admins and service tokens are refused; a failed lookup raises and never counts as an answer.",
++   "On-call roster and care team: only active clinicians who are not deleted; a failed read becomes RosterUnavailable and never an empty roster; a 404 counts only with USER_NOT_FOUND; a care team of another user is refused; without consent no identity is passed on; a login lock-out does not take a clinician off the roster.",
++   "Fallback mailbox and mail relay: strict refuses a blank or placeholder address, plain SMTP and the dev mail catcher; timeouts are bounded; a re-page that reached nobody is tried again.",
++   "Crisis lookup tool: a PHI_READ row for each patient is written before printing, nothing is shown when the trail fails, the --emergency path works as the runbook says, and what a patient wrote is never read. Its gap is finding W45-crisis-1.",
++   "Outbox dead letters: a failed event goes to the durable table before the outbox row becomes final, stays in the outbox when that table cannot take it, and logs error types only, not the payload.",
++   "Audit of acknowledge and resolve: changes, unconfirmed changes and refusals leave rows with ids only; a slow audit lookup is bounded and does not block the acknowledgement.",
++   "Erasure: crisis episodes are pseudonymised, unsent pages are kept, and an open episode is still paged.",
++   "Documented limits and rulings were left out on purpose, for example: the primary on call is not paged when a care-team mailbox accepted the page; silence after re-page 3; two replicas can page twice; no command re-drives a parked row."
++  ]
++ },
++ {
++  "k": "therapy",
++  "real": [
++   {
++    "id": "W45-therapy-1",
++    "severity": "important",
++    "where": "services/therapy_service/src/domain/service.py:1438 (_hand_on_risk), 1981 (_is_at_risk), 1987-1996 (_risk_contraindications, _has_suicide_risk), 2055-2060 (crisis prompt); technique_selector.py _stage4_final_selection; docs/CLINICAL-VALIDATION.md:424-428",
++    "problem": "One message at ELEVATED or above puts a person's therapy in risk mode for good, across all later sessions. WS-15.F3 hands the risk and the flags of every idle-ended session on to the next one. The pilot has only idle ends, so the risk never leaves the chain. WS-15.17 (exposure ban), the HIGH/CRITICAL technique filter and the LLM prompt all read this stored risk, not the D-06 window. The clinical text for signature says the ban 'lasts for the rest of the session'. The WS-15.17 ruling was accepted at the cost 'exposure stays off for the rest of the session'. D-06 says 'no permanent lock'. With the hand-on, none of the three holds.",
++    "failure_scenario": "A user writes one message at ELEVATED or CRITICAL and comes back once a week for months with calm messages. In every later session each LLM reply is written under the 'therapy_crisis' system prompt (assess immediate safety, provide crisis resources) instead of the prompt of their modality. After CRITICAL no technique and no homework is ever selected again on a CBT plan, which is the default. Exposure stays banned for life. Nothing in the pilot can end this, because the user cannot end a session and a waiting session always takes the risk over. The clinician signs a rule that says 'rest of the session'.",
++    "evidence": "Probe lanes/w45bugs/ther/p2.py: one worker, fakeredis, a stub LLM that records the system prompt, one first message, then a calm message after each of 10 weekly pauses. The probe set the phase to WORKING so that a technique could be chosen.\nWeek 10, first message NONE: risk NONE, crisis prompt False, technique 'Thought Record', homework 1.\nFirst message ELEVATED: session 11, risk ELEVATED ['self_harm'], crisis prompt True, watch False.\nFirst message CRITICAL: session 11, risk CRITICAL ['suicidal_ideation'], crisis prompt True, technique None, homework 0, watch False.\nThe D-06 watch had ended long before. I found the lasting effect in no ruling, report or known limit. The readiness brief (line 1446) named only the opposite gap, that a new session starts at NONE. test_mvp_203 and test_mvp_098 look at one session only.",
++    "fix": "Keep handing on the record of the risk, but let the prompt and the technique filter follow a time. For example, use the check-in window (_needs_checkin) for the crisis prompt and the HIGH/CRITICAL filter, and decide with the clinician how long exposure stays banned after a handed-on risk. Correct section 6 of CLINICAL-VALIDATION.md to what is built, and add a test that crosses at least two idle ends.",
++    "verdict": {
++     "id": "W45-therapy-1",
++     "real": true,
++     "severity": "important",
++     "reason": "Not refuted. I re-ran p2.py. At week 10 (session 11), after one ELEVATED message, the crisis prompt is still used although the watch is over. After one CRITICAL message the crisis prompt is used, technique is None and homework is 0. The calm control gets its modality prompt and a technique.\n\nThe code path agrees. _hand_on_risk and _take_handed_on pass the risk on at every idle end. _is_at_risk, _risk_contraindications and stage 4 of the selector read the stored risk with no time bound, while _needs_checkin and safety_cleared are bounded with the comment that D-06 knows no permanent lock.\n\nTwo claims in the finding are too strong:\n- The lasting effect was written down. The WS-15.F3 brief rules that the risk, the flags and the watch 'carry over', and the Limits of the WS-15.F3 report say a session at risk keeps its level over every pause, 'as ruled, so the prompt treats it as a crisis session as before'. test_the_risk_goes_on_over_several_pauses pins the hand-on.\n- 'Nothing can end it' is wrong: a pause of more than 14 days (the Redis lifetime) or an erasure ends it.\n\nThis does not settle the point. The carry-over ruling is about not losing the record. No ledger ruling and no known limit accepts an endless crisis prompt or an endless technique ban. WS-15.17 ruling 4 was accepted at the cost 'exposure stays off for the rest of the session', and CLINICAL-VALIDATION.md section 6, which the clinician is to sign, says the same. With the hand-on, both are untrue.\n\nThe error is on the careful side and no crisis is missed. Still, one message, also a false positive, takes modality therapy, techniques and homework away from a regular user for months. That is the kind of lock D-06 was written to prevent, and the text for signature is false. The fix should keep the handed-on record and only bound its use in the prompt and the HIGH/CRITICAL filter. The length of the exposure ban is for the clinician to decide."
++    }
++   },
++   {
++    "id": "W45-therapy-2",
++    "severity": "minor",
++    "where": "services/therapy_service/src/domain/service.py:1019-1032 (_start_session), 1472-1531 (_handed_on_sessions, _take_handed_on)",
++    "problem": "A handed-on risk belongs to the user, not to the conversation it came from. The next start of any conversation takes the waiting session with the risk, the flags and the crisis watch. Once that session has a message it no longer counts as handed on. The conversation in which the crisis happened then starts at risk NONE without a watch. WS-15.20 made this easier to reach: a start now fails when Postgres cannot give the session number, and that happens after the old session has already been ended.",
++    "failure_scenario": "A user has conversation A (CRITICAL, watch still running) and conversation B (calm), both idle for over 60 minutes. A's next message ends A's session, and A's start then fails because Postgres is slow or down for a moment (or B's start is simply faster). The user writes in B: B's new session takes the CRITICAL risk and the watch. Back in A, the new session has risk NONE, no flags and no watch. A LOW message there is no longer raised to ELEVATED, therapy adds no crisis resources, and the exposure ban is gone.",
++    "evidence": "Probe lanes/w45bugs/ther/p3.py, one worker, next_session_number raising once.\nOutput: 'A returns: SESSION_NOT_FOUND', \"A's start fails: OSError\", 'B returns: SESSION_NOT_FOUND', then 'A NONE [] watch False' and \"B CRITICAL ['suicidal_ideation'] watch True\".\nThe same loss came up in a random run with two workers and no injected fault (fuzz.py, seeds 5, 67 and 81), when both conversations returned at the same moment. The hand-on itself is from WS-15.F3. The orchestrator's own watch per thread still adds its footer, so this is minor.",
++    "fix": "Give a started session the risk of every other live or recently ended session of the user, not only of those without a message. Or keep the source session id on the waiting session, and also merge its risk into a start that finds the waiting session already taken by another conversation.",
++    "verdict": {
++     "id": "W45-therapy-2",
++     "real": true,
++     "severity": "minor",
++     "reason": "Reproduced with p3.py. After A's idle end and one failed start, B's new session takes CRITICAL, the flag and the running watch. A's next session is NONE with no flags and no watch.\n\nThe code agrees. is_handed_on requires an empty messages list, so once B has a turn no later start of the user finds the risk. _start_session merges only the sessions from _handed_on_sessions. The start can now fail at _number_after_records, after the old session has gone, by the accepted ruling of WS-15.20.\n\nNo ruling or limit covers this. The WS-15.F3 limit on waiting risk names only the careful direction (a new thread may start with it). The brief says the watch, risk level and flags 'never get lost by this'.\n\nIt stays minor. It needs two conversations of one user, both idle for more than 60 minutes, plus a failed start or a simultaneous return. Any HIGH or CRITICAL message is still screened, answered and paged. The orchestrator's watch per thread and the safety service's watch per user do not depend on this session. What is lost is therapy's own raise of a LOW message, its resources, and the exposure ban in that conversation."
++    }
++   },
++   {
++    "id": "W45-therapy-3",
++    "severity": "minor",
++    "where": "services/therapy_service/src/domain/service.py:2301-2323 (assign_homework); api.py:575-595",
++    "problem": "POST /sessions/{id}/homework answers 201 with 'assigned': true although the homework was not stored. assign_homework ignores the result of _persist_session, which is False on every store failure, and always returns True. A turn names the same failure in 'degraded'; this route says nothing.",
++    "failure_scenario": "Redis is unreachable for a moment while homework is assigned. The caller gets 201. The homework exists only in the memory of that process. If therapy-service restarts, or another worker serves the next turn before this one writes the session again, the homework is gone and nobody was told.",
++    "evidence": "Probe lanes/w45bugs/ther/p1.py with save_session_cas_merge raising ConnectionError: 'assign -> True', then a second worker on the same store shows 'after restart: 0' homework items. In the code, line 2322 awaits _persist_session without reading its result and line 2323 returns True. The lines are the same at ecf6bfe, so W4 did not cause this. The Caddyfile routes no public traffic to therapy.",
++    "fix": "Check the result of _persist_session. When it is False, raise an error so the route answers 500 or 503, or return the degraded reason in the reply.",
++    "verdict": {
++     "id": "W45-therapy-3",
++     "real": false,
++     "severity": "minor",
++     "reason": "The mechanism is as described. p1.py prints 'assign -> True' and then 0 homework items on a second worker, and assign_homework ignores the False from _persist_session.\n\nThe condition cannot occur in this program, though. A search of services, src, infrastructure, deploy and tests found the route only in therapy's own api.py. The orchestrator client calls only session start and message, and I found no therapy route in the Caddyfile. So nobody can receive the untrue 201 in the pilot.\n\nThe normal write is also best effort by design. The docstring of _persist_session says that a store failure is logged (session_persist_failed), that the copy in memory counts, and that the next turn stores it again. A loss therefore also needs a restart or a change of worker before the next turn.\n\nThe lines are unchanged from ecf6bfe, so this is neither changed behaviour of W4 or W5 nor a seam between two tasks. It is worth one line of hardening when the route gets a caller, but it is not a finding for this round."
++    }
++   }
++  ],
++  "checked": [
++   "Read in full or in the changed parts: domain/service.py, session_manager.py, technique_selector.py, treatment_planner.py, response_generator.py, redis_session_repository.py, postgres_repository.py, repository.py, api.py, main.py, events.py, event_bridge.py, gdpr.py, seal_technique_names.py, and the orchestrator's therapy_agent.py and provider_sessions.py",
++   "One worker under random faults: 1500 random histories (pauses of 5 minutes to 10 hours, messages at NONE, ELEVATED and CRITICAL, Redis and repository calls that fail before or after they took effect). Every run recovered, no risk was lost in a single conversation, and no message was lost twice",
++   "Two workers with a shared store: risk was lost only when Redis was failing or down while the other worker held the only copy. Equal session numbers came up when two starts ran at the same moment, which the WS-15.20 report states as a limit",
++   "Skipped blob read (is_current, WS-15.20) by code path: another worker's write, a removal, an erasure, an evicted blob and a write whose reply was lost all lead to a fresh read or a conflict that merges the risk",
++   "Idle end: the risk is handed on before the removal, the count and the event follow the removal, and a plan count that failed once was made up (2 records, 2 counted)",
++   "Plan changes: the count is marked in the same transaction as the plan change, change_history defaults to an object, and the lock order of change, save, seal and erasure shows no cycle",
++   "Stepped care: PHQ-9 of 21 after a stated MILD raises the plan to level 4 with a referral text in the first message; the level never goes down; a value that cannot be read is refused; the limits in KNOWN-LIMITATIONS 2.4 match the code",
++   "Exposure rule inside one session: not selected at ELEVATED or above or with a flag, withdrawn when the risk rises or cannot be confirmed after the reply; test_mvp_203, test_mvp_318 and test_ws_15_w4_join: 173 passed",
++   "Sealed names: encrypted in the plan and session rows, 'withheld' in events, a payload policy that refuses any other name, no name in the changed log lines; no consumer in another service needs the name",
++   "Seal command: with file-based secrets and staging settings it passes the start-up guards and stops only at the database address, with exit code 1 and no secret in the output; the module and the entrypoint are in the image. Not run against a strict database",
++   "Request bounds: the orchestrator sends at most 4000 characters and 10 history entries, within therapy's 10000 and 50",
++   "Erasure: Redis marker first, then rows under the user lock; the new version keys and the counter are deleted too; a start or an end that an erasure overtakes leaves no row, by code path",
++   "Not run: the real-Postgres therapy tests, a full stack, and the image itself"
++  ]
++ },
++ {
++  "k": "clinical",
++  "real": [
++   {
++    "id": "W45-clinical-1",
++    "severity": "minor",
++    "where": "services/memory_service/src/domain/service.py:465-579 (assemble_context, _consolidate_previous_session, _consolidate_unsummarized) and services/memory_service/src/infrastructure/postgres_repo.py:442-474, against services/therapy_service/src/domain/service.py:1244-1250 and services/orchestrator_service/src/langgraph/memory_node.py:133,316",
++    "problem": "WS-17.15 treats the first /context call with a new session id as the start of a new chat, and summarizes every other session. Two callers use two different ids for the same chat. The orchestrator reads and stores turns under session_uuid(chat session), but therapy calls /context with its own random session id. So therapy's first context call takes the chat that is still running as a 'previous session' and summarizes it halfway. The summary query treats every ordinary turn of a summarized session as covered, so that chat is never summarized again, and no facts are taken from the rest of it. Limits of the damage: the raw turns stay in memory_records, and a later crisis turn does reopen the session, so the crisis history is not affected. That is why this is rated minor, although it hits the ordinary pilot path.",
++    "failure_scenario": "1) A user opens a chat with two small-talk turns. GENERAL_CHAT goes to CHAT and PERSONALITY, not to therapy. Four records are now stored under the chat's id. 2) Turn 3 is emotional support, so the orchestrator starts a therapy session (random UUID) and therapy posts /memory/context with that id. 3) Memory excludes only the therapy id, finds the running chat (4 records, minimum 3) and stores the summary 'Session with 4 exchanges...' plus its facts. 4) In that same turn the therapy LLM reads the running chat under '[Previous Session Summary]', and the real previous session's summary is hidden because only one is read. 5) The user goes on for 30 turns, for example with a change of medication. The next chat gets only the summary of the first 4 records, and nothing from the later turns ever becomes a summary or a fact. The same happens in any chat of three or more records that has no summary yet, when the user writes after the 60-minute pause (therapy ends the idle session and the orchestrator starts a new one with a new id), or at the first therapy turn after memory-service restarts, because _contexts_begun is held in the process.",
++    "evidence": "Proved by reading the exact code path. Nothing was run: this agent had no shell. therapy domain/service.py:1247-1248 calls assemble(user_id=..., session_id=session_id, ...) with the therapy session, whose id is uuid4 (domain/models.py:21, session_manager.py:116). context_assembler.py:146-148 sends that id as session_id. The orchestrator uses session_uuid(session_id) for both /context (memory_node.py:133) and /session/message (memory_node.py:316). Memory's _consolidate_previous_session keys on (user_id, current_session_id) and passes only that id as exclude_session_id. In get_latest_unsummarized_session, covered = a summary exists AND (turn is not safety critical OR created_at <= session_date), so later ordinary turns always count as covered. extract_facts=not found.has_summary stops later facts. Routing: supervisor.py:519-526 sends SESSION_MANAGEMENT and GENERAL_CHAT without THERAPY. The id mismatch itself was known before WS-17.15 (WS-15.10 report, concern 2; ledger/handoffs.md:1212, still open), but only as 'no turns in the therapy context'. The readiness brief for WS-17.15 accepts a stale summary only for a session 'still open on another device'. No test in test_mvp_142_previous_session_consolidation.py or tests/realinfra/memory-service/test_mvp_142_unsummarized_session.py uses a therapy session id: each uses one id per chat.",
++    "fix": "Give therapy the chat's session id for the memory call: the orchestrator sends session_uuid(chat session) with the therapy message, and therapy forwards it as session_id to /memory/context. This also closes hand-off 1212. Until then, start the lazy consolidation only for the orchestrator's call, for example with a request flag that therapy leaves off. Add a test that stores 4 turns under the chat id, asks for a context with another id as therapy does, and expects no summary of the running chat.",
++    "verdict": {
++     "id": "W45-clinical-1",
++     "real": true,
++     "severity": "minor",
++     "reason": "Reproduced against the real MemoryService with the test suite's fake repository; no live stack was run. Probe: /tmp/claude-0/s/817651089420/scratchpad/lanes/w45bugs/skeptic-clinical/test_probe.py. Two orchestrator-style contexts under the chat id left 0 summaries, with 4 turns stored after the first. One context with another id, as therapy sends, then summarized the running chat ('Session with 4 exchanges...', 3 facts), and that summary was in the therapy context of the same call. After 30 more ordinary turns, the next chat id gave no new summary (message_count still 4) and 0 new facts.\n\nThe id mismatch is confirmed in code. Therapy service.py:1247 passes its own session_id, which is a uuid4 default in models.py. The orchestrator's memory_node uses session_uuid(chat) for both the context call and the stored turns. SESSION_MANAGEMENT and GENERAL_CHAT are routed without THERAPY, so a chat can hold 3 or more records before therapy's first call. Therapy context assembly and memory auto-consolidation are both on by default, and compose does not switch either off.\n\nNo guard, ruling or known limit covers it. The WS-17.15 readiness brief accepts a stale summary only for a session still open on another device. KNOWN-LIMITATIONS 2.5 says the end-of-session summary comes late or not at all, not that it is made too early and then frozen. Hand-off line 1212 (should therapy send the chat's session id) is still open and does not mention this effect.\n\nIt stays minor: raw turns are kept, the crisis history is read separately, and a later safety-critical turn reopens the session. The loss is continuity (summary and facts) between chats. It does sit on an ordinary pilot path, so it is worth fixing."
++    }
++   },
++   {
++    "id": "W45-clinical-2",
++    "severity": "minor",
++    "where": "docs/KNOWN-LIMITATIONS.md:131-132 and deploy/env/env-contract.yaml:526-533, against services/memory_service/src/domain/service.py:563-565, 867-870, 1243-1262",
++    "problem": "The document says that memories 'still lose strength, but none is archived', and that archival is off until the clinical sign-off. In the running stack no memory loses strength at all, and switching MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL on archives nothing. Decay and archival run only inside _apply_decay_model, which is reached only when a caller asks for apply_decay on POST /consolidate or ends a memory session with consolidation. No service, script or scheduler does either, and the automatic consolidation of WS-17.15 passes apply_decay=False.",
++    "failure_scenario": "After the D-05 sign-off an operator sets MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL=true, as the document and the env contract describe, and restarts. Nothing changes: retention_strength stays 1.0 on every row and no row is archived. No log line or error says so. The clinician has also been asked to sign a forgetting rule that the pilot does not run. Nobody is harmed, because everything is kept.",
++    "evidence": "Proved by reading the exact code path; not run. A search for memory/consolidate, memory/session/end, apply_decay=, _apply_decay_model, apply_batch_decay and archive_below_threshold over services/*/src, src, scripts, deploy and the compose files finds no caller outside memory-service. Inside it, service.py:565 is apply_decay=False (automatic), service.py:864 is apply_decay=False (pipeline), and shutdown calls end_session(..., False, False). The orchestrator uses only /memory/context, /memory/store and /memory/session/message, and therapy only /memory/context. The WS-17.16 report says the same under 'Not verified': no caller sends /session/end or /consolidate, and the lazy consolidation does not decay. KNOWN-LIMITATIONS.md states the opposite.",
++    "fix": "Correct section 2.5 of KNOWN-LIMITATIONS.md and the note in env-contract.yaml: no decay runs in the pilot, and the archival switch has no effect until something triggers decay. If decay is wanted after the sign-off, add the trigger together with the switch.",
++    "verdict": {
++     "id": "W45-clinical-2",
++     "real": true,
++     "severity": "minor",
++     "reason": "Confirmed by the full code path and a search for callers; not run. _apply_decay_model is reached only from _consolidate with apply_decay=True. The automatic consolidation passes apply_decay=False (service.py:565) and the pipeline call does too (service.py:864). The only routes that can ask for decay are memory's own POST /consolidate and /session/end. No code in services, src, scripts, deploy or compose calls them; the session/end calls found are for the diagnosis service. The WS-17.16 report says the same under 'Not verified': no caller sends either route, and the lazy consolidation does not decay.\n\nSo the sentence in KNOWN-LIMITATIONS.md:131-132, 'Memories still lose strength, but none is archived', is false for the running stack. Setting MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL=true would archive nothing, and neither the document nor the env contract note says so. The ledger entry for WS-17.16 (line 2903) lists what must be settled before the switch is turned on, but not that a trigger is missing.\n\nMinor: this is a documentation error with no harm to users, because everything is kept and the switch is off in the pilot. The fix is to correct the wording in both files."
++    }
++   }
++  ],
++  "checked": [
++   "METHOD: this agent had only file read and search tools, no shell. No test, probe or git diff was run. Everything below was checked by reading the code at the worktree, not by a run.",
++   "Withheld findings (WS-16.19): the ESCALATE tier is left out of the answer, the reasoning chain of the turn, the stored differential, the record, the history and /challenge. An LLM copy of a withheld disorder is matched by name and by code family. The remaining gaps are written down in CLINICAL-VALIDATION 4.6.",
++   "What a person is shown: the orchestrator's diagnosis and assessment agents read only symptoms, phase and risk. No hypothesis, provider question or summary reaches the user (D-30). The session end is sent with generate_summary false.",
++   "The diagnosis.completed event without a primary hypothesis: the event schema allows None, the event carries only redacted names and codes, and the analytics consumer handles None without an error.",
++   "Diagnosis crisis path: screen and page come before the store, the owner check and the LLM. The extractor can only raise the risk. Risks named by the LLM count also when the client already lists the symptom. One page per turn.",
++   "Diagnosis session end: session row, record and outbox row share one transaction. A repeated end keeps the same ids, an older end cannot replace a later one, and an erasure is kept apart by an advisory lock and the marker.",
++   "event_outbox has no unique key on event_id in slot 010 and the insert conflicts only on its own id, so a repeated session end with the same event id does not fail.",
++   "Diagnosis history and numbering (WS-16.21): stored records are read as the user, a failed read is a 503, reads at session start are bounded, and sessions that are unstored or in use are not evicted.",
++   "Diagnosis erasure: Redis marker first, then the session blobs, then Postgres as the user. Writes of other workers are refused by the marker, and copies older than the erasure are dropped when used.",
++   "Encryption: diagnosis record and session columns, the Redis session blob, memory content and metadata, summaries and the Redis working memory are sealed and bound to field and user. Strict start refuses to run without the codec. Clear cache entries are dropped, not served.",
++   "Row level security for slots 018 and 020, and the memory background consolidation: the task is created inside the request, so it keeps the acting user.",
++   "Memory erasure: the per-user gate drops writes that waited, the process state is purged before and after, stores that did not start fail the erasure, and the later repeat (WS-14.F3) is the decided net for late writes.",
++   "Memory consolidation of crisis sessions: a crisis summary starts with codes only and quotes nobody, facts cut from a crisis message are marked and left out of the LLM context, and a crisis turn after a summary reopens the session.",
++   "Decay rules (WS-17.16): the SQL and the in-process formula agree, safety-critical rows and the never-decay categories are exempt in decay and in archival, and a repeat changes nothing.",
++   "Memory API access: owner or assigned clinician for reads, owner or admin with MFA for deletion. Only a service may store an assistant message, staff notes cannot pose as the user's turns, and a foreign session answers 404.",
++   "Consent is enforced in user-service. Neither diagnosis nor memory reads a consent of its own. No data export route was found in the code, so there was no export to check.",
++   "NOT CHECKED: the behaviour of the regular expressions for denial and severity (WS-16.16, WS-16.17) against sample texts, the SQL on a real Postgres, and the full stack. These need a run."
++  ]
++ },
++ {
++  "k": "data",
++  "real": [
++   {
++    "id": "W45-data-1",
++    "severity": "minor",
++    "where": "services/analytics-service/src/main.py:201-233 (no user.deleted consumer); services/user-service/src/domain/erasure.py:96-105 (EXPECTED_ERASURE_SERVICES); src/solace_events/service_plane.py:899-906",
++    "problem": "Account deletion never removes analytics-service's dead letters about the user. Each service deletes only the dead letters of its own consumer groups. Analytics owns solace-group-analytics and subscribes to the session, safety, diagnosis, therapy, memory and personality topics, but it registers no erasure consumer. The user service leaves it out of the expected list with the reason that it holds no PHI. That is true of the counters (D-18) but not of its rows in event_dead_letter. D-24 requires outbox and DLQ rows for the user to be deleted within 24 hours. The hand-off that asked for this (docs/mvp/exec-state/ledger/handoffs.md:573) is still unticked, and no Ruling or known limitation covers it.",
++    "failure_scenario": "An event for user U on solace.safety or solace.assessments ends as a dead letter of solace-group-analytics, for example because the handler failed on every attempt or the event did not fit the schema after a rollback. U then deletes the account. All seven expected services report completion, so the erasure is recorded as complete. The analytics row with U's user_id, event type and risk level stays: 30 days after it is resolved, or without an end if it is parked, because unresolved dead letters are never purged. This needs a dead letter in that group first, which is rare, hence minor.",
++    "evidence": "Probe lanes/w45bugs/dlq.py used the real register_analytics_ingestion, the real register_user_erasure_consumer for all seven expected services, and one safety.assessment.completed dead letter of group solace-group-analytics. It called the store's delete_for_user with the real _dead_letter_groups() of those seven planes and of user-service, with empty keep lists. Output: every one of the eight services 'deletes 0'; left: [('solace-group-analytics', 'safety.assessment.completed', 'HIGH')]. grep shows no erase_user_events or register_user_erasure_consumer call in services/analytics-service/src.",
++    "fix": "Subscribe solace-group-erasure-analytics-service to user.deleted in analytics, as hand-off 573 says. handle_user_deleted refuses a service without a store, so analytics needs a direct erase_user_events handler or a small store. Then add analytics-service to EXPECTED_ERASURE_SERVICES and correct the comment there.",
++    "verdict": {
++     "id": "W45-data-1",
++     "real": true,
++     "severity": "minor",
++     "reason": "Reproduced with the probe: all seven expected services plus user-service delete 0 rows, and the solace-group-analytics dead letter of the user stays. The Postgres path is the same: the delete filters on consumer_group = ANY(own groups), and event_dead_letter.user_id has no foreign key to users, so no cascade covers it. analytics-service makes no erase_user_events or register_user_erasure_consumer call. D-24 names DLQ rows for the user explicitly. The WS-14 plan leaves analytics out of the expected list on purpose, but no Ruling or known limitation accepts the leftover dead letters, and hand-off 573 is still unticked. It needs a prior dead letter in that group, which is rare, so minor."
++    }
++   },
++   {
++    "id": "W45-data-2",
++    "severity": "minor",
++    "where": "services/notification-service/tests/test_api.py:59; scripts/test/release_gate.py:81-104 (EXCUSED_SKIPS) and _why(); docs/release/PRR.md, 'Gate runs'",
++    "problem": "The release gate cannot pass on this tree, whatever the host does. The gate fails on any skipped test that EXCUSED_SKIPS does not name. TestTemplateEndpoints::test_list_templates has an unconditional @pytest.mark.skip and no excuse. The WS-05.19 lane found this test and handed it to WS-13, but the hand-off is not in handoffs.md. PRR.md and TRACKER say that the gate run waits only for X-01 and X-07. The two xfail tests found at the same time are fixed; this one is not.",
++    "failure_scenario": "The owner completes X-01 and X-07 and runs release_gate.ps1 on the AWS host. After hours of suites the gate ends NOT ok in both runs because of services/notification-service/tests, and it does so for every commit until someone edits the test. The checklist does not mention it.",
++    "evidence": "I ran the file with the gate's own arguments (--runxfail --junitxml): 16 passed, 1 skipped. Fed to release_gate._read and _why it gives: \"1 skipped without an excuse: services.notification-service.tests.test_api.TestTemplateEndpoints::test_list_templates\". docs/mvp/exec-state/reports/WS-05.19-report.md:97 names the test; grep finds it in neither handoffs.md nor PRR.md. test_release_gate.py checks that each excuse is still needed, but not that every static skip has one.",
++    "fix": "Repair the test and remove the marker. The WS-05.19 report says that it gets 503 instead of 200 without the marker, so its setup is stale or the route is not wired there. Add a source check to test_release_gate.py: every unconditional skip in a planned suite needs an entry in EXCUSED_SKIPS.",
++    "verdict": {
++     "id": "W45-data-2",
++     "real": true,
++     "severity": "minor",
++     "reason": "Reproduced: test_api.py gives 16 passed, 1 skipped, and release_gate._read/_why on that report answers '1 skipped without an excuse: ...TestTemplateEndpoints::test_list_templates'. No EXCUSED_SKIPS entry matches. The skip is unconditional, so the gate cannot end green on any host. Only the WS-05.19 and WS-13.12 reports name the test; there is no hand-off, Ruling, PRR line or known limitation. The gate fails closed and names the test, and the fix is small, so minor."
++    }
++   },
++   {
++    "id": "W45-data-3",
++    "severity": "minor",
++    "where": "docs/mvp/exec-state/tools/cloud/images/source-policy.json:10; docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile (last FROM); tests/deploy/test_mvp_355_image_pins.py:73-79",
++    "problem": "The W4 landing moved the Postgres pin to 16.16 by digest in scripts/db/images.py, docker-compose.yml and deploy/backup/Dockerfile. It left the two cloud stand-in files behind, because the landing took over only files outside docs/mvp. scripts/db/images.py and the Ruling of 2026-12-26T02:37:25 say that all five places move together. So the unit suite tests/deploy is red on the landed commit.",
++    "failure_scenario": "CI's 'Unit (tests/deploy)' and 'Coverage' jobs, and the tests/deploy step of the release gate, fail on 514cabe. In a cloud session BuildKit matches the reference literally, so the stand-in for the backup base no longer applies to deploy/backup/Dockerfile. The build of solace/pg-backup then falls through to 'apk add gnupg aws-cli' instead of using the prepared base.",
++    "evidence": "pytest tests/deploy -m 'not realinfra and not e2e': 1 failed, 1105 passed, 22 skipped. The failure is test_the_cloud_build_stand_in_replaces_the_pinned_base: 'docker-image://docker.io/library/postgres:16-alpine@sha256:e7642ac3...' is not in {'...postgres:16-alpine', '...python:3.12-slim@sha256:b18b...'}. backup-base/Dockerfile still says 'FROM postgres:16-alpine'. git diff ecf6bfe 514cabe shows no change below docs/mvp/exec-state/tools. The cloud build effect follows from the literal match that the test's docstring states; I did not build the image.",
++    "fix": "Put the POSTGRES_IMAGE digest into the selector of source-policy.json and the last FROM of backup-base/Dockerfile. In later landings, include the files below docs/mvp/exec-state/tools that tests read.",
++    "verdict": {
++     "id": "W45-data-3",
++     "real": true,
++     "severity": "minor",
++     "reason": "Reproduced: test_the_cloud_build_stand_in_replaces_the_pinned_base fails on 514cabe (1 failed, 23 passed, 2 skipped in that file). source-policy.json still selects postgres:16-alpine without a digest, and the last FROM of backup-base/Dockerfile is unpinned. The Ruling of 2026-12-26T02:37:25 requires all five places to move together, so this is an incomplete landing and not an accepted state. It affects only a red unit suite and the local cloud test build, not the product, so minor. I did not build the image; that effect rests on the literal match which the test's docstring states."
++    }
++   },
++   {
++    "id": "W45-data-4",
++    "severity": "minor",
++    "where": "tests/scripts/test_state_lock.py:191-195 (_todo_rows), used by test_concurrent_set_calls_lose_no_row",
++    "problem": "The test copies the live docs/mvp/TRACKER.md and needs 6 or 8 rows with status 'todo'. The landed tracker has one (WS-12.13), so the test fails because the program is nearly finished, not because of a fault in the lock.",
++    "failure_scenario": "CI's 'Unit (tests/scripts)' and 'Coverage' jobs, make ci-local and both runs of the release gate are red on 514cabe and on every later commit, because the number of todo rows only falls. The release gate then has a red step that nobody can clear by fixing the product.",
++    "evidence": "pytest tests/scripts: 2 failed, 340 passed, 27 skipped. FAILED test_concurrent_set_calls_lose_no_row[2-4] with 'assert 1 == 8' and [6-1] with 'assert 1 == 6', where the only todo row is ['WS-12.13']. No entry about it in the ledger.",
++    "fix": "Let the test set the needed rows of its temporary tracker copy to 'todo' before it starts the children, as it already does with its own seeds for progress.md and handoffs.md.",
++    "verdict": {
++     "id": "W45-data-4",
++     "real": true,
++     "severity": "minor",
++     "reason": "Reproduced: both parameter sets of test_concurrent_set_calls_lose_no_row fail in _todo_rows. The test copies the live tracker, which has one todo row left, and it needs 8 or 6. The assertion fires before any concurrent write, so the lock is not at fault and also no longer proved by this test. The red stays on every later commit of a nearly finished program, and it blocks the tests/scripts unit suite and the release gate. No Ruling or baseline entry covers it. It is a test fault only, so minor."
++    }
++   }
++  ],
++  "checked": [
++   "Analytics aggregation (aggregations.py, consumer.py): rollup, hour folding, retention, window cap per label set, 'other' label sets, clamped and late records, and coverage_start/counted_period. Read in full; no fault found. All 676 analytics tests pass, also in the environment of the CI job.",
++   "Analytics one count per turn (WS-13.F8 joined with WS-18.18): notice and assessment in either order, level raised after folding, dropped or relabelled higher level. The code path is right.",
++   "Analytics reports and API: null figures with a note, rates over nothing, naive times read as UTC, checks on ingested fields, admin role plus MFA on all eight read routes, log lines without caller text. Right.",
++   "Small-group privacy: analytics has no threshold for small counts. It is a staff-only dashboard with counters and no user id in any label (D-18), so this is no finding.",
++   "Memory-service event classes differ from the registry that analytics validates against (memory.consolidated, memory.retrieved), but MemoryEventPublisher is never constructed in the service, so no such event is sent.",
++   "Personality profiles: persist before cache, version conflict and retry, two first saves at once, cache limit and expiry, erasure during a load, a detection or a write, tombstone, event capture under the user's lock. No fault found by reading; 869 tests pass.",
++   "Personality detection without evidence: neutral answer, nothing stored, 410 for an erased user. The orchestrator agent handles that answer and the confidence in /style, and does not repeat /detect after a timeout.",
++   "Personality profile events: valid against the canonical schema and carry ids and counts only. The admin erasure route needs MFA.",
++   "ci.yml: suite and image lists come from the registries; the supply-chain job builds, scans, writes SBOMs and gates in the right order; the cfn-guard step fails on a skipped case. Not run on GitHub.",
++   "run_suites.py and coverage_gate.py: stale report removed first, missing data file fails, foreign files fail, every container test belongs to a tier. fail_under = 100 is a declared open item (WS-01.11), so no finding.",
++   "supply_chain.py: fails closed on missing or unreadable reports, UNKNOWN severity gates, expired and too distant acceptances. 61 tests pass. The unaccepted findings inside images are an open item in PRR.md. No real scan was run.",
++   "Release gate: commit and archive check, separate result folders, dropped shell settings, comparison of the two runs. Read only; nothing ran on AWS.",
++   "Suites run in the environment of the CI unit job (its throwaway secrets, KAFKA_ENABLED=false, LOG_LEVEL=WARNING): syntax and imports, alignment, solace_common, integration, security, system, config_service, contracts, bootstrap, api_gateway, analytics, personality, notification. All green, with one skip (W45-data-2).",
++   "Suites run in the plain test environment: solace_events 2274, solace_infrastructure 1054, solace_testing 1343, migrations 72 passed without containers. tests/build has one red, test_mvp_008 [.venv/x], which comes only from the linked .venv of this worktree.",
++   "Not covered: container tests, image builds, the whole safety, orchestrator, therapy, diagnosis, memory and user suites, and tests/clinical."
++  ]
++ }
++]
+\ No newline at end of file
+diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
+index ac1f846..abb0c4f 100644
+--- a/docs/runbooks/alerting.md
++++ b/docs/runbooks/alerting.md
+@@ -38,7 +38,7 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
+ | `ALERTMANAGER_SMTP_USERNAME` | The relay login. Set it only together with the password file below; empty means no login. |
+ | `ALERTMANAGER_SMTP_REQUIRE_TLS` | `true` (default) or `false`. `false` turns TLS off and is only for a local mail sink: the container refuses it for any host that is not a plain compose service name or `localhost`, and together with a login. |
+ 
+-**The relay password is a file, not a line of the env file.** It is an entry of the environment's SOPS file, and the render writes it into the file `ALERTMANAGER_SMTP_PASSWORD` in `SOLACE_SECRETS_DIR`; staging and production ignore a line of that name in the env file. The file must exist, and an empty one means no login. After a change render again and run `docker compose up -d --force-recreate`: a plain `up -d` keeps the old value ([secrets runbook](secrets.md)).
++**The relay password is a file, not a line of the env file.** It is an entry of the environment's SOPS file, and the render writes it into the file `ALERTMANAGER_SMTP_PASSWORD` in `SOLACE_SECRETS_DIR`; staging and production ignore a line of that name in the env file. The file must exist, and an empty one means no login. After a change render again, [stop the services in order](deploy.md#stop-the-services-in-order) and run `docker compose up -d --force-recreate`: a plain `up -d` keeps the old value ([secrets runbook](secrets.md)).
+ 
+ **Use a different mail provider from `EMAIL_SMTP_HOST` (D-12).** If both use the same relay, an outage that stops the crisis pages also stops the mail that reports it.
+ 
+@@ -143,8 +143,15 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
+ 2. The log of the service in the mail: look for publish errors.
+ 3. Kafka is healthy, but the log shows `TimeoutError` as the publish error, or `event_metrics_sample_failed` with `error_type=TopicNotFound`? Then the topic is probably missing, and no service creates it again until one restarts: go to [A Kafka topic is missing](#a-kafka-topic-is-missing).
+ 4. Do all services have a backlog (broker problem), or only one (that service)?
++5. Who is waiting? Nobody was paged for a crisis event that is still in the outbox. This lists them with the user ids, of every service:
+ 
+-**Escalate** to the on-call clinical lead after 5 minutes if safety-service or orchestrator-service is affected. Never delete rows from `event_outbox`.
++   ```bash
++   docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup unsent-events --operator "<your login>"
++   ```
++
++   Give the user ids to the on-call clinical lead by phone, never by mail. After about 10 failed tries an event leaves this list for the dead letters, so look there too: [The event was never sent](crisis-escalation.md#the-event-was-never-sent).
++
++**Escalate** to the on-call clinical lead at once if step 5 shows a row that is older than a minute, and after 5 minutes in any case if safety-service, orchestrator-service, therapy-service or diagnosis-service is affected: each of them publishes crisis events. Never delete rows from `event_outbox`.
+ 
+ ## NotificationConsumerLag
+ 
+@@ -177,12 +184,19 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
+ **First checks**
+ 
+ 1. Which group is it? For `solace-group-notifications`, assume an undelivered crisis page until you know better.
+-2. The log of the consuming service around the time of the mail shows the event type and the error.
+-3. Fix the cause, then have the message replayed or its work done by hand.
++2. Who is waiting? This lists the dead letters of notification-service and the crisis events of every `outbox:` group, with the user ids:
++
++   ```bash
++   docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup dead-letters --operator "<your login>"
++   ```
++
++   Give the user ids to the on-call clinical lead by phone, never by mail. What the columns mean: [When delivery fails](crisis-escalation.md#when-delivery-fails-dlq-and-re-drive).
++3. The log of the consuming service around the time of the mail shows the event type and the error.
++4. Fix the cause, then have the message replayed or its work done by hand.
+ 
+-A group `outbox:<service>` is not a consumer: that service could not send the event, so it never reached Kafka and nobody received it. For `outbox:safety-service` and `outbox:orchestrator-service`, assume an undelivered crisis page too. If Kafka is healthy, look first for the cause in [A Kafka topic is missing](#a-kafka-topic-is-missing).
++A group `outbox:<service>` is not a consumer: that service could not send the event, so it never reached Kafka and nobody received it. safety-service, orchestrator-service, therapy-service and diagnosis-service publish crisis events: for the `outbox:` group of any of them, assume an undelivered crisis page too, until step 2 shows that it is another event. The service sends the event again by itself, so the page comes late; until then only your call reaches the person. If Kafka is healthy, look first for the cause in [A Kafka topic is missing](#a-kafka-topic-is-missing).
+ 
+-**Escalate** to the on-call clinical lead at once for `solace-group-notifications` and those two, otherwise to the owner of the service. Never delete the row: it is the only copy of what was missed.
++**Escalate** to the on-call clinical lead at once for `solace-group-notifications` and for a crisis event in an `outbox:` group, whichever service it is; otherwise to the owner of the service. Never delete the row: it is the only copy of what was missed.
+ 
+ ## CrisisAlertsUnacknowledged
+ 
+@@ -210,7 +224,7 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+ 2. Kafka: `docker compose ps kafka` and its log. If it is healthy, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
+ 3. The log of the service since the first failure: is the event still in the outbox, waiting for the next attempt, or was it dropped?
+ 4. Watch `CrisisOutboxBacklog`: a lasting broker outage raises that alert next.
+-5. The database: `docker compose ps postgres`. The service must write the event to its outbox before Kafka can get it. **Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down, nor therapy-service or diagnosis-service.** They hold the crisis events that they could not store in memory only, try again, and lose them when they stop. Bring the database back first.
++5. The database: `docker compose ps postgres`. The service must write the event to its outbox before Kafka can get it. **Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down, nor therapy-service or diagnosis-service.** They hold the crisis events that they could not store in memory only, try again, and lose them when they stop. Bring the database back first. `docker compose up -d --force-recreate` on a running stack takes the database away before it stops them, so [stop the services in order](deploy.md#stop-the-services-in-order) before it.
+ 6. After a database outage, search the logs of these four services since its start, before you recreate a container (that deletes its log):
+    - `safety_crisis_record_lost`, `safety_crisis_record_retry_full`, `orchestrator_crisis_publish_retry_abandoned` and `orchestrator_crisis_publish_retry_full`, and in therapy-service and diagnosis-service `therapy_crisis_publish_retry_abandoned`, `therapy_crisis_publish_retry_full`, `diagnosis_crisis_publish_retry_abandoned` and `diagnosis_crisis_publish_retry_full`: each line is a crisis that was not recorded or not sent, so perhaps nobody was paged for it. Tell the on-call clinical lead at once, by phone; the line has the turn and the user id.
+    - `safety_manual_escalation_failed` in safety-service: a person or a service has asked for a clinician and was told that it may not have worked. The line has the user id. Tell the on-call clinical lead, unless the table `crisis_alerts` has its `correlation_id` in the column `correlation_ids`.
+@@ -282,7 +296,7 @@ docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093
+ 2. `docker compose logs autoheal`: a line `found to be unhealthy - Restarting container now` names the container and the time. No such line: the process ended by itself, so look for the cause at the end of its log.
+ 3. The log of the service before the restart (`docker compose logs --since 30m <service>`): `background_task_exited` names a task that ended. If the log just stops, it hung.
+ 4. Is it a loop? More than one restart in the log of autoheal means that the cause is still there. If the service only needs longer than 3 minutes to start, or the loop makes things worse, stop the restarts: `docker compose stop autoheal`. Start it again afterwards with `docker compose up -d autoheal`; until then a service that hangs stays hung.
+-5. safety-service and orchestrator-service hold in memory the crisis events that they could not store yet, and a process that hung or was killed lost them. For these two do step 6 of [CrisisEventPublishFailures](#crisiseventpublishfailures).
++5. safety-service, orchestrator-service, therapy-service and diagnosis-service hold in memory the crisis events that they could not store yet, and a process that hung or was killed lost them. For each of these four do step 6 of [CrisisEventPublishFailures](#crisiseventpublishfailures).
+ 
+ Autoheal restarts only the unhealthy app services (label `solace.autoheal`) of its own compose project, never those of a second stack on the host, and never Postgres, Redis or Kafka. It asks Docker again right before each restart, and leaves a service alone that has recovered, is stopped or paused, or got a stop signal within the last 90 seconds. The log then says `leaving it alone`. A line `the restart failed` means that Docker or the proxy refused; autoheal tries again 10 seconds later, or after 90 seconds if the service had already got its stop signal.
+ 
+@@ -294,7 +308,7 @@ docker compose stop autoheal && docker compose stop <service>
+ 
+ Do the same when you give a stop more time than the usual 60 seconds (`stop -t`). Afterwards look at `docker compose ps`, and start autoheal again: `docker compose up -d autoheal`.
+ 
+-**Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service or notification-service was restarted more than once, or if step 5 finds an event. Otherwise tell the owner of the service.
++**Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service, therapy-service, diagnosis-service or notification-service was restarted more than once, or if step 5 finds an event. Otherwise tell the owner of the service.
+ 
+ ## RateLimitBackendErrors
+ 
+@@ -429,7 +443,7 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
+ 
+ 1. Find the line: `{service=~".+"} |= "safety_crisis_record_lost"` ([Finding logs](#finding-logs)). The line holds `user_id` and `correlation_id` (the id of the turn), but no session.
+ 2. Give the user id and the time of each line to the on-call clinical lead, who looks after the person and records the case by hand.
+-3. Is the database down? Do not stop or redeploy the safety service or the orchestrator while it is.
++3. Is the database down? Do not stop or redeploy safety-service, orchestrator-service, therapy-service or diagnosis-service while it is: each holds in memory the crises that it could not store.
+ 
+ **Escalate** to the on-call clinical lead at once: a person in danger may be waiting and nobody was told.
+ 
+@@ -614,7 +628,7 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+ 
+ ## ConsentClaimUnavailable
+ 
+-**Meaning.** The user service could not read the consent of more than 5 users in 10 minutes (`consent_claim_unavailable`): chat is closed for everybody who signs in or refreshes. The mail stays `FIRING` while the last 10 minutes hold more than 5 such lines; a second part, `failing="now"`, ends 5 minutes after the last one.
++**Meaning.** The user service could not read the consent of more than 5 users in 10 minutes (`consent_claim_unavailable`): chat is closed for everybody who signs in or refreshes. The mail stays `FIRING` while the last 10 minutes hold more than 5 such lines; a second part, `failing="now"`, needs as many and ends 5 minutes after the last one. Up to 5 lines in 10 minutes send no mail: each is one person who has to sign in or refresh again.
+ 
+ **First checks**
+ 
+diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
+index c5969be..b1ababa 100644
+--- a/docs/runbooks/crisis-escalation.md
++++ b/docs/runbooks/crisis-escalation.md
+@@ -16,7 +16,7 @@ All detections about one user are one episode, as long as each comes within `NOT
+ | Status | Meaning | What a new detection does |
+ |---|---|---|
+ | `open` | Nobody has acknowledged it. | Same or lower level: nothing is sent. Higher level: a new page. Any level, when all re-pages are used up and the last page is older than the window: a new page, and the re-pages start again. |
+-| `acknowledged` | Somebody took it over. | Same or lower level: one update per window, to who acknowledged it, or to the clinicians of the first page if that is unknown (after a link, until somebody signs in and acknowledges by id). Higher level: the episode is `open` again, with a new page and new re-pages. |
++| `acknowledged` | Somebody took it over. | Same or lower level: one update per window, to who acknowledged it, or to the clinicians of the first page if that is unknown (after a link or an admin's acknowledgement, until a clinician acknowledges by id). Higher level: the episode is `open` again, with a new page and new re-pages. |
+ | `resolved` | Finished. | A new episode with its own page. The same event again sends nothing. |
+ 
+ After the window, a new detection starts a new episode, also when the old one is still open.
+@@ -39,7 +39,8 @@ A page for a rise after an acknowledgement also goes to who acknowledged (if kno
+ 4. Open the patient record and act.
+ 
+ - With a login at hand, leave out the link and start with step 3. It acknowledges the alert too.
+-- Step 3 records your name on the alert, once: the first clinician who does it gets the access, for 72 hours from the acknowledgement by link. It sends no page and changes nothing else. Do it before anybody resolves the alert. If it is accepted but the record stays closed, a colleague was first: ask them, or have the patient assigned to you.
++- Step 3 records your name on the alert, once: the first clinician who does it gets the access, for 72 hours from the first acknowledgement (by link, by an admin or by id). It sends no page and changes nothing else. Do it before anybody resolves the alert. If it is accepted but the record stays closed, another clinician was first: ask them, or have the patient assigned to you.
++- An admin's acknowledgement ends the re-pages and is in the audit trail with the admin's id, but it opens no record and puts no name on the alert: a clinician still has to do step 3. An admin acknowledges only when a clinician has confirmed that they take over. After a link it changes nothing.
+ - A link works for **24 hours** and can acknowledge once. Every recipient has their own link, but the alert does not show who used it. Do not forward it.
+ - **A confirmation can be refused** (HTTP 409): the level rose after the form was opened. The alert is still open. Check the level on the page and confirm again.
+ - "Link not valid" means that nothing was acknowledged. Use the link in the newest page.
+@@ -95,12 +96,27 @@ An accepted mail is not a read mail: a mailbox can bounce it later. Only an ackn
+ docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup dead-letters --operator "<your login>"
+ ```
+ 
+-It leaves the same rows in the audit trail as the list of the open alerts, and takes `--emergency` too.
++It leaves the same rows in the audit trail as the list of the open alerts, and takes `--emergency` too. `consumer_group` says who gave up: `solace-group-notifications` is notification-service itself, and `outbox:<service>` a service that could not send the event ([The event was never sent](#the-event-was-never-sent)). For a row of `solace-group-notifications`:
+ 
+ - `is_retriable` is `t`: fix the cause; the row is handled at its next turn.
+ - `is_retriable` is `f` (parked): assume a crisis that nobody was told about. Give the user id to the on-call clinician by phone, then give the row to the engineering team. No command re-drives a parked row yet. Never delete it.
+ - Do not print `original_event` or `raw_payload`: they can hold what the patient wrote.
+ 
++### The event was never sent
++
++A service stores its crisis event in its outbox and sends it to Kafka from there. While Kafka is down or the topic is missing, notification-service knows nothing about it: **no alert is open, nobody is paged, and the list of the open alerts is empty.** The event waits in `event_outbox` first ([CrisisOutboxBacklog](alerting.md#crisisoutboxbacklog)). After about 10 failed tries, a few minutes, it is a dead letter of the group `outbox:<service>` ([DLQUnresolved](alerting.md#dlqunresolved)), and later goes back into the outbox by itself. So look at both lists, `dead-letters` above and this one:
++
++```bash
++docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup unsent-events --operator "<your login>"
++```
++
++- **Phone the on-call clinical lead and give the user id of every row** of `unsent-events`, and of every `outbox:` row of `dead-letters`, without waiting for the repair. A row of `unsent-events` that is only a few seconds old is on its way: look again after half a minute.
++- The page goes out by itself when Kafka works again, late. Nothing has to be sent by hand. Never delete a row.
++- The same turn can have a row of more than one service. It is one person.
++- **An empty list is no proof** while the database is down, or after it was: a service then holds the event in memory only. The last line of an empty answer says where the command looked. For what it cannot see, do step 6 of [CrisisEventPublishFailures](alerting.md#crisiseventpublishfailures).
++
++### Restarts, outages and old crises
++
+ **After a restart** the service sends what was pending or due at once. A mail that was cut off by the restart can arrive twice. The same can happen when two copies of the service run.
+ 
+ **A mail can also arrive twice when a database connection goes silent** right after the relay accepted it, for example in a failover. The service writes the delivery record again on another connection. When that fails too, it does not know that the clinician has the page: it also mails the next recipients, such as the fallback mailbox, and the first ones again at the next try. The log shows `delivery_record_failed` with `delivered=true`. Treat such a page like any other: one acknowledgement ends them all.
+@@ -112,11 +128,12 @@ It leaves the same rows in the audit trail as the list of the open alerts, and t
+ 
+ ### When no notification container runs
+ 
+-Only then read the same two lists with `psql`. The audit trail cannot see this, so write into the incident record at once: your name, the time and the alert ids (or the ids of the dead letters) that you saw.
++Only then read the same three lists with `psql`. The audit trail cannot see this, so write into the incident record at once: your name, the time and the alert ids (or the ids of the dead letters and events) that you saw.
+ 
+ ```bash
+ docker compose exec postgres psql -U postgres -d solace -c "SELECT alert_id, user_id, max_level, opened_at, last_paged_at, page_count, pages_requested, repage_count FROM crisis_alerts WHERE status = 'open' ORDER BY opened_at"
+-docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type FROM event_dead_letter WHERE consumer_group = 'solace-group-notifications' AND NOT resolved ORDER BY dlq_entry_at"
++docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type, consumer_group FROM event_dead_letter WHERE NOT resolved AND (consumer_group = 'solace-group-notifications' OR (consumer_group LIKE 'outbox:%' AND event_type IN ('safety.crisis.detected', 'safety.escalation.triggered'))) ORDER BY dlq_entry_at"
++docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_type, aggregate_id AS user_id, created_at, status, retry_count, next_retry_at, source_service FROM event_outbox AS event WHERE event_type IN ('safety.crisis.detected', 'safety.escalation.triggered') AND (status IN ('PENDING', 'PUBLISHING') OR (status = 'FAILED' AND NOT EXISTS (SELECT 1 FROM event_dead_letter AS letter WHERE letter.user_id = event.aggregate_id AND letter.event_id = event.event_id AND letter.consumer_group = 'outbox:' || event.source_service))) ORDER BY created_at"
+ ```
+ 
+ ## Configuration
+diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
+index 60114c8..db78002 100644
+--- a/docs/runbooks/deploy.md
++++ b/docs/runbooks/deploy.md
+@@ -30,6 +30,57 @@ a second, empty project next to the live one.
+ 4. Send the test alert ([alerting](alerting.md)), provision the clinicians
+    ([clinician onboarding](clinician-onboarding.md)) and do one restore drill ([backup and restore](backup-restore.md)).
+ 
++## Stop the services in order
++
++Do this **before every `up -d --force-recreate` of a stack that runs**: an upgrade, a changed secret or a changed setting. That
++command alone stops Postgres, Kafka, Loki and Alloy first, while the services still take messages. A crisis that a
++service finds in those seconds cannot be stored. The service holds it in memory only, loses it when it stops, and its last log
++line goes with the container: nobody is paged, and nothing shows that a person was missed.
++
++From the first stop until every service is healthy again, nobody can write and nobody is paged. Tell the on-call clinical lead
++first, and choose a quiet hour.
++
++1. The database, the broker and the log pipeline must work, because the services store and report what they still hold:
++
++   ```bash
++   cd /opt/solace
++   docker compose ps postgres kafka loki alloy
++   ```
++
++   Postgres and Kafka must be `healthy`, Loki and Alloy `Up`. With anything else go no further: repair that first
++   ([alerting](alerting.md#crisiseventpublishfailures), step 5).
++2. Stop, and look at what the services said while they stopped. First autoheal, which could start a service again, then Caddy, so
++   that nobody can write any more, then the nine services. Everything else goes on running:
++
++   ```bash
++   cd /opt/solace
++   STOPPED_FROM=$(date -u +%Y-%m-%dT%H:%M:%SZ)
++   docker compose stop autoheal
++   docker compose stop caddy
++   docker compose stop orchestrator-service therapy-service diagnosis-service safety-service notification-service memory-service personality-service user-service analytics-service
++   docker compose ps -a --format 'table {{.Service}}\t{{.Status}}'
++   docker compose logs --since "$STOPPED_FROM" | grep -E '"event": ?"[a-z_]*_(lost|abandoned|retry_full|left_at_stop)"' || echo "no line about a loss"
++   ```
++
++3. Read the answer **before** you start anything: the recreate deletes these containers and their logs.
++
++   - `no line about a loss`, and the nine services are `Exited` with another number than `(137)`: go on with the start.
++   - `safety_crisis_record_lost`, or a line that ends in `_crisis_publish_retry_abandoned` or `_retry_full`: **a person may be in danger,
++     and nobody was told.** The `user_id` is in the line. Give it to the on-call clinical lead by phone now, with the time, and
++     write both into the incident record. Never put an id into a mail or a ticket. The clinical lead decides who takes over
++     ([From a user id to help](alerting.md#from-a-user-id-to-help)).
++   - `chat_refused_messages_left_at_stop`: the line names nobody. The query of
++     [RefusedMessagesLeftAtStop](alerting.md#refusedmessagesleftatstop) does, and Postgres still runs. Then phone as above.
++   - `diagnosis_unread_crises_lost` or `orchestrator_crisis_watches_lost`: the page went its own way, but a conversation forgets that
++     its user was in a crisis. The line names nobody. Tell the clinical lead the service, the time and the `count`, and go on.
++   - Any other line: no page is lost. Write it down and go on.
++   - `Exited (137)`: the service was killed before it had finished, so it wrote no such line. Do step 6 of
++     [CrisisEventPublishFailures](alerting.md#crisiseventpublishfailures) for it, before the start.
++
++Events that were stored are safe: they are sent, and page, after the start. When the start takes more than a few minutes, find out
++who waits, with the queries for [a time without a notification container](crisis-escalation.md#when-no-notification-container-runs), and
++phone the clinical lead.
++
+ ## Upgrade
+ 
+ Give every release its own image tag, so that the images of the release before stay on the host. `SOLACE_IMAGE_TAG` is
+@@ -55,11 +106,18 @@ read by compose only. While the services are recreated nobody is paged, so tell
+    docker compose config | head -1
+    ```
+ 
+-   It must print `name: solace`. With anything else stop, and look at `pwd -P`. Then build and start in the same shell:
++   It must print `name: solace`. With anything else stop, and look at `pwd -P`. Then build in the same shell, while the release
++   before still runs:
+ 
+    ```bash
+    cd /opt/solace
+    docker compose build
++   ```
++
++   Now [stop the services in order](#stop-the-services-in-order), and read what they said. Only then start, in the same shell:
++
++   ```bash
++   cd /opt/solace
+    date -u +%Y-%m-%dT%H:%M:%SZ      # write down the time of the first start: a rollback of the database goes back to it
+    docker compose up -d --force-recreate
+    docker compose ps -a
+@@ -67,7 +125,8 @@ read by compose only. While the services are recreated nobody is paged, so tell
+ 
+    The start applies the migrations. The time from before it is the one value that a rollback after a schema change needs.
+    **When you repeat the start, keep the time of the first one**, also with a corrected release: from then on the migration is in the
+-   database, and a restore to a later time applies it again.
++   database, and a restore to a later time applies it again. Stop the services in order before a repeated start too: some of them
++   may run.
+ 
+    To correct the code of a release that does not start, do this before you ship again. Shipping replaces `/opt/solace.old`, and
+    without this step the faulty release would take the place of the one that a rollback needs:
+diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
+index 34bc406..a8d6531 100644
+--- a/docs/runbooks/secrets.md
++++ b/docs/runbooks/secrets.md
+@@ -37,7 +37,9 @@ docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.
+ 
+ **A changed secret does not reach a running container.** Compose does not compare the content of the files. After a
+ change in `.env`, in `SOLACE_SECRETS_DIR` or of the overlay, `docker compose up -d` answers `Running` and every service
+-keeps the old value, also one that you revoked. Recreate the whole stack:
++keeps the old value, also one that you revoked. Recreate the whole stack. **In strict, first
++[stop the services in order](deploy.md#stop-the-services-in-order)**: this command alone stops the database before the services, and
++a crisis of that moment would be lost.
+ 
+ ```bash
+ docker compose up -d --force-recreate      # strict: with the same --env-file and -f options as always
+@@ -411,8 +413,8 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
+ 
+ Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
+ 
+-Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render and `docker compose up -d --force-recreate` with all of the
+-stack's files (DEPLOY.md, sections 5 and 6). Check that every service is healthy, then revoke the old value.
++Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render, [the stop in order](deploy.md#stop-the-services-in-order) and `docker compose up -d --force-recreate`
++with all of the stack's files (DEPLOY.md, sections 5 and 6). Check that every service is healthy, then revoke the old value.
+ At that start `pg-backup` takes a new base backup, whose manifest names the new keys. Until it is complete, a restore needs the
+ keys of before as well; `docker compose run --rm backup status` tells.
+ 
+@@ -439,7 +441,7 @@ retire_audit_key "$FILE" && new_value AUDIT_HMAC_KEY
+ ```
+ 
+ Then finish as for every rotation (above): `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3
+-and 4), checkpoint, shipment, render, and recreate **all services in one rollout** with
++and 4), checkpoint, shipment, render, [the stop in order](deploy.md#stop-the-services-in-order), and recreate **all services in one rollout** with
+ `docker compose up -d --force-recreate`; a service left out keeps signing with the old key. On the host, check the whole
+ trail; the answer must be `"ok": true`:
+ 
+@@ -468,7 +470,8 @@ can add rows that pass, so treat a row signed with it after the rollout as forge
+ ### Database passwords
+ 
+ The roles keep the password of the first start, so change them in the database too. On the host, after the render and with
+-the two `COMPOSE_` variables of DEPLOY.md, section 6. Services cannot reach the database between the first and the last line.
++the two `COMPOSE_` variables of DEPLOY.md, section 6. The first line replaces the database, and the services cannot reach it before
++the last one, so first [stop the services in order](deploy.md#stop-the-services-in-order). They start again with the last line.
+ 
+ ```bash
+ docker compose up -d --force-recreate --wait postgres
+diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
+index 318f936..844a654 100644
+--- a/infrastructure/aws-staging/DEPLOY.md
++++ b/infrastructure/aws-staging/DEPLOY.md
+@@ -735,13 +735,22 @@ cd /opt/solace
+ export COMPOSE_ENV_FILES=/etc/solace/staging.env
+ export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
+ docker compose build
++```
++
++**Does the stack run already** (a new release, a changed secret or setting)? Then first
++[stop the services in order](../../docs/runbooks/deploy.md#stop-the-services-in-order), after the build: the next command stops the
++database before the services, and a crisis of that moment would be lost without a trace. On the first start and after a reboot nothing
++runs, so go on:
++
++```bash
++cd /opt/solace
+ docker compose up -d --force-recreate
+ docker compose ps -a
+ ```
+ Every service must become `healthy` (`pg-backup` too), and `migrate` must show `Exited (0)`: it applies the migrations on every start.
+ After a minute `docker compose run --rm backup status` must exit 0 and say `backup_target=s3`. The copy to a real bucket has not been
+ proved yet: after the first start do one restore from the bucket ([backup runbook](../../docs/runbooks/backup-restore.md), "Restore on a new host",
+-into a new directory and as a drill), and write the target into the drill report. Always use `--force-recreate` after a render. A plain `up -d` does not see that a file changed and keeps the old secrets.
++into a new directory and as a drill), and write the target into the drill report. Always use `--force-recreate` after a render, and stop the services in order before it. A plain `up -d` does not see that a file changed and keeps the old secrets.
+ 
+ **After a reboot, or when AWS recovers the instance, `/run/secrets` is empty.** The containers do not start without
+ their files, which is on purpose. Repeat 6.2, 6.3 and 6.5. The host alarms for a failed status check mean the same: AWS
+diff --git a/infrastructure/grafana/loki/rules/solace.yml b/infrastructure/grafana/loki/rules/solace.yml
+index 7eb28aa..cdfe60e 100644
+--- a/infrastructure/grafana/loki/rules/solace.yml
++++ b/infrastructure/grafana/loki/rules/solace.yml
+@@ -276,7 +276,7 @@ groups:
+           summary: "{{ $labels.service }} erased an account and did not end its sessions, seen in the last 5 minutes"
+           runbook_url: docs/runbooks/alerting.md#erasedaccountsessionsnotrevoked
+ 
+-      # more than 5 in 10 minutes; one is a passing fault
++      # more than 5 in 10 minutes; one is a passing fault. The second part needs as many, and ends 5 minutes after the last
+       - alert: ConsentClaimUnavailable
+         expr: sum by (service) (count_over_time({service=~".+"} |~ "consent_claim_unavailable" | json | event="consent_claim_unavailable" [10m])) > 5
+         labels:
+@@ -286,7 +286,7 @@ groups:
+           runbook_url: docs/runbooks/alerting.md#consentclaimunavailable
+ 
+       - alert: ConsentClaimUnavailable
+-        expr: sum by (service) (count_over_time({service=~".+"} |~ "consent_claim_unavailable" | json | event="consent_claim_unavailable" [5m])) > 0
++        expr: sum by (service) (count_over_time({service=~".+"} |~ "consent_claim_unavailable" | json | event="consent_claim_unavailable" [10m])) > 5 and sum by (service) (count_over_time({service=~".+"} |~ "consent_claim_unavailable" | json | event="consent_claim_unavailable" [5m])) > 0
+         labels:
+           severity: page
+           failing: now
+diff --git a/services/notification-service/src/api.py b/services/notification-service/src/api.py
+index 79fcf7b..0dae840 100644
+--- a/services/notification-service/src/api.py
++++ b/services/notification-service/src/api.py
+@@ -753,13 +753,16 @@ async def acknowledge_crisis_alert(
+     acknowledged and the answer is 409 ``ALERT_LEVEL_CHANGED`` with the current level. Without ``level`` the alert is
+     acknowledged at whatever level it has, and the ``X-Advice`` header of the answer asks for it.
+ 
+-    An alert that was acknowledged by link names nobody. The first clinician who acknowledges it here is recorded, which
+-    gives the access to the patient (D-21); ``acknowledged_at`` stays the time of the link.
++    An alert that was acknowledged by link or by an admin names nobody. The first clinician who acknowledges it here is
++    recorded, which gives the access to the patient (D-21); ``acknowledged_at`` stays the time of the first acknowledgement.
++    An admin never gets that access, so an admin's acknowledgement ends the re-pages and leaves the place free (WS-13.F9).
+     """
+     shown_level = None if body is None or body.level is None else body.level.value
++    is_clinician = Role.CLINICIAN in caller.roles
+     async with _audited_if_unconfirmed(lambda: _audit_clinician_change(
+             "acknowledge", alert_id, clinician_id=clinician_id, lookup=_look_up_episode(alert_id, alerts), confirmed=False)):
+-        result = await alerts.acknowledge(alert_id, clinician_id=clinician_id, now=now, shown_level=shown_level)
++        result = await alerts.acknowledge(alert_id, clinician_id=clinician_id if is_clinician else None, now=now,
++                                          shown_level=shown_level)
+     if result.outcome is AckOutcome.EXPIRED:
+         request.state.level_refused_for = result.user_id
+         raise HTTPException(status.HTTP_409_CONFLICT, {"code": "ALERT_LEVEL_CHANGED", "level": result.max_level})
+@@ -772,7 +775,7 @@ async def acknowledge_crisis_alert(
+         _log_acknowledged(alert_id, "api")
+         await bounded(_audit_clinician_change("acknowledge", alert_id, clinician_id=clinician_id, lookup=lookup))
+     episode = await lookup
+-    may_know = episode is not None and episode.acknowledged_by == clinician_id and Role.CLINICIAN in caller.roles
++    may_know = episode is not None and episode.acknowledged_by == clinician_id and is_clinician
+     if may_know and result.outcome is not AckOutcome.ACKNOWLEDGED:
+         await bounded(audit(
+             AuditEventType.PHI_READ, actor_id=str(clinician_id), actor_type="user", action="acknowledge_repeat",
+diff --git a/services/notification-service/src/crisis_lookup.py b/services/notification-service/src/crisis_lookup.py
+index f7024c3..4e1ae12 100644
+--- a/services/notification-service/src/crisis_lookup.py
++++ b/services/notification-service/src/crisis_lookup.py
+@@ -1,11 +1,15 @@
+-"""Show an operator the open crisis alerts or the unresolved dead letters, with a row in the audit trail (WS-13.F6).
++"""Show an operator who may be waiting for a clinician, with a row in the audit trail (WS-13.F6, WS-13.F9).
+ 
+-    python -m src.crisis_lookup {open-alerts,dead-letters} --operator LOGIN [--emergency]
++    python -m src.crisis_lookup {open-alerts,dead-letters,unsent-events} --operator LOGIN [--emergency]
++
++``open-alerts``: the alerts that nobody has acknowledged. ``dead-letters``: the events that notification-service could not
++handle, and the crisis events that a service gave up sending. ``unsent-events``: the crisis events that still wait in the
++outbox of a service.
+ 
+ An operator runs it inside the notification-service container. It writes one PHI_READ row for each patient it is about to
+ show, then prints the table. When a row cannot be written it prints nothing and says why; ``--emergency`` prints all the
+ same, and logs every row that is missing. Stdout is the table only. Everything else goes to stderr: JSON logs, and on
+-failure one last ``crisis_lookup: ...`` line.
++failure one last ``crisis_lookup: ...`` line. An empty table has such a line too: it says where the view looked.
+ 
+ Exit codes: 0 shown; 1 failed or interrupted, nothing is shown; 2 bad arguments; 3 shown in an emergency without all rows.
+ See docs/runbooks/crisis-escalation.md.
+@@ -48,26 +52,46 @@ _LOGIN = re.compile(r"[A-Za-z][A-Za-z0-9._-]{1,63}")
+ 
+ @dataclass(frozen=True)
+ class View:
+-    """What can be shown: the query, whose ``user_id`` is the patient, and what a row of the trail calls it."""
++    """What can be shown: the query, whose ``user_id`` is the patient, what a row of the trail calls it, and what an empty
++    answer says."""
+ 
+     sql: str
+     columns: tuple[str, ...]
+     resource_type: str
++    when_empty: str
++
+ 
++def _view(columns: str, source: str, resource_type: str, when_empty: str) -> View:
++    names = tuple(column.rsplit(" AS ", 1)[-1] for column in columns.split(", "))
++    return View(f"SELECT {columns} FROM {source}", names, resource_type, when_empty)
+ 
+-def _view(columns: str, source: str, resource_type: str) -> View:
+-    return View(f"SELECT {columns} FROM {source}", tuple(columns.split(", ")), resource_type)
+ 
++# The events that page a clinician: ``solace_events.retention.CRISIS_PAGE_EVENT_TYPES``.
++_PAGES = "event_type IN ('safety.crisis.detected', 'safety.escalation.triggered')"
+ 
+-# Neither table is under row level security, and neither query reads what a patient wrote.
++# No table is under row level security, and no query reads what a patient wrote. The runbook has each query for psql too.
+ VIEWS = {
+     "open-alerts": _view(
+         "alert_id, user_id, max_level, opened_at, last_paged_at, page_count, pages_requested, repage_count",
+-        "crisis_alerts WHERE status = 'open' ORDER BY opened_at", "crisis_alert"),
++        "crisis_alerts WHERE status = 'open' ORDER BY opened_at", "crisis_alert",
++        "no row: no alert is open. This view shows no event that did not reach notification-service: look at dead-letters and "
++        "unsent-events too"),
+     "dead-letters": _view(
+-        "id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type",
+-        "event_dead_letter WHERE consumer_group = 'solace-group-notifications' AND NOT resolved ORDER BY dlq_entry_at",
+-        "event_dead_letter"),
++        "id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type, consumer_group",
++        "event_dead_letter WHERE NOT resolved AND (consumer_group = 'solace-group-notifications' "
++        f"OR (consumer_group LIKE 'outbox:%' AND {_PAGES})) ORDER BY dlq_entry_at",
++        "event_dead_letter",
++        "no row in the group solace-group-notifications, and no crisis event in a group outbox:<service>, of any service. "
++        "Other groups are not looked at. An event that still waits to be sent is in unsent-events"),
++    # A FAILED row has a dead letter, which the other view shows until it is resolved. One without any is shown here.
++    "unsent-events": _view(
++        "id, event_type, aggregate_id AS user_id, created_at, status, retry_count, next_retry_at, source_service",
++        f"event_outbox AS event WHERE {_PAGES} AND (status IN ('PENDING', 'PUBLISHING') OR (status = 'FAILED' AND NOT EXISTS "
++        "(SELECT 1 FROM event_dead_letter AS letter WHERE letter.user_id = event.aggregate_id AND letter.event_id = "
++        "event.event_id AND letter.consumer_group = 'outbox:' || event.source_service))) ORDER BY created_at",
++        "event_outbox",
++        "no row: no crisis event waits in event_outbox, of every service. An event that a service gave up sending is in "
++        "dead-letters, and one that could not be stored is in the logs of the service only"),
+ }
+ 
+ # Errors whose text names settings only, never their values.
+@@ -86,8 +110,9 @@ class _Parser(argparse.ArgumentParser):
+     """An argument parser whose errors never repeat what the operator typed."""
+ 
+     def error(self, message: str) -> NoReturn:
+-        raise LookupCliError(EXIT_USAGE, "usage: {open-alerts,dead-letters} --operator LOGIN [--emergency]; the login is 2 "
+-                                         "to 64 letters, digits, dots, hyphens or underscores, and starts with a letter")
++        raise LookupCliError(EXIT_USAGE, "usage: {open-alerts,dead-letters,unsent-events} --operator LOGIN [--emergency]; the "
++                                         "login is 2 to 64 letters, digits, dots, hyphens or underscores, and starts with "
++                                         "a letter")
+ 
+ 
+ def _login(value: str) -> str:
+@@ -99,7 +124,8 @@ def _login(value: str) -> str:
+ def build_parser() -> argparse.ArgumentParser:
+     """The command line."""
+     parser = _Parser(prog="crisis_lookup", allow_abbrev=False,
+-                     description="Show the open crisis alerts or the unresolved dead letters; the audit trail names you.")
++                     description="Show the open crisis alerts, the unresolved dead letters or the crisis events that wait "
++                                 "to be sent; the audit trail names you.")
+     parser.add_argument("view", choices=sorted(VIEWS))
+     parser.add_argument("--operator", required=True, type=_login, help="your own work login, for example j.doe")
+     parser.add_argument("--emergency", action="store_true", help="show the patients also when the trail cannot be written")
+@@ -137,8 +163,8 @@ async def _write_rows(args: argparse.Namespace, patients: Mapping[UUID, int], po
+     return stopped
+ 
+ 
+-async def look_up(args: argparse.Namespace, pool: Any) -> tuple[str, bool]:
+-    """The table of ``args.view``, once every patient in it has a row, and whether all of them have.
++async def look_up(args: argparse.Namespace, pool: Any) -> tuple[str, bool, str | None]:
++    """The table of ``args.view``, once every patient in it has a row, whether all of them have, and where an empty one looked.
+ 
+     Raises:
+         LookupCliError: a row could not be written, and this is no emergency.
+@@ -150,7 +176,7 @@ async def look_up(args: argparse.Namespace, pool: Any) -> tuple[str, bool]:
+         raise LookupCliError(
+             EXIT_ERROR, f"the audit trail could not be written ({stopped}), so nothing is shown; try again, or add "
+                         "--emergency when a person may be in danger")
+-    return _table(VIEWS[args.view].columns, rows), stopped is None
++    return _table(VIEWS[args.view].columns, rows), stopped is None, None if rows else VIEWS[args.view].when_empty
+ 
+ 
+ def _cell(value: Any) -> str:
+@@ -179,7 +205,7 @@ def _is_strict() -> bool:
+     return is_strict_environment(_environment()) or is_strict_environment()
+ 
+ 
+-async def _run(args: argparse.Namespace, pool_factory: PoolFactory | None) -> tuple[str, bool]:
++async def _run(args: argparse.Namespace, pool_factory: PoolFactory | None) -> tuple[str, bool, str | None]:
+     if pool_factory is not None:
+         pool, close = await pool_factory()
+     else:
+@@ -215,7 +241,7 @@ def main(argv: Sequence[str] | None = None, *, pool_factory: PoolFactory | None
+         with contextlib.redirect_stdout(sys.stderr):
+             if configure_logging:
+                 _configure_stderr_logging()
+-            table, audited = asyncio.run(_run(args, pool_factory))
++            table, audited, message = asyncio.run(_run(args, pool_factory))
+         if not audited:
+             code, message = EXIT_UNAUDITED, ("shown without a row in the audit trail for every patient: write your name, the "
+                                              "time and the ids above into the incident record")
+diff --git a/services/notification-service/src/infrastructure/crisis_alert_repository.py b/services/notification-service/src/infrastructure/crisis_alert_repository.py
+index 8ddc4f6..57c24b8 100644
+--- a/services/notification-service/src/infrastructure/crisis_alert_repository.py
++++ b/services/notification-service/src/infrastructure/crisis_alert_repository.py
+@@ -57,7 +57,8 @@ def _refused(episode: CrisisEpisode) -> LevelRefused:
+ 
+ 
+ def _by_nobody(episode: CrisisEpisode) -> bool:
+-    """Acknowledged by link, which does not say by whom: a clinician who signs in can still be recorded (WS-13.F7)."""
++    """Acknowledged by link, which does not say by whom, or by an admin, who gets no record opened: a clinician who signs in
++    can still be recorded (WS-13.F7, WS-13.F9)."""
+     return episode.status == "acknowledged" and episode.acknowledged_by is None
+ 
+ 
+@@ -125,12 +126,16 @@ class CrisisAlertRepository(Protocol):
+         """
+         ...
+ 
+-    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime,
++    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID | None, now: datetime,
+                           shown_level: str | None = None) -> AckResult:
+         """Acknowledge by id. An open episode at another level than ``shown_level`` answers ``LevelRefused``.
+ 
+-        So does one that was acknowledged by link and that nobody has claimed yet. At the right level ``clinician_id``
+-        is added to it and the answer is ``ACKNOWLEDGED`` with the time of the link, which stays; nothing else changes.
++        ``clinician_id`` opens the record of the patient (D-21), so only a clinician has one. It is None for an admin: the
++        episode is acknowledged by nobody, as by link, and one that is acknowledged already stays as it is.
++
++        An episode that nobody has claimed yet is refused at another level too. At the right one ``clinician_id`` is added
++        to it and the answer is ``ACKNOWLEDGED`` with the time of the first acknowledgement, which stays; nothing else
++        changes.
+         """
+         ...
+ 
+@@ -318,13 +323,14 @@ class PostgresCrisisAlertRepository:
+                 return AckResult(AckOutcome.EXPIRED)
+             return await self._acknowledge(conn, episode.alert_id, clinician_id=None, token_hash=token_hash, now=now)
+ 
+-    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime,
++    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID | None, now: datetime,
+                           shown_level: str | None = None) -> AckResult:
+         async with bounded_transaction(self._pool) as conn:
+             episode = await self._lock_episode(conn, alert_id)
+             if episode is None:
+                 return AckResult(AckOutcome.NOT_FOUND)
+-            if not (nameless := _by_nobody(episode)) and (closed := _closed(episode)) is not None:
++            nameless = clinician_id is not None and _by_nobody(episode)
++            if not nameless and (closed := _closed(episode)) is not None:
+                 return closed
+             if _risen(episode, shown_level):
+                 return _refused(episode)
+@@ -588,13 +594,14 @@ class InMemoryCrisisAlertRepository:
+             token.used_at = now
+             return self._acknowledge(episode, clinician_id=None, now=now)
+ 
+-    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime,
++    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID | None, now: datetime,
+                           shown_level: str | None = None) -> AckResult:
+         async with self._lock:
+             episode = self._episodes.get(alert_id)
+             if episode is None:
+                 return AckResult(AckOutcome.NOT_FOUND)
+-            if not (nameless := _by_nobody(episode)) and (closed := _closed(episode)) is not None:
++            nameless = clinician_id is not None and _by_nobody(episode)
++            if not nameless and (closed := _closed(episode)) is not None:
+                 return closed
+             if _risen(episode, shown_level):
+                 return _refused(episode)
+diff --git a/services/notification-service/tests/notification_repo_contract.py b/services/notification-service/tests/notification_repo_contract.py
+index ac6c2cc..4939f3e 100644
+--- a/services/notification-service/tests/notification_repo_contract.py
++++ b/services/notification-service/tests/notification_repo_contract.py
+@@ -749,7 +749,51 @@ async def check_who_signs_in_after_a_link_must_have_seen_the_level(episodes, del
+     assert late.outcome == AckOutcome.ALREADY_RESOLVED and (await episodes.get(ep.alert_id)).acknowledged_by is None
+ 
+ 
+-CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_claims_share_one_record,
++async def check_an_admin_who_acknowledges_leaves_the_place_for_a_clinician(episodes, deliveries, clock) -> None:
++    """WS-13.F9: only a clinician can open the record, so only a clinician takes the place that opens it."""
++    ep, first = await open_episode(episodes, clock), uuid4()
++    acked_at = clock()
++    done = await episodes.acknowledge(ep.alert_id, clinician_id=None, now=acked_at, shown_level="CRITICAL")
++    assert (done.outcome, done.alert_id, done.at) == (AckOutcome.ACKNOWLEDGED, ep.alert_id, acked_at)
++    before = await episodes.get(ep.alert_id)
++    assert (before.status, before.acknowledged_by, before.acknowledged_at) == ("acknowledged", None, acked_at)
++    clock.advance(900)
++    assert not await _due(episodes, clock, ep)  # the re-pages have stopped
++    again = await episodes.acknowledge(ep.alert_id, clinician_id=None, now=clock())
++    assert (again.outcome, again.at, await episodes.get(ep.alert_id)) == (AckOutcome.ALREADY_ACKNOWLEDGED, acked_at, before)
++    named = await episodes.acknowledge(ep.alert_id, clinician_id=first, now=clock(), shown_level="CRITICAL")
++    assert (named.outcome, named.at) == (AckOutcome.ACKNOWLEDGED, acked_at)
++    assert await episodes.get(ep.alert_id) == replace(before, acknowledged_by=first)
++    # nor does an admin who comes later take the place away again
++    late = await episodes.acknowledge(ep.alert_id, clinician_id=None, now=clock())
++    assert late.outcome == AckOutcome.ALREADY_ACKNOWLEDGED
++    assert (await episodes.get(ep.alert_id)).acknowledged_by == first
++
++
++async def check_an_admin_after_a_link_changes_nothing(episodes, deliveries, clock) -> None:
++    ep, first = await open_episode(episodes, clock), uuid4()
++    await acknowledged(episodes, clock, ep)
++    before = await episodes.get(ep.alert_id)
++    clock.advance(60)
++    for level in ("CRITICAL", None):
++        answer = await episodes.acknowledge(ep.alert_id, clinician_id=None, now=clock(), shown_level=level)
++        assert (answer.outcome, answer.at) == (AckOutcome.ALREADY_ACKNOWLEDGED, before.acknowledged_at)
++        assert await episodes.get(ep.alert_id) == before
++    assert (await episodes.acknowledge(ep.alert_id, clinician_id=first, now=clock())).outcome == AckOutcome.ACKNOWLEDGED
++    assert (await episodes.get(ep.alert_id)).acknowledged_by == first
++
++
++async def check_an_admin_must_have_seen_the_level_too(episodes, deliveries, clock) -> None:
++    ep = await open_episode(episodes, clock, level="HIGH")
++    await raise_level(episodes, clock, ep)
++    before = await episodes.get(ep.alert_id)
++    refused = await episodes.acknowledge(ep.alert_id, clinician_id=None, now=clock(), shown_level="HIGH")
++    assert (refused.outcome, await episodes.get(ep.alert_id)) == (AckOutcome.EXPIRED, before)
++
++
++CHECKS = [check_an_admin_who_acknowledges_leaves_the_place_for_a_clinician,
++          check_an_admin_after_a_link_changes_nothing, check_an_admin_must_have_seen_the_level_too,
++          check_claim_is_idempotent_per_recipient_and_page, check_concurrent_claims_share_one_record,
+           check_ack_token_is_one_time, check_expired_and_unknown_tokens_change_nothing, check_claim_repage_wins_once,
+           check_ack_before_claim_blocks_the_repage, check_due_for_repage_respects_interval_and_budget,
+           check_correlation_lookup_and_latest, check_risk_windows_coalesce_per_user,
+diff --git a/services/notification-service/tests/test_ws13_f6_crisis_lookup.py b/services/notification-service/tests/test_ws13_f6_crisis_lookup.py
+index 759355d..c757c9c 100644
+--- a/services/notification-service/tests/test_ws13_f6_crisis_lookup.py
++++ b/services/notification-service/tests/test_ws13_f6_crisis_lookup.py
+@@ -13,6 +13,7 @@ from uuid import uuid4
+ 
+ import pytest
+ 
++from solace_events.retention import CRISIS_PAGE_EVENT_TYPES
+ from solace_infrastructure.database import ConnectionPoolManager
+ from solace_security import audit_runtime
+ from src import crisis_lookup as cli
+@@ -31,7 +32,8 @@ def _alert(alert_id, user_id) -> dict:
+ 
+ def _letter(user_id, **changed) -> dict:
+     return {"id": uuid4(), "event_type": "safety.crisis.detected", "user_id": user_id, "dlq_entry_at": AT,
+-            "redrive_count": 10, "is_retriable": False, "error_type": "ValueError"} | changed
++            "redrive_count": 10, "is_retriable": False, "error_type": "ValueError",
++            "consumer_group": "solace-group-notifications"} | changed
+ 
+ 
+ @pytest.fixture(autouse=True)
+@@ -123,7 +125,7 @@ def test_the_dead_letters_are_shown_and_one_that_names_nobody_needs_no_row(env)
+     assert code == 0, err
+     head, _, first, second, last = out.splitlines()
+     assert [name.strip() for name in head.split("|")] == [
+-        "id", "event_type", "user_id", "dlq_entry_at", "redrive_count", "is_retriable", "error_type"]
++        "id", "event_type", "user_id", "dlq_entry_at", "redrive_count", "is_retriable", "error_type", "consumer_group"]
+     assert [cell.strip() for cell in first.split("|")][5] == "f" and [cell.strip() for cell in second.split("|")][5] == "t"
+     assert [(r["subject_user_id"], r["resource_type"], r["action"]) for r in env.written] == [
+         (str(P1), "event_dead_letter", "crisis_lookup dead-letters")]
+@@ -136,6 +138,39 @@ def test_an_empty_answer_says_so_and_names_nobody(env) -> None:
+     assert (code, out.splitlines()[-1], env.written) == (0, "(0 rows)", [])
+ 
+ 
++def test_the_events_that_no_service_could_send_are_shown_after_one_row_for_each_patient(env) -> None:
++    """WS-13.F9: the only place that names the person while Kafka is down and the event is not a dead letter yet."""
++    env.rows = [{"id": uuid4(), "event_type": "safety.crisis.detected", "user_id": P1, "created_at": AT, "status": "PENDING",
++                 "retry_count": 3, "next_retry_at": None, "source_service": service}
++                for service in ("safety-service", "orchestrator-service")]
++    code, out, err = _run(env, "unsent-events", *OPERATOR)
++    assert (code, out.splitlines()[-1]) == (0, "(2 rows)"), err
++    assert [name.strip() for name in out.splitlines()[0].split("|")] == [
++        "id", "event_type", "user_id", "created_at", "status", "retry_count", "next_retry_at", "source_service"]
++    assert out.count(str(P1)) == 2 and "safety-service" in out and "orchestrator-service" in out
++    assert [(r["event_type"], r["subject_user_id"], r["resource_type"], r["action"], r["details"]) for r in env.written] == [
++        ("phi_read", str(P1), "event_outbox", "crisis_lookup unsent-events", '{"count":2}')]
++
++
++@pytest.mark.parametrize("view, looked_at", [
++    ("dead-letters", ("solace-group-notifications", "outbox:", "unsent-events")),
++    ("unsent-events", ("event_outbox", "every service", "dead-letters")),
++    ("open-alerts", ("no event that did not reach notification-service", "dead-letters", "unsent-events"))])
++def test_an_empty_answer_says_where_it_looked(env, view, looked_at) -> None:
++    """WS-13.F9: an empty list must not read as "nobody is waiting" when only one place was looked at."""
++    env.rows = []
++    code, out, err = _run(env, view, *OPERATOR)
++    assert (code, out.splitlines()[-1]) == (0, "(0 rows)")
++    last = err.splitlines()[-1]
++    assert last.startswith("crisis_lookup: no row") and [word for word in looked_at if word not in last] == []
++
++
++def test_the_views_look_for_every_event_type_that_pages() -> None:
++    for view in ("dead-letters", "unsent-events"):
++        (listed,) = re.findall(r"event_type IN \(([^)]+)\)", cli.VIEWS[view].sql)
++        assert {name.strip("' ") for name in listed.split(",")} == CRISIS_PAGE_EVENT_TYPES, view
++
++
+ def test_a_value_cannot_move_the_cursor_of_the_terminal(env) -> None:
+     env.rows = [_letter(P1, error_type="Bad\x1b[2J\nError")]
+     _, out, _ = _run(env, "dead-letters", *OPERATOR)
+@@ -304,7 +339,7 @@ def test_the_runbook_uses_the_command_and_keeps_psql_for_a_service_that_does_not
+     before, after = text.split("### When no notification container runs", 1)
+     section = after.split("\n## ", 1)[0]
+     assert "psql" not in before and re.findall(r'-d solace -c "([^"]+)"', section) == [
+-        cli.VIEWS["open-alerts"].sql, cli.VIEWS["dead-letters"].sql]
++        cli.VIEWS["open-alerts"].sql, cli.VIEWS["dead-letters"].sql, cli.VIEWS["unsent-events"].sql]
+     for word in ("name", "time", "alert ids", "incident record"):
+         assert word in section
+     assert "psql -U" not in after.split("\n## ", 1)[1]
+diff --git a/services/notification-service/tests/test_ws13_f9_admin_acknowledges.py b/services/notification-service/tests/test_ws13_f9_admin_acknowledges.py
+new file mode 100644
+index 0000000..1fdf240
+--- /dev/null
++++ b/services/notification-service/tests/test_ws13_f9_admin_acknowledges.py
+@@ -0,0 +1,83 @@
++"""WS-13.F9 (W45-crisis-2): an admin's acknowledgement ends the re-pages and leaves the place that opens the record."""
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import uuid4
++
++import httpx
++import pytest
++from fastapi import FastAPI
++
++sys.path.insert(0, str(Path(__file__).parent))  # the shared helpers, also under the repository's importlib import mode
++
++import notification_repo_contract as contract
++from notification_fakes import FixedClock
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from src import api
++from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository
++
++ALERTS = "/api/v1/notifications/crisis-alerts"
++ADMIN, CLINICIAN = str(uuid4()), str(uuid4())
++RUNBOOK = Path(__file__).resolve().parents[3] / "docs/runbooks/crisis-escalation.md"
++
++
++@pytest.fixture
++def h(monkeypatch):
++    clock, repo, rows = FixedClock(), InMemoryCrisisAlertRepository(), []
++
++    async def audit(event_type, **fields):
++        rows.append((event_type.value, fields["action"], fields["actor_id"], fields["subject_user_id"]))
++
++    monkeypatch.setattr(api, "audit", audit)
++    app = FastAPI()
++    app.include_router(api.crisis_router)
++    app.state.crisis_alerts, app.state.clock = repo, clock
++    who = {}
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        token_type=TokenType.ACCESS, permissions=[], mfa=True, **who)
++    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
++
++    async def acknowledge(ep, user_id, *roles):
++        who.update(user_id=user_id, roles=list(roles))
++        answer = await client.post(f"{ALERTS}/{ep.alert_id}/acknowledge", json={"level": ep.max_level})
++        assert (answer.status_code, answer.json()["status"]) == (200, "acknowledged")
++        return answer.json()["user_id"]
++
++    return SimpleNamespace(repo=repo, clock=clock, client=client, rows=rows, acknowledge=acknowledge)
++
++
++@pytest.mark.parametrize("by_link_first", [False, True], ids=["open", "after-a-link"])
++async def test_a_clinician_is_recorded_after_an_admin(h, by_link_first) -> None:
++    ep = await contract.open_episode(h.repo, h.clock)
++    if by_link_first:
++        token = await h.repo.issue_ack_token(ep.alert_id, recipient_hash="a" * 64, now=h.clock(), ttl_seconds=86_400)
++        assert (await h.client.post(f"{ALERTS}/ack/{token}", data={"level": ep.max_level})).status_code == 200
++        h.rows.clear()
++    acked_at = h.clock()
++    assert await h.acknowledge(ep, ADMIN, "admin") is None
++    stored = await h.repo.get(ep.alert_id)
++    assert (stored.status, stored.acknowledged_by, stored.acknowledged_at) == ("acknowledged", None, acked_at)
++    h.clock.advance(300)
++    # the patient is named, which is what opens the record (D-21)
++    assert await h.acknowledge(ep, CLINICIAN, "clinician") == str(ep.user_id)
++    stored = await h.repo.get(ep.alert_id)
++    assert (str(stored.acknowledged_by), stored.acknowledged_at) == (CLINICIAN, acked_at)
++    # who acknowledged is in the trail; an admin after the link changed nothing
++    done = [("crisis_alert_acknowledged", "acknowledge", who, str(ep.user_id)) for who in (ADMIN, CLINICIAN)]
++    assert h.rows == (done[1:] if by_link_first else done)
++
++
++async def test_an_admin_who_is_a_clinician_too_takes_the_place(h) -> None:
++    ep = await contract.open_episode(h.repo, h.clock)
++    assert await h.acknowledge(ep, CLINICIAN, "admin", "clinician") == str(ep.user_id)
++    assert str((await h.repo.get(ep.alert_id)).acknowledged_by) == CLINICIAN
++
++
++def test_the_runbook_says_that_an_admin_does_not_take_the_place() -> None:
++    section = RUNBOOK.read_text(encoding="utf-8").split("## Acknowledging a crisis alert\n", 1)[1].split("\n## ", 1)[0]
++    (line,) = (line for line in section.splitlines() if "admin's acknowledgement" in line)
++    for needle in ("ends the re-pages", "opens no record", "clinician still has to do step 3"):
++        assert needle in line, needle
+diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
+index f29395a..387ca2c 100644
+--- a/tests/bootstrap/test_mvp_036_alert_rules.py
++++ b/tests/bootstrap/test_mvp_036_alert_rules.py
+@@ -3,7 +3,7 @@
+ fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
+ 
+ Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
+-import math, re, subprocess, time, uuid
++import ast, math, re, subprocess, time, uuid
+ from functools import partial
+ from pathlib import Path
+ import pytest, yaml
+@@ -141,6 +141,41 @@ def _section(title):
+     doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
+     return doc.split(f"\n## {title}\n", 1)[1].split("\n## ", 1)[0]
+ 
++def _crisis_publishers():
++    """The services that build a crisis event, or keep one in memory for another try, by their name in compose."""
++    found = set()
++    for path in (REPO / "services").glob("*/src/**/*.py"):
++        source = path.read_text(encoding="utf-8")
++        if "CrisisDetectedEvent" in source or "EventPublishRetrier" in source:
++            called = {ast.unparse(n.func).rsplit(".", 1)[-1] for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call)}
++            if called & {"CrisisDetectedEvent", "EventPublishRetrier"}:
++                found.add(path.relative_to(REPO / "services").parts[0].replace("_", "-"))
++    return found
++
++@pytest.mark.parametrize("title,needles", [
++    ("CrisisOutboxBacklog", ("**Escalate**",)), ("DLQUnresolved", ("A group `outbox:<service>`",)),
++    ("CrisisEventPublishFailures", ("5. ", "**Escalate**")), ("ContainerUnhealthy", ("5. ", "**Escalate**")),
++    ("CrisisRecordLost", ("3. ",))])
++def test_the_runbook_names_every_service_that_publishes_crisis_events(title, needles):
++    """WS-13.F9: a service that is left out sends the operator to its owner, and no clinician hears of the page."""
++    publishers = _crisis_publishers()
++    assert "safety-service" in publishers and len(publishers) >= 2   # so the search works
++    lines = [line for line in _section(title).splitlines() if line.startswith(needles)]
++    assert len(lines) == len(needles), title
++    for line in lines:
++        assert {name for name in publishers if name not in line} == set(), (title, line[:40])
++    assert not re.search(r"\b(these|those) two\b|\bthe two services\b", _section(title)), title
++
++def test_the_runbook_leads_from_an_undelivered_event_to_the_person():
++    # the metric counts, and names nobody: without the command the operator has no user id for the clinician
++    command = "docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup {} --operator"
++    for title, view in (("DLQUnresolved", "dead-letters"), ("CrisisOutboxBacklog", "unsent-events")):
++        section = _section(title)
++        assert command.format(view) in section and "by phone" in section and "(crisis-escalation.md#" in section, title
++    # every unsent crisis event goes to the clinical lead, whichever service it was
++    escalate = _section("DLQUnresolved").split("**Escalate**", 1)[1]
++    assert "whichever service" in escalate and "crisis event" in escalate
++
+ @pytest.mark.parametrize("alert", COUNTER_ALERTS)
+ def test_the_runbook_of_a_held_alert_asks_whether_the_failure_still_happens(alert):
+     # the mail stays "firing" for an hour after the last failure, so the text must not say or imply "now"
+diff --git a/tests/bootstrap/test_mvp_114_log_shipping.py b/tests/bootstrap/test_mvp_114_log_shipping.py
+index 4d2cbd3..a001a99 100644
+--- a/tests/bootstrap/test_mvp_114_log_shipping.py
++++ b/tests/bootstrap/test_mvp_114_log_shipping.py
+@@ -226,12 +226,22 @@ def test_every_log_alert_exists_in_two_parts_and_matches_the_event_field_only():
+             # `json` makes a label of every field: only the aggregation keeps a user id out of the mail
+             assert expr.startswith("sum by (service) (count_over_time("), alert
+         if alert == "ConsentClaimUnavailable":
+-            assert "[10m])) > 5" in rule["expr"] and twin["expr"] == rule["expr"].replace("[10m])) > 5", "[5m])) > 0")
++            # the twin needs the same number of lines (WS-13.F9): one passing fault mails nobody through either of them
++            assert "[10m])) > 5" in rule["expr"]
++            assert twin["expr"] == f'{rule["expr"]} and {rule["expr"].replace("[10m])) > 5", "[5m])) > 0")}'
+         else:
+             # an hour, so that a line that was shipped late, or a restart of Loki, loses no alert
+             assert "[1h])) > 0" in rule["expr"] and twin["expr"] == rule["expr"].replace("[1h]", "[5m]"), alert
+ 
+ 
++def test_the_fragment_says_which_command_keeps_the_order():
++    """WS-13.F9: `up --force-recreate` stops alloy, loki and the database before the services: the comment must not hide it."""
++    text = (REPO / FRAGMENT).read_text(encoding="utf-8")
++    comment = " ".join(text.split("\n  user-service: &shipped", 1)[0].rsplit("\n\n", 1)[1].replace("#", " ").split())
++    assert "`stop` and `down`" in comment and "`up --force-recreate`" in comment
++    assert "docs/runbooks/deploy.md" in comment
++
++
+ def test_log_alert_annotations_carry_no_log_line_and_have_a_runbook_section():
+     doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
+     for rule in _log_rules():
+@@ -505,7 +515,7 @@ def _alerted_events():
+     """Every event name that a rule of the file matches, with the alternatives of a group written out."""
+     events = set()
+     for rule in _log_rules():
+-        (matcher,) = re.findall(r'\| json \| event=~?"([^"]+)"', rule["expr"])
++        (matcher,) = set(re.findall(r'\| json \| event=~?"([^"]+)"', rule["expr"]))   # one event, also in a rule of two parts
+         names = _names(matcher)
+         assert all(re.fullmatch(r"\w+", name) for name in names), matcher
+         events |= set(names)
+@@ -744,6 +754,8 @@ def test_every_log_alert_reaches_alertmanager_without_a_field_of_the_line(pipeli
+     records = [{"event": event, **ids} for matcher, _ in LOG_ALERTS.values() for event in _names(matcher)]
+     records += [{"event": "consent_claim_unavailable", **ids, "n": n} for n in range(6)]
+     pipeline.emit("safety-service", _say(*records) + "; sleep 600")
++    # five in ten minutes are passing faults (WS-13.F9): neither part of the alert may speak of them
++    pipeline.emit("personality-service", _say(*({"event": "consent_claim_unavailable", **ids, "n": n} for n in range(5))) + "; sleep 600")
+     # an event name anywhere but in the event field pages nobody
+     pipeline.emit("analytics-service", _say({"event": "request_completed", "request_id": "safety_crisis_record_lost"}) + "; sleep 600")
+ 
+@@ -752,11 +764,19 @@ def test_every_log_alert_reaches_alertmanager_without_a_field_of_the_line(pipeli
+         names = {(a["labels"]["alertname"], a["labels"].get("failing")) for a in answer}
+         return answer if names >= {(n, f) for n in LOG_ALERTS for f in (None, "now")} else None
+ 
+-    found = _wait("every log alert in Alertmanager", alerts, timeout=240)
++    _wait("every log alert in Alertmanager", alerts, timeout=240)
++    _wait("the five lines", lambda: len(pipeline.lines('{service="personality-service"} |= "consent_claim_unavailable"')) == 5)
++    time.sleep(65)   # two more looks of the ruler (evaluation_interval 30s)
++    found = alerts()
++    assert found
+     for alert in found:
+         assert alert["labels"].get("service") == "safety-service", alert["labels"]
+         assert set(alert["labels"]) <= {"alertname", "service", "severity", "path", "failing"}, alert["labels"]
+         assert ids["user_id"] not in json.dumps(alert)
++    # both parts are in one group: one mail, not two
++    groups = pipeline.get("alertmanager", "http://127.0.0.1:9093/api/v2/alerts/groups")
++    (consent,) = (g for g in groups if g["labels"]["alertname"] == "ConsentClaimUnavailable")
++    assert consent["labels"]["service"] == "safety-service" and len(consent["alerts"]) == 2
+ 
+ 
+ @pytest.mark.integration
+diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
+index 36a98e8..f8b7a8e 100644
+--- a/tests/deploy/test_mvp_242_docs_truth.py
++++ b/tests/deploy/test_mvp_242_docs_truth.py
+@@ -406,10 +406,12 @@ def test_every_compose_block_goes_to_the_directory_of_the_release_that_runs():
+ 
+ 
+ def test_the_upgrade_notes_the_time_that_a_restore_needs():
+-    upgrade, = (b for b in _blocks(_part("Upgrade")) if "docker compose build" in b)
++    upgrade, = (b for b in _blocks(_part("Upgrade")) if "docker compose up -d --force-recreate" in b)
+     time, = (i for i, line in enumerate(upgrade) if line.startswith("date -u +%Y-%m-%dT%H:%M:%SZ"))
+-    assert upgrade.index("docker compose build") < time < upgrade.index("docker compose up -d --force-recreate")
++    assert time < upgrade.index("docker compose up -d --force-recreate")
+     text = _part("Upgrade")
++    # the services write their last lines while they stop (WS-13.F9): the time comes after that too
++    assert text.index("docker compose build") < text.index("(#stop-the-services-in-order)") < text.index("date -u +")
+     assert text.index("backup backup-now") < text.index("date -u +")
+     assert "--target-time YYYY-MM-DDTHH:MM:SSZ" in _read("deploy/backup/solace-restore.sh")
+ 
+diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
+index 9b4e328..548720d 100644
+--- a/tests/deploy/test_mvp_352_deploy_runbook.py
++++ b/tests/deploy/test_mvp_352_deploy_runbook.py
+@@ -4,6 +4,7 @@ import ast
+ import json
+ import os
+ import re
++import secrets
+ import select
+ import shutil
+ import subprocess
+@@ -16,6 +17,7 @@ import structlog
+ import yaml
+ 
+ from deploy.env.registry import (
++    APP_SERVICES,
+     SERVICE_KEYS,
+     file_secret_sources,
+     load_registry,
+@@ -585,3 +587,151 @@ def test_the_backup_runbook_keeps_the_archived_files_of_an_older_key():
+     older = row.split("older than the last key rotation", 1)[1].split("Its own key cannot open it", 1)[0]
+     assert "Leave it in `wal/`" in older and "ove it out" not in older
+     assert "keep it until a restore is proved" in row
++
++
++# --- the order in which a running stack stops (WS-13.F9, W45-events-1) ---------------------------------------------
++
++DEPLOY_RUNBOOK = (REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8")
++STOP_SECTION = "Stop the services in order"
++STOP_LINK = "deploy.md#stop-the-services-in-order"
++RECREATE = "docker compose up -d --force-recreate"
++# a shell with a small image that is here already (the autoheal service's)
++DUMMY_IMAGE = "willfarrell/autoheal:1.2.0@sha256:31f580ef0279eaced5b38d631b08c474d70d8403c1c2fdd6ddcf2e879d5f3f7c"
++
++
++def _sections(text):
++    """``(title, text)`` of every part under a heading, also of a ``###`` one."""
++    parts = re.split(r"^#{2,3} (.+)$", text, flags=re.M)
++    return list(zip(parts[1::2], parts[2::2], strict=True))
++
++
++def test_the_services_stop_before_a_running_stack_is_recreated():
++    """`up --force-recreate` alone stops Postgres first: a crisis of that moment is held in memory only, and lost."""
++    assert dict(_sections(DEPLOY_RUNBOOK)).keys() >= {STOP_SECTION}
++    # stopped by `down` (Rollback), or a dev stack, where nobody is waiting for help
++    other = {("deploy", "Rollback"), ("secrets", "Dev: your own generated secrets (optional)"),
++             ("secrets", "Clean the keys out of a working-tree `.env` (owner, once)")}
++    seen = set()
++    for name, text in (("deploy", DEPLOY_RUNBOOK), ("DEPLOY", DEPLOY), ("secrets", SECRETS_RUNBOOK)):
++        for title, part in _sections(text):
++            command = re.search(rf"^ *{RECREATE}|`{RECREATE}`", part, re.M)
++            if command is None or title == STOP_SECTION:
++                continue
++            seen.add((name, title))
++            if (name, title) not in other:
++                link = "(#stop-the-services-in-order)" if name == "deploy" else STOP_LINK
++                assert link in part[:command.start()], (name, title)
++    assert seen >= other | {("deploy", "Upgrade"), ("DEPLOY", "6.5 Start"), ("secrets", "Change a secret on a running stack"),
++                            ("secrets", "Rotate a secret"), ("secrets", "Rotate the audit key"), ("secrets", "Database passwords")}
++    down = dict(_sections(DEPLOY_RUNBOOK))["Rollback"]
++    assert down.index("docker compose down") < down.index(RECREATE)
++
++
++def test_the_order_is_written_down_once():
++    stops = [(name, line) for name, text in (("deploy", DEPLOY_RUNBOOK), ("DEPLOY", DEPLOY), ("secrets", SECRETS_RUNBOOK))
++             for line in re.findall(r"^ *docker compose stop [a-z].*$", text, re.M)]
++    assert stops and {name for name, _ in stops} == {"deploy"}
++    # the names stand in one command, all nine of them
++    apps, = (line.split()[3:] for _, line in stops if "safety-service" in line)
++    assert sorted(apps) == sorted(APP_SERVICES)
++
++
++def test_the_stop_section_says_what_a_line_of_loss_asks_for():
++    text = dict(_sections(DEPLOY_RUNBOOK))[STOP_SECTION]
++    flat = " ".join(text.split())
++    assert re.search(r"on-call clinical lead[^.]*by phone", flat) and "`user_id`" in flat and "incident record" in flat
++    assert "alerting.md#from-a-user-id-to-help" in text and "alerting.md#crisiseventpublishfailures" in text
++    assert "137" in flat   # a service that was killed writes no such line
++    # the search finds every line that the code writes for something that was lost at a stop
++    pattern, = re.findall(r"grep -E '([^']+)'", text)
++    for event in ("safety_crisis_record_lost", "therapy_crisis_publish_retry_abandoned", "chat_refused_messages_left_at_stop",
++                  "diagnosis_unread_crises_lost", "orchestrator_crisis_watches_lost"):
++        assert re.search(pattern, json.dumps({"event": event, "level": "critical"})), event
++    assert not re.search(pattern, json.dumps({"event": "safety_service_stopped", "note": "nothing_lost_here"}))
++    # and says what each kind needs
++    for event in ("safety_crisis_record_lost", "_crisis_publish_retry_abandoned", "chat_refused_messages_left_at_stop",
++                  "diagnosis_unread_crises_lost"):
++        assert event in text, event
++
++
++class _Dummies:
++    """The strict stack as compose sees it (names, dependencies, order), with a shell in every container."""
++
++    def __init__(self, config, tmp_path):
++        self.name, self.file = f"ws13f9-{secrets.token_hex(4)}", tmp_path / "dummies.json"
++        self.services = config["services"]
++        conditions = [d["condition"] for s in self.services.values() for d in (s.get("depends_on") or {}).values()]
++        assert "service_healthy" in conditions   # so the graph is the real one
++        once = {name for s in self.services.values() for name, d in (s.get("depends_on") or {}).items()
++                if d["condition"] == "service_completed_successfully"}
++        lost = json.dumps({"event": "safety_crisis_record_lost", "user_id": "00000000-0000-4000-8000-00000000c0de"})
++        services = {}
++        for name, service in self.services.items():
++            says = f"echo '{lost}'; " if name == "safety-service" else ""
++            services[name] = {
++                "image": DUMMY_IMAGE, "network_mode": "none", "stop_grace_period": "20s",
++                "entrypoint": ["/bin/sh", "-c", "exit 0" if name in once else
++                               f"trap \"{says.replace(chr(34), chr(92) + chr(34))}sleep 1; exit 0\" TERM; while true; do sleep 0.2; done"],
++                "healthcheck": {"test": ["CMD", "true"], "interval": "1s", "start_period": "0s"},
++                "depends_on": service.get("depends_on") or {}}
++        self.file.write_text(json.dumps({"name": self.name, "services": services}), encoding="utf-8")
++        self.env = _scrubbed_env() | {"COMPOSE_FILE": str(self.file), "COMPOSE_PROJECT_NAME": self.name}
++
++    def bash(self, script, check=True):
++        # the runbook's directory does not exist here, and the project is this one's
++        out = subprocess.run(["bash", "-c", "cd() { :; }\n" + script], env=self.env, cwd=self.file.parent,  # noqa: S603, S607
++                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, check=False)
++        assert not check or out.returncode == 0, out.stderr[-2000:]
++        return out.stdout
++
++    def stopped_during(self, script):
++        """The services whose container ended while ``script`` ran, in that order, and what it printed."""
++        # listened to from the start: the daemon remembers its last 256 events only, and every health check is one
++        listener = ["docker", "events", "--filter", "event=die", "--filter",
++                    f"label=com.docker.compose.project={self.name}", "--format",
++                    '{{.TimeNano}} {{index .Actor.Attributes "com.docker.compose.service"}}']
++        with subprocess.Popen(listener, env=self.env, stdout=subprocess.PIPE, text=True) as events:  # noqa: S603
++            time.sleep(2)
++            shown = self.bash(script)
++            time.sleep(2)
++            events.terminate()
++            seen, _ = events.communicate(timeout=30)
++        rows = sorted((int(at), name) for at, name in (line.split() for line in seen.splitlines()))
++        return [name for _, name in rows], shown
++
++
++@pytest.fixture
++def dummies(render, tmp_path):
++    stack = _Dummies(render("strict", fragments=("docker-compose.observability.yml", "docker-compose.backup.yml")).config, tmp_path)
++    try:
++        stack.bash("docker compose up -d --wait; docker compose ps --services | grep -qx caddy")
++        yield stack
++    finally:
++        stack.bash("docker compose down -v --timeout 1", check=False)
++        assert stack.bash(f"docker ps -aq --filter label=com.docker.compose.project={stack.name}") == ""
++
++
++BACKENDS = {"postgres", "redis", "kafka", "loki", "alloy"}
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_the_documented_order_keeps_the_database_until_the_services_have_stopped(dummies):
++    # what compose does by itself, and why the section exists: the database goes while every service still runs
++    alone, _ = dummies.stopped_during(RECREATE)
++    first_app = min(alone.index(name) for name in APP_SERVICES)
++    assert {"postgres", "kafka", "alloy"} <= set(alone[:first_app]), alone
++
++    blocks = re.findall(r"^ *```bash\n(.*?)^ *```$", dict(_sections(DEPLOY_RUNBOOK))[STOP_SECTION], re.M | re.S)
++    stopped, shown = dummies.stopped_during("\n".join(blocks))
++    assert not BACKENDS & set(stopped), stopped            # they still run: the last lines were stored and shipped
++    assert set(stopped) == {"autoheal", "caddy", *APP_SERVICES}, stopped
++    assert stopped.index("autoheal") < stopped.index("caddy") < min(stopped.index(name) for name in APP_SERVICES)
++    assert stopped.index("orchestrator-service") < stopped.index("safety-service")   # its last turns are still checked
++    # the check of the section shows the line, with the person in it
++    assert "safety_crisis_record_lost" in shown and "00000000-0000-4000-8000-00000000c0de" in shown
++
++    after, _ = dummies.stopped_during(RECREATE)
++    assert BACKENDS <= set(after) and not {"caddy", *APP_SERVICES} & set(after), after
++    states = dict(line.split() for line in dummies.bash("docker compose ps -a --format '{{.Service}} {{.State}}'").splitlines())
++    assert {states[name] for name in ("caddy", "autoheal", *APP_SERVICES)} == {"running"}
+diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py
+index b2e085e..0a6d33c 100644
+--- a/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py
++++ b/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py
+@@ -181,6 +181,61 @@ async def test_ws13_f6_the_command_shows_what_psql_shows_and_names_every_patient
+     assert result.ok is True and result.checked == 3
+ 
+ 
++async def test_ws13_f9_the_person_is_found_wherever_the_event_was_left(db) -> None:
++    """An event that its service could not send: in the outbox first, then a dead letter of the group ``outbox:<service>``."""
++    async def letter(group: str, event_type: str, *, resolved: bool = False) -> str:
++        user, event = uuid4(), uuid4()
++        await _superuser(
++            db, "INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, event_type, event_id, user_id,"
++                " error_message, error_type, resolved) VALUES ($1, $2, 't', 't', $3, $4, $5, 'synthetic', 'TimeoutError', $6)",
++            uuid4(), group, event_type, event, user, resolved)
++        if group.startswith("outbox:"):  # as the publisher leaves it
++            await stored(group.removeprefix("outbox:"), "FAILED", event_type, user=user, event=event)
++        return str(user)
++
++    async def stored(service: str, status: str, event_type: str = "safety.crisis.detected", *, user=None, event=None) -> str:
++        user = user or uuid4()
++        await _superuser(
++            db, "INSERT INTO event_outbox (id, source_service, event_id, event_type, event_payload, aggregate_id, topic,"
++                " partition_key, status) VALUES ($1, $2, $3, $4, '{}'::jsonb, $5, 'solace.safety', 'k', $6)",
++            uuid4(), service, event or uuid4(), event_type, user, status)
++        return str(user)
++
++    crisis, publishers = "safety.crisis.detected", ("safety-service", "orchestrator-service", "therapy-service", "diagnosis-service")
++    gave_up = {await letter(f"outbox:{service}", crisis): f"outbox:{service}" for service in publishers}
++    gave_up |= {await letter("outbox:safety-service", "safety.escalation.triggered"): "outbox:safety-service",
++                await letter("solace-group-notifications", crisis): "solace-group-notifications"}
++    # not a page: another event, another reader of the same event, and one that was sent in the end
++    await letter("outbox:memory-service", "memory.stored")
++    await letter("solace-group-analytics", crisis)
++    await letter("outbox:therapy-service", crisis, resolved=True)
++    waiting = {await stored(service, status): (service, status) for service, status in zip(
++        publishers, ("PENDING", "PUBLISHING", "PENDING", "FAILED"), strict=True)}  # the last: its dead letter was never written
++    await stored("safety-service", "PUBLISHED")
++    await stored("safety-service", "PENDING", "safety.assessment.completed")
++
++    letters, unsent = _look(db, "dead-letters"), _look(db, "unsent-events")
++    assert (letters.returncode, unsent.returncode) == (0, 0), letters.stderr[-800:] + unsent.stderr[-800:]
++    assert {row[2]: row[7] for row in _cells(letters.stdout)} == gave_up
++    assert {row[2]: (row[7], row[4]) for row in _cells(unsent.stdout)} == waiting
++    rows = await _trail(db)
++    assert [(r["event_type"], r["resource_type"], r["actor_id"]) for r in rows] == [
++        ("phi_read", "event_dead_letter", "operator:j.doe")] * 6 + [("phi_read", "event_outbox", "operator:j.doe")] * 4
++    assert {r["subject"] for r in rows[:6]} == set(gave_up) and {r["subject"] for r in rows[6:]} == set(waiting)
++    assert (await audit_runtime.verify_chain()).ok is True
++
++
++async def test_ws13_f9_the_queries_of_the_runbook_run_in_psql_quotes(db) -> None:
++    """The fallback for a service that does not run gives the same columns."""
++    for view in crisis_lookup.VIEWS.values():
++        assert '"' not in view.sql and "$" not in view.sql and "!" not in view.sql  # it stands between double quotes in a shell
++        conn = await asyncpg.connect(db.dsn_app, timeout=30)
++        try:
++            assert tuple(a.name for a in (await conn.prepare(view.sql)).get_attributes()) == view.columns
++        finally:
++            await conn.close()
++
++
+ async def test_ws13_f6_without_the_trail_the_command_shows_nothing_but_in_an_emergency(db) -> None:
+     episode = await contract.open_episode(PostgresCrisisAlertRepository(db.app_pool), FixedClock())
+     await _superuser(db, "REVOKE INSERT ON audit_events FROM PUBLIC, solace_app")
+diff --git a/tests/scripts/test_state_lock.py b/tests/scripts/test_state_lock.py
+index adf20ac..edceb63 100644
+--- a/tests/scripts/test_state_lock.py
++++ b/tests/scripts/test_state_lock.py
+@@ -84,6 +84,10 @@ class Copy:
+                     Path("docs/mvp/data/tasks.json")):
+             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+             shutil.copyfile(ROOT / rel, self.root / rel)
++        # The live tracker has hardly a todo row left once the program is nearly done; the tests need eight.
++        tracker = self.root / "docs/mvp/TRACKER.md"
++        text = tracker.read_text(encoding="utf-8")
++        tracker.write_bytes(re.sub(r"(?m)^(\| \[?WS-.*\| )`done`( \|[^|\n]*\|)$", r"\1`todo`\2", text, count=20).encode())
+         shutil.copytree(ROOT / PLANS, self.root / PLANS)
+         (self.root / STATE / "ledger").mkdir(parents=True, exist_ok=True)
+         self.progress.write_text(PROGRESS_SEED, encoding="utf-8", newline="\n")

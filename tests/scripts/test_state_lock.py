@@ -84,6 +84,10 @@ class Copy:
                     Path("docs/mvp/data/tasks.json")):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / rel, self.root / rel)
+        # The live tracker has hardly a todo row left once the program is nearly done; the tests need eight.
+        tracker = self.root / "docs/mvp/TRACKER.md"
+        text = tracker.read_text(encoding="utf-8")
+        tracker.write_bytes(re.sub(r"(?m)^(\| \[?WS-.*\| )`done`( \|[^|\n]*\|)$", r"\1`todo`\2", text, count=20).encode())
         shutil.copytree(ROOT / PLANS, self.root / PLANS)
         (self.root / STATE / "ledger").mkdir(parents=True, exist_ok=True)
         self.progress.write_text(PROGRESS_SEED, encoding="utf-8", newline="\n")
