@@ -39,7 +39,7 @@ store: for a user who signed up with Google the link is the only way in, so it m
 deleted earlier, an erasure that then fails would leave an account that its password alone opens (MVP-344). The report of
 the erasure still counts both.
 
-This service's own erasure is the first half. The seven services in
+This service's own erasure is the first half. The services in
 ``EXPECTED_ERASURE_SERVICES`` erase their data on ``user.deleted`` and each answers with
 ``user.erasure.completed``; an erasure is complete when all of them have (MVP-029, D-24).
 
@@ -93,7 +93,9 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-# Every service that holds a user's data and must report its erasure. Not analytics-service: it holds no PHI (D-18).
+# Every service that holds a user's data and must report its erasure. analytics-service holds no PHI store (D-18), but
+# dead letters that name the user (WS-18.F2). A request keeps the list it was made with, so a change here holds no
+# request open.
 EXPECTED_ERASURE_SERVICES = (
     "orchestrator-service",
     "safety-service",
@@ -102,6 +104,7 @@ EXPECTED_ERASURE_SERVICES = (
     "memory-service",
     "personality-service",
     "notification-service",
+    "analytics-service",
 )
 ERASURE_TRACKER_GROUP = "solace-group-erasure-user-service"
 

@@ -37,7 +37,10 @@ session state to this store on every mutation and reads-through on a cache miss
   6. every write also sets ``session_version:{id}`` to ``"<version>:<stamp of the write>"``, in the same
      transaction. A worker whose copy has that version AND that stamp has no need of the blob
      (:meth:`RedisSessionRepository.is_current`). The version alone would not do: a key that Redis has
-     lost starts its versions again, and the copy of an equal version can hold another risk.
+     lost starts its versions again, and the copy of an equal version can hold another risk;
+  7. a risk belongs to the person (WS-15.F5): ``user_risk:{user_id}`` has the highest risk, the flags and the newest
+     windows of all their sessions, whichever took it and however that one went (:meth:`RedisSessionRepository.share_risk`).
+     Encrypted like a session, it lives as long as one after its last change, and goes with an erasure.
 Tracked under REV-16 / C.1. Unit-verified with fakeredis (``test_redis_session_repository.py``,
 ``test_session_durability_wiring.py``); real-Redis multi-worker verification is B.3.
 
@@ -65,7 +68,7 @@ from solace_security.phi_codec import PHICodec, PHIDecryptError
 
 from ..domain.entities import TherapySessionEntity
 from ..domain.models import SessionState
-from ..domain.service import CRISIS_WINDOWS, known_risk, watch_has_time
+from ..domain.service import CRISIS_WINDOWS, known_risk, open_windows, risk_runs, watch_has_time
 from ..domain.session_manager import SessionErased, SessionRemoved, SessionRepository, erasure_lock_end
 from ..schemas import (
     HomeworkDTO,
@@ -78,6 +81,8 @@ logger = structlog.get_logger(__name__)
 
 # What the ciphertext of a session is bound to, next to its user.
 BLOB_FIELD = "therapy_session_blob"
+# The same for the risk of a person.
+RISK_FIELD = "therapy_user_risk"
 # How long the marker of a removed session stays: longer than an access token and any running turn.
 REMOVED_MARKER_TTL_SECONDS = 7200
 # How long the marker of an erased user stays. It refuses the user only for ERASURE_LOCK_SECONDS; after that it still tells
@@ -89,6 +94,8 @@ _ERASED = ""
 _MAX_WATCH_RETRIES = 5
 # Of so many sessions does a store remember which write the copy of this process is.
 MAX_KNOWN_WRITES = 4096
+# So many chats, the newest ones, does the risk of a person name.
+MAX_RISK_CHATS = 50
 
 
 def marker_key(kind: str, entity_id: UUID) -> str:
@@ -147,6 +154,9 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
         "crisis_watch_until": session.crisis_watch_until.isoformat() if session.crisis_watch_until else None,
         "checkin_turns_left": session.checkin_turns_left,
         "checkin_until": session.checkin_until.isoformat() if session.checkin_until else None,
+        "risk_seen_here": session.risk_seen_here,
+        "chat_session_id": str(session.chat_session_id) if session.chat_session_id else None,
+        "risk_chats": {str(chat): at.isoformat() for chat, at in session.risk_chats.items()},
         "engagement_score": session.engagement_score,
         "session_rating": session.session_rating,
         "version": session.version,
@@ -155,13 +165,19 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
 
 
 def _windows_of(data: dict[str, Any]) -> dict[str, Any]:
-    """The crisis watch and the time of the check-in in a stored value. One of an older version has neither."""
-    fields: dict[str, Any] = {}
+    """The crisis watch and the time of the check-in in a stored value, and whether its risk was seen in that session. One
+    of an older version has neither time, and does not say where: then it was there, which keeps the strict side."""
+    fields: dict[str, Any] = {"risk_seen_here": data.get("risk_seen_here", True)}
     for name in CRISIS_WINDOWS:
         until = data.get(f"{name}_until")
         fields[f"{name}_turns_left"] = data.get(f"{name}_turns_left", 0)
         fields[f"{name}_until"] = datetime.fromisoformat(until) if until else None
     return fields
+
+
+def _risk_chats_of(data: dict[str, Any]) -> dict[UUID, datetime]:
+    """In which chats the risk of a stored value was seen, and when. One of an older version names none."""
+    return {UUID(chat): datetime.fromisoformat(at) for chat, at in data.get("risk_chats", {}).items()}
 
 
 def _dict_to_session(data: dict[str, Any]) -> SessionState:
@@ -185,6 +201,8 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
         current_risk=known_risk(data.get("current_risk")),
         safety_flags=data.get("safety_flags", []),
         **_windows_of(data),
+        chat_session_id=UUID(data["chat_session_id"]) if data.get("chat_session_id") else None,
+        risk_chats=_risk_chats_of(data),
         engagement_score=data.get("engagement_score", 0.0),
         session_rating=data.get("session_rating"),
         version=data.get("version", 0),
@@ -226,15 +244,28 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
     """Merge the clinically load-bearing fields of ``committed`` INTO ``target`` so a
     concurrent update can never LOSE a safety escalation (REV-16): ``safety_flags``
     becomes a union and ``current_risk`` is taken as the higher (never downgraded).
-    The newest crisis watch of the two stays, and the newest time of the check-in.
+    The newest crisis watch of the two stays, and the newest time of the check-in. Both are copies of one session: for
+    the risk of another session there is :func:`take_risk`.
 
     Used on a CAS conflict where ``target`` carries the caller's in-flight change and
     ``committed`` is the state another worker just persisted — after the merge,
     ``target`` reflects BOTH workers' safety signals.
     """
-    merge_risk(target, committed)
+    take_risk(target, committed)
+    target.risk_seen_here = target.risk_seen_here or committed.risk_seen_here
+
+
+def take_risk(target: SessionState, known: SessionState) -> None:
+    """Bring the risk, the flags and the windows of ``known``, another session of the same person, into ``target``, and the
+    chats in which the risk was seen."""
+    merge_risk(target, known)
     for name in CRISIS_WINDOWS:
-        _merge_window(target, committed, name)
+        _merge_window(target, known, name)
+    if known.risk_chats:
+        chats = {**known.risk_chats, **target.risk_chats}
+        for chat, at in known.risk_chats.items():
+            chats[chat] = max(chats[chat], at)
+        target.risk_chats = dict(sorted(chats.items(), key=lambda seen: seen[1])[-MAX_RISK_CHATS:])
 
 
 def _merge_window(target: SessionState, committed: SessionState, name: str) -> None:
@@ -326,6 +357,9 @@ class RedisSessionRepository(SessionRepository):
 
     def _user_count_key(self, user_id: UUID) -> str:
         return f"{self._settings.key_prefix}session_count:{user_id}"
+
+    def _risk_key(self, user_id: UUID) -> str:
+        return f"{self._settings.key_prefix}user_risk:{user_id}"
 
     # -- Which write a copy is --
 
@@ -709,6 +743,79 @@ class RedisSessionRepository(SessionRepository):
         logger.debug("therapy_session_deleted_redis", session_id=str(session_id))
         return int(deleted)
 
+    # -- The risk of a person --
+
+    def _seal_risk(self, risk: SessionState) -> str:
+        """The stored value of what ``share_risk`` keeps of a person: codes, times and the ids of chats, and nothing of what
+        they said."""
+        data = _session_to_dict(risk, 0)
+        text = json.dumps({name: value for name, value in data.items()
+                           if name in ("current_risk", "safety_flags", "risk_chats")
+                           or name.startswith(tuple(CRISIS_WINDOWS))})
+        return text if self._codec is None else self._codec.encrypt(text, field=RISK_FIELD, owner_id=risk.user_id)
+
+    def _open_risk(self, stored: str | None, user_id: UUID) -> tuple[SessionState | None, bool]:
+        """What is stored of the person's risk, and whether anybody can read it. A value that nobody can read counts as
+        HIGH from now on: that is strict, but it ends, because the caller replaces the value."""
+        if stored is None:
+            return None, True
+        risk, readable = SessionState(user_id=user_id), True
+        try:
+            data = json.loads(stored if self._codec is None else
+                              self._codec.decrypt(stored, field=RISK_FIELD, owner_id=user_id))
+            for name, value in _windows_of(data).items():
+                setattr(risk, name, value)
+            risk.current_risk, risk.safety_flags = known_risk(data["current_risk"]), list(data["safety_flags"])
+            risk.risk_chats = _risk_chats_of(data)
+        except (KeyError, TypeError, ValueError, AttributeError, PHIDecryptError) as e:
+            logger.error("therapy_user_risk_unreadable", error_type=type(e).__name__)
+            risk, readable = SessionState(user_id=user_id, current_risk=RiskLevel.HIGH), False
+            open_windows(risk, CRISIS_WINDOWS)
+        risk.risk_seen_here = False
+        return risk, readable
+
+    async def share_risk(self, known: SessionState) -> SessionState | None:
+        """Bring the risk that ``known`` has into the record of its user, and return what that has then: the risk of the
+        person over all their sessions, on any worker. None when there is none.
+
+        A session without a risk only asks. The record starts with a risk whose window runs; after that it only goes up,
+        and an old copy cannot start a window again. :class:`SessionErased` when a worker has erased the user."""
+        if not self._initialized or self._client is None:
+            raise RuntimeError("therapy session redis not initialized; cannot share a risk")
+        from redis.exceptions import WatchError
+
+        key, erasure = self._risk_key(known.user_id), marker_key("erasure", known.user_id)
+
+        def raised(stored: str | None) -> tuple[SessionState | None, bool]:
+            before, readable = self._open_risk(stored, known.user_id)
+            if before is None and not risk_runs(known):
+                return None, False
+            after = replace(before, safety_flags=list(before.safety_flags)) if before else SessionState(
+                user_id=known.user_id)
+            take_risk(after, known)
+            return after, after != before or not readable
+
+        risk, changed = raised(await self._client.get(key))
+        if not changed:
+            return risk
+        for _ in range(_MAX_WATCH_RETRIES):
+            async with self._client.pipeline() as pipe:
+                try:
+                    await pipe.watch(key, erasure)
+                    stored, erased = await pipe.mget(key, erasure)
+                    until = _lock_end(erased)
+                    if until is not None and known.started_at < until:
+                        raise SessionErased(known.session_id, until)
+                    risk, changed = raised(stored)
+                    if changed:
+                        pipe.multi()
+                        pipe.set(key, self._seal_risk(risk), ex=self._settings.session_ttl)
+                        await pipe.execute()
+                    return risk
+                except WatchError:
+                    continue
+        raise SessionPersistConflict(known.session_id)
+
     async def get_session_count(self, user_id: UUID) -> int:
         """The number of the user's last session: it goes up with each new one, and is never below the number of a
         session that is written."""
@@ -730,7 +837,7 @@ class RedisSessionRepository(SessionRepository):
 
         First sets the marker of the user (:meth:`erased_until`): from then on every write of
         any worker is refused, so nothing comes after what this deletes. Then deletes, in one step,
-        every session of the user's index, the index itself and the per-user session
+        every session of the user's index, the index itself, the risk of the user and the per-user session
         counter — so nothing keyed to this user survives in Redis. Each session leaves
         its removal marker, without clinical data. Safe to repeat. Returns the
         number of session records removed (bookkeeping keys are not counted).
@@ -743,7 +850,8 @@ class RedisSessionRepository(SessionRepository):
         index_key = self._user_index_key(user_id)
         session_ids = [UUID(sid) for sid in await self._client.smembers(index_key)]
         async with self._client.pipeline() as pipe:
-            pipe.delete(index_key, self._user_count_key(user_id), *map(self._version_key, session_ids))
+            pipe.delete(index_key, self._user_count_key(user_id), self._risk_key(user_id),
+                        *map(self._version_key, session_ids))
             for session_id in session_ids:
                 pipe.set(marker_key("removal", session_id), _ERASED, ex=REMOVED_MARKER_TTL_SECONDS)
             for session_id in session_ids:

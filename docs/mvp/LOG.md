@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-27 (18:02 UTC): W0 to W5 on the branch; no lane running; 331 of 334 done; left only for the owner
+- HEAD `689f344` (18:02 UTC, the last progress save). The W5 landing commit follows at about 18:09 UTC. `main` is `1a720d3` and is untouched; the owner merges the PR at the end.
+- Evidence on the final tree (controller): all 28 unit suites 52,021 passed; the one red, `test_mvp_008 [.venv/x]`, comes from the linked `.venv` of a worktree. Coverage 88.6; every floor holds. Container groups 3,899 passed; `solace_testing` 1,349; `tests/build` 471; live 166 of 166. No file and no test lost.
+- No lane is running and none is unfinished. Every patch in `wip/` and `pending/` has landed; never apply one again.
+- Tracker (set by the controller): 331 of 334 done.
+- Left, all for the owner: WS-05.19 (AWS release gate; X-01, X-07); WS-12.13 and the removal half of WS-03.15.
+- Before the launch (owner): X-05; X-01 and X-07; X-06; the SMS provider under a BAA; the pilot user list; the mobile app is connected then. After the launch: X-15 and X-04.
+- To rehearse on the staging host: the restore checklist and the rollback.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-27 (16:13 UTC): W5 joined in `w4fix` (final tree `9a837e0`); coverage floors hold; landing next
 - HEAD `003f387` ("W5: account takeover fix joined; last two follow-ups in review"). Tracker (set by the controller): 330 of 334 done; 2 in review; 1 in progress; 1 to do.
 - Joined in `w4fix`: WS-15.F5 (`19befe1`; 15,780 merge tests); WS-08.F4 (`badc4d0`; 4,548); WS-08.F5 (`aa57544`, `ac4c0a7`; 13,367); WS-15.F6 (`fb06bc1`, `9a837e0`). The final W5 tree is `9a837e0`; it is not landed yet, and each save keeps it as `wip/full/w4fix.patch`.

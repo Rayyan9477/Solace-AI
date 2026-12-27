@@ -128,12 +128,14 @@ services:
       - data
     logging: *default-logging
 
-  # No depends_on, so `run` never starts postgres, and no build: pg-backup builds the image.
+  # No depends_on, so `run` never starts postgres. It builds, like pg-restore: a shell without SOLACE_IMAGE_TAG would else
+  # run the scripts of whatever release was built as `dev`, or stop without an image, in the middle of an incident (WS-03.F7).
   backup:
     <<: *hardening
     profiles: ["ops"]
+    build: *build
     image: *image
-    pull_policy: never
+    pull_policy: build
     entrypoint: ["solace-backup-cli"]
     environment:
       <<: *backup-env

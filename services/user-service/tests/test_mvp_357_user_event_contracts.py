@@ -18,7 +18,7 @@ from src.domain.service import UserService
 EVENTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "events"
 # Written out: the coverage guard (tests/contracts/test_contract_coverage.py) looks for each pair by name.
 PAIRS = ("user__orchestrator", "user__safety", "user__therapy", "user__diagnosis", "user__memory",
-         "user__personality", "user__notification")
+         "user__personality", "user__notification", "user__analytics")
 
 
 class _Plane:

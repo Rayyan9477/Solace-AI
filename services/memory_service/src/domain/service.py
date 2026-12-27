@@ -466,17 +466,21 @@ class MemoryService(ServiceBase):
                                current_message: str | None, token_budget: int,
                                include_safety: bool, include_therapeutic: bool,
                                retrieval_query: str | None,
-                               priority_topics: list[str]) -> ContextAssemblyResult:
+                               priority_topics: list[str], *,
+                               summarize_previous: bool = False) -> ContextAssemblyResult:
         """Assemble context for LLM within token budget.
 
         The turns are those of ``session_id`` alone; without one there are none. With a durable store
         the context also has the previous session's summary, known facts and the crisis history, and
-        ``MemoryPersistenceError`` is raised when any of these cannot be read. The first context of a
-        session consolidates the user's earlier sessions, see ``_consolidate_previous_session``.
+        ``MemoryPersistenceError`` is raised when any of these cannot be read. With ``summarize_previous`` the
+        first context of a session consolidates the user's earlier sessions, see ``_consolidate_previous_session``.
+        Only the caller that stores the turns under ``session_id`` may ask for it: with any other id the chat that is
+        still running would count as an earlier session, and be summarized halfway (WS-15.F5).
         """
         start_time = time.perf_counter()
         self._stats["total_assemblies"] += 1
-        await self._consolidate_previous_session(user_id, session_id)
+        if summarize_previous:
+            await self._consolidate_previous_session(user_id, session_id)
         if self._context_assembler:
             turns = await self._stored_session_turns(user_id, session_id, self._context_assembler.max_recent_messages)
             previous_summary, facts = await self._context_background(user_id, session_id)

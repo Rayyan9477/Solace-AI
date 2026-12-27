@@ -37,7 +37,9 @@ docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.
 
 **A changed secret does not reach a running container.** Compose does not compare the content of the files. After a
 change in `.env`, in `SOLACE_SECRETS_DIR` or of the overlay, `docker compose up -d` answers `Running` and every service
-keeps the old value, also one that you revoked. Recreate the whole stack:
+keeps the old value, also one that you revoked. Recreate the whole stack. **In strict, first
+[stop the services in order](deploy.md#stop-the-services-in-order)**: this command alone stops the database before the services, and
+a crisis of that moment would be lost.
 
 ```bash
 docker compose up -d --force-recreate      # strict: with the same --env-file and -f options as always
@@ -411,8 +413,9 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
 
 Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
 
-Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render and `docker compose up -d --force-recreate` with all of the
-stack's files (DEPLOY.md, sections 5 and 6). Check that every service is healthy, then revoke the old value.
+Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render, [the stop in order](deploy.md#stop-the-services-in-order) and `docker compose up -d --force-recreate`
+with all of the stack's files (DEPLOY.md, sections 5 and 6). During a restore, do not run this line; go back to the
+[checklist of the backup runbook](backup-restore.md#before-the-services-start-again). Check that every service is healthy, then revoke the old value.
 At that start `pg-backup` takes a new base backup, whose manifest names the new keys. Until it is complete, a restore needs the
 keys of before as well; `docker compose run --rm backup status` tells.
 
@@ -439,7 +442,7 @@ retire_audit_key "$FILE" && new_value AUDIT_HMAC_KEY
 ```
 
 Then finish as for every rotation (above): `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3
-and 4), checkpoint, shipment, render, and recreate **all services in one rollout** with
+and 4), checkpoint, shipment, render, [the stop in order](deploy.md#stop-the-services-in-order), and recreate **all services in one rollout** with
 `docker compose up -d --force-recreate`; a service left out keeps signing with the old key. On the host, check the whole
 trail; the answer must be `"ok": true`:
 
@@ -468,7 +471,9 @@ can add rows that pass, so treat a row signed with it after the rollout as forge
 ### Database passwords
 
 The roles keep the password of the first start, so change them in the database too. On the host, after the render and with
-the two `COMPOSE_` variables of DEPLOY.md, section 6. Services cannot reach the database between the first and the last line.
+the two `COMPOSE_` variables of DEPLOY.md, section 6. The first line replaces the database, and the services cannot reach it before
+the last one, so first [stop the services in order](deploy.md#stop-the-services-in-order). They start again with the last line. During a restore, do not run
+this line; go back to the [checklist of the backup runbook](backup-restore.md#before-the-services-start-again).
 
 ```bash
 docker compose up -d --force-recreate --wait postgres

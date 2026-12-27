@@ -370,7 +370,7 @@ async def _turn_ready(asm: ContextAssembler, **settings):
 async def test_mvp_194_memory_reaches_the_llm_as_pinned_context() -> None:
     memory, history = _Memory(), [{"role": "user", "content": "hello"}]
     orch, llm, sid = await _turn_ready(_assembler(memory))
-    result = await orch.process_message(sid, UID, NORMAL, history, outbound_headers=HEADERS)
+    result = await orch.process_message(sid, UID, NORMAL, history, outbound_headers=HEADERS, chat_session_id=sid)
     [call] = llm.calls
     assert call["pinned_context"] == PINNED
     assert call["conversation_history"] == history and "User prefers walks." not in str(call["conversation_history"])
@@ -433,7 +433,7 @@ async def _prompt(message: str, **stored) -> list[dict]:
         return httpx.Response(200, json={**BODY, "assembled_context": out.assembled_context})
 
     orch, llm, sid = await _turn_ready(_assembler(memory))
-    result = await orch.process_message(sid, UID, message, [], outbound_headers=HEADERS)
+    result = await orch.process_message(sid, UID, message, [], outbound_headers=HEADERS, chat_session_id=sid)
     assert result.degraded == []
     [call] = llm.calls
     return UnifiedLLMClient(LLMClientSettings())._build_messages(

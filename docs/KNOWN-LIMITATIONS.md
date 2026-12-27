@@ -128,8 +128,17 @@ the level of the plan is.
 - A therapy session stays 14 days in the encrypted session store (Redis), so
   that the first message after a pause can still end it. Users are not told
   this yet ([release/PRR.md](release/PRR.md)).
+- Beside the session, the risk of a person stays in the same store, encrypted,
+  up to 14 days after its last change: its level, category codes and times, and
+  the ids of the chats in which it was seen, but nothing of what the person
+  wrote. It stays when they delete a chat, and goes when the account is erased.
+- No memory decay runs in the pilot: every memory keeps its full strength, and
+  none is archived. Decay runs only when a caller of the memory service asks for
+  it (`POST /consolidate` with `apply_decay`, or `/session/end` with
+  consolidation), and no service, script or schedule calls either route.
 - Archival of memories is off (`MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL=false`)
-  until the clinical sign-off. Memories still lose strength, but none is archived.
+  until the clinical sign-off. Setting it to `true` has no effect by itself:
+  whoever turns it on has to add something that triggers decay too.
 - No service publishes `session.message.received`, so the analytics reports
   count no messages.
 
@@ -175,6 +184,14 @@ the level of the plan is.
   operator: a recovery code logs them in but does not move the second factor
   to a new phone
   ([clinician onboarding](runbooks/clinician-onboarding.md#a-lost-second-factor)).
+- Linking a Google account asks for the password only, and the link stays when the
+  second factor is not given; a sign-in with it still asks for that factor. A person
+  cannot see or remove a single link yet, only all of them with a new password.
+  Afterwards a Google account can be linked again only if it has the address of the
+  account. One with another address (it was changed at Google since) opens a new, empty
+  account instead; the person gets back in with the address of the account and the new
+  password ([API](api/auth.md#a-google-account-with-another-address)). The same holds
+  after an operator reset.
 
 ---
 
@@ -276,8 +293,19 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
 [backup runbook](runbooks/backup-restore.md)). What remains:
 
 - **Redis, Kafka and Weaviate are not backed up.** On a new host Redis has forgotten
-  every revoked token, so the runbook rotates the signing key after a restore. Events
-  in Kafka are sent again from the outbox; Weaviate holds copies.
+  every revoked token, so the runbook rotates the signing key after a restore. Only
+  events that had not reached Kafka are sent again from the outbox. One that Kafka had
+  and no service had dealt with is lost with the host: `scripts/db/crisis_events.sql`
+  lists the crisis events among them, and a person has to follow them up. Weaviate holds
+  copies.
+- **Weaviate may keep copies of memories that are newer than the restored time.** A restore on
+  the same host leaves its volume alone, so these copies have no row in Postgres any more.
+  Staging and production do not have this: they refuse to start with `WEAVIATE_ENABLED=true`.
+  In development, `scripts.erase_accounts` also removes the copies of the person whom it
+  erases, while Weaviate runs. No command removes only the newer ones. To clear all of them,
+  stop memory-service, run `docker compose --profile vector rm -sf weaviate`, remove the volume
+  whose name ends in `_weaviate_data` (`docker volume ls`, `docker volume rm`), and start both
+  again. No command fills it again from Postgres; today no search reads these copies.
 - **Without the bucket the backups go with the host.** On the AWS staging host the
   database is on the data volume and the local copy of the backups on the root disk.
   On another host both are on the same disk unless `BACKUP_TARGET_DIR` is on a volume
@@ -288,7 +316,21 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
   exist yet (X-01).
 - **An erased account stays in the encrypted backups** for up to 35 days on the host and
   about 37 days in the bucket, because S3 rounds each step up (D-24). A restore to an
-  earlier time brings it back; a person has to erase it again.
+  earlier time brings it back; a person has to erase it again, with
+  `scripts.erase_accounts` and the list that was written before the restore. When the
+  old database is lost, there is no list of the last minutes.
+- **A restore to an earlier time brings back old passwords, second factors and the
+  on-call list.** The runbook ends the old credentials, with the links to Google accounts,
+  and corrects the list before Caddy starts. The people concerned find that the password is
+  refused, and "Forgot password" helps.
+- **Four things are left to a person after a restore.** No command can do them yet: suspend an account
+  again that had been suspended; take a surplus assignment to a care team away again; record a
+  withdrawn consent again; tell a person by mail that their password was ended. The runbook
+  names the accounts for the first three, and says who tells whom.
+- **A consent that was withdrawn after the restored time is granted again.** The runbook
+  names the people, and no command records the withdrawal for them: they have to repeat
+  it in the app. Until then a crisis page can show the contact details of somebody who had
+  withdrawn that consent.
 - **Without `BACKUP_ENCRYPTION_KEY` no backup can be read.** The escrow for it is built
   ([Escrow](runbooks/secrets.md#escrow)), but the escrow list is empty until the owner
   names the two custodians (X-07). Until then the SOPS file and its history are the only

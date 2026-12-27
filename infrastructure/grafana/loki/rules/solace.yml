@@ -127,7 +127,7 @@ groups:
           runbook_url: docs/runbooks/alerting.md#crisiseventnotpublished
 
       - alert: CrisisWatchNotKept
-        expr: sum by (service) (count_over_time({service=~".+"} |~ "therapy_crisis_not_kept" | json | event="therapy_crisis_not_kept" [1h])) > 0
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "(therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported)" | json | event=~"(therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported)" [1h])) > 0
         labels:
           severity: page
           path: crisis
@@ -136,7 +136,7 @@ groups:
           runbook_url: docs/runbooks/alerting.md#crisiswatchnotkept
 
       - alert: CrisisWatchNotKept
-        expr: sum by (service) (count_over_time({service=~".+"} |~ "therapy_crisis_not_kept" | json | event="therapy_crisis_not_kept" [5m])) > 0
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "(therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported)" | json | event=~"(therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported)" [5m])) > 0
         labels:
           severity: page
           path: crisis
@@ -276,7 +276,7 @@ groups:
           summary: "{{ $labels.service }} erased an account and did not end its sessions, seen in the last 5 minutes"
           runbook_url: docs/runbooks/alerting.md#erasedaccountsessionsnotrevoked
 
-      # more than 5 in 10 minutes; one is a passing fault
+      # more than 5 in 10 minutes; one is a passing fault. The second part needs as many, and ends 5 minutes after the last
       - alert: ConsentClaimUnavailable
         expr: sum by (service) (count_over_time({service=~".+"} |~ "consent_claim_unavailable" | json | event="consent_claim_unavailable" [10m])) > 5
         labels:
@@ -286,7 +286,7 @@ groups:
           runbook_url: docs/runbooks/alerting.md#consentclaimunavailable
 
       - alert: ConsentClaimUnavailable
-        expr: sum by (service) (count_over_time({service=~".+"} |~ "consent_claim_unavailable" | json | event="consent_claim_unavailable" [5m])) > 0
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "consent_claim_unavailable" | json | event="consent_claim_unavailable" [10m])) > 5 and sum by (service) (count_over_time({service=~".+"} |~ "consent_claim_unavailable" | json | event="consent_claim_unavailable" [5m])) > 0
         labels:
           severity: page
           failing: now

@@ -4,6 +4,7 @@ import ast
 import json
 import os
 import re
+import secrets
 import select
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ import structlog
 import yaml
 
 from deploy.env.registry import (
+    APP_SERVICES,
     SERVICE_KEYS,
     file_secret_sources,
     load_registry,
@@ -512,7 +514,414 @@ def test_limitations_name_what_the_backup_does_not_cover():
         assert needle in text, needle
 
 
+# --- after a restore (WS-03.F7) ------------------------------------------------------------------------------------
+
+LIST = "/etc/solace/restore-list.json"
+ONBOARDING = (REPO / "docs/runbooks/clinician-onboarding.md").read_text(encoding="utf-8")
+
+
+def _raw_step(text, heading):
+    return re.split(r"\n#{2,3} ", text.split(f"\n### {heading}", 1)[1], maxsplit=1)[0]
+
+
+def _in_order(text, *needles):
+    at = -1
+    for needle in needles:
+        found = text.find(needle, at + 1)
+        assert found > at, f"{needle!r} is missing, or comes too early"
+        at = found
+
+
+def test_what_a_restore_loses_is_written_down_before_it_and_while_nobody_can_change_it():
+    choose = _raw_step(BACKUP_RUNBOOK, "Choose the point")
+    _in_order(choose, "docker compose stop caddy", "scripts.restore_list --since", "scripts.restore_list --compare")
+    assert LIST in choose and "ids, times and flags" in " ".join(choose.split())
+    # when the old database is gone
+    flat = " ".join(choose.split())
+    assert "15 minutes" in flat and re.search(r"[Rr]estore everything first", flat) and "fallback mailbox" in flat
+
+
+def _as_operator(tmp_path, block, docker):
+    """Run a block of the runbook with another ``docker`` and with /etc/solace and /opt/solace in ``tmp_path``."""
+    (tmp_path / "etc").mkdir(exist_ok=True)
+    (tmp_path / "opt/scripts/db").mkdir(parents=True, exist_ok=True)
+    script = f"docker() {{\n{docker}\n}}\n" + block.replace("/etc/solace", f"{tmp_path}/etc").replace("/opt/solace", f"{tmp_path}/opt")
+    return subprocess.run(["bash", "-c", script], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)  # noqa: S603, S607
+
+
+def test_the_list_is_for_root_only_and_a_second_run_does_not_replace_it(tmp_path):
+    """After the restore the same command would write an empty list over the only copy."""
+    block = _bash_block(_raw_step(BACKUP_RUNBOOK, "Choose the point"), "set -C")
+    block = block.replace("<TARGET_TIME>", "2026-12-25T09:30:00Z")
+    first = _as_operator(tmp_path, block, """case "$*" in *--since*) echo '{"first": 1}';; esac""")
+    path = tmp_path / "etc/restore-list.json"
+    assert path.read_text(encoding="utf-8") == '{"first": 1}\n', first.stderr
+    assert path.stat().st_mode & 0o777 == 0o600
+    _as_operator(tmp_path, block, """case "$*" in *--since*) echo '{"second": 1}';; esac""")
+    assert "first" in path.read_text(encoding="utf-8")
+
+
+DEPLOY_RUNBOOK = (REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8")
+
+
+def _list_blocks():
+    """Every block of the runbooks that writes the first list."""
+    return [block for text in (BACKUP_RUNBOOK, DEPLOY_RUNBOOK) for block in re.findall(r"```bash\n(.*?)```", text, re.S)
+            if "scripts.restore_list --since" in block and "--also" not in block]
+
+
+def test_a_refused_list_leaves_no_file_in_the_way_of_the_next_try(tmp_path):
+    """The shell opens the file before the command runs: an empty one would refuse the repeat, and --also could not read it."""
+    blocks = _list_blocks()
+    assert len(blocks) == 3   # before a restore, at a rollback, and when the new release keeps Postgres from starting
+    for number, block in enumerate(blocks):
+        home = tmp_path / str(number)
+        home.mkdir()
+        block = re.sub(r"<\w+>", "2026-12-25T09:30:00Z", block)
+        path = home / "etc/restore-list.json"
+        refused = _as_operator(home, block, """case "$*" in *--since*) return 2;; esac""")
+        assert not path.exists(), refused.stderr
+        again = _as_operator(home, block.replace("--since", "--first --since"), """case "$*" in *--first*) echo '{"first": 1}';; esac""")
+        assert path.read_text(encoding="utf-8") == '{"first": 1}\n', again.stderr
+        kept = _as_operator(home, block, """case "$*" in *--since*) return 2;; esac""")
+        assert path.read_text(encoding="utf-8") == '{"first": 1}\n' and "cannot overwrite" in kept.stderr
+
+
+def test_the_runbook_says_what_to_do_when_the_list_is_refused():
+    [refusal] = [part for part in re.split(r"\n(?=- |\n)", _raw_step(BACKUP_RUNBOOK, "Choose the point"))
+                 if "`this database was restored after that time`" in part]
+    flat = " ".join(refusal.split())
+    assert "nothing was written" in flat and "a-second-restore-in-the-same-incident" in flat
+    assert re.search(r"repeat the block with `--since <TARGET_TIME> --first`", flat)
+
+
+def test_a_restore_to_a_later_time_than_the_first_names_the_older_timeline():
+    """The newer timeline accepts that time and gives the same too early database again (test_ws03_f7_second_restore.py)."""
+    flat = {name: " ".join(text.split()) for name, text in (
+        ("second", _raw_step(BACKUP_RUNBOOK, "Choose the point").split("#### A second restore", 1)[1]), ("check", _points()[2]))}
+    for name, text in flat.items():
+        assert "`--timeline <n>`" in text and "recovered_to" in text, name
+        assert "`restoring ..., timeline <n>`" in text, name   # where the number comes from
+    [late] = [part for part in re.split(r"\n(?=- )", _points()[2]) if "begins_too_late" in part]
+    late = " ".join(late.split())
+    # the option belongs to both ways out, so it comes before the choice
+    _in_order(late, "`--timeline <n>`", "`since=`", "without `--target-time`", "a-second-restore-in-the-same-incident")
+    row = next(line for line in BACKUP_RUNBOOK.splitlines() if line.startswith("| `the present database is on timeline"))
+    assert "later" in row and "older number" in row
+    log = (REPO / "deploy/backup/solace-restore.sh").read_text(encoding="utf-8")
+    assert 'log "restoring $backup_id, timeline $FOLLOW"' in log
+
+
+def test_the_older_timeline_is_only_for_a_time_before_the_first_restore_was_made():
+    """What was written after that moment is on the newer one alone (test_ws03_f7_second_restore.py). So every place that sends
+    the operator to the older timeline says up to when it reaches, and what to do for a time after that."""
+    second = _raw_step(BACKUP_RUNBOOK, "Choose the point").split("#### A second restore", 1)[1]
+    rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in second.splitlines() if line.startswith("| ")][1:]
+    assert len(rows) == 3
+    before, between, after = rows
+    assert before[0].startswith("A time before") and "Leave it out" in before[1]
+    assert "the moment when you made the first restore" in between[0] and "everything up to that moment" in between[0]
+    assert "`--timeline <n>`" in between[1]
+    assert after[0].startswith("A time after you made the first restore") and "Leave it out" in after[1] and "newer" in after[1]
+
+    parts = [" ".join(part.split()) for part in re.split(r"\n(?=- |\n|\| )", BACKUP_RUNBOOK)]
+
+    def place(start):
+        [found] = [part for part in parts if part.startswith(start)]
+        return found
+
+    for start in ("- `pg-restore` does the same", "**`--timeline <n>`** follows", "| `the present database is on timeline"):
+        text = place(start)
+        assert re.search(r"before the moment when (you made it|it was made)", text), start
+        assert re.search(r"after (you made it|it was made)", text) and re.search(r"leave (the option|it) out|newer number", text), start
+        assert "a-second-restore-in-the-same-incident" in text, start
+    # the refusal of a time after it offers "none for everything", which would be everything up to the first restore only
+    refused = place("| `the target time is later than the last archived change")
+    assert re.search(r"after (you made|an earlier restore was made)", refused) and "leave `--timeline` out" in refused
+    # the check of the restored time must not send to the older one for every time
+    [look] = [part for part in re.split(r"\n(?=- )", _points()[2]) if "Look first that" in part]
+    assert "`--timeline <n>`" not in look and "a-second-restore-in-the-same-incident" in look
+
+
+def test_after_more_than_one_restore_the_number_comes_from_the_manifest():
+    """Every restore begins a timeline of its own, a wrong one too. Then "the newer one" of the table is the wrong one, and the
+    question that the script asks without the option leads back to it (WS-03.F7-R3-CRITICAL-1)."""
+    second = _raw_step(BACKUP_RUNBOOK, "Choose the point").split("#### A second restore", 1)[1]
+    before_the_table = " ".join(second.split("\n| What you want back", 1)[0].split())
+    assert "The table is for **one** earlier restore" in before_the_table and "a wrong one included" in before_the_table
+    rule = before_the_table.split("The table is for **one** earlier restore", 1)[1]
+    assert "always give `--timeline <n>`" in rule and "`completed_at`" in rule and "`manifest.json`" in rule
+    # A wrong restore has just been made at both places, so neither may send the operator to the table.
+    [look] = [part for part in re.split(r"\n(?=- )", _points()[2]) if "Look first that" in part]
+    [refused] = [line for line in BACKUP_RUNBOOK.splitlines() if line.startswith("| `the target time is later than the last arch")]
+    for text in (" ".join(look.split()), refused):
+        assert "more than one restore" in text and "the table" not in text
+
+
+SECRETS_RUNBOOK = (REPO / "docs/runbooks/secrets.md").read_text(encoding="utf-8")
+EVERYTHING = re.compile(r"docker compose up(?: --?[a-z-]+)*[ \t]*(?=`|\n|$)")   # an ``up`` that names no service
+
+
+def _points():
+    """The points of the checklist, by number."""
+    text = _raw_step(BACKUP_RUNBOOK, "Before the services start again")
+    return {int(part.split(".", 1)[0]): part for part in re.split(r"\n\*\*(?=\d+\. )", text)[1:]}
+
+
+def test_the_runbook_knows_what_the_restore_says_about_the_times_of_a_timeline():
+    """WS-08.F4: it refuses a timeline that does not hold the asked time, and cannot when no time was asked for."""
+    script = (REPO / "deploy/backup/solace-restore.sh").read_text(encoding="utf-8")
+    second = " ".join(_raw_step(BACKUP_RUNBOOK, "Choose the point").split("#### A second restore", 1)[1].split())
+    for said, code in (("does not hold the target time", "timeline $FOLLOW does not hold the target time"),
+                       ("`Only --timeline <n> holds the target time`", 'ADVICE="Only $fits holds the target time'),
+                       ("`No timeline holds it`", 'ADVICE="No timeline holds it')):
+        assert said in second and code in script, said
+    assert "cannot check a restore without a `--target-time`" in second and "`recovered_to` must be close" in second
+    assert re.search(r"^\| `timeline \.\.\. does not hold the target time` \|", BACKUP_RUNBOOK, re.M)
+
+
+def test_no_procedure_that_the_checklist_sends_to_starts_everything():
+    """Their last step starts Caddy and the pager: with the erased accounts, the old passwords and the old on-call list."""
+    followed = 0
+    for number, point in _points().items():
+        assert not re.search(r"secrets\.md`", point), f"point {number}: a link shows which section is meant"
+        for path, anchor in re.findall(r"\]\(((?:\.\./)*[\w/.-]+\.md)#([\w-]+)\)", point):
+            text = (REPO / "docs/runbooks" / path).resolve().read_text(encoding="utf-8")
+            sections = {re.sub(r"[^\w -]", "", part.split("\n", 1)[0].lower()).replace(" ", "-"): part
+                        for part in re.split(r"^#{2,4} ", text, flags=re.M)[1:]}
+            if EVERYTHING.search(sections[anchor]):
+                followed += 1
+                flat = " ".join(point.split())
+                assert re.search(r"\*\*[Ll]eave out its last step, `docker compose up -d --force-recreate`", flat), (number, anchor)
+    assert followed   # "Rotate a secret" is one
+
+
+def test_the_database_has_its_present_passwords_before_the_first_command_that_needs_one():
+    """The restored roles have those of the restored time, and the comparison signs in as solace_app."""
+    start = _bash_block(_points()[1], "ALTER ROLE")
+    known = _bash_block(_raw_step(SECRETS_RUNBOOK, "Database passwords"), "ALTER ROLE")
+    assert known.rstrip().endswith("docker compose up -d --force-recreate")
+    assert start.replace("cd /opt/solace\n", "").strip() == known.rstrip().rsplit("\n", 1)[0].strip()
+    assert "scripts.restore_list" not in _points()[1] and "scripts.restore_list" in _points()[2]
+
+
+def test_a_second_restore_of_one_incident_keeps_the_first_list(tmp_path):
+    """The restored database does not know what the first restore lost, and a list of it alone would be almost empty."""
+    choose = _raw_step(BACKUP_RUNBOOK, "Choose the point")
+    assert "another restore move the old one away" not in " ".join(choose.split())
+    block = _bash_block(choose, "--also").replace("<TARGET_TIME>", "2026-12-25T09:30:00Z")
+    (tmp_path / "etc").mkdir()
+    path = tmp_path / "etc/restore-list.json"
+    path.write_text("first", encoding="utf-8")
+    failed = _as_operator(tmp_path, block, """case "$*" in *--also*) echo half; return 1;; esac""")
+    assert path.read_text(encoding="utf-8") == "first", failed.stderr   # a run that failed loses nothing
+    for expected in ("first+", "first++"):   # also at a third restore
+        done = _as_operator(tmp_path, block, """case "$*" in *--also*) printf '%s+' "$(cat)";; esac""")
+        assert path.read_text(encoding="utf-8") == expected, done.stderr
+        assert path.stat().st_mode & 0o777 == 0o600
+        time.sleep(1.1)   # the old ones are named by the second
+    assert sorted(one.read_text(encoding="utf-8") for one in path.parent.iterdir()) == ["first", "first+", "first++"]
+    _as_operator(tmp_path, _bash_block(_points()[11], "shred"), "true")
+    assert list(path.parent.iterdir()) == []
+
+
+def test_the_restored_time_is_compared_with_the_list():
+    assert "--target-time <TARGET_TIME>" in _points()[2] and "begins_too_late" in _points()[2]
+
+
+def test_a_restore_without_a_list_is_checked_as_well():
+    points = _points()
+    assert "scripts.restore_list --no-list" in points[2] and "--no-list" in points[8]
+    assert "leave it out" not in " ".join(points[2].split())
+
+
+def test_every_state_that_the_comparison_can_name_is_explained():
+    code = (REPO / "scripts/restore_list.py").read_text(encoding="utf-8")
+    text = _raw_step(BACKUP_RUNBOOK, "Before the services start again")
+    for state in ("open_again", "lost", "closed_again", "lower_again", "granted_again", "waiting", "account_missing",
+                  "not_in_the_list", "begins_too_late", "active_again", "no_primary_on_call"):
+        assert state in code or state == "active_again"
+        assert state in text, state
+    for wants in ("primary", "backup", "off"):
+        assert f"wants={wants}" in text, wants
+
+
+def test_an_admin_whose_credentials_were_ended_gets_in_from_inside(tmp_path):
+    """Caddy is down: without these calls the point stops at the enrollment token, while nobody is paged."""
+    seen, res, log = _against_a_server(tmp_path, _bash_block(_points()[7], "/auth/mfa/verify"), _bash_block(_points()[7], "enroll/start"))
+    assert res.returncode == 0, res.stderr
+    assert [(method, path) for method, path, _, _ in seen[2:]] == [
+        ("POST", "/api/v1/users/account-setup"), ("POST", "/api/v1/auth/login"),
+        ("POST", "/api/v1/auth/mfa/enroll/start"), ("POST", "/api/v1/auth/mfa/enroll/confirm")]
+    assert {token for _, _, token, _ in seen[4:]} == {"Bearer synthetic-token"} and seen[5][3] == {"code": "123456"}
+    assert "synthetic" not in log and "123456" not in log and "Bearer" not in log
+
+
+def test_the_checklist_after_a_restore_goes_in_the_order_that_leaves_nothing_old_alive():
+    text = _raw_step(BACKUP_RUNBOOK, "Before the services start again")
+    assert list(_points()) == list(range(1, 12))
+    _in_order(text, "docker compose up -d --force-recreate --wait postgres", "ALTER ROLE", "scripts/db/crisis_events.sql",
+              "scripts.restore_list --compare", "AUTH_PRIVATE_KEY_PEM", "grep -vxE 'caddy|notification-service'", "scripts.end_credentials", "/on-call",
+              "scripts.erase_accounts", "up -d --force-recreate notification-service", "scripts.restore_list --compare",
+              "/users/on-call-clinicians", "scripts.send_test_page", "up -d --force-recreate caddy", "Forgot password", "shred -u")
+    # nothing starts Caddy before that, not even by itself
+    started = [line for block in re.findall(r"```bash\n(.*?)```", text, re.S) for line in block.splitlines()
+               if re.search(r"docker compose .*\bup\b", line)]
+    assert [line for line in started if "caddy" not in line and not re.search(r"\b(postgres|notification-service)\b", line)] == []
+    for name, service in yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))["services"].items():
+        assert not {"caddy", "notification-service"} & set(service.get("depends_on") or {}), name
+
+
+def test_the_services_that_start_first_are_all_but_caddy_and_the_pager(tmp_path):
+    block = _bash_block(_raw_step(BACKUP_RUNBOOK, "Before the services start again"), "grep -vxE")
+    log = tmp_path / "log"
+    stub = tmp_path / "bin/docker"   # xargs runs a program, not a function
+    stub.parent.mkdir()
+    stub.write_text(f"#!/bin/sh\ncase \"$*\" in *--services*) printf 'caddy\\nuser-service\\nnotification-service\\npostgres\\n';;"
+                    f" *) echo \"$*\" >> {log};; esac\n", encoding="utf-8")
+    stub.chmod(0o755)
+    res = _as_operator(tmp_path, f"export PATH={stub.parent}:$PATH; {block}", 'command docker "$@"')
+    assert "compose up -d --force-recreate user-service postgres" in log.read_text(encoding="utf-8"), res.stderr
+
+
+def _against_a_server(tmp_path, *blocks):
+    """Blocks of the runbook against a server that writes down what it gets: that, the run, and the command lines."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _answer(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+            seen.append((self.command, self.path, self.headers.get("Authorization"), json.loads(body) if body else None))
+            self.send_response(204)
+            self.end_headers()
+
+        do_GET = do_PUT = do_POST = _answer
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        script = "".join(blocks).replace("<USER_ID>", "u1").replace("<CLINICIAN_ID>", "c1").replace(
+            "http://127.0.0.1:8001", f"http://127.0.0.1:{server.server_port}")
+        script = re.sub(r"\bread -\w+ '[^']*' (\w+)", lambda m: f"{m[1]}='{TYPED[m[1]]}'", script)
+        log = tmp_path / "argv"
+        res = _as_operator(tmp_path, script, f'echo "$*" >> {log}\nshift 4\n"$@"')
+    finally:
+        server.shutdown()
+        server.server_close()
+    return seen, res, log.read_text(encoding="utf-8")
+
+
+TYPED = {"LOGIN": '{"synthetic": "login"}', "FACTOR": '{"synthetic": "factor"}', "TOKEN": "synthetic-token",
+         "SETUP": '{"synthetic": "setup"}', "CODE": "123456"}
+
+
+def test_the_roster_is_corrected_through_the_routes_and_no_token_is_on_a_command_line(tmp_path):
+    seen, res, log = _against_a_server(tmp_path, _bash_block(_points()[7], "/auth/mfa/verify"), _bash_block(_points()[7], "/admin/clinicians/"))
+    assert res.returncode == 0, res.stderr
+    assert [(method, path) for method, path, _, _ in seen] == [
+        ("POST", "/api/v1/auth/login"), ("POST", "/api/v1/auth/mfa/verify"),
+        *[("PUT", "/api/v1/admin/clinicians/u1/on-call")] * 3,
+        ("POST", "/api/v1/admin/assignments"), ("GET", "/api/v1/users/on-call-clinicians")]
+    assert [body for *_, body in seen[:2]] == [json.loads(TYPED["LOGIN"]), json.loads(TYPED["FACTOR"])]
+    assert {token for _, _, token, _ in seen[2:]} == {"Bearer synthetic-token"}
+    assert [body for *_, body in seen[2:5]] == [
+        {"on_call": True, "backup": False}, {"on_call": True, "backup": True}, {"on_call": False, "backup": False}]
+    assert seen[5][3] == {"clinician_id": "c1", "user_id": "u1"}
+    assert "Bearer" not in log and "synthetic" not in log
+
+
+@pytest.mark.parametrize("name", ["docs/runbooks/backup-restore.md", "docs/runbooks/deploy.md", "docs/runbooks/clinician-onboarding.md"])
+def test_every_operator_command_of_the_runbooks_exists_with_its_flags(name):
+    text = (REPO / name).read_text(encoding="utf-8").replace("\\\n", " ")
+    text = re.sub(r" \|\| .*", "", text)   # what a line does when its command fails
+    calls = re.findall(r"^ *(?!#)[^\n#]*\b(scripts\.[a-z_]+)((?: +[^\n|#]*)?)$", "\n".join(
+        re.findall(r"^ *```bash\n(.*?)^ *```$", text, re.M | re.S)), re.M)
+    assert calls
+    for module, argv in calls:
+        source = REPO / f"{module.replace('.', '/')}.py"
+        assert source.is_file(), module
+        code = source.read_text(encoding="utf-8")
+        if "account_batch" in code:
+            code += (REPO / "scripts/account_batch.py").read_text(encoding="utf-8")
+        for flag in re.findall(r"(?<!\S)--[a-z-]+", argv):
+            assert f'"{flag}"' in code, (module, flag)
+
+
+def test_the_first_start_shows_the_waiting_crisis_events_of_every_service():
+    section = _section(DEPLOY, "6.")
+    query = next(line for line in section.splitlines() if "FROM event_outbox" in line)
+    assert "source_service" in query and "source_service =" not in query, query
+
+
+def test_with_a_known_password_the_new_password_comes_before_the_reset():
+    """The reset takes the second factor off, and it alone kept somebody with the password out."""
+    lost = _raw_step(ONBOARDING, "A lost second factor")
+    first = " ".join(lost.split("**The command.**", 1)[0].split())
+    assert re.search(r"somebody else (?:has|may have|knows)[^.]*password[^.]*\. .*\"Forgot password\".*before", first)
+    after = " ".join(lost.split("**What the clinician does next,**", 1)[1].split())
+    assert "Ask for that link **after** the reset, because" not in after
+    assert "unusable" in lost and "It does not change the password." not in " ".join(lost.split())
+
+
 # --- the limitations ----------------------------------------------------------------------------------------------
+
+
+def test_limitations_do_not_promise_that_kafka_events_are_sent_again():
+    """A row is PUBLISHED once the broker has it, and nothing ever sends such a row again."""
+    text = _limitation("### 3.8")
+    assert "Events in Kafka are sent again from the outbox" not in text
+    assert re.search(r"had not reached Kafka[^.]*sent[^.]*\.", text) and "crisis_events.sql" in text
+    assert "scripts.erase_accounts" in text
+    assert re.search(r"consent[^.]*withdr[ae]wn?[^.]*granted again", text)
+
+
+def test_a_rotation_during_a_restore_goes_back_to_the_checklist():
+    """The line starts Caddy and the pager, and the checklist starts them last (WS-08.F4)."""
+    rule = re.compile(r"[Dd]uring a restore, do not run this line; go back to the "
+                      r"\[checklist of the backup runbook\]\(backup-restore\.md#before-the-services-start-again\)\.")
+    passwords = _raw_step(SECRETS_RUNBOOK, "Database passwords")
+    finish = SECRETS_RUNBOOK.split("\nFinish every rotation with", 1)[1].split("\n#", 1)[0]
+    for name, text in (("passwords", passwords), ("finish", finish)):
+        assert len(rule.findall(" ".join(text.split()))) == 1, name
+    # beside the line that it is about: before the block that ends with it, and right behind it in the text
+    assert rule.search(" ".join(passwords.split("```bash", 1)[0].split()))
+    assert re.search(r"`docker compose up -d --force-recreate` with all of the stack's files \([^)]*\)\. During a restore,",
+                     " ".join(finish.split()))
+    assert "\n### Before the services start again\n" in BACKUP_RUNBOOK
+
+
+def test_the_runbooks_say_that_the_google_links_go_with_the_credentials():
+    """WS-08.F4: a Google account that somebody else linked opens the account without the password."""
+    lost = " ".join(_raw_step(ONBOARDING, "A lost second factor").split())
+    assert re.search(r"removes every link to a Google account[^.]*whatever the reason", lost)
+    assert re.search(r"link[^.]*again[^.]*password", lost) and "stores: oauth_accounts=" in lost
+    old = " ".join(_points()[6].split())
+    assert "Google" in old and "`google_links`" in old and re.search(r"link[^.]*again[^.]*new password", old)
+
+
+def test_the_runbook_says_when_the_google_links_stay_and_how_to_read_the_rows():
+    lost = " ".join(_raw_step(ONBOARDING, "A lost second factor").split())
+    [stays] = re.findall(r"\*\*One exception:\*\* an account without a second factor\.(.*?)The audit rows count", lost)
+    assert "`lost_device`" in stays and "`nothing_to_do`" in stays and "links stay" in stays and "`compromised`: it removes them" in stays
+    assert re.search(r"first, `partial` \| `oauth_accounts=<n>` \| So many links were there", lost)
+    assert re.search(r"last, `error` \| `oauth_accounts`, no number \|[^|]*may be gone", lost)
+
+
+def test_limitations_say_what_no_command_can_do_after_a_restore():
+    text = _limitation("### 3.8")
+    [rest] = re.findall(r"No command can[^:]*:(.*?)(?= - \*\*)", text)
+    for needle in ("suspend", "care team", "withdrawn consent", "mail"):
+        assert needle in rest, needle
+    [vectors] = [part for part in re.split(r" - \*\*", text) if part.startswith("Weaviate may keep")]
+    assert "newer than the restored time" in vectors and "WEAVIATE_ENABLED" in vectors
+    assert "docker compose --profile vector rm -sf weaviate" in vectors and "`_weaviate_data`" in vectors and "docker volume rm" in vectors
+    compose = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
+    assert compose["services"]["weaviate"]["profiles"] == ["vector"] and "weaviate_data" in compose["volumes"]
 
 
 def _limitation(title):
@@ -585,3 +994,216 @@ def test_the_backup_runbook_keeps_the_archived_files_of_an_older_key():
     older = row.split("older than the last key rotation", 1)[1].split("Its own key cannot open it", 1)[0]
     assert "Leave it in `wal/`" in older and "ove it out" not in older
     assert "keep it until a restore is proved" in row
+
+
+# --- the order in which a running stack stops (WS-13.F9, W45-events-1) ---------------------------------------------
+
+DEPLOY_RUNBOOK = (REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8")
+STOP_SECTION = "Stop the services in order"
+STOP_LINK = "deploy.md#stop-the-services-in-order"
+RECREATE = "docker compose up -d --force-recreate"
+# a shell with a small image that is here already (the autoheal service's)
+DUMMY_IMAGE = "willfarrell/autoheal:1.2.0@sha256:31f580ef0279eaced5b38d631b08c474d70d8403c1c2fdd6ddcf2e879d5f3f7c"
+
+
+def _sections(text):
+    """``(title, text)`` of every part under a heading, also of a ``###`` one."""
+    parts = re.split(r"^#{2,3} (.+)$", text, flags=re.M)
+    return list(zip(parts[1::2], parts[2::2], strict=True))
+
+
+def test_the_services_stop_before_a_running_stack_is_recreated():
+    """`up --force-recreate` alone stops Postgres first: a crisis of that moment is held in memory only, and lost."""
+    assert dict(_sections(DEPLOY_RUNBOOK)).keys() >= {STOP_SECTION}
+    # stopped by `down` (Rollback), or a dev stack, where nobody is waiting for help
+    other = {("deploy", "Rollback"), ("secrets", "Dev: your own generated secrets (optional)"),
+             ("secrets", "Clean the keys out of a working-tree `.env` (owner, once)")}
+    seen = set()
+    for name, text in (("deploy", DEPLOY_RUNBOOK), ("DEPLOY", DEPLOY), ("secrets", SECRETS_RUNBOOK), ("BRINGUP", BRINGUP)):
+        for title, part in _sections(text):
+            command = re.search(rf"^ *{RECREATE}|`{RECREATE}`", part, re.M)
+            if command is None or title == STOP_SECTION:
+                continue
+            seen.add((name, title))
+            if (name, title) not in other:
+                link = "(#stop-the-services-in-order)" if name == "deploy" else STOP_LINK
+                assert link in part[:command.start()], (name, title)
+    assert seen >= other | {("deploy", "Upgrade"), ("DEPLOY", "6.5 Start"), ("secrets", "Change a secret on a running stack"),
+                            ("secrets", "Rotate a secret"), ("secrets", "Rotate the audit key"), ("secrets", "Database passwords"),
+                            ("BRINGUP", "3. Build + start the stack")}
+    down = dict(_sections(DEPLOY_RUNBOOK))["Rollback"]
+    assert down.index("docker compose down") < down.index(RECREATE)
+    for name in ("docker-compose.yml", "docker-compose.prod.yml"):       # the comments that show the command
+        head, found, _ = (REPO / name).read_text(encoding="utf-8").partition(" up -d --force-recreate")
+        assert found and "docs/runbooks/" + STOP_LINK in head, name
+
+
+def test_the_runbook_says_that_the_other_start_commands_are_for_a_stack_that_does_not_run():
+    """The page sends the operator to the bring-up document, whose section 3 starts a stack that nobody has stopped."""
+    intro = " ".join(DEPLOY_RUNBOOK.split("\n## ", 1)[0].split())
+    assert "](../STAGING-BRINGUP.md)" in intro
+    said, = (sentence for sentence in re.split(r"(?<=\.) ", intro) if "section 3" in sentence)
+    assert "section 3 of [STAGING-BRINGUP.md](../STAGING-BRINGUP.md)" in said and "`docker-compose.prod.yml`" in said
+    assert "stack that does not run" in said
+    assert "after a render too" in intro and "(#stop-the-services-in-order)" in intro.split(said, 1)[1]
+    assert RECREATE in dict(_sections(BRINGUP))["3. Build + start the stack"]
+
+
+def test_every_section_number_of_the_runbook_names_its_document():
+    """This page has no numbered sections, and three of the documents that it names could be "that document"."""
+    text, documents = " ".join(DEPLOY_RUNBOOK.split()), {"DEPLOY": DEPLOY, "STAGING-BRINGUP": BRINGUP}
+    number = r"\d+(?:\.\d+)*"
+    found = re.findall(rf"(?:(DEPLOY|STAGING-BRINGUP)\.md,? )?\bsections? ({number})(?: (?:to|and) ({number}))?"
+                       r"(?: of \[(DEPLOY|STAGING-BRINGUP)\.md\])?", text)
+    assert len(found) == len(re.findall(r"\bsections? \d", text)) > 5
+    for before, first, last, after in found:
+        assert before or after, f"section {first} of which document?"
+        for wanted in filter(None, (first, last)):
+            assert re.search(rf"^#{{2,3}} {re.escape(wanted)}\.? ", documents[before or after], re.M), (before or after, wanted)
+
+
+def test_the_order_is_written_down_once():
+    stops = [(name, line) for name, text in (("deploy", DEPLOY_RUNBOOK), ("DEPLOY", DEPLOY), ("secrets", SECRETS_RUNBOOK))
+             for line in re.findall(r"^ *docker compose stop [a-z].*$", text, re.M)]
+    assert stops and {name for name, _ in stops} == {"deploy"}
+    # all nine of them, each once; notification-service takes the last crisis events of the others, and asks user-service whom
+    # to page
+    apps = [names for _, line in stops if set(names := line.split()[3:]) & set(APP_SERVICES)]
+    assert sorted(sum(apps, [])) == sorted(APP_SERVICES)
+    assert apps[-2:] == [["notification-service"], ["user-service"]]
+
+
+def test_the_stop_section_says_what_a_line_of_loss_asks_for():
+    text = dict(_sections(DEPLOY_RUNBOOK))[STOP_SECTION]
+    flat = " ".join(text.split())
+    assert re.search(r"on-call clinical lead[^.]*by phone", flat) and "`user_id`" in flat and "incident record" in flat
+    assert "alerting.md#from-a-user-id-to-help" in text and "alerting.md#crisiseventpublishfailures" in text
+    assert "137" in flat   # a service that was killed writes no such line
+    # the search finds every line that the code writes for something that was lost at a stop
+    pattern, = re.findall(r"grep -E '([^']+)'", text)
+    for event in ("safety_crisis_record_lost", "therapy_crisis_publish_retry_abandoned", "chat_refused_messages_left_at_stop",
+                  "diagnosis_unread_crises_lost", "orchestrator_crisis_watches_lost"):
+        assert re.search(pattern, json.dumps({"event": event, "level": "critical"})), event
+    assert not re.search(pattern, json.dumps({"event": "safety_service_stopped", "note": "nothing_lost_here"}))
+    # and says what each kind needs
+    for event in ("safety_crisis_record_lost", "_crisis_publish_retry_abandoned", "chat_refused_messages_left_at_stop",
+                  "diagnosis_unread_crises_lost"):
+        assert event in text, event
+
+
+def _stop_blocks():
+    return re.findall(r"^ *```bash\n(.*?)^ *```$", dict(_sections(DEPLOY_RUNBOOK))[STOP_SECTION], re.M | re.S)
+
+
+LOST_LINE = 'safety-service-1  | {"event": "safety_crisis_record_lost", "user_id": "00000000-0000-4000-8000-00000000c0de"}'
+OTHER_LINE = 'loki-1  | level=info msg="nothing of interest"'
+
+
+@pytest.mark.parametrize("logs,shown,not_shown", [
+    (f"echo '{OTHER_LINE}'", "no line about a loss", "COULD NOT BE READ"),
+    (f"echo '{OTHER_LINE}'; echo '{LOST_LINE}'", LOST_LINE, "no line about a loss"),
+    (f"echo '{LOST_LINE}' >&2", LOST_LINE, "no line about a loss"),               # what a container wrote to stderr
+    ("echo 'Error response from daemon' >&2; return 1", "COULD NOT BE READ", "no line about a loss"),
+    (f"echo '{OTHER_LINE}'; return 1", "COULD NOT BE READ", "no line about a loss"),   # it broke off half way
+    (f"echo '{LOST_LINE}'; return 1", LOST_LINE, "no line about a loss"),
+    (f"echo '{LOST_LINE}'; return 1", "COULD NOT BE READ", "no line about a loss"),
+    (":", "COULD NOT BE READ", "no line about a loss"),                             # nothing at all is no answer either
+], ids=["nothing-lost", "lost", "lost-on-stderr", "fails", "breaks-off", "breaks-off-after-the-line", "and-says-so", "empty"])
+def test_the_check_says_that_nothing_was_lost_only_when_the_logs_were_read(logs, shown, not_shown):
+    """The start deletes the logs, so an all-clear that nobody checked loses the user id for good."""
+    block, = (block for block in _stop_blocks() if "logs --since" in block)
+    fakes = 'cd() { :; }\nsleep() { :; }\ndocker() { if [ "$2" = logs ]; then ' + logs + "; fi; }\n"
+    out = subprocess.run(["bash", "-c", fakes + block], env={"PATH": os.environ["PATH"]}, stdin=subprocess.DEVNULL,  # noqa: S603, S607
+                         capture_output=True, text=True, timeout=60, check=False)
+    assert shown in out.stdout and not_shown not in out.stdout, out.stdout + out.stderr
+    assert "`THE LOGS COULD NOT BE READ`" in dict(_sections(DEPLOY_RUNBOOK))[STOP_SECTION]   # and what to do then
+
+
+def test_the_stop_section_says_how_to_find_an_event_that_nobody_has_handled():
+    flat = " ".join(dict(_sections(DEPLOY_RUNBOOK))[STOP_SECTION].split())
+    assert "crisis-escalation.md#when-no-notification-container-runs" in flat
+    assert "sent to Kafka" in flat and "not handled" in flat
+
+
+class _Dummies:
+    """The strict stack as compose sees it (names, dependencies, order), with a shell in every container."""
+
+    def __init__(self, config, tmp_path):
+        self.name, self.file = f"ws13f9-{secrets.token_hex(4)}", tmp_path / "dummies.json"
+        self.services = config["services"]
+        conditions = [d["condition"] for s in self.services.values() for d in (s.get("depends_on") or {}).values()]
+        assert "service_healthy" in conditions   # so the graph is the real one
+        once = {name for s in self.services.values() for name, d in (s.get("depends_on") or {}).items()
+                if d["condition"] == "service_completed_successfully"}
+        lost = json.dumps({"event": "safety_crisis_record_lost", "user_id": "00000000-0000-4000-8000-00000000c0de"})
+        services = {}
+        for name, service in self.services.items():
+            says = f"echo '{lost}'; " if name == "safety-service" else ""
+            services[name] = {
+                "image": DUMMY_IMAGE, "network_mode": "none", "stop_grace_period": "20s",
+                "entrypoint": ["/bin/sh", "-c", "exit 0" if name in once else
+                               f"trap \"{says.replace(chr(34), chr(92) + chr(34))}sleep 1; exit 0\" TERM; while true; do sleep 0.2; done"],
+                "healthcheck": {"test": ["CMD", "true"], "interval": "1s", "start_period": "0s"},
+                "depends_on": service.get("depends_on") or {}}
+        self.file.write_text(json.dumps({"name": self.name, "services": services}), encoding="utf-8")
+        self.env = _scrubbed_env() | {"COMPOSE_FILE": str(self.file), "COMPOSE_PROJECT_NAME": self.name}
+
+    def bash(self, script, check=True):
+        # the runbook's directory does not exist here, and the project is this one's
+        out = subprocess.run(["bash", "-c", "cd() { :; }\n" + script], env=self.env, cwd=self.file.parent,  # noqa: S603, S607
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, check=False)
+        assert not check or out.returncode == 0, out.stderr[-2000:]
+        return out.stdout
+
+    def stopped_during(self, script):
+        """The services whose container ended while ``script`` ran, in that order, and what it printed."""
+        # listened to from the start: the daemon remembers its last 256 events only, and every health check is one
+        listener = ["docker", "events", "--filter", "event=die", "--filter",
+                    f"label=com.docker.compose.project={self.name}", "--format",
+                    '{{.TimeNano}} {{index .Actor.Attributes "com.docker.compose.service"}}']
+        with subprocess.Popen(listener, env=self.env, stdout=subprocess.PIPE, text=True) as events:  # noqa: S603
+            time.sleep(2)
+            shown = self.bash(script)
+            time.sleep(2)
+            events.terminate()
+            seen, _ = events.communicate(timeout=30)
+        rows = sorted((int(at), name) for at, name in (line.split() for line in seen.splitlines()))
+        return [name for _, name in rows], shown
+
+
+@pytest.fixture
+def dummies(render, tmp_path):
+    stack = _Dummies(render("strict", fragments=("docker-compose.observability.yml", "docker-compose.backup.yml")).config, tmp_path)
+    try:
+        stack.bash("docker compose up -d --wait; docker compose ps --services | grep -qx caddy")
+        yield stack
+    finally:
+        stack.bash("docker compose down -v --timeout 1", check=False)
+        assert stack.bash(f"docker ps -aq --filter label=com.docker.compose.project={stack.name}") == ""
+
+
+BACKENDS = {"postgres", "redis", "kafka", "loki", "alloy"}
+
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_the_documented_order_keeps_the_database_until_the_services_have_stopped(dummies):
+    # what compose does by itself, and why the section exists: the database goes while every service still runs
+    alone, _ = dummies.stopped_during(RECREATE)
+    first_app = min(alone.index(name) for name in APP_SERVICES)
+    assert {"postgres", "kafka", "alloy"} <= set(alone[:first_app]), alone
+
+    stopped, shown = dummies.stopped_during("\n".join(_stop_blocks()))
+    assert not BACKENDS & set(stopped), stopped            # they still run: the last lines were stored and shipped
+    assert set(stopped) == {"autoheal", "caddy", *APP_SERVICES}, stopped
+    assert stopped.index("autoheal") < stopped.index("caddy") < min(stopped.index(name) for name in APP_SERVICES)
+    assert stopped.index("orchestrator-service") < stopped.index("safety-service")   # its last turns are still checked
+    # nothing depends on it, so one command for all would stop it first, while the others still send crises to Kafka
+    assert stopped[-2:] == ["notification-service", "user-service"], stopped
+    # the check of the section shows the line, with the person in it
+    assert "safety_crisis_record_lost" in shown and "00000000-0000-4000-8000-00000000c0de" in shown
+
+    after, _ = dummies.stopped_during(RECREATE)
+    assert BACKENDS <= set(after) and not {"caddy", *APP_SERVICES} & set(after), after
+    states = dict(line.split() for line in dummies.bash("docker compose ps -a --format '{{.Service}} {{.State}}'").splitlines())
+    assert {states[name] for name in ("caddy", "autoheal", *APP_SERVICES)} == {"running"}

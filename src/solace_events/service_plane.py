@@ -877,7 +877,7 @@ def get_service_event_plane(service_name: str | None = None) -> ServiceEventPlan
                                     else "no event plane is registered")
 
 
-async def erase_user_events(user_id: UUID) -> int:
+async def erase_user_events(user_id: UUID, *, holds_crisis_pages: bool = True) -> int:
     """Delete the event rows this service holds about ``user_id``, and return how many (IF-05, IF-16, MVP-054).
 
     That is its own outbox rows, and the dead letters of its consumer groups and of its outbox. Two kinds stay: the
@@ -886,6 +886,9 @@ async def erase_user_events(user_id: UUID) -> int:
     purge. Its unresolved dead letter stays, payload included, until the reaper sends it or, once it is parked, a person
     resolves it; then it goes in the same two ways, together with the FAILED outbox row of that event. A FAILED row
     without a dead letter stays for good.
+    ``holds_crisis_pages=False`` is for a service none of whose groups or events pages anybody (analytics-service): a
+    dead letter goes to its own group's handler again, so nobody waits for one of its crisis events, and all go.
+
     Safe to repeat; an error can leave a part undone, so repeat it then.
 
     Repeat it later in any case. A consumer, the reaper or the poller can be working on an event of the user at this
@@ -898,15 +901,16 @@ async def erase_user_events(user_id: UUID) -> int:
     plane = get_service_event_plane()
     outbox, dlq, groups = plane._outbox_store, plane._dlq_store, plane._dead_letter_groups()
     deleted = 0
+    pages = CRISIS_PAGE_EVENT_TYPES if holds_crisis_pages else frozenset()
     # Twice: the poller can dead-letter an outbox row in between, and the dead letter of a page can wait for its outbox
     # row. In this order: an event that the reaper put back before its dead letter was deleted is in the outbox by then.
     for _ in range(2):
         deleted += await dlq.delete_for_user(user_id, groups, keep_event_types=PROTOCOL_EVENT_TYPES,
-                                             keep_unresolved_event_types=CRISIS_PAGE_EVENT_TYPES)
+                                             keep_unresolved_event_types=pages)
         deleted += await outbox.delete_for_user(user_id, keep_event_types=PROTOCOL_EVENT_TYPES,
-                                                keep_unsent_event_types=CRISIS_PAGE_EVENT_TYPES)
-    kept = (await outbox.count_unsent_for_user(user_id, CRISIS_PAGE_EVENT_TYPES)
-            + await dlq.count_unresolved_for_user(user_id, groups, CRISIS_PAGE_EVENT_TYPES))
+                                                keep_unsent_event_types=pages)
+    kept = (await outbox.count_unsent_for_user(user_id, pages)
+            + await dlq.count_unresolved_for_user(user_id, groups, pages))
     logger.info("user_event_rows_erased", service=plane.service_name, rows=deleted)
     if kept:
         logger.warning("erasure_kept_unsent_crisis_rows", service=plane.service_name, rows=kept)

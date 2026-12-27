@@ -190,6 +190,20 @@ def add_agent_results(left: list[dict[str, Any]], right: list[dict[str, Any]]) -
     return left + right
 
 
+def found_level(flags: dict[str, Any]) -> RiskLevel:
+    """
+    What the checks found in the message of a turn with these safety flags; the therapy service gets this level.
+
+    In a crisis watch the graph counts a message as ELEVATED also when the safety service did not answer. Such a level has
+    no detection label, because nobody found anything. Therapy would record it as a risk of the person, and the watch
+    itself goes to it anyway.
+    """
+    level = max_level("NONE", flags.get("risk_level") or "NONE")
+    if flags.get("watch_active") and level == "ELEVATED" and all(flags.get(key) is None for key in DETECTION_LABEL_KEYS):
+        return RiskLevel.NONE
+    return level
+
+
 def update_safety_flags(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
     """Reducer for safety flags - deep merges with priority to higher risk.
 

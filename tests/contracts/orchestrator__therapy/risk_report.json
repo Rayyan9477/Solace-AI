@@ -1,0 +1,28 @@
+{
+  "consumer": "orchestrator",
+  "provider": "therapy",
+  "interaction": "risk_report",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/internal/therapy/risk-reports",
+    "headers_required": ["Authorization", "X-Request-ID", "X-Correlation-ID", "X-Turn-ID"],
+    "body_example": {
+      "user_id": "00000000-0000-4000-a000-000000000001",
+      "chat_session_id": "f31dffdc-518d-5aa1-b14c-f480e1cbb0fd",
+      "level": "ELEVATED",
+      "flags": ["self_harm"],
+      "message_at": "2026-12-27T10:00:00+00:00"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": ["recorded"],
+      "properties": {
+        "recorded": {"const": true}
+      }
+    }
+  }
+}

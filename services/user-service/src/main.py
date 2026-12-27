@@ -301,6 +301,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     state.password_reset = PasswordResetService(
         state.password_reset_store, user_repository, password_service, state.session_revoker,
         PasswordResetMailer(settings=integration_settings, http_client_factory=shared_mail_client),
+        oauth_account_repository=state.oauth_account_repository,
     )
 
     state.initialized = True

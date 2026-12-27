@@ -1,4 +1,4 @@
-"""Take a lost second factor off an account, and end its sessions (MVP-344, WS-08.F1).
+"""Take a lost second factor and the links to Google accounts off an account, and end its sessions (MVP-344, WS-08.F1).
 
     python -m scripts.reset_mfa (--user-id UUID | --email E) --reason lost_device|lost_codes|compromised
         --operator NAME [--confirm]
@@ -8,16 +8,30 @@ docs/runbooks/clinician-onboarding.md. No route does this, or a stolen admin ses
 
 Without ``--confirm`` it only shows the account and what it would do. With it, in this order: a first audit row; every
 session and refresh token ends; the open links that set a password (a password reset, a new account) are used up; sign-ins
-that wait for their second step end; the factor and its recovery codes are deleted; the sessions that began meanwhile end;
-a last audit row. The first steps come first because without them nothing may be deleted. Afterwards a clinician or an admin
-sets up a new factor at the next login, and a patient logs in with the password alone. The password stays as it is.
+that wait for their second step end; the factor, its recovery codes and every link to a Google account are deleted, in one
+transaction; the sessions that began meanwhile end; a last audit row. The first steps come first because without them nothing
+may be deleted. Afterwards a clinician or an admin sets up a new factor at the next login, and a patient logs in with the
+password alone.
 
-An account without a second factor is left alone, except for ``compromised``: its sessions and links end all the same.
+The links go for every reason (WS-08.F4). Whoever had the password for a moment may have linked a Google account of their own:
+that asks for no second factor, and without the factor it would open the account. The person links theirs again by signing in
+with Google and giving the password, if the Google account has the address of the account: one with another address opens a new
+account. A new password that the person sets removes the links too (WS-08.F5).
+
+``compromised`` also makes the password unusable, in the same transaction (WS-03.F7): without the factor it would
+open the account to whoever knows it. Then only a new link of "Forgot password" does. For the other reasons the password stays.
+
+An account without a second factor is left alone, except for ``compromised``: its sessions, its links of both kinds and its
+password end all the same. For the other reasons the last line then says how many links to Google accounts stay.
 
 Stdout has ``name=value`` lines: ``user_id``, ``role``, ``status``, ``on_call``, ``second_factor``, ``open_sessions`` and
 ``result`` (``dry_run``, ``reset``, ``sessions_ended``, ``nothing_to_do``, ``failed``). Everything else goes to stderr:
-PHI-sanitised JSON logs, and one last ``reset_mfa: ...`` line that says what happened and what is left to do. Neither
-repeats an address or a name.
+PHI-sanitised JSON logs, and one last ``reset_mfa: ...`` line that says what happened, how many links to Google accounts there
+were, and what is left to do. Neither repeats an address, a name or a Google account.
+
+The audit rows count these links too, in ``stores``. In the first row (outcome ``partial``) ``oauth_accounts=<n>`` are those
+that the run found, and in the last one those that it removed; without it there was none. ``oauth_accounts`` without a number,
+in a row with the outcome ``error``, says that the deletion had no answer: the links may be gone, and a repeat finds none then.
 
 Exit codes: 0 done, or nothing to do, or a dry run; 1 failed or interrupted, or done but the last audit row is missing
 (``result`` tells them apart); 2 bad arguments; 3 no such account.
@@ -29,12 +43,13 @@ import asyncio
 import contextlib
 import os
 import re
+import secrets
 import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, NoReturn
+from typing import Any, ClassVar, NoReturn
 from uuid import UUID
 
 import redis.asyncio as redis_asyncio
@@ -62,6 +77,8 @@ from src.config import ServiceConfig, UserServiceSettings
 from src.domain.entities import User
 from src.identity_wiring import build_session_security
 from src.infrastructure.mfa_repository import MFARepository, PostgresMFARepository
+from src.infrastructure.oauth_account_repository import OAuthAccountRepository, PostgresOAuthAccountRepository
+from src.infrastructure.password_service import PasswordService
 from src.infrastructure.postgres_repository import (
     PostgresAccountTokenRepository,
     PostgresUserRepository,
@@ -75,7 +92,10 @@ logger = structlog.get_logger(__name__)
 EXIT_NOT_FOUND = 3
 REQUIRED_SECRETS = (*_REQUIRED_SECRETS, "REDIS_URL")
 REASONS = ("lost_device", "lost_codes", "compromised")
-_ENDS_SESSIONS_ANYWAY = "compromised"
+_COMPROMISED = "compromised"
+RESTORED = "restored"  # not a choice of this command: ``scripts.end_credentials`` gives it after a restore
+# Somebody else may have the password: it goes too, also where there is no second factor.
+_CLOSES_PASSWORD = frozenset({_COMPROMISED, RESTORED})
 _AUDIT_TIMEOUT_SECONDS = 5.0
 _OPERATOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # the audit trail holds no addresses
 
@@ -88,10 +108,19 @@ _HINTS = {
     "--confirm": "takes no value",
 }
 _PLAN = ("write an audit row, end every session and every sign-in that has begun, use up the open password reset links and "
-         "the set-password link, and delete the second factor with its recovery codes")
+         "the set-password link, and delete the second factor with its recovery codes and {links}")
 _ENROLL_NOW = ("The password alone opens the account now: a clinician or an admin must log in and enroll a new second factor at "
                "once")
-_REPEAT = "run it again with --reason compromised --confirm, which ends the sessions also without a second factor"
+_PLAN_CLOSING = ("; and make the password unusable, so that only a new link of \"Forgot password\" opens the account. Does somebody "
+                 "else know the password? Then the person sets a new one with \"Forgot password\" before you go on, which locks "
+                 "that person out at once, and asks for another link afterwards")
+_NEW_LINK_NOW = ("The password is unusable: the person must ask for a new link with \"Forgot password\" now and set a new one; a "
+                 "clinician or an admin must then log in and enroll a new second factor at once")
+_LINK_AGAIN = ("Google sign-in opens the account only after the person has linked it again with the password; whoever never set "
+               "one does so with \"Forgot password\". A Google account with another address opens a new, empty account: then log in "
+               "with the address of the account and the password")
+_REPEAT = ("run it again with --reason compromised --confirm, which ends the sessions also without a second factor and makes the "
+           "password unusable")
 
 
 class ResetCliError(Exception):
@@ -108,6 +137,7 @@ class ResetTools:
 
     users: UserRepository
     factors: MFARepository
+    external_accounts: OAuthAccountRepository
     reset_links: PasswordResetTokenStore
     account_links: AccountTokenRepository
     blacklist: TokenBlacklist
@@ -126,6 +156,7 @@ class Account:
     user: User
     enrolled: bool
     open_sessions: int
+    google_links: int
 
 
 @dataclass(frozen=True)
@@ -141,12 +172,14 @@ class Report:
 class _Parser(argparse.ArgumentParser):
     """An argument parser whose errors never repeat what the operator typed."""
 
+    hints: ClassVar[dict[str, str]] = _HINTS
+
     def error(self, message: str) -> NoReturn:
         option = re.match(r"argument (--[a-z-]+):", message)
         if message.startswith("the following arguments are required: "):
             safe = message
-        elif option and option[1] in _HINTS:
-            safe = f"{option[1]} {_HINTS[option[1]]}"
+        elif option and option[1] in self.hints:
+            safe = f"{option[1]} {self.hints[option[1]]}"
         else:
             safe = "unrecognized arguments"
         raise ResetCliError(EXIT_USAGE, safe)
@@ -161,7 +194,8 @@ def _operator(value: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     """The command line."""
     parser = _Parser(prog="reset_mfa", allow_abbrev=False,
-                     description="Take a lost second factor off an account, and end its sessions.")
+                     description="Take a lost second factor and the links to Google accounts off an account, and end its "
+                                 "sessions.")
     parser.add_argument("--user-id", type=UUID, metavar="UUID", help="the account, by its id")
     parser.add_argument("--email", type=_email, help="or by its address")
     parser.add_argument("--reason", required=True, choices=REASONS)
@@ -188,7 +222,12 @@ async def _look_up(args: argparse.Namespace, tools: ResetTools) -> Account:
         raise ResetCliError(EXIT_NOT_FOUND, "no such account")
     factor = await tools.factors.get_factor(user.user_id)
     return Account(user=user, enrolled=factor is not None and factor.confirmed_at is not None,
-                   open_sessions=len(await tools.sessions.get_user_sessions(user.user_id)))
+                   open_sessions=len(await tools.sessions.get_user_sessions(user.user_id)),
+                   google_links=await tools.external_accounts.count_for_user(user.user_id))
+
+
+def _links(count: int) -> str:
+    return "1 link to a Google account" if count == 1 else f"{count or 'no'} links to Google accounts"
 
 
 async def _wait_until_after(second: int) -> None:
@@ -198,25 +237,29 @@ async def _wait_until_after(second: int) -> None:
 
 async def _reset(args: argparse.Namespace, tools: ResetTools, account: Account) -> Report:
     """Do it. Never raises: the report says how far it came and what is left to do."""
-    user_id, ended = account.user.user_id, 0
+    user_id, ended, removed = account.user.user_id, 0, 0
+    closes_password = args.reason in _CLOSES_PASSWORD
+    next_step = _NEW_LINK_NOW if closes_password else _ENROLL_NOW
 
-    async def audit(outcome: AuditOutcome, **details: int) -> None:
+    async def audit(outcome: AuditOutcome, *, links: int | None = 0, **details: int) -> None:
+        """``links`` to Google accounts; None: nobody knows whether they are gone."""
+        stores = {"stores": "oauth_accounts" if links is None else f"oauth_accounts={links}"} if links != 0 else {}
         await tools.write_audit(
             AuditEventType.ADMIN_ACTION, actor_id=args.operator, actor_type="system", action="reset_mfa",
             outcome=outcome, resource_type="user_account", resource_id=str(user_id), subject_user_id=str(user_id),
-            details={"reason_code": args.reason, "role": account.user.role.value, **details})
+            details={"reason_code": args.reason, "role": account.user.role.value, **details, **stores})
 
-    async def failed(error: Exception, message: str) -> Report:
+    async def failed(error: Exception, message: str, *, links: int | None = 0) -> Report:
         logger.error("mfa_reset_failed", user_id=str(user_id), error_type=type(error).__name__)
         with contextlib.suppress(Exception):  # the first row names the operator, the reason and the account already
-            await audit(AuditOutcome.ERROR, count=ended)
+            await audit(AuditOutcome.ERROR, links=links, count=ended)
         return Report(account, "failed", message, EXIT_ERROR)
 
     def why(error: Exception) -> str:  # the text can quote a row or a connection string: class name only
         return type(error).__name__
 
     try:
-        await audit(AuditOutcome.PARTIAL)
+        await audit(AuditOutcome.PARTIAL, links=account.google_links)
     except Exception as e:
         return Report(account, "failed", f"the audit row could not be written ({why(e)}); nothing was changed", EXIT_ERROR)
     try:
@@ -236,28 +279,35 @@ async def _reset(args: argparse.Namespace, tools: ResetTools, account: Account) 
         return await failed(e, f"the sign-ins that have begun could not be ended ({why(e)}); the sessions have ended, and the "
                                "second factor was not touched: run it again")
     try:
-        await tools.factors.delete_for_user(user_id)
+        unusable = await PasswordService().hash_password_async(secrets.token_urlsafe(32)) if closes_password else None
+        deleted = await tools.users.close_credentials(
+            user_id, unusable, mfa_repository=tools.factors, oauth_account_repository=tools.external_accounts)
+        removed = (deleted or {}).get("oauth_accounts", 0)  # None: the account has been erased since, with all of it
     except Exception as e:
-        return await failed(e, f"the second factor could not be deleted, or it may be deleted and the answer was lost "
+        return await failed(e, f"the second factor and the links to Google accounts could not be deleted, or they may be deleted "
+                               f"and the answer was lost "
                                f"({why(e)}): run it again without --confirm; if it shows second_factor=yes, repeat the "
-                               f"command, and if not, {_REPEAT}")
+                               f"command, and if not, {_REPEAT}", links=None)
     try:
         # Whoever passed the old factor just before the deletion has a session that the first call did not see.
         ended += await tools.revoker.revoke_all(user_id, reason="mfa_reset")
     except Exception as e:
         return await failed(e, f"the second factor is deleted, but a session that began during this run may be left "
-                               f"({why(e)}): {_REPEAT}")
+                               f"({why(e)}): {_REPEAT}", links=removed)
     await _wait_until_after(last_second)
     logger.info("mfa_reset", user_id=str(user_id), sessions_ended=ended)
     result = "reset" if account.enrolled else "sessions_ended"
     done = ("the second factor is deleted and every session has ended" if account.enrolled
             else "there was no second factor; every session has ended")
+    if removed:
+        done += f"; {_links(removed)} {'was' if removed == 1 else 'were'} removed"
+        next_step += f". {_LINK_AGAIN}"
     try:
-        await audit(AuditOutcome.SUCCESS, count=ended)
+        await audit(AuditOutcome.SUCCESS, links=removed, count=ended)
     except Exception as e:
         return Report(account, result, f"{done}, but the last audit row could not be written ({why(e)}): the first one has "
-                                       f"the outcome 'partial'. Report that. {_ENROLL_NOW}", EXIT_ERROR)
-    return Report(account, result, f"{done}. {_ENROLL_NOW}")
+                                       f"the outcome 'partial'. Report that. {next_step}", EXIT_ERROR)
+    return Report(account, result, f"{done}. {next_step}")
 
 
 async def reset(args: argparse.Namespace, tools: ResetTools) -> Report:
@@ -270,11 +320,15 @@ async def reset(args: argparse.Namespace, tools: ResetTools) -> Report:
         account = await _look_up(args, tools)
     except asyncio.CancelledError:  # Ctrl-C: asyncio.run cancels this task
         raise ResetCliError(EXIT_ERROR, "interrupted; nothing was changed") from None
-    if not account.enrolled and args.reason != _ENDS_SESSIONS_ANYWAY:
+    if not account.enrolled and args.reason not in _CLOSES_PASSWORD:
+        count = account.google_links
+        stay = f". {_links(count)} still {'opens' if count == 1 else 'open'} it" if count else ""
         return Report(account, "nothing_to_do", "this account has no second factor; nothing was changed, and its sessions go "
-                                                f"on. To end them, use --reason {_ENDS_SESSIONS_ANYWAY}")
+                                                f"on{stay}. To end them, use --reason {_COMPROMISED}, which also "
+                                                f"{'removes every link and ' if count else ''}makes the password unusable")
     if not args.confirm:
-        return Report(account, "dry_run", f"nothing was changed. With --confirm this will {_PLAN}")
+        plan = _PLAN.format(links=_links(account.google_links)) + (_PLAN_CLOSING if args.reason in _CLOSES_PASSWORD else "")
+        return Report(account, "dry_run", f"nothing was changed. With --confirm this will {plan}")
     # A Ctrl-C must not stop it half way: it ends within the time limits of its stores.
     work = asyncio.ensure_future(_reset(args, tools, account))
     try:
@@ -332,7 +386,8 @@ async def default_service_factory() -> tuple[ResetTools, Callable[[], Awaitable[
             await asyncio.wait_for(writer.write(event_type, **fields), _AUDIT_TIMEOUT_SECONDS)
 
         return ResetTools(
-            users=PostgresUserRepository(), factors=PostgresMFARepository(), reset_links=PostgresPasswordResetTokenStore(),
+            users=PostgresUserRepository(), factors=PostgresMFARepository(),
+            external_accounts=PostgresOAuthAccountRepository(), reset_links=PostgresPasswordResetTokenStore(),
             account_links=PostgresAccountTokenRepository(), blacklist=security.blacklist,
             sessions=security.session_manager, revoker=security.session_revoker, write_audit=write_audit), close
     except BaseException:

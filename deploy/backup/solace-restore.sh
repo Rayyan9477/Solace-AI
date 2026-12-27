@@ -9,7 +9,8 @@
 #                that was finished by then)
 # --target-time  stop at this time (UTC); default: go on to the last change
 # --timeline     every restore starts a new timeline; default: the newest one. An older one leaves out what came after
-#                the restore that ended it
+#                the restore that ended it. With --target-time, a timeline that does not hold that time is refused: the
+#                newer one lacks what the restore that began it left behind, and the older one ended there
 # --wipe         empty a data directory that is not empty; without it the restore refuses one
 # --accept-loss  when WAL is missing or cannot be read, restore what comes before it; without it the restore refuses
 # --accept-key-mismatch  restore although keys are missing that the data needs, for example to examine what can still be
@@ -342,8 +343,8 @@ in_base() { # <name>
     return 1
 }
 
-ends_of() { # <segment> [the one before it]: when the transactions that ended in it did so, `YYYY-MM-DD HH:MM:SS.ffffff`
-    TZ=UTC pg_waldump -p "$REPLAY" -r Transaction ${2:+"$2"} "$1" 2>/dev/null |
+ends_of() { # <segment> [the one before it] [position to start from]: when the transactions that ended in it did so, `YYYY-MM-DD HH:MM:SS.ffffff`
+    TZ=UTC pg_waldump -p "$REPLAY" -r Transaction ${3:+-s "$3"} ${2:+"$2"} "$1" 2>/dev/null |
         sed -nE 's/.* desc: (COMMIT|ABORT)(_PREPARED [0-9]+:)? ([0-9-]{10} [0-9:.]+) .*/\3/p'
 }
 
@@ -357,6 +358,112 @@ last_change() { # the last one in the segments that were put together
         number=$((number - 1))
     done
     echo "the end of the base backup, $(manifest "$backup_id" completed_at)"
+}
+
+# --- the times that a timeline holds ----------------------------------------------------------------------------
+# A restore to an earlier time leaves behind what came after it. The timeline that it begins holds the times up to there, and
+# those from its own first change on. The times between the two are only on the older timeline, but a recovery of the newer
+# one to such a time ends without an error, with the database that the earlier restore made.
+
+not_after() { [ "$(printf '%s\n' "$1" "$2" | sort | head -n 1)" = "$1" ]; } # <time> <time>
+shown() { echo "$1" | sed -E 's/^([0-9-]{10}) ([0-9:]{8}).*/\1T\2Z/'; }      # as --target-time takes it, in whole seconds
+
+known_wal() { # <timeline> [segment number]: its segments, from that one on
+    local name
+    { ls "$TARGET/wal" 2>/dev/null | sed -nE 's/^([0-9A-F]{24})[.]gpg$/\1/p'; cut -d ' ' -f 1 "$RUN_DIR/local"; } |
+        grep "^$(printf '%08X' "$1")" | sort -u | while read -r name; do
+        [ "$(segment_number "$name")" -lt "${2:-0}" ] || echo "$name"
+    done
+}
+
+# Sets FOUND, the end of the first (or the last) transaction in these segments, or nothing. One that is missing or cannot be
+# read is passed over. $REPLAY is afterwards as before: Postgres replays all that is there, also what was put there already.
+look_for() { # first|last <position to start from, in the first segment, or nothing> <segment ...>
+    local which=$1 from=$2 name first=${3:-} there
+    shift 2
+    FOUND=
+    for name; do
+        there=
+        if [ -e "$REPLAY/$name" ]; then there=1; else fetch "$name" || continue; fi
+        [ "$name" = "$first" ] || from=
+        FOUND=$(ends_of "$name" '' "$from" | if [ "$which" = first ]; then head -n 1; else tail -n 1; fi)
+        [ -n "$there" ] || rm -f "${REPLAY:?}/$name"
+        [ -z "$FOUND" ] || return 0
+    done
+}
+
+own_change() { # <timeline> <position where it began, or where the next one left it>; sets FOUND, the first one from there on
+    local names number=$(($(lsn_number "$2") / SEGMENT_BYTES)) from=$2
+    names=$(known_wal "$1" "$number")
+    [ "${names%%"$NEWLINE"*}" = "$(segment_name "$1" "$number")" ] || from=
+    look_for first "$from" $names
+}
+
+base_starts() { # <timeline>: when its base backups were started; Postgres ran on it by then
+    local id
+    for id in $BASES; do
+        [ "$(manifest "$id" timeline)" != "$1" ] || manifest "$id" started_at | tr 'TZ' '  ' | sed 's/ *$//'
+    done
+}
+
+# Sets HOLDS, empty when a restore on the way to this timeline left the target time behind, and TIMES, what it holds, in words.
+look_at() { # <timeline>
+    local older='' position reason timeline at why left='' back
+    HOLDS=1 TIMES=
+    while read -r timeline at why; do
+        if [ -n "$older" ]; then
+            if [ -z "$left" ]; then # else the timeline between the two never had a change of its own
+                left=$(echo "$reason" | sed -nE 's/^before ([0-9-]{10} [0-9:.]+)[+]00$/\1/p')
+                [ -n "$left" ] || { own_change "$older" "$position"; left=$FOUND; }
+            fi
+            if [ -n "$left" ]; then
+                back=$(base_starts "$timeline" | sort | head -n 1)
+                if [ -z "$back" ] || [ -z "$target" ] || ! not_after "$back" "$target.000000"; then
+                    own_change "$timeline" "$position"
+                    [ -z "$FOUND" ] || { [ -n "$back" ] && not_after "$back" "$FOUND"; } || back=$FOUND
+                fi
+                if [ -n "$back" ]; then
+                    [ -z "$target" ] || ! not_after "$left" "$target.000000" || not_after "$back" "$target.000000" || HOLDS=
+                    TIMES="$TIMES up to $(shown "$left"), and those after $(shown "$back")"
+                    left=
+                fi
+            fi
+        fi
+        older=$timeline position=$at reason=$why
+    done <<END
+$(grep -E '^[0-9]+[[:space:]]+[0-9A-F]+/[0-9A-F]+' "$REPLAY/$(printf '%08X.history' "$1")" 2>/dev/null)
+$1 - -
+END
+    [ -n "$left" ] || return 0
+    [ -z "$target" ] || ! not_after "$left" "$target.000000" || HOLDS=
+    TIMES="$TIMES up to $(shown "$left")"
+}
+
+# Sets ADVICE: what each timeline holds, and which one has the target time. For the messages that end a restore.
+advise() {
+    local number=1 last fits='' count=0
+    ADVICE=
+    while [ "$number" -le "$NEWEST" ]; do
+        if [ "$number" != 1 ] && [ ! -s "$REPLAY/$(printf '%08X.history' "$number")" ]; then
+            ADVICE="$ADVICE; the times of timeline $number are not known, because its history file cannot be read"
+        else
+            look_at "$number"
+            look_for last '' $(known_wal "$number" | sort -r)
+            last=$({ [ -z "$FOUND" ] || echo "$FOUND"; base_starts "$number"; } | sort | tail -n 1)
+            ADVICE="$ADVICE; timeline $number holds ${TIMES:+those}${TIMES:-the times}${last:+ up to $(shown "$last")}"
+            if [ -n "$target" ] && [ -n "$HOLDS" ] && [ -n "$last" ] && ! not_after "$last" "$target.000000"; then
+                fits="$fits${fits:+ and }--timeline $number" count=$((count + 1))
+            fi
+        fi
+        number=$((number + 1))
+    done
+    ADVICE=${ADVICE#; }
+    [ -n "$target" ] || return 0
+    case $count in
+        0) ADVICE="No timeline holds it: $ADVICE. For everything that an older timeline held when it ended, take that --timeline without --target-time" ;;
+        1) ADVICE="Only $fits holds the target time: $ADVICE" ;;
+        *) ADVICE="$fits hold the target time and give the same database, so either will do: $ADVICE" ;;
+    esac
 }
 
 # The newest segment that must be there: the last file of the line, whoever holds it; the start of its newest timeline;
@@ -427,11 +534,20 @@ collect_wal() {
         missing | unreadable)
             [ "$STOP" = missing ] && why="the WAL file $name is missing, and the database is known to have gone further" || why="the WAL file $name cannot be decrypted"
             why="$why. Without it only the changes up to $(last_change $((number - 1))) can be restored"
-            [ "$AT" -le "$timeline" ] || why="$why (or --timeline $timeline: what timeline $timeline holds, without the later ones)"
+            if [ -n "$target" ] && [ "$NEWEST" != 1 ]; then
+                advise
+                why="$why. $ADVICE"
+            fi
+            [ "$AT" -le "$timeline" ] || [ -n "$target" ] || why="$why (or --timeline $timeline: what timeline $timeline holds, without the later ones)"
             [ -n "$accept_loss" ] || die "$why; --accept-loss does that. Nothing was changed"
             log "--accept-loss: $why"
             ;;
         end)
+            [ -z "$target" ] || [ "$FOLLOW" = "$NEWEST" ] || {
+                why=$(last_change "$LAST")
+                advise
+                die "the target time is later than the last archived change of timeline $FOLLOW ($why). $ADVICE. Neither an earlier time nor none for everything gives a change that was made after timeline $FOLLOW ended. Nothing was changed"
+            }
             [ -z "$target" ] ||
                 die "the target time is later than the last archived change of timeline $FOLLOW ($(last_change "$LAST")); take an earlier time, or none for everything. Nothing was changed"
             ;;
@@ -533,8 +649,10 @@ RUN_DIR=$(mktemp -d "$RUN/XXXXXX") && chmod 0711 "$RUN_DIR" && mkdir "$RUN_DIR/g
 find_histories
 known=$NEWEST
 find_local "$KEPT" kept && find_local "$SPOOL" && find_local "$PGDATA/pg_wal" present || die "cannot read the WAL on this host"
-[ -n "$asked" ] || [ "$NEWEST" = "$known" ] ||
-    die "the present database is on timeline $NEWEST, which the target does not know. --timeline $NEWEST restores its changes too, --timeline $known leaves them out. Nothing was changed"
+[ -n "$asked" ] || [ "$NEWEST" = "$known" ] || {
+    advise
+    die "the present database is on timeline $NEWEST, which the target does not know. --timeline $NEWEST restores its changes too, --timeline $known leaves them out. $ADVICE. Nothing was changed"
+}
 FOLLOW=${asked:-$NEWEST}
 history=$(printf '%08X.history' "$FOLLOW")
 if [ "$FOLLOW" != 1 ] && [ ! -s "$REPLAY/$history" ]; then
@@ -550,14 +668,24 @@ while [ "$number" -le "$NEWEST" ]; do
     number=$((number + 1))
 done
 follow "$FOLLOW"
+if [ -n "$target" ]; then
+    look_at "$FOLLOW"
+    [ -n "$HOLDS" ] || {
+        advise
+        die "timeline $FOLLOW does not hold the target time: an earlier restore left that time behind, and timeline $FOLLOW would give the database of that restore again. $ADVICE. Nothing was changed"
+    }
+fi
 
 if [ -z "$backup_id" ]; then
     backup_id=$(choose_base "$target_epoch")
     [ -n "$backup_id" ] ||
         die "the target holds no complete base backup${target:+ that was finished by $target UTC} on the way to timeline $FOLLOW. Nothing was changed"
 fi
-on_line "$backup_id" ||
-    die "the base backup $backup_id is not on the way to timeline $FOLLOW: a later restore left its changes behind. Take another one, or --timeline $(manifest "$backup_id" timeline). Nothing was changed"
+on_line "$backup_id" || {
+    other=", or --timeline $(manifest "$backup_id" timeline)"
+    [ -z "$target" ] || other= # timeline $FOLLOW holds that time
+    die "the base backup $backup_id is not on the way to timeline $FOLLOW: a later restore left its changes behind. Take another one$other. Nothing was changed"
+}
 [ -z "$HELD" ] || check_keys "$backup_id"
 segment=$(manifest "$backup_id" start_wal_segment) timeline=$(manifest "$backup_id" timeline)
 

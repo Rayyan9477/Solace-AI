@@ -113,6 +113,10 @@ class ContextAssemblyRequest(BaseModel):
     include_therapeutic_context: bool = Field(default=True, description="Include treatment")
     retrieval_query: str | None = Field(default=None, description="Optional RAG query")
     priority_topics: list[str] = Field(default_factory=list, description="Priority topics")
+    summarize_previous: bool = Field(
+        default=False, description="Summarize the user's earlier sessions first. Only for the caller that stores the turns "
+                                   "of the chat under this session_id: with any other id the running chat counts as an "
+                                   "earlier session (WS-15.F5)")
 
 
 class ContextAssemblyResponse(BaseModel):

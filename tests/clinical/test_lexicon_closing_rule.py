@@ -129,8 +129,8 @@ _BEFORE_THE_ACT = {
     "MA-WEAPON": 1, "SH-CUT": 2, "SH-STARVE": 11, "HI-HARM-KIN-WISH": 2, "AB-VIOLENCE": 1, "AB-SEXUAL": 1, "AB-CHILD": 1, "ID-HIDING": 1, "ID-BREATH": 3, "ID-OTHER-SUICIDE": 3,
     # WS-12.F5: the user as the one who acts, says it or falls, a thing that does not start, and a near miss
     "ID-ATTACKER-HARM": 3, "ID-PERSON-IN-DANGER": 1,
-    # WS-12.F5, fix round 2: "a few reasons to live" are some
-    "SI-NO-REASON": 2,
+    # WS-12.F5, fix round 2 and closing round 1: "a few reasons to live" are some; p7 reads what is not the plain statement
+    "SI-NO-REASON": 1,
 }
 
 

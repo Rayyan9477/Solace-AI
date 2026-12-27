@@ -13,7 +13,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 1 | 1 | 2 | 0 | 330 | 0 | 0 | 334 |
+| Tasks | 1 | 1 | 1 | 0 | 331 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
@@ -22,11 +22,11 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | W2 | 16 / 16 | 61 / 61 | 0 | 0 |
 | W3 | 24 / 24 | 40 / 40 | 0 | 0 |
 | W4 | 19 / 19 | 7 / 7 | 0 | 0 |
-| W5 | 4 / 7 | 24 / 25 | 3 | 0 |
+| W5 | 5 / 7 | 24 / 25 | 2 | 0 |
 
 | Workstream | Done / total |
 |---|---|
-| WS-01 | 17 / 18 |
+| WS-01 | 18 / 18 |
 | WS-02 | 9 / 9 |
 | WS-03 | 20 / 21 |
 | WS-04 | 17 / 17 |
@@ -45,7 +45,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-17 | 19 / 19 |
 | WS-18 | 19 / 19 |
 
-**Register entries:** 346 of 351 covered entries fixed (all their tasks done); 1 partly done.
+**Register entries:** 347 of 351 covered entries fixed (all their tasks done); 1 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -443,7 +443,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | Task | Title | Sev | Review | Model | Infra | Waits on (same phase) | Covers | Status | Notes |
 |---|---|---|---|---|---|---|---|---|---|
 | [WS-03.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0318-strict-brokers-never-auto-create-topics) | Strict brokers never auto-create topics | low | standard | Sonnet | yes | - | MVP-269 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
-| [WS-01.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-01-build-deps-ci.md#task-ws-0111-coverage-gate-over-src-and-services-with-a-safety-critical-floor) | Coverage gate over src/ and services/ with a safety-critical floor | low | standard | Sonnet | no | - | MVP-243 | `review` | landed 2026-12-27; the floors are measured on the final tree by the controller, its CI job is red until then |
+| [WS-01.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-01-build-deps-ci.md#task-ws-0111-coverage-gate-over-src-and-services-with-a-safety-critical-floor) | Coverage gate over src/ and services/ with a safety-critical floor | low | standard | Sonnet | no | - | MVP-243 | `done` | Floors measured and set; held on the final W5 tree 930b60d (2026-12-27): total 88.6, safety domain 94, orchestrator 95.3 |
 | [WS-01.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-01-build-deps-ci.md#task-ws-0112-closure-check-for-the-kafka-topic-part-of-mvp-269) | Closure check for the Kafka-topic part of MVP-269 | low | standard | Sonnet | no | - | MVP-269 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
 | [WS-03.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0315-docs-that-match-the-system-and-retirement-of-legacy-env-names) | Docs that match the system, and retirement of legacy env names | low | standard | Sonnet | no | WS-03.18 | MVP-242, MVP-308 | `in-progress` | docs half clean and joined; the removal half waits with WS-12.13 for the owner |
 | [WS-05.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0519-release-gate-runner-and-the-production-readiness-checklist) | Release gate runner and the production-readiness checklist | high | safety-critical | Opus | yes | - | MVP-039 | `review` | build half landed 2026-12-27; the gate run on AWS waits for X-01 and X-07 |

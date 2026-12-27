@@ -37,7 +37,8 @@ async def _context(service, user_id, session_id) -> str:
     with acting_as_user(str(user_id)):
         result = await service.assemble_context(
             user_id=user_id, session_id=session_id, current_message="hello again", token_budget=8000,
-            include_safety=True, include_therapeutic=True, retrieval_query=None, priority_topics=[])
+            include_safety=True, include_therapeutic=True, retrieval_query=None, priority_topics=[],
+            summarize_previous=True)
     return result.assembled_context
 
 
@@ -115,7 +116,8 @@ async def test_mvp_142_a_new_session_gets_the_summary_after_a_restart(
         for _ in range(2):
             result = await service.assemble_context(
                 user_id=owner, session_id=current, current_message="hello again", token_budget=8000,
-                include_safety=True, include_therapeutic=True, retrieval_query=None, priority_topics=[])
+                include_safety=True, include_therapeutic=True, retrieval_query=None, priority_topics=[],
+                summarize_previous=True)
     assert "[Previous Session Summary]" in result.assembled_context
     assert "Session with 3 exchanges." in result.assembled_context
     rows = await superuser_conn.fetch(

@@ -43,7 +43,7 @@ async def test_mvp_029_request_and_outbox_row_commit_with_the_soft_delete(us, cp
         assert result.success is True
         req = await superuser_conn.fetchrow("SELECT user_id, status, expected_services FROM erasure_requests WHERE id = $1",
                                             result.erasure_request_id)
-        assert (req["user_id"], req["status"], len(req["expected_services"])) == (uid, "fanout", 7)
+        assert (req["user_id"], req["status"], len(req["expected_services"])) == (uid, "fanout", 8)
         assert await superuser_conn.fetchval("SELECT count(*) FROM event_outbox WHERE event_type = 'user.deleted' "
                                              "AND aggregate_id = $1 AND source_service = 'user-service'", uid) == 1
         expected = us.mod("domain.erasure").EXPECTED_ERASURE_SERVICES
@@ -223,7 +223,7 @@ async def test_mvp_029_seven_parallel_completions_close_the_request_once(us, svc
     at = datetime.now(UTC)
     statuses = await asyncio.gather(*(
         svc._erasure_requests.record_completion(request_id, name, {"rows": 1}, at) for name in services))
-    assert sorted(s.status for s in statuses) == ["complete"] + ["fanout"] * 6
+    assert sorted(s.status for s in statuses) == ["complete"] + ["fanout"] * 7
     status = await svc.get_erasure_status(request_id)
     assert (status.request_id, status.user_id, status.status) == (request_id, uid, "complete")
     assert status.completed_at >= status.requested_at
@@ -268,7 +268,7 @@ async def test_mvp_029_a_report_after_the_close_changes_nothing(us, svc, superus
     closed = await svc.get_erasure_status(request_id)
     row = dict(await superuser_conn.fetchrow("SELECT * FROM erasure_requests WHERE id = $1", request_id))
     assert (row["status"], row["completed_at"]) == ("complete", closed.completed_at) and row["completed_at"] is not None
-    for name in (*services, "analytics-service"):
+    for name in (*services, "config-service"):
         await _report(name, 0)
     assert dict(await superuser_conn.fetchrow("SELECT * FROM erasure_requests WHERE id = $1", request_id)) == row
     assert await svc.get_erasure_status(request_id) == closed
@@ -279,7 +279,7 @@ async def test_mvp_029_the_first_completion_stays_and_an_unexpected_service_is_n
     requests, at = svc._erasure_requests, datetime.now(UTC)
     await requests.record_completion(request_id, "memory-service", {"rows": 3}, at)
     await requests.record_completion(request_id, "memory-service", {"rows": 0}, at + timedelta(hours=1))
-    await requests.record_completion(request_id, "analytics-service", {"rows": 9}, at)
+    await requests.record_completion(request_id, "config-service", {"rows": 9}, at)
     rows = await superuser_conn.fetch("SELECT service_name, stores, completed_at FROM erasure_service_completions "
                                       "WHERE request_id = $1", request_id)
     assert [tuple(row) for row in rows] == [("memory-service", {"rows": 3}, at)]

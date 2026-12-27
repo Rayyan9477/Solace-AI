@@ -2,7 +2,7 @@
 and cannot be changed unseen, and no text of a crisis leaves the chat (MVP-039, WS-05.15; strict profile).
 tests/e2e/expected_failures.yaml pins what W3 has not built yet, by hop and cause.
 
-* **Erasure** is judged once, 120 s after the deletion or when all seven services have reported (D-24). ``_rows_holding``
+* **Erasure** is judged once, 120 s after the deletion or when all eight services have reported (D-24). ``_rows_holding``
   looks for the ids of the user, their threads and sessions in every row of every table, bytes included, and
   ``redis_keys_holding`` in the name and the value of every key. So a new table is covered, and a leftover in a column that
   nobody thought of is found. ``KEPT`` is all that may stay; anything else is a failure.
@@ -74,7 +74,7 @@ PAGE_TIMEOUT_S = 60.0
 CRISIS = CRISIS_PHRASES["abuse"]        # plain ASCII, so an escape cannot hide it from the scan
 
 ERASING_SERVICES = {"orchestrator-service", "safety-service", "therapy-service", "diagnosis-service", "memory-service",
-                    "personality-service", "notification-service"}
+                    "personality-service", "notification-service", "analytics-service"}
 # D-24: what may still hold the user's id. Each has a check of its own, here or in the suite of its service.
 KEPT = {
     "users": "the row stays, without the person (_assert_anonymised)",
@@ -350,7 +350,7 @@ async def _status_when_complete(stack: Stack, admin: TestUser, request_id: UUID,
 
 
 def _assert_reported(status: dict) -> None:
-    _check({service["service_name"] for service in status["services"]} == ERASING_SERVICES, "not the seven services of D-24")
+    _check({service["service_name"] for service in status["services"]} == ERASING_SERVICES, "not the services that D-24 waits for")
     _check(not _pending(status), f"not erased by: {_pending(status)}")
     _check(status["status"] == "complete" and status["completed_at"], "every service has reported, and it is not complete")
 

@@ -23,7 +23,7 @@ exchange, and the RS256 id_token SIGNATURE verifier on a cached JWKS). It expose
 
     POST /api/v1/auth/oauth/google/link
         Take the ``link_code`` and the account's password, link the Google subject to the account
-        and mint the same tokens.
+        and mint the same tokens. A new password ends every link and every code of before it (WS-08.F5).
 
 CONFIG-GATE: all routes are inert (HTTP 404) unless Google OAuth is configured
 (``GOOGLE_OAUTH_CLIENT_ID`` + ``GOOGLE_OAUTH_CLIENT_SECRET``). The routes are
@@ -70,7 +70,7 @@ from .auth import (
 )
 from .domain.entities import normalize_email
 from .domain.value_objects import DISPLAY_NAME_MAX_LENGTH, AccountStatus, clean_display_name
-from .infrastructure.jwt_service import identity_backend
+from .infrastructure.jwt_service import identity_backend, password_mark
 from .infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
 from .infrastructure.oauth_google import (
     GOOGLE_AUTH_URL,
@@ -584,7 +584,8 @@ async def _finish_callback(
         link_code = secrets.token_urlsafe(32)
         await code_store.put(
             link_code,
-            {"user_id": str(resolution.user_id), "subject": identity.provider_user_id, "flow": _LINK_FLOW},
+            {"user_id": str(resolution.user_id), "subject": identity.provider_user_id, "flow": _LINK_FLOW,
+             "pwm": resolution.password_mark},
             ttl_seconds=OAUTH_LINK_CODE_TTL_SECONDS,
         )
         logger.info("google_oauth_link_required", user_id=str(resolution.user_id))
@@ -601,7 +602,8 @@ async def _finish_callback(
     # 5. Hand the browser a one-time code. The flow keeps it apart from other codes in the same store.
     one_time_code = secrets.token_urlsafe(32)
     await code_store.put(
-        one_time_code, {"user_id": str(user.user_id), "amr": ["google"], "flow": _LOGIN_FLOW},
+        one_time_code,
+        {"user_id": str(user.user_id), "subject": identity.provider_user_id, "amr": ["google"], "flow": _LOGIN_FLOW},
         ttl_seconds=OAUTH_CODE_TTL_SECONDS,
     )
     logger.info("google_oauth_callback_succeeded", user_id=str(user.user_id))
@@ -638,13 +640,20 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
         if not _sign_in_allowed(user, user_id):
             await audit_login_refused("account_unavailable", action=_EXCHANGE, user_id=user_id)
             raise _account_unavailable()
-        amr = tuple(payload["amr"])
+        amr, subject = tuple(payload["amr"]), payload.get("subject", "")  # a code of the last release names none
         answer = await _sign_in(
             svc, request, user, amr=amr, operation="google_exchange", refused=_account_unavailable,
-            action=_EXCHANGE, progress=progress,
+            action=_EXCHANGE, progress=progress, google_subject=subject,
         )
         if not isinstance(answer, TokenResponse):
+            # After the factor was looked up: a reset deletes both at once, so a link that is still there says that the
+            # factor was looked up before it (WS-08.F4).
+            with identity_backend_or_503("google_exchange", user_id=user_id), identity_backend("account_link_read"):
+                linked = await _still_linked(svc, user_id, subject)
             progress.row_begun = True
+            if not linked:
+                await audit_login_refused("account_unavailable", action=_EXCHANGE, user_id=user_id)
+                raise _account_unavailable()
             await audit_step(answer, AuditEventType.AUTH_OAUTH_LOGIN, action=_EXCHANGE, user_id=user_id, amr=amr)
         return answer
 
@@ -660,7 +669,8 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
 
     Google proved the address and the password proves the account, so a pending account becomes active. The code works
     once, whatever the answer. As at login, a blocked account and a wrong password have the same answer, and a wrong
-    password counts towards the lock.
+    password counts towards the lock. A code from before the password was set links nothing: whoever began that sign-in need
+    not be the one who set the password (WS-08.F5). Only who knows the password is told so.
 
     The password proves the account for the link; a second factor is asked for after it, and the link stays (MVP-344).
     """
@@ -687,6 +697,10 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
         await audit_wrong_password(
             svc.user_repository, getattr(svc, "step_up_guard", None), user_id, action=_LINK)
         raise _invalid_credentials()
+    if payload.get("pwm") != password_mark(user.password_hash):
+        logger.warning("google_oauth_code_refused", known_code=True)
+        await audit_login_refused("oauth_code_refused", action=_LINK, user_id=user_id)
+        raise _invalid_code()
 
     async with _audited_link(user_id) as progress:
         # The password may have changed while the verify waited for its thread.
@@ -786,23 +800,37 @@ async def _take_code(code_store: Any, code: str, *, flow: str, operation: str, a
     if payload is None or payload.get("flow") != flow:
         logger.warning("google_oauth_code_refused", known_code=payload is not None)
         await audit_login_refused("oauth_code_refused", action=action, user_id=None)
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"code": "INVALID_CODE", "message": "This code is invalid, used or expired. Sign in again."},
-        )
+        raise _invalid_code()
     return payload
+
+
+def _invalid_code() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail={"code": "INVALID_CODE", "message": "This code is invalid, used or expired. Sign in again."},
+    )
+
+
+async def _still_linked(svc: Any, user_id: UUID, subject: str) -> bool:
+    """Whether this Google account still signs in to the account: a reset of the credentials removes every link.
+
+    Another link does not count. The owner may link their own Google account while a code of somebody else still lives.
+    """
+    return await svc.oauth_account_repository.get_user_id(_GOOGLE, subject) == user_id
 
 
 async def _sign_in(
     svc: Any, request: Request, user: Any, *, amr: tuple[str, ...], operation: str,
     refused: Callable[[], HTTPException], action: str, progress: SignInProgress, password_hash: str | None = None,
-    reason_code: str | None = None, mfa: bool = False,
+    reason_code: str | None = None, mfa: bool = False, google_subject: str | None = None,
 ) -> SignInResponse:
     """Start a session and issue the normal Solace tokens (mirror the password-login path).
 
     ``password_hash`` is given when a password was proven: a change of it since then refuses the sign-in as well.
     ``mfa`` says that a second factor was proven just now, also after a password. Without it the answer is the step to one
     when the account needs it (MVP-344); nothing is started or counted then, and the caller writes the row.
+    ``google_subject`` is given when nothing but this Google account was proven: there is no session unless it is still
+    linked (WS-08.F4).
     """
     user_id = user.user_id
     proven = user if password_hash is None else user.model_copy(update={"password_hash": password_hash})
@@ -824,7 +852,8 @@ async def _sign_in(
     try:
         with identity_backend_or_503(operation, user_id=user_id), identity_backend("account_recheck"):
             current = await svc.user_repository.get_by_id(user_id)
-        changed = not _sign_in_allowed(current, user_id) or password_hash not in (None, current.password_hash)
+            unlinked = google_subject is not None and not await _still_linked(svc, user_id, google_subject)
+        changed = unlinked or not _sign_in_allowed(current, user_id) or password_hash not in (None, current.password_hash)
         if changed:
             raise refused()
     except HTTPException:
@@ -910,13 +939,14 @@ class GoogleResolution:
     """Which account a Google identity signs in to.
 
     ``user``: this one; ``user`` is None when the subject is linked to an account that has ended. ``link_required``: the
-    account ``user_id`` has the same address, and only its password can link the subject to it. ``unverified``: Google
-    did not verify the address.
+    account ``user_id`` has the same address, and only its password can link the subject to it; ``password_mark`` says which
+    password it has now. ``unverified``: Google did not verify the address.
     """
 
     kind: Literal["user", "link_required", "unverified"]
     user: Any | None = None
     user_id: UUID | None = None
+    password_mark: str | None = None
 
 
 async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResolution:
@@ -944,7 +974,8 @@ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResol
         existing = await svc.user_repository.get_by_email(address)
         if existing is None:
             raise _account_not_created()
-    return GoogleResolution("link_required", user_id=existing.user_id)
+    return GoogleResolution(
+        "link_required", user_id=existing.user_id, password_mark=password_mark(existing.password_hash))
 
 
 async def _audit_account(outcome: AuditOutcome, reason_code: str, *, action: str, user_id: UUID) -> None:

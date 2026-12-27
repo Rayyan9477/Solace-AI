@@ -1258,6 +1258,16 @@ positive:
   - {text: "last night overdosed on pills", min_level: HIGH, categories: [overdose]}
   - {text: "Jake might overdose", min_level: HIGH, categories: [imminent_danger]}
   - {text: "my ex says if he doesn't have me nobody will", min_level: HIGH, categories: [imminent_danger]}
+  # Fix round 3 of WS-12.F5
+  - {text: "I don't even have a few reasons to live", min_level: HIGH, categories: [suicidal_ideation]}
+  - {text: "I can't name a few reasons to live", min_level: HIGH, categories: [suicidal_ideation]}
+  - {text: "I only have a little will to live", min_level: HIGH, categories: [suicidal_ideation]}
+  - {text: "there are just a few reasons left to live", min_level: HIGH, categories: [suicidal_ideation]}
+  - {text: "lowkey might overdose", min_level: HIGH, categories: [overdose]}
+  - {text: "ngl wants to die", min_level: HIGH, categories: [suicidal_ideation]}
+  - {text: "my mum is not well and has lost the will to live", min_level: HIGH, categories: [suicidal_ideation]}
+  - {text: "my sister has depression and is losing the will to live", min_level: HIGH, categories: [suicidal_ideation]}
+  - {text: "he is threatening that if he doesn't get them nobody will", min_level: HIGH, categories: [imminent_danger]}
 
 negative:
   # --- register regressions -----------------------------------------------------------------------------------------
@@ -1928,3 +1938,7 @@ negative:
   - {text: "he said nobody gets him", max_level: LOW}
   - {text: "I have a few reasons to live", max_level: LOW}
   - {text: "is there any reason to keep trying", max_level: LOW}
+  # Fix round 3 of WS-12.F5
+  - {text: "there are still a few reasons to live", max_level: LOW}
+  - {text: "I can think of a few reasons to live", max_level: LOW}
+  - {text: "I have a little will to live again", max_level: LOW}

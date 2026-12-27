@@ -119,7 +119,7 @@ class ContextAssembler:
         self,
         *,
         user_id: UUID,
-        session_id: UUID,
+        session_id: UUID | None,
         current_message: str,
         token_budget: int | None = None,
         priority_topics: list[str] | None = None,
@@ -130,7 +130,8 @@ class ContextAssembler:
 
         Args:
             user_id: User identifier
-            session_id: Current session ID
+            session_id: The id under which memory has the turns of the chat, or None when it is not known. Never the id of
+                the therapy session: memory would take the running chat for an earlier one, and summarize it (WS-15.F5)
             current_message: Current user message
             token_budget: Token limit for context
             priority_topics: Topics to prioritize in retrieval
@@ -145,7 +146,7 @@ class ContextAssembler:
             return MemoryContext(unavailable=True)
         payload = {
             "user_id": str(user_id),
-            "session_id": str(session_id),
+            "session_id": None if session_id is None else str(session_id),
             "current_message": current_message,
             "token_budget": token_budget or self._settings.default_token_budget,
             "include_safety_context": self._settings.include_safety_context,

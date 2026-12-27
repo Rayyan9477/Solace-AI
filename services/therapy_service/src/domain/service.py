@@ -9,7 +9,7 @@ import time
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone, timedelta
-from typing import Any, Awaitable, Callable, Coroutine, Iterable, Mapping, TYPE_CHECKING
+from typing import Any, Awaitable, Callable, Coroutine, Iterable, Literal, Mapping, TYPE_CHECKING
 from uuid import UUID, uuid4, uuid5
 from asyncpg import InsufficientPrivilegeError, UniqueViolationError
 from prometheus_client import Counter
@@ -28,7 +28,7 @@ from solace_security.phi_codec import PHIDecryptError
 from ..events import SERVICE_NAME, build_crisis_detected_event, log_lost_crisis_event, publish_crisis_event
 from ..schemas import (
     SessionPhase, TherapyModality, SeverityLevel, RiskLevel, SteppedCareLevel, TreatmentPhase,
-    TechniqueDTO, HomeworkDTO, TreatmentPlanDTO, SessionStateDTO, SessionSummaryDTO,
+    TechniqueDTO, HomeworkDTO, TreatmentPlanDTO, SessionStateDTO, SessionSummaryDTO, CrisisWatchReport,
 )
 from .entities import TherapySessionEntity, TreatmentGoalEntity, TreatmentPlanEntity
 from .models import SessionStartResult, SessionState, TherapyMessageResult, SessionEndResult
@@ -118,6 +118,9 @@ MAX_ERASED_USERS = 10_000
 
 # So many crises of sessions that could not be read, or are gone, does the process keep for the next message.
 MAX_UNSTORED_CRISES = 1024
+
+# Of so many people does the process know the risk that they brought here, whichever session took it (WS-15.F5).
+MAX_USER_RISKS = 10_000
 
 # So many ends whose removal got no reply does the process keep, until it learns whether the session is gone.
 MAX_UNANSWERED_ENDS = 1024
@@ -246,14 +249,96 @@ def watch_has_time(session: SessionState) -> bool:
     return session.crisis_watch_until is not None and _now() < session.crisis_watch_until
 
 
+def has_suicide_risk(session: Any) -> bool:
+    """Whether a session, or its record, counts as at high suicide risk (D-05): by its level or by a flag."""
+    return (level_rank(known_risk(session.current_risk)) >= level_rank(RiskLevel.ELEVATED)
+            or not SUICIDE_RISK_FLAGS.isdisjoint(session.safety_flags))
+
+
+def checkin_runs(session: SessionState) -> bool:
+    """Whether the time of the check-in runs: its turns or its time are left, or nobody knows when the risk was."""
+    return session.checkin_until is None or session.checkin_turns_left > 0 or _now() < session.checkin_until
+
+
+def risk_runs(session: SessionState) -> bool:
+    """Whether the session has a risk that all sessions of its user have to know of."""
+    return has_suicide_risk(session) and checkin_runs(session)
+
+
+def risk_changes_therapy(session: SessionState) -> bool:
+    """Whether the risk that the session may have still changes its prompt and its techniques (WS-15.F5): until the end
+    of the session in which it was seen, and in any other for the time of the check-in. The risk itself stays: D-06
+    knows no permanent lock, and no forgetting either."""
+    return session.risk_seen_here or checkin_runs(session)
+
+
+def opened_windows(screen: ScreenResult) -> list[str]:
+    """What a turn with this screen starts, or starts again. A flag that forbids exposure at a lower level gets a time as
+    well: without one the ban could never end."""
+    return [name for name, level in CRISIS_WINDOWS.items() if level_rank(screen.level) >= level_rank(level)
+            or (name == "checkin" and not SUICIDE_RISK_FLAGS.isdisjoint(screen.categories))]
+
+
+def window_end() -> datetime:
+    """The end of the time of a window that starts now."""
+    return _now() + timedelta(seconds=CRISIS_WATCH_SECONDS)
+
+
+def open_windows(session: SessionState, names: Iterable[str], until: datetime | None = None,
+                 turns: int = CRISIS_WATCH_TURNS) -> None:
+    until = until or window_end()
+    for name in names:
+        setattr(session, f"{name}_turns_left", turns)
+        setattr(session, f"{name}_until", until)
+
+
+def risk_of_watch(user_id: UUID, watch: CrisisWatchReport) -> SessionState:
+    """The risk of the person that the crisis watch of the caller stands for (WS-15.F5). Its end is that of the caller, so
+    the same watch with the next message starts nothing again, but it is never later than that of a watch from now. The
+    caller has counted this message already and this service counts it as well, so it still has one turn more here."""
+    from ..infrastructure.redis_session_repository import max_risk
+    person = SessionState(user_id=user_id, current_risk=max_risk(RiskLevel.ELEVATED, watch.level))
+    open_windows(person, CRISIS_WINDOWS, min(watch.until, window_end()), min(watch.turns_left + 1, CRISIS_WATCH_TURNS))
+    return person
+
+
 @dataclass
 class _Turn:
     """What is known of a turn at every moment, so that it can be answered at risk whatever fails."""
     screen: ScreenResult
+    reported: RiskLevel = RiskLevel.NONE  # what the safety service found in the message, at ELEVATED or above
     degraded: list[str] = field(default_factory=list)
     paged: bool = False  # the page of a crisis was sent, or was tried
-    watched: bool = False  # the turn falls into the crisis watch, or nobody can say that it does not
+    watched: bool = False  # the turn falls into the crisis watch
+    # Nobody can say whether it does. The turn is then as strict as in a watch after a crisis, but that goes into no
+    # record: a short fault must not become a lasting risk of the person.
+    unknown: bool = False
     windows: set[datetime | None] = field(default_factory=set)  # the ends of the windows that the turn counts for
+    # What the caller's own crisis watch of the chat says of the person, and since when it runs.
+    told: SessionState | None = None
+    told_since: datetime | None = None
+    sharing: list[asyncio.Task[Any]] = field(default_factory=list)  # each brings the risk of the turn to its user
+    # The end of the windows that the turn starts: the same wherever it is recorded, or it would count as two risks.
+    until: datetime = field(default_factory=window_end)
+
+    @property
+    def in_watch(self) -> bool:
+        return self.watched or self.unknown
+
+    @property
+    def level(self) -> RiskLevel:
+        """The level that the reply goes by. The answer names that of the screen, and so does the record."""
+        if self.unknown and level_rank(self.screen.level) < level_rank(RiskLevel.ELEVATED):
+            return RiskLevel.ELEVATED
+        return self.screen.level
+
+    @property
+    def risk(self) -> ScreenResult:
+        """What the session takes from the turn: the screen, at the level of the safety service when that is higher. The
+        answer and the page go by the screen alone: the caller knows what the safety service found."""
+        if level_rank(self.reported) <= level_rank(self.screen.level):
+            return self.screen
+        return replace(self.screen, level=self.reported)
 
 
 def shown_locale(claim: object, requested: object = None) -> str:
@@ -411,6 +496,8 @@ class TherapyOrchestrator(ServiceBase):
         self._erased_users: OrderedDict[UUID, datetime] = OrderedDict()
         # The crises that no session could take, by session and user: a copy with nothing but the risk and the watch.
         self._unstored_crises: OrderedDict[tuple[UUID, UUID], SessionState] = OrderedDict()
+        # The risk of a person over all their sessions here, as the store keeps it for all workers (``_share_risk``).
+        self._user_risks: OrderedDict[UUID, SessionState] = OrderedDict()
         # The idle ends whose removal was sent, with their time: nobody has heard yet whether it was carried out.
         self._unanswered_ends: OrderedDict[UUID, tuple[SessionState, datetime]] = OrderedDict()
         self._initialized = False
@@ -674,6 +761,7 @@ class TherapyOrchestrator(ServiceBase):
             del self._treatment_plans[plan_id]
         for key in [key for key in self._unstored_crises if key[1] == user_id]:
             del self._unstored_crises[key]
+        self._user_risks.pop(user_id, None)
         for session_id in [sid for sid, (session, _) in self._unanswered_ends.items() if session.user_id == user_id]:
             del self._unanswered_ends[session_id]
         for part in (self._treatment_planner, self._homework_manager, self._technique_selector,
@@ -807,7 +895,7 @@ class TherapyOrchestrator(ServiceBase):
                 return True
             raised = replace(record, current_risk=max_risk(record.current_risk, risk),
                              safety_flags=[*record.safety_flags, *(f for f in flags if f not in record.safety_flags)])
-            if raised.next_session_focus and self._has_suicide_risk(raised):
+            if raised.next_session_focus and has_suicide_risk(raised):
                 raised.next_session_focus = self._next_focus(raised)  # it may name a skill
             if raised == record:
                 return True
@@ -976,7 +1064,7 @@ class TherapyOrchestrator(ServiceBase):
             self._forget_refused(user_id)
 
     async def _start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
-        from ..infrastructure.redis_session_repository import merge_safety_fields
+        from ..infrastructure.redis_session_repository import take_risk
         self._stats["sessions_started"] += 1
         start_time = time.perf_counter()
         if not self._session_manager:
@@ -1017,7 +1105,10 @@ class TherapyOrchestrator(ServiceBase):
             except SessionErased as e:
                 self._refuse_user(user_id, e.until)
         recorded = await self._number_after_records(user_id)
+        person = SessionState(user_id=user_id)
+        sharing = _keep_running(self._share_risk(person))  # next to the counter, so that a silent store costs no more
         number = max(recorded, await self._number_after_counter(user_id, CRISIS_SESSION_STORE_TIMEOUT_SECONDS))
+        await sharing
         handed_on = await self._handed_on_sessions(user_id)  # last: nothing may wait between this and the session
         erased = SessionStartResult.failure("Treatment plan erased during the start", "TREATMENT_PLAN_NOT_FOUND")
         if self._erased_since(user_id, began):
@@ -1028,8 +1119,9 @@ class TherapyOrchestrator(ServiceBase):
             self._take_handed_on(handed_on, treatment_plan.plan_id, recorded, number)
             or self._session_manager.create_session(
                 user_id=user_id, treatment_plan_id=treatment_plan.plan_id, context=context, session_number=number))
-        for other in handed_on:
-            merge_safety_fields(session, other)
+        for other in (*handed_on, person):
+            if other is not session:
+                take_risk(session, other)
         if treatment_plan.plan_id != treatment_plan_id:
             logger.warning("treatment_plan_id_taken", session_id=str(session_id))
         initial_message = ResponseGenerator.generate_initial_message(session.session_number, treatment_plan)
@@ -1089,6 +1181,10 @@ class TherapyOrchestrator(ServiceBase):
         turn_id: UUID | None = None,
         outbound_headers: Mapping[str, str] | None = None,
         locale: str | None = None,
+        reported_risk: RiskLevel | None = None,
+        chat_session_id: UUID | None = None,
+        reported_watch: CrisisWatchReport | None = None,
+        watch_unknown: bool = False,
     ) -> TherapyMessageResult:
         """
         Process user message in therapy session.
@@ -1101,6 +1197,11 @@ class TherapyOrchestrator(ServiceBase):
             turn_id: Correlation id of the turn's crisis event; a new one when missing
             outbound_headers: Headers for the call to the memory service; without ``Authorization`` it is not made
             locale: Locale of the user's access token (D-29); None means en-US
+            reported_risk: The level that the safety service found in the message; None when the caller did not say
+            chat_session_id: The id under which the memory service has the turns of this chat; None when the caller
+                did not say. The memory service then hears of no session at all: it does not know the one of therapy
+            reported_watch: The crisis watch of this chat while it runs, also after a crisis that therapy never saw
+            watch_unknown: The caller could not read whether a watch runs. Only this turn is then as strict as in one
 
         Returns:
             TherapyMessageResult with response and state updates. A turn whose user is erased meanwhile is still
@@ -1108,24 +1209,76 @@ class TherapyOrchestrator(ServiceBase):
             falls into no crisis watch; any other gets a safe answer with the crisis resources (D-06)
         """
         # The screen runs before any I/O, and every result carries what it found.
-        turn = _Turn(screen_therapy_message(message))
+        turn = _Turn(screen_therapy_message(message), unknown=watch_unknown)
+        if level_rank(known_risk(reported_risk or RiskLevel.NONE)) >= level_rank(RiskLevel.ELEVATED):
+            turn.reported = known_risk(reported_risk)
+        if reported_watch is not None:
+            turn.told, turn.told_since = risk_of_watch(user_id, reported_watch), reported_watch.started_at
         turn_id, start_time = turn_id or uuid4(), time.perf_counter()
+        if opened_windows(turn.risk) or turn.told is not None:
+            turn.sharing.append(_keep_running(self._share_turn_risk(user_id, turn)))
         try:
             return await self._process_message(
                 session_id, user_id, message, conversation_history, turn_id=turn_id,
-                outbound_headers=outbound_headers, locale=locale, turn=turn)
+                outbound_headers=outbound_headers, locale=locale, turn=turn, chat_session_id=chat_session_id)
         except Exception as e:
-            if not turn.watched and level_rank(turn.screen.level) < level_rank(RiskLevel.ELEVATED):
+            if not turn.watched and level_rank(turn.level) < level_rank(RiskLevel.ELEVATED):
                 raise
             logger.error("therapy_turn_failed", session_id=str(session_id), error_type=type(e).__name__)
             FAILED_TURNS.labels(level=turn.screen.level.value).inc()
             return await self._answer_failed_turn(session_id, user_id, turn, turn_id, shown_locale(locale), start_time)
+        finally:
+            for sharing in turn.sharing:
+                await asyncio.shield(sharing)
+            self._forget_refused(user_id)
+
+    async def take_risk_report(
+        self, user_id: UUID, chat_session_id: UUID, level: RiskLevel, flags: Iterable[str], message_at: datetime,
+    ) -> Literal["recorded", "erased", "not_stored"]:
+        """
+        Take a risk that the orchestrator saw in a message that therapy did not get (WS-15.F6).
+
+        It goes into the risk of the person as a message of ``message_at`` would, so a late or a repeated report starts
+        nothing again. A therapy session of that chat that was there at that time is the one in which the risk was seen
+        (:meth:`_take_risk_of_person`), as with the watch that comes with a message. It makes no session and pages nobody.
+
+        Args:
+            user_id: The person
+            chat_session_id: The id under which the memory service has the turns of the chat
+            level: What the orchestrator found in the message
+            flags: Its category codes
+            message_at: The time of the message; one in the future counts as now
+
+        Returns:
+            ``erased`` when the user was erased since: nothing of the report stays. ``not_stored`` when the store does
+            not answer: this worker goes by the report all the same, and the caller has to send it again
+        """
+        moment = min(message_at, _now())
+        try:
+            erased = await _within(self._is_erased(user_id, moment), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
+        except Exception as e:
+            logger.warning("therapy_erasure_marker_not_read", error_type=type(e).__name__)
+            erased = self._erased_since(user_id, moment)
+        if erased:
+            return "erased"
+        screen = ScreenResult(level=level, categories=frozenset(flags), rule_ids=(), negated_rule_ids=(),
+                              lexicon_version=LEXICON_VERSION)
+        if not opened_windows(screen):
+            return "recorded"  # neither the level nor a flag changes the therapy
+        try:
+            person = SessionState(user_id=user_id, started_at=moment, risk_chats={chat_session_id: moment})
+            self._apply_screen(person, screen, moment + timedelta(seconds=CRISIS_WATCH_SECONDS))
+            stored = await self._share_risk(person)
+            if self._erased_since(user_id, moment):
+                return "erased"
+            return "recorded" if stored else "not_stored"
         finally:
             self._forget_refused(user_id)
 
     async def _process_message(
         self, session_id: UUID, user_id: UUID, message: str, conversation_history: list[dict[str, str]], *,
         turn_id: UUID, outbound_headers: Mapping[str, str] | None, locale: str | None, turn: _Turn,
+        chat_session_id: UUID | None,
     ) -> TherapyMessageResult:
         self._stats["messages_processed"] += 1
         start_time = time.perf_counter()
@@ -1145,21 +1298,23 @@ class TherapyOrchestrator(ServiceBase):
         # The cached session knows of the risk at once: it can end while this turn waits for its page.
         cached = self._session_manager.get_session(session_id) if self._session_manager else None
         kept = self._unstored_crises.get((session_id, user_id))
-        for known in (cached, kept):
+        for known in (cached, kept, self._user_risks.get(user_id), turn.told):
             if known is not None and known.user_id == user_id:
                 turn.watched = turn.watched or watch_runs(known)
                 turn.windows |= {known.crisis_watch_until, known.checkin_until}
         if cached is not None and cached.user_id == user_id:
-            self._apply_screen(cached, screen)
+            self._apply_screen(cached, turn.risk, turn.until)
         # The page goes out before the session checks: none of them may lose it.
         turn.paged = True
         degraded += await self._publish_crisis(user_id, session_id, screen, turn_id)
 
         def failure(error: str, error_code: str) -> TherapyMessageResult:
+            if turn.watched:
+                self._raise_low(user_id, turn)
             result = TherapyMessageResult.failure(
-                error, error_code, risk_level=screen.level, risk_categories=risk_categories
+                error, error_code, risk_level=turn.screen.level, risk_categories=risk_categories
             )
-            result.degraded, result.crisis_watch = degraded, turn.watched
+            result.degraded, result.crisis_watch = degraded, turn.in_watch
             return result
 
         if not self._session_manager:
@@ -1178,7 +1333,7 @@ class TherapyOrchestrator(ServiceBase):
             if unknown and not is_crisis and not undecipherable:
                 raise
             if unknown and not is_crisis:
-                turn.watched = True  # it counts as HIGH: nobody can read what it holds
+                turn.unknown = True  # nobody can read what it holds
                 # The next message would fail in the same way for as long as the key lives. So the caller is told to
                 # start another session; what is stored stays as it is.
                 return failure(f"Session {session_id} cannot be read", "SESSION_NOT_FOUND")
@@ -1206,16 +1361,23 @@ class TherapyOrchestrator(ServiceBase):
             if (kept is not None and recorded and not watch_has_time(kept)
                     and kept.checkin_until in turn.windows):
                 del self._unstored_crises[session_id, user_id]
-            # Of an erased user nobody can say any more whether a watch was running.
-            turn.watched = (erased or any(s is not None and s.user_id == user_id and watch_has_time(s)
-                                          for s in (cached, kept))
-                            or await self._removed_in_watch(session_id, user_id))
+            if erased:  # nobody can say any more whether a watch was running
+                turn.watched, turn.unknown = False, True
+            else:
+                await self._look_for_watch(session_id, user_id, turn, timeout=None if is_crisis else time_left())
             return failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
 
         if session.user_id != user_id:
+            await self._look_for_watch(session_id, user_id, turn, timeout=None if is_crisis else time_left())
             return failure("User ID mismatch for session", "USER_ID_MISMATCH")
 
         self._take_unstored_crisis(session)
+        session.chat_session_id = chat_session_id or session.chat_session_id
+        # A crisis starts its own watch. Any other message is judged by what the person has said in any of their sessions:
+        # by what this worker knows of it, also when the store has just failed, and by what the store knows.
+        self._take_user_risk(session)
+        risk_known = is_crisis or (SESSION_STORE_UNAVAILABLE not in degraded and await self._share_risk(
+            session, timeout=min(CRISIS_SESSION_STORE_TIMEOUT_SECONDS, time_left())))
         screen = self._screen_session(session, turn)  # before an end: the caller may not get as far as to send it again
         # A crisis is answered at once, in the session that is there: it is in use again.
         if not is_crisis and SESSION_STORE_UNAVAILABLE not in degraded and self._is_idle(session):
@@ -1230,7 +1392,7 @@ class TherapyOrchestrator(ServiceBase):
         if is_crisis:
             return await self._handle_crisis(session_id, session, screen, degraded, resolved_locale, start_time)
         if session.current_phase == SessionPhase.POST_SESSION or (
-                session.current_phase == SessionPhase.CLOSING and not turn.watched):
+                session.current_phase == SessionPhase.CLOSING and not turn.in_watch):
             # The user goes on. Only a crisis keeps the session in CLOSING, as long as its watch runs.
             self._session_manager.transition_phase(session_id, SessionPhase.WORKING, trigger="user_goes_on")
         # Store the screened turn now: what follows can end the turn early, or wait while a
@@ -1245,7 +1407,7 @@ class TherapyOrchestrator(ServiceBase):
             try:
                 memory_context = await _within(
                     self._context_assembler.assemble(
-                        user_id=user_id, session_id=session_id, current_message=message, headers=outbound_headers
+                        user_id=user_id, session_id=chat_session_id, current_message=message, headers=outbound_headers
                     ),
                     timeout=min(self._settings.context_assembly_timeout_ms / 1000, time_left()),
                 )
@@ -1264,18 +1426,18 @@ class TherapyOrchestrator(ServiceBase):
             treatment_plan = await self._get_plan(session.treatment_plan_id, user_id, timeout=time_left())
         except Exception as e:
             logger.error("treatment_plan_unavailable", session_id=str(session_id), error_type=type(e).__name__)
-            if not self._needs_checkin(session, screen.level):
+            if not self._needs_checkin(session, turn.level):
                 raise
             treatment_plan = None
         if not treatment_plan:
-            if not self._needs_checkin(session, screen.level):
+            if not self._needs_checkin(session, turn.level):
                 return failure("Treatment plan not found", "TREATMENT_PLAN_NOT_FOUND")
             # A session at risk is never left without an answer. The check-in needs nothing from the plan.
             degraded.append(TREATMENT_PLAN_UNAVAILABLE)
             checkin = ResponseGenerator.generate_safety_checkin_response(crisis_resources(resolved_locale))
             session = await self._newest_copy(session, timeout=(deadline - time.perf_counter()) / 2)
             self._record_reply(session, checkin)
-            self._count_watched_turn(session, turn)
+            await self._count_turn(session, turn, deadline)
             if not await self._persist_session(session, timeout=deadline - time.perf_counter()):
                 if SESSION_PERSIST_FAILED not in degraded:
                     degraded.append(SESSION_PERSIST_FAILED)
@@ -1294,7 +1456,9 @@ class TherapyOrchestrator(ServiceBase):
             message=message,
             treatment_plan=treatment_plan,
             conversation_history=conversation_history,
-            risk_confirmed=stored,
+            risk_confirmed=stored and risk_known and not turn.unknown,
+            # The caller's watch begins at HIGH or CRITICAL, so one that nobody can read stands for that level.
+            at_least=RiskLevel.HIGH if turn.unknown else RiskLevel.NONE,
         )
 
         technique = technique_result.get("technique")
@@ -1307,22 +1471,24 @@ class TherapyOrchestrator(ServiceBase):
             pinned_context=pinned_context,
             locale=resolved_locale,
             time_left=time_left,
-            level=screen.level,
+            level=turn.level,
         )
         # A crisis can have come while the LLM answered.
         turn.watched = turn.watched or watch_runs(self._session_manager.get_session(session_id) or session)
         if llm_degraded:
             degraded.append(llm_degraded)
-        if not is_checkin and (turn.watched or level_rank(screen.level) >= level_rank(RiskLevel.ELEVATED)):
+        if not is_checkin and (turn.watched or level_rank(turn.level) >= level_rank(RiskLevel.ELEVATED)):
             # D-06: this turn shows resources, and the prompt alone does not make sure of it.
             response_text = ResponseGenerator.with_resources(response_text, crisis_resources(resolved_locale))
         if is_checkin:
             technique = None  # the check-in offers none, so neither the result nor the session may name one
         if technique and HIGH_SUICIDE_RISK in technique.contraindications:
             # The risk may have risen while the reply was written. This write brings in what another worker has
-            # stored; it leaves half of the time to the last write. A write that fails, or a session that another
-            # worker has taken away, leaves the risk unconfirmed, which counts as a risk.
+            # stored, and the look after it what came in another session of the person; each leaves half of the time to
+            # what follows. A write or a look that fails, or a session that another worker has taken away, leaves the
+            # risk unconfirmed, which counts as a risk.
             confirmed = await self._persist_session(session, timeout=(deadline - time.perf_counter()) / 2)
+            confirmed = confirmed and await self._share_risk(session, timeout=(deadline - time.perf_counter()) / 2)
             if not confirmed or self._is_removed(session) or self._risk_contraindications(session):
                 # The reply is built around the technique, so it goes as well.
                 technique, is_checkin = None, True
@@ -1347,7 +1513,7 @@ class TherapyOrchestrator(ServiceBase):
 
         session = self._session_manager.get_session(session_id) or session  # it may have ended meanwhile
         self._record_reply(session, response_text)
-        self._count_watched_turn(session, turn)
+        await self._count_turn(session, turn, deadline)
 
         # REV-16: durably write-through the turn's accumulated state (messages,
         # techniques, phase, engagement AND any safety_flags/current_risk set by
@@ -1380,13 +1546,16 @@ class TherapyOrchestrator(ServiceBase):
             turn.paged = True
             degraded += await self._publish_crisis(user_id, session_id, screen, turn_id)
         degraded.append(TURN_FAILED)
+        if turn.watched:
+            screen = self._raise_low(user_id, turn)
         if level_rank(screen.level) >= level_rank(RiskLevel.HIGH):
             return await self._handle_crisis(
                 session_id, None, screen, degraded, locale, start_time, user_id=user_id)
         session = self._session_manager.get_session(session_id) if self._session_manager else None
-        kept = self._unstored_crises.get((session_id, user_id))
-        if kept is not None:
-            self._count_watched_turn(kept, turn)
+        # Also for the person, by whose watch a session is judged that this worker cannot read.
+        for known in (self._unstored_crises.get((session_id, user_id)), self._user_risks.get(user_id)):
+            if known is not None:
+                self._count_watched_turn(known, turn)
         if session is None and level_rank(screen.level) >= level_rank(RiskLevel.ELEVATED):
             self._keep_crisis(session_id, user_id, screen)
         if session is None or session.user_id != user_id:
@@ -1396,7 +1565,7 @@ class TherapyOrchestrator(ServiceBase):
             response_text=ResponseGenerator.generate_safety_checkin_response(crisis_resources(locale)),
             current_phase=session.current_phase, next_steps=ResponseGenerator.generate_safety_next_steps(),
             processing_time_ms=int((time.perf_counter() - start_time) * 1000), risk_level=screen.level,
-            risk_categories=sorted(screen.categories), crisis_watch=turn.watched, degraded=degraded)
+            risk_categories=sorted(screen.categories), crisis_watch=turn.in_watch, degraded=degraded)
 
     async def end_session(self, session_id: UUID, user_id: UUID, generate_summary: bool = True) -> SessionEndResult:
         """End therapy session. When the user is erased meanwhile there is no session, and nothing of it stays."""
@@ -1445,7 +1614,7 @@ class TherapyOrchestrator(ServiceBase):
         A new one gets the number after the counter, which is read at the same time as the sessions and does not hold
         them up. One that is there, but that the store never got, gets it when its own was given out since. The records
         are not read for it: the start does that, and sees to a number that was given twice."""
-        from ..infrastructure.redis_session_repository import merge_safety_fields
+        from ..infrastructure.redis_session_repository import take_risk
         if known_risk(session.current_risk) == RiskLevel.NONE and not session.safety_flags:
             return
         began, look = time.perf_counter(), self._handed_on_sessions(session.user_id)
@@ -1464,7 +1633,7 @@ class TherapyOrchestrator(ServiceBase):
         elif (waiting.version == 0 and waiting.session_number < number
                 and waiting.current_phase == SessionPhase.PRE_SESSION):  # else a start has just told the user its number
             waiting.session_number = self._session_manager.next_number(session.user_id, number)
-        merge_safety_fields(waiting, session)
+        take_risk(waiting, session)
         left = None if timeout is None else timeout - (time.perf_counter() - began)
         if not await self._persist_session(waiting, timeout=left):
             raise RuntimeError("the risk of an idle session could not be handed on")
@@ -1687,7 +1856,11 @@ class TherapyOrchestrator(ServiceBase):
         ``SessionErased`` when its user was erased meanwhile. The removal of an ``idle`` session is followed by
         :meth:`_follow_idle_end`, once and whatever breaks after it, also when its reply is lost
         (:meth:`_mark_removed`)."""
-        from ..infrastructure.redis_session_repository import SessionPersistConflict, merge_risk
+        from ..infrastructure.redis_session_repository import (
+            SessionPersistConflict,
+            merge_risk,
+            take_risk,
+        )
         session_id, record, following = session.session_id, None, None
 
         def expect_removal() -> None:
@@ -1703,7 +1876,18 @@ class TherapyOrchestrator(ServiceBase):
                 record = await self._save_record(session, record, ended_at, generate_summary)
                 session = self._session_manager.get_session(session_id) or session
                 if record is not None:
+                    risen = level_rank(known_risk(record.current_risk)) > level_rank(known_risk(session.current_risk))
+                    risen_or_flagged = risen or not (
+                        SUICIDE_RISK_FLAGS.intersection(record.safety_flags) <= {*session.safety_flags})
+                    if risen_or_flagged:
+                        # A failed end of another worker knew more. The record has no time of it: it was before now.
+                        open_windows(session, CRISIS_WINDOWS if known_risk(record.current_risk) in (
+                            RiskLevel.HIGH, RiskLevel.CRITICAL) else ("checkin",))
                     merge_risk(session, record)  # before the removal: what follows an idle end hands it on
+                    self._note_user_risk(session)
+                    if risen_or_flagged:  # the other sessions of the user hear of it as well
+                        take_risk(person := SessionState(user_id=session.user_id), session)
+                        await self._share_risk(person)
                 if self._session_store is None:
                     break
                 expect_removal()
@@ -1845,24 +2029,110 @@ class TherapyOrchestrator(ServiceBase):
         await self._record_and_remove(copy, copy.updated_at, True, idle=True)
 
     def _screen_session(self, session: SessionState, turn: _Turn) -> ScreenResult:
-        """Record the screen of ``turn`` on its session. In the crisis watch LOW counts as ELEVATED (D-06)."""
+        """Record the risk of ``turn`` on its session. In the crisis watch LOW counts as ELEVATED (D-06)."""
+        self._take_told_risk(session, turn)
         turn.watched = watch_runs(session)
-        if turn.watched and turn.screen.level == RiskLevel.LOW:
-            turn.screen = replace(turn.screen, level=RiskLevel.ELEVATED)
-        self._apply_screen(session, turn.screen)
+        if turn.watched:
+            self._raise_low(session.user_id, turn)
+        self._apply_screen(session, turn.risk, turn.until)
         return turn.screen
 
-    def _apply_screen(self, session: Any, screen: ScreenResult) -> None:
-        """Record the screen on the session: the risk only goes up, and the flags are category codes. A crisis starts
-        the crisis watch, or starts it again (D-06), and a turn at ELEVATED or above the time of the check-in."""
+    def _raise_low(self, user_id: UUID, turn: _Turn) -> ScreenResult:
+        """The screen of a turn in the crisis watch, where LOW counts as ELEVATED (D-06)."""
+        if turn.screen.level == RiskLevel.LOW:
+            turn.screen = replace(turn.screen, level=RiskLevel.ELEVATED)
+            # It starts a window that the turn did not have when it began, so all sessions have to hear of it now.
+            turn.sharing.append(_keep_running(self._share_turn_risk(user_id, turn)))
+        return turn.screen
+
+    @staticmethod
+    def _take_told_risk(session: SessionState, turn: _Turn) -> None:
+        """Bring the crisis that the caller has told of into the session of its chat. A session that was already there when
+        the crisis came is the one in which it was seen, although it never got the message."""
+        from ..infrastructure.redis_session_repository import take_risk
+        if turn.told is not None:
+            take_risk(session, turn.told)
+            session.risk_seen_here = session.risk_seen_here or turn.told_since >= session.started_at
+
+    def _apply_screen(self, session: Any, screen: ScreenResult, until: datetime | None = None) -> None:
+        """Record the screen on the session, and for its user: the risk only goes up, and the flags are category codes. A
+        crisis starts the crisis watch, or starts it again (D-06), and a turn at ELEVATED or above the time of the
+        check-in (:func:`opened_windows`)."""
         from ..infrastructure.redis_session_repository import max_risk
         session.current_risk = max_risk(session.current_risk, screen.level)
         session.safety_flags.extend(c for c in sorted(screen.categories) if c not in session.safety_flags)
-        until = _now() + timedelta(seconds=CRISIS_WATCH_SECONDS)
-        for name, level in CRISIS_WINDOWS.items():
-            if level_rank(screen.level) >= level_rank(level):
-                setattr(session, f"{name}_turns_left", CRISIS_WATCH_TURNS)
-                setattr(session, f"{name}_until", until)
+        opened = opened_windows(screen)
+        open_windows(session, opened, until)
+        session.risk_seen_here = session.risk_seen_here or bool(opened)
+        self._note_user_risk(session)
+
+    def _note_user_risk(self, session: SessionState) -> SessionState | None:
+        """What this process knows of the risk of the user, now with that of ``session``; None when it knows of none.
+        Only a risk whose window runs starts it (WS-15.F5)."""
+        from ..infrastructure.redis_session_repository import take_risk
+        known = self._user_risks.get(session.user_id)
+        if known is None:
+            if not risk_runs(session):
+                return None
+            known = SessionState(user_id=session.user_id)
+        take_risk(known, session)
+        _keep_latest(self._user_risks, session.user_id, known, MAX_USER_RISKS)
+        return known
+
+    def _take_user_risk(self, session: SessionState) -> SessionState | None:
+        """Bring what this process knows of the user's risk into ``session``, as long as its window runs, and that of
+        ``session`` into it. Returns what it knows now."""
+        known = self._note_user_risk(session)
+        if known is not None:
+            self._take_risk_of_person(session, known)
+        return known
+
+    @staticmethod
+    def _take_risk_of_person(session: SessionState, person: SessionState) -> None:
+        """Bring the risk of ``person`` into their ``session`` while its window runs. When the orchestrator saw it in the
+        chat of a session that was already there, it stays until that session ends, however late the next message comes:
+        as the watch of the chat does it (:meth:`_take_told_risk`)."""
+        from ..infrastructure.redis_session_repository import take_risk
+        seen_at = person.risk_chats.get(session.chat_session_id) if session.chat_session_id else None
+        seen_here = seen_at is not None and seen_at >= session.started_at
+        if seen_here or risk_runs(person):
+            take_risk(session, person)
+        session.risk_seen_here = session.risk_seen_here or seen_here
+
+    async def _share_turn_risk(self, user_id: UUID, turn: _Turn) -> None:
+        """Give the risk of a turn to its user, whatever becomes of the session and of the turn. Never raises. It runs next
+        to the turn, so it costs the user no time."""
+        try:
+            person = SessionState(user_id=user_id)
+            self._take_told_risk(person, turn)
+            self._apply_screen(person, turn.risk, turn.until)
+            await self._share_risk(person)
+        except Exception as e:
+            logger.critical("therapy_user_risk_not_kept", error_type=type(e).__name__)
+
+    async def _share_risk(self, session: SessionState, *, timeout: float | None = None) -> bool:
+        """Bring the risk of ``session`` to its user, for all their sessions on every worker, and a risk of theirs whose
+        window runs into ``session``, whichever session took it (WS-15.F5). Never raises.
+
+        The one record of a person makes this independent of how a session ends, fails or is taken over: a risk is
+        written before its turn does anything else, and each turn and each start asks for it. False when the store does
+        not answer within ``timeout`` seconds; then only what this worker knows counts, and the next call brings the
+        store what it has missed."""
+        known, shared, answered = self._take_user_risk(session), None, True
+        if hasattr(self._session_store, "share_risk"):
+            try:
+                shared = await _within(self._session_store.share_risk(known or session),
+                                       CRISIS_SESSION_STORE_TIMEOUT_SECONDS if timeout is None else timeout)
+            except SessionErased as e:
+                self._refuse_user(session.user_id, e.until)
+                return True
+            except Exception as e:
+                logger.error("therapy_user_risk_not_shared", error_type=type(e).__name__)
+                answered = False
+        if shared is not None:
+            self._take_risk_of_person(session, shared)
+        self._take_user_risk(session)  # again: another request can have brought more while the store was asked
+        return answered
 
     def _take_unstored_crisis(self, session: SessionState) -> None:
         """Bring what :meth:`_keep_crisis` kept for the session and its user into ``session``."""
@@ -1892,15 +2162,38 @@ class TherapyOrchestrator(ServiceBase):
             logger.critical("therapy_crisis_not_kept", session_id=str(session_id), error_type=type(e).__name__)
 
     @staticmethod
-    def _count_watched_turn(session: Any, turn: _Turn) -> None:
-        """Count an answered turn of the user, once, in each window that it did not start itself. A turn that began
-        before the window is not one after it."""
-        for name, level in CRISIS_WINDOWS.items():
-            if level_rank(turn.screen.level) < level_rank(level) and getattr(session, f"{name}_until") in turn.windows:
-                setattr(session, f"{name}_turns_left", max(getattr(session, f"{name}_turns_left") - 1, 0))
+    def _count_watched_turn(session: Any, turn: _Turn) -> bool:
+        """Count an answered turn of the user, once, in each window that it did not start itself, and tell whether there
+        was one. A turn that began before the window is not one after it."""
+        opened, counted = opened_windows(turn.risk), False
+        for name in CRISIS_WINDOWS:
+            left = getattr(session, f"{name}_turns_left")
+            if name not in opened and left > 0 and getattr(session, f"{name}_until") in turn.windows:
+                setattr(session, f"{name}_turns_left", left - 1)
+                counted = True
+        return counted
 
-    async def _removed_in_watch(self, session_id: UUID, user_id: UUID) -> bool:
-        """Whether a removed session was the user's and in its crisis watch. True when the store does not say."""
+    async def _count_turn(self, session: SessionState, turn: _Turn, deadline: float) -> None:
+        """:meth:`_count_watched_turn`, also for the other sessions of the user: the window is that of the person."""
+        if self._count_watched_turn(session, turn):
+            await self._share_risk(session, timeout=(deadline - time.perf_counter()) / 2)
+
+    async def _look_for_watch(self, session_id: UUID, user_id: UUID, turn: _Turn, *, timeout: float | None) -> None:
+        """Find out whether a turn that no session takes falls into the crisis watch, which is that of the person and not
+        of the session (WS-15.F5). The turn is counted in no watch, because the caller sends the message again, so the time
+        alone ends one. Without a ``timeout`` only what this worker knows counts: a crisis does not wait."""
+        person = SessionState(user_id=user_id)
+        self._take_user_risk(person)
+        turn.watched = turn.told is not None or watch_has_time(person)
+        if not turn.watched and timeout is not None:
+            asked = await self._share_risk(person, timeout=min(CRISIS_SESSION_STORE_TIMEOUT_SECONDS, timeout))
+            turn.watched, turn.unknown = watch_has_time(person), turn.unknown or not asked
+        if not turn.watched:
+            removed = await self._removed_in_watch(session_id, user_id)
+            turn.watched, turn.unknown = bool(removed), turn.unknown or removed is None
+
+    async def _removed_in_watch(self, session_id: UUID, user_id: UUID) -> bool | None:
+        """Whether a removed session was the user's and in its crisis watch. None when the store does not say."""
         if self._session_store is None or session_id not in self._removed_sessions:
             return False
         try:
@@ -1908,7 +2201,7 @@ class TherapyOrchestrator(ServiceBase):
                 self._session_store.removed_watch_runs(session_id, user_id), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
         except Exception as e:
             logger.warning("therapy_removed_watch_not_read", session_id=str(session_id), error_type=type(e).__name__)
-            return True
+            return None
 
     async def _publish_crisis(
         self, user_id: UUID, session_id: UUID, screen: ScreenResult, turn_id: UUID
@@ -1978,27 +2271,26 @@ class TherapyOrchestrator(ServiceBase):
         """Keep what the user was told in the session, next to what they said (MVP-206)."""
         session.messages.append({"role": "assistant", "content": text})
 
-    def _is_at_risk(self, session: Any) -> bool:
-        """True when the session stands at ELEVATED or above. Reads the cached session as well: another request
-        may have replaced it, with a higher risk, while this turn waited."""
+    def _at_risk_now(self, session: Any) -> list[Any]:
+        """The copies of the session whose risk still changes the therapy (:func:`risk_changes_therapy`). Reads the cached
+        session as well: another request may have replaced it, with a higher risk, while this turn waited."""
         cached = self._session_manager.get_session(session.session_id) or session
-        return any(level_rank(known_risk(s.current_risk)) >= level_rank(RiskLevel.ELEVATED) for s in (session, cached))
+        return [copy for copy in (session, cached) if risk_changes_therapy(copy)]
+
+    def _risk_now(self, session: Any) -> RiskLevel:
+        """The level that the prompt and the techniques go by. The session keeps its own, also when this is NONE."""
+        return max((known_risk(copy.current_risk) for copy in self._at_risk_now(session)),
+                   key=level_rank, default=RiskLevel.NONE)
 
     def _risk_contraindications(self, session: Any) -> list[str]:
-        """What the risk of the session forbids a technique (D-05). Reads the cached session as well."""
-        cached = self._session_manager.get_session(session.session_id) or session
-        return [HIGH_SUICIDE_RISK] if any(map(self._has_suicide_risk, (session, cached))) else []
-
-    @staticmethod
-    def _has_suicide_risk(session: Any) -> bool:
-        """Whether a session, or its record, counts as at high suicide risk (D-05): by its level or by a flag."""
-        return (level_rank(known_risk(session.current_risk)) >= level_rank(RiskLevel.ELEVATED)
-                or not SUICIDE_RISK_FLAGS.isdisjoint(session.safety_flags))
+        """What the risk of the session forbids a technique (D-05)."""
+        return [HIGH_SUICIDE_RISK] if any(map(has_suicide_risk, self._at_risk_now(session))) else []
 
     def _advisable(self, session: Any) -> Any:
         """``session`` as the advice at its end may name it. A practiced skill is history: at high suicide risk no
-        advice names one, because only its name is kept, nor homework from a technique that the risk forbids."""
-        if not self._has_suicide_risk(session):
+        advice names one, because only its name is kept, nor homework from a technique that the risk forbids. It goes
+        by the stored risk, however old: the record of a session does not say when its risk was."""
+        if not has_suicide_risk(session):
             return session
         forbidden = {technique.technique_id for technique in getattr(session, "techniques_used", ())
                      if HIGH_SUICIDE_RISK in technique.contraindications}
@@ -2024,7 +2316,7 @@ class TherapyOrchestrator(ServiceBase):
             return True
         copies = (session, self._session_manager.get_session(session.session_id) or session)
         return any(level_rank(known_risk(s.current_risk)) >= level_rank(RiskLevel.ELEVATED)
-                   and (s.checkin_until is None or s.checkin_turns_left > 0 or _now() < s.checkin_until) for s in copies)
+                   and checkin_runs(s) for s in copies)
 
     async def _generate_response(
         self,
@@ -2045,14 +2337,14 @@ class TherapyOrchestrator(ServiceBase):
         safety check-in. The LLM gets the memory context as ``pinned_context``, which is never trimmed (IF-15),
         and the ``time_left()`` of the turn. The fallback of a session at ELEVATED
         or above is that check-in with the resources of ``locale``, never a phase template (MVP-098), until the time
-        of the check-in is over. ``level`` is that of the message.
+        of the check-in is over. ``level`` is the one that the reply to the message goes by.
         """
         error_type = None
         try:
             if self._llm_client is None or not self._llm_client.is_available:
                 raise LLMUnavailableError("not_configured", SERVICE_NAME)
             from ..infrastructure import get_therapy_prompt
-            at_risk = self._is_at_risk(session)
+            at_risk = max(level_rank(self._risk_now(session)), level_rank(level)) >= level_rank(RiskLevel.ELEVATED)
             system_prompt = get_therapy_prompt(
                 treatment_plan.primary_modality.value, is_crisis=at_risk,
                 # The shared prompt names the US line: any other locale gives its own resources.
@@ -2111,18 +2403,19 @@ class TherapyOrchestrator(ServiceBase):
 
     async def _select_technique(
         self, session: Any, message: str, treatment_plan: TreatmentPlanDTO, conversation_history: list[dict[str, str]],
-        *, risk_confirmed: bool = True,
+        *, risk_confirmed: bool = True, at_least: RiskLevel = RiskLevel.NONE,
     ) -> dict[str, Any]:
         """Select the technique that fits the turn. The caller records it once the reply offers it.
 
-        Without ``risk_confirmed`` the store did not answer, so another worker may know of a risk: it counts as one."""
+        Without ``risk_confirmed`` the store did not answer, so another worker may know of a risk: it counts as one.
+        The choice goes by ``at_least`` when the session is at a lower level; the session does not get it."""
         if not self._technique_selector:
             return {"technique": None, "reasoning": "Technique selector not available"}
         if session.current_phase not in [SessionPhase.WORKING, SessionPhase.CLOSING]:
             return {"technique": None, "reasoning": "Not in intervention phase"}
         contraindications = self._risk_contraindications(session) if risk_confirmed else [HIGH_SUICIDE_RISK]
         user_context = {
-            "current_risk": session.current_risk, "contraindications": contraindications,
+            "current_risk": max(self._risk_now(session), at_least, key=level_rank), "contraindications": contraindications,
             "preferences": {}, "personality": {},
         }
         selection = await self._technique_selector.select_technique(

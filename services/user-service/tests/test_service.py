@@ -21,6 +21,7 @@ from src.domain.service import (
     EmailVerificationResult,
     UpdatePreferencesResult,
 )
+from src.infrastructure.oauth_account_repository import InMemoryOAuthAccountRepository
 from fixtures import (
     InMemoryAccountTokenRepository,
     InMemoryUserRepository,
@@ -97,6 +98,7 @@ def user_service(
         consent_repository=consent_repository,
         password_service=password_service,
         account_token_repository=account_tokens,
+        oauth_account_repository=InMemoryOAuthAccountRepository(),
     )
 
 

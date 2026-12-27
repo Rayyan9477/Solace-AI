@@ -45,7 +45,7 @@ LOG_ALERTS = {
     "CrisisScreenFailed": ("crisis_screen_failed", True),
     "CrisisPublishRetryBroken": (RETRY + "error", True),
     "CrisisEventNotPublished": ("orchestrator_crisis_event_(not_published|build_failed)", True),
-    "CrisisWatchNotKept": ("therapy_crisis_not_kept", True),
+    "CrisisWatchNotKept": ("(therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported)", True),
     "RefusedMessageNotScreened": ("(chat|rate_limit)_refused_message_not_screened", True),
     "RefusedMessageNotPaged": ("orchestrator_refused_message_(not_paged|screen_failed)", True),
     "RefusedMessagesLeftAtStop": ("chat_refused_messages_left_at_stop", True),
@@ -226,10 +226,20 @@ def test_every_log_alert_exists_in_two_parts_and_matches_the_event_field_only():
             # `json` makes a label of every field: only the aggregation keeps a user id out of the mail
             assert expr.startswith("sum by (service) (count_over_time("), alert
         if alert == "ConsentClaimUnavailable":
-            assert "[10m])) > 5" in rule["expr"] and twin["expr"] == rule["expr"].replace("[10m])) > 5", "[5m])) > 0")
+            # the twin needs the same number of lines (WS-13.F9): one passing fault mails nobody through either of them
+            assert "[10m])) > 5" in rule["expr"]
+            assert twin["expr"] == f'{rule["expr"]} and {rule["expr"].replace("[10m])) > 5", "[5m])) > 0")}'
         else:
             # an hour, so that a line that was shipped late, or a restart of Loki, loses no alert
             assert "[1h])) > 0" in rule["expr"] and twin["expr"] == rule["expr"].replace("[1h]", "[5m]"), alert
+
+
+def test_the_fragment_says_which_command_keeps_the_order():
+    """WS-13.F9: `up --force-recreate` stops alloy, loki and the database before the services: the comment must not hide it."""
+    text = (REPO / FRAGMENT).read_text(encoding="utf-8")
+    comment = " ".join(text.split("\n  user-service: &shipped", 1)[0].rsplit("\n\n", 1)[1].replace("#", " ").split())
+    assert "`stop` and `down`" in comment and "`up --force-recreate`" in comment
+    assert "docs/runbooks/deploy.md" in comment
 
 
 def test_log_alert_annotations_carry_no_log_line_and_have_a_runbook_section():
@@ -505,7 +515,7 @@ def _alerted_events():
     """Every event name that a rule of the file matches, with the alternatives of a group written out."""
     events = set()
     for rule in _log_rules():
-        (matcher,) = re.findall(r'\| json \| event=~?"([^"]+)"', rule["expr"])
+        (matcher,) = set(re.findall(r'\| json \| event=~?"([^"]+)"', rule["expr"]))   # one event, also in a rule of two parts
         names = _names(matcher)
         assert all(re.fullmatch(r"\w+", name) for name in names), matcher
         events |= set(names)
@@ -744,6 +754,8 @@ def test_every_log_alert_reaches_alertmanager_without_a_field_of_the_line(pipeli
     records = [{"event": event, **ids} for matcher, _ in LOG_ALERTS.values() for event in _names(matcher)]
     records += [{"event": "consent_claim_unavailable", **ids, "n": n} for n in range(6)]
     pipeline.emit("safety-service", _say(*records) + "; sleep 600")
+    # five in ten minutes are passing faults (WS-13.F9): neither part of the alert may speak of them
+    pipeline.emit("personality-service", _say(*({"event": "consent_claim_unavailable", **ids, "n": n} for n in range(5))) + "; sleep 600")
     # an event name anywhere but in the event field pages nobody
     pipeline.emit("analytics-service", _say({"event": "request_completed", "request_id": "safety_crisis_record_lost"}) + "; sleep 600")
 
@@ -752,11 +764,19 @@ def test_every_log_alert_reaches_alertmanager_without_a_field_of_the_line(pipeli
         names = {(a["labels"]["alertname"], a["labels"].get("failing")) for a in answer}
         return answer if names >= {(n, f) for n in LOG_ALERTS for f in (None, "now")} else None
 
-    found = _wait("every log alert in Alertmanager", alerts, timeout=240)
+    _wait("every log alert in Alertmanager", alerts, timeout=240)
+    _wait("the five lines", lambda: len(pipeline.lines('{service="personality-service"} |= "consent_claim_unavailable"')) == 5)
+    time.sleep(65)   # two more looks of the ruler (evaluation_interval 30s)
+    found = alerts()
+    assert found
     for alert in found:
         assert alert["labels"].get("service") == "safety-service", alert["labels"]
         assert set(alert["labels"]) <= {"alertname", "service", "severity", "path", "failing"}, alert["labels"]
         assert ids["user_id"] not in json.dumps(alert)
+    # both parts are in one group: one mail, not two
+    groups = pipeline.get("alertmanager", "http://127.0.0.1:9093/api/v2/alerts/groups")
+    (consent,) = (g for g in groups if g["labels"]["alertname"] == "ConsentClaimUnavailable")
+    assert consent["labels"]["service"] == "safety-service" and len(consent["alerts"]) == 2
 
 
 @pytest.mark.integration

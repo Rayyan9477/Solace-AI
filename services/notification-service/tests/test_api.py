@@ -49,6 +49,7 @@ class TestTemplateEndpoints:
             service_name="test-service",
             permissions=["notifications:read", "notifications:write"],
         )
+        app.state.notification_service = _email_only_service()
         return app
 
     @pytest.fixture
@@ -56,7 +57,6 @@ class TestTemplateEndpoints:
         """Create test client."""
         return TestClient(app)
 
-    @pytest.mark.skip(reason="Integration test - requires full app setup")
     def test_list_templates(self, client):
         """Test listing all templates."""
         response = client.get("/api/v1/notifications/templates")

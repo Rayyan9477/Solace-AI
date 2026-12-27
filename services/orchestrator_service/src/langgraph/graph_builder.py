@@ -36,6 +36,13 @@ from ..events import (
     CrisisPublishRetrier,
     build_crisis_detected_event,
     publish_crisis_event,
+    session_uuid,
+)
+from ..infrastructure.risk_reports import (
+    THERAPY_RISK_FLAGS,
+    KnownRisk,
+    TherapyRiskReporter,
+    known_to_therapy,
 )
 from ..response.safety_copy import (
     SAFE_FALLBACK_TEXT,
@@ -86,6 +93,7 @@ from .state_schema import (
     add_messages,
     build_turn_input,
     create_initial_state,
+    found_level,
     update_safety_flags,
 )
 from .supervisor import SupervisorAgent, SupervisorSettings, get_supervisor_llm_client
@@ -530,6 +538,9 @@ class _TurnWatch:
     key: str  # the ``checkpoint_key`` of the thread
     entered_at: datetime
     active: bool = True
+    # The turn has an answer on the watch, also when that is an error. One that ended before that, also while the store
+    # was still reading, knows of none.
+    answered: bool = False
     # The value of the ``crisis_watch`` channel after this turn; None when there is no watch, or it is not known.
     value: dict[str, Any] | None = None
     unreadable: bool = False
@@ -558,6 +569,10 @@ class _TurnPage:
     on_risk: Callable[[CrisisInfo], None] | None = None
     told: CrisisLevel = CrisisLevel.LOW
     locale: str | None = None
+    # When the message came in; None: the turn cannot say.
+    message_at: datetime | None = None
+    # What therapy knows of the message: it got it, or the turn has reported it.
+    known: list[KnownRisk] = field(default_factory=list)
 
 
 def _turn_uuid(turn_id: UUID | str) -> UUID:
@@ -697,6 +712,7 @@ class OrchestratorGraphBuilder:
         checkpointer: Any = None,
         clock: Callable[[], datetime] | None = None,
         publish_retrier: CrisisPublishRetrier | None = None,
+        risk_reporter: TherapyRiskReporter | None = None,
     ) -> None:
         """
         Args:
@@ -708,6 +724,7 @@ class OrchestratorGraphBuilder:
             checkpointer: Used instead of the one that ``settings`` would give; staging and production need it
             clock: The time of day, UTC
             publish_retrier: Retries failed publishes; made from ``event_plane`` when omitted, and not started
+            risk_reporter: Tells therapy of a risk that it got no message of; closed by its owner. Without it nobody does
         """
         self._settings = settings or GraphBuilderSettings()
         self._supervisor_settings = SupervisorSettings()
@@ -717,6 +734,7 @@ class OrchestratorGraphBuilder:
             publish_retrier = CrisisPublishRetrier(event_plane)
         self._publish_retrier = publish_retrier
         self._safety_client = safety_client
+        self._risk_reporter = risk_reporter
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._checkpointer = checkpointer if checkpointer is not None else self._create_checkpointer()
         self._key_codec = key_codec(self._checkpointer)
@@ -744,8 +762,8 @@ class OrchestratorGraphBuilder:
         Build and compile the graph on the service runtime (IF-01).
 
         At shutdown the janitor and the retry task end first; then the pages that still wait get their last attempt,
-        before the event plane stops, and the crisis watches and shown replies that are being stored get a moment. The
-        checkpoint pool closes after them.
+        before the event plane stops, and the crisis watches and shown replies that are being stored get a moment, and
+        after them the open reports to therapy. The checkpoint pool closes last.
 
         Raises:
             StartupDependencyError: In staging and production, when there is no event plane to page a clinician with,
@@ -765,9 +783,11 @@ class OrchestratorGraphBuilder:
             ServiceEndpoints().safety_service_url, timeout_seconds=turn_settings.safety_check_timeout_seconds
         )
         runtime.register_shutdown("safety_check_client", client.aclose)
+        reporter = TherapyRiskReporter(ServiceEndpoints().therapy_service_url)
+        runtime.register_shutdown("therapy_risk_reports", reporter.aclose)
         builder = cls(
             settings, event_plane=plane, safety_client=client, turn_settings=turn_settings,
-            checkpointer=checkpoints.saver if checkpoints is not None else None,
+            checkpointer=checkpoints.saver if checkpoints is not None else None, risk_reporter=reporter,
         )
         builder.compile()
         runtime.register_shutdown("crisis_watch_flush", builder._finish_watches)
@@ -1080,8 +1100,9 @@ class OrchestratorGraphBuilder:
         entry = asyncio.get_running_loop().time()
         key = self._key(user_id, thread_id)
         watch = _TurnWatch(key=key, entered_at=self._clock())
+        waited = 0.0 if received_at is None else max(0.0, entry - received_at)
         page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=_turn_uuid(turn_id), watch=watch,
-                         on_risk=on_risk, locale=locale)
+                         on_risk=on_risk, locale=locale, message_at=watch.entered_at - timedelta(seconds=waited))
         self._open_turns.setdefault(key, set()).add(watch)
         try:
             with _turn_identity(user_id, page.turn_id):
@@ -1123,9 +1144,9 @@ class OrchestratorGraphBuilder:
             result, failure = await self._run_graph(state, page, watch, deadline, found)
         except asyncio.CancelledError:
             # The client left: a level that the graph had already raised still pages.
-            self._page_flags(page, self._turn_flags(state, watch, {}, found))
+            self._page_flags(page, state, watch, {}, found)
             raise
-        self._page_flags(page, self._turn_flags(state, watch, result, found))
+        self._page_flags(page, state, watch, result, found)
         codes = [*await self._page_codes(page, deadline), *await self._watch_codes(watch, deadline)]
         # Nothing awaits from here on: a crisis that was answered before this reply has its watch in it.
         if watch.newer is not None:
@@ -1174,7 +1195,8 @@ class OrchestratorGraphBuilder:
         Screen a message that the edge refuses (consent, expired token, rate limit), and page for a crisis.
 
         Only the local screen runs: no graph, no other service, no thread lock and no checkpoint. A HIGH or CRITICAL
-        message waits for its page at most ``crisis_response_budget_seconds``. Never raises, except for cancellation.
+        message waits for its page at most ``crisis_response_budget_seconds``. Therapy hears of the risk as in a turn, and
+        nothing waits for that. Never raises, except for cancellation.
 
         Returns:
             The crisis object at ELEVATED or above, else None
@@ -1184,13 +1206,15 @@ class OrchestratorGraphBuilder:
         try:
             with _turn_identity(user_id, turn_id):
                 local = screen_local(message)
+                page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=turn_id, message_at=self._clock())
                 if risk_rank(local.level) < risk_rank(CrisisLevel.ELEVATED):
+                    self._report_risk(page, local.level, local.categories)
                     return None
                 info = _crisis_info(local.level, local.categories, resolve_locale(locale))
-                page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=turn_id)
                 self._send_page(
                     page, local.level, local.categories, detection_layer=LOCAL_DETECTION_LAYER, confidence=1.0
                 )
+                self._report_risk(page, local.level, local.categories)
                 if page.level is not None:
                     CRISIS_DETECTED.labels(source="orchestrator", level=info.level).inc()
                     logger.info(
@@ -1233,8 +1257,11 @@ class OrchestratorGraphBuilder:
             # The client left while the safety service was asked: what the message itself says still pages, or is noted.
             screen = fuse_screen(screen_local(message), None)
             self._page_screen(page, screen)
-            # LOW counts as ELEVATED in a crisis watch, which this turn has not read yet.
+            # LOW counts as ELEVATED in a crisis watch, which this turn has not read yet. It knows of one that another
+            # turn has started meanwhile.
             low = screen.level == CrisisLevel.LOW
+            watched = low and page.watch is not None and page.watch.newer is not None
+            self._report_risk(page, CrisisLevel.ELEVATED if watched else screen.level, screen.categories)
             self._note_unanswered(page, CrisisLevel.ELEVATED if low else screen.level, screen.categories,
                                   detection_layer=screen.detection_layer, confidence=screen.confidence,
                                   only_in_watch=low)
@@ -1269,12 +1296,16 @@ class OrchestratorGraphBuilder:
         ).to_dict()
 
     @staticmethod
-    def _turn_flags(
-        state: OrchestratorState, watch: _TurnWatch, result: dict[str, Any], found: list[Any]
-    ) -> dict[str, Any]:
+    def _found_flags(state: OrchestratorState, result: dict[str, Any], found: list[Any]) -> dict[str, Any]:
         """The turn's flags after the graph: from its ``result``, or from the nodes that ended when it has none."""
         reached = [result.get("safety_flags")] if result else found
-        flags = reduce(_raise_flags, reached, state["safety_flags"])
+        return reduce(_raise_flags, reached, state["safety_flags"])
+
+    def _turn_flags(
+        self, state: OrchestratorState, watch: _TurnWatch, result: dict[str, Any], found: list[Any]
+    ) -> dict[str, Any]:
+        """``_found_flags``, as they count in the thread's crisis watch."""
+        flags = self._found_flags(state, result, found)
         return _watched_flags(flags) if watch.active else flags
 
     def _start_watch(self, watch: _TurnWatch, level: CrisisLevel) -> None:
@@ -1313,6 +1344,7 @@ class OrchestratorGraphBuilder:
                     stored, watch.unreadable = started, False
             if not watch.unreadable:
                 self._count_turn(watch, stored)
+        watch.answered = True
         if not watch.unreadable:
             state["crisis_watch"] = watch.value
         if watch.active:
@@ -1473,7 +1505,7 @@ class OrchestratorGraphBuilder:
                 self._watch_stored(watch.key, state.get("crisis_watch"))
             finally:
                 # Before the next turn of the thread starts, which must find the watch of a level that the graph raised.
-                self._page_flags(page, self._turn_flags(state, watch, result, found))
+                self._page_flags(page, state, watch, result, found)
                 if watch not in self._open_turns.get(watch.key, ()):
                     # The graph was given up and ends after the reply, so the turn does not store what it raised.
                     self._store_watch(watch.key)
@@ -1487,7 +1519,7 @@ class OrchestratorGraphBuilder:
 
         ``found`` gets the safety flags of every node that ends, so they are known whatever becomes of the graph.
         """
-        token = _flags_found.set(found)
+        token, known = _flags_found.set(found), known_to_therapy.set(page.known)
         try:
             return await self._step(self._watched_graph(state, page, watch, found), deadline), None
         except _StepTimeoutError:
@@ -1498,6 +1530,7 @@ class OrchestratorGraphBuilder:
             return {}, GRAPH_ERROR
         finally:
             _flags_found.reset(token)
+            known_to_therapy.reset(known)
 
     async def _step(self, work: Coroutine[Any, Any, Any], deadline: float) -> Any:
         """
@@ -1535,18 +1568,52 @@ class OrchestratorGraphBuilder:
         self._send_page(page, screen.level, screen.categories, detection_layer=screen.detection_layer,
                         confidence=screen.confidence)
         self._tell_risk(page, screen.level, screen.categories)
+        if page.level is not None:  # no agent gets this message; any other one may still go to therapy
+            self._report_risk(page, screen.level, screen.categories)
 
-    def _page_flags(self, page: _TurnPage, flags: dict[str, Any]) -> None:
+    def _page_flags(
+        self, page: _TurnPage, state: OrchestratorState, watch: _TurnWatch, result: dict[str, Any], found: list[Any]
+    ) -> None:
+        flags = self._turn_flags(state, watch, result, found)
         layer, confidence = flags.get("detection_layer"), flags.get("confidence")
         level, categories = CrisisLevel(flags["risk_level"]), _known_categories(flags)
         layer = layer if isinstance(layer, int) and layer else _GRAPH_DETECTION_LAYER
         confidence = confidence if isinstance(confidence, int | float) and confidence else _GRAPH_CONFIDENCE
         self._send_page(page, level, categories, detection_layer=layer, confidence=confidence)
         # A crisis watch counts a message without any finding as ELEVATED too: that has a footer, and nothing to note.
-        found = bool(categories or flags.get("signal_source"))
-        if found and flags.get("remote_check") in _UNANSWERED_CHECKS:
+        noteworthy = bool(categories or flags.get("signal_source"))
+        if noteworthy and flags.get("remote_check") in _UNANSWERED_CHECKS:
             self._note_unanswered(page, level, categories, detection_layer=layer, confidence=confidence)
         self._tell_risk(page, level, categories)
+        if not watch.answered and watch.newer is None:
+            # Therapy keeps what it hears: LOW counts as ELEVATED only in a watch that this turn knows of, or that the
+            # store could not read.
+            flags = self._found_flags(state, result, found)
+        self._report_risk(page, found_level(flags), categories)
+
+    def _report_risk(self, page: _TurnPage, level: CrisisLevel, categories: Iterable[str]) -> None:
+        """
+        Start to report a risk to the therapy service that it does not know of the turn (WS-15.F6). Never raises.
+
+        A risk is a level of ELEVATED or above, or a flag that changes a therapy at any level. The report has the time of
+        the message; that of a HIGH or CRITICAL one is the start of the watch, a moment later, so that therapy takes the
+        watch, which the next message names, for the same risk.
+        """
+        if self._risk_reporter is None:
+            return
+        flags = frozenset(categories)
+        higher = risk_rank(level) > max((risk_rank(known.level) for known in page.known), default=0)
+        if not (higher and risk_rank(level) >= risk_rank(CrisisLevel.ELEVATED)) and not (
+                flags & THERAPY_RISK_FLAGS).difference(*(known.flags for known in page.known)):
+            return
+        page.known.append(KnownRisk(level, flags))
+        try:
+            started = page.watch.value if page.watch is not None and page.level is not None else None
+            at = datetime.fromisoformat(started["started_at"]) if started else page.message_at or self._clock()
+            self._risk_reporter.report(user_id=page.user_id, chat_session_id=session_uuid(page.session_id), level=level,
+                                       flags=flags, message_at=at)
+        except Exception as e:
+            logger.critical("orchestrator_risk_not_reported", error_type=type(e).__name__, turn_id=str(page.turn_id))
 
     @staticmethod
     def _tell_risk(page: _TurnPage, level: CrisisLevel, categories: Iterable[str]) -> None:

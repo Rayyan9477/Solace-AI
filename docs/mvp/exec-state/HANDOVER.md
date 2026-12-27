@@ -2,19 +2,21 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-## 1. Where things stand (16:13 UTC, 2026-12-27)
+## 1. Where things stand (18:02 UTC, 2026-12-27)
 
-- **Branch:** `claude/sleepy-bell-1va8qc`. HEAD is `003f387` ("W5: account takeover fix joined; last two follow-ups in review"). `main` is `1a720d3`; do not touch it. Merging to `main`, pull requests and deploys stay with the owner. [git log]
-- **Tracker (set by the controller):** 330 of 334 done; 2 in review (WS-01.11 coverage floors; WS-05.19 AWS gate run); 1 in progress (WS-03.15 removal half); 1 to do (WS-12.13, owner). [tracker]
-- **W5 is not landed yet.** The final W5 tree is `9a837e0` in the worktree `w4fix`. Each save keeps it as `exec-state/wip/full/w4fix.patch`. Landing: one commit on the session branch. [ledger]
-- **Joined in `w4fix`:** WS-15.F5 (`19befe1`; 15,780 merge tests); WS-08.F4 (`badc4d0`; 4,548); WS-08.F5 (`aa57544`, `ac4c0a7`; 13,367); WS-15.F6 (`fb06bc1`, `9a837e0`). [ledger]
-- **Live run on `19befe1` and before:** 192 of 192 passed. Coverage on `19befe1`: total 88.7; every floor holds. That run found two real reds, both fixed (`411f40d`, `93ce72c`). [controller]
-- **Running on `9a837e0`:** all unit suites with coverage; all container groups; live strict and dev. [controller]
-- **Next:** the landing on the session branch in one commit; WS-01.11 done in the tracker; CLAUDE.md state (the controller's). [controller]
-- **Deployment order (for the deploy runbook):** therapy-service before or together with the orchestrator; memory-service together with the orchestrator; analytics together with user-service. [controller]
-- **For the app team (mobile):** `POST /users/me/password` can answer `200` with `google_link_removed` as well as `204`. The sentence to show is in `docs/api/auth.md` of the W5 tree. [controller]
-- **Waiting for the owner:** WS-12.13 and the removal half of WS-03.15 (deleting unused files); WS-05.19 (AWS: X-01, X-07); X-05 (on-call clinicians); X-06 (legal); X-15 and X-04 (clinician sign-off after the launch). [controller]
-- **Owner:** no merge to `main` now; clinical sign-off later. ETA told to the owner: W5 late evening Pakistan time on 27 December. [owner, via controller]
+- **Nothing to restore. Start with "Left, all for the owner" below.**
+- **Branch:** `claude/sleepy-bell-1va8qc`. W0 to W5 are on the branch; the commit "W5 landed" (2026-12-27, 18:09 UTC) has all of it. `main` is `1a720d3` and is untouched. The owner merges the PR at the end. [git log; controller]
+- **Evidence on the final tree (controller):** all 28 unit suites: 52,021 passed. The one red, `test_mvp_008 [.venv/x]`, comes from the linked `.venv` of a worktree, not from the code. Coverage 88.6; every floor holds. Container groups: 3,899 passed. `solace_testing`: 1,349 passed. `tests/build`: 471 passed. Live: 166 of 166. No file and no test lost. [controller]
+- **No lane is running; none is unfinished.** Every patch in `exec-state/wip/` and `exec-state/pending/` has landed. Never apply one again. [controller]
+- **Tracker (set by the controller):** 331 of 334 done; 1 in review; 1 in progress; 1 to do. [tracker]
+- **Left, all for the owner:**
+  - WS-05.19: the release gate on AWS (X-01, X-07).
+  - WS-12.13 and the removal half of WS-03.15: delete unused files and settings.
+- **Before the launch, from the owner:** X-05 (on-call clinicians); X-01 and X-07 (AWS); X-06 (legal); the SMS provider under a BAA; the pilot user list. The mobile app is connected then.
+- **After the launch:** X-15 and X-04, the clinician sign-off.
+- **To rehearse on the staging host:** the restore checklist and the rollback of WS-03.F7.
+- **Deployment order:** therapy-service before or together with the orchestrator; memory-service together with the orchestrator; analytics together with user-service.
+- **App team:** `POST /users/me/password` can answer `200` with `google_link_removed` as well as `204` (sentence in `docs/api/auth.md`).
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
 
 ## 2. How to resume in a new session
@@ -43,15 +45,13 @@ The live list is `docs/mvp/exec-state/tools/cloud/controller/lanes.txt`. Lanes s
 - **Controller join patches** (`W4-JOIN-*.patch`): see section 1. They land with W4.
 - **Landed history:** the patches of tasks now on the branch stay in `pending/` as history. Do not apply them again.
 
-## 5. Next steps (W5 landing)
+## 5. Next steps
 
-1. The last checks on `9a837e0` finish: all unit suites with coverage, all container groups, live strict and dev.
-2. Land W5 on the session branch in one commit (the controller's). Mark WS-01.11 done in the tracker (controller).
-3. Update CLAUDE.md state (controller).
-4. Before the pilot's deploy: the order therapy-service with or before the orchestrator; memory-service with the orchestrator; analytics with user-service.
-5. Before staging: the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md`. The owner names the two custodians (X-07) for the key escrow drill.
-6. Before launch: seal `skills_practiced` (`ledger/handoffs.md`); the launch checklist is `docs/release/PRR.md`.
-7. Not yet rehearsed on a host: the restore checklist and the rollback of WS-03.F7.
+1. Left, all for the owner: WS-05.19 (AWS release gate; X-01, X-07); WS-12.13 and the removal half of WS-03.15.
+2. Before the launch (owner): X-05; X-01 and X-07; X-06; the SMS provider under a BAA; the pilot user list. The mobile app is connected then.
+3. Rehearse on the staging host: the restore checklist and the rollback.
+4. Before staging: the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md`; X-07 names the two custodians for the key escrow drill.
+5. After the launch: X-15 and X-04 (clinician sign-off). The launch checklist is `docs/release/PRR.md`.
 
 ## 6. Waiting for the owner (other work continues)
 

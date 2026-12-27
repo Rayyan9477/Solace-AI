@@ -65,12 +65,15 @@ needs `new_signing_key` once for each of the ten; `--check` names the missing on
 have to log in again.
 
 ## 3. Build + start the stack
+**When the stack runs already, build, then [stop the services in order](runbooks/deploy.md#stop-the-services-in-order), and only
+then start**, after a render too. The start alone stops the database before the services, and a crisis of that moment would be lost.
+
 In a root shell, in the repository root:
 ```bash
 export COMPOSE_ENV_FILES=/etc/solace/staging.env
 export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
 docker compose build
-docker compose up -d --force-recreate   # also after every render: a plain `up -d` keeps the old secrets
+docker compose up -d --force-recreate   # after a render too: a plain `up -d` keeps the old secrets
 ```
 
 For a plain internal test without TLS, the dev compose file works too (`docker compose up -d --build` without the two

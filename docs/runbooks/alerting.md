@@ -38,7 +38,7 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
 | `ALERTMANAGER_SMTP_USERNAME` | The relay login. Set it only together with the password file below; empty means no login. |
 | `ALERTMANAGER_SMTP_REQUIRE_TLS` | `true` (default) or `false`. `false` turns TLS off and is only for a local mail sink: the container refuses it for any host that is not a plain compose service name or `localhost`, and together with a login. |
 
-**The relay password is a file, not a line of the env file.** It is an entry of the environment's SOPS file, and the render writes it into the file `ALERTMANAGER_SMTP_PASSWORD` in `SOLACE_SECRETS_DIR`; staging and production ignore a line of that name in the env file. The file must exist, and an empty one means no login. After a change render again and run `docker compose up -d --force-recreate`: a plain `up -d` keeps the old value ([secrets runbook](secrets.md)).
+**The relay password is a file, not a line of the env file.** It is an entry of the environment's SOPS file, and the render writes it into the file `ALERTMANAGER_SMTP_PASSWORD` in `SOLACE_SECRETS_DIR`; staging and production ignore a line of that name in the env file. The file must exist, and an empty one means no login. After a change render again, [stop the services in order](deploy.md#stop-the-services-in-order) and run `docker compose up -d --force-recreate`: a plain `up -d` keeps the old value ([secrets runbook](secrets.md)).
 
 **Use a different mail provider from `EMAIL_SMTP_HOST` (D-12).** If both use the same relay, an outage that stops the crisis pages also stops the mail that reports it.
 
@@ -143,8 +143,15 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
 2. The log of the service in the mail: look for publish errors.
 3. Kafka is healthy, but the log shows `TimeoutError` as the publish error, or `event_metrics_sample_failed` with `error_type=TopicNotFound`? Then the topic is probably missing, and no service creates it again until one restarts: go to [A Kafka topic is missing](#a-kafka-topic-is-missing).
 4. Do all services have a backlog (broker problem), or only one (that service)?
+5. Who is waiting? Nobody was paged for a crisis event that is still in the outbox. This lists them with the user ids, of every service:
 
-**Escalate** to the on-call clinical lead after 5 minutes if safety-service or orchestrator-service is affected. Never delete rows from `event_outbox`.
+   ```bash
+   docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup unsent-events --operator "<your login>"
+   ```
+
+   Give the user ids to the on-call clinical lead by phone, never by mail. After about 10 failed tries an event leaves this list for the dead letters, so look there too: [The event was never sent](crisis-escalation.md#the-event-was-never-sent).
+
+**Escalate** to the on-call clinical lead at once if step 5 shows a row that is older than a minute, and after 5 minutes in any case if safety-service, orchestrator-service, therapy-service or diagnosis-service is affected: each of them publishes crisis events. Never delete rows from `event_outbox`.
 
 ## NotificationConsumerLag
 
@@ -155,6 +162,13 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
 1. `docker compose ps notification-service`. Is `ServiceNotReady` firing for it too?
 2. Its log: slow or failing handlers, and mail relay timeouts.
 3. Is the lag going down? Query the metric twice, a minute apart.
+4. The topic is `solace.safety`? Then this lists who is waiting for a page, with the user ids:
+
+   ```bash
+   docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup unsent-events --operator "<your login>"
+   ```
+
+   Give the user ids to the on-call clinical lead by phone, never by mail: [The event was never sent](crisis-escalation.md#the-event-was-never-sent).
 
 **Escalate** to the on-call clinical lead if the topic is `solace.safety` or the lag still grows after 10 minutes.
 
@@ -166,9 +180,16 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
 
 1. `docker compose logs --since 10m notification-service`: is one message retried again and again?
 2. Are Kafka and Postgres healthy?
-3. Restart the consumer: `docker compose restart notification-service`. Unfinished messages are delivered again.
+3. Who is waiting? The events are in Kafka, so no alert is open and there is no dead letter. This lists them with the user ids, as `PUBLISHED`:
 
-**Escalate** to the on-call clinical lead at once if the lag remains after the restart.
+   ```bash
+   docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup unsent-events --operator "<your login>"
+   ```
+
+   Give the user ids to the on-call clinical lead by phone, never by mail: [The event was never sent](crisis-escalation.md#the-event-was-never-sent).
+4. Restart the consumer: `docker compose restart notification-service`. Unfinished messages are delivered again. Repeat step 3: the list must become empty.
+
+**Escalate** to the on-call clinical lead at once if step 3 shows a row that is older than a minute, or if the lag remains after the restart.
 
 ## DLQUnresolved
 
@@ -177,12 +198,19 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
 **First checks**
 
 1. Which group is it? For `solace-group-notifications`, assume an undelivered crisis page until you know better.
-2. The log of the consuming service around the time of the mail shows the event type and the error.
-3. Fix the cause, then have the message replayed or its work done by hand.
+2. Who is waiting? This lists the dead letters of notification-service and the crisis events of every `outbox:` group, with the user ids:
 
-A group `outbox:<service>` is not a consumer: that service could not send the event, so it never reached Kafka and nobody received it. For `outbox:safety-service` and `outbox:orchestrator-service`, assume an undelivered crisis page too. If Kafka is healthy, look first for the cause in [A Kafka topic is missing](#a-kafka-topic-is-missing).
+   ```bash
+   docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup dead-letters --operator "<your login>"
+   ```
 
-**Escalate** to the on-call clinical lead at once for `solace-group-notifications` and those two, otherwise to the owner of the service. Never delete the row: it is the only copy of what was missed.
+   Give the user ids to the on-call clinical lead by phone, never by mail. What the columns mean: [When delivery fails](crisis-escalation.md#when-delivery-fails-dlq-and-re-drive).
+3. The log of the consuming service around the time of the mail shows the event type and the error.
+4. Fix the cause, then have the message replayed or its work done by hand.
+
+A group `outbox:<service>` is not a consumer: that service could not send the event, so it never reached Kafka and nobody received it. safety-service, orchestrator-service, therapy-service and diagnosis-service publish crisis events: for the `outbox:` group of any of them, assume an undelivered crisis page too, until step 2 shows that it is another event. The service sends the event again by itself, so the page comes late; until then only your call reaches the person. If Kafka is healthy, look first for the cause in [A Kafka topic is missing](#a-kafka-topic-is-missing).
+
+**Escalate** to the on-call clinical lead at once for `solace-group-notifications` and for a crisis event in an `outbox:` group, whichever service it is; otherwise to the owner of the service. Never delete the row: it is the only copy of what was missed.
 
 ## CrisisAlertsUnacknowledged
 
@@ -210,7 +238,7 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
 2. Kafka: `docker compose ps kafka` and its log. If it is healthy, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
 3. The log of the service since the first failure: is the event still in the outbox, waiting for the next attempt, or was it dropped?
 4. Watch `CrisisOutboxBacklog`: a lasting broker outage raises that alert next.
-5. The database: `docker compose ps postgres`. The service must write the event to its outbox before Kafka can get it. **Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down, nor therapy-service or diagnosis-service.** They hold the crisis events that they could not store in memory only, try again, and lose them when they stop. Bring the database back first.
+5. The database: `docker compose ps postgres`. The service must write the event to its outbox before Kafka can get it. **Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down, nor therapy-service or diagnosis-service.** They hold the crisis events that they could not store in memory only, try again, and lose them when they stop. Bring the database back first. `docker compose up -d --force-recreate` on a running stack takes the database away before it stops them, so [stop the services in order](deploy.md#stop-the-services-in-order) before it.
 6. After a database outage, search the logs of these four services since its start, before you recreate a container (that deletes its log):
    - `safety_crisis_record_lost`, `safety_crisis_record_retry_full`, `orchestrator_crisis_publish_retry_abandoned` and `orchestrator_crisis_publish_retry_full`, and in therapy-service and diagnosis-service `therapy_crisis_publish_retry_abandoned`, `therapy_crisis_publish_retry_full`, `diagnosis_crisis_publish_retry_abandoned` and `diagnosis_crisis_publish_retry_full`: each line is a crisis that was not recorded or not sent, so perhaps nobody was paged for it. Tell the on-call clinical lead at once, by phone; the line has the turn and the user id.
    - `safety_manual_escalation_failed` in safety-service: a person or a service has asked for a clinician and was told that it may not have worked. The line has the user id. Tell the on-call clinical lead, unless the table `crisis_alerts` has its `correlation_id` in the column `correlation_ids`.
@@ -261,6 +289,7 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
 1. `docker compose ps <service>` and its log.
 2. If it is up, query `solace_readiness_check_ok{service="<service>"} == 0`. It names the failing check, for example Postgres, Redis or Kafka.
 3. Do several services fail together? Then look at the shared dependency.
+4. Is notification-service down? Then nobody is paged, and the crises that the other services find wait in Kafka. Find out who waits: with `crisis_lookup` while its container runs ([The event was never sent](crisis-escalation.md#the-event-was-never-sent)), else [with psql](crisis-escalation.md#when-no-notification-container-runs).
 
 **Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service or notification-service is down: people in crisis may get no answer, or no clinician is told. Otherwise tell the owner of the service.
 
@@ -282,7 +311,7 @@ docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093
 2. `docker compose logs autoheal`: a line `found to be unhealthy - Restarting container now` names the container and the time. No such line: the process ended by itself, so look for the cause at the end of its log.
 3. The log of the service before the restart (`docker compose logs --since 30m <service>`): `background_task_exited` names a task that ended. If the log just stops, it hung.
 4. Is it a loop? More than one restart in the log of autoheal means that the cause is still there. If the service only needs longer than 3 minutes to start, or the loop makes things worse, stop the restarts: `docker compose stop autoheal`. Start it again afterwards with `docker compose up -d autoheal`; until then a service that hangs stays hung.
-5. safety-service and orchestrator-service hold in memory the crisis events that they could not store yet, and a process that hung or was killed lost them. For these two do step 6 of [CrisisEventPublishFailures](#crisiseventpublishfailures).
+5. safety-service, orchestrator-service, therapy-service and diagnosis-service hold in memory the crisis events that they could not store yet, and a process that hung or was killed lost them. For each of these four do step 6 of [CrisisEventPublishFailures](#crisiseventpublishfailures).
 
 Autoheal restarts only the unhealthy app services (label `solace.autoheal`) of its own compose project, never those of a second stack on the host, and never Postgres, Redis or Kafka. It asks Docker again right before each restart, and leaves a service alone that has recovered, is stopped or paused, or got a stop signal within the last 90 seconds. The log then says `leaving it alone`. A line `the restart failed` means that Docker or the proxy refused; autoheal tries again 10 seconds later, or after 90 seconds if the service had already got its stop signal.
 
@@ -294,7 +323,7 @@ docker compose stop autoheal && docker compose stop <service>
 
 Do the same when you give a stop more time than the usual 60 seconds (`stop -t`). Afterwards look at `docker compose ps`, and start autoheal again: `docker compose up -d autoheal`.
 
-**Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service or notification-service was restarted more than once, or if step 5 finds an event. Otherwise tell the owner of the service.
+**Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service, therapy-service, diagnosis-service or notification-service was restarted more than once, or if step 5 finds an event. Otherwise tell the owner of the service.
 
 ## RateLimitBackendErrors
 
@@ -410,7 +439,7 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
 
 1. `docker compose ps -a alloy loki docker-socket-proxy` (without `-a` a container that has stopped is left out), then `docker compose logs --tail 50 alloy loki`.
 2. Is the disk full ([HostDiskUsage](#hostdiskusage))? Loki then still takes every line, but holds them in memory only. **Free the disk before you restart Loki or the host:** then Loki keeps what it took. After a restart with a full disk the lines since then are gone, and Alloy does not send them again. Docker writes the logs of the containers to the same disk, so lines from the time when it was full can be missing everywhere: go through step 4 in any case.
-3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|refused_message|crisis_event_not_published|crisis_event_build_failed|publish_retry_error|therapy_crisis_not_kept|user_pii_unreadable|care_team_patient_unreadable|erased_account_sessions_not_revoked|consent_claim_unavailable"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes. **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. A line that you find may send no mail any more: do what the section of its alert says.
+3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|refused_message|crisis_event_not_published|crisis_event_build_failed|publish_retry_error|therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported|user_pii_unreadable|care_team_patient_unreadable|erased_account_sessions_not_revoked|consent_claim_unavailable"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes. **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. A line that you find may send no mail any more: do what the section of its alert says.
 4. Which lines are gone from the containers as well? This prints the time (UTC) of the oldest line that Docker still has of each service, also of one that has stopped, and nothing of the line:
 
    ```bash
@@ -429,7 +458,7 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
 
 1. Find the line: `{service=~".+"} |= "safety_crisis_record_lost"` ([Finding logs](#finding-logs)). The line holds `user_id` and `correlation_id` (the id of the turn), but no session.
 2. Give the user id and the time of each line to the on-call clinical lead, who looks after the person and records the case by hand.
-3. Is the database down? Do not stop or redeploy the safety service or the orchestrator while it is.
+3. Is the database down? Do not stop or redeploy safety-service, orchestrator-service, therapy-service or diagnosis-service while it is: each holds in memory the crises that it could not store.
 
 **Escalate** to the on-call clinical lead at once: a person in danger may be waiting and nobody was told.
 
@@ -496,11 +525,11 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
 
 ## CrisisWatchNotKept
 
-**Meaning.** A message at risk came for a therapy conversation that could not be read or was gone, and the therapy service could not remember its risk either (`therapy_crisis_not_kept`). For a message at HIGH or CRITICAL the page was sent before. What is lost is the time of extra care after it: the next messages of the person are read as if nothing had happened. The mail stays `FIRING` for an hour after the last such line.
+**Meaning.** A message at risk came for a therapy conversation that could not be read or was gone, and the therapy service could not remember its risk either (`therapy_crisis_not_kept`). Or the risk of a message could not be given to the record of the person, which every conversation of theirs reads (`therapy_user_risk_not_kept`): then the conversation itself still has it, and their other ones do not. Or the orchestrator, which answers a crisis itself, could not tell therapy-service of it (`orchestrator_risk_not_reported`): a HIGH or CRITICAL risk then reaches therapy with the next message of that chat, an ELEVATED one does not. For a message at HIGH or CRITICAL the page was sent before. What is lost is the time of extra care after it: the next messages of the person are read as if nothing had happened. The mail stays `FIRING` for an hour after the last such line.
 
 **First checks**
 
-1. Find the line: `{service=~".+"} |= "therapy_crisis_not_kept"` ([Finding logs](#finding-logs)). The line holds `session_id` and `error_type`, and the `request_id` and `turn_id` of the message. It names no user.
+1. Find the line: `{service=~".+"} |~ "not_kept|risk_not_reported"` ([Finding logs](#finding-logs)). The line holds `error_type`, that of a forgotten conversation also `session_id`, and the `request_id` and `turn_id` of the message. It names no user.
 2. Take its `request_id` and go [from the line to the person](#from-a-line-to-a-person).
 3. Check that a page went out for the turn ([crisis runbook](crisis-escalation.md#acknowledging-a-crisis-alert)). There is none for a message at ELEVATED: tell the clinical lead then.
 4. Why could the conversation not be read? Check Redis and Postgres.
@@ -614,7 +643,7 @@ The reason `not_screened_no_message` in the same table is another case, for whic
 
 ## ConsentClaimUnavailable
 
-**Meaning.** The user service could not read the consent of more than 5 users in 10 minutes (`consent_claim_unavailable`): chat is closed for everybody who signs in or refreshes. The mail stays `FIRING` while the last 10 minutes hold more than 5 such lines; a second part, `failing="now"`, ends 5 minutes after the last one.
+**Meaning.** The user service could not read the consent of more than 5 users in 10 minutes (`consent_claim_unavailable`): chat is closed for everybody who signs in or refreshes. The mail stays `FIRING` while the last 10 minutes hold more than 5 such lines; a second part, `failing="now"`, needs as many and ends 5 minutes after the last one. Up to 5 lines in 10 minutes send no mail: each is one person who has to sign in or refresh again.
 
 **First checks**
 

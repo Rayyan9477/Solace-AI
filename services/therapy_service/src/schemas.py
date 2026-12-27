@@ -9,7 +9,8 @@ from enum import Enum
 import json
 from typing import Any
 from uuid import UUID
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, Field, field_validator
+from solace_clinical import CATEGORIES
 
 
 class SessionPhase(str, Enum):
@@ -215,6 +216,36 @@ class SessionStartResponse(BaseModel):
     suggested_agenda: list[str] = Field(default_factory=list)
 
 
+class CrisisWatchReport(BaseModel):
+    """The running crisis watch (D-06) of the chat, as its caller keeps it: it can stand for a crisis that the caller
+    answered itself, so that therapy never saw the message (WS-15.F5)."""
+    level: RiskLevel
+    started_at: AwareDatetime
+    until: AwareDatetime
+    turns_left: int = Field(ge=0, description="The turns of the watch after this message")
+
+
+class RiskReport(BaseModel):
+    """A risk that the orchestrator saw in a message that therapy did not get (WS-15.F6): codes and a time, and never what
+    the user wrote."""
+    user_id: UUID
+    chat_session_id: UUID = Field(description="The id under which the memory service has the turns of the chat")
+    level: RiskLevel
+    flags: list[str] = Field(
+        default_factory=list, max_length=64, description="Category codes (solace_clinical.CATEGORIES); any other is left out")
+    message_at: AwareDatetime = Field(description="When the message came, not when it is reported")
+
+    @field_validator("flags")
+    @classmethod
+    def _only_codes(cls, flags: list[str]) -> list[str]:
+        return [flag for flag in dict.fromkeys(flags) if flag in CATEGORIES]
+
+
+class RiskReportResponse(BaseModel):
+    """The risk is in the record of the person."""
+    recorded: bool = True
+
+
 class MessageRequest(BaseModel):
     """Request to process user message in therapy session."""
     session_id: UUID
@@ -225,6 +256,17 @@ class MessageRequest(BaseModel):
         default=None, max_length=35,
         description="The user's locale: the relayed token claim from a service, a wish from a direct caller (D-29)",
     )
+    risk_level: RiskLevel | None = Field(
+        default=None, description="What the safety service found in this message. Therapy goes by the higher of it and its "
+                                  "own screen (WS-15.F5)")
+    chat_session_id: UUID | None = Field(
+        default=None, description="The id under which the memory service has the turns of this chat (WS-15.F5)")
+    crisis_watch: CrisisWatchReport | None = Field(
+        default=None, description="The crisis watch of this chat while it runs. None: none runs, or the caller does not say")
+    crisis_watch_unknown: bool = Field(
+        default=False, description="The caller could not read whether a crisis watch of this chat runs. This one message is "
+                                   "answered as in a watch after a message at HIGH, the choice of the technique included, "
+                                   "and nothing of that goes into a record (WS-15.F5)")
 
     @field_validator("conversation_history")
     @classmethod

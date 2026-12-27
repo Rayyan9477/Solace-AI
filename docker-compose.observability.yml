@@ -284,8 +284,10 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # A service writes its last crisis lines while it stops, and compose stops what depends on something before that
-  # thing: so alloy and loki stop after these. A log pipeline that does not start never holds up a service.
+  # A service writes its last crisis lines while it stops. In `stop` and `down` compose stops what depends on something
+  # before that thing: so alloy and loki stop after these. `up --force-recreate` does the opposite: it takes alloy, loki
+  # and the database away first, while these still run. So stop these before it (docs/runbooks/deploy.md, "Stop the
+  # services in order"). A log pipeline that does not start never holds up a service.
   user-service: &shipped
     depends_on:
       alloy:

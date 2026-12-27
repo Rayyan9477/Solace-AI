@@ -233,16 +233,20 @@ async def test_mvp_021_without_a_service_identity_nothing_is_sent(no_identity, r
 @pytest.mark.parametrize("raw", ["chat-2026-10-18", "../../../../internal?x="])
 async def test_mvp_021_every_provider_gets_the_same_session_uuid(real_tokens, requests, caller, target, raw):
     # The providers accept UUIDs only: a client's text must not reach them. Therapy and diagnosis have session ids of their own
-    # (WS-11.9, 11.10), so they get neither the client's id nor its UUID.
+    # (WS-11.9, 11.10), so they get neither the client's id nor its UUID as the session. Therapy gets the UUID in a field of its own,
+    # with each message, because memory has the turns of the chat under it (WS-15.F5).
     await caller()(_state(session=raw))
     assert requests, "no request was made"
     _assert_the_message_was_sent(target, requests)
     for request in requests:
         assert request.url.path.startswith("/api/v1/")
         if target in SESSION_PATHS:
-            assert json.loads(request.content).get("session_id") == (
-                None if request.url.path == SESSION_PATHS[target][0] else PROVIDER_SESSION)
-            assert raw not in request.content.decode() and str(session_uuid(raw)) not in request.content.decode()
+            body = json.loads(request.content)
+            starts = request.url.path == SESSION_PATHS[target][0]
+            assert body.get("session_id") == (None if starts else PROVIDER_SESSION)
+            assert body.pop("chat_session_id", None) == (
+                str(session_uuid(raw)) if target == "therapy-service" and not starts else None)
+            assert raw not in request.content.decode() and str(session_uuid(raw)) not in json.dumps(body)
         elif request.url.path == "/api/v1/personality/style":  # the provider's style request names no session
             assert set(json.loads(request.content)) == {"user_id"}
         else:

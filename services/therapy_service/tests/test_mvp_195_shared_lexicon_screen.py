@@ -230,7 +230,7 @@ async def test_mvp_195_the_risk_survives_a_concurrent_turn_during_the_memory_wai
             return await super().assemble(**kwargs)
 
     orch, uid, start = await _started(session_store=store, context_assembler=_OtherWorkerWrites())
-    result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])
+    result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [], chat_session_id=start.session_id)
     assert result.success is True and seen == [CrisisLevel.ELEVATED]
     stored = await store.get_session(start.session_id)
     assert stored.current_risk == CrisisLevel.ELEVATED

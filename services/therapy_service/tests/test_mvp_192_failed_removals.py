@@ -1253,6 +1253,8 @@ async def test_a_message_whose_read_fails_while_its_session_ends_is_recorded() -
         assert result.error_code == (None if text == CRITICAL_TEXT else "SESSION_NOT_FOUND")
         assert result.degraded[-1] == "session_store_unavailable"
         await _assert_recorded(worker, text)
+        worker.orch._user_risks.clear()  # another person, as it were: the next session starts without the first risk
+        await worker.store._client.delete(worker.store._risk_key(worker.uid))
         await worker.start()
         worker.uow.sessions._storage.clear()
 

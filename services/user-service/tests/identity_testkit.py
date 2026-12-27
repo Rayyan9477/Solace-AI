@@ -180,7 +180,8 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
         mfa_repository=factors, mfa_service=MFAService(factors, codec=PlainCodec()),
         password_reset_store=reset_store, reset_mailer=reset_mailer,
         password_reset=PasswordResetService(
-            reset_store, overrides.get("user_repository") or users, passwords, revoker, reset_mailer),
+            reset_store, overrides.get("user_repository") or users, passwords, revoker, reset_mailer,
+            oauth_account_repository=overrides.get("oauth_account_repository") or oauth_accounts),
     )
     for name, value in overrides.items():
         setattr(state, name, value)

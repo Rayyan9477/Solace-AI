@@ -6,7 +6,8 @@ that link into a new password. The token works once, for 30 minutes, and only it
 older ones. The answer to ``forgot`` is the same for every address and is out before the account is looked up.
 
 The link proves the inbox, so a reset verifies the address and lifts a lockout. It starts no session, ends every one there is
-and leaves the second factor alone: whoever has the mailbox only still has to give a code.
+and leaves the second factor alone: whoever has the mailbox only still has to give a code. It also removes the links to Google
+accounts, which somebody else may have made (WS-08.F5).
 
 ``api_auth`` imports this module, so it imports that inside its functions.
 
@@ -48,6 +49,7 @@ from .auth import (
 from .domain.entities import User
 from .domain.service import NEUTRAL_GREETING_NAME, ServiceIntegrationSettings
 from .infrastructure.jwt_service import IdentityBackendUnavailable, identity_backend
+from .infrastructure.oauth_account_repository import OAuthAccountRepository
 from .infrastructure.password_service import PasswordService
 from .infrastructure.repository import (
     AccountTokenRepository,
@@ -62,6 +64,19 @@ PASSWORD_RESET_TTL_MINUTES = 30
 
 _RESET = "POST /api/v1/auth/password/reset"  # the ``action`` of the audit rows (MVP-347)
 _BUDGET = "password-reset:"  # of the mails to one address; no address holds a colon
+
+
+def removed_links_details(links: int) -> dict[str, str] | None:
+    """What the audit row of a new password says of the links to Google accounts that went with it: their number (WS-08.F5)."""
+    return {"stores": f"oauth_accounts={links}"} if links else None
+
+
+def removed_links_hint(links: int) -> str:
+    """For the message of an outage after the new password was stored: no later answer can say it. It names the way in that always
+    works: a Google account whose address is not the one of the account cannot be linked again, it opens a new account."""
+    if not links:
+        return ""
+    return " Log in with the email address of this account and the new password: Google sign-in has to be linked again."
 
 
 class InvalidResetToken(Exception):
@@ -91,8 +106,12 @@ class PasswordResetTokenStore(Protocol):
         """Use a token up, atomically; its user, or None if it is unknown, used or expired."""
         ...
 
-    async def complete_reset(self, token_hash: str, new_hash: str, *, user_repository: UserRepository) -> UUID | None:
-        """Use a token up and store the password it sets, both or neither; the user, or None if the token is refused.
+    async def complete_reset(
+        self, token_hash: str, new_hash: str, *, user_repository: UserRepository,
+        oauth_account_repository: OAuthAccountRepository,
+    ) -> tuple[UUID, int] | None:
+        """Use a token up, store the password it sets and delete the links to external accounts, all or none; the user and the
+        number of those links, or None if the token is refused.
 
         The account changes as in ``UserRepository.reset_password``. The user's other reset links and the unused set-password
         links of an operator end with it. After a failure the token still works.
@@ -156,16 +175,23 @@ class InMemoryPasswordResetTokenStore:
             token.used = True
             return token.user_id
 
-    async def complete_reset(self, token_hash: str, new_hash: str, *, user_repository: UserRepository) -> UUID | None:
-        """Store the password under the lock, then use the tokens up."""
+    async def complete_reset(
+        self, token_hash: str, new_hash: str, *, user_repository: UserRepository,
+        oauth_account_repository: OAuthAccountRepository,
+    ) -> tuple[UUID, int] | None:
+        """Store the password under the lock, then use the tokens up. Without a transaction the links go first: no new password
+        is stored while one is left."""
         async with self._lock:
             token = self._live(token_hash)
-            if token is None or not await user_repository.reset_password(token.user_id, new_hash):
+            if token is None:
+                return None
+            links = await oauth_account_repository.delete_for_user(token.user_id)
+            if not await user_repository.reset_password(token.user_id, new_hash):
                 return None
             self._end_all(token.user_id)
             if self._account_tokens is not None:
                 await self._account_tokens.revoke(token.user_id, "account_setup")
-            return token.user_id
+            return token.user_id, links
 
     async def revoke(self, user_id: UUID) -> int:
         """Mark the user's unused tokens used."""
@@ -237,8 +263,12 @@ class PostgresPasswordResetTokenStore:
         async with self._transaction() as conn:
             return await conn.fetchval(self._REDEEM_SQL, token_hash)
 
-    async def complete_reset(self, token_hash: str, new_hash: str, *, user_repository: UserRepository) -> UUID | None:
-        """Use the token up, store the password and end the other links in one transaction."""
+    async def complete_reset(
+        self, token_hash: str, new_hash: str, *, user_repository: UserRepository,
+        oauth_account_repository: OAuthAccountRepository,
+    ) -> tuple[UUID, int] | None:
+        """Use the token up, store the password and end the other links in one transaction. The account is locked first: a link
+        to an external account that is on its way is waited for, and one that comes later finds the new password."""
         async with self._transaction() as conn:
             user_id = await conn.fetchval(self._ACCOUNT_OF_TOKEN_SQL, token_hash)
             if user_id is None or await conn.fetchval(self._REDEEM_SQL, token_hash) is None:
@@ -247,7 +277,7 @@ class PostgresPasswordResetTokenStore:
                 raise EntityNotFoundError("User", user_id)  # cannot happen under the lock; rolls the used token back
             await conn.execute(self._REVOKE_SQL, user_id)
             await conn.execute(self._END_SETUP_LINKS_SQL, user_id)
-            return user_id
+            return user_id, await oauth_account_repository.delete_for_user(user_id, conn=conn)
 
     async def revoke(self, user_id: UUID) -> int:
         """Mark the user's unused tokens used."""
@@ -324,13 +354,14 @@ class PasswordResetService:
 
     def __init__(
         self, store: PasswordResetTokenStore, user_repository: UserRepository, password_service: PasswordService,
-        session_revoker: SessionRevoker, mailer: ResetMailer,
+        session_revoker: SessionRevoker, mailer: ResetMailer, *, oauth_account_repository: OAuthAccountRepository,
     ) -> None:
         self._store = store
         self._users = user_repository
         self._passwords = password_service
         self._revoker = session_revoker
         self._mailer = mailer
+        self._oauth_accounts = oauth_account_repository
 
     async def request_reset(self, email: str) -> None:
         """Mail a new link to the address, if it has an account. Never raises: the answer is out."""
@@ -349,12 +380,13 @@ class PasswordResetService:
             logger.warning("password_reset_request_failed", user_id=None if user is None else str(user.user_id),
                            error_type=type(e).__name__)
 
-    async def reset(self, token: str, new_password: str) -> UUID:
-        """Set the password that the link allows and end every session; the user.
+    async def reset(self, token: str, new_password: str) -> tuple[UUID, int]:
+        """Set the password that the link allows, remove the links to Google accounts and end every session; the user and how
+        many of those links there were.
 
-        The password is hashed before the token is touched, and stored together with the token's use, so after a failure of
-        either the link still works. The sessions end once the password is stored: a login with the old one could start
-        another before that.
+        The password is hashed before the token is touched, and stored together with the token's use and the end of the links,
+        so after a failure of any of them the mailed link still works. The sessions end once the password is stored: a login
+        with the old one could start another before that.
 
         Raises:
             InvalidResetToken: The token is not good (any more)
@@ -366,8 +398,9 @@ class PasswordResetService:
                 with identity_backend("password_reset_store"):
                     new_hash = await self._passwords.hash_password_async(new_password)
                     begun = True
-                    user_id = await self._store.complete_reset(
-                        hash_reset_token(token), new_hash, user_repository=self._users)
+                    done = await self._store.complete_reset(
+                        hash_reset_token(token), new_hash, user_repository=self._users,
+                        oauth_account_repository=self._oauth_accounts)
         except HTTPException:  # the password may be reset all the same
             await bounded(audit_auth_event(AuditEventType.AUTH_PASSWORD_RESET, outcome=AuditOutcome.ERROR, action=_RESET,
                                            user_id=None, reason_code="password_reset_unavailable"))
@@ -377,19 +410,21 @@ class PasswordResetService:
                 await audit_unanswered(
                     AuditEventType.AUTH_PASSWORD_RESET, action=_RESET, user_id=None, reason_code=CANCELLED)
             raise
-        if user_id is None:
+        if done is None:
             raise InvalidResetToken
+        user_id, links = done
         try:
             with identity_backend_or_503(
                 "password_reset", user_id=user_id,
                 message="Your password was changed, but your devices could not be logged out. "
-                        "Please ask for a new link later and reset it once more.",
+                        f"Please ask for a new link later and reset it once more.{removed_links_hint(links)}",
             ):
                 await self._revoker.revoke_all(user_id, reason="password_reset")
         finally:  # the password is changed, whatever became of the sessions
             await audit_together(audit_auth_event(
-                AuditEventType.AUTH_PASSWORD_RESET, outcome=AuditOutcome.SUCCESS, action=_RESET, user_id=user_id))
-        return user_id
+                AuditEventType.AUTH_PASSWORD_RESET, outcome=AuditOutcome.SUCCESS, action=_RESET, user_id=user_id,
+                extra=removed_links_details(links)))
+        return user_id, links
 
 
 # --- Routes ---
@@ -421,8 +456,10 @@ class ResetPasswordRequest(BaseModel):
 
 
 class ResetPasswordResponse(BaseModel):
-    """The password is set. There is no session: log in next."""
+    """The password is set. There is no session: log in next. ``google_link_removed`` is there only when Google sign-in opened
+    the account before: it has to be linked again (WS-08.F5)."""
     status: Literal["password_reset"] = "password_reset"
+    google_link_removed: Literal[True] | None = None
 
 
 def get_password_reset_service(request: Request) -> PasswordResetService:
@@ -441,6 +478,15 @@ def get_password_reset_store(request: Request) -> PasswordResetTokenStore:
         if store is None:
             raise IdentityBackendUnavailable("password_reset_store", "NotConfigured")
     return store
+
+
+def get_oauth_account_repository(request: Request) -> OAuthAccountRepository:
+    """The wired links to Google accounts, which end with a password change; without them no password changes."""
+    links = getattr(request.app.state.service, "oauth_account_repository", None)
+    with identity_backend_or_503("password_change"):
+        if links is None:
+            raise IdentityBackendUnavailable("oauth_account_repository", "NotConfigured")
+    return links
 
 
 password_reset_router = APIRouter()
@@ -476,6 +522,7 @@ async def forgot_password(
 @password_reset_router.post(
     "/auth/password/reset",
     response_model=ResetPasswordResponse,
+    response_model_exclude_none=True,
     tags=["Authentication"],
 )
 async def reset_password(
@@ -483,13 +530,14 @@ async def reset_password(
     request: Request,
     service: PasswordResetService = Depends(get_password_reset_service),
 ) -> ResetPasswordResponse:
-    """Set a new password with the token of the emailed link, and end every session of the user.
+    """Set a new password with the token of the emailed link, and end every session of the user and every link to a Google
+    account.
 
     The next login asks for the second factor as before. After a 503 that says that the password was changed the link is used
     up: another reset ends the sessions that are left.
     """
     try:
-        user_id = await service.reset(request_data.token, request_data.new_password)
+        user_id, links = await service.reset(request_data.token, request_data.new_password)
     except InvalidResetToken:
         await audit_login_refused("password_reset_refused", action=_RESET, user_id=None)
         raise HTTPException(
@@ -498,4 +546,4 @@ async def reset_password(
         ) from None
     request.app.state.service.increment_stat("password_changes")
     logger.info("password_reset_completed", user_id=str(user_id))
-    return ResetPasswordResponse()
+    return ResetPasswordResponse(google_link_removed=True if links else None)

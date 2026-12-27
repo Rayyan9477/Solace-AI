@@ -23,7 +23,10 @@ def test_backup_cli_is_on_demand_never_starts_postgres_and_is_confined(render):
     assert svc["cap_drop"] == ["ALL"] and set(svc.get("cap_add", [])) <= CAPS
     assert "no-new-privileges:true" in svc["security_opt"] and svc["deploy"]["resources"]["limits"]["cpus"]
     assert svc["deploy"] == r.services["pg-backup"]["deploy"]
-    assert not svc.get("build") and svc["pull_policy"] == "never"     # solace/pg-backup is no name to ask a registry for
+    # solace/pg-backup is no name to ask a registry for. Built, like pg-restore: without SOLACE_IMAGE_TAG in the shell the tag
+    # is dev, and an image of that name can be months old (WS-03.F7)
+    agent = r.services["pg-backup"]
+    assert (svc["build"], svc["pull_policy"], svc["image"]) == (agent["build"], "build", agent["image"])
     assert "backup" not in render("strict", fragments=[BACKUP]).services
 
 

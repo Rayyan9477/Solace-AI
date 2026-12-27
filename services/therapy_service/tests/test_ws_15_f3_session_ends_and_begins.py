@@ -63,6 +63,8 @@ def _shift(session: SessionState, by: timedelta) -> None:
     for name in ("started_at", "updated_at", "crisis_watch_until", "checkin_until"):
         if getattr(session, name) is not None:
             setattr(session, name, getattr(session, name) - by)
+    for chat, at in getattr(session, "risk_chats", {}).items():
+        session.risk_chats[chat] = at - by
     for step in session.phase_history:
         step["timestamp"] = (datetime.fromisoformat(step["timestamp"]) - by).isoformat()
 
@@ -87,6 +89,11 @@ class _World(_Workers):
         for worker in self.workers:
             for cached in worker._session_manager.get_user_sessions(self.uid):
                 _shift(cached, by)
+            if self.uid in worker._user_risks:
+                _shift(worker._user_risks[self.uid], by)
+        if (shared := await self.look.share_risk(SessionState(user_id=self.uid))) is not None:
+            _shift(shared, by)
+            await self.look._client.set(self.look._risk_key(self.uid), self.look._seal_risk(shared), keepttl=True)
 
     async def stored(self, sid=None) -> SessionState | None:
         return await self.look.get_session(sid or self.sid)
@@ -417,6 +424,9 @@ async def test_the_route_shows_the_resources_with_the_end_of_a_watched_session(w
 async def test_only_the_next_start_takes_the_risk(world) -> None:
     worker = await world.started()
     await world.turn(worker, CRITICAL_TEXT)
+    for _ in range(4):  # until the window of the risk is over: while it runs, every session of the person knows of it
+        await world.pause(11)
+        await world.turn(worker)
     other = (await worker.start_session(world.uid, uuid4(), {})).session_id
     assert (await world.stored(other)).current_risk == RiskLevel.NONE  # the first one is still in use
     await world.pause(61)

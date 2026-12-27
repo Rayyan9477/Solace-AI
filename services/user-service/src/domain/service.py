@@ -497,14 +497,17 @@ class UserService:
             )
 
     @staticmethod
-    async def _audit_cancelled(event_type: AuditEventType, action: str, user_id: UUID | None) -> None:
+    async def _audit_cancelled(
+        event_type: AuditEventType, action: str, user_id: UUID | None, *, stores: str | None = None,
+    ) -> None:
         """The row of a change of an account that was cancelled once its store call had begun: it may be stored, and the
-        route, which writes every other row, never hears of it (WS-13.F6). ``user_id`` is None when nobody knows it."""
+        route, which writes every other row, never hears of it (WS-13.F6). ``user_id`` is None when nobody knows it.
+        ``stores`` names one whose rows may be gone with the change."""
         account = None if user_id is None else str(user_id)
         await audit_runtime.bounded(audit_runtime.audit(
             event_type, actor_id=account or "anonymous", actor_type="user", action=action, outcome=AuditOutcome.ERROR,
             resource_type="user_account", resource_id=account, subject_user_id=account,
-            details={"reason_code": "cancelled"},
+            details={"reason_code": "cancelled"} | ({} if stores is None else {"stores": stores}),
         ))
 
     async def provision_privileged_account(
@@ -975,6 +978,7 @@ class UserService:
         - Current password must be verified
         - New password must already be hashed
         - Refused for a suspended or inactive account, and when the password was changed since it was verified
+        - The links to external accounts end with the old password (WS-08.F5)
         - All sessions should be revoked by caller
 
         Args:
@@ -1012,11 +1016,18 @@ class UserService:
                     error_code="SERVICE_UNAVAILABLE",
                 )
 
+            if self._oauth_accounts is None:  # nobody could end the links
+                return PasswordChangeResult(
+                    error="Account links not configured",
+                    error_code="SERVICE_UNAVAILABLE",
+                )
+
             # Persist the password, unless the account or its password changed since the read
             begun = True
-            if not await self._user_repo.replace_password_hash(
+            if await self._user_repo.change_password(
                 user_id, old_hash=user.password_hash, new_hash=new_password_hash,
-            ):
+                oauth_account_repository=self._oauth_accounts,
+            ) is None:
                 if await self._user_repo.get_by_id(user_id) is None:
                     return PasswordChangeResult(error="User not found", error_code="USER_NOT_FOUND")
                 logger.warning("password_change_refused", user_id=str(user_id))
@@ -1031,7 +1042,8 @@ class UserService:
 
         except asyncio.CancelledError:
             if begun:
-                await self._audit_cancelled(AuditEventType.AUTH_PASSWORD_CHANGED, "change_password", user_id)
+                await self._audit_cancelled(
+                    AuditEventType.AUTH_PASSWORD_CHANGED, "change_password", user_id, stores="oauth_accounts")
             raise
         except Exception as e:
             logger.error("password_change_failed", user_id=str(user_id), error_type=type(e).__name__)

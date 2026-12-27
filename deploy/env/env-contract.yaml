@@ -530,7 +530,7 @@ variables:
     dev_default: "false"
     strict_default: "false"
     group: memory
-    notes: archives the ordinary memories that have faded; off until the clinical sign-off (D-05). Crisis and other safety-critical memories are never archived.
+    notes: "archives the ordinary memories that have faded; off until the clinical sign-off (D-05). Crisis and other safety-critical memories are never archived. It has no effect by itself: nothing in the pilot triggers decay, so true needs a trigger added with it."
   - {name: WEAVIATE_HOST, services: [memory-service], dev_default: weaviate, strict_default: weaviate, group: memory}
   - {name: WEAVIATE_PORT, services: [memory-service], format: int, dev_default: "8080", strict_default: "8080", group: memory}
   - {name: WEAVIATE_GRPC_PORT, services: [memory-service], format: int, dev_default: "50051", strict_default: "50051", group: memory}

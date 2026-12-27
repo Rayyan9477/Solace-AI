@@ -96,6 +96,7 @@ HOLDERS = {
     "service:write:analytics": set(),  # events reach analytics over Kafka
     "service:write:notification": {"user-service"},
     "service:write:personality": {"orchestrator-service"},
+    "service:write:therapy": {"orchestrator-service"},
 }
 _MARK = "REPORT="
 

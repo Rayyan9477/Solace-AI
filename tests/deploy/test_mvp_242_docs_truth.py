@@ -162,6 +162,13 @@ def test_limitations_name_the_limit(needles):
         assert needle.replace("docs/", "") in text, needle
 
 
+def test_limitations_say_what_stays_in_redis_of_a_risk():
+    text = _flat(_section(_read("docs/KNOWN-LIMITATIONS.md"), "### 2.5"))
+    said = text.split("the risk of a person", 1)[1].split(" - ", 1)[0]
+    for needle in ("level", "codes", "times", "14 days", "encrypted", "nothing of what the person wrote"):
+        assert needle in said, needle
+
+
 def test_the_limits_that_name_a_default_match_the_env_contract(registry):
     values = {v.name: v.strict_default for v in registry}
     assert int(values["THERAPY_SESSION_STORE_SESSION_TTL"]) == 14 * 86400
@@ -385,6 +392,17 @@ def _blocks(text):
             for block in re.findall(r"^ *```bash\n(.*?)^ *```$", text, re.M | re.S)]
 
 
+def test_the_upgrade_says_which_services_change_together():
+    """WS-15.F6: an older therapy service has no route for the reports of the orchestrator, and memory makes its summaries
+    only when the orchestrator asks for them (WS-15.F5)."""
+    upgrade = _flat(_part("Upgrade"))
+    assert "`therapy-service` before `orchestrator-service`, or both together" in upgrade
+    assert "`memory-service` together with `orchestrator-service`" in upgrade
+    # The one command of the step does it by itself.
+    needs = yaml.safe_load(_read("docker-compose.yml"))["services"]["orchestrator-service"]["depends_on"]
+    assert {"therapy-service", "memory-service"} <= set(needs)
+
+
 def test_every_compose_block_goes_to_the_directory_of_the_release_that_runs():
     """Shipping renames /opt/solace. A shell that was in it stays in the renamed one, and compose there names another project."""
     text = _read("docs/runbooks/deploy.md")
@@ -406,10 +424,12 @@ def test_every_compose_block_goes_to_the_directory_of_the_release_that_runs():
 
 
 def test_the_upgrade_notes_the_time_that_a_restore_needs():
-    upgrade, = (b for b in _blocks(_part("Upgrade")) if "docker compose build" in b)
+    upgrade, = (b for b in _blocks(_part("Upgrade")) if "docker compose up -d --force-recreate" in b)
     time, = (i for i, line in enumerate(upgrade) if line.startswith("date -u +%Y-%m-%dT%H:%M:%SZ"))
-    assert upgrade.index("docker compose build") < time < upgrade.index("docker compose up -d --force-recreate")
+    assert time < upgrade.index("docker compose up -d --force-recreate")
     text = _part("Upgrade")
+    # the services write their last lines while they stop (WS-13.F9): the time comes after that too
+    assert text.index("docker compose build") < text.index("(#stop-the-services-in-order)") < text.index("date -u +")
     assert text.index("backup backup-now") < text.index("date -u +")
     assert "--target-time YYYY-MM-DDTHH:MM:SSZ" in _read("deploy/backup/solace-restore.sh")
 
@@ -463,6 +483,20 @@ def test_the_rollback_restores_to_the_time_before_the_migration():
     # the older release starts only after the database fits it
     assert text.index("pg-restore --wipe") < text.index("docker compose up -d --force-recreate")
     assert "migrations/versions" in text and (REPO / "migrations/versions").is_dir()
+
+
+def test_a_rollback_with_a_restore_starts_the_services_in_the_order_of_the_backup_runbook():
+    """A plain start of everything would open Caddy with the erased accounts and the old passwords alive (WS-03.F7)."""
+    text = _part("Rollback")
+    steps = re.split(r"\n(?=\d\. )", text.split("\n### ", 1)[0])
+    schema, leave, restore, start = steps[1], steps[2], steps[4], steps[5]
+    assert "/opt/solace.old/scripts/restore_list.py" in schema     # the older release must have the commands
+    assert (leave.index("docker compose stop caddy") < leave.index("scripts.restore_list --since <TIME_BEFORE_THE_START>")
+            < leave.index("backup backup-now")) and "backup-restore.md#choose-the-point" in leave
+    assert "--force-recreate" not in restore and re.search(r"[Ss]kip step 5", _flat(restore))
+    assert _flat(start).startswith("5. **Without a restore:**")
+    way = text.split("\n### When the new release keeps Postgres from starting\n", 1)[1]
+    assert "scripts.restore_list --since <TIME_BEFORE_THE_START>" in way and "umask 077" in way
 
 
 def test_the_rollback_keeps_the_newer_secrets():
@@ -564,3 +598,14 @@ def test_the_host_runbook_runs_the_gate_from_a_commit_and_names_the_checklist():
     assert "checkpoint tree" not in section and "<tree>" not in section
     assert "artifacts/<commit id>.zip" in section and "gate/<commit id>/" in section
     assert "docs/release/PRR.md" in section
+
+
+def test_limitations_say_that_no_memory_decay_runs(registry):
+    """WS-18.F2: decay runs only when a caller of POST /consolidate or /session/end asks, and nothing calls them."""
+    section = _section(_read("docs/KNOWN-LIMITATIONS.md"), "\n### 2.5 ")
+    assert "still lose strength" not in section
+    assert "No memory decay runs in the pilot" in section and "MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL" in section
+    assert "has no effect" in section
+    note = next(e for e in yaml.safe_load(_read("deploy/env/env-contract.yaml"))["variables"]
+                if e["name"] == "MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL")["notes"]
+    assert "has no effect" in note

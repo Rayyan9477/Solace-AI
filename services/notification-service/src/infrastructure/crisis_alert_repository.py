@@ -57,7 +57,8 @@ def _refused(episode: CrisisEpisode) -> LevelRefused:
 
 
 def _by_nobody(episode: CrisisEpisode) -> bool:
-    """Acknowledged by link, which does not say by whom: a clinician who signs in can still be recorded (WS-13.F7)."""
+    """Acknowledged by link, which does not say by whom, or by an admin, who gets no record opened: a clinician who signs in
+    can still be recorded (WS-13.F7, WS-13.F9)."""
     return episode.status == "acknowledged" and episode.acknowledged_by is None
 
 
@@ -125,12 +126,17 @@ class CrisisAlertRepository(Protocol):
         """
         ...
 
-    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime,
+    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID | None, now: datetime,
                           shown_level: str | None = None) -> AckResult:
         """Acknowledge by id. An open episode at another level than ``shown_level`` answers ``LevelRefused``.
 
-        So does one that was acknowledged by link and that nobody has claimed yet. At the right level ``clinician_id``
-        is added to it and the answer is ``ACKNOWLEDGED`` with the time of the link, which stays; nothing else changes.
+        ``clinician_id`` opens the record of the patient (D-21), so only a clinician has one. It is None for an admin: the
+        episode is acknowledged by nobody, as by link, and one that is acknowledged already stays as it is. After a rise
+        that clears the earlier name: any clinician can then be recorded, the earlier one too.
+
+        An episode that nobody has claimed yet is refused at another level too. At the right one ``clinician_id`` is added
+        to it and the answer is ``ACKNOWLEDGED`` with the time of the first acknowledgement, which stays; nothing else
+        changes.
         """
         ...
 
@@ -318,13 +324,14 @@ class PostgresCrisisAlertRepository:
                 return AckResult(AckOutcome.EXPIRED)
             return await self._acknowledge(conn, episode.alert_id, clinician_id=None, token_hash=token_hash, now=now)
 
-    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime,
+    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID | None, now: datetime,
                           shown_level: str | None = None) -> AckResult:
         async with bounded_transaction(self._pool) as conn:
             episode = await self._lock_episode(conn, alert_id)
             if episode is None:
                 return AckResult(AckOutcome.NOT_FOUND)
-            if not (nameless := _by_nobody(episode)) and (closed := _closed(episode)) is not None:
+            nameless = clinician_id is not None and _by_nobody(episode)
+            if not nameless and (closed := _closed(episode)) is not None:
                 return closed
             if _risen(episode, shown_level):
                 return _refused(episode)
@@ -588,13 +595,14 @@ class InMemoryCrisisAlertRepository:
             token.used_at = now
             return self._acknowledge(episode, clinician_id=None, now=now)
 
-    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime,
+    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID | None, now: datetime,
                           shown_level: str | None = None) -> AckResult:
         async with self._lock:
             episode = self._episodes.get(alert_id)
             if episode is None:
                 return AckResult(AckOutcome.NOT_FOUND)
-            if not (nameless := _by_nobody(episode)) and (closed := _closed(episode)) is not None:
+            nameless = clinician_id is not None and _by_nobody(episode)
+            if not nameless and (closed := _closed(episode)) is not None:
                 return closed
             if _risen(episode, shown_level):
                 return _refused(episode)

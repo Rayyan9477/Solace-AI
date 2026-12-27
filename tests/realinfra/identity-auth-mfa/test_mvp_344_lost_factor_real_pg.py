@@ -352,6 +352,8 @@ async def test_mvp_344_the_command_ends_the_sign_ins_and_the_set_password_link_f
         assert await links.complete_account_setup(
             link, "a" * 60, roles=[UserRole.CLINICIAN], user_repository=state.user_repository) is None
 
+        # The command made the password unusable (WS-03.F7), so it is set again, as by a new mailed link.
+        assert await state.user_repository.reset_password(user.user_id, state.password_service.hash_password(PASSWORD))
         fresh = bearer((await c.post(f"{BASE}/login", json=me)).json()["enrollment_token"])  # at once
         secret = (await c.post(f"{BASE}/mfa/enroll/start", headers=fresh)).json()["secret"]
         done = await c.post(f"{BASE}/mfa/enroll/confirm", headers=fresh, json={"code": pyotp.TOTP(secret).now()})

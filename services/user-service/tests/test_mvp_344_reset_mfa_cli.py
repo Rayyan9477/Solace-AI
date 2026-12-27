@@ -103,6 +103,7 @@ class World:
 
         return cli.ResetTools(
             users=self.state.user_repository, factors=self.state.mfa_repository,
+            external_accounts=self.state.oauth_account_repository,
             reset_links=self.state.password_reset_store, account_links=self.state.account_token_repository,
             blacklist=self.state.token_blacklist, sessions=self.state.session_manager,
             revoker=self.state.session_revoker, write_audit=self._write_audit), close
@@ -240,6 +241,52 @@ def test_mvp_344_the_set_password_link_of_a_new_account_ends_too(reason) -> None
     assert not world.setup_link_works(token)
 
 
+# --- A password that somebody else knows (WS-03.F7) ---
+
+
+async def _forgotten(c, world: World, new: str) -> int:
+    """The person uses the link that "Forgot password" mails, and nothing else."""
+    await world.state.password_reset.request_reset(EMAIL)
+    answer = await c.post("/api/v1/auth/password/reset",
+                          json={"token": world.state.reset_mailer.sent[-1][1], "new_password": new})
+    return answer.status_code
+
+
+@pytest.mark.parametrize("enrolled", [True, False])
+def test_ws03_f7_compromised_makes_the_old_password_unusable_and_only_a_mailed_link_opens_the_account(enrolled) -> None:
+    """Before this, whoever knew the password put a factor of their own on the account while the mail was on its way."""
+    world = World(enrolled=enrolled)
+    held = world.asks(lambda c: login(c, email=EMAIL))
+    code, _out, err = world.reset("compromised", "--confirm")
+    assert code == 0 and "Forgot password" in err[-1] and "password alone opens" not in err[-1]
+    assert world.asks(lambda c: c.post(LOGIN, json=ME)).status_code == 401
+    assert not world.has_factor()
+    if not enrolled:
+        assert _error(world.asks(lambda c: c.post(START, headers=bearer(held["enrollment_token"])))) == (401, "MFA_TOKEN_INVALID")
+    assert world.asks(lambda c: _forgotten(c, world, "Another-Horse-10")) == 200
+    assert world.asks(lambda c: c.post(LOGIN, json=ME)).status_code == 401
+    assert "enrollment_token" in world.asks(lambda c: login(c, email=EMAIL, password="Another-Horse-10"))
+
+
+@pytest.mark.parametrize("reason", ["lost_device", "lost_codes"])
+def test_ws03_f7_the_other_reasons_leave_the_password_alone(reason) -> None:
+    world = World()
+    assert world.reset(reason, "--confirm")[0] == 0
+    assert world.asks(lambda c: c.post(LOGIN, json=ME)).status_code == 200
+
+
+def test_ws03_f7_the_dry_run_of_compromised_says_the_order_and_that_the_password_goes() -> None:
+    world = World()
+    said = world.reset("compromised")[2][-1]
+    assert "Forgot password" in said and "unusable" in said and "before" in said
+    assert world.asks(lambda c: c.post(LOGIN, json=ME)).status_code == 200
+    assert "unusable" not in world.reset("lost_device")[2][-1]
+
+
+def test_ws03_f7_a_way_to_end_the_sessions_that_closes_the_password_says_so() -> None:
+    assert "password" in World(enrolled=False).reset("lost_device")[2][-1]
+
+
 # --- A sign-in that began before the reset ---
 
 
@@ -295,6 +342,8 @@ def test_mvp_344_a_second_reset_ends_the_sign_ins_since_the_first_one_and_nobody
     world = World(enrolled=False)
     asyncio.run(seed_user(world.state, email="other@example.com", role=UserRole.ADMIN))
     assert world.reset("compromised", "--confirm")[0] == 0
+    asyncio.run(world.state.user_repository.reset_password(  # by the mailed link: the reset made the old one unusable
+        world.user.user_id, world.state.password_service.hash_password(PASSWORD)))
     between, other = (world.asks(lambda c, who=who: login(c, email=who))["enrollment_token"]
                       for who in (EMAIL, "other@example.com"))
     assert world.reset("compromised", "--confirm")[0] == 0
@@ -310,7 +359,7 @@ def _reset_while_the_session_begins(world: World, monkeypatch) -> list[cli.Repor
         monkeypatch.setattr(world.state.session_manager, "create_session", create)
         tools, _close = await world.factory()
         args_ = cli.build_parser().parse_args(
-            ["--user-id", world.uid, "--reason", "compromised", "--operator", "ops.jane", "--confirm"])
+            ["--user-id", world.uid, "--reason", "lost_device", "--operator", "ops.jane", "--confirm"])  # keeps the password
         reports.append(await cli.reset(args_, tools))
         return await create(*args, **kwargs)
 
@@ -494,14 +543,18 @@ def test_mvp_344_sessions_that_may_be_left_after_the_deletion_are_told_with_the_
     assert world.reset("compromised", "--confirm")[1]["result"] == "sessions_ended" and world.open_sessions() == 0
 
 
-@pytest.mark.parametrize("enrolled, result, done", [
-    (True, "reset", "is deleted"), (False, "sessions_ended", "no second factor")])
-def test_mvp_344_a_missing_last_row_is_told_and_leaves_only_the_enrollment_to_do(enrolled, result, done) -> None:
+_LEFT_TO_DO = {"lost_device": "The password alone opens the account now", "compromised": "The password is unusable"}  # WS-03.F7
+
+
+@pytest.mark.parametrize("reason, enrolled, result, done", [
+    ("lost_device", True, "reset", "is deleted"), ("compromised", True, "reset", "is deleted"),
+    ("compromised", False, "sessions_ended", "no second factor")])
+def test_mvp_344_a_missing_last_row_is_told_and_leaves_only_the_enrollment_to_do(reason, enrolled, result, done) -> None:
     world = World(enrolled=enrolled)
     world.audit_fails_at = 1
-    code, out, err = world.reset("compromised", "--confirm")
+    code, out, err = world.reset(reason, "--confirm")
     assert (code, out["result"]) == (1, result) and "audit" in err[-1] and done in err[-1]
-    assert "The password alone opens the account now" in err[-1] and "enroll a new second factor at once" in err[-1]
+    assert _LEFT_TO_DO[reason] in err[-1] and "enroll a new second factor at once" in err[-1]
     assert "nothing else" not in err[-1]
     assert not world.has_factor() and world.open_sessions() == 0
 

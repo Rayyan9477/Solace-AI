@@ -46,7 +46,9 @@ def _assert_crisis_reply(result, message: str, *degraded: str) -> None:
 
 
 async def _keys(worker) -> list[str]:
-    return sorted(await worker.other_client._client.keys("*"))
+    """Everything in Redis but the risk of the person, which is of no session (WS-15.F5)."""
+    client = worker.other_client
+    return sorted(set(await client._client.keys("*")) - {client._risk_key(worker.uid)})
 
 
 # ---- SPEC-1, IMPORTANT-1: the crisis reply ----

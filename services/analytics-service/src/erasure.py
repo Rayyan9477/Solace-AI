@@ -1,5 +1,10 @@
 """REV-17: analytics-service GDPR right-to-erasure wiring.
 
+On ``user.deleted`` (``register_account_erasure``, WS-18.F2) the running service deletes the event rows that its
+consumer groups hold about the user, above all dead letters, and reports ``user.erasure.completed``. That is all it holds
+about a person: the counters name nobody, and no event store is wired. It writes no audit row, because the service has
+no audit trail; user-service records the report. What follows is about the ClickHouse store, which nothing wires today.
+
 The analytics service persists one user-tagged store: the ClickHouse
 ``analytics_events`` table (raw per-user events, including their payloads). This
 module registers that store's delete (``AnalyticsRepository.delete_user_data``)
@@ -22,13 +27,35 @@ is deferred to Stage 3 (staging); unit tests assert the constructed
 """
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Callable, Optional
 from uuid import UUID
 
+import structlog
+
+from solace_common.request_context import acting_as_user
+from solace_events.errors import EventPlaneNotStartedError, EventPublishError, RetryableEventError
+from solace_events.schemas import BaseEvent, EventMetadata, UserErasureCompletedKafkaEvent
+from solace_events.service_plane import erase_user_events, record_publish_failure
 from solace_infrastructure.gdpr import ErasureReport, UserDataErasure
+from solace_infrastructure.gdpr.consumer import (
+    ERASE_BUDGET_SECONDS,
+    EVENT_TABLES,
+    REPORT_BUDGET_SECONDS,
+    USER_DELETED,
+    USER_EVENTS_TOPIC,
+    erasure_group_id,
+)
+from solace_infrastructure.gdpr.erasure import run_within
 
 if TYPE_CHECKING:
     from repository import AnalyticsRepository
+
+    from solace_events.service_plane import ServiceEventPlane
+
+logger = structlog.get_logger(__name__)
+
+SERVICE_NAME = "analytics-service"
 
 # Registered store name for the analytics ClickHouse tables. The user-tagged
 # ``analytics_events`` rows are removed by one repository call, so they are
@@ -72,3 +99,50 @@ async def erase_user_analytics_data(
     """
     erasure = build_user_data_erasure(repository)
     return await erasure.erase(user_id, audit_emit=audit_emit)
+
+
+async def _on_user_deleted(event: BaseEvent, plane: "ServiceEventPlane") -> None:
+    """Erase the event rows about a deleted user, and report it.
+
+    Raises:
+        RetryableEventError: the rows were not all deleted, or the report was not captured. The text goes into the dead
+            letter, so it names no user and quotes no error.
+    """
+    if event.event_type != USER_DELETED:
+        return
+    request_id = event.metadata.correlation_id
+    log = logger.bind(service=SERVICE_NAME, erasure_request_id=str(request_id))
+    try:
+        with acting_as_user(event.user_id):
+            rows = await run_within(erase_user_events(event.user_id, holds_crisis_pages=False), ERASE_BUDGET_SECONDS)
+    except Exception as exc:
+        log.warning("user_erasure_incomplete", failed_stores=[EVENT_TABLES], error_type=type(exc).__name__)
+        raise RetryableEventError(f"erasure incomplete in {SERVICE_NAME}: {EVENT_TABLES}") from None
+    completed = UserErasureCompletedKafkaEvent(
+        user_id=event.user_id,
+        service_name=SERVICE_NAME,
+        erasure_request_id=request_id,
+        stores={EVENT_TABLES: rows},
+        completed_at=datetime.now(UTC),
+        metadata=EventMetadata(correlation_id=request_id, causation_id=event.metadata.event_id,
+                               source_service=SERVICE_NAME),
+    )
+    try:
+        await run_within(plane.publish(completed), REPORT_BUDGET_SECONDS)
+    except (EventPublishError, EventPlaneNotStartedError, TimeoutError) as exc:
+        if isinstance(exc, TimeoutError):  # given up here; ``publish`` counts the other two
+            record_publish_failure(SERVICE_NAME)
+        log.warning("user_erasure_not_reported", error_type=type(exc).__name__)
+        raise RetryableEventError(f"{SERVICE_NAME} could not report its erasure") from None
+    log.info("user_erasure_completed", stores=[EVENT_TABLES])
+
+
+def register_account_erasure(plane: "ServiceEventPlane") -> str:
+    """Subscribe the erasure of deleted accounts on the plane; returns the consumer group."""
+    group_id = erasure_group_id(SERVICE_NAME)
+
+    async def on_user_deleted(event: BaseEvent) -> None:
+        await _on_user_deleted(event, plane)
+
+    plane.subscribe(USER_EVENTS_TOPIC, [USER_DELETED], on_user_deleted, group_id=group_id, max_attempts=5)
+    return group_id

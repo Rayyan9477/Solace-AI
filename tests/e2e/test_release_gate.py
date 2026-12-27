@@ -979,3 +979,177 @@ def test_release_gate_wrapper_preflights_first_and_labels_rehearsals():
         (at,) = [i for i, line in enumerate(lines) if command in line.replace("\\", "/") and line.startswith("&")]
         assert lines[at + 1] == stop
     assert "exit $LASTEXITCODE" in script and "D:\\" not in script and script.isascii()
+
+
+# --------------------------------------------------------------------------- unconditional skips (WS-18.F2)
+
+
+#: what pytest and unittest run before or after a case, beside the fixtures
+_AROUND_A_CASE = re.compile(r"(setup|teardown)_(module|class|method|function)|(setUp|tearDown)(Class|Module)?"
+                            r"|async(SetUp|TearDown)|pytest_runtest_(setup|call|teardown)")
+_SKIP_CALLS = {"pytest.skip"}
+_SKIP_ERRORS = {"unittest.SkipTest", "unittest.case.SkipTest", "pytest.skip.Exception"}
+_SKIP_IF = {"pytest.mark.skipif": True, "unittest.skipIf": True, "unittest.skipUnless": False}
+
+
+def _text(call: ast.expr) -> str:
+    """The reason in a skip: the keyword, or else the first text argument."""
+    if not isinstance(call, ast.Call):
+        return ""
+    values = [*(k.value for k in call.keywords if k.arg in ("reason", "msg")), *call.args]
+    return next((v.value for v in values if isinstance(v, ast.Constant) and isinstance(v.value, str)), "")
+
+
+def _returns(node: ast.AST) -> bool:
+    """A ``return`` of this function itself, at any depth: what follows it does not always run."""
+    inner = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda
+    return isinstance(node, ast.Return) or (
+        not isinstance(node, inner) and any(_returns(child) for child in ast.iter_child_nodes(node)))
+
+
+def _unconditional_skips(source: str) -> list[tuple[str, str]]:
+    """``(name, reason)`` of every skip that no condition guards: a marker, or a skip that always runs in a module, a
+    test, a fixture or a setup or teardown. A helper that a test calls is not followed."""
+    tree = ast.parse(source)
+    imported: dict[str, str] = {}   # the name in this module -> the full name
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {a.asname: a.name for a in node.names if a.asname}
+        elif isinstance(node, ast.ImportFrom):
+            imported |= {a.asname or a.name: f"{node.module}.{a.name}" for a in node.names}
+    markers = {t.id: node.value for node in tree.body if isinstance(node, ast.Assign)
+               for t in node.targets if isinstance(t, ast.Name)}   # later = pytest.mark.skip(...)
+    found: list[tuple[str, str]] = []
+
+    def _name(node: ast.expr) -> str:
+        head, dot, rest = ast.unparse(node.func if isinstance(node, ast.Call) else node).partition(".")
+        return imported.get(head, head) + dot + rest
+
+    def _marks(name: str, nodes: list[ast.expr]) -> None:
+        for node in nodes:
+            node = markers.get(node.id, node) if isinstance(node, ast.Name) else node
+            kind = _name(node)
+            if kind in _SKIP_IF:   # a text is a condition that pytest evaluates, so only another constant decides here
+                given = [*node.args, *(k.value for k in node.keywords if k.arg == "condition")] \
+                    if isinstance(node, ast.Call) else []
+                condition = given[0] if given else None
+                if not isinstance(condition, ast.Constant) or isinstance(condition.value, str) \
+                        or bool(condition.value) is not _SKIP_IF[kind]:
+                    continue
+            elif kind not in ("pytest.mark.skip", "unittest.skip"):
+                continue
+            found.append((name, _text(node)))
+
+    def _calls(name: str, body: list[ast.stmt]) -> None:
+        for statement in body:   # direct statements only: what is under ``if`` or ``try`` has a condition
+            value = getattr(statement, "value", None)
+            if isinstance(value, ast.Call) and (_name(value) in _SKIP_CALLS or _name(value).endswith(".skipTest")):
+                found.append((name, _text(value)))
+            elif isinstance(statement, ast.Raise) and statement.exc and _name(statement.exc) in _SKIP_ERRORS:
+                found.append((name, _text(statement.exc)))
+            elif isinstance(statement, ast.With | ast.AsyncWith) and not any(
+                    re.search(r"(?i)(raises|suppress)$", _name(item.context_expr)) for item in statement.items):
+                _calls(name, statement.body)
+            if _returns(statement):
+                return
+
+    _calls("<module>", tree.body)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            _marks(node.name, node.decorator_list)
+            if not isinstance(node, ast.ClassDef) and (
+                    node.name.startswith("test_") or _AROUND_A_CASE.fullmatch(node.name)
+                    or any(_name(d) in ("pytest.fixture", "pytest_asyncio.fixture") for d in node.decorator_list)):
+                _calls(node.name, node.body)
+        elif isinstance(node, ast.Assign | ast.AnnAssign) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets):
+                _marks("<module>", node.value.elts if isinstance(node.value, ast.List | ast.Tuple) else [node.value])
+        elif isinstance(node, ast.keyword) and node.arg == "marks":  # pytest.param(..., marks=...)
+            _marks("<param>", node.value.elts if isinstance(node.value, ast.List | ast.Tuple) else [node.value])
+    return found
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("@pytest.mark.skip(reason='later')\ndef test_a(): pass", [("test_a", "later")]),
+    ("class TestA:\n    @pytest.mark.skip\n    def test_a(self): pass", [("test_a", "")]),
+    ("@pytest.mark.skip('later')\nclass TestA: pass", [("TestA", "later")]),
+    ("@unittest.skip('later')\ndef test_a(): pass", [("test_a", "later")]),
+    ("@pytest.mark.skipif(True, reason='later')\ndef test_a(): pass", [("test_a", "later")]),
+    ("pytestmark = [pytest.mark.skip(reason='later')]", [("<module>", "later")]),
+    ("P = [pytest.param(1, marks=pytest.mark.skip(reason='later'))]", [("<param>", "later")]),
+    ("pytest.skip('later', allow_module_level=True)", [("<module>", "later")]),
+    ("def test_a():\n    pytest.skip('later')", [("test_a", "later")]),
+    ("@pytest.mark.skipif(sys.platform == 'win32', reason='posix')\ndef test_a(): pass", []),
+    ("def test_a():\n    if not docker():\n        pytest.skip('no docker')", []),
+    ("def _need_docker():\n    pytest.skip('called under a condition')", []),
+    ('S = "@pytest.mark.skip\\ndef test_a(): pass"', []),
+    ("@pytest.fixture\ndef db():\n    pytest.skip('later')", [("db", "later")]),
+    ("@pytest.fixture(autouse=True)\ndef db():\n    pytest.skip('later')\n    yield", [("db", "later")]),
+    ("@pytest_asyncio.fixture\nasync def db():\n    pytest.skip('later')", [("db", "later")]),
+    ("from pytest import fixture\n@fixture\ndef db():\n    pytest.skip('later')", [("db", "later")]),
+    ("class TestA:\n    def setup_method(self):\n        pytest.skip('later')", [("setup_method", "later")]),
+    ("def setup_module():\n    pytest.skip('later')", [("setup_module", "later")]),
+    ("class A(TestCase):\n    def setUp(self):\n        self.skipTest('later')", [("setUp", "later")]),
+    ("class A(TestCase):\n    async def asyncSetUp(self):\n        self.skipTest('later')", [("asyncSetUp", "later")]),
+    ("def pytest_runtest_setup(item):\n    pytest.skip('later')", [("pytest_runtest_setup", "later")]),
+    ("from pytest import skip\ndef test_a():\n    skip('later')", [("test_a", "later")]),
+    ("from pytest import skip as no\ndef test_a():\n    no('later')", [("test_a", "later")]),
+    ("import pytest as pt\n@pt.mark.skip(reason='later')\ndef test_a(): pass", [("test_a", "later")]),
+    ("from pytest import mark\n@mark.skip(reason='later')\ndef test_a(): pass", [("test_a", "later")]),
+    ("from unittest import skip\n@skip('later')\ndef test_a(): pass", [("test_a", "later")]),
+    ("later = pytest.mark.skip(reason='later')\n@later\ndef test_a(): pass", [("test_a", "later")]),
+    ("def test_a():\n    raise unittest.SkipTest('later')", [("test_a", "later")]),
+    ("from unittest import SkipTest\ndef test_a():\n    raise SkipTest", [("test_a", "")]),
+    ("def test_a():\n    raise pytest.skip.Exception('later')", [("test_a", "later")]),
+    ("@unittest.skipIf(True, 'later')\ndef test_a(): pass", [("test_a", "later")]),
+    ("@unittest.skipUnless(False, 'later')\ndef test_a(): pass", [("test_a", "later")]),
+    ("def test_a():\n    with stack():\n        pytest.skip('later')", [("test_a", "later")]),
+    ("@pytest.fixture\ndef db():\n    if docker():\n        return 1\n    pytest.skip('no docker')", []),
+    ("@pytest.fixture\ndef db():\n    def f(): return 1\n    pytest.skip('later')", [("db", "later")]),
+    ("def test_a():\n    with pytest.raises(pytest.skip.Exception):\n        pytest.skip('expected')", []),
+    ("@pytest.mark.skipif('sys.platform == \"win32\"', reason='posix')\ndef test_a(): pass", []),
+    ("def skip(text): ...\ndef test_a():\n    skip('not the one of pytest')", []),
+], ids=["marker", "bare-marker", "class", "unittest", "skipif-true", "module-mark", "param", "module-call",
+        "test-body", "condition", "conditional-call", "helper", "text", "fixture", "fixture-options", "async-fixture",
+        "imported-fixture", "setup-method", "setup-module", "setUp-skipTest", "asyncSetUp", "runtest-hook",
+        "imported-skip", "renamed-skip", "renamed-pytest", "imported-mark", "imported-unittest-skip", "named-marker",
+        "SkipTest", "bare-SkipTest", "skip-exception", "skipIf-true", "skipUnless-false", "with", "after-a-return",
+        "after-an-inner-return", "expected-skip", "condition-as-text", "own-skip"])
+def test_the_finder_of_unconditional_skips(source, expected):
+    assert _unconditional_skips(source) == expected
+
+
+def _suite_sources() -> set[str]:
+    """The Python files where a skip of a planned suite can stand: its modules, conftest files and helpers, the conftest
+    files above it, and the shared fixtures of ``solace_testing``."""
+    roots = [s.suite for s in release_gate.plan(environment="staging", runs=1)] + ["src/solace_testing"]
+    found = set()
+    for path in REPO.rglob("*.py"):
+        parts = path.relative_to(REPO).parts
+        name = "/".join(parts)
+        if any(p.startswith(".") for p in parts):
+            continue
+        if any(name == r or name.startswith(r + "/") for r in roots) or (
+                parts[-1] == "conftest.py" and any(r.startswith("/".join((*parts[:-1], ""))) for r in roots)):
+            found.add(name)
+    return found
+
+
+def test_the_sources_of_a_planned_suite_are_its_modules_and_the_shared_fixtures():
+    found = _suite_sources()
+    assert {"tests/conftest.py", "tests/bootstrap/conftest.py", "src/solace_testing/fixtures.py",
+            "tests/e2e/crisis_phrases_e2e.py", "services/notification-service/tests/test_api.py"} <= found
+    assert _repo_test_dirs() <= found and not any(f.startswith((".", "docs/")) for f in found)
+
+
+def test_every_unconditional_skip_of_a_planned_suite_is_excused():
+    """The gate fails on a skip that ``EXCUSED_SKIPS`` does not name, so one that always happens blocks it for good."""
+    unexcused = []
+    for path in sorted(_suite_sources()):
+        module = path.removesuffix(".py").replace("/", ".")
+        for name, reason in _unconditional_skips((REPO / path).read_text(encoding="utf-8-sig")):
+            if not any(e.module == module and e.reason == reason and e.case in name
+                       for e in release_gate.EXCUSED_SKIPS):
+                unexcused.append(f"{path}::{name}: {reason}")
+    assert unexcused == []

@@ -86,7 +86,7 @@ async def test_mvp_029_every_expected_service_must_report() -> None:
     for service in EXPECTED_ERASURE_SERVICES[:-1]:
         await svc.handle_erasure_completed(_completed(user.user_id, req, service))
     await svc.handle_erasure_completed(_completed(user.user_id, req, EXPECTED_ERASURE_SERVICES[0]))
-    await svc.handle_erasure_completed(_completed(user.user_id, req, "analytics-service"))
+    await svc.handle_erasure_completed(_completed(user.user_id, req, "config-service"))
     assert (await svc.get_erasure_status(req)).status == "fanout"
     await svc.handle_erasure_completed(_completed(user.user_id, req, EXPECTED_ERASURE_SERVICES[-1]))
     done = await svc.get_erasure_status(req)
@@ -111,9 +111,10 @@ def logs(monkeypatch: pytest.MonkeyPatch):
         yield captured
 
 
-def test_mvp_029_the_expected_services_are_the_seven_that_hold_phi() -> None:
+def test_mvp_029_the_expected_services_are_those_that_hold_data_of_a_user() -> None:
+    """Seven with PHI stores, and analytics with its dead letters (WS-18.F2)."""
     assert sorted(EXPECTED_ERASURE_SERVICES) == [
-        "diagnosis-service", "memory-service", "notification-service", "orchestrator-service",
+        "analytics-service", "diagnosis-service", "memory-service", "notification-service", "orchestrator-service",
         "personality-service", "safety-service", "therapy-service"]
 
 
@@ -255,10 +256,10 @@ async def test_mvp_029_a_completion_that_names_another_user_is_refused() -> None
 async def test_mvp_029_an_unexpected_service_is_logged_and_not_stored(logs) -> None:
     svc, _, _, user = await _setup(_Plane())
     req = (await svc.delete_user(user.user_id)).erasure_request_id
-    await svc.handle_erasure_completed(_completed(user.user_id, req, "analytics-service"))
+    await svc.handle_erasure_completed(_completed(user.user_id, req, "config-service"))
     assert set((await svc.get_erasure_status(req)).services) == set(EXPECTED_ERASURE_SERVICES)
     (entry,) = (e for e in logs if e["event"] == "erasure_completion_unexpected_service")
-    assert (entry["service"], entry["log_level"]) == ("analytics-service", "warning")
+    assert (entry["service"], entry["log_level"]) == ("config-service", "warning")
 
 
 @pytest.mark.asyncio
@@ -386,3 +387,30 @@ async def test_mvp_029_an_unknown_request_is_404_and_a_malformed_id_422(monkeypa
     unknown = client.get(f"{URL}/{uuid4()}", headers=_auth("admin"))
     assert (unknown.status_code, unknown.json()["detail"]["code"]) == (404, "ERASURE_REQUEST_NOT_FOUND")
     assert client.get(f"{URL}/not-a-uuid", headers=_auth("admin")).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_ws18_f2_a_request_made_before_analytics_was_expected_still_closes(monkeypatch) -> None:
+    """The request keeps the list it was made with, so an erasure that is open during the upgrade does not hang."""
+    before = tuple(s for s in EXPECTED_ERASURE_SERVICES if s != "analytics-service")
+    monkeypatch.setattr(service_module, "EXPECTED_ERASURE_SERVICES", before)
+    svc, _, _, user = await _setup(_Plane())
+    old = (await svc.delete_user(user.user_id)).erasure_request_id
+    monkeypatch.setattr(service_module, "EXPECTED_ERASURE_SERVICES", EXPECTED_ERASURE_SERVICES)
+    await svc.handle_erasure_completed(_completed(user.user_id, old, "analytics-service"))  # not waited for
+    for name in before:
+        assert (await svc.get_erasure_status(old)).status == "fanout"
+        await svc.handle_erasure_completed(_completed(user.user_id, old, name))
+    status = await svc.get_erasure_status(old)
+    assert status.status == "complete" and set(status.services) == set(before)
+
+
+@pytest.mark.asyncio
+async def test_ws18_f2_a_new_request_is_not_complete_without_analytics() -> None:
+    svc, _, _, user = await _setup(_Plane())
+    req = (await svc.delete_user(user.user_id)).erasure_request_id
+    for name in EXPECTED_ERASURE_SERVICES:
+        if name != "analytics-service":
+            await svc.handle_erasure_completed(_completed(user.user_id, req, name))
+    status = await svc.get_erasure_status(req)
+    assert (status.status, status.services.get("analytics-service", "absent")) == ("fanout", None)

@@ -38,7 +38,8 @@
 #   docker-compose.prod.yml      strict: files only, no default and no value from an env file
 # They are compose configs and not compose secrets, because a compose secret cannot have a default.
 # A changed secret (in .env, in a file, or by adding an overlay) does NOT reach a running container: compose never
-# compares the content of a config, so `up -d` reports Running and the old value stays. Recreate the whole stack:
+# compares the content of a config, so `up -d` reports Running and the old value stays. Recreate the whole stack
+# (a strict one only after docs/runbooks/deploy.md#stop-the-services-in-order):
 #   docker compose up -d --force-recreate    # after `docker compose down -v` for a database password (dev only)
 # `docker compose exec` skips the entry script: put /app/docker/entrypoint.sh before a command that needs one.
 #

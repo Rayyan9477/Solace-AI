@@ -749,7 +749,80 @@ async def check_who_signs_in_after_a_link_must_have_seen_the_level(episodes, del
     assert late.outcome == AckOutcome.ALREADY_RESOLVED and (await episodes.get(ep.alert_id)).acknowledged_by is None
 
 
-CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_claims_share_one_record,
+async def check_an_admin_who_acknowledges_leaves_the_place_for_a_clinician(episodes, deliveries, clock) -> None:
+    """WS-13.F9: only a clinician can open the record, so only a clinician takes the place that opens it."""
+    ep, first = await open_episode(episodes, clock), uuid4()
+    acked_at = clock()
+    done = await episodes.acknowledge(ep.alert_id, clinician_id=None, now=acked_at, shown_level="CRITICAL")
+    assert (done.outcome, done.alert_id, done.at) == (AckOutcome.ACKNOWLEDGED, ep.alert_id, acked_at)
+    before = await episodes.get(ep.alert_id)
+    assert (before.status, before.acknowledged_by, before.acknowledged_at) == ("acknowledged", None, acked_at)
+    clock.advance(900)
+    assert not await _due(episodes, clock, ep)  # the re-pages have stopped
+    again = await episodes.acknowledge(ep.alert_id, clinician_id=None, now=clock())
+    assert (again.outcome, again.at, await episodes.get(ep.alert_id)) == (AckOutcome.ALREADY_ACKNOWLEDGED, acked_at, before)
+    named = await episodes.acknowledge(ep.alert_id, clinician_id=first, now=clock(), shown_level="CRITICAL")
+    assert (named.outcome, named.at) == (AckOutcome.ACKNOWLEDGED, acked_at)
+    assert await episodes.get(ep.alert_id) == replace(before, acknowledged_by=first)
+    # nor does an admin who comes later take the place away again
+    late = await episodes.acknowledge(ep.alert_id, clinician_id=None, now=clock())
+    assert late.outcome == AckOutcome.ALREADY_ACKNOWLEDGED
+    assert (await episodes.get(ep.alert_id)).acknowledged_by == first
+
+
+async def check_an_admin_after_a_link_changes_nothing(episodes, deliveries, clock) -> None:
+    ep, first = await open_episode(episodes, clock), uuid4()
+    await acknowledged(episodes, clock, ep)
+    before = await episodes.get(ep.alert_id)
+    clock.advance(60)
+    for level in ("CRITICAL", None):
+        answer = await episodes.acknowledge(ep.alert_id, clinician_id=None, now=clock(), shown_level=level)
+        assert (answer.outcome, answer.at) == (AckOutcome.ALREADY_ACKNOWLEDGED, before.acknowledged_at)
+        assert await episodes.get(ep.alert_id) == before
+    assert (await episodes.acknowledge(ep.alert_id, clinician_id=first, now=clock())).outcome == AckOutcome.ACKNOWLEDGED
+    assert (await episodes.get(ep.alert_id)).acknowledged_by == first
+
+
+async def check_an_admin_must_have_seen_the_level_too(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock, level="HIGH")
+    await raise_level(episodes, clock, ep)
+    before = await episodes.get(ep.alert_id)
+    refused = await episodes.acknowledge(ep.alert_id, clinician_id=None, now=clock(), shown_level="HIGH")
+    assert (refused.outcome, await episodes.get(ep.alert_id)) == (AckOutcome.EXPIRED, before)
+
+
+async def check_after_a_rise_the_earlier_clinician_is_recorded_again(episodes, deliveries, clock) -> None:
+    """WS-13.F9: a link or an admin on the reopened alert clears the name, so that any clinician can take it over. The one who
+    had it does so by acknowledging by id once more."""
+    async def by_link(ep) -> None:
+        await acknowledged(episodes, clock, ep)
+
+    async def by_admin(ep) -> None:
+        done = await episodes.acknowledge(ep.alert_id, clinician_id=None, now=clock(), shown_level="CRITICAL")
+        assert done.outcome == AckOutcome.ACKNOWLEDGED
+
+    for takes_it in (by_link, by_admin):
+        for same in (True, False):
+            ep, earlier = await open_episode(episodes, clock, level="HIGH"), uuid4()
+            await episodes.acknowledge(ep.alert_id, clinician_id=earlier, now=clock(), shown_level="HIGH")
+            clock.advance(60)
+            await raise_level(episodes, clock, ep)
+            assert (await episodes.get(ep.alert_id)).acknowledged_by == earlier  # open again: the access goes on
+            clock.advance(60)
+            risen_at = clock()
+            await takes_it(ep)
+            stored = await episodes.get(ep.alert_id)
+            assert (stored.status, stored.acknowledged_by, stored.acknowledged_at) == ("acknowledged", None, risen_at)
+            clock.advance(60)
+            now_there = earlier if same else uuid4()
+            named = await episodes.acknowledge(ep.alert_id, clinician_id=now_there, now=clock(), shown_level="CRITICAL")
+            assert (named.outcome, named.at) == (AckOutcome.ACKNOWLEDGED, risen_at)
+            assert await episodes.get(ep.alert_id) == replace(stored, acknowledged_by=now_there)
+
+
+CHECKS = [check_after_a_rise_the_earlier_clinician_is_recorded_again, check_an_admin_who_acknowledges_leaves_the_place_for_a_clinician,
+          check_an_admin_after_a_link_changes_nothing, check_an_admin_must_have_seen_the_level_too,
+          check_claim_is_idempotent_per_recipient_and_page, check_concurrent_claims_share_one_record,
           check_ack_token_is_one_time, check_expired_and_unknown_tokens_change_nothing, check_claim_repage_wins_once,
           check_ack_before_claim_blocks_the_repage, check_due_for_repage_respects_interval_and_budget,
           check_correlation_lookup_and_latest, check_risk_windows_coalesce_per_user,

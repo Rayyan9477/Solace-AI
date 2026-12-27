@@ -17,6 +17,7 @@ from identity_testkit import (
     PasswordResetService,
     PostgresAccountTokenRepository,
     PostgresErasureRequestRepository,
+    PostgresOAuthAccountRepository,
     PostgresPasswordResetTokenStore,
     PostgresUserPreferencesRepository,
     PostgresUserRepository,
@@ -69,8 +70,11 @@ async def _issued(user_id, *, ttl: timedelta = HALF_AN_HOUR) -> str:
 
 
 async def _complete(token_hash: str, new_hash: str = "new-hash"):
-    return await PostgresPasswordResetTokenStore().complete_reset(
-        token_hash, new_hash, user_repository=PostgresUserRepository())
+    """The user, or None if the token is refused."""
+    done = await PostgresPasswordResetTokenStore().complete_reset(
+        token_hash, new_hash, user_repository=PostgresUserRepository(),
+        oauth_account_repository=PostgresOAuthAccountRepository())
+    return None if done is None else done[0]
 
 
 async def _user(su, insert_minimal_user, **columns):
@@ -250,7 +254,8 @@ async def test_mvp_099_a_write_during_the_deletion_waits_and_then_stores_nothing
 async def test_mvp_099_a_locked_out_clinician_gets_back_in_by_email(su, enrolled):
     users, store, mailer = PostgresUserRepository(), PostgresPasswordResetTokenStore(), RecordingResetMailer()
     app, state = build_identity_app(
-        user_repository=users, preferences_repository=PostgresUserPreferencesRepository(), reset_store=store, reset_mailer=mailer)
+        user_repository=users, preferences_repository=PostgresUserPreferencesRepository(), reset_store=store, reset_mailer=mailer,
+        oauth_account_repository=PostgresOAuthAccountRepository())
     state.user_service._user_repo = users
     assert isinstance(state.password_reset, PasswordResetService) and state.password_reset._users is users
     email = f"doc-{uuid4().hex[:8]}@example.com"

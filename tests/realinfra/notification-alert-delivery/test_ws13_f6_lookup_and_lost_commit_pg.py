@@ -21,10 +21,12 @@ from fastapi import FastAPI
 
 import notification_repo_contract as contract
 from notification_fakes import FixedClock
+from solace_events.postgres_stores import PostgresIdempotencyStore
 from solace_security import audit_runtime
 from solace_security.auth import TokenType
 from solace_security.middleware import AuthenticatedUser, get_current_user
 from src import api, crisis_lookup
+from src.consumers import NOTIFICATION_GROUP
 from src.infrastructure.crisis_alert_repository import PostgresCrisisAlertRepository
 
 pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
@@ -179,6 +181,101 @@ async def test_ws13_f6_the_command_shows_what_psql_shows_and_names_every_patient
     assert rows[2]["subject"] == str(first.user_id)
     result = await audit_runtime.verify_chain()
     assert result.ok is True and result.checked == 3
+
+
+async def test_ws13_f9_the_person_is_found_wherever_the_event_was_left(db) -> None:
+    """An event that its service could not send: in the outbox first, then a dead letter of the group ``outbox:<service>``."""
+    async def letter(group: str, event_type: str, *, resolved: bool = False) -> str:
+        user, event = uuid4(), uuid4()
+        await _superuser(
+            db, "INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, event_type, event_id, user_id,"
+                " error_message, error_type, resolved) VALUES ($1, $2, 't', 't', $3, $4, $5, 'synthetic', 'TimeoutError', $6)",
+            uuid4(), group, event_type, event, user, resolved)
+        if group.startswith("outbox:"):  # as the publisher leaves it
+            await stored(group.removeprefix("outbox:"), "FAILED", event_type, user=user, event=event)
+        return str(user)
+
+    async def stored(service: str, status: str, event_type: str = "safety.crisis.detected", *, user=None, event=None) -> str:
+        user = user or uuid4()
+        await _superuser(
+            db, "INSERT INTO event_outbox (id, source_service, event_id, event_type, event_payload, aggregate_id, topic,"
+                " partition_key, status, published_at) VALUES ($1, $2, $3, $4, '{}'::jsonb, $5, 'solace.safety', 'k', $6::text,"
+                " CASE WHEN $6::text = 'PUBLISHED' THEN now() END)",
+            uuid4(), service, event or uuid4(), event_type, user, status)
+        return str(user)
+
+    crisis, publishers = "safety.crisis.detected", ("safety-service", "orchestrator-service", "therapy-service", "diagnosis-service")
+    gave_up = {await letter(f"outbox:{service}", crisis): f"outbox:{service}" for service in publishers}
+    gave_up |= {await letter("outbox:safety-service", "safety.escalation.triggered"): "outbox:safety-service",
+                await letter("solace-group-notifications", crisis): "solace-group-notifications"}
+    # not a page: another event, another reader of the same event, and one that was sent in the end
+    await letter("outbox:memory-service", "memory.stored")
+    await letter("solace-group-analytics", crisis)
+    await letter("outbox:therapy-service", crisis, resolved=True)
+    waiting = {await stored(service, status): (service, status) for service, status in zip(
+        publishers, ("PENDING", "PUBLISHING", "PENDING", "FAILED"), strict=True)}  # the last: its dead letter was never written
+    done = uuid4()
+    await stored("safety-service", "PUBLISHED", event=done)
+    await PostgresIdempotencyStore(db.app_pool).mark_processed(done, NOTIFICATION_GROUP)
+    await stored("safety-service", "PENDING", "safety.assessment.completed")
+
+    letters, unsent = _look(db, "dead-letters"), _look(db, "unsent-events")
+    assert (letters.returncode, unsent.returncode) == (0, 0), letters.stderr[-800:] + unsent.stderr[-800:]
+    assert {row[2]: row[7] for row in _cells(letters.stdout)} == gave_up
+    assert {row[2]: (row[7], row[4]) for row in _cells(unsent.stdout)} == waiting
+    rows = await _trail(db)
+    assert [(r["event_type"], r["resource_type"], r["actor_id"]) for r in rows] == [
+        ("phi_read", "event_dead_letter", "operator:j.doe")] * 6 + [("phi_read", "event_outbox", "operator:j.doe")] * 4
+    assert {r["subject"] for r in rows[:6]} == set(gave_up) and {r["subject"] for r in rows[6:]} == set(waiting)
+    assert (await audit_runtime.verify_chain()).ok is True
+
+
+async def test_ws13_f9_an_event_in_kafka_that_nobody_has_handled_is_shown(db) -> None:
+    """Sent, and notification-service was stopped or stands still: no alert, no dead letter, and an outbox row that looks done."""
+    async def sent(service: str = "safety-service", event_type: str = "safety.crisis.detected", *, days: int = 0,
+                   handled_by: str | None = None, given_up_by: str | None = None) -> tuple[str, str]:
+        user, event = uuid4(), uuid4()
+        await _superuser(
+            db, "INSERT INTO event_outbox (id, source_service, event_id, event_type, event_payload, aggregate_id, topic,"
+                " partition_key, status, created_at, published_at) SELECT $1, $2, $3, $4, '{}'::jsonb, $5, 'solace.safety', 'k',"
+                " 'PUBLISHED', at, at FROM (SELECT now() - make_interval(days => $6) AS at) AS sent",
+            uuid4(), service, event, event_type, user, days)
+        if handled_by is not None:
+            await PostgresIdempotencyStore(db.app_pool).mark_processed(event, handled_by)
+        if given_up_by is not None:
+            await _superuser(
+                db, "INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, event_type, event_id, user_id,"
+                    " error_message, error_type) VALUES ($1, $2, 't', 't', $3, $4, $5, 'synthetic', 'TimeoutError')",
+                uuid4(), given_up_by, event_type, event, user)
+        return str(user), service
+
+    waiting = {await sent(service) for service in
+               ("safety-service", "orchestrator-service", "therapy-service", "diagnosis-service")}
+    waiting |= {await sent(event_type="safety.escalation.triggered"), await sent(days=6),
+                # what another reader of the topic did with it says nothing about the page
+                await sent(handled_by="solace-group-analytics"), await sent(given_up_by="solace-group-analytics")}
+    await sent(handled_by=NOTIFICATION_GROUP)
+    given_up, _ = await sent(given_up_by=NOTIFICATION_GROUP)          # the other view names this one
+    await sent(event_type="safety.assessment.completed")
+    await sent(days=8)                                                # longer than Kafka and the outbox keep it
+
+    unsent, letters = _look(db, "unsent-events"), _look(db, "dead-letters")
+    assert (unsent.returncode, letters.returncode) == (0, 0), unsent.stderr[-800:] + letters.stderr[-800:]
+    assert {(row[2], row[7]) for row in _cells(unsent.stdout)} == waiting and len(_cells(unsent.stdout)) == len(waiting)
+    assert {row[4] for row in _cells(unsent.stdout)} == {"PUBLISHED"}
+    assert [row[2] for row in _cells(letters.stdout)] == [given_up]
+    assert {r["subject"] for r in await _trail(db)} == {user for user, _ in waiting} | {given_up}
+
+
+async def test_ws13_f9_the_queries_of_the_runbook_run_in_psql_quotes(db) -> None:
+    """The fallback for a service that does not run gives the same columns."""
+    for view in crisis_lookup.VIEWS.values():
+        assert '"' not in view.sql and "$" not in view.sql and "!" not in view.sql  # it stands between double quotes in a shell
+        conn = await asyncpg.connect(db.dsn_app, timeout=30)
+        try:
+            assert tuple(a.name for a in (await conn.prepare(view.sql)).get_attributes()) == view.columns
+        finally:
+            await conn.close()
 
 
 async def test_ws13_f6_without_the_trail_the_command_shows_nothing_but_in_an_emergency(db) -> None:

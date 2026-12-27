@@ -274,6 +274,7 @@ async def assemble_context(
             include_safety=request.include_safety_context,
             include_therapeutic=request.include_therapeutic_context,
             retrieval_query=request.retrieval_query, priority_topics=request.priority_topics,
+            summarize_previous=request.summarize_previous,
         )
     return ContextAssemblyResponse(
         context_id=result.context_id, user_id=request.user_id,

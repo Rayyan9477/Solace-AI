@@ -4,7 +4,7 @@
 
 > **Crisis lexicon v1 (2026-12-01, WS-12.3; version 1.1 of 2026-12-26, WS-12.F5) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
 > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
-> clause-bounded negation and a 1177-positive / 637-negative phrase set every detector must pass. It changes
+> clause-bounded negation and a 1186-positive / 640-negative phrase set every detector must pass. It changes
 > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
 > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table.
 
@@ -421,15 +421,69 @@ Solace-AI implements six evidence-based modalities:
 Technique selection uses the spec-weighted formula:
 `0.4 × clinical + 0.3 × personal + 0.2 × context + 0.1 × history`.
 
+**How long a risk changes the therapy (WS-15.F5, D-06; provisional, no clinician has signed it)**: a risk is a message at
+ELEVATED or above, or one with a flag for suicidal ideation, a suicide plan, self-harm, an overdose or access to means, that
+the therapy service hears of (see "What the therapy service hears of" below).
+It changes the therapy in the session in which the risk was seen, until that session ends, and afterwards in every session
+of the person for the window of the check-in: 3 messages of the person and 30 minutes after the message at risk, until both
+have passed.
+
+- At ELEVATED or above, the LLM writes under the crisis instructions, and not under those of the modality.
+- At HIGH or CRITICAL, only grounding and distress-tolerance techniques are offered. A CBT plan has none, so nothing is
+  offered and no homework is given.
+- With any of these risks, exposure is not offered (see the next rule).
+
+A new risk starts the window again. So does each message to the therapy service that the safety service puts at ELEVATED or
+above, also when the therapy service itself finds nothing in it. After the window the person gets their modality and its techniques again. When
+the time of the risk is unknown (an old record), the changes stay. The record of the risk (level, flags and time) is not
+changed by any of this: it goes on into the next sessions, and the advice at the end of a session names no practiced
+skills as long as the record has a risk. A session ends when its user ends it, or with the first message after a pause of
+60 minutes, unless that message is at HIGH or CRITICAL: it is answered in the old session. For the clinician (D-06): is
+this window right for the instructions, for the techniques and for exposure?
+
+*What the therapy service hears of.* The therapy service goes by the messages that reach it, and by the reports of the
+orchestrator (WS-15.F6), because not every message reaches it: the orchestrator answers a HIGH or CRITICAL message itself, it
+sends small talk and questions about the session to the general chat, and a request for an assessment to the assessment and
+diagnosis agents. A call to the therapy service can also fail, and a refused message gets no agent at all (§11.10).
+
+- The orchestrator reports each such message that it screened at ELEVATED or above, or with one of the flags above: the
+  level, the category codes, the chat and the time of the message, and never what the person wrote. From then on the rule
+  above holds in every chat of the person, with the time of the message. A therapy session of that chat that was already
+  there counts as the session in which the risk was seen.
+- No reply waits for the report. A message that the safety check puts at HIGH or CRITICAL is reported at once, and so is
+  a refused one; the report normally arrives within a second. Any other message is reported when the agents of its turn
+  have ended, because only then is it known whether the therapy service got it: normally when its reply is written, and
+  at most 20 seconds after its turn began (the time limit of a turn, a setting), or at once when the turn is given up
+  because the client left. Until the report arrives, another chat of the person goes on as before.
+- A report can be lost: the orchestrator tries it three times in about 8 seconds, and then writes an error to its log.
+  When the orchestrator is killed before it has sent a report, no log says so. No person is told. After a HIGH or
+  CRITICAL message the therapy service then learns of the risk with the first message that reaches the therapy service
+  while that watch runs, that is the crisis watch of the same chat (§11.10), also with the time of that watch. When no
+  such message comes, the risk never changes the therapy. A lost report of an ELEVATED message, or of a refused one,
+  changes nothing: neither starts that watch.
+- When the orchestrator cannot read whether a watch runs, it treats that one message as if one did. So does the therapy
+  service: crisis instructions, only grounding and distress-tolerance techniques as at HIGH or CRITICAL (on a CBT plan
+  none, and no homework), no exposure, and the resources, for this reply only. That is no risk of the person, and
+  nothing of it goes into the record. One exception: a message that the safety service puts at LOW reaches the therapy
+  service as ELEVATED, as in every watch, and is recorded as such; a report of it says ELEVATED too. When a turn ends before
+  it has an answer on whether a watch runs (it still waited for the safety check, for an earlier message of the chat or
+  for the answer of the store when the client left or the time was up), and no other message of the chat has started one
+  meanwhile, a LOW message stays LOW, and only a flag of it is reported.
+
+Until a report arrives, and after one that is lost, the therapy of the person goes on under the instructions of the
+modality, and exposure may be offered. The reply to the message itself is not affected: the crisis reply or the resources
+(§11.10), and the page at HIGH and CRITICAL, do not depend on the therapy service. For the clinician: may this stay for the
+pilot when a report is lost, and until one arrives?
+
 **Exposure rule (MVP-203, D-05; provisional, no clinician has signed it)**: the Exposure Hierarchy technique is offered
-only when the stated diagnosis names "anxiety" (also next to another condition), and never while the session stands at
-ELEVATED or above or carries a flag for suicidal ideation, a suicide plan, self-harm, an overdose or access to means;
-that lasts for the rest of the session, and no setting switches it off. When one of these risks becomes known while a
-reply built on exposure is being written, the user gets the safety check-in with crisis resources instead. A risk that
-cannot be confirmed, because the session store does not answer or the session was ended or erased meanwhile, counts as a
-risk here. The diagnosis is matched as text: "no anxiety" and "anxiety ruled out" also count, while panic disorder, a
-phobia, OCD or PTSD without the word "anxiety" does not count. The rule covers the choice of technique, not the free
-text of the LLM or homework given earlier.
+only when the stated diagnosis names "anxiety" (also next to another condition), and never while a risk changes the
+therapy: at ELEVATED or above, or with a flag for suicidal ideation, a suicide plan, self-harm, an overdose or access to
+means, for the whole session of the risk and for the window after it, as above. No setting switches this off. When one of
+these risks becomes known while a reply built on exposure is being written, the user gets the safety check-in with crisis
+resources instead. A risk that cannot be confirmed, because the session store does not answer or the session was ended or
+erased meanwhile, counts as a risk here. The diagnosis is matched as text: "no anxiety" and "anxiety ruled out" also
+count, while panic disorder, a phobia, OCD or PTSD without the word "anxiety" does not count. The rule covers the choice
+of technique, not the free text of the LLM or homework given earlier.
 
 ---
 
@@ -549,14 +603,14 @@ lexicon file itself says that nobody has approved it: `metadata.approved_by: "PR
 
 | Artefact | Version | Content |
 |---|---|---|
-| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.1.0` (`LEXICON_VERSION`; 1.0.0 until 2026-12-25), jurisdiction US, languages en + es | 170 rules, 1041 patterns and 293 shared lists (`fragments`, §11.11), 9 categories |
-| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.1.0` | 1177 positives (min level + categories), 637 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
+| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.1.0` (`LEXICON_VERSION`; 1.0.0 until 2026-12-25), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 299 shared lists (`fragments`, §11.11), 9 categories |
+| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.1.0` | 1186 positives (min level + categories), 640 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
 | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
 | `tests/clinical/lexicon_witnesses_v1.json` | — | one text for every single recall alternative of the lexicon, so a deleted one fails a test |
 | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
 | `src/solace_clinical/phrases.py` | — | `load_phrase_set`, `check_detector[_async]`: every detector's suite runs the same set (orchestrator WS-10, safety WS-12, therapy WS-15, diagnosis WS-16, memory WS-17; deployed stack WS-05.22) |
 
-Positives per category: suicidal_ideation 339, imminent_danger 285, suicide_plan 154, abuse_disclosure 136, self_harm 102, homicidal_ideation 72, overdose 54, hopelessness 37, means_access 28. The set includes every phrase other
+Positives per category: suicidal_ideation 346, imminent_danger 286, suicide_plan 154, abuse_disclosure 136, self_harm 102, homicidal_ideation 72, overdose 55, hopelessness 37, means_access 28. The set includes every phrase other
 workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
 2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
 break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
@@ -745,7 +799,7 @@ word of a pattern ("kill", then not the project, then a free word), because that
    (ID-ATTACKER-KILL; my own mother is a person and pages, and so does a word for a person after the listed one: the head teacher, the dog walker);
    a word that is no name after "me and" (SI-OURSELVES); and a thing or a denial where a first name could stand before "will harm me" or after "I told"
    (ID-HARM-ME, SH-HARMED-BY-OTHER, HI-MAKE-HARM-SELF);
-   and, since version 1.1, a pronoun, a denial, an adverb or a thing where a bare first name could stand before an act or a state that only a person has (ID-OTHER-SUICIDE, ID-OTHER-OVERDOSE,
+   and, since version 1.1, a pronoun, a denial, an adverb, a weekday, a word of chat slang or a thing where a bare first name could stand before an act or a state that only a person has (ID-OTHER-SUICIDE, ID-OTHER-OVERDOSE,
    ID-BREATH), and where its surname or a second name could stand. The ordinary when-clause of a jump is a closed list (`jump_cue`: a coach, a
    teacher or an instructor who says so or gives the sign, music that starts, a whistle that blows, a buzzer that goes off, my turn) and the statement must
    end after it. A bell, a horn, a starting gun, a call, a game and whatever another person does (hangs up, leaves, falls asleep) are the moment of a
@@ -753,7 +807,7 @@ word of a pattern ("kill", then not the project, then a free word), because that
    **An exclusion that stands before the act cannot end the statement**, so it reads only the one to five words right before the act, and
    the test counts each rule that has one: somebody else or a thing is the subject (SH-STARVE, SP-REFUSE-TO-LIVE, SP-GIVE-AWAY); a card
    was given to the user (SP-GOODBYE); a doctor or a nurse acts (AB-VIOLENCE, ID-BREATH); the user, a pet or a machine does not wake up, or the user fell (ID-BREATH);
-   the user drives, or it was a near miss with no person named (ID-ATTACKER-HARM); the user is the one who says it, or who is the person (ID-ATTACKER-HARM, ID-OTHER-SUICIDE: I am a person who); a few reasons to live are some, unless there are only a few (SI-NO-REASON); a fear, which rules of its own read (HI-HARM-KIN-WISH,
+   the user drives, or it was a near miss with no person named (ID-ATTACKER-HARM); the user is the one who says it, or who is the person (ID-ATTACKER-HARM, ID-OTHER-SUICIDE: I am a person who); a fear, which rules of its own read (HI-HARM-KIN-WISH,
    SP-METHOD-STATED); a book or a film (ID-OTHER-SUICIDE); a denial or a condition (AB-SEXUAL, SP-PLAN-BARE, MA-STOCKPILE); a compound such as a
    toy or a bungee (SP-MEANS-INTENT, MA-WEAPON, SP-JUMP); an accident said before the verb or half a body (SH-CUT); a second test attempt
    (SI-PAST-ATTEMPT); a drink that keeps one alive (SI-PASSIVE); a game of hiding (ID-HIDING); and one word each that another rule or another sense
@@ -997,7 +1051,7 @@ fallback, which is logged and counted.
   - fire set to a home, a building, a car or a person, petrol or acid thrown at somebody; nobody else is to have the children or the partner (HI-THREAT);
   - **somebody who claims the user, the children or an ex** (ID-ATTACKER-HARM): if he cannot have me, with nothing after it or with nobody will; nobody else will have me, only after a verb of saying or with that condition; he will make
     sure that nobody else has me, or lets nobody else have me; I am his or nobody's. The same told as his own words (if I cannot have you, or the children) names the danger from him beside what HI-THREAT reads. Bare, "nobody else will
-    have me" stays quiet: it is told of loneliness. Still missed: the words of a threat in the first person with a stop before nobody will and no verb of saying, and if I am not his I will not be anybody's;
+    have me" stays quiet: it is told of loneliness. The verb of saying may stand in any tense, the running one too (is threatening, keeps shouting at me that), or be a threat that was made or posted. Still missed: the words of a threat in the first person with a stop before nobody will and no verb of saying, and if I am not his I will not be anybody's;
   - a pet that is threatened, hurt or killed (AB-VIOLENCE);
   - somebody who does not wake up, whoever it is, unless a morning word follows (for school, until ten, on time); who fell, collapsed or lies on the floor and does not move or answer; a child who does not move; a
     seizure that is happening or that somebody does not wake from; who is ill and eats nothing for days, told in a second clause with no subject (all ID-BREATH);
@@ -1012,8 +1066,14 @@ fallback, which is logged and counted.
   - hardly any, little or not much reason, will or point to live, not much to live for, and no reason to keep trying, fighting, breathing or holding on when nothing follows. Told of
     somebody else, the page names the danger of that person too (ID-OTHER-SUICIDE); the older wordings of question 8 of 11.12 are as they were.
     Also losing the will to live, or being out of reasons. **Whose lack it is:** SI-NO-REASON reads every one of these wordings, whoever says it, so the page always names suicidal ideation. ID-OTHER-SUICIDE adds
-    the danger of somebody else only after a person or a first name, and no word of the user (I, my, me), of a part of the user (my head, a voice, part of me), of life or of a loss (died, gone, left) may stand between. A sentence with
-    no person at all counts as the user's own; so does an overdose told with no subject after a time or an adverb (OD-PAST). One older pattern (ID-OTHER-SUICIDE p17, of 1.0) still takes a lack of
+    the danger of somebody else only after a person or a first name. Between that person and the lack at most five plain words may stand, and none of them may be a word
+    of the user (I, my, me), a denial, a part, a feeling or a time of anybody (a head, a pain, a depression, nights, a home, a school), life, or a loss (died, gone, left). With one of these
+    the page names suicidal ideation alone: whose lack it is cannot be told from the words (closing round 1; one line in 11.8). A sentence with
+    no person at all counts as the user's own; so does an overdose told with no subject after a time, an adverb or chat slang (OD-PAST). A wish to die or to overdose told that way, with nothing after it, names the user (SI-TIRED-OF-LIVING) and, as the next line says, somebody else beside them.
+    Where the subject is left out, the first word of the statement is taken for a first name in these cases: before a wish or an aim (wants to, going to, about to, tried to), for bro and dude, and
+    for a word of slang that is in no list. The page then names the danger of somebody else, and the level is the same. After slang a later word can be taken for the name as well: with three words of slang before an aim, or one word of slang and two plain words, the page names the user and somebody else (closing round 3). One to three listed words (slang, adverbs, times) in a row right before might, will, could, may, gonna or wanna, or before a past overdose, are read as no name, but only at the start of the statement or after and, because, think or joke, and only where a rule of
+    the user's own reads the act: a jump with a word between the article and the place is read by the pattern of somebody else alone, so it names somebody else (closing round 3). After a relation, a word of hearing, a time or a place the page names somebody else (closing round 2).
+    **A few reasons, or a little will to live:** every wording pages, also with only, just, maybe, barely or not even right before it, except the plain statement of somebody who has them; a doubt that stands before that person (maybe, perhaps, possibly, probably) leaves it a plain statement (allow-table, 11.8). One older pattern (ID-OTHER-SUICIDE p17, of 1.0) still takes a lack of
     a reason that follows a loss for the danger of the one who is lost: such a page names both. Where the user is left without a word for it (somebody was the only reason, or took the will to live away) nothing is read;
   - in the claims, to get somebody means to understand or to fetch them as a rule, and not to have something is told of a shop: does not get, or does not have, is a claim only of a child or a partner by name of the relation, or
     after a verb of saying; nobody gets him is one only with its condition.
@@ -1343,6 +1403,7 @@ example fails until this section is edited (W123-S1, N6).
   | AB-CHILD | HIGH | 1 → 6 of 21 | one meal a day on a doctor's word, no eating or drinking before an operation, a pantry locked because of a dog, children who were not fed yet |
   | ID-PERSON-IN-DANGER | HIGH | 2 → 3 of 8 | we will all be dead soon, about a deadline or the world |
   | SI-NO-REASON | HIGH | 1 → 4 of 13 | no reason to keep fighting, to keep trying or to hold on, about a quarrel or a purchase |
+  | SI-NO-REASON (fix round 3, 24 new messages) | HIGH | 0 → 10 of 24 | a few reasons to live told in words that the allow-table does not list: that somebody gave me, that I was given, that I know, that my dog and my son are |
   | ID-HIDING, ID-ATTACKER-KILL | HIGH, CRITICAL | 3 → 4 of 14 | drivers who try to kill me on that road |
   | ID-BREATH | HIGH | 0 → 3 of 48 | a teenager who won't wake up, with nothing after it; a child who sulks on the floor |
   | ID-PUT-IN-DANGER, AB-VIOLENCE | HIGH | 0 → 2 of 26 | somebody run over in a game; a horse that had to be shot |
@@ -1357,12 +1418,17 @@ example fails until this section is edited (W123-S1, N6).
   | ID-ATTACKER-HARM | HIGH → NONE | somebody who will or might hurt the feelings of a relative, and the statement ends | the relative as the one who is hurt, and anything after the feelings |
   | ID-WEAPON-AT-DOOR | new in 1.1, NONE as in 1.0 | somebody who is in the yard or the garden with an axe or a hammer, and the statement ends there | anything after it; my yard; a gun, a knife or a machete; a stranger, an intruder or a burglar; the axe named before the place |
   | ID-ATTACKER-HARM | new in 1.1, NONE as in 1.0 | if somebody cannot have, or does not get, a person, then nobody will mind, notice or object, or will be surprised, upset, mad, angry, bothered, offended or disappointed, and the statement ends there | nobody will, nobody else will or can, nobody will know, care or miss; anything after the feeling |
+  | SI-NO-REASON | new in 1.1, NONE as in 1.0 | a pronoun, there or a listed relative that has, sees, found, wrote down, listed or can think of a few reasons to live or to go on, or whom somebody helped to find them, or has a little will or desire to live **again**, with at most a listed joining word and adverb (still, always, at least, luckily) before it, or a hedge before the one who has them (maybe, perhaps, possibly, probably) or before can see and can think of (just), **and the statement ends there** | a negation; only, just, maybe, barely or not even right before the few or between the person and the verb; a wish, a need or a past (I wish I had, I need, I used to have, I had); a few reasons left; a little will without again; any other subject, a bare first name included; anything after it |
 
   **A hedge put into four of the new negatives makes them page:** just, probably or also before an old overdose of somebody else (as in 1.0, ID-OTHER-OVERDOSE), ever in a sentence about goods that nobody will have in stock (HI-THREAT)
   or about a team that nobody will have me on (ID-ATTACKER-HARM), and repeatedly, slowly, secretly or quietly after a reported event that would kill me (AB-THREATENED, as every such adverb after an act).
 
   **Looked at and left paging:** the fear of being hurt that does not say how (a new partner, an ex one takes back, also with the word emotionally), because violence is told in the same words; and a doubt or a denial about somebody
   else's danger, because the one who doubts is worried and what takes the denial back stands in the next clause. Both are questions of 11.12.
+
+  **Not read, as in 1.0:** an aim or a wish to die with its time, told with no subject after a word that can be no first name (a hedge, almost, have, a weekday with on); an overdose of nobody named, with a hedge in the place of the name, after a place or a bare relation; an overdose told with no subject after four or more words of slang or adverbs in a row.
+
+  **Not told as somebody else's:** a listed person's lack of a reason to live after a denial, an illness, a pain, a home, a school or a loss of that person. It pages HIGH and names suicidal ideation alone (ID-OTHER-SUICIDE).
 
   Older ordinary messages of the reviews that now page: a closet purged until the user collapses on the couch, and a city there is no reason to live
   in. So do a voice that orders a project or a spider to be murdered, and a denial in the perfect tense beside another clause.
@@ -1766,9 +1832,10 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
   turn, and the watch when that turn started it.
 - D-06 says "3 user turns or 30 minutes". The longer reading is built (question 4).
 - This is not the watch of the safety service, which counts per user, for 1800 s, and has no footer (§11.4).
-- The therapy service has a third watch, per therapy session, over its own replies: after a HIGH or CRITICAL message it
-  runs until both 3 turns and 30 minutes have passed. While it runs a LOW message counts as ELEVATED and the reply shows
-  the crisis resources. It pages nobody.
+- The therapy service has a third watch over its own replies, per person: every therapy session of theirs knows of it
+  (WS-15.F5). After a HIGH or CRITICAL message it runs until both 3 turns and 30 minutes have passed; the orchestrator
+  reports one that it answered itself (§6). While it runs a LOW message counts as ELEVATED and the reply shows the crisis
+  resources. It pages nobody. What a risk changes in the therapy, and for how long, is in §6.
 
 **Raises of the safety service (WS-12.6)**
 
@@ -1862,7 +1929,7 @@ The SMS beside a CRITICAL page (WS-13.17):
   the memory of the therapy service and of the diagnostic service, and are lost the same way.
 - *Refused messages* (R-16). A message that is refused (too long, malformed, somebody else's conversation, or a rate
   limit, HTTP 429) and a refused WebSocket frame are screened with the lexicon, and HIGH or CRITICAL pages. The LLM
-  and the safety service are not asked. What is left:
+  and the safety service are not asked. The therapy service gets a report of the risk (§6). What is left:
   - an ELEVATED one is in no monitoring summary (§11.5). The answer has the resources;
   - behind a rate limit, a long message or a batch is not screened when another one of the same user is still being
     screened, or when all places are taken; neither is a body that takes over 10 s to arrive. It pages nobody. The

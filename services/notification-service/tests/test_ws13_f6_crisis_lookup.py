@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import pytest
 
+from solace_events.retention import CRISIS_PAGE_EVENT_TYPES
 from solace_infrastructure.database import ConnectionPoolManager
 from solace_security import audit_runtime
 from src import crisis_lookup as cli
@@ -31,7 +32,8 @@ def _alert(alert_id, user_id) -> dict:
 
 def _letter(user_id, **changed) -> dict:
     return {"id": uuid4(), "event_type": "safety.crisis.detected", "user_id": user_id, "dlq_entry_at": AT,
-            "redrive_count": 10, "is_retriable": False, "error_type": "ValueError"} | changed
+            "redrive_count": 10, "is_retriable": False, "error_type": "ValueError",
+            "consumer_group": "solace-group-notifications"} | changed
 
 
 @pytest.fixture(autouse=True)
@@ -123,7 +125,7 @@ def test_the_dead_letters_are_shown_and_one_that_names_nobody_needs_no_row(env) 
     assert code == 0, err
     head, _, first, second, last = out.splitlines()
     assert [name.strip() for name in head.split("|")] == [
-        "id", "event_type", "user_id", "dlq_entry_at", "redrive_count", "is_retriable", "error_type"]
+        "id", "event_type", "user_id", "dlq_entry_at", "redrive_count", "is_retriable", "error_type", "consumer_group"]
     assert [cell.strip() for cell in first.split("|")][5] == "f" and [cell.strip() for cell in second.split("|")][5] == "t"
     assert [(r["subject_user_id"], r["resource_type"], r["action"]) for r in env.written] == [
         (str(P1), "event_dead_letter", "crisis_lookup dead-letters")]
@@ -134,6 +136,39 @@ def test_an_empty_answer_says_so_and_names_nobody(env) -> None:
     env.rows = []
     code, out, _ = _run(env, "open-alerts", *OPERATOR)
     assert (code, out.splitlines()[-1], env.written) == (0, "(0 rows)", [])
+
+
+def test_the_events_that_no_service_could_send_are_shown_after_one_row_for_each_patient(env) -> None:
+    """WS-13.F9: the only place that names the person while Kafka is down and the event is not a dead letter yet."""
+    env.rows = [{"id": uuid4(), "event_type": "safety.crisis.detected", "user_id": P1, "created_at": AT, "status": "PENDING",
+                 "retry_count": 3, "next_retry_at": None, "source_service": service}
+                for service in ("safety-service", "orchestrator-service")]
+    code, out, err = _run(env, "unsent-events", *OPERATOR)
+    assert (code, out.splitlines()[-1]) == (0, "(2 rows)"), err
+    assert [name.strip() for name in out.splitlines()[0].split("|")] == [
+        "id", "event_type", "user_id", "created_at", "status", "retry_count", "next_retry_at", "source_service"]
+    assert out.count(str(P1)) == 2 and "safety-service" in out and "orchestrator-service" in out
+    assert [(r["event_type"], r["subject_user_id"], r["resource_type"], r["action"], r["details"]) for r in env.written] == [
+        ("phi_read", str(P1), "event_outbox", "crisis_lookup unsent-events", '{"count":2}')]
+
+
+@pytest.mark.parametrize("view, looked_at", [
+    ("dead-letters", ("solace-group-notifications", "outbox:", "unsent-events")),
+    ("unsent-events", ("event_outbox", "every service", "dead-letters", "in Kafka", "not handled")),
+    ("open-alerts", ("no event that did not reach notification-service", "not handled", "dead-letters", "unsent-events"))])
+def test_an_empty_answer_says_where_it_looked(env, view, looked_at) -> None:
+    """WS-13.F9: an empty list must not read as "nobody is waiting" when only one place was looked at."""
+    env.rows = []
+    code, out, err = _run(env, view, *OPERATOR)
+    assert (code, out.splitlines()[-1]) == (0, "(0 rows)")
+    last = err.splitlines()[-1]
+    assert last.startswith("crisis_lookup: no row") and [word for word in looked_at if word not in last] == []
+
+
+def test_the_views_look_for_every_event_type_that_pages() -> None:
+    for view in ("dead-letters", "unsent-events"):
+        (listed,) = re.findall(r"event_type IN \(([^)]+)\)", cli.VIEWS[view].sql)
+        assert {name.strip("' ") for name in listed.split(",")} == CRISIS_PAGE_EVENT_TYPES, view
 
 
 def test_a_value_cannot_move_the_cursor_of_the_terminal(env) -> None:
@@ -304,7 +339,16 @@ def test_the_runbook_uses_the_command_and_keeps_psql_for_a_service_that_does_not
     before, after = text.split("### When no notification container runs", 1)
     section = after.split("\n## ", 1)[0]
     assert "psql" not in before and re.findall(r'-d solace -c "([^"]+)"', section) == [
-        cli.VIEWS["open-alerts"].sql, cli.VIEWS["dead-letters"].sql]
+        cli.VIEWS["open-alerts"].sql, cli.VIEWS["dead-letters"].sql, cli.VIEWS["unsent-events"].sql]
     for word in ("name", "time", "alert ids", "incident record"):
         assert word in section
     assert "psql -U" not in after.split("\n## ", 1)[1]
+
+
+def test_the_runbook_says_what_a_sent_event_in_the_list_means() -> None:
+    """WS-13.F9: ``PUBLISHED`` reads as "done", and here it is a person whom nobody was told about."""
+    text = RUNBOOK.read_text(encoding="utf-8")
+    section = text.split("### The event was never sent\n", 1)[1].split("\n### ", 1)[0]
+    (line,) = (line for line in section.splitlines() if line.startswith("- `status` `PUBLISHED`"))
+    for needle in ("in Kafka", "has not handled it", "nobody is paged", "alerting.md#crisisconsumerstalled"):
+        assert needle in line, needle

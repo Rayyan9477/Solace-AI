@@ -138,6 +138,12 @@ attacker who has that password. So **prove who is asking**, each time, also when
 4. If any of this fails, do not reset. If you think that somebody else has the phone or the password, the reason is
    `compromised`. If they may have the mailbox as well, read "What the clinician does next", point 1, before you run anything.
 
+**Is somebody else in play? The new password comes before the reset.** When somebody else may have the password, ask the
+clinician to set a new one at once, with "Forgot password", also while you still make the checks above. It needs no second
+factor, ends every session, and leaves the second factor on, so the old password opens nothing from then on. Only then, before
+anybody logs in, run the command with the reason `compromised`. The other way round, the reset would take off the one thing that
+kept that person out. The command guards against it: with `compromised` it makes the password unusable too, in the same step.
+
 **The command.** Without `--confirm` it changes nothing: it shows the account and what it would do. Read `user_id`, `role`,
 `status` and `on_call`, then run it again with `--confirm`.
 
@@ -149,18 +155,40 @@ docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.
 | Flag | Meaning |
 |---|---|
 | `--user-id UUID` or `--email` | The account. |
-| `--reason` | `lost_device`: the phone is gone, and the codes too. `lost_codes`: only the codes are gone, and the app cannot be used either. `compromised`: somebody else may have the phone, the codes or a session. |
+| `--reason` | `lost_device`: the phone is gone, and the codes too. `lost_codes`: only the codes are gone, and the app cannot be used either. `compromised`: somebody else may have the phone, the codes, the password or a session. |
 | `--operator` | Your operator name: letters, digits, dot, dash, underscore. No address. It goes into the audit trail. |
 | `--confirm` | Do it. |
 
 It writes a first audit row, ends every session of the account on every device, uses up the open password reset links and
 the set-password link of step 1, ends every sign-in that has begun (somebody who passed the password step before the reset
 has to give it again), deletes the second factor with its recovery codes, and writes a last audit row. Without the audit
-trail or the session store it deletes nothing. It does not change the password.
+trail or the session store it deletes nothing. With `compromised` it also makes the password unusable, whichever one it is: only a new link of
+"Forgot password" opens the account then. For the other reasons the password stays as it is.
+
+In the same step it removes every link to a Google account, whatever the reason. Somebody who had the password for a moment may
+have linked a Google account of their own: that asks for no second factor, and with the second factor gone it would open the
+account. The dry run says how many links there are, never which. (A new password that the person sets, in the app or with "Forgot
+password", removes every link too, and the audit row of that counts them in the same way.) The person can link their own Google
+account again: they sign in with Google, and the app asks for the password of the account. Whoever only ever used Google has no
+password yet, and sets one with "Forgot password" first. This works only while the Google account has the address of the account here:
+a Google account with another address opens a new, empty account. Tell the person to log in with the address of the account and the
+password then, not with Google.
+
+**One exception:** an account without a second factor. `lost_device` and `lost_codes` change nothing there (`nothing_to_do`), so the
+links stay too, and each still opens the account. The last line says how many there are. If somebody else may have been in the account,
+use `compromised`: it removes them.
+
+The audit rows count the links (`stores: oauth_accounts=<n>`):
+
+| Row | `stores` | Meaning |
+|---|---|---|
+| first, `partial` | `oauth_accounts=<n>` | So many links were there when the command began. Without it there was none. |
+| last, `success` or `error` | `oauth_accounts=<n>` | So many were removed. Without it none was. |
+| last, `error` | `oauth_accounts`, no number | The deletion had no answer: the links may be gone. A repeat then finds none, so take the number of the first row of this run. |
 
 | Exit code | Meaning | Action |
 |---|---|---|
-| 0 | Done. `result=` on stdout says what: `dry_run`, `reset`, `sessions_ended` (`compromised`, and there was no second factor) or `nothing_to_do` (no second factor; the sessions go on). | After `reset` or `sessions_ended`, go on below. |
+| 0 | Done. `result=` on stdout says what: `dry_run`, `reset`, `sessions_ended` (`compromised`, and there was no second factor) or `nothing_to_do` (no second factor; the sessions and the links to Google accounts go on). | After `reset` or `sessions_ended`, go on below. |
 | 1 | `failed`, or interrupted. Or `reset` or `sessions_ended`: it is done, but the last audit row is missing. | The last line of stderr says how far it came and what is left to do. Follow it; the command can be repeated. After `reset` or `sessions_ended` report the missing row to the engineering team, and **stay on the call**: "What the clinician does next" applies as after exit code 0. |
 | 2 | Bad arguments. | Correct them and rerun. |
 | 3 | No such account. | Check the address with the clinician. |
@@ -169,11 +197,10 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
 
 **What the clinician does next,** while you are still on that call:
 
-1. For `compromised`, or whenever somebody else may know the password: set a new password first, with "Forgot password". Ask
-   for that link **after** the reset, because the reset ends the links that are out: those of "Forgot password" and the
-   set-password link of a new account. If the mailbox may be in other hands too, do not reset: whoever has it could set the
-   password and then the second factor. Take the account off call, create a new one with another address (step 1), and tell
-   the engineering team at once to close the old one.
+1. For `compromised`: set a password with a new link of "Forgot password", also when they set one before the reset. The reset made it
+   unusable, and it ended the links that were out: those of "Forgot password" and the set-password link of a new account. If the
+   mailbox may be in other hands too, do not reset: whoever has it could set the password and then the second factor. Take the
+   account off call, create a new one with another address (step 1), and tell the engineering team at once to close the old one.
 2. Log in with the password. The app asks at once for a new second factor, as in step 4. Until this is done the password
    alone opens the account to whoever has it first, so do not hang up before.
 3. Keep the ten new recovery codes, not on the phone, and throw the old ones away.

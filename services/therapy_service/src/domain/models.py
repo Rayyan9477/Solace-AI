@@ -43,6 +43,14 @@ class SessionState:
     # check-in until its end. A session at risk without ``checkin_until`` counts as inside.
     checkin_turns_left: int = 0
     checkin_until: datetime | None = None
+    # A risk was seen in this session itself, and not only in another one of the person. It then changes the therapy until
+    # the session ends, and in every other session until the time of the check-in is over (WS-15.F5).
+    risk_seen_here: bool = False
+    # Under which id the memory service has the turns of this chat, as the last message said.
+    chat_session_id: UUID | None = None
+    # Of a person, not of a session: in which of their chats the orchestrator saw a risk that therapy got no message of,
+    # and when (WS-15.F6). A session that was there in such a chat is the one in which the risk was seen.
+    risk_chats: dict[UUID, datetime] = field(default_factory=dict)
     engagement_score: float = 0.0
     session_rating: float | None = None
     # REV-16 durability: optimistic-concurrency version (bumped on each durable

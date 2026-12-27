@@ -23,6 +23,7 @@ from src.infrastructure.jwt_service import (
     JWTService, JWTConfig, TokenExpiredError, TokenInvalidError, InMemoryTokenBlacklist,
 )
 from src.infrastructure.mfa_repository import InMemoryMFARepository
+from src.infrastructure.oauth_account_repository import InMemoryOAuthAccountRepository
 from src.infrastructure.password_service import PasswordService, PasswordConfig
 from src.infrastructure.token_service import create_token_service
 from src.infrastructure.encryption_service import create_encryption_service
@@ -83,6 +84,7 @@ def _build_test_app() -> FastAPI:
         state.rotation_store = InMemoryRefreshRotationStore()
         state.step_up_guard = StepUpGuard(InMemoryFailureCounter(), state.session_revoker)
         state.password_reset_store = InMemoryPasswordResetTokenStore()
+        state.oauth_account_repository = InMemoryOAuthAccountRepository()
         state.mfa_service = MFAService(InMemoryMFARepository())
         state.auth_service = AuthenticationService(
             session_manager=state.session_manager,

@@ -157,6 +157,11 @@ class ProviderRisk:
                 self._level = max_level(self._level, CrisisLevel.ELEVATED)
 
     @property
+    def level(self) -> CrisisLevel:
+        """The highest level so far."""
+        return self._level
+
+    @property
     def categories(self) -> list[str]:
         """The known category codes."""
         return sorted(self._codes)

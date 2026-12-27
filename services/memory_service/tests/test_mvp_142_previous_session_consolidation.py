@@ -164,7 +164,8 @@ def _service(repo, **settings) -> MemoryService:
 async def _context(service, user_id, session_id) -> str:
     result = await service.assemble_context(
         user_id=user_id, session_id=session_id, current_message="hello again", token_budget=8000,
-        include_safety=True, include_therapeutic=True, retrieval_query=None, priority_topics=[])
+        include_safety=True, include_therapeutic=True, retrieval_query=None, priority_topics=[],
+        summarize_previous=True)
     return result.assembled_context
 
 

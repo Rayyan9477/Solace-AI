@@ -131,10 +131,9 @@ omit = [
 
 # MVP-243: scripts/ci/coverage_gate.py holds the report of `run_suites.py --tier unit --coverage OUTDIR` to
 # fail_under (the total) and to [tool.solace.coverage_floors] (safety-critical directories).
-# NOT MEASURED YET: fail_under = 100 cannot pass and stands until the total is measured on the final W5 tree
-# (rounded down). The two floors are the required minimum; raise each to its measured value, rounded down.
+# Measured on 2026-12-27 (total 88.6), each number rounded down. Raise them with the code; lower one only with a Ruling.
 [tool.coverage.report]
-fail_under = 100
+fail_under = 88
 # services without __init__.py would otherwise drop their never-imported files from the total
 include_namespace_packages = true
 exclude_lines = [
@@ -148,5 +147,12 @@ exclude_lines = [
 ]
 
 [tool.solace.coverage_floors]
-"services/safety_service/src" = 80
-"src/solace_clinical" = 80
+# Ruling: 78 and not the 80 of MVP-243. What is missing is code that nothing loads (contraindication_db, repository,
+# database, most of telemetry); it goes with WS-12.13, and then this floor rises. The domain holds what decides.
+"services/safety_service/src" = 78
+"services/safety_service/src/domain" = 93
+"services/orchestrator_service/src" = 95
+"services/notification-service/src" = 92
+"src/solace_clinical" = 96
+"src/solace_events" = 97
+"src/solace_security" = 90

@@ -229,10 +229,32 @@ class UserRepository(ABC):
     async def replace_password_hash(self, user_id: UUID, *, old_hash: str, new_hash: str) -> bool:
         """
         Store ``new_hash`` if ``old_hash`` is still the stored one and the account is not suspended, inactive
-        or deleted.
+        or deleted. For the same password in another form: a new password takes ``change_password``.
 
         Returns:
             True if written, False if refused
+        """
+        pass
+
+    @abstractmethod
+    async def change_password(
+        self, user_id: UUID, *, old_hash: str, new_hash: str, oauth_account_repository: OAuthAccountRepository,
+    ) -> int | None:
+        """
+        Store a new password as ``replace_password_hash`` does, and delete the links to external accounts: both or neither
+        (WS-08.F5). Somebody who held the account for a moment may have made one, and it signs in without the password.
+
+        Args:
+            user_id: User identifier
+            old_hash: The hash that the current password was checked against
+            new_hash: New password (pre-hashed)
+            oauth_account_repository: Deletes the links in the same transaction
+
+        Returns:
+            Number of links deleted, or None if refused
+
+        Raises:
+            RepositoryError: The database refused a statement. The text quotes nothing.
         """
         pass
 
@@ -241,7 +263,8 @@ class UserRepository(ABC):
         """
         Store the password that the owner of the inbox chose (MVP-099): it lifts a lockout and verifies the address.
 
-        A PENDING_VERIFICATION account becomes ACTIVE, any other status stays. The caller has checked the proof.
+        A PENDING_VERIFICATION account becomes ACTIVE, any other status stays. The caller has checked the proof, and deletes
+        the links to external accounts in the same transaction (WS-08.F5).
 
         Args:
             user_id: User identifier
@@ -250,6 +273,33 @@ class UserRepository(ABC):
 
         Returns:
             True if written, False if the user does not exist or is deleted
+        """
+        pass
+
+    @abstractmethod
+    async def close_credentials(
+        self, user_id: UUID, unusable_hash: str | None, *, mfa_repository: MFARepository,
+        oauth_account_repository: OAuthAccountRepository,
+    ) -> dict[str, int] | None:
+        """
+        Replace the password, and delete the second factor with its recovery codes and the links to external accounts: all
+        or none (WS-03.F7, WS-08.F4).
+
+        For an operator who has to take credentials away that somebody else may have. The status, a lockout and the
+        verified address stay as they are.
+
+        Args:
+            user_id: User identifier
+            unusable_hash: The hash of a password that nobody knows; None leaves the password as it is
+            mfa_repository: Deletes the factor in the same transaction
+            oauth_account_repository: Deletes the links in the same transaction
+
+        Returns:
+            Number of rows deleted by store, ``identity_mfa`` and ``oauth_accounts``, or None if the user does not exist or
+            is deleted
+
+        Raises:
+            RepositoryError: The database refused a statement. The text quotes nothing.
         """
         pass
 

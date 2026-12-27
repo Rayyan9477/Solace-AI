@@ -20,6 +20,7 @@ from .schemas import (
     RiskLevel, SessionPhase, TherapyModality, TechniqueDTO, HomeworkDTO,
     SessionStartRequest, SessionStartResponse,
     MessageRequest, TherapyResponse,
+    RiskReport, RiskReportResponse,
     SessionEndRequest, SessionSummaryDTO,
     SessionStateDTO, TreatmentPlanDTO,
 )
@@ -40,11 +41,13 @@ from solace_security.middleware import (
     require_permissions,
     require_service_permission,
 )
-from solace_security.service_auth import ServicePermission, forwarded_auth_headers
+from solace_security.service_auth import ServiceIdentity, ServicePermission, forwarded_auth_headers
 
 
 logger = structlog.get_logger(__name__)
 router = APIRouter(tags=["therapy"])
+# Mounted under ``/api/v1/internal``, which the edge never routes.
+internal_router = APIRouter(tags=["internal"])
 
 # The status and the text of each domain failure that the caller can act on (IF-11). Any other code is a 500.
 _FAILURES: dict[str, tuple[int, str]] = {
@@ -222,6 +225,7 @@ _READS_SESSION = Depends(_audit_phi(AuditEventType.PHI_READ, "therapy_session"))
 _WRITES_SESSION = Depends(_audit_phi(AuditEventType.PHI_WRITE, "therapy_session"))
 _DELETES_SESSION = Depends(_audit_phi(AuditEventType.PHI_DELETE, "therapy_session"))
 _READS_RECORDS = Depends(_audit_phi(AuditEventType.PHI_READ, "therapy_records"))
+_WRITES_RECORDS = Depends(_audit_phi(AuditEventType.PHI_WRITE, "therapy_records"))
 _DELETES_RECORDS = Depends(_audit_phi(AuditEventType.PHI_DELETE, "therapy_records"))
 
 
@@ -339,6 +343,10 @@ async def process_message(
             turn_id=_turn_id(http_request),
             outbound_headers=_outbound_headers(http_request, current_user),
             locale=locale,
+            reported_risk=request.risk_level,
+            chat_session_id=request.chat_session_id,
+            reported_watch=request.crisis_watch,
+            watch_unknown=request.crisis_watch_unknown,
         )
         access.had_result(result, request.user_id)
 
@@ -775,3 +783,36 @@ async def get_user_progress(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to retrieve user progress"
         )
+
+
+@internal_router.post("/risk-reports", response_model=RiskReportResponse, status_code=status.HTTP_200_OK)
+async def report_risk(
+    report: RiskReport,
+    access: PhiAccess = _WRITES_RECORDS,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    _service: AuthenticatedService = Depends(require_service_permission(ServicePermission.WRITE_THERAPY.value)),
+    orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
+) -> RiskReportResponse:
+    """
+    Take a risk that the orchestrator saw in a message that therapy did not get (WS-15.F6).
+
+    Only the orchestrator may call it, on behalf of the user whom the report names. No answer of this route is a 404,
+    which tells the caller that this service does not know the route: 410 (``USER_ERASED``) refuses the report of an
+    erased user, and 503 asks for another try.
+    """
+    access.subject_user_id = str(report.user_id)
+    if current_user.via_service != ServiceIdentity.ORCHESTRATOR.value or str(report.user_id) != current_user.user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot report a risk of this user")
+    try:
+        outcome = await orchestrator.take_risk_report(
+            report.user_id, report.chat_session_id, report.level, report.flags, report.message_at)
+    except Exception as e:
+        logger.error("risk_report_error", error_type=type(e).__name__)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to take the report") from None
+    logger.info("risk_report_taken", outcome=outcome)
+    if outcome == "erased":
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail={
+            "code": "USER_ERASED", "message": "The user was erased"})
+    if outcome == "not_stored":
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="The report could not be stored")
+    return RiskReportResponse()

@@ -142,6 +142,7 @@ async def test_if09_the_gauge_is_the_count_of_the_database(replicas) -> None:
 async def test_the_queries_of_the_runbook_run_on_the_schema(replicas, pg_migrated) -> None:
     alert_id = await replicas.page_one()
     runbook = Path(__file__).resolve().parents[3] / "docs" / "runbooks" / "crisis-escalation.md"
-    open_alerts, dead_letters = re.findall(r'psql -U postgres -d solace -c "([^"]+)"', runbook.read_text(encoding="utf-8"))
+    open_alerts, dead_letters, unsent_events = re.findall(r'psql -U postgres -d solace -c "([^"]+)"', runbook.read_text(encoding="utf-8"))
     assert alert_id in {row["alert_id"] for row in await pg_migrated.superuser_fetch(open_alerts)}
     await pg_migrated.superuser_fetch(dead_letters)
+    await pg_migrated.superuser_fetch(unsent_events)

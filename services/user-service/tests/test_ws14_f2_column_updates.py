@@ -28,6 +28,7 @@ from src.domain.service import UserService
 from src.domain.value_objects import AccountStatus, UserRole
 from src.infrastructure import postgres_repository, repository
 from src.infrastructure.mfa_repository import InMemoryMFARepository
+from src.infrastructure.oauth_account_repository import InMemoryOAuthAccountRepository
 from src.mfa import MFAService
 from src.oauth import _mark_email_verified
 
@@ -78,7 +79,8 @@ async def env() -> SimpleNamespace:
     users, tokens, prefs = InMemoryUserRepository(), InMemoryAccountTokenRepository(), InMemoryUserPreferencesRepository()
     passwords, sessions, events = _Passwords(), _Sessions(), _Events()
     svc = UserService(user_repository=users, preferences_repository=prefs, password_service=passwords,
-                      account_token_repository=tokens, event_publisher=events)
+                      account_token_repository=tokens, event_publisher=events,
+                      oauth_account_repository=InMemoryOAuthAccountRepository())
     user = await users.save(User(
         email=EMAIL, password_hash=OLD, display_name="Pat One", status=AccountStatus.ACTIVE, email_verified=True,
         phone_number="+15555550100", bio="synthetic bio", login_attempts=2,

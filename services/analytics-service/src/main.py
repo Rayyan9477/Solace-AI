@@ -19,6 +19,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
 from solace_events.schemas import EVENT_REGISTRY
+from solace_infrastructure.gdpr.consumer import watch_late_consumer
 from solace_infrastructure.runtime import (
     ServiceRuntime,
     ServiceRuntimeSpec,
@@ -30,8 +31,10 @@ from solace_infrastructure.runtime import (
 
 try:
     from .api import router, set_dependencies
+    from .erasure import register_account_erasure
 except ImportError:
     from api import router, set_dependencies
+    from erasure import register_account_erasure
 
 if TYPE_CHECKING:
     from solace_events.service_plane import ServiceEventPlane
@@ -235,6 +238,13 @@ def wire_analytics_ingestion(runtime: ServiceRuntime, consumer: AnalyticsConsume
     register_analytics_ingestion(runtime.event_plane, consumer)
 
 
+def wire_analytics_erasure(runtime: ServiceRuntime) -> None:
+    """Erase what the service holds about a deleted user (WS-18.F2). Without a plane there is nothing to do:
+    ``wire_analytics_ingestion``, which runs first, has refused the start in a strict environment."""
+    if runtime.event_plane is not None:
+        watch_late_consumer(runtime, register_account_erasure(runtime.event_plane))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan: the IF-01 runtime brackets the analytics composition."""
@@ -257,6 +267,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await consumer.start()
         runtime.register_shutdown("analytics_consumer", consumer.stop)
         wire_analytics_ingestion(runtime, consumer)
+        wire_analytics_erasure(runtime)
         logger.info("analytics_service_ready")
         yield
 

@@ -310,11 +310,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_application() -> FastAPI:
     """Create the therapy FastAPI application on the shared runtime."""
-    from .api import router
+    from .api import internal_router, router
     return create_service_app(
         SPEC,
         lifespan=lifespan,
-        routers=[(router, "/api/v1/therapy")],
+        routers=[(router, "/api/v1/therapy"), (internal_router, "/api/v1/internal/therapy")],
         title="Solace-AI Therapy Service",
     )
 

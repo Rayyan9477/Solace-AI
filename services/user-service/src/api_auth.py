@@ -24,7 +24,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, 
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 import structlog
 
 from solace_security import audit_runtime
@@ -47,6 +47,7 @@ from .infrastructure.jwt_service import (
     TokenTypeMismatch,
     identity_backend,
 )
+from .infrastructure.oauth_account_repository import OAuthAccountRepository
 from .infrastructure.password_service import PasswordService
 from .infrastructure.repository import UserRepository
 from .auth import (
@@ -93,7 +94,14 @@ from .mfa import (
     wrong_code,
 )
 from .oauth import oauth_router
-from .password_reset import PasswordResetTokenStore, get_password_reset_store, password_reset_router
+from .password_reset import (
+    PasswordResetTokenStore,
+    get_oauth_account_repository,
+    get_password_reset_store,
+    password_reset_router,
+    removed_links_details,
+    removed_links_hint,
+)
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -523,6 +531,11 @@ class PasswordChangeRequest(BaseModel):
     def validate_new_password(cls, v: str) -> str:
         """Validate new password strength."""
         return validate_password_strength(v)
+
+
+class PasswordChangeResponse(BaseModel):
+    """The password is changed, and Google sign-in, which opened the account before, has to be linked again (WS-08.F5)."""
+    google_link_removed: Literal[True] = True
 
 
 # --- Authentication Endpoints ---
@@ -1120,6 +1133,8 @@ async def revoke_token(
 @router.post(
     "/users/me/password",
     status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+    responses={status.HTTP_200_OK: {"model": PasswordChangeResponse, "description": "Changed; Google has to be linked again"}},
     tags=["Users"],
 )
 async def change_password(
@@ -1131,8 +1146,12 @@ async def change_password(
     session_revoker: SessionRevoker = Depends(get_session_revoker),
     step_up_guard: StepUpGuard = Depends(get_step_up_guard),
     reset_store: PasswordResetTokenStore = Depends(get_password_reset_store),
-) -> None:
-    """Change current user's password and end every session, this one included.
+    oauth_accounts: OAuthAccountRepository = Depends(get_oauth_account_repository),
+) -> Response | None:
+    """Change current user's password and end every session, this one included, and every link to a Google account.
+
+    The links go in the transaction that stores the password: somebody else may have made one, and it signs in without the
+    password (WS-08.F5). The answer is 204, or 200 with ``google_link_removed`` when there was one.
 
     The current password is checked before anything else is done with the new one. Five wrong ones within 15 minutes end the
     session, counted together with those of ``reauth`` (MVP-226). They do not lock the account: guessing with a stolen access
@@ -1170,40 +1189,47 @@ async def change_password(
             with identity_backend("password_reset_store"):
                 await reset_store.revoke(user_id)
 
+    links: int | None = 0
     if not already_changed:
+        unconfirmed = None
         try:
-            stored = await user_repository.replace_password_hash(user_id, old_hash=user.password_hash, new_hash=new_hash)
+            links = await user_repository.change_password(
+                user_id, old_hash=user.password_hash, new_hash=new_hash, oauth_account_repository=oauth_accounts)
         except asyncio.CancelledError:  # the same row as UserService.change_password (WS-13.F6)
-            await UserService._audit_cancelled(AuditEventType.AUTH_PASSWORD_CHANGED, "change_password", user_id)
+            await UserService._audit_cancelled(
+                AuditEventType.AUTH_PASSWORD_CHANGED, "change_password", user_id, stores="oauth_accounts")
             raise
         except Exception as e:
             logger.error("password_change_failed", user_id=str(user_id), error_type=type(e).__name__)
-            stored = False
-        if not stored:
+            links, unconfirmed = None, {"stores": "oauth_accounts"}  # no number: the links may be gone (WS-08.F4)
+        if links is None:
             logger.warning("password_change_refused", user_id=str(user_id))
             # The store failed, and the password may be changed all the same; or the account was suspended, erased or got
             # another password since it was read. Whoever asked had a token of it and its password (WS-13.F5).
             await audit_runtime.bounded(audit_auth_event(
                 AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.ERROR, action=_CHANGE_PASSWORD,
-                user_id=user_id, reason_code="password_change_unavailable", session_id=session_id))
+                user_id=user_id, reason_code="password_change_unavailable", session_id=session_id, extra=unconfirmed))
             raise _password_not_changed()
 
     # Revoke all sessions
     try:
         with identity_backend_or_503(
             "password_change", user_id=user_id,
-            message="Your password was changed, but your devices could not be logged out. Please try again later.",
+            message="Your password was changed, but your devices could not be logged out. Please try again later."
+                    f"{removed_links_hint(links)}",
         ):
             await session_revoker.revoke_all(user_id, reason="password_change", caller=session_id)
     finally:  # the password is changed, whatever became of the sessions
         await audit_together(audit_auth_event(
             AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.SUCCESS, action=_CHANGE_PASSWORD, user_id=user_id,
-            reason_code="already_changed" if already_changed else None, session_id=session_id))
+            reason_code="already_changed" if already_changed else None, session_id=session_id,
+            extra=removed_links_details(links)))
 
     # Increment stats
     request.app.state.service.increment_stat("password_changes")
 
     logger.info("password_changed", user_id=str(user_id))
+    return JSONResponse(PasswordChangeResponse().model_dump()) if links else None
 
 
 def _password_not_changed() -> HTTPException:

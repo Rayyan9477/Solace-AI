@@ -3,7 +3,7 @@
 fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
 
 Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
-import math, re, subprocess, time, uuid
+import ast, math, re, subprocess, time, uuid
 from functools import partial
 from pathlib import Path
 import pytest, yaml
@@ -140,6 +140,76 @@ def test_every_alert_has_a_runbook_section():
 def _section(title):
     doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
     return doc.split(f"\n## {title}\n", 1)[1].split("\n## ", 1)[0]
+
+CRISIS_PUBLISHERS = {"safety-service", "orchestrator-service", "therapy-service", "diagnosis-service"}
+_PUBLISHING = {"CrisisDetectedEvent", "EscalationTriggeredEvent", "EventPublishRetrier"}   # of solace_events
+
+def _publishes_crises(sources):
+    """Whether the modules of one service build an event that pages, or something that keeps one in memory for another try.
+
+    Followed through ``import ... as`` and through subclasses, also those of another module of the service."""
+    trees, names = [ast.parse(source) for source in sources], set(_PUBLISHING)
+    def named(node):
+        return isinstance(node, ast.Name | ast.Attribute) and ast.unparse(node).rsplit(".", 1)[-1] in names
+    while True:
+        before = len(names)
+        for node in (n for tree in trees for n in ast.walk(tree)):
+            if isinstance(node, ast.ImportFrom):
+                names |= {a.asname for a in node.names if a.asname and a.name in names}
+            elif isinstance(node, ast.ClassDef) and any(map(named, node.bases)):
+                names.add(node.name)
+        if len(names) == before:
+            return any(isinstance(n, ast.Call) and named(n.func) for tree in trees for n in ast.walk(tree))
+
+def _crisis_publishers():
+    """The services that publish crisis events, by their name in compose."""
+    return {service.name.replace("_", "-") for service in (REPO / "services").iterdir() if _publishes_crises(
+        [path.read_text(encoding="utf-8") for path in service.glob("src/**/*.py")])}
+
+@pytest.mark.parametrize("sources,publishes", [
+    (["from solace_events.schemas import CrisisDetectedEvent as Page\nPage(level=1)"], True),
+    (["from solace_events import schemas\nschemas.CrisisDetectedEvent(level=1)"], True),
+    (["from .events import Mine as Ours\nOurs(plane)",
+      "from solace_events.publish_retry import EventPublishRetrier as Base\nclass Mine(Base): ..."], True),
+    (["from solace_events.schemas import CrisisDetectedEvent as Page\ndef read(event: Page): return Page.model_fields"], False),
+    (["class Mine: ...\nMine()"], False)])
+def test_the_search_for_publishers_follows_aliases_and_subclasses(sources, publishes):
+    assert _publishes_crises(sources) is publishes
+
+def test_the_search_finds_every_service_that_publishes_crisis_events():
+    # a new publisher, or one that the search misses, fails here: then its name goes into the runbook too
+    assert _crisis_publishers() == CRISIS_PUBLISHERS
+
+@pytest.mark.parametrize("title,needles", [
+    ("CrisisOutboxBacklog", ("**Escalate**",)), ("DLQUnresolved", ("A group `outbox:<service>`",)),
+    ("CrisisEventPublishFailures", ("5. ", "**Escalate**")), ("ContainerUnhealthy", ("5. ", "**Escalate**")),
+    ("CrisisRecordLost", ("3. ",))])
+def test_the_runbook_names_every_service_that_publishes_crisis_events(title, needles):
+    """WS-13.F9: a service that is left out sends the operator to its owner, and no clinician hears of the page."""
+    publishers = _crisis_publishers()
+    assert publishers >= CRISIS_PUBLISHERS   # so the search works
+    lines = [line for line in _section(title).splitlines() if line.startswith(needles)]
+    assert len(lines) == len(needles), title
+    for line in lines:
+        assert {name for name in publishers if name not in line} == set(), (title, line[:40])
+    assert not re.search(r"\b(these|those) two\b|\bthe two services\b", _section(title)), title
+
+def test_the_runbook_leads_from_an_undelivered_event_to_the_person():
+    # the metric counts, and names nobody: without the command the operator has no user id for the clinician
+    command = "docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup {} --operator"
+    for title, view in (("DLQUnresolved", "dead-letters"), ("CrisisOutboxBacklog", "unsent-events")):
+        section = _section(title)
+        assert command.format(view) in section and "by phone" in section and "(crisis-escalation.md#" in section, title
+    # a consumer that stands still or is slow: the event is in Kafka, so only this command names the person
+    for title in ("CrisisConsumerStalled", "NotificationConsumerLag"):
+        section = _section(title)
+        assert command.format("unsent-events") in section and "by phone" in section, title
+        assert "(crisis-escalation.md#the-event-was-never-sent)" in section, title
+    # a notification-service that is down cannot run the command
+    assert "(crisis-escalation.md#when-no-notification-container-runs)" in _section("ServiceNotReady")
+    # every unsent crisis event goes to the clinical lead, whichever service it was
+    escalate = _section("DLQUnresolved").split("**Escalate**", 1)[1]
+    assert "whichever service" in escalate and "crisis event" in escalate
 
 @pytest.mark.parametrize("alert", COUNTER_ALERTS)
 def test_the_runbook_of_a_held_alert_asks_whether_the_failure_still_happens(alert):

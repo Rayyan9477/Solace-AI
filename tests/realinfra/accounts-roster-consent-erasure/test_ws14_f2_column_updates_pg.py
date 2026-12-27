@@ -72,7 +72,8 @@ async def env(us, cpm_default, superuser_conn, seed_user) -> SimpleNamespace:
     passwords, seen = _Passwords(), _Recorder()
     svc = us.mod("domain.service").UserService(
         user_repository=users, preferences_repository=prefs, password_service=passwords,
-        account_token_repository=tokens, event_publisher=seen)
+        account_token_repository=tokens, event_publisher=seen,
+        oauth_account_repository=us.mod("infrastructure.oauth_account_repository").PostgresOAuthAccountRepository())
     email = f"pat-{uuid4().hex[:12]}@test.invalid"
     uid = await seed_user(
         email=email, role="user", status="active", locale="en-US", email_verified=True, password_hash=OLD,

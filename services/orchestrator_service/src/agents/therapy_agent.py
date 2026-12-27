@@ -13,8 +13,10 @@ import structlog
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from solace_clinical import DEFAULT_LOCALE
+from solace_clinical import DEFAULT_LOCALE, UNDETERMINED_LOCALE, crisis_resources, served_locale
+from solace_clinical.resources import FALLBACK_RESOURCES
 
+from ..events import session_uuid
 from ..infrastructure.clients import (
     agent_client,
     agent_node_budget,
@@ -23,11 +25,15 @@ from ..infrastructure.clients import (
     invalid_settings,
     record_fallback,
 )
+from ..infrastructure.risk_reports import note_known_to_therapy
+from ..langgraph.crisis_screen import max_level
 from ..langgraph.state_schema import (
     OrchestratorState,
     AgentType,
     AgentResult,
+    found_level,
 )
+from ..response.safety_copy import safety_footer
 from .provider_sessions import (
     ProviderRisk,
     answer_body,
@@ -196,9 +202,17 @@ class TherapyServiceClient:
         conversation_history: list[dict[str, str]],
         *,
         locale: str = DEFAULT_LOCALE,
+        chat_session_id: str | None = None,
+        risk_level: str | None = None,
+        crisis_watch: dict[str, Any] | None = None,
+        crisis_watch_unknown: bool = False,
         idempotency_key: str | None = None,
     ) -> httpx.Response:
-        """Send a message to a session. Any answer is returned: a failure can carry the risk of the message."""
+        """Send a message to a session. Any answer is returned: a failure can carry the risk of the message.
+
+        ``chat_session_id`` is the id under which the memory service has the turns of the chat, ``risk_level`` what the
+        turn's safety check found, ``crisis_watch`` the running watch of the thread, and ``crisis_watch_unknown`` says that
+        nobody could read whether one runs (WS-15.F5)."""
         # REV-31: the therapy service mounts its router under /api/v1/therapy
         # (main.py include_router prefix). The bare /sessions/... path 404'd, and
         # the orchestrator silently degraded to a canned therapy reply.
@@ -210,6 +224,10 @@ class TherapyServiceClient:
                 "message": message,
                 "conversation_history": conversation_history,
                 "locale": locale,
+                "chat_session_id": chat_session_id,
+                "risk_level": risk_level,
+                "crisis_watch": crisis_watch,
+                "crisis_watch_unknown": crisis_watch_unknown,
             },
             user_id=user_id,
             idempotency_key=idempotency_key,
@@ -229,6 +247,43 @@ def _uuid(value: Any) -> UUID | None:
         return UUID(str(value))
     except ValueError:
         return None
+
+
+def _running_watch(state: OrchestratorState) -> dict[str, Any] | None:
+    """
+    The thread's crisis watch as the provider reads it; None when none runs.
+
+    The graph answers a crisis without the provider, so with the calm messages after it this is all that the provider
+    hears of the crisis.
+
+    Raises:
+        ValueError: A watch runs, but nobody can say which: it could not be read, or it is damaged.
+    """
+    if not (state.get("safety_flags") or {}).get("watch_active"):
+        return None
+    watch: dict[str, Any] = state.get("crisis_watch") or {}
+    try:
+        times = {name: datetime.fromisoformat(watch[name]) for name in ("started_at", "until")}
+        turns = watch["turns_remaining"]
+    except (KeyError, TypeError) as e:
+        raise ValueError("not a crisis watch") from e
+    if any(time.tzinfo is None for time in times.values()) or type(turns) is not int or turns < 0:
+        raise ValueError("not a crisis watch")
+    return {"level": max_level("ELEVATED", watch.get("level")).value,
+            **{name: time.isoformat() for name, time in times.items()}, "turns_left": turns}
+
+
+def _with_our_list(reply: str, locale: str | None) -> str:
+    """
+    ``reply`` with the crisis resources as this service lists them.
+
+    The provider lists them when it knows of a risk, and the graph adds them to each reply in a crisis watch and at
+    ELEVATED, unless it finds its own list there. So the user would read every contact twice.
+    """
+    served = served_locale(locale)  # nothing is served here, so the counter of served fallbacks must not move
+    resources = FALLBACK_RESOURCES if served == UNDETERMINED_LOCALE else crisis_resources(served)
+    listed = "\n".join(f"• {resource['name']}: {resource['contact']}" for resource in resources)
+    return reply.replace(listed, safety_footer(resources).partition("\n")[2])
 
 
 def _session_is_lost(response: httpx.Response, body: Any) -> bool:
@@ -251,6 +306,7 @@ class _TherapyTurn:
         treatment = state.get("active_treatment")
         self._treatment: dict[str, Any] = treatment if isinstance(treatment, dict) else {}
         self.risk = ProviderRisk("therapy", ("safety_alerts", "risk_categories"))
+        self._found = found_level(state.get("safety_flags") or {})
         self._degraded: list[str] = []
         # What the turn changes in the state, whether or not it ends with a reply.
         self.update: dict[str, Any] = {}
@@ -276,6 +332,8 @@ class _TherapyTurn:
                 raise TherapySessionLost
         response.raise_for_status()
         result = TherapyResponse.from_dict(body)
+        note_known_to_therapy(max_level(self._found, self.risk.level), self.risk.categories)
+        result.response_text = _with_our_list(result.response_text, self._state.get("locale"))
         if result.current_phase is SessionPhase.POST_SESSION:
             await self._forget()
         return result
@@ -303,12 +361,20 @@ class _TherapyTurn:
         return session_id
 
     async def _send(self, session_id: UUID) -> tuple[httpx.Response, Any]:
+        try:
+            watch, unknown = _running_watch(self._state), False
+        except ValueError:
+            watch, unknown = None, True  # the graph counts it as running, for this message
         response = await self._client.process_message(
             session_id=str(session_id),
             user_id=self._user_id,
             message=self._state.get("current_message", ""),
             conversation_history=conversation_history(self._state),
             locale=self._state.get("locale") or DEFAULT_LOCALE,  # resolved when the turn began (D-29)
+            chat_session_id=str(session_uuid(str(self._state.get("session_id", "")))),  # as the memory node stores it
+            risk_level=self._found.value,
+            crisis_watch=watch,
+            crisis_watch_unknown=unknown,
             idempotency_key=idempotency_key(self._state, "therapy", "message"),
         )
         body = answer_body(response)

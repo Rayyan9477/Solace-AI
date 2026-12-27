@@ -26,9 +26,11 @@ EXPECTED_REST_PAIRS = {
     ("orchestrator", "personality"), ("orchestrator", "memory"), ("therapy", "memory"),
     ("notification", "user"), ("client", "orchestrator"),
 }
-PHI_SERVICES = ("orchestrator", "safety", "therapy", "diagnosis", "memory", "personality", "notification")
+# analytics holds no PHI store (D-18), but dead letters that name a user (WS-18.F2).
+ERASING_SERVICES = ("orchestrator", "safety", "therapy", "diagnosis", "memory", "personality", "notification",
+                    "analytics")
 EXPECTED_ERASURE_CHAIN = {  # (producer, consumer, event type), IF-16 and D-24
-    link for service in PHI_SERVICES
+    link for service in ERASING_SERVICES
     for link in (("user", service, "user.deleted"), (service, "user", "user.erasure.completed"))
 }
 PROVIDER_SUITES = {
@@ -40,6 +42,7 @@ PROVIDER_SUITES = {
     "memory": "services/memory_service/tests",
     "user": "services/user-service/tests",
     "notification": "services/notification-service/tests",
+    "analytics": "services/analytics-service/tests",
 }
 THREAD, SESSION = "00000000-0000-4000-b000-000000000001", "00000000-0000-4000-c000-000000000001"
 CRISIS = {"level": "HIGH", "categories": ["self_harm"], "resources_version": "test-1",

@@ -54,7 +54,9 @@
 # and no other one's. The public keysets and AUTH_ACTIVE_KID are files too, which the render derives from those keys.
 #
 # A changed file does NOT reach a running container: compose never compares file contents, so `up -d` reports Running
-# and every service keeps the old value, a revoked one included. After any change recreate the whole stack:
+# and every service keeps the old value, a revoked one included. After any change recreate the whole stack. When it
+# runs, first stop the services in order (docs/runbooks/deploy.md#stop-the-services-in-order): this command alone stops the
+# database before them, and a crisis of that moment would be lost.
 #   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate
 # (with every other -f file of the stack). The Postgres roles keep their passwords: change those in the database too.
 #

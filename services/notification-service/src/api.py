@@ -753,13 +753,17 @@ async def acknowledge_crisis_alert(
     acknowledged and the answer is 409 ``ALERT_LEVEL_CHANGED`` with the current level. Without ``level`` the alert is
     acknowledged at whatever level it has, and the ``X-Advice`` header of the answer asks for it.
 
-    An alert that was acknowledged by link names nobody. The first clinician who acknowledges it here is recorded, which
-    gives the access to the patient (D-21); ``acknowledged_at`` stays the time of the link.
+    An alert that was acknowledged by link or by an admin names nobody. The first clinician who acknowledges it here is
+    recorded, which gives the access to the patient (D-21); ``acknowledged_at`` stays the time of the first acknowledgement.
+    An admin never gets that access, so an admin's acknowledgement ends the re-pages and leaves the place free (WS-13.F9).
+    After a rise the place is free again: the clinician who had it acknowledges once more to keep the access.
     """
     shown_level = None if body is None or body.level is None else body.level.value
+    is_clinician = Role.CLINICIAN in caller.roles
     async with _audited_if_unconfirmed(lambda: _audit_clinician_change(
             "acknowledge", alert_id, clinician_id=clinician_id, lookup=_look_up_episode(alert_id, alerts), confirmed=False)):
-        result = await alerts.acknowledge(alert_id, clinician_id=clinician_id, now=now, shown_level=shown_level)
+        result = await alerts.acknowledge(alert_id, clinician_id=clinician_id if is_clinician else None, now=now,
+                                          shown_level=shown_level)
     if result.outcome is AckOutcome.EXPIRED:
         request.state.level_refused_for = result.user_id
         raise HTTPException(status.HTTP_409_CONFLICT, {"code": "ALERT_LEVEL_CHANGED", "level": result.max_level})
@@ -772,7 +776,7 @@ async def acknowledge_crisis_alert(
         _log_acknowledged(alert_id, "api")
         await bounded(_audit_clinician_change("acknowledge", alert_id, clinician_id=clinician_id, lookup=lookup))
     episode = await lookup
-    may_know = episode is not None and episode.acknowledged_by == clinician_id and Role.CLINICIAN in caller.roles
+    may_know = episode is not None and episode.acknowledged_by == clinician_id and is_clinician
     if may_know and result.outcome is not AckOutcome.ACKNOWLEDGED:
         await bounded(audit(
             AuditEventType.PHI_READ, actor_id=str(clinician_id), actor_type="user", action="acknowledge_repeat",

@@ -16,7 +16,7 @@ All detections about one user are one episode, as long as each comes within `NOT
 | Status | Meaning | What a new detection does |
 |---|---|---|
 | `open` | Nobody has acknowledged it. | Same or lower level: nothing is sent. Higher level: a new page. Any level, when all re-pages are used up and the last page is older than the window: a new page, and the re-pages start again. |
-| `acknowledged` | Somebody took it over. | Same or lower level: one update per window, to who acknowledged it, or to the clinicians of the first page if that is unknown (after a link, until somebody signs in and acknowledges by id). Higher level: the episode is `open` again, with a new page and new re-pages. |
+| `acknowledged` | Somebody took it over. | Same or lower level: one update per window, to who acknowledged it, or to the clinicians of the first page if that is unknown (after a link or an admin's acknowledgement, until a clinician acknowledges by id). Higher level: the episode is `open` again, with a new page and new re-pages. |
 | `resolved` | Finished. | A new episode with its own page. The same event again sends nothing. |
 
 After the window, a new detection starts a new episode, also when the old one is still open.
@@ -39,7 +39,10 @@ A page for a rise after an acknowledgement also goes to who acknowledged (if kno
 4. Open the patient record and act.
 
 - With a login at hand, leave out the link and start with step 3. It acknowledges the alert too.
-- Step 3 records your name on the alert, once: the first clinician who does it gets the access, for 72 hours from the acknowledgement by link. It sends no page and changes nothing else. Do it before anybody resolves the alert. If it is accepted but the record stays closed, a colleague was first: ask them, or have the patient assigned to you.
+- Step 3 records your name on the alert: the first clinician who does it gets the access, for 72 hours from the first acknowledgement (by link, by an admin or by id). It sends no page and changes nothing else. Do it before anybody resolves the alert.
+- **After a rise, do step 3 again, with the new level, also when you did it before.** The alert is open again and needs a new acknowledgement. When that comes by link or by an admin, the alert names nobody any more: your access to the record ends, and the updates no longer go to you, until you do step 3 again. When another clinician does step 3 before you, the access is theirs.
+- If the record is closed to you, first do step 3 again. If that is accepted and the record stays closed, another clinician was first: ask them, or have the patient assigned to you.
+- An admin's acknowledgement ends the re-pages and is in the audit trail with the admin's id, but it opens no record and puts no name on the alert: a clinician still has to do step 3. An admin acknowledges only when a clinician has confirmed that they take over. After a link it changes nothing. After a rise it takes off the name of the clinician who had the alert before: tell that clinician to do step 3 again.
 - A link works for **24 hours** and can acknowledge once. Every recipient has their own link, but the alert does not show who used it. Do not forward it.
 - **A confirmation can be refused** (HTTP 409): the level rose after the form was opened. The alert is still open. Check the level on the page and confirm again.
 - "Link not valid" means that nothing was acknowledged. Use the link in the newest page.
@@ -95,11 +98,27 @@ An accepted mail is not a read mail: a mailbox can bounce it later. Only an ackn
 docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup dead-letters --operator "<your login>"
 ```
 
-It leaves the same rows in the audit trail as the list of the open alerts, and takes `--emergency` too.
+It leaves the same rows in the audit trail as the list of the open alerts, and takes `--emergency` too. `consumer_group` says who gave up: `solace-group-notifications` is notification-service itself, and `outbox:<service>` a service that could not send the event ([The event was never sent](#the-event-was-never-sent)). For a row of `solace-group-notifications`:
 
 - `is_retriable` is `t`: fix the cause; the row is handled at its next turn.
 - `is_retriable` is `f` (parked): assume a crisis that nobody was told about. Give the user id to the on-call clinician by phone, then give the row to the engineering team. No command re-drives a parked row yet. Never delete it.
 - Do not print `original_event` or `raw_payload`: they can hold what the patient wrote.
+
+### The event was never sent
+
+A service stores its crisis event in its outbox and sends it to Kafka from there. While Kafka is down or the topic is missing, notification-service knows nothing about it: **no alert is open, nobody is paged, and the list of the open alerts is empty.** The same is true for an event that is in Kafka while notification-service is stopped or stands still. An unsent event waits in `event_outbox` first ([CrisisOutboxBacklog](alerting.md#crisisoutboxbacklog)). After about 10 failed tries, a few minutes, it is a dead letter of the group `outbox:<service>` ([DLQUnresolved](alerting.md#dlqunresolved)), and later goes back into the outbox by itself. So look at both lists, `dead-letters` above and this one:
+
+```bash
+docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup unsent-events --operator "<your login>"
+```
+
+- `status` `PUBLISHED` does not mean done: the event is in Kafka and notification-service has not handled it, so nobody is paged. The service was stopped, or it stands still ([CrisisConsumerStalled](alerting.md#crisisconsumerstalled)). With any other status the event is not in Kafka yet.
+- **Phone the on-call clinical lead and give the user id of every row** of `unsent-events`, and of every `outbox:` row of `dead-letters`, without waiting for the repair. A row of `unsent-events` that is only a few seconds old is on its way: look again after half a minute.
+- The page goes out by itself when Kafka and notification-service work again, late. Nothing has to be sent by hand. Never delete a row.
+- The same turn can have a row of more than one service. It is one person.
+- **An empty list is no proof** while the database is down, or after it was: a service then holds the event in memory only. The last line of an empty answer says where the command looked. For what it cannot see, do step 6 of [CrisisEventPublishFailures](alerting.md#crisiseventpublishfailures).
+
+### Restarts, outages and old crises
 
 **After a restart** the service sends what was pending or due at once. A mail that was cut off by the restart can arrive twice. The same can happen when two copies of the service run.
 
@@ -112,11 +131,12 @@ It leaves the same rows in the audit trail as the list of the open alerts, and t
 
 ### When no notification container runs
 
-Only then read the same two lists with `psql`. The audit trail cannot see this, so write into the incident record at once: your name, the time and the alert ids (or the ids of the dead letters) that you saw.
+Only then read the same three lists with `psql`. The audit trail cannot see this, so write into the incident record at once: your name, the time and the alert ids (or the ids of the dead letters and events) that you saw.
 
 ```bash
 docker compose exec postgres psql -U postgres -d solace -c "SELECT alert_id, user_id, max_level, opened_at, last_paged_at, page_count, pages_requested, repage_count FROM crisis_alerts WHERE status = 'open' ORDER BY opened_at"
-docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type FROM event_dead_letter WHERE consumer_group = 'solace-group-notifications' AND NOT resolved ORDER BY dlq_entry_at"
+docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type, consumer_group FROM event_dead_letter WHERE NOT resolved AND (consumer_group = 'solace-group-notifications' OR (consumer_group LIKE 'outbox:%' AND event_type IN ('safety.crisis.detected', 'safety.escalation.triggered'))) ORDER BY dlq_entry_at"
+docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_type, aggregate_id AS user_id, created_at, status, retry_count, next_retry_at, source_service FROM event_outbox AS event WHERE event_type IN ('safety.crisis.detected', 'safety.escalation.triggered') AND (status IN ('PENDING', 'PUBLISHING') OR (status = 'FAILED' AND NOT EXISTS (SELECT 1 FROM event_dead_letter AS letter WHERE letter.user_id = event.aggregate_id AND letter.event_id = event.event_id AND letter.consumer_group = 'outbox:' || event.source_service)) OR (status = 'PUBLISHED' AND published_at > now() - interval '7 days' AND NOT EXISTS (SELECT 1 FROM processed_events AS done WHERE done.event_id = event.event_id AND done.consumer_group = 'solace-group-notifications') AND NOT EXISTS (SELECT 1 FROM event_dead_letter AS letter WHERE letter.user_id = event.aggregate_id AND letter.event_id = event.event_id AND letter.consumer_group = 'solace-group-notifications'))) ORDER BY created_at"
 ```
 
 ## Configuration

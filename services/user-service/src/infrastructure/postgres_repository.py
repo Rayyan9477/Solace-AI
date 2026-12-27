@@ -364,14 +364,28 @@ class PostgresUserRepository(UserRepository):
                 user_id, *columns.values())
             return self._row_to_entity(dict(row))  # an unreadable row rolls the change back
 
-    async def replace_password_hash(self, user_id: UUID, *, old_hash: str, new_hash: str) -> bool:
+    async def replace_password_hash(
+        self, user_id: UUID, *, old_hash: str, new_hash: str, conn: asyncpg.Connection | None = None,
+    ) -> bool:
         """Replace the password hash in PostgreSQL if it is still ``old_hash`` and the account is usable."""
         query = f"""
             UPDATE {self._table} SET password_hash = $3, updated_at = now()
             WHERE id = $1 AND password_hash = $2 AND status = ANY($4::text[]) AND deleted_at IS NULL
             RETURNING id
         """
-        return await self._change(query, user_id, old_hash, new_hash, USABLE_STATUSES) is not None
+        change = self._change if conn is None else conn.fetchrow
+        return await change(query, user_id, old_hash, new_hash, USABLE_STATUSES) is not None
+
+    async def change_password(
+        self, user_id: UUID, *, old_hash: str, new_hash: str, oauth_account_repository: OAuthAccountRepository,
+    ) -> int | None:
+        """Replace the password hash and delete the links in one PostgreSQL transaction."""
+        async with self._changes(ConnectionPoolManager.transaction(self._pool_name)) as conn:
+            # First: the update waits for a link that holds the account, and the delete then sees its row. A link that comes
+            # later waits for the commit, and the old password no longer proves it.
+            if not await self.replace_password_hash(user_id, old_hash=old_hash, new_hash=new_hash, conn=conn):
+                return None
+            return await oauth_account_repository.delete_for_user(user_id, conn=conn)
 
     async def reset_password(self, user_id: UUID, new_hash: str, *, conn: asyncpg.Connection | None = None) -> bool:
         """Store the new password in PostgreSQL, unlock the account and mark the address verified."""
@@ -391,6 +405,25 @@ class PostgresUserRepository(UserRepository):
         change = self._change if conn is None else conn.fetchrow
         return await change(query, user_id, new_hash, AccountStatus.PENDING_VERIFICATION.value,
                             AccountStatus.ACTIVE.value) is not None
+
+    async def close_credentials(
+        self, user_id: UUID, unusable_hash: str | None, *, mfa_repository: MFARepository,
+        oauth_account_repository: OAuthAccountRepository,
+    ) -> dict[str, int] | None:
+        """Replace the password and delete the second factor and the links in one PostgreSQL transaction."""
+        query = f"""
+            UPDATE {self._table} SET password_hash = COALESCE($2, password_hash), updated_at = now()
+            WHERE id = $1 AND deleted_at IS NULL
+            RETURNING id
+        """
+        # As the user: the second factor is under row level security.
+        with acting_as_user(user_id):
+            async with self._changes(ConnectionPoolManager.transaction(self._pool_name)) as conn:
+                # First: the update waits for an enrollment or a link that holds the account, and the deletes then see its rows.
+                if await conn.fetchrow(query, user_id, unusable_hash) is None:
+                    return None
+                return {"identity_mfa": await mfa_repository.delete_for_user(user_id, conn=conn),
+                        "oauth_accounts": await oauth_account_repository.delete_for_user(user_id, conn=conn)}
 
     async def mark_email_verified(self, user_id: UUID) -> User:
         """Mark the email address verified in PostgreSQL."""

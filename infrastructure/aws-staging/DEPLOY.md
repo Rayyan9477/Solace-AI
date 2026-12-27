@@ -721,10 +721,11 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
   export COMPOSE_ENV_FILES=/etc/solace/staging.env
   export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
   docker compose up -d --wait postgres
-  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT status, topic, count(*), min(created_at), max(created_at) FROM event_outbox WHERE source_service = 'orchestrator-service' AND status IN ('PENDING', 'PUBLISHING') GROUP BY 1, 2"
+  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT source_service, event_type, status, count(*), min(created_at), max(created_at) FROM event_outbox WHERE topic = 'solace.safety' AND status IN ('PENDING', 'PUBLISHING') GROUP BY 1, 2, 3"
   ```
-  When rows are listed, stop. The owner and the clinical lead decide what happens to them, and somebody checks whether
-  the people behind them were helped. On an empty database there is no such table.
+  Every service sends its own at its first start: `orchestrator-service`, `safety-service`, `therapy-service` and
+  `diagnosis-service`. When rows are listed, stop. The owner and the clinical lead decide what happens to them, and somebody
+  checks whether the people behind them were helped. On an empty database there is no such table.
 - **Who watches the watcher.** Nothing outside the stack notices when Prometheus, Alertmanager or the mail relay stops.
   Before real users come, the owner sets up an external check that raises an alarm when a regular signal stays away.
 
@@ -735,13 +736,24 @@ cd /opt/solace
 export COMPOSE_ENV_FILES=/etc/solace/staging.env
 export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
 docker compose build
+```
+
+**Does the stack run already** (a new release, a changed secret or setting)? Then first
+[stop the services in order](../../docs/runbooks/deploy.md#stop-the-services-in-order), after the build: the next command stops the
+database before the services, and a crisis of that moment would be lost without a trace. On the first start and after a reboot nothing
+runs, so go on:
+
+```bash
+cd /opt/solace
+export COMPOSE_ENV_FILES=/etc/solace/staging.env
+export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
 docker compose up -d --force-recreate
 docker compose ps -a
 ```
 Every service must become `healthy` (`pg-backup` too), and `migrate` must show `Exited (0)`: it applies the migrations on every start.
 After a minute `docker compose run --rm backup status` must exit 0 and say `backup_target=s3`. The copy to a real bucket has not been
 proved yet: after the first start do one restore from the bucket ([backup runbook](../../docs/runbooks/backup-restore.md), "Restore on a new host",
-into a new directory and as a drill), and write the target into the drill report. Always use `--force-recreate` after a render. A plain `up -d` does not see that a file changed and keeps the old secrets.
+into a new directory and as a drill), and write the target into the drill report. Always use `--force-recreate` after a render, and stop the services in order before it. A plain `up -d` does not see that a file changed and keeps the old secrets.
 
 **After a reboot, or when AWS recovers the instance, `/run/secrets` is empty.** The containers do not start without
 their files, which is on purpose. Repeat 6.2, 6.3 and 6.5. The host alarms for a failed status check mean the same: AWS

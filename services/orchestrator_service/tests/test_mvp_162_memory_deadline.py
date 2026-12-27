@@ -90,7 +90,8 @@ async def test_mvp_162_the_request_and_a_good_answer(monkeypatch):
     assert out["assembled_context"] == "The user has a dog." and "degraded" not in out
     [req] = seen
     assert (req.method, req.url.path) == ("POST", "/api/v1/memory/context")
-    assert json.loads(req.content) == {"user_id": USER, "session_id": SESSION, "current_message": "hello", "token_budget": 5000}
+    assert json.loads(req.content) == {"user_id": USER, "session_id": SESSION, "current_message": "hello", "token_budget": 5000,
+                                       "summarize_previous": True}  # WS-15.F5
     assert req.headers["Authorization"] == f"Bearer obo-memory-service-{USER}"
     assert req.headers["Idempotency-Key"] == f"{TURN}:memory:context"
 

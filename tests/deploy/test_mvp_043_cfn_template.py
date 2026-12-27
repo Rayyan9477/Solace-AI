@@ -418,7 +418,7 @@ def test_every_compose_block_names_its_files():
     # each block may be pasted into a new session. Without the exports compose loads only the base file, says nothing, and
     # does not know pg-backup
     blocks = _host_blocks()
-    assert len(blocks) == 4
+    assert len(blocks) == 5   # the build and the start are two: the services stop in order between them (WS-13.F9)
     for block in blocks:
         first = re.search(r"^[^#\n]*\bdocker compose\b", block, re.M).start()
         assert all(0 <= block.find(line + "\n") < first for line in FILES), block

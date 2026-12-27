@@ -133,6 +133,8 @@ class MemoryRetrievalNode:
                     "session_id": str(session_uuid(str(session_id))),
                     "current_message": current_message,
                     "token_budget": self._settings.token_budget,
+                    # The turns are stored under this id, so memory can tell this chat from the earlier ones (WS-15.F5).
+                    "summarize_previous": True,
                 },
                 user_id=str(user_uuid),
                 idempotency_key=idempotency_key,

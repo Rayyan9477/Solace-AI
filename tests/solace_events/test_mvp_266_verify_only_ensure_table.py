@@ -340,6 +340,10 @@ _DANGLING_INSERT_RE = re.compile(r"\binsert\s+into(?:\s+" + _QUALIFIER + r'"?)?\
 _PLACEHOLDER_INSERT_RE = re.compile(r"\binsert\s+into\s+" + _QUALIFIER + r'"?(?:\{[^}]*\}|%s|%\(\w+\)s)',
                                     re.IGNORECASE)
 _COPY_HELPERS = frozenset({"copy_records_to_table", "copy_to_table"})
+# An operator's view of the crisis events that were never sent (WS-13.F9). It may name the table as long as no word of a
+# write stands anywhere in its source, a comment included.
+_READ_ONLY_VIEWS = frozenset({"services/notification-service/src/crisis_lookup.py"})
+_WRITE_WORD_RE = re.compile(r"\b(?:insert|update|delete|merge|truncate|copy\w*|drop|alter)\b|\.execute", re.IGNORECASE)
 
 
 def _scanned_modules(root: Path) -> list[tuple[str, ast.Module, str]]:
@@ -406,7 +410,7 @@ def _outbox_write_sites(root: Path) -> dict[str, list[tuple[str, str]]]:
 def _outbox_bypass_findings(root: Path) -> list[tuple[str, int, str]]:
     """Ways to write event_outbox that the regexes cannot see, as (path, line, what)."""
     findings: list[tuple[str, int, str]] = []
-    for rel, tree, _text in _scanned_modules(root):
+    for rel, tree, text in _scanned_modules(root):
         event_plane = rel.startswith("src/solace_events/")
         for node, literal in _string_literals(tree):
             if isinstance(node, ast.JoinedStr) and _INSERT_OR_COPY_RE.search(literal) and _OUTBOX_NAME_RE.search(literal):
@@ -419,6 +423,8 @@ def _outbox_bypass_findings(root: Path) -> list[tuple[str, int, str]]:
                 if isinstance(node, ast.Constant) and (_DANGLING_INSERT_RE.search(literal)
                                                        or _PLACEHOLDER_INSERT_RE.search(literal)):
                     findings.append((rel, node.lineno, "INSERT whose table is concatenated or formatted in"))
+            elif rel in _READ_ONLY_VIEWS and not _WRITE_WORD_RE.search(text):
+                continue
             elif _OUTBOX_NAME_RE.search(literal):  # services reach the outbox only through solace_events
                 findings.append((rel, node.lineno, "service string literal naming event_outbox"))
         if event_plane:
@@ -442,6 +448,19 @@ def test_mvp_133_r1_guard_no_outbox_write_hides_from_the_scan():
     chosen at run time; and no service string literal names event_outbox (services have their own f-string
     repository inserts, so there the table name itself is what must not appear)."""
     assert _outbox_bypass_findings(_REPO) == []
+
+
+@pytest.mark.parametrize("rel, line, found", [
+    ("services/notification-service/src/crisis_lookup.py", 'SQL = "SELECT id FROM event_outbox"', 0),
+    ("services/notification-service/src/crisis_lookup.py", 'SQL = "UPDATE event_outbox SET status = 1"', 1),
+    ("services/notification-service/src/crisis_lookup.py", 'SQL = "DELETE FROM event_outbox"', 1),
+    ("services/notification-service/src/crisis_lookup.py", 'SQL = "SELECT 1 FROM event_outbox"\npool.execute(SQL)', 1),
+    ("services/notification-service/src/other.py", 'SQL = "SELECT id FROM event_outbox"', 1),
+])
+def test_mvp_133_r1_guard_lets_one_view_read_the_outbox_and_nobody_write_it(tmp_path, rel, line, found):
+    (tmp_path / rel).parent.mkdir(parents=True)
+    (tmp_path / rel).write_text(line + "\n", encoding="utf-8")
+    assert len(_outbox_bypass_findings(tmp_path)) == found
 
 
 def test_mvp_133_r1_guard_scans_the_event_plane_and_every_service():

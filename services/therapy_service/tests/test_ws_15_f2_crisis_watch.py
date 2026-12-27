@@ -108,7 +108,7 @@ class _World:
         return await worker.process_message(self.sid, self.uid, text, [], **kwargs)
 
     async def post(
-        self, worker, text: str = NORMAL, *, uid: UUID | None = None, locale: str | None = None
+        self, worker, text: str = NORMAL, *, uid: UUID | None = None, locale: str | None = None, **body
     ) -> httpx.Response:
         """The same turn through the route."""
         uid = str(uid or self.uid)
@@ -119,7 +119,7 @@ class _World:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
                                      base_url="http://test") as client:
             return await client.post(f"/api/v1/therapy/sessions/{self.sid}/message", json={
-                "session_id": str(self.sid), "user_id": uid, "message": text})
+                "session_id": str(self.sid), "user_id": uid, "message": text, **body})
 
 
 @pytest.fixture
@@ -340,6 +340,7 @@ async def test_the_checkin_of_an_old_stored_risk_goes_on(world, clock, text) -> 
     old = {name: value for name, value in stored.items() if not name.startswith(("crisis_watch_", "checkin_"))}
     assert len(old) < len(stored)
     await world.look._client.set(key, json.dumps(old))
+    await world.look._client.delete(world.look._risk_key(world.uid))  # that version did not write it either
     clock.at(60 * 24)
     worker = world.worker(llm_client=None)
     for _ in range(5):
@@ -492,6 +493,7 @@ async def test_an_old_stored_session_has_no_watch(world) -> None:
     old = json.loads(await world.look._client.get(key))
     assert old.pop("crisis_watch_turns_left") == 3 and old.pop("crisis_watch_until")
     await world.look._client.set(key, json.dumps(old))
+    await world.look._client.delete(world.look._risk_key(world.uid))  # that version did not write it either
     result = await world.turn(world.worker())
     assert result.success is True and not _lists(result.response_text)
     stored = await world.look.get_session(world.sid)
@@ -917,6 +919,8 @@ async def test_a_marker_that_does_not_tell_of_the_watch(world, marker) -> None:
     worker = await world.started()
     await world.turn(worker, CRITICAL_TEXT)
     worker = await _ended_before_a_restart(world, worker)
+    # Without the record of the person, which an older release does not write and which tells of the watch as well (WS-15.F5).
+    assert await world.look._client.delete(world.look._risk_key(world.uid)) == 1
     if marker == "old":
         key = marker_key("removal", world.sid)
         value = json.loads(await world.look._client.get(key))

@@ -6,24 +6,23 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-27 16:13 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-27 18:02 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 to W4 are landed on the session branch (W4 as `514cabe`, 06:50 UTC). The final W5 tree is `9a837e0` in the worktree `w4fix`; it is not landed yet. HEAD is `003f387`. `main` is `1a720d3` and is untouched; no merge to `main`, no pull request, no deploy; clinical sign-off later.
-- **Tracker (set by the controller):** 330 of 334 done; 2 in review (WS-01.11 coverage floors; WS-05.19 AWS gate run); 1 in progress (WS-03.15 removal half); 1 to do (WS-12.13, owner).
-- **Joined in `w4fix`:** WS-15.F5; WS-08.F4; WS-08.F5; WS-15.F6.
-- **Live run on `19befe1` and before:** 192 of 192 passed. Coverage: total 88.7; every floor holds. Two real reds found and fixed.
-- **Running on `9a837e0`:** all unit suites with coverage; all container groups; live strict and dev.
-- **Next:** land W5 in one commit; mark WS-01.11 done; update CLAUDE.md state (controller).
-- **Deployment order:** therapy-service before or together with the orchestrator; memory-service together with the orchestrator; analytics together with user-service.
-- **For the app team:** `POST /users/me/password` can answer `200` with `google_link_removed` as well as `204` (sentence in `docs/api/auth.md` of the W5 tree).
-- **Waiting for the owner:** WS-12.13 and the removal half of WS-03.15 (delete unused files); WS-05.19 (AWS: X-01, X-07); X-05 (on-call clinicians); X-06 (legal); X-15 and X-04 (clinician sign-off after the launch).
+- **Phase:** W0 to W5 are on the branch `claude/sleepy-bell-1va8qc`. The commit "W5 landed" (2026-12-27, 18:09 UTC) has all of it. `main` is `1a720d3` and is untouched. The owner merges the PR at the end.
+- **Evidence on the final tree:** all 28 unit suites 52,021 passed (the one red, `test_mvp_008 [.venv/x]`, comes from a worktree's linked `.venv`); coverage 88.6, every floor holds; container groups 3,899 passed; `solace_testing` 1,349; `tests/build` 471; live 166 of 166. No file and no test lost.
+- **No lane is running; none is unfinished.** Every patch in `exec-state/wip/` and `exec-state/pending/` has landed. Never apply one again.
+- **Tracker (set by the controller):** 331 of 334 done.
+- **Left, all for the owner:** WS-05.19 (AWS release gate; X-01, X-07); WS-12.13 and the removal half of WS-03.15 (delete unused files and settings).
+- **Before the launch (owner):** X-05; X-01 and X-07; X-06; the SMS provider under a BAA; the pilot user list. The mobile app is connected then. **After the launch:** X-15 and X-04.
+- **To rehearse on the staging host:** the restore checklist and the rollback.
+- **Resume:** nothing to restore; start with "Left, all for the owner" in `exec-state/HANDOVER.md`.
 
 ## Progress
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **330 / 334** (active 3, blocked 0, deferred 0).
-- Register entries fixed: **346 / 351**.
+- Tasks done: **331 / 334** (active 2, blocked 0, deferred 0).
+- Register entries fixed: **347 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 
 <!-- mvp:summary:end -->

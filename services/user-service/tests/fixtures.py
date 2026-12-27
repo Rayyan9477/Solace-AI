@@ -149,6 +149,17 @@ class InMemoryUserRepository(UserRepository):
             user.updated_at = _now()
             return True
 
+    async def change_password(
+        self, user_id: UUID, *, old_hash: str, new_hash: str, oauth_account_repository: Any,
+    ) -> int | None:
+        """Replace the password hash, then delete the links; both or neither."""
+        if self._live(user_id) is None:
+            return None
+        async with self.all_or_nothing(user_id, oauth_account_repository):
+            if not await self.replace_password_hash(user_id, old_hash=old_hash, new_hash=new_hash):
+                return None
+            return await oauth_account_repository.delete_for_user(user_id)
+
     async def reset_password(self, user_id: UUID, new_hash: str, *, conn: Any = None) -> bool:
         """Store the new password, unlock the account and mark the address verified."""
         async with self._lock:
@@ -162,6 +173,20 @@ class InMemoryUserRepository(UserRepository):
                 user.status = AccountStatus.ACTIVE
             user.updated_at = _now()
             return True
+
+    async def close_credentials(
+        self, user_id: UUID, unusable_hash: str | None, *, mfa_repository: Any, oauth_account_repository: Any,
+    ) -> dict[str, int] | None:
+        """Delete the second factor and the links, then replace the password: a deletion that fails leaves all three."""
+        user = self._live(user_id)
+        if user is None:
+            return None
+        async with self.all_or_nothing(user_id, oauth_account_repository, mfa_repository):
+            deleted = {"identity_mfa": await mfa_repository.delete_for_user(user_id),
+                       "oauth_accounts": await oauth_account_repository.delete_for_user(user_id)}
+            async with self._lock:
+                user.password_hash, user.updated_at = unusable_hash or user.password_hash, _now()
+        return deleted
 
     async def mark_email_verified(self, user_id: UUID) -> User:
         """Mark the email address verified; only a pending account becomes active."""

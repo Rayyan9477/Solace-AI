@@ -191,7 +191,9 @@ async def test_mvp_104_the_code_payload_holds_no_address_and_no_token():
     async with client_for(app) as c:
         payload = await state.oauth_code_store.take(await _code(c))
     user = await state.user_repository.get_by_email("new@example.com")
-    assert payload == {"user_id": str(user.user_id), "amr": ["google"], "flow": "login"}
+    # the subject is Google's id of its own account: /exchange asks whether that one is still linked (WS-08.F4)
+    [(_provider, subject)] = state.oauth_account_repository._links
+    assert payload == {"user_id": str(user.user_id), "subject": subject, "amr": ["google"], "flow": "login"}
 
 
 async def test_mvp_104_the_callers_own_query_is_kept_and_the_answers_names_are_dropped():

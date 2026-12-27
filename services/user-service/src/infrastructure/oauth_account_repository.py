@@ -8,6 +8,9 @@ anyone is authenticated.
 A link begins and ends with its account (WS-14.F4): a sign-up stores both in one transaction, and the transaction that
 anonymises the account deletes its links. Deleting them earlier would shut out a user whose deletion then fails.
 
+At a sign-in only the second factor stands in the way of a link, not the password. So the links end with the credentials: at
+the operator's reset (WS-08.F4), and with every new password that the person sets (WS-08.F5).
+
 Architecture Layer: Infrastructure
 """
 from __future__ import annotations
@@ -59,6 +62,10 @@ class OAuthAccountRepository(Protocol):
         """
         ...
 
+    async def count_for_user(self, user_id: UUID) -> int:
+        """How many external identities sign in to the account."""
+        ...
+
     async def delete_for_user(self, user_id: UUID, *, conn: asyncpg.Connection | None = None) -> int:
         """Delete every link of the account; the number of links deleted. ``conn`` joins the caller's transaction."""
         ...
@@ -80,6 +87,10 @@ class InMemoryOAuthAccountRepository:
         """Link the identity to the account. ``password_hash`` is not checked here, and no transaction is joined."""
         if self._links.setdefault((provider, subject), user_id) != user_id:
             raise OAuthSubjectAlreadyLinked
+
+    async def count_for_user(self, user_id: UUID) -> int:
+        """How many external identities sign in to the account."""
+        return sum(owner == user_id for owner in self._links.values())
 
     async def delete_for_user(self, user_id: UUID, *, conn: Any = None) -> int:
         """Delete every link of the account."""
@@ -130,6 +141,11 @@ class PostgresOAuthAccountRepository:
         if owner != user_id:
             raise OAuthSubjectAlreadyLinked
         logger.debug("oauth_account_linked_postgres", user_id=str(user_id), provider=provider)
+
+    async def count_for_user(self, user_id: UUID) -> int:
+        """How many external identities sign in to the account."""
+        async with ConnectionPoolManager.acquire(self._pool_name) as conn:
+            return await conn.fetchval("SELECT count(*) FROM public.oauth_accounts WHERE user_id = $1", user_id)
 
     async def delete_for_user(self, user_id: UUID, *, conn: asyncpg.Connection | None = None) -> int:
         """Delete every link of the account."""

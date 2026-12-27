@@ -150,7 +150,8 @@ async def test_mvp_078_first_turn_starts_a_session_then_messages_it(therapy, reg
     assert message == {
         "session_id": SID, "user_id": USER, "message": "I need coping strategies",
         "conversation_history": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi there"}],
-        "locale": "en-US"}
+        "locale": "en-US", "chat_session_id": str(uuid5(NAMESPACE_URL, "solace:session:s1")), "risk_level": "NONE",
+        "crisis_watch": None, "crisis_watch_unknown": False}
     assert_request_matches(_contract("session_start.json"), therapy.log[0])
     assert_request_matches(_contract("message.json"), therapy.log[1])
     assert _content(out) == TEXT and not _fell_back(out)

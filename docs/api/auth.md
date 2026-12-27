@@ -167,6 +167,11 @@ Answer: `200`. It gives no tokens, so log in next:
 ```
 
 - It logs out **every device** and ends every other reset link and set-password link of the account.
+- It removes every link to a Google account, because somebody else may have made one. If there was one, the answer has one more field:
+  `{"status": "password_reset", "google_link_removed": true}`. Then say "Google sign-in was removed. Log in with the email address of this
+  account and your new password. If your Google account has the same address, you can sign in with Google again and link it with that
+  password". Offer the password first: a Google account with [another address](#a-google-account-with-another-address) opens a new
+  account. Without the field there was no link, and there is nothing to say.
 - It verifies the address and lifts the lock after wrong passwords. A suspended account stays suspended.
 - It does not change the second factor: the next login asks for a code as before.
 
@@ -174,7 +179,7 @@ Answer: `200`. It gives no tokens, so log in next:
 |---|---|---|---|
 | 400 | `INVALID_RESET_TOKEN` | The link is unknown, expired or used, or there is a newer one | Offer a new link |
 | 422 | `VALIDATION_ERROR` | The new password is too weak. The link still works | Ask for another password |
-| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: the password could not be stored, or it was changed and some devices may still be logged in | Send the same request again. If that is a 400, offer a new link: another reset logs the devices out |
+| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: the password could not be stored, or it was changed and some devices may still be logged in. It also says when Google sign-in has to be linked again: show it | Send the same request again. If that is a 400, offer a new link: another reset logs the devices out |
 
 Limit: 10 a minute, together with account-setup.
 
@@ -195,6 +200,11 @@ Needs an access token. Body: `current_password` and `new_password` (the rules of
 Answer: `204`. It logs out **every device, this one included**, so log in again with the new password. A reset link that was not used
 yet stops working.
 
+It also removes every link to a Google account, because somebody else may have made one. If there was one, the answer is `200` with
+`{"google_link_removed": true}` instead. Then say "Google sign-in was removed. Log in with the email address of this account and your new
+password. If your Google account has the same address, you can sign in with Google again and link it with that password". Offer the
+password first: a Google account with [another address](#a-google-account-with-another-address) opens a new account.
+
 The fifth wrong password within 15 minutes ends this session. Wrong passwords and codes of reauth count too. The user's other sessions go
 on, and the login is not locked.
 
@@ -204,7 +214,7 @@ on, and the login is not locked.
 | 400 | `CHANGE_FAILED` | The password could not be stored, or the account or its password changed in the meantime | Try again later, or log in again |
 | 401 | `SESSION_REVOKED` | Too many wrong passwords. This session is ended | Log in, or offer the reset link |
 | 401 | `INVALID_TOKEN` | The access token names no session (it is from an old version) | Log in |
-| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: nothing could be checked and nothing was changed, or the password was changed and some devices may still be logged in | Send the same request again |
+| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: nothing could be checked and nothing was changed, or the password was changed and some devices may still be logged in. It also says when Google sign-in has to be linked again: show it | Send the same request again |
 
 Limit: 5 a minute.
 
@@ -483,7 +493,9 @@ All four routes are a 404 `NOT_FOUND` unless the operator configured Google. The
 
 A Google account belongs to one account here by Google's own ID for it, never by its address. When an account with the same address
 exists and is not linked yet, step 2 ends with `?error=account_link_required&link_code=...` instead: ask for that account's password and
-post both to `/link`, which answers with the token pair. This is needed once; later sign-ins get a `code`.
+post both to `/link`, which answers with the token pair. This is needed once, and again after a new password; later sign-ins get a `code`.
+After a new password it works only for a Google account with the same address, not for one with
+[another address](#a-google-account-with-another-address).
 
 **Check in step 3 that your app started this sign-in.** Otherwise somebody can send a user a link with the code of a foreign account,
 and the user then writes in that account. Put a random value of your own in the query of `redirect_uri`, for example
@@ -540,7 +552,7 @@ Body: `{"code": "<code of the redirect>"}`. Answer: `200` with a token pair whos
 | Status | Code | Meaning | What to do |
 |---|---|---|---|
 | 400 | `INVALID_CODE` | The code is unknown, used or older than 60 seconds | Start the sign-in again |
-| 401 | `ACCOUNT_UNAVAILABLE` | The account was suspended, locked or deleted in the meantime | Offer support |
+| 401 | `ACCOUNT_UNAVAILABLE` | The account was suspended, locked or deleted in the meantime, or it is not linked to this Google account any more | Start the sign-in again once; if it ends the same way, offer support |
 | 503 | `IDENTITY_BACKEND_UNAVAILABLE` | No session could be started, and the code may be used up | Start the sign-in again later |
 
 Limit: 30 a minute, together with start, callback and link.
@@ -557,7 +569,7 @@ a 422 does not use it up.
 
 | Status | Code | Meaning | What to do |
 |---|---|---|---|
-| 400 | `INVALID_CODE` | The code is unknown, used, older than 5 minutes, or a `code` for `/exchange` | Start the sign-in again |
+| 400 | `INVALID_CODE` | The code is unknown, used, older than 5 minutes, or a `code` for `/exchange`. Or the password was right, and it is newer than the code | Start the sign-in again |
 | 401 | `INVALID_CREDENTIALS` | Wrong password, or an account that is locked, suspended or deleted. The answer does not tell which | Start the sign-in again and ask again, or offer support |
 | 409 | `OAUTH_SUBJECT_LINKED` | The Google account was linked to another account in the meantime. Nothing was linked | Start the sign-in again; it opens that account |
 | 503 | `IDENTITY_BACKEND_UNAVAILABLE` | No session could be started. The Google account may be linked already | Start the sign-in again later |
@@ -567,7 +579,21 @@ A wrong password counts like one at login: five lock the account for 30 minutes.
 The password of an account that somebody else registered with the user's address is unknown to the user. Offer `/auth/password/forgot`: the
 mail goes to the user, the reset ends the other person's access, and the new password then links the Google account.
 
+A new password ends every link of the account to a Google account, and every `code` and `link_code` from before it: after
+`/auth/password/reset` and after `/users/me/password`. So does an operator who resets the credentials of an account (a lost second factor,
+or an account that somebody else had). The next Google sign-in then ends with `account_link_required` again, if the address of the Google
+account is still the address of the account here. If not, see [below](#a-google-account-with-another-address).
+
 Limit: 30 a minute, together with start, callback and exchange.
+
+### A Google account with another address
+
+A linked Google account keeps opening its account when its address at Google changes, because Google's own ID decides. Once a new password
+or an operator has ended the link, only the address leads to the account. A Google account with another address then gets no
+`account_link_required`: the sign-in makes a new, empty account and answers with a `code` like any other. The Google account belongs to
+that new account from then on, and no route links it to the old one. The old account and its history are still there: the user logs in with
+the email address of the account and the new password. So offer that login first after `google_link_removed`, and to a user who finds their
+account empty after a Google sign-in.
 
 ### Settings of the operator
 

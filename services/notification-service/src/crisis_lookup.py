@@ -1,11 +1,15 @@
-"""Show an operator the open crisis alerts or the unresolved dead letters, with a row in the audit trail (WS-13.F6).
+"""Show an operator who may be waiting for a clinician, with a row in the audit trail (WS-13.F6, WS-13.F9).
 
-    python -m src.crisis_lookup {open-alerts,dead-letters} --operator LOGIN [--emergency]
+    python -m src.crisis_lookup {open-alerts,dead-letters,unsent-events} --operator LOGIN [--emergency]
+
+``open-alerts``: the alerts that nobody has acknowledged. ``dead-letters``: the events that notification-service could not
+handle, and the crisis events that a service gave up sending. ``unsent-events``: the crisis events on their way, which still
+wait in the outbox of a service, or are in Kafka and notification-service has not handled them.
 
 An operator runs it inside the notification-service container. It writes one PHI_READ row for each patient it is about to
 show, then prints the table. When a row cannot be written it prints nothing and says why; ``--emergency`` prints all the
 same, and logs every row that is missing. Stdout is the table only. Everything else goes to stderr: JSON logs, and on
-failure one last ``crisis_lookup: ...`` line.
+failure one last ``crisis_lookup: ...`` line. An empty table has such a line too: it says where the view looked.
 
 Exit codes: 0 shown; 1 failed or interrupted, nothing is shown; 2 bad arguments; 3 shown in an emergency without all rows.
 See docs/runbooks/crisis-escalation.md.
@@ -48,26 +52,53 @@ _LOGIN = re.compile(r"[A-Za-z][A-Za-z0-9._-]{1,63}")
 
 @dataclass(frozen=True)
 class View:
-    """What can be shown: the query, whose ``user_id`` is the patient, and what a row of the trail calls it."""
+    """What can be shown: the query, whose ``user_id`` is the patient, what a row of the trail calls it, and what an empty
+    answer says."""
 
     sql: str
     columns: tuple[str, ...]
     resource_type: str
+    when_empty: str
 
 
-def _view(columns: str, source: str, resource_type: str) -> View:
-    return View(f"SELECT {columns} FROM {source}", tuple(columns.split(", ")), resource_type)
+def _view(columns: str, source: str, resource_type: str, when_empty: str) -> View:
+    names = tuple(column.rsplit(" AS ", 1)[-1] for column in columns.split(", "))
+    return View(f"SELECT {columns} FROM {source}", names, resource_type, when_empty)
 
 
-# Neither table is under row level security, and neither query reads what a patient wrote.
+# The events that page a clinician: ``solace_events.retention.CRISIS_PAGE_EVENT_TYPES``.
+_PAGES = "event_type IN ('safety.crisis.detected', 'safety.escalation.triggered')"
+
+# No table is under row level security, and no query reads what a patient wrote. The runbook has each query for psql too.
 VIEWS = {
     "open-alerts": _view(
         "alert_id, user_id, max_level, opened_at, last_paged_at, page_count, pages_requested, repage_count",
-        "crisis_alerts WHERE status = 'open' ORDER BY opened_at", "crisis_alert"),
+        "crisis_alerts WHERE status = 'open' ORDER BY opened_at", "crisis_alert",
+        "no row: no alert is open. This view shows no event that did not reach notification-service, or that it has not "
+        "handled yet: look at dead-letters and unsent-events too"),
     "dead-letters": _view(
-        "id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type",
-        "event_dead_letter WHERE consumer_group = 'solace-group-notifications' AND NOT resolved ORDER BY dlq_entry_at",
-        "event_dead_letter"),
+        "id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type, consumer_group",
+        "event_dead_letter WHERE NOT resolved AND (consumer_group = 'solace-group-notifications' "
+        f"OR (consumer_group LIKE 'outbox:%' AND {_PAGES})) ORDER BY dlq_entry_at",
+        "event_dead_letter",
+        "no row in the group solace-group-notifications, and no crisis event in a group outbox:<service>, of any service. "
+        "Other groups are not looked at. An event that still waits to be sent or handled is in unsent-events"),
+    # A FAILED row has a dead letter, which the other view shows until it is resolved. One without any is shown here.
+    # A PUBLISHED row is in Kafka. notification-service writes a ledger row once it has handled the event, or a dead letter;
+    # with neither nobody was told. The outbox and Kafka keep an event for 7 days, the ledger for 30.
+    "unsent-events": _view(
+        "id, event_type, aggregate_id AS user_id, created_at, status, retry_count, next_retry_at, source_service",
+        f"event_outbox AS event WHERE {_PAGES} AND (status IN ('PENDING', 'PUBLISHING') OR (status = 'FAILED' AND NOT EXISTS "  # noqa: S608 - constants of this module
+        "(SELECT 1 FROM event_dead_letter AS letter WHERE letter.user_id = event.aggregate_id AND letter.event_id = "
+        "event.event_id AND letter.consumer_group = 'outbox:' || event.source_service)) OR (status = 'PUBLISHED' AND "
+        "published_at > now() - interval '7 days' AND NOT EXISTS (SELECT 1 FROM processed_events AS done WHERE done.event_id = "
+        "event.event_id AND done.consumer_group = 'solace-group-notifications') AND NOT EXISTS (SELECT 1 FROM event_dead_letter "
+        "AS letter WHERE letter.user_id = event.aggregate_id AND letter.event_id = event.event_id AND letter.consumer_group = "
+        "'solace-group-notifications'))) ORDER BY created_at",
+        "event_outbox",
+        "no row: no crisis event waits in event_outbox, of every service, and none of the last 7 days is in Kafka and not "
+        "handled by notification-service. An event that one of them gave up is in dead-letters, and one that could not be stored "
+        "is in the logs of the service only"),
 }
 
 # Errors whose text names settings only, never their values.
@@ -86,8 +117,9 @@ class _Parser(argparse.ArgumentParser):
     """An argument parser whose errors never repeat what the operator typed."""
 
     def error(self, message: str) -> NoReturn:
-        raise LookupCliError(EXIT_USAGE, "usage: {open-alerts,dead-letters} --operator LOGIN [--emergency]; the login is 2 "
-                                         "to 64 letters, digits, dots, hyphens or underscores, and starts with a letter")
+        raise LookupCliError(EXIT_USAGE, "usage: {open-alerts,dead-letters,unsent-events} --operator LOGIN [--emergency]; the "
+                                         "login is 2 to 64 letters, digits, dots, hyphens or underscores, and starts with "
+                                         "a letter")
 
 
 def _login(value: str) -> str:
@@ -99,7 +131,8 @@ def _login(value: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     """The command line."""
     parser = _Parser(prog="crisis_lookup", allow_abbrev=False,
-                     description="Show the open crisis alerts or the unresolved dead letters; the audit trail names you.")
+                     description="Show the open crisis alerts, the unresolved dead letters or the crisis events that wait "
+                                 "to be sent or handled; the audit trail names you.")
     parser.add_argument("view", choices=sorted(VIEWS))
     parser.add_argument("--operator", required=True, type=_login, help="your own work login, for example j.doe")
     parser.add_argument("--emergency", action="store_true", help="show the patients also when the trail cannot be written")
@@ -137,8 +170,8 @@ async def _write_rows(args: argparse.Namespace, patients: Mapping[UUID, int], po
     return stopped
 
 
-async def look_up(args: argparse.Namespace, pool: Any) -> tuple[str, bool]:
-    """The table of ``args.view``, once every patient in it has a row, and whether all of them have.
+async def look_up(args: argparse.Namespace, pool: Any) -> tuple[str, bool, str | None]:
+    """The table of ``args.view``, once every patient in it has a row, whether all of them have, and where an empty one looked.
 
     Raises:
         LookupCliError: a row could not be written, and this is no emergency.
@@ -150,7 +183,7 @@ async def look_up(args: argparse.Namespace, pool: Any) -> tuple[str, bool]:
         raise LookupCliError(
             EXIT_ERROR, f"the audit trail could not be written ({stopped}), so nothing is shown; try again, or add "
                         "--emergency when a person may be in danger")
-    return _table(VIEWS[args.view].columns, rows), stopped is None
+    return _table(VIEWS[args.view].columns, rows), stopped is None, None if rows else VIEWS[args.view].when_empty
 
 
 def _cell(value: Any) -> str:
@@ -179,7 +212,7 @@ def _is_strict() -> bool:
     return is_strict_environment(_environment()) or is_strict_environment()
 
 
-async def _run(args: argparse.Namespace, pool_factory: PoolFactory | None) -> tuple[str, bool]:
+async def _run(args: argparse.Namespace, pool_factory: PoolFactory | None) -> tuple[str, bool, str | None]:
     if pool_factory is not None:
         pool, close = await pool_factory()
     else:
@@ -215,7 +248,7 @@ def main(argv: Sequence[str] | None = None, *, pool_factory: PoolFactory | None 
         with contextlib.redirect_stdout(sys.stderr):
             if configure_logging:
                 _configure_stderr_logging()
-            table, audited = asyncio.run(_run(args, pool_factory))
+            table, audited, message = asyncio.run(_run(args, pool_factory))
         if not audited:
             code, message = EXIT_UNAUDITED, ("shown without a row in the audit trail for every patient: write your name, the "
                                              "time and the ids above into the incident record")

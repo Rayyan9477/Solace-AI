@@ -3,12 +3,14 @@
 Every file is a real ``to_dict()`` output of its ``EVENT_REGISTRY`` class whose IF-06 rules hold, and the
 crisis chain names every producer that can page notification-service. Producers verify their real events
 against these files with ``verify_event_producer``; notification verifies its handler with
-``verify_event_consumer``. The erasure chain (IF-16, D-24) pins ``user.deleted`` into every PHI service and each
+``verify_event_consumer``. The erasure chain (IF-16, D-24) pins ``user.deleted`` into every service that
+holds a user's data (analytics: its dead letters, WS-18.F2) and each
 service's ``user.erasure.completed`` back into user-service. Synthetic data only.
 """
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -21,7 +23,7 @@ pytestmark = pytest.mark.contract  # the contract tier runs tests/contracts with
 CONTRACTS = Path(__file__).resolve().parent
 CRISIS_EVENTS = {"safety.crisis.detected", "safety.escalation.triggered", "safety.assessment.completed"}
 PHI_SERVICES = {"orchestrator-service", "safety-service", "therapy-service", "diagnosis-service", "memory-service",
-                "personality-service", "notification-service"}
+                "personality-service", "notification-service", "analytics-service"}
 # The stores each service reports (D-24). Every one also erases its own event rows.
 ERASURE_STORES = {
     "orchestrator-service": {"orchestrator_checkpoints", "orchestrator_threads"},
@@ -33,6 +35,7 @@ ERASURE_STORES = {
     "personality-service": {"personality_postgres"},
     "notification-service": {"notification_delivery_records", "notification_risk_windows",
                              "crisis_episodes_pseudonymized"},
+    "analytics-service": set(),
 }
 
 
@@ -90,6 +93,13 @@ def test_erasure_chain_covers_every_phi_service():
     assert {c.producer for c in deleted} == {c.consumer for c in completed} == {"user-service"}
 
 
+def test_the_guide_names_every_service_of_the_erasure_chain():
+    """Who adds a participant follows the README: a service that it leaves out is taken for one that does not belong."""
+    guide = (CONTRACTS / "README.md").read_text(encoding="utf-8")
+    section = guide.split("## The erasure chain", 1)[1].split("\n## ", 1)[0]
+    assert set(re.findall(r"`([a-z]+-service)`", section)) == PHI_SERVICES
+
+
 def test_erasure_chain_contracts_carry_their_rules():
     deleted, completed = _erasure_chain()
     assert deleted and completed
@@ -103,7 +113,7 @@ def test_erasure_chain_contracts_carry_their_rules():
 
 
 def test_erasure_chain_examples_are_one_request():
-    """One ``user.deleted`` reaches all seven; each answer names that request and that event (IF-16).
+    """One ``user.deleted`` reaches all eight; each answer names that request and that event (IF-16).
 
     A contract rule cannot compare two fields, so the equalities are held here.
     """
