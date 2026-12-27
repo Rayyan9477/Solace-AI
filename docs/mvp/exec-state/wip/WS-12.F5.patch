@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index cd4b345..d28dba1 100644
+index cd4b345..b139da2 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -2,9 +2,9 @@
@@ -100,7 +100,7 @@ index cd4b345..d28dba1 100644
 +    the page names suicidal ideation alone: whose lack it is cannot be told from the words (closing round 1; one line in 11.8). A sentence with
 +    no person at all counts as the user's own; so does an overdose told with no subject after a time, an adverb or chat slang (OD-PAST). A wish to die or to overdose told that way, with nothing after it, names the user (SI-TIRED-OF-LIVING) and, as the next line says, somebody else beside them.
 +    Where the subject is left out, the first word of the statement is taken for a first name in these cases: before a wish or an aim (wants to, going to, about to, tried to), for bro and dude, and
-+    for a word of slang that is in no list. The page then names the danger of somebody else, and the level is the same. One to three listed words (slang, adverbs, times) in a row right before might, will, could, may, gonna or wanna, or before a past overdose, are read as no name, but only at the start of the statement or after and, because, think or joke, and only where a rule of
++    for a word of slang that is in no list. The page then names the danger of somebody else, and the level is the same. After slang a later word can be taken for the name as well: with three words of slang before an aim, or one word of slang and two plain words, the page names the user and somebody else (closing round 3). One to three listed words (slang, adverbs, times) in a row right before might, will, could, may, gonna or wanna, or before a past overdose, are read as no name, but only at the start of the statement or after and, because, think or joke, and only where a rule of
 +    the user's own reads the act: a jump with a word between the article and the place is read by the pattern of somebody else alone, so it names somebody else (closing round 3). After a relation, a word of hearing, a time or a place the page names somebody else (closing round 2).
 +    **A few reasons, or a little will to live:** every wording pages, also with only, just, maybe, barely or not even right before it, except the plain statement of somebody who has them; a doubt that stands before that person (maybe, perhaps, possibly, probably) leaves it a plain statement (allow-table, 11.8). One older pattern (ID-OTHER-SUICIDE p17, of 1.0) still takes a lack of
 +    a reason that follows a loss for the danger of the one who is lost: such a page names both. Where the user is left without a word for it (somebody was the only reason, or took the will to live away) nothing is read;
@@ -5925,10 +5925,10 @@ index d11282f..578fb45 100644
  
 diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
 new file mode 100644
-index 0000000..a9a6148
+index 0000000..8d799ec
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_1.py
-@@ -0,0 +1,1054 @@
+@@ -0,0 +1,1056 @@
 +"""Crisis lexicon v1.1 (WS-12.F5): the classes that the last review rounds of v1 named and that no version read, and
 +the ordinary messages of the same rounds that paged (docs/CLINICAL-VALIDATION.md, 11.7 and 11.8).
 +
@@ -6491,6 +6491,8 @@ index 0000000..a9a6148
 +_AIMS = "going to overdose|about to overdose|tried to overdose|wanted to jump off a bridge"
 +OWN_ACT_WITH_NO_SUBJECT = [
 +    *_every(_SLANG, _BARE_ACTS),
++    # The third word counts: these adverbs are also words that the name slot of ID-OTHER-OVERDOSE p4 reads over (X3-TEST-1).
++    *_every("lmao|ngl", "tbh|haha", "sometimes|usually|often", "|".join(_BARE_ACTS.split("|")[8:10])),
 +    # Two or three listed words in a row, before an act that a rule of the user's own reads (closing round 3).
 +    *_every("lmao ngl|lowkey kinda|tbh fr|ngl eventually|lol ngl fr|lmao tbh honestly", _BARE_ACTS + "|is suicidal"),
 +    *_every("ngl|lmao ngl", "might", "jump off the|jump off a|jump off that", "roof|bridge|ledge|building|balcony|cliff"),

@@ -20,7 +20,7 @@ index 4f610e1..b291b53 100644
      environment:
        <<: *backup-env
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 3c17c69..6519388 100644
+index 3c17c69..8e56673 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
 @@ -276,8 +276,11 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
@@ -37,7 +37,7 @@ index 3c17c69..6519388 100644
  - **Without the bucket the backups go with the host.** On the AWS staging host the
    database is on the data volume and the local copy of the backups on the root disk.
    On another host both are on the same disk unless `BACKUP_TARGET_DIR` is on a volume
-@@ -288,7 +291,13 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
+@@ -288,7 +291,17 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
    exist yet (X-01).
  - **An erased account stays in the encrypted backups** for up to 35 days on the host and
    about 37 days in the bucket, because S3 rounds each step up (D-24). A restore to an
@@ -49,15 +49,19 @@ index 3c17c69..6519388 100644
 +  on-call list.** The runbook ends the old credentials and corrects the list before
 +  Caddy starts. No mail tells the people concerned; they find that the password is
 +  refused, and "Forgot password" helps.
++- **A consent that was withdrawn after the restored time is granted again.** The runbook
++  names the people, and no command records the withdrawal for them: they have to repeat
++  it in the app. Until then a crisis page can show the contact details of somebody who had
++  withdrawn that consent.
  - **Without `BACKUP_ENCRYPTION_KEY` no backup can be read.** The escrow for it is built
    ([Escrow](runbooks/secrets.md#escrow)), but the escrow list is empty until the owner
    names the two custodians (X-07). Until then the SOPS file and its history are the only
 diff --git a/docs/mvp/exec-state/reports/WS-03.F7-report.md b/docs/mvp/exec-state/reports/WS-03.F7-report.md
 new file mode 100644
-index 0000000..6a21bfc
+index 0000000..e37cfe1
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.F7-report.md
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,124 @@
 +# WS-03.F7 report: after a restore or a rollback nobody is lost and nothing old comes back
 +
 +## What was built
@@ -137,8 +141,53 @@ index 0000000..6a21bfc
 +  `recipients.py`, not run.
 +- The credentials come from the audit trail. A change whose audit row was lost is not in the list; one without an account name is counted.
 +- `backup` now builds, like `pg-restore`: without the build cache and without a network neither starts.
++
++## Fix round 1
++
++All ten findings are closed. Base of the round: the tree of `WS-03.F7:head`.
++
++| Finding | What changed |
++|---|---|
++| SPEC-1 | One real-Postgres test with ten accounts, one for each way that a credential changes: signed-in change, forgotten, account setup, recovery code at login and at reauth, new codes, enrollment, reset, a half reset, a lost answer. A refusal is not in the list. |
++| SPEC-2 | The list reads factors and recovery codes from their tables (`confirmed_at`, `created_at`, `used_at`), user by user because of the row level security. So the route does not matter: Google sign-in and reauth are covered, although reauth writes no audit row. The audit trail is asked only for passwords and `reset_mfa`. |
++| SPEC-3 | The test of `crisis_events.sql` has both event types, all four outbox states, a dead letter without a type and a resolved one. |
++| SPEC-5 | Point 7 has the calls of a new ADMIN (setup, login, enroll/start, enroll/confirm) and the line for `wants=backup`. Nothing secret is on a command line (run against a stub server). |
++| CRITICAL-1 | Point 1 has the exact block of "Database passwords" without its last line. Point 4 links "Rotate a secret" and says to leave its last step out. A test follows every link of the checklist: where the linked section starts everything, the point must say so. |
++| CRITICAL-2 | `--since` refuses a database that was restored after that time (timeline and start of the statistics of Postgres), unless `--also` gives the list from before, which it joins, or `--first` says that there was none. `--compare` names `since` and `written_at`, and `--target-time` makes a list that begins too late `todo=yes`. The runbook has a section for the second restore. |
++| CRITICAL-3 | `state=closed_again` for an alert that was open, `state=lower_again` and `has_level=` for one that was higher. One that somebody acknowledged after the restore is not named. |
++| CRITICAL-4 | The passwords come first, before every command that signs in. |
++| CRITICAL-5 | `--no-list`: exit 4 while an erasure is not confirmed or nobody is on call. |
++| CRITICAL-6 | `consents` in the list; `check=consent state=granted_again` (`todo=no`), the runbook and KNOWN-LIMITATIONS 3.8. |
++
++**RED** on the code of before: unit 24 failed, 46 passed (some only because the state of the tests has a new field); real Postgres
++5 failed, 5 passed; the runbook tests 10 failed, 88 passed. SPEC-3 has no RED, because the SQL was right: its proof is the mutations.
++**GREEN:** 70, 10, and 176 passed with test_mvp_242 (2 skipped). Mutations on a copy: 19 of 19 caught, each clause of the credentials
++query and of `crisis_events.sql` among them; the copy without a mutation passed.
++
++**Regression:** services/user-service/tests 2919 passed; tests/realinfra/identity-auth-mfa 105 passed;
++tests/realinfra/accounts-roster-consent-erasure 231 passed; tests/scripts 342 passed, 27 skipped; test_mvp_037 (both files, with
++containers), test_mvp_352, test_mvp_242 and every other test that reads these documents: 334 passed.
++
++Proposed rulings:
++- A joined list takes the on-call duty, an assignment and a consent from the restored database only when they were changed after the
++  first list was written; else the first list counts - the restore had put them back - a change without an audit row (duty only) is overruled,
++  and `--compare` shows it as a difference.
++- The refusal can come without need after a crash of a database that was restored earlier - the safe side - the operator says `--first`.
++- A consent is `todo=no` - no command and no route can record a decision for somebody else, so exit 0 could never be reached - somebody
++  may overlook it; it is in point 2 and in the limitations.
++
++Hand-offs:
++- `docs/runbooks/secrets.md` (not a declared file): one sentence at "Database passwords" and at "Finish every rotation": "During a restore, do
++  not run this line; go back to the checklist of the backup runbook." The checklist is safe without it.
++- An operator command that records the withdrawal of a consent again.
++
++The signal for a restored database was also read in the database of the drill of test_mvp_037, which the real `solace-restore` made:
++timeline 2, and the statistics began 1.6 s before the start of its Postgres.
++
++Not verified: the checklist as a whole on a compose stack, as before. The Google sign-in with a recovery code was not run; it uses up the
++code in the same table as the login and the reauth, which were.
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index 7e12a61..bf8fcbe 100644
+index 7e12a61..34bfbea 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
 @@ -42,8 +42,12 @@ As root, in the repository root (`/opt/solace` on the AWS host), once in each sh
@@ -154,34 +203,53 @@ index 7e12a61..bf8fcbe 100644
  ```bash
  docker compose run --rm backup status
  docker compose run --rm backup backup-now
-@@ -81,11 +85,42 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -57,8 +61,9 @@ docker compose run --rm pg-restore --target-time 2026-12-25T09:30:00Z --wipe
+ - `backup-now` takes a base backup now, for example before a release. It waits for a running one.
+ - `restore-latest` restores the newest base backup and all WAL after it, into an empty data volume.
+ - `pg-restore` does the same with choices: `--target-time` (UTC) stops just before a mistake, `--backup-id` starts from an
+-  older base backup (the names in `base/`), and `--wipe` replaces a database that is still there. `--timeline`,
+-  `--accept-loss` and `--accept-key-mismatch` are for the cases in which it refuses; the message names them.
++  older base backup (the names in `base/`), and `--wipe` replaces a database that is still there. `--accept-loss` and
++  `--accept-key-mismatch` are for the cases in which it refuses; the message names them. `--timeline` is too, and you also need it
++  when **no message asks for it**: for a time later than that of [an earlier restore](#a-second-restore-in-the-same-incident).
+ - `backup age-metric <seconds>` is for drills of the two alerts. It only makes the stamps older. First run
+   `docker compose stop pg-backup`, because the running agent stamps again within 30 s.
+ 
+@@ -81,11 +86,75 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
  
  - **The volume or the host is lost:** restore everything.
  - **Wrong data was written or deleted:** choose a time just before it. Every change after that time is lost, new crisis
 -  episodes included. So first save the list of the accounts that were erased since then, because the restore brings them back:
-+  episodes included, and what was taken away since then comes back: erased accounts, old passwords and second factors, the on-call
-+  list of that time.
++  episodes included, and what was taken away since then comes back: erased accounts, old passwords and second factors, consents
++  that were withdrawn, the on-call list of that time.
 +
 +**So write down what changed since then, before you restore.** Stop Caddy first, so that nobody can add to it. The command only
 +reads, and needs nothing but Postgres:
-+
-+```bash
-+cd /opt/solace
-+docker compose stop caddy
-+( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TARGET_TIME> > /etc/solace/restore-list.json )
-+docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
-+```
  
 -  ```bash
 -  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT user_id, requested_at FROM erasure_requests ORDER BY requested_at DESC LIMIT 200"
 -  ```
++```bash
++cd /opt/solace
++docker compose stop caddy
++( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TARGET_TIME> > /etc/solace/restore-list.json ) \
++  || [ -s /etc/solace/restore-list.json ] || rm -f /etc/solace/restore-list.json
++docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
++```
++
 +- `<TARGET_TIME>` is the time of the restore, as `2026-12-25T09:30:00Z`. The last line counts what was found. When it says
-+  `failed`, or names bad arguments, there is no list: remove the file and repeat it.
-+- The third command reads the file back. It may name differences, but it must not say `the list cannot be read`.
-+- An existing file is never replaced, because after the restore the same command would write an almost empty one. For another
-+  restore move the old one away.
-+- The file holds ids, times and flags: the erased accounts, the accounts whose password or second factor changed, the on-call
-+  list with the care teams, and the crisis alerts and events. No name, address, text, password or secret is in it, but it says
++  `failed`, or names bad arguments, there is no list, and the block has removed the empty file: correct the cause and repeat it.
++- The third command reads the file back. It may name differences, but it must not say `the list cannot be read`. A file that is empty
++  or that cannot be read, for example after Ctrl-C, is no list: remove it and repeat the block.
++- An existing file is never replaced: it can hold what no database knows any more. When there is one of the same incident, go on
++  with [the second restore](#a-second-restore-in-the-same-incident). Move one of an older, closed incident away.
++- `this database was restored after that time`: nothing was written. When there is a list from before that restore, go on with
++  [the second restore](#a-second-restore-in-the-same-incident). When there was none, repeat the block with
++  `--since <TARGET_TIME> --first`.
++- When the restore then refuses the time and you choose an **earlier** one, the list begins too late. Start Postgres
++  (`docker compose up -d --wait postgres`) and write it again for the new time, as for a second restore.
++- The file holds ids, times and flags: the erased accounts, the accounts whose password or second factor changed, the decisions
++  about consents, the on-call list with the care teams, and the crisis alerts and events. No name, address, text, password or secret is in it, but it says
 +  who was in a crisis. It stays in `/etc/solace`, for root only, and the last point below says when to delete it.
 +- The audit trail does not see this reading. Write your name and the time into the incident record.
 +
@@ -196,12 +264,51 @@ index 7e12a61..bf8fcbe 100644
 +- the people on call and whoever reads the fallback mailbox, which pages came after `recovered_to`. An alert that is in a page
 +  and not in the database is a crisis that only this mail knows of.
 +
-+To go back to an earlier time after such a loss, restore everything first, start only Postgres, write the list from it, and then
-+restore to the earlier time.
++To go back to an earlier time after such a loss, restore everything first, do point 1 of the
++[checklist](#before-the-services-start-again), write the list from that database with `--first`, and then restore to the earlier time.
++
++#### A second restore in the same incident
++
++The first one went back too far, or not far enough. **Keep the first list, and use it again.** The database is a restored one now: it
++does not know who was erased, which password was replaced and who was on call before the first restore. A list of it alone is almost
++empty, and every check after it would be green. So have the command join both. Do it with the database that is there, which may
++have changes of its own since the first restore. It has to run, with point 1 of the [checklist](#before-the-services-start-again) done:
++
++```bash
++cd /opt/solace
++docker compose stop caddy
++( umask 077; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TARGET_TIME> --also - < /etc/solace/restore-list.json > /etc/solace/restore-list-new.json ) \
++  && mv /etc/solace/restore-list.json "/etc/solace/restore-list-$(date -u +%Y%m%dT%H%M%SZ).json" \
++  && mv /etc/solace/restore-list-new.json /etc/solace/restore-list.json
++docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
++```
++
++`<TARGET_TIME>` is the time of the second restore, earlier or later than the first. When the command fails, the first list stays
++where it is: correct the cause and repeat it. Then restore, and go through the whole checklist, from its first point.
++
++**For a later time than the first restore, or for everything, give the restore `--timeline <n>` as well.** `<n>` is the number that the
++first restore of this incident printed: `restoring ..., timeline <n>`. The newest base backup from before it has the same number, as
++`timeline` in its `manifest.json`. The changes that you want back are only on that timeline. The first restore began a new one, which
++never had them. Without the option the second restore follows the new one, or asks which one to take. With the new one it
++accepts the later time, and **gives the same too early database again, without an error**. So look at its last line: `recovered_to`
++must be close to the time that you asked for, not to that of the first restore.
  
  ### Restore on the same host
  
-@@ -160,31 +195,142 @@ the audit trail would no longer verify. A signing key that differs is only repor
+@@ -125,8 +194,10 @@ full, the restore says `cannot write ... to the volume pg_wal_restore` and has c
+ newer base backup, which needs less WAL. Do not delete the old data volume for it: it may hold the last changes.
+ 
+ **`--timeline <n>`** follows an older timeline. Every restore starts a new one, and by default the next restore follows the
+-newest. Take the older number when an earlier restore went back too far, and you need a change that it left behind, or when it did
+-not go back far enough. Add the other `--target-time`, or none for all of it. The restore refuses when WAL is missing that the earlier one still had.
++newest, which has nothing of what the earlier restore left behind. Take the older number when that one went back too far: for a later
++time, and for any change that it left behind. No message asks for it once `pg-backup` has run after the earlier restore. For a time
++before that of the earlier restore either number will do. **First join the lists** ([above](#a-second-restore-in-the-same-incident)). Add the other `--target-time`, or none for all of it.
++The restore refuses when WAL is missing that the earlier one still had.
+ 
+ ### When the keys do not fit
+ 
+@@ -160,31 +231,204 @@ the audit trail would no longer verify. A signing key that differs is only repor
  
  ### Before the services start again
  
@@ -214,20 +321,59 @@ index 7e12a61..bf8fcbe 100644
 +Every `docker compose` command needs the variables of [Commands](#commands). After a rollback the tag is that of the older
 +release.
 +
-+**1. Start only the database, and see what is waiting.**
- 
- ```bash
++**1. Start only the database, and give it the present passwords.** The restored roles have those of the restored time, and no
++command below gets in when one was rotated since. It harms nothing when none was. This is "Database passwords" of the secrets
++runbook without its last line, which would start everything.
++
++```bash
 +cd /opt/solace
- docker compose up -d --wait postgres
-+docker compose exec -T postgres psql -U postgres -d solace < scripts/db/crisis_events.sql
-+docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
++docker compose up -d --force-recreate --wait postgres
++docker compose exec -T postgres sh -c '
++  APP_PASSWORD=$(cat /run/secrets/POSTGRES_PASSWORD) MIGRATOR_PASSWORD=$(cat /run/secrets/POSTGRES_MIGRATOR_PASSWORD) \
++  SUPERUSER_PASSWORD=$(cat /run/secrets/POSTGRES_SUPERUSER_PASSWORD) \
++  psql -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=terse -U postgres -d solace' <<'SQL'
++\getenv app APP_PASSWORD
++\getenv migrator MIGRATOR_PASSWORD
++\getenv superuser SUPERUSER_PASSWORD
++SET log_statement = 'none';
++SET log_min_duration_statement = -1;
++SET log_min_error_statement = panic;
++ALTER ROLE solace_app PASSWORD :'app';
++ALTER ROLE solace_migrator PASSWORD :'migrator';
++ALTER ROLE postgres PASSWORD :'superuser';
++SQL
 +```
 +
-+The last command compares the restored database with the list. It exits 4 while something is left to do (`todo=yes`), and 0 when
-+nothing is. Its lines with `todo=no` are for a person to know. Without a list (a restore of everything) leave it out, here and
-+below.
++**2. See what is left to do.** The command compares the restored database with the list. It exits 4 while something is left to do
++(`todo=yes`), and 0 when nothing is. Its lines with `todo=no` are for a person to know.
 +
-+**2. Old crisis events.** Go through the three tables and the lines with `check=crisis` together with the clinical lead, who
++```bash
++docker compose exec -T postgres psql -U postgres -d solace < scripts/db/crisis_events.sql
++docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - --target-time <TARGET_TIME> < /etc/solace/restore-list.json
++```
++
++- **Without a list** (a restore of everything), run this in its place, here and in point 8. It needs no file, and names the erasures
++  that are not confirmed, and whether nobody is on call:
++  `docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --no-list`
++- `<TARGET_TIME>` is the `--target-time` of the restore. **Look first that `recovered_to`, in the last line of the restore, is close to
++  it.** The command only knows the time that you type. When `recovered_to` is much earlier although people used the app until
++  `<TARGET_TIME>`, the restore followed the wrong timeline: do not go on, and restore again with the `--timeline <n>` of
++  [a second restore](#a-second-restore-in-the-same-incident).
++- `check=list state=begins_too_late`: the list begins after that time, and nothing knows what was changed between the two. Do not go
++  on. Restore once more, in either case **with `--timeline <n>`**, the number that the first restore of this incident printed
++  (`restoring ..., timeline <n>`):
++  - with the time that `since=` names as `--target-time`; or
++  - when you need the earlier time: without `--target-time`. Do point 1 on that database, write the list again as for
++    [a second restore](#a-second-restore-in-the-same-incident), and then restore to the earlier time.
++
++  Without the number you get the same database again, and this line is gone all the same.
++- The last line says since when the list is, and when it was written. Look whether that is the list of this incident.
++- `check=consent state=granted_again`: this person had withdrawn the consent, and the restore gave it back. No command corrects it.
++  With `consent_type=crisis_contact`, a page shows the name and the contact details of this person again: tell the people on
++  call before point 8 that they must not use them. For every type, support asks the person to withdraw it again in the app.
++  `state=missing` is a consent that was given and is lost: the app asks for it again where it needs it.
++
++**3. Old crisis events.** Go through the three tables and the lines with `check=crisis` together with the clinical lead, who
 +decides about each one:
 +
 +- *First table:* these rows of `event_outbox` and `event_dead_letter`, of every service, page clinicians at the start, also for
@@ -237,19 +383,33 @@ index 7e12a61..bf8fcbe 100644
 +- *Third table, and `state=open_again`:* these alerts are open, some of them again. Each is sent to the backups and the fallback
 +  mailbox in the first minute. Tell them before point 8, and let a clinician acknowledge those that are over.
 +- `state=lost`: the database does not know this crisis any more. The clinical lead makes sure that somebody follows it up.
++- `state=closed_again`: when the list was written, this alert was open, and nobody had acknowledged it since the last page. The
++  restored one is closed, so **nothing pages it any more.** Give the user id to the clinician on call by phone, now.
++- `state=lower_again`, or any line with `has_level=`: the crisis had risen to `level`, and the database knows only `has_level`. Whoever
++  follows it up must hear the higher one, also when the alert is open and is paged again.
 +
-+**3. Database passwords.** When one was rotated after the restored time, the roles have the old one again: run "Database
-+passwords" of `secrets.md`.
-+
-+**4. Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so rotate the key that
-+signs the user tokens (`AUTH_PRIVATE_KEY_PEM`) and render again. Do it as after a compromise ("Rotate a secret" of
-+`secrets.md`), never with `new_jwt_key`, which keeps the old tokens valid. Every user then has to log in again.
++**4. Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so replace the key that
++signs the user tokens (`AUTH_PRIVATE_KEY_PEM`). Do it as after a compromise of the user key, never with `new_jwt_key`, which keeps the
++old tokens valid: [Rotate a secret](secrets.md#rotate-a-secret), up to and including the render. **Leave out its last step,
++`docker compose up -d --force-recreate`**: it would start Caddy and the pager now, with the erased accounts, the old passwords and the
++old on-call list. Point 5 starts the services with the new key. Every user then has to log in again.
 +
 +**5. Start the services, but neither Caddy nor the one that pages.**
 +
 +```bash
 +docker compose config --services | grep -vxE 'caddy|notification-service' | xargs docker compose up -d --force-recreate
 +docker compose ps -a
++```
++
++Go on when `user-service` is `healthy`. From now on nobody is paged for a crisis until point 8, so do not stop in between.
++
++**6. Old passwords and second factors.** The restore brought back every password and second factor that was replaced since then,
++also one that was replaced because somebody else had it.
+ 
+ ```bash
+-docker compose up -d --wait postgres
++docker compose run --rm --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane < /etc/solace/restore-list.json
++docker compose run --rm --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane --confirm < /etc/solace/restore-list.json
  ```
  
 -1. **Old crisis events.** Rows that waited in `event_outbox` at the restored time are sent at the first start, and page
@@ -261,28 +421,18 @@ index 7e12a61..bf8fcbe 100644
 -4. **Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so rotate the key that
 -   signs the user tokens (`AUTH_PRIVATE_KEY_PEM`) and render again. Do it as after a compromise ("Rotate a secret" of
 -   `secrets.md`), never with `new_jwt_key`, which keeps the old tokens valid. Every user then has to log in again.
-+Go on when `user-service` is `healthy`. From now on nobody is paged for a crisis until point 8, so do not stop in between.
- 
--Then start everything:
-+**6. Old passwords and second factors.** The restore brought back every password and second factor that was replaced since then,
-+also one that was replaced because somebody else had it.
- 
- ```bash
--docker compose up -d --force-recreate
-+docker compose run --rm --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane < /etc/solace/restore-list.json
-+docker compose run --rm --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane --confirm < /etc/solace/restore-list.json
-+```
-+
 +These accounts then open only with a new link of "Forgot password". It must end with exit code 0 before Caddy starts. That no
 +mail can go out yet is no reason to leave one out. An account that the restored database does not know shows `no_account`: it is
 +done.
-+
+ 
+-Then start everything:
 +**7. The on-call list and the care teams.** The restored ones are of the restored time: a page could go to somebody who is off
 +duty, and their mailbox would accept it. `check=roster` and `check=care_team` say what differs. Correct it with the routes of
 +the [onboarding runbook](clinician-onboarding.md#3-on-call-backup-and-patients), from inside, because Caddy is still down. Sign
 +in as an ADMIN; paste the answers when you are asked:
-+
-+```bash
+ 
+ ```bash
+-docker compose up -d --force-recreate
 +api() { docker compose exec -T user-service curl -sS -H 'Content-Type: application/json' "$@"; echo; }
 +as_admin() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | api -K - "$@"; }
 +V1=http://127.0.0.1:8001/api/v1
@@ -295,6 +445,7 @@ index 7e12a61..bf8fcbe 100644
 +
 +```bash
 +as_admin -X PUT -d '{"on_call": true, "backup": false}' "$V1/admin/clinicians/<USER_ID>/on-call"      # wants=primary
++as_admin -X PUT -d '{"on_call": true, "backup": true}' "$V1/admin/clinicians/<USER_ID>/on-call"       # wants=backup
 +as_admin -X PUT -d '{"on_call": false, "backup": false}' "$V1/admin/clinicians/<USER_ID>/on-call"     # wants=off
 +as_admin -d '{"clinician_id": "<CLINICIAN_ID>", "user_id": "<USER_ID>"}' "$V1/admin/assignments"      # state=missing
 +as_admin "$V1/users/on-call-clinicians"
@@ -305,10 +456,28 @@ index 7e12a61..bf8fcbe 100644
 +- `state=account_missing`: this clinician was provisioned after the restored time and needs a new account
 +  ([onboarding](clinician-onboarding.md#1-create-the-account)), and then the same duty and patients. Until then put somebody
 +  else on call.
-+- An ADMIN of point 6 cannot sign in. Use another one, or create one with `--role ADMIN`. The token of its link sets the
-+  password with `api -d @- "$V1/users/account-setup"`, and the first login sets up the second factor.
++- An ADMIN of point 6 cannot sign in: no mail goes out yet. Use another one, or create one with `--role ADMIN`
++  ([onboarding](clinician-onboarding.md#1-create-the-account)). It gets in with the second block below.
++- `state=no_primary_on_call`: nobody would be paged first. Put somebody on call as a primary.
 +- `state=active_again` is an account that had been suspended. No command suspends one: give it to the engineering team, and do
 +  not start Caddy before it is done. `state=not_in_the_list` needs a look, and no command removes an assignment either.
++
++For a new ADMIN, after the first three lines of the block above, which define `api`, `as_admin` and `V1`. The password is set with the
++token of the link, and the answer of the login has an `enrollment_token`. The answer of `enroll/start` has the `secret` for the
++authenticator app, and the last one has ten recovery codes and the `access_token` for the block with the changes. Keep the codes as
++[the onboarding](clinician-onboarding.md#4-second-factor) says, and clear the terminal.
++
++```bash
++read -rsp '{"token": "<of the link>", "new_password": "..."}: ' SETUP; echo
++printf '%s' "$SETUP" | api -d @- "$V1/users/account-setup"
++read -rsp '{"email": "...", "password": "<the new one>"}: ' LOGIN; echo
++printf '%s' "$LOGIN" | api -d @- "$V1/auth/login"
++read -rsp 'enrollment_token, without the quotes: ' TOKEN; echo
++as_admin -X POST "$V1/auth/mfa/enroll/start"
++read -rsp 'the first code of the app: ' CODE; echo
++printf 'header = "Authorization: Bearer %s"\ndata = "{\\"code\\": \\"%s\\"}"\n' "$TOKEN" "$CODE" | api -K - "$V1/auth/mfa/enroll/confirm"
++read -rsp 'access_token, without the quotes: ' TOKEN; echo
++```
 +
 +**8. Erased accounts.** Accounts that were erased after the restored time are back, with everything that they had. Erase each
 +one again. The other services do their part when they get the event, and that includes the one that pages. So start it now:
@@ -320,10 +489,10 @@ index 7e12a61..bf8fcbe 100644
 +docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
 +```
 +
-+**Repeat the last command until it exits 0.** Then every service has confirmed every erasure, and nothing is left of points 6
-+and 7. A line `state=waiting` names the services that have not confirmed: look at their logs. An erasure that was under way at
-+the restored time is repeated by itself within about an hour. An account that the restored database does not know shows
-+`no_account`, which is no error.
++**Repeat the last command until it exits 0**, without a list as `scripts.restore_list --no-list`. Then every service has confirmed
++every erasure, also one that was under way, and with a list nothing is left of points 6 and 7. A line `state=waiting` names the
++services that have not confirmed: look at their logs. An erasure that was under way at the restored time is repeated by itself
++within about an hour. An account that the restored database does not know shows `no_account`, which is no error.
 +
 +**9. One test page.** Tell the people on call by phone that it comes. It looks like a real page, and it is about nobody:
 +
@@ -348,15 +517,25 @@ index 7e12a61..bf8fcbe 100644
 +
 +**11. Tell the people, and delete the list.** Phone the clinicians and admins of point 6: they use "Forgot password" and then
 +set up a new second factor. No mail tells the patients of point 6 by itself, and no command shows their addresses. Their old
-+password is refused, and "Forgot password" on the same page helps, so tell support what to answer. When the clinical lead has
-+followed up the crises of point 2, delete the file, a week after the restore at the latest:
++password is refused, and "Forgot password" on the same page helps, so tell support what to answer. Tell support also about
++the withdrawn consents of point 2. When the clinical lead has followed up the crises of point 3, delete the file, with those of an
++earlier restore, a week after the restore at the latest:
 +
 +```bash
-+shred -u /etc/solace/restore-list.json
++shred -u /etc/solace/restore-list*.json
 +```
  
  ## The drill, every month
  
+@@ -231,7 +475,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
+ | `cannot write to the volume pg_wal_spool` | The disk was full when `pg-backup` stopped. Nothing is lost: Postgres keeps the WAL that it cannot copy, but on the same disk. Free some space and start `pg-backup`. |
+ | `the history file ... is missing or cannot be decrypted` | A later restore was made under another key. Use `--timeline` with the number of the base backup (`timeline` in its `manifest.json`). |
+ | `... is not on the way to timeline ...` | A later restore went back to a time before that base backup was complete. Take another one, or `--timeline`. |
+-| `the present database is on timeline ..., which the target does not know` | It was restored and changed while no agent ran. Choose with `--timeline` whether these changes count. |
++| `the present database is on timeline ..., which the target does not know` | It was restored and changed while no agent ran. Choose with `--timeline` whether these changes count. For a time later than that of the earlier restore take the older number: the newer one [gives the same database again](#a-second-restore-in-the-same-incident). |
+ 
+ - After a crash of the agent the WAL waits in `pg_wal_spool` and is shipped when it is back. After a regular stop only the next
+   16 WAL files do (a little over an hour), whatever waited there before. Later ones are lost for a restore, so do not stop it for long. The next start
 diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
 index e0e0f96..436cf3a 100644
 --- a/docs/runbooks/clinician-onboarding.md
@@ -409,10 +588,10 @@ index e0e0f96..436cf3a 100644
     alone opens the account to whoever has it first, so do not hang up before.
  3. Keep the ten new recovery codes, not on the phone, and throw the old ones away.
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
-index 60114c8..9668c9d 100644
+index 60114c8..1d7f204 100644
 --- a/docs/runbooks/deploy.md
 +++ b/docs/runbooks/deploy.md
-@@ -107,9 +107,21 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -107,9 +107,22 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     (`docker compose logs postgres` names the cause). If the new release itself keeps it from running, go
     [the other way](#when-the-new-release-keeps-postgres-from-starting).
  
@@ -430,14 +609,15 @@ index 60114c8..9668c9d 100644
 +   cd /opt/solace
 +   export SOLACE_IMAGE_TAG=<NEW_TAG>
 +   docker compose stop caddy
-+   ( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TIME_BEFORE_THE_START> > /etc/solace/restore-list.json )
++   ( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TIME_BEFORE_THE_START> > /etc/solace/restore-list.json ) \
++     || [ -s /etc/solace/restore-list.json ] || rm -f /etc/solace/restore-list.json
 +   ```
 +
 +   In both cases take a backup of the state you are leaving:
  
     ```bash
     cd /opt/solace
-@@ -141,9 +153,11 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -141,9 +154,11 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     ```
  
     Without `--target-time` the restore goes on to the last change, also with `--backup-id`, and so applies the migration again.
@@ -445,14 +625,14 @@ index 60114c8..9668c9d 100644
 -   accounts, database passwords, revoked tokens. If the restore refuses, the same page explains its message.
 -5. Start the older release:
 +   Then go through [Before the services start again](backup-restore.md#before-the-services-start-again), from the first point to the
-+   last: old crisis events, database passwords, revoked tokens, old passwords and second factors, the on-call list, erased
++   last: database passwords, old crisis events, revoked tokens, old passwords and second factors, the on-call list, erased
 +   accounts. It starts the older release in the order that this needs, Caddy last, so skip step 5. If the restore refuses, the same page
 +   explains its message.
 +5. **Without a restore:** start the older release:
  
     ```bash
     cd /opt/solace
-@@ -154,12 +168,10 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -154,12 +169,10 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     docker compose run --rm backup status
     ```
  
@@ -466,11 +646,12 @@ index 60114c8..9668c9d 100644
  
  ```bash
  cd /opt/solace
-@@ -168,10 +180,12 @@ docker compose up -d --wait postgres
+@@ -168,10 +181,13 @@ docker compose up -d --wait postgres
  docker compose exec -T postgres psql -U postgres -d solace -tAc "SELECT version_num FROM alembic_version"
  grep "^SCHEMA_HEAD" /opt/solace/src/solace_infrastructure/database/schema_check.py
  docker compose run --rm backup backup-now
-+( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TIME_BEFORE_THE_START> > /etc/solace/restore-list.json )
++( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TIME_BEFORE_THE_START> > /etc/solace/restore-list.json ) \
++  || [ -s /etc/solace/restore-list.json ] || rm -f /etc/solace/restore-list.json
 +# only when that command does not run: at least the accounts that were erased, for --user-id of scripts.erase_accounts
  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT user_id, requested_at FROM erasure_requests ORDER BY requested_at DESC LIMIT 200"
  ```
@@ -1043,10 +1224,10 @@ index 4a7c920..499d1ac 100644
      try:
 diff --git a/scripts/restore_list.py b/scripts/restore_list.py
 new file mode 100644
-index 0000000..2aaa255
+index 0000000..a5b254b
 --- /dev/null
 +++ b/scripts/restore_list.py
-@@ -0,0 +1,542 @@
+@@ -0,0 +1,549 @@
 +"""What a restore of the database would lose or bring back: write it down before, compare with it afterwards (WS-03.F7).
 +
 +    python -m scripts.restore_list --since 2026-12-25T09:30:00Z [--also FILE | --first] > restore-list.json    before the restore
@@ -1078,7 +1259,8 @@ index 0000000..2aaa255
 +
 +``--compare`` prints one line for each difference: ``todo=yes`` is work that a command or a route of the runbook does, and
 +``todo=no`` is something that a person has to know. The last line of stderr counts both, and says which list it was.
-+``--target-time`` is the time that the database was restored to: a list that begins later does not have everything.
++``--target-time`` is the time that the database was restored to: a list that begins later does not have everything. It is only
++compared with the list. How far the restore really went is in its own last line, ``recovered_to``.
 +``--no-list`` tells what the database alone can tell: erasures that are not confirmed, and that nobody is on call.
 +
 +Exit codes: 0 written, or nothing left to do; 1 failed; 2 bad arguments, no list, or a restored database without ``--also``;
@@ -1272,8 +1454,7 @@ index 0000000..2aaa255
 +    patient to a clinician, that were changed since ``old`` was written.
 +    """
 +    written = datetime.fromisoformat(old["written_at"])
-+    erased = _by(new["erased"], "user_id")
-+    erased = _by(old["erased"], "user_id") | erased
++    erased = _by(old["erased"], "user_id") | _by(new["erased"], "user_id")
 +    gone = {user_id for user_id, in erased}
 +
 +    def kept(rows: dict[tuple[str, ...], dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1432,11 +1613,16 @@ index 0000000..2aaa255
 +                                             "wants": "granted" if wants else "withdrawn"})
 +
 +
++def _z(moment: str | datetime) -> str:
++    """A time as ``solace-restore``, ``--since`` and ``--target-time`` take it."""
++    return (datetime.fromisoformat(moment) if isinstance(moment, str) else moment).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
++
++
 +def begins_too_late(listed: Mapping[str, Any], target_time: datetime | None) -> list[Finding]:
 +    """The finding when the database was restored to a time before the list begins."""
 +    if target_time is None or target_time >= datetime.fromisoformat(listed["since"]):
 +        return []
-+    return [Finding(True, "list", {"state": "begins_too_late", "since": listed["since"], "target_time": target_time.isoformat()})]
++    return [Finding(True, "list", {"state": "begins_too_late", "since": _z(listed["since"]), "target_time": _z(target_time)})]
 +
 +
 +def unfinished(state: State) -> list[Finding]:
@@ -1502,7 +1688,7 @@ index 0000000..2aaa255
 +    parser.add_argument("--compare", metavar="FILE", help="the list, or - for stdin; says what is left to do")
 +    parser.add_argument("--also", metavar="FILE", help="with --since: the list from before an earlier restore, or - for stdin")
 +    parser.add_argument("--first", action="store_true", help="with --since: there was no list before the earlier restore")
-+    parser.add_argument("--target-time", type=_time, metavar="TIME", help="with --compare: the time that was restored")
++    parser.add_argument("--target-time", type=_time, metavar="TIME", help="with --compare: the time that was restored; see that recovered_to of the restore is close to it")
 +    parser.add_argument("--no-list", action="store_true", help="there is no list; says which erasures are not confirmed")
 +    return parser
 +
@@ -1558,7 +1744,9 @@ index 0000000..2aaa255
 +        findings, which = unfinished(state), "without a list: only the erasures and whether somebody is on call"
 +    else:
 +        findings = [*begins_too_late(listed, args.target_time), *compare(listed, state)]
-+        which = f"the list has what changed since {listed['since']}, and was written at {listed['written_at']}"
++        which = f"the list has what changed since {_z(listed['since'])}, and was written at {_z(listed['written_at'])}"
++        if args.target_time is not None:
++            which += f"; look yourself that recovered_to of the restore is close to {_z(args.target_time)}"
 +    left = sum(finding.todo for finding in findings)
 +    return (EXIT_LEFT_TO_DO if left else EXIT_OK), "\n".join(finding.line() for finding in findings), \
 +        f"{left} left to do, {len(findings) - left} to know; {which}"
@@ -1894,10 +2082,10 @@ index 194cb65..5e470fa 100644
  
 diff --git a/services/user-service/tests/test_ws03_f7_after_a_restore.py b/services/user-service/tests/test_ws03_f7_after_a_restore.py
 new file mode 100644
-index 0000000..a7b9c0d
+index 0000000..2ea80ea
 --- /dev/null
 +++ b/services/user-service/tests/test_ws03_f7_after_a_restore.py
-@@ -0,0 +1,525 @@
+@@ -0,0 +1,554 @@
 +"""WS-03.F7: the commands of an operator after a restore: erase again, close old credentials, compare with the list."""
 +from __future__ import annotations
 +
@@ -1905,6 +2093,7 @@ index 0000000..a7b9c0d
 +import contextlib
 +import io
 +import json
++import re
 +import signal
 +from uuid import UUID, uuid4
 +
@@ -2388,8 +2577,36 @@ index 0000000..a7b9c0d
 +    """What was changed between the two is in no list."""
 +    found = restore_list.begins_too_late(_list(), target and restore_list._time(target))
 +    assert [one.line() for one in found] == ([
-+        "todo=yes check=list state=begins_too_late since=2026-12-25T09:30:00+00:00 target_time=2026-12-25T09:29:59+00:00"]
++        "todo=yes check=list state=begins_too_late since=2026-12-25T09:30:00Z target_time=2026-12-25T09:29:59Z"]
 +        if todo else [])
++
++
++@pytest.mark.parametrize("since", ["2026-12-25T09:30:00+00:00", "2026-12-25T10:30:00+01:00", "2026-12-25T09:30:00.900000+00:00"])
++def test_a_time_that_is_printed_can_be_given_to_the_restore_as_it_is(since, monkeypatch, capsys, tmp_path) -> None:
++    """solace-restore, --since and --target-time take one form only, and the runbook says to use the printed time."""
++    async def nothing_to_do(work):
++        return _state(staff=[_staff(A, "primary")])
++
++    monkeypatch.setattr(restore_list, "_read", nothing_to_do)
++    path = tmp_path / "list.json"
++    path.write_text(json.dumps(_list(since=since, written_at="2026-12-25T15:00:00.123456+00:00")), encoding="utf-8")
++    assert restore_list.main(["--compare", str(path), "--target-time", "2026-12-25T09:00:00Z"]) == 4
++    out, err = capsys.readouterr()
++    assert "since=2026-12-25T09:30:00Z target_time=2026-12-25T09:00:00Z" in out
++    printed = re.findall(r"\d{4}-\d\d-\d\dT[^\s,;]*", out + err.splitlines()[-1])
++    assert len(printed) >= 4 and [one for one in printed if not restore_list._TIME.fullmatch(one)] == []
++
++
++def test_the_last_line_says_that_the_restored_time_was_only_typed(monkeypatch, capsys, tmp_path) -> None:
++    """A restore along the wrong timeline ends much earlier, and this command cannot see it."""
++    async def nothing_to_do(work):
++        return _state()
++
++    monkeypatch.setattr(restore_list, "_read", nothing_to_do)
++    assert restore_list.main(["--compare", _file(tmp_path), "--target-time", "2026-12-25T09:30:00Z"]) == 0
++    assert "recovered_to" in capsys.readouterr().err.splitlines()[-1]
++    assert restore_list.main(["--compare", _file(tmp_path)]) == 0
++    assert "recovered_to" not in capsys.readouterr().err
 +
 +
 +def test_without_a_list_the_erasures_and_the_on_call_list_can_still_be_checked() -> None:
@@ -2407,7 +2624,7 @@ index 0000000..a7b9c0d
 +    monkeypatch.setattr(restore_list, "_read", nothing_to_do)
 +    assert restore_list.main(["--compare", _file(tmp_path), "--target-time", "2026-12-25T09:30:00Z"]) == 0
 +    said = capsys.readouterr().err.splitlines()[-1]
-+    assert "since 2026-12-25T09:30:00+00:00" in said and "written at 2026-12-25T15:00:00+00:00" in said
++    assert "since 2026-12-25T09:30:00Z" in said and "written at 2026-12-25T15:00:00Z" in said
 +    assert restore_list.main(["--compare", _file(tmp_path), "--target-time", "2026-12-25T09:00:00Z"]) == 4
 +    assert restore_list.main(["--no-list"]) == 4 and "without a list" in capsys.readouterr().err  # nobody is on call
 +
@@ -2552,10 +2769,10 @@ index 36a98e8..e865839 100644
      text = _part("Rollback")
      copy = "cp -a /opt/solace.failed/deploy/secrets/. /opt/solace/deploy/secrets/"
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
-index 9b4e328..972ac9b 100644
+index 9b4e328..25d740e 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
-@@ -512,9 +512,164 @@ def test_limitations_name_what_the_backup_does_not_cover():
+@@ -512,9 +512,314 @@ def test_limitations_name_what_the_backup_does_not_cover():
          assert needle in text, needle
  
  
@@ -2596,7 +2813,7 @@ index 9b4e328..972ac9b 100644
 +
 +def test_the_list_is_for_root_only_and_a_second_run_does_not_replace_it(tmp_path):
 +    """After the restore the same command would write an empty list over the only copy."""
-+    block = _bash_block(_raw_step(BACKUP_RUNBOOK, "Choose the point"), "restore_list --since")
++    block = _bash_block(_raw_step(BACKUP_RUNBOOK, "Choose the point"), "set -C")
 +    block = block.replace("<TARGET_TIME>", "2026-12-25T09:30:00Z")
 +    first = _as_operator(tmp_path, block, """case "$*" in *--since*) echo '{"first": 1}';; esac""")
 +    path = tmp_path / "etc/restore-list.json"
@@ -2606,14 +2823,154 @@ index 9b4e328..972ac9b 100644
 +    assert "first" in path.read_text(encoding="utf-8")
 +
 +
++DEPLOY_RUNBOOK = (REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8")
++
++
++def _list_blocks():
++    """Every block of the runbooks that writes the first list."""
++    return [block for text in (BACKUP_RUNBOOK, DEPLOY_RUNBOOK) for block in re.findall(r"```bash\n(.*?)```", text, re.S)
++            if "--since" in block and "--also" not in block]
++
++
++def test_a_refused_list_leaves_no_file_in_the_way_of_the_next_try(tmp_path):
++    """The shell opens the file before the command runs: an empty one would refuse the repeat, and --also could not read it."""
++    blocks = _list_blocks()
++    assert len(blocks) == 3   # before a restore, at a rollback, and when the new release keeps Postgres from starting
++    for number, block in enumerate(blocks):
++        home = tmp_path / str(number)
++        home.mkdir()
++        block = re.sub(r"<\w+>", "2026-12-25T09:30:00Z", block)
++        path = home / "etc/restore-list.json"
++        refused = _as_operator(home, block, """case "$*" in *--since*) return 2;; esac""")
++        assert not path.exists(), refused.stderr
++        again = _as_operator(home, block.replace("--since", "--first --since"), """case "$*" in *--first*) echo '{"first": 1}';; esac""")
++        assert path.read_text(encoding="utf-8") == '{"first": 1}\n', again.stderr
++        kept = _as_operator(home, block, """case "$*" in *--since*) return 2;; esac""")
++        assert path.read_text(encoding="utf-8") == '{"first": 1}\n' and "cannot overwrite" in kept.stderr
++
++
++def test_the_runbook_says_what_to_do_when_the_list_is_refused():
++    [refusal] = [part for part in re.split(r"\n(?=- |\n)", _raw_step(BACKUP_RUNBOOK, "Choose the point"))
++                 if "`this database was restored after that time`" in part]
++    flat = " ".join(refusal.split())
++    assert "nothing was written" in flat and "a-second-restore-in-the-same-incident" in flat
++    assert re.search(r"repeat the block with `--since <TARGET_TIME> --first`", flat)
++
++
++def test_a_restore_to_a_later_time_than_the_first_names_the_older_timeline():
++    """The newer timeline accepts that time and gives the same too early database again (test_ws03_f7_second_restore.py)."""
++    flat = {name: " ".join(text.split()) for name, text in (
++        ("second", _raw_step(BACKUP_RUNBOOK, "Choose the point").split("#### A second restore", 1)[1]), ("check", _points()[2]))}
++    for name, text in flat.items():
++        assert "`--timeline <n>`" in text and "recovered_to" in text, name
++        assert "`restoring ..., timeline <n>`" in text, name   # where the number comes from
++    [late] = [part for part in re.split(r"\n(?=- )", _points()[2]) if "begins_too_late" in part]
++    late = " ".join(late.split())
++    # the option belongs to both ways out, so it comes before the choice
++    _in_order(late, "`--timeline <n>`", "`since=`", "without `--target-time`", "a-second-restore-in-the-same-incident")
++    row = next(line for line in BACKUP_RUNBOOK.splitlines() if line.startswith("| `the present database is on timeline"))
++    assert "later" in row and "older number" in row
++    log = (REPO / "deploy/backup/solace-restore.sh").read_text(encoding="utf-8")
++    assert 'log "restoring $backup_id, timeline $FOLLOW"' in log
++
++
++SECRETS_RUNBOOK = (REPO / "docs/runbooks/secrets.md").read_text(encoding="utf-8")
++EVERYTHING = re.compile(r"docker compose up(?: --?[a-z-]+)*[ \t]*(?=`|\n|$)")   # an ``up`` that names no service
++
++
++def _points():
++    """The points of the checklist, by number."""
++    text = _raw_step(BACKUP_RUNBOOK, "Before the services start again")
++    return {int(part.split(".", 1)[0]): part for part in re.split(r"\n\*\*(?=\d+\. )", text)[1:]}
++
++
++def test_no_procedure_that_the_checklist_sends_to_starts_everything():
++    """Their last step starts Caddy and the pager: with the erased accounts, the old passwords and the old on-call list."""
++    followed = 0
++    for number, point in _points().items():
++        assert not re.search(r"secrets\.md`", point), f"point {number}: a link shows which section is meant"
++        for path, anchor in re.findall(r"\]\(((?:\.\./)*[\w/.-]+\.md)#([\w-]+)\)", point):
++            text = (REPO / "docs/runbooks" / path).resolve().read_text(encoding="utf-8")
++            sections = {re.sub(r"[^\w -]", "", part.split("\n", 1)[0].lower()).replace(" ", "-"): part
++                        for part in re.split(r"^#{2,4} ", text, flags=re.M)[1:]}
++            if EVERYTHING.search(sections[anchor]):
++                followed += 1
++                flat = " ".join(point.split())
++                assert re.search(r"\*\*[Ll]eave out its last step, `docker compose up -d --force-recreate`", flat), (number, anchor)
++    assert followed   # "Rotate a secret" is one
++
++
++def test_the_database_has_its_present_passwords_before_the_first_command_that_needs_one():
++    """The restored roles have those of the restored time, and the comparison signs in as solace_app."""
++    start = _bash_block(_points()[1], "ALTER ROLE")
++    known = _bash_block(_raw_step(SECRETS_RUNBOOK, "Database passwords"), "ALTER ROLE")
++    assert known.rstrip().endswith("docker compose up -d --force-recreate")
++    assert start.replace("cd /opt/solace\n", "").strip() == known.rstrip().rsplit("\n", 1)[0].strip()
++    assert "scripts.restore_list" not in _points()[1] and "scripts.restore_list" in _points()[2]
++
++
++def test_a_second_restore_of_one_incident_keeps_the_first_list(tmp_path):
++    """The restored database does not know what the first restore lost, and a list of it alone would be almost empty."""
++    choose = _raw_step(BACKUP_RUNBOOK, "Choose the point")
++    assert "another restore move the old one away" not in " ".join(choose.split())
++    block = _bash_block(choose, "--also").replace("<TARGET_TIME>", "2026-12-25T09:30:00Z")
++    (tmp_path / "etc").mkdir()
++    path = tmp_path / "etc/restore-list.json"
++    path.write_text("first", encoding="utf-8")
++    failed = _as_operator(tmp_path, block, """case "$*" in *--also*) echo half; return 1;; esac""")
++    assert path.read_text(encoding="utf-8") == "first", failed.stderr   # a run that failed loses nothing
++    for expected in ("first+", "first++"):   # also at a third restore
++        done = _as_operator(tmp_path, block, """case "$*" in *--also*) printf '%s+' "$(cat)";; esac""")
++        assert path.read_text(encoding="utf-8") == expected, done.stderr
++        assert path.stat().st_mode & 0o777 == 0o600
++        time.sleep(1.1)   # the old ones are named by the second
++    assert sorted(one.read_text(encoding="utf-8") for one in path.parent.iterdir()) == ["first", "first+", "first++"]
++    _as_operator(tmp_path, _bash_block(_points()[11], "shred"), "true")
++    assert list(path.parent.iterdir()) == []
++
++
++def test_the_restored_time_is_compared_with_the_list():
++    assert "--target-time <TARGET_TIME>" in _points()[2] and "begins_too_late" in _points()[2]
++
++
++def test_a_restore_without_a_list_is_checked_as_well():
++    points = _points()
++    assert "scripts.restore_list --no-list" in points[2] and "--no-list" in points[8]
++    assert "leave it out" not in " ".join(points[2].split())
++
++
++def test_every_state_that_the_comparison_can_name_is_explained():
++    code = (REPO / "scripts/restore_list.py").read_text(encoding="utf-8")
++    text = _raw_step(BACKUP_RUNBOOK, "Before the services start again")
++    for state in ("open_again", "lost", "closed_again", "lower_again", "granted_again", "waiting", "account_missing",
++                  "not_in_the_list", "begins_too_late", "active_again", "no_primary_on_call"):
++        assert state in code or state == "active_again"
++        assert state in text, state
++    for wants in ("primary", "backup", "off"):
++        assert f"wants={wants}" in text, wants
++
++
++def test_an_admin_whose_credentials_were_ended_gets_in_from_inside(tmp_path):
++    """Caddy is down: without these calls the point stops at the enrollment token, while nobody is paged."""
++    seen, res, log = _against_a_server(tmp_path, _bash_block(_points()[7], "/auth/mfa/verify"), _bash_block(_points()[7], "enroll/start"))
++    assert res.returncode == 0, res.stderr
++    assert [(method, path) for method, path, _, _ in seen[2:]] == [
++        ("POST", "/api/v1/users/account-setup"), ("POST", "/api/v1/auth/login"),
++        ("POST", "/api/v1/auth/mfa/enroll/start"), ("POST", "/api/v1/auth/mfa/enroll/confirm")]
++    assert {token for _, _, token, _ in seen[4:]} == {"Bearer synthetic-token"} and seen[5][3] == {"code": "123456"}
++    assert "synthetic" not in log and "123456" not in log and "Bearer" not in log
++
++
 +def test_the_checklist_after_a_restore_goes_in_the_order_that_leaves_nothing_old_alive():
 +    text = _raw_step(BACKUP_RUNBOOK, "Before the services start again")
-+    _in_order(text, "docker compose up -d --wait postgres", "scripts/db/crisis_events.sql", "Database passwords",
-+              "AUTH_PRIVATE_KEY_PEM", "grep -vxE 'caddy|notification-service'", "scripts.end_credentials", "/on-call",
++    assert list(_points()) == list(range(1, 12))
++    _in_order(text, "docker compose up -d --force-recreate --wait postgres", "ALTER ROLE", "scripts/db/crisis_events.sql",
++              "scripts.restore_list --compare", "AUTH_PRIVATE_KEY_PEM", "grep -vxE 'caddy|notification-service'", "scripts.end_credentials", "/on-call",
 +              "scripts.erase_accounts", "up -d --force-recreate notification-service", "scripts.restore_list --compare",
 +              "/users/on-call-clinicians", "scripts.send_test_page", "up -d --force-recreate caddy", "Forgot password", "shred -u")
 +    # nothing starts Caddy before that, not even by itself
-+    started = [line for line in text.splitlines() if re.search(r"docker compose .*\bup\b", line)]
++    started = [line for block in re.findall(r"```bash\n(.*?)```", text, re.S) for line in block.splitlines()
++               if re.search(r"docker compose .*\bup\b", line)]
 +    assert [line for line in started if "caddy" not in line and not re.search(r"\b(postgres|notification-service)\b", line)] == []
 +    for name, service in yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))["services"].items():
 +        assert not {"caddy", "notification-service"} & set(service.get("depends_on") or {}), name
@@ -2631,8 +2988,8 @@ index 9b4e328..972ac9b 100644
 +    assert "compose up -d --force-recreate user-service postgres" in log.read_text(encoding="utf-8"), res.stderr
 +
 +
-+def test_the_roster_is_corrected_through_the_routes_and_no_token_is_on_a_command_line(tmp_path):
-+    """The block of the runbook against a server that writes down what it gets."""
++def _against_a_server(tmp_path, *blocks):
++    """Blocks of the runbook against a server that writes down what it gets: that, the run, and the command lines."""
 +    from http.server import BaseHTTPRequestHandler, HTTPServer
 +    from threading import Thread
 +    seen = []
@@ -2652,31 +3009,40 @@ index 9b4e328..972ac9b 100644
 +    server = HTTPServer(("127.0.0.1", 0), Handler)
 +    Thread(target=server.serve_forever, daemon=True).start()
 +    try:
-+        text = _raw_step(BACKUP_RUNBOOK, "Before the services start again")
-+        signs_in, changes = _bash_block(text, "/auth/login"), _bash_block(text, "/admin/clinicians/")
-+        script = (signs_in + changes).replace("<USER_ID>", "u1").replace("<CLINICIAN_ID>", "c1").replace(
++        script = "".join(blocks).replace("<USER_ID>", "u1").replace("<CLINICIAN_ID>", "c1").replace(
 +            "http://127.0.0.1:8001", f"http://127.0.0.1:{server.server_port}")
-+        typed = {"LOGIN": '{"synthetic": "login"}', "FACTOR": '{"synthetic": "factor"}', "TOKEN": "synthetic-token"}
-+        script = re.sub(r"\bread -\w+ '[^']*' (\w+)", lambda m: f"{m[1]}='{typed[m[1]]}'", script)
++        script = re.sub(r"\bread -\w+ '[^']*' (\w+)", lambda m: f"{m[1]}='{TYPED[m[1]]}'", script)
 +        log = tmp_path / "argv"
 +        res = _as_operator(tmp_path, script, f'echo "$*" >> {log}\nshift 4\n"$@"')
 +    finally:
 +        server.shutdown()
 +        server.server_close()
++    return seen, res, log.read_text(encoding="utf-8")
++
++
++TYPED = {"LOGIN": '{"synthetic": "login"}', "FACTOR": '{"synthetic": "factor"}', "TOKEN": "synthetic-token",
++         "SETUP": '{"synthetic": "setup"}', "CODE": "123456"}
++
++
++def test_the_roster_is_corrected_through_the_routes_and_no_token_is_on_a_command_line(tmp_path):
++    seen, res, log = _against_a_server(tmp_path, _bash_block(_points()[7], "/auth/mfa/verify"), _bash_block(_points()[7], "/admin/clinicians/"))
 +    assert res.returncode == 0, res.stderr
 +    assert [(method, path) for method, path, _, _ in seen] == [
 +        ("POST", "/api/v1/auth/login"), ("POST", "/api/v1/auth/mfa/verify"),
-+        ("PUT", "/api/v1/admin/clinicians/u1/on-call"), ("PUT", "/api/v1/admin/clinicians/u1/on-call"),
++        *[("PUT", "/api/v1/admin/clinicians/u1/on-call")] * 3,
 +        ("POST", "/api/v1/admin/assignments"), ("GET", "/api/v1/users/on-call-clinicians")]
-+    assert [body for *_, body in seen[:2]] == [json.loads(typed["LOGIN"]), json.loads(typed["FACTOR"])]
++    assert [body for *_, body in seen[:2]] == [json.loads(TYPED["LOGIN"]), json.loads(TYPED["FACTOR"])]
 +    assert {token for _, _, token, _ in seen[2:]} == {"Bearer synthetic-token"}
-+    assert seen[2][3] == {"on_call": True, "backup": False} and seen[4][3] == {"clinician_id": "c1", "user_id": "u1"}
-+    assert "Bearer" not in log.read_text(encoding="utf-8") and "synthetic" not in log.read_text(encoding="utf-8")
++    assert [body for *_, body in seen[2:5]] == [
++        {"on_call": True, "backup": False}, {"on_call": True, "backup": True}, {"on_call": False, "backup": False}]
++    assert seen[5][3] == {"clinician_id": "c1", "user_id": "u1"}
++    assert "Bearer" not in log and "synthetic" not in log
 +
 +
 +@pytest.mark.parametrize("name", ["docs/runbooks/backup-restore.md", "docs/runbooks/deploy.md", "docs/runbooks/clinician-onboarding.md"])
 +def test_every_operator_command_of_the_runbooks_exists_with_its_flags(name):
 +    text = (REPO / name).read_text(encoding="utf-8").replace("\\\n", " ")
++    text = re.sub(r" \|\| .*", "", text)   # what a line does when its command fails
 +    calls = re.findall(r"^ *(?!#)[^\n#]*\b(scripts\.[a-z_]+)((?: +[^\n|#]*)?)$", "\n".join(
 +        re.findall(r"^ *```bash\n(.*?)^ *```$", text, re.M | re.S)), re.M)
 +    assert calls
@@ -2715,11 +3081,73 @@ index 9b4e328..972ac9b 100644
 +    assert "Events in Kafka are sent again from the outbox" not in text
 +    assert re.search(r"had not reached Kafka[^.]*sent[^.]*\.", text) and "crisis_events.sql" in text
 +    assert "scripts.erase_accounts" in text
++    assert re.search(r"consent[^.]*withdr[ae]wn?[^.]*granted again", text)
 +
 +
  def _limitation(title):
      return " ".join(re.split(r"\n#{2,3} ", LIMITATIONS.split(title, 1)[1], maxsplit=1)[0].split())
  
+diff --git a/tests/deploy/test_ws03_f7_second_restore.py b/tests/deploy/test_ws03_f7_second_restore.py
+new file mode 100644
+index 0000000..006dec6
+--- /dev/null
++++ b/tests/deploy/test_ws03_f7_second_restore.py
+@@ -0,0 +1,55 @@
++"""WS-03.F7: a second restore to a later time than the first needs the timeline that the first one left.
++
++The runbook (backup-restore.md, "A second restore in the same incident") says so, because nothing else does: the newer
++timeline accepts the time, and gives the same too early database again."""
++import re
++
++import pytest
++
++from tests.deploy.test_mvp_037_backup_restore import (  # noqa: F401 - the fixture
++    _last_line,
++    _now,
++    _wait_for_wal,
++    backed_up,
++)
++
++
++def _restore(p, *args, code=0):
++    p.stop("postgres")
++    done = p.run("pg-restore", "--wipe", *args, profiles=["restore"], check=False)
++    assert done.returncode == code, done.stderr
++    return done
++
++
++def _found(p):
++    p.up(["postgres"])
++    return [row for row, in p.psql("SELECT id FROM backup_drill ORDER BY id")]
++
++
++@pytest.mark.integration
++@pytest.mark.e2e
++def test_only_the_timeline_of_the_first_restore_reaches_a_later_time(backed_up):  # noqa: F811
++    p, target = backed_up
++    p.execute("CREATE TABLE backup_drill(id int primary key)")
++    p.execute("INSERT INTO backup_drill VALUES (1)")
++    early = _now(p)
++    p.execute("INSERT INTO backup_drill VALUES (2)")   # stands for an erasure of 12:00
++    wanted = _now(p)
++    p.execute("INSERT INTO backup_drill VALUES (3)")
++    _wait_for_wal(p, target)
++    p.stop("pg-backup")
++
++    first = _restore(p, "--target-time", early)
++    printed = re.search(r"restoring \S+, timeline (\d+)$", first.stderr, re.M)[1]   # the number that the runbook asks for
++    assert _found(p) == [1]
++    p.execute("CREATE TABLE after_the_first_restore(id int)")   # as the ALTER ROLE of the first point of the checklist
++    p.stop("postgres")
++
++    refused = _restore(p, "--target-time", wanted, code=1)
++    assert "--timeline 2 restores its changes too, --timeline 1 leaves them out" in refused.stderr
++    wrong = _restore(p, "--target-time", wanted, "--timeline", "2")
++    assert re.search(r"recovered_to=(\S+Z)$", _last_line(wrong))[1] <= early   # the only sign
++    assert _found(p) == [1]
++    right = _restore(p, "--target-time", wanted, "--timeline", printed)
++    assert early < re.search(r"recovered_to=(\S+Z)$", _last_line(right))[1] <= wanted
++    assert _found(p) == [1, 2]
 diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_344_lost_factor_real_pg.py b/tests/realinfra/identity-auth-mfa/test_mvp_344_lost_factor_real_pg.py
 index 31a637a..0425b30 100644
 --- a/tests/realinfra/identity-auth-mfa/test_mvp_344_lost_factor_real_pg.py
@@ -2735,10 +3163,10 @@ index 31a637a..0425b30 100644
          done = await c.post(f"{BASE}/mfa/enroll/confirm", headers=fresh, json={"code": pyotp.TOTP(secret).now()})
 diff --git a/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py b/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py
 new file mode 100644
-index 0000000..7b8cad5
+index 0000000..3dc729f
 --- /dev/null
 +++ b/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py
-@@ -0,0 +1,594 @@
+@@ -0,0 +1,598 @@
 +"""WS-03.F7: a Postgres that goes back to an earlier time, and the checklist of docs/runbooks/backup-restore.md on it.
 +
 +``pg_dump`` at the moment to go back to stands for the restore of that moment. The commands run as in the user-service image."""
@@ -3009,6 +3437,7 @@ index 0000000..7b8cad5
 +                          "VALUES ($1, $2, $3, now())", uuid4(), dr_a.id, patient.id)
 +    handled = await host.alert(await host.crisis(patient.id, "safety-service", "PUBLISHED"))
 +    risen = await host.alert(await host.crisis(untouched.id, "safety-service", "PUBLISHED"), "acknowledged", level="HIGH")
++    still_open = await host.alert(await host.crisis(stolen.id, "safety-service", "PUBLISHED"))
 +    await host.consent(patient, granted=True)
 +    before = host.database
 +    await host.dump()
@@ -3109,8 +3538,11 @@ index 0000000..7b8cad5
 +        await host.state.user_service.handle_erasure_completed(UserErasureCompletedKafkaEvent(
 +            user_id=erased.id, service_name=service, erasure_request_id=request_id, stores={"rows": 1},
 +            completed_at=datetime.now(UTC)))
-+    run = await host.command("restore_list", "--compare", "-", stdin=the_list)
++    # an alert that somebody acknowledges now is dealt with; the restore did not close it
++    await host.su.execute("UPDATE crisis_alerts SET status = 'acknowledged', acknowledged_at = now() WHERE alert_id = $1", still_open)
++    run = await host.command("restore_list", "--compare", "-", "--target-time", target_time, stdin=the_list)
 +    assert run.code == 0 and run.said.startswith("restore_list: 0 left to do"), run.out
++    assert str(still_open) in the_list and str(still_open) not in run.text
 +
 +    # --- everybody can go on: a new password from the mailbox, and a new factor
 +    await host.forgotten(phone, "Third-Horse-11")
@@ -3296,7 +3728,7 @@ index 0000000..7b8cad5
 +    """A real recovery to a new timeline: its list would lack all that only the list from before the restore knows."""
 +    moment = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 +    assert (await host.command("restore_list", "--since", moment)).code == 0  # never restored
-+    copy = f"/tmp/{host.database}"
++    copy = f"/tmp/{host.database}"  # noqa: S108 - in the container
 +    settings = "-p 5433 -c restore_command=false -c recovery_target_timeline=current -c shared_buffers=16MB"
 +    await host._in_container(
 +        f"su postgres -c 'pg_basebackup -D {copy} -X stream -c fast && touch {copy}/recovery.signal && "

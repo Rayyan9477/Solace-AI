@@ -17,10 +17,10 @@ index 693bb39..1fb52b8 100644
        alloy:
 diff --git a/docs/mvp/exec-state/reports/WS-13.F9-report.md b/docs/mvp/exec-state/reports/WS-13.F9-report.md
 new file mode 100644
-index 0000000..90bb633
+index 0000000..5961dc9
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-13.F9-report.md
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,215 @@
 +# WS-13.F9 report: no crisis page is lost at an upgrade, and the operator always finds the person
 +
 +Status: DONE_WITH_CONCERNS (two files outside the declared files still show the recreate alone, see the hand-offs).
@@ -94,8 +94,150 @@ index 0000000..90bb633
 +- The stop order ran with dummy containers on the real dependency graph, not with the real images and not on the AWS host.
 +- That the real services finish their last writes within 60 seconds is covered by their own suites, not here.
 +- No mail was read for events-4: Alertmanager held no alert for five lines, and one group with both parts for more than five.
++
++## Fix round 1
++
++| Finding | Result |
++|---|---|
++| SPEC-1 (publishers) | Closed. The search follows `import ... as` and subclasses, also across the modules of a service, and counts `EscalationTriggeredEvent` too. It must give exactly the four services. |
++| CRITICAL-1 (event in Kafka, not handled) | Closed. The seven services stop first, 10 seconds later notification-service, then user-service: notification-service asks it over HTTP whom to page. `unsent-events` and its `psql` twin also show the `PUBLISHED` rows of the last 7 days without a ledger row or a dead letter of `solace-group-notifications`. The empty answers, `crisis-escalation.md`, `deploy.md`, CrisisConsumerStalled, NotificationConsumerLag and ServiceNotReady name the case and the way to the person. |
++| SPEC-2, CRITICAL-2 (the earlier clinician after a rise) | Closed by the second option of both findings: the name is still cleared, the runbook says so for a link and for an admin, tells the clinician to repeat step 3 and the admin to tell them, and gives "another clinician was first" as the last reason only. A contract check runs in both repositories. |
++| CRITICAL-4 (all-clear without the logs) | Closed. `no line about a loss` needs a `docker compose logs` that succeeded and gave something; otherwise `THE LOGS COULD NOT BE READ: start nothing`. Lines that a container wrote to stderr are searched too. |
++| SPEC-3, CRITICAL-3 (`STAGING-BRINGUP.md`, `docker-compose.prod.yml`) | **Open:** neither file is declared for this lane. See the hand-off below. |
++
++RED (before the change): `test_mvp_036` 1 failed (the two consumer sections; the publisher search is proved by the mutations below);
++lookup and admin tests 4 failed, 43 passed; Postgres 2 failed, 5 passed (one of the two was an error of the new fixture, corrected);
++`test_mvp_352` 10 failed, 1 passed. The contract check of the rise passed at once: it pins what the code did already.
++
++Mutations on a copy, all 10 caught: `orchestrator-service` taken out of each of the five sections of `alerting.md`; the ledger condition
++without its group; the dead-letter condition without its group; no 7 days; the in-memory repository keeps the old name; one stop command
++for eight services with notification-service in it (the dummy stack).
++
++GREEN, with `SOLACE_REQUIRE_REALINFRA=1`: `services/notification-service/tests` 1653 passed, 1 skipped;
++`tests/realinfra/notification-alert-delivery` 120 passed; `test_mvp_036` 199 passed; `test_mvp_114` 53 passed;
++`test_mvp_352`, `test_mvp_242` and `test_mvp_043` 225 passed, 22 skipped (all 22 in `test_mvp_043`).
++
++Assertions that changed because the requirement did: a `PUBLISHED` row needs its ledger row to stay out of `unsent-events`
++(`test_ws13_f9_the_person_is_found_wherever_the_event_was_left`), and the nine names stand in three stop commands.
++
++Proposed rulings:
++
++- 5 (confirmed, with the text it lacked): an acknowledgement by link or by an admin after a rise clears the earlier name - ruling 3 wants any
++  clinician to be recordable afterwards, and the table has no column that tells "kept" from "claimed again" - the earlier clinician gets a 403
++  until they acknowledge by id again.
++- 7: user-service stops after notification-service - without the roster the last pages would reach the fallback mailbox only - one more command.
++- 8: the view keeps the name `unsent-events` although it now shows sent events too - the runbooks and the trail use it, and `status` tells
++  them apart - none.
++
++Hand-offs:
++
++- `docs/STAGING-BRINGUP.md` line 73 and `docker-compose.prod.yml` lines 57 and 58: put "when the stack runs already, first stop the services
++  in order: docs/runbooks/deploy.md#stop-the-services-in-order" before the recreate, and add both files to
++  `test_the_services_stop_before_a_running_stack_is_recreated`.
++- `docker compose down` in the Rollback section of `deploy.md` (WS-03.F7) stops notification-service in the first wave too. The events wait
++  in Kafka and in `unsent-events`; a restore of the database is covered by `backup-restore.md`. The stop section before it would close the gap.
++
++Not verified: that 10 seconds are enough for the last events under load. What is left over is shown by the third query. An event whose
++page went out but whose ledger row could not be written (`idempotency_mark_failed_event_may_be_redelivered`) is shown too, for 7 days
++at most: one phone call too many, not too few.
++
++## Fix round 2
++
++| Finding | Result |
++|---|---|
++| SPEC-3 and CRITICAL-3 (the same gap) | **Open in the two files**, because neither is declared for this lane. Two things were done: `deploy.md`, which sends the operator to `STAGING-BRINGUP.md`, now says at that place that the start commands of both files are for a stack that does not run, and links the stop. The change of the files themselves is ready below as a tested patch. |
++
++The other places that show the command were read again. `README.md`, `PRODUCT-OVERVIEW.md` and `generate_dev_env.py` are about dev;
++`.env.example` points at `secrets.md`, which has the stop; `backup-restore.md` starts a stack that is stopped. The comment of the base
++`docker-compose.yml` (lines 40 to 42) also covers the strict overlay, so the patch has a line for it.
++
++RED: `test_the_runbook_says_that_the_other_start_commands_are_for_a_stack_that_does_not_run` failed before the change of `deploy.md`.
++
++**Hand-off (controller): apply this with `git apply`.** It needs `docs/STAGING-BRINGUP.md`, `docker-compose.prod.yml` and
++`docker-compose.yml` declared. It was tried on a copy of the worktree only: with the test part alone
++`test_the_services_stop_before_a_running_stack_is_recreated` failed at `('BRINGUP', '3. Build + start the stack')`; with all of it
++seven files of `tests/deploy` that read these documents gave 265 passed, 3 skipped (without containers).
++
++```diff
++--- a/docs/STAGING-BRINGUP.md
+++++ b/docs/STAGING-BRINGUP.md
++@@ -65,12 +65,15 @@
++ have to log in again.
++ 
++ ## 3. Build + start the stack
+++**When the stack runs already, build, then [stop the services in order](runbooks/deploy.md#stop-the-services-in-order), and only
+++then start**, after a render too. The start alone stops the database before the services, and a crisis of that moment would be lost.
+++
++ In a root shell, in the repository root:
++ ```bash
++ export COMPOSE_ENV_FILES=/etc/solace/staging.env
++ export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
++ docker compose build
++-docker compose up -d --force-recreate   # also after every render: a plain `up -d` keeps the old secrets
+++docker compose up -d --force-recreate   # after a render too: a plain `up -d` keeps the old secrets
++ ```
++ 
++ For a plain internal test without TLS, the dev compose file works too (`docker compose up -d --build` without the two
++--- a/docker-compose.prod.yml
+++++ b/docker-compose.prod.yml
++@@ -54,7 +54,9 @@
++ # and no other one's. The public keysets and AUTH_ACTIVE_KID are files too, which the render derives from those keys.
++ #
++ # A changed file does NOT reach a running container: compose never compares file contents, so `up -d` reports Running
++-# and every service keeps the old value, a revoked one included. After any change recreate the whole stack:
+++# and every service keeps the old value, a revoked one included. After any change recreate the whole stack. When it
+++# runs, first stop the services in order (docs/runbooks/deploy.md#stop-the-services-in-order): this command alone stops the
+++# database before them, and a crisis of that moment would be lost.
++ #   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate
++ # (with every other -f file of the stack). The Postgres roles keep their passwords: change those in the database too.
++ #
++--- a/docker-compose.yml
+++++ b/docker-compose.yml
++@@ -38,7 +38,8 @@
++ #   docker-compose.prod.yml      strict: files only, no default and no value from an env file
++ # They are compose configs and not compose secrets, because a compose secret cannot have a default.
++ # A changed secret (in .env, in a file, or by adding an overlay) does NOT reach a running container: compose never
++-# compares the content of a config, so `up -d` reports Running and the old value stays. Recreate the whole stack:
+++# compares the content of a config, so `up -d` reports Running and the old value stays. Recreate the whole stack
+++# (a strict one only after docs/runbooks/deploy.md#stop-the-services-in-order):
++ #   docker compose up -d --force-recreate    # after `docker compose down -v` for a database password (dev only)
++ # `docker compose exec` skips the entry script: put /app/docker/entrypoint.sh before a command that needs one.
++ #
++--- a/tests/deploy/test_mvp_352_deploy_runbook.py
+++++ b/tests/deploy/test_mvp_352_deploy_runbook.py
++@@ -612,7 +612,7 @@
++     other = {("deploy", "Rollback"), ("secrets", "Dev: your own generated secrets (optional)"),
++              ("secrets", "Clean the keys out of a working-tree `.env` (owner, once)")}
++     seen = set()
++-    for name, text in (("deploy", DEPLOY_RUNBOOK), ("DEPLOY", DEPLOY), ("secrets", SECRETS_RUNBOOK)):
+++    for name, text in (("deploy", DEPLOY_RUNBOOK), ("DEPLOY", DEPLOY), ("secrets", SECRETS_RUNBOOK), ("BRINGUP", BRINGUP)):
++         for title, part in _sections(text):
++             command = re.search(rf"^ *{RECREATE}|`{RECREATE}`", part, re.M)
++             if command is None or title == STOP_SECTION:
++@@ -622,9 +622,13 @@
++                 link = "(#stop-the-services-in-order)" if name == "deploy" else STOP_LINK
++                 assert link in part[:command.start()], (name, title)
++     assert seen >= other | {("deploy", "Upgrade"), ("DEPLOY", "6.5 Start"), ("secrets", "Change a secret on a running stack"),
++-                            ("secrets", "Rotate a secret"), ("secrets", "Rotate the audit key"), ("secrets", "Database passwords")}
+++                            ("secrets", "Rotate a secret"), ("secrets", "Rotate the audit key"), ("secrets", "Database passwords"),
+++                            ("BRINGUP", "3. Build + start the stack")}
++     down = dict(_sections(DEPLOY_RUNBOOK))["Rollback"]
++     assert down.index("docker compose down") < down.index(RECREATE)
+++    for name in ("docker-compose.yml", "docker-compose.prod.yml"):       # the comments that show the command
+++        head, found, _ = (REPO / name).read_text(encoding="utf-8").partition(" up -d --force-recreate")
+++        assert found and "docs/runbooks/" + STOP_LINK in head, name
++ 
++ 
++ def test_the_runbook_says_that_the_other_start_commands_are_for_a_stack_that_does_not_run():
++```
++
++GREEN, with `SOLACE_REQUIRE_REALINFRA=1`: `services/notification-service/tests` 1653 passed, 1 skipped; `tests/realinfra/notification-alert-delivery`
++120 passed; `test_mvp_036` 199 passed; `test_mvp_114` 53 passed; `test_mvp_352`, `test_mvp_242` and `test_mvp_043` 226 passed, 22 skipped
++(all 22 in `test_mvp_043`).
++
++Not verified: the patch did not run against a real strict stack (it changes comments and one document).
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index ac1f846..abb0c4f 100644
+index ac1f846..b74144c 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -38,7 +38,7 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
@@ -124,7 +266,40 @@ index ac1f846..abb0c4f 100644
  
  ## NotificationConsumerLag
  
-@@ -177,12 +184,19 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
+@@ -155,6 +162,13 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
+ 1. `docker compose ps notification-service`. Is `ServiceNotReady` firing for it too?
+ 2. Its log: slow or failing handlers, and mail relay timeouts.
+ 3. Is the lag going down? Query the metric twice, a minute apart.
++4. The topic is `solace.safety`? Then this lists who is waiting for a page, with the user ids:
++
++   ```bash
++   docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup unsent-events --operator "<your login>"
++   ```
++
++   Give the user ids to the on-call clinical lead by phone, never by mail: [The event was never sent](crisis-escalation.md#the-event-was-never-sent).
+ 
+ **Escalate** to the on-call clinical lead if the topic is `solace.safety` or the lag still grows after 10 minutes.
+ 
+@@ -166,9 +180,16 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
+ 
+ 1. `docker compose logs --since 10m notification-service`: is one message retried again and again?
+ 2. Are Kafka and Postgres healthy?
+-3. Restart the consumer: `docker compose restart notification-service`. Unfinished messages are delivered again.
++3. Who is waiting? The events are in Kafka, so no alert is open and there is no dead letter. This lists them with the user ids, as `PUBLISHED`:
+ 
+-**Escalate** to the on-call clinical lead at once if the lag remains after the restart.
++   ```bash
++   docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup unsent-events --operator "<your login>"
++   ```
++
++   Give the user ids to the on-call clinical lead by phone, never by mail: [The event was never sent](crisis-escalation.md#the-event-was-never-sent).
++4. Restart the consumer: `docker compose restart notification-service`. Unfinished messages are delivered again. Repeat step 3: the list must become empty.
++
++**Escalate** to the on-call clinical lead at once if step 3 shows a row that is older than a minute, or if the lag remains after the restart.
+ 
+ ## DLQUnresolved
+ 
+@@ -177,12 +198,19 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
  **First checks**
  
  1. Which group is it? For `solace-group-notifications`, assume an undelivered crisis page until you know better.
@@ -148,7 +323,7 @@ index ac1f846..abb0c4f 100644
  
  ## CrisisAlertsUnacknowledged
  
-@@ -210,7 +224,7 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+@@ -210,7 +238,7 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
  2. Kafka: `docker compose ps kafka` and its log. If it is healthy, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
  3. The log of the service since the first failure: is the event still in the outbox, waiting for the next attempt, or was it dropped?
  4. Watch `CrisisOutboxBacklog`: a lasting broker outage raises that alert next.
@@ -157,7 +332,15 @@ index ac1f846..abb0c4f 100644
  6. After a database outage, search the logs of these four services since its start, before you recreate a container (that deletes its log):
     - `safety_crisis_record_lost`, `safety_crisis_record_retry_full`, `orchestrator_crisis_publish_retry_abandoned` and `orchestrator_crisis_publish_retry_full`, and in therapy-service and diagnosis-service `therapy_crisis_publish_retry_abandoned`, `therapy_crisis_publish_retry_full`, `diagnosis_crisis_publish_retry_abandoned` and `diagnosis_crisis_publish_retry_full`: each line is a crisis that was not recorded or not sent, so perhaps nobody was paged for it. Tell the on-call clinical lead at once, by phone; the line has the turn and the user id.
     - `safety_manual_escalation_failed` in safety-service: a person or a service has asked for a clinician and was told that it may not have worked. The line has the user id. Tell the on-call clinical lead, unless the table `crisis_alerts` has its `correlation_id` in the column `correlation_ids`.
-@@ -282,7 +296,7 @@ docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093
+@@ -261,6 +289,7 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+ 1. `docker compose ps <service>` and its log.
+ 2. If it is up, query `solace_readiness_check_ok{service="<service>"} == 0`. It names the failing check, for example Postgres, Redis or Kafka.
+ 3. Do several services fail together? Then look at the shared dependency.
++4. Is notification-service down? Then nobody is paged, and the crises that the other services find wait in Kafka. Find out who waits: with `crisis_lookup` while its container runs ([The event was never sent](crisis-escalation.md#the-event-was-never-sent)), else [with psql](crisis-escalation.md#when-no-notification-container-runs).
+ 
+ **Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service or notification-service is down: people in crisis may get no answer, or no clinician is told. Otherwise tell the owner of the service.
+ 
+@@ -282,7 +311,7 @@ docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093
  2. `docker compose logs autoheal`: a line `found to be unhealthy - Restarting container now` names the container and the time. No such line: the process ended by itself, so look for the cause at the end of its log.
  3. The log of the service before the restart (`docker compose logs --since 30m <service>`): `background_task_exited` names a task that ended. If the log just stops, it hung.
  4. Is it a loop? More than one restart in the log of autoheal means that the cause is still there. If the service only needs longer than 3 minutes to start, or the loop makes things worse, stop the restarts: `docker compose stop autoheal`. Start it again afterwards with `docker compose up -d autoheal`; until then a service that hangs stays hung.
@@ -166,7 +349,7 @@ index ac1f846..abb0c4f 100644
  
  Autoheal restarts only the unhealthy app services (label `solace.autoheal`) of its own compose project, never those of a second stack on the host, and never Postgres, Redis or Kafka. It asks Docker again right before each restart, and leaves a service alone that has recovered, is stopped or paused, or got a stop signal within the last 90 seconds. The log then says `leaving it alone`. A line `the restart failed` means that Docker or the proxy refused; autoheal tries again 10 seconds later, or after 90 seconds if the service had already got its stop signal.
  
-@@ -294,7 +308,7 @@ docker compose stop autoheal && docker compose stop <service>
+@@ -294,7 +323,7 @@ docker compose stop autoheal && docker compose stop <service>
  
  Do the same when you give a stop more time than the usual 60 seconds (`stop -t`). Afterwards look at `docker compose ps`, and start autoheal again: `docker compose up -d autoheal`.
  
@@ -175,7 +358,7 @@ index ac1f846..abb0c4f 100644
  
  ## RateLimitBackendErrors
  
-@@ -429,7 +443,7 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
+@@ -429,7 +458,7 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
  
  1. Find the line: `{service=~".+"} |= "safety_crisis_record_lost"` ([Finding logs](#finding-logs)). The line holds `user_id` and `correlation_id` (the id of the turn), but no session.
  2. Give the user id and the time of each line to the on-call clinical lead, who looks after the person and records the case by hand.
@@ -184,7 +367,7 @@ index ac1f846..abb0c4f 100644
  
  **Escalate** to the on-call clinical lead at once: a person in danger may be waiting and nobody was told.
  
-@@ -614,7 +628,7 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+@@ -614,7 +643,7 @@ The reason `not_screened_no_message` in the same table is another case, for whic
  
  ## ConsentClaimUnavailable
  
@@ -194,7 +377,7 @@ index ac1f846..abb0c4f 100644
  **First checks**
  
 diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
-index c5969be..b1ababa 100644
+index c5969be..46996ad 100644
 --- a/docs/runbooks/crisis-escalation.md
 +++ b/docs/runbooks/crisis-escalation.md
 @@ -16,7 +16,7 @@ All detections about one user are one episode, as long as each comes within `NOT
@@ -206,17 +389,19 @@ index c5969be..b1ababa 100644
  | `resolved` | Finished. | A new episode with its own page. The same event again sends nothing. |
  
  After the window, a new detection starts a new episode, also when the old one is still open.
-@@ -39,7 +39,8 @@ A page for a rise after an acknowledgement also goes to who acknowledged (if kno
+@@ -39,7 +39,10 @@ A page for a rise after an acknowledgement also goes to who acknowledged (if kno
  4. Open the patient record and act.
  
  - With a login at hand, leave out the link and start with step 3. It acknowledges the alert too.
 -- Step 3 records your name on the alert, once: the first clinician who does it gets the access, for 72 hours from the acknowledgement by link. It sends no page and changes nothing else. Do it before anybody resolves the alert. If it is accepted but the record stays closed, a colleague was first: ask them, or have the patient assigned to you.
-+- Step 3 records your name on the alert, once: the first clinician who does it gets the access, for 72 hours from the first acknowledgement (by link, by an admin or by id). It sends no page and changes nothing else. Do it before anybody resolves the alert. If it is accepted but the record stays closed, another clinician was first: ask them, or have the patient assigned to you.
-+- An admin's acknowledgement ends the re-pages and is in the audit trail with the admin's id, but it opens no record and puts no name on the alert: a clinician still has to do step 3. An admin acknowledges only when a clinician has confirmed that they take over. After a link it changes nothing.
++- Step 3 records your name on the alert: the first clinician who does it gets the access, for 72 hours from the first acknowledgement (by link, by an admin or by id). It sends no page and changes nothing else. Do it before anybody resolves the alert.
++- **After a rise, do step 3 again, with the new level, also when you did it before.** The alert is open again and needs a new acknowledgement. When that comes by link or by an admin, the alert names nobody any more: your access to the record ends, and the updates no longer go to you, until you do step 3 again. When another clinician does step 3 before you, the access is theirs.
++- If the record is closed to you, first do step 3 again. If that is accepted and the record stays closed, another clinician was first: ask them, or have the patient assigned to you.
++- An admin's acknowledgement ends the re-pages and is in the audit trail with the admin's id, but it opens no record and puts no name on the alert: a clinician still has to do step 3. An admin acknowledges only when a clinician has confirmed that they take over. After a link it changes nothing. After a rise it takes off the name of the clinician who had the alert before: tell that clinician to do step 3 again.
  - A link works for **24 hours** and can acknowledge once. Every recipient has their own link, but the alert does not show who used it. Do not forward it.
  - **A confirmation can be refused** (HTTP 409): the level rose after the form was opened. The alert is still open. Check the level on the page and confirm again.
  - "Link not valid" means that nothing was acknowledged. Use the link in the newest page.
-@@ -95,12 +96,27 @@ An accepted mail is not a read mail: a mailbox can bounce it later. Only an ackn
+@@ -95,12 +98,28 @@ An accepted mail is not a read mail: a mailbox can bounce it later. Only an ackn
  docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup dead-letters --operator "<your login>"
  ```
  
@@ -229,14 +414,15 @@ index c5969be..b1ababa 100644
  
 +### The event was never sent
 +
-+A service stores its crisis event in its outbox and sends it to Kafka from there. While Kafka is down or the topic is missing, notification-service knows nothing about it: **no alert is open, nobody is paged, and the list of the open alerts is empty.** The event waits in `event_outbox` first ([CrisisOutboxBacklog](alerting.md#crisisoutboxbacklog)). After about 10 failed tries, a few minutes, it is a dead letter of the group `outbox:<service>` ([DLQUnresolved](alerting.md#dlqunresolved)), and later goes back into the outbox by itself. So look at both lists, `dead-letters` above and this one:
++A service stores its crisis event in its outbox and sends it to Kafka from there. While Kafka is down or the topic is missing, notification-service knows nothing about it: **no alert is open, nobody is paged, and the list of the open alerts is empty.** The same is true for an event that is in Kafka while notification-service is stopped or stands still. An unsent event waits in `event_outbox` first ([CrisisOutboxBacklog](alerting.md#crisisoutboxbacklog)). After about 10 failed tries, a few minutes, it is a dead letter of the group `outbox:<service>` ([DLQUnresolved](alerting.md#dlqunresolved)), and later goes back into the outbox by itself. So look at both lists, `dead-letters` above and this one:
 +
 +```bash
 +docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup unsent-events --operator "<your login>"
 +```
 +
++- `status` `PUBLISHED` does not mean done: the event is in Kafka and notification-service has not handled it, so nobody is paged. The service was stopped, or it stands still ([CrisisConsumerStalled](alerting.md#crisisconsumerstalled)). With any other status the event is not in Kafka yet.
 +- **Phone the on-call clinical lead and give the user id of every row** of `unsent-events`, and of every `outbox:` row of `dead-letters`, without waiting for the repair. A row of `unsent-events` that is only a few seconds old is on its way: look again after half a minute.
-+- The page goes out by itself when Kafka works again, late. Nothing has to be sent by hand. Never delete a row.
++- The page goes out by itself when Kafka and notification-service work again, late. Nothing has to be sent by hand. Never delete a row.
 +- The same turn can have a row of more than one service. It is one person.
 +- **An empty list is no proof** while the database is down, or after it was: a service then holds the event in memory only. The last line of an empty answer says where the command looked. For what it cannot see, do step 6 of [CrisisEventPublishFailures](alerting.md#crisiseventpublishfailures).
 +
@@ -245,7 +431,7 @@ index c5969be..b1ababa 100644
  **After a restart** the service sends what was pending or due at once. A mail that was cut off by the restart can arrive twice. The same can happen when two copies of the service run.
  
  **A mail can also arrive twice when a database connection goes silent** right after the relay accepted it, for example in a failover. The service writes the delivery record again on another connection. When that fails too, it does not know that the clinician has the page: it also mails the next recipients, such as the fallback mailbox, and the first ones again at the next try. The log shows `delivery_record_failed` with `delivered=true`. Treat such a page like any other: one acknowledgement ends them all.
-@@ -112,11 +128,12 @@ It leaves the same rows in the audit trail as the list of the open alerts, and t
+@@ -112,11 +131,12 @@ It leaves the same rows in the audit trail as the list of the open alerts, and t
  
  ### When no notification container runs
  
@@ -256,15 +442,26 @@ index c5969be..b1ababa 100644
  docker compose exec postgres psql -U postgres -d solace -c "SELECT alert_id, user_id, max_level, opened_at, last_paged_at, page_count, pages_requested, repage_count FROM crisis_alerts WHERE status = 'open' ORDER BY opened_at"
 -docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type FROM event_dead_letter WHERE consumer_group = 'solace-group-notifications' AND NOT resolved ORDER BY dlq_entry_at"
 +docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type, consumer_group FROM event_dead_letter WHERE NOT resolved AND (consumer_group = 'solace-group-notifications' OR (consumer_group LIKE 'outbox:%' AND event_type IN ('safety.crisis.detected', 'safety.escalation.triggered'))) ORDER BY dlq_entry_at"
-+docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_type, aggregate_id AS user_id, created_at, status, retry_count, next_retry_at, source_service FROM event_outbox AS event WHERE event_type IN ('safety.crisis.detected', 'safety.escalation.triggered') AND (status IN ('PENDING', 'PUBLISHING') OR (status = 'FAILED' AND NOT EXISTS (SELECT 1 FROM event_dead_letter AS letter WHERE letter.user_id = event.aggregate_id AND letter.event_id = event.event_id AND letter.consumer_group = 'outbox:' || event.source_service))) ORDER BY created_at"
++docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_type, aggregate_id AS user_id, created_at, status, retry_count, next_retry_at, source_service FROM event_outbox AS event WHERE event_type IN ('safety.crisis.detected', 'safety.escalation.triggered') AND (status IN ('PENDING', 'PUBLISHING') OR (status = 'FAILED' AND NOT EXISTS (SELECT 1 FROM event_dead_letter AS letter WHERE letter.user_id = event.aggregate_id AND letter.event_id = event.event_id AND letter.consumer_group = 'outbox:' || event.source_service)) OR (status = 'PUBLISHED' AND published_at > now() - interval '7 days' AND NOT EXISTS (SELECT 1 FROM processed_events AS done WHERE done.event_id = event.event_id AND done.consumer_group = 'solace-group-notifications') AND NOT EXISTS (SELECT 1 FROM event_dead_letter AS letter WHERE letter.user_id = event.aggregate_id AND letter.event_id = event.event_id AND letter.consumer_group = 'solace-group-notifications'))) ORDER BY created_at"
  ```
  
  ## Configuration
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
-index 60114c8..739d69c 100644
+index 60114c8..5d0b038 100644
 --- a/docs/runbooks/deploy.md
 +++ b/docs/runbooks/deploy.md
-@@ -30,6 +30,58 @@ a second, empty project next to the live one.
+@@ -5,6 +5,10 @@ The commands of the AWS host are in [DEPLOY.md](../../infrastructure/aws-staging
+ checks of any strict host in [STAGING-BRINGUP.md](../STAGING-BRINGUP.md). None of this has run on AWS yet. What has to be
+ true before real users is the [readiness review](../release/PRR.md).
+ 
++The start command in section 3 of that document and the one at the top of `docker-compose.prod.yml` are for a stack that does not
++run. For one that runs, after a render too, first [stop the services in order](#stop-the-services-in-order): the command alone can
++lose a crisis.
++
+ Open a shell on the AWS host through Session Manager (no SSH), with the id of the instance from DEPLOY.md section 4:
+ 
+ ```bash
+@@ -30,6 +34,70 @@ a second, empty project next to the live one.
  4. Send the test alert ([alerting](alerting.md)), provision the clinicians
     ([clinician onboarding](clinician-onboarding.md)) and do one restore drill ([backup and restore](backup-restore.md)).
  
@@ -289,20 +486,31 @@ index 60114c8..739d69c 100644
 +   Postgres and Kafka must be `healthy`, Loki and Alloy `Up`. With anything else go no further: repair that first
 +   ([alerting](alerting.md#crisiseventpublishfailures), step 5).
 +2. Stop, and look at what the services said while they stopped. First autoheal, which could start a service again, then Caddy, so
-+   that nobody can write any more, then the nine services. Everything else goes on running:
++   that nobody can write any more, then the nine services. notification-service comes after the seven that may still send a
++   crisis, so that it can page for their last ones, and user-service last, because it knows whom to page. Everything else goes on
++   running:
 +
 +   ```bash
 +   cd /opt/solace
 +   STOPPED_FROM=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 +   docker compose stop autoheal
 +   docker compose stop caddy
-+   docker compose stop orchestrator-service therapy-service diagnosis-service safety-service notification-service memory-service personality-service user-service analytics-service
++   docker compose stop orchestrator-service therapy-service diagnosis-service safety-service memory-service personality-service analytics-service
++   sleep 10      # notification-service takes the last crisis events of the others
++   docker compose stop notification-service
++   docker compose stop user-service
 +   docker compose ps -a --format 'table {{.Service}}\t{{.Status}}'
-+   docker compose logs --since "$STOPPED_FROM" | grep -E '"event": ?"[a-z_]*_(lost|abandoned|retry_full|left_at_stop)"' || echo "no line about a loss"
++   if SAID=$(docker compose logs --since "$STOPPED_FROM" 2>&1) && [ -n "$SAID" ]; then ALL_READ=yes; else ALL_READ=no; fi
++   printf '%s\n' "$SAID" | grep -E '"event": ?"[a-z_]*_(lost|abandoned|retry_full|left_at_stop)"' || [ $ALL_READ = no ] || echo "no line about a loss"
++   [ $ALL_READ = yes ] || { echo "THE LOGS COULD NOT BE READ: start nothing"; printf '%s\n' "$SAID" | tail -n 3; }
 +   ```
 +
 +3. Read the answer **before** you start anything: the recreate deletes these containers and their logs.
 +
++   - `THE LOGS COULD NOT BE READ`: nobody knows whether something was lost, and a line of loss that is shown may not be the only one.
++     Start nothing. Repeat the last three commands of step 2, in the same shell, until the logs can be read. If they cannot, search
++     for the same words in Loki ([Finding logs](alerting.md#finding-logs)), and tell the clinical lead that somebody may have been
++     missed.
 +   - `no line about a loss`, and the nine services are `Exited` with another number than `(137)`: go on with the start.
 +   - `safety_crisis_record_lost`, or a line that ends in `_crisis_publish_retry_abandoned` or `_retry_full`: **a person may be in danger,
 +     and nobody was told.** The `user_id` is in the line. Give it to the on-call clinical lead by phone now, with the time, and
@@ -316,14 +524,15 @@ index 60114c8..739d69c 100644
 +   - `Exited (137)`: the service was killed before it had finished, so it wrote no such line. Do step 6 of
 +     [CrisisEventPublishFailures](alerting.md#crisiseventpublishfailures) for it, before the start.
 +
-+Events that were stored are safe: they are sent, and page, after the start. When the start takes more than a few minutes, find out
-+who waits, with the queries for [a time without a notification container](crisis-escalation.md#when-no-notification-container-runs), and
-+phone the clinical lead.
++Events that were stored are safe: they page after the start. Until then nobody is told about them, whether they still wait in the
++outbox or were sent to Kafka and not handled. When the start takes more than a few minutes, find out who waits, with the queries for
++[a time without a notification container](crisis-escalation.md#when-no-notification-container-runs), and phone the clinical lead. The
++third query shows both kinds.
 +
  ## Upgrade
  
  Give every release its own image tag, so that the images of the release before stay on the host. `SOLACE_IMAGE_TAG` is
-@@ -55,11 +107,18 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -55,11 +123,18 @@ read by compose only. While the services are recreated nobody is paged, so tell
     docker compose config | head -1
     ```
  
@@ -343,7 +552,7 @@ index 60114c8..739d69c 100644
     date -u +%Y-%m-%dT%H:%M:%SZ      # write down the time of the first start: a rollback of the database goes back to it
     docker compose up -d --force-recreate
     docker compose ps -a
-@@ -67,7 +126,8 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -67,7 +142,8 @@ read by compose only. While the services are recreated nobody is paged, so tell
  
     The start applies the migrations. The time from before it is the one value that a rollback after a schema change needs.
     **When you repeat the start, keep the time of the first one**, also with a corrected release: from then on the migration is in the
@@ -451,10 +660,10 @@ index 7eb28aa..cdfe60e 100644
            severity: page
            failing: now
 diff --git a/services/notification-service/src/api.py b/services/notification-service/src/api.py
-index 79fcf7b..0dae840 100644
+index 79fcf7b..6f3f886 100644
 --- a/services/notification-service/src/api.py
 +++ b/services/notification-service/src/api.py
-@@ -753,13 +753,16 @@ async def acknowledge_crisis_alert(
+@@ -753,13 +753,17 @@ async def acknowledge_crisis_alert(
      acknowledged and the answer is 409 ``ALERT_LEVEL_CHANGED`` with the current level. Without ``level`` the alert is
      acknowledged at whatever level it has, and the ``X-Advice`` header of the answer asks for it.
  
@@ -463,6 +672,7 @@ index 79fcf7b..0dae840 100644
 +    An alert that was acknowledged by link or by an admin names nobody. The first clinician who acknowledges it here is
 +    recorded, which gives the access to the patient (D-21); ``acknowledged_at`` stays the time of the first acknowledgement.
 +    An admin never gets that access, so an admin's acknowledgement ends the re-pages and leaves the place free (WS-13.F9).
++    After a rise the place is free again: the clinician who had it acknowledges once more to keep the access.
      """
      shown_level = None if body is None or body.level is None else body.level.value
 +    is_clinician = Role.CLINICIAN in caller.roles
@@ -474,7 +684,7 @@ index 79fcf7b..0dae840 100644
      if result.outcome is AckOutcome.EXPIRED:
          request.state.level_refused_for = result.user_id
          raise HTTPException(status.HTTP_409_CONFLICT, {"code": "ALERT_LEVEL_CHANGED", "level": result.max_level})
-@@ -772,7 +775,7 @@ async def acknowledge_crisis_alert(
+@@ -772,7 +776,7 @@ async def acknowledge_crisis_alert(
          _log_acknowledged(alert_id, "api")
          await bounded(_audit_clinician_change("acknowledge", alert_id, clinician_id=clinician_id, lookup=lookup))
      episode = await lookup
@@ -484,7 +694,7 @@ index 79fcf7b..0dae840 100644
          await bounded(audit(
              AuditEventType.PHI_READ, actor_id=str(clinician_id), actor_type="user", action="acknowledge_repeat",
 diff --git a/services/notification-service/src/crisis_lookup.py b/services/notification-service/src/crisis_lookup.py
-index f7024c3..4e1ae12 100644
+index f7024c3..29c2084 100644
 --- a/services/notification-service/src/crisis_lookup.py
 +++ b/services/notification-service/src/crisis_lookup.py
 @@ -1,11 +1,15 @@
@@ -495,8 +705,8 @@ index f7024c3..4e1ae12 100644
 +    python -m src.crisis_lookup {open-alerts,dead-letters,unsent-events} --operator LOGIN [--emergency]
 +
 +``open-alerts``: the alerts that nobody has acknowledged. ``dead-letters``: the events that notification-service could not
-+handle, and the crisis events that a service gave up sending. ``unsent-events``: the crisis events that still wait in the
-+outbox of a service.
++handle, and the crisis events that a service gave up sending. ``unsent-events``: the crisis events on their way, which still
++wait in the outbox of a service, or are in Kafka and notification-service has not handled them.
  
  An operator runs it inside the notification-service container. It writes one PHI_READ row for each patient it is about to
  show, then prints the table. When a row cannot be written it prints nothing and says why; ``--emergency`` prints all the
@@ -506,7 +716,7 @@ index f7024c3..4e1ae12 100644
  
  Exit codes: 0 shown; 1 failed or interrupted, nothing is shown; 2 bad arguments; 3 shown in an emergency without all rows.
  See docs/runbooks/crisis-escalation.md.
-@@ -48,26 +52,46 @@ _LOGIN = re.compile(r"[A-Za-z][A-Za-z0-9._-]{1,63}")
+@@ -48,26 +52,53 @@ _LOGIN = re.compile(r"[A-Za-z][A-Za-z0-9._-]{1,63}")
  
  @dataclass(frozen=True)
  class View:
@@ -537,8 +747,8 @@ index f7024c3..4e1ae12 100644
          "alert_id, user_id, max_level, opened_at, last_paged_at, page_count, pages_requested, repage_count",
 -        "crisis_alerts WHERE status = 'open' ORDER BY opened_at", "crisis_alert"),
 +        "crisis_alerts WHERE status = 'open' ORDER BY opened_at", "crisis_alert",
-+        "no row: no alert is open. This view shows no event that did not reach notification-service: look at dead-letters and "
-+        "unsent-events too"),
++        "no row: no alert is open. This view shows no event that did not reach notification-service, or that it has not "
++        "handled yet: look at dead-letters and unsent-events too"),
      "dead-letters": _view(
 -        "id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type",
 -        "event_dead_letter WHERE consumer_group = 'solace-group-notifications' AND NOT resolved ORDER BY dlq_entry_at",
@@ -548,20 +758,27 @@ index f7024c3..4e1ae12 100644
 +        f"OR (consumer_group LIKE 'outbox:%' AND {_PAGES})) ORDER BY dlq_entry_at",
 +        "event_dead_letter",
 +        "no row in the group solace-group-notifications, and no crisis event in a group outbox:<service>, of any service. "
-+        "Other groups are not looked at. An event that still waits to be sent is in unsent-events"),
++        "Other groups are not looked at. An event that still waits to be sent or handled is in unsent-events"),
 +    # A FAILED row has a dead letter, which the other view shows until it is resolved. One without any is shown here.
++    # A PUBLISHED row is in Kafka. notification-service writes a ledger row once it has handled the event, or a dead letter;
++    # with neither nobody was told. The outbox and Kafka keep an event for 7 days, the ledger for 30.
 +    "unsent-events": _view(
 +        "id, event_type, aggregate_id AS user_id, created_at, status, retry_count, next_retry_at, source_service",
-+        f"event_outbox AS event WHERE {_PAGES} AND (status IN ('PENDING', 'PUBLISHING') OR (status = 'FAILED' AND NOT EXISTS "
++        f"event_outbox AS event WHERE {_PAGES} AND (status IN ('PENDING', 'PUBLISHING') OR (status = 'FAILED' AND NOT EXISTS "  # noqa: S608 - constants of this module
 +        "(SELECT 1 FROM event_dead_letter AS letter WHERE letter.user_id = event.aggregate_id AND letter.event_id = "
-+        "event.event_id AND letter.consumer_group = 'outbox:' || event.source_service))) ORDER BY created_at",
++        "event.event_id AND letter.consumer_group = 'outbox:' || event.source_service)) OR (status = 'PUBLISHED' AND "
++        "published_at > now() - interval '7 days' AND NOT EXISTS (SELECT 1 FROM processed_events AS done WHERE done.event_id = "
++        "event.event_id AND done.consumer_group = 'solace-group-notifications') AND NOT EXISTS (SELECT 1 FROM event_dead_letter "
++        "AS letter WHERE letter.user_id = event.aggregate_id AND letter.event_id = event.event_id AND letter.consumer_group = "
++        "'solace-group-notifications'))) ORDER BY created_at",
 +        "event_outbox",
-+        "no row: no crisis event waits in event_outbox, of every service. An event that a service gave up sending is in "
-+        "dead-letters, and one that could not be stored is in the logs of the service only"),
++        "no row: no crisis event waits in event_outbox, of every service, and none of the last 7 days is in Kafka and not "
++        "handled by notification-service. An event that one of them gave up is in dead-letters, and one that could not be stored "
++        "is in the logs of the service only"),
  }
  
  # Errors whose text names settings only, never their values.
-@@ -86,8 +110,9 @@ class _Parser(argparse.ArgumentParser):
+@@ -86,8 +117,9 @@ class _Parser(argparse.ArgumentParser):
      """An argument parser whose errors never repeat what the operator typed."""
  
      def error(self, message: str) -> NoReturn:
@@ -573,17 +790,17 @@ index f7024c3..4e1ae12 100644
  
  
  def _login(value: str) -> str:
-@@ -99,7 +124,8 @@ def _login(value: str) -> str:
+@@ -99,7 +131,8 @@ def _login(value: str) -> str:
  def build_parser() -> argparse.ArgumentParser:
      """The command line."""
      parser = _Parser(prog="crisis_lookup", allow_abbrev=False,
 -                     description="Show the open crisis alerts or the unresolved dead letters; the audit trail names you.")
 +                     description="Show the open crisis alerts, the unresolved dead letters or the crisis events that wait "
-+                                 "to be sent; the audit trail names you.")
++                                 "to be sent or handled; the audit trail names you.")
      parser.add_argument("view", choices=sorted(VIEWS))
      parser.add_argument("--operator", required=True, type=_login, help="your own work login, for example j.doe")
      parser.add_argument("--emergency", action="store_true", help="show the patients also when the trail cannot be written")
-@@ -137,8 +163,8 @@ async def _write_rows(args: argparse.Namespace, patients: Mapping[UUID, int], po
+@@ -137,8 +170,8 @@ async def _write_rows(args: argparse.Namespace, patients: Mapping[UUID, int], po
      return stopped
  
  
@@ -594,7 +811,7 @@ index f7024c3..4e1ae12 100644
  
      Raises:
          LookupCliError: a row could not be written, and this is no emergency.
-@@ -150,7 +176,7 @@ async def look_up(args: argparse.Namespace, pool: Any) -> tuple[str, bool]:
+@@ -150,7 +183,7 @@ async def look_up(args: argparse.Namespace, pool: Any) -> tuple[str, bool]:
          raise LookupCliError(
              EXIT_ERROR, f"the audit trail could not be written ({stopped}), so nothing is shown; try again, or add "
                          "--emergency when a person may be in danger")
@@ -603,7 +820,7 @@ index f7024c3..4e1ae12 100644
  
  
  def _cell(value: Any) -> str:
-@@ -179,7 +205,7 @@ def _is_strict() -> bool:
+@@ -179,7 +212,7 @@ def _is_strict() -> bool:
      return is_strict_environment(_environment()) or is_strict_environment()
  
  
@@ -612,7 +829,7 @@ index f7024c3..4e1ae12 100644
      if pool_factory is not None:
          pool, close = await pool_factory()
      else:
-@@ -215,7 +241,7 @@ def main(argv: Sequence[str] | None = None, *, pool_factory: PoolFactory | None
+@@ -215,7 +248,7 @@ def main(argv: Sequence[str] | None = None, *, pool_factory: PoolFactory | None
          with contextlib.redirect_stdout(sys.stderr):
              if configure_logging:
                  _configure_stderr_logging()
@@ -622,7 +839,7 @@ index f7024c3..4e1ae12 100644
              code, message = EXIT_UNAUDITED, ("shown without a row in the audit trail for every patient: write your name, the "
                                               "time and the ids above into the incident record")
 diff --git a/services/notification-service/src/infrastructure/crisis_alert_repository.py b/services/notification-service/src/infrastructure/crisis_alert_repository.py
-index 8ddc4f6..57c24b8 100644
+index 8ddc4f6..e67b351 100644
 --- a/services/notification-service/src/infrastructure/crisis_alert_repository.py
 +++ b/services/notification-service/src/infrastructure/crisis_alert_repository.py
 @@ -57,7 +57,8 @@ def _refused(episode: CrisisEpisode) -> LevelRefused:
@@ -635,7 +852,7 @@ index 8ddc4f6..57c24b8 100644
      return episode.status == "acknowledged" and episode.acknowledged_by is None
  
  
-@@ -125,12 +126,16 @@ class CrisisAlertRepository(Protocol):
+@@ -125,12 +126,17 @@ class CrisisAlertRepository(Protocol):
          """
          ...
  
@@ -647,7 +864,8 @@ index 8ddc4f6..57c24b8 100644
 -        So does one that was acknowledged by link and that nobody has claimed yet. At the right level ``clinician_id``
 -        is added to it and the answer is ``ACKNOWLEDGED`` with the time of the link, which stays; nothing else changes.
 +        ``clinician_id`` opens the record of the patient (D-21), so only a clinician has one. It is None for an admin: the
-+        episode is acknowledged by nobody, as by link, and one that is acknowledged already stays as it is.
++        episode is acknowledged by nobody, as by link, and one that is acknowledged already stays as it is. After a rise
++        that clears the earlier name: any clinician can then be recorded, the earlier one too.
 +
 +        An episode that nobody has claimed yet is refused at another level too. At the right one ``clinician_id`` is added
 +        to it and the answer is ``ACKNOWLEDGED`` with the time of the first acknowledgement, which stays; nothing else
@@ -655,7 +873,7 @@ index 8ddc4f6..57c24b8 100644
          """
          ...
  
-@@ -318,13 +323,14 @@ class PostgresCrisisAlertRepository:
+@@ -318,13 +324,14 @@ class PostgresCrisisAlertRepository:
                  return AckResult(AckOutcome.EXPIRED)
              return await self._acknowledge(conn, episode.alert_id, clinician_id=None, token_hash=token_hash, now=now)
  
@@ -672,7 +890,7 @@ index 8ddc4f6..57c24b8 100644
                  return closed
              if _risen(episode, shown_level):
                  return _refused(episode)
-@@ -588,13 +594,14 @@ class InMemoryCrisisAlertRepository:
+@@ -588,13 +595,14 @@ class InMemoryCrisisAlertRepository:
              token.used_at = now
              return self._acknowledge(episode, clinician_id=None, now=now)
  
@@ -690,10 +908,10 @@ index 8ddc4f6..57c24b8 100644
              if _risen(episode, shown_level):
                  return _refused(episode)
 diff --git a/services/notification-service/tests/notification_repo_contract.py b/services/notification-service/tests/notification_repo_contract.py
-index ac6c2cc..4939f3e 100644
+index ac6c2cc..67c49df 100644
 --- a/services/notification-service/tests/notification_repo_contract.py
 +++ b/services/notification-service/tests/notification_repo_contract.py
-@@ -749,7 +749,51 @@ async def check_who_signs_in_after_a_link_must_have_seen_the_level(episodes, del
+@@ -749,7 +749,80 @@ async def check_who_signs_in_after_a_link_must_have_seen_the_level(episodes, del
      assert late.outcome == AckOutcome.ALREADY_RESOLVED and (await episodes.get(ep.alert_id)).acknowledged_by is None
  
  
@@ -740,14 +958,43 @@ index ac6c2cc..4939f3e 100644
 +    assert (refused.outcome, await episodes.get(ep.alert_id)) == (AckOutcome.EXPIRED, before)
 +
 +
-+CHECKS = [check_an_admin_who_acknowledges_leaves_the_place_for_a_clinician,
++async def check_after_a_rise_the_earlier_clinician_is_recorded_again(episodes, deliveries, clock) -> None:
++    """WS-13.F9: a link or an admin on the reopened alert clears the name, so that any clinician can take it over. The one who
++    had it does so by acknowledging by id once more."""
++    async def by_link(ep) -> None:
++        await acknowledged(episodes, clock, ep)
++
++    async def by_admin(ep) -> None:
++        done = await episodes.acknowledge(ep.alert_id, clinician_id=None, now=clock(), shown_level="CRITICAL")
++        assert done.outcome == AckOutcome.ACKNOWLEDGED
++
++    for takes_it in (by_link, by_admin):
++        for same in (True, False):
++            ep, earlier = await open_episode(episodes, clock, level="HIGH"), uuid4()
++            await episodes.acknowledge(ep.alert_id, clinician_id=earlier, now=clock(), shown_level="HIGH")
++            clock.advance(60)
++            await raise_level(episodes, clock, ep)
++            assert (await episodes.get(ep.alert_id)).acknowledged_by == earlier  # open again: the access goes on
++            clock.advance(60)
++            risen_at = clock()
++            await takes_it(ep)
++            stored = await episodes.get(ep.alert_id)
++            assert (stored.status, stored.acknowledged_by, stored.acknowledged_at) == ("acknowledged", None, risen_at)
++            clock.advance(60)
++            now_there = earlier if same else uuid4()
++            named = await episodes.acknowledge(ep.alert_id, clinician_id=now_there, now=clock(), shown_level="CRITICAL")
++            assert (named.outcome, named.at) == (AckOutcome.ACKNOWLEDGED, risen_at)
++            assert await episodes.get(ep.alert_id) == replace(stored, acknowledged_by=now_there)
++
++
++CHECKS = [check_after_a_rise_the_earlier_clinician_is_recorded_again, check_an_admin_who_acknowledges_leaves_the_place_for_a_clinician,
 +          check_an_admin_after_a_link_changes_nothing, check_an_admin_must_have_seen_the_level_too,
 +          check_claim_is_idempotent_per_recipient_and_page, check_concurrent_claims_share_one_record,
            check_ack_token_is_one_time, check_expired_and_unknown_tokens_change_nothing, check_claim_repage_wins_once,
            check_ack_before_claim_blocks_the_repage, check_due_for_repage_respects_interval_and_budget,
            check_correlation_lookup_and_latest, check_risk_windows_coalesce_per_user,
 diff --git a/services/notification-service/tests/test_ws13_f6_crisis_lookup.py b/services/notification-service/tests/test_ws13_f6_crisis_lookup.py
-index 759355d..c757c9c 100644
+index 759355d..ce76308 100644
 --- a/services/notification-service/tests/test_ws13_f6_crisis_lookup.py
 +++ b/services/notification-service/tests/test_ws13_f6_crisis_lookup.py
 @@ -13,6 +13,7 @@ from uuid import uuid4
@@ -797,8 +1044,8 @@ index 759355d..c757c9c 100644
 +
 +@pytest.mark.parametrize("view, looked_at", [
 +    ("dead-letters", ("solace-group-notifications", "outbox:", "unsent-events")),
-+    ("unsent-events", ("event_outbox", "every service", "dead-letters")),
-+    ("open-alerts", ("no event that did not reach notification-service", "dead-letters", "unsent-events"))])
++    ("unsent-events", ("event_outbox", "every service", "dead-letters", "in Kafka", "not handled")),
++    ("open-alerts", ("no event that did not reach notification-service", "not handled", "dead-letters", "unsent-events"))])
 +def test_an_empty_answer_says_where_it_looked(env, view, looked_at) -> None:
 +    """WS-13.F9: an empty list must not read as "nobody is waiting" when only one place was looked at."""
 +    env.rows = []
@@ -817,7 +1064,7 @@ index 759355d..c757c9c 100644
  def test_a_value_cannot_move_the_cursor_of_the_terminal(env) -> None:
      env.rows = [_letter(P1, error_type="Bad\x1b[2J\nError")]
      _, out, _ = _run(env, "dead-letters", *OPERATOR)
-@@ -304,7 +339,7 @@ def test_the_runbook_uses_the_command_and_keeps_psql_for_a_service_that_does_not
+@@ -304,7 +339,16 @@ def test_the_runbook_uses_the_command_and_keeps_psql_for_a_service_that_does_not
      before, after = text.split("### When no notification container runs", 1)
      section = after.split("\n## ", 1)[0]
      assert "psql" not in before and re.findall(r'-d solace -c "([^"]+)"', section) == [
@@ -826,12 +1073,21 @@ index 759355d..c757c9c 100644
      for word in ("name", "time", "alert ids", "incident record"):
          assert word in section
      assert "psql -U" not in after.split("\n## ", 1)[1]
++
++
++def test_the_runbook_says_what_a_sent_event_in_the_list_means() -> None:
++    """WS-13.F9: ``PUBLISHED`` reads as "done", and here it is a person whom nobody was told about."""
++    text = RUNBOOK.read_text(encoding="utf-8")
++    section = text.split("### The event was never sent\n", 1)[1].split("\n### ", 1)[0]
++    (line,) = (line for line in section.splitlines() if line.startswith("- `status` `PUBLISHED`"))
++    for needle in ("in Kafka", "has not handled it", "nobody is paged", "alerting.md#crisisconsumerstalled"):
++        assert needle in line, needle
 diff --git a/services/notification-service/tests/test_ws13_f9_admin_acknowledges.py b/services/notification-service/tests/test_ws13_f9_admin_acknowledges.py
 new file mode 100644
-index 0000000..1fdf240
+index 0000000..6b7b47d
 --- /dev/null
 +++ b/services/notification-service/tests/test_ws13_f9_admin_acknowledges.py
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,106 @@
 +"""WS-13.F9 (W45-crisis-2): an admin's acknowledgement ends the re-pages and leaves the place that opens the record."""
 +from __future__ import annotations
 +
@@ -910,13 +1166,36 @@ index 0000000..1fdf240
 +    assert str((await h.repo.get(ep.alert_id)).acknowledged_by) == CLINICIAN
 +
 +
++async def test_after_a_rise_and_an_admin_the_clinician_who_had_the_alert_gets_the_record_again(h) -> None:
++    ep = await contract.open_episode(h.repo, h.clock, level="HIGH")
++    assert await h.acknowledge(ep, CLINICIAN, "clinician") == str(ep.user_id)
++    await contract.raise_level(h.repo, h.clock, ep)
++    ep = await h.repo.get(ep.alert_id)
++    assert await h.acknowledge(ep, ADMIN, "admin") is None
++    assert (await h.repo.get(ep.alert_id)).acknowledged_by is None  # so that any clinician can take over (ruling 3)
++    assert await h.acknowledge(ep, CLINICIAN, "clinician") == str(ep.user_id)
++    assert str((await h.repo.get(ep.alert_id)).acknowledged_by) == CLINICIAN
++
++
++def test_the_runbook_says_that_a_rise_asks_for_step_3_again() -> None:
++    section = RUNBOOK.read_text(encoding="utf-8").split("## Acknowledging a crisis alert\n", 1)[1].split("\n## ", 1)[0]
++    (line,) = (line for line in section.splitlines() if "**After a rise, do step 3 again" in line)
++    for needle in ("also when you did it before", "by link or by an admin", "names nobody", "your access", "ends"):
++        assert needle in line, needle
++    # "somebody was faster" is one reason of a closed record only, and the last one to think of
++    (line,) = (line for line in section.splitlines() if "another clinician was first" in line)
++    assert line.index("do step 3 again") < line.index("another clinician was first")
++    (line,) = (line for line in section.splitlines() if "admin's acknowledgement" in line)
++    assert "takes off the name" in line and "tell that clinician" in line
++
++
 +def test_the_runbook_says_that_an_admin_does_not_take_the_place() -> None:
 +    section = RUNBOOK.read_text(encoding="utf-8").split("## Acknowledging a crisis alert\n", 1)[1].split("\n## ", 1)[0]
 +    (line,) = (line for line in section.splitlines() if "admin's acknowledgement" in line)
 +    for needle in ("ends the re-pages", "opens no record", "clinician still has to do step 3"):
 +        assert needle in line, needle
 diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
-index f29395a..387ca2c 100644
+index f29395a..9ac1dc9 100644
 --- a/tests/bootstrap/test_mvp_036_alert_rules.py
 +++ b/tests/bootstrap/test_mvp_036_alert_rules.py
 @@ -3,7 +3,7 @@
@@ -928,20 +1207,48 @@ index f29395a..387ca2c 100644
  from functools import partial
  from pathlib import Path
  import pytest, yaml
-@@ -141,6 +141,41 @@ def _section(title):
+@@ -141,6 +141,76 @@ def _section(title):
      doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
      return doc.split(f"\n## {title}\n", 1)[1].split("\n## ", 1)[0]
  
++CRISIS_PUBLISHERS = {"safety-service", "orchestrator-service", "therapy-service", "diagnosis-service"}
++_PUBLISHING = {"CrisisDetectedEvent", "EscalationTriggeredEvent", "EventPublishRetrier"}   # of solace_events
++
++def _publishes_crises(sources):
++    """Whether the modules of one service build an event that pages, or something that keeps one in memory for another try.
++
++    Followed through ``import ... as`` and through subclasses, also those of another module of the service."""
++    trees, names = [ast.parse(source) for source in sources], set(_PUBLISHING)
++    def named(node):
++        return isinstance(node, ast.Name | ast.Attribute) and ast.unparse(node).rsplit(".", 1)[-1] in names
++    while True:
++        before = len(names)
++        for node in (n for tree in trees for n in ast.walk(tree)):
++            if isinstance(node, ast.ImportFrom):
++                names |= {a.asname for a in node.names if a.asname and a.name in names}
++            elif isinstance(node, ast.ClassDef) and any(map(named, node.bases)):
++                names.add(node.name)
++        if len(names) == before:
++            return any(isinstance(n, ast.Call) and named(n.func) for tree in trees for n in ast.walk(tree))
++
 +def _crisis_publishers():
-+    """The services that build a crisis event, or keep one in memory for another try, by their name in compose."""
-+    found = set()
-+    for path in (REPO / "services").glob("*/src/**/*.py"):
-+        source = path.read_text(encoding="utf-8")
-+        if "CrisisDetectedEvent" in source or "EventPublishRetrier" in source:
-+            called = {ast.unparse(n.func).rsplit(".", 1)[-1] for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call)}
-+            if called & {"CrisisDetectedEvent", "EventPublishRetrier"}:
-+                found.add(path.relative_to(REPO / "services").parts[0].replace("_", "-"))
-+    return found
++    """The services that publish crisis events, by their name in compose."""
++    return {service.name.replace("_", "-") for service in (REPO / "services").iterdir() if _publishes_crises(
++        [path.read_text(encoding="utf-8") for path in service.glob("src/**/*.py")])}
++
++@pytest.mark.parametrize("sources,publishes", [
++    (["from solace_events.schemas import CrisisDetectedEvent as Page\nPage(level=1)"], True),
++    (["from solace_events import schemas\nschemas.CrisisDetectedEvent(level=1)"], True),
++    (["from .events import Mine as Ours\nOurs(plane)",
++      "from solace_events.publish_retry import EventPublishRetrier as Base\nclass Mine(Base): ..."], True),
++    (["from solace_events.schemas import CrisisDetectedEvent as Page\ndef read(event: Page): return Page.model_fields"], False),
++    (["class Mine: ...\nMine()"], False)])
++def test_the_search_for_publishers_follows_aliases_and_subclasses(sources, publishes):
++    assert _publishes_crises(sources) is publishes
++
++def test_the_search_finds_every_service_that_publishes_crisis_events():
++    # a new publisher, or one that the search misses, fails here: then its name goes into the runbook too
++    assert _crisis_publishers() == CRISIS_PUBLISHERS
 +
 +@pytest.mark.parametrize("title,needles", [
 +    ("CrisisOutboxBacklog", ("**Escalate**",)), ("DLQUnresolved", ("A group `outbox:<service>`",)),
@@ -950,7 +1257,7 @@ index f29395a..387ca2c 100644
 +def test_the_runbook_names_every_service_that_publishes_crisis_events(title, needles):
 +    """WS-13.F9: a service that is left out sends the operator to its owner, and no clinician hears of the page."""
 +    publishers = _crisis_publishers()
-+    assert "safety-service" in publishers and len(publishers) >= 2   # so the search works
++    assert publishers >= CRISIS_PUBLISHERS   # so the search works
 +    lines = [line for line in _section(title).splitlines() if line.startswith(needles)]
 +    assert len(lines) == len(needles), title
 +    for line in lines:
@@ -963,6 +1270,13 @@ index f29395a..387ca2c 100644
 +    for title, view in (("DLQUnresolved", "dead-letters"), ("CrisisOutboxBacklog", "unsent-events")):
 +        section = _section(title)
 +        assert command.format(view) in section and "by phone" in section and "(crisis-escalation.md#" in section, title
++    # a consumer that stands still or is slow: the event is in Kafka, so only this command names the person
++    for title in ("CrisisConsumerStalled", "NotificationConsumerLag"):
++        section = _section(title)
++        assert command.format("unsent-events") in section and "by phone" in section, title
++        assert "(crisis-escalation.md#the-event-was-never-sent)" in section, title
++    # a notification-service that is down cannot run the command
++    assert "(crisis-escalation.md#when-no-notification-container-runs)" in _section("ServiceNotReady")
 +    # every unsent crisis event goes to the clinical lead, whichever service it was
 +    escalate = _section("DLQUnresolved").split("**Escalate**", 1)[1]
 +    assert "whichever service" in escalate and "crisis event" in escalate
@@ -1070,7 +1384,7 @@ index 36a98e8..f8b7a8e 100644
      assert "--target-time YYYY-MM-DDTHH:MM:SSZ" in _read("deploy/backup/solace-restore.sh")
  
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
-index 9b4e328..548720d 100644
+index 9b4e328..c022ade 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
 @@ -4,6 +4,7 @@ import ast
@@ -1089,7 +1403,7 @@ index 9b4e328..548720d 100644
      SERVICE_KEYS,
      file_secret_sources,
      load_registry,
-@@ -585,3 +587,151 @@ def test_the_backup_runbook_keeps_the_archived_files_of_an_older_key():
+@@ -585,3 +587,197 @@ def test_the_backup_runbook_keeps_the_archived_files_of_an_older_key():
      older = row.split("older than the last key rotation", 1)[1].split("Its own key cannot open it", 1)[0]
      assert "Leave it in `wal/`" in older and "ove it out" not in older
      assert "keep it until a restore is proved" in row
@@ -1133,13 +1447,24 @@ index 9b4e328..548720d 100644
 +    assert down.index("docker compose down") < down.index(RECREATE)
 +
 +
++def test_the_runbook_says_that_the_other_start_commands_are_for_a_stack_that_does_not_run():
++    """The page sends the operator to the bring-up document, whose section 3 starts a stack that nobody has stopped."""
++    intro = " ".join(DEPLOY_RUNBOOK.split("\n## ", 1)[0].split())
++    assert "](../STAGING-BRINGUP.md)" in intro
++    said, = re.findall(r"[^.]*section 3[^.]*`docker-compose\.prod\.yml`[^.]*\.", intro)
++    assert "stack that does not run" in said
++    assert "after a render too" in intro and "(#stop-the-services-in-order)" in intro.split(said, 1)[1]
++
++
 +def test_the_order_is_written_down_once():
 +    stops = [(name, line) for name, text in (("deploy", DEPLOY_RUNBOOK), ("DEPLOY", DEPLOY), ("secrets", SECRETS_RUNBOOK))
 +             for line in re.findall(r"^ *docker compose stop [a-z].*$", text, re.M)]
 +    assert stops and {name for name, _ in stops} == {"deploy"}
-+    # the names stand in one command, all nine of them
-+    apps, = (line.split()[3:] for _, line in stops if "safety-service" in line)
-+    assert sorted(apps) == sorted(APP_SERVICES)
++    # all nine of them, each once; notification-service takes the last crisis events of the others, and asks user-service whom
++    # to page
++    apps = [names for _, line in stops if set(names := line.split()[3:]) & set(APP_SERVICES)]
++    assert sorted(sum(apps, [])) == sorted(APP_SERVICES)
++    assert apps[-2:] == [["notification-service"], ["user-service"]]
 +
 +
 +def test_the_stop_section_says_what_a_line_of_loss_asks_for():
@@ -1158,6 +1483,40 @@ index 9b4e328..548720d 100644
 +    for event in ("safety_crisis_record_lost", "_crisis_publish_retry_abandoned", "chat_refused_messages_left_at_stop",
 +                  "diagnosis_unread_crises_lost"):
 +        assert event in text, event
++
++
++def _stop_blocks():
++    return re.findall(r"^ *```bash\n(.*?)^ *```$", dict(_sections(DEPLOY_RUNBOOK))[STOP_SECTION], re.M | re.S)
++
++
++LOST_LINE = 'safety-service-1  | {"event": "safety_crisis_record_lost", "user_id": "00000000-0000-4000-8000-00000000c0de"}'
++OTHER_LINE = 'loki-1  | level=info msg="nothing of interest"'
++
++
++@pytest.mark.parametrize("logs,shown,not_shown", [
++    (f"echo '{OTHER_LINE}'", "no line about a loss", "COULD NOT BE READ"),
++    (f"echo '{OTHER_LINE}'; echo '{LOST_LINE}'", LOST_LINE, "no line about a loss"),
++    (f"echo '{LOST_LINE}' >&2", LOST_LINE, "no line about a loss"),               # what a container wrote to stderr
++    ("echo 'Error response from daemon' >&2; return 1", "COULD NOT BE READ", "no line about a loss"),
++    (f"echo '{OTHER_LINE}'; return 1", "COULD NOT BE READ", "no line about a loss"),   # it broke off half way
++    (f"echo '{LOST_LINE}'; return 1", LOST_LINE, "no line about a loss"),
++    (f"echo '{LOST_LINE}'; return 1", "COULD NOT BE READ", "no line about a loss"),
++    (":", "COULD NOT BE READ", "no line about a loss"),                             # nothing at all is no answer either
++], ids=["nothing-lost", "lost", "lost-on-stderr", "fails", "breaks-off", "breaks-off-after-the-line", "and-says-so", "empty"])
++def test_the_check_says_that_nothing_was_lost_only_when_the_logs_were_read(logs, shown, not_shown):
++    """The start deletes the logs, so an all-clear that nobody checked loses the user id for good."""
++    block, = (block for block in _stop_blocks() if "logs --since" in block)
++    fakes = 'cd() { :; }\nsleep() { :; }\ndocker() { if [ "$2" = logs ]; then ' + logs + "; fi; }\n"
++    out = subprocess.run(["bash", "-c", fakes + block], env={"PATH": os.environ["PATH"]}, stdin=subprocess.DEVNULL,  # noqa: S603, S607
++                         capture_output=True, text=True, timeout=60, check=False)
++    assert shown in out.stdout and not_shown not in out.stdout, out.stdout + out.stderr
++    assert "`THE LOGS COULD NOT BE READ`" in dict(_sections(DEPLOY_RUNBOOK))[STOP_SECTION]   # and what to do then
++
++
++def test_the_stop_section_says_how_to_find_an_event_that_nobody_has_handled():
++    flat = " ".join(dict(_sections(DEPLOY_RUNBOOK))[STOP_SECTION].split())
++    assert "crisis-escalation.md#when-no-notification-container-runs" in flat
++    assert "sent to Kafka" in flat and "not handled" in flat
 +
 +
 +class _Dummies:
@@ -1228,12 +1587,13 @@ index 9b4e328..548720d 100644
 +    first_app = min(alone.index(name) for name in APP_SERVICES)
 +    assert {"postgres", "kafka", "alloy"} <= set(alone[:first_app]), alone
 +
-+    blocks = re.findall(r"^ *```bash\n(.*?)^ *```$", dict(_sections(DEPLOY_RUNBOOK))[STOP_SECTION], re.M | re.S)
-+    stopped, shown = dummies.stopped_during("\n".join(blocks))
++    stopped, shown = dummies.stopped_during("\n".join(_stop_blocks()))
 +    assert not BACKENDS & set(stopped), stopped            # they still run: the last lines were stored and shipped
 +    assert set(stopped) == {"autoheal", "caddy", *APP_SERVICES}, stopped
 +    assert stopped.index("autoheal") < stopped.index("caddy") < min(stopped.index(name) for name in APP_SERVICES)
 +    assert stopped.index("orchestrator-service") < stopped.index("safety-service")   # its last turns are still checked
++    # nothing depends on it, so one command for all would stop it first, while the others still send crises to Kafka
++    assert stopped[-2:] == ["notification-service", "user-service"], stopped
 +    # the check of the section shows the line, with the person in it
 +    assert "safety_crisis_record_lost" in shown and "00000000-0000-4000-8000-00000000c0de" in shown
 +
@@ -1255,10 +1615,23 @@ index 1284dba..7bf57c8 100644
      await pg_migrated.superuser_fetch(dead_letters)
 +    await pg_migrated.superuser_fetch(unsent_events)
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py
-index b2e085e..0a6d33c 100644
+index b2e085e..9b8b8c3 100644
 --- a/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py
 +++ b/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py
-@@ -181,6 +181,61 @@ async def test_ws13_f6_the_command_shows_what_psql_shows_and_names_every_patient
+@@ -21,10 +21,12 @@ from fastapi import FastAPI
+ 
+ import notification_repo_contract as contract
+ from notification_fakes import FixedClock
++from solace_events.postgres_stores import PostgresIdempotencyStore
+ from solace_security import audit_runtime
+ from solace_security.auth import TokenType
+ from solace_security.middleware import AuthenticatedUser, get_current_user
+ from src import api, crisis_lookup
++from src.consumers import NOTIFICATION_GROUP
+ from src.infrastructure.crisis_alert_repository import PostgresCrisisAlertRepository
+ 
+ pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
+@@ -181,6 +183,101 @@ async def test_ws13_f6_the_command_shows_what_psql_shows_and_names_every_patient
      assert result.ok is True and result.checked == 3
  
  
@@ -1278,7 +1651,8 @@ index b2e085e..0a6d33c 100644
 +        user = user or uuid4()
 +        await _superuser(
 +            db, "INSERT INTO event_outbox (id, source_service, event_id, event_type, event_payload, aggregate_id, topic,"
-+                " partition_key, status) VALUES ($1, $2, $3, $4, '{}'::jsonb, $5, 'solace.safety', 'k', $6)",
++                " partition_key, status, published_at) VALUES ($1, $2, $3, $4, '{}'::jsonb, $5, 'solace.safety', 'k', $6::text,"
++                " CASE WHEN $6::text = 'PUBLISHED' THEN now() END)",
 +            uuid4(), service, event or uuid4(), event_type, user, status)
 +        return str(user)
 +
@@ -1292,7 +1666,9 @@ index b2e085e..0a6d33c 100644
 +    await letter("outbox:therapy-service", crisis, resolved=True)
 +    waiting = {await stored(service, status): (service, status) for service, status in zip(
 +        publishers, ("PENDING", "PUBLISHING", "PENDING", "FAILED"), strict=True)}  # the last: its dead letter was never written
-+    await stored("safety-service", "PUBLISHED")
++    done = uuid4()
++    await stored("safety-service", "PUBLISHED", event=done)
++    await PostgresIdempotencyStore(db.app_pool).mark_processed(done, NOTIFICATION_GROUP)
 +    await stored("safety-service", "PENDING", "safety.assessment.completed")
 +
 +    letters, unsent = _look(db, "dead-letters"), _look(db, "unsent-events")
@@ -1304,6 +1680,43 @@ index b2e085e..0a6d33c 100644
 +        ("phi_read", "event_dead_letter", "operator:j.doe")] * 6 + [("phi_read", "event_outbox", "operator:j.doe")] * 4
 +    assert {r["subject"] for r in rows[:6]} == set(gave_up) and {r["subject"] for r in rows[6:]} == set(waiting)
 +    assert (await audit_runtime.verify_chain()).ok is True
++
++
++async def test_ws13_f9_an_event_in_kafka_that_nobody_has_handled_is_shown(db) -> None:
++    """Sent, and notification-service was stopped or stands still: no alert, no dead letter, and an outbox row that looks done."""
++    async def sent(service: str = "safety-service", event_type: str = "safety.crisis.detected", *, days: int = 0,
++                   handled_by: str | None = None, given_up_by: str | None = None) -> tuple[str, str]:
++        user, event = uuid4(), uuid4()
++        await _superuser(
++            db, "INSERT INTO event_outbox (id, source_service, event_id, event_type, event_payload, aggregate_id, topic,"
++                " partition_key, status, created_at, published_at) SELECT $1, $2, $3, $4, '{}'::jsonb, $5, 'solace.safety', 'k',"
++                " 'PUBLISHED', at, at FROM (SELECT now() - make_interval(days => $6) AS at) AS sent",
++            uuid4(), service, event, event_type, user, days)
++        if handled_by is not None:
++            await PostgresIdempotencyStore(db.app_pool).mark_processed(event, handled_by)
++        if given_up_by is not None:
++            await _superuser(
++                db, "INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, event_type, event_id, user_id,"
++                    " error_message, error_type) VALUES ($1, $2, 't', 't', $3, $4, $5, 'synthetic', 'TimeoutError')",
++                uuid4(), given_up_by, event_type, event, user)
++        return str(user), service
++
++    waiting = {await sent(service) for service in
++               ("safety-service", "orchestrator-service", "therapy-service", "diagnosis-service")}
++    waiting |= {await sent(event_type="safety.escalation.triggered"), await sent(days=6),
++                # what another reader of the topic did with it says nothing about the page
++                await sent(handled_by="solace-group-analytics"), await sent(given_up_by="solace-group-analytics")}
++    await sent(handled_by=NOTIFICATION_GROUP)
++    given_up, _ = await sent(given_up_by=NOTIFICATION_GROUP)          # the other view names this one
++    await sent(event_type="safety.assessment.completed")
++    await sent(days=8)                                                # longer than Kafka and the outbox keep it
++
++    unsent, letters = _look(db, "unsent-events"), _look(db, "dead-letters")
++    assert (unsent.returncode, letters.returncode) == (0, 0), unsent.stderr[-800:] + letters.stderr[-800:]
++    assert {(row[2], row[7]) for row in _cells(unsent.stdout)} == waiting and len(_cells(unsent.stdout)) == len(waiting)
++    assert {row[4] for row in _cells(unsent.stdout)} == {"PUBLISHED"}
++    assert [row[2] for row in _cells(letters.stdout)] == [given_up]
++    assert {r["subject"] for r in await _trail(db)} == {user for user, _ in waiting} | {given_up}
 +
 +
 +async def test_ws13_f9_the_queries_of_the_runbook_run_in_psql_quotes(db) -> None:

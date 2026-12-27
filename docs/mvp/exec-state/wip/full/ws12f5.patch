@@ -249,7 +249,7 @@ index 899ebd1..41d2950 100644
  
  The list of alerts, `/api/v1/notifications/crisis-alerts` without anything after it, is not reachable from outside today.
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 10a56d7..d28dba1 100644
+index 10a56d7..b139da2 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -317,7 +317,7 @@ index 10a56d7..d28dba1 100644
 +    the page names suicidal ideation alone: whose lack it is cannot be told from the words (closing round 1; one line in 11.8). A sentence with
 +    no person at all counts as the user's own; so does an overdose told with no subject after a time, an adverb or chat slang (OD-PAST). A wish to die or to overdose told that way, with nothing after it, names the user (SI-TIRED-OF-LIVING) and, as the next line says, somebody else beside them.
 +    Where the subject is left out, the first word of the statement is taken for a first name in these cases: before a wish or an aim (wants to, going to, about to, tried to), for bro and dude, and
-+    for a word of slang that is in no list. The page then names the danger of somebody else, and the level is the same. One to three listed words (slang, adverbs, times) in a row right before might, will, could, may, gonna or wanna, or before a past overdose, are read as no name, but only at the start of the statement or after and, because, think or joke, and only where a rule of
++    for a word of slang that is in no list. The page then names the danger of somebody else, and the level is the same. After slang a later word can be taken for the name as well: with three words of slang before an aim, or one word of slang and two plain words, the page names the user and somebody else (closing round 3). One to three listed words (slang, adverbs, times) in a row right before might, will, could, may, gonna or wanna, or before a past overdose, are read as no name, but only at the start of the statement or after and, because, think or joke, and only where a rule of
 +    the user's own reads the act: a jump with a word between the article and the place is read by the pattern of somebody else alone, so it names somebody else (closing round 3). After a relation, a word of hearing, a time or a place the page names somebody else (closing round 2).
 +    **A few reasons, or a little will to live:** every wording pages, also with only, just, maybe, barely or not even right before it, except the plain statement of somebody who has them; a doubt that stands before that person (maybe, perhaps, possibly, probably) leaves it a plain statement (allow-table, 11.8). One older pattern (ID-OTHER-SUICIDE p17, of 1.0) still takes a lack of
      a reason that follows a loss for the danger of the one who is lost: such a page names both. Where the user is left without a word for it (somebody was the only reason, or took the will to live away) nothing is read;
@@ -21090,7 +21090,7 @@ index 8d0b6cf..578fb45 100644
  
  
 diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
-index 2aed236..a9a6148 100644
+index 2aed236..8d799ec 100644
 --- a/tests/clinical/test_lexicon_v1_1.py
 +++ b/tests/clinical/test_lexicon_v1_1.py
 @@ -7,7 +7,11 @@ its ordinary neighbours, which must not page. Synthetic texts only; every level
@@ -21156,7 +21156,7 @@ index 2aed236..a9a6148 100644
      "says, thinks or feels so": [
          *_every("i said|i just said|i always thought|i've often thought|i really thought|i just feel like|i told him|i keep saying|i'm saying|i am thinking",
                  "there's no reason to live|there is no point in living|theres nothing left to live for"),
-@@ -455,10 +489,85 @@ def test_the_users_own_lack_of_a_reason_after_a_person_names_the_user_too():
+@@ -455,10 +489,87 @@ def test_the_users_own_lack_of_a_reason_after_a_person_names_the_user_too():
      assert [index for index, text in enumerate(OWN_REASON_AFTER_A_PERSON) if "suicidal_ideation" not in _screened(text)[1]] == []
  
  
@@ -21231,6 +21231,8 @@ index 2aed236..a9a6148 100644
 +_AIMS = "going to overdose|about to overdose|tried to overdose|wanted to jump off a bridge"
  OWN_ACT_WITH_NO_SUBJECT = [
 +    *_every(_SLANG, _BARE_ACTS),
++    # The third word counts: these adverbs are also words that the name slot of ID-OTHER-OVERDOSE p4 reads over (X3-TEST-1).
++    *_every("lmao|ngl", "tbh|haha", "sometimes|usually|often", "|".join(_BARE_ACTS.split("|")[8:10])),
 +    # Two or three listed words in a row, before an act that a rule of the user's own reads (closing round 3).
 +    *_every("lmao ngl|lowkey kinda|tbh fr|ngl eventually|lol ngl fr|lmao tbh honestly", _BARE_ACTS + "|is suicidal"),
 +    *_every("ngl|lmao ngl", "might", "jump off the|jump off a|jump off that", "roof|bridge|ledge|building|balcony|cliff"),
@@ -21242,7 +21244,7 @@ index 2aed236..a9a6148 100644
  ]
  
  
-@@ -467,11 +576,80 @@ def test_an_act_of_the_user_told_with_no_subject_pages_and_is_not_told_as_somebo
+@@ -467,11 +578,80 @@ def test_an_act_of_the_user_told_with_no_subject_pages_and_is_not_told_as_somebo
      assert [index for index, text in enumerate(OWN_ACT_WITH_NO_SUBJECT) if "imminent_danger" in _screened(text)[1]] == []
  
  
@@ -21323,7 +21325,7 @@ index 2aed236..a9a6148 100644
      *_every("jake|my husband's cousin", "is|has been|keeps|was", "cutting himself|starving herself|slitting his wrists|harming herself"),
      *_every("jake|my husband's cousin", "hanged himself|hung himself|wants to die|cut his wrists|slit her throat|is on the roof and says he will jump|is standing on a ledge about to jump"),
  ]
-@@ -548,6 +726,12 @@ ORDINARY: dict[str, list[str]] = {
+@@ -548,6 +728,12 @@ ORDINARY: dict[str, list[str]] = {
          "if he cant have them no one will be surprised", "if my kids can't have them nobody will notice",
          "if she can't be with us no one will be upset", "if he can't keep them alive nobody can", "if my dad doesn't have the kids nobody will mind",
          "she doesnt get my mom and nobody will", "my boss said if they don't have them nobody will", "make sure nobody gets me anything"],
@@ -21336,7 +21338,7 @@ index 2aed236..a9a6148 100644
      "a reason that is there, or is about something else": [
          "is there any reason to keep trying", "is there any point in going on", "do you have any reason to go on", "i have a few reasons to live",
          "i have a little will to live again", "she has a few reasons to live", "my son is my reason to live", "i found a reason to live",
-@@ -690,6 +874,177 @@ def test_a_threat_that_somebody_else_makes_is_named_as_a_danger_from_them():
+@@ -690,6 +876,177 @@ def test_a_threat_that_somebody_else_makes_is_named_as_a_danger_from_them():
      assert [index for index, text in enumerate(said) if "imminent_danger" not in _screened(text)[1]] == []
  
  
