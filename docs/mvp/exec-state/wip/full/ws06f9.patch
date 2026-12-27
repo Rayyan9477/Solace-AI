@@ -70286,10 +70286,10 @@ index b7fa975..09d70fb 100644
  
 diff --git a/tests/solace_events/test_ws06_f9_dead_kafka_client.py b/tests/solace_events/test_ws06_f9_dead_kafka_client.py
 new file mode 100644
-index 0000000..21b32e0
+index 0000000..8b5bb22
 --- /dev/null
 +++ b/tests/solace_events/test_ws06_f9_dead_kafka_client.py
-@@ -0,0 +1,749 @@
+@@ -0,0 +1,769 @@
 +"""WS-06.F9: a consumer or producer whose aiokafka client died inside starts over with a new one.
 +
 +``_Broker`` speaks the few requests that the real aiokafka classes of the lock need, as Kafka 0.10.0 does, so the clients
@@ -70487,6 +70487,24 @@ index 0000000..21b32e0
 +    monkeypatch.setattr(consumer_module, "_POLL_ERROR_PAUSE_SECONDS", 0.05)
 +    monkeypatch.setattr(consumer_module, "_POLL_ERRORS_GIVE_UP_SECONDS", 0.5, raising=False)
 +    monkeypatch.setattr(service_plane, "CONSUMER_PROVEN_SECONDS", 0.4, raising=False)
++
++
++class _Clock:
++    """The clock of the consumer and the plane, for the adapters without a broker. Only their polls move it: however long
++    the process is held up, a client polls well for exactly as long as its test says."""
++
++    now = 1000.0
++
++    def monotonic(self) -> float:
++        return self.now
++
++
++@pytest.fixture
++def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
++    clock = _Clock()
++    monkeypatch.setattr(consumer_module, "time", clock)
++    monkeypatch.setattr(service_plane, "time", clock)
++    return clock
 +
 +
 +class _Reader:
@@ -70697,8 +70715,9 @@ index 0000000..21b32e0
 +    After the last of ``lives`` the clients stay well.
 +    """
 +
-+    def __init__(self, *lives: tuple[float, float] | None) -> None:
++    def __init__(self, clock: _Clock, *lives: tuple[float, float] | None) -> None:
 +        super().__init__()
++        self.clock = clock
 +        self.lives, self.silent, self.good_for = list(lives), 0.0, 0.0
 +        self.good_since: float | None = None
 +
@@ -70711,16 +70730,17 @@ index 0000000..21b32e0
 +
 +    async def poll(self, timeout_ms: int = 1000) -> list[Any]:
 +        if self.good_since is None:
-+            await asyncio.sleep(self.silent)
-+            self.good_since = time.monotonic()
-+        if time.monotonic() - self.good_since >= self.good_for:
++            self.clock.now += self.silent
++            self.good_since = self.clock.now
++        if self.clock.now - self.good_since >= self.good_for:
 +            raise consumer_module.KafkaClientDeadError("group", "KafkaError")
 +        await asyncio.sleep(0.01)
++        self.clock.now += 0.01
 +        return []
 +
 +
-+def _dying_group(*lives: tuple[float, float] | None) -> _ConsumerGroup:
-+    group = _ConsumerGroup(GROUP, 5, EventConsumer(_Dying(*lives), consumer_group=GROUP))
++def _dying_group(clock: _Clock, *lives: tuple[float, float] | None) -> _ConsumerGroup:
++    group = _ConsumerGroup(GROUP, 5, EventConsumer(_Dying(clock, *lives), consumer_group=GROUP))
 +    group.add(TOPIC, [CRISIS], _Reader._handle)
 +    return group
 +
@@ -70742,9 +70762,9 @@ index 0000000..21b32e0
 +    pytest.param([None, None, None, (0, 0.1), None, (0, 0.1)], [0.02, 0.04, 0.08, 0.02, 0.04, 0.04],
 +                 id="a client that connected ends the row of failed attempts, not the one of lost clients"),
 +])
-+async def test_ws06_f9_the_backoff_grows_until_a_client_has_proven_itself(lives, delays):
++async def test_ws06_f9_the_backoff_grows_until_a_client_has_proven_itself(clock, lives, delays):
 +    """Every new client can poll well for some seconds before it dies: one good poll must not reset the backoff."""
-+    group = _dying_group(*lives)
++    group = _dying_group(clock, *lives)
 +    with capture_logs() as logs:
 +        group.start()
 +        await _wait_until(lambda: len(_downs(logs)) >= len(delays))
@@ -70755,9 +70775,9 @@ index 0000000..21b32e0
 +    assert connected == [down["attempt"] + 1 for down, life in zip(_downs(logs), lives[1:], strict=False) if life]
 +
 +
-+async def test_ws06_f9_a_consumer_that_starts_over_again_and_again_is_not_ready():
++async def test_ws06_f9_a_consumer_that_starts_over_again_and_again_is_not_ready(clock):
 +    """``ServiceNotReady`` needs two minutes without one good sample, also while the client of the moment polls well."""
-+    group = _dying_group(None, None, (0, 0.2), (0, 0.2), (0, 0.2))
++    group = _dying_group(clock, None, None, (0, 0.2), (0, 0.2), (0, 0.2))
 +    with capture_logs() as logs:
 +        group.start()
 +        await _wait_until(lambda: len(_downs(logs)) == 3 and group._consuming and group.consumer.metrics.last_poll_at)
@@ -70766,10 +70786,10 @@ index 0000000..21b32e0
 +        await _wait_until(lambda: len(_downs(logs)) == 4)
 +        again = await _problems(group, lambda: len(_downs(logs)) == 5)
 +        assert set(again) == {"not connected", "starting over again and again"}
-+        began = time.monotonic()
++        began = clock.now
 +        last = await _problems(group, lambda: group.problem() is None)
-+        assert set(last) == {"not connected", "starting over again and again"} and time.monotonic() - began >= 0.4
-+        assert set(await _problems(group, lambda: time.monotonic() - began >= 1.2)) == {None}
++        assert set(last) == {"not connected", "starting over again and again"} and clock.now - began >= 0.4
++        assert set(await _problems(group, lambda: clock.now - began >= 1.2)) == {None}
 +        await group.stop()
 +
 +
@@ -70863,55 +70883,55 @@ index 0000000..21b32e0
 +
 +
 +class _Failing(MockKafkaConsumerAdapter):
-+    """Its polls raise, except those that ``good`` says."""
++    """Its polls raise, except those that ``good`` says. Each takes 0.06 s of the clock, with the pause after it."""
 +
-+    def __init__(self, good: Callable[[int], bool]) -> None:
++    def __init__(self, clock: _Clock, good: Callable[[int], bool]) -> None:
 +        super().__init__()
-+        self.good, self.polls = good, 0
++        self.clock, self.good, self.polls = clock, good, 0
 +
 +    async def poll(self, timeout_ms: int = 1000) -> list[Any]:
 +        self.polls += 1
 +        await asyncio.sleep(0.01)
++        self.clock.now += 0.06
 +        if not self.good(self.polls):
 +            raise KafkaError("127.0.0.1")
 +        return []
 +
 +
-+async def test_ws06_f9_poll_errors_end_the_loop_only_without_a_good_poll_in_between():
-+    consumer = EventConsumer(_Failing(lambda n: n % 5 == 0), consumer_group=GROUP)
++async def test_ws06_f9_poll_errors_end_the_loop_only_without_a_good_poll_in_between(clock):
++    consumer = EventConsumer(_Failing(clock, lambda n: n % 5 == 0), consumer_group=GROUP)
 +    await consumer.start([TOPIC])
-+    loop = asyncio.create_task(consumer.consume_loop())
-+    await asyncio.sleep(1.2)  # more than twice the limit
++    loop, began = asyncio.create_task(consumer.consume_loop()), clock.now
++    await _wait_until(lambda: loop.done() or clock.now - began >= 1.2)  # more than twice the limit
 +    assert not loop.done()
 +    consumer._consumer.good = lambda n: False
 +    with pytest.raises(consumer_module.KafkaClientDeadError) as raised:
-+        await asyncio.wait_for(loop, 2.0)
++        await asyncio.wait_for(loop, 10.0)
 +    assert (raised.value.part, raised.value.error_type) == ("poll", "KafkaError")
 +    assert "127.0.0.1" not in str(raised.value)
 +    await consumer.stop()
 +
 +
-+async def test_ws06_f9_a_restarted_consumer_gets_the_whole_time_for_poll_errors_again():
-+    adapter = _Failing(lambda n: False)
-+    consumer = EventConsumer(adapter, consumer_group=GROUP)
++async def test_ws06_f9_a_restarted_consumer_gets_the_whole_time_for_poll_errors_again(clock):
++    consumer = EventConsumer(_Failing(clock, lambda n: False), consumer_group=GROUP)
 +    for _ in range(2):
 +        await consumer.start([TOPIC])
-+        began = time.monotonic()
++        began = clock.now
 +        with pytest.raises(consumer_module.KafkaClientDeadError):
-+            await asyncio.wait_for(asyncio.create_task(consumer.consume_loop()), 3.0)
-+        assert time.monotonic() - began >= 0.5
++            await asyncio.wait_for(asyncio.create_task(consumer.consume_loop()), 10.0)
++        assert clock.now - began >= 0.5
 +        await consumer.stop()
 +
 +
-+async def test_ws06_f9_the_time_that_a_client_polled_well_does_not_grow_with_its_errors():
-+    began = time.monotonic()
-+    consumer = EventConsumer(_Failing(lambda n: time.monotonic() - began < 0.2), consumer_group=GROUP)
++async def test_ws06_f9_the_time_that_a_client_polled_well_does_not_grow_with_its_errors(clock):
++    consumer = EventConsumer(_Failing(clock, lambda n: n <= 4), consumer_group=GROUP)
 +    await consumer.start([TOPIC])
 +    assert consumer.polled_well_seconds() == 0.0
++    began = clock.now
 +    with pytest.raises(consumer_module.KafkaClientDeadError):
-+        await asyncio.wait_for(asyncio.create_task(consumer.consume_loop()), 3.0)
-+    assert time.monotonic() - began >= 0.6
-+    assert 0.0 < consumer.polled_well_seconds() < 0.3
++        await asyncio.wait_for(asyncio.create_task(consumer.consume_loop()), 10.0)
++    assert consumer.polled_well_seconds() == pytest.approx(3 * 0.06)
++    assert clock.now - began >= 4 * 0.06 + 0.5  # the errors went on for the whole limit
 +    await consumer.stop()
 +
 +

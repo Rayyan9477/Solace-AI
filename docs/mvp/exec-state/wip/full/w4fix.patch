@@ -35186,6 +35186,22 @@ index 2a2fcce..dfb9f5d 100644
              for item in sorted(waiting, key=lambda item: -ranks[item])
          }
          try:
+diff --git a/services/orchestrator_service/src/langgraph/crisis_screen.py b/services/orchestrator_service/src/langgraph/crisis_screen.py
+index 28a357b..877d85e 100644
+--- a/services/orchestrator_service/src/langgraph/crisis_screen.py
++++ b/services/orchestrator_service/src/langgraph/crisis_screen.py
+@@ -358,8 +358,9 @@ class SafetyCheckClient:
+         return await self._http.post(self._url, json=body, headers=headers)
+ 
+     @staticmethod
+-    def _failed(status: Literal["timeout", "error", "unauthorized"], reason: str, turn_id: UUID) -> RemoteCheck:
+-        logger.error("safety_check_failed", status=status, reason=reason, turn_id=str(turn_id))
++    def _failed(status: Literal["timeout", "error", "unauthorized"], code: str, turn_id: UUID) -> RemoteCheck:
++        # ``error_type``: the log policy hides what is under ``reason``.
++        logger.error("safety_check_failed", status=status, error_type=code, turn_id=str(turn_id))
+         return failed_check(status)
+ 
+     async def aclose(self) -> None:
 diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
 index acf7e34..7a3b08e 100644
 --- a/services/orchestrator_service/src/main.py
@@ -35362,6 +35378,48 @@ index a5a3b49..127fb7f 100644
  @pytest.fixture
  def calm_screen(monkeypatch):
      """Every message is calm, and the crisis lexicon is not loaded, which takes 10 to 15 CPU seconds."""
+diff --git a/services/orchestrator_service/tests/test_mvp_017_safety_check_fusion.py b/services/orchestrator_service/tests/test_mvp_017_safety_check_fusion.py
+index c994a4d..ec3efd1 100644
+--- a/services/orchestrator_service/tests/test_mvp_017_safety_check_fusion.py
++++ b/services/orchestrator_service/tests/test_mvp_017_safety_check_fusion.py
+@@ -6,6 +6,7 @@ from uuid import UUID
+ import httpx
+ import pytest
+ from structlog.testing import capture_logs
++from solace_security.phi_protection import phi_sanitizer_processor
+ from services.orchestrator_service.src.events import session_uuid
+ from services.orchestrator_service.src.langgraph import crisis_screen as cs
+ 
+@@ -264,6 +265,28 @@ async def test_mvp_017_a_failed_check_logs_neither_the_message_nor_the_answer():
+         await _check(raises, content="marker-7f3a")
+         await _check(lambda r: httpx.Response(200, json={"level": "marker-7f3a"}))
+     failed = [entry for entry in logs if entry["event"] == "safety_check_failed"]
+-    assert [entry["reason"] for entry in failed] == ["http_422", "RuntimeError", "unreadable_level"]
++    assert [entry["error_type"] for entry in failed] == ["http_422", "RuntimeError", "unreadable_level"]
+     assert all(entry["turn_id"] == str(TURN) for entry in failed)
+     assert "marker-7f3a" not in repr(logs)
++
++
++@pytest.mark.asyncio
++async def test_ws06_f9_the_log_policy_lets_the_reason_of_a_failed_check_through():
++    """A refused connection read ``[REDACTED:free_text len=12]``: an operator could not tell it from a bad answer."""
++    def raising(error):
++        def answer(req):
++            raise error
++        return answer
++
++    with capture_logs() as logs:
++        await _check(raising(httpx.ConnectError("marker-7f3a to safety-service:8002")), content="marker-7f3a")
++        await _check(raising(httpx.ReadTimeout("marker-7f3a")), content="marker-7f3a")
++        await _check(lambda r: httpx.Response(503, text="marker-7f3a"))
++        await _check(lambda r: httpx.Response(401))
++        await _check(lambda r: httpx.Response(200, json={}))
++    written = [phi_sanitizer_processor(None, "error", dict(entry)) for entry in logs
++               if entry["event"] == "safety_check_failed"]
++    assert written == [{"event": "safety_check_failed", "log_level": "error", "status": status, "error_type": code,
++                        "turn_id": str(TURN)}
++                       for status, code in (("error", "ConnectError"), ("timeout", "ReadTimeout"), ("error", "http_503"),
++                                            ("unauthorized", "http_401"), ("error", "unreadable_level"))]
 diff --git a/services/orchestrator_service/tests/test_ws11_f5_missed_message_rows.py b/services/orchestrator_service/tests/test_ws11_f5_missed_message_rows.py
 new file mode 100644
 index 0000000..4c03336
@@ -55169,10 +55227,29 @@ index 79aa823..962a01a 100644
 +    assert time.monotonic() - started < _ONE_WAIT
 +    assert [row[:2] for row in trail.begun] == [(request.row[0], O.ERROR)]
 diff --git a/src/solace_events/consumer.py b/src/solace_events/consumer.py
-index 7c92e07..1cefb6c 100644
+index 7c92e07..69b8f97 100644
 --- a/src/solace_events/consumer.py
 +++ b/src/solace_events/consumer.py
-@@ -176,29 +176,34 @@ class OffsetTracker:
+@@ -11,6 +11,7 @@ from contextvars import ContextVar, copy_context
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from enum import Enum
++from operator import attrgetter
+ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection, Coroutine, TypeVar
+ from uuid import UUID
+ from pydantic import BaseModel, ConfigDict, Field, ValidationError
+@@ -56,6 +57,10 @@ _POLL_TIMEOUT_MS = 1000
+ # the partition was paused, so a long poll would delay them after the resume.
+ _BUSY_POLL_TIMEOUT_MS = 100
+ _POLL_ERROR_PAUSE_SECONDS = 1.0
++# WS-06.F9: once every poll has raised for this long, a new client takes over. aiokafka rides out an outage of the broker
++# without a poll error, so errors for this long mean that it does not recover. With the time for the handlers in hand it is
++# still below ``CONSUMER_POLL_MAX_AGE_SECONDS``.
++_POLL_ERRORS_GIVE_UP_SECONDS = 15.0
+ # Bounds the exponent of the redelivery backoff (a partition can stay uncommittable for days).
+ _MAX_COUNTED_REDELIVERIES = 32
+ 
+@@ -176,29 +181,34 @@ class OffsetTracker:
      ) -> int | None:
          """Mark offset as processed, return committable offset if available.
  
@@ -55221,6 +55298,249 @@ index 7c92e07..1cefb6c 100644
  
      async def get_committed(self, topic: str, partition: int) -> int | None:
          """Get last committed offset for partition."""
+@@ -210,6 +220,72 @@ class OffsetTracker:
+         return self._offsets.copy()
+ 
+ 
++class KafkaClientDeadError(Exception):
++    """The aiokafka client does not recover any more: only a new one helps (WS-06.F9). It quotes no address.
++
++    ``part`` is the background task that ended, or "poll" when every poll raises.
++    """
++
++    def __init__(self, part: str, error_type: str) -> None:
++        super().__init__(f"{part}: {error_type}")
++        self.part, self.error_type = part, error_type
++
++
++class NoBrokerKnownError(ConnectionError):
++    """The broker answered, but named no broker, itself included: it is still booting."""
++
++
++# The tasks that an aiokafka client needs for as long as it is open. It never starts one of them again, and says so at best
++# with an error of every later call. test_ws06_f9_dead_kafka_client.py holds the names to the installed version.
++_CONSUMER_TASKS = {"group": "_coordinator._coordination_task", "fetch": "_fetcher.error_future",
++                  "metadata": "_client._sync_task"}
++_PRODUCER_TASKS = {"sender": "_sender.sender_task", "metadata": "client._sync_task"}
++
++
++def _client_background(client: Any, names: dict[str, str]) -> dict[str, asyncio.Task[Any]]:
++    """The background tasks of a started client. One that is not found is not watched: the consumer still has to run."""
++    background = {}
++    for part, name in names.items():
++        try:
++            task = attrgetter(name)(client)
++        except AttributeError:
++            task = None
++        if task is None:
++            logger.warning("kafka_client_task_not_watched", client_part=part)
++        else:
++            background[part] = task
++    return background
++
++
++def _dead_client_error(background: dict[str, asyncio.Task[Any]]) -> KafkaClientDeadError | None:
++    """Why the client cannot recover, or None while all its background tasks run."""
++    for part, task in background.items():
++        if task.done():
++            error = None if task.cancelled() else task.exception()
++            # aiokafka wraps what happened in a KafkaError.
++            return KafkaClientDeadError(part, type(error.__cause__ or error).__name__ if error else "TaskEnded")
++    return None
++
++
++def _require_known_broker(client: Any) -> None:
++    """Refuse an ``AIOKafkaClient`` that started without learning a broker.
++
++    Its consumer ends its group task at the first look for the coordinator, and its producer has nobody to ask once the
++    connection it started on is gone. A client that knows a broker never forgets the last one.
++    """
++    if not client.cluster.brokers():
++        raise NoBrokerKnownError("the broker's metadata has no broker yet")
++
++
++async def _close_client(client: Any) -> None:
++    """Close an ``AIOKafkaClient``. Its own ``close()`` raises before the connections when its metadata task has died."""
++    try:
++        await client.close()
++    except Exception:
++        for connection in list(client._conns.values()):
++            connection.close()
++
++
+ _kafka_client: ContextVar[object] = ContextVar("solace_events_kafka_client", default=None)
+ # Clean-ups in progress: the event loop itself keeps only weak references.
+ _client_cleanups: set[asyncio.Task[None]] = set()
+@@ -417,6 +493,7 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
+         self._consumer_settings = consumer_settings
+         self._consumer: Any = None
+         self._client_tasks: Any = None  # of the current client, never of the one before it
++        self._background: dict[str, asyncio.Task[Any]] = {}  # what it cannot work without (WS-06.F9)
+         self._topics: list[str] = []
+ 
+     async def start(self) -> None:
+@@ -436,6 +513,8 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
+         self._client_tasks = _KafkaClientTasks()
+         try:
+             await self._client_tasks.run(self._consumer.start())
++            _require_known_broker(self._consumer._client)
++            self._background = _client_background(self._consumer, _CONSUMER_TASKS)
+         except BaseException:  # a retried start must not leak one client per attempt
+             with contextlib.suppress(Exception):  # nor hide why it ended, least of all a cancellation
+                 await self.stop()
+@@ -445,10 +524,11 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
+     async def stop(self) -> None:
+         """Stop the consumer. A broker that does not answer cannot hold it up."""
+         consumer, self._consumer = self._consumer, None
++        self._background = {}
+         if not consumer:
+             return
+         if not await self._client_tasks.stop(
+-            consumer.stop(), lambda: consumer._client.close(), _ADAPTER_STOP_TIMEOUT_SECONDS
++            consumer.stop(), lambda: _close_client(consumer._client), _ADAPTER_STOP_TIMEOUT_SECONDS
+         ):  # the group drops this member when its session times out
+             logger.warning("kafka_consumer_stop_timed_out", group_id=self._consumer_settings.group_id)
+         logger.info("Kafka consumer stopped")
+@@ -479,13 +559,27 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
+     async def poll(
+         self, timeout_ms: int = 1000
+     ) -> list[tuple[str, int, int, Any]]:
+-        """Poll for messages. Each value is the record's raw bytes (``None`` for a tombstone)."""
++        """Poll for messages. Each value is the record's raw bytes (``None`` for a tombstone).
++
++        Raises ``KafkaClientDeadError`` as soon as a background task of the client has ended, also while the poll waits:
++        a client without its fetcher answers every poll with no messages, and one without its metadata task can wait
++        for ever.
++        """
+         if not self._consumer:
+             return []
+         messages: list[tuple[str, int, int, Any]] = []
+-        data = await self._consumer.getmany(
++        fetching = asyncio.ensure_future(self._consumer.getmany(
+             timeout_ms=timeout_ms, max_records=self._consumer_settings.max_poll_records
+-        )
++        ))
++        try:
++            await asyncio.wait({fetching, *self._background.values()}, return_when=asyncio.FIRST_COMPLETED)
++            dead = _dead_client_error(self._background)
++            if dead is not None:
++                raise dead
++            data = fetching.result()
++        finally:
++            fetching.cancel()
++            await _wait_quietly([fetching], timeout=1.0)
+         for tp, records in data.items():
+             for record in records:
+                 messages.append((tp.topic, tp.partition, record.offset, record.value))
+@@ -670,6 +764,8 @@ class EventConsumer:
+     - Each partition with polled messages gets one worker, which handles them in offset order and commits each one
+       on its own. The partition is paused meanwhile and the others are still polled, so a retried message holds up
+       only its own partition. At most ``max_inflight_partitions`` messages (one per partition) are handled at once.
++    - A Kafka client that cannot recover ends it with ``KafkaClientDeadError``; ``start()`` then makes a new one. The
++      handler attempts in hand get the same time as at ``stop()``. What is not committed by then is redelivered.
+     - After a ``RETRY`` or a failed commit the partition is sought back to its first uncommitted offset and resumed
+       after the retry backoff. No later message of the partition is committed first: redelivery, never loss.
+     - ``stop()`` lets the handler attempts in hand finish, for at most 4 s, and commits the messages that succeeded.
+@@ -737,6 +833,8 @@ class EventConsumer:
+         self._loop_task: asyncio.Task[None] | None = None
+         self._poll_task: asyncio.Task[list[tuple[str, int, int, Any]]] | None = None
+         self._last_commit = time.monotonic()
++        self._polls_fail_since: float | None = None  # the first error since the last good poll
++        self._first_poll_monotonic: float | None = None  # the first good poll of the client of the moment
+         self._dead_letter_handler: DeadLetterCallback | None = None
+ 
+     @property
+@@ -752,6 +850,11 @@ class EventConsumer:
+         """How long no broker has answered. ``metrics.last_poll_at`` moves on during an outage."""
+         return self._consumer.broker_silent_seconds()
+ 
++    def polled_well_seconds(self) -> float:
++        """How long after its first good poll the client of the moment had its last one. Errors since do not count."""
++        first, last = self._first_poll_monotonic, self._metrics.last_poll_monotonic
++        return 0.0 if first is None or last is None else last - first
++
+     async def lag(self) -> dict[str, int]:
+         """Per topic, the messages the group has not committed yet; their sum goes to ``metrics.current_lag``."""
+         lag = await self._consumer.lag()
+@@ -792,6 +895,7 @@ class EventConsumer:
+             await self._consumer.stop()
+             raise
+         self._topics = topic_names
++        self._polls_fail_since = self._first_poll_monotonic = None
+         self._stopping.clear()
+         self._running = True
+         logger.info("Event consumer started", topics=topic_names)
+@@ -834,7 +938,11 @@ class EventConsumer:
+         logger.info("Event consumer stopped")
+ 
+     async def consume_loop(self) -> None:
+-        """Poll, and hand each partition's messages to its own worker, until ``stop()``. See the class docstring."""
++        """Poll, and hand each partition's messages to its own worker, until ``stop()``. See the class docstring.
++
++        Raises:
++            KafkaClientDeadError: the client has to be replaced; ``stop()`` and ``start()`` do that.
++        """
+         self._loop_task = asyncio.current_task()
+         try:
+             while self._running:
+@@ -845,6 +953,9 @@ class EventConsumer:
+                     if _cancel_requested():
+                         raise
+                     continue  # stop() cancelled the poll
++                except KafkaClientDeadError:
++                    await self._finish_before_restart()
++                    raise
+                 if self._running:
+                     await self._dispatch(messages)
+                     await self._maybe_commit_periodic()
+@@ -852,15 +963,34 @@ class EventConsumer:
+         finally:
+             await self._finish_workers(abandon=True)
+ 
++    async def _finish_before_restart(self) -> None:
++        """Let the handler attempts in hand end as at ``stop()``: the next client gets what they did not commit."""
++        self._running = False
++        self._stopping.set()
++        try:
++            await asyncio.wait_for(self._finish_workers(abandon=False), timeout=_STOP_DRAIN_SECONDS)
++        except TimeoutError:
++            logger.warning("consumer_restart_abandons_running_handlers", consumer_group=self._consumer_group)
++            await self._finish_workers(abandon=True)
++        self._unconfirmed.clear()  # a commit through the dead client could take another 30 s
++
+     async def _poll(self) -> list[tuple[str, int, int, Any]]:
+-        """One poll. An error is logged and answered with no messages after a pause: it never ends the loop."""
++        """One poll. An error is logged and answered with no messages after a pause.
++
++        It ends the loop only when the client is dead, or no poll was good for ``_POLL_ERRORS_GIVE_UP_SECONDS``.
++        """
+         try:
+             messages = await self._consumer.poll(
+                 timeout_ms=_BUSY_POLL_TIMEOUT_MS if self._workers else _POLL_TIMEOUT_MS
+             )
+             self._metrics.last_poll_at = datetime.now(timezone.utc)
+             self._metrics.last_poll_monotonic = time.monotonic()
++            if self._first_poll_monotonic is None:
++                self._first_poll_monotonic = self._metrics.last_poll_monotonic
++            self._polls_fail_since = None
+             return messages
++        except KafkaClientDeadError:
++            raise
+         except asyncio.CancelledError:
+             if _cancel_requested():
+                 raise
+@@ -868,6 +998,11 @@ class EventConsumer:
+         except Exception as exc:
+             error_type = type(exc).__name__
+         logger.error("consumer_poll_failed", error_type=error_type, consumer_group=self._consumer_group)
++        now = time.monotonic()
++        if self._polls_fail_since is None:
++            self._polls_fail_since = now
++        elif now - self._polls_fail_since >= _POLL_ERRORS_GIVE_UP_SECONDS:
++            raise KafkaClientDeadError("poll", error_type)
+         await asyncio.sleep(_POLL_ERROR_PAUSE_SECONDS)
+         return []
+ 
 diff --git a/src/solace_events/payload_policy.py b/src/solace_events/payload_policy.py
 index a12a70d..a81c826 100644
 --- a/src/solace_events/payload_policy.py
@@ -55248,6 +55568,277 @@ index a12a70d..a81c826 100644
      "memory.stored": (("content_type", _one_of(_CONTENT_TYPES)),),  # a client of the memory service names it
      # The memory service has its own classes for these two types.
      "memory.retrieved": (("query_text", _redacted),),
+diff --git a/src/solace_events/publisher.py b/src/solace_events/publisher.py
+index f044b04..fcbd27e 100644
+--- a/src/solace_events/publisher.py
++++ b/src/solace_events/publisher.py
+@@ -20,9 +20,15 @@ from ._env import is_strict_env
+ from .config import KafkaSettings, ProducerSettings, SolaceTopic
+ from .consumer import (
+     _METADATA_MAX_AGE_MS,
++    _PRODUCER_TASKS,
++    KafkaClientDeadError,
+     _broker_silent_seconds,
+     _cancel_requested,
++    _client_background,
++    _close_client,
++    _dead_client_error,
+     _KafkaClientTasks,
++    _require_known_broker,
+ )
+ from .errors import EventPlaneConfigError, EventPublishError
+ from .metrics import EVENT_PAYLOAD_REDACTIONS, EVENT_PUBLISH_FAILURES
+@@ -639,6 +645,10 @@ class KafkaProducerAdapter(ABC):
+         """How long no broker has answered; under about 10 while one is there, also without a send."""
+         return 0.0
+ 
++    def dead_client(self) -> KafkaClientDeadError | None:
++        """Why the client can never send again, or None. An outage of the broker is no reason: the client rides it out."""
++        return None
++
+ 
+ class AIOKafkaProducerAdapter(KafkaProducerAdapter):
+     """aiokafka producer implementation."""
+@@ -650,6 +660,7 @@ class AIOKafkaProducerAdapter(KafkaProducerAdapter):
+         self._producer_settings = producer_settings
+         self._producer: Any = None
+         self._client_tasks: Any = None  # of the current client, never of the one before it
++        self._background: dict[str, asyncio.Task[Any]] = {}  # what it cannot work without (WS-06.F9)
+ 
+     async def start(self) -> None:
+         """Start the producer."""
+@@ -674,6 +685,8 @@ class AIOKafkaProducerAdapter(KafkaProducerAdapter):
+         self._client_tasks = _KafkaClientTasks()
+         try:
+             await self._client_tasks.run(self._producer.start())
++            _require_known_broker(self._producer.client)
++            self._background = _client_background(self._producer, _PRODUCER_TASKS)
+         except BaseException:  # a retried start must not leak one client per attempt
+             with contextlib.suppress(Exception):  # nor hide why it ended, least of all a cancellation
+                 await self.stop()
+@@ -685,10 +698,11 @@ class AIOKafkaProducerAdapter(KafkaProducerAdapter):
+     async def stop(self) -> None:
+         """Stop the producer. A broker that does not answer cannot hold it up."""
+         producer, self._producer = self._producer, None
++        self._background = {}
+         if not producer:
+             return
+         if not await self._client_tasks.stop(
+-            producer.stop(), lambda: producer.client.close(), PRODUCER_STOP_TIMEOUT_SECONDS
++            producer.stop(), lambda: _close_client(producer.client), PRODUCER_STOP_TIMEOUT_SECONDS
+         ):
+             logger.warning("kafka_producer_stop_timed_out")
+         logger.info("Kafka producer stopped")
+@@ -704,6 +718,10 @@ class AIOKafkaProducerAdapter(KafkaProducerAdapter):
+         """How long no broker has answered; infinite without a client."""
+         return _broker_silent_seconds(self._producer.client) if self._producer else float("inf")
+ 
++    def dead_client(self) -> KafkaClientDeadError | None:
++        """Why the client can never send again, or None."""
++        return _dead_client_error(self._background)
++
+ 
+ class MockKafkaProducerAdapter(KafkaProducerAdapter):
+     """Mock producer for testing without Kafka."""
+@@ -776,6 +794,7 @@ class EventPublisher:
+         self._connected = False
+         self._connector: asyncio.Task[None] | None = None
+         self._connect_backoff_base = 1.0
++        self._dead_clients = 0  # replaced ones since a send last worked, for the backoff
+         # Whether the last flush stopped on a failed send. ``flush_outbox`` returns normally
+         # then, so this is how the poller sees a broker outage (MVP-268).
+         self.last_flush_send_failed = False
+@@ -824,7 +843,8 @@ class EventPublisher:
+         """Whether the producer has connected to the broker since ``start()``.
+ 
+         It stays True when the broker goes away later: aiokafka reconnects by itself, and
+-        ``topics_not_accepting_sends`` and ``broker_silent_seconds`` show the outage.
++        ``topics_not_accepting_sends`` and ``broker_silent_seconds`` show the outage. It is False while a client that
++        cannot recover is replaced (WS-06.F9).
+         """
+         return self._connected
+ 
+@@ -869,9 +889,31 @@ class EventPublisher:
+             "Event publisher started", use_outbox=self._use_outbox, connected=self._connected
+         )
+ 
+-    async def _connect(self, first_attempt_ended: asyncio.Event) -> None:
++    def _replace_dead_client(self) -> None:
++        """Connect again, in the background, once the producer's client cannot recover (WS-06.F9).
++
++        Until then no row is claimed, so no event pays a retry for it. The backoff goes on from the last client that
++        died, until a send works.
++        """
++        dead = self._producer.dead_client()
++        if dead is None:
++            return
++        self._connected = False
++        self._dead_clients += 1
++        delay = compute_backoff_seconds(self._dead_clients, self._connect_backoff_base, CONNECT_BACKOFF_MAX_SECONDS)
++        # Type only: the message can quote the broker address.
++        logger.error("kafka_producer_down", client_part=dead.part, error_type=dead.error_type,
++                     attempt=self._dead_clients, retry_in_seconds=delay)
++        self._connector = asyncio.create_task(self._reconnect(self._dead_clients, delay))
++
++    async def _reconnect(self, failures: int, delay: float) -> None:
++        with contextlib.suppress(Exception):  # the dead client raises its error once more
++            await self._producer.stop()
++        await asyncio.sleep(delay)
++        await self._connect(asyncio.Event(), failures)
++
++    async def _connect(self, first_attempt_ended: asyncio.Event, failures: int = 0) -> None:
+         """Start the producer, with backoff and without giving up, until it is connected."""
+-        failures = 0
+         while True:
+             try:
+                 async with asyncio.timeout(CONNECT_ATTEMPT_TIMEOUT_SECONDS):
+@@ -964,6 +1006,8 @@ class EventPublisher:
+ 
+     async def _publish_direct(self, event: BaseEvent, topic: str) -> UUID:
+         """Publish event directly to Kafka."""
++        if self._connected:
++            self._replace_dead_client()
+         if not self._connected:
+             raise EventPublishError("the Kafka producer is not connected, and there is no outbox")
+         partition_key = str(event.user_id)
+@@ -1018,7 +1062,7 @@ class EventPublisher:
+         """Flush pending outbox records to Kafka; return how many were published.
+ 
+         Claims nothing and returns 0 while the producer is not connected, so a broker that is down at
+-        boot costs no event a retry (MVP-053).
++        boot costs no event a retry (MVP-053). A producer whose client died is connected again first.
+ 
+         First sends a batch of the topics that work, then one never-sent row and one due retry of
+         the topics whose last send failed; a delivered row returns its topic to the batch. So a
+@@ -1032,6 +1076,8 @@ class EventPublisher:
+         cancellation, every claimed record it did not settle goes back to PENDING (MVP-136). An
+         outbox-store failure propagates.
+         """
++        if self._connected:
++            self._replace_dead_client()
+         if not self._use_outbox or not self._connected:
+             return 0
+         self.last_flush_send_failed = self.retries_paused = False
+@@ -1218,6 +1264,7 @@ class EventPublisher:
+                     del self._hanging_sends[topic]
+         self._failing_topics.discard(topic)
+         self._send_failed_at.pop(topic, None)
++        self._dead_clients = 0
+         if record.retry_count:  # it had failed, so it can be one of those that owe a turn
+             self._turns_owed = max(self._turns_owed - 1, 0)
+         for taken in self._turns_taken.values():
+diff --git a/src/solace_events/service_plane.py b/src/solace_events/service_plane.py
+index 86b1963..15b4c1f 100644
+--- a/src/solace_events/service_plane.py
++++ b/src/solace_events/service_plane.py
+@@ -24,6 +24,7 @@ from .consumer import (
+     ConsumerLagReader,
+     EventConsumer,
+     EventHandler,
++    KafkaClientDeadError,
+     _cancel_requested,
+     create_consumer,
+ )
+@@ -77,6 +78,11 @@ RESUBSCRIBE_RETRY_SECONDS = 1.0
+ TOPICS_INLINE_SECONDS = 4.0
+ # Readiness: a consumer polls about every second, whatever its handlers do.
+ CONSUMER_POLL_MAX_AGE_SECONDS = 30.0
++# WS-06.F9: a new client can poll well for some seconds and then die, every time. Only one that did so for this long ends
++# the row of lost clients, and with it the backoff and the "not ready" that begins at the second one. It is longer than the
++# poll errors that end a client, and short enough that a consumer which recovered is ready before ``ServiceNotReady`` fires.
++CONSUMER_PROVEN_SECONDS = 60.0
++CONSUMER_LOST_CLIENTS_NOT_READY = 2
+ # Readiness: every client asks for metadata at least every 10 s, whether or not there are events. An answer of any
+ # broker to any request counts (see ``_broker_silent_seconds``): one dead broker of several is no outage by itself.
+ BROKER_SILENT_NOT_READY_SECONDS = 30.0
+@@ -181,6 +187,7 @@ class _ConsumerGroup:
+         self.handlers: dict[str, list[EventHandler]] = {}
+         self.task: asyncio.Task[None] | None = None
+         self._consuming = False
++        self._lost_clients = 0  # in a row: they connected, and died before they had proven themselves
+         self._stopping = False
+         self._topics_changed = asyncio.Event()
+ 
+@@ -232,40 +239,51 @@ class _ConsumerGroup:
+         # A poll of a broker that is gone just answers with no messages (CR-2).
+         if self.consumer.broker_silent_seconds() > BROKER_SILENT_NOT_READY_SECONDS:
+             return "cut off from the broker"
++        # Its client of the moment can poll well: without this, the restarts would show for a second each.
++        if (self._lost_clients >= CONSUMER_LOST_CLIENTS_NOT_READY
++                and self.consumer.polled_well_seconds() < CONSUMER_PROVEN_SECONDS):
++            return "starting over again and again"
+         unknown = self.consumer.unknown_topics()
+         if unknown:
+             return f"waiting for topic {', '.join(unknown)}"
+         return None
+ 
+     async def _run(self) -> None:
+-        """Connect, consume, and start over after a failure, until ``stop()``."""
+-        failures = 0
++        """Connect, consume, and start over with a new client after a failure, until ``stop()``."""
++        failures = 0  # attempts in a row that did not connect
+         while not self._stopping:
+             try:
+                 async with asyncio.timeout(CONNECT_ATTEMPT_TIMEOUT_SECONDS):
+                     await self.consumer.start(list(self.topics))
+                 self._consuming = True
+-                if failures:
+-                    logger.info("event_consumer_connected", consumer_group=self.group_id, attempts=failures + 1)
++                if self._lost_clients or failures:
++                    logger.info("event_consumer_connected", consumer_group=self.group_id,
++                                attempts=self._lost_clients + failures + 1)
+                 failures = 0
+-                error_type = await self._consume()
++                failure = await self._consume()
+             except (Exception, asyncio.CancelledError) as e:
+                 if isinstance(e, asyncio.CancelledError) and _cancel_requested():
+                     raise
+-                error_type = type(e).__name__
++                failure = {"error_type": type(e).__name__}
+             finally:
+-                self._consuming = False
++                connected, self._consuming = self._consuming, False
+             if self._stopping:
+                 return
+-            failures += 1
+-            delay = compute_backoff_seconds(failures, CONNECT_BACKOFF_BASE_SECONDS, CONNECT_BACKOFF_MAX_SECONDS)
++            if not connected:
++                failures += 1
++            elif self.consumer.polled_well_seconds() < CONSUMER_PROVEN_SECONDS:
++                self._lost_clients += 1
++            else:
++                self._lost_clients = 1
++            attempt = self._lost_clients + failures
++            delay = compute_backoff_seconds(attempt, CONNECT_BACKOFF_BASE_SECONDS, CONNECT_BACKOFF_MAX_SECONDS)
+             # Type only: the message quotes the broker address.
+-            logger.error("event_consumer_down", consumer_group=self.group_id, error_type=error_type,
+-                         attempt=failures, retry_in_seconds=delay)
++            logger.error("event_consumer_down", consumer_group=self.group_id, attempt=attempt,
++                         retry_in_seconds=delay, **failure)
+             await asyncio.sleep(delay)
+ 
+-    async def _consume(self) -> str:
+-        """Run the consume loop, and subscribe to topics added meanwhile; returns why the loop ended."""
++    async def _consume(self) -> dict[str, str]:
++        """Run the consume loop, and subscribe to topics added meanwhile; returns why the loop ended, for the log."""
+         loop = asyncio.create_task(self.consumer.consume_loop())
+         try:
+             while not loop.done():
+@@ -290,9 +308,12 @@ class _ConsumerGroup:
+             if not self._stopping:  # the loop died, or this task was cancelled without ``stop()``
+                 loop.cancel()
+                 await asyncio.wait({loop})
+-                await self.consumer.stop()
++                with suppress(Exception):  # a dead client raises its error once more; why the loop ended says more
++                    await self.consumer.stop()
+         error = None if loop.cancelled() else loop.exception()
+-        return "ConsumeLoopEnded" if error is None else type(error).__name__
++        if isinstance(error, KafkaClientDeadError):
++            return {"error_type": error.error_type, "client_part": error.part}
++        return {"error_type": "ConsumeLoopEnded" if error is None else type(error).__name__}
+ 
+ 
+ class ServiceEventPlane:
 diff --git a/src/solace_infrastructure/runtime/bootstrap.py b/src/solace_infrastructure/runtime/bootstrap.py
 index 9876c9a..588ff32 100644
 --- a/src/solace_infrastructure/runtime/bootstrap.py
@@ -56142,7 +56733,7 @@ index 10d81ac..642a1c2 100644
          if cached:
              return cached
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
-index 535441e..224c924 100644
+index 535441e..423b0c5 100644
 --- a/src/solace_testing/e2e.py
 +++ b/src/solace_testing/e2e.py
 @@ -5,24 +5,28 @@ The stack is the real images, built from this checkout and started by ``docker c
@@ -56180,16 +56771,18 @@ index 535441e..224c924 100644
  
  ``python -m solace_testing.e2e up|down|logs|ps [SERVICE]`` (scripts/test/e2e_stack.ps1) drives the same stack for
  an operator; ``up`` keeps it.
-@@ -40,7 +44,7 @@ import subprocess
+@@ -40,8 +44,9 @@ import subprocess
  import sys
  import tempfile
  import time
 -from collections.abc import Collection, Iterable, Mapping, Sequence
 +from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
  from dataclasses import dataclass, field, replace
++from datetime import datetime
  from http.cookies import SimpleCookie
  from pathlib import Path
-@@ -49,6 +53,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
+ from typing import TYPE_CHECKING, Any
+@@ -49,6 +54,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
  from uuid import UUID, uuid4
  
  import httpx
@@ -56198,7 +56791,7 @@ index 535441e..224c924 100644
  import structlog
  import websockets
  
-@@ -67,10 +73,14 @@ PROD_FILE = ROOT / "docker-compose.prod.yml"
+@@ -67,10 +74,14 @@ PROD_FILE = ROOT / "docker-compose.prod.yml"
  TEST_FILE = ROOT / "docker-compose.test.yml"
  OBSERVABILITY_FILE = ROOT / "docker-compose.observability.yml"  # Alertmanager (WS-04.7)
  ALERTMANAGER_FILE = ROOT / "infrastructure" / "test" / "compose" / "alertmanager-e2e.yml"  # only with OBSERVABILITY_FILE
@@ -56214,7 +56807,7 @@ index 535441e..224c924 100644
  # Written by scripts/test/gen_e2e_env.py into every run dir it creates; only a dir holding it (or an empty one) is
  # ever deleted by the harness.
  RUN_MARKER = ".solace-e2e-run"
-@@ -106,6 +116,7 @@ OVERLAY_APP_SERVICE_KEYS = frozenset({"secrets"})
+@@ -106,6 +117,7 @@ OVERLAY_APP_SERVICE_KEYS = frozenset({"secrets"})
  # caddy) and the app services' e2e CA mount.
  OVERLAY_ALLOWED_KEYS = OVERLAY_APP_ENV_KEYS | OVERLAY_USER_ENV_KEYS | OVERLAY_CADDY_ENV_KEYS | OVERLAY_APP_SERVICE_KEYS
  
@@ -56222,7 +56815,7 @@ index 535441e..224c924 100644
  EDGE_API_PORT = 8080
  EDGE_AUTH_PORT = 8081
  MAILPIT_API_PORT = 8025
-@@ -127,6 +138,8 @@ GEN_TIMEOUT_S = 300.0
+@@ -127,6 +139,8 @@ GEN_TIMEOUT_S = 300.0
  CONFIG_TIMEOUT_S = 120.0
  UP_TIMEOUT_S = 3600.0   # the first run builds every image
  DOWN_TIMEOUT_S = 600.0
@@ -56231,7 +56824,7 @@ index 535441e..224c924 100644
  LIVE_TIMEOUT_S = 180.0
  AUX_READY_TIMEOUT_S = 60.0
  READY_POLL_S = 2.0
-@@ -190,9 +203,25 @@ def _remove_run_dir(run_dir: Path) -> None:
+@@ -190,9 +204,25 @@ def _remove_run_dir(run_dir: Path) -> None:
      if not (run_dir / RUN_MARKER).is_file() and any(run_dir.iterdir()):
          raise RuntimeError(f"refusing to delete {run_dir}: it is not an e2e run dir (no {RUN_MARKER}); "
                             "point SOLACE_E2E_RUN_DIR at a new or earlier run dir")
@@ -56257,7 +56850,7 @@ index 535441e..224c924 100644
  @dataclass(frozen=True)
  class StackConfig:
      """Which stack to run. ``project``, ``compose_files`` and ``run_dir`` are derived when not given."""
-@@ -220,7 +249,9 @@ class StackConfig:
+@@ -220,7 +250,9 @@ class StackConfig:
              # PROD_FILE stays second: compose silently ignores `!reset null` in the third or a later file (WS-05.21)
              files = [BASE_FILE, PROD_FILE, TEST_FILE] if self.profile == "strict" else [BASE_FILE, TEST_FILE]
              if OBSERVABILITY_FILE.is_file():
@@ -56268,7 +56861,7 @@ index 535441e..224c924 100644
              if self.profile == "dev":
                  files.append(LLM_DEV_FILE)
              object.__setattr__(self, "compose_files", [str(f) for f in files])
-@@ -284,24 +315,46 @@ def _tail(text: str, lines: int = 30) -> str:
+@@ -284,24 +316,46 @@ def _tail(text: str, lines: int = 30) -> str:
  
  def _run(argv: list[str], args: Sequence[str], *, check: bool, timeout: float, input: str | None = None,
           hidden: Iterable[str] = (), cwd: Path = ROOT) -> subprocess.CompletedProcess:
@@ -56319,7 +56912,7 @@ index 535441e..224c924 100644
  
  
  def compose_config(files: Sequence[str | Path], env_file: Path, *, project: str = "solace-e2e-render") -> dict:
-@@ -364,8 +417,10 @@ def _run_secrets(env_file: Path) -> dict[str, str]:
+@@ -364,8 +418,10 @@ def _run_secrets(env_file: Path) -> dict[str, str]:
  
  
  def _hidden_values(env_file: Path) -> set[str]:
@@ -56332,7 +56925,7 @@ index 535441e..224c924 100644
  
  
  # ---------------------------------------------------------------------------------------------------------------
-@@ -592,6 +647,26 @@ def new_password() -> str:
+@@ -592,6 +648,26 @@ def new_password() -> str:
      return _Secret(f"Aa1-{secrets.token_urlsafe(18)}")
  
  
@@ -56359,7 +56952,7 @@ index 535441e..224c924 100644
  @dataclass(frozen=True)
  class TestUser:
      __test__ = False  # not a pytest test class
-@@ -601,6 +676,8 @@ class TestUser:
+@@ -601,6 +677,8 @@ class TestUser:
      password: str = field(repr=False)
      access_token: str = field(repr=False)
      role: str = "user"
@@ -56368,7 +56961,7 @@ index 535441e..224c924 100644
  
  
  # ---------------------------------------------------------------------------------------------------------------
-@@ -637,7 +714,7 @@ class Faults:
+@@ -637,7 +715,7 @@ class Faults:
  
  @dataclass(eq=False)
  class Stack:
@@ -56377,7 +56970,7 @@ index 535441e..224c924 100644
  
      urls: dict[str, str]
      edge_url: str
-@@ -659,7 +736,7 @@ class Stack:
+@@ -659,7 +737,7 @@ class Stack:
          """Read the published ports again. Docker gives a container new ones when it starts, so after a stop and a start of
          the edge, mailpit or fake-llm every later test of the session needs this (WS-05.17)."""
          fresh = attach_stack(self.config)
@@ -56386,7 +56979,7 @@ index 535441e..224c924 100644
              setattr(self, name, getattr(fresh, name))
  
      def compose(self, *args: str, check: bool = True, timeout: float = COMPOSE_TIMEOUT_S) -> subprocess.CompletedProcess:
-@@ -773,13 +850,36 @@ def _generate_env(config: StackConfig) -> None:
+@@ -773,13 +851,36 @@ def _generate_env(config: StackConfig) -> None:
          raise RuntimeError(f"python -m scripts.test.gen_e2e_env exited {proc.returncode}:\n{_tail(proc.stderr)}")
  
  
@@ -56426,7 +57019,67 @@ index 535441e..224c924 100644
  
  
  def _teardown(config: StackConfig, *, strict: bool) -> None:
-@@ -895,7 +995,10 @@ def attach_stack(config: StackConfig) -> Stack:
+@@ -887,6 +988,59 @@ def wait_ready(stack: Stack, service: str, timeout: float, *, status: int = 200)
+         time.sleep(min(READY_POLL_S, left))
+ 
+ 
++# one line of autoheal, with the time that Docker gives it: "... (<container id>) found to be unhealthy - Restarting ..."
++_HEALING_RE = re.compile(r"(?P<at>\d{4}-\d\d-\d\dT\S+Z) .*\((?P<id>[0-9a-f]{12})\)"
++                         r"(?:(?P<asked> found to be unhealthy - Restarting container now)|: the restart failed)")
++_HEALTH_FORMAT = ('{{index .Config.Labels "com.docker.compose.service"}} {{.Id}} {{.State.StartedAt}} '
++                  "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}")
++
++
++def _not_healed(stack: Stack, services: Collection[str]) -> dict[str, str]:
++    """The services that Docker does not call healthy or that autoheal is restarting, and why."""
++    containers = stack.compose("ps", "-a", "-q", *services, timeout=60).stdout.split()
++    if not containers:
++        return dict.fromkeys(services, "no container")
++    args = ["inspect", "-f", _HEALTH_FORMAT, *containers]
++    # Docker first, then the log: autoheal says that it restarts a container right after it saw it unhealthy.
++    states = [line.split() for line in _run(["docker", *args], args, check=True, timeout=60).stdout.splitlines() if line]
++    log = stack.compose("logs", "--no-color", "--timestamps", "autoheal", timeout=60).stdout
++    asked = {match["id"]: match["at"] if match["asked"] else None for match in _HEALING_RE.finditer(log)}   # the last line counts
++    waiting = dict.fromkeys(set(services) - {service for service, *_ in states}, "no container")
++    for service, container, started, health in states:
++        at = asked.get(container[:12])
++        if health != "healthy":
++            waiting[service] = health
++        elif at and datetime.fromisoformat(at) > datetime.fromisoformat(started):
++            waiting[service] = "being restarted by autoheal"
++    return waiting
++
++
++def wait_healed(stack: Stack, services: Collection[str], timeout: float) -> None:
++    """Wait until Docker calls every one of ``services`` healthy and autoheal has no restart of one left to finish;
++    TimeoutError after ``timeout``.
++
++    For the time after a pause (WS-06.F9). The service answers at once, but Docker calls it unhealthy until the next good
++    check, and autoheal restarts what it finds unhealthy meanwhile. A restart that has begun shows nowhere but in the log of
++    autoheal: the container still runs, and can still answer, for as long as its stop takes. Two looks in a row have to
++    agree, in case autoheal looked just before the first one.
++    """
++    deadline = time.monotonic() + timeout
++    good = 0
++    while True:
++        try:
++            waiting = _not_healed(stack, services)
++        except ComposeError as exc:     # the type only, as wait_ready
++            waiting = dict.fromkeys(services, type(exc).__name__)
++        good = 0 if waiting else good + 1
++        if good == 2:
++            return
++        left = deadline - time.monotonic()
++        if left <= 0 and waiting:
++            service = min(waiting)
++            raise TimeoutError(f"{service}: not healed after {timeout:g}s (last: {waiting[service]})")
++        time.sleep(min(READY_POLL_S, max(left, 0.1)))
++
++
+ def attach_stack(config: StackConfig) -> Stack:
+     """The :class:`Stack` of a project that is running already."""
+     edge = _published(config, "caddy", EDGE_API_PORT)
+@@ -895,7 +1049,10 @@ def attach_stack(config: StackConfig) -> Stack:
      llm_root = _published(config, "fake-llm", FAKE_LLM_PORT)
      _wait_http(f"{mail_api}/readyz", "mailpit")
      _wait_http(f"{llm_root}/health", "fake-llm")
@@ -56438,7 +57091,7 @@ index 535441e..224c924 100644
                   project=config.project, mailpit_api=mail_api, fake_llm_control=f"{llm_root}/__control",
                   pg_superuser_dsn=None, config=config, mail=_realinfra.SmtpSink(mail_api, *MAILPIT_SMTP),
                   llm=_realinfra.FakeLLMHandle(base_url=f"{llm_root}/v1", control_url=f"{llm_root}/__control"))
-@@ -999,29 +1102,119 @@ def token_session_id(access_token: str) -> UUID | None:
+@@ -999,29 +1156,119 @@ def token_session_id(access_token: str) -> UUID | None:
      return _token_id(access_token, "sid")
  
  
@@ -56573,7 +57226,7 @@ index 535441e..224c924 100644
  
  
  def _login(stack: Stack, email: str, password: str) -> str:
-@@ -1031,7 +1224,18 @@ def _login(stack: Stack, email: str, password: str) -> str:
+@@ -1031,7 +1278,18 @@ def _login(stack: Stack, email: str, password: str) -> str:
  
  async def sign_in(stack: Stack, user: TestUser) -> dict[str, str]:
      """A new sign-in of the user with their password: ``access_token`` and ``refresh_token``. The caller names the hop."""
@@ -56593,7 +57246,7 @@ index 535441e..224c924 100644
  
  
  async def refresh_tokens(stack: Stack, refresh_token: str) -> dict[str, str]:
-@@ -1097,9 +1301,13 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
+@@ -1097,9 +1355,13 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
  
  
  def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = True, backup: bool = False, *,
@@ -56609,7 +57262,7 @@ index 535441e..224c924 100644
      if role not in ("CLINICIAN", "ADMIN"):
          raise ValueError(f"role must be CLINICIAN or ADMIN, not {role!r}")
      # exec skips the image's entry script, which loads the secrets from their files (IF-22)
-@@ -1122,8 +1330,70 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
+@@ -1122,8 +1384,70 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
      password = new_password()
      _expect(stack._edge_sync("POST", "/api/v1/users/account-setup", site="auth",
                               json={"token": token, "new_password": password}), (200, 204), "account-setup")
@@ -56682,7 +57335,7 @@ index 535441e..224c924 100644
  
  
  # ---------------------------------------------------------------------------------------------------------------
-@@ -1412,16 +1682,19 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
+@@ -1412,16 +1736,19 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
  
  APP_ROLE = "solace_app"
  AUDIT_VERIFY = ("python", "-m", "solace_security.audit_runtime", "verify")
@@ -56707,7 +57360,7 @@ index 535441e..224c924 100644
      return _Secret(response.json()["reauth_token"])
  
  
-@@ -1537,14 +1810,16 @@ def _last_json(text: str) -> dict | None:
+@@ -1537,14 +1864,16 @@ def _last_json(text: str) -> dict | None:
      return value if isinstance(value, dict) else None
  
  
@@ -56727,7 +57380,7 @@ index 535441e..224c924 100644
      result = _last_json(proc.stdout)
      if result is None or not isinstance(result.get("ok"), bool) or result["ok"] is not (proc.returncode == 0):
          raise ComposeError(f"audit verify exited {proc.returncode} without a result that fits:\n"
-@@ -1728,6 +2003,19 @@ def wait_alert_quiet(stack: Stack, alertname: str, timeout: float, *, service: s
+@@ -1728,6 +2057,19 @@ def wait_alert_quiet(stack: Stack, alertname: str, timeout: float, *, service: s
          time.sleep(min(ALERT_POLL_S, left))
  
  
@@ -56747,7 +57400,7 @@ index 535441e..224c924 100644
  def wait_for_alert(stack: Stack, alertname: str, timeout: float, *, seen: Collection[str] = frozenset(),
                     service: str | None = None, contains: str = "") -> MailMessage:
      """The first FIRING mail of ``alertname`` to an ops-* address that is not in ``seen``; TimeoutError after
-@@ -1789,6 +2077,7 @@ __all__ = [
+@@ -1789,6 +2131,7 @@ __all__ = [
      "OVERLAY_SERVICES",
      "OVERLAY_USER_ENV_KEYS",
      "SERVICE_PORTS",
@@ -56755,7 +57408,7 @@ index 535441e..224c924 100644
      "ComposeError",
      "Faults",
      "GoogleReturn",
-@@ -1806,7 +2095,10 @@ __all__ = [
+@@ -1806,7 +2149,10 @@ __all__ = [
      "crisis_pseudonym",
      "delete_account",
      "erasure_status",
@@ -56766,7 +57419,7 @@ index 535441e..224c924 100644
      "give_consents",
      "google_answer",
      "google_callback",
-@@ -1814,9 +2106,15 @@ __all__ = [
+@@ -1814,9 +2160,15 @@ __all__ = [
      "google_return",
      "google_sign_in",
      "load_compose_yaml",
@@ -56782,7 +57435,7 @@ index 535441e..224c924 100644
      "oidc_identity",
      "pages_for_episode",
      "pages_since",
-@@ -1829,6 +2127,7 @@ __all__ = [
+@@ -1829,6 +2181,7 @@ __all__ = [
      "redis_keys_holding",
      "refresh_tokens",
      "require_docker",
@@ -56790,7 +57443,7 @@ index 535441e..224c924 100644
      "running_services",
      "seed_user_everywhere",
      "services_allowed_down",
-@@ -1838,12 +2137,14 @@ __all__ = [
+@@ -1838,12 +2191,15 @@ __all__ = [
      "stack_exec",
      "start_stack",
      "stop_stack",
@@ -56800,6 +57453,7 @@ index 535441e..224c924 100644
      "wait_alert_quiet",
      "wait_for_alert",
      "wait_for_episode_page",
++    "wait_healed",
      "wait_ready",
 +    "wait_scraped",
      "ws_refusal",
@@ -68106,6 +68760,76 @@ index f91562c..4f6477f 100644
  
  
  def test_w0_fallback_patterns_match_the_known_warnings_only():
+diff --git a/tests/e2e/test_w1_crisis_faults.py b/tests/e2e/test_w1_crisis_faults.py
+index b72fe50..0615de6 100644
+--- a/tests/e2e/test_w1_crisis_faults.py
++++ b/tests/e2e/test_w1_crisis_faults.py
+@@ -16,7 +16,7 @@ from __future__ import annotations
+ import asyncio
+ import re
+ import time
+-from collections.abc import Callable, Iterator
++from collections.abc import Callable, Collection, Iterator
+ from contextlib import contextmanager
+ 
+ import pytest
+@@ -33,6 +33,7 @@ from solace_testing.e2e import (
+     pages_since,
+     provision_clinician,
+     wait_for_episode_page,
++    wait_healed,
+     wait_ready,
+ )
+ from solace_testing.e2e_manifest import hop
+@@ -48,6 +49,7 @@ FALLBACK = "fallback-oncall@test.invalid"       # NOTIFICATION_FALLBACK_ONCALL_E
+ PHONE = "+15555550101"
+ CRISIS_BUDGET_S = 3.0
+ RESTORE_TIMEOUT_S = 180.0
++HEALED_TIMEOUT_S = 360.0        # a restart by autoheal: the 60 s that a stop may take, a slow start, the next health check
+ _PAGE_RE = re.compile(r"\[Solace CRISIS (HIGH|CRITICAL)\] action required - ref [0-9a-f]{8}( \(re-page \d+\))?")
+ 
+ 
+@@ -149,14 +151,18 @@ def _wait_for_broker(stack: Stack) -> None:
+     stack.compose("up", "-d", "--wait", "--no-deps", "--no-recreate", "kafka")
+ 
+ 
+-def _restore(stack: Stack, undo: Callable[[], None] | None = None, *, broker: bool = False) -> None:
++def _restore(stack: Stack, undo: Callable[[], None] | None = None, *, broker: bool = False,
++             paused: Collection[str] = ()) -> None:
+     """Undo a fault and wait for the whole stack, so the next test does not start on a broken one. ``broker``: the fault
+-    was in Kafka, so wait for a healthy broker before the services."""
++    was in Kafka, so wait for a healthy broker before the services. ``paused``: autoheal may still restart these, although
++    they answer again (WS-06.F9)."""
+     with hop("stack_restored"):
+         if undo is not None:
+             undo()
+         if broker:
+             _wait_for_broker(stack)
++        if paused:
++            wait_healed(stack, paused, HEALED_TIMEOUT_S)
+         deadline = time.monotonic() + RESTORE_TIMEOUT_S
+         for service in MVP_SERVICES:
+             if service not in stack.not_live:
+@@ -179,7 +185,7 @@ def _fault(stack: Stack, mode: str, *services: str) -> Iterator[Callable[[], Non
+         getattr(stack.fault, mode)(*services)
+         yield end
+     finally:
+-        _restore(stack, end, broker="kafka" in services)
++        _restore(stack, end, broker="kafka" in services, paused=services if mode == "pause" else ())
+ 
+ 
+ @contextmanager
+@@ -351,7 +357,9 @@ async def test_safety_service_hung_still_answers_within_3s(e2e_stack):
+ async def test_orchestrator_and_safety_detecting_the_same_message_page_once(e2e_stack):
+     user, clinician = await _user_with_clinician(e2e_stack)
+     sent = time.monotonic()
+-    await _send_crisis(e2e_stack, user)
++    body = await _send_crisis(e2e_stack, user)
++    with hop("safety_service_answered"):         # without its answer the episode has one source, whatever else is right
++        assert not any(code.startswith("safety_service") for code in body["degraded"]), body["degraded"]
+     with hop("clinician_page"):
+         episode = await _assert_paged_once(e2e_stack, user, clinician, deadline=sent + 60, hold=60)
+         # both did detect it, so the one page is the result of coalescing
 diff --git a/tests/e2e/test_w3_privacy.py b/tests/e2e/test_w3_privacy.py
 index 1ede113..fad9dae 100644
 --- a/tests/e2e/test_w3_privacy.py
@@ -68981,6 +69705,167 @@ index 0000000..e185400
 +    repo._records_table = "public.no_such_table"
 +    with pytest.raises(DiagnosisHistoryUnavailable):
 +        await svc.get_history(owner, 3, True, True)
+diff --git a/tests/realinfra/event-plane/test_ws06_f9_consumer_restarts.py b/tests/realinfra/event-plane/test_ws06_f9_consumer_restarts.py
+new file mode 100644
+index 0000000..2b3d121
+--- /dev/null
++++ b/tests/realinfra/event-plane/test_ws06_f9_consumer_restarts.py
+@@ -0,0 +1,155 @@
++"""WS-06.F9 on a real broker: consumers that start while it boots, and the same ones after ``docker restart``.
++
++The broker of the session cannot do this: Docker gives it another port when it starts again. So this module has its own,
++on a fixed port. For a moment after its port is open, Kafka answers a metadata request without naming a broker, and that
++is when the consumer of the live run of 2026-12-26 died. The consumers here ask all the time, so they cannot miss it.
++"""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import json
++import socket
++from collections.abc import Callable, Iterator
++from decimal import Decimal
++from typing import Any
++from uuid import uuid4
++
++import docker
++import pytest
++from aiokafka import AIOKafkaProducer
++from aiokafka.admin import AIOKafkaAdminClient, NewTopic
++from aiokafka.errors import KafkaError, TopicAlreadyExistsError
++from structlog.testing import capture_logs
++
++from solace_events import service_plane
++from solace_events.config import KafkaSettings, ProducerSettings
++from solace_events.consumer import create_consumer
++from solace_events.publisher import (
++    AIOKafkaProducerAdapter,
++    EventPublisher,
++    InMemoryOutboxStore,
++    OutboxPoller,
++)
++from solace_events.schemas import CrisisDetectedEvent, CrisisLevel
++from solace_events.service_plane import _ConsumerGroup
++from solace_testing.realinfra import IMAGE_REFS
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++# Kafka with its ZooKeeper beside it, as in the compose files: with KRaft there is no such moment. Both keep their data over
++# a restart, and the short ticks end the session of the broker before it comes back.
++_START = """printf 'clientPort=2181\\ndataDir=/tmp/zookeeper\\ntickTime=1000\\nadmin.enableServer=false\\n' > /tmp/zk.properties
++KAFKA_HEAP_OPTS=-Xmx128m zookeeper-server-start /tmp/zk.properties >/tmp/zk.log 2>&1 &
++exec /etc/confluent/docker/run"""
++TOPIC, CRISIS, GROUPS = "solace.safety", "safety.crisis.detected", 8
++
++
++def _crisis() -> CrisisDetectedEvent:
++    return CrisisDetectedEvent(user_id=uuid4(), session_id=uuid4(), crisis_level=CrisisLevel.CRITICAL,
++                               trigger_indicators=["synthetic_indicator"], detection_layer=1,
++                               confidence=Decimal("0.9"), escalation_action="page_on_call")
++
++
++async def _wait_until(condition: Callable[[], Any], timeout: float) -> None:
++    async with asyncio.timeout(timeout):
++        while not condition():
++            await asyncio.sleep(0.05)
++
++
++@pytest.fixture
++def broker() -> Iterator[tuple[Any, str]]:
++    """A container that was created and not started, and the address it will have."""
++    with socket.socket() as probe:
++        probe.bind(("127.0.0.1", 0))
++        port = probe.getsockname()[1]
++    client = docker.from_env()
++    container = client.containers.create(
++        IMAGE_REFS["kafka"], ["bash", "-c", _START], name=f"solace-ws06-f9-{uuid4().hex[:8]}",
++        ports={"9092/tcp": ("127.0.0.1", port)},
++        environment={
++            "KAFKA_BROKER_ID": "1", "KAFKA_ZOOKEEPER_CONNECT": "localhost:2181",
++            "KAFKA_ZOOKEEPER_SESSION_TIMEOUT_MS": "4000",
++            "KAFKA_LISTENERS": "PLAINTEXT://0.0.0.0:9092,INTERNAL://localhost:9093",
++            "KAFKA_ADVERTISED_LISTENERS": f"PLAINTEXT://127.0.0.1:{port},INTERNAL://localhost:9093",
++            "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP": "PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT",
++            "KAFKA_INTER_BROKER_LISTENER_NAME": "INTERNAL",
++            "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR": "1", "KAFKA_AUTO_CREATE_TOPICS_ENABLE": "false",
++            "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS": "0", "KAFKA_HEAP_OPTS": "-Xms256m -Xmx512m"})
++    try:
++        yield container, f"127.0.0.1:{port}"
++    finally:
++        container.remove(force=True, v=True)
++        client.close()
++
++
++async def _create_topic(bootstrap: str) -> None:
++    async with asyncio.timeout(120):
++        while True:
++            admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap)
++            try:
++                await admin.start()
++                with contextlib.suppress(TopicAlreadyExistsError):
++                    await admin.create_topics([NewTopic(TOPIC, num_partitions=2, replication_factor=1)])
++                return
++            except (KafkaError, OSError, AssertionError, IndexError):  # it is still booting
++                await asyncio.sleep(0.5)
++            finally:
++                await admin.close()
++
++
++async def _produce(bootstrap: str, event: CrisisDetectedEvent) -> Any:
++    async with AIOKafkaProducer(bootstrap_servers=bootstrap) as producer:
++        await producer.send_and_wait(TOPIC, json.dumps(event.to_dict()).encode())
++    return event.metadata.event_id
++
++
++async def test_ws06_f9_consumers_that_meet_a_booting_broker_read_afterwards_and_after_its_restart(broker, monkeypatch):
++    container, bootstrap = broker
++    monkeypatch.setattr(service_plane, "CONNECT_BACKOFF_BASE_SECONDS", 0.01)
++    monkeypatch.setattr(service_plane, "CONNECT_BACKOFF_MAX_SECONDS", 0.05)
++    settings = KafkaSettings(_env_file=None, bootstrap_servers=bootstrap)
++    handled: dict[str, list[Any]] = {f"g-06-f9-{n}": [] for n in range(GROUPS)}
++    groups = []
++    for name, seen in handled.items():
++        async def note(event: Any, seen: list[Any] = seen) -> None:
++            seen.append(event.metadata.event_id)
++
++        group = _ConsumerGroup(name, 5, create_consumer(name, kafka_settings=settings))
++        group.add(TOPIC, [CRISIS], note)
++        groups.append(group)
++    publisher = EventPublisher(AIOKafkaProducerAdapter(settings, ProducerSettings()), InMemoryOutboxStore())
++    publisher._connect_backoff_base = 0.01
++    monkeypatch.setattr("solace_events.publisher.CONNECT_BACKOFF_MAX_SECONDS", 0.05)
++    poller = OutboxPoller(publisher)
++    before = asyncio.all_tasks()
++    with capture_logs() as logs:
++        for group in groups:
++            group.start()
++        await publisher.start()
++        await poller.start()
++        try:
++            await asyncio.to_thread(container.start)
++            await _create_topic(bootstrap)
++            first = await _produce(bootstrap, _crisis())
++            second = await publisher.publish(_crisis())
++            await _wait_until(lambda: all({first, second} <= set(seen) for seen in handled.values()), timeout=60)
++            await _wait_until(lambda: all(group.problem() is None for group in groups), timeout=30)
++            met = {entry["error_type"] for entry in logs if entry["event"] == "event_consumer_down"}
++            assert "NoBrokerKnownError" in met, f"no consumer met the broker without a broker in its answer: {met}"
++
++            restarted_at = len(logs)
++            await asyncio.to_thread(container.restart, timeout=30)
++            third = await publisher.publish(_crisis())
++            await _wait_until(lambda: all(third in seen for seen in handled.values()), timeout=90)
++            assert all(seen.count(event) == 1 for seen in handled.values() for event in (first, second, third))
++            await _wait_until(lambda: all(group.problem() is None for group in groups), timeout=60)
++            downs = [entry for entry in logs[restarted_at:] if entry["event"] == "event_consumer_down"]
++            assert downs == []  # aiokafka rides out an outage of this length
++        finally:
++            await poller.stop()
++            await asyncio.gather(*(group.stop() for group in groups))
++            await publisher.stop()
++    with contextlib.suppress(TimeoutError):
++        await _wait_until(lambda: not asyncio.all_tasks() - before, timeout=2.0)
++    assert {task.get_coro().__qualname__ for task in asyncio.all_tasks() - before} == set()
 diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py b/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py
 new file mode 100644
 index 0000000..c820c66
@@ -73163,6 +74048,18 @@ index 0000000..0d7132c
 +    checked = importlib.import_module(sys.argv[1]).app
 +    own = [getattr(importlib.import_module(name.partition(":")[0]), name.partition(":")[2]) for name in sys.argv[2:]]
 +    print(_MARK + json.dumps(inspect_app(checked, own)))
+diff --git a/tests/solace_events/test_mvp_053_producer_connect_backoff.py b/tests/solace_events/test_mvp_053_producer_connect_backoff.py
+index b591292..e8f4519 100644
+--- a/tests/solace_events/test_mvp_053_producer_connect_backoff.py
++++ b/tests/solace_events/test_mvp_053_producer_connect_backoff.py
+@@ -288,6 +288,7 @@ class _FakeClient:
+     def __init__(self) -> None:
+         self.closed = False
+         self._conns: dict[Any, Any] = {}
++        self.cluster = SimpleNamespace(brokers=lambda: {1})
+ 
+     async def close(self) -> None:
+         self.closed = True
 diff --git a/tests/solace_events/test_mvp_054_payload_redaction.py b/tests/solace_events/test_mvp_054_payload_redaction.py
 index 3a2b6da..47c1412 100644
 --- a/tests/solace_events/test_mvp_054_payload_redaction.py
@@ -73247,6 +74144,40 @@ index 3a2b6da..47c1412 100644
 +    "homework.assigned": {"due_date"},
  }
  
+ 
+diff --git a/tests/solace_events/test_mvp_134_malformed_to_dlq.py b/tests/solace_events/test_mvp_134_malformed_to_dlq.py
+index 69d18e4..79d9e08 100644
+--- a/tests/solace_events/test_mvp_134_malformed_to_dlq.py
++++ b/tests/solace_events/test_mvp_134_malformed_to_dlq.py
+@@ -214,6 +214,7 @@ def _fake_aiokafka(messages: list[tuple[str, int, int, bytes]]) -> types.ModuleT
+ 
+     class FakeAIOKafkaConsumer:
+         instances: list[FakeAIOKafkaConsumer] = []
++        _client = types.SimpleNamespace(cluster=types.SimpleNamespace(brokers=lambda: {1}))
+ 
+         def __init__(self, *topics: str, **params: Any) -> None:
+             self.params, self.pending, self.committed = params, list(messages), {}
+diff --git a/tests/solace_events/test_mvp_135_message_isolation.py b/tests/solace_events/test_mvp_135_message_isolation.py
+index 4d354f7..1fff9b4 100644
+--- a/tests/solace_events/test_mvp_135_message_isolation.py
++++ b/tests/solace_events/test_mvp_135_message_isolation.py
+@@ -928,6 +928,8 @@ async def test_mvp_135_a_failed_start_closes_its_client(monkeypatch, fails_in):
+     calls: list[str] = []
+ 
+     class _Client:
++        _client = types.SimpleNamespace(cluster=types.SimpleNamespace(brokers=lambda: {1}))
++
+         def __init__(self, **_: Any) -> None: ...
+ 
+         async def start(self) -> None:
+@@ -993,6 +995,8 @@ async def test_mvp_135_aiokafka_adapter_maps_seek_pause_resume_and_bounds_the_po
+     calls: list[Any] = []
+ 
+     class _Client:
++        _client = types.SimpleNamespace(cluster=types.SimpleNamespace(brokers=lambda: {1}))
++
+         def __init__(self, **params: Any) -> None:
+             calls.append(("value_deserializer", "value_deserializer" in params))
  
 diff --git a/tests/solace_events/test_mvp_265_offset_tracker_pruning.py b/tests/solace_events/test_mvp_265_offset_tracker_pruning.py
 new file mode 100644
@@ -73351,6 +74282,794 @@ index 0000000..1d4b2a8
 +        await tracker.mark_processed("t", 0, offset)
 +    assert await tracker.get_committed("t", 0) == next_offset
 +    assert not tracker._processed[("t", 0)]
+diff --git a/tests/solace_events/test_ws06_f2_parallel_lanes.py b/tests/solace_events/test_ws06_f2_parallel_lanes.py
+index b7fa975..09d70fb 100644
+--- a/tests/solace_events/test_ws06_f2_parallel_lanes.py
++++ b/tests/solace_events/test_ws06_f2_parallel_lanes.py
+@@ -874,6 +874,8 @@ async def test_ws06_f2_the_client_does_not_number_its_batches(monkeypatch):
+     made: dict[str, Any] = {}
+ 
+     class _Client:
++        client = SimpleNamespace(cluster=SimpleNamespace(brokers=lambda: {1}))
++
+         def __init__(self, **params: Any) -> None:
+             made.update(params)
+ 
+diff --git a/tests/solace_events/test_ws06_f9_dead_kafka_client.py b/tests/solace_events/test_ws06_f9_dead_kafka_client.py
+new file mode 100644
+index 0000000..8b5bb22
+--- /dev/null
++++ b/tests/solace_events/test_ws06_f9_dead_kafka_client.py
+@@ -0,0 +1,769 @@
++"""WS-06.F9: a consumer or producer whose aiokafka client died inside starts over with a new one.
++
++``_Broker`` speaks the few requests that the real aiokafka classes of the lock need, as Kafka 0.10.0 does, so the clients
++here are the real ones and die by themselves, at the places where they died in the live run. The same on a real broker is in
++``tests/realinfra/event-plane/test_ws06_f9_consumer_restarts.py``.
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++import struct
++import time
++from collections.abc import AsyncIterator, Awaitable, Callable
++from decimal import Decimal
++from io import BytesIO
++from typing import Any
++from uuid import uuid4
++
++import pytest
++from aiokafka.coordinator.protocol import ConsumerProtocolMemberAssignment
++from aiokafka.errors import KafkaError
++from aiokafka.protocol.admin import ApiVersionRequest_v0
++from aiokafka.protocol.commit import (
++    GroupCoordinatorRequest_v0,
++    OffsetCommitRequest_v2,
++    OffsetFetchRequest_v1,
++)
++from aiokafka.protocol.fetch import FetchRequest_v2
++from aiokafka.protocol.group import (
++    HeartbeatRequest_v0,
++    JoinGroupRequest_v0,
++    LeaveGroupRequest_v0,
++    SyncGroupRequest_v0,
++)
++from aiokafka.protocol.metadata import MetadataRequest_v0, MetadataRequest_v1
++from aiokafka.protocol.offset import OffsetRequest_v0
++from aiokafka.protocol.produce import ProduceRequest_v2
++from aiokafka.record.legacy_records import LegacyRecordBatchBuilder
++from structlog.testing import capture_logs
++
++from solace_events import consumer as consumer_module
++from solace_events import service_plane
++from solace_events.config import ConsumerSettings, KafkaSettings, ProducerSettings
++from solace_events.consumer import EventConsumer, MockKafkaConsumerAdapter, create_consumer
++from solace_events.errors import EventPublishError
++from solace_events.publisher import (
++    AIOKafkaProducerAdapter,
++    EventPublisher,
++    InMemoryOutboxStore,
++    MockKafkaProducerAdapter,
++    OutboxPoller,
++    OutboxStatus,
++)
++from solace_events.schemas import CrisisDetectedEvent, CrisisLevel
++from solace_events.service_plane import _ConsumerGroup
++from solace_security.phi_protection import phi_sanitizer_processor
++
++TOPIC, CRISIS, GROUP = "solace.safety", "safety.crisis.detected", "g-06-f9"
++_REQUESTS = {(cls.API_KEY, cls.API_VERSION): cls for cls in (
++    ApiVersionRequest_v0, MetadataRequest_v0, MetadataRequest_v1, GroupCoordinatorRequest_v0, JoinGroupRequest_v0,
++    SyncGroupRequest_v0, HeartbeatRequest_v0, LeaveGroupRequest_v0, OffsetFetchRequest_v1, OffsetCommitRequest_v2,
++    OffsetRequest_v0, FetchRequest_v2, ProduceRequest_v2)}
++
++
++def _crisis() -> CrisisDetectedEvent:
++    return CrisisDetectedEvent(user_id=uuid4(), session_id=uuid4(), crisis_level=CrisisLevel.CRITICAL,
++                               trigger_indicators=["synthetic_indicator"], detection_layer=1,
++                               confidence=Decimal("0.9"), escalation_action="page_on_call")
++
++
++async def _wait_until(condition: Callable[[], Any], timeout: float = 10.0) -> None:
++    async with asyncio.timeout(timeout):
++        while not condition():
++            await asyncio.sleep(0.01)
++
++
++class _Broker:
++    """One broker with one topic of one partition, and one group with one member at a time."""
++
++    def __init__(self) -> None:
++        self.log: list[bytes] = []
++        self.committed = -1
++        self.booting = False  # answers, but with no broker in its metadata, as Kafka does for a moment
++        self.errors: dict[type, int] = {}  # the error code of each answer to a request of this class
++        self.metadata_takes = 0.0  # seconds
++        self.fetch_answers_wrong_partition = False
++        self.produced = 0
++        self.joins = 0
++        self.port = 0
++        self._server: asyncio.Server | None = None
++        self._writers: set[asyncio.StreamWriter] = set()
++
++    @property
++    def connections(self) -> int:
++        return len(self._writers)
++
++    async def up(self) -> None:
++        self._server = await asyncio.start_server(self._serve, "127.0.0.1", self.port)
++        self.port = self._server.sockets[0].getsockname()[1]
++
++    async def down(self) -> None:
++        assert self._server is not None
++        self._server.close()
++        for writer in list(self._writers):
++            writer.transport.abort()
++        await _wait_until(lambda: not self._writers)
++
++    def settings(self) -> KafkaSettings:
++        return KafkaSettings(_env_file=None, bootstrap_servers=f"127.0.0.1:{self.port}")
++
++    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
++        self._writers.add(writer)
++        try:
++            while True:
++                (size,) = struct.unpack(">i", await reader.readexactly(4))
++                data = BytesIO(await reader.readexactly(size))
++                key, version, correlation_id, client_id = struct.unpack(">hhih", data.read(10))
++                data.read(client_id)  # its length
++                request = _REQUESTS[key, version].decode(data)
++                answer = (await self._answer(request)).encode()
++                writer.write(struct.pack(">ii", len(answer) + 4, correlation_id) + answer)
++                await writer.drain()
++        except (asyncio.IncompleteReadError, ConnectionError):
++            pass
++        finally:
++            self._writers.discard(writer)
++            writer.close()
++
++    async def _answer(self, request: Any) -> Any:
++        kind, reply = type(request), type(request).RESPONSE_TYPE
++        error = self.errors.get(kind, 0)
++        if kind is ApiVersionRequest_v0:
++            return reply(0, [(18, 0, 0)])
++        if kind in (MetadataRequest_v0, MetadataRequest_v1):
++            await asyncio.sleep(self.metadata_takes)
++        if kind is MetadataRequest_v0:
++            return reply([] if self.booting else [(1, "127.0.0.1", self.port)], [])
++        if kind is MetadataRequest_v1:
++            if self.booting:
++                return reply([], -1, [])
++            return reply([(1, "127.0.0.1", self.port, None)], 1, [(0, TOPIC, False, [(0, 0, 1, [1], [1])])])
++        if kind is GroupCoordinatorRequest_v0:
++            return reply(error, 1, "127.0.0.1", self.port)
++        if kind is JoinGroupRequest_v0:
++            self.joins += 1
++            name, metadata = request.group_protocols[0]
++            return reply(error, self.joins, name, "member", "member", [("member", metadata)])
++        if kind is SyncGroupRequest_v0:
++            return reply(error, request.group_assignment[0][1] if request.group_assignment
++                         else ConsumerProtocolMemberAssignment(0, [(TOPIC, [0])], b"").encode())
++        if kind in (HeartbeatRequest_v0, LeaveGroupRequest_v0):
++            return reply(error)
++        if kind is OffsetFetchRequest_v1:
++            return reply([(TOPIC, [(0, self.committed, "", error)])])
++        if kind is OffsetCommitRequest_v2:
++            if not error:
++                self.committed = request.topics[0][1][0][1]
++            return reply([(TOPIC, [(0, error)])])
++        if kind is OffsetRequest_v0:
++            return reply([(TOPIC, [(0, error, [0])])])
++        if kind is FetchRequest_v2:
++            return await self._fetch(request, reply)
++        assert kind is ProduceRequest_v2
++        self.produced += 1
++        return reply([(TOPIC, [(0, error, self.produced, -1)])], 0)
++
++    async def _fetch(self, request: Any, reply: Any) -> Any:
++        offset = request.topics[0][1][0][1]
++        if self.fetch_answers_wrong_partition:
++            return reply(0, [(TOPIC, [(7, 0, 0, b"")])])
++        if offset >= len(self.log):
++            await asyncio.sleep(0.05)
++        batch = LegacyRecordBatchBuilder(magic=1, compression_type=0, batch_size=1 << 20)
++        for value in self.log[offset:offset + 1]:
++            batch.append(offset, timestamp=1, key=None, value=value)
++        records = bytes(batch.build()) if offset < len(self.log) else b""
++        return reply(0, [(TOPIC, [(0, 0, len(self.log), records)])])
++
++    def write(self, event: CrisisDetectedEvent) -> Any:
++        self.log.append(json.dumps(event.to_dict()).encode())
++        return event.metadata.event_id
++
++
++@pytest.fixture
++async def broker() -> AsyncIterator[_Broker]:
++    broker = _Broker()
++    await broker.up()
++    yield broker
++    await broker.down()
++
++
++@pytest.fixture(autouse=True)
++def _fast(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(service_plane, "CONNECT_BACKOFF_BASE_SECONDS", 0.02)
++    monkeypatch.setattr(consumer_module, "_POLL_ERROR_PAUSE_SECONDS", 0.05)
++    monkeypatch.setattr(consumer_module, "_POLL_ERRORS_GIVE_UP_SECONDS", 0.5, raising=False)
++    monkeypatch.setattr(service_plane, "CONSUMER_PROVEN_SECONDS", 0.4, raising=False)
++
++
++class _Clock:
++    """The clock of the consumer and the plane, for the adapters without a broker. Only their polls move it: however long
++    the process is held up, a client polls well for exactly as long as its test says."""
++
++    now = 1000.0
++
++    def monotonic(self) -> float:
++        return self.now
++
++
++@pytest.fixture
++def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
++    clock = _Clock()
++    monkeypatch.setattr(consumer_module, "time", clock)
++    monkeypatch.setattr(service_plane, "time", clock)
++    return clock
++
++
++class _Reader:
++    """A consumer group of the plane, and what its handler has seen."""
++
++    def __init__(self, broker: _Broker, handler: Callable[[Any], Awaitable[None]] | None = None,
++                 **settings: Any) -> None:
++        self.handled: list[Any] = []
++        self._handler = handler
++        self.group = _ConsumerGroup(GROUP, 5, create_consumer(
++            GROUP, kafka_settings=broker.settings(), consumer_settings=ConsumerSettings(group_id=GROUP, **settings)))
++        self.group.add(TOPIC, [CRISIS], self._handle)
++
++    async def _handle(self, event: Any) -> None:
++        if self._handler is not None:
++            await self._handler(event)
++        self.handled.append(event.metadata.event_id)
++
++    @property
++    def client(self) -> Any:
++        """The real ``AIOKafkaConsumer`` of the moment."""
++        return self.group.consumer._consumer._consumer
++
++    def coordinator_task(self, name: str) -> Any:
++        """None until there is one: the adapter holds its client before aiokafka has made the coordinator."""
++        coordinator = self.client and self.client._coordinator
++        return coordinator and getattr(coordinator, name)
++
++    async def __aenter__(self) -> _Reader:
++        self._before = asyncio.all_tasks()
++        self.group.start()
++        return self
++
++    async def __aexit__(self, *_: object) -> None:
++        began = time.monotonic()
++        await self.group.stop()
++        assert time.monotonic() - began < 4.0
++
++
++def _downs(logs: list[Any]) -> list[Any]:
++    return [entry for entry in logs if entry["event"] == "event_consumer_down"]
++
++
++# --- The consumer ---------------------------------------------------------------------------------------------------
++
++
++async def test_ws06_f9_a_consumer_that_starts_while_the_broker_boots_reads_afterwards(broker):
++    """The live run of 2026-12-26: the first metadata answer had no broker in it, and nothing was read ever after."""
++    broker.booting = True
++    with capture_logs() as logs:
++        async with _Reader(broker) as reader:
++            await _wait_until(lambda: _downs(logs))
++            broker.booting = False
++            event_id = broker.write(_crisis())
++            await _wait_until(lambda: reader.handled == [event_id])
++            await _wait_until(lambda: broker.committed == 1)
++            assert reader.group.problem() is None
++    # the client is not used at all, or its group task would end
++    assert {down["error_type"] for down in _downs(logs)} == {"NoBrokerKnownError"}
++
++
++async def _kill_group_task(broker: _Broker, client: Any) -> None:
++    client._client.cluster._brokers = {}
++    client._coordinator.coordinator_dead()
++
++
++async def _kill_fetcher(broker: _Broker, client: Any) -> None:
++    broker.fetch_answers_wrong_partition = True
++    await _wait_until(client._fetcher._fetch_task.done)
++    broker.fetch_answers_wrong_partition = False
++
++
++async def _kill_metadata_task(broker: _Broker, client: Any) -> None:
++    async def fails(*_: Any) -> bool:
++        raise RuntimeError("synthetic")
++
++    client._client._metadata_update = fails
++    client._client.force_metadata_update()
++
++
++@pytest.mark.parametrize("part,kill", [("group", _kill_group_task), ("fetch", _kill_fetcher),
++                                       ("metadata", _kill_metadata_task)])
++async def test_ws06_f9_a_client_with_a_dead_task_is_replaced(broker, part, kill):
++    with capture_logs() as logs:
++        async with _Reader(broker) as reader:
++            first = broker.write(_crisis())
++            await _wait_until(lambda: reader.handled == [first] and broker.committed == 1)
++            old = reader.client
++            await kill(broker, old)
++            second = broker.write(_crisis())
++            await _wait_until(lambda: reader.handled == [first, second])
++            assert reader.client is not old and old._closed
++            await _wait_until(lambda: broker.connections <= 3)  # those of one client
++        left = asyncio.all_tasks() - reader._before
++        assert {t.get_coro().__qualname__ for t in left if "aiokafka" in repr(t.get_coro())} == set()
++        await _wait_until(lambda: broker.connections == 0)
++    (down,) = _downs(logs)  # once per restart
++    assert (down["client_part"], down["attempt"]) == (part, 1)
++    assert "127.0.0.1" not in repr(down) and "synthetic" not in repr(down)
++    assert phi_sanitizer_processor(None, "error", dict(down)) == down  # the log policy hides nothing of it
++
++
++async def test_ws06_f9_a_client_that_dies_while_the_poll_waits_for_its_partitions_is_replaced(broker):
++    """Such a poll has no limit, and without its metadata task the client can wait in it for ever."""
++    broker.errors[JoinGroupRequest_v0] = 14  # the group is loading
++    with capture_logs() as logs:
++        async with _Reader(broker) as reader:
++            await _wait_until(lambda: broker.joins > 2)
++            await _kill_metadata_task(broker, reader.client)
++            await _wait_until(lambda: _downs(logs))
++            broker.errors.clear()
++            event_id = broker.write(_crisis())
++            await _wait_until(lambda: reader.handled == [event_id])
++
++
++@pytest.mark.parametrize("request_class,task", [(HeartbeatRequest_v0, "_heartbeat_task"),
++                                                (OffsetFetchRequest_v1, "_commit_refresh_task")])
++async def test_ws06_f9_a_task_that_aiokafka_only_reports_by_poll_errors_ends_the_loop_too(broker, request_class, task):
++    """One answer with an unknown error ends the task for good. The group task goes on, and every poll raises."""
++    broker.errors[request_class] = -1
++    broker.metadata_takes = 0.05  # so that the test always sees a client that has not started yet
++    with capture_logs() as logs:
++        async with _Reader(broker) as reader:
++            await _wait_until(lambda: (t := reader.coordinator_task(task)) and t.done())
++            broker.errors.clear()
++            assert not reader.client._coordinator._coordination_task.done()
++            event_id = broker.write(_crisis())
++            await _wait_until(lambda: reader.handled == [event_id])
++    assert [down["client_part"] for down in _downs(logs)] == ["poll"]
++
++
++async def test_ws06_f9_a_short_outage_does_not_replace_the_client(broker):
++    """aiokafka rides it out: starting over would cost a rebalance, and a second delivery of what a long handler has."""
++    with capture_logs() as logs:
++        async with _Reader(broker) as reader:
++            first = broker.write(_crisis())
++            await _wait_until(lambda: reader.handled == [first] and broker.committed == 1)
++            client = reader.client
++            await broker.down()
++            await asyncio.sleep(1.5)  # three times the limit for poll errors here
++            await broker.up()
++            second = broker.write(_crisis())
++            await _wait_until(lambda: reader.handled == [first, second])
++            assert reader.client is client
++    assert _downs(logs) == []
++
++
++async def test_ws06_f9_the_tasks_that_the_adapters_watch_are_the_ones_of_the_library(broker):
++    """An upgrade of aiokafka that renames one of them, or ends it while the client works, has to be noticed."""
++    async with _Reader(broker) as reader:
++        event_id = broker.write(_crisis())
++        await _wait_until(lambda: reader.handled == [event_id])
++        client, watched = reader.client, reader.group.consumer._consumer._background
++        assert watched == {"group": client._coordinator._coordination_task, "fetch": client._fetcher._fetch_task,
++                           "metadata": client._client._sync_task}
++        assert not any(task.done() for task in watched.values())
++    adapter = AIOKafkaProducerAdapter(broker.settings(), ProducerSettings())
++    await adapter.start()
++    producer = adapter._producer
++    assert adapter._background == {"sender": producer._sender._sender_task, "metadata": producer.client._sync_task}
++    assert adapter.dead_client() is None
++    await adapter.stop()
++
++
++async def test_ws06_f9_a_message_in_hand_is_finished_and_committed_before_the_restart(broker):
++    entered, go_on = asyncio.Event(), asyncio.Event()
++
++    async def slow(event: Any) -> None:
++        entered.set()
++        await go_on.wait()
++
++    async with _Reader(broker, slow) as reader:
++        first = broker.write(_crisis())
++        await entered.wait()
++        await _kill_metadata_task(broker, old := reader.client)
++        await asyncio.sleep(0.2)
++        assert reader.client is old
++        go_on.set()
++        await _wait_until(lambda: reader.client not in (old, None))
++        second = broker.write(_crisis())
++        await _wait_until(lambda: len(reader.handled) >= 2)
++        assert reader.handled == [first, second] and broker.joins == 2
++
++
++async def test_ws06_f9_a_message_whose_handler_takes_too_long_is_delivered_again(broker, monkeypatch):
++    monkeypatch.setattr(consumer_module, "_STOP_DRAIN_SECONDS", 0.2)
++    entered, calls = asyncio.Event(), 0
++
++    async def slow_once(event: Any) -> None:
++        nonlocal calls
++        calls += 1
++        entered.set()
++        if calls == 1:
++            await asyncio.Event().wait()
++
++    async with _Reader(broker, slow_once) as reader:
++        event_id = broker.write(_crisis())
++        await entered.wait()
++        await _kill_metadata_task(broker, reader.client)
++        await _wait_until(lambda: reader.handled == [event_id])
++        assert calls == 2 and broker.committed <= 1
++        await _wait_until(lambda: broker.committed == 1)
++
++
++class _Dying(MockKafkaConsumerAdapter):
++    """Each client says nothing for a while, then polls well for a while, and then it is dead. ``None`` does not start.
++
++    After the last of ``lives`` the clients stay well.
++    """
++
++    def __init__(self, clock: _Clock, *lives: tuple[float, float] | None) -> None:
++        super().__init__()
++        self.clock = clock
++        self.lives, self.silent, self.good_for = list(lives), 0.0, 0.0
++        self.good_since: float | None = None
++
++    async def start(self) -> None:
++        life = self.lives.pop(0) if self.lives else (0.0, float("inf"))
++        if life is None:
++            raise ConnectionError
++        (self.silent, self.good_for), self.good_since = life, None
++        await super().start()
++
++    async def poll(self, timeout_ms: int = 1000) -> list[Any]:
++        if self.good_since is None:
++            self.clock.now += self.silent
++            self.good_since = self.clock.now
++        if self.clock.now - self.good_since >= self.good_for:
++            raise consumer_module.KafkaClientDeadError("group", "KafkaError")
++        await asyncio.sleep(0.01)
++        self.clock.now += 0.01
++        return []
++
++
++def _dying_group(clock: _Clock, *lives: tuple[float, float] | None) -> _ConsumerGroup:
++    group = _ConsumerGroup(GROUP, 5, EventConsumer(_Dying(clock, *lives), consumer_group=GROUP))
++    group.add(TOPIC, [CRISIS], _Reader._handle)
++    return group
++
++
++async def _problems(group: _ConsumerGroup, until: Callable[[], Any]) -> list[str | None]:
++    """What readiness said of the group until the condition held."""
++    problems = []
++    async with asyncio.timeout(30.0):
++        while not until():
++            problems.append(group.problem())
++            await asyncio.sleep(0.01)
++    return problems
++
++
++@pytest.mark.parametrize("lives,delays", [
++    pytest.param([(0, 0), (0, 0.1), (0, 0.1), (0, 0.1), (0, 0.6), (0, 0.1)], [0.02, 0.04, 0.08, 0.16, 0.02, 0.04],
++                 id="only a client that polled well for long resets it"),
++    pytest.param([(0, 0.1), (0.6, 0.1), (0.6, 0.1)], [0.02, 0.04, 0.08], id="a long wait for the first poll is not that"),
++    pytest.param([None, None, None, (0, 0.1), None, (0, 0.1)], [0.02, 0.04, 0.08, 0.02, 0.04, 0.04],
++                 id="a client that connected ends the row of failed attempts, not the one of lost clients"),
++])
++async def test_ws06_f9_the_backoff_grows_until_a_client_has_proven_itself(clock, lives, delays):
++    """Every new client can poll well for some seconds before it dies: one good poll must not reset the backoff."""
++    group = _dying_group(clock, *lives)
++    with capture_logs() as logs:
++        group.start()
++        await _wait_until(lambda: len(_downs(logs)) >= len(delays))
++        await group.stop()
++    assert [down["retry_in_seconds"] for down in _downs(logs)] == delays
++    connected = [entry["attempts"] for entry in logs if entry["event"] == "event_consumer_connected"]
++    # The log says so once for each client that took over.
++    assert connected == [down["attempt"] + 1 for down, life in zip(_downs(logs), lives[1:], strict=False) if life]
++
++
++async def test_ws06_f9_a_consumer_that_starts_over_again_and_again_is_not_ready(clock):
++    """``ServiceNotReady`` needs two minutes without one good sample, also while the client of the moment polls well."""
++    group = _dying_group(clock, None, None, (0, 0.2), (0, 0.2), (0, 0.2))
++    with capture_logs() as logs:
++        group.start()
++        await _wait_until(lambda: len(_downs(logs)) == 3 and group._consuming and group.consumer.metrics.last_poll_at)
++        # Neither a broker that was away at boot nor one lost client keeps a consumer that reads from being ready.
++        assert group.problem() is None
++        await _wait_until(lambda: len(_downs(logs)) == 4)
++        again = await _problems(group, lambda: len(_downs(logs)) == 5)
++        assert set(again) == {"not connected", "starting over again and again"}
++        began = clock.now
++        last = await _problems(group, lambda: group.problem() is None)
++        assert set(last) == {"not connected", "starting over again and again"} and clock.now - began >= 0.4
++        assert set(await _problems(group, lambda: clock.now - began >= 1.2)) == {None}
++        await group.stop()
++
++
++async def test_ws06_f9_a_heartbeat_refused_to_every_client_backs_off_and_is_not_ready(broker, monkeypatch):
++    """Each client polls well until its first heartbeat, and then every poll raises: nothing else says so."""
++    monkeypatch.setattr(service_plane, "CONSUMER_PROVEN_SECONDS", 2.5, raising=False)  # the heartbeat comes after 1 s
++    broker.errors[HeartbeatRequest_v0] = -1
++    with capture_logs() as logs:
++        async with _Reader(broker, heartbeat_interval_ms=1000) as reader:
++            await _wait_until(lambda: len(_downs(logs)) == 2)
++            assert None not in await _problems(reader.group, lambda: len(_downs(logs)) == 4)
++            assert [down["retry_in_seconds"] for down in _downs(logs)] == [0.02, 0.04, 0.08, 0.16]
++            broker.errors.clear()
++            await _wait_until(lambda: reader.group.problem() is None)
++            event_id = broker.write(_crisis())
++            await _wait_until(lambda: reader.handled == [event_id])
++
++
++def test_ws06_f9_a_client_is_proven_after_its_errors_could_have_ended_it_and_before_the_alert(request):
++    request.getfixturevalue("monkeypatch").undo()
++    # ``ServiceNotReady`` fires after 120 s: a consumer that recovered at its third client must not page anybody.
++    recovered = service_plane.CONSUMER_PROVEN_SECONDS + service_plane.CONNECT_BACKOFF_BASE_SECONDS * 2
++    assert consumer_module._POLL_ERRORS_GIVE_UP_SECONDS < service_plane.CONSUMER_PROVEN_SECONDS and recovered < 90
++
++
++class _HangingCommit(MockKafkaConsumerAdapter):
++    """Its first client dies while a commit has no answer, as through a dead coordinator."""
++
++    def __init__(self) -> None:
++        super().__init__()
++        self.starts, self.commits, self.committing = 0, [], asyncio.Event()
++
++    async def start(self) -> None:
++        self.starts += 1
++        self._next_index.clear()  # a new client begins at the committed offset
++        self._paused.clear()
++        await super().start()
++
++    async def poll(self, timeout_ms: int = 1000) -> list[Any]:
++        if self.starts == 1 and self.committing.is_set():
++            raise consumer_module.KafkaClientDeadError("group", "KafkaError")
++        return await super().poll(10)
++
++    async def commit(self, offsets: dict[tuple[str, int], int]) -> None:
++        self.commits.append((self.starts, offsets))
++        if self.starts == 1:
++            self.committing.set()
++            await asyncio.Event().wait()
++        await super().commit(offsets)
++
++
++async def test_ws06_f9_a_commit_that_was_cut_off_is_not_tried_again_through_the_dead_client(monkeypatch):
++    """It would hold up the new client for as long as a commit may take, which is 30 s."""
++    monkeypatch.setattr(consumer_module, "_STOP_DRAIN_SECONDS", 0.2)
++    adapter, handled = _HangingCommit(), []
++
++    async def handle(event: Any) -> None:
++        handled.append(event.metadata.event_id)
++
++    group = _ConsumerGroup(GROUP, 5, EventConsumer(adapter, consumer_group=GROUP))
++    group.add(TOPIC, [CRISIS], handle)
++    event = _crisis()
++    adapter.add_message(TOPIC, 0, 0, event.to_dict())
++    group.start()
++    await adapter.committing.wait()
++    await _wait_until(lambda: adapter.starts == 2, timeout=2.0)
++    await _wait_until(lambda: adapter.get_committed_offsets() == {(TOPIC, 0): 1})
++    await group.stop()
++    assert adapter.commits == [(1, {(TOPIC, 0): 1}), (2, {(TOPIC, 0): 1})]
++    assert handled == [event.metadata.event_id] * 2  # delivered again, never lost
++
++
++@pytest.mark.parametrize("after", [0.0, 0.01, 0.1, 1.05])
++async def test_ws06_f9_stop_during_a_restart_ends_in_time_and_leaves_nothing(broker, monkeypatch, after):
++    before = asyncio.all_tasks()
++    reader = _Reader(broker)
++    async with reader:
++        await _wait_until(lambda: reader.group.problem() is None and reader.client.assignment())
++
++        async def hangs() -> None:
++            await asyncio.Event().wait()
++
++        monkeypatch.setattr(reader.client._coordinator, "close", hangs)  # so that closing the old client takes long
++        await _kill_group_task(broker, reader.client)
++        await asyncio.sleep(after)
++        began = time.monotonic()
++        await reader.group.stop()
++        assert time.monotonic() - began < service_plane._STOP_HANDLERS_BY_SECONDS
++    await _wait_until(lambda: broker.connections == 0)
++    await _wait_until(lambda: {t for t in asyncio.all_tasks() - before if "_serve" not in repr(t)} == set())
++
++
++class _Failing(MockKafkaConsumerAdapter):
++    """Its polls raise, except those that ``good`` says. Each takes 0.06 s of the clock, with the pause after it."""
++
++    def __init__(self, clock: _Clock, good: Callable[[int], bool]) -> None:
++        super().__init__()
++        self.clock, self.good, self.polls = clock, good, 0
++
++    async def poll(self, timeout_ms: int = 1000) -> list[Any]:
++        self.polls += 1
++        await asyncio.sleep(0.01)
++        self.clock.now += 0.06
++        if not self.good(self.polls):
++            raise KafkaError("127.0.0.1")
++        return []
++
++
++async def test_ws06_f9_poll_errors_end_the_loop_only_without_a_good_poll_in_between(clock):
++    consumer = EventConsumer(_Failing(clock, lambda n: n % 5 == 0), consumer_group=GROUP)
++    await consumer.start([TOPIC])
++    loop, began = asyncio.create_task(consumer.consume_loop()), clock.now
++    await _wait_until(lambda: loop.done() or clock.now - began >= 1.2)  # more than twice the limit
++    assert not loop.done()
++    consumer._consumer.good = lambda n: False
++    with pytest.raises(consumer_module.KafkaClientDeadError) as raised:
++        await asyncio.wait_for(loop, 10.0)
++    assert (raised.value.part, raised.value.error_type) == ("poll", "KafkaError")
++    assert "127.0.0.1" not in str(raised.value)
++    await consumer.stop()
++
++
++async def test_ws06_f9_a_restarted_consumer_gets_the_whole_time_for_poll_errors_again(clock):
++    consumer = EventConsumer(_Failing(clock, lambda n: False), consumer_group=GROUP)
++    for _ in range(2):
++        await consumer.start([TOPIC])
++        began = clock.now
++        with pytest.raises(consumer_module.KafkaClientDeadError):
++            await asyncio.wait_for(asyncio.create_task(consumer.consume_loop()), 10.0)
++        assert clock.now - began >= 0.5
++        await consumer.stop()
++
++
++async def test_ws06_f9_the_time_that_a_client_polled_well_does_not_grow_with_its_errors(clock):
++    consumer = EventConsumer(_Failing(clock, lambda n: n <= 4), consumer_group=GROUP)
++    await consumer.start([TOPIC])
++    assert consumer.polled_well_seconds() == 0.0
++    began = clock.now
++    with pytest.raises(consumer_module.KafkaClientDeadError):
++        await asyncio.wait_for(asyncio.create_task(consumer.consume_loop()), 10.0)
++    assert consumer.polled_well_seconds() == pytest.approx(3 * 0.06)
++    assert clock.now - began >= 4 * 0.06 + 0.5  # the errors went on for the whole limit
++    await consumer.stop()
++
++
++def test_ws06_f9_the_limit_for_poll_errors_is_below_the_one_of_readiness(request):
++    request.getfixturevalue("monkeypatch").undo()
++    limit = consumer_module._POLL_ERRORS_GIVE_UP_SECONDS + consumer_module._STOP_DRAIN_SECONDS
++    assert 10 <= limit < service_plane.CONSUMER_POLL_MAX_AGE_SECONDS
++
++
++# --- The producer ---------------------------------------------------------------------------------------------------
++
++
++async def _publisher(broker: _Broker) -> tuple[EventPublisher, OutboxPoller]:
++    publisher = EventPublisher(AIOKafkaProducerAdapter(broker.settings(), ProducerSettings()), InMemoryOutboxStore(),
++                               retry_base_seconds=0.05)
++    publisher._connect_backoff_base = 0.02
++    await publisher.start()
++    poller = OutboxPoller(publisher, poll_interval_ms=20)
++    await poller.start()
++    return publisher, poller
++
++
++def _rows(publisher: EventPublisher) -> list[tuple[OutboxStatus, int]]:
++    return [(row.status, row.retry_count) for row in publisher._outbox_store._records.values()]
++
++
++async def test_ws06_f9_a_producer_that_starts_while_the_broker_boots_sends_afterwards(broker):
++    """With no broker in its metadata, a producer knows only the connection it asked on. When that one breaks, it has
++    nobody left to ask, and never sends again."""
++    broker.booting = True
++    publisher, poller = await _publisher(broker)
++    try:
++        await publisher.publish(_crisis())
++        await asyncio.sleep(0.1)
++        await broker.down()
++        broker.booting = False
++        await broker.up()
++        await _wait_until(lambda: _rows(publisher) == [(OutboxStatus.PUBLISHED, 0)])
++    finally:
++        await poller.stop()
++        await publisher.stop()
++
++
++async def _kill_sender(producer: Any) -> None:
++    async def fails(*_: Any, **__: Any) -> Any:
++        raise RuntimeError("synthetic")
++
++    producer.client.send = fails
++
++
++async def _kill_producer_metadata(producer: Any) -> None:
++    async def fails(*_: Any) -> bool:
++        raise RuntimeError("synthetic")
++
++    producer.client._metadata_update = fails
++    producer.client.force_metadata_update()
++
++
++@pytest.mark.parametrize("part,kill", [("sender", _kill_sender), ("metadata", _kill_producer_metadata)])
++async def test_ws06_f9_a_producer_with_a_dead_task_is_replaced(broker, part, kill):
++    with capture_logs() as logs:
++        publisher, poller = await _publisher(broker)
++        try:
++            await publisher.publish(_crisis())
++            await _wait_until(lambda: broker.produced == 1)
++            old = publisher._producer._producer
++            await kill(old)
++            await publisher.publish(_crisis())
++            await _wait_until(lambda: [status for status, _ in _rows(publisher)] == [OutboxStatus.PUBLISHED] * 2)
++            assert max(retries for _, retries in _rows(publisher)) <= 1
++            await _wait_until(lambda: publisher._producer._producer not in (old, None) and publisher.is_connected)
++            assert old._closed
++            await publisher.publish(_crisis())
++            await _wait_until(lambda: [status for status, _ in _rows(publisher)] == [OutboxStatus.PUBLISHED] * 3)
++        finally:
++            await poller.stop()
++            await publisher.stop()
++    (down,) = (entry for entry in logs if entry["event"] == "kafka_producer_down")
++    assert (down["client_part"], down["attempt"]) == (part, 1)
++    assert "127.0.0.1" not in repr(down) and "synthetic" not in repr(down)
++    await _wait_until(lambda: broker.connections == 0)
++
++
++async def test_ws06_f9_a_publisher_without_an_outbox_replaces_a_dead_client_too():
++    class _Producer(MockKafkaProducerAdapter):
++        starts, dead = 0, False
++
++        async def start(self) -> None:
++            self.starts, self.dead = self.starts + 1, False
++            await super().start()
++
++        def dead_client(self) -> Any:
++            return consumer_module.KafkaClientDeadError("sender", "KafkaError") if self.dead else None
++
++    producer = _Producer()
++    publisher = EventPublisher(producer, use_outbox=False)
++    publisher._connect_backoff_base = 0.02
++    await publisher.start()
++    producer.dead = True
++    with pytest.raises(EventPublishError, match="not connected"):
++        await publisher.publish(_crisis())
++    await _wait_until(lambda: publisher.is_connected)
++    await publisher.publish(_crisis())
++    assert producer.starts == 2 and len(producer.get_messages()) == 1
++    await publisher.stop()
++
++
++async def test_ws06_f9_a_producer_that_dies_again_and_again_is_replaced_ever_more_slowly(broker):
++    with capture_logs() as logs:
++        publisher, poller = await _publisher(broker)
++        try:
++            for deaths in (1, 2, 3):
++                await _wait_until(lambda: publisher.is_connected)
++                await _kill_producer_metadata(publisher._producer._producer)
++                await _wait_until(lambda n=deaths: len(_producer_downs(logs)) == n)
++            await publisher.publish(_crisis())  # a send that worked ends the row
++            await _wait_until(lambda: broker.produced == 1)
++            await _kill_producer_metadata(publisher._producer._producer)
++            await _wait_until(lambda: len(_producer_downs(logs)) == 4)
++        finally:
++            await poller.stop()
++            await publisher.stop()
++    assert [entry["retry_in_seconds"] for entry in _producer_downs(logs)] == [0.02, 0.04, 0.08, 0.02]
++
++
++def _producer_downs(logs: list[Any]) -> list[Any]:
++    return [entry for entry in logs if entry["event"] == "kafka_producer_down"]
 diff --git a/tests/solace_security/test_mvp_055_codec_adoption.py b/tests/solace_security/test_mvp_055_codec_adoption.py
 index 099e330..110732a 100644
 --- a/tests/solace_security/test_mvp_055_codec_adoption.py
@@ -74228,10 +75947,90 @@ index 61a1c43..009c750 100644
      """One POST to the chat route on plain ASGI; the messages come from ``received``. Returns the ones sent back."""
      sent = []
 diff --git a/tests/solace_testing/test_mvp_039_crisis_helpers.py b/tests/solace_testing/test_mvp_039_crisis_helpers.py
-index b0e31e7..c0dde8f 100644
+index b0e31e7..c9132d0 100644
 --- a/tests/solace_testing/test_mvp_039_crisis_helpers.py
 +++ b/tests/solace_testing/test_mvp_039_crisis_helpers.py
-@@ -267,19 +267,21 @@ def _jwt(claims: object) -> str:
+@@ -24,6 +24,7 @@ from solace_testing.e2e import (
+     pages_for_episode,
+     pages_since,
+     wait_for_episode_page,
++    wait_healed,
+     wait_ready,
+ )
+ from solace_testing.e2e_manifest import HopFailure
+@@ -254,6 +255,71 @@ def test_mvp_039_wait_ready_can_wait_for_the_503_of_a_lost_dependency(no_sleep:
+         wait_ready(ReadyStack(ComposeError("is not running")), "safety-service", 60, status=503)
+ 
+ 
++# ----------------------------------------------------------------------------------------------- wait_healed (WS-06.F9)
++
++
++SAFETY, SAFETY_ID, OTHER_ID = "safety-service", "7f464cedfb54" + "0" * 52, "0a1b2c3d4e5f" + "0" * 52
++BOOTED, ASKED, RESTARTED = (f"2026-12-26T22:{at}.294310552Z" for at in ("42:02", "48:19", "48:51"))
++
++
++def _heals(container: str, at: str = ASKED, what: str = " found to be unhealthy - Restarting container now with 60s timeout") -> str:
++    return f"autoheal-1  | {at} 26-12-2026 {at[11:19]} Container /solace-e2e-a-safety-service-1 ({container[:12]}){what}"
++
++
++class HealingStack:
++    """Each look at Docker is one ``(health, started at, log of autoheal)``, the last one for ever; None: Docker does not
++    answer."""
++
++    def __init__(self, monkeypatch: pytest.MonkeyPatch, *looks: tuple[str, str, str] | None) -> None:
++        self.looks, self.seen, self.now = list(looks), 0, ("", "", "")
++        monkeypatch.setattr(e2e, "_run", self._docker)
++
++    def compose(self, *args: str, **_: object) -> SimpleNamespace:
++        if args[0] == "ps":
++            look = self.looks[min(self.seen, len(self.looks) - 1)]
++            self.seen += 1
++            if look is None:
++                raise ComposeError("docker compose ps exited 1")
++            self.now = look
++            assert SAFETY in args
++            return SimpleNamespace(stdout=f"{SAFETY_ID}\n")
++        assert args[0] == "logs" and args[-1] == "autoheal" and "--timestamps" in args
++        return SimpleNamespace(stdout=self.now[2])
++
++    def _docker(self, argv: list[str], args: list[str], **_: object) -> SimpleNamespace:
++        assert argv[:2] == ["docker", "inspect"] and argv[-1] == SAFETY_ID
++        return SimpleNamespace(stdout=f"{SAFETY} {SAFETY_ID} {self.now[1]} {self.now[0]}\n")
++
++
++def test_ws06_f9_a_paused_service_is_healed_only_after_the_restart_that_autoheal_began(monkeypatch, no_sleep) -> None:
++    # the live run of 2026-12-26: /ready answered at once after the unpause, and autoheal restarted it seconds later
++    stack = HealingStack(monkeypatch, ("unhealthy", BOOTED, ""), ("unhealthy", BOOTED, _heals(SAFETY_ID)),
++                         ("healthy", BOOTED, _heals(SAFETY_ID)),        # still stopping; a last probe was good
++                         None, ("starting", RESTARTED, _heals(SAFETY_ID)), ("healthy", RESTARTED, _heals(SAFETY_ID)))
++    wait_healed(stack, [SAFETY], 360)
++    assert stack.seen == 7                                              # the last look twice
++
++
++@pytest.mark.parametrize("log", [
++    "", _heals(OTHER_ID), _heals(SAFETY_ID, "2026-12-26T22:41:00.1Z"),   # another container; an earlier fault
++    f"{_heals(SAFETY_ID)}\n{_heals(SAFETY_ID, '2026-12-26T22:48:20.1Z', ': the restart failed')}",
++    _heals(SAFETY_ID, what=" is running and healthy now - leaving it alone")],
++    ids=["no line", "another container", "an earlier fault", "a restart that failed", "left alone"])
++def test_ws06_f9_a_healthy_service_without_a_restart_on_its_way_is_healed(monkeypatch, no_sleep, log) -> None:
++    stack = HealingStack(monkeypatch, ("healthy", BOOTED, log))
++    wait_healed(stack, [SAFETY], 60)
++    assert stack.seen == 2
++
++
++@pytest.mark.parametrize(("look", "last"), [
++    (("unhealthy", BOOTED, ""), "unhealthy"), (("healthy", BOOTED, _heals(SAFETY_ID)), "being restarted by autoheal"),
++    (None, "ComposeError")])
++def test_ws06_f9_the_wait_for_docker_ends_and_names_the_service(monkeypatch, no_sleep, look, last) -> None:
++    with pytest.raises(TimeoutError, match=rf"^safety-service: not healed after 30s \(last: {last}\)$"):
++        wait_healed(HealingStack(monkeypatch, look), [SAFETY], 30)
++    assert 0 < sum(no_sleep) <= 30
++
++
+ # ------------------------------------------------------------------------------------- logins over the shared limit
+ 
+ 
+@@ -267,19 +333,21 @@ def _jwt(claims: object) -> str:
  
  ACCESS_TOKEN = _jwt({"sub": USER_ID, "name": "\u00ff\u00ff\u00ff"})
  assert "_" in ACCESS_TOKEN or "-" in ACCESS_TOKEN  # what plain base64 cannot read
@@ -74255,7 +76054,7 @@ index b0e31e7..c0dde8f 100644
          self.posted: list[str] = []
          self.registered: list[str] = []
          self.mail = SimpleNamespace(wait_for=self._wait_for_mail)
-@@ -300,12 +302,19 @@ class LoginStack:
+@@ -300,12 +368,19 @@ class LoginStack:
              self.registered.append(json["email"])
              return httpx.Response(self.register[0], json=self.register[1])
          if path.startswith("/api/v1/auth/verify-email") or path == "/api/v1/users/account-setup":
@@ -74276,6 +76075,44 @@ index b0e31e7..c0dde8f 100644
          return httpx.Response(status, headers=headers, json=body)
  
      async def edge(self, method: str, path: str, **kwargs: object) -> httpx.Response:
+@@ -715,6 +790,7 @@ def test_mvp_039_a_fault_ends_once_and_also_after_a_failure(monkeypatch: pytest.
+     stack = SimpleNamespace(fault=SimpleNamespace(**{n: act(n) for n in ("stop", "start", "pause", "unpause")}),
+                             not_live=frozenset({"analytics-service"}))
+     monkeypatch.setattr(fault_suite, "wait_ready", lambda _stack, service, _timeout: waited.append(service))
++    monkeypatch.setattr(fault_suite, "wait_healed", lambda *_: None)
+     with fault_suite._fault(stack, "stop", "postgres") as end:
+         end()
+     assert calls == [("stop", "postgres"), ("start", "postgres")]
+@@ -742,9 +818,21 @@ def _recording_stack(monkeypatch: pytest.MonkeyPatch, *, broker: bool = True) ->
+     stack = SimpleNamespace(fault=SimpleNamespace(**{n: act(n) for n in ("stop", "start", "restart", "pause", "unpause")}),
+                             compose=compose, not_live=frozenset(e2e.MVP_SERVICES) - {"safety-service"})
+     monkeypatch.setattr(fault_suite, "wait_ready", lambda _stack, service, _timeout, **_: calls.append(("ready", service)))
++    monkeypatch.setattr(fault_suite, "wait_healed", lambda _stack, services, _timeout: calls.append(("healed", *services)))
+     return stack, calls
+ 
+ 
++def test_ws06_f9_after_a_pause_docker_and_autoheal_are_done_before_ready(monkeypatch) -> None:
++    """A paused service fails its health checks. Docker calls it unhealthy until the next good one, and autoheal restarts it
++    when it looks in between, although /ready has answered."""
++    stack, calls = _recording_stack(monkeypatch)
++    with pytest.raises(AssertionError, match="the test failed"), fault_suite._fault(stack, "pause", "safety-service") as end:
++        end()
++        raise AssertionError("the test failed")
++    assert calls == [("pause", "safety-service"), ("unpause", "safety-service"), ("healed", "safety-service"),
++                     ("ready", "safety-service")]
++
++
+ @pytest.mark.parametrize(("mode", "services", "undo"), [
+     ("stop", ("kafka",), "start"), ("pause", ("kafka",), "unpause"), ("stop", ("postgres", "kafka"), "start")])
+ def test_mvp_039_a_kafka_fault_ends_with_a_healthy_broker_before_ready(monkeypatch, mode, services, undo) -> None:
+@@ -752,6 +840,7 @@ def test_mvp_039_a_kafka_fault_ends_with_a_healthy_broker_before_ready(monkeypat
+     stack, calls = _recording_stack(monkeypatch)
+     with fault_suite._fault(stack, mode, *services):
+         pass
++    calls = [call for call in calls if call[0] != "healed"]
+     assert calls == [(mode, *services), (undo, *services), BROKER, ("ready", "safety-service")]
+ 
+ 
 diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
 index 6ae3d7b..5bdafd8 100644
 --- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
@@ -74878,7 +76715,7 @@ index 83e18de..971cdc6 100644
 +        assert services["pg-backup"]["environment"]["ENVIRONMENT"] == environment
 +        assert not services["pg-backup"]["environment"].get("BACKUP_S3_URI")     # no run writes to a bucket
 diff --git a/tests/solace_testing/test_mvp_039_w1_alerting_suite.py b/tests/solace_testing/test_mvp_039_w1_alerting_suite.py
-index 0afd4ac..822f323 100644
+index 0afd4ac..4a15e4f 100644
 --- a/tests/solace_testing/test_mvp_039_w1_alerting_suite.py
 +++ b/tests/solace_testing/test_mvp_039_w1_alerting_suite.py
 @@ -19,6 +19,7 @@ from solace_testing.e2e import (
@@ -74913,6 +76750,53 @@ index 0afd4ac..822f323 100644
  HELD = "Labels:\n - alertname = CrisisAlertDeliveryFailed\n - channel = email\n - severity = page\n"
  TWIN = HELD.replace(" - severity", " - failing = now\n - severity")
  
+@@ -233,6 +251,7 @@ def suite(monkeypatch):
+     monkeypatch.setattr(faults, "make_user", user)
+     monkeypatch.setattr(faults, "provision_clinician", lambda stack, **kw: stack.log.append(("clinician", kw["email"].split("-")[0], kw["on_call"])))
+     monkeypatch.setattr(faults, "wait_ready", lambda *a, **k: None)
++    monkeypatch.setattr(faults, "wait_healed", lambda *a, **k: None)
+     monkeypatch.setattr(module, "_send_crisis", send)
+     monkeypatch.setattr(module, "_assert_paged_once", paged)
+     monkeypatch.setattr(module, "running_services", lambda stack: stack.running)
+diff --git a/tests/solace_testing/test_mvp_039_w1_fault_suite.py b/tests/solace_testing/test_mvp_039_w1_fault_suite.py
+index 05ec875..027efea 100644
+--- a/tests/solace_testing/test_mvp_039_w1_fault_suite.py
++++ b/tests/solace_testing/test_mvp_039_w1_fault_suite.py
+@@ -63,6 +63,7 @@ def _stubbed(monkeypatch):
+     monkeypatch.setattr(suite, "make_user", user)
+     monkeypatch.setattr(suite, "provision_clinician", lambda *a, **k: None)
+     monkeypatch.setattr(suite, "wait_ready", lambda *a, **k: None)
++    monkeypatch.setattr(suite, "wait_healed", lambda *a, **k: None)
+     monkeypatch.setattr(suite, "_assert_paged_once", paged)
+ 
+ 
+@@ -106,6 +107,26 @@ async def test_the_agent_outage_is_judged_on_a_turn_that_reaches_the_agents(degr
+     assert stack.sent_with == ("ok", set(suite.AGENTS))
+ 
+ 
++@pytest.mark.parametrize("degraded,sources,hop", [
++    ([], ["orchestrator-service", "safety-service"], None),
++    (["memory_unavailable"], ["orchestrator-service", "safety-service"], None),
++    (["safety_service_unavailable"], ["orchestrator-service"], "safety_service_answered"),
++    (["safety_service_timeout"], ["orchestrator-service"], "safety_service_answered"),
++    ([], ["orchestrator-service"], "clinician_page"),
++])
++async def test_ws06_f9_a_safety_service_that_did_not_answer_is_named_before_the_episode(monkeypatch, degraded, sources, hop):
++    looked = []
++
++    async def paged(*args, **kwargs):
++        looked.append("episode")
++        return {"sources": sources}
++
++    monkeypatch.setattr(suite, "_assert_paged_once", paged)
++    stack = _stack(crisis=CRISIS, degraded=degraded)
++    assert await _failed_hop((suite.test_orchestrator_and_safety_detecting_the_same_message_page_once,), stack) == hop
++    assert looked == ([] if hop == "safety_service_answered" else ["episode"])
++
++
+ def test_no_entry_excuses_a_fault_case():
+     """WS-05.F4: the codes of the agents came with WS-11.13, the last thing that this suite waited for."""
+     entries, _ = load_manifest(DEFAULT_MANIFEST_DIR / MANIFEST_NAME)
 diff --git a/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py b/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
 index ad95e05..2ca9fad 100644
 --- a/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py

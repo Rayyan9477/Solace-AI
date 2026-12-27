@@ -6,16 +6,16 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-26 23:25 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-27 02:29 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W1, W2 and W3 are complete on the branch (W3 at `f34d8ec`; clean-up at `223ab09`). W4 is in its final stage in the tree `w4fix`. HEAD is `6732e0b` (23:25 UTC). `main` is `1a720d3` and is untouched; no merge to `main` now; clinical sign-off later.
-- **Cause of the two red live tests found:** aiokafka's group task dies when Kafka answers without a broker while it boots; our consumer then polls the dead client forever. This also affects the landed W1 to W3 code. Fix **WS-06.F9** (running, `ws06f9`) **blocks the W4 landing**. The missing safety source in the crisis test was test timing only.
-- **Big W4 live run (strict, `ac2abcf`), in total:** 127 passed, 3 failed (the two above, and an outdated port check of the self test in WS-03.F6).
-- **Joined in the W4 tree:** WS-03.15 docs half; WS-15.20 (merge tests 8678 passed, 0 failed); `test_mvp_055` corrected.
-- **Running:** WS-06.F9; WS-12.F5 closing round 2 (word list); WS-01.11 fix round 1; WS-03.F6; WS-15.F4. **Not started:** only WS-12.13, which waits for the owner.
-- **Two rulings the owner can change:** the pilot admits users in the US only until X-09 is done; SMS stays off until a BAA is recorded. Launch checklist: `docs/release/PRR.md` in the W4 tree.
+- **Phase:** W1, W2 and W3 are complete on the branch (W3 at `f34d8ec`; clean-up at `223ab09`). W4 is in its final stage in the tree `w4fix` (head `361b47e`). HEAD is `298f2e4`. `main` is `1a720d3` and is untouched; no merge to `main` now; clinical sign-off later.
+- **Joined in the W4 tree since the last batch:** WS-03.F6; WS-01.11 code half (coverage gate; the controller measures the floors on the final W5 tree, and its CI job is red on purpose until then); WS-15.F4 (technique names sealed; merge tests 14080 passed).
+- **Test round of the W4 tree, part 2:** 34 groups, 19,979 passed, 0 failed. Container tests now run in CI: `tests/deploy` 1192, `tests/bootstrap` 942, `tests/solace_testing` 1332; all green.
+- **WS-06.F9 (the Kafka client that died):** code final; a race in its own new test is in fix round 2. Live proof: 8 of 8 restarts and 4 of 4 boots with Kafka down passed; 3 runs left.
+- **WS-12.F5:** closing round 2, the last long test run.
+- **Left for the W4 landing:** join WS-06.F9 and WS-12.F5; the crisis parts live with the final word list; the last part of the test round; landing on the session branch.
 - **Owner:** no merge to `main` now; clinical sign-off later. ETA told to the owner: W4 on 27 December, afternoon or evening Pakistan time.
-- **Counts (23:25 UTC, from the task rows in TRACKER.md):** 276 of 334 done; 54 held in review; 3 in progress; 1 not started. 198 files in `exec-state/pending/`.
+- **Tracker (the controller's), 02:29 UTC:** 276 of 334 done; 56 held in review; 1 in progress; 1 not started. 198 files in `exec-state/pending/`.
 - **Waiting for the owner:** X-07 (two custodians for the key escrow drill; public age recipients for SOPS); WS-12.13 (deletes about 20 unused files); X-05 (named on-call clinicians; blocks go-live); AWS details and clinician names at the end of W5; clinical sign-off later; X-06 (legal); merge to `main`.
 
 ## Progress

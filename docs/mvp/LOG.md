@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-27 (02:29 UTC): W4 tree at `361b47e`; WS-06.F9 proven in live runs; W4 test round part 2 green
+- At 02:29 UTC (tracker): 276 of 334 done; 56 held in review; 1 in progress; 1 not started. 198 files in `exec-state/pending/`. HEAD `298f2e4`.
+- Pushed: `6732e0b` (23:25 UTC), `c62c699` (00:26), `df9801a` (01:27) and the save of 02:28 UTC.
+- Joined in the W4 tree (head `361b47e`): WS-03.F6; WS-01.11 code half (coverage gate; floors measured on the final W5 tree by the controller, CI job red on purpose until then); WS-15.F4 (technique names sealed; merge tests 14080 passed).
+- Test round of the W4 tree, part 2: 34 groups, 19,979 passed, 0 failed. Container tests CI now runs: `tests/deploy` 1192, `tests/bootstrap` 942, `tests/solace_testing` 1332; all green after one wording fix.
+- WS-06.F9 (Kafka client that died): code final; review round 1 left one minor point, a race in its own new test, now in fix round 2. Live proof: 8 of 8 restarts and 4 of 4 boots with Kafka down passed; 3 runs left.
+- WS-12.F5: closing round 2, the last long test run.
+- Left for the W4 landing: join WS-06.F9 and WS-12.F5; crisis parts live with the final word list; the last part of the test round; landing on the session branch.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-26 (23:25 UTC): cause of the two red live tests found (aiokafka dead group task); WS-06.F9 blocks the W4 landing
 - At 23:25 UTC (tracker): 276 of 334 done; 54 held in review; 3 in progress; 1 not started. 198 files in `exec-state/pending/`. HEAD `6732e0b`.
 - Cause found: aiokafka's group task dies when Kafka answers without a broker while it boots; our consumer then polls the dead client forever. This also affects the landed W1 to W3 code. Seen in 2 of 7 restart runs and 1 of 4 runs with Kafka down at boot. Fix WS-06.F9 (Opus, `ws06f9`) blocks the W4 landing.
