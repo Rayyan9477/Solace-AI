@@ -475,7 +475,7 @@ index 899c56b..99efd7e 100644
  **Raises of the safety service (WS-12.6)**
  
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 3c17c69..b855704 100644
+index 3c17c69..6797ecc 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
 @@ -128,8 +128,13 @@ the level of the plan is.
@@ -493,7 +493,22 @@ index 3c17c69..b855704 100644
  - No service publishes `session.message.received`, so the analytics reports
    count no messages.
  
-@@ -276,8 +281,19 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
+@@ -175,6 +180,14 @@ the level of the plan is.
+   operator: a recovery code logs them in but does not move the second factor
+   to a new phone
+   ([clinician onboarding](runbooks/clinician-onboarding.md#a-lost-second-factor)).
++- Linking a Google account asks for the password only, and the link stays when the
++  second factor is not given; a sign-in with it still asks for that factor. A person
++  cannot see or remove a single link yet, only all of them with a new password.
++  Afterwards a Google account can be linked again only if it has the address of the
++  account. One with another address (it was changed at Google since) opens a new, empty
++  account instead; the person gets back in with the address of the account and the new
++  password ([API](api/auth.md#a-google-account-with-another-address)). The same holds
++  after an operator reset.
+ 
+ ---
+ 
+@@ -276,8 +289,19 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
  [backup runbook](runbooks/backup-restore.md)). What remains:
  
  - **Redis, Kafka and Weaviate are not backed up.** On a new host Redis has forgotten
@@ -515,7 +530,7 @@ index 3c17c69..b855704 100644
  - **Without the bucket the backups go with the host.** On the AWS staging host the
    database is on the data volume and the local copy of the backups on the root disk.
    On another host both are on the same disk unless `BACKUP_TARGET_DIR` is on a volume
-@@ -288,7 +304,21 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
+@@ -288,7 +312,21 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
    exist yet (X-01).
  - **An erased account stays in the encrypted backups** for up to 35 days on the host and
    about 37 days in the bucket, because S3 rounds each step up (D-24). A restore to an
@@ -560,10 +575,63 @@ index d95b247..4384739 100644
  
  For a plain internal test without TLS, the dev compose file works too (`docker compose up -d --build` without the two
 diff --git a/docs/api/auth.md b/docs/api/auth.md
-index 8b2ccc6..a172a4f 100644
+index 8b2ccc6..4cf8460 100644
 --- a/docs/api/auth.md
 +++ b/docs/api/auth.md
-@@ -540,7 +540,7 @@ Body: `{"code": "<code of the redirect>"}`. Answer: `200` with a token pair whos
+@@ -167,6 +167,11 @@ Answer: `200`. It gives no tokens, so log in next:
+ ```
+ 
+ - It logs out **every device** and ends every other reset link and set-password link of the account.
++- It removes every link to a Google account, because somebody else may have made one. If there was one, the answer has one more field:
++  `{"status": "password_reset", "google_link_removed": true}`. Then say "Google sign-in was removed. Log in with the email address of this
++  account and your new password. If your Google account has the same address, you can sign in with Google again and link it with that
++  password". Offer the password first: a Google account with [another address](#a-google-account-with-another-address) opens a new
++  account. Without the field there was no link, and there is nothing to say.
+ - It verifies the address and lifts the lock after wrong passwords. A suspended account stays suspended.
+ - It does not change the second factor: the next login asks for a code as before.
+ 
+@@ -174,7 +179,7 @@ Answer: `200`. It gives no tokens, so log in next:
+ |---|---|---|---|
+ | 400 | `INVALID_RESET_TOKEN` | The link is unknown, expired or used, or there is a newer one | Offer a new link |
+ | 422 | `VALIDATION_ERROR` | The new password is too weak. The link still works | Ask for another password |
+-| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: the password could not be stored, or it was changed and some devices may still be logged in | Send the same request again. If that is a 400, offer a new link: another reset logs the devices out |
++| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: the password could not be stored, or it was changed and some devices may still be logged in. It also says when Google sign-in has to be linked again: show it | Send the same request again. If that is a 400, offer a new link: another reset logs the devices out |
+ 
+ Limit: 10 a minute, together with account-setup.
+ 
+@@ -195,6 +200,11 @@ Needs an access token. Body: `current_password` and `new_password` (the rules of
+ Answer: `204`. It logs out **every device, this one included**, so log in again with the new password. A reset link that was not used
+ yet stops working.
+ 
++It also removes every link to a Google account, because somebody else may have made one. If there was one, the answer is `200` with
++`{"google_link_removed": true}` instead. Then say "Google sign-in was removed. Log in with the email address of this account and your new
++password. If your Google account has the same address, you can sign in with Google again and link it with that password". Offer the
++password first: a Google account with [another address](#a-google-account-with-another-address) opens a new account.
++
+ The fifth wrong password within 15 minutes ends this session. Wrong passwords and codes of reauth count too. The user's other sessions go
+ on, and the login is not locked.
+ 
+@@ -204,7 +214,7 @@ on, and the login is not locked.
+ | 400 | `CHANGE_FAILED` | The password could not be stored, or the account or its password changed in the meantime | Try again later, or log in again |
+ | 401 | `SESSION_REVOKED` | Too many wrong passwords. This session is ended | Log in, or offer the reset link |
+ | 401 | `INVALID_TOKEN` | The access token names no session (it is from an old version) | Log in |
+-| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: nothing could be checked and nothing was changed, or the password was changed and some devices may still be logged in | Send the same request again |
++| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: nothing could be checked and nothing was changed, or the password was changed and some devices may still be logged in. It also says when Google sign-in has to be linked again: show it | Send the same request again |
+ 
+ Limit: 5 a minute.
+ 
+@@ -483,7 +493,9 @@ All four routes are a 404 `NOT_FOUND` unless the operator configured Google. The
+ 
+ A Google account belongs to one account here by Google's own ID for it, never by its address. When an account with the same address
+ exists and is not linked yet, step 2 ends with `?error=account_link_required&link_code=...` instead: ask for that account's password and
+-post both to `/link`, which answers with the token pair. This is needed once; later sign-ins get a `code`.
++post both to `/link`, which answers with the token pair. This is needed once, and again after a new password; later sign-ins get a `code`.
++After a new password it works only for a Google account with the same address, not for one with
++[another address](#a-google-account-with-another-address).
+ 
+ **Check in step 3 that your app started this sign-in.** Otherwise somebody can send a user a link with the code of a foreign account,
+ and the user then writes in that account. Put a random value of your own in the query of `redirect_uri`, for example
+@@ -540,7 +552,7 @@ Body: `{"code": "<code of the redirect>"}`. Answer: `200` with a token pair whos
  | Status | Code | Meaning | What to do |
  |---|---|---|---|
  | 400 | `INVALID_CODE` | The code is unknown, used or older than 60 seconds | Start the sign-in again |
@@ -572,16 +640,38 @@ index 8b2ccc6..a172a4f 100644
  | 503 | `IDENTITY_BACKEND_UNAVAILABLE` | No session could be started, and the code may be used up | Start the sign-in again later |
  
  Limit: 30 a minute, together with start, callback and link.
-@@ -567,6 +567,9 @@ A wrong password counts like one at login: five lock the account for 30 minutes.
+@@ -557,7 +569,7 @@ a 422 does not use it up.
+ 
+ | Status | Code | Meaning | What to do |
+ |---|---|---|---|
+-| 400 | `INVALID_CODE` | The code is unknown, used, older than 5 minutes, or a `code` for `/exchange` | Start the sign-in again |
++| 400 | `INVALID_CODE` | The code is unknown, used, older than 5 minutes, or a `code` for `/exchange`. Or the password was right, and it is newer than the code | Start the sign-in again |
+ | 401 | `INVALID_CREDENTIALS` | Wrong password, or an account that is locked, suspended or deleted. The answer does not tell which | Start the sign-in again and ask again, or offer support |
+ | 409 | `OAUTH_SUBJECT_LINKED` | The Google account was linked to another account in the meantime. Nothing was linked | Start the sign-in again; it opens that account |
+ | 503 | `IDENTITY_BACKEND_UNAVAILABLE` | No session could be started. The Google account may be linked already | Start the sign-in again later |
+@@ -567,8 +579,22 @@ A wrong password counts like one at login: five lock the account for 30 minutes.
  The password of an account that somebody else registered with the user's address is unknown to the user. Offer `/auth/password/forgot`: the
  mail goes to the user, the reset ends the other person's access, and the new password then links the Google account.
  
-+When an operator resets the credentials of an account (a lost second factor, or an account that somebody else had), its links to Google
-+accounts end too. The next Google sign-in then ends with `account_link_required` again.
++A new password ends every link of the account to a Google account, and every `code` and `link_code` from before it: after
++`/auth/password/reset` and after `/users/me/password`. So does an operator who resets the credentials of an account (a lost second factor,
++or an account that somebody else had). The next Google sign-in then ends with `account_link_required` again, if the address of the Google
++account is still the address of the account here. If not, see [below](#a-google-account-with-another-address).
 +
  Limit: 30 a minute, together with start, callback and exchange.
  
++### A Google account with another address
++
++A linked Google account keeps opening its account when its address at Google changes, because Google's own ID decides. Once a new password
++or an operator has ended the link, only the address leads to the account. A Google account with another address then gets no
++`account_link_required`: the sign-in makes a new, empty account and answers with a `code` like any other. The Google account belongs to
++that new account from then on, and no route links it to the old one. The old account and its history are still there: the user logs in with
++the email address of the account and the new password. So offer that login first after `google_link_removed`, and to a user who finds their
++account empty after a Google sign-in.
++
  ### Settings of the operator
+ 
+ | Variable of user-service | Content |
 diff --git a/docs/mvp/exec-state/reviews/w4-w5-bug-round-2026-12-27.json b/docs/mvp/exec-state/reviews/w4-w5-bug-round-2026-12-27.json
 deleted file mode 100644
 index 784d72f..0000000
@@ -1106,7 +1196,7 @@ index 784d72f..0000000
 -]
 \ No newline at end of file
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index ac1f846..b74144c 100644
+index ac1f846..bd44b20 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -38,7 +38,7 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
@@ -1227,6 +1317,15 @@ index ac1f846..b74144c 100644
  
  ## RateLimitBackendErrors
  
+@@ -410,7 +439,7 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
+ 
+ 1. `docker compose ps -a alloy loki docker-socket-proxy` (without `-a` a container that has stopped is left out), then `docker compose logs --tail 50 alloy loki`.
+ 2. Is the disk full ([HostDiskUsage](#hostdiskusage))? Loki then still takes every line, but holds them in memory only. **Free the disk before you restart Loki or the host:** then Loki keeps what it took. After a restart with a full disk the lines since then are gone, and Alloy does not send them again. Docker writes the logs of the containers to the same disk, so lines from the time when it was full can be missing everywhere: go through step 4 in any case.
+-3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|refused_message|crisis_event_not_published|crisis_event_build_failed|publish_retry_error|therapy_crisis_not_kept|user_pii_unreadable|care_team_patient_unreadable|erased_account_sessions_not_revoked|consent_claim_unavailable"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes. **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. A line that you find may send no mail any more: do what the section of its alert says.
++3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|refused_message|crisis_event_not_published|crisis_event_build_failed|publish_retry_error|therapy_crisis_not_kept|therapy_user_risk_not_kept|user_pii_unreadable|care_team_patient_unreadable|erased_account_sessions_not_revoked|consent_claim_unavailable"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes. **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. A line that you find may send no mail any more: do what the section of its alert says.
+ 4. Which lines are gone from the containers as well? This prints the time (UTC) of the oldest line that Docker still has of each service, also of one that has stopped, and nothing of the line:
+ 
+    ```bash
 @@ -429,7 +458,7 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
  
  1. Find the line: `{service=~".+"} |= "safety_crisis_record_lost"` ([Finding logs](#finding-logs)). The line holds `user_id` and `correlation_id` (the id of the turn), but no session.
@@ -1236,6 +1335,20 @@ index ac1f846..b74144c 100644
  
  **Escalate** to the on-call clinical lead at once: a person in danger may be waiting and nobody was told.
  
+@@ -496,11 +525,11 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
+ 
+ ## CrisisWatchNotKept
+ 
+-**Meaning.** A message at risk came for a therapy conversation that could not be read or was gone, and the therapy service could not remember its risk either (`therapy_crisis_not_kept`). For a message at HIGH or CRITICAL the page was sent before. What is lost is the time of extra care after it: the next messages of the person are read as if nothing had happened. The mail stays `FIRING` for an hour after the last such line.
++**Meaning.** A message at risk came for a therapy conversation that could not be read or was gone, and the therapy service could not remember its risk either (`therapy_crisis_not_kept`). Or the risk of a message could not be given to the record of the person, which every conversation of theirs reads (`therapy_user_risk_not_kept`): then the conversation itself still has it, and their other ones do not. For a message at HIGH or CRITICAL the page was sent before. What is lost is the time of extra care after it: the next messages of the person are read as if nothing had happened. The mail stays `FIRING` for an hour after the last such line.
+ 
+ **First checks**
+ 
+-1. Find the line: `{service=~".+"} |= "therapy_crisis_not_kept"` ([Finding logs](#finding-logs)). The line holds `session_id` and `error_type`, and the `request_id` and `turn_id` of the message. It names no user.
++1. Find the line: `{service=~".+"} |~ "therapy_(crisis|user_risk)_not_kept"` ([Finding logs](#finding-logs)). The line holds `error_type`, the first kind also `session_id`, and the `request_id` and `turn_id` of the message. It names no user.
+ 2. Take its `request_id` and go [from the line to the person](#from-a-line-to-a-person).
+ 3. Check that a page went out for the turn ([crisis runbook](crisis-escalation.md#acknowledging-a-crisis-alert)). There is none for a message at ELEVATED: tell the clinical lead then.
+ 4. Why could the conversation not be read? Check Redis and Postgres.
 @@ -614,7 +643,7 @@ The reason `not_screened_no_message` in the same table is another case, for whic
  
  ## ConsentClaimUnavailable
@@ -1246,7 +1359,7 @@ index ac1f846..b74144c 100644
  **First checks**
  
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index 7e12a61..4befdd3 100644
+index 7e12a61..c6251a5 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
 @@ -42,8 +42,12 @@ As root, in the repository root (`/opt/solace` on the AWS host), once in each sh
@@ -1394,7 +1507,7 @@ index 7e12a61..4befdd3 100644
  
  ### When the keys do not fit
  
-@@ -160,31 +258,208 @@ the audit trail would no longer verify. A signing key that differs is only repor
+@@ -160,31 +258,210 @@ the audit trail would no longer verify. A signing key that differs is only repor
  
  ### Before the services start again
  
@@ -1432,12 +1545,22 @@ index 7e12a61..4befdd3 100644
 +
 +**2. See what is left to do.** The command compares the restored database with the list. It exits 4 while something is left to do
 +(`todo=yes`), and 0 when nothing is. Its lines with `todo=no` are for a person to know.
-+
-+```bash
+ 
+ ```bash
+-docker compose up -d --wait postgres
 +docker compose exec -T postgres psql -U postgres -d solace < scripts/db/crisis_events.sql
 +docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - --target-time <TARGET_TIME> < /etc/solace/restore-list.json
-+```
-+
+ ```
+ 
+-1. **Old crisis events.** Rows that waited in `event_outbox` at the restored time are sent at the first start, and page
+-   clinicians for crises that may be over. Look at them as in DEPLOY.md, section 6.4, and decide with the clinical lead.
+-2. **Erased accounts.** Accounts erased after the restored time are back. Erase each one of the saved list again before
+-   users can log in. Without a list, ask support which deletions were confirmed since then.
+-3. **Database passwords.** When one was rotated after the restored time, the roles have the old one again: run
+-   "Database passwords" of `secrets.md`.
+-4. **Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so rotate the key that
+-   signs the user tokens (`AUTH_PRIVATE_KEY_PEM`) and render again. Do it as after a compromise ("Rotate a secret" of
+-   `secrets.md`), never with `new_jwt_key`, which keeps the old tokens valid. Every user then has to log in again.
 +- **Without a list** (a restore of everything), run this in its place, here and in point 8. It needs no file, and names the erasures
 +  that are not confirmed, and whether nobody is on call:
 +  `docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --no-list`
@@ -1487,13 +1610,15 @@ index 7e12a61..4befdd3 100644
 +docker compose config --services | grep -vxE 'caddy|notification-service' | xargs docker compose up -d --force-recreate
 +docker compose ps -a
 +```
-+
+ 
+-Then start everything:
 +Go on when `user-service` is `healthy`. From now on nobody is paged for a crisis until point 8, so do not stop in between.
 +
 +**6. Old passwords and second factors.** The restore brought back every password and second factor that was replaced since then,
 +also one that was replaced because somebody else had it.
-+
-+```bash
+ 
+ ```bash
+-docker compose up -d --force-recreate
 +docker compose run --rm --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane < /etc/solace/restore-list.json
 +docker compose run --rm --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane --confirm < /etc/solace/restore-list.json
 +```
@@ -1572,29 +1697,17 @@ index 7e12a61..4befdd3 100644
 +within about an hour. An account that the restored database does not know shows `no_account`, which is no error.
 +
 +**9. One test page.** Tell the people on call by phone that it comes. It looks like a real page, and it is about nobody:
- 
- ```bash
--docker compose up -d --wait postgres
++
++```bash
 +as_admin "$V1/users/on-call-clinicians"
 +docker compose run --rm --no-deps -T user-service python -m scripts.send_test_page --operator ops.jane --confirm
- ```
- 
--1. **Old crisis events.** Rows that waited in `event_outbox` at the restored time are sent at the first start, and page
--   clinicians for crises that may be over. Look at them as in DEPLOY.md, section 6.4, and decide with the clinical lead.
--2. **Erased accounts.** Accounts erased after the restored time are back. Erase each one of the saved list again before
--   users can log in. Without a list, ask support which deletions were confirmed since then.
--3. **Database passwords.** When one was rotated after the restored time, the roles have the old one again: run
--   "Database passwords" of `secrets.md`.
--4. **Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so rotate the key that
--   signs the user tokens (`AUTH_PRIVATE_KEY_PEM`) and render again. Do it as after a compromise ("Rotate a secret" of
--   `secrets.md`), never with `new_jwt_key`, which keeps the old tokens valid. Every user then has to log in again.
++```
++
 +Go on when a primary has the page. The link in it works only once Caddy runs, so let them acknowledge it then.
- 
--Then start everything:
++
 +**10. Start Caddy,** and look whether the database is backed up again:
- 
- ```bash
--docker compose up -d --force-recreate
++
++```bash
 +docker compose up -d --force-recreate caddy
  docker compose run --rm backup status
  ```
@@ -1605,7 +1718,9 @@ index 7e12a61..4befdd3 100644
 +the audit trail finds that its last row is gone: do what DEPLOY.md, section 6.6, says about a restore.
 +
 +**11. Tell the people, and delete the list.** Phone the clinicians and admins of point 6: they use "Forgot password" and then
-+set up a new second factor. Who signed in with Google links it again. No mail tells the patients of point 6 by itself, and no
++set up a new second factor. Who signed in with Google links it again, but a
++Google account with another address opens a new, empty account: then log in with the address of the account and the new password,
++not with Google. No mail tells the patients of point 6 by itself, and no
 +command shows their addresses. Their old
 +password is refused, and "Forgot password" on the same page helps, so tell support what to answer. Tell support also about
 +the withdrawn consents of point 2. When the clinical lead has followed up the crises of point 3, delete the file, with those of an
@@ -1617,7 +1732,7 @@ index 7e12a61..4befdd3 100644
  
  ## The drill, every month
  
-@@ -222,7 +497,8 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
+@@ -222,7 +499,8 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
  | `the upload of ... to S3 failed` | It is repeated. Look at the instance role, the KMS key and the bucket. |
  | `Postgres does not answer` | Look at `docker compose ps postgres`. |
  | `... only on its own volume` | The agent could not get the last WAL from Postgres when it stopped. The data volume has the only copy: do not remove it. `pg-restore --wipe` uses it. |
@@ -1627,7 +1742,7 @@ index 7e12a61..4befdd3 100644
  | `the WAL file ... is missing, and the database is known to have gone further` | The archiving was off for a time (the agent was stopped for more than an hour), or the file was lost. Start from a newer base backup, or use `--accept-loss`. |
  | `the WAL file ... cannot be decrypted` | It is damaged, or from after a key rotation. With a `--target-time` before the rotation it is not needed. Otherwise use the key of that time, or `--accept-loss`. |
  | `cannot write ... to the volume pg_wal_restore` | The disk is full. See "Disk space" above. `--accept-loss` does not help, and no backup is damaged. |
-@@ -231,7 +507,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
+@@ -231,7 +509,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
  | `cannot write to the volume pg_wal_spool` | The disk was full when `pg-backup` stopped. Nothing is lost: Postgres keeps the WAL that it cannot copy, but on the same disk. Free some space and start `pg-backup`. |
  | `the history file ... is missing or cannot be decrypted` | A later restore was made under another key. Use `--timeline` with the number of the base backup (`timeline` in its `manifest.json`). |
  | `... is not on the way to timeline ...` | A later restore went back to a time before that base backup was complete. Take another one, or `--timeline`. |
@@ -1637,7 +1752,7 @@ index 7e12a61..4befdd3 100644
  - After a crash of the agent the WAL waits in `pg_wal_spool` and is shipped when it is back. After a regular stop only the next
    16 WAL files do (a little over an hour), whatever waited there before. Later ones are lost for a restore, so do not stop it for long. The next start
 diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
-index e0e0f96..5f26ce6 100644
+index e0e0f96..e139d6e 100644
 --- a/docs/runbooks/clinician-onboarding.md
 +++ b/docs/runbooks/clinician-onboarding.md
 @@ -138,6 +138,12 @@ attacker who has that password. So **prove who is asking**, each time, also when
@@ -1653,7 +1768,7 @@ index e0e0f96..5f26ce6 100644
  **The command.** Without `--confirm` it changes nothing: it shows the account and what it would do. Read `user_id`, `role`,
  `status` and `on_call`, then run it again with `--confirm`.
  
-@@ -149,18 +155,37 @@ docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.
+@@ -149,18 +155,40 @@ docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.
  | Flag | Meaning |
  |---|---|
  | `--user-id UUID` or `--email` | The account. |
@@ -1670,10 +1785,13 @@ index e0e0f96..5f26ce6 100644
 +"Forgot password" opens the account then. For the other reasons the password stays as it is.
 +
 +In the same step it removes every link to a Google account, whatever the reason. Somebody who had the password for a moment may
-+have linked a Google account of their own: that asks for no second factor and outlives a new password, and with the second factor
-+gone it would open the account. The dry run says how many links there are, never which. The person can link their own Google
++have linked a Google account of their own: that asks for no second factor, and with the second factor gone it would open the
++account. The dry run says how many links there are, never which. (A new password that the person sets, in the app or with "Forgot
++password", removes every link too, and the audit row of that counts them in the same way.) The person can link their own Google
 +account again: they sign in with Google, and the app asks for the password of the account. Whoever only ever used Google has no
-+password yet, and sets one with "Forgot password" first.
++password yet, and sets one with "Forgot password" first. This works only while the Google account has the address of the account here:
++a Google account with another address opens a new, empty account. Tell the person to log in with the address of the account and the
++password then, not with Google.
 +
 +**One exception:** an account without a second factor. `lost_device` and `lost_codes` change nothing there (`nothing_to_do`), so the
 +links stay too, and each still opens the account. The last line says how many there are. If somebody else may have been in the account,
@@ -1694,7 +1812,7 @@ index e0e0f96..5f26ce6 100644
  | 1 | `failed`, or interrupted. Or `reset` or `sessions_ended`: it is done, but the last audit row is missing. | The last line of stderr says how far it came and what is left to do. Follow it; the command can be repeated. After `reset` or `sessions_ended` report the missing row to the engineering team, and **stay on the call**: "What the clinician does next" applies as after exit code 0. |
  | 2 | Bad arguments. | Correct them and rerun. |
  | 3 | No such account. | Check the address with the clinician. |
-@@ -169,11 +194,10 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
+@@ -169,11 +197,10 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
  
  **What the clinician does next,** while you are still on that call:
  
@@ -2059,9 +2177,27 @@ index 318f936..f8c1178 100644
  **After a reboot, or when AWS recovers the instance, `/run/secrets` is empty.** The containers do not start without
  their files, which is on purpose. Repeat 6.2, 6.3 and 6.5. The host alarms for a failed status check mean the same: AWS
 diff --git a/infrastructure/grafana/loki/rules/solace.yml b/infrastructure/grafana/loki/rules/solace.yml
-index 7eb28aa..cdfe60e 100644
+index 7eb28aa..a7a0456 100644
 --- a/infrastructure/grafana/loki/rules/solace.yml
 +++ b/infrastructure/grafana/loki/rules/solace.yml
+@@ -127,7 +127,7 @@ groups:
+           runbook_url: docs/runbooks/alerting.md#crisiseventnotpublished
+ 
+       - alert: CrisisWatchNotKept
+-        expr: sum by (service) (count_over_time({service=~".+"} |~ "therapy_crisis_not_kept" | json | event="therapy_crisis_not_kept" [1h])) > 0
++        expr: sum by (service) (count_over_time({service=~".+"} |~ "therapy_(crisis|user_risk)_not_kept" | json | event=~"therapy_(crisis|user_risk)_not_kept" [1h])) > 0
+         labels:
+           severity: page
+           path: crisis
+@@ -136,7 +136,7 @@ groups:
+           runbook_url: docs/runbooks/alerting.md#crisiswatchnotkept
+ 
+       - alert: CrisisWatchNotKept
+-        expr: sum by (service) (count_over_time({service=~".+"} |~ "therapy_crisis_not_kept" | json | event="therapy_crisis_not_kept" [5m])) > 0
++        expr: sum by (service) (count_over_time({service=~".+"} |~ "therapy_(crisis|user_risk)_not_kept" | json | event=~"therapy_(crisis|user_risk)_not_kept" [5m])) > 0
+         labels:
+           severity: page
+           path: crisis
 @@ -276,7 +276,7 @@ groups:
            summary: "{{ $labels.service }} erased an account and did not end its sessions, seen in the last 5 minutes"
            runbook_url: docs/runbooks/alerting.md#erasedaccountsessionsnotrevoked
@@ -2522,7 +2658,7 @@ index 0000000..cf7bcc6
 +if __name__ == "__main__":
 +    raise SystemExit(main(configure_logging=True))
 diff --git a/scripts/reset_mfa.py b/scripts/reset_mfa.py
-index 4a7c920..d4a14a2 100644
+index 4a7c920..882c81f 100644
 --- a/scripts/reset_mfa.py
 +++ b/scripts/reset_mfa.py
 @@ -1,4 +1,4 @@
@@ -2531,7 +2667,7 @@ index 4a7c920..d4a14a2 100644
  
      python -m scripts.reset_mfa (--user-id UUID | --email E) --reason lost_device|lost_codes|compromised
          --operator NAME [--confirm]
-@@ -8,16 +8,29 @@ docs/runbooks/clinician-onboarding.md. No route does this, or a stolen admin ses
+@@ -8,16 +8,30 @@ docs/runbooks/clinician-onboarding.md. No route does this, or a stolen admin ses
  
  Without ``--confirm`` it only shows the account and what it would do. With it, in this order: a first audit row; every
  session and refresh token ends; the open links that set a password (a password reset, a new account) are used up; sign-ins
@@ -2545,8 +2681,9 @@ index 4a7c920..d4a14a2 100644
  
 -An account without a second factor is left alone, except for ``compromised``: its sessions and links end all the same.
 +The links go for every reason (WS-08.F4). Whoever had the password for a moment may have linked a Google account of their own:
-+that asks for no second factor, and it outlives a new password. Without the factor it would open the account. The person links
-+theirs again by signing in with Google and giving the password.
++that asks for no second factor, and without the factor it would open the account. The person links theirs again by signing in
++with Google and giving the password, if the Google account has the address of the account: one with another address opens a new
++account. A new password that the person sets removes the links too (WS-08.F5).
 +
 +``compromised`` also makes the password unusable, in the same transaction (WS-03.F7): without the factor it would
 +open the account to whoever knows it. Then only a new link of "Forgot password" does. For the other reasons the password stays.
@@ -2567,7 +2704,7 @@ index 4a7c920..d4a14a2 100644
  
  Exit codes: 0 done, or nothing to do, or a dry run; 1 failed or interrupted, or done but the last audit row is missing
  (``result`` tells them apart); 2 bad arguments; 3 no such account.
-@@ -29,12 +42,13 @@ import asyncio
+@@ -29,12 +43,13 @@ import asyncio
  import contextlib
  import os
  import re
@@ -2582,7 +2719,7 @@ index 4a7c920..d4a14a2 100644
  from uuid import UUID
  
  import redis.asyncio as redis_asyncio
-@@ -62,6 +76,8 @@ from src.config import ServiceConfig, UserServiceSettings
+@@ -62,6 +77,8 @@ from src.config import ServiceConfig, UserServiceSettings
  from src.domain.entities import User
  from src.identity_wiring import build_session_security
  from src.infrastructure.mfa_repository import MFARepository, PostgresMFARepository
@@ -2591,7 +2728,7 @@ index 4a7c920..d4a14a2 100644
  from src.infrastructure.postgres_repository import (
      PostgresAccountTokenRepository,
      PostgresUserRepository,
-@@ -75,7 +91,10 @@ logger = structlog.get_logger(__name__)
+@@ -75,7 +92,10 @@ logger = structlog.get_logger(__name__)
  EXIT_NOT_FOUND = 3
  REQUIRED_SECRETS = (*_REQUIRED_SECRETS, "REDIS_URL")
  REASONS = ("lost_device", "lost_codes", "compromised")
@@ -2603,7 +2740,7 @@ index 4a7c920..d4a14a2 100644
  _AUDIT_TIMEOUT_SECONDS = 5.0
  _OPERATOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # the audit trail holds no addresses
  
-@@ -88,10 +107,18 @@ _HINTS = {
+@@ -88,10 +108,19 @@ _HINTS = {
      "--confirm": "takes no value",
  }
  _PLAN = ("write an audit row, end every session and every sign-in that has begun, use up the open password reset links and "
@@ -2618,13 +2755,14 @@ index 4a7c920..d4a14a2 100644
 +_NEW_LINK_NOW = ("The password is unusable: the person must ask for a new link with \"Forgot password\" now and set a new one; a "
 +                 "clinician or an admin must then log in and enroll a new second factor at once")
 +_LINK_AGAIN = ("Google sign-in opens the account only after the person has linked it again with the password; whoever never set "
-+               "one does so with \"Forgot password\"")
++               "one does so with \"Forgot password\". A Google account with another address opens a new, empty account: then log in "
++               "with the address of the account and the password")
 +_REPEAT = ("run it again with --reason compromised --confirm, which ends the sessions also without a second factor and makes the "
 +           "password unusable")
  
  
  class ResetCliError(Exception):
-@@ -108,6 +135,7 @@ class ResetTools:
+@@ -108,6 +137,7 @@ class ResetTools:
  
      users: UserRepository
      factors: MFARepository
@@ -2632,7 +2770,7 @@ index 4a7c920..d4a14a2 100644
      reset_links: PasswordResetTokenStore
      account_links: AccountTokenRepository
      blacklist: TokenBlacklist
-@@ -126,6 +154,7 @@ class Account:
+@@ -126,6 +156,7 @@ class Account:
      user: User
      enrolled: bool
      open_sessions: int
@@ -2640,7 +2778,7 @@ index 4a7c920..d4a14a2 100644
  
  
  @dataclass(frozen=True)
-@@ -141,12 +170,14 @@ class Report:
+@@ -141,12 +172,14 @@ class Report:
  class _Parser(argparse.ArgumentParser):
      """An argument parser whose errors never repeat what the operator typed."""
  
@@ -2657,7 +2795,7 @@ index 4a7c920..d4a14a2 100644
          else:
              safe = "unrecognized arguments"
          raise ResetCliError(EXIT_USAGE, safe)
-@@ -161,7 +192,8 @@ def _operator(value: str) -> str:
+@@ -161,7 +194,8 @@ def _operator(value: str) -> str:
  def build_parser() -> argparse.ArgumentParser:
      """The command line."""
      parser = _Parser(prog="reset_mfa", allow_abbrev=False,
@@ -2667,7 +2805,7 @@ index 4a7c920..d4a14a2 100644
      parser.add_argument("--user-id", type=UUID, metavar="UUID", help="the account, by its id")
      parser.add_argument("--email", type=_email, help="or by its address")
      parser.add_argument("--reason", required=True, choices=REASONS)
-@@ -188,7 +220,12 @@ async def _look_up(args: argparse.Namespace, tools: ResetTools) -> Account:
+@@ -188,7 +222,12 @@ async def _look_up(args: argparse.Namespace, tools: ResetTools) -> Account:
          raise ResetCliError(EXIT_NOT_FOUND, "no such account")
      factor = await tools.factors.get_factor(user.user_id)
      return Account(user=user, enrolled=factor is not None and factor.confirmed_at is not None,
@@ -2681,7 +2819,7 @@ index 4a7c920..d4a14a2 100644
  
  
  async def _wait_until_after(second: int) -> None:
-@@ -198,25 +235,29 @@ async def _wait_until_after(second: int) -> None:
+@@ -198,25 +237,29 @@ async def _wait_until_after(second: int) -> None:
  
  async def _reset(args: argparse.Namespace, tools: ResetTools, account: Account) -> Report:
      """Do it. Never raises: the report says how far it came and what is left to do."""
@@ -2717,7 +2855,7 @@ index 4a7c920..d4a14a2 100644
      except Exception as e:
          return Report(account, "failed", f"the audit row could not be written ({why(e)}); nothing was changed", EXIT_ERROR)
      try:
-@@ -236,28 +277,35 @@ async def _reset(args: argparse.Namespace, tools: ResetTools, account: Account)
+@@ -236,28 +279,35 @@ async def _reset(args: argparse.Namespace, tools: ResetTools, account: Account)
          return await failed(e, f"the sign-ins that have begun could not be ended ({why(e)}); the sessions have ended, and the "
                                 "second factor was not touched: run it again")
      try:
@@ -2760,7 +2898,7 @@ index 4a7c920..d4a14a2 100644
  
  
  async def reset(args: argparse.Namespace, tools: ResetTools) -> Report:
-@@ -270,11 +318,15 @@ async def reset(args: argparse.Namespace, tools: ResetTools) -> Report:
+@@ -270,11 +320,15 @@ async def reset(args: argparse.Namespace, tools: ResetTools) -> Report:
          account = await _look_up(args, tools)
      except asyncio.CancelledError:  # Ctrl-C: asyncio.run cancels this task
          raise ResetCliError(EXIT_ERROR, "interrupted; nothing was changed") from None
@@ -2779,7 +2917,7 @@ index 4a7c920..d4a14a2 100644
      # A Ctrl-C must not stop it half way: it ends within the time limits of its stores.
      work = asyncio.ensure_future(_reset(args, tools, account))
      try:
-@@ -332,7 +384,8 @@ async def default_service_factory() -> tuple[ResetTools, Callable[[], Awaitable[
+@@ -332,7 +386,8 @@ async def default_service_factory() -> tuple[ResetTools, Callable[[], Awaitable[
              await asyncio.wait_for(writer.write(event_type, **fields), _AUDIT_TIMEOUT_SECONDS)
  
          return ResetTools(
@@ -7278,6 +7416,134 @@ index 0000000..8bc9a06
 +                 "none, and no homework), no exposure, and the resources, for this reply only"):
 +        assert part in rule, part
 +    assert "lasts for the rest of the session" not in section
+diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
+index f944207..f4e9192 100644
+--- a/services/user-service/src/api_auth.py
++++ b/services/user-service/src/api_auth.py
+@@ -24,7 +24,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException,
+ from fastapi.exceptions import RequestValidationError
+ from pydantic import BaseModel, Field, field_validator
+ from starlette.exceptions import HTTPException as StarletteHTTPException
+-from starlette.responses import Response
++from starlette.responses import JSONResponse, Response
+ import structlog
+ 
+ from solace_security import audit_runtime
+@@ -47,6 +47,7 @@ from .infrastructure.jwt_service import (
+     TokenTypeMismatch,
+     identity_backend,
+ )
++from .infrastructure.oauth_account_repository import OAuthAccountRepository
+ from .infrastructure.password_service import PasswordService
+ from .infrastructure.repository import UserRepository
+ from .auth import (
+@@ -93,7 +94,14 @@ from .mfa import (
+     wrong_code,
+ )
+ from .oauth import oauth_router
+-from .password_reset import PasswordResetTokenStore, get_password_reset_store, password_reset_router
++from .password_reset import (
++    PasswordResetTokenStore,
++    get_oauth_account_repository,
++    get_password_reset_store,
++    password_reset_router,
++    removed_links_details,
++    removed_links_hint,
++)
+ 
+ logger = structlog.get_logger(__name__)
+ router = APIRouter()
+@@ -525,6 +533,11 @@ class PasswordChangeRequest(BaseModel):
+         return validate_password_strength(v)
+ 
+ 
++class PasswordChangeResponse(BaseModel):
++    """The password is changed, and Google sign-in, which opened the account before, has to be linked again (WS-08.F5)."""
++    google_link_removed: Literal[True] = True
++
++
+ # --- Authentication Endpoints ---
+ 
+ 
+@@ -1120,6 +1133,8 @@ async def revoke_token(
+ @router.post(
+     "/users/me/password",
+     status_code=status.HTTP_204_NO_CONTENT,
++    response_model=None,
++    responses={status.HTTP_200_OK: {"model": PasswordChangeResponse, "description": "Changed; Google has to be linked again"}},
+     tags=["Users"],
+ )
+ async def change_password(
+@@ -1131,8 +1146,12 @@ async def change_password(
+     session_revoker: SessionRevoker = Depends(get_session_revoker),
+     step_up_guard: StepUpGuard = Depends(get_step_up_guard),
+     reset_store: PasswordResetTokenStore = Depends(get_password_reset_store),
+-) -> None:
+-    """Change current user's password and end every session, this one included.
++    oauth_accounts: OAuthAccountRepository = Depends(get_oauth_account_repository),
++) -> Response | None:
++    """Change current user's password and end every session, this one included, and every link to a Google account.
++
++    The links go in the transaction that stores the password: somebody else may have made one, and it signs in without the
++    password (WS-08.F5). The answer is 204, or 200 with ``google_link_removed`` when there was one.
+ 
+     The current password is checked before anything else is done with the new one. Five wrong ones within 15 minutes end the
+     session, counted together with those of ``reauth`` (MVP-226). They do not lock the account: guessing with a stolen access
+@@ -1170,40 +1189,47 @@ async def change_password(
+             with identity_backend("password_reset_store"):
+                 await reset_store.revoke(user_id)
+ 
++    links: int | None = 0
+     if not already_changed:
++        unconfirmed = None
+         try:
+-            stored = await user_repository.replace_password_hash(user_id, old_hash=user.password_hash, new_hash=new_hash)
++            links = await user_repository.change_password(
++                user_id, old_hash=user.password_hash, new_hash=new_hash, oauth_account_repository=oauth_accounts)
+         except asyncio.CancelledError:  # the same row as UserService.change_password (WS-13.F6)
+-            await UserService._audit_cancelled(AuditEventType.AUTH_PASSWORD_CHANGED, "change_password", user_id)
++            await UserService._audit_cancelled(
++                AuditEventType.AUTH_PASSWORD_CHANGED, "change_password", user_id, stores="oauth_accounts")
+             raise
+         except Exception as e:
+             logger.error("password_change_failed", user_id=str(user_id), error_type=type(e).__name__)
+-            stored = False
+-        if not stored:
++            links, unconfirmed = None, {"stores": "oauth_accounts"}  # no number: the links may be gone (WS-08.F4)
++        if links is None:
+             logger.warning("password_change_refused", user_id=str(user_id))
+             # The store failed, and the password may be changed all the same; or the account was suspended, erased or got
+             # another password since it was read. Whoever asked had a token of it and its password (WS-13.F5).
+             await audit_runtime.bounded(audit_auth_event(
+                 AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.ERROR, action=_CHANGE_PASSWORD,
+-                user_id=user_id, reason_code="password_change_unavailable", session_id=session_id))
++                user_id=user_id, reason_code="password_change_unavailable", session_id=session_id, extra=unconfirmed))
+             raise _password_not_changed()
+ 
+     # Revoke all sessions
+     try:
+         with identity_backend_or_503(
+             "password_change", user_id=user_id,
+-            message="Your password was changed, but your devices could not be logged out. Please try again later.",
++            message="Your password was changed, but your devices could not be logged out. Please try again later."
++                    f"{removed_links_hint(links)}",
+         ):
+             await session_revoker.revoke_all(user_id, reason="password_change", caller=session_id)
+     finally:  # the password is changed, whatever became of the sessions
+         await audit_together(audit_auth_event(
+             AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.SUCCESS, action=_CHANGE_PASSWORD, user_id=user_id,
+-            reason_code="already_changed" if already_changed else None, session_id=session_id))
++            reason_code="already_changed" if already_changed else None, session_id=session_id,
++            extra=removed_links_details(links)))
+ 
+     # Increment stats
+     request.app.state.service.increment_stat("password_changes")
+ 
+     logger.info("password_changed", user_id=str(user_id))
++    return JSONResponse(PasswordChangeResponse().model_dump()) if links else None
+ 
+ 
+ def _password_not_changed() -> HTTPException:
 diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
 index bdbc20c..2b160ad 100644
 --- a/services/user-service/src/domain/erasure.py
@@ -7310,16 +7576,80 @@ index bdbc20c..2b160ad 100644
  )
  ERASURE_TRACKER_GROUP = "solace-group-erasure-user-service"
  
+diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
+index d07cda9..b9426fc 100644
+--- a/services/user-service/src/domain/service.py
++++ b/services/user-service/src/domain/service.py
+@@ -497,14 +497,17 @@ class UserService:
+             )
+ 
+     @staticmethod
+-    async def _audit_cancelled(event_type: AuditEventType, action: str, user_id: UUID | None) -> None:
++    async def _audit_cancelled(
++        event_type: AuditEventType, action: str, user_id: UUID | None, *, stores: str | None = None,
++    ) -> None:
+         """The row of a change of an account that was cancelled once its store call had begun: it may be stored, and the
+-        route, which writes every other row, never hears of it (WS-13.F6). ``user_id`` is None when nobody knows it."""
++        route, which writes every other row, never hears of it (WS-13.F6). ``user_id`` is None when nobody knows it.
++        ``stores`` names one whose rows may be gone with the change."""
+         account = None if user_id is None else str(user_id)
+         await audit_runtime.bounded(audit_runtime.audit(
+             event_type, actor_id=account or "anonymous", actor_type="user", action=action, outcome=AuditOutcome.ERROR,
+             resource_type="user_account", resource_id=account, subject_user_id=account,
+-            details={"reason_code": "cancelled"},
++            details={"reason_code": "cancelled"} | ({} if stores is None else {"stores": stores}),
+         ))
+ 
+     async def provision_privileged_account(
+@@ -975,6 +978,7 @@ class UserService:
+         - Current password must be verified
+         - New password must already be hashed
+         - Refused for a suspended or inactive account, and when the password was changed since it was verified
++        - The links to external accounts end with the old password (WS-08.F5)
+         - All sessions should be revoked by caller
+ 
+         Args:
+@@ -1012,11 +1016,18 @@ class UserService:
+                     error_code="SERVICE_UNAVAILABLE",
+                 )
+ 
++            if self._oauth_accounts is None:  # nobody could end the links
++                return PasswordChangeResult(
++                    error="Account links not configured",
++                    error_code="SERVICE_UNAVAILABLE",
++                )
++
+             # Persist the password, unless the account or its password changed since the read
+             begun = True
+-            if not await self._user_repo.replace_password_hash(
++            if await self._user_repo.change_password(
+                 user_id, old_hash=user.password_hash, new_hash=new_password_hash,
+-            ):
++                oauth_account_repository=self._oauth_accounts,
++            ) is None:
+                 if await self._user_repo.get_by_id(user_id) is None:
+                     return PasswordChangeResult(error="User not found", error_code="USER_NOT_FOUND")
+                 logger.warning("password_change_refused", user_id=str(user_id))
+@@ -1031,7 +1042,8 @@ class UserService:
+ 
+         except asyncio.CancelledError:
+             if begun:
+-                await self._audit_cancelled(AuditEventType.AUTH_PASSWORD_CHANGED, "change_password", user_id)
++                await self._audit_cancelled(
++                    AuditEventType.AUTH_PASSWORD_CHANGED, "change_password", user_id, stores="oauth_accounts")
+             raise
+         except Exception as e:
+             logger.error("password_change_failed", user_id=str(user_id), error_type=type(e).__name__)
 diff --git a/services/user-service/src/infrastructure/oauth_account_repository.py b/services/user-service/src/infrastructure/oauth_account_repository.py
-index 515a214..a49ab54 100644
+index 515a214..d987885 100644
 --- a/services/user-service/src/infrastructure/oauth_account_repository.py
 +++ b/services/user-service/src/infrastructure/oauth_account_repository.py
 @@ -8,6 +8,9 @@ anyone is authenticated.
  A link begins and ends with its account (WS-14.F4): a sign-up stores both in one transaction, and the transaction that
  anonymises the account deletes its links. Deleting them earlier would shut out a user whose deletion then fails.
  
-+A link outlives a new password, and at a sign-in only the second factor stands in its way. So the operator's reset of the
-+credentials deletes the links with them (WS-08.F4).
++At a sign-in only the second factor stands in the way of a link, not the password. So the links end with the credentials: at
++the operator's reset (WS-08.F4), and with every new password that the person sets (WS-08.F5).
 +
  Architecture Layer: Infrastructure
  """
@@ -7359,10 +7689,41 @@ index 515a214..a49ab54 100644
          """Delete every link of the account."""
          async with self._connection(conn) as db:
 diff --git a/services/user-service/src/infrastructure/postgres_repository.py b/services/user-service/src/infrastructure/postgres_repository.py
-index d1ca462..27ffcfb 100644
+index d1ca462..be2ecda 100644
 --- a/services/user-service/src/infrastructure/postgres_repository.py
 +++ b/services/user-service/src/infrastructure/postgres_repository.py
-@@ -392,6 +392,25 @@ class PostgresUserRepository(UserRepository):
+@@ -364,14 +364,28 @@ class PostgresUserRepository(UserRepository):
+                 user_id, *columns.values())
+             return self._row_to_entity(dict(row))  # an unreadable row rolls the change back
+ 
+-    async def replace_password_hash(self, user_id: UUID, *, old_hash: str, new_hash: str) -> bool:
++    async def replace_password_hash(
++        self, user_id: UUID, *, old_hash: str, new_hash: str, conn: asyncpg.Connection | None = None,
++    ) -> bool:
+         """Replace the password hash in PostgreSQL if it is still ``old_hash`` and the account is usable."""
+         query = f"""
+             UPDATE {self._table} SET password_hash = $3, updated_at = now()
+             WHERE id = $1 AND password_hash = $2 AND status = ANY($4::text[]) AND deleted_at IS NULL
+             RETURNING id
+         """
+-        return await self._change(query, user_id, old_hash, new_hash, USABLE_STATUSES) is not None
++        change = self._change if conn is None else conn.fetchrow
++        return await change(query, user_id, old_hash, new_hash, USABLE_STATUSES) is not None
++
++    async def change_password(
++        self, user_id: UUID, *, old_hash: str, new_hash: str, oauth_account_repository: OAuthAccountRepository,
++    ) -> int | None:
++        """Replace the password hash and delete the links in one PostgreSQL transaction."""
++        async with self._changes(ConnectionPoolManager.transaction(self._pool_name)) as conn:
++            # First: the update waits for a link that holds the account, and the delete then sees its row. A link that comes
++            # later waits for the commit, and the old password no longer proves it.
++            if not await self.replace_password_hash(user_id, old_hash=old_hash, new_hash=new_hash, conn=conn):
++                return None
++            return await oauth_account_repository.delete_for_user(user_id, conn=conn)
+ 
+     async def reset_password(self, user_id: UUID, new_hash: str, *, conn: asyncpg.Connection | None = None) -> bool:
+         """Store the new password in PostgreSQL, unlock the account and mark the address verified."""
+@@ -392,6 +406,25 @@ class PostgresUserRepository(UserRepository):
          return await change(query, user_id, new_hash, AccountStatus.PENDING_VERIFICATION.value,
                              AccountStatus.ACTIVE.value) is not None
  
@@ -7389,10 +7750,55 @@ index d1ca462..27ffcfb 100644
          """Mark the email address verified in PostgreSQL."""
          row = await self._change(MARK_EMAIL_VERIFIED_SQL.format(schema=self._schema), user_id,
 diff --git a/services/user-service/src/infrastructure/repository.py b/services/user-service/src/infrastructure/repository.py
-index 2de0955..db82562 100644
+index 2de0955..4584a62 100644
 --- a/services/user-service/src/infrastructure/repository.py
 +++ b/services/user-service/src/infrastructure/repository.py
-@@ -253,6 +253,33 @@ class UserRepository(ABC):
+@@ -229,19 +229,42 @@ class UserRepository(ABC):
+     async def replace_password_hash(self, user_id: UUID, *, old_hash: str, new_hash: str) -> bool:
+         """
+         Store ``new_hash`` if ``old_hash`` is still the stored one and the account is not suspended, inactive
+-        or deleted.
++        or deleted. For the same password in another form: a new password takes ``change_password``.
+ 
+         Returns:
+             True if written, False if refused
+         """
+         pass
+ 
++    @abstractmethod
++    async def change_password(
++        self, user_id: UUID, *, old_hash: str, new_hash: str, oauth_account_repository: OAuthAccountRepository,
++    ) -> int | None:
++        """
++        Store a new password as ``replace_password_hash`` does, and delete the links to external accounts: both or neither
++        (WS-08.F5). Somebody who held the account for a moment may have made one, and it signs in without the password.
++
++        Args:
++            user_id: User identifier
++            old_hash: The hash that the current password was checked against
++            new_hash: New password (pre-hashed)
++            oauth_account_repository: Deletes the links in the same transaction
++
++        Returns:
++            Number of links deleted, or None if refused
++
++        Raises:
++            RepositoryError: The database refused a statement. The text quotes nothing.
++        """
++        pass
++
+     @abstractmethod
+     async def reset_password(self, user_id: UUID, new_hash: str, *, conn: asyncpg.Connection | None = None) -> bool:
+         """
+         Store the password that the owner of the inbox chose (MVP-099): it lifts a lockout and verifies the address.
+ 
+-        A PENDING_VERIFICATION account becomes ACTIVE, any other status stays. The caller has checked the proof.
++        A PENDING_VERIFICATION account becomes ACTIVE, any other status stays. The caller has checked the proof, and deletes
++        the links to external accounts in the same transaction (WS-08.F5).
+ 
+         Args:
+             user_id: User identifier
+@@ -253,6 +276,33 @@ class UserRepository(ABC):
          """
          pass
  
@@ -7426,11 +7832,51 @@ index 2de0955..db82562 100644
      @abstractmethod
      async def mark_email_verified(self, user_id: UUID) -> User:
          """
+diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
+index 641ad94..1892fdb 100644
+--- a/services/user-service/src/main.py
++++ b/services/user-service/src/main.py
+@@ -301,6 +301,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+     state.password_reset = PasswordResetService(
+         state.password_reset_store, user_repository, password_service, state.session_revoker,
+         PasswordResetMailer(settings=integration_settings, http_client_factory=shared_mail_client),
++        oauth_account_repository=state.oauth_account_repository,
+     )
+ 
+     state.initialized = True
 diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
-index feea02a..a2d98f9 100644
+index feea02a..0dc8dbf 100644
 --- a/services/user-service/src/oauth.py
 +++ b/services/user-service/src/oauth.py
-@@ -601,7 +601,8 @@ async def _finish_callback(
+@@ -23,7 +23,7 @@ exchange, and the RS256 id_token SIGNATURE verifier on a cached JWKS). It expose
+ 
+     POST /api/v1/auth/oauth/google/link
+         Take the ``link_code`` and the account's password, link the Google subject to the account
+-        and mint the same tokens.
++        and mint the same tokens. A new password ends every link and every code of before it (WS-08.F5).
+ 
+ CONFIG-GATE: all routes are inert (HTTP 404) unless Google OAuth is configured
+ (``GOOGLE_OAUTH_CLIENT_ID`` + ``GOOGLE_OAUTH_CLIENT_SECRET``). The routes are
+@@ -70,7 +70,7 @@ from .auth import (
+ )
+ from .domain.entities import normalize_email
+ from .domain.value_objects import DISPLAY_NAME_MAX_LENGTH, AccountStatus, clean_display_name
+-from .infrastructure.jwt_service import identity_backend
++from .infrastructure.jwt_service import identity_backend, password_mark
+ from .infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
+ from .infrastructure.oauth_google import (
+     GOOGLE_AUTH_URL,
+@@ -584,7 +584,8 @@ async def _finish_callback(
+         link_code = secrets.token_urlsafe(32)
+         await code_store.put(
+             link_code,
+-            {"user_id": str(resolution.user_id), "subject": identity.provider_user_id, "flow": _LINK_FLOW},
++            {"user_id": str(resolution.user_id), "subject": identity.provider_user_id, "flow": _LINK_FLOW,
++             "pwm": resolution.password_mark},
+             ttl_seconds=OAUTH_LINK_CODE_TTL_SECONDS,
+         )
+         logger.info("google_oauth_link_required", user_id=str(resolution.user_id))
+@@ -601,7 +602,8 @@ async def _finish_callback(
      # 5. Hand the browser a one-time code. The flow keeps it apart from other codes in the same store.
      one_time_code = secrets.token_urlsafe(32)
      await code_store.put(
@@ -7440,7 +7886,7 @@ index feea02a..a2d98f9 100644
          ttl_seconds=OAUTH_CODE_TTL_SECONDS,
      )
      logger.info("google_oauth_callback_succeeded", user_id=str(user.user_id))
-@@ -638,13 +639,20 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
+@@ -638,13 +640,20 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
          if not _sign_in_allowed(user, user_id):
              await audit_login_refused("account_unavailable", action=_EXCHANGE, user_id=user_id)
              raise _account_unavailable()
@@ -7463,10 +7909,46 @@ index feea02a..a2d98f9 100644
              await audit_step(answer, AuditEventType.AUTH_OAUTH_LOGIN, action=_EXCHANGE, user_id=user_id, amr=amr)
          return answer
  
-@@ -793,16 +801,26 @@ async def _take_code(code_store: Any, code: str, *, flow: str, operation: str, a
+@@ -660,7 +669,8 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
+ 
+     Google proved the address and the password proves the account, so a pending account becomes active. The code works
+     once, whatever the answer. As at login, a blocked account and a wrong password have the same answer, and a wrong
+-    password counts towards the lock.
++    password counts towards the lock. A code from before the password was set links nothing: whoever began that sign-in need
++    not be the one who set the password (WS-08.F5). Only who knows the password is told so.
+ 
+     The password proves the account for the link; a second factor is asked for after it, and the link stays (MVP-344).
+     """
+@@ -687,6 +697,10 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
+         await audit_wrong_password(
+             svc.user_repository, getattr(svc, "step_up_guard", None), user_id, action=_LINK)
+         raise _invalid_credentials()
++    if payload.get("pwm") != password_mark(user.password_hash):
++        logger.warning("google_oauth_code_refused", known_code=True)
++        await audit_login_refused("oauth_code_refused", action=_LINK, user_id=user_id)
++        raise _invalid_code()
+ 
+     async with _audited_link(user_id) as progress:
+         # The password may have changed while the verify waited for its thread.
+@@ -786,23 +800,37 @@ async def _take_code(code_store: Any, code: str, *, flow: str, operation: str, a
+     if payload is None or payload.get("flow") != flow:
+         logger.warning("google_oauth_code_refused", known_code=payload is not None)
+         await audit_login_refused("oauth_code_refused", action=action, user_id=None)
+-        raise HTTPException(
+-            status_code=status.HTTP_400_BAD_REQUEST,
+-            detail={"code": "INVALID_CODE", "message": "This code is invalid, used or expired. Sign in again."},
+-        )
++        raise _invalid_code()
      return payload
  
  
++def _invalid_code() -> HTTPException:
++    return HTTPException(
++        status_code=status.HTTP_400_BAD_REQUEST,
++        detail={"code": "INVALID_CODE", "message": "This code is invalid, used or expired. Sign in again."},
++    )
++
++
 +async def _still_linked(svc: Any, user_id: UUID, subject: str) -> bool:
 +    """Whether this Google account still signs in to the account: a reset of the credentials removes every link.
 +
@@ -7491,7 +7973,7 @@ index feea02a..a2d98f9 100644
      """
      user_id = user.user_id
      proven = user if password_hash is None else user.model_copy(update={"password_hash": password_hash})
-@@ -824,7 +842,8 @@ async def _sign_in(
+@@ -824,7 +852,8 @@ async def _sign_in(
      try:
          with identity_backend_or_503(operation, user_id=user_id), identity_backend("account_recheck"):
              current = await svc.user_repository.get_by_id(user_id)
@@ -7501,11 +7983,297 @@ index feea02a..a2d98f9 100644
          if changed:
              raise refused()
      except HTTPException:
+@@ -910,13 +939,14 @@ class GoogleResolution:
+     """Which account a Google identity signs in to.
+ 
+     ``user``: this one; ``user`` is None when the subject is linked to an account that has ended. ``link_required``: the
+-    account ``user_id`` has the same address, and only its password can link the subject to it. ``unverified``: Google
+-    did not verify the address.
++    account ``user_id`` has the same address, and only its password can link the subject to it; ``password_mark`` says which
++    password it has now. ``unverified``: Google did not verify the address.
+     """
+ 
+     kind: Literal["user", "link_required", "unverified"]
+     user: Any | None = None
+     user_id: UUID | None = None
++    password_mark: str | None = None
+ 
+ 
+ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResolution:
+@@ -944,7 +974,8 @@ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResol
+         existing = await svc.user_repository.get_by_email(address)
+         if existing is None:
+             raise _account_not_created()
+-    return GoogleResolution("link_required", user_id=existing.user_id)
++    return GoogleResolution(
++        "link_required", user_id=existing.user_id, password_mark=password_mark(existing.password_hash))
+ 
+ 
+ async def _audit_account(outcome: AuditOutcome, reason_code: str, *, action: str, user_id: UUID) -> None:
+diff --git a/services/user-service/src/password_reset.py b/services/user-service/src/password_reset.py
+index 36396ba..fa0822d 100644
+--- a/services/user-service/src/password_reset.py
++++ b/services/user-service/src/password_reset.py
+@@ -6,7 +6,8 @@ that link into a new password. The token works once, for 30 minutes, and only it
+ older ones. The answer to ``forgot`` is the same for every address and is out before the account is looked up.
+ 
+ The link proves the inbox, so a reset verifies the address and lifts a lockout. It starts no session, ends every one there is
+-and leaves the second factor alone: whoever has the mailbox only still has to give a code.
++and leaves the second factor alone: whoever has the mailbox only still has to give a code. It also removes the links to Google
++accounts, which somebody else may have made (WS-08.F5).
+ 
+ ``api_auth`` imports this module, so it imports that inside its functions.
+ 
+@@ -48,6 +49,7 @@ from .auth import (
+ from .domain.entities import User
+ from .domain.service import NEUTRAL_GREETING_NAME, ServiceIntegrationSettings
+ from .infrastructure.jwt_service import IdentityBackendUnavailable, identity_backend
++from .infrastructure.oauth_account_repository import OAuthAccountRepository
+ from .infrastructure.password_service import PasswordService
+ from .infrastructure.repository import (
+     AccountTokenRepository,
+@@ -64,6 +66,19 @@ _RESET = "POST /api/v1/auth/password/reset"  # the ``action`` of the audit rows
+ _BUDGET = "password-reset:"  # of the mails to one address; no address holds a colon
+ 
+ 
++def removed_links_details(links: int) -> dict[str, str] | None:
++    """What the audit row of a new password says of the links to Google accounts that went with it: their number (WS-08.F5)."""
++    return {"stores": f"oauth_accounts={links}"} if links else None
++
++
++def removed_links_hint(links: int) -> str:
++    """For the message of an outage after the new password was stored: no later answer can say it. It names the way in that always
++    works: a Google account whose address is not the one of the account cannot be linked again, it opens a new account."""
++    if not links:
++        return ""
++    return " Log in with the email address of this account and the new password: Google sign-in has to be linked again."
++
++
+ class InvalidResetToken(Exception):
+     """The token is unknown, used or expired, or its account has ended. Nobody is told which."""
+ 
+@@ -91,8 +106,12 @@ class PasswordResetTokenStore(Protocol):
+         """Use a token up, atomically; its user, or None if it is unknown, used or expired."""
+         ...
+ 
+-    async def complete_reset(self, token_hash: str, new_hash: str, *, user_repository: UserRepository) -> UUID | None:
+-        """Use a token up and store the password it sets, both or neither; the user, or None if the token is refused.
++    async def complete_reset(
++        self, token_hash: str, new_hash: str, *, user_repository: UserRepository,
++        oauth_account_repository: OAuthAccountRepository,
++    ) -> tuple[UUID, int] | None:
++        """Use a token up, store the password it sets and delete the links to external accounts, all or none; the user and the
++        number of those links, or None if the token is refused.
+ 
+         The account changes as in ``UserRepository.reset_password``. The user's other reset links and the unused set-password
+         links of an operator end with it. After a failure the token still works.
+@@ -156,16 +175,23 @@ class InMemoryPasswordResetTokenStore:
+             token.used = True
+             return token.user_id
+ 
+-    async def complete_reset(self, token_hash: str, new_hash: str, *, user_repository: UserRepository) -> UUID | None:
+-        """Store the password under the lock, then use the tokens up."""
++    async def complete_reset(
++        self, token_hash: str, new_hash: str, *, user_repository: UserRepository,
++        oauth_account_repository: OAuthAccountRepository,
++    ) -> tuple[UUID, int] | None:
++        """Store the password under the lock, then use the tokens up. Without a transaction the links go first: no new password
++        is stored while one is left."""
+         async with self._lock:
+             token = self._live(token_hash)
+-            if token is None or not await user_repository.reset_password(token.user_id, new_hash):
++            if token is None:
++                return None
++            links = await oauth_account_repository.delete_for_user(token.user_id)
++            if not await user_repository.reset_password(token.user_id, new_hash):
+                 return None
+             self._end_all(token.user_id)
+             if self._account_tokens is not None:
+                 await self._account_tokens.revoke(token.user_id, "account_setup")
+-            return token.user_id
++            return token.user_id, links
+ 
+     async def revoke(self, user_id: UUID) -> int:
+         """Mark the user's unused tokens used."""
+@@ -237,8 +263,12 @@ class PostgresPasswordResetTokenStore:
+         async with self._transaction() as conn:
+             return await conn.fetchval(self._REDEEM_SQL, token_hash)
+ 
+-    async def complete_reset(self, token_hash: str, new_hash: str, *, user_repository: UserRepository) -> UUID | None:
+-        """Use the token up, store the password and end the other links in one transaction."""
++    async def complete_reset(
++        self, token_hash: str, new_hash: str, *, user_repository: UserRepository,
++        oauth_account_repository: OAuthAccountRepository,
++    ) -> tuple[UUID, int] | None:
++        """Use the token up, store the password and end the other links in one transaction. The account is locked first: a link
++        to an external account that is on its way is waited for, and one that comes later finds the new password."""
+         async with self._transaction() as conn:
+             user_id = await conn.fetchval(self._ACCOUNT_OF_TOKEN_SQL, token_hash)
+             if user_id is None or await conn.fetchval(self._REDEEM_SQL, token_hash) is None:
+@@ -247,7 +277,7 @@ class PostgresPasswordResetTokenStore:
+                 raise EntityNotFoundError("User", user_id)  # cannot happen under the lock; rolls the used token back
+             await conn.execute(self._REVOKE_SQL, user_id)
+             await conn.execute(self._END_SETUP_LINKS_SQL, user_id)
+-            return user_id
++            return user_id, await oauth_account_repository.delete_for_user(user_id, conn=conn)
+ 
+     async def revoke(self, user_id: UUID) -> int:
+         """Mark the user's unused tokens used."""
+@@ -324,13 +354,14 @@ class PasswordResetService:
+ 
+     def __init__(
+         self, store: PasswordResetTokenStore, user_repository: UserRepository, password_service: PasswordService,
+-        session_revoker: SessionRevoker, mailer: ResetMailer,
++        session_revoker: SessionRevoker, mailer: ResetMailer, *, oauth_account_repository: OAuthAccountRepository,
+     ) -> None:
+         self._store = store
+         self._users = user_repository
+         self._passwords = password_service
+         self._revoker = session_revoker
+         self._mailer = mailer
++        self._oauth_accounts = oauth_account_repository
+ 
+     async def request_reset(self, email: str) -> None:
+         """Mail a new link to the address, if it has an account. Never raises: the answer is out."""
+@@ -349,12 +380,13 @@ class PasswordResetService:
+             logger.warning("password_reset_request_failed", user_id=None if user is None else str(user.user_id),
+                            error_type=type(e).__name__)
+ 
+-    async def reset(self, token: str, new_password: str) -> UUID:
+-        """Set the password that the link allows and end every session; the user.
++    async def reset(self, token: str, new_password: str) -> tuple[UUID, int]:
++        """Set the password that the link allows, remove the links to Google accounts and end every session; the user and how
++        many of those links there were.
+ 
+-        The password is hashed before the token is touched, and stored together with the token's use, so after a failure of
+-        either the link still works. The sessions end once the password is stored: a login with the old one could start
+-        another before that.
++        The password is hashed before the token is touched, and stored together with the token's use and the end of the links,
++        so after a failure of any of them the mailed link still works. The sessions end once the password is stored: a login
++        with the old one could start another before that.
+ 
+         Raises:
+             InvalidResetToken: The token is not good (any more)
+@@ -366,8 +398,9 @@ class PasswordResetService:
+                 with identity_backend("password_reset_store"):
+                     new_hash = await self._passwords.hash_password_async(new_password)
+                     begun = True
+-                    user_id = await self._store.complete_reset(
+-                        hash_reset_token(token), new_hash, user_repository=self._users)
++                    done = await self._store.complete_reset(
++                        hash_reset_token(token), new_hash, user_repository=self._users,
++                        oauth_account_repository=self._oauth_accounts)
+         except HTTPException:  # the password may be reset all the same
+             await bounded(audit_auth_event(AuditEventType.AUTH_PASSWORD_RESET, outcome=AuditOutcome.ERROR, action=_RESET,
+                                            user_id=None, reason_code="password_reset_unavailable"))
+@@ -377,19 +410,21 @@ class PasswordResetService:
+                 await audit_unanswered(
+                     AuditEventType.AUTH_PASSWORD_RESET, action=_RESET, user_id=None, reason_code=CANCELLED)
+             raise
+-        if user_id is None:
++        if done is None:
+             raise InvalidResetToken
++        user_id, links = done
+         try:
+             with identity_backend_or_503(
+                 "password_reset", user_id=user_id,
+                 message="Your password was changed, but your devices could not be logged out. "
+-                        "Please ask for a new link later and reset it once more.",
++                        f"Please ask for a new link later and reset it once more.{removed_links_hint(links)}",
+             ):
+                 await self._revoker.revoke_all(user_id, reason="password_reset")
+         finally:  # the password is changed, whatever became of the sessions
+             await audit_together(audit_auth_event(
+-                AuditEventType.AUTH_PASSWORD_RESET, outcome=AuditOutcome.SUCCESS, action=_RESET, user_id=user_id))
+-        return user_id
++                AuditEventType.AUTH_PASSWORD_RESET, outcome=AuditOutcome.SUCCESS, action=_RESET, user_id=user_id,
++                extra=removed_links_details(links)))
++        return user_id, links
+ 
+ 
+ # --- Routes ---
+@@ -421,8 +456,10 @@ class ResetPasswordRequest(BaseModel):
+ 
+ 
+ class ResetPasswordResponse(BaseModel):
+-    """The password is set. There is no session: log in next."""
++    """The password is set. There is no session: log in next. ``google_link_removed`` is there only when Google sign-in opened
++    the account before: it has to be linked again (WS-08.F5)."""
+     status: Literal["password_reset"] = "password_reset"
++    google_link_removed: Literal[True] | None = None
+ 
+ 
+ def get_password_reset_service(request: Request) -> PasswordResetService:
+@@ -443,6 +480,15 @@ def get_password_reset_store(request: Request) -> PasswordResetTokenStore:
+     return store
+ 
+ 
++def get_oauth_account_repository(request: Request) -> OAuthAccountRepository:
++    """The wired links to Google accounts, which end with a password change; without them no password changes."""
++    links = getattr(request.app.state.service, "oauth_account_repository", None)
++    with identity_backend_or_503("password_change"):
++        if links is None:
++            raise IdentityBackendUnavailable("oauth_account_repository", "NotConfigured")
++    return links
++
++
+ password_reset_router = APIRouter()
+ 
+ 
+@@ -476,6 +522,7 @@ async def forgot_password(
+ @password_reset_router.post(
+     "/auth/password/reset",
+     response_model=ResetPasswordResponse,
++    response_model_exclude_none=True,
+     tags=["Authentication"],
+ )
+ async def reset_password(
+@@ -483,13 +530,14 @@ async def reset_password(
+     request: Request,
+     service: PasswordResetService = Depends(get_password_reset_service),
+ ) -> ResetPasswordResponse:
+-    """Set a new password with the token of the emailed link, and end every session of the user.
++    """Set a new password with the token of the emailed link, and end every session of the user and every link to a Google
++    account.
+ 
+     The next login asks for the second factor as before. After a 503 that says that the password was changed the link is used
+     up: another reset ends the sessions that are left.
+     """
+     try:
+-        user_id = await service.reset(request_data.token, request_data.new_password)
++        user_id, links = await service.reset(request_data.token, request_data.new_password)
+     except InvalidResetToken:
+         await audit_login_refused("password_reset_refused", action=_RESET, user_id=None)
+         raise HTTPException(
+@@ -498,4 +546,4 @@ async def reset_password(
+         ) from None
+     request.app.state.service.increment_stat("password_changes")
+     logger.info("password_reset_completed", user_id=str(user_id))
+-    return ResetPasswordResponse()
++    return ResetPasswordResponse(google_link_removed=True if links else None)
 diff --git a/services/user-service/tests/fixtures.py b/services/user-service/tests/fixtures.py
-index 920f89a..98b8594 100644
+index 920f89a..9a37248 100644
 --- a/services/user-service/tests/fixtures.py
 +++ b/services/user-service/tests/fixtures.py
-@@ -163,6 +163,20 @@ class InMemoryUserRepository(UserRepository):
+@@ -149,6 +149,17 @@ class InMemoryUserRepository(UserRepository):
+             user.updated_at = _now()
+             return True
+ 
++    async def change_password(
++        self, user_id: UUID, *, old_hash: str, new_hash: str, oauth_account_repository: Any,
++    ) -> int | None:
++        """Replace the password hash, then delete the links; both or neither."""
++        if self._live(user_id) is None:
++            return None
++        async with self.all_or_nothing(user_id, oauth_account_repository):
++            if not await self.replace_password_hash(user_id, old_hash=old_hash, new_hash=new_hash):
++                return None
++            return await oauth_account_repository.delete_for_user(user_id)
++
+     async def reset_password(self, user_id: UUID, new_hash: str, *, conn: Any = None) -> bool:
+         """Store the new password, unlock the account and mark the address verified."""
+         async with self._lock:
+@@ -163,6 +174,20 @@ class InMemoryUserRepository(UserRepository):
              user.updated_at = _now()
              return True
  
@@ -7526,6 +8294,40 @@ index 920f89a..98b8594 100644
      async def mark_email_verified(self, user_id: UUID) -> User:
          """Mark the email address verified; only a pending account becomes active."""
          async with self._lock:
+diff --git a/services/user-service/tests/identity_testkit.py b/services/user-service/tests/identity_testkit.py
+index 3ee6947..efc44eb 100644
+--- a/services/user-service/tests/identity_testkit.py
++++ b/services/user-service/tests/identity_testkit.py
+@@ -180,7 +180,8 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
+         mfa_repository=factors, mfa_service=MFAService(factors, codec=PlainCodec()),
+         password_reset_store=reset_store, reset_mailer=reset_mailer,
+         password_reset=PasswordResetService(
+-            reset_store, overrides.get("user_repository") or users, passwords, revoker, reset_mailer),
++            reset_store, overrides.get("user_repository") or users, passwords, revoker, reset_mailer,
++            oauth_account_repository=overrides.get("oauth_account_repository") or oauth_accounts),
+     )
+     for name, value in overrides.items():
+         setattr(state, name, value)
+diff --git a/services/user-service/tests/test_api.py b/services/user-service/tests/test_api.py
+index 6e7f4fe..9c7ce67 100644
+--- a/services/user-service/tests/test_api.py
++++ b/services/user-service/tests/test_api.py
+@@ -23,6 +23,7 @@ from src.infrastructure.jwt_service import (
+     JWTService, JWTConfig, TokenExpiredError, TokenInvalidError, InMemoryTokenBlacklist,
+ )
+ from src.infrastructure.mfa_repository import InMemoryMFARepository
++from src.infrastructure.oauth_account_repository import InMemoryOAuthAccountRepository
+ from src.infrastructure.password_service import PasswordService, PasswordConfig
+ from src.infrastructure.token_service import create_token_service
+ from src.infrastructure.encryption_service import create_encryption_service
+@@ -83,6 +84,7 @@ def _build_test_app() -> FastAPI:
+         state.rotation_store = InMemoryRefreshRotationStore()
+         state.step_up_guard = StepUpGuard(InMemoryFailureCounter(), state.session_revoker)
+         state.password_reset_store = InMemoryPasswordResetTokenStore()
++        state.oauth_account_repository = InMemoryOAuthAccountRepository()
+         state.mfa_service = MFAService(InMemoryMFARepository())
+         state.auth_service = AuthenticationService(
+             session_manager=state.session_manager,
 diff --git a/services/user-service/tests/test_mvp_029_erasure_fanout.py b/services/user-service/tests/test_mvp_029_erasure_fanout.py
 index c1d9a01..9502961 100644
 --- a/services/user-service/tests/test_mvp_029_erasure_fanout.py
@@ -7731,6 +8533,26 @@ index 866326a..8e3fbd0 100644
  
  
  class _Plane:
+diff --git a/services/user-service/tests/test_service.py b/services/user-service/tests/test_service.py
+index 399bf11..070cf06 100644
+--- a/services/user-service/tests/test_service.py
++++ b/services/user-service/tests/test_service.py
+@@ -21,6 +21,7 @@ from src.domain.service import (
+     EmailVerificationResult,
+     UpdatePreferencesResult,
+ )
++from src.infrastructure.oauth_account_repository import InMemoryOAuthAccountRepository
+ from fixtures import (
+     InMemoryAccountTokenRepository,
+     InMemoryUserRepository,
+@@ -97,6 +98,7 @@ def user_service(
+         consent_repository=consent_repository,
+         password_service=password_service,
+         account_token_repository=account_tokens,
++        oauth_account_repository=InMemoryOAuthAccountRepository(),
+     )
+ 
+ 
 diff --git a/services/user-service/tests/test_ws03_f7_after_a_restore.py b/services/user-service/tests/test_ws03_f7_after_a_restore.py
 new file mode 100644
 index 0000000..965d830
@@ -8381,7 +9203,7 @@ index 0000000..0bc38a6
 +    assert _World().run("--confirm")[0] == 2
 diff --git a/services/user-service/tests/test_ws08_f4_external_links.py b/services/user-service/tests/test_ws08_f4_external_links.py
 new file mode 100644
-index 0000000..88b4949
+index 0000000..84493fa
 --- /dev/null
 +++ b/services/user-service/tests/test_ws08_f4_external_links.py
 @@ -0,0 +1,349 @@
@@ -8451,7 +9273,7 @@ index 0000000..88b4949
 +
 +@STAFF_AND_PATIENT
 +def test_ws08_f4_a_link_stands_behind_the_second_factor_and_nothing_else(role) -> None:
-+    """Why the reset has to remove it: a new password does not, and the factor is what the reset takes off."""
++    """Why the reset has to remove it: the password does not stand in its way, and the factor is what the reset takes off."""
 +    world = _taken_over(role=role)
 +    asyncio.run(world.state.user_repository.reset_password(
 +        world.user.user_id, world.state.password_service.hash_password(NEW_PASSWORD)))
@@ -8734,6 +9556,531 @@ index 0000000..88b4949
 +        assert (await links.count_for_user(owner), await links.count_for_user(other)) == (2, 1)
 +
 +    asyncio.run(talk())
+diff --git a/services/user-service/tests/test_ws08_f5_new_password_ends_links.py b/services/user-service/tests/test_ws08_f5_new_password_ends_links.py
+new file mode 100644
+index 0000000..8225580
+--- /dev/null
++++ b/services/user-service/tests/test_ws08_f5_new_password_ends_links.py
+@@ -0,0 +1,497 @@
++"""WS-08.F5: a new password also ends the links to Google accounts.
++
++Whoever held an account for a moment may have linked a Google account of their own. The person who then sets a new password,
++with "Forgot password" or in the app, ends that way in too, and learns that Google sign-in has to be linked again."""
++from __future__ import annotations
++
++import asyncio
++import re
++from datetime import timedelta
++from pathlib import Path
++from types import SimpleNamespace
++from typing import Any
++from urllib.parse import parse_qs, urlsplit
++from uuid import uuid4
++
++import bcrypt
++import httpx
++import pytest
++from fastapi import FastAPI
++from identity_testkit import (
++    PASSWORD,
++    bearer,
++    build_identity_app,
++    client_for,
++    enable_google_oauth,
++    google_round_trip,
++    install_audit_spy,
++    login,
++    seed_user,
++)
++from runtime_fakes import fake_runtime
++
++from solace_security.audit import AuditEventType as E
++from solace_security.audit import AuditOutcome as O
++from solace_security.audit_runtime import sanitize_details
++from src import api_auth, main
++from src.api import router as users_router
++from src.domain.value_objects import AccountStatus, UserRole
++from src.infrastructure.oauth_google import GoogleIdentity
++
++V1 = "/api/v1"
++FORGOT, RESET, CHANGE = f"{V1}/auth/password/forgot", f"{V1}/auth/password/reset", f"{V1}/users/me/password"
++EXCHANGE, LINK = f"{V1}/auth/oauth/google/exchange", f"{V1}/auth/oauth/google/link"
++SETUP = f"{V1}/users/account-setup"
++EMAIL = "alice@example.com"
++NEW = "Brand-New-Horse-3"
++THEIRS, OWN = "g-somebody-else", "g-their-own"
++BOTH_WAYS = pytest.mark.parametrize("way", ["reset", "change"])
++DOCS = Path(__file__).resolve().parents[3] / "docs"
++
++
++@pytest.fixture(autouse=True)
++def _fresh_budgets():
++    api_auth._reset_resend_throttle()
++    yield
++    api_auth._reset_resend_throttle()
++
++
++@pytest.fixture
++async def world(monkeypatch):
++    """An account to which somebody else has linked their Google account; that one proves the same address."""
++    app, state = build_identity_app()
++    user = await seed_user(state, email=EMAIL)
++    enable_google_oauth(state, identity=GoogleIdentity(THEIRS, EMAIL, True))
++    async with client_for(app) as client:
++        yield SimpleNamespace(app=app, state=state, user=user, uid=user.user_id, client=client,
++                              accounts=state.oauth_account_repository, spy=install_audit_spy(monkeypatch))
++
++
++async def _linked(world, *subjects: str) -> None:
++    for subject in subjects or (THEIRS,):
++        await world.accounts.link(world.uid, "google", subject)
++
++
++def _links(world) -> int:
++    return sum(owner == world.uid for owner in world.accounts._links.values())
++
++
++async def _token(world) -> str:
++    """The token of a mailed link."""
++    assert (await world.client.post(FORGOT, json={"email": EMAIL})).status_code == 202
++    return world.state.reset_mailer.sent[-1][1]
++
++
++async def _sets(world, way: str, new: str = NEW) -> httpx.Response:
++    """The person sets a new password. The rows of what comes before it are left out."""
++    if way == "reset":
++        send = {"url": RESET, "json": {"token": await _token(world), "new_password": new}}
++    else:
++        headers = bearer((await login(world.client))["access_token"])
++        send = {"url": CHANGE, "headers": headers, "json": {"current_password": PASSWORD, "new_password": new}}
++    world.spy.calls.clear()
++    return await world.client.post(**send)
++
++
++async def _callback(world) -> dict[str, str]:
++    query = parse_qs(urlsplit((await google_round_trip(world.client)).headers["location"]).query)
++    return {name: value for name, [value] in query.items()}
++
++
++async def _link(world, code: str, password: str) -> httpx.Response:
++    return await world.client.post(LINK, json={"link_code": code, "password": password})
++
++
++def _error(response: httpx.Response) -> tuple[int, str]:
++    return response.status_code, response.json()["error"]["code"]
++
++
++async def _sessions(world) -> int:
++    return len(await world.state.session_manager.get_user_sessions(world.uid))
++
++
++async def _down(*args: Any, **kwargs: Any) -> Any:
++    raise ConnectionError(f"synthetic-secret {EMAIL}")
++
++
++# --- The way in is closed ---
++
++
++@BOTH_WAYS
++async def test_ws08_f5_after_a_new_password_the_google_account_of_somebody_else_opens_nothing(world, way) -> None:
++    await _linked(world, THEIRS, OWN)
++    bystander = uuid4()
++    await world.accounts.link(bystander, "google", "g-bystander")
++    assert "code" in await _callback(world)
++    assert (await _sets(world, way)).is_success
++    assert _links(world) == 0 and await world.accounts.get_user_id("google", "g-bystander") == bystander
++    answer = await _callback(world)
++    assert answer["error"] == "account_link_required" and set(answer) == {"error", "link_code"}
++    assert _error(await _link(world, answer["link_code"], PASSWORD)) == (401, "INVALID_CREDENTIALS")
++    assert _links(world) == 0
++
++
++@BOTH_WAYS
++async def test_ws08_f5_the_person_links_their_own_google_account_again(world, way) -> None:
++    await _linked(world)
++    assert (await _sets(world, way)).is_success
++    enable_google_oauth(world.state, identity=GoogleIdentity(OWN, EMAIL, True))
++    r = await _link(world, (await _callback(world))["link_code"], NEW)
++    assert r.status_code == 200 and "access_token" in r.json()
++    assert await world.accounts.get_user_id("google", OWN) == world.uid and _links(world) == 1
++
++
++@BOTH_WAYS
++async def test_ws08_f5_a_google_account_with_another_address_comes_back_only_with_the_password(world, way) -> None:
++    """The limit that the contract names: the link was found by Google's own ID, and without it only the address leads to
++    the account. A Google account that has a new address since then opens a new, empty account."""
++    await _linked(world, OWN)
++    enable_google_oauth(world.state, identity=GoogleIdentity(OWN, "alice.new@example.com", True))
++    assert "code" in await _callback(world) and await world.accounts.get_user_id("google", OWN) == world.uid
++    assert (await _sets(world, way)).json()["google_link_removed"] is True
++    assert set(await _callback(world)) == {"code"}  # no account_link_required
++    assert await world.accounts.get_user_id("google", OWN) not in (None, world.uid)
++    assert (await login(world.client, password=NEW))["access_token"]
++
++
++async def test_ws08_f5_the_password_change_of_the_service_removes_the_links_too(world) -> None:
++    """No route calls it today."""
++    await _linked(world)
++    svc = world.state.user_service
++    assert not (await svc.change_password(world.uid, "Wrong-Horse-1", "new-hash")).success and _links(world) == 1
++    assert (await svc.change_password(world.uid, PASSWORD, "new-hash")).success and _links(world) == 0
++
++
++async def test_ws08_f5_a_service_that_knows_no_links_changes_no_password(world) -> None:
++    await _linked(world)
++    world.state.user_service._oauth_accounts = None
++    result = await world.state.user_service.change_password(world.uid, PASSWORD, "new-hash")
++    assert (result.success, result.error_code) == (False, "SERVICE_UNAVAILABLE")
++    assert (await world.state.user_repository.get_by_id(world.uid)).password_hash == world.user.password_hash
++
++
++async def test_ws08_f5_main_gives_the_reset_the_links_of_the_service(monkeypatch) -> None:
++    monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example")
++    state = await main.build_user_service_state(fake_runtime(redis=None), FastAPI())
++    assert state.oauth_account_repository is not None
++    assert state.password_reset._oauth_accounts is state.oauth_account_repository
++
++
++# --- What does not remove a link ---
++
++
++async def test_ws08_f5_a_login_that_stores_the_same_password_in_a_new_form_keeps_the_links(world) -> None:
++    await _linked(world)
++    old_form = bcrypt.hashpw(PASSWORD.encode(), bcrypt.gensalt(rounds=4)).decode()
++    await world.state.user_repository.overwrite(world.user.model_copy(update={"password_hash": old_form}))
++    await login(world.client)
++    assert (await world.state.user_repository.get_by_id(world.uid)).password_hash.startswith("$argon2")
++    assert _links(world) == 1
++
++
++async def test_ws08_f5_a_refused_change_keeps_the_links(world) -> None:
++    await _linked(world)
++    headers = bearer((await login(world.client))["access_token"])
++    r = await world.client.post(CHANGE, headers=headers, json={"current_password": "Wrong-Horse-1", "new_password": NEW})
++    assert _error(r) == (400, "INVALID_PASSWORD") and _links(world) == 1
++    r = await world.client.post(RESET, json={"token": "x" * 40, "new_password": NEW})
++    assert _error(r) == (400, "INVALID_RESET_TOKEN") and _links(world) == 1
++
++
++async def test_ws08_f5_a_change_that_is_sent_again_keeps_a_link_of_the_new_password(world) -> None:
++    """The first answer may be all that was lost. The password is there already, and the links of before it went with it."""
++    assert (await _sets(world, "change")).status_code == 204
++    headers = bearer((await login(world.client, password=NEW))["access_token"])
++    await _linked(world, OWN)
++    r = await world.client.post(CHANGE, headers=headers, json={"current_password": PASSWORD, "new_password": NEW})
++    assert (r.status_code, r.content) == (204, b"") and _links(world) == 1
++    assert world.spy.calls[-1]["details"].get("stores") is None
++
++
++# --- All or none ---
++
++
++@BOTH_WAYS
++async def test_ws08_f5_links_that_cannot_be_removed_keep_the_old_password(world, monkeypatch, way) -> None:
++    await _linked(world)
++    with monkeypatch.context() as outage:
++        outage.setattr(world.accounts, "delete_for_user", _down)
++        r = await _sets(world, way)
++    assert _error(r) == ((503, "IDENTITY_BACKEND_UNAVAILABLE") if way == "reset" else (400, "CHANGE_FAILED"))
++    assert "synthetic" not in r.text and _links(world) == 1
++    assert (await world.state.user_repository.get_by_id(world.uid)).password_hash == world.user.password_hash
++    if way == "reset":  # the mailed link was not used up
++        token = world.state.reset_mailer.sent[-1][1]
++        assert (await world.client.post(RESET, json={"token": token, "new_password": NEW})).status_code == 200
++        assert _links(world) == 0
++
++
++async def test_ws08_f5_without_a_store_of_links_no_password_changes(world) -> None:
++    headers = bearer((await login(world.client))["access_token"])
++    world.state.oauth_account_repository = None
++    r = await world.client.post(CHANGE, headers=headers, json={"current_password": PASSWORD, "new_password": NEW})
++    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++    assert (await world.state.user_repository.get_by_id(world.uid)).password_hash == world.user.password_hash
++
++
++# --- What the person is told ---
++
++
++@pytest.mark.parametrize("links", [0, 1, 2])
++async def test_ws08_f5_the_reset_says_that_google_has_to_be_linked_again(world, links) -> None:
++    for subject in (THEIRS, OWN)[:links]:
++        await _linked(world, subject)
++    r = await _sets(world, "reset")
++    assert (r.status_code, r.json()) == (
++        200, {"status": "password_reset"} | ({"google_link_removed": True} if links else {}))
++
++
++async def test_ws08_f5_the_change_says_that_google_has_to_be_linked_again(world) -> None:
++    await _linked(world)
++    r = await _sets(world, "change")
++    assert (r.status_code, r.json()) == (200, {"google_link_removed": True})
++
++
++async def test_ws08_f5_a_change_without_a_link_answers_as_before(world) -> None:
++    r = await _sets(world, "change")
++    assert (r.status_code, r.content) == (204, b"")
++
++
++async def test_ws08_f5_who_only_asks_for_a_link_learns_nothing_of_google(world) -> None:
++    before = await world.client.post(FORGOT, json={"email": EMAIL})
++    await _linked(world)
++    after, nobody = [await world.client.post(FORGOT, json={"email": email}) for email in (EMAIL, "ghost@example.com")]
++    assert before.json() == after.json() == nobody.json() == {"status": "accepted"}
++    assert {r.status_code for r in (before, after, nobody)} == {202}
++
++
++@pytest.mark.parametrize("linked", [True, False])
++@BOTH_WAYS
++async def test_ws08_f5_devices_that_stay_logged_in_do_not_hide_that_the_link_is_gone(world, monkeypatch, way, linked) -> None:
++    """A repeat finds no link any more, so this answer is the only one that can say it."""
++    if linked:
++        await _linked(world)
++    monkeypatch.setattr(world.state.session_manager, "revoke_all_user_sessions", _down)
++    r = await _sets(world, way)
++    message = r.json()["error"]["message"]
++    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE") and message.startswith("Your password was changed, but")
++    assert ("Google" in message) is linked
++    assert ("Log in with the email address of this account" in message) is linked  # Google need not have the same one
++    assert world.spy.calls[-1]["details"].get("stores") == ("oauth_accounts=1" if linked else None)
++
++
++# --- The audit trail ---
++
++
++@pytest.mark.parametrize("links", [0, 1, 2])
++@pytest.mark.parametrize("way, event", [("reset", E.AUTH_PASSWORD_RESET), ("change", E.AUTH_PASSWORD_CHANGED)])
++async def test_ws08_f5_the_audit_row_counts_the_links_and_names_none(world, way, event, links) -> None:
++    for subject in (THEIRS, OWN)[:links]:
++        await _linked(world, subject)
++    assert (await _sets(world, way)).is_success
++    [row] = [call for call in world.spy.calls if call["event_type"] is event]
++    assert (row["outcome"], row["subject_user_id"]) == (O.SUCCESS, str(world.uid))
++    assert row["details"].get("stores") == (f"oauth_accounts={links}" if links else None)
++    assert sanitize_details(row["details"]) == row["details"]  # the trail keeps it as it is
++    assert not [text for text in (THEIRS, OWN, EMAIL) if text in repr(world.spy.calls)]
++
++
++async def test_ws08_f5_a_change_without_an_answer_says_that_the_links_may_be_gone(world, monkeypatch) -> None:
++    """The change commits and the connection drops: the same request, sent again, finds the new password and no link."""
++    await _linked(world)
++    change = world.state.user_repository.change_password
++
++    async def answer_lost(*args, **kwargs):
++        await change(*args, **kwargs)
++        raise ConnectionError
++
++    monkeypatch.setattr(world.state.user_repository, "change_password", answer_lost)
++    assert _error(await _sets(world, "change")) == (400, "CHANGE_FAILED") and _links(world) == 0
++    [row] = world.spy.calls
++    assert (row["outcome"], row["details"]["reason_code"], row["details"]["stores"]) == (
++        O.ERROR, "password_change_unavailable", "oauth_accounts")
++
++
++async def test_ws08_f5_a_change_that_is_cancelled_says_that_the_links_may_be_gone(world, monkeypatch) -> None:
++    await _linked(world)
++    change, stored = world.state.user_repository.change_password, asyncio.Event()
++
++    async def stalls(*args, **kwargs):
++        await change(*args, **kwargs)
++        stored.set()
++        await asyncio.sleep(60)
++
++    monkeypatch.setattr(world.state.user_repository, "change_password", stalls)
++    request = asyncio.create_task(_sets(world, "change"))
++    await asyncio.wait_for(stored.wait(), 10)
++    request.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await request
++    [row] = world.spy.calls
++    assert (row["outcome"], row["subject_user_id"], row["details"]) == (
++        O.ERROR, str(world.uid), {"reason_code": "cancelled", "stores": "oauth_accounts"})
++
++
++async def test_ws08_f5_a_change_that_the_store_refused_says_nothing_of_links(world, monkeypatch) -> None:
++    await _linked(world)
++    headers = bearer((await login(world.client))["access_token"])
++    world.spy.calls.clear()
++    hashed = world.state.password_service.hash_password_async
++
++    async def suspended_meanwhile(password):
++        world.state.user_repository._users[world.uid].status = AccountStatus.SUSPENDED
++        return await hashed(password)
++
++    monkeypatch.setattr(world.state.password_service, "hash_password_async", suspended_meanwhile)
++    r = await world.client.post(CHANGE, headers=headers, json={"current_password": PASSWORD, "new_password": NEW})
++    assert _error(r) == (400, "CHANGE_FAILED") and _links(world) == 1
++    [row] = world.spy.calls
++    assert row["outcome"] is O.ERROR and "stores" not in row["details"]
++
++
++# --- A Google sign-in that began before the change ---
++
++
++@BOTH_WAYS
++async def test_ws08_f5_a_login_code_from_before_opens_nothing(world, way) -> None:
++    """Also when the person has linked their own Google account within the 60 seconds of the code."""
++    await _linked(world)
++    codes = [(await _callback(world))["code"] for _ in range(2)]
++    assert (await _sets(world, way)).is_success
++    before = await _sessions(world)
++    assert _error(await world.client.post(EXCHANGE, json={"code": codes[0]})) == (401, "ACCOUNT_UNAVAILABLE")
++    await _linked(world, OWN)
++    assert _error(await world.client.post(EXCHANGE, json={"code": codes[1]})) == (401, "ACCOUNT_UNAVAILABLE")
++    assert await _sessions(world) == before == 0
++
++
++@pytest.mark.parametrize("password, answer", [(PASSWORD, (401, "INVALID_CREDENTIALS")), (NEW, (400, "INVALID_CODE"))])
++@BOTH_WAYS
++async def test_ws08_f5_a_link_code_from_before_links_nothing_with_either_password(world, way, password, answer) -> None:
++    """Whoever began that sign-in need not be the one who set the new password."""
++    code = (await _callback(world))["link_code"]
++    assert (await _sets(world, way)).is_success
++    assert _error(await _link(world, code, password)) == answer
++    assert _links(world) == 0 and await _sessions(world) == 0
++    [row] = [call for call in world.spy.calls if call["event_type"] is E.AUTH_LOGIN_FAILED]
++    assert row["subject_user_id"] == str(world.uid) and THEIRS not in repr(world.spy.calls)
++    assert (await _link(world, (await _callback(world))["link_code"], NEW)).status_code == 200
++
++
++async def test_ws08_f5_a_link_code_that_names_no_password_links_nothing(world) -> None:
++    """One that the release before this one stored."""
++    await world.state.oauth_code_store.put("old", {"user_id": str(world.uid), "subject": THEIRS, "flow": "link"})
++    assert _error(await _link(world, "old", PASSWORD)) == (400, "INVALID_CODE") and _links(world) == 0
++
++
++async def test_ws08_f5_the_code_store_holds_no_password_hash(world) -> None:
++    await _callback(world)
++    [(payload, _expiry)] = world.state.oauth_code_store._entries.values()
++    assert payload["flow"] == "link" and world.user.password_hash not in repr(payload)
++
++
++@BOTH_WAYS
++async def test_ws08_f5_a_link_just_before_the_change_goes_with_it_and_opens_no_session(world, monkeypatch, way) -> None:
++    """The race of the two, with the link first. The other order needs the database: see tests/realinfra."""
++    code, link, answers = (await _callback(world))["link_code"], world.accounts.link, []
++
++    async def then_the_change(*args, **kwargs):
++        monkeypatch.setattr(world.accounts, "link", link)
++        await link(*args, **kwargs)
++        assert _links(world) == 1
++        answers.append(await _sets(world, way))
++
++    monkeypatch.setattr(world.accounts, "link", then_the_change)
++    r = await _link(world, code, PASSWORD)
++    assert [answer.json()["google_link_removed"] for answer in answers] == [True]
++    assert _error(r) == (401, "INVALID_CREDENTIALS") and _links(world) == 0 and await _sessions(world) == 0
++
++
++# --- The first password of an account that an operator made ---
++
++
++async def test_ws08_f5_no_link_can_exist_while_a_set_up_link_works() -> None:
++    """Nobody knows the password that provisioning gives, so nothing can be linked. The only way to another one before the
++    set-up link is "Forgot password", and that ends the set-up link."""
++    app, state = build_identity_app()
++    app.include_router(users_router, prefix=V1)
++    made = await state.user_service.provision_privileged_account(
++        email="doc@example.com", display_name="Doc One", phone_e164="+15555550100", role=UserRole.CLINICIAN)
++    enable_google_oauth(state, identity=GoogleIdentity(THEIRS, "doc@example.com", True))
++    async with client_for(app) as client:
++        world = SimpleNamespace(client=client)
++        held = (await _callback(world))["link_code"]
++        assert (await _link(world, (await _callback(world))["link_code"], PASSWORD)).status_code == 401
++        assert state.oauth_account_repository._links == {}
++        done = await client.post(SETUP, json={"token": made.setup_token, "new_password": NEW})
++        assert done.status_code == 204
++        assert _error(await _link(world, held, NEW)) == (400, "INVALID_CODE")  # from before the first password
++        assert state.oauth_account_repository._links == {}
++
++        again = await state.account_token_repository.issue(made.user_id, "account_setup", timedelta(hours=72))
++        assert (await client.post(FORGOT, json={"email": "doc@example.com"})).status_code == 202
++        token = state.reset_mailer.sent[-1][1]
++        assert (await client.post(RESET, json={"token": token, "new_password": "Other-Horse-5"})).status_code == 200
++        assert (await client.post(SETUP, json={"token": again, "new_password": NEW})).status_code == 400
++
++
++# --- The documents ---
++
++
++def test_ws08_f5_the_schema_shows_both_answers_of_a_change() -> None:
++    app, _state = build_identity_app()
++    schema = app.openapi()
++    answers = schema["paths"][CHANGE]["post"]["responses"]
++    assert "content" not in answers["204"] and "PasswordChangeResponse" in str(answers["200"])
++    assert "google_link_removed" in schema["components"]["schemas"]["ResetPasswordResponse"]["properties"]
++
++
++def _section(text: str, heading: str) -> str:
++    match = re.search(rf"^#+ {re.escape(heading)}$(.*?)(?=^#|\Z)", text, re.M | re.S)
++    assert match, heading
++    return " ".join(match.group(1).split())
++
++
++@pytest.mark.parametrize("path", [RESET, CHANGE])
++def test_ws08_f5_the_contract_tells_the_app_what_to_show(path) -> None:
++    section = _section((DOCS / "api" / "auth.md").read_text(encoding="utf-8"), f"`POST {path}`")
++    assert [text for text in ("google_link_removed", "link", "again", "`200`") if text not in section] == []
++    shown = re.search(r'Then say "([^"]+)"', section)
++    assert shown and "Log in with the email address of this account and your new password" in shown[1]
++    assert "same address" in shown[1]  # a Google account with another one opens a new account
++    assert "[another address](#a-google-account-with-another-address)" in section
++
++
++def test_ws08_f5_the_contract_tells_of_a_google_account_with_another_address() -> None:
++    text = (DOCS / "api" / "auth.md").read_text(encoding="utf-8")
++    limit = _section(text, "A Google account with another address")
++    assert [part for part in ("new, empty account", "email address of the account", "new password") if part not in limit] == []
++    for heading in ("Google sign-in", f"`POST {LINK}`"):  # wherever it says that the next sign-in asks for the link
++        assert "(#a-google-account-with-another-address)" in _section(text, heading), heading
++
++
++def test_ws08_f5_the_contract_says_that_a_link_code_ends_with_the_password() -> None:
++    section = _section((DOCS / "api" / "auth.md").read_text(encoding="utf-8"), f"`POST {LINK}`")
++    [row] = [line for line in re.split(r"(?=\| \d{3} \|)", section) if "`INVALID_CODE`" in line]
++    assert "password" in row and "every link" in section
++
++
++def test_ws08_f5_the_limits_of_a_link_are_known() -> None:
++    section = _section((DOCS / "KNOWN-LIMITATIONS.md").read_text(encoding="utf-8"), "2.8 Data and accounts")
++    assert [text for text in ("Google", "second factor", "cannot see or remove a single", "new password",
++                                 "another address", "new, empty account") if text not in section] == []
++
++
++def test_ws08_f5_the_runbook_no_longer_says_that_a_link_outlives_a_new_password() -> None:
++    text = " ".join((DOCS / "runbooks" / "clinician-onboarding.md").read_text(encoding="utf-8").split())
++    assert "outlives a new password" not in text
++    assert "a Google account with another address opens a new, empty account" in text
++
++
++def test_ws08_f5_an_operator_reads_the_limit_where_people_are_told_to_link_again() -> None:
++    from scripts import reset_mfa
++
++    support = " ".join((DOCS / "runbooks" / "backup-restore.md").read_text(encoding="utf-8").split("**11. ", 1)[1].split())
++    for told in (support, reset_mfa._LINK_AGAIN):
++        assert "Google account with another address opens a new, empty account" in told
++        assert "address of the account" in told
+diff --git a/services/user-service/tests/test_ws14_f2_column_updates.py b/services/user-service/tests/test_ws14_f2_column_updates.py
+index d6842d1..6b2bdde 100644
+--- a/services/user-service/tests/test_ws14_f2_column_updates.py
++++ b/services/user-service/tests/test_ws14_f2_column_updates.py
+@@ -28,6 +28,7 @@ from src.domain.service import UserService
+ from src.domain.value_objects import AccountStatus, UserRole
+ from src.infrastructure import postgres_repository, repository
+ from src.infrastructure.mfa_repository import InMemoryMFARepository
++from src.infrastructure.oauth_account_repository import InMemoryOAuthAccountRepository
+ from src.mfa import MFAService
+ from src.oauth import _mark_email_verified
+ 
+@@ -78,7 +79,8 @@ async def env() -> SimpleNamespace:
+     users, tokens, prefs = InMemoryUserRepository(), InMemoryAccountTokenRepository(), InMemoryUserPreferencesRepository()
+     passwords, sessions, events = _Passwords(), _Sessions(), _Events()
+     svc = UserService(user_repository=users, preferences_repository=prefs, password_service=passwords,
+-                      account_token_repository=tokens, event_publisher=events)
++                      account_token_repository=tokens, event_publisher=events,
++                      oauth_account_repository=InMemoryOAuthAccountRepository())
+     user = await users.save(User(
+         email=EMAIL, password_hash=OLD, display_name="Pat One", status=AccountStatus.ACTIVE, email_verified=True,
+         phone_number="+15555550100", bio="synthetic bio", login_attempts=2,
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 index 0977cbc..8039a3b 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
@@ -9069,9 +10416,18 @@ index f29395a..9ac1dc9 100644
  def test_the_runbook_of_a_held_alert_asks_whether_the_failure_still_happens(alert):
      # the mail stays "firing" for an hour after the last failure, so the text must not say or imply "now"
 diff --git a/tests/bootstrap/test_mvp_114_log_shipping.py b/tests/bootstrap/test_mvp_114_log_shipping.py
-index 4d2cbd3..a001a99 100644
+index 4d2cbd3..3352790 100644
 --- a/tests/bootstrap/test_mvp_114_log_shipping.py
 +++ b/tests/bootstrap/test_mvp_114_log_shipping.py
+@@ -45,7 +45,7 @@ LOG_ALERTS = {
+     "CrisisScreenFailed": ("crisis_screen_failed", True),
+     "CrisisPublishRetryBroken": (RETRY + "error", True),
+     "CrisisEventNotPublished": ("orchestrator_crisis_event_(not_published|build_failed)", True),
+-    "CrisisWatchNotKept": ("therapy_crisis_not_kept", True),
++    "CrisisWatchNotKept": ("therapy_(crisis|user_risk)_not_kept", True),
+     "RefusedMessageNotScreened": ("(chat|rate_limit)_refused_message_not_screened", True),
+     "RefusedMessageNotPaged": ("orchestrator_refused_message_(not_paged|screen_failed)", True),
+     "RefusedMessagesLeftAtStop": ("chat_refused_messages_left_at_stop", True),
 @@ -226,12 +226,22 @@ def test_every_log_alert_exists_in_two_parts_and_matches_the_event_field_only():
              # `json` makes a label of every field: only the aggregation keeps a user id out of the mail
              assert expr.startswith("sum by (service) (count_over_time("), alert
@@ -12015,6 +13371,56 @@ index 0cedcd4..51cad4b 100644
      rows = await superuser_conn.fetch("SELECT service_name, stores, completed_at FROM erasure_service_completions "
                                        "WHERE request_id = $1", request_id)
      assert [tuple(row) for row in rows] == [("memory-service", {"rows": 3}, at)]
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+index 942e10b..7fc348a 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+@@ -72,7 +72,8 @@ async def env(us, cpm_default, superuser_conn, seed_user) -> SimpleNamespace:
+     passwords, seen = _Passwords(), _Recorder()
+     svc = us.mod("domain.service").UserService(
+         user_repository=users, preferences_repository=prefs, password_service=passwords,
+-        account_token_repository=tokens, event_publisher=seen)
++        account_token_repository=tokens, event_publisher=seen,
++        oauth_account_repository=us.mod("infrastructure.oauth_account_repository").PostgresOAuthAccountRepository())
+     email = f"pat-{uuid4().hex[:12]}@test.invalid"
+     uid = await seed_user(
+         email=email, role="user", status="active", locale="en-US", email_verified=True, password_hash=OLD,
+diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py b/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py
+index c820c66..0598ce4 100644
+--- a/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py
++++ b/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py
+@@ -17,6 +17,7 @@ from identity_testkit import (
+     PasswordResetService,
+     PostgresAccountTokenRepository,
+     PostgresErasureRequestRepository,
++    PostgresOAuthAccountRepository,
+     PostgresPasswordResetTokenStore,
+     PostgresUserPreferencesRepository,
+     PostgresUserRepository,
+@@ -69,8 +70,11 @@ async def _issued(user_id, *, ttl: timedelta = HALF_AN_HOUR) -> str:
+ 
+ 
+ async def _complete(token_hash: str, new_hash: str = "new-hash"):
+-    return await PostgresPasswordResetTokenStore().complete_reset(
+-        token_hash, new_hash, user_repository=PostgresUserRepository())
++    """The user, or None if the token is refused."""
++    done = await PostgresPasswordResetTokenStore().complete_reset(
++        token_hash, new_hash, user_repository=PostgresUserRepository(),
++        oauth_account_repository=PostgresOAuthAccountRepository())
++    return None if done is None else done[0]
+ 
+ 
+ async def _user(su, insert_minimal_user, **columns):
+@@ -250,7 +254,8 @@ async def test_mvp_099_a_write_during_the_deletion_waits_and_then_stores_nothing
+ async def test_mvp_099_a_locked_out_clinician_gets_back_in_by_email(su, enrolled):
+     users, store, mailer = PostgresUserRepository(), PostgresPasswordResetTokenStore(), RecordingResetMailer()
+     app, state = build_identity_app(
+-        user_repository=users, preferences_repository=PostgresUserPreferencesRepository(), reset_store=store, reset_mailer=mailer)
++        user_repository=users, preferences_repository=PostgresUserPreferencesRepository(), reset_store=store, reset_mailer=mailer,
++        oauth_account_repository=PostgresOAuthAccountRepository())
+     state.user_service._user_repo = users
+     assert isinstance(state.password_reset, PasswordResetService) and state.password_reset._users is users
+     email = f"doc-{uuid4().hex[:8]}@example.com"
 diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_344_lost_factor_real_pg.py b/tests/realinfra/identity-auth-mfa/test_mvp_344_lost_factor_real_pg.py
 index 31a637a..0425b30 100644
 --- a/tests/realinfra/identity-auth-mfa/test_mvp_344_lost_factor_real_pg.py
@@ -12812,6 +14218,240 @@ index 0000000..1dcde03
 +    facts = dict(part.split("=", 1) for part in done.stdout.split())
 +    assert facts["google_links"] == "1", done.stderr[-800:]
 +    return done.returncode, facts, done.stderr
+diff --git a/tests/realinfra/identity-auth-mfa/test_ws08_f5_new_password_real_pg.py b/tests/realinfra/identity-auth-mfa/test_ws08_f5_new_password_real_pg.py
+new file mode 100644
+index 0000000..ad7cdae
+--- /dev/null
++++ b/tests/realinfra/identity-auth-mfa/test_ws08_f5_new_password_real_pg.py
+@@ -0,0 +1,228 @@
++"""tests/realinfra/identity-auth-mfa/test_ws08_f5_new_password_real_pg.py
++WS-08.F5 on the migrated schema as solace_app: "Forgot password" and a password change remove the links to Google accounts in the
++transaction that stores the new password, also when a link is made at the same time."""
++from __future__ import annotations
++
++import asyncio
++import hashlib
++from datetime import UTC, datetime, timedelta
++from urllib.parse import parse_qs, urlsplit
++from uuid import uuid4
++
++import asyncpg
++import pytest
++import pytest_asyncio
++from identity_testkit import (
++    PASSWORD,
++    EntityNotFoundError,
++    GoogleIdentity,
++    PostgresOAuthAccountRepository,
++    PostgresPasswordResetTokenStore,
++    PostgresUserPreferencesRepository,
++    PostgresUserRepository,
++    RepositoryError,
++    bearer,
++    build_identity_app,
++    client_for,
++    enable_google_oauth,
++    google_round_trip,
++    login,
++    seed_user,
++)
++from test_mvp_344_lost_factor_real_pg import _is_waiting, codec, su  # noqa: F401 - the fixtures
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++V1 = "/api/v1"
++OAUTH = f"{V1}/auth/oauth/google"
++NEW, NEW_HASH = "Brand-New-Horse-3", "synthetic-new-hash"
++BOTH_WAYS = pytest.mark.parametrize("way", ["reset", "change"])
++
++
++async def _links(su, user_id) -> int:  # noqa: F811
++    return await su.fetchval("SELECT count(*) FROM oauth_accounts WHERE user_id = $1", user_id)
++
++
++async def _password(su, user_id) -> str:  # noqa: F811
++    return await su.fetchval("SELECT password_hash FROM users WHERE id = $1", user_id)
++
++
++async def _linked(su, insert_minimal_user, count: int = 1):  # noqa: F811
++    user_id = await insert_minimal_user(su)
++    await su.execute("UPDATE users SET status = 'active' WHERE id = $1", user_id)
++    for _ in range(count):
++        await PostgresOAuthAccountRepository().link(user_id, "google", f"g-{uuid4()}")
++    return user_id
++
++
++async def _issued(user_id) -> str:
++    token_hash = hashlib.sha256(uuid4().bytes).hexdigest()
++    await PostgresPasswordResetTokenStore().issue(user_id, token_hash, datetime.now(UTC) + timedelta(minutes=30))
++    return token_hash
++
++
++async def _sets(way: str, user_id, *, token_hash: str = "", old_hash: str = "", links=None) -> int | None:
++    """Store ``NEW_HASH`` the one or the other way; how many links went, or None if it was refused."""
++    links = links or PostgresOAuthAccountRepository()
++    if way == "change":
++        return await PostgresUserRepository().change_password(
++            user_id, old_hash=old_hash, new_hash=NEW_HASH, oauth_account_repository=links)
++    done = await PostgresPasswordResetTokenStore().complete_reset(
++        token_hash, NEW_HASH, user_repository=PostgresUserRepository(), oauth_account_repository=links)
++    assert done is None or done[0] == user_id
++    return None if done is None else done[1]
++
++
++@BOTH_WAYS
++async def test_ws08_f5_the_new_password_and_the_end_of_the_links_of_this_account_are_one(su, insert_minimal_user, way):  # noqa: F811
++    user_id, other = await _linked(su, insert_minimal_user, 2), await _linked(su, insert_minimal_user)
++    proof = {"token_hash": await _issued(user_id), "old_hash": await _password(su, user_id)}
++    assert await _sets(way, user_id, **proof) == 2
++    assert (await _password(su, user_id), await _links(su, user_id), await _links(su, other)) == (NEW_HASH, 0, 1)
++    await PostgresOAuthAccountRepository().link(user_id, "google", f"g-{uuid4()}", password_hash=NEW_HASH)
++    assert await _sets(way, user_id, **proof) is None and await _links(su, user_id) == 1  # the proof is worth nothing now
++    without = await _linked(su, insert_minimal_user, 0)
++    assert await _sets(way, without, token_hash=await _issued(without), old_hash=await _password(su, without)) == 0
++
++
++@BOTH_WAYS
++async def test_ws08_f5_links_that_the_database_keeps_keep_the_password_too(su, insert_minimal_user, way):  # noqa: F811
++    user_id = await _linked(su, insert_minimal_user)
++    before = await _password(su, user_id)
++    proof = {"token_hash": await _issued(user_id), "old_hash": before}
++    await su.execute("REVOKE DELETE ON oauth_accounts FROM solace_app")
++    try:
++        with pytest.raises(RepositoryError) as failed:
++            await _sets(way, user_id, **proof)
++    finally:
++        await su.execute("GRANT DELETE ON oauth_accounts TO solace_app")
++    assert failed.value.__cause__ is None and NEW_HASH not in str(failed.value)
++    assert (await _password(su, user_id), await _links(su, user_id)) == (before, 1)
++    assert await _sets(way, user_id, **proof) == 1  # the token of the mail was not used up
++
++
++class _FailsAfterwards(PostgresOAuthAccountRepository):
++    async def delete_for_user(self, user_id, *, conn=None) -> int:
++        assert await super().delete_for_user(user_id, conn=conn) == 1
++        raise asyncpg.InterfaceError("synthetic")
++
++
++@BOTH_WAYS
++async def test_ws08_f5_a_failure_after_the_links_went_brings_them_back(su, insert_minimal_user, way):  # noqa: F811
++    user_id = await _linked(su, insert_minimal_user)
++    before = await _password(su, user_id)
++    with pytest.raises(RepositoryError):
++        await _sets(way, user_id, token_hash=await _issued(user_id), old_hash=before, links=_FailsAfterwards())
++    assert (await _password(su, user_id), await _links(su, user_id)) == (before, 1)
++
++
++@BOTH_WAYS
++async def test_ws08_f5_a_link_on_its_way_is_waited_for_and_goes_too(su, insert_minimal_user, way):  # noqa: F811
++    user_id = await _linked(su, insert_minimal_user, 0)
++    proof = {"token_hash": await _issued(user_id), "old_hash": await _password(su, user_id)}
++    async with su.transaction():
++        await su.execute("SELECT 1 FROM users WHERE id = $1 FOR SHARE", user_id)
++        await su.execute("INSERT INTO oauth_accounts (id, user_id, provider, provider_user_id) VALUES ($1, $2, 'google', $3)",
++                         uuid4(), user_id, f"g-{uuid4()}")
++        change = asyncio.create_task(_sets(way, user_id, **proof))
++        assert await _is_waiting(change)
++    assert await asyncio.wait_for(change, 10) == 1 and await _links(su, user_id) == 0
++
++
++@BOTH_WAYS
++async def test_ws08_f5_a_link_that_the_old_password_proved_waits_for_the_change_and_is_refused(su, insert_minimal_user, way):  # noqa: F811
++    user_id = await _linked(su, insert_minimal_user)
++    before = await _password(su, user_id)
++    proof = {"token_hash": await _issued(user_id), "old_hash": before}
++    async with su.transaction():
++        await su.execute("SELECT 1 FROM oauth_accounts WHERE user_id = $1 FOR UPDATE", user_id)  # holds the deletion up
++        change = asyncio.create_task(_sets(way, user_id, **proof))
++        assert await _is_waiting(change)
++        link = asyncio.create_task(
++            PostgresOAuthAccountRepository().link(user_id, "google", f"g-{uuid4()}", password_hash=before))
++        assert await _is_waiting(link)
++    assert await asyncio.wait_for(change, 10) == 1
++    with pytest.raises(EntityNotFoundError):
++        await asyncio.wait_for(link, 10)
++    assert await _links(su, user_id) == 0
++
++
++# --- The routes ---
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def world(su):  # noqa: F811
++    app, state = build_identity_app(
++        user_repository=PostgresUserRepository(), preferences_repository=PostgresUserPreferencesRepository(),
++        oauth_account_repository=PostgresOAuthAccountRepository(), reset_store=PostgresPasswordResetTokenStore())
++    state.user_service._user_repo = state.user_repository
++    async with client_for(app) as client:
++        yield state, client
++
++
++async def _somebody(state):
++    user = await seed_user(state, email=f"new-{uuid4().hex[:8]}@example.com")
++    subject = f"g-{uuid4()}"
++    enable_google_oauth(state, identity=GoogleIdentity(subject, user.email, True))
++    return user, subject
++
++
++async def _callback(client) -> dict[str, str]:
++    query = parse_qs(urlsplit((await google_round_trip(client)).headers["location"]).query)
++    return {name: value for name, [value] in query.items()}
++
++
++async def _prepare(state, client, way: str, user):
++    """The request that sets the new password, ready to send."""
++    if way == "change":
++        tokens = await login(client, email=user.email)
++        return lambda: client.post(f"{V1}/users/me/password", headers=bearer(tokens["access_token"]), json={
++            "current_password": PASSWORD, "new_password": NEW})
++    await state.password_reset.request_reset(user.email)
++    token = state.reset_mailer.sent[-1][1]
++    return lambda: client.post(f"{V1}/auth/password/reset", json={"token": token, "new_password": NEW})
++
++
++@BOTH_WAYS
++async def test_ws08_f5_the_google_account_of_somebody_else_opens_nothing_after_the_new_password(su, world, way):  # noqa: F811
++    state, client = world
++    user, subject = await _somebody(state)
++    link_code = (await _callback(client))["link_code"]
++    r = await client.post(f"{OAUTH}/link", json={"link_code": (await _callback(client))["link_code"], "password": PASSWORD})
++    assert r.status_code == 200 and await _links(su, user.user_id) == 1
++    code, send = (await _callback(client))["code"], await _prepare(state, client, way, user)
++    r = await send()
++    assert r.status_code == 200 and r.json()["google_link_removed"] is True and subject not in r.text
++    assert await _links(su, user.user_id) == 0
++    r = await client.post(f"{OAUTH}/exchange", json={"code": code})
++    assert (r.status_code, r.json()["error"]["code"]) == (401, "ACCOUNT_UNAVAILABLE")
++    r = await client.post(f"{OAUTH}/link", json={"link_code": link_code, "password": NEW})
++    assert (r.status_code, r.json()["error"]["code"]) == (400, "INVALID_CODE")
++    answer = await _callback(client)
++    assert answer["error"] == "account_link_required" and await _links(su, user.user_id) == 0
++    r = await client.post(f"{OAUTH}/link", json={"link_code": answer["link_code"], "password": NEW})
++    assert r.status_code == 200 and await _links(su, user.user_id) == 1
++
++
++@BOTH_WAYS
++async def test_ws08_f5_of_a_link_and_a_change_at_the_same_time_no_link_is_left(su, world, way):  # noqa: F811
++    """Whichever wins: a link made with the old password goes with it, or is refused, and nobody stays signed in."""
++    state, client = world
++    seen = set()
++    for pause in (0, 0.005, 0.01, 0.02, 0.03, 0.05, 0.08, 0.12):
++        user, _subject = await _somebody(state)
++        link_code, send = (await _callback(client))["link_code"], await _prepare(state, client, way, user)
++
++        async def changes(send=send, pause=pause):
++            await asyncio.sleep(pause)
++            return await send()
++
++        linked, changed = await asyncio.gather(
++            client.post(f"{OAUTH}/link", json={"link_code": link_code, "password": PASSWORD}), changes())
++        assert changed.is_success, changed.text
++        assert await _links(su, user.user_id) == 0
++        if linked.status_code == 200:
++            r = await client.post(f"{V1}/auth/refresh", json={"refresh_token": linked.json()["refresh_token"]})
++            assert r.status_code == 401
++        seen.add(linked.status_code)
++        assert seen <= {200, 400, 401}
++        await login(client, email=user.email, password=NEW)
 diff --git a/tests/realinfra/memory-service/test_mvp_142_unsummarized_session.py b/tests/realinfra/memory-service/test_mvp_142_unsummarized_session.py
 index ccf167a..852e865 100644
 --- a/tests/realinfra/memory-service/test_mvp_142_unsummarized_session.py

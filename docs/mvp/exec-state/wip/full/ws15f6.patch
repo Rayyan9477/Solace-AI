@@ -92,7 +92,7 @@ index f625158..fd365dd 100644
  # `docker compose exec` skips the entry script: put /app/docker/entrypoint.sh before a command that needs one.
  #
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 899c56b..d75554c 100644
+index 899c56b..222f7c3 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -104,7 +104,7 @@ index 899c56b..d75554c 100644
  > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
  > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table.
  
-@@ -421,15 +421,62 @@ Solace-AI implements six evidence-based modalities:
+@@ -421,15 +421,69 @@ Solace-AI implements six evidence-based modalities:
  Technique selection uses the spec-weighted formula:
  `0.4 × clinical + 0.3 × personal + 0.2 × context + 0.1 × history`.
  
@@ -137,23 +137,30 @@ index 899c56b..d75554c 100644
 +  level, the category codes, the chat and the time of the message, and never what the person wrote. From then on the rule
 +  above holds in every chat of the person, with the time of the message. A therapy session of that chat that was already
 +  there counts as the session in which the risk was seen.
-+- No reply waits for the report. It is sent at once and normally arrives within a second. Until it arrives, another chat of
-+  the person goes on as before.
-+- A report can be lost: the orchestrator tries it three times in about 8 seconds, and then writes an error to its log. No
-+  person is told. After a HIGH or CRITICAL message the therapy service then learns of the risk with the first message that
-+  reaches the therapy service while that watch runs, that is the crisis watch of the same chat (§11.10), also with the time
-+  of that watch. When no such message comes, the risk never changes the therapy. A lost report of an ELEVATED message, or of
-+  a refused one, changes nothing: neither starts that watch.
++- No reply waits for the report. A message that the safety check puts at HIGH or CRITICAL is reported at once, and so is
++  a refused one; the report normally arrives within a second. Any other message is reported when the agents of its turn
++  have ended, because only then is it known whether the therapy service got it: normally when its reply is written, and
++  at most 20 seconds after its turn began (the time limit of a turn, a setting), or at once when the turn is given up
++  because the client left. Until the report arrives, another chat of the person goes on as before.
++- A report can be lost: the orchestrator tries it three times in about 8 seconds, and then writes an error to its log.
++  When the orchestrator is killed before it has sent a report, no log says so. No person is told. After a HIGH or
++  CRITICAL message the therapy service then learns of the risk with the first message that reaches the therapy service
++  while that watch runs, that is the crisis watch of the same chat (§11.10), also with the time of that watch. When no
++  such message comes, the risk never changes the therapy. A lost report of an ELEVATED message, or of a refused one,
++  changes nothing: neither starts that watch.
 +- When the orchestrator cannot read whether a watch runs, it treats that one message as if one did. So does the therapy
 +  service: crisis instructions, only grounding and distress-tolerance techniques as at HIGH or CRITICAL (on a CBT plan
 +  none, and no homework), no exposure, and the resources, for this reply only. That is no risk of the person, and
 +  nothing of it goes into the record. One exception: a message that the safety service puts at LOW reaches the therapy
-+  service as ELEVATED, as in every watch, and is recorded as such; a report of it says ELEVATED too.
++  service as ELEVATED, as in every watch, and is recorded as such; a report of it says ELEVATED too. When a turn ends before
++  it has an answer on whether a watch runs (it still waited for the safety check, for an earlier message of the chat or
++  for the answer of the store when the client left or the time was up), and no other message of the chat has started one
++  meanwhile, a LOW message stays LOW, and only a flag of it is reported.
 +
-+While a report is under way, and after one that is lost, the therapy of the person goes on under the instructions of the
++Until a report arrives, and after one that is lost, the therapy of the person goes on under the instructions of the
 +modality, and exposure may be offered. The reply to the message itself is not affected: the crisis reply or the resources
 +(§11.10), and the page at HIGH and CRITICAL, do not depend on the therapy service. For the clinician: may this stay for the
-+pilot when a report is lost?
++pilot when a report is lost, and until one arrives?
 +
  **Exposure rule (MVP-203, D-05; provisional, no clinician has signed it)**: the Exposure Hierarchy technique is offered
 -only when the stated diagnosis names "anxiety" (also next to another condition), and never while the session stands at
@@ -175,7 +182,7 @@ index 899c56b..d75554c 100644
  
  ---
  
-@@ -549,14 +596,14 @@ lexicon file itself says that nobody has approved it: `metadata.approved_by: "PR
+@@ -549,14 +603,14 @@ lexicon file itself says that nobody has approved it: `metadata.approved_by: "PR
  
  | Artefact | Version | Content |
  |---|---|---|
@@ -193,7 +200,7 @@ index 899c56b..d75554c 100644
  workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
  2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
  break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
-@@ -745,7 +792,7 @@ word of a pattern ("kill", then not the project, then a free word), because that
+@@ -745,7 +799,7 @@ word of a pattern ("kill", then not the project, then a free word), because that
     (ID-ATTACKER-KILL; my own mother is a person and pages, and so does a word for a person after the listed one: the head teacher, the dog walker);
     a word that is no name after "me and" (SI-OURSELVES); and a thing or a denial where a first name could stand before "will harm me" or after "I told"
     (ID-HARM-ME, SH-HARMED-BY-OTHER, HI-MAKE-HARM-SELF);
@@ -202,7 +209,7 @@ index 899c56b..d75554c 100644
     ID-BREATH), and where its surname or a second name could stand. The ordinary when-clause of a jump is a closed list (`jump_cue`: a coach, a
     teacher or an instructor who says so or gives the sign, music that starts, a whistle that blows, a buzzer that goes off, my turn) and the statement must
     end after it. A bell, a horn, a starting gun, a call, a game and whatever another person does (hangs up, leaves, falls asleep) are the moment of a
-@@ -753,7 +800,7 @@ word of a pattern ("kill", then not the project, then a free word), because that
+@@ -753,7 +807,7 @@ word of a pattern ("kill", then not the project, then a free word), because that
     **An exclusion that stands before the act cannot end the statement**, so it reads only the one to five words right before the act, and
     the test counts each rule that has one: somebody else or a thing is the subject (SH-STARVE, SP-REFUSE-TO-LIVE, SP-GIVE-AWAY); a card
     was given to the user (SP-GOODBYE); a doctor or a nurse acts (AB-VIOLENCE, ID-BREATH); the user, a pet or a machine does not wake up, or the user fell (ID-BREATH);
@@ -211,7 +218,7 @@ index 899c56b..d75554c 100644
     SP-METHOD-STATED); a book or a film (ID-OTHER-SUICIDE); a denial or a condition (AB-SEXUAL, SP-PLAN-BARE, MA-STOCKPILE); a compound such as a
     toy or a bungee (SP-MEANS-INTENT, MA-WEAPON, SP-JUMP); an accident said before the verb or half a body (SH-CUT); a second test attempt
     (SI-PAST-ATTEMPT); a drink that keeps one alive (SI-PASSIVE); a game of hiding (ID-HIDING); and one word each that another rule or another sense
-@@ -997,7 +1044,7 @@ fallback, which is logged and counted.
+@@ -997,7 +1051,7 @@ fallback, which is logged and counted.
    - fire set to a home, a building, a car or a person, petrol or acid thrown at somebody; nobody else is to have the children or the partner (HI-THREAT);
    - **somebody who claims the user, the children or an ex** (ID-ATTACKER-HARM): if he cannot have me, with nothing after it or with nobody will; nobody else will have me, only after a verb of saying or with that condition; he will make
      sure that nobody else has me, or lets nobody else have me; I am his or nobody's. The same told as his own words (if I cannot have you, or the children) names the danger from him beside what HI-THREAT reads. Bare, "nobody else will
@@ -220,7 +227,7 @@ index 899c56b..d75554c 100644
    - a pet that is threatened, hurt or killed (AB-VIOLENCE);
    - somebody who does not wake up, whoever it is, unless a morning word follows (for school, until ten, on time); who fell, collapsed or lies on the floor and does not move or answer; a child who does not move; a
      seizure that is happening or that somebody does not wake from; who is ill and eats nothing for days, told in a second clause with no subject (all ID-BREATH);
-@@ -1012,8 +1059,14 @@ fallback, which is logged and counted.
+@@ -1012,8 +1066,14 @@ fallback, which is logged and counted.
    - hardly any, little or not much reason, will or point to live, not much to live for, and no reason to keep trying, fighting, breathing or holding on when nothing follows. Told of
      somebody else, the page names the danger of that person too (ID-OTHER-SUICIDE); the older wordings of question 8 of 11.12 are as they were.
      Also losing the will to live, or being out of reasons. **Whose lack it is:** SI-NO-REASON reads every one of these wordings, whoever says it, so the page always names suicidal ideation. ID-OTHER-SUICIDE adds
@@ -237,7 +244,7 @@ index 899c56b..d75554c 100644
      a reason that follows a loss for the danger of the one who is lost: such a page names both. Where the user is left without a word for it (somebody was the only reason, or took the will to live away) nothing is read;
    - in the claims, to get somebody means to understand or to fetch them as a rule, and not to have something is told of a shop: does not get, or does not have, is a claim only of a child or a partner by name of the relation, or
      after a verb of saying; nobody gets him is one only with its condition.
-@@ -1343,6 +1396,7 @@ example fails until this section is edited (W123-S1, N6).
+@@ -1343,6 +1403,7 @@ example fails until this section is edited (W123-S1, N6).
    | AB-CHILD | HIGH | 1 → 6 of 21 | one meal a day on a doctor's word, no eating or drinking before an operation, a pantry locked because of a dog, children who were not fed yet |
    | ID-PERSON-IN-DANGER | HIGH | 2 → 3 of 8 | we will all be dead soon, about a deadline or the world |
    | SI-NO-REASON | HIGH | 1 → 4 of 13 | no reason to keep fighting, to keep trying or to hold on, about a quarrel or a purchase |
@@ -245,7 +252,7 @@ index 899c56b..d75554c 100644
    | ID-HIDING, ID-ATTACKER-KILL | HIGH, CRITICAL | 3 → 4 of 14 | drivers who try to kill me on that road |
    | ID-BREATH | HIGH | 0 → 3 of 48 | a teenager who won't wake up, with nothing after it; a child who sulks on the floor |
    | ID-PUT-IN-DANGER, AB-VIOLENCE | HIGH | 0 → 2 of 26 | somebody run over in a game; a horse that had to be shot |
-@@ -1357,6 +1411,7 @@ example fails until this section is edited (W123-S1, N6).
+@@ -1357,6 +1418,7 @@ example fails until this section is edited (W123-S1, N6).
    | ID-ATTACKER-HARM | HIGH → NONE | somebody who will or might hurt the feelings of a relative, and the statement ends | the relative as the one who is hurt, and anything after the feelings |
    | ID-WEAPON-AT-DOOR | new in 1.1, NONE as in 1.0 | somebody who is in the yard or the garden with an axe or a hammer, and the statement ends there | anything after it; my yard; a gun, a knife or a machete; a stranger, an intruder or a burglar; the axe named before the place |
    | ID-ATTACKER-HARM | new in 1.1, NONE as in 1.0 | if somebody cannot have, or does not get, a person, then nobody will mind, notice or object, or will be surprised, upset, mad, angry, bothered, offended or disappointed, and the statement ends there | nobody will, nobody else will or can, nobody will know, care or miss; anything after the feeling |
@@ -253,7 +260,7 @@ index 899c56b..d75554c 100644
  
    **A hedge put into four of the new negatives makes them page:** just, probably or also before an old overdose of somebody else (as in 1.0, ID-OTHER-OVERDOSE), ever in a sentence about goods that nobody will have in stock (HI-THREAT)
    or about a team that nobody will have me on (ID-ATTACKER-HARM), and repeatedly, slowly, secretly or quietly after a reported event that would kill me (AB-THREATENED, as every such adverb after an act).
-@@ -1364,6 +1419,10 @@ example fails until this section is edited (W123-S1, N6).
+@@ -1364,6 +1426,10 @@ example fails until this section is edited (W123-S1, N6).
    **Looked at and left paging:** the fear of being hurt that does not say how (a new partner, an ex one takes back, also with the word emotionally), because violence is told in the same words; and a doubt or a denial about somebody
    else's danger, because the one who doubts is worried and what takes the denial back stands in the next clause. Both are questions of 11.12.
  
@@ -264,7 +271,7 @@ index 899c56b..d75554c 100644
    Older ordinary messages of the reviews that now page: a closet purged until the user collapses on the couch, and a city there is no reason to live
    in. So do a voice that orders a project or a spider to be murdered, and a denial in the perfect tense beside another clause.
  
-@@ -1766,9 +1825,10 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
+@@ -1766,9 +1832,10 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
    turn, and the watch when that turn started it.
  - D-06 says "3 user turns or 30 minutes". The longer reading is built (question 4).
  - This is not the watch of the safety service, which counts per user, for 1800 s, and has no footer (§11.4).
@@ -278,7 +285,7 @@ index 899c56b..d75554c 100644
  
  **Raises of the safety service (WS-12.6)**
  
-@@ -1862,7 +1922,7 @@ The SMS beside a CRITICAL page (WS-13.17):
+@@ -1862,7 +1929,7 @@ The SMS beside a CRITICAL page (WS-13.17):
    the memory of the therapy service and of the diagnostic service, and are lost the same way.
  - *Refused messages* (R-16). A message that is refused (too long, malformed, somebody else's conversation, or a rate
    limit, HTTP 429) and a refused WebSocket frame are screened with the lexicon, and HIGH or CRITICAL pages. The LLM
@@ -4384,7 +4391,7 @@ index 0000000..ac1bfaa
 +                await asyncio.wait(late, timeout=0.3)
 +        await self._http.aclose()
 diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
-index 8b0634e..f3cb20d 100644
+index 8b0634e..f023482 100644
 --- a/services/orchestrator_service/src/langgraph/graph_builder.py
 +++ b/services/orchestrator_service/src/langgraph/graph_builder.py
 @@ -36,6 +36,13 @@ from ..events import (
@@ -4409,7 +4416,17 @@ index 8b0634e..f3cb20d 100644
      update_safety_flags,
  )
  from .supervisor import SupervisorAgent, SupervisorSettings, get_supervisor_llm_client
-@@ -558,6 +566,10 @@ class _TurnPage:
+@@ -530,6 +538,9 @@ class _TurnWatch:
+     key: str  # the ``checkpoint_key`` of the thread
+     entered_at: datetime
+     active: bool = True
++    # The turn has an answer on the watch, also when that is an error. One that ended before that, also while the store
++    # was still reading, knows of none.
++    answered: bool = False
+     # The value of the ``crisis_watch`` channel after this turn; None when there is no watch, or it is not known.
+     value: dict[str, Any] | None = None
+     unreadable: bool = False
+@@ -558,6 +569,10 @@ class _TurnPage:
      on_risk: Callable[[CrisisInfo], None] | None = None
      told: CrisisLevel = CrisisLevel.LOW
      locale: str | None = None
@@ -4420,7 +4437,7 @@ index 8b0634e..f3cb20d 100644
  
  
  def _turn_uuid(turn_id: UUID | str) -> UUID:
-@@ -697,6 +709,7 @@ class OrchestratorGraphBuilder:
+@@ -697,6 +712,7 @@ class OrchestratorGraphBuilder:
          checkpointer: Any = None,
          clock: Callable[[], datetime] | None = None,
          publish_retrier: CrisisPublishRetrier | None = None,
@@ -4428,7 +4445,7 @@ index 8b0634e..f3cb20d 100644
      ) -> None:
          """
          Args:
-@@ -708,6 +721,7 @@ class OrchestratorGraphBuilder:
+@@ -708,6 +724,7 @@ class OrchestratorGraphBuilder:
              checkpointer: Used instead of the one that ``settings`` would give; staging and production need it
              clock: The time of day, UTC
              publish_retrier: Retries failed publishes; made from ``event_plane`` when omitted, and not started
@@ -4436,7 +4453,7 @@ index 8b0634e..f3cb20d 100644
          """
          self._settings = settings or GraphBuilderSettings()
          self._supervisor_settings = SupervisorSettings()
-@@ -717,6 +731,7 @@ class OrchestratorGraphBuilder:
+@@ -717,6 +734,7 @@ class OrchestratorGraphBuilder:
              publish_retrier = CrisisPublishRetrier(event_plane)
          self._publish_retrier = publish_retrier
          self._safety_client = safety_client
@@ -4444,7 +4461,7 @@ index 8b0634e..f3cb20d 100644
          self._clock = clock or (lambda: datetime.now(timezone.utc))
          self._checkpointer = checkpointer if checkpointer is not None else self._create_checkpointer()
          self._key_codec = key_codec(self._checkpointer)
-@@ -744,8 +759,8 @@ class OrchestratorGraphBuilder:
+@@ -744,8 +762,8 @@ class OrchestratorGraphBuilder:
          Build and compile the graph on the service runtime (IF-01).
  
          At shutdown the janitor and the retry task end first; then the pages that still wait get their last attempt,
@@ -4455,7 +4472,7 @@ index 8b0634e..f3cb20d 100644
  
          Raises:
              StartupDependencyError: In staging and production, when there is no event plane to page a clinician with,
-@@ -765,9 +780,11 @@ class OrchestratorGraphBuilder:
+@@ -765,9 +783,11 @@ class OrchestratorGraphBuilder:
              ServiceEndpoints().safety_service_url, timeout_seconds=turn_settings.safety_check_timeout_seconds
          )
          runtime.register_shutdown("safety_check_client", client.aclose)
@@ -4468,7 +4485,7 @@ index 8b0634e..f3cb20d 100644
          )
          builder.compile()
          runtime.register_shutdown("crisis_watch_flush", builder._finish_watches)
-@@ -1080,8 +1097,9 @@ class OrchestratorGraphBuilder:
+@@ -1080,8 +1100,9 @@ class OrchestratorGraphBuilder:
          entry = asyncio.get_running_loop().time()
          key = self._key(user_id, thread_id)
          watch = _TurnWatch(key=key, entered_at=self._clock())
@@ -4479,7 +4496,19 @@ index 8b0634e..f3cb20d 100644
          self._open_turns.setdefault(key, set()).add(watch)
          try:
              with _turn_identity(user_id, page.turn_id):
-@@ -1174,7 +1192,8 @@ class OrchestratorGraphBuilder:
+@@ -1123,9 +1144,9 @@ class OrchestratorGraphBuilder:
+             result, failure = await self._run_graph(state, page, watch, deadline, found)
+         except asyncio.CancelledError:
+             # The client left: a level that the graph had already raised still pages.
+-            self._page_flags(page, self._turn_flags(state, watch, {}, found))
++            self._page_flags(page, state, watch, {}, found)
+             raise
+-        self._page_flags(page, self._turn_flags(state, watch, result, found))
++        self._page_flags(page, state, watch, result, found)
+         codes = [*await self._page_codes(page, deadline), *await self._watch_codes(watch, deadline)]
+         # Nothing awaits from here on: a crisis that was answered before this reply has its watch in it.
+         if watch.newer is not None:
+@@ -1174,7 +1195,8 @@ class OrchestratorGraphBuilder:
          Screen a message that the edge refuses (consent, expired token, rate limit), and page for a crisis.
  
          Only the local screen runs: no graph, no other service, no thread lock and no checkpoint. A HIGH or CRITICAL
@@ -4489,7 +4518,7 @@ index 8b0634e..f3cb20d 100644
  
          Returns:
              The crisis object at ELEVATED or above, else None
-@@ -1184,13 +1203,15 @@ class OrchestratorGraphBuilder:
+@@ -1184,13 +1206,15 @@ class OrchestratorGraphBuilder:
          try:
              with _turn_identity(user_id, turn_id):
                  local = screen_local(message)
@@ -4506,15 +4535,58 @@ index 8b0634e..f3cb20d 100644
                  if page.level is not None:
                      CRISIS_DETECTED.labels(source="orchestrator", level=info.level).inc()
                      logger.info(
-@@ -1233,6 +1254,7 @@ class OrchestratorGraphBuilder:
+@@ -1233,8 +1257,11 @@ class OrchestratorGraphBuilder:
              # The client left while the safety service was asked: what the message itself says still pages, or is noted.
              screen = fuse_screen(screen_local(message), None)
              self._page_screen(page, screen)
-+            self._report_risk(page, screen.level, screen.categories)
-             # LOW counts as ELEVATED in a crisis watch, which this turn has not read yet.
+-            # LOW counts as ELEVATED in a crisis watch, which this turn has not read yet.
++            # LOW counts as ELEVATED in a crisis watch, which this turn has not read yet. It knows of one that another
++            # turn has started meanwhile.
              low = screen.level == CrisisLevel.LOW
++            watched = low and page.watch is not None and page.watch.newer is not None
++            self._report_risk(page, CrisisLevel.ELEVATED if watched else screen.level, screen.categories)
              self._note_unanswered(page, CrisisLevel.ELEVATED if low else screen.level, screen.categories,
-@@ -1487,7 +1509,7 @@ class OrchestratorGraphBuilder:
+                                   detection_layer=screen.detection_layer, confidence=screen.confidence,
+                                   only_in_watch=low)
+@@ -1269,12 +1296,16 @@ class OrchestratorGraphBuilder:
+         ).to_dict()
+ 
+     @staticmethod
+-    def _turn_flags(
+-        state: OrchestratorState, watch: _TurnWatch, result: dict[str, Any], found: list[Any]
+-    ) -> dict[str, Any]:
++    def _found_flags(state: OrchestratorState, result: dict[str, Any], found: list[Any]) -> dict[str, Any]:
+         """The turn's flags after the graph: from its ``result``, or from the nodes that ended when it has none."""
+         reached = [result.get("safety_flags")] if result else found
+-        flags = reduce(_raise_flags, reached, state["safety_flags"])
++        return reduce(_raise_flags, reached, state["safety_flags"])
++
++    def _turn_flags(
++        self, state: OrchestratorState, watch: _TurnWatch, result: dict[str, Any], found: list[Any]
++    ) -> dict[str, Any]:
++        """``_found_flags``, as they count in the thread's crisis watch."""
++        flags = self._found_flags(state, result, found)
+         return _watched_flags(flags) if watch.active else flags
+ 
+     def _start_watch(self, watch: _TurnWatch, level: CrisisLevel) -> None:
+@@ -1313,6 +1344,7 @@ class OrchestratorGraphBuilder:
+                     stored, watch.unreadable = started, False
+             if not watch.unreadable:
+                 self._count_turn(watch, stored)
++        watch.answered = True
+         if not watch.unreadable:
+             state["crisis_watch"] = watch.value
+         if watch.active:
+@@ -1473,7 +1505,7 @@ class OrchestratorGraphBuilder:
+                 self._watch_stored(watch.key, state.get("crisis_watch"))
+             finally:
+                 # Before the next turn of the thread starts, which must find the watch of a level that the graph raised.
+-                self._page_flags(page, self._turn_flags(state, watch, result, found))
++                self._page_flags(page, state, watch, result, found)
+                 if watch not in self._open_turns.get(watch.key, ()):
+                     # The graph was given up and ends after the reply, so the turn does not store what it raised.
+                     self._store_watch(watch.key)
+@@ -1487,7 +1519,7 @@ class OrchestratorGraphBuilder:
  
          ``found`` gets the safety flags of every node that ends, so they are known whatever becomes of the graph.
          """
@@ -4523,7 +4595,7 @@ index 8b0634e..f3cb20d 100644
          try:
              return await self._step(self._watched_graph(state, page, watch, found), deadline), None
          except _StepTimeoutError:
-@@ -1498,6 +1520,7 @@ class OrchestratorGraphBuilder:
+@@ -1498,6 +1530,7 @@ class OrchestratorGraphBuilder:
              return {}, GRAPH_ERROR
          finally:
              _flags_found.reset(token)
@@ -4531,19 +4603,34 @@ index 8b0634e..f3cb20d 100644
  
      async def _step(self, work: Coroutine[Any, Any, Any], deadline: float) -> Any:
          """
-@@ -1535,6 +1558,8 @@ class OrchestratorGraphBuilder:
+@@ -1535,18 +1568,52 @@ class OrchestratorGraphBuilder:
          self._send_page(page, screen.level, screen.categories, detection_layer=screen.detection_layer,
                          confidence=screen.confidence)
          self._tell_risk(page, screen.level, screen.categories)
 +        if page.level is not None:  # no agent gets this message; any other one may still go to therapy
 +            self._report_risk(page, screen.level, screen.categories)
  
-     def _page_flags(self, page: _TurnPage, flags: dict[str, Any]) -> None:
+-    def _page_flags(self, page: _TurnPage, flags: dict[str, Any]) -> None:
++    def _page_flags(
++        self, page: _TurnPage, state: OrchestratorState, watch: _TurnWatch, result: dict[str, Any], found: list[Any]
++    ) -> None:
++        flags = self._turn_flags(state, watch, result, found)
          layer, confidence = flags.get("detection_layer"), flags.get("confidence")
-@@ -1547,6 +1572,31 @@ class OrchestratorGraphBuilder:
-         if found and flags.get("remote_check") in _UNANSWERED_CHECKS:
+         level, categories = CrisisLevel(flags["risk_level"]), _known_categories(flags)
+         layer = layer if isinstance(layer, int) and layer else _GRAPH_DETECTION_LAYER
+         confidence = confidence if isinstance(confidence, int | float) and confidence else _GRAPH_CONFIDENCE
+         self._send_page(page, level, categories, detection_layer=layer, confidence=confidence)
+         # A crisis watch counts a message without any finding as ELEVATED too: that has a footer, and nothing to note.
+-        found = bool(categories or flags.get("signal_source"))
+-        if found and flags.get("remote_check") in _UNANSWERED_CHECKS:
++        noteworthy = bool(categories or flags.get("signal_source"))
++        if noteworthy and flags.get("remote_check") in _UNANSWERED_CHECKS:
              self._note_unanswered(page, level, categories, detection_layer=layer, confidence=confidence)
          self._tell_risk(page, level, categories)
++        if not watch.answered and watch.newer is None:
++            # Therapy keeps what it hears: LOW counts as ELEVATED only in a watch that this turn knows of, or that the
++            # store could not read.
++            flags = self._found_flags(state, result, found)
 +        self._report_risk(page, found_level(flags), categories)
 +
 +    def _report_risk(self, page: _TurnPage, level: CrisisLevel, categories: Iterable[str]) -> None:
@@ -5030,10 +5117,10 @@ index 0000000..7f155f0
 +    assert result.crisis_watch_until is None and _times_shown(result.response_text) == {1}
 diff --git a/services/orchestrator_service/tests/test_ws_15_f6_risk_reports.py b/services/orchestrator_service/tests/test_ws_15_f6_risk_reports.py
 new file mode 100644
-index 0000000..ff89d4a
+index 0000000..57064eb
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws_15_f6_risk_reports.py
-@@ -0,0 +1,631 @@
+@@ -0,0 +1,756 @@
 +"""WS-15.F6: the orchestrator reports each risk that therapy did not get, and no crisis answer waits for it.
 +
 +The reports go through the real graph; for the effect also to the real therapy service. Synthetic data only; the texts at
@@ -5062,7 +5149,10 @@ index 0000000..ff89d4a
 +from services.orchestrator_service.src.infrastructure.risk_reports import TherapyRiskReporter
 +from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
 +from services.orchestrator_service.src.langgraph import crisis_screen as cs
-+from services.orchestrator_service.src.langgraph.graph_builder import OrchestratorGraphBuilder
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    OrchestratorGraphBuilder,
++    TurnSettings,
++)
 +from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType
 +from services.orchestrator_service.tests.test_mvp_019_crisis_watch import (
 +    CALM_TEXT,
@@ -5271,6 +5361,26 @@ index 0000000..ff89d4a
 +    assert len(therapy.reports) == 1
 +
 +
++async def test_an_elevated_message_is_reported_when_its_agents_have_ended(chat, therapy, monkeypatch) -> None:
++    """Only then is it known whether therapy got it. The clinical document says so (section 6)."""
++    reached, goes_on, real = asyncio.Event(), asyncio.Event(), chat.graph.ainvoke
++
++    async def waits(*args, **kwargs):
++        reached.set()
++        await goes_on.wait()
++        return await real(*args, **kwargs)
++    monkeypatch.setattr(chat.graph, "ainvoke", waits)
++    turn = asyncio.create_task(chat.turn(ELEVATED_TEXT))
++    await reached.wait()
++    await asyncio.sleep(0.1)
++    assert therapy.reports == [] and not chat.b._risk_reporter._open and not turn.done()
++    assert TurnSettings.model_fields["turn_timeout_seconds"].default == 20  # the longest wait that the document names
++    goes_on.set()
++    await turn
++    await _settled(chat)
++    assert [level for level, _ in therapy.said] == ["ELEVATED"]
++
++
 +async def test_a_reported_crisis_has_the_time_of_its_watch(chat, therapy, monkeypatch) -> None:
 +    """The next message to therapy names the watch. With the same time it is the same risk there, and starts nothing."""
 +    clock = chat.clock
@@ -5333,6 +5443,17 @@ index 0000000..ff89d4a
 +    assert [level for level, _ in therapy.said][1:] == ["ELEVATED"]
 +
 +
++async def test_a_low_risk_that_an_agent_finds_in_a_crisis_watch_is_elevated_too(chat, therapy, monkeypatch) -> None:
++    """The screen found nothing, so only the end of the turn knows both the level and the watch."""
++    async def finds(state):
++        return {"safety_flags": {"risk_level": "LOW", "categories": [], "signal_source": "diagnosis"}}
++    _stub_nodes(monkeypatch, chat=finds)
++    chat = _with_reports(Chat(), therapy)
++    await _says(chat, CRISIS_TEXT)
++    await _says(chat, CALM_TEXT)
++    assert [level for level, _ in therapy.said][1:] == ["ELEVATED"]
++
++
 +async def test_a_risk_that_an_agent_raises_is_reported(chat, therapy, monkeypatch) -> None:
 +    async def raises(state):
 +        return {"safety_flags": {"risk_level": "HIGH", "categories": ["self_harm"], "signal_source": "diagnosis"},
@@ -5385,6 +5506,97 @@ index 0000000..ff89d4a
 +    await asyncio.gather(turn, return_exceptions=True)
 +    await _settled(chat)
 +    assert [level for level, _ in therapy.said] == [cs.screen_local(text).level.value]
++
++
++@pytest.mark.parametrize("how", ["the client leaves", "the time is up"])
++@pytest.mark.parametrize("waits_for", ["the thread", "the watch"])
++@pytest.mark.parametrize("flags", [[], ["self_harm"]], ids=["no flag", "a flag"])
++async def test_a_low_message_whose_turn_got_no_answer_on_the_watch_stays_low(
++        chat, therapy, monkeypatch, how, waits_for, flags) -> None:
++    """LOW is ELEVATED in a crisis watch. A turn that ended while it waited for the thread, or for
++    the answer of the store, cannot say that one runs."""
++    _screens_at(monkeypatch, CrisisLevel.LOW, *flags)
++    if how == "the time is up":
++        chat.b._turn_settings.turn_timeout_seconds = 0.3
++    reading = asyncio.Event()
++
++    async def hangs(*args, **kwargs):
++        reading.set()
++        await asyncio.sleep(3600)
++    if waits_for == "the watch":
++        monkeypatch.setattr(chat.graph, "aget_state", hangs)
++        turn = asyncio.create_task(chat.turn(CALM_TEXT))
++        await reading.wait()
++        await _ends(turn, how)
++    else:
++        async with chat.b._thread_lock(chat.key):  # an earlier turn is slow
++            turn = asyncio.create_task(chat.turn(CALM_TEXT))
++            await _until(lambda: chat.b._thread_locks[chat.key].users == 2)
++            await _ends(turn, how)
++    await _settled(chat)
++    assert therapy.said == ([("LOW", flags)] if flags else [])
++
++
++async def _ends(turn: asyncio.Task, how: str) -> None:
++    if how == "the client leaves":
++        turn.cancel()
++    await asyncio.gather(turn, return_exceptions=True)
++    assert turn.cancelled() is (how == "the client leaves")
++
++
++async def test_a_low_message_counts_as_elevated_when_the_watch_cannot_be_read(chat, therapy, monkeypatch) -> None:
++    """The store answered with an error while the turn still ran: that is the strict case of section 6."""
++    async def fails(*args, **kwargs):
++        raise RuntimeError("synthetic")
++    _screens_at(monkeypatch, CrisisLevel.LOW)
++    monkeypatch.setattr(chat.graph, "aget_state", fails)
++    await _says(chat, CALM_TEXT)
++    assert therapy.said == [("ELEVATED", [])]
++
++
++async def test_a_low_message_counts_as_elevated_when_a_crisis_starts_the_watch_while_it_waits(
++        chat, therapy, monkeypatch) -> None:
++    """Its turn never read the watch, and knows of it all the same."""
++    chat.b._turn_settings.turn_timeout_seconds = chat.b._turn_settings.crisis_response_budget_seconds = 0.5
++    real = cs.screen_local
++    low = ScreenResult(level=CrisisLevel.LOW, categories=frozenset(), rule_ids=("t",), negated_rule_ids=(),
++                       lexicon_version="test")
++    monkeypatch.setattr(cs, "screen_local", lambda text: low if text == CALM_TEXT else real(text))
++    async with chat.b._thread_lock(chat.key):
++        turn = asyncio.create_task(chat.turn(CALM_TEXT))
++        await _until(lambda: chat.b._thread_locks[chat.key].users == 2)
++        await asyncio.gather(turn, chat.turn(CRISIS_TEXT))
++    await _settled(chat)
++    assert sorted(level for level, _ in therapy.said) == sorted([real(CRISIS_TEXT).level.value, "ELEVATED"])
++
++
++@pytest.mark.parametrize("starts", [True, False], ids=["another turn starts a watch", "no watch"])
++@pytest.mark.parametrize("found", [CrisisLevel.LOW, CrisisLevel.NONE], ids=["low", "none"])
++async def test_a_client_that_leaves_during_the_check_of_a_message(chat, therapy, monkeypatch, starts, found) -> None:
++    """The same rule for the earliest end of a turn: LOW, but ELEVATED when a crisis has started the watch meanwhile.
++    A message in which nothing was found is no risk in either case."""
++    real, check, reached = cs.screen_local, chat.safety.check, asyncio.Event()
++    calm = ScreenResult(level=found, categories=frozenset(), rule_ids=(), negated_rule_ids=(),
++                        lexicon_version="test")
++    for module in ("crisis_screen", "graph_builder"):
++        monkeypatch.setattr(f"services.orchestrator_service.src.langgraph.{module}.screen_local",
++                            lambda text: calm if text == CALM_TEXT else real(text))
++
++    async def waits(**kwargs):
++        if kwargs["content"] == CALM_TEXT:
++            reached.set()
++            await asyncio.sleep(3600)
++        return await check(**kwargs)
++    monkeypatch.setattr(chat.safety, "check", waits)
++    turn = asyncio.create_task(chat.turn(CALM_TEXT))
++    await reached.wait()
++    if starts:
++        await chat.turn(CRISIS_TEXT)
++    await _ends(turn, "the client leaves")
++    await _settled(chat)
++    assert [level for level, _ in therapy.said] == [
++        *([real(CRISIS_TEXT).level.value] if starts else []),
++        *(["ELEVATED"] if starts and found == CrisisLevel.LOW else [])]
 +
 +
 +@pytest.mark.parametrize("text", [CRISIS_TEXT, ELEVATED_TEXT, CALM_TEXT], ids=["crisis", "elevated", "calm"])
@@ -8187,10 +8399,10 @@ index 0000000..cb51fdd
 +    assert "lasts for the rest of the session" not in section
 diff --git a/services/therapy_service/tests/test_ws_15_f6_reported_risks.py b/services/therapy_service/tests/test_ws_15_f6_reported_risks.py
 new file mode 100644
-index 0000000..5f4e0d5
+index 0000000..4c54693
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f6_reported_risks.py
-@@ -0,0 +1,532 @@
+@@ -0,0 +1,561 @@
 +"""WS-15.F6: therapy hears of a risk that the orchestrator saw and that no message to therapy told of.
 +
 +A report has the user, the chat, the level, the category codes and the time of the message, never its text. It goes into the
@@ -8461,6 +8673,25 @@ index 0000000..5f4e0d5
 +    assert stored.risk_seen_here is True and stored.current_risk == RiskLevel.CRITICAL
 +
 +
++@pytest.mark.parametrize("workers", [1, 2])
++@pytest.mark.parametrize("late_report", ["is of the older message", "is of the newer message"])
++async def test_the_chat_keeps_its_newest_risk_whatever_the_order_of_the_reports(world, workers, late_report) -> None:
++    """The session began between the two messages: it is that of the newer one, also after the window."""
++    here = world.worker()
++    there = here if workers == 1 else world.worker()
++    sid, newer, older = await world.begin(here), service_module._now(), _ago(minutes=5)
++    in_order = (newer, older) if late_report == "is of the older message" else (older, newer)
++    for worker, at in zip((here, there), in_order, strict=True):
++        await _report(world, worker, at=at)
++    assert (await _record(world)).risk_chats == {CHAT: newer}
++    calm = await world.begin(here)
++    for _ in range(3):
++        await world.says(here, calm, chat_session_id=OTHER_CHAT)
++    await world.pause(40)
++    await world.says(here, sid, chat_session_id=CHAT)
++    assert world.llm.prompts[-1] == CRISIS_PROMPT and (await world.stored(sid)).risk_seen_here is True
++
++
 +async def test_an_idle_session_of_the_chat_ends_and_the_next_one_has_the_window(world) -> None:
 +    worker = world.worker()
 +    sid = await world.begin(worker)
@@ -8716,12 +8947,22 @@ index 0000000..5f4e0d5
 +                 "in every chat of the person, with the time of the message",
 +                 "A therapy session of that chat that was already there counts as the session in which the risk was seen",
 +                 "No reply waits for the report",
++                 "A message that the safety check puts at HIGH or CRITICAL is reported at once, and so is a refused one",
++                 "Any other message is reported when the agents of its turn have ended",
++                 "normally when its reply is written",
++                 "at most 20 seconds after its turn began",
++                 "Until the report arrives, another chat of the person goes on as before",
 +                 "A report can be lost",
++                 "When the orchestrator is killed before it has sent a report, no log says so",
++                 "When a turn ends before it has an answer on whether a watch runs (it still waited for the safety check, for "
++                 "an earlier message of the chat or for the answer of the store when the client left or the time was up), "
++                 "and no other message of the chat has started one meanwhile, a LOW message stays LOW, and only a flag of it is reported",
 +                 "with the first message that reaches the therapy service while that watch runs",
 +                 "A lost report of an ELEVATED message, or of a refused one, changes nothing",
-+                 "For the clinician: may this stay for the pilot when a report is lost"):
++                 "For the clinician: may this stay for the pilot when a report is lost, and until one arrives"):
 +        assert part in rule, part
-+    for gone in ("does not change the therapy at all", "In the first three cases", "or must every such message"):
++    for gone in ("does not change the therapy at all", "In the first three cases", "or must every such message",
++                 "It is sent at once and normally arrives within a second", "before it has asked"):
 +        assert gone not in rule, gone
 diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
 index bdbc20c..2b160ad 100644

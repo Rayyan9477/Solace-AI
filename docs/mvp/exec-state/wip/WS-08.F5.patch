@@ -1,32 +1,39 @@
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index b855704..a38b171 100644
+index b855704..6797ecc 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
-@@ -180,6 +180,9 @@ the level of the plan is.
+@@ -180,6 +180,14 @@ the level of the plan is.
    operator: a recovery code logs them in but does not move the second factor
    to a new phone
    ([clinician onboarding](runbooks/clinician-onboarding.md#a-lost-second-factor)).
 +- Linking a Google account asks for the password only, and the link stays when the
 +  second factor is not given; a sign-in with it still asks for that factor. A person
 +  cannot see or remove a single link yet, only all of them with a new password.
++  Afterwards a Google account can be linked again only if it has the address of the
++  account. One with another address (it was changed at Google since) opens a new, empty
++  account instead; the person gets back in with the address of the account and the new
++  password ([API](api/auth.md#a-google-account-with-another-address)). The same holds
++  after an operator reset.
  
  ---
  
 diff --git a/docs/api/auth.md b/docs/api/auth.md
-index a172a4f..0475040 100644
+index a172a4f..4cf8460 100644
 --- a/docs/api/auth.md
 +++ b/docs/api/auth.md
-@@ -167,6 +167,9 @@ Answer: `200`. It gives no tokens, so log in next:
+@@ -167,6 +167,11 @@ Answer: `200`. It gives no tokens, so log in next:
  ```
  
  - It logs out **every device** and ends every other reset link and set-password link of the account.
 +- It removes every link to a Google account, because somebody else may have made one. If there was one, the answer has one more field:
-+  `{"status": "password_reset", "google_link_removed": true}`. Then say "To sign in with Google again, link your account once more with
-+  your new password". Without the field there was none, and there is nothing to say.
++  `{"status": "password_reset", "google_link_removed": true}`. Then say "Google sign-in was removed. Log in with the email address of this
++  account and your new password. If your Google account has the same address, you can sign in with Google again and link it with that
++  password". Offer the password first: a Google account with [another address](#a-google-account-with-another-address) opens a new
++  account. Without the field there was no link, and there is nothing to say.
  - It verifies the address and lifts the lock after wrong passwords. A suspended account stays suspended.
  - It does not change the second factor: the next login asks for a code as before.
  
-@@ -174,7 +177,7 @@ Answer: `200`. It gives no tokens, so log in next:
+@@ -174,7 +179,7 @@ Answer: `200`. It gives no tokens, so log in next:
  |---|---|---|---|
  | 400 | `INVALID_RESET_TOKEN` | The link is unknown, expired or used, or there is a newer one | Offer a new link |
  | 422 | `VALIDATION_ERROR` | The new password is too weak. The link still works | Ask for another password |
@@ -35,17 +42,19 @@ index a172a4f..0475040 100644
  
  Limit: 10 a minute, together with account-setup.
  
-@@ -195,6 +198,9 @@ Needs an access token. Body: `current_password` and `new_password` (the rules of
+@@ -195,6 +200,11 @@ Needs an access token. Body: `current_password` and `new_password` (the rules of
  Answer: `204`. It logs out **every device, this one included**, so log in again with the new password. A reset link that was not used
  yet stops working.
  
 +It also removes every link to a Google account, because somebody else may have made one. If there was one, the answer is `200` with
-+`{"google_link_removed": true}` instead. Then say "To sign in with Google again, link your account once more with your new password".
++`{"google_link_removed": true}` instead. Then say "Google sign-in was removed. Log in with the email address of this account and your new
++password. If your Google account has the same address, you can sign in with Google again and link it with that password". Offer the
++password first: a Google account with [another address](#a-google-account-with-another-address) opens a new account.
 +
  The fifth wrong password within 15 minutes ends this session. Wrong passwords and codes of reauth count too. The user's other sessions go
  on, and the login is not locked.
  
-@@ -204,7 +210,7 @@ on, and the login is not locked.
+@@ -204,7 +214,7 @@ on, and the login is not locked.
  | 400 | `CHANGE_FAILED` | The password could not be stored, or the account or its password changed in the meantime | Try again later, or log in again |
  | 401 | `SESSION_REVOKED` | Too many wrong passwords. This session is ended | Log in, or offer the reset link |
  | 401 | `INVALID_TOKEN` | The access token names no session (it is from an old version) | Log in |
@@ -54,16 +63,18 @@ index a172a4f..0475040 100644
  
  Limit: 5 a minute.
  
-@@ -483,7 +489,7 @@ All four routes are a 404 `NOT_FOUND` unless the operator configured Google. The
+@@ -483,7 +493,9 @@ All four routes are a 404 `NOT_FOUND` unless the operator configured Google. The
  
  A Google account belongs to one account here by Google's own ID for it, never by its address. When an account with the same address
  exists and is not linked yet, step 2 ends with `?error=account_link_required&link_code=...` instead: ask for that account's password and
 -post both to `/link`, which answers with the token pair. This is needed once; later sign-ins get a `code`.
 +post both to `/link`, which answers with the token pair. This is needed once, and again after a new password; later sign-ins get a `code`.
++After a new password it works only for a Google account with the same address, not for one with
++[another address](#a-google-account-with-another-address).
  
  **Check in step 3 that your app started this sign-in.** Otherwise somebody can send a user a link with the code of a foreign account,
  and the user then writes in that account. Put a random value of your own in the query of `redirect_uri`, for example
-@@ -557,7 +563,7 @@ a 422 does not use it up.
+@@ -557,7 +569,7 @@ a 422 does not use it up.
  
  | Status | Code | Meaning | What to do |
  |---|---|---|---|
@@ -72,7 +83,7 @@ index a172a4f..0475040 100644
  | 401 | `INVALID_CREDENTIALS` | Wrong password, or an account that is locked, suspended or deleted. The answer does not tell which | Start the sign-in again and ask again, or offer support |
  | 409 | `OAUTH_SUBJECT_LINKED` | The Google account was linked to another account in the meantime. Nothing was linked | Start the sign-in again; it opens that account |
  | 503 | `IDENTITY_BACKEND_UNAVAILABLE` | No session could be started. The Google account may be linked already | Start the sign-in again later |
-@@ -567,8 +573,9 @@ A wrong password counts like one at login: five lock the account for 30 minutes.
+@@ -567,11 +579,22 @@ A wrong password counts like one at login: five lock the account for 30 minutes.
  The password of an account that somebody else registered with the user's address is unknown to the user. Offer `/auth/password/forgot`: the
  mail goes to the user, the reset ends the other person's access, and the new password then links the Google account.
  
@@ -80,16 +91,29 @@ index a172a4f..0475040 100644
 -accounts end too. The next Google sign-in then ends with `account_link_required` again.
 +A new password ends every link of the account to a Google account, and every `code` and `link_code` from before it: after
 +`/auth/password/reset` and after `/users/me/password`. So does an operator who resets the credentials of an account (a lost second factor,
-+or an account that somebody else had). The next Google sign-in then ends with `account_link_required` again.
++or an account that somebody else had). The next Google sign-in then ends with `account_link_required` again, if the address of the Google
++account is still the address of the account here. If not, see [below](#a-google-account-with-another-address).
  
  Limit: 30 a minute, together with start, callback and exchange.
  
++### A Google account with another address
++
++A linked Google account keeps opening its account when its address at Google changes, because Google's own ID decides. Once a new password
++or an operator has ended the link, only the address leads to the account. A Google account with another address then gets no
++`account_link_required`: the sign-in makes a new, empty account and answers with a `code` like any other. The Google account belongs to
++that new account from then on, and no route links it to the old one. The old account and its history are still there: the user logs in with
++the email address of the account and the new password. So offer that login first after `google_link_removed`, and to a user who finds their
++account empty after a Google sign-in.
++
+ ### Settings of the operator
+ 
+ | Variable of user-service | Content |
 diff --git a/docs/mvp/exec-state/reports/WS-08.F5-report.md b/docs/mvp/exec-state/reports/WS-08.F5-report.md
 new file mode 100644
-index 0000000..17a8cf2
+index 0000000..c3c62af
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-08.F5-report.md
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,91 @@
 +# WS-08.F5 report: a new password ends the Google links as well
 +
 +## What changed
@@ -158,11 +182,34 @@ index 0000000..17a8cf2
 +
 +## Not verified
 +- No run on a compose stack, and no real Google. The E2E suite was read, not run: it sets no new password on an account with a link.
++
++## Fix round 1 (WS-08.F5-R0-MINOR-1, closed)
++The finding is right: once the link is gone only the address leads to the account, so a Google account with another address opens a new,
++empty account. No behaviour of the sign-in changed; every text of the declared files that names the step now names its limit:
++- `docs/api/auth.md`: new section "A Google account with another address"; the reset, the change, the Google steps and `/link` point to it.
++  The sentence that the app shows begins with the way in that always works (the address of the account and the new password).
++- `docs/KNOWN-LIMITATIONS.md` 2.8, `docs/runbooks/clinician-onboarding.md` and the module text of `scripts/reset_mfa.py` (operator reset).
++- `removed_links_hint` in `password_reset.py`, the end of the 503 message that the app shows: "Log in with the email address of this account
++  and the new password: Google sign-in has to be linked again."
++
++RED: `7 failed, 45 passed` (message for both ways, both sentences for the app, the new section, the limitation, the runbook). Two of the 45 are
++new and pin the limit itself for reset and change; they describe today's behaviour and have no RED. GREEN: 52 passed.
++
++Regression: services/user-service/tests 3041 passed; tests/realinfra/identity-auth-mfa 132; tests/realinfra/accounts-roster-consent-erasure 231;
++tests/contracts with test_mvp_242_docs_truth 221. No failure, no container or volume left.
++
++Changed in this round: the three documents, `scripts/reset_mfa.py` (module text), `password_reset.py`, `test_ws08_f5_new_password_ends_links.py`.
++
++Hand-offs (files that this task does not own, or only their module text):
++- `docs/runbooks/backup-restore.md` (points 6 and 11) tells that a Google user links the account again, without the limit. Point 11 is what
++  support is told, so one sentence belongs there.
++- The closing line of `scripts/reset_mfa.py` (`_LINK_AGAIN`) is true, but does not name the limit; the runbook does.
++- App team: the sentence to show for `google_link_removed` is a new one, and the app offers the login with the password first.
 diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
-index 5f26ce6..e8e5238 100644
+index 5f26ce6..e139d6e 100644
 --- a/docs/runbooks/clinician-onboarding.md
 +++ b/docs/runbooks/clinician-onboarding.md
-@@ -166,8 +166,9 @@ trail or the session store it deletes nothing. With `compromised` it also makes
+@@ -166,10 +166,13 @@ trail or the session store it deletes nothing. With `compromised` it also makes
  "Forgot password" opens the account then. For the other reasons the password stays as it is.
  
  In the same step it removes every link to a Google account, whatever the reason. Somebody who had the password for a moment may
@@ -172,20 +219,26 @@ index 5f26ce6..e8e5238 100644
 +account. The dry run says how many links there are, never which. (A new password that the person sets, in the app or with "Forgot
 +password", removes every link too, and the audit row of that counts them in the same way.) The person can link their own Google
  account again: they sign in with Google, and the app asks for the password of the account. Whoever only ever used Google has no
- password yet, and sets one with "Forgot password" first.
+-password yet, and sets one with "Forgot password" first.
++password yet, and sets one with "Forgot password" first. This works only while the Google account has the address of the account here:
++a Google account with another address opens a new, empty account. Tell the person to log in with the address of the account and the
++password then, not with Google.
  
+ **One exception:** an account without a second factor. `lost_device` and `lost_codes` change nothing there (`nothing_to_do`), so the
+ links stay too, and each still opens the account. The last line says how many there are. If somebody else may have been in the account,
 diff --git a/scripts/reset_mfa.py b/scripts/reset_mfa.py
-index d4a14a2..50ef5ad 100644
+index d4a14a2..7b3803f 100644
 --- a/scripts/reset_mfa.py
 +++ b/scripts/reset_mfa.py
-@@ -14,8 +14,8 @@ may be deleted. Afterwards a clinician or an admin sets up a new factor at the n
+@@ -14,8 +14,9 @@ may be deleted. Afterwards a clinician or an admin sets up a new factor at the n
  password alone.
  
  The links go for every reason (WS-08.F4). Whoever had the password for a moment may have linked a Google account of their own:
 -that asks for no second factor, and it outlives a new password. Without the factor it would open the account. The person links
 -theirs again by signing in with Google and giving the password.
 +that asks for no second factor, and without the factor it would open the account. The person links theirs again by signing in
-+with Google and giving the password. A new password that the person sets removes the links too (WS-08.F5).
++with Google and giving the password, if the Google account has the address of the account: one with another address opens a new
++account. A new password that the person sets removes the links too (WS-08.F5).
  
  ``compromised`` also makes the password unusable, in the same transaction (WS-03.F7): without the factor it would
  open the account to whoever knows it. Then only a new link of "Forgot password" does. For the other reasons the password stays.
@@ -595,7 +648,7 @@ index a2d98f9..0dc8dbf 100644
  
  async def _audit_account(outcome: AuditOutcome, reason_code: str, *, action: str, user_id: UUID) -> None:
 diff --git a/services/user-service/src/password_reset.py b/services/user-service/src/password_reset.py
-index 36396ba..c92efce 100644
+index 36396ba..fa0822d 100644
 --- a/services/user-service/src/password_reset.py
 +++ b/services/user-service/src/password_reset.py
 @@ -6,7 +6,8 @@ that link into a new password. The token works once, for 30 minutes, and only it
@@ -616,7 +669,7 @@ index 36396ba..c92efce 100644
  from .infrastructure.password_service import PasswordService
  from .infrastructure.repository import (
      AccountTokenRepository,
-@@ -64,6 +66,16 @@ _RESET = "POST /api/v1/auth/password/reset"  # the ``action`` of the audit rows
+@@ -64,6 +66,19 @@ _RESET = "POST /api/v1/auth/password/reset"  # the ``action`` of the audit rows
  _BUDGET = "password-reset:"  # of the mails to one address; no address holds a colon
  
  
@@ -626,14 +679,17 @@ index 36396ba..c92efce 100644
 +
 +
 +def removed_links_hint(links: int) -> str:
-+    """For the message of an outage after the new password was stored: no later answer can say it."""
-+    return " Google sign-in has to be linked again with the new password." if links else ""
++    """For the message of an outage after the new password was stored: no later answer can say it. It names the way in that always
++    works: a Google account whose address is not the one of the account cannot be linked again, it opens a new account."""
++    if not links:
++        return ""
++    return " Log in with the email address of this account and the new password: Google sign-in has to be linked again."
 +
 +
  class InvalidResetToken(Exception):
      """The token is unknown, used or expired, or its account has ended. Nobody is told which."""
  
-@@ -91,8 +103,12 @@ class PasswordResetTokenStore(Protocol):
+@@ -91,8 +106,12 @@ class PasswordResetTokenStore(Protocol):
          """Use a token up, atomically; its user, or None if it is unknown, used or expired."""
          ...
  
@@ -648,7 +704,7 @@ index 36396ba..c92efce 100644
  
          The account changes as in ``UserRepository.reset_password``. The user's other reset links and the unused set-password
          links of an operator end with it. After a failure the token still works.
-@@ -156,16 +172,23 @@ class InMemoryPasswordResetTokenStore:
+@@ -156,16 +175,23 @@ class InMemoryPasswordResetTokenStore:
              token.used = True
              return token.user_id
  
@@ -676,7 +732,7 @@ index 36396ba..c92efce 100644
  
      async def revoke(self, user_id: UUID) -> int:
          """Mark the user's unused tokens used."""
-@@ -237,8 +260,12 @@ class PostgresPasswordResetTokenStore:
+@@ -237,8 +263,12 @@ class PostgresPasswordResetTokenStore:
          async with self._transaction() as conn:
              return await conn.fetchval(self._REDEEM_SQL, token_hash)
  
@@ -691,7 +747,7 @@ index 36396ba..c92efce 100644
          async with self._transaction() as conn:
              user_id = await conn.fetchval(self._ACCOUNT_OF_TOKEN_SQL, token_hash)
              if user_id is None or await conn.fetchval(self._REDEEM_SQL, token_hash) is None:
-@@ -247,7 +274,7 @@ class PostgresPasswordResetTokenStore:
+@@ -247,7 +277,7 @@ class PostgresPasswordResetTokenStore:
                  raise EntityNotFoundError("User", user_id)  # cannot happen under the lock; rolls the used token back
              await conn.execute(self._REVOKE_SQL, user_id)
              await conn.execute(self._END_SETUP_LINKS_SQL, user_id)
@@ -700,7 +756,7 @@ index 36396ba..c92efce 100644
  
      async def revoke(self, user_id: UUID) -> int:
          """Mark the user's unused tokens used."""
-@@ -324,13 +351,14 @@ class PasswordResetService:
+@@ -324,13 +354,14 @@ class PasswordResetService:
  
      def __init__(
          self, store: PasswordResetTokenStore, user_repository: UserRepository, password_service: PasswordService,
@@ -716,7 +772,7 @@ index 36396ba..c92efce 100644
  
      async def request_reset(self, email: str) -> None:
          """Mail a new link to the address, if it has an account. Never raises: the answer is out."""
-@@ -349,12 +377,13 @@ class PasswordResetService:
+@@ -349,12 +380,13 @@ class PasswordResetService:
              logger.warning("password_reset_request_failed", user_id=None if user is None else str(user.user_id),
                             error_type=type(e).__name__)
  
@@ -735,7 +791,7 @@ index 36396ba..c92efce 100644
  
          Raises:
              InvalidResetToken: The token is not good (any more)
-@@ -366,8 +395,9 @@ class PasswordResetService:
+@@ -366,8 +398,9 @@ class PasswordResetService:
                  with identity_backend("password_reset_store"):
                      new_hash = await self._passwords.hash_password_async(new_password)
                      begun = True
@@ -747,7 +803,7 @@ index 36396ba..c92efce 100644
          except HTTPException:  # the password may be reset all the same
              await bounded(audit_auth_event(AuditEventType.AUTH_PASSWORD_RESET, outcome=AuditOutcome.ERROR, action=_RESET,
                                             user_id=None, reason_code="password_reset_unavailable"))
-@@ -377,19 +407,21 @@ class PasswordResetService:
+@@ -377,19 +410,21 @@ class PasswordResetService:
                  await audit_unanswered(
                      AuditEventType.AUTH_PASSWORD_RESET, action=_RESET, user_id=None, reason_code=CANCELLED)
              raise
@@ -773,7 +829,7 @@ index 36396ba..c92efce 100644
  
  
  # --- Routes ---
-@@ -421,8 +453,10 @@ class ResetPasswordRequest(BaseModel):
+@@ -421,8 +456,10 @@ class ResetPasswordRequest(BaseModel):
  
  
  class ResetPasswordResponse(BaseModel):
@@ -785,7 +841,7 @@ index 36396ba..c92efce 100644
  
  
  def get_password_reset_service(request: Request) -> PasswordResetService:
-@@ -443,6 +477,15 @@ def get_password_reset_store(request: Request) -> PasswordResetTokenStore:
+@@ -443,6 +480,15 @@ def get_password_reset_store(request: Request) -> PasswordResetTokenStore:
      return store
  
  
@@ -801,7 +857,7 @@ index 36396ba..c92efce 100644
  password_reset_router = APIRouter()
  
  
-@@ -476,6 +519,7 @@ async def forgot_password(
+@@ -476,6 +522,7 @@ async def forgot_password(
  @password_reset_router.post(
      "/auth/password/reset",
      response_model=ResetPasswordResponse,
@@ -809,7 +865,7 @@ index 36396ba..c92efce 100644
      tags=["Authentication"],
  )
  async def reset_password(
-@@ -483,13 +527,14 @@ async def reset_password(
+@@ -483,13 +530,14 @@ async def reset_password(
      request: Request,
      service: PasswordResetService = Depends(get_password_reset_service),
  ) -> ResetPasswordResponse:
@@ -826,7 +882,7 @@ index 36396ba..c92efce 100644
      except InvalidResetToken:
          await audit_login_refused("password_reset_refused", action=_RESET, user_id=None)
          raise HTTPException(
-@@ -498,4 +543,4 @@ async def reset_password(
+@@ -498,4 +546,4 @@ async def reset_password(
          ) from None
      request.app.state.service.increment_stat("password_changes")
      logger.info("password_reset_completed", user_id=str(user_id))
@@ -923,10 +979,10 @@ index 88b4949..84493fa 100644
          world.user.user_id, world.state.password_service.hash_password(NEW_PASSWORD)))
 diff --git a/services/user-service/tests/test_ws08_f5_new_password_ends_links.py b/services/user-service/tests/test_ws08_f5_new_password_ends_links.py
 new file mode 100644
-index 0000000..4b543d6
+index 0000000..f439765
 --- /dev/null
 +++ b/services/user-service/tests/test_ws08_f5_new_password_ends_links.py
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,488 @@
 +"""WS-08.F5: a new password also ends the links to Google accounts.
 +
 +Whoever held an account for a moment may have linked a Google account of their own. The person who then sets a new password,
@@ -1070,6 +1126,19 @@ index 0000000..4b543d6
 +    assert await world.accounts.get_user_id("google", OWN) == world.uid and _links(world) == 1
 +
 +
++@BOTH_WAYS
++async def test_ws08_f5_a_google_account_with_another_address_comes_back_only_with_the_password(world, way) -> None:
++    """The limit that the contract names: the link was found by Google's own ID, and without it only the address leads to
++    the account. A Google account that has a new address since then opens a new, empty account."""
++    await _linked(world, OWN)
++    enable_google_oauth(world.state, identity=GoogleIdentity(OWN, "alice.new@example.com", True))
++    assert "code" in await _callback(world) and await world.accounts.get_user_id("google", OWN) == world.uid
++    assert (await _sets(world, way)).json()["google_link_removed"] is True
++    assert set(await _callback(world)) == {"code"}  # no account_link_required
++    assert await world.accounts.get_user_id("google", OWN) not in (None, world.uid)
++    assert (await login(world.client, password=NEW))["access_token"]
++
++
 +async def test_ws08_f5_the_password_change_of_the_service_removes_the_links_too(world) -> None:
 +    """No route calls it today."""
 +    await _linked(world)
@@ -1192,6 +1261,7 @@ index 0000000..4b543d6
 +    message = r.json()["error"]["message"]
 +    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE") and message.startswith("Your password was changed, but")
 +    assert ("Google" in message) is linked
++    assert ("Log in with the email address of this account" in message) is linked  # Google need not have the same one
 +    assert world.spy.calls[-1]["details"].get("stores") == ("oauth_accounts=1" if linked else None)
 +
 +
@@ -1371,6 +1441,18 @@ index 0000000..4b543d6
 +def test_ws08_f5_the_contract_tells_the_app_what_to_show(path) -> None:
 +    section = _section((DOCS / "api" / "auth.md").read_text(encoding="utf-8"), f"`POST {path}`")
 +    assert [text for text in ("google_link_removed", "link", "again", "`200`") if text not in section] == []
++    shown = re.search(r'Then say "([^"]+)"', section)
++    assert shown and "Log in with the email address of this account and your new password" in shown[1]
++    assert "same address" in shown[1]  # a Google account with another one opens a new account
++    assert "[another address](#a-google-account-with-another-address)" in section
++
++
++def test_ws08_f5_the_contract_tells_of_a_google_account_with_another_address() -> None:
++    text = (DOCS / "api" / "auth.md").read_text(encoding="utf-8")
++    limit = _section(text, "A Google account with another address")
++    assert [part for part in ("new, empty account", "email address of the account", "new password") if part not in limit] == []
++    for heading in ("Google sign-in", f"`POST {LINK}`"):  # wherever it says that the next sign-in asks for the link
++        assert "(#a-google-account-with-another-address)" in _section(text, heading), heading
 +
 +
 +def test_ws08_f5_the_contract_says_that_a_link_code_ends_with_the_password() -> None:
@@ -1381,12 +1463,14 @@ index 0000000..4b543d6
 +
 +def test_ws08_f5_the_limits_of_a_link_are_known() -> None:
 +    section = _section((DOCS / "KNOWN-LIMITATIONS.md").read_text(encoding="utf-8"), "2.8 Data and accounts")
-+    assert [text for text in ("Google", "second factor", "cannot see or remove a single", "new password") if text not in section] == []
++    assert [text for text in ("Google", "second factor", "cannot see or remove a single", "new password",
++                                 "another address", "new, empty account") if text not in section] == []
 +
 +
 +def test_ws08_f5_the_runbook_no_longer_says_that_a_link_outlives_a_new_password() -> None:
 +    text = " ".join((DOCS / "runbooks" / "clinician-onboarding.md").read_text(encoding="utf-8").split())
 +    assert "outlives a new password" not in text
++    assert "a Google account with another address opens a new, empty account" in text
 diff --git a/services/user-service/tests/test_ws14_f2_column_updates.py b/services/user-service/tests/test_ws14_f2_column_updates.py
 index d6842d1..6b2bdde 100644
 --- a/services/user-service/tests/test_ws14_f2_column_updates.py
