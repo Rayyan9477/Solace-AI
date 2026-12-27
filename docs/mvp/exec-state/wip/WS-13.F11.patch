@@ -278,10 +278,10 @@ index 4cf8460..ab4f09b 100644
  | 503 | `HTTP_503` | The service is starting or stopping | Try again |
 diff --git a/docs/mvp/exec-state/reports/WS-13.F11-report.md b/docs/mvp/exec-state/reports/WS-13.F11-report.md
 new file mode 100644
-index 0000000..1c222d0
+index 0000000..48bd0e8
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-13.F11-report.md
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,75 @@
 +# WS-13.F11: the public edge of notification-service
 +
 +Base tree `bb6db7260b796bdec8f23dee7af2f86fc0ff9af4`.
@@ -290,7 +290,7 @@ index 0000000..1c222d0
 +
 +- **Published paths (HUNT-identity-1, HUNT-authorization-3).** `ServiceRuntimeSpec` has `public_paths` and `max_public_body_bytes`: the paths of a non-edge service that the edge publishes. They get CORS (setting `CORS_ALLOWED_ORIGINS`, strict refuses to start without it), the limiter and a body limit of their own. notification-service sets `/api/v1/notifications/crisis-alerts`; it stays `edge=False`, so its internal routes and its error bodies are as before. `X-Advice` is exposed. Compose (dev, prod) and the env contract pass `CORS_ALLOWED_ORIGINS` and `TRUSTED_PROXY_HOPS`.
 +- **Limits (HUNT-overload-2).** The shared limiter counts the published paths only: 60 a minute for the links (always by address) and 60 for list, acknowledge and resolve (by the user of a valid bearer, else by address). Both stay open when Redis fails. A 429 of these routes is held back for 2 s. The two store calls of the link routes share two turns, so they hold two database connections at most; a link without a turn in 5 s answers "try again" (503).
-+- **Bodies (HUNT-overload-1).** Limits: 8 KB on the crisis-alert routes, 64 KB in user-service, 1 MB for the orchestrator (its batch needs it) and for the internal mail routes. For all three public services the unread bodies of callers without a valid bearer are bounded: 16 for an address, and in all as many as fit in 64 MB. The refusal is 429 `TOO_MANY_OPEN_REQUESTS`; a chat message without a valid bearer gets the 401 that it gets anyway. A valid bearer needs no place, so a chat message is never refused by this.
++- **Bodies (HUNT-overload-1).** Limits: 8 KB on the crisis-alert routes, 64 KB in user-service, 1 MB for the orchestrator (its batch needs it) and for the internal mail routes. For all three public services the number of unread bodies is bounded: 16 for an address, and in all as many as fit in 64 MB. When there is no place left, only a caller with a valid bearer still gets in. The refusal is 429 `TOO_MANY_OPEN_REQUESTS`; a chat message without a valid bearer gets the 401 that it gets anyway. So a chat message with a valid bearer is never refused by this.
 +- **List (AUD-WS-13-3).** The Caddyfile routes the bare path `/api/v1/notifications/crisis-alerts` too.
 +- **CI (AUD-WS-01-3).** New `.github/workflows/docs.yml`: a change of documents only runs the unit suites, with the secret scan, in one job.
 +- **Documents.** API-HANDOFF (list, resolve row of WS-13.F10, limits, CORS, error form), auth.md, crisis-escalation runbook, KNOWN-LIMITATIONS 2.7, PRODUCT-OVERVIEW.
@@ -306,10 +306,28 @@ index 0000000..1c222d0
 +
 +## GREEN
 +
-+- The same probe: at most 88 MB more for notification-service, 104 MB for user-service, 193 MB for the orchestrator (limit 768 MB), with 1 and with 450 addresses, bodies of 990 KB and 65 KB.
++- The same probe: at most 106 MB more for notification-service, 104 MB for user-service, 193 MB for the orchestrator (limit 768 MB), with 1 and with 450 addresses, bodies of 990 KB and 65 KB.
 +- The flood test of the finder on real Postgres, 1000 connections from one address, the store part of a detection: finder's median 2720 ms, now **2 ms** (max 577 ms). Without the 2 s delay of the 429 it was 5347 ms: a quick refusal lets the flood send faster, and the pager shares the event loop. With the connection cap alone 23 ms.
 +- Through the repository's Caddyfile in the pinned image to the real app: preflight, list, acknowledge, resolve, the limit by the address that Caddy reports, and a readable 413: 3 passed.
-+REGRESSION_PLACEHOLDER
++
++## Regression
++
++| Suite | Result |
++|---|---|
++| services/notification-service/tests | 1754 passed |
++| services/user-service/tests (whole) | 3042 passed |
++| services/orchestrator_service/tests | 9062 passed |
++| tests/bootstrap | 818 passed, 185 skipped |
++| tests/solace_security, tests/solace_infrastructure, tests/security | 5603, 1054, 105 passed |
++| tests/solace_testing | 1349 passed |
++| tests/deploy | 1193 passed, 117 skipped (the skipped ones need real infrastructure) |
++| Real infrastructure: notification-alert-delivery, service-auth-authz | 134, 10 passed |
++| Real infrastructure: the Caddy cases of tests/deploy | 27 passed, 1 error (below) |
++| tests/build | 462 passed, 13 skipped, 11 failed (below) |
++
++- tests/build: ten image builds fail in `uv pip sync` (no way out for a docker build here; the image of `migrate` too), and `[.venv/x]` fails because `.venv` of this worktree is a link. No Dockerfile was changed.
++- During the run the `docker0` interface of the shared machine disappeared (`adding interface ... to bridge docker0 failed: Device does not exist`). It was not touched here. The real-infrastructure groups ran again on a network of this lane, which is removed. `test_ws03f5_edge_keepalive` builds an image and could not.
++- Two reds of the first round were ours and are fixed in the code: a word of the store that a test of WS-13.F7 forbids, and one more check of the bearer than needed (`test_mvp_212`).
 +
 +## Proposed rulings
 +
@@ -319,6 +337,20 @@ index 0000000..1c222d0
 +4. The bound on unread bodies covers the orchestrator too, and a chat message without a valid bearer then gets 401, not 429 - same fault, and the app renews the token and sends the message again - cost if wrong: such a request loses a more exact message ("token expired").
 +5. The size limits are in the apps, the 1 MB of the Caddyfile stays - the app refuses by Content-Length before it reads, and Caddy streams - cost if wrong: Caddy passes up to 1 MB on to an app that refuses it.
 +6. The documents workflow runs every unit suite and no list of files - a list goes out of date - cost if wrong: some CI minutes.
++
++## Changed tests of others
++
++`test_service_conformance.py` and `test_if01_runtime_adoption.py` (the flags of notification-service), `test_mvp_225` (three published services), `test_mvp_042` (the matcher of the route), `test_mvp_072` (the index has the list), `test_mvp_038` (new case).
++
++## Not covered on purpose
++
++- Callers with a valid bearer have only the limiter: a registered account can hold many unread bodies of 64 KB in user-service.
++- A flood of the preflight or of user-service still costs event-loop time: 1000 connections of preflights gave a detection a median of 751 ms.
++
++## Hand-offs
++
++- To the next live run: run `tests/e2e/test_ws13_f11_browser_access.py` in both profiles.
++- To the owner of the machine: `docker0` is missing, so a container on the default network does not start.
 +
 +## Not verified
 +
@@ -571,7 +603,7 @@ index 1892fdb..4bfe09d 100644
  
  
 diff --git a/src/solace_infrastructure/runtime/bootstrap.py b/src/solace_infrastructure/runtime/bootstrap.py
-index 588ff32..76ad247 100644
+index 588ff32..19febd0 100644
 --- a/src/solace_infrastructure/runtime/bootstrap.py
 +++ b/src/solace_infrastructure/runtime/bootstrap.py
 @@ -8,10 +8,11 @@ FastAPI app the same way:
@@ -603,7 +635,7 @@ index 588ff32..76ad247 100644
  from solace_security.phi_codec import PHICodec, PHIConfigError, get_phi_codec
  from solace_security.production_guards import ProductionGuards
 -from solace_security.rate_limit import install_rate_limiting
-+from solace_security.rate_limit import caller_of, install_rate_limiting
++from solace_security.rate_limit import address_of, install_rate_limiting
  from solace_security.service_auth import (
      ServiceAuthSettings,
      ServiceTokenManager,
@@ -636,7 +668,7 @@ index 588ff32..76ad247 100644
 +    app.add_middleware(
 +        RequestBodyLimitMiddleware,
 +        max_body_bytes=spec.max_request_body_bytes,
-+        unread=UnreadBodies(caller_of(spec), max_body_bytes=public_limit) if published else None,
++        unread=UnreadBodies(address_of(spec), max_body_bytes=public_limit) if published else None,
 +        public_paths=spec.public_paths,
 +        max_public_body_bytes=public_limit,
 +    )
@@ -653,7 +685,7 @@ index 588ff32..76ad247 100644
  
  
 diff --git a/src/solace_infrastructure/runtime/http.py b/src/solace_infrastructure/runtime/http.py
-index 964b3b6..6d7fddc 100644
+index 964b3b6..4b12e25 100644
 --- a/src/solace_infrastructure/runtime/http.py
 +++ b/src/solace_infrastructure/runtime/http.py
 @@ -20,12 +20,14 @@
@@ -688,7 +720,7 @@ index 964b3b6..6d7fddc 100644
  )
  from solace_infrastructure.runtime.metrics import HTTP_DURATION, HTTP_REQUESTS, METRICS_PATH
  from solace_infrastructure.runtime.spec import ServiceRuntimeSpec, StartupDependencyError
-+from solace_security.rate_limit import carries_messages, is_below
++from solace_security.rate_limit import carries_messages, has_valid_bearer, is_below
  
  REQUEST_ID_HEADER = "X-Request-ID"
  CORRELATION_ID_HEADER = "X-Correlation-ID"
@@ -723,14 +755,14 @@ index 964b3b6..6d7fddc 100644
 +# FastAPI reads a body before it asks who calls, so a stranger could fill the memory with bodies that never end
 +# (WS-13.F11). An honest body is unread for some milliseconds, so the places of one address are enough for a whole clinic.
 +MAX_UNREAD_BODIES_PER_ADDRESS = 16
-+# Over all addresses: how much memory the unread bodies of strangers may take, each counted at its limit.
++# Over all addresses: how much memory the unread bodies may take before a stranger gets no place, each counted at its limit.
 +MAX_UNREAD_ANONYMOUS_BYTES = 64 * 1024 * 1024
 +_TOO_MANY_OPEN_RETRY_SECONDS = 5
 +
  # Pydantic error types whose built-in message is built from the schema only, never from the
  # input, so it is safe to show. Every other type (including union_tag_invalid and
  # uuid_parsing, which quote the input, value_error/assertion_error, whose text a validator
-@@ -401,15 +418,62 @@ async def _receive_nothing() -> Message:
+@@ -401,15 +418,61 @@ async def _receive_nothing() -> Message:
      return {"type": "http.disconnect"}
  
  
@@ -763,41 +795,40 @@ index 964b3b6..6d7fddc 100644
 +
 +
 +class UnreadBodies:
-+    """The places for bodies that have begun and not ended, of callers without a valid bearer.
++    """The places for bodies that have begun and not ended.
 +
 +    An address has ``MAX_UNREAD_BODIES_PER_ADDRESS`` of them, and all addresses together as many as fit into
-+    ``MAX_UNREAD_ANONYMOUS_BYTES``. ``caller_of`` gives ``ip:<address>`` for a request without a valid bearer; any other
-+    caller needs no place, so a chat message of a signed-in user is never refused here.
++    ``MAX_UNREAD_ANONYMOUS_BYTES``. A caller with a valid bearer gets in without a place when there is none left, so a chat
++    message of a signed-in user is never refused here. The bearer is looked at only then.
 +    """
 +
-+    def __init__(self, caller_of: Callable[[Request], str], *, max_body_bytes: int) -> None:
-+        self._caller_of = caller_of
++    def __init__(self, address_of: Callable[[Request], str], *, max_body_bytes: int) -> None:
++        self._address_of = address_of
 +        self._total = max(1, MAX_UNREAD_ANONYMOUS_BYTES // max_body_bytes)
 +        self._open = 0
 +        self._held: Counter[str] = Counter()
 +
 +    def take(self, scope: Scope) -> Callable[[], None] | None:
 +        """The function that gives the place back, or None when there is none left."""
-+        caller = self._caller_of(Request(scope))
-+        if not caller.startswith("ip:"):
-+            return lambda: None
-+        if self._held[caller] >= MAX_UNREAD_BODIES_PER_ADDRESS or self._open >= self._total:
-+            return None
++        request = Request(scope)
++        address = self._address_of(request)
++        if self._held[address] >= MAX_UNREAD_BODIES_PER_ADDRESS or self._open >= self._total:
++            return (lambda: None) if has_valid_bearer(request) else None
 +        self._open += 1
-+        self._held[caller] += 1
-+        return partial(self._give_back, caller)
++        self._held[address] += 1
++        return partial(self._give_back, address)
 +
-+    def _give_back(self, caller: str) -> None:
++    def _give_back(self, address: str) -> None:
 +        self._open -= 1
-+        self._held[caller] -= 1
-+        if not self._held[caller]:
-+            del self._held[caller]
++        self._held[address] -= 1
++        if not self._held[address]:
++            del self._held[address]
 +
 +
  class RequestBodyLimitMiddleware:
      """Pure-ASGI request body cap (HTT-2): 413 ``REQUEST_TOO_LARGE`` over ``max_body_bytes``.
  
-@@ -425,42 +489,63 @@ class RequestBodyLimitMiddleware:
+@@ -425,42 +488,63 @@ class RequestBodyLimitMiddleware:
  
      So the app never receives more than ``max_body_bytes`` of body. Other scope types (WebSocket,
      lifespan) pass through unchanged.
@@ -867,7 +898,7 @@ index 964b3b6..6d7fddc 100644
              if message["type"] == "http.response.start":
                  app_started = True
              await send(message)
-@@ -470,9 +555,12 @@ class RequestBodyLimitMiddleware:
+@@ -470,9 +554,12 @@ class RequestBodyLimitMiddleware:
          except Exception:
              if not cut_off or app_started:
                  raise
@@ -882,7 +913,7 @@ index 964b3b6..6d7fddc 100644
  
  
  # --------------------------------------------------------------------------- error bodies
-@@ -705,15 +793,31 @@ def cors_allowed_origins(spec: ServiceRuntimeSpec) -> list[str]:
+@@ -705,15 +792,31 @@ def cors_allowed_origins(spec: ServiceRuntimeSpec) -> list[str]:
      return origins
  
  
@@ -917,7 +948,7 @@ index 964b3b6..6d7fddc 100644
          allow_origins=["*"] if wildcard else list(origins),
          allow_credentials=not wildcard,
          allow_methods=list(CORS_ALLOW_METHODS),
-@@ -732,6 +836,7 @@ __all__ = [
+@@ -732,6 +835,7 @@ __all__ = [
      "UNMATCHED_ROUTE",
      "RequestBodyLimitMiddleware",
      "RequestContextMiddleware",
@@ -966,7 +997,7 @@ index 237a8db..6eda966 100644
  
  class StartupDependencyError(RuntimeError):
 diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
-index 4eaa41b..ab68756 100644
+index 4eaa41b..e8d4a64 100644
 --- a/src/solace_security/rate_limit.py
 +++ b/src/solace_security/rate_limit.py
 @@ -28,6 +28,7 @@ It stays decoupled from both the limiter implementation and the auth stack:
@@ -977,7 +1008,15 @@ index 4eaa41b..ab68756 100644
  """
  from __future__ import annotations
  
-@@ -95,6 +96,15 @@ AUTH_ROUTE_LIMITS: Mapping[str, int] = MappingProxyType(
+@@ -35,6 +36,7 @@ import asyncio
+ import json
+ import os
+ from collections.abc import Awaitable, Callable, Iterable, Mapping
++from functools import partial
+ from types import MappingProxyType
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -95,6 +97,15 @@ AUTH_ROUTE_LIMITS: Mapping[str, int] = MappingProxyType(
      }
  )
  
@@ -993,7 +1032,7 @@ index 4eaa41b..ab68756 100644
  _AUTH_PREFIX = "/api/v1/auth/"
  _EXACT_ROUTES: Mapping[str, str] = MappingProxyType(
      {
-@@ -212,6 +222,11 @@ def _default_principal(request: Request, trusted_proxy_hops: int | None = None)
+@@ -212,6 +223,11 @@ def _default_principal(request: Request, trusted_proxy_hops: int | None = None)
      return f"ip:{client_ip(request, trusted_proxy_hops)}"
  
  
@@ -1005,7 +1044,7 @@ index 4eaa41b..ab68756 100644
  class RateLimitMiddleware(BaseHTTPMiddleware):
      """Enforce per-caller request limits and surface Retry-After on 429."""
  
-@@ -226,6 +241,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -226,6 +242,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          trusted_proxy_hops: int | None = None,
          route_resolver: Callable[[Request], str | None] | None = None,
          auth_route_predicate: Callable[[str], bool] | None = None,
@@ -1013,7 +1052,7 @@ index 4eaa41b..ab68756 100644
      ) -> None:
          super().__init__(app)
          self._limiter = limiter
-@@ -239,12 +255,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -239,12 +256,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          self._route_resolver = route_resolver
          self._auth_route_predicate = auth_route_predicate
          self._exempt = frozenset(exempt_paths) if exempt_paths is not None else _DEFAULT_EXEMPT
@@ -1028,7 +1067,7 @@ index 4eaa41b..ab68756 100644
  
      async def dispatch(
          self, request: Request, call_next: Callable[[Request], Awaitable[Response]]
-@@ -283,6 +300,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -283,6 +301,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                  method=request.method,
                  principal=kind if kind in ("user", "ip") else "other",
              )
@@ -1037,7 +1076,7 @@ index 4eaa41b..ab68756 100644
              return await self._refuse(request, result.to_headers())
  
          response = await call_next(request)
-@@ -295,7 +314,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -295,7 +315,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          body = _over_limit_body(request.url.path, getattr(request.state, _LOCALE_STATE, None))
          app = request.scope.get("app")
          registered = getattr(app.state, _REFUSED_HOOK_STATE, None) if app is not None else None
@@ -1046,7 +1085,7 @@ index 4eaa41b..ab68756 100644
              hook, max_body_bytes, on_failure = registered
  
              async def read_body(limit: int = max_body_bytes) -> bytes | None:
-@@ -414,7 +433,8 @@ async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | N
+@@ -414,7 +434,8 @@ async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | N
      return None
  
  
@@ -1056,7 +1095,7 @@ index 4eaa41b..ab68756 100644
      return path.rstrip("/") in _MESSAGE_PATHS
  
  
-@@ -428,7 +448,7 @@ def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
+@@ -428,7 +449,7 @@ def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
      body: dict[str, Any] = {
          "error": {"code": "RATE_LIMIT_EXCEEDED", "message": "Too many requests. Please retry later."}
      }
@@ -1065,7 +1104,7 @@ index 4eaa41b..ab68756 100644
          served = crisis_resource_set(resolve_locale(locale))
          body["crisis_resources"] = list(served.resources)
          body["resources_version"] = served.version
-@@ -449,6 +469,10 @@ def classify_route(path: str) -> tuple[str | None, bool]:
+@@ -449,6 +470,10 @@ def classify_route(path: str) -> tuple[str | None, bool]:
          return name, True
      if path == _CHAT_PATH:
          return _CHAT_ROUTE, False
@@ -1076,7 +1115,7 @@ index 4eaa41b..ab68756 100644
      return None, path.startswith(_AUTH_PREFIX)
  
  
-@@ -469,7 +493,7 @@ def _limit_overrides() -> dict[str, int]:
+@@ -469,7 +494,7 @@ def _limit_overrides() -> dict[str, int]:
      if not isinstance(overrides, dict):
          raise ValueError(f"{OVERRIDES_ENV} must be a JSON object of route name to per-minute limit")
      for route, limit in overrides.items():
@@ -1085,7 +1124,7 @@ index 4eaa41b..ab68756 100644
              raise ValueError(f"{OVERRIDES_ENV} names an unknown route: {route!r}")
          if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
              raise ValueError(f"{OVERRIDES_ENV} needs an integer of 1 or more for {route!r}")
-@@ -477,7 +501,7 @@ def _limit_overrides() -> dict[str, int]:
+@@ -477,7 +502,7 @@ def _limit_overrides() -> dict[str, int]:
  
  
  def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLimiter:
@@ -1094,7 +1133,7 @@ index 4eaa41b..ab68756 100644
  
      A route that already has a policy keeps it and only its limit changes: a second policy on the
      same route would let the stricter of the two win, whatever the override says.
-@@ -496,7 +520,7 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
+@@ -496,7 +521,7 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
      overrides = _limit_overrides()
      limiter = create_solace_rate_limiter(redis_client=redis_client)
      built_in = {_CHAT_ROUTE: "chat-per-user", "auth-login": "auth-per-ip"}
@@ -1103,7 +1142,7 @@ index 4eaa41b..ab68756 100644
          policy = limiter.get_policy(built_in[route]) if route in built_in else None
          if policy is not None:
              policy.limit = limit
-@@ -508,7 +532,7 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
+@@ -508,7 +533,7 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
                  window=RateLimitWindow.MINUTE,
                  scope=RateLimitScope.IP,
                  route_name=route,
@@ -1112,7 +1151,7 @@ index 4eaa41b..ab68756 100644
              )
          )
      if overrides:
-@@ -563,11 +587,13 @@ class _LimiterRedis:
+@@ -563,14 +588,36 @@ class _LimiterRedis:
  
  
  def _ignores_bearer(path: str) -> bool:
@@ -1127,7 +1166,51 @@ index 4eaa41b..ab68756 100644
      return is_auth and route not in _BEARER_AUTH_ROUTES and not path.startswith(_MFA_ENROLL_PREFIX)
  
  
-@@ -599,6 +625,20 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
++def _valid_bearer(request: Request) -> Any | None:
++    """The validation result of a signature-valid access token of the request, else None."""
++    scheme, _, token = request.headers.get("authorization", "").partition(" ")
++    if scheme.lower() == "bearer" and token.strip():
++        try:
++            from solace_security.middleware import _get_jwt_manager
++
++            result = _get_jwt_manager().validate_access_token(token.strip())
++            if result.success and result.user_id:
++                return result
++        except Exception as exc:
++            logger.debug("rate_limit_bearer_unusable", error_type=type(exc).__name__)
++    return None
++
++
++def has_valid_bearer(request: Request) -> bool:
++    """Whether the request brings a signature-valid access token. The route still authenticates."""
++    return _valid_bearer(request) is not None
++
++
+ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
+     """``user:<sub>`` for a signature-valid access token, else ``ip:<client address>``.
+ 
+@@ -583,22 +630,28 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
+     def resolve(request: Request) -> str:
+         if _ignores_bearer(request.url.path):
+             return _default_principal(request, trusted_proxy_hops)
+-        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+-        if scheme.lower() == "bearer" and token.strip():
+-            try:
+-                from solace_security.middleware import _get_jwt_manager
+-
+-                result = _get_jwt_manager().validate_access_token(token.strip())
+-                if result.success and result.user_id:
+-                    setattr(request.state, _LOCALE_STATE, getattr(getattr(result, "payload", None), "loc", None))
+-                    return f"user:{result.user_id}"
+-            except Exception as exc:
+-                logger.debug("rate_limit_bearer_unusable", error_type=type(exc).__name__)
+-        return _default_principal(request, trusted_proxy_hops)
++        result = _valid_bearer(request)
++        if result is None:
++            return _default_principal(request, trusted_proxy_hops)
++        setattr(request.state, _LOCALE_STATE, getattr(getattr(result, "payload", None), "loc", None))
++        return f"user:{result.user_id}"
+ 
      return resolve
  
  
@@ -1135,20 +1218,19 @@ index 4eaa41b..ab68756 100644
 +    return any(is_strict_environment(env) for env in (spec.environment, os.environ.get("ENVIRONMENT", "development")))
 +
 +
-+def caller_of(spec: ServiceRuntimeSpec) -> PrincipalResolver:
-+    """Who sends a request to the service of ``spec``, as its limiter sees it: ``user:<id>`` of a valid bearer, else
-+    ``ip:<client address>``.
++def address_of(spec: ServiceRuntimeSpec) -> PrincipalResolver:
++    """The client address of a request to the service of ``spec``, as its limiter sees it.
 +
 +    Raises:
 +        ValueError: when ``TRUSTED_PROXY_HOPS`` is malformed.
 +    """
-+    return _user_or_ip(_trusted_hops(os.environ, strict=_is_strict(spec)))
++    return partial(client_ip, trusted_proxy_hops=_trusted_hops(os.environ, strict=_is_strict(spec)))
 +
 +
  def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
      """Mount ``middleware`` outermost, but inside any CORS middleware that is already there.
  
-@@ -607,7 +647,8 @@ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
+@@ -607,7 +660,8 @@ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
      """
      if app.middleware_stack is not None:
          raise RuntimeError("install_rate_limiting must be called before the application starts")
@@ -1158,7 +1240,7 @@ index 4eaa41b..ab68756 100644
      app.user_middleware.insert(cors[-1] + 1 if cors else 0, middleware)
  
  
-@@ -629,7 +670,7 @@ def install_rate_limiting(
+@@ -629,7 +683,7 @@ def install_rate_limiting(
          ValueError: when ``TRUSTED_PROXY_HOPS`` or ``RATE_LIMIT_OVERRIDES_JSON`` is malformed.
      """
      environments = (spec.environment, os.environ.get("ENVIRONMENT", "development"))
@@ -1167,7 +1249,7 @@ index 4eaa41b..ab68756 100644
      if not force and not strict and any(env.strip().lower().startswith("test") for env in environments):
          return
  
-@@ -653,6 +694,7 @@ def install_rate_limiting(
+@@ -653,6 +707,7 @@ def install_rate_limiting(
              trusted_proxy_hops=hops,
              route_resolver=lambda request: classify_route(request.url.path)[0],
              auth_route_predicate=lambda path: classify_route(path)[1],
@@ -1839,10 +1921,10 @@ index 0000000..52b9859
 +        assert resolved.status_code == 200, f"resolve: HTTP {resolved.status_code}"
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py b/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py
 new file mode 100644
-index 0000000..3b710c9
+index 0000000..f423b14
 --- /dev/null
 +++ b/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,166 @@
 +"""WS-13.F11: the browser app reaches the crisis alerts through the repository's Caddyfile in the pinned image.
 +
 +Behind it runs the app of notification-service as ``main`` builds it, on a port of this host, with its stores in memory.
@@ -1850,6 +1932,7 @@ index 0000000..3b710c9
 +from __future__ import annotations
 +
 +import asyncio
++import http.client
 +import secrets
 +import shutil
 +import socket
@@ -1897,23 +1980,29 @@ index 0000000..3b710c9
 +    monkeypatch.delenv("REDIS_URL", raising=False)
 +    app = create_service_app(main.SPEC, lifespan=main.lifespan, title="t", routers=[(notification_router, ""), (crisis_router, "")])
 +    install_rate_limiting(app, main.SPEC, force=True)
++    app.state.reached = reached = []  # (method, path) of every request that the edge let through to the service
++
++    async def recorded(scope, receive, send):
++        reached.append((scope.get("method", scope["type"]), scope["path"]))
++        await app(scope, receive, send)
++
 +    app.state.runtime = ServiceRuntime(main.SPEC)  # for /live, which Caddy asks; the lifespan is off
 +    app.state.crisis_alerts, app.state.clock = InMemoryCrisisAlertRepository(), FixedClock()
 +    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
 +        user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=["clinician"], permissions=[], mfa=True)
 +    sock = socket.create_server(("0.0.0.0", 0))  # noqa: S104 - the container reaches it on the address of the docker bridge
-+    server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="critical", access_log=False))
++    server = uvicorn.Server(uvicorn.Config(recorded, lifespan="off", log_level="critical", access_log=False))
 +    serving = asyncio.create_task(server.serve(sockets=[sock]))
 +    text = (REPO / "Caddyfile").read_text(encoding="utf-8")
 +    assert text.count("notification-service:8003") == 1
 +    caddyfile = tmp_path / "Caddyfile"
 +    caddyfile.write_text(text.replace("notification-service:8003", f"host.docker.internal:{sock.getsockname()[1]}"), encoding="utf-8")
 +    port, name = _free_port(), f"ws13f11-{secrets.token_hex(4)}"
-+    await asyncio.to_thread(
-+        _docker, "run", "-d", "--name", name, "--add-host", "host.docker.internal:host-gateway", "-p", f"127.0.0.1:{port}:8088",
-+        "-v", f"{caddyfile.as_posix()}:/etc/caddy/Caddyfile:ro", *(a for k, v in EDGE_ENV.items() for a in ("-e", f"{k}={v}")),
-+        CADDY_IMAGE)
 +    try:
++        await asyncio.to_thread(
++            _docker, "run", "-d", "--name", name, "--add-host", "host.docker.internal:host-gateway", "-p", f"127.0.0.1:{port}:8088",
++            "-v", f"{caddyfile.as_posix()}:/etc/caddy/Caddyfile:ro", *(a for k, v in EDGE_ENV.items() for a in ("-e", f"{k}={v}")),
++            CADDY_IMAGE)
 +        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=30,
 +                                     headers={"Host": "api.localhost:8088"}) as client:
 +            deadline = time.monotonic() + 60
@@ -1957,12 +2046,57 @@ index 0000000..3b710c9
 +    client, _ = edge
 +    answer = await client.post(f"{ALERTS}/{uuid4()}/acknowledge", content=b"x" * 20_000, headers={"Origin": APP_ORIGIN})
 +    assert (answer.status_code, answer.headers["access-control-allow-origin"]) == (413, APP_ORIGIN)
++
++
++def _ask_as_is(port: int, method: str, path: str, count: int, **headers: str) -> list[int]:
++    """The statuses of ``count`` requests with this very path: no client-side normalisation."""
++    codes = []
++    for _ in range(count):
++        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
++        try:
++            conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
++            for name, value in {"Host": "api.localhost:8088", **headers}.items():
++                conn.putheader(name, value)
++            conn.endheaders()
++            codes.append(conn.getresponse().status)
++        finally:
++            conn.close()
++    return codes
++
++
++OTHER_WAYS = {  # requests that Caddy matches to the route, or that the service answers without its limiter
++    "upper-case": ("GET", f"{ALERTS.replace('api', 'API')}/ack/x", {}),
++    "upper-case-list": ("GET", ALERTS.replace("crisis", "Crisis"), {}),
++    "double-slash": ("GET", f"/{ALERTS}/ack/x", {}),
++    "inner-double-slash": ("GET", f"{ALERTS.replace('/v1/', '/v1//')}/ack/x", {}),
++    "dot-segment": ("GET", f"/x/..{ALERTS}/ack/x", {}),
++    "encoded-dot-segment": ("GET", f"/x/%2e%2e{ALERTS}/ack/x", {}),
++    "single-dot": ("GET", f"/.{ALERTS}/ack/x", {}),
++    "encoded-letter": ("GET", f"{ALERTS.replace('crisis', '%63risis')}/ack/x", {}),
++    "double-slash-below": ("GET", f"{ALERTS}//ack/x", {}),
++    "options": ("OPTIONS", f"{ALERTS}/ack/x", {}),
++    "options-with-an-origin-only": ("OPTIONS", f"{ALERTS}/ack/x", {"Origin": APP_ORIGIN}),
++    "websocket": ("GET", f"{ALERTS}/ack/x", {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
++                                             "Sec-WebSocket-Key": "c3ludGhldGljLWtleS0xMg=="}),
++}
++
++
++@pytest.mark.parametrize("way", OTHER_WAYS)
++async def test_no_other_way_to_ask_gets_round_the_limiter(edge, way) -> None:
++    """Either the edge answers itself, or the service counts the request like any other."""
++    client, app = edge
++    method, path, headers = OTHER_WAYS[way]
++    app.state.reached.clear()
++    codes = await asyncio.to_thread(_ask_as_is, client.base_url.port, method, path, 125, **headers)
++    reached = [entry for entry in app.state.reached if entry[1] != "/live"]
++    print(way, sorted(set(codes)), len(reached))
++    assert codes[-1] == 429 or not reached, (codes[-1], reached[-1])
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f11_links_leave_connections_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f11_links_leave_connections_pg.py
 new file mode 100644
-index 0000000..97a7547
+index 0000000..2e2d7c3
 --- /dev/null
 +++ b/tests/realinfra/notification-alert-delivery/test_ws13_f11_links_leave_connections_pg.py
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,121 @@
 +"""WS-13.F11 on real PostgreSQL: a flood of acknowledgement links holds two connections at most, so the pager finds one."""
 +from __future__ import annotations
 +
@@ -1971,12 +2105,15 @@ index 0000000..97a7547
 +from uuid import uuid4
 +
 +import asyncpg
++import httpx
 +import pytest
 +import pytest_asyncio
++from fastapi import FastAPI
 +
 +import notification_repo_contract as contract
 +from notification_fakes import FixedClock
 +from solace_infrastructure.database.connection_manager import init_connection
++from src import api
 +from src.infrastructure import crisis_alert_repository
 +from src.infrastructure.crisis_alert_repository import PostgresCrisisAlertRepository
 +
@@ -2041,6 +2178,46 @@ index 0000000..97a7547
 +    episode = await contract.open_episode(repo, clock)
 +    raw = await repo.issue_ack_token(episode.alert_id, recipient_hash="a" * 64, now=clock(), ttl_seconds=86_400)
 +    assert (await repo.peek_ack_token(raw, now=clock())).alert_id == episode.alert_id
++
++
++class _FloodAfterThePeek(PostgresCrisisAlertRepository):
++    """After a link was found, a flood of other links takes every turn, for longer than a lookup waits for one."""
++
++    waiting: list[asyncio.Task]
++
++    async def peek_ack_token(self, raw, *, now):
++        episode = await super().peek_ack_token(raw, now=now)
++        if episode is not None:
++            self.waiting = [asyncio.create_task(self._look_up_slowly()) for _ in range(20)]
++            await asyncio.sleep(0.05)
++        return episode
++
++    async def _look_up_slowly(self) -> None:
++        async with self._link_turn():
++            await asyncio.sleep(0.6)
++
++
++async def test_an_acknowledgement_that_waits_behind_a_flood_is_made_and_leaves_no_row_of_a_lost_change(pool, monkeypatch) -> None:
++    """Only a link that was just found is acknowledged. It used to give up while it waited for its turn: nothing had been
++    asked of the store, but the audit trail said that the change may have been made."""
++    monkeypatch.setattr(crisis_alert_repository, "LINK_WAIT_SECONDS", 0.2)
++    rows: list[tuple] = []
++
++    async def audit(event_type, **fields):
++        rows.append((fields["action"], fields["outcome"].value, fields.get("details")))
++
++    monkeypatch.setattr(api, "audit", audit)
++    repo, app = _FloodAfterThePeek(pool), FastAPI()
++    app.state.crisis_alerts, app.state.clock = repo, FixedClock()
++    app.include_router(api.crisis_router)
++    episode = await contract.open_episode(repo, app.state.clock)
++    raw = await repo.issue_ack_token(episode.alert_id, recipient_hash="a" * 64, now=app.state.clock(), ttl_seconds=86_400)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://probe") as client:
++        answer = await client.post(f"/api/v1/notifications/crisis-alerts/ack/{raw}", data={"level": episode.max_level})
++    lost = [r for r in await asyncio.gather(*repo.waiting, return_exceptions=True) if isinstance(r, TimeoutError)]
++    assert lost, "the flood waited for no turn, so this case shows nothing"
++    assert (answer.status_code, rows) == (200, [("acknowledge", "success", None)])
++    assert (await repo.get(episode.alert_id)).status == "acknowledged"
 diff --git a/tests/solace_security/test_ws13_f11_crisis_alert_limits.py b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
 new file mode 100644
 index 0000000..9d0d2a2

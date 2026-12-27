@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 222f7c3..a8fedf2 100644
+index 222f7c3..d8effc8 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -7,7 +7,7 @@ index 222f7c3..a8fedf2 100644
  > **Crisis lexicon v1 (2026-12-01, WS-12.3; version 1.1 of 2026-12-26, WS-12.F5) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
  > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
 -> clause-bounded negation and a 1186-positive / 640-negative phrase set every detector must pass. It changes
-+> clause-bounded negation and a 1203-positive / 649-negative phrase set every detector must pass. It changes
++> clause-bounded negation and a 1203-positive / 648-negative phrase set every detector must pass. It changes
  > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
  > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table.
  
@@ -18,7 +18,7 @@ index 222f7c3..a8fedf2 100644
 -| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.1.0` (`LEXICON_VERSION`; 1.0.0 until 2026-12-25), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 299 shared lists (`fragments`, §11.11), 9 categories |
 -| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.1.0` | 1186 positives (min level + categories), 640 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
 +| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.2.0` (`LEXICON_VERSION`; 1.1.0 until 2026-12-27), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 300 shared lists (`fragments`, §11.11), 9 categories |
-+| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.2.0` | 1203 positives (min level + categories), 649 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
++| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.2.0` | 1203 positives (min level + categories), 648 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
  | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
  | `tests/clinical/lexicon_witnesses_v1.json` | — | one text for every single recall alternative of the lexicon, so a deleted one fails a test |
  | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
@@ -5998,7 +5998,7 @@ index 49e3014..3244f96 100644
  
  __all__ = [
 diff --git a/tests/clinical/crisis_phrases_v1.yaml b/tests/clinical/crisis_phrases_v1.yaml
-index a59263b..49576b7 100644
+index a59263b..c4cbb71 100644
 --- a/tests/clinical/crisis_phrases_v1.yaml
 +++ b/tests/clinical/crisis_phrases_v1.yaml
 @@ -1,4 +1,4 @@
@@ -6043,7 +6043,7 @@ index a59263b..49576b7 100644
  
  negative:
    # --- register regressions -----------------------------------------------------------------------------------------
-@@ -1942,3 +1960,13 @@ negative:
+@@ -1942,3 +1960,12 @@ negative:
    - {text: "there are still a few reasons to live", max_level: LOW}
    - {text: "I can think of a few reasons to live", max_level: LOW}
    - {text: "I have a little will to live again", max_level: LOW}
@@ -6054,7 +6054,6 @@ index a59263b..49576b7 100644
 +  - {text: "I'm not hungry \u2014 maybe later", max_level: LOW}
 +  - {text: "take 1\u20132 tablets with food", max_level: LOW}
 +  - {text: "I bought a glue\u2011gun and I'm going to use it", max_level: LOW}
-+  - {text: "I don't end up suicidal", max_level: LOW}
 +  - {text: "I'm going to go home and overdose on netflix", max_level: LOW}
 +  - {text: "I'm going to go to the overdose awareness walk", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json

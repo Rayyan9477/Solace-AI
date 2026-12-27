@@ -69,21 +69,22 @@ index 899ebd1..da8c599 100644
  ---
  
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index b5e6572..08b198e 100644
+index b5e6572..8f0c0a7 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
-@@ -184,6 +184,10 @@ the level of the plan is.
+@@ -184,6 +184,11 @@ the level of the plan is.
    operator: a recovery code logs them in but does not move the second factor
    to a new phone
    ([clinician onboarding](runbooks/clinician-onboarding.md#a-lost-second-factor)).
 +- The phone number of a clinician or admin is set when the account is made. They
 +  cannot change it in the app, on purpose, and no command changes it yet: pages
-+  are emails and still arrive, the extra SMS goes to the old number
++  are emails and still arrive, the extra SMS goes to the old number. The clinic's
++  own records take the new number, after a proof of who is asking
 +  ([clinician onboarding](runbooks/clinician-onboarding.md#a-clinician-with-a-new-phone-number)).
  - Linking a Google account asks for the password only, and the link stays when the
    second factor is not given; a sign-in with it still asks for that factor. A person
    cannot see or remove a single link yet, only all of them with a new password.
-@@ -323,10 +327,11 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
+@@ -323,10 +328,11 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
    on-call list.** The runbook ends the old credentials, with the links to Google accounts,
    and corrects the list before Caddy starts. The people concerned find that the password is
    refused, and "Forgot password" helps.
@@ -184,10 +185,10 @@ index 4cf8460..a78c165 100644
  Without a valid sign-in there is no address to go back to, so these two are JSON and no redirect:
 diff --git a/docs/mvp/exec-state/reports/WS-14.F7-report.md b/docs/mvp/exec-state/reports/WS-14.F7-report.md
 new file mode 100644
-index 0000000..2b3cec9
+index 0000000..407f462
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-14.F7-report.md
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,190 @@
 +# WS-14.F7 report: admission, age, care team, phone, on call
 +
 +Base tree `1a3262cb3019beac20588af45ef01347614df977`; the head tree is in the lane result and `snapshots.log`. All five points and all six
@@ -327,6 +328,57 @@ index 0000000..2b3cec9
 +- An operator command that changes the number of a clinician or admin: `scripts.set_staff_phone --user-id UUID --phone E164 --operator NAME
 +  [--confirm]`, for the roles CLINICIAN and ADMIN only, with an audit row that has no number, and without the row no change. It can write
 +  with `PostgresUserRepository.update_profile(phone_number=...)`. Then the runbook section and the known limitation change with it.
++
++GREEN and regression, full suites after the fix: `services/user-service/tests` 3124 passed; with containers `accounts-roster-consent-erasure`
++268, `identity-auth-mfa` 132, `tests/migrations` 145 passed; `tests/contracts` and `tests/security` 247 passed; `tests/deploy` 1187 passed,
++117 skipped; `tests/bootstrap` 770 passed, 185 skipped (both need `SOLACE_REQUIRE_REALINFRA=1`); `tests/solace_security` 5587 passed. Two
++mutations on a copy, both caught: without the shared lock (4 failed), and the account read before the lock (2 failed).
++
++The bridge `docker0` of the shared machine was gone during this round, so no container could start on the default network. The container suites
++ran on a network of this lane, through a pytest plugin outside the repository; no file of the repository changed for it.
++
++Not closed, by reading only: a person who erases their account and registers again in the same moment can get an account although the erasure takes
++the admission off the list. An operator admitted them and nobody withdrew it, so the list lets nobody in whom it should not; a lock in the
++erasure could deadlock with the registration on the unique index.
++
++## Fix round 2
++
++| Finding | State |
++|---|---|
++| R0-SPEC-1 the number of staff | **Open for the controller**: no decision came with this round. The refusal stays, no code changed |
++| R1-MINOR-1 a new number written down without a proof | Fixed in the onboarding runbook and the known limitations, with two brothers |
++
++**SPEC-1.** The finding calls the reason sound and leaves two ways, and both are the controller's: log the Ruling (text in fix round 1) with the
++hand-off of the operator command, or have the refusal taken out (what to delete is in fix round 1 too). Ruling 3 binds this lane, so
++the lane cannot accept its own exception. Until the Ruling is logged this is a departure from ruling 3. One line more for the hand-off of
++`scripts.set_staff_phone`: its runbook section keeps the three steps below, and the command runs after step 1 only.
++
++**MINOR-1.** "A clinician with a new phone number" now asks for the proof first: call back on the old number, or see them in person, and a second
++person confirms. Only then is the new number written down, with the date and who confirmed it, and the old one struck; from then on neither
++the old number nor the number of the onboarding is good for a call back. If a check fails nothing is written down. The steps before a
++reset say the same: the number of the onboarding only while no newer one was written down, no struck number, and none that was written down
++in the last 14 days (before: "in the last days").
++
++The class is contact data that an operator changes, or trusts, on the word of whoever asks. Two more places had it:
++
++- "A lost or expired link" made a new account with another address on request. That account gets the pages and patients of the old one, so the
++  same checks now come first.
++- A patient who lost the second factor "gets the same checks", and since this task a patient can change the number in their account with a session
++  alone. The call back goes to the number in the clinic's records, never to that one.
++
++RED: 3 failed, 16 passed (`test_ws14_f7_phone.py`: the proof before the record; the number that a reset may use; the proof before a new
++account). GREEN: 19 passed. These tests read the text of the runbook; nothing makes an operator follow it.
++
++Changed: `docs/runbooks/clinician-onboarding.md`, `docs/KNOWN-LIMITATIONS.md`, `services/user-service/tests/test_ws14_f7_phone.py`, this report.
++
++Ruling to log: Ruling: a number that was written down less than 14 days ago is no proof before a reset of the second factor - the rule said "in the
++last days", which nobody can check - a clinician who changes the number and loses the second factor within two weeks has to be seen in person.
++
++Regression, full suites: `services/user-service/tests` 3127 passed; `tests/contracts` and `tests/security` 247; `tests/deploy` 1187 passed, 117
++skipped; `tests/bootstrap` 770 passed, 185 skipped (both need `SOLACE_REQUIRE_REALINFRA=1`); `tests/solace_security` 5587 passed.
++With containers: `identity-auth-mfa` 132 passed, `accounts-roster-consent-erasure` 268 passed, `tests/migrations` 145 passed. `docker0` is still gone,
++so the containers ran on a network of this lane again. The first run of `tests/migrations` had 6 failures with `bridge docker0 failed: Device does not
++exist`: those cases start containers past the plugin. With the plugin covering them too, the whole suite passed. No file of the repository changed for it.
 diff --git a/docs/release/PRR.md b/docs/release/PRR.md
 index 479b1e2..d8f6858 100644
 --- a/docs/release/PRR.md
@@ -402,7 +454,7 @@ index c6251a5..3798fd5 100644
  For a new ADMIN, after the first three lines of the block above, which define `api`, `as_admin` and `V1`. The password is set with the
  token of the link, and the answer of the login has an `enrollment_token`. The answer of `enroll/start` has the `secret` for the
 diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
-index e139d6e..e59f3d8 100644
+index e139d6e..6a3030e 100644
 --- a/docs/runbooks/clinician-onboarding.md
 +++ b/docs/runbooks/clinician-onboarding.md
 @@ -1,4 +1,4 @@
@@ -411,7 +463,23 @@ index e139d6e..e59f3d8 100644
  
  Only an operator creates CLINICIAN and ADMIN accounts, with a command inside the user-service container (D-13). No
  public route does it. Clinicians on the on-call roster get the crisis pages, so treat this as a safety procedure.
-@@ -96,12 +96,40 @@ authenticator app. If the admin cannot do that, crisis pages still go out to the
+@@ -79,10 +79,11 @@ The clinician can ask for a new link themselves: "Forgot password" in the app, o
+ 30 minutes, and sets the first password as well. The answer is the same for every address, so if no mail comes, check the
+ address with the clinician and look in the spam folder. Three mails an hour go to one address.
+ 
+-Only if that mailbox cannot be reached any more, or the address was wrong, create a new account with another address of the
+-clinician. Do that at once for a wrong address: crisis pages go to it. If the old account was on call, put the new one on
+-call before you take the old one off (step 3); until then the old one still gets pages. Tell the engineering team about the
+-unused account so that it can be removed.
++Only if that mailbox cannot be reached any more, or the address was wrong, the clinician needs a new account with another address.
++Prove who is asking first, with the checks 1 to 3 of [a lost second factor](#a-lost-second-factor): the new account gets their pages
++and patients. Then create a new account (step 1), without delay for a wrong address: crisis pages go to it. If the old account was
++on call, put the new one on call before you take the old one off (step 3); until then the old one still gets pages. Tell the
++engineering team about the unused account so that it can be removed.
+ 
+ ## 3. On-call, backup and patients
+ 
+@@ -96,12 +97,48 @@ authenticator app. If the admin cannot do that, crisis pages still go out to the
  | Put on call as a backup | the same with `{"on_call": true, "backup": true}` |
  | Take off call | the same with `{"on_call": false, "backup": false}` |
  | Assign a patient | `POST /api/v1/admin/assignments` `{"clinician_id": "...", "user_id": "..."}` |
@@ -446,15 +514,39 @@ index e139d6e..e59f3d8 100644
 +
 +The app refuses the change with 403 and `PHONE_SET_BY_OPERATOR`: whoever got into a session could otherwise move the number. No command
 +changes it yet either. Pages still arrive, because they are emails. The extra SMS (only with `SMS_ENABLED=true`) goes to the old
-+number, so tell the engineering team the same day. Write the new number into the clinic's own records at once: you call back on it
-+before you reset [a lost second factor](#a-lost-second-factor).
++number, so tell the engineering team the same day.
++
++The clinic's own records need the new number too, because you call back on it before you reset
++[a lost second factor](#a-lost-second-factor). That makes this request worth as much as a reset to somebody who has the password:
++
++1. **Prove who is asking** before you write anything down. Call back on the old number, never on the new one or on a number from the request.
++   If the old number is not theirs any more, see them in person. In both cases a **second person** confirms it, as in point 3 of the reset.
++2. Only then write the new number into the records, with the date and who confirmed it, and strike the old one. From then on neither the old
++   number nor the number of the onboarding is good for a call back.
++3. If any of this fails, write nothing down and keep the old number. Somebody may have the password: ask the clinician, in person, to set a new one.
 +
  ## 4. Second factor
  
  Clinicians and admins set up a second factor (MFA) at their first login. The login gives them no access before that: the app
-@@ -208,3 +236,44 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
+@@ -129,8 +166,9 @@ A reset leaves the account with its password alone until the new second factor i
+ attacker who has that password. So **prove who is asking**, each time, also when you know the voice or are in a hurry:
  
- A patient who lost their second factor gets the same checks and the same command. They then log in with the password alone,
+ 1. Hang up, or do not answer the message. Call back on a phone number that was **already on file** before the request: the
+-   number of the account's onboarding, or the one that the clinic's own records have. **Never** use a number, a link or an
+-   address from the request itself, or one that was changed in the last days.
++   one that the clinic's own records have, or the number of the account's onboarding, but that one only while no newer one was written
++   down. **Never** use a number, a link or an address from the request itself, a number that is struck, or one that was
++   written down in the last 14 days: then see them in person instead of the call.
+ 2. On that call, ask them to confirm the request, what was lost, and when.
+ 3. A **second person**, who is not the one asking and not you, confirms it: a supervisor of the clinician, or another operator
+    who makes the same call. Write down who it was, and when, in the access record of your organisation. The audit trail holds
+@@ -206,5 +244,47 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
+ 3. Keep the ten new recovery codes, not on the phone, and throw the old ones away.
+ 4. Confirm that they can see their patients, and put them on call again if you took them off.
+ 
+-A patient who lost their second factor gets the same checks and the same command. They then log in with the password alone,
++A patient who lost their second factor gets the same checks and the same command. Call back on the number in the clinic's own records,
++never on the number in the patient's account: whoever is logged in can change that one. They then log in with the password alone,
  and can set a new second factor up in the app.
 +
 +## 5. Admit the people of the pilot
@@ -3044,14 +3136,16 @@ index 0000000..46026d1
 +        await asyncio.gather(task, return_exceptions=True)
 diff --git a/services/user-service/tests/test_ws14_f7_phone.py b/services/user-service/tests/test_ws14_f7_phone.py
 new file mode 100644
-index 0000000..105cb80
+index 0000000..2b1661e
 --- /dev/null
 +++ b/services/user-service/tests/test_ws14_f7_phone.py
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,161 @@
 +"""WS-14.F7: a person gives, reads and removes their own phone number, and a crisis page has it only with their consent."""
 +from __future__ import annotations
 +
++import re
 +import time
++from pathlib import Path
 +from types import SimpleNamespace
 +from uuid import uuid4
 +
@@ -3178,6 +3272,35 @@ index 0000000..105cb80
 +    await decide(True)
 +    assert (await world.client.put(ME, json={"phone_e164": ""}, headers=headers)).status_code == 200
 +    assert await shown() == (True, None)
++
++
++def _runbook(heading: str) -> str:
++    text = (Path(__file__).resolve().parents[3] / "docs/runbooks/clinician-onboarding.md").read_text(encoding="utf-8")
++    return " ".join(re.search(rf"^### {heading}$(.*?)(?=^#|\Z)", text, re.M | re.S)[1].split())
++
++
++def test_ws14_f7_a_new_staff_number_is_proved_before_it_is_written_down():
++    """The proof before a reset of the second factor calls back on it: a caller with only the password must not plant it."""
++    section = _runbook("A clinician with a new phone number")
++    proof, record = section.index("Prove who is asking"), section.index("write the new number")
++    assert proof < record and "at once" not in section[record:]
++    assert "old number" in section[proof:record] and "in person" in section[proof:record] and "second person" in section[proof:record]
++    assert "the date" in section[record:] and "strike the old one" in section[record:]
++    assert "number of the onboarding" in section[record:]
++
++
++def test_ws14_f7_a_call_back_before_a_reset_uses_no_number_that_is_struck_or_that_the_person_can_change():
++    checks = _runbook("A lost second factor").split("1. Hang up", 1)[1].split("2. On that call", 1)[0]
++    assert "already on file" in checks and "last 14 days" in checks
++    assert "only while no newer one was written down" in checks  # the number of the onboarding
++    patient = _runbook("A lost second factor").split("A patient who lost", 1)[1]
++    assert "never on the number in the patient's account" in patient  # PUT /users/me changes it
++
++
++def test_ws14_f7_a_new_address_is_proved_like_a_new_number():
++    """A new account for another mailbox gets the pages and the patients of the old one."""
++    section = _runbook("A lost or expired link")
++    assert section.index("Prove who is asking") < section.index("create a new account")
 diff --git a/src/solace_infrastructure/database/schema_check.py b/src/solace_infrastructure/database/schema_check.py
 index c8037a7..43c4f3e 100644
 --- a/src/solace_infrastructure/database/schema_check.py

@@ -1,8 +1,8 @@
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index b5e6572..46a44d0 100644
+index b5e6572..b108673 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
-@@ -192,6 +192,17 @@ the level of the plan is.
+@@ -192,6 +192,26 @@ the level of the plan is.
    account instead; the person gets back in with the address of the account and the new
    password ([API](api/auth.md#a-google-account-with-another-address)). The same holds
    after an operator reset.
@@ -13,18 +13,27 @@ index b5e6572..46a44d0 100644
 +  Google account was linked, stays, also when a new password has removed that link since.
 +- Somebody who knows an address can lock its account for 30 minutes with wrong
 +  passwords, again and again, and have up to 12 mails an hour with reset links sent to
-+  it. They cannot keep the owner out. After 10 mails in an hour, or 3 that one network
-+  asked for, the next goes out only when the last link has died. So a new request may
-+  bring no mail: the newest mail in the inbox works for 30 minutes, after that the next
-+  request brings another. A reset lifts the lock.
++  it. They cannot use up the way back with these mails. After 10 mails in an hour, or 3
++  that one network asked for, the next goes out only when the last link has died. So a
++  new request may bring no mail: the newest mail in the inbox works for 30 minutes,
++  after that the next request brings another. A mail that the mail service did not take
++  does not count. If the service reports a failed delivery, or gives no answer, the mail
++  may still arrive and its link counts, also when the mail server refused it. If it
++  never comes, the next one can take 30 minutes.
++- A reset lifts the lock, but does not stop the guessing. Whoever goes on sending wrong
++  passwords can lock it again within seconds, also before the owner has logged in: the
++  login then refuses the right password as if it was wrong. So log in at once after the
++  reset; who is logged in stays logged in. If the lock was faster, ask for a new link
++  and reset again. A lock ends by itself after 30 minutes; no operator command lifts a
++  lock.
  
  ---
  
 diff --git a/docs/api/auth.md b/docs/api/auth.md
-index 4cf8460..52cb2b1 100644
+index 4cf8460..82adbd1 100644
 --- a/docs/api/auth.md
 +++ b/docs/api/auth.md
-@@ -150,9 +150,12 @@ Answer: `202`, always the same, whether the address has an account or not:
+@@ -150,9 +150,15 @@ Answer: `202`, always the same, whether the address has an account or not:
  {"status": "accepted"}
  ```
  
@@ -32,18 +41,26 @@ index 4cf8460..52cb2b1 100644
 +An account gets an email with a link that works once, for 30 minutes. One client gets at most 3 an hour for one address, and all clients
 +together 10 an hour. A client is a network address, or an IPv6 network (/64). A request over these limits is mailed only while no link of the
 +account works, so nobody can keep the owner without a way back by asking for links: either the newest mail works, or the next request brings
-+one. That makes 12 mails an hour at most, unless the links are used. Each new link ends the older ones. The link opens
++one. That makes 12 mails an hour at most, unless the links are used. A mail that the mail service did not take (it could not be reached, or
++turned the request down) does not count, so the next request is mailed. If the service reports a failed delivery, or gives no answer, the
++mail may still arrive, so its link stays: over the limits, the next mail can then take up to 30 minutes, even if the last one never comes.
++Each new link ends the older ones. The link opens
  the web app at `/reset-password?token=...`; the app asks for the new password and sends the next request. Say "If this address has an
 -account, a link is on its way", and take the token out of the address bar (`history.replaceState`) before the page loads anything else.
 +account, a link is on its way. Use the newest mail", and take the token out of the address bar (`history.replaceState`) before the page loads anything else.
  
  Limit: 5 a minute.
  
-@@ -173,13 +176,19 @@ Answer: `200`. It gives no tokens, so log in next:
+@@ -172,14 +178,23 @@ Answer: `200`. It gives no tokens, so log in next:
+   account and your new password. If your Google account has the same address, you can sign in with Google again and link it with that
    password". Offer the password first: a Google account with [another address](#a-google-account-with-another-address) opens a new
    account. Without the field there was no link, and there is nothing to say.
- - It verifies the address and lifts the lock after wrong passwords. A suspended account stays suspended.
+-- It verifies the address and lifts the lock after wrong passwords. A suspended account stays suspended.
 -- It does not change the second factor: the next login asks for a code as before.
++- It verifies the address and lifts the lock after wrong passwords. A suspended account stays suspended. Somebody who goes on sending
++  wrong passwords can lock it again before the user has logged in, and the login then answers `401 INVALID_CREDENTIALS` for the right
++  password. So send the [login](#post-apiv1authlogin) with the new password directly after the `200`, without asking for it again. If that
++  is a 401, offer a new link: another reset lifts the lock again. A user who is logged in stays logged in while the account is locked.
 +- It does not change the second factor: the next login asks for a code as before. There is one exception, for a user and never for a
 +  clinician or an administrator. A second factor that was set up before anybody had proved the mailbox may be somebody else's, so the reset
 +  takes it off, with its recovery codes. A proof is an earlier reset by email, or a linked Google account; the verification link alone is
@@ -61,7 +78,7 @@ index 4cf8460..52cb2b1 100644
  
  Limit: 10 a minute, together with account-setup.
  
-@@ -577,7 +586,8 @@ a 422 does not use it up.
+@@ -577,7 +592,8 @@ a 422 does not use it up.
  A wrong password counts like one at login: five lock the account for 30 minutes.
  
  The password of an account that somebody else registered with the user's address is unknown to the user. Offer `/auth/password/forgot`: the
@@ -73,10 +90,10 @@ index 4cf8460..52cb2b1 100644
  `/auth/password/reset` and after `/users/me/password`. So does an operator who resets the credentials of an account (a lost second factor,
 diff --git a/docs/mvp/exec-state/reports/WS-08.F6-report.md b/docs/mvp/exec-state/reports/WS-08.F6-report.md
 new file mode 100644
-index 0000000..e857d4e
+index 0000000..169e1b9
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-08.F6-report.md
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,143 @@
 +# WS-08.F6 report: the way back into an account belongs to its owner
 +
 +Status: done. Base tree `1f220504142c311a96cbde93ac0d5b1593d1dcc2`; the head tree is in `snapshots.log` (`WS-08.F6:head`).
@@ -141,21 +158,104 @@ index 0000000..e857d4e
 +- No compose stack and no live run. The budgets are per process, as before.
 +- An old session of the stranger could start and confirm a factor between the commit of the reset and the end of the sessions, or for as
 +  long as the sessions could not be ended (503). That factor would be younger than the proof and would stay; support can remove it.
++
++## Fix round 1
++
++Base: head tree `3d84a6c474755908dfa0e00197c21613590996d5`. Head: `snapshots.log` (`WS-08.F6:fix1-head`). All five findings are closed; none is disputed.
++
++- **SPEC-1 and CRITICAL-1** (`password_reset.py`, `identity_wiring.py`): a new password deletes the Google links, and with them went the
++  proof. The proof is now kept first: the time of the oldest link goes into `password_reset_tokens` as a token used at that time, with a
++  random hash that no mail holds. The reset does it in its own transaction. `revoke` does it too, and that covers the password change and
++  the operator reset (`scripts/reset_mfa.py`), which both call it just before they delete the links. No migration.
++- **SPEC-2**: the order stays: only a proof older than the factor counts. Dropping it, as CRITICAL-1 proposed, would leave a password change
++  open and would keep a stranger's factor after a reset from before this release. Both stores now have a case for it.
++- **CRITICAL-2** (`api_auth.py`): both budgets are charged or neither (`_resend_emails_allowed`).
++- **CRITICAL-3**: the gap is closed instead of documented. A request over either budget is mailed all the same while no link of the
++  account works; the store decides that under the account lock, after the answer. So the newest mail works, or the next request brings one,
++  also for an owner behind the same address as the stranger. The bound is 12 mails an hour (10, and 2 that wait 30 minutes each).
++- Docs: `auth.md` (forgot, reset), `KNOWN-LIMITATIONS.md` 2.8 (the flood, its bound and the way out), `clinician-onboarding.md` (one sentence).
++
++Evidence:
++
++- RED: unit 10 failed, 26 passed; Postgres 6 failed, 13 passed. The cases that passed at once hold the order of the times (SPEC-2) and
++  what must not change; their mutations are below. One unit case was red for a wrong field name of its own at first; its sibling was red
++  for `second_factor_removed`.
++- GREEN: unit file 36 passed, Postgres file 19 passed.
++- Mutations on a copy: 14 of 14 noticed, the two of SPEC-2 (order in SQL and in memory) among them.
++- Regression: `services/user-service/tests` 3078 passed; `tests/realinfra/identity-auth-mfa` 151 passed; `tests/contracts` with
++  `test_mvp_242_docs_truth.py` 223 passed; also the erasure on Postgres (`test_mvp_029_erasure_fanout_pg.py`) 28 passed and the two
++  account and privacy suites of `tests/solace_testing` 316 passed. No failure.
++
++Proposed rulings, in place of 2 and 3 above:
++
++2. A Google account that was linked before the factor is a proof, also after a new password has removed the link - the mailbox was proved at
++   that time - whoever once had both the Google account of the address and the password keeps a factor on it; support can remove it.
++3. 3 mails an hour for one client and 10 for one address, and beyond that one whenever no link works - the owner is never without a way
++   back - 12 mails an hour to one person at most, and a request over the budget costs a look-up after the answer.
++6. A reset before this release that already deleted a Google link left no proof - nothing tells it now - such a factor goes at the next
++   reset, once, and the person is told.
++
++Not verified in this round:
++
++- `docker0` was still missing, so the containers ran on a Docker network of this lane, since removed. No compose stack, no live run.
++- A link counts as working when it is stored, not when its mail arrived. If notification-service refuses the mail of a request over the
++  budget, the next one goes out after 30 minutes. Before this round it was up to an hour.
++- `UserService.change_password` (no route calls it) deletes links without `revoke`, so it keeps no proof. Whoever routes it calls
++  `revoke` first, as `api_auth.change_password` does.
++
++## Fix round 2
++
++Base: head tree `9793e85a3615802e5762e50815dce8df2f4679ad`. Head: `snapshots.log` (`WS-08.F6:fix2-head`). All three findings are closed. One
++sentence of CRITICAL-2 is not followed, with the reason below.
++
++- **SPEC-1 and CRITICAL-1** (docs only, no change to the lock): "They cannot keep the owner out" is gone. `KNOWN-LIMITATIONS.md` 2.8 says that a
++  reset lifts the lock but does not stop the guessing, to log in at once, to reset again if the lock was faster, and that no operator command
++  lifts a lock. `auth.md` tells the app to send the login directly after the `200`. `clinician-onboarding.md` says what a refused login
++  right after a reset can mean. A test holds the behaviour behind these sentences: the second lock, a session that goes on, the second reset.
++- **CRITICAL-2** (`password_reset.py`): a link whose mail was not sent is withdrawn (`PasswordResetTokenStore.withdraw` deletes the unused row),
++  so the next request brings a mail. This covers a refusal (any answer but a 2xx) and a request that did not get out (no connection, no service
++  token), within the budget and over it.
++- **Not followed:** to end the link after a timeout too. Notification-service sends while the caller waits, and it waits up to 30 s for the
++  mail server, but user-service gives up after 10 s. So such a mail often arrives. While the mails are slow, every link would be dead on arrival,
++  also for a user whom nobody attacks, and each request over the budget would send one more mail, against ruling 1 of the brief. So
++  `send` answers None when the request was out and no answer came, and the link stays. Both documents say that the next mail can then take 30
++  minutes, which is the other way that the finding offers.
++
++Evidence:
++
++- RED: unit 9 failed, 42 passed; Postgres 2 failed, 19 passed. The cases that passed at once hold what must not change (a mail that may have
++  arrived keeps its link, a connection that failed is "not sent") and the behaviour that the documents describe.
++- GREEN: unit file 51 passed, Postgres file 21 passed.
++- Mutations on a copy: 8 of 8 noticed.
++- Regression: `services/user-service/tests` 3093 passed; `tests/realinfra/identity-auth-mfa` 153 passed; `tests/contracts` with
++  `test_mvp_242_docs_truth.py` 223 passed. No failure.
++
++Proposed ruling:
++
++7. A mail without an answer keeps its link, a refused one does not - the first may have arrived - if it did not, and the budget is used up,
++   the owner waits up to 30 minutes for the next mail.
++
++Not verified in this round: `docker0` was still missing, so the containers ran on a Docker network of this lane, since removed. No compose
++stack, no live run. A service that stops between the storing of a link and its mail leaves that link, as with a lost answer.
 diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
-index e139d6e..c088f66 100644
+index e139d6e..22aec60 100644
 --- a/docs/runbooks/clinician-onboarding.md
 +++ b/docs/runbooks/clinician-onboarding.md
-@@ -77,7 +77,8 @@ If the two result lines were printed, the account is complete.
+@@ -77,7 +77,12 @@ If the two result lines were printed, the account is complete.
  The clinician can ask for a new link themselves: "Forgot password" in the app, or
  `POST /api/v1/auth/password/forgot` with `{"email": "<the address of the account>"}`. It mails a link that works once, for
  30 minutes, and sets the first password as well. The answer is the same for every address, so if no mail comes, check the
 -address with the clinician and look in the spam folder. Three mails an hour go to one address.
 +address with the clinician and look in the spam folder. After three requests within an hour the next mail comes only when the
 +last link has died, 30 minutes after it was sent at most: use the newest mail until then.
++
++If the login refuses the new password right after a reset, somebody may be sending wrong passwords for that address: five of them
++lock the account for 30 minutes. The clinician resets again and logs in at once
++([known limits](../KNOWN-LIMITATIONS.md#28-data-and-accounts)).
  
  Only if that mailbox cannot be reached any more, or the address was wrong, create a new account with another address of the
  clinician. Do that at once for a wrong address: crisis pages go to it. If the old account was on call, put the new one on
-@@ -207,4 +208,5 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
+@@ -207,4 +212,5 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
  4. Confirm that they can see their patients, and put them on call again if you took them off.
  
  A patient who lost their second factor gets the same checks and the same command. They then log in with the password alone,
@@ -340,10 +440,10 @@ index 1892fdb..c34cfef 100644
  
      state.initialized = True
 diff --git a/services/user-service/src/password_reset.py b/services/user-service/src/password_reset.py
-index fa0822d..b544c45 100644
+index fa0822d..e9a2f9b 100644
 --- a/services/user-service/src/password_reset.py
 +++ b/services/user-service/src/password_reset.py
-@@ -5,9 +5,15 @@ Solace-AI User Service - the forgotten password (MVP-099).
+@@ -5,9 +5,16 @@ Solace-AI User Service - the forgotten password (MVP-099).
  that link into a new password. The token works once, for 30 minutes, and only its sha256 is stored. A newer link ends the
  older ones. The answer to ``forgot`` is the same for every address and is out before the account is looked up.
  
@@ -351,6 +451,7 @@ index fa0822d..b544c45 100644
 -and leaves the second factor alone: whoever has the mailbox only still has to give a code. It also removes the links to Google
 -accounts, which somebody else may have made (WS-08.F5).
 +The link proves the inbox, so a reset verifies the address and lifts a lockout. It starts no session and ends every one there is.
++Whoever goes on sending wrong passwords can lock the account again before its owner has logged in.
 +It also removes the links to Google accounts, which somebody else may have made (WS-08.F5).
 +
 +A second factor stays: whoever has the mailbox only still has to give a code. One exception (WS-08.F6): somebody can register the
@@ -362,7 +463,7 @@ index fa0822d..b544c45 100644
  
  ``api_auth`` imports this module, so it imports that inside its functions.
  
-@@ -22,7 +28,8 @@ from collections.abc import AsyncIterator, Callable
+@@ -22,7 +29,8 @@ from collections.abc import AsyncIterator, Callable
  from contextlib import AbstractAsyncContextManager, asynccontextmanager
  from dataclasses import dataclass
  from datetime import datetime, timedelta, timezone
@@ -372,7 +473,7 @@ index fa0822d..b544c45 100644
  from urllib.parse import urlencode
  from uuid import UUID
  
-@@ -32,12 +39,13 @@ import structlog
+@@ -32,12 +40,13 @@ import structlog
  from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
  from pydantic import BaseModel, Field, field_validator
  
@@ -387,7 +488,7 @@ index fa0822d..b544c45 100644
  from .auth import (
      CANCELLED,
      SessionRevoker,
-@@ -48,7 +56,9 @@ from .auth import (
+@@ -48,7 +57,9 @@ from .auth import (
  )
  from .domain.entities import User
  from .domain.service import NEUTRAL_GREETING_NAME, ServiceIntegrationSettings
@@ -397,7 +498,7 @@ index fa0822d..b544c45 100644
  from .infrastructure.oauth_account_repository import OAuthAccountRepository
  from .infrastructure.password_service import PasswordService
  from .infrastructure.repository import (
-@@ -64,19 +74,38 @@ PASSWORD_RESET_TTL_MINUTES = 30
+@@ -64,19 +75,40 @@ PASSWORD_RESET_TTL_MINUTES = 30
  
  _RESET = "POST /api/v1/auth/password/reset"  # the ``action`` of the audit rows (MVP-347)
  _BUDGET = "password-reset:"  # of the mails to one address; no address holds a colon
@@ -405,6 +506,8 @@ index fa0822d..b544c45 100644
 +# An hour, for one address (WS-08.F6); one client gets ``_RESEND_THROTTLE_MAX`` of them. Over a budget a mail goes out only while no
 +# link of the account works: two more an hour at most, since each works for half of it.
 +_ADDRESS_MAILS_MAX = 10
++# The request was out, and the answer never came or cannot be read: the mail may have been sent.
++_ANSWER_LOST = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError, httpx.DecodingError)
  
  
 -def removed_links_details(links: int) -> dict[str, str] | None:
@@ -443,7 +546,7 @@ index fa0822d..b544c45 100644
  
  
  class InvalidResetToken(Exception):
-@@ -91,11 +120,22 @@ def hash_reset_token(token: str) -> str:
+@@ -91,30 +123,46 @@ def hash_reset_token(token: str) -> str:
  # --- Stores ---
  
  
@@ -468,7 +571,16 @@ index fa0822d..b544c45 100644
  
          Raises:
              EntityNotFoundError: The account does not exist or has ended, as far as the store can tell
-@@ -108,13 +148,14 @@ class PasswordResetTokenStore(Protocol):
+         """
+         ...
+ 
++    async def withdraw(self, token_hash: str) -> None:
++        """Delete a token whose mail was not sent, unless it was used: nobody has it, so it is no link that works."""
++        ...
++
+     async def redeem(self, token_hash: str) -> UUID | None:
+         """Use a token up, atomically; its user, or None if it is unknown, used or expired."""
+         ...
  
      async def complete_reset(
          self, token_hash: str, new_hash: str, *, user_repository: UserRepository,
@@ -488,7 +600,7 @@ index fa0822d..b544c45 100644
  
          Raises:
              RepositoryError: The database refused a statement. The text quotes nothing.
-@@ -122,7 +163,11 @@ class PasswordResetTokenStore(Protocol):
+@@ -122,7 +170,11 @@ class PasswordResetTokenStore(Protocol):
          ...
  
      async def revoke(self, user_id: UUID) -> int:
@@ -501,7 +613,7 @@ index fa0822d..b544c45 100644
          ...
  
      async def delete_for_user(self, user_id: UUID) -> int:
-@@ -135,6 +180,7 @@ class _Token:
+@@ -135,6 +187,7 @@ class _Token:
      user_id: UUID
      expires_at: datetime
      used: bool = False
@@ -509,7 +621,7 @@ index fa0822d..b544c45 100644
  
  
  class InMemoryPasswordResetTokenStore:
-@@ -142,11 +188,13 @@ class InMemoryPasswordResetTokenStore:
+@@ -142,11 +195,13 @@ class InMemoryPasswordResetTokenStore:
  
      def __init__(
          self, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -525,7 +637,7 @@ index fa0822d..b544c45 100644
          self._tokens: dict[str, _Token] = {}
          self._lock = asyncio.Lock()
  
-@@ -160,11 +208,22 @@ class InMemoryPasswordResetTokenStore:
+@@ -160,11 +215,29 @@ class InMemoryPasswordResetTokenStore:
              token.used = True
          return len(unused)
  
@@ -546,10 +658,17 @@ index fa0822d..b544c45 100644
              self._end_all(user_id)
              self._tokens[token_hash] = _Token(user_id, expires_at)
 +            return True
++
++    async def withdraw(self, token_hash: str) -> None:
++        """Delete the token, unless it was used."""
++        async with self._lock:
++            token = self._tokens.get(token_hash)
++            if token is not None and not token.used:
++                del self._tokens[token_hash]
  
      async def redeem(self, token_hash: str) -> UUID | None:
          """Mark the token used under the lock."""
-@@ -172,30 +231,50 @@ class InMemoryPasswordResetTokenStore:
+@@ -172,30 +245,50 @@ class InMemoryPasswordResetTokenStore:
              token = self._live(token_hash)
              if token is None:
                  return None
@@ -606,7 +725,13 @@ index fa0822d..b544c45 100644
              return self._end_all(user_id)
  
      async def delete_for_user(self, user_id: UUID) -> int:
-@@ -223,7 +302,12 @@ class PostgresPasswordResetTokenStore:
+@@ -218,12 +311,18 @@ class PostgresPasswordResetTokenStore:
+     # other, so the later one ends the earlier: FOR SHARE, which the other inserts of user rows take, would let both live.
+     _LOCK_ACCOUNT_SQL = "SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE"
+     _INSERT_SQL = "INSERT INTO public.password_reset_tokens (token_hash, user_id, expires_at) VALUES ($1, $2, $3)"
++    _WITHDRAW_SQL = "DELETE FROM public.password_reset_tokens WHERE token_hash = $1 AND used_at IS NULL"
+     _REDEEM_SQL = """
+         UPDATE public.password_reset_tokens SET used_at = now()
          WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()
          RETURNING user_id
      """
@@ -620,7 +745,7 @@ index fa0822d..b544c45 100644
      # Locks the account before the token. A call that waited here sees the changed account, but still the unused token: only
      # ``_REDEEM_SQL`` decides who wins.
      _ACCOUNT_OF_TOKEN_SQL = """
-@@ -231,6 +315,32 @@ class PostgresPasswordResetTokenStore:
+@@ -231,6 +330,32 @@ class PostgresPasswordResetTokenStore:
          WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.expires_at > now() AND u.deleted_at IS NULL
          FOR NO KEY UPDATE OF u
      """
@@ -653,7 +778,7 @@ index fa0822d..b544c45 100644
      _END_SETUP_LINKS_SQL = """
          UPDATE public.account_tokens SET used_at = now()
          WHERE user_id = $1 AND purpose = 'account_setup' AND used_at IS NULL
-@@ -250,13 +360,21 @@ class PostgresPasswordResetTokenStore:
+@@ -250,13 +375,26 @@ class PostgresPasswordResetTokenStore:
              # ``from None``: asyncpg's text can quote the whole row or a bind value.
              raise RepositoryError("The password reset could not be stored or read") from None
  
@@ -673,10 +798,15 @@ index fa0822d..b544c45 100644
              await conn.execute(self._REVOKE_SQL, user_id)
              await conn.execute(self._INSERT_SQL, token_hash, user_id, expires_at)
 +            return True
++
++    async def withdraw(self, token_hash: str) -> None:
++        """Delete the row, unless the token was used."""
++        async with self._transaction() as conn:
++            await conn.execute(self._WITHDRAW_SQL, token_hash)
  
      async def redeem(self, token_hash: str) -> UUID | None:
          """One UPDATE, so only one caller can win."""
-@@ -265,23 +383,38 @@ class PostgresPasswordResetTokenStore:
+@@ -265,23 +403,38 @@ class PostgresPasswordResetTokenStore:
  
      async def complete_reset(
          self, token_hash: str, new_hash: str, *, user_repository: UserRepository,
@@ -727,7 +857,44 @@ index fa0822d..b544c45 100644
              return _count(await conn.execute(self._REVOKE_SQL, user_id))
  
      async def delete_for_user(self, user_id: UUID) -> int:
-@@ -355,6 +488,7 @@ class PasswordResetService:
+@@ -309,8 +462,11 @@ class PasswordResetMailer:
+         self._settings = settings
+         self._http_client_factory = http_client_factory
+ 
+-    async def send(self, user: User, token: str, *, expiry_minutes: int) -> bool:
+-        """Whether the mail was accepted. Never raises, and logs neither the token nor the address.
++    async def send(self, user: User, token: str, *, expiry_minutes: int) -> bool | None:
++        """Whether the mail was sent; None if nobody knows. Never raises, and logs neither the token nor the address.
++
++        False needs a proof: the request did not get out, or was turned down before the sending (any 4xx, and 503). A 502 is none:
++        notification-service gives up after 7 s, also on a mail that the relay has already and only confirms late.
+ 
+         Anybody can ask for this mail, so it does not carry the stored name: see ``NEUTRAL_GREETING_NAME``.
+         """
+@@ -331,18 +487,18 @@ class PasswordResetMailer:
+                     f"{self._settings.notification_service_url}/api/v1/notifications/email", json=payload, headers=headers)
+         except Exception as e:
+             logger.warning("password_reset_email_failed", error_type=type(e).__name__)
+-            return False
++            return None if isinstance(e, _ANSWER_LOST) else False
+         if not response.is_success:
+             logger.warning("password_reset_email_failed", status=response.status_code)
+-            return False
++            return None if response.is_server_error and response.status_code != status.HTTP_503_SERVICE_UNAVAILABLE else False
+         return True
+ 
+ 
+ class ResetMailer(Protocol):
+     """What the service needs of ``PasswordResetMailer``."""
+ 
+-    async def send(self, user: User, token: str, *, expiry_minutes: int) -> bool:
+-        """Whether the mail was accepted."""
++    async def send(self, user: User, token: str, *, expiry_minutes: int) -> bool | None:
++        """Whether the mail was sent; None if nobody knows."""
+         ...
+ 
+ 
+@@ -355,6 +511,7 @@ class PasswordResetService:
      def __init__(
          self, store: PasswordResetTokenStore, user_repository: UserRepository, password_service: PasswordService,
          session_revoker: SessionRevoker, mailer: ResetMailer, *, oauth_account_repository: OAuthAccountRepository,
@@ -735,7 +902,7 @@ index fa0822d..b544c45 100644
      ) -> None:
          self._store = store
          self._users = user_repository
-@@ -362,9 +496,13 @@ class PasswordResetService:
+@@ -362,9 +519,15 @@ class PasswordResetService:
          self._revoker = session_revoker
          self._mailer = mailer
          self._oauth_accounts = oauth_account_repository
@@ -746,21 +913,26 @@ index fa0822d..b544c45 100644
  
 -    async def request_reset(self, email: str) -> None:
 -        """Mail a new link to the address, if it has an account. Never raises: the answer is out."""
-+        ``only_if_none_works`` is for a request over the budget: the mail that is out still works, or a new one goes.
++        ``only_if_none_works`` is for a request over the budget: the mail that is out still works, or a new one goes. So a link
++        whose mail was certainly not sent does not stay. If nobody knows, it stays: while the mails are slow, every link would else
++        be dead on arrival, and each request would send one more.
 +        """
          user = None
          try:
              user = await self._users.get_by_email(email)
-@@ -373,16 +511,18 @@ class PasswordResetService:
+@@ -372,17 +535,21 @@ class PasswordResetService:
+                 logger.info("password_reset_unknown_address")
                  return
              token = secrets.token_urlsafe(32)
++            token_hash = hash_reset_token(token)
              expires_at = datetime.now(timezone.utc) + timedelta(minutes=PASSWORD_RESET_TTL_MINUTES)
 -            await self._store.issue(user.user_id, hash_reset_token(token), expires_at)
-+            if not await self._store.issue(
-+                user.user_id, hash_reset_token(token), expires_at, only_if_none_works=only_if_none_works):
++            if not await self._store.issue(user.user_id, token_hash, expires_at, only_if_none_works=only_if_none_works):
 +                return
              sent = await self._mailer.send(user, token, expiry_minutes=PASSWORD_RESET_TTL_MINUTES)
              logger.info("password_reset_requested", user_id=str(user.user_id), sent=sent)
++            if sent is False:
++                await self._store.withdraw(token_hash)
          except Exception as e:
              logger.warning("password_reset_request_failed", user_id=None if user is None else str(user.user_id),
                             error_type=type(e).__name__)
@@ -774,7 +946,7 @@ index fa0822d..b544c45 100644
  
          The password is hashed before the token is touched, and stored together with the token's use and the end of the links,
          so after a failure of any of them the mailed link still works. The sessions end once the password is stored: a login
-@@ -400,7 +540,7 @@ class PasswordResetService:
+@@ -400,7 +567,7 @@ class PasswordResetService:
                      begun = True
                      done = await self._store.complete_reset(
                          hash_reset_token(token), new_hash, user_repository=self._users,
@@ -783,7 +955,7 @@ index fa0822d..b544c45 100644
          except HTTPException:  # the password may be reset all the same
              await bounded(audit_auth_event(AuditEventType.AUTH_PASSWORD_RESET, outcome=AuditOutcome.ERROR, action=_RESET,
                                             user_id=None, reason_code="password_reset_unavailable"))
-@@ -412,19 +552,20 @@ class PasswordResetService:
+@@ -412,19 +579,20 @@ class PasswordResetService:
              raise
          if done is None:
              raise InvalidResetToken
@@ -808,7 +980,7 @@ index fa0822d..b544c45 100644
  
  
  # --- Routes ---
-@@ -457,9 +598,11 @@ class ResetPasswordRequest(BaseModel):
+@@ -457,9 +625,11 @@ class ResetPasswordRequest(BaseModel):
  
  class ResetPasswordResponse(BaseModel):
      """The password is set. There is no session: log in next. ``google_link_removed`` is there only when Google sign-in opened
@@ -821,7 +993,7 @@ index fa0822d..b544c45 100644
  
  
  def get_password_reset_service(request: Request) -> PasswordResetService:
-@@ -500,22 +643,33 @@ password_reset_router = APIRouter()
+@@ -500,22 +670,34 @@ password_reset_router = APIRouter()
  )
  async def forgot_password(
      request_data: ForgotPasswordRequest,
@@ -836,7 +1008,8 @@ index fa0822d..b544c45 100644
 +    A stranger who knows an address can lock its account with wrong passwords, and this link is the way back. So what they ask
 +    for must not use up what its owner may ask for (WS-08.F6). They can still do so from several networks, or from that of the
 +    owner. So a request over the budget is mailed all the same while no link of the account works: the newest mail that the owner
-+    has is a way back, or the next request is. That is two more an hour at most.
++    has is a way back, or the next request is. That is two more an hour at most. Only when notification-service reports a failed
++    delivery or does not answer can a mail that never came hold the next one back, for as long as its link would work.
  
      The answer is always the same, and the account is looked up after it, so neither its text nor its time tells whether there
      is one. The work after it is not the same: an account gets a token and a mail, which costs the process a millisecond or two
@@ -860,7 +1033,7 @@ index fa0822d..b544c45 100644
      return ForgotPasswordResponse()
  
  
-@@ -533,11 +687,11 @@ async def reset_password(
+@@ -533,11 +715,11 @@ async def reset_password(
      """Set a new password with the token of the emailed link, and end every session of the user and every link to a Google
      account.
  
@@ -875,7 +1048,7 @@ index fa0822d..b544c45 100644
      except InvalidResetToken:
          await audit_login_refused("password_reset_refused", action=_RESET, user_id=None)
          raise HTTPException(
-@@ -545,5 +699,6 @@ async def reset_password(
+@@ -545,5 +727,6 @@ async def reset_password(
              detail={"code": "INVALID_RESET_TOKEN", "message": "This link is invalid, expired or already used"},
          ) from None
      request.app.state.service.increment_stat("password_changes")
@@ -909,10 +1082,37 @@ index efc44eb..402c8a1 100644
      for name, value in overrides.items():
          setattr(state, name, value)
 diff --git a/services/user-service/tests/test_mvp_099_password_reset.py b/services/user-service/tests/test_mvp_099_password_reset.py
-index 15caeea..16b57e6 100644
+index 15caeea..e9ffb2a 100644
 --- a/services/user-service/tests/test_mvp_099_password_reset.py
 +++ b/services/user-service/tests/test_mvp_099_password_reset.py
-@@ -484,7 +484,7 @@ async def test_mvp_099_a_stopped_account_stays_stopped(status):
+@@ -183,7 +183,7 @@ async def test_mvp_099_reset_email_goes_to_notification_with_a_service_token(mon
+                                  http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+     user = SimpleNamespace(email="alice@example.com", display_name="Alice")
+     assert await mailer.send(user, "raw-token-1", expiry_minutes=30) is True
+-    assert await mailer.send(user, "raw-token-2", expiry_minutes=30) is False
++    assert await mailer.send(user, "raw-token-2", expiry_minutes=30) is None  # after a 500 nobody knows (WS-08.F6)
+     first = requests[0]
+     body = json.loads(first.content)
+     assert str(first.url) == "http://notification.test/api/v1/notifications/email"
+@@ -310,13 +310,14 @@ async def test_mvp_099_a_mail_that_is_not_accepted_logs_a_code_and_nothing_else(
+ 
+     settings = ServiceIntegrationSettings(notification_service_url="http://notification.test", frontend_url="https://app.example")
+     user, lines = SimpleNamespace(email=ALICE, display_name="Alice"), []
+-    for handler, headers in ((lambda _: httpx.Response(502), fake_headers), (lambda _: httpx.Response(302), fake_headers),
+-                             (unreachable, fake_headers), (unreachable, no_token)):
++    for handler, headers, sent in (  # after a 502 nobody knows (WS-08.F6)
++            (lambda _: httpx.Response(502), fake_headers, None), (lambda _: httpx.Response(302), fake_headers, False),
++            (unreachable, fake_headers, False), (unreachable, no_token, False)):
+         monkeypatch.setattr(password_reset, "service_auth_headers", headers)
+         mailer = PasswordResetMailer(
+             settings=settings, http_client_factory=lambda h=handler: httpx.AsyncClient(transport=httpx.MockTransport(h)))
+         with capture_logs() as logs:
+-            assert await mailer.send(user, "raw-token", expiry_minutes=30) is False
++            assert await mailer.send(user, "raw-token", expiry_minutes=30) is sent
+         lines += logs
+     assert lines == [{"event": "password_reset_email_failed", "log_level": "warning", **why} for why in (
+         {"status": 502}, {"status": 302}, {"error_type": "ConnectError"}, {"error_type": "RuntimeError"})]
+@@ -484,7 +485,7 @@ async def test_mvp_099_a_stopped_account_stays_stopped(status):
  
  async def test_mvp_099_a_reset_gives_no_session_and_does_not_skip_the_second_factor():
      app, state = build_identity_app()
@@ -923,10 +1123,10 @@ index 15caeea..16b57e6 100644
          r = await _reset(c, await _link(c, state))
 diff --git a/services/user-service/tests/test_ws08_f6_way_back.py b/services/user-service/tests/test_ws08_f6_way_back.py
 new file mode 100644
-index 0000000..805c148
+index 0000000..f9f5db4
 --- /dev/null
 +++ b/services/user-service/tests/test_ws08_f6_way_back.py
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,605 @@
 +"""WS-08.F6: the way back into an account belongs to its owner.
 +
 +A stranger who knows an address cannot use up the reset mails of its owner. A second factor of an account whose mailbox nobody had
@@ -934,11 +1134,13 @@ index 0000000..805c148
 +from __future__ import annotations
 +
 +import ast
++import json
 +import re
-+from datetime import datetime, timedelta
++from datetime import UTC, datetime, timedelta
 +from pathlib import Path
 +from types import SimpleNamespace
 +from typing import Any
++from urllib.parse import parse_qs, urlsplit
 +
 +import httpx
 +import pyotp
@@ -960,6 +1162,7 @@ index 0000000..805c148
 +from solace_security.audit import AuditOutcome as O
 +from solace_security.audit_runtime import sanitize_details
 +from src import api_auth, auth, main, password_reset
++from src.domain.service import ServiceIntegrationSettings
 +from src.domain.value_objects import UserRole
 +from src.infrastructure.mfa_repository import InMemoryMFARepository
 +from src.mfa import hash_recovery_code
@@ -1160,6 +1363,135 @@ index 0000000..805c148
 +        for n in range(1, 7):
 +            await _forgot(world, f"198.51.100.{n}")
 +    assert 10 < len(world.mails) <= 12
++
++
++def _mails_end_with(world, monkeypatch, *results: bool | None) -> None:
++    """The next mails end like this and reach nobody; those after them go out."""
++    left, deliver = list(results), world.state.reset_mailer.send
++
++    async def send(user, token, *, expiry_minutes):
++        return left.pop(0) if left else await deliver(user, token, expiry_minutes=expiry_minutes)
++
++    monkeypatch.setattr(world.state.reset_mailer, "send", send)
++
++
++async def test_ws08_f6_a_refused_mail_over_the_budget_does_not_keep_the_next_one_back(world, minutes, monkeypatch) -> None:
++    """A link that reached nobody is none that works."""
++    await seed_user(world.state)
++    await _use_the_total_up(world)
++    minutes(31)
++    _mails_end_with(world, monkeypatch, False, False)
++    accepted = {(202, '{"status":"accepted"}')}
++    assert await _forgot(world, OWNER, times=2) == accepted and len(world.mails) == 10
++    assert await _forgot(world, OWNER, times=3) == accepted and len(world.mails) == 11
++    r = await world.client.post(RESET, json={"token": world.mails[-1][1], "new_password": NEW})
++    assert r.status_code == 200
++
++
++async def test_ws08_f6_refused_mails_that_used_the_budget_up_do_not_keep_the_next_one_back(world, monkeypatch) -> None:
++    await seed_user(world.state)
++    _mails_end_with(world, monkeypatch, False, False, False)
++    await _forgot(world, OWNER, times=3)
++    assert world.mails == []
++    await _forgot(world, OWNER, times=2)
++    assert len(world.mails) == 1
++
++
++async def test_ws08_f6_a_mail_that_may_have_arrived_keeps_its_link(world, minutes, monkeypatch) -> None:
++    """Else every link would be dead on arrival while the mails are slow, and nothing would bound their number."""
++    await seed_user(world.state)
++    await _use_the_total_up(world)
++    minutes(31)
++    tokens: list[str] = []
++
++    async def arrives_late(user, token, *, expiry_minutes):
++        tokens.append(token)
++
++    monkeypatch.setattr(world.state.reset_mailer, "send", arrives_late)
++    await _forgot(world, STRANGER, times=5)
++    assert len(tokens) == 1
++    r = await world.client.post(RESET, json={"token": tokens[0], "new_password": NEW})
++    assert r.status_code == 200
++
++
++def _mailer(monkeypatch, notification_service) -> password_reset.PasswordResetMailer:
++    """The real mailer; this function answers in the place of notification-service."""
++    async def headers(target_service, *, on_behalf_of=None):
++        return {}
++
++    monkeypatch.setattr(password_reset, "service_auth_headers", headers)
++    return password_reset.PasswordResetMailer(
++        settings=ServiceIntegrationSettings(notification_service_url="http://n.test", frontend_url="https://app.example"),
++        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(notification_service)))
++
++
++@pytest.mark.parametrize(("error", "sent"), [
++    (httpx.ConnectError, False), (httpx.ConnectTimeout, False), (httpx.PoolTimeout, False), (httpx.WriteError, False),
++    (httpx.ReadTimeout, None), (httpx.ReadError, None), (httpx.RemoteProtocolError, None), (httpx.DecodingError, None),
++])
++async def test_ws08_f6_the_mailer_tells_a_mail_that_was_not_sent_from_a_lost_answer(monkeypatch, error, sent) -> None:
++    def fail(request: httpx.Request) -> httpx.Response:
++        raise error("synthetic")
++
++    assert await _mailer(monkeypatch, fail).send(SimpleNamespace(email=EMAIL), "raw-token", expiry_minutes=30) is sent
++
++
++@pytest.mark.parametrize(("status", "sent"), [
++    (202, True),
++    (400, False), (401, False), (403, False), (404, False), (422, False), (429, False), (503, False),
++    (500, None), (502, None), (504, None),
++])
++async def test_ws08_f6_only_an_answer_from_before_the_sending_proves_that_no_mail_went_out(monkeypatch, status, sent) -> None:
++    """Notification-service answers 502 also for a mail that the relay has but did not confirm within 7 s."""
++    mailer = _mailer(monkeypatch, lambda request: httpx.Response(status))
++    assert await mailer.send(SimpleNamespace(email=EMAIL), "raw-token", expiry_minutes=30) is sent
++
++
++def _slow_relay(world, monkeypatch) -> list[str]:
++    """Every mail arrives, and notification-service has given up on it before: 502. The tokens of the mails."""
++    inbox: list[str] = []
++
++    def answer(request: httpx.Request) -> httpx.Response:
++        link = json.loads(request.content)["variables"]["reset_link"]
++        inbox.append(parse_qs(urlsplit(link).query)["token"][0])
++        return httpx.Response(502, json={"error": {"code": "DELIVERY_FAILED"}})
++
++    monkeypatch.setattr(world.state.password_reset, "_mailer", _mailer(monkeypatch, answer))
++    return inbox
++
++
++async def test_ws08_f6_the_link_of_a_mail_that_arrived_in_spite_of_a_502_works(world, monkeypatch) -> None:
++    await seed_user(world.state)
++    inbox = _slow_relay(world, monkeypatch)
++    await _forgot(world, OWNER)
++    r = await world.client.post(RESET, json={"token": inbox[-1], "new_password": NEW})
++    assert r.status_code == 200 and (await login(world.client, password=NEW))["access_token"]
++
++
++async def test_ws08_f6_a_flood_stays_within_twelve_mails_an_hour_while_the_relay_is_slow(world, minutes, monkeypatch) -> None:
++    await seed_user(world.state)
++    inbox = _slow_relay(world, monkeypatch)
++    for minute in range(0, 60, 2):
++        minutes(minute)
++        for n in range(1, 7):
++            await _forgot(world, f"198.51.100.{n}")
++    assert 10 < len(inbox) <= 12
++    r = await world.client.post(RESET, json={"token": inbox[-1], "new_password": NEW})
++    assert r.status_code == 200
++
++
++async def test_ws08_f6_a_refused_mail_ends_its_own_link_only(world) -> None:
++    alice, bob = await seed_user(world.state), await seed_user(world.state, email="bob@example.com")
++    store, hashes = world.state.password_reset_store, [password_reset.hash_reset_token(name) for name in ("used", "alice", "bob")]
++    later = datetime.now(UTC) + timedelta(minutes=30)
++    await store.issue(alice.user_id, hashes[0], later)
++    assert await store.redeem(hashes[0]) == alice.user_id
++    await store.issue(alice.user_id, hashes[1], later)
++    await store.issue(bob.user_id, hashes[2], later)
++    for token_hash in (*hashes[:2], "unknown"):
++        await store.withdraw(token_hash)
++    assert [await store.redeem(token_hash) for token_hash in hashes] == [None, None, bob.user_id]
++    assert await store.delete_for_user(alice.user_id) == 1  # what the used one proved is kept
 +
 +
 +# --- HUNT-identity-3: a second factor that somebody else set up ---
@@ -1370,6 +1702,36 @@ index 0000000..805c148
 +    section = _section(text, "2.8 Data and accounts")
 +    assert "first reset" in section and "takes the second factor off" in section
 +    assert "newest mail" in section and "12 mails an hour" in section
++
++
++@pytest.mark.parametrize(("name", "heading"), [
++    ("api/auth.md", f"`POST {FORGOT}`"), ("KNOWN-LIMITATIONS.md", "2.8 Data and accounts")])
++def test_ws08_f6_the_docs_say_when_a_mail_that_never_came_delays_the_next(name, heading) -> None:
++    section = _section((ROOT / "docs" / name).read_text(encoding="utf-8"), heading)
++    assert [part for part in ("did not take", "reports a failed delivery", "no answer", "30 minutes") if part not in section] == []
++    assert "refused by the mail service" not in section  # it can report that for a mail that arrives
++
++
++def test_ws08_f6_the_docs_do_not_promise_that_a_reset_stops_the_guessing() -> None:
++    limits = _section((ROOT / "docs" / "KNOWN-LIMITATIONS.md").read_text(encoding="utf-8"), "2.8 Data and accounts")
++    assert "cannot keep the owner out" not in limits
++    assert [part for part in ("lock it again", "at once after the reset", "no operator command lifts a lock") if part not in limits] == []
++    text = (ROOT / "docs" / "api" / "auth.md").read_text(encoding="utf-8")
++    reset = _section(text, f"`POST {RESET}`")
++    assert [part for part in ("can lock it again", "directly after the `200`") if part not in reset] == []
++
++
++async def test_ws08_f6_a_stranger_can_lock_the_account_again_after_the_reset(world) -> None:
++    """The limit that the docs name. A login that comes first is not touched by it, and another reset lifts the lock again."""
++    await seed_user(world.state)
++    assert (await _reset(world)).status_code == 200
++    tokens = await login(world.client, password=NEW)
++    for _ in range(5):
++        await world.client.post(LOGIN, json={"email": EMAIL, "password": "Wrong-Horse-1"})
++    assert (await world.client.post(LOGIN, json={"email": EMAIL, "password": NEW})).status_code == 401
++    refreshed = await world.client.post(f"{V1}/refresh", json={"refresh_token": tokens["refresh_token"]})
++    assert refreshed.status_code == 200
++    assert (await _reset(world, NEWER)).status_code == 200 and (await login(world.client, password=NEWER))["access_token"]
 diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py b/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py
 index 0598ce4..394da9d 100644
 --- a/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py
@@ -1415,10 +1777,10 @@ index ad7cdae..272cde9 100644
  
 diff --git a/tests/realinfra/identity-auth-mfa/test_ws08_f6_way_back_real_pg.py b/tests/realinfra/identity-auth-mfa/test_ws08_f6_way_back_real_pg.py
 new file mode 100644
-index 0000000..1d9b30e
+index 0000000..9b18f63
 --- /dev/null
 +++ b/tests/realinfra/identity-auth-mfa/test_ws08_f6_way_back_real_pg.py
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,312 @@
 +"""tests/realinfra/identity-auth-mfa/test_ws08_f6_way_back_real_pg.py
 +WS-08.F6 on the migrated schema as solace_app: a reset through the mailbox ends a second factor that is older than the first proof
 +of that mailbox, in the transaction that stores the new password. What counts as a proof is read from the rows alone."""
@@ -1641,6 +2003,38 @@ index 0000000..1d9b30e
 +    assert len(mails) == sent + 1
 +    r = await world.client.post(RESET, json={"token": mails[-1][1], "new_password": NEW})
 +    assert r.status_code == 200
++
++
++async def test_ws08_f6_a_refused_mail_leaves_no_link_and_the_next_request_brings_one(world, monkeypatch):
++    user, other = await _somebody(world), await _somebody(world)
++    service, mails = world.state.password_reset, world.state.reset_mailer.sent
++    others = await _mailed(world, other)
++    await _reset(world, user)  # its used token stays: it proves the mailbox
++    refused: list[str] = []
++
++    async def refuse(_user, token, *, expiry_minutes):
++        refused.append(token)
++        return False
++
++    with monkeypatch.context() as patch:
++        patch.setattr(world.state.reset_mailer, "send", refuse)
++        for _ in range(2):
++            await service.request_reset(user.email, only_if_none_works=True)
++    rows = await world.su.fetch("SELECT used_at < expires_at AS used FROM password_reset_tokens WHERE user_id = $1", user.user_id)
++    assert len(refused) == 2 and [row["used"] for row in rows] == [True]
++    sent = len(mails)
++    await service.request_reset(user.email, only_if_none_works=True)
++    assert len(mails) == sent + 1
++    for token, status in ((refused[-1], 400), (mails[-1][1], 200), (others, 200)):
++        assert (await world.client.post(RESET, json={"token": token, "new_password": NEWER})).status_code == status
++
++
++async def test_ws08_f6_a_link_that_was_used_is_not_withdrawn(world):
++    user, store = await _somebody(world), world.state.password_reset_store
++    used = hashlib.sha256((await _mailed(world, user)).encode()).hexdigest()
++    assert await store.redeem(used) == user.user_id
++    await store.withdraw(used)
++    assert len(await _proofs(world, user)) == 1
 +
 +
 +class _FailsAfterwards(PostgresMFARepository):

@@ -1,9 +1,9 @@
 diff --git a/deploy/host/heartbeat.py b/deploy/host/heartbeat.py
 new file mode 100644
-index 0000000..ff71848
+index 0000000..4461e76
 --- /dev/null
 +++ b/deploy/host/heartbeat.py
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,262 @@
 +#!/usr/bin/python3
 +"""Tell the watcher outside the host whether alerts, mails and the edge work (WS-05.F5; DEPLOY.md section 3).
 +
@@ -30,10 +30,12 @@ index 0000000..ff71848
 +import re
 +import signal
 +import smtplib
++import socket
 +import ssl
 +import subprocess
 +import sys
 +import time
++import urllib.error
 +import urllib.request
 +from calendar import timegm
 +from contextlib import contextmanager
@@ -165,7 +167,12 @@ index 0000000..ff71848
 +    except (OSError, ValueError):
 +        before = now
 +    if keep:
-+        COUNT.write_text(f"{now}\n", encoding="ascii")
++        try:    # beside the old one, which has to survive a full disk: without it the next failures would not show
++            new = COUNT.with_name(COUNT.name + ".new")
++            new.write_text(f"{now}\n", encoding="ascii")
++            os.replace(new, COUNT)
++        except OSError as error:    # no mail failed because of it
++            print(f"the count of the failed mails was not kept: {what(error)}")
 +    if now > (before if now >= before else 0):
 +        raise Broken("Alertmanager failed to send a mail")
 +
@@ -204,8 +211,14 @@ index 0000000..ff71848
 +
 +
 +def what(error):
-+    """The kind of an error. Its text can repeat a name, an address or what a relay said."""
-+    return str(error) if isinstance(error, Broken) else type(error).__name__
++    """The kind of an error. Its text can repeat a name, an address or what a relay said. docs/runbooks/alerting.md explains them."""
++    if isinstance(error, Broken):
++        return str(error)
++    if isinstance(error, urllib.error.URLError) and isinstance(error.reason, Exception):
++        error = error.reason
++    if isinstance(error, socket.gaierror):
++        return "gaierror: the name was not found (DNS)"
++    return type(error).__name__
 +
 +
 +def measure(keep):
@@ -290,10 +303,10 @@ index 0000000..dd1c3cd
 +WantedBy=timers.target
 diff --git a/deploy/host/solace-host.sh b/deploy/host/solace-host.sh
 new file mode 100644
-index 0000000..d20ff19
+index 0000000..12b3960
 --- /dev/null
 +++ b/deploy/host/solace-host.sh
-@@ -0,0 +1,447 @@
+@@ -0,0 +1,489 @@
 +#!/bin/bash
 +# solace-host: what the owner does on the AWS host, as root (WS-05.F5; infrastructure/aws-staging/DEPLOY.md section 6).
 +#
@@ -310,6 +323,8 @@ index 0000000..d20ff19
 +set -u -o pipefail
 +export LC_ALL=C
 +umask 022
++# whoever reads the output can go away (`| tee log` and Ctrl-C). A line is then lost, and not the clean-up after it
++trap '' PIPE
 +
 +ROOT=/opt/solace
 +PROJECT=solace
@@ -317,9 +332,10 @@ index 0000000..d20ff19
 +# in the order in which they are stopped (docs/runbooks/deploy.md)
 +APPS="orchestrator-service therapy-service diagnosis-service safety-service memory-service personality-service analytics-service notification-service user-service"
 +NAME= # staging or production
++BLIND= # what is wrong with the heartbeat, when first-start could not install it
 +
-+say() { printf 'solace-host: %s\n' "$1" >&2; }
-+die() { say "STOP: $1"; exit "${2:-1}"; }
++say() { printf 'solace-host: %s\n' "$1" >&2 || true; }
++die() { say "STOP: $1"; [ -z "$BLIND" ] || say "$BLIND"; exit "${2:-1}"; }
 +usage() { echo "usage: solace-host.sh unlock|first-start|check|drill   (first-start may have --events-decided)" >&2; exit 64; }
 +
 +# --- every command ------------------------------------------------------------------------------------------------
@@ -347,11 +363,12 @@ index 0000000..d20ff19
 +
 +destroy_key() {
 +    [ -e /run/solace-age ] || return 0
-+    {
++    (
++        trap '' INT TERM HUP QUIT # a second Ctrl-C does not save the key
 +        # >>> DEPLOY.md 6.3, the end
 +        shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
 +        # <<<
-+    } 2>/dev/null # there may be a directory without a key
++    ) 2>/dev/null # there may be a directory without a key
 +    [ ! -e /run/solace-age ] || say "THE KEY IS STILL IN /run/solace-age. Remove it by hand"
 +}
 +
@@ -392,7 +409,7 @@ index 0000000..d20ff19
 +    docker run --rm --network none -v /opt/solace:/src:ro -v /etc/solace:/etc/solace:ro solace/sops-tools \
 +        python -m deploy.env.scan_env_file "/etc/solace/$NAME.env" || die "the settings file is not ready (DEPLOY.md 6.1)"
 +    trap destroy_key EXIT
-+    trap 'exit 1' INT TERM HUP
++    trap 'exit 1' INT TERM HUP QUIT
 +    destroy_key # one that was left would be taken for the new one
 +    say "nobody may record this session: \`deploy.aws session\` has looked, or do it now (DEPLOY.md 6.2)"
 +    ask_for_key
@@ -454,17 +471,49 @@ index 0000000..d20ff19
 +    echo $(($(date +%s) - at))
 +}
 +
-+first_start() { # [--events-decided]
-+    local running target began age failed=
-+    prepare
-+    [ -s "/run/secrets/$NAME/key-ids.json" ] && [ -s "/run/secrets/$NAME/server.key" ] || die "the secrets are not rendered: run unlock first"
-+    [ "$(setting ENVIRONMENT)" = "$NAME" ] || die "ENVIRONMENT in /etc/solace/$NAME.env is not $NAME"
++watch_from_outside() { # it says 0 until the stack works, which is the truth
++    if install -m 0644 deploy/host/solace-heartbeat.service deploy/host/solace-heartbeat.timer /etc/systemd/system/ &&
++        systemctl daemon-reload && systemctl enable --now solace-heartbeat.timer; then
++        BLIND=
++    else # every end of first-start from here on says it: the stack may run then
++        BLIND="AND the heartbeat does not run, because it could not be installed: nobody outside hears when the alerts die.
++Find the reason in the messages above. When the services work, repeat this command: it then installs only the heartbeat"
++    fi
++}
++
++refuse_a_running_stack() {
++    local running heartbeat="Its heartbeat is installed. "
 +    # not the others: after a reboot some of them run already
 +    # shellcheck disable=SC2086
 +    running=$(docker compose ps -a -q --status running --status restarting --status paused $APPS caddy) ||
 +        die "docker does not answer, so nobody knows whether the stack runs"
-+    [ -z "$running" ] || die "the stack runs. This start would stop its database before the services, and a crisis of that moment would be lost.
-+Do \"Stop the services in order\" of docs/runbooks/deploy.md, and read what they say. Then repeat this command"
++    [ -n "$running" ] || return 0
++    # somebody may have started it by hand, and nobody has to stop it for a timer
++    watch_from_outside
++    [ -z "$BLIND" ] || heartbeat=
++    die "the stack runs. This start would stop its database before the services, and a crisis of that moment would be lost.
++${heartbeat}When you want nothing new, run check: if all is ok, there is nothing to start.
++When something is not ok, and for a new release, secret or setting, do \"Stop the services in order\" of docs/runbooks/deploy.md, and read what they say. Then repeat this command"
++}
++
++NOW= # what runs, and what to do next, when first-start is broken off
++broken_off() {
++    trap '' INT TERM HUP QUIT
++    say "broken off. $NOW"
++    [ -z "$BLIND" ] || say "$BLIND"
++    exit 1
++}
++
++first_start() { # [--events-decided]
++    local target began age failed=
++    prepare
++    # a second one would recreate the stack that the first has started; what a killed one is still doing holds it too
++    exec 8>/run/solace-first-start.lock && flock -n 8 || die "another first-start is running, perhaps in a session that was cut off. Wait until it ends, then run check"
++    NOW="This command started nothing. Repeat it"
++    trap broken_off INT TERM HUP QUIT
++    [ -s "/run/secrets/$NAME/key-ids.json" ] && [ -s "/run/secrets/$NAME/server.key" ] || die "the secrets are not rendered: run unlock first"
++    [ "$(setting ENVIRONMENT)" = "$NAME" ] || die "ENVIRONMENT in /etc/solace/$NAME.env is not $NAME"
++    refuse_a_running_stack
 +    target=$(setting BACKUP_TARGET_DIR)
 +    if [ "$target" = /mnt/solace-backup/postgres ]; then
 +        install -d -m 0700 /mnt/solace-backup/postgres || die "the directory of the backups cannot be made"
@@ -472,9 +521,16 @@ index 0000000..d20ff19
 +        [ -d "$target" ] || die "BACKUP_TARGET_DIR does not exist. Is its volume mounted?"
 +    fi
 +    say "the images have the tag ${SOLACE_IMAGE_TAG:-dev}; after an upgrade SOLACE_IMAGE_TAG must name the present one"
++    NOW="This command started at most Postgres. Repeat it"
 +    docker compose up -d --wait postgres || die "Postgres does not start: docker compose logs postgres"
 +    old_events "${1:-}"
 +    docker compose build || die "the images were not built. Only Postgres runs"
++    # before the start: when that is broken off, the stack goes on, and somebody outside has to watch it
++    watch_from_outside
++    refuse_a_running_stack # the build took many minutes, and somebody else can have started it
++    NOW="Docker may have started some services or all of them, and they go on without this script. In a few minutes run check.
++When every service works, the audit check is still missing: systemctl start solace-audit-verify
++When one does not, stop the services in order (docs/runbooks/deploy.md), and repeat this command"
 +    say "starting, and waiting until every service works, 15 minutes at most"
 +    docker compose up -d --force-recreate && wait_until_ready || {
 +        not_ready >&2
@@ -483,11 +539,8 @@ index 0000000..d20ff19
 +    say "every service works. Now the audit check, which also runs every night"
 +    began=$(date +%s)
 +    systemctl start solace-audit-verify && age=$(audit_age) && [ "$age" -le $(($(date +%s) - began + 1)) ] || failed=1
-+    # also after a failed audit check: the stack runs, so somebody outside has to watch it
-+    install -m 0644 deploy/host/solace-heartbeat.service deploy/host/solace-heartbeat.timer /etc/systemd/system/ &&
-+        systemctl daemon-reload && systemctl enable --now solace-heartbeat.timer ||
-+        die "the stack runs, but the heartbeat does not: nobody outside hears when the alerts die"
-+    [ -z "$failed" ] || die "the stack and the heartbeat run, but the audit check failed or wrote no result: journalctl -u solace-audit-verify -n 5, and docs/runbooks/alerting.md (AuditChainVerifyFailed)"
++    [ -z "$failed" ] || die "the stack runs, but the audit check failed or wrote no result: journalctl -u solace-audit-verify -n 5, and docs/runbooks/alerting.md (AuditChainVerifyFailed)"
++    [ -z "$BLIND" ] || die "the stack runs, and the audit check passed"
 +    say "the stack and its heartbeat run. In a few minutes run check. When the three alarms of solace-staging-watch say OK,"
 +    say "make sure that their mails are switched on (DEPLOY.md 3.1), and send the test alert (docs/runbooks/alerting.md)"
 +}
@@ -524,7 +577,7 @@ index 0000000..d20ff19
 +    point "the backups are fresh, and also in the bucket" backups_work
 +    point "the audit check of last night wrote its result" audit_is_fresh
 +    point "the timer of the audit check runs" systemctl is-active --quiet solace-audit-verify.timer
-+    point "the timer of the heartbeat runs" systemctl is-active --quiet solace-heartbeat.timer
++    point "the timer of the heartbeat runs (first-start installs it, also when the stack runs)" systemctl is-active --quiet solace-heartbeat.timer
 +    point "the alerts, the mail relays and the edge work" python3 deploy/host/heartbeat.py --dry-run
 +    point "no age key is on this host (/run/solace-age)" test ! -e /run/solace-age
 +    echo "It cannot see the alarms: those of solace-staging-watch must say OK, with their mails switched on (DEPLOY.md 3.1 and 4)."
@@ -605,21 +658,23 @@ index 0000000..d20ff19
 +
 +finish_drill() {
 +    local left child
-+    trap '' INT TERM HUP
++    trap '' INT TERM HUP QUIT
 +    for child in $(jobs -p); do # the step that was broken off
 +        kill "$child" 2>/dev/null
 +        wait "$child"
 +    done
 +    say "removing the copy of the data"
-+    remove_ours
-+    left=$(ours)
++    for _ in 1 2 3; do # Ctrl-C on a terminal also ends the docker client that removes something
++        remove_ours
++        left=$(ours)
++        [ -n "$left" ] || break
++    done
 +    if [ -n "$left" ]; then
 +        PASSED=
 +        say "THESE ARE LEFT, and they hold a copy of the real data. Remove them:"
 +        printf '%s\n' "$left" | how_to_remove >&2
 +    fi
-+    drill_report "$left" >&3
-+    [ -n "$PASSED" ] || exit 1
++    drill_report "$left" >&3 && [ -n "$PASSED" ] || exit 1 # without its report it is no evidence
 +    exit 0
 +}
 +
@@ -674,7 +729,7 @@ index 0000000..d20ff19
 +    [ "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" -gt $SPARE_KB ] || die "there is not enough free memory for a second Postgres" 2
 +
 +    exec 3>&1 # a signal can come while the output of a step goes to a file
-+    trap 'exit 1' INT TERM HUP
++    trap 'exit 1' INT TERM HUP QUIT
 +    COPY=$(mktemp -d /var/tmp/solace-drill.XXXXXXXX) || die "no directory for the copy" 2
 +    trap finish_drill EXIT
 +    CHANGED=$(iso "$changed")
@@ -1042,7 +1097,7 @@ index 479b1e2..1675e0e 100644
 -- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and X-07 (D-25, D-31) - it has never run - the release is unproven on the real host.
 +- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and the stack of the host (D-25, D-31); it needs no secret, so no age key either - it has never run - the release is unproven on the real host.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index c279ea3..f02ebbd 100644
+index c279ea3..90452b9 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -82,7 +82,7 @@ To see when it failed, ask for the same expression over time: `docker compose ex
@@ -1054,7 +1109,7 @@ index c279ea3..f02ebbd 100644
  - **Whether autoheal works.** Nothing reports that `autoheal` or `docker-socket-proxy` is down; then a service that hangs stays hung, and [ServiceNotReady](#servicenotready) is the only mail. `docker compose ps autoheal docker-socket-proxy` must show both `healthy`.
  - **What no rule watches in the logs.** Only the events of the [alerts on log lines](#finding-logs) are watched, and only while the pipeline works ([LogPipelineDown](#logpipelinedown)).
  - **A mail outage of more than an hour.** Alertmanager gives up on a mail after 1 minute and tries again while the alert still fires. An alert that ends before its first mail got out is never mailed. A single failure keeps its alert firing for 1 hour, so a failure that is older than that when the relay or Alertmanager comes back leaves no mail. A restart of Prometheus also ends that hour early. After such an outage, read what fired: `docker compose exec prometheus promtool query range --start=<unix time> --end=<unix time> --step=1m http://localhost:9090 'ALERTS{alertstate="firing"}'`.
-@@ -95,6 +95,62 @@ To see when it failed, ask for the same expression over time: `docker compose ex
+@@ -95,6 +95,80 @@ To see when it failed, ask for the same expression over time: `docker compose ex
  - **Whether a failure is new, right after Prometheus itself was down.** Without 5 minutes of history every failure counter above 0 looks new, so its alert fires for 1 hour. Treat it as a real failure that happened before or during the gap.
  - **A failure within seconds of a service restart.** A counter that restarts and returns to the same value between two scrapes shows no change.
  
@@ -1063,7 +1118,7 @@ index c279ea3..f02ebbd 100644
 +A mail of AWS, not of Alertmanager. For about 15 minutes the heartbeat of the host said that Prometheus did not evaluate its rules or did not reach Alertmanager, or the host sent nothing at all. **Until it is repaired, no alert about the services reaches anybody.** An alarm mails only when it changes its state, so no second mail comes.
 +
 +1. Tell the on-call clinical lead that failures of the crisis path are not reported now. The crisis pages themselves go another way, and may still work.
-+2. Do all three alarms say `ALARM`? Then the host sends nothing: it is stopped, was rebooted and waits for its secrets (DEPLOY.md 6.5), or its heartbeat does not run. Open a session (DEPLOY.md section 4).
++2. Do all three alarms say `ALARM`? Then the host was rebooted and waits for its secrets (DEPLOY.md 6.5), or it sends nothing: it is stopped, or its heartbeat does not run. Open a session (DEPLOY.md section 4).
 +3. On the host, as root:
 +
 +   ```bash
@@ -1072,8 +1127,16 @@ index c279ea3..f02ebbd 100644
 +   systemctl list-timers solace-heartbeat.timer
 +   ```
 +
-+   Each heartbeat has a line for each of its three values: `1`, or `0` with the reason. `CloudWatch did not take the heartbeat` means that the stack may be fine: look at the instance role and the way out of the host. A heartbeat that is not listed at all was never installed: `first-start` does it.
-+4. Repair Prometheus or Alertmanager: `docker compose ps prometheus alertmanager`, then `docker compose logs --tail 50` of the one that does not run ([Set up](#set-up)). `Prometheus cannot evaluate a rule` is a rule file that does not fit the running version.
++   Each heartbeat has a line for each of its three values: `1`, or `0` with the reason. `CloudWatch did not take the heartbeat` means that the stack may be fine: look at the instance role and the way out of the host. A heartbeat that is not listed at all was never installed: `solace-host.sh first-start` does it. When the stack runs, it installs only the heartbeat and refuses the rest, which is right.
++
++   The line `AlertPathOk=0` has one of these reasons:
++   - `docker compose exec failed`: Prometheus does not run, or Alertmanager does not answer it. After a reboot this is normal: run `solace-host.sh unlock`, then `first-start` (DEPLOY.md 6.5).
++   - `Prometheus did not evaluate its rules in the last 2 minutes`: it has just started, or it is overloaded. Look once more after five minutes, then read its log.
++   - `Prometheus has no rules` or `Prometheus cannot evaluate a rule`: a rule file is missing, or does not fit the running version.
++   - `TooLate`: docker or the check did not answer within a minute. The host is overloaded, or its disk is full: `uptime`, `df -h`.
++   - `the settings of the stack`, in all three lines: nothing could be asked, so all three values are `0`, and the services may be fine. `docker compose config failed`: docker does not work, or the settings file is wrong. `there is not exactly one settings file in /etc/solace`: DEPLOY.md 6.1.
++   - Another word is the name of an error that nobody expected. Give the line to an engineer.
++4. Repair Prometheus or Alertmanager: `docker compose ps prometheus alertmanager`, then `docker compose logs --tail 50` of the one that does not run ([Set up](#set-up)).
 +5. Send the test alert ([Set up](#set-up)), and read what fired in the meantime ([What alerting cannot see](#what-alerting-cannot-see), "A mail outage of more than an hour").
 +6. Look until the alarm says `OK` (DEPLOY.md 3.1). It then sends no mail.
 +
@@ -1089,12 +1152,19 @@ index c279ea3..f02ebbd 100644
 +   journalctl -u solace-heartbeat -n 20 --no-pager
 +   ```
 +
-+   The line `MailRelayOk=0` names what is broken:
++   The line `MailRelayOk=0` names what is broken, and the reason:
++   - `FileNotFoundError`: the rendered logins are not on the host. After a reboot this is normal: run `solace-host.sh unlock`, then `first-start` (DEPLOY.md 6.5).
 +   - `the relay of the crisis mails`: `EMAIL_SMTP_HOST`, Amazon SES. The pages do not go out. Go on with [CrisisAlertDeliveryFailed](#crisisalertdeliveryfailed).
 +   - `the relay of the alert mails`: `ALERTMANAGER_SMTP_SMARTHOST`, the second provider. Pages work, and no alert arrives.
-+   - `the alert mails: Alertmanager failed to send a mail`: the login works, and the mails are refused all the same. `docker compose logs --tail 50 alertmanager` has the answer of the relay.
-+   - `SMTPAuthenticationError`: the relay refuses the login. The login was revoked, or the rendered file is an old one ([secrets runbook](secrets.md)). `SSLCertVerificationError`: the certificate of the relay does not fit its name. A timeout or `ConnectionRefusedError`: the relay is down, or the way out of the host is.
-+   - Alertmanager does not answer at all: repair [the alert path](#solace-staging-watch-alert-path) first.
++   - `the alert mails`: `Alertmanager failed to send a mail`: the login works, and the mails are refused all the same. `docker compose logs --tail 50 alertmanager` has the answer of the relay.
++   - `SMTPAuthenticationError`: the relay refuses the login. The login was revoked, or the rendered file is an old one ([secrets runbook](secrets.md)).
++   - `gaierror: the name was not found (DNS)`: the host cannot look up the name of the relay. When both relays say it, the DNS of the host is broken. When one says it, its name in the settings is wrong.
++   - `timeout`, `TooLate`, `ConnectionRefusedError` or `OSError`: the relay is down, or the way out of the host is.
++   - `no TLS or no login is set` or `no TLS is set`: the settings file, or an empty value in the encrypted file ([secrets runbook](secrets.md)). Nothing was sent to the relay.
++   - `SSLCertVerificationError`: the certificate of the relay does not fit its name. `SSLError`: the port and the kind of TLS in the settings do not fit together (`tls` is for 465, `starttls` for 587). `SMTPNotSupportedError`: the relay offers no TLS or no login on this port, so the port in the settings is wrong. `SMTPServerDisconnected`: the relay hung up; look at its status page.
++   - `the count of the failed mails was not kept` is a line of its own, and no mail failed because of it. The disk of the host is full or read-only: `df -h /`.
++   - `docker compose exec failed` or `Alertmanager does not say how many mails failed`: Alertmanager or Prometheus does not answer. Repair [the alert path](#solace-staging-watch-alert-path) first.
++   - `the settings of the stack`, or a word that is not in this list: step 3 of [the alert path](#solace-staging-watch-alert-path).
 +3. When it works again, send the test alert ([Set up](#set-up)) and a test page (point 9 of the [backup runbook](backup-restore.md#before-the-services-start-again)), and tell the clinicians. Then look for crisis alerts that nobody acknowledged in the meantime ([CrisisAlertsUnacknowledged](#crisisalertsunacknowledged)).
 +
 +## solace-staging-watch-edge
@@ -1110,18 +1180,21 @@ index c279ea3..f02ebbd 100644
 +   docker compose logs --tail 50 caddy
 +   ```
 +
-+   - `HTTPError`: Caddy answers and the service behind it does not. See [ServiceNotReady](#servicenotready) for `orchestrator-service` and `user-service`.
-+   - `URLError`: the name, the certificate or Caddy. The A records must point to the address of the host (DEPLOY.md section 2), and Caddy names a certificate that it could not get.
++   - `HTTPError` or `a site does not answer with 200`: Caddy answers and the service behind it does not. See [ServiceNotReady](#servicenotready) for `orchestrator-service` and `user-service`.
++   - `gaierror: the name was not found (DNS)`: the A records are missing or wrong (DEPLOY.md section 2), or the DNS of the host is broken; then the relays say the same.
++   - `ConnectionRefusedError`, `timeout` or `TooLate`: Caddy does not run, or the A records do not point to the address of the host. After a reboot this is normal: run `solace-host.sh unlock`, then `first-start` (DEPLOY.md 6.5).
++   - `SSLCertVerificationError` or `SSLError`: Caddy has no good certificate. Its log names one that it could not get.
++   - `the settings of the stack`, or a word that is not in this list: step 3 of [the alert path](#solace-staging-watch-alert-path).
 +3. The heartbeat asks from the host itself. When it says `EdgeOk=1` and users still cannot reach the service, look at the security group and at the DNS from another network.
 +
  ## A Kafka topic is missing
  
  Kafka never creates a topic by itself (`KAFKA_AUTO_CREATE_TOPICS_ENABLE` is `"false"` in every profile). Each service that has an event plane creates the missing topics when it starts, and does not look again while it runs. If a topic goes away later, for example because the volume of the broker was replaced, it stays away until a service restarts.
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index c6251a5..1c496aa 100644
+index c6251a5..3caa10b 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
-@@ -466,7 +466,32 @@ shred -u /etc/solace/restore-list*.json
+@@ -466,7 +466,33 @@ shred -u /etc/solace/restore-list*.json
  ## The drill, every month
  
  It proves that the backups can be restored, without touching the running stack: another project name has volumes of its
@@ -1149,7 +1222,8 @@ index c6251a5..1c496aa 100644
 +- `failed_step`: `copy`, `room`, `restore`, `start` or `compare`. The message is above the report.
 +- `left_behind`: what it could not remove, with the commands for it above the report. **They remove a copy of the real data, so do it.**
 +
-+Broken off with Ctrl-C, or by the end of the session, it removes what it made. When it was killed, the next one names what is left and starts nothing.
++Broken off with Ctrl-C, or by the end of the session, it removes what it made, also when its output went to `tee`, which Ctrl-C ends
++too: then no report appears, and it proves nothing. When it was killed, the next one names what is left and starts nothing.
 +
 +**On any other host**, or to try the local copy:
  
@@ -5665,15 +5739,16 @@ index c797c47..630f299 100644
      # the user may create a bounded role, trust itself and assume it, so the deny on the user alone stops nothing
 diff --git a/tests/deploy/test_host_scripts.py b/tests/deploy/test_host_scripts.py
 new file mode 100644
-index 0000000..5950763
+index 0000000..849cc73
 --- /dev/null
 +++ b/tests/deploy/test_host_scripts.py
-@@ -0,0 +1,1199 @@
+@@ -0,0 +1,1489 @@
 +"""WS-05.F5: the scripts of the AWS host. ``solace-host.sh`` does DEPLOY.md 6.2 to 6.6 and the drill from the bucket;
 +``heartbeat.py`` tells the watcher outside the host whether alerts, mails and the edge work.
 +
 +The scripts run as they are, on a folder that stands for the root of the host, with recorders in place of docker, aws and
 +the commands of the system. The drill also runs against a real Postgres, and everything once in Amazon Linux 2023."""
++import ast
 +import base64
 +import contextlib
 +import datetime
@@ -5726,11 +5801,13 @@ index 0000000..5950763
 +# One recorder under every name. It writes down what it was called with, and answers with the first rule whose pattern is in
 +# the call: [pattern, output, exit code, seconds]. A list of outputs is used up one by one; the last one stays.
 +RECORDER = r'''#!/usr/bin/env python3
-+import json, os, re, sys, time
++import json, os, re, signal, sys, time
 +here = os.path.dirname(os.path.realpath(__file__))
 +call = " ".join([os.path.basename(sys.argv[0])] + sys.argv[1:])
 +seen = {name: os.environ.get(name) for name in ("BACKUP_TARGET_DIR", "SOLACE_IMAGE_TAG", "COMPOSE_PROJECT_NAME", "COMPOSE_ENV_FILES",
 +                                                "COMPOSE_FILE", "PGOPTIONS")}
++if call.startswith("docker"):
++    signal.signal(signal.SIGINT, signal.SIG_DFL)    # like the real client, which ends on Ctrl-C also below a shell that ignores it
 +key = os.path.join(json.load(open(here + "/root.json")), "run/solace-age/key.txt")
 +seen["key"] = oct(os.stat(key).st_mode & 0o777) if os.path.isfile(key) else None
 +with open(here + "/calls", "a") as calls:
@@ -5992,6 +6069,37 @@ index 0000000..5950763
 +
 +
 +@needs_terminal
++def test_unlock_destroys_the_key_when_nobody_reads_its_output_any_more(host, terminal):  # noqa: F811
++    """`unlock 2>&1 | tee log`, and tee is gone: the message about the failed render must not end the script before the clean-up."""
++    host.answer("render_secrets", code=1, seconds=1)
++    env = host.env()
++    terminal.type(f"export PATH={shlex.quote(env['PATH'])}\nbash {host.script} unlock 2>&1 | sed -u '/in place/q'; "
++                  f"echo \"left with $((100 + PIPESTATUS[0]))\"\n")
++    assert terminal.read_until(ASKS_FOR_THE_KEY, timeout=15)
++    terminal.type(f"{KEY}\n\x04")
++    assert _left(terminal) == 1, terminal.shown
++    assert "The key is in place" in terminal.shown and _key_is_gone(host)
++
++
++def test_a_second_ctrl_c_does_not_save_the_key(host):
++    key = host.put("run/solace-age/key.txt", "an older key")
++    host.answer("^docker build", "").put("begun", "")
++    (host.bin / "shred").write_text(f"""#!/bin/sh
++echo >>"{host.root}/begun"
++/bin/sleep 2
++exec {shutil.which("shred")} "$@"
++""", encoding="utf-8")
++    (host.bin / "shred").chmod(0o755)
++    running = host.start("unlock")
++    for times in (1, 2):
++        _wait(lambda n=times: (host.root / "begun").read_text().count("\n") >= n or running.poll() is not None)
++        with contextlib.suppress(ProcessLookupError):
++            os.killpg(running.pid, signal.SIGINT)
++    running.communicate(timeout=30)
++    assert running.returncode != 0 and not key.exists() and _key_is_gone(host)
++
++
++@needs_terminal
 +def test_an_empty_paste_renders_nothing(host, terminal):  # noqa: F811
 +    host.put("run/solace-age/key.txt", "an older key")
 +    assert _unlock(host, terminal, paste="\x04") and _left(terminal) != 0
@@ -6029,9 +6137,9 @@ index 0000000..5950763
 +    done = host.rendered().run("first-start")
 +    assert done.returncode == 0, done.stderr
 +    _in_order(host.calls(), "docker compose ps -a -q", "docker compose up -d --wait postgres", "to_regclass", EVENTS, "docker compose build",
++              "systemctl daemon-reload", "systemctl enable --now solace-heartbeat.timer", "docker compose ps -a -q",
 +              "docker compose up -d --force-recreate", "docker compose ps -a --format", "systemctl start solace-audit-verify",
-+              "user-service stat -c %Y /textfile/solace_audit.prom", "systemctl daemon-reload",
-+              "systemctl enable --now solace-heartbeat.timer")
++              "user-service stat -c %Y /textfile/solace_audit.prom")
 +    for unit in ("solace-heartbeat.service", "solace-heartbeat.timer"):
 +        installed = host.root / "etc/systemd/system" / unit
 +        assert installed.read_text(encoding="utf-8") == (HOST / unit).read_text(encoding="utf-8")
@@ -6052,6 +6160,127 @@ index 0000000..5950763
 +    assert set(APP_SERVICES) | {"caddy"} <= set(asked.split()) and "postgres" not in asked.split()     # it may run already
 +    for state in ("running", "restarting", "paused"):
 +        assert f"--status {state}" in asked
++
++
++def _docker_dies_in_the_build(host):
++    (host.bin / "docker").unlink()
++    (host.bin / "docker").write_text(f"""#!/bin/sh
++case "$*" in "compose build") touch "{host.bin}/built" ;; "compose ps -a -q"*) [ ! -e "{host.bin}/built" ] || exit 1 ;; esac
++exec "{host.bin}/recorded/docker" "$@"
++""", encoding="utf-8")
++    (host.bin / "docker").chmod(0o755)
++    (host.bin / "recorded").mkdir()
++    (host.bin / "recorded/docker").symlink_to("../recorder")
++    (host.bin / "recorded/answers.json").symlink_to("../answers.json")
++
++
++@pytest.mark.parametrize("answer", ["0123456789ab\n", None], ids=["runs", "nobody-knows"])
++def test_a_first_start_asks_again_after_the_build(host, answer):
++    """The build takes many minutes. Somebody else can start the stack in that time, by hand or from a second session."""
++    if answer:
++        host.answer("^docker compose ps -a -q", ["", answer])
++    else:
++        _docker_dies_in_the_build(host)
++    done = host.rendered().run("first-start")
++    assert done.returncode != 0 and "docker compose build" in host.calls()
++    assert "docker compose up -d --force-recreate" not in host.calls() and host.calls("systemctl start") == []
++    assert ("Stop the services in order" if answer else "nobody knows whether the stack runs") in done.stderr
++
++
++def test_a_second_first_start_beside_the_first_touches_nothing(host):
++    """The window of the first one froze, and the script in it goes on."""
++    host.answer("^docker compose build", seconds=3)
++    first = host.rendered().start("first-start")
++    _wait(lambda: "docker compose build" in host.calls())
++    before = len(host.calls("docker", "systemctl"))
++    second = host.run("first-start")
++    assert second.returncode != 0 and "another first-start" in second.stderr
++    assert len(host.calls("docker", "systemctl")) == before and first.poll() is None
++    _, err = first.communicate(timeout=30)
++    assert first.returncode == 0 and host.calls().count("docker compose up -d --force-recreate") == 1, err
++
++
++STARTING = _ps(user_service="running|starting|0")
++NO_HEARTBEAT = "the heartbeat does not run"
++
++
++@pytest.mark.parametrize("how", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
++@pytest.mark.parametrize("moment,step,said", [
++    ("the build", "docker compose build", "started at most Postgres"), ("the wait", "sleep", "go on without this script")])
++def test_a_first_start_that_is_broken_off_says_what_runs(host, how, moment, step, said):
++    host.answer(f"^{step}", seconds=2).answer("^docker compose ps -a --format", STARTING)
++    running = host.rendered().start("first-start")
++    _wait(lambda: host.calls(step))
++    os.killpg(running.pid, how)
++    _, err = running.communicate(timeout=30)
++    assert running.returncode == 1 and "broken off" in err and said in err.split("broken off", 1)[1], err
++    # the stack goes on, so somebody outside has to watch it already
++    begun = "docker compose up -d --force-recreate" in host.calls()
++    assert begun == (moment == "the wait") and begun == ("systemctl enable --now solace-heartbeat.timer" in host.calls())
++    if begun:
++        assert "solace-audit-verify" in err and "run check" in err
++    assert NO_HEARTBEAT not in err
++
++
++def test_a_first_start_goes_on_when_nobody_reads_its_output_any_more(host):
++    host.answer("^sleep", seconds=1).answer("^docker compose ps -a --format", [STARTING, STARTING, _ps()])
++    running = host.rendered().start("first-start")
++    _wait(lambda: host.calls("sleep"))
++    running.stdout.close()
++    running.stderr.close()
++    assert running.wait(timeout=30) == 0 and "systemctl start solace-audit-verify" in host.calls()
++
++
++def test_a_first_start_of_a_running_stack_gives_it_the_heartbeat_all_the_same(host):
++    """Somebody started it by hand. Nobody has to take a crisis service down for a timer."""
++    host.answer("^docker compose ps -a -q", "0123456789ab\n")
++    done = host.rendered().run("first-start")
++    assert done.returncode != 0 and "systemctl enable --now solace-heartbeat.timer" in host.calls() and "heartbeat" in done.stderr
++    assert (host.root / "etc/systemd/system/solace-heartbeat.timer").is_file() and host.calls("docker compose up") == []
++
++
++def test_a_heartbeat_that_cannot_be_installed_does_not_keep_the_stack_down(host):
++    host.answer("systemctl enable --now solace-heartbeat.timer", code=1)
++    done = host.rendered().run("first-start")
++    assert done.returncode != 0 and "heartbeat does not" in done.stderr and "docker compose up -d --force-recreate" in host.calls()
++
++
++@pytest.mark.parametrize("end", ["broken off in the wait", "broken off in the audit check", "a service does not work", "docker is gone",
++                                 "the audit check failed", "somebody else started it"])
++def test_no_end_of_a_first_start_keeps_a_missing_heartbeat_to_itself(host, end):
++    """The stack goes on without this script, and nobody outside would hear when its alerts die."""
++    host.answer("systemctl enable --now solace-heartbeat.timer", code=1)
++    step = {"broken off in the wait": "sleep", "broken off in the audit check": "systemctl start solace-audit-verify"}.get(end)
++    if step:
++        host.answer(f"^{step}", seconds=2)
++    if end in ("broken off in the wait", "a service does not work"):
++        host.answer("^docker compose ps -a --format", STARTING)
++    elif end == "docker is gone":
++        _docker_dies_in_the_build(host)
++    elif end == "the audit check failed":
++        host.answer("systemctl start solace-audit-verify", code=1)
++    elif end == "somebody else started it":
++        host.answer("^docker compose ps -a -q", ["", "0123456789ab\n"])
++    running = host.rendered().start("first-start")
++    if step:
++        _wait(lambda: host.calls(step))
++        os.killpg(running.pid, signal.SIGINT)
++    _, err = running.communicate(timeout=30)
++    assert running.returncode == 1 and err.count(NO_HEARTBEAT) == 1 and "repeat this command" in err.split(NO_HEARTBEAT)[1], err
++    assert "only the audit check is missing" not in err and "Its heartbeat is installed" not in err
++    assert end != "the audit check failed" or "journalctl -u solace-audit-verify" in err
++
++
++def test_a_heartbeat_that_the_second_try_installs_is_not_missing(host):
++    """Somebody else started the stack during the build, so first-start tries once more."""
++    host.answer("^docker compose ps -a -q", ["", "0123456789ab\n"])
++    (host.bin / "systemctl").unlink()
++    (host.bin / "systemctl").write_text(f"""#!/bin/sh
++[ "$1" != enable ] || [ -e "{host.bin}/tried" ] || {{ touch "{host.bin}/tried"; exit 1; }}
++""", encoding="utf-8")
++    (host.bin / "systemctl").chmod(0o755)
++    done = host.rendered().run("first-start")
++    assert done.returncode == 1 and "Its heartbeat is installed" in done.stderr and NO_HEARTBEAT not in done.stderr
 +
 +
 +def test_a_first_start_stops_when_crisis_events_wait(host):
@@ -6083,7 +6312,7 @@ index 0000000..5950763
 +def test_a_first_start_fails_when_a_service_does_not_become_ready(host, state, said):
 +    host.answer("^docker compose ps -a --format", _ps(**state))
 +    done = host.rendered().run("first-start")
-+    assert done.returncode != 0 and said in done.stderr and host.calls("systemctl") == []
++    assert done.returncode != 0 and said in done.stderr and host.calls("systemctl start") == []
 +
 +
 +def test_a_first_start_misses_a_service_without_a_container(host):
@@ -6230,6 +6459,14 @@ index 0000000..5950763
 +    assert done.returncode == 1 and _report(done)["passed"] is False and wrong(_report(done))
 +
 +
++def test_a_drill_that_takes_too_long_fails(host):
++    text = host.script.read_text(encoding="utf-8")
++    assert text.count("\nRTO_LIMIT=14400\n") == 1             # D-09: 4 hours
++    host.script.write_text(text.replace("\nRTO_LIMIT=14400\n", "\nRTO_LIMIT=-1\n"), encoding="utf-8")
++    done = _drill(host).run("drill")
++    assert done.returncode == 1 and _report(done)["passed"] is False and "longer than 4 hours" in done.stderr
++
++
 +@pytest.mark.parametrize("step,pattern", [
 +    ("copy", r"s3 sync"), ("restore", r"run .*pg-restore"), ("start", r"-p solace-drill up"), ("compare", r"-p solace-drill exec .*count")])
 +def test_a_drill_that_fails_cleans_up_and_names_the_step(host, step, pattern):
@@ -6241,12 +6478,14 @@ index 0000000..5950763
 +
 +
 +@pytest.mark.parametrize("trouble,said", [
-+    ("local-only", "BACKUP_S3_URI"), ("bucket", "bucket"), ("disk", "room"), ("memory", "memory"), ("stack", "database"), ("no-rows", "database")])
++    ("local-only", "BACKUP_S3_URI"), ("bucket", "bucket"), ("disk", "room"), ("root-disk", "room"), ("data-disk", "room"), ("memory", "memory"), ("stack", "database"), ("no-rows", "database")])
 +def test_a_drill_is_refused_before_it_makes_anything(host, trouble, said):
 +    if trouble == "bucket":
 +        host.answer("s3 ls", code=1)
 +    elif trouble == "disk":
 +        host.answer("^df ", PLENTY.replace("99999998", "1000000"))
++    elif trouble in ("root-disk", "data-disk"):      # each alone: the copy goes to the one, and the database to the other
++        host.answer("^df .*" + ("var/tmp" if trouble == "root-disk" else "var/lib/docker"), PLENTY.replace("99999998", "1000000"))
 +    elif trouble == "stack":
 +        host.answer("greatest", code=1)
 +    elif trouble == "no-rows":
@@ -6288,6 +6527,35 @@ index 0000000..5950763
 +    assert json.loads(out)["failed_step"] == "restore" and json.loads(out)["left_behind"] == []
 +    assert list((host.root / "var/tmp").iterdir()) == []
 +    assert any(call.startswith("docker ps -a") for call in host.calls())
++
++
++@pytest.mark.parametrize("ctrl_c", [True, False], ids=["ctrl-c", "reader-gone"])
++def test_a_drill_whose_output_nobody_reads_any_more_removes_what_it_made(host, ctrl_c):
++    """`drill 2>&1 | tee drill.log` and Ctrl-C: it ends tee too, and the next line of the script has no reader."""
++    host.answer("pg-restore", f"restore_seconds=7 backup_id={MADE} recovered_to=2026-12-27T10:58:00Z\n", seconds=60 if ctrl_c else 1)
++    host.answer("^docker volume ls ", ["", "solace-drill_postgres_data\n", ""])
++    running = _drill(host).start("drill")
++    _wait(lambda: any("pg-restore" in call for call in host.calls()))
++    running.stdout.close()
++    running.stderr.close()
++    if ctrl_c:
++        os.killpg(running.pid, signal.SIGINT)
++    assert running.wait(timeout=30) == 1             # also when it went well: the report is lost
++    assert list((host.root / "var/tmp").iterdir()) == [] and "docker volume rm solace-drill_postgres_data" in host.calls()
++
++
++def test_a_second_ctrl_c_does_not_stop_the_removal(host):
++    """On a terminal it also reaches the docker client that removes something, and ends it."""
++    ours = "solace-drill-postgres-1\n"
++    host.answer("pg-restore", seconds=60).answer("^docker ps -a", ["", ours, ours, ours, ""]).answer("^docker rm", seconds=2)
++    running = _drill(host).start("drill")
++    for step in ("pg-restore", "docker rm"):
++        _wait(lambda s=step: any(s in call for call in host.calls()))
++        os.killpg(running.pid, signal.SIGINT)
++    out, err = running.communicate(timeout=30)
++    assert running.returncode == 1 and out, err
++    assert json.loads(out)["failed_step"] == "restore" and json.loads(out)["left_behind"] == []
++    assert host.calls("docker rm") == ["docker rm -f -v solace-drill-postgres-1"] * 2 and list((host.root / "var/tmp").iterdir()) == []
 +
 +
 +def test_a_signal_in_the_moment_in_which_a_step_begins_ends_the_step_too(host):
@@ -6434,13 +6702,17 @@ index 0000000..5950763
 +    count = project.psql("SELECT count(*) AS c, pg_current_wal_lsn()::text AS l FROM users")
 +
 +    env = host.env(BACKUP_S3_URI=URI, SSL_CERT_FILE="")
++    began = time.monotonic()
 +    done = subprocess.run(["bash", str(host.script), "drill"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,  # noqa: S603, S607
 +                          timeout=900, check=False)
++    took = time.monotonic() - began
 +    print(done.stdout, done.stderr[-1500:])
 +    assert done.returncode == 0, done.stderr[-3000:]
 +    report = json.loads(done.stdout)
 +    assert report["passed"] is True and report["audit_tip_matches"] is True and report["left_behind"] == []
-+    assert 0 < report["rpo_seconds"] <= 900 and report["rto_seconds"] >= report["restore_seconds"] > 0
++    assert 0 < report["rpo_seconds"] <= 900
++    # whole seconds: this small restore can take less than one
++    assert 0 <= report["restore_seconds"] <= report["rto_seconds"] <= took + 1 and report["rto_seconds"] > 0
 +    assert report["counts"]["memory_records"] == {"live": 100, "restored": 100} and report["counts"]["users"]["restored"] == 5
 +    # the running stack, its data and the "bucket" are what they were
 +    assert _things(project.name) == before and _things(host.drill) == []
@@ -6454,6 +6726,19 @@ index 0000000..5950763
 +    running.terminate()
 +    out, err = running.communicate(timeout=120)
 +    assert running.returncode == 1 and json.loads(out)["left_behind"] == [], err[-2000:]
++    assert _things(host.drill) == [] and _things(project.name) == before
++    assert list((host.root / "var/tmp").iterdir()) == []
++
++    # and with Ctrl-C on a terminal, twice: it reaches every process of the drill, and `tee`, so that nobody reads its output any more
++    running = subprocess.Popen(["bash", str(host.script), "drill"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,  # noqa: S603, S607
++                               stderr=subprocess.PIPE, text=True, start_new_session=True)
++    _wait(lambda: _things(host.drill), timeout=120)
++    running.stdout.close()
++    running.stderr.close()
++    for _ in range(2):
++        os.killpg(running.pid, signal.SIGINT)
++        time.sleep(1)
++    assert running.wait(timeout=120) == 1
 +    assert _things(host.drill) == [] and _things(project.name) == before
 +    assert list((host.root / "var/tmp").iterdir()) == []
 +
@@ -6573,6 +6858,18 @@ index 0000000..5950763
 +            'alertmanager_notifications_failed_total{integration="slack",reason="other"} 7\n')
 +
 +
++# The heartbeat on a full disk: it can write nothing into a file, and the commands that it calls can.
++FULL_DISK = """
++import resource, runpy, subprocess, sys
++run, (_, most) = subprocess.run, resource.getrlimit(resource.RLIMIT_FSIZE)
++room = lambda size: resource.setrlimit(resource.RLIMIT_FSIZE, (size, most))
++subprocess.run = lambda *a, **k: run(*a, preexec_fn=lambda: room(most), **k)
++room(0)
++sys.argv = sys.argv[1:]
++runpy.run_path(sys.argv[0], run_name="__main__")
++"""
++
++
 +class Beat:
 +    """The heartbeat on a host whose relays and sites are small servers of this process."""
 +
@@ -6584,7 +6881,7 @@ index 0000000..5950763
 +        self.user = dict.fromkeys(("EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD", "ALERTMANAGER_SMTP_PASSWORD"), LOGIN[1]) | {
 +            "EMAIL_SMTP_USERNAME": LOGIN[0]}
 +        self.mode, self.alert_user, self.model_code = "starttls", LOGIN[0], 0
-+        self.sent_code = 0
++        self.sent_code, self.relay_host, self.rebooted = 0, "localhost", False
 +
 +    def close(self):
 +        for server in (self.crisis, self.alerts, self.api, self.auth):
@@ -6592,15 +6889,17 @@ index 0000000..5950763
 +
 +    def model(self):
 +        files = {name: str(self.host.put(f"run/secrets/staging/{name}", f"{value}\n")) for name, value in self.user.items()}
++        if self.rebooted:                            # /run is in memory
++            shutil.rmtree(self.host.root / "run/secrets/staging")
 +        return {"services": {
-+            "notification-service": {"environment": {"EMAIL_SMTP_HOST": "localhost", "EMAIL_SMTP_PORT": str(self.crisis.port),
++            "notification-service": {"environment": {"EMAIL_SMTP_HOST": self.relay_host, "EMAIL_SMTP_PORT": str(self.crisis.port),
 +                                                     "EMAIL_SMTP_TLS_MODE": self.mode}},
-+            "alertmanager": {"environment": {"ALERTMANAGER_SMTP_SMARTHOST": f"localhost:{self.alerts.port}",
++            "alertmanager": {"environment": {"ALERTMANAGER_SMTP_SMARTHOST": f"{self.relay_host}:{self.alerts.port}",
 +                                             "ALERTMANAGER_SMTP_USERNAME": self.alert_user, "ALERTMANAGER_SMTP_REQUIRE_TLS": "true"}},
 +            "caddy": {"environment": {"CADDY_API_SITE": self.api.name, "CADDY_AUTH_SITE": self.auth.name}}},
 +            "configs": {name: {"file": path} for name, path in files.items()}}
 +
-+    def run(self, *args):
++    def run(self, *args, full=False):
 +        self.host.rules = [[r"config --format json", json.dumps(self.model()), self.model_code, 0],
 +                           [r"exec -T prometheus wget .*localhost:9090/api/v1/rules", self.rules, 0 if self.rules else 1, 0],
 +                           [r"exec -T prometheus wget .*alertmanager:9093/-/ready", "OK", self.ready, 0],
@@ -6610,7 +6909,8 @@ index 0000000..5950763
 +        text = self.host.moved(HEARTBEAT.read_text(encoding="utf-8")).replace('"465"', f'"{self.alerts.port}"')
 +        self.host.heartbeat.write_text(text, encoding="utf-8")
 +        (self.host.bin / "calls").unlink(missing_ok=True)
-+        done = subprocess.run([sys.executable, str(self.host.heartbeat), *args], capture_output=True, text=True, timeout=120, check=False,  # noqa: S603
++        start = ["-c", FULL_DISK] if full else []
++        done = subprocess.run([sys.executable, *start, str(self.host.heartbeat), *args], capture_output=True, text=True, timeout=120, check=False,  # noqa: S603
 +                              env=self.host.env(SSL_CERT_FILE=str(self.certificate / "postgres-ca.crt")))
 +        print(done.stdout, done.stderr)
 +        assert "Traceback" not in done.stderr
@@ -6628,6 +6928,16 @@ index 0000000..5950763
 +
 +
 +GOOD = {"AlertPathOk": 1, "MailRelayOk": 1, "EdgeOk": 1}
++
++
++def _explained(done, alarm):
++    """Every reason that the heartbeat gives for an alarm is in the section of this alarm."""
++    metric = {"alert-path": "AlertPathOk", "mail-relay": "MailRelayOk", "edge": "EdgeOk"}[alarm]
++    found, = re.findall(rf"^{metric}=0: (.*)$", re.sub(r"/\S*/root(?=/etc/)", "", done.stdout), re.M)
++    reasons = {re.sub(r"^the (?:relay of the \w+ mails|alert mails|settings of the stack): ", "", reason) for reason in found.split("; ")}
++    section = _section(ALERTING, f"solace-staging-watch-{alarm}")
++    assert [reason for reason in reasons if f"`{reason}`" not in section] == [], section
++    return True
 +
 +
 +@pytest.fixture
@@ -6652,11 +6962,12 @@ index 0000000..5950763
 +    else:
 +        beat.rules = {"rules-old": _rules(130), "rules-never": re.sub(r"\d{4}-[^\"]*Z", "0001-01-01T00:00:00Z", _rules()),
 +                      "no-rules": '{"data": {"groups": []}}', "rule-broken": _rules(health="err"), "prometheus-down": ""}[trouble]
-+    assert beat.run().returncode == 0 and beat.sent() == GOOD | {"AlertPathOk": 0}
++    done = beat.run()
++    assert done.returncode == 0 and beat.sent() == GOOD | {"AlertPathOk": 0} and _explained(done, "alert-path")
 +
 +
 +@pytest.mark.parametrize("trouble", ["crisis-down", "alerts-down", "crisis-refuses", "alerts-refuses", "no-starttls", "no-login",
-+                                     "other-certificate", "mode"])
++                                     "other-certificate", "mode", "other-mode"])
 +def test_a_mail_relay_is_broken(beat, trouble, tmp_path):
 +    if trouble.endswith("-down"):
 +        (beat.crisis if trouble == "crisis-down" else beat.alerts).close()
@@ -6668,11 +6979,52 @@ index 0000000..5950763
 +        beat.user["EMAIL_SMTP_USERNAME"] = ""
 +    elif trouble == "mode":
 +        beat.mode = "none"
++    elif trouble == "other-mode":
++        beat.mode = "tls"
 +    else:
 +        assert gen_certs(["--out", str(tmp_path / "other"), "--san", "localhost"]) == 0
 +        beat.crisis = Relay(tmp_path / "other")
-+    assert beat.run().returncode == 0 and beat.sent() == GOOD | {"MailRelayOk": 0}
++    done = beat.run()
++    assert done.returncode == 0 and beat.sent() == GOOD | {"MailRelayOk": 0}
 +    assert beat.crisis.clear == 0
++    assert _explained(done, "mail-relay")
++
++
++def test_a_host_without_dns_says_so(beat):
++    beat.relay_host = beat.api.name = "nobody.invalid"
++    done = beat.run()
++    assert beat.sent() == GOOD | {"MailRelayOk": 0, "EdgeOk": 0}
++    assert done.stdout.count("gaierror: the name was not found (DNS)") == 3 and "nobody.invalid" not in done.stdout
++    assert _explained(done, "mail-relay") and _explained(done, "edge")
++
++
++def test_after_a_reboot_every_section_leads_to_the_secrets(beat):
++    """AWS reboots a host by itself. The secrets were in memory, and the stack waits for them (DEPLOY.md 6.5)."""
++    beat.rebooted, beat.rules, beat.ready, beat.metrics = True, "", 1, ""
++    beat.api.name = "localhost:1"
++    done = beat.run()
++    assert beat.sent() == dict.fromkeys(GOOD, 0) and done.stdout.count("FileNotFoundError") == 2
++    for alarm in ("alert-path", "mail-relay", "edge"):
++        assert _explained(done, alarm)
++        section = " ".join(_section(ALERTING, f"solace-staging-watch-{alarm}").split())
++        assert re.search(r"[Aa]fter a reboot this is normal: run `solace-host\.sh unlock`, then `first-start` \(DEPLOY\.md 6\.5\)", section), alarm
++
++
++def test_every_reason_of_the_heartbeat_is_in_the_runbook():
++    """Also those that no case here brings about."""
++    tree = ast.parse(HEARTBEAT.read_text(encoding="utf-8"))
++    said = {name: {call.args[0].value for call in ast.walk(function) if isinstance(call, ast.Call) and getattr(call.func, "id", "") == "Broken"
++                   and isinstance(call.args[0], ast.Constant)} for function in tree.body if isinstance(function, ast.FunctionDef)
++            for name in [function.name]}
++    said = {name: texts for name, texts in said.items() if texts}
++    alarms = {"compose": "alert-path", "alert_path": "alert-path", "crisis_relay": "mail-relay", "alert_relay": "mail-relay",
++              "failed_mails": "mail-relay", "edge": "edge"}
++    assert set(said) == set(alarms)
++    assert [text for name, texts in said.items() for text in texts if f"`{text}`" not in _section(ALERTING, f"solace-staging-watch-{alarms[name]}")] == []
++    for alarm in ("alert-path", "mail-relay", "edge"):
++        section = _section(ALERTING, f"solace-staging-watch-{alarm}")
++        assert "`TooLate`" in section and "`the settings of the stack`" in section, alarm
++        assert "Another word" in section or "a word that is not in this list" in section, alarm
 +
 +
 +def test_an_alert_relay_without_a_login_is_only_greeted(beat):
@@ -6695,6 +7047,18 @@ index 0000000..5950763
 +        assert beat.sent() == GOOD | {"MailRelayOk": 0}
 +
 +
++def test_a_full_disk_is_no_failed_mail_and_hides_none(beat):
++    count = beat.host.root / "var/lib/solace-heartbeat/failed-mails"
++    seen = []
++    for failed, full in ((5, False), (5, True), (9, True), (9, False), (9, False)):
++        beat.metrics = _metrics(failed)
++        done = beat.run(full=full)
++        assert ("the count of the failed mails was not kept" in done.stdout) == full
++        seen.append((beat.sent()["MailRelayOk"], int(count.read_text())))
++    assert seen == [(1, 5), (1, 5), (0, 5), (0, 9), (1, 9)]
++    assert "was not kept" in _section(ALERTING, "solace-staging-watch-mail-relay")
++
++
 +@pytest.mark.parametrize("site", ["api", "auth"])
 +@pytest.mark.parametrize("trouble", ["down", 502, 302])
 +def test_the_edge_is_broken(beat, site, trouble):
@@ -6704,8 +7068,8 @@ index 0000000..5950763
 +        getattr(beat, site).name = "localhost:1"
 +    else:
 +        getattr(beat, site).status = trouble
-+    beat.run()
-+    assert beat.sent() == GOOD | {"EdgeOk": 0}
++    done = beat.run()
++    assert beat.sent() == GOOD | {"EdgeOk": 0} and _explained(done, "edge")
 +
 +
 +@pytest.mark.parametrize("trouble", ["compose", "settings"])
@@ -6713,9 +7077,9 @@ index 0000000..5950763
 +    beat.model_code = 1 if trouble == "compose" else 0
 +    if trouble == "settings":
 +        beat.host.put("etc/solace/production.env")
-+    beat.run()
++    done = beat.run()
 +    sent = beat.sent()
-+    assert sent["MailRelayOk"] == sent["EdgeOk"] == 0
++    assert sent["MailRelayOk"] == sent["EdgeOk"] == 0 and _explained(done, "alert-path")
 +
 +
 +def test_a_heartbeat_that_did_not_go_out_is_a_failed_unit(beat):
