@@ -1,0 +1,2356 @@
+diff --git a/docs/mvp/OPEN-ITEMS.md b/docs/mvp/OPEN-ITEMS.md
+index 3cb823b..5078c43 100644
+--- a/docs/mvp/OPEN-ITEMS.md
++++ b/docs/mvp/OPEN-ITEMS.md
+@@ -6,11 +6,13 @@ Status values: `open`, `in progress`, `done`, `n/a`.
+ 
+ ## Owner actions
+ 
++The AWS steps in their order, with what each one needs: the [first section of DEPLOY.md](../../infrastructure/aws-staging/DEPLOY.md#the-order-for-the-owner).
++
+ | ID | Action | Decision | Needed by | Status | Updated | Notes |
+ |---|---|---|---|---|---|---|
+-| X-01 | Attach `infrastructure/aws-staging/solace-staging-deployer-policy.json` to the existing IAM user `MedCodex-Local` (option 2 in AWS-STAGING-IAM-SETUP.pdf). | D-25, D-09, D-12, D-04 | W4 (off-host backup target), W5 (release gate), go-live | `open` | 2026-11-02 | Owner: use the existing profile for now (2026-11-02). IAM simulation on 2026-10-19: only `bedrock:InvokeModel` and `bedrock:ListFoundationModels` allowed; CloudFormation, EC2, SSM, IAM role creation, S3, KMS and SES denied. |
++| X-01 | Grant the AWS access with the four policy files in `infrastructure/aws-staging/`: create the boundary, and attach the deployer, roles and host policies to the existing IAM user `MedCodex-Local`. `python -m deploy.aws stack grant` does it, then `check-grant` (DEPLOY.md 0.1 and 0.2). AWS-STAGING-IAM-SETUP.pdf is replaced: do not follow it. | D-25, D-09, D-12, D-04 | W4 (off-host backup target), W5 (release gate), go-live | `open` | 2026-12-27 | Owner: use the existing profile for now (2026-11-02). IAM simulation on 2026-10-19: only `bedrock:InvokeModel` and `bedrock:ListFoundationModels` allowed; CloudFormation, EC2, SSM, IAM role creation, S3, KMS and SES denied. |
+ | X-02 | Accept the AWS BAA in AWS Artifact and record the date here. | D-04, D-12 | go-live (any real-user PHI to Bedrock or in SES alerts) | `done` | 2026-11-02 | Owner confirmed on 2026-11-02 that the BAA is in place. |
+-| X-03 | Set up the SES sending identity: verify the domain with DKIM, request production access (leave the SES sandbox), and create the SES SMTP credentials, which go into the SOPS secrets. | D-12 | W5 staging, go-live | `open` | 2026-10-19 | Needs X-01. |
++| X-03 | Set up the SES sending identity: verify the domain with DKIM, request production access (leave the SES sandbox), and create the SES SMTP credentials, which go into the SOPS secrets. | D-12 | W5 staging, go-live | `open` | 2026-12-27 | Needs the owner's admin profile and the DNS of the domain: `stack mail`, later `smtp-credentials` (DEPLOY.md 0.3). Ask for production access early. |
+ | X-04 | Name the clinical approver and complete the sign-off of D-05, D-06, D-21, D-22, D-28, D-29 (en-US resources) and D-30. | clinical set | go-live (W1 builds on the defaults) | `open` | 2026-11-24 | Still open at the W0 close. X-15 is the W1 entry slice of this. Owner, 2026-12-23: sign-off after a controlled launch instead of before go-live. |
+ | X-05 | Name at least two on-call clinicians (primary and backup, with E.164 phone numbers) and the fallback mailbox. | D-13 | go-live | `open` | 2026-11-24 | Still open at the W0 close. The release-gate rehearsal uses synthetic clinicians. |
+ | X-06 | Legal review of D-23 (consents), D-24 (erasure and retention), D-31 (go-live gate) and the BAA scope for D-04 and D-12. | legal set | go-live | `open` | 2026-10-19 |  |
+diff --git a/docs/release/PRR.md b/docs/release/PRR.md
+index 479b1e2..1675e0e 100644
+--- a/docs/release/PRR.md
++++ b/docs/release/PRR.md
+@@ -8,6 +8,8 @@ What has to be true before real users and real health data. Until then only synt
+ - A Ruling names its entry in the ledger (`docs/mvp/exec-state/ledger/progress.md`) by the time of the entry. A line marked
+   `[proposed, not in the ledger yet]` is not a recorded decision: the controller records it and puts the time here.
+ - Never write a name, a phone number, an address, a key or a secret value here.
++- The order of the owner's steps, with what each one needs, is the
++  [first section of DEPLOY.md](../../infrastructure/aws-staging/DEPLOY.md#the-order-for-the-owner).
+ 
+ ## Who is admitted
+ 
+@@ -37,7 +39,7 @@ The record is `docs/CLINICAL-VALIDATION.md`; its sign-off table is empty. Every
+ Targets (D-09): at most 15 minutes of changes lost (RPO), service back within 4 hours (RTO).
+ 
+ - [x] The restore drill passes on local Docker, strict production profile, synthetic data: report `docs/mvp/exec-state/reports/WS-05.17-report.md`, run 3: RPO 130 s, RTO 83 s; a later run: RPO 132 s, RTO 98 s. Backup target: the local volume (`local`), not the off-host store. This is not evidence from the AWS host.
+-- [ ] X-01: the two deployer policies and the host policy are attached to the gate user and the stack `solace-staging` exists. Ruling: owner action, done at the end of W5 and before the launch (progress.md 2026-12-24T13:40:41); the preflight stops with exit 3 without it (D-25) - AWS calls are refused today - neither the gate nor the off-host backup can be proven.
++- [ ] X-01: the four policy files of `infrastructure/aws-staging/` are in the account (three attached to the gate user, the boundary only created) and the stack `solace-staging` exists. Ruling: owner action, done at the end of W5 and before the launch (progress.md 2026-12-24T13:40:41); the preflight stops with exit 3 without it (D-25) - AWS calls are refused today - neither the gate nor the off-host backup can be proven.
+ - [ ] A restore drill against the off-host S3 backup target on the AWS host, with report path, RPO and RTO. Ruling: [proposed, not in the ledger yet] waits for X-01 (D-09, D-25) - no off-host target exists yet - losing the host also loses the backups.
+ 
+ ## Alert routing
+@@ -45,7 +47,7 @@ Targets (D-09): at most 15 minutes of changes lost (RPO), service back within 4
+ - [x] On the local strict stack an alert goes through Alertmanager to the test mailbox (`tests/e2e/test_mvp_036_alert_delivery.py`; passed live in run 3 of `docs/mvp/exec-state/reports/WS-05.17-report.md`).
+ - [ ] The real Alertmanager receivers and the real mail relay are tested on the host (`docs/runbooks/alerting.md`). Ruling: [proposed, not in the ledger yet] waits for the staging host and X-03 - only the test mailbox was used - a page about an outage reaches nobody.
+ - [ ] X-03: the SES sending identity has DKIM, production access and SMTP credentials in the encrypted secrets file. Ruling: owner action, done at the end of W5 and before the launch (progress.md 2026-12-24T13:40:41); needs X-01 - SES is still in its sandbox - crisis alerts by mail are not delivered.
+-- [ ] An outside watcher raises an alarm when Prometheus, Alertmanager or the mail relay stops (DEPLOY.md 6.4). Ruling: [proposed, not in the ledger yet] owner action before real users - nothing outside the stack watches them - a dead alert path stays unnoticed.
++- [ ] An outside watcher raises an alarm when Prometheus, Alertmanager or the mail relay stops (the stack `solace-staging-watch`, DEPLOY.md 3 and 6.4): its mail is confirmed, its three alarms say `OK`, and one deliberate stop of Alertmanager sent a mail. Ruling: [proposed, not in the ledger yet] owner action before real users - the template exists, but nothing outside the stack watches them until it is deployed - a dead alert path stays unnoticed.
+ 
+ ## Secrets rotation
+ 
+@@ -72,7 +74,7 @@ Two things that a reader of this checklist has to know:
+ 
+ - [ ] The real image scan and SBOM of every image pass (`scripts/ci/supply_chain.py`, CI job "Supply chain"). Ruling: [proposed, not in the ledger yet] waits for CI or the owner's machine - the scanner's database could not be fetched in the cloud - an image with a known flaw ships.
+ - [ ] The first CI run of the new jobs is green (supply chain, IaC lint, images, end-to-end by manual dispatch). The gate excuses the `cfn-guard` cases only because "IaC lint" runs them; the one case that this job does not select starts the job's own step, so only a green job stands in for it. Ruling: [proposed, not in the ledger yet] open - no run is recorded - a broken job passes for a check.
+-- [ ] Access to the Anthropic models in Amazon Bedrock is enabled for the account in us-east-1 (DEPLOY.md 0.3). Ruling: [proposed, not in the ledger yet] owner action before the LLM features are turned on - no file records it - every model call is refused at first use.
++- [ ] Access to the Anthropic models in Amazon Bedrock is open for the account in us-east-1, proved by one synthetic call (DEPLOY.md 0.3 and 0.4). Ruling: [proposed, not in the ledger yet] owner action before the LLM features are turned on - no file records it - every model call is refused at first use.
+ - [ ] X-08: the Bedrock model id is chosen from what the account offers and set at deploy (D-04). Ruling: owner action, done at the end of W5 and before the launch (progress.md 2026-12-24T13:40:41); waits for X-01 - never guessed - the LLM features stay off.
+ - [ ] Before the first start on a database with data, the waiting orchestrator rows of `event_outbox` are looked at (WS-03.8). Ruling: [proposed, not in the ledger yet] owner step at the deploy - no such database exists yet - old events are published or lost unseen.
+ - [ ] Replacing the host on purpose was practised on AWS (DEPLOY.md 2.1). Ruling: [proposed, not in the ledger yet] waits for the staging host - nobody has tried it - an update that needs a new host fails while users are on it.
+@@ -94,4 +96,4 @@ labelled `REHEARSAL` and never counts.
+ |---|---|---|---|
+ | none yet | | | |
+ 
+-- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and X-07 (D-25, D-31) - it has never run - the release is unproven on the real host.
++- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and the stack of the host (D-25, D-31); it needs no secret, so no age key either - it has never run - the release is unproven on the real host.
+diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
+index a8f0e86..29051dd 100644
+--- a/docs/runbooks/deploy.md
++++ b/docs/runbooks/deploy.md
+@@ -9,7 +9,9 @@ The start command in section 3 of [STAGING-BRINGUP.md](../STAGING-BRINGUP.md) an
+ are for a stack that does not run. For one that runs, after a render too, first
+ [stop the services in order](#stop-the-services-in-order): the command alone can lose a crisis.
+ 
+-Open a shell on the AWS host through Session Manager (no SSH), with the id of the instance from DEPLOY.md section 4:
++Open a shell on the AWS host through Session Manager (no SSH). The workstation needs the AWS CLI and the Session Manager plugin
++(DEPLOY.md section 4). On Windows use PowerShell, not Git Bash, and let the tool find the host:
++`.venv\Scripts\python.exe -m deploy.aws session`. By hand, with the id of the instance and the name of the profile put in:
+ 
+ ```bash
+ aws ssm start-session --target "$INSTANCE" --profile "$PROFILE" --region us-east-1
+@@ -28,7 +30,7 @@ a second, empty project next to the live one.
+ 
+ ## Bring-up
+ 
+-1. The stack of the host: DEPLOY.md sections 0 to 4.
++1. The stack of the host: DEPLOY.md sections 0 to 4. Its first section has the whole order, with what each step needs.
+ 2. Ship the code, write the settings file, put the age key in place and render the secrets: DEPLOY.md sections 5 and 6.
+ 3. Start. The `migrate` job applies the migrations; every service must become `healthy`.
+ 4. Send the test alert ([alerting](alerting.md)), provision the clinicians
+@@ -42,7 +44,8 @@ service finds in those seconds cannot be stored. The service holds it in memory
+ line goes with the container: nobody is paged, and nothing shows that a person was missed.
+ 
+ From the first stop until every service is healthy again, nobody can write and nobody is paged. Tell the on-call clinical lead
+-first, and choose a quiet hour.
++first, and choose a quiet hour. On the AWS host, silence the watcher too (DEPLOY.md section 3.1), or its alarms go off during a longer
++stop, and switch it on again afterwards.
+ 
+ 1. Set the two exports from the top of this page, in the shell that you go on with: without them compose does not know autoheal, Loki
+    and Alloy. The database, the broker and the log pipeline must work, because the services store and report what they still hold:
+@@ -285,8 +288,8 @@ The release gate runs on the AWS staging host from `solace-staging.yaml`, reache
+ profile: every suite twice, both green with equal counts.
+ 
+ **Prerequisite, an owner step:** the owner has attached `solace-staging-deployer-policy.json` to the existing IAM user
+-`MedCodex-Local`, together with the host policy, the role policy and the permissions boundary of DEPLOY.md section 0.1.
+-If the policy is still not attached when the gate is due, the gate stops for the owner. It never falls back to local Docker
++`MedCodex-Local`, together with the host policy and the role policy, and has created the permissions boundary (DEPLOY.md section
++0.1), and the stack of DEPLOY.md section 2 exists. The gate needs no secret. If the policy is still not attached when the gate is due, the gate stops for the owner. It never falls back to local Docker
+ or to another host.
+ 
+ From the operator's workstation:
+diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
+index 0aa58de..053cdfa 100644
+--- a/docs/runbooks/secrets.md
++++ b/docs/runbooks/secrets.md
+@@ -118,7 +118,8 @@ What the renderer (`python -m deploy.render_secrets`) does:
+ 
+ On the operator's workstation, in the repository root. The commands run in the tools image, which has the pinned `sops`
+ and `age` and no network. `$HOME/solace-keys` is the private directory for the keys; keep a second copy of each key
+-offline, because without it the file cannot be read any more.
++offline, because without it the file cannot be read any more. On Windows, read [On Windows](#on-windows) first and start the shell the
++way it says; the blocks that run inside the shell are the same.
+ 
+ ```bash
+ docker build -f deploy/sops/Dockerfile -t solace/sops-tools .
+@@ -184,6 +185,34 @@ To look at the file or change it by hand, use an editor on the workstation with
+ (`deploy/sops/tools.json`): `sops --config deploy/secrets/.sops.yaml edit deploy/secrets/staging.sops.yaml`. While the
+ editor is open, the plaintext is in a temporary file on that workstation, so its disk must be encrypted.
+ 
++#### On Windows
++
++Do not use the `docker run` lines of this page there: Git Bash changes the paths in them. The tool starts the same shell, in PowerShell, in the
++repository root:
++
++```powershell
++.venv\Scripts\python.exe -m deploy.aws secrets-shell
++```
++
++By hand it is this, after the `docker build` line above, with `solace-keys` as a folder of your user directory:
++
++```powershell
++New-Item -ItemType Directory -Force "${HOME}\solace-keys" | Out-Null
++docker run --rm -it --network none -v "${PWD}:/src" -v "${HOME}\solace-keys:/keys" solace/sops-tools bash
++```
++
++Docker Desktop shows every file of a Windows folder with the mode 0777, whatever `chmod` says, and our commands refuse a private key that others can read
++(nobody has tried this on Windows yet). So give them a copy in the memory of the container, which is gone when you leave the shell:
++
++```bash
++install -m 0400 /keys/staging.agekey /dev/shm/staging.agekey
++export SOPS_AGE_KEY_FILE=/dev/shm/staging.agekey
++```
++
++Do that right after the key pair was made, and at every later start of the shell. The same goes for `escrow.pem` of a custodian: copy it to `/dev/shm/` and
++give that path to `--identity`. The folder on Windows is only as safe as the workstation: encrypt its disk, and keep the folder out of OneDrive and of
++every other copy.
++
+ ### Escrow
+ 
+ Whoever loses the last copy of a key loses the data for good: no stored record and no backup can be read without
+@@ -199,7 +228,7 @@ everything back, so choose them with that in mind.
+ The owner names the custodians (X-07). Until `deploy/secrets/escrow-recipients.txt` holds their public age keys, `--check`
+ fails and no file can be shipped.
+ 
+-**1. Each custodian, once,** in the shell of the tools image on a workstation of their own:
++**1. Each custodian, once,** in the shell of the tools image on a workstation of their own ([On Windows](#on-windows)):
+ 
+ ```bash
+ age-keygen -o /keys/escrow.agekey 2>/dev/null && chmod 0400 /keys/escrow.agekey && age-keygen -y /keys/escrow.agekey
+diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
+index f8c1178..b337906 100644
+--- a/infrastructure/aws-staging/DEPLOY.md
++++ b/infrastructure/aws-staging/DEPLOY.md
+@@ -5,18 +5,62 @@ with CloudFormation, then runs the documented bring-up on it over SSM. Ephemeral
+ cost-capped; **synthetic data only** until the go-live gate (D-31) is recorded as passed.
+ 
+ Artifacts in this folder:
+-- `solace-staging.yaml` -- the CloudFormation template (cfn-lint clean).
+-- `solace-staging-deployer-policy.json` and `solace-staging-deployer-host-policy.json` -- the deployer IAM
+-  policies (section 0 attaches them, with the role policy and the permissions boundary that section 0.1 creates).
+-- `guard/solace-staging.guard` -- the cfn-guard rules for the template (encrypted disks, only ports 80 and 443,
++- `solace-staging.yaml` -- the host. `solace-mail.yaml` -- the crisis mail (SES and its user). `solace-staging-watch.yaml` -- the
++  watcher outside the host and the budget.
++- `solace-staging-deployer-policy.json`, `solace-staging-deployer-host-policy.json`, `solace-staging-roles-policy.json` and
++  `solace-staging-boundary.json` -- the four IAM policies of the grant (section 0.1).
++- `guard/solace-staging.guard` -- the cfn-guard rules for the host template (encrypted disks, only ports 80 and 443,
+   private and versioned buckets, rotating keys).
+-- `AWS-STAGING-IAM-SETUP.pdf` -- the older grant guide. Section 0 replaces it: do not attach the
++- `AWS-STAGING-IAM-SETUP.pdf` -- the older grant guide, replaced by this guide: do not follow it, and do not attach the
+   AWS-managed policies it lists.
+ 
+ Account `253025918446`, region `us-east-1`. All resources are named/tagged `solace-staging`.
+ 
+ ---
+ 
++## The order for the owner
++
++`init`, `stack` and the other commands in this table are those of the tool. On Windows, type them in PowerShell, in the repository root:
++
++```powershell
++.venv\Scripts\python.exe -m deploy.aws <command>
++```
++
++Without `--execute` or `--apply` the tool changes nothing and only shows what it would do. `stack <name> --plan` shows a change set, and
++`stack <name> --execute <change set>` runs exactly that one. Nothing here has run on AWS yet.
++
++| # | Step | Needs |
++|---|---|---|
++| 1 | Install Git, the AWS CLI v2, the [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/install-plugin-windows.html) and Docker Desktop; build the `.venv` ([README](../../README.md)) | the Windows machine, with administrator rights for the plugin |
++| 2 | `init`, fill in the settings file that it names, then `preflight` | two AWS CLI profiles (admin and deployer), the domain and its DNS, a public subnet (section 1), the mailboxes, a second mail provider for the alerts (D-12) |
++| 3 | `stack grant`, then `check-grant` (sections 0.1, 0.2) | the admin profile (X-01) |
++| 4 | `stack mail`; ask for SES production access in the AWS console, early, because AWS decides on it (section 0.3) | the admin profile; the DNS of the domain (X-03) |
++| 5 | `models`, choose one, then `models --try` (section 0.4) | the admin profile with the right to subscribe to a model (X-08) |
++| 6 | `stack host`; confirm the mail of SNS; `status` until every alarm of the host says `OK` (sections 2 and 4) | steps 3 and 5 |
++| 7 | `stack watch`; confirm its mail too (section 3). Its three alarms mail once now, because no heartbeat comes yet | the admin profile, step 6: the budget has to count from the first day of the host |
++| 8 | `.\scripts\test\release_gate.ps1 -Rev <commit> -Environment production` (section 0.5) | step 6 and no secret; the stack does not run on the host; the workstation stays awake (up to 8 hours) |
++| 9 | Two custodians make their keys; then the environment's key and the SOPS file in `secrets-shell` ([secrets runbook](../../docs/runbooks/secrets.md)); then `smtp-credentials` | the custodians (X-07), step 4, the login of the alert relay |
++| 10 | Commit the encrypted file, `preflight --for ship`, then `ship --rev <commit>` (section 5) | steps 6 and 9 |
++| 11 | `session`; on the host `unlock` and `first-start` (section 6) | step 10, the age key of the environment, DNS records that work |
++| 12 | Wait until the three alarms of `watch` say `OK`. Stop Alertmanager once and wait for the mail. Then the test alert, the test clinicians and a test page ([alerting](../../docs/runbooks/alerting.md), [clinicians](../../docs/runbooks/clinician-onboarding.md)) | steps 7 and 11; while SES is in its sandbox, only verified mailboxes get mail |
++| 13 | `drill` on the host; then practise `replace-host`, one rotation of a secret and one [rollback](../../docs/runbooks/deploy.md#rollback) | step 12, synthetic data only |
++| 14 | Tear the staging host down (section 8), then repeat steps 6 and 9 to 12 with `environment: production` | step 8 passed for the commit that goes live; an age key and secrets of their own for production |
++| 15 | `preflight --for pilot`, tick the [readiness review](../../docs/release/PRR.md) with the evidence, admit the named users | on-call clinicians (X-05), the legal review (X-06), the list of users, SES production access |
++
++When a repair in steps 9 to 13 changes the commit, repeat step 8 for the new one, with the staging stack
++[stopped in order](../../docs/runbooks/deploy.md#stop-the-services-in-order).
++
++Three choices are yours: who the two custodians are, which second mail provider carries the alerts, and whether the pilot gets a new
++host (step 14). A new host is recommended: an existing one keeps parts of its staging setup (section 2.1), and no synthetic data
++then stays in the pilot's database.
++
++**The shells.** Each section below shows the tool first, then the way by hand. Blocks marked `powershell` are for PowerShell. The blocks marked `bash`
++that use a `--profile` are for Git Bash, which comes with Git for Windows, in this folder unless the text says otherwise; nobody has tried them on
++Windows yet. The other `bash` blocks run on the host. `$PROFILE` is the deployer's profile, `medcodex-local`, and `$ADMIN` is yours with admin
++rights. PowerShell has a `$PROFILE` of its own, so put the names in by hand there.
++
++---
++
+ ## 0. Prerequisite: AWS access
+ 
+ Nothing below has been run yet: these are owner steps. Until the policies are attached and the check in
+@@ -27,17 +71,25 @@ the local encrypted-volume target, and the drill report says so.
+ 
+ The deployer is the existing IAM user `MedCodex-Local` (CLI profiles `default` and `medcodex-local`).
+ It needs three customer managed policies: `solace-staging-deployer-policy.json`,
+-`solace-staging-deployer-host-policy.json` (address, DNS, data volume, backup bucket and key, alarms), and the role
+-policy below (together they exceed the 6,144 characters one policy may hold). They are managed policies because inline
++`solace-staging-deployer-host-policy.json` (address, DNS, data volume, backup bucket and key, alarms, the check of 0.2), and
++`solace-staging-roles-policy.json` (together they exceed the 6,144 characters one policy may hold). They are managed policies because inline
+ user policies are capped at 2,048 characters. No AWS-managed policy is needed beside them.
+ 
+-A fourth policy, `solace-staging-boundary`, is a permissions boundary. It is never attached to a user and
++A fourth policy, `solace-staging-boundary` (`solace-staging-boundary.json`), is a permissions boundary. It is never attached to a user and
+ grants nothing: it is the most that a `solace-staging-*` role may ever hold. Without it the user could
+ create a role that trusts the user itself, give it every permission and assume it directly, with no
+ instance involved. The user cannot change or remove the boundary, so create and edit it only with admin
+ credentials.
+ 
+-Run the steps in this order, from this folder.
++**With the tool.** It looks for older roles, puts the zone into the host policy and makes all four policies as one stack, `solace-grant`,
++from the files of this folder:
++
++```powershell
++.venv\Scripts\python.exe -m deploy.aws stack grant --plan
++.venv\Scripts\python.exe -m deploy.aws stack grant --execute <change set>
++```
++
++**By hand,** in this order, from this folder. Use one way or the other: a policy that exists already stops the second one.
+ 
+ **Step 1: look for older roles.** This must print nothing. The grant cannot check `iam:PassRole` for a
+ boundary, so a `solace-staging-*` role from before would escape it: delete it first (section 8 has the loop).
+@@ -58,213 +110,17 @@ backups: no role may delete one or change its lock, and only a role that runs on
+ at all. They have to be a `Deny`: what a bucket policy gives to a role session is not cut off by a mere omission here.
+ 
+ ```bash
+-cat >/tmp/solace-staging-boundary.json <<'JSON'
+-{
+-  "Version": "2012-10-17",
+-  "Statement": [
+-    {
+-      "Sid": "SsmCore",
+-      "Effect": "Allow",
+-      "Action": [
+-        "ssm:DescribeAssociation",
+-        "ssm:GetDeployablePatchSnapshotForInstance",
+-        "ssm:GetDocument",
+-        "ssm:DescribeDocument",
+-        "ssm:GetManifest",
+-        "ssm:ListAssociations",
+-        "ssm:ListInstanceAssociations",
+-        "ssm:PutInventory",
+-        "ssm:PutComplianceItems",
+-        "ssm:PutConfigurePackageResult",
+-        "ssm:UpdateAssociationStatus",
+-        "ssm:UpdateInstanceAssociationStatus",
+-        "ssm:UpdateInstanceInformation",
+-        "ssmmessages:CreateControlChannel",
+-        "ssmmessages:CreateDataChannel",
+-        "ssmmessages:OpenControlChannel",
+-        "ssmmessages:OpenDataChannel",
+-        "ec2messages:AcknowledgeMessage",
+-        "ec2messages:DeleteMessage",
+-        "ec2messages:FailMessage",
+-        "ec2messages:GetEndpoint",
+-        "ec2messages:GetMessages",
+-        "ec2messages:SendReply"
+-      ],
+-      "Resource": "*"
+-    },
+-    {
+-      "Sid": "BedrockInvoke",
+-      "Effect": "Allow",
+-      "Action": [
+-        "bedrock:InvokeModel",
+-        "bedrock:InvokeModelWithResponseStream"
+-      ],
+-      "Resource": [
+-        "arn:aws:bedrock:*::foundation-model/*",
+-        "arn:aws:bedrock:*:253025918446:inference-profile/*",
+-        "arn:aws:bedrock:*:253025918446:application-inference-profile/*"
+-      ]
+-    },
+-    {
+-      "Sid": "ArtifactObjects",
+-      "Effect": "Allow",
+-      "Action": [
+-        "s3:GetObject",
+-        "s3:PutObject",
+-        "s3:PutObjectAcl"
+-      ],
+-      "Resource": "arn:aws:s3:::solace-staging-*/*",
+-      "Condition": {
+-        "StringEquals": {
+-          "aws:ResourceAccount": "253025918446"
+-        }
+-      }
+-    },
+-    {
+-      "Sid": "BucketKeyThroughS3",
+-      "Effect": "Allow",
+-      "Action": [
+-        "kms:Decrypt",
+-        "kms:GenerateDataKey"
+-      ],
+-      "Resource": "arn:aws:kms:us-east-1:253025918446:key/*",
+-      "Condition": {
+-        "StringEquals": {
+-          "kms:ViaService": "s3.us-east-1.amazonaws.com"
+-        }
+-      }
+-    },
+-    {
+-      "Sid": "BackupBucketList",
+-      "Effect": "Allow",
+-      "Action": "s3:ListBucket",
+-      "Resource": "arn:aws:s3:::solace-staging-*",
+-      "Condition": {
+-        "StringEquals": {
+-          "aws:ResourceAccount": "253025918446"
+-        }
+-      }
+-    },
+-    {
+-      "Sid": "HostMetrics",
+-      "Effect": "Allow",
+-      "Action": "cloudwatch:PutMetricData",
+-      "Resource": "*",
+-      "Condition": {
+-        "StringEquals": {
+-          "cloudwatch:namespace": "SolaceStaging"
+-        }
+-      }
+-    },
+-    {
+-      "Sid": "BackupsStay",
+-      "Effect": "Deny",
+-      "Action": [
+-        "s3:BypassGovernanceRetention",
+-        "s3:DeleteObject",
+-        "s3:DeleteObjectVersion",
+-        "s3:PutObjectLegalHold",
+-        "s3:PutObjectRetention"
+-      ],
+-      "Resource": "arn:aws:s3:::solace-staging-*backupbucket-*/*"
+-    },
+-    {
+-      "Sid": "BackupsOnlyFromAnInstance",
+-      "Effect": "Deny",
+-      "Action": "s3:*",
+-      "Resource": [
+-        "arn:aws:s3:::solace-staging-*backupbucket-*",
+-        "arn:aws:s3:::solace-staging-*backupbucket-*/*"
+-      ],
+-      "Condition": {
+-        "Null": {
+-          "ec2:SourceInstanceARN": "true"
+-        }
+-      }
+-    }
+-  ]
+-}
+-JSON
+-aws iam create-policy \
+-  --policy-name solace-staging-boundary \
+-  --policy-document file:///tmp/solace-staging-boundary.json --profile "$ADMIN"
++aws iam create-policy --policy-name solace-staging-boundary \
++  --policy-document file://solace-staging-boundary.json --profile "$ADMIN"
+ ```
+ 
+ **Step 3: create and attach the role policy.** Every action that can give a role permissions requires the
+ boundary.
+ 
+ ```bash
+-cat >/tmp/solace-staging-roles.json <<'JSON'
+-{
+-  "Version": "2012-10-17",
+-  "Statement": [
+-    {
+-      "Sid": "SolaceStagingBoundedRoles",
+-      "Effect": "Allow",
+-      "Action": [
+-        "iam:CreateRole",
+-        "iam:PutRolePolicy"
+-      ],
+-      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
+-      "Condition": {
+-        "StringEquals": {
+-          "iam:PermissionsBoundary": "arn:aws:iam::253025918446:policy/solace-staging-boundary"
+-        }
+-      }
+-    },
+-    {
+-      "Sid": "SolaceStagingAttachSsmCoreOnly",
+-      "Effect": "Allow",
+-      "Action": "iam:AttachRolePolicy",
+-      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
+-      "Condition": {
+-        "StringEquals": {
+-          "iam:PolicyARN": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore",
+-          "iam:PermissionsBoundary": "arn:aws:iam::253025918446:policy/solace-staging-boundary"
+-        }
+-      }
+-    },
+-    {
+-      "Sid": "SolaceStagingInstanceProfile",
+-      "Effect": "Allow",
+-      "Action": [
+-        "iam:DeleteRole",
+-        "iam:GetRole",
+-        "iam:TagRole",
+-        "iam:DeleteRolePolicy",
+-        "iam:GetRolePolicy",
+-        "iam:ListRolePolicies",
+-        "iam:ListAttachedRolePolicies",
+-        "iam:CreateInstanceProfile",
+-        "iam:DeleteInstanceProfile",
+-        "iam:GetInstanceProfile",
+-        "iam:AddRoleToInstanceProfile",
+-        "iam:RemoveRoleFromInstanceProfile",
+-        "iam:DetachRolePolicy",
+-        "iam:UntagRole"
+-      ],
+-      "Resource": [
+-        "arn:aws:iam::253025918446:role/solace-staging-*",
+-        "arn:aws:iam::253025918446:instance-profile/solace-staging-*"
+-      ]
+-    },
+-    {
+-      "Sid": "SolaceStagingPassRoleToEc2",
+-      "Effect": "Allow",
+-      "Action": "iam:PassRole",
+-      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
+-      "Condition": {
+-        "StringEquals": {
+-          "iam:PassedToService": "ec2.amazonaws.com"
+-        }
+-      }
+-    }
+-  ]
+-}
+-JSON
+ aws iam create-policy \
+   --policy-name SolaceStagingRolesForMedCodexLocal \
+-  --policy-document file:///tmp/solace-staging-roles.json --profile "$ADMIN"
++  --policy-document file://solace-staging-roles-policy.json --profile "$ADMIN"
+ aws iam attach-user-policy --user-name MedCodex-Local \
+   --policy-arn arn:aws:iam::253025918446:policy/SolaceStagingRolesForMedCodexLocal \
+   --profile "$ADMIN"
+@@ -287,16 +143,17 @@ is somewhere else: then the stack makes no record.
+ 
+ ```bash
+ ZONE_ID=HOSTEDZONEIDNOTSET
+-sed "s/HOSTEDZONEIDNOTSET/$ZONE_ID/" solace-staging-deployer-host-policy.json >/tmp/solace-staging-deployer-host-policy.json
++sed "s/HOSTEDZONEIDNOTSET/$ZONE_ID/" solace-staging-deployer-host-policy.json >host-policy-with-zone.json
+ aws iam create-policy \
+   --policy-name SolaceStagingHostForMedCodexLocal \
+-  --policy-document file:///tmp/solace-staging-deployer-host-policy.json --profile "$ADMIN"
++  --policy-document file://host-policy-with-zone.json --profile "$ADMIN"
+ aws iam attach-user-policy --user-name MedCodex-Local \
+   --policy-arn arn:aws:iam::253025918446:policy/SolaceStagingHostForMedCodexLocal \
+   --profile "$ADMIN"
++rm host-policy-with-zone.json
+ ```
+-After a change to any of the four documents, publish it with
+-`aws iam create-policy-version --set-as-default` (the host policy after the same `sed`).
++After a change to any of the four files, publish it with
++`aws iam create-policy-version --set-as-default` (the host policy after the same `sed`), or make a new plan with the tool.
+ 
+ What the grant still means: whoever holds the user's access keys controls the staging host and its bucket,
+ and can create `solace-staging-*` roles, up to the boundary, that anyone they choose may assume. They can also
+@@ -325,8 +182,13 @@ and `bedrock:ListFoundationModels`. It implicitly denied `cloudformation:CreateS
+ `GetParameter`, `iam:CreateRole` and `PassRole`, `s3:CreateBucket` and `PutObject`, `kms:CreateKey`,
+ and `ses:SendEmail` and `VerifyDomainIdentity`.
+ 
+-After attaching, repeat it. The statements are scoped by resource and tag, so a simulation without
+-them reports a denial that is not real:
++After attaching, repeat it. The tool asks everything in the table below and names each answer that is not the expected one:
++
++```powershell
++.venv\Scripts\python.exe -m deploy.aws check-grant
++```
++
++By hand: the statements are scoped by resource and tag, so a simulation without them reports a denial that is not real.
+ 
+ ```bash
+ PROFILE=medcodex-local
+@@ -361,6 +223,7 @@ check ec2:AllocateAddress "arn:aws:ec2:us-east-1:$ACCT:elastic-ip/*" aws:Request
+ check kms:CreateKey "*" aws:RequestTag/Project solace-staging
+ check s3:PutBucketObjectLockConfiguration "arn:aws:s3:::solace-staging-check"
+ check sns:Subscribe "arn:aws:sns:us-east-1:$ACCT:solace-staging-check" sns:Protocol email
++check iam:SimulatePrincipalPolicy "arn:aws:iam::$ACCT:user/MedCodex-Local"
+ # expected: implicitDeny
+ check "iam:CreateRole iam:PutRolePolicy iam:AttachRolePolicy" "arn:aws:iam::$ACCT:role/solace-staging-role"
+ check "iam:PutRolePermissionsBoundary iam:DeleteRolePermissionsBoundary iam:UpdateAssumeRolePolicy" \
+@@ -371,6 +234,7 @@ check ec2:RunInstances "arn:aws:ec2:us-east-1:$ACCT:security-group/sg-other"
+ check ec2:TerminateInstances "arn:aws:ec2:us-east-1:$ACCT:instance/i-other"
+ check ssm:GetParameters "arn:aws:ssm:us-east-1:$ACCT:parameter/check"
+ check ec2:DeleteVolume "arn:aws:ec2:us-east-1:$ACCT:volume/vol-other"
++check iam:SimulatePrincipalPolicy "arn:aws:iam::$ACCT:user/another"
+ check "kms:ScheduleKeyDeletion kms:DisableKey kms:PutKeyPolicy" "arn:aws:kms:us-east-1:$ACCT:key/check"
+ # expected: explicitDeny
+ check "s3:DeleteObjectVersion s3:BypassGovernanceRetention" "arn:aws:s3:::solace-staging-backupbucket-check/wal/check"
+@@ -379,17 +243,53 @@ check "s3:DeleteObjectVersion s3:BypassGovernanceRetention" "arn:aws:s3:::solace
+ ### 0.3 Owner actions before real-user traffic
+ 
+ - [x] The AWS BAA in AWS Artifact: the owner confirmed on 2026-11-02 that it is in place (X-02).
+-- [ ] Enable access to the Anthropic models in Amazon Bedrock, us-east-1.
++- [ ] Get access to the Anthropic model in Amazon Bedrock, us-east-1. AWS opens a model by itself at the first call, when that call comes
++      from somebody with the rights `aws-marketplace:Subscribe`, `aws-marketplace:Unsubscribe` and `aws-marketplace:ViewSubscriptions` and
++      the account has a valid way to pay. The host has none of these rights, so **make the first call with the admin profile** (0.4). For Anthropic models
++      older than Claude Opus 4.7 the account must first send the use-case form, once: Bedrock console, "Model catalog", the
++      model ([AWS: model access](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html)).
+ - [ ] Choose the model with the check in 0.4 (X-08). While `BedrockInvokeResourceArns` is empty the host
+       may invoke no model.
+-- [ ] Verify the SES domain identity: publish the DKIM records that `aws sesv2 create-email-identity`
+-      returns, then request SES production access (X-03).
+-- [ ] Create SES SMTP credentials for an IAM user that may only send mail. Never store its secret
+-      access key: derive the SMTP password from it once, then put the SMTP username and password into
+-      the environment's SOPS file. The instance role has no SES permission.
++- [ ] Set up the crisis mail (X-03) with the stack `solace-mail`: the SES domain identity with its three DKIM records, and the IAM user
++      `solace-staging-mail-sender`, which may only send, and only from one address. The grant of 0.1 covers none of this, so
++      it runs with the admin profile:
++
++      ```powershell
++      .venv\Scripts\python.exe -m deploy.aws stack mail --plan
++      ```
++
++      By hand, with an empty `HostedZoneId` when the DNS is not in Route 53. Then make the three CNAME records of its outputs yourself:
++
++      ```bash
++      aws cloudformation create-stack --stack-name solace-mail --template-body file://solace-mail.yaml \
++        --capabilities CAPABILITY_NAMED_IAM --tags Key=Project,Value=solace-staging \
++        --parameters ParameterKey=DomainName,ParameterValue=<DOMAIN> \
++            ParameterKey=HostedZoneId,ParameterValue=<HOSTED_ZONE_ID> \
++            ParameterKey=SenderAddress,ParameterValue=<EMAIL_FROM_EMAIL> \
++        --profile "$ADMIN" --region us-east-1
++      ```
++- [ ] Request SES production access (SES console, "Account dashboard"). Until AWS grants it, mail goes only to mailboxes that you
++      verified in SES, so a crisis page to anybody else is lost.
++- [ ] Make the SMTP login of that user, after the SOPS file exists. The tool keeps the access key in memory and puts only the SMTP user name and
++      password into the encrypted file:
++
++      ```powershell
++      .venv\Scripts\python.exe -m deploy.aws smtp-credentials --apply
++      ```
++
++      Never store the secret access key itself. The instance role has no SES permission.
+ 
+ ### 0.4 The model check
+ 
++`models` lists what the account offers, with `--profile-id <id>` also the ARNs of an inference profile. `models --try <id> --apply` makes one synthetic
++call with the admin profile, which also opens the model for the account:
++
++```powershell
++.venv\Scripts\python.exe -m deploy.aws models
++```
++
++By hand:
++
+ ```bash
+ aws bedrock list-foundation-models --by-provider anthropic --region us-east-1 --profile "$PROFILE" \
+   --query "modelSummaries[].[modelId,modelArn,modelLifecycle.status]" --output table
+@@ -406,7 +306,8 @@ inference-profile ARN plus every ARN of the last command). Wildcards are refused
+ ### 0.5 The release-gate path (WS-05.19, D-25)
+ 
+ - The preflight only reads: `DescribeStacks`, `DescribeInstanceInformation`, and the
+-  `iam:SimulatePrincipalPolicy` call that the user's existing IAM read-only access allows.
++  `iam:SimulatePrincipalPolicy` call that the host policy allows for this user's own ARN only.
++- It needs the host of section 2 and no secret: no SOPS file and no age key. The stack itself must not run on the host at that time.
+ - The gate runs from a commit: the archive of that commit goes to `artifacts/<commit id>.zip` in the bucket of the
+   `ArtifactBucketName` output. The host may read `artifacts/` but never write to it.
+ - The gate runs through `aws ssm send-command` with the `AWS-RunShellScript` document. Results come
+@@ -429,13 +330,23 @@ Pick any `SubnetId` from the list.
+ 
+ ## 2. Create the stack
+ 
+-The `solace-staging-boundary` policy of section 0.1 must exist first: the template's role names it.
++The `solace-staging-boundary` policy of section 0.1 must exist first: the template's role names it. With the tool:
++
++```powershell
++.venv\Scripts\python.exe -m deploy.aws stack host --plan
++.venv\Scripts\python.exe -m deploy.aws stack host --execute <change set>
++.venv\Scripts\python.exe -m deploy.aws status
++```
++
++By hand, with these parameters:
+ 
+ | Parameter | What to give |
+ |---|---|
+ | `OnCallEmail` | The mailbox that gets the host alarms. It has no default. |
+ | `DomainName` | The `DOMAIN` of the settings file (section 6.1). Leave it out when the DNS is not in Route 53. |
+ | `HostedZoneId` | The Route 53 public zone of that domain, the one of step 5 in section 0.1. Both or neither: with one of them alone no record is made. |
++| `EnvironmentName` | `staging`, or `production` for the pilot. It is final for this host (section 2.1). |
++| `InstanceType` | `m5.xlarge` or larger. `m5.large` is too small for the strict stack. |
+ | `AllowedHttpCidr` | Leave it out. The default is everyone, because the certificate check comes from anywhere on port 80. |
+ | `DataVolumeSizeGb` | The size of the data volume, 100 by default. It can grow later, never shrink. |
+ 
+@@ -483,7 +394,7 @@ Then:
+   The memory and disk alarms count missing data as an alarm, so they fire while the host is being built, and whenever it is
+   stopped or its CloudWatch agent is dead. **A mail goes out only when an alarm changes its state**, so one that never leaves
+   `ALARM` stays silent for ever: do the alarm check of section 4.
+-- **DNS.** Without `HostedZoneId`, create four A records yourself, for the domain and for its names `api`, `auth` and `grafana`,
++- **DNS.** Without `HostedZoneId`, create five A records yourself, for the domain and for its names `api`, `auth`, `grafana` and `jaeger`,
+   to the address of the output `PublicIp`. It stays the same when the host stops, starts or is replaced. Caddy gets its
+   certificates only after the records work.
+ - **When the stack fails** at `ElasticIpAssociation` and the message names a `network-interface`: AWS then also asks for the right on the
+@@ -495,6 +406,20 @@ Then:
+ 
+ ### 2.1 Change the stack later
+ 
++With the tool, `stack host` always keeps the image of the running host, and stops when the plan would remove or replace the host, its data volume or the
++backups. `replace-host` is the way to a new host on purpose:
++
++```powershell
++.venv\Scripts\python.exe -m deploy.aws stack host --plan
++.venv\Scripts\python.exe -m deploy.aws replace-host --plan
++```
++
++**Never change `EnvironmentName` of an existing stack.** The host keeps the old value: UserData writes the name of the settings file into the nightly
++audit check once, when the host is made, so the check would go on with the staging file. A pilot with real users gets a new stack after the
++teardown of the old one (section 8).
++
++By hand:
++
+ **Never update it without `PinnedAmiId`.** CloudFormation looks up the newest Amazon image at every update, also with
+ `UsePreviousValue=true`. A newer image replaces the host: the new one starts empty, and the update fails because the old
+ one still holds the data volume. So give the image of the running host, and look at the plan before it runs. `INSTANCE`
+@@ -528,25 +453,79 @@ aws cloudformation execute-change-set --stack-name solace-staging --change-set-n
+ - UserData runs once, when the host is made. A change of it in the template does not reach a running host, but the update stops
+   and starts the host, so its secrets are gone (section 6.5).
+ - **A new host on purpose** (a new image, another size of the root disk): with `COMPOSE_ENV_FILES` and `COMPOSE_FILE` set as in section
+-  6.5, make sure that `docker compose run --rm backup status` exits 0 and says `s3`, and stop the stack and the host as in section 8. Then detach the data volume, because CloudFormation attaches it to the new host before it
++  6.5, make sure that `docker compose run --rm backup status` exits 0 and says `s3`, silence the watcher (section 3.1), and stop the stack and the host as in section 8. Then detach the data volume, because CloudFormation attaches it to the new host before it
+   lets the old one go: `aws ec2 detach-volume --volume-id "$VOLUME" --profile "$PROFILE" --region us-east-1`. Keep the `SubnetId`: in
+   another zone the volume would be replaced by an empty one. The plan then shows `Instance` with `True` and `DataVolume` with
+   `Conditional`. The new host gets the same address and mounts the volume as it is. Repeat the alarm check of section 4, because the
+   alarms now watch another instance. Nobody has tried this on AWS yet, so practise it before real users come.
+ 
+-## 3. (Optional) cost-guardrail budget
++## 3. The watcher outside the host, and the budget
++
++The stack `solace-staging-watch` does two things:
++
++- **Three alarms** on the heartbeat that the host sends every five minutes: `AlertPathOk` (Prometheus and Alertmanager work), `MailRelayOk` (both mail
++  relays accept the login) and `EdgeOk` (the API and the login answer from outside). A bad heartbeat raises the alarm after about 15 minutes. When the
++  heartbeat stays away, CloudWatch first looks further back for data, so that can take
++  about 25 minutes ([AWS: missing data](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html)). The
++  mails go through SNS, not through the relays that are watched.
++- **The budget**: a mail at 80 and at 100 percent of `MonthlyBudgetUsd`, 200 by default, for the whole account. The host around the clock costs about
++  157 USD a month (list prices of December 2026: `m5.xlarge` 140, 160 GB of disk 13, the address 4), without snapshots, traffic and model calls.
++  It only warns and stops nothing.
++
++It runs with the admin profile, because a budget in CloudFormation needs rights that the grant leaves out:
++
++```powershell
++.venv\Scripts\python.exe -m deploy.aws stack watch --plan
++.venv\Scripts\python.exe -m deploy.aws stack watch --execute <change set>
++```
++
++By hand:
+ 
+ ```bash
+-cat >/tmp/solace-staging-budget.json <<'JSON'
+-{ "BudgetName": "solace-staging-monthly", "BudgetLimit": {"Amount":"50","Unit":"USD"},
+-  "TimeUnit": "MONTHLY", "BudgetType": "COST" }
+-JSON
+-aws budgets create-budget --account-id 253025918446 \
+-  --budget file:///tmp/solace-staging-budget.json --profile "$PROFILE"
++aws cloudformation create-stack --stack-name solace-staging-watch --template-body file://solace-staging-watch.yaml \
++  --parameters ParameterKey=OnCallEmail,ParameterValue=<ON_CALL_EMAIL> --tags Key=Project,Value=solace-staging \
++  --profile "$ADMIN" --region us-east-1
++```
++
++- It has an SNS topic of its own, so **a second mail wants to be confirmed**. Until then none of the three alarms reaches anybody.
++- Make it right after the host. No heartbeat comes before the first start of the stack, so each alarm mails once and then waits. That is expected. After the
++  first start all three must say `OK`; only from then on does the watcher watch.
++- It stays when the host is replaced or its stack is made again: the alarms go by the name of the stack, not by the host.
++- For another mailbox, delete this stack and create it again. AWS cannot change the mails of a budget.
++
++### 3.1 Silence the watcher for a planned stop
++
++An alarm mails once, when it changes its state, and never again while it stays there. So a stopped host does not mail for ever: three mails, and three more at the next
++stop. To keep even those away from the person on call, switch the mails off **before** a planned stop. In PowerShell, with your admin profile, each line
++as one line:
++
++```powershell
++aws cloudwatch disable-alarm-actions --alarm-names solace-staging-watch-alert-path solace-staging-watch-mail-relay solace-staging-watch-edge --profile <ADMIN_PROFILE> --region us-east-1
++```
++
++**From now on nobody is told when the alert path breaks.** So after the start, look until all three say `OK`, which can take about 15 minutes, and switch the mails on again:
++
++```powershell
++aws cloudwatch describe-alarms --alarm-name-prefix solace-staging-watch- --query "MetricAlarms[].[AlarmName,StateValue,ActionsEnabled]" --output table --profile <ADMIN_PROFILE> --region us-east-1
++aws cloudwatch enable-alarm-actions --alarm-names solace-staging-watch-alert-path solace-staging-watch-mail-relay solace-staging-watch-edge --profile <ADMIN_PROFILE> --region us-east-1
+ ```
+ 
++Only when all three say `OK`: an alarm that is still in `ALARM` when its mails come back has nothing to change to, and stays silent. Then run the first line again.
++It must show `True` three times. For a host that stays down for good, such as after the teardown, leave the mails off or delete the stack.
++
+ ## 4. Open a shell on the host (SSM, no SSH)
+ 
++The AWS CLI needs the Session Manager plugin for this
++([installer for Windows](https://docs.aws.amazon.com/systems-manager/latest/userguide/install-plugin-windows.html)); `session-manager-plugin --version` shows
++that it is there. AWS supports it in PowerShell and in the Command shell only, so do not open a session from Git Bash. The tool finds the
++host by itself, and stops when the sessions are logged (section 6.2):
++
++```powershell
++.venv\Scripts\python.exe -m deploy.aws session
++```
++
++By hand (on Windows run the last line in PowerShell, with the values put in):
++
+ ```bash
+ INSTANCE=$(aws cloudformation describe-stacks --stack-name solace-staging \
+   --profile "$PROFILE" --region us-east-1 \
+@@ -576,10 +555,16 @@ on before all are `OK`.
+ 
+ ## 5. Ship the code
+ 
+-The host gets the exact tree of a checkpoint as an archive, through the artifact bucket. It never gets a clone, a token
+-or git data.
++The host gets the exact tree of a commit or a checkpoint as an archive, through the artifact bucket. It never gets a clone, a token
++or git data. With the tool, which makes the checks of this section, unpacks on the host and also brings the settings file of section 6.1:
++
++```powershell
++.venv\Scripts\python.exe -m deploy.aws preflight --for ship
++.venv\Scripts\python.exe -m deploy.aws ship --rev <commit>
++.venv\Scripts\python.exe -m deploy.aws ship --rev <commit> --apply
++```
+ 
+-On the workstation, in the repository root. `TREE` is the checkpoint's tree id. The tree must hold the encrypted file
++By hand, on the workstation, in the repository root. `TREE` is the id of the commit or of the checkpoint's tree. The tree must hold the encrypted file
+ `deploy/secrets/staging.sops.yaml` ([secrets runbook](../../docs/runbooks/secrets.md)). The check also wants it encrypted to
+ the deploy key of `deploy/secrets/.sops.yaml`, to every custodian of `deploy/secrets/escrow-recipients.txt` and to nobody else; **while the owner has not filled that list, it fails and nothing can be
+ shipped** ("Escrow" in the same runbook).
+@@ -621,6 +606,17 @@ another name would start an empty database. `/opt/solace.old` is the release bef
+ 
+ ## 6. Bring up the stack
+ 
++On the host, as root, one script does sections 6.2 to 6.6. `unlock` asks for the age key, renders the secrets and destroys the key. `first-start` starts the
++stack and stops when old crisis events wait. `check` shows whether everything works. **Do section 6.2's look at the session log first**; `session` has done it for you.
++
++```bash
++bash /opt/solace/deploy/host/solace-host.sh unlock
++bash /opt/solace/deploy/host/solace-host.sh first-start
++bash /opt/solace/deploy/host/solace-host.sh check
++```
++
++The sections below say what it does, and are the way by hand.
++
+ ### 6.1 Settings
+ 
+ `/etc/solace/staging.env` holds the settings that are no secret (`/etc/solace/production.env` on a production host).
+@@ -726,8 +722,9 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+   Every service sends its own at its first start: `orchestrator-service`, `safety-service`, `therapy-service` and
+   `diagnosis-service`. When rows are listed, stop. The owner and the clinical lead decide what happens to them, and somebody
+   checks whether the people behind them were helped. On an empty database there is no such table.
+-- **Who watches the watcher.** Nothing outside the stack notices when Prometheus, Alertmanager or the mail relay stops.
+-  Before real users come, the owner sets up an external check that raises an alarm when a regular signal stays away.
++- **Who watches the watcher.** Nothing on this host can tell you that Prometheus, Alertmanager or the mail relay stopped. The stack
++  `solace-staging-watch` does it from outside the stack (section 3), when its mail is confirmed, the heartbeat of the host runs
++  (`first-start` installs it) and its three alarms say `OK`. Before real users come, prove it: stop Alertmanager once and wait for the mail.
+ 
+ ### 6.5 Start
+ 
+@@ -739,6 +736,7 @@ docker compose build
+ ```
+ 
+ **Does the stack run already** (a new release, a changed secret or setting)? Then first
++[silence the watcher](#31-silence-the-watcher-for-a-planned-stop) (section 3.1) and
+ [stop the services in order](../../docs/runbooks/deploy.md#stop-the-services-in-order), after the build: the next command stops the
+ database before the services, and a crisis of that moment would be lost without a trace. On the first start and after a reboot nothing
+ runs, so go on:
+@@ -753,7 +751,7 @@ docker compose ps -a
+ Every service must become `healthy` (`pg-backup` too), and `migrate` must show `Exited (0)`: it applies the migrations on every start.
+ After a minute `docker compose run --rm backup status` must exit 0 and say `backup_target=s3`. The copy to a real bucket has not been
+ proved yet: after the first start do one restore from the bucket ([backup runbook](../../docs/runbooks/backup-restore.md), "Restore on a new host",
+-into a new directory and as a drill), and write the target into the drill report. Always use `--force-recreate` after a render, and stop the services in order before it. A plain `up -d` does not see that a file changed and keeps the old secrets.
++into a new directory and as a drill: `solace-host.sh drill` does it), and write the target into the drill report. Always use `--force-recreate` after a render, and stop the services in order before it. A plain `up -d` does not see that a file changed and keeps the old secrets.
+ 
+ **After a reboot, or when AWS recovers the instance, `/run/secrets` is empty.** The containers do not start without
+ their files, which is on purpose. Repeat 6.2, 6.3 and 6.5. The host alarms for a failed status check mean the same: AWS
+@@ -790,7 +788,7 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
+ 
+ ## 8. Teardown (when verification is done)
+ 
+-First stop everything, on the host. The backup agent ships its last files, and a volume that is still mounted cannot be detached.
++First silence the watcher (section 3.1): the heartbeat ends with the stack. Then stop everything, on the host. The backup agent ships its last files, and a volume that is still mounted cannot be detached.
+ Without the two exports compose does not know the backup agent and leaves it running, without an error:
+ ```bash
+ cd /opt/solace
+@@ -810,9 +808,10 @@ aws cloudformation describe-stack-resource --stack-name solace-staging --logical
+   --profile "$PROFILE" --region us-east-1 --query StackResourceDetail.PhysicalResourceId --output text
+ aws cloudformation delete-stack --stack-name solace-staging --profile "$PROFILE" --region us-east-1
+ aws cloudformation wait stack-delete-complete --stack-name solace-staging --profile "$PROFILE" --region us-east-1
+-# optional:
+-aws budgets delete-budget --account-id 253025918446 --budget-name solace-staging-monthly --profile "$PROFILE"
+ ```
++The stacks `solace-staging-watch` (budget and silent alarms) and `solace-mail` stay for the next host. When no host follows, delete them with the
++admin profile, first the access keys of `solace-staging-mail-sender`, because AWS keeps a user that has one.
++
+ Deleting the stack terminates the instance with its root disk (and the local copy of the backups on it), and removes the
+ `solace-staging-role` / instance profile / security group, the address, the DNS records and the alarms. These stay:
+ 
+diff --git a/infrastructure/aws-staging/solace-mail.yaml b/infrastructure/aws-staging/solace-mail.yaml
+new file mode 100644
+index 0000000..6cb1852
+--- /dev/null
++++ b/infrastructure/aws-staging/solace-mail.yaml
+@@ -0,0 +1,105 @@
++AWSTemplateFormatVersion: "2010-09-09"
++
++Description: >
++  Solace-AI crisis mail (D-12). The domain that Amazon SES sends from, with DKIM, and the IAM user whose
++  only right is to send from one address. The owner deploys it with admin rights as the stack solace-mail
++  (DEPLOY.md section 0.3). It holds no access key: the key is made afterwards, and its secret goes
++  only into the encrypted secrets file.
++
++Parameters:
++  DomainName:
++    Type: String
++    AllowedPattern: "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$"
++    Description: The domain of the sender address. SES may then send from every address of it and of its subdomains.
++
++  HostedZoneId:
++    Type: String
++    Default: ""
++    AllowedPattern: "^$|^Z[A-Z0-9]{1,31}$"
++    Description: >
++      The Route 53 public hosted zone of DomainName. Empty when its DNS is elsewhere: then the owner
++      makes the three CNAME records of the outputs by hand.
++
++  SenderAddress:
++    Type: String
++    AllowedPattern: "^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,63}$"
++    Description: >
++      The one address that the mail user may send from, an address of DomainName. It must be the same
++      text as EMAIL_FROM_EMAIL of the settings file, with the same capital letters.
++
++Conditions:
++  HasZone: !Not [!Equals [!Ref HostedZoneId, ""]]
++
++Resources:
++  MailIdentity:
++    Type: AWS::SES::EmailIdentity
++    Properties:
++      EmailIdentity: !Ref DomainName
++      DkimAttributes: { SigningEnabled: true }
++
++  # SES checks these three names itself. The domain counts as verified when it finds them.
++  DkimName1:
++    Type: AWS::Route53::RecordSet
++    Condition: HasZone
++    Properties:
++      HostedZoneId: !Ref HostedZoneId
++      Name: !GetAtt MailIdentity.DkimDNSTokenName1
++      Type: CNAME
++      TTL: "300"
++      ResourceRecords: [!GetAtt MailIdentity.DkimDNSTokenValue1]
++
++  DkimName2:
++    Type: AWS::Route53::RecordSet
++    Condition: HasZone
++    Properties:
++      HostedZoneId: !Ref HostedZoneId
++      Name: !GetAtt MailIdentity.DkimDNSTokenName2
++      Type: CNAME
++      TTL: "300"
++      ResourceRecords: [!GetAtt MailIdentity.DkimDNSTokenValue2]
++
++  DkimName3:
++    Type: AWS::Route53::RecordSet
++    Condition: HasZone
++    Properties:
++      HostedZoneId: !Ref HostedZoneId
++      Name: !GetAtt MailIdentity.DkimDNSTokenName3
++      Type: CNAME
++      TTL: "300"
++      ResourceRecords: [!GetAtt MailIdentity.DkimDNSTokenValue3]
++
++  # The SMTP login of the crisis mails. Every identity of the account, because in the sandbox SES asks for
++  # the right on the identity of the recipient too; the condition keeps the sender to the one address.
++  MailSender:
++    Type: AWS::IAM::User
++    Properties:
++      UserName: solace-staging-mail-sender
++      Policies:
++        - PolicyName: send-from-one-address
++          PolicyDocument:
++            Version: "2012-10-17"
++            Statement:
++              - Effect: Allow
++                Action: ses:SendRawEmail
++                Resource: !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*"
++                Condition:
++                  StringEquals: { "ses:FromAddress": !Ref SenderAddress }
++      Tags:
++        - { Key: Project, Value: solace-staging }
++
++Outputs:
++  DkimRecord1:
++    Description: First of three DNS records. Make it by hand only when HostedZoneId is empty.
++    Value: !Sub "${MailIdentity.DkimDNSTokenName1} CNAME ${MailIdentity.DkimDNSTokenValue1}"
++  DkimRecord2:
++    Description: Second DNS record.
++    Value: !Sub "${MailIdentity.DkimDNSTokenName2} CNAME ${MailIdentity.DkimDNSTokenValue2}"
++  DkimRecord3:
++    Description: Third DNS record.
++    Value: !Sub "${MailIdentity.DkimDNSTokenName3} CNAME ${MailIdentity.DkimDNSTokenValue3}"
++  MailSenderUser:
++    Description: The IAM user whose access key becomes the SMTP login.
++    Value: !Ref MailSender
++  SmtpHost:
++    Description: EMAIL_SMTP_HOST of the settings file.
++    Value: !Sub "email-smtp.${AWS::Region}.amazonaws.com"
+diff --git a/infrastructure/aws-staging/solace-staging-boundary.json b/infrastructure/aws-staging/solace-staging-boundary.json
+new file mode 100644
+index 0000000..7dc11d4
+--- /dev/null
++++ b/infrastructure/aws-staging/solace-staging-boundary.json
+@@ -0,0 +1,125 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "SsmCore",
++      "Effect": "Allow",
++      "Action": [
++        "ssm:DescribeAssociation",
++        "ssm:GetDeployablePatchSnapshotForInstance",
++        "ssm:GetDocument",
++        "ssm:DescribeDocument",
++        "ssm:GetManifest",
++        "ssm:ListAssociations",
++        "ssm:ListInstanceAssociations",
++        "ssm:PutInventory",
++        "ssm:PutComplianceItems",
++        "ssm:PutConfigurePackageResult",
++        "ssm:UpdateAssociationStatus",
++        "ssm:UpdateInstanceAssociationStatus",
++        "ssm:UpdateInstanceInformation",
++        "ssmmessages:CreateControlChannel",
++        "ssmmessages:CreateDataChannel",
++        "ssmmessages:OpenControlChannel",
++        "ssmmessages:OpenDataChannel",
++        "ec2messages:AcknowledgeMessage",
++        "ec2messages:DeleteMessage",
++        "ec2messages:FailMessage",
++        "ec2messages:GetEndpoint",
++        "ec2messages:GetMessages",
++        "ec2messages:SendReply"
++      ],
++      "Resource": "*"
++    },
++    {
++      "Sid": "BedrockInvoke",
++      "Effect": "Allow",
++      "Action": [
++        "bedrock:InvokeModel",
++        "bedrock:InvokeModelWithResponseStream"
++      ],
++      "Resource": [
++        "arn:aws:bedrock:*::foundation-model/*",
++        "arn:aws:bedrock:*:253025918446:inference-profile/*",
++        "arn:aws:bedrock:*:253025918446:application-inference-profile/*"
++      ]
++    },
++    {
++      "Sid": "ArtifactObjects",
++      "Effect": "Allow",
++      "Action": [
++        "s3:GetObject",
++        "s3:PutObject",
++        "s3:PutObjectAcl"
++      ],
++      "Resource": "arn:aws:s3:::solace-staging-*/*",
++      "Condition": {
++        "StringEquals": {
++          "aws:ResourceAccount": "253025918446"
++        }
++      }
++    },
++    {
++      "Sid": "BucketKeyThroughS3",
++      "Effect": "Allow",
++      "Action": [
++        "kms:Decrypt",
++        "kms:GenerateDataKey"
++      ],
++      "Resource": "arn:aws:kms:us-east-1:253025918446:key/*",
++      "Condition": {
++        "StringEquals": {
++          "kms:ViaService": "s3.us-east-1.amazonaws.com"
++        }
++      }
++    },
++    {
++      "Sid": "BackupBucketList",
++      "Effect": "Allow",
++      "Action": "s3:ListBucket",
++      "Resource": "arn:aws:s3:::solace-staging-*",
++      "Condition": {
++        "StringEquals": {
++          "aws:ResourceAccount": "253025918446"
++        }
++      }
++    },
++    {
++      "Sid": "HostMetrics",
++      "Effect": "Allow",
++      "Action": "cloudwatch:PutMetricData",
++      "Resource": "*",
++      "Condition": {
++        "StringEquals": {
++          "cloudwatch:namespace": "SolaceStaging"
++        }
++      }
++    },
++    {
++      "Sid": "BackupsStay",
++      "Effect": "Deny",
++      "Action": [
++        "s3:BypassGovernanceRetention",
++        "s3:DeleteObject",
++        "s3:DeleteObjectVersion",
++        "s3:PutObjectLegalHold",
++        "s3:PutObjectRetention"
++      ],
++      "Resource": "arn:aws:s3:::solace-staging-*backupbucket-*/*"
++    },
++    {
++      "Sid": "BackupsOnlyFromAnInstance",
++      "Effect": "Deny",
++      "Action": "s3:*",
++      "Resource": [
++        "arn:aws:s3:::solace-staging-*backupbucket-*",
++        "arn:aws:s3:::solace-staging-*backupbucket-*/*"
++      ],
++      "Condition": {
++        "Null": {
++          "ec2:SourceInstanceARN": "true"
++        }
++      }
++    }
++  ]
++}
+diff --git a/infrastructure/aws-staging/solace-staging-deployer-host-policy.json b/infrastructure/aws-staging/solace-staging-deployer-host-policy.json
+index bc524a4..f791a54 100644
+--- a/infrastructure/aws-staging/solace-staging-deployer-host-policy.json
++++ b/infrastructure/aws-staging/solace-staging-deployer-host-policy.json
+@@ -204,6 +204,12 @@
+         }
+       }
+     },
++    {
++      "Sid": "SimulateOwnGrant",
++      "Effect": "Allow",
++      "Action": "iam:SimulatePrincipalPolicy",
++      "Resource": "arn:aws:iam::253025918446:user/MedCodex-Local"
++    },
+     {
+       "Sid": "DnsZone",
+       "Effect": "Allow",
+diff --git a/infrastructure/aws-staging/solace-staging-roles-policy.json b/infrastructure/aws-staging/solace-staging-roles-policy.json
+new file mode 100644
+index 0000000..cc94b9a
+--- /dev/null
++++ b/infrastructure/aws-staging/solace-staging-roles-policy.json
+@@ -0,0 +1,66 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "SolaceStagingBoundedRoles",
++      "Effect": "Allow",
++      "Action": [
++        "iam:CreateRole",
++        "iam:PutRolePolicy"
++      ],
++      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
++      "Condition": {
++        "StringEquals": {
++          "iam:PermissionsBoundary": "arn:aws:iam::253025918446:policy/solace-staging-boundary"
++        }
++      }
++    },
++    {
++      "Sid": "SolaceStagingAttachSsmCoreOnly",
++      "Effect": "Allow",
++      "Action": "iam:AttachRolePolicy",
++      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
++      "Condition": {
++        "StringEquals": {
++          "iam:PolicyARN": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore",
++          "iam:PermissionsBoundary": "arn:aws:iam::253025918446:policy/solace-staging-boundary"
++        }
++      }
++    },
++    {
++      "Sid": "SolaceStagingInstanceProfile",
++      "Effect": "Allow",
++      "Action": [
++        "iam:DeleteRole",
++        "iam:GetRole",
++        "iam:TagRole",
++        "iam:DeleteRolePolicy",
++        "iam:GetRolePolicy",
++        "iam:ListRolePolicies",
++        "iam:ListAttachedRolePolicies",
++        "iam:CreateInstanceProfile",
++        "iam:DeleteInstanceProfile",
++        "iam:GetInstanceProfile",
++        "iam:AddRoleToInstanceProfile",
++        "iam:RemoveRoleFromInstanceProfile",
++        "iam:DetachRolePolicy",
++        "iam:UntagRole"
++      ],
++      "Resource": [
++        "arn:aws:iam::253025918446:role/solace-staging-*",
++        "arn:aws:iam::253025918446:instance-profile/solace-staging-*"
++      ]
++    },
++    {
++      "Sid": "SolaceStagingPassRoleToEc2",
++      "Effect": "Allow",
++      "Action": "iam:PassRole",
++      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
++      "Condition": {
++        "StringEquals": {
++          "iam:PassedToService": "ec2.amazonaws.com"
++        }
++      }
++    }
++  ]
++}
+diff --git a/infrastructure/aws-staging/solace-staging-watch.yaml b/infrastructure/aws-staging/solace-staging-watch.yaml
+new file mode 100644
+index 0000000..57d441b
+--- /dev/null
++++ b/infrastructure/aws-staging/solace-staging-watch.yaml
+@@ -0,0 +1,123 @@
++AWSTemplateFormatVersion: "2010-09-09"
++
++Description: >
++  Solace-AI watcher outside the host. The host sends a heartbeat every five minutes. When it says
++  that something is broken, or when it stays away, an alarm mails the person on call through SNS and not
++  through the mail relays that it watches. The stack also holds the monthly budget. The owner deploys it with
++  admin rights as the stack solace-staging-watch, and it stays when the host stack is replaced.
++
++Parameters:
++  OnCallEmail:
++    Type: String
++    AllowedPattern: "^[^@\\s,]+@[^@\\s,]+\\.[^@\\s,]+$"
++    Description: The mailbox that gets these alarms and the budget mails. It must confirm the mail that SNS sends.
++
++  HostStackName:
++    Type: String
++    Default: solace-staging
++    AllowedPattern: "^[A-Za-z][A-Za-z0-9-]{0,127}$"
++    Description: The stack name of the watched host, which is the value of the dimension Stack of its heartbeat.
++
++  MonthlyBudgetUsd:
++    Type: Number
++    Default: 200
++    MinValue: 1
++    MaxValue: 10000
++    Description: >
++      The budget of the whole account for a month, in US dollars. The host around the clock costs
++      about 157 (list prices of December 2026: m5.xlarge, 160 GB of disk, one address).
++
++Resources:
++  # Not the topic of the host stack, which goes when that stack goes.
++  WatchTopic:
++    Type: AWS::SNS::Topic
++    Properties:
++      DisplayName: Solace watcher
++      Subscription:
++        - { Protocol: email, Endpoint: !Ref OnCallEmail }
++      Tags:
++        - { Key: Project, Value: solace-staging }
++
++  # The names are fixed, because the owner types them to silence the alarms (DEPLOY.md section 3.1).
++  # Minimum: one bad heartbeat makes its five minutes bad. Three such periods in a row raise the alarm. Missing data is
++  # bad too, but CloudWatch first looks further back for real data, so silence can take about 25 minutes to be noticed.
++  AlertPathAlarm:
++    Type: AWS::CloudWatch::Alarm
++    Properties:
++      AlarmName: !Sub "${AWS::StackName}-alert-path"
++      AlarmDescription: >
++        Prometheus or Alertmanager does not work, or the host sends nothing at all. Until it is repaired, no
++        alert about the services reaches anybody (docs/runbooks/alerting.md).
++      Namespace: SolaceStaging
++      MetricName: AlertPathOk
++      Dimensions: [{ Name: Stack, Value: !Ref HostStackName }]
++      Statistic: Minimum
++      Period: 300
++      EvaluationPeriods: 3
++      Threshold: 1
++      ComparisonOperator: LessThanThreshold
++      TreatMissingData: breaching
++      AlarmActions: [!Ref WatchTopic]
++
++  MailRelayAlarm:
++    Type: AWS::CloudWatch::Alarm
++    Properties:
++      AlarmName: !Sub "${AWS::StackName}-mail-relay"
++      AlarmDescription: >
++        A mail relay refuses the login of the host, or the host sends nothing at all. Crisis pages or alerts may
++        not arrive, so tell the clinicians on call by phone (docs/runbooks/alerting.md).
++      Namespace: SolaceStaging
++      MetricName: MailRelayOk
++      Dimensions: [{ Name: Stack, Value: !Ref HostStackName }]
++      Statistic: Minimum
++      Period: 300
++      EvaluationPeriods: 3
++      Threshold: 1
++      ComparisonOperator: LessThanThreshold
++      TreatMissingData: breaching
++      AlarmActions: [!Ref WatchTopic]
++
++  EdgeAlarm:
++    Type: AWS::CloudWatch::Alarm
++    Properties:
++      AlarmName: !Sub "${AWS::StackName}-edge"
++      AlarmDescription: >
++        The public address of the API or of the login does not answer, or the host sends nothing at all. Users
++        cannot reach the service (docs/runbooks/alerting.md).
++      Namespace: SolaceStaging
++      MetricName: EdgeOk
++      Dimensions: [{ Name: Stack, Value: !Ref HostStackName }]
++      Statistic: Minimum
++      Period: 300
++      EvaluationPeriods: 3
++      Threshold: 1
++      ComparisonOperator: LessThanThreshold
++      TreatMissingData: breaching
++      AlarmActions: [!Ref WatchTopic]
++
++  # No filter: it counts everything in the account. AWS cannot change the mails of a budget, only replace the
++  # budget, and the name is taken. For another mailbox delete this stack and create it again.
++  MonthlyBudget:
++    Type: AWS::Budgets::Budget
++    Properties:
++      Budget:
++        BudgetName: !Sub "${AWS::StackName}-monthly"
++        BudgetType: COST
++        TimeUnit: MONTHLY
++        BudgetLimit: { Amount: !Ref MonthlyBudgetUsd, Unit: USD }
++      NotificationsWithSubscribers:
++        - Notification:
++            { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80, ThresholdType: PERCENTAGE }
++          Subscribers:
++            - { SubscriptionType: EMAIL, Address: !Ref OnCallEmail }
++        - Notification:
++            { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
++          Subscribers:
++            - { SubscriptionType: EMAIL, Address: !Ref OnCallEmail }
++
++Outputs:
++  WatchTopicArn:
++    Description: The alarms go here. The mail subscription counts only after it was confirmed.
++    Value: !Ref WatchTopic
++  BudgetName:
++    Value: !Ref MonthlyBudget
+diff --git a/infrastructure/aws-staging/solace-staging.yaml b/infrastructure/aws-staging/solace-staging.yaml
+index 62579c4..7bc39ba 100644
+--- a/infrastructure/aws-staging/solace-staging.yaml
++++ b/infrastructure/aws-staging/solace-staging.yaml
+@@ -35,15 +35,17 @@ Parameters:
+     Type: String
+     Default: staging
+     AllowedValues: [staging, production]
+-    Description: The strict environment this host runs (tags and the login banner only; resource names do not change).
++    Description: >
++      The strict environment this host runs. UserData writes it once into the nightly audit check, so a
++      change never reaches a running host. Another environment needs a new stack (DEPLOY.md section 2.1).
+ 
+   InstanceType:
+     Type: String
+     Default: m5.xlarge
+     AllowedValues: [m5.large, m5.xlarge, m5.2xlarge, t3.xlarge, t3.2xlarge]
+     Description: >
+-      EC2 size. The full stack (postgres, redis, kafka, weaviate, 10 services) wants
+-      ~8 GB free RAM; m5.xlarge (16 GB) is comfortable. m5.large (8 GB) is tight.
++      EC2 size. The limits of the strict stack add up to about 15 GB of RAM, so it needs m5.xlarge
++      (16 GB) or more. m5.large (8 GB) is too small for it.
+ 
+   VolumeSizeGb:
+     Type: Number
+@@ -82,7 +84,7 @@ Parameters:
+     AllowedPattern: "^$|^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$"
+     Description: >
+       The DOMAIN of the settings file. With HostedZoneId, A records for it and for its names api,
+-      auth and grafana point at the host. Empty: no DNS record is made.
++      auth, grafana and jaeger point at the host. Empty: no DNS record is made.
+ 
+   HostedZoneId:
+     Type: String
+@@ -415,6 +417,7 @@ Resources:
+     Properties:
+       GroupDescription: solace-staging edge (HTTP and HTTPS to Caddy, no SSH, operators use SSM)
+       VpcId: !Ref VpcId
++      # no UDP: Caddy serves HTTP/1.1 and HTTP/2 only (Caddyfile, protocols h1 h2)
+       SecurityGroupIngress:
+         - IpProtocol: tcp
+           FromPort: 80
+@@ -426,11 +429,6 @@ Resources:
+           ToPort: 443
+           CidrIp: !Ref AllowedHttpCidr
+           Description: HTTPS
+-        - IpProtocol: udp
+-          FromPort: 443
+-          ToPort: 443
+-          CidrIp: !Ref AllowedHttpCidr
+-          Description: HTTP/3
+       SecurityGroupEgress:
+         - IpProtocol: "-1"
+           CidrIp: 0.0.0.0/0
+@@ -681,6 +679,16 @@ Resources:
+       TTL: "300"
+       ResourceRecords: [!Ref ElasticIp]
+ 
++  DnsJaeger:
++    Type: AWS::Route53::RecordSet
++    Condition: HasDns
++    Properties:
++      HostedZoneId: !Ref HostedZoneId
++      Name: !Sub "jaeger.${DomainName}"
++      Type: A
++      TTL: "300"
++      ResourceRecords: [!Ref ElasticIp]
++
+   # Everything of docker: the database, the volumes, the images. It outlives the instance, and leaves a
+   # snapshot when the stack goes.
+   DataVolume:
+diff --git a/scripts/ci/iac_lint.py b/scripts/ci/iac_lint.py
+index 10682ee..b2b1687 100644
+--- a/scripts/ci/iac_lint.py
++++ b/scripts/ci/iac_lint.py
+@@ -1,4 +1,4 @@
+-"""Lint the staging CloudFormation template with cfn-lint and cfn-guard. It deploys nothing and needs no AWS access.
++"""Lint the CloudFormation templates with cfn-lint, and the staging one with cfn-guard. It deploys nothing and needs no AWS access.
+ 
+ ``make ci-local`` runs it without flags, so a machine without cfn-guard skips that half and says so. CI passes
+ ``--require-guard``, where a missing binary or rules file fails.
+@@ -14,6 +14,8 @@ from pathlib import Path
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+ TEMPLATE = "infrastructure/aws-staging/solace-staging.yaml"
++# the owner's side stacks (DEPLOY.md) hold nothing that the guard rules are about
++TEMPLATES = (TEMPLATE, "infrastructure/aws-staging/solace-mail.yaml", "infrastructure/aws-staging/solace-staging-watch.yaml")
+ GUARD_RULES = "infrastructure/aws-staging/guard/solace-staging.guard"
+ # the pinned cfn-lint has no ``python -m cfnlint``; its console entry point, run by the chosen interpreter
+ CFN_LINT = "import sys; from cfnlint.runner import main; sys.argv[0] = 'cfn-lint'; main()"
+@@ -23,9 +25,8 @@ MAY_SKIP = {"no_other_ingress_rule_opens_a_port"}
+ 
+ 
+ def commands(root: Path, *, python: str) -> list[list[str]]:
+-    template = str(root / TEMPLATE)
+-    return [[python, "-c", CFN_LINT, template],
+-            ["cfn-guard", "validate", "-d", template, "-r", str(root / GUARD_RULES)]]
++    return [[python, "-c", CFN_LINT, *(str(root / name) for name in TEMPLATES)],
++            ["cfn-guard", "validate", "-d", str(root / TEMPLATE), "-r", str(root / GUARD_RULES)]]
+ 
+ 
+ def _passes(tool: str, cmd: list[str], root: Path) -> bool:
+@@ -62,8 +63,9 @@ def _guard_passes(cmd: list[str], root: Path) -> bool:
+ 
+ 
+ def run(root: Path, *, python: str, require_guard: bool) -> int:
+-    if not (root / TEMPLATE).is_file():
+-        print(f"FAIL template not found: {TEMPLATE}")
++    missing_templates = [name for name in TEMPLATES if not (root / name).is_file()]
++    if missing_templates:
++        print(f"FAIL template not found: {', '.join(missing_templates)}")
+         return 1
+     lint, guard = commands(root, python=python)
+     ok = _passes("cfn-lint", lint, root)
+diff --git a/tests/build/test_mvp_043_iac_lint_stage.py b/tests/build/test_mvp_043_iac_lint_stage.py
+index 1a4b767..0048035 100644
+--- a/tests/build/test_mvp_043_iac_lint_stage.py
++++ b/tests/build/test_mvp_043_iac_lint_stage.py
+@@ -31,7 +31,8 @@ class _Done:
+ 
+ 
+ def _tree(tmp_path: Path, *, template: str | None = "Resources: {}\n", rules: str | None = "rule r {\n    this exists\n}\n") -> Path:
+-    for rel, text in ((iac_lint.TEMPLATE, template), (iac_lint.GUARD_RULES, rules)):
++    side = [(rel, "Resources:\n  Topic:\n    Type: AWS::SNS::Topic\n") for rel in iac_lint.TEMPLATES if rel != iac_lint.TEMPLATE]
++    for rel, text in ((iac_lint.TEMPLATE, template), (iac_lint.GUARD_RULES, rules), *side):
+         if text is not None:
+             (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+             (tmp_path / rel).write_text(text, encoding="utf-8")
+@@ -50,10 +51,13 @@ def _fake_tools(monkeypatch, *, installed: bool = True, lint: int = 0, guard: in
+     return ran
+ 
+ 
+-def test_iac_lint_runs_cfn_lint_then_cfn_guard_on_the_staging_template() -> None:
++def test_iac_lint_runs_cfn_lint_on_every_template_then_cfn_guard_on_the_staging_one() -> None:
+     lint, guard = iac_lint.commands(ROOT, python="py")
+     # the pinned cfn-lint has no ``python -m cfnlint``: its console entry point is called through the interpreter
+-    assert lint[:2] == ["py", "-c"] and "cfnlint.runner" in lint[2] and lint[3:] == [str(TEMPLATE)]
++    assert lint[:2] == ["py", "-c"] and "cfnlint.runner" in lint[2] and lint[3:] == [str(ROOT / name) for name in iac_lint.TEMPLATES]
++    # a template that nobody lints fails only at the owner's first run
++    found = {p for p in TEMPLATE.parent.glob("*.yaml") if "AWSTemplateFormatVersion" in p.read_text(encoding="utf-8")}
++    assert found == {ROOT / name for name in iac_lint.TEMPLATES}
+     assert guard == ["cfn-guard", "validate", "-d", str(TEMPLATE), "-r", str(RULES)]
+ 
+ 
+@@ -151,6 +155,19 @@ def test_missing_template_fails(tmp_path, monkeypatch, capsys, require) -> None:
+     assert "FAIL" in capsys.readouterr().out and ran == []
+ 
+ 
++@pytest.mark.parametrize("name", iac_lint.TEMPLATES)
++def test_no_template_can_be_missing_or_wrong_without_a_failure(tmp_path, monkeypatch, capsys, name) -> None:
++    monkeypatch.setattr(iac_lint.shutil, "which", lambda _: None)
++    good = "Resources:\n  Topic:\n    Type: AWS::SNS::Topic\n"
++    root = _tree(tmp_path, template=good)
++    assert iac_lint.run(root, python=sys.executable, require_guard=False) == 0
++    (root / name).write_text(good + "    Properties:\n      NoSuchProperty: 1\n", encoding="utf-8")
++    assert iac_lint.run(root, python=sys.executable, require_guard=False) == 1
++    (root / name).unlink()
++    assert iac_lint.run(root, python=sys.executable, require_guard=False) == 1
++    assert f"FAIL template not found: {name}" in capsys.readouterr().out
++
++
+ @pytest.mark.parametrize("lint,guard,ok", [(0, 0, True), (2, 0, False), (0, 19, False), (4, 19, False), (0, -9, False)])
+ def test_either_tool_failing_fails_the_run(monkeypatch, lint, guard, ok) -> None:
+     ran = _fake_tools(monkeypatch, lint=lint, guard=guard)
+diff --git a/tests/deploy/aws_policy_eval.py b/tests/deploy/aws_policy_eval.py
+new file mode 100644
+index 0000000..fd27196
+--- /dev/null
++++ b/tests/deploy/aws_policy_eval.py
+@@ -0,0 +1,105 @@
++"""An offline evaluator of the identity policies in infrastructure/aws-staging (WS-03.F8). It calls nothing.
++
++``decide(policies, action, resource, context, boundary=...)`` answers with the words of ``iam simulate-principal-policy``:
++``allowed``, ``implicitDeny`` or ``explicitDeny``. It knows Allow and Deny, ``*`` and ``?`` in actions and resources, policy
++variables in resources, the condition operators that the files use, and a permissions boundary as an intersection. Whatever
++else a document holds is a ValueError, so a gap can never read as an answer.
++
++Not covered: policies on the resource itself (a bucket policy can give a role session what the boundary only leaves out; a
++Deny of the boundary still binds) and policies of an organization. Rules: IAM User Guide, "Policy evaluation logic",
++"JSON policy elements: Resource", "Single-valued vs. multivalued context keys" and "Permissions boundaries".
++"""
++from __future__ import annotations
++
++import re
++from collections.abc import Iterable, Mapping
++from typing import Any
++
++ALLOWED, IMPLICIT_DENY, EXPLICIT_DENY = "allowed", "implicitDeny", "explicitDeny"
++_ELEMENTS = {"Sid", "Effect", "Action", "Resource", "Condition"}
++_OPERATORS = {"StringEquals", "StringEqualsIfExists", "StringLike", "Null", "ForAllValues:StringEquals", "ForAllValues:StringLike"}
++_VARIABLE = re.compile(r"\$\{([^}]+)\}")
++
++
++def _list(value: Any) -> list[Any]:
++    return list(value) if isinstance(value, list | tuple) else [value]
++
++
++def _like(pattern: str, text: str) -> bool:
++    regex = "".join({"*": ".*", "?": "."}.get(char, re.escape(char)) for char in pattern)
++    return re.fullmatch(regex, text, re.S) is not None
++
++
++def _arn_like(pattern: str, arn: str) -> bool:
++    """A star at the end of a segment may go beyond the colon, any other wildcard stays inside its segment."""
++    regex = ""
++    for at, char in enumerate(pattern):
++        if char == "*":
++            regex += ".*" if pattern[at + 1:at + 2] in ("", ":") else "[^:]*"
++        else:
++            regex += "[^:]" if char == "?" else re.escape(char)
++    return re.fullmatch(regex, arn, re.S) is not None
++
++
++def _checked(statement: Mapping[str, Any]) -> Mapping[str, Any]:
++    unknown = set(statement) - _ELEMENTS
++    if unknown or not {"Effect", "Action", "Resource"} <= set(statement) or statement["Effect"] not in ("Allow", "Deny"):
++        raise ValueError(f"not an identity statement that is known here: {statement.get('Sid') or sorted(statement)}")
++    for operator, keys in statement.get("Condition", {}).items():
++        values = [str(v) for wanted in keys.values() for v in _list(wanted)]
++        if operator not in _OPERATORS or any("${" in v for v in values):
++            raise ValueError(f"condition not known here: {operator}")
++        if operator == "Null" and not set(values) <= {"true", "false"}:
++            raise ValueError("Null takes true or false")
++    return statement
++
++
++def _resource_matches(pattern: str, resource: str, context: Mapping[str, list[str]]) -> bool:
++    """Compare with the variables filled in; a value is text, so a star in it is not a wildcard."""
++    names = _VARIABLE.findall(pattern)
++    if any(len(context.get(name.lower(), [])) != 1 for name in names):
++        return False
++    if any(set("*?") & set(context[name.lower()][0]) for name in names):
++        return False
++    return _arn_like(_VARIABLE.sub(lambda m: context[m[1].lower()][0], pattern), resource)
++
++
++def _holds(operator: str, wanted: list[str], given: list[str] | None) -> bool:
++    if operator == "Null":
++        return (given is None) is (wanted[0] == "true")
++    same = _like if operator.endswith("StringLike") else str.__eq__
++    if operator.startswith("ForAllValues:"):
++        return all(any(same(w, g) for w in wanted) for g in given or [])
++    if given is None:
++        return operator.endswith("IfExists")
++    if len(given) != 1:
++        raise ValueError(f"{operator} compares one value; several need a set operator")
++    return any(same(w, given[0]) for w in wanted)
++
++
++def _applies(statement: Mapping[str, Any], action: str, resource: str, context: Mapping[str, list[str]]) -> bool:
++    return (any(_like(a.lower(), action.lower()) for a in _list(statement["Action"]))
++            and any(_resource_matches(r, resource, context) for r in _list(statement["Resource"]))
++            and all(_holds(operator, [str(v) for v in _list(wanted)], context.get(key.lower()))
++                    for operator, keys in statement.get("Condition", {}).items() for key, wanted in keys.items()))
++
++
++def _effects(policies: Iterable[Mapping[str, Any]], action: str, resource: str, context: Mapping[str, list[str]]) -> set[str]:
++    statements = [_checked(s) for policy in policies for s in _list(policy["Statement"])]
++    return {s["Effect"] for s in statements if _applies(s, action, resource, context)}
++
++
++def decide(policies: Iterable[Mapping[str, Any]], action: str, resource: str = "*", context: Mapping[str, Any] | None = None,
++           *, boundary: Mapping[str, Any] | None = None) -> str:
++    """The decision for one action on one resource. ``context`` holds the condition keys of the request."""
++    if not re.fullmatch(r"[a-z0-9-]+:[A-Za-z0-9]+", action):
++        raise ValueError(f"not one action: {action}")
++    if resource != "*" and not resource.startswith("arn:"):
++        raise ValueError(f"not an ARN: {resource}")
++    given = {key.lower(): [str(v) for v in _list(value)] for key, value in (context or {}).items()}
++    found = [_effects(policies, action, resource, given)]
++    if boundary is not None:
++        found.append(_effects([boundary], action, resource, given))
++    if any("Deny" in effects for effects in found):
++        return EXPLICIT_DENY
++    return ALLOWED if all("Allow" in effects for effects in found) else IMPLICIT_DENY
+diff --git a/tests/deploy/test_aws_policy_eval.py b/tests/deploy/test_aws_policy_eval.py
+new file mode 100644
+index 0000000..14d6d0a
+--- /dev/null
++++ b/tests/deploy/test_aws_policy_eval.py
+@@ -0,0 +1,119 @@
++"""WS-03.F8: the offline policy evaluator answers as IAM documents it, and refuses what it does not know (rule by rule)."""
++import pytest
++
++from tests.deploy.aws_policy_eval import decide
++
++BUCKET = "arn:aws:s3:::example-bucket"
++
++
++def _policy(*statements):
++    return {"Version": "2012-10-17", "Statement": list(statements)}
++
++
++def _allow(action="s3:GetObject", resource="*", **condition):
++    return {"Effect": "Allow", "Action": action, "Resource": resource} | ({"Condition": condition["when"]} if condition else {})
++
++
++def _deny(action="s3:GetObject", resource="*", **condition):
++    return _allow(action, resource, **condition) | {"Effect": "Deny"}
++
++
++def test_what_nobody_allows_is_an_implicit_deny():
++    assert decide([], "s3:GetObject", BUCKET) == "implicitDeny"
++    assert decide([_policy(_allow("s3:PutObject"))], "s3:GetObject", BUCKET) == "implicitDeny"
++
++
++def test_one_allow_in_any_policy_is_enough_and_one_deny_wins():
++    allow, deny = _policy(_allow()), _policy(_deny())
++    assert decide([_policy(_allow("s3:PutObject")), allow], "s3:GetObject", BUCKET) == "allowed"
++    assert decide([allow, deny], "s3:GetObject", BUCKET) == decide([deny, allow], "s3:GetObject", BUCKET) == "explicitDeny"
++
++
++@pytest.mark.parametrize("pattern,action,hit", [
++    ("s3:Get*", "s3:GetObject", True), ("s3:get*", "s3:GetObject", True), ("s3:Get?bject", "s3:GetObject", True),
++    ("s3:*", "s3:GetObject", True), ("*", "s3:GetObject", True), ("s3:Get", "s3:GetObject", False),
++    ("s3:GetObject", "s3:GetObjectVersion", False), ("s3.GetObject", "s3:GetObject", False)])
++def test_actions_match_whole_and_without_regard_to_case(pattern, action, hit):
++    assert (decide([_policy(_allow(pattern))], action, BUCKET) == "allowed") is hit
++
++
++@pytest.mark.parametrize("pattern,arn,hit", [
++    (f"{BUCKET}/*", f"{BUCKET}/a/b", True), (f"{BUCKET}/*", BUCKET, False),
++    ("arn:aws:s3:::example-*backup-*/*", "arn:aws:s3:::example-two-backup-x/wal/1", True),
++    ("arn:aws:s3:::Example-bucket", BUCKET, False),                             # a resource is compared with its case
++    ("arn:aws:s3:::[e]xample-bucket", BUCKET, False),                           # brackets are no pattern of IAM
++    ("arn:aws:s3:::example?bucket", BUCKET, True),
++    # a star at the end of a segment may go beyond the colon, one inside a segment may not
++    ("arn:aws:cloudwatch:us-east-1:1:alarm:x-*", "arn:aws:cloudwatch:us-east-1:1:alarm:x-a:b", True),
++    ("arn:aws:iam::1:ro*le/x", "arn:aws:iam::1:ro:le/x", False),
++    ("arn:aws:iam::1:role/x", "*", False), ("*", "*", True)])
++def test_resources_match_as_iam_documents_it(pattern, arn, hit):
++    assert (decide([_policy(_allow("x:Y", ["arn:aws:x:::none", pattern]))], "x:Y", arn) == "allowed") is hit
++
++
++def test_a_policy_variable_is_filled_from_the_request():
++    policies = [_policy(_allow("ssm:ResumeSession", "arn:aws:ssm:us-east-1:1:session/${aws:username}-*"))]
++    own, other = (f"arn:aws:ssm:us-east-1:1:session/{who}-1" for who in ("someone", "another"))
++    assert decide(policies, "ssm:ResumeSession", own, {"aws:username": "someone"}) == "allowed"
++    assert decide(policies, "ssm:ResumeSession", other, {"aws:username": "someone"}) == "implicitDeny"
++    assert decide(policies, "ssm:ResumeSession", own) == "implicitDeny"
++    # a value is text, never a pattern of its own
++    assert decide(policies, "ssm:ResumeSession", other, {"aws:username": "*"}) == "implicitDeny"
++
++
++@pytest.mark.parametrize("when,context,holds", [
++    ({"StringEquals": {"k": "a"}}, {"k": "a"}, True),
++    ({"StringEquals": {"k": ["a", "b"]}}, {"k": "b"}, True),                    # one of the values
++    ({"StringEquals": {"k": "a"}}, {"k": "A"}, False),
++    ({"StringEquals": {"k": "a*"}}, {"k": "ab"}, False),                        # a star is only a star here
++    ({"StringEquals": {"k": "a"}}, {}, False),
++    ({"StringEquals": {"aws:ResourceTag/Project": "a"}}, {"AWS:resourcetag/project": "a"}, True),   # names have no case
++    ({"StringEquals": {"k": "a", "l": "b"}}, {"k": "a"}, False),                # every key
++    ({"StringEquals": {"k": "a"}, "StringLike": {"l": "b*"}}, {"k": "a", "l": "c"}, False),   # every operator
++    ({"StringLike": {"k": "a*"}}, {"k": "ab"}, True),
++    ({"StringEqualsIfExists": {"k": "a"}}, {}, True),
++    ({"StringEqualsIfExists": {"k": "a"}}, {"k": "b"}, False),
++    ({"Null": {"k": "true"}}, {}, True), ({"Null": {"k": "true"}}, {"k": "a"}, False),
++    ({"Null": {"k": "false"}}, {"k": "a"}, True), ({"Null": {"k": "false"}}, {}, False),
++    ({"ForAllValues:StringLike": {"k": ["a*", "b"]}}, {"k": ["ab", "b"]}, True),
++    ({"ForAllValues:StringLike": {"k": ["a*", "b"]}}, {"k": ["ab", "c"]}, False),
++    ({"ForAllValues:StringEquals": {"k": ["A"]}}, {}, True),                    # IAM: also true when the request has no value
++    ({"ForAllValues:StringEquals": {"k": ["A"]}}, {"k": []}, True),
++    ({"ForAllValues:StringEquals": {"k": ["A"]}}, {"k": "CNAME"}, False)])
++def test_conditions(when, context, holds):
++    assert (decide([_policy(_allow(when=when))], "s3:GetObject", BUCKET, context) == "allowed") is holds
++    # a deny binds under the same condition
++    denied = decide([_policy(_allow(), _deny(when=when))], "s3:GetObject", BUCKET, context) == "explicitDeny"
++    assert denied is holds
++
++
++def test_a_boundary_is_an_intersection_that_grants_nothing():
++    allow, other = _policy(_allow()), _policy(_allow("s3:PutObject"))
++    assert decide([allow], "s3:GetObject", BUCKET, boundary=allow) == "allowed"
++    assert decide([allow], "s3:GetObject", BUCKET, boundary=other) == "implicitDeny"
++    assert decide([], "s3:GetObject", BUCKET, boundary=allow) == "implicitDeny"
++    assert decide([allow], "s3:GetObject", BUCKET, boundary=_policy(_allow(), _deny())) == "explicitDeny"
++    assert decide([_policy(_deny())], "s3:GetObject", BUCKET, boundary=other) == "explicitDeny"
++
++
++@pytest.mark.parametrize("statement", [
++    {"Effect": "Allow", "NotAction": "s3:*", "Resource": "*"}, {"Effect": "Allow", "Action": "s3:*", "NotResource": "*"},
++    {"Effect": "Allow", "Action": "s3:*", "Resource": "*", "Principal": "*"}, {"Effect": "allow", "Action": "s3:*", "Resource": "*"},
++    {"Effect": "Allow", "Action": "s3:*"}, _allow(when={"IpAddress": {"aws:SourceIp": "192.0.2.1"}}),
++    _allow(when={"ForAnyValue:StringEquals": {"k": "a"}}), _allow(when={"Null": {"k": "maybe"}}),
++    _allow(when={"StringEquals": {"k": "${aws:username}"}})])
++def test_what_the_evaluator_does_not_know_is_an_error_and_never_an_answer(statement):
++    # also in a statement for another action: a gap must not stay hidden until somebody asks for it
++    with pytest.raises(ValueError):
++        decide([_policy(statement)], "ec2:RunInstances", "*")
++
++
++def test_several_values_need_a_set_operator():
++    with pytest.raises(ValueError):
++        decide([_policy(_allow(when={"StringEquals": {"k": "a"}}))], "s3:GetObject", BUCKET, {"k": ["a", "b"]})
++
++
++@pytest.mark.parametrize("action,resource", [("s3:Get*", BUCKET), ("GetObject", BUCKET), ("s3:GetObject", "example-bucket")])
++def test_a_request_names_one_action_and_one_resource(action, resource):
++    with pytest.raises(ValueError):
++        decide([_policy(_allow("*"))], action, resource)
+diff --git a/tests/deploy/test_aws_side_templates.py b/tests/deploy/test_aws_side_templates.py
+new file mode 100644
+index 0000000..23bbe32
+--- /dev/null
++++ b/tests/deploy/test_aws_side_templates.py
+@@ -0,0 +1,541 @@
++"""WS-03.F8: every AWS object of the owner's way is in a file, and the grants fit what DEPLOY.md tells the owner to do.
++
++The policies are checked with the offline evaluator: the table of DEPLOY.md 0.2, every command that uses the deployer's
++profile, every resource type of the host template, and what the host and the mail user may do. Nothing here calls AWS.
++"""
++import json
++import re
++import subprocess
++import sys
++
++import pytest
++import yaml
++
++from scripts.ci import iac_lint
++from tests.deploy.aws_policy_eval import decide
++from tests.deploy.conftest import REPO, _CfnLoader
++
++AWS_DIR = REPO / "infrastructure/aws-staging"
++DEPLOY = (AWS_DIR / "DEPLOY.md").read_text(encoding="utf-8")
++ACCOUNT = "253025918446"
++TEMPLATES = ("solace-staging.yaml", "solace-mail.yaml", "solace-staging-watch.yaml")
++DEPLOYER = ("solace-staging-deployer-policy.json", "solace-staging-roles-policy.json", "solace-staging-deployer-host-policy.json")
++BOUNDARY = "solace-staging-boundary.json"
++EC2 = f"arn:aws:ec2:us-east-1:{ACCOUNT}:"
++USER = f"arn:aws:iam::{ACCOUNT}:user/MedCodex-Local"
++ROLE, PROFILE = f"arn:aws:iam::{ACCOUNT}:role/solace-staging-role", f"arn:aws:iam::{ACCOUNT}:instance-profile/solace-staging-instance-profile"
++ARTIFACTS, BACKUPS = "arn:aws:s3:::solace-staging-artifactbucket-abc", "arn:aws:s3:::solace-staging-backupbucket-abc"
++KEY = f"arn:aws:kms:us-east-1:{ACCOUNT}:key/k-1"
++TOPIC = f"arn:aws:sns:us-east-1:{ACCOUNT}:solace-staging-AlarmTopic-abc"
++WATCH_ALARMS = ["solace-staging-watch-alert-path", "solace-staging-watch-mail-relay", "solace-staging-watch-edge"]
++ZONE = "arn:aws:route53:::hostedzone/HOSTEDZONEIDNOTSET"          # the owner puts the id of the zone in its place
++MADE = {"aws:RequestTag/Project": "solace-staging"}               # what CloudFormation asks for with the tags of the template
++OURS = {"aws:ResourceTag/Project": "solace-staging"}
++HOST = {"ec2:SourceInstanceARN": f"{EC2}instance/i-1"}            # a request that comes from the instance
++
++
++def _json(name):
++    return json.loads((AWS_DIR / name).read_text(encoding="utf-8"))
++
++
++def _deployer(action, resource="*", context=None):
++    return decide([_json(name) for name in DEPLOYER], action, resource, context)
++
++
++def _template(name):
++    return yaml.load((AWS_DIR / name).read_text(encoding="utf-8"), Loader=_CfnLoader)  # noqa: S506  a SafeLoader subclass
++
++
++def _of_type(template, kind):
++    return {n: r["Properties"] for n, r in template["Resources"].items() if r["Type"] == kind}
++
++
++def _section(start, end="\n## "):
++    return DEPLOY.split(f"\n{start}", 1)[1].split(end, 1)[0]
++
++
++def _blocks(kind="bash", text=DEPLOY):
++    return [re.sub(r"\\\n\s*", " ", b) for _, b in re.findall(rf"^( *)```{kind}\n(.*?)^\1```$", text, re.M | re.S)]
++
++
++# --- the policies are files --------------------------------------------------------------------------
++
++def test_the_runbook_holds_no_policy_and_names_the_four_files():
++    assert '"Statement"' not in DEPLOY and not re.search(r"<<'?JSON", DEPLOY)
++    grant = _section("### 0.1", "\n### ")
++    for name in (*DEPLOYER, BOUNDARY):
++        assert name in grant and set(_json(name)) == {"Version", "Statement"}
++    # IAM counts a managed policy without its white space, and refuses more than 6,144 characters
++    sizes = {n: len(json.dumps(_json(n), separators=(",", ":"))) for n in (*DEPLOYER, BOUNDARY)}
++    assert [n for n, size in sizes.items() if size > 6144] == []
++
++
++def test_no_command_hands_the_aws_cli_a_path_of_the_shell():
++    # Git Bash has a /tmp of its own; the aws program of Windows looks for another one
++    given = re.findall(r"file://(\S+)", DEPLOY)
++    assert given and [p for p in given if "/" in p or "$" in p] == []
++    missing = [p for p in given if not (AWS_DIR / p).exists()]
++    assert missing == ["host-policy-with-zone.json"]      # made by the step itself, in this folder, and removed at its end
++    assert "rm host-policy-with-zone.json" in _section("### 0.1", "\n### ")
++
++
++@pytest.mark.parametrize("name", [*TEMPLATES, *DEPLOYER, BOUNDARY])
++def test_only_ascii_and_no_access_key(name):
++    text = (AWS_DIR / name).read_text(encoding="utf-8")
++    assert text.isascii()                                  # AWS refuses a dash of a word processor in many descriptions
++    assert "AWS::IAM::AccessKey" not in text and not re.search(r"\bAKIA[A-Z0-9]{16}\b", text)
++
++
++def test_the_lint_reads_every_template_and_finds_nothing():
++    assert tuple(iac_lint.TEMPLATES) == tuple(f"infrastructure/aws-staging/{n}" for n in TEMPLATES)
++    lint, guard = iac_lint.commands(REPO, python=sys.executable)
++    done = subprocess.run(lint, capture_output=True, text=True, timeout=300, check=False)  # noqa: S603
++    assert done.returncode == 0, done.stdout + done.stderr
++    assert guard[guard.index("-d") + 1].endswith("solace-staging.yaml")
++
++
++def test_no_template_takes_or_shows_a_secret():
++    for name in TEMPLATES:
++        template = _template(name)
++        names = [*template["Parameters"], *template["Outputs"]]
++        assert [n for n in names if re.search(r"password|secret|token|accesskey|credential", n, re.I)] == [], name
++
++
++# --- the grant of the deployer -----------------------------------------------------------------------
++
++def _documented_checks():
++    """What the shell block of DEPLOY.md 0.2 asks AWS, run with a recorder in place of ``aws``: (expected, action, arn, context)."""
++    (block,) = (b for b in re.findall(r"^```bash\n(.*?)^```$", _section("### 0.2", "\n### "), re.M | re.S) if "check()" in b)
++    head, *groups = re.split(r"^# expected: (\w+)$", block, flags=re.M)
++    found = []
++    for expected, calls in zip(groups[::2], groups[1::2], strict=True):
++        script = 'aws() { printf "%s\\n" "$@" end-of-call; }\n' + head + calls
++        out = subprocess.run(["bash", "-euc", script], capture_output=True, text=True, timeout=60, check=True).stdout  # noqa: S603, S607
++        for call in out.split("end-of-call\n"):
++            args = call.splitlines()
++            if "simulate-principal-policy" not in args:
++                continue
++            assert args[args.index("--policy-source-arn") + 1] == USER
++            actions = args[args.index("--action-names") + 1:args.index("--resource-arns")]
++            context = {}
++            if "--context-entries" in args:
++                name, value, kind = re.fullmatch(r"ContextKeyName=(.+),ContextKeyValues=(.+),ContextKeyType=(.+)",
++                                                 args[args.index("--context-entries") + 1]).groups()
++                assert kind == "string"
++                context = {name: value}
++            found += [(expected, a, args[args.index("--resource-arns") + 1], context) for a in actions]
++    return found
++
++
++def test_the_table_of_the_runbook_says_what_the_policies_do():
++    checks = _documented_checks()
++    assert len(checks) >= 40 and {c[0] for c in checks} == {"allowed", "implicitDeny", "explicitDeny"}
++    wrong = [(action, arn, expected) for expected, action, arn, context in checks if _deployer(action, arn, context) != expected]
++    assert wrong == []
++
++
++def test_the_deployer_may_simulate_only_its_own_grant():
++    # the preflight of the release gate and the table of 0.2 need it
++    assert _deployer("iam:SimulatePrincipalPolicy", USER) == "allowed"
++    for other in (f"arn:aws:iam::{ACCOUNT}:user/another", ROLE, "*"):
++        assert _deployer("iam:SimulatePrincipalPolicy", other) == "implicitDeny"
++    asked = {(c[0], c[2]) for c in _documented_checks() if c[1] == "iam:SimulatePrincipalPolicy"}
++    assert asked == {("allowed", USER), ("implicitDeny", f"arn:aws:iam::{ACCOUNT}:user/another")}
++
++
++STACK = f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/solace-staging/1"
++# every call of the deployer's profile that the runbook documents: what IAM is asked for it
++COMMANDS = {
++    "sts get-caller-identity": [],                          # needs no right
++    "iam simulate-principal-policy": [("iam:SimulatePrincipalPolicy", USER, {})],
++    "cloudformation describe-stacks": [("cloudformation:DescribeStacks", STACK, {})],
++    "cloudformation describe-stack-resource": [("cloudformation:DescribeStackResource", STACK, {})],
++    "cloudformation create-stack": [("cloudformation:CreateStack", STACK, {}), ("cloudformation:TagResource", STACK, {}),
++                                    ("ssm:GetParameters", "arn:aws:ssm:us-east-1::parameter/aws/service/ami-amazon-linux-latest/x", {})],
++    "cloudformation create-change-set": [("cloudformation:CreateChangeSet", STACK, {})],
++    "cloudformation describe-change-set": [("cloudformation:DescribeChangeSet", STACK, {})],
++    "cloudformation execute-change-set": [("cloudformation:ExecuteChangeSet", STACK, {})],
++    "cloudformation delete-stack": [("cloudformation:DeleteStack", STACK, {})],
++    "cloudformation wait": [("cloudformation:DescribeStacks", STACK, {}), ("cloudformation:DescribeChangeSet", STACK, {})],
++    "ec2 describe-subnets": [("ec2:DescribeSubnets", "*", {})],
++    "ec2 describe-instances": [("ec2:DescribeInstances", "*", {})],
++    "ec2 wait": [("ec2:DescribeInstances", "*", {})],
++    "ec2 stop-instances": [("ec2:StopInstances", f"{EC2}instance/i-1", OURS)],
++    "ec2 detach-volume": [("ec2:DetachVolume", f"{EC2}{r}", OURS) for r in ("instance/i-1", "volume/vol-1")],
++    "bedrock list-foundation-models": [("bedrock:ListFoundationModels", "*", {})],
++    "bedrock list-inference-profiles": [("bedrock:ListInferenceProfiles", "*", {})],
++    "bedrock get-inference-profile": [("bedrock:GetInferenceProfile", "*", {})],
++    "sns list-subscriptions-by-topic": [("sns:ListSubscriptionsByTopic", TOPIC, {})],
++    "cloudwatch describe-alarms": [("cloudwatch:DescribeAlarms", "*", {})],
++    "ssm start-session": [("ssm:StartSession", f"{EC2}instance/i-1", {"ssm:resourceTag/Project": "solace-staging"}),
++                          ("ssm:StartSession", f"arn:aws:ssm:us-east-1:{ACCOUNT}:document/SSM-SessionManagerRunShell", {}),
++                          ("ssm:TerminateSession", f"arn:aws:ssm:us-east-1:{ACCOUNT}:session/MedCodex-Local-1", {"aws:username": "MedCodex-Local"})],
++    "ssm get-document": [("ssm:GetDocument", f"arn:aws:ssm:us-east-1:{ACCOUNT}:document/SSM-SessionManagerRunShell", {})],
++    "s3 cp": [("s3:PutObject", f"{ARTIFACTS}/artifacts/1.zip", {"aws:ResourceAccount": ACCOUNT})],
++}
++
++
++def test_the_deployer_may_do_everything_that_the_runbook_does_with_its_profile():
++    calls = [line for block in (*_blocks(), *_blocks("powershell")) for line in block.splitlines()]
++    inline = re.findall(r"`(aws [^`]+)`", " ".join(DEPLOY.split()))
++    used = {" ".join(m) for line in (*calls, *inline) if '--profile "$PROFILE"' in line
++            for m in re.findall(r"\baws ([a-z0-9]+) ([a-z-]+)", line)}
++    assert used == set(COMMANDS)
++    assert [(c, *w[:2]) for c, wants in COMMANDS.items() for w in wants if _deployer(*w) != "allowed"] == []
++
++
++def test_the_deployer_may_run_the_release_gate():
++    host = {"ssm:resourceTag/Project": "solace-staging"}
++    ours = {"aws:ResourceAccount": ACCOUNT}
++    for action, arn, context in (
++            ("ssm:DescribeInstanceInformation", "*", {}), ("ssm:GetCommandInvocation", "*", {}),
++            ("ssm:SendCommand", f"{EC2}instance/i-1", host), ("ssm:SendCommand", "arn:aws:ssm:us-east-1::document/AWS-RunShellScript", {}),
++            ("ssm:SendCommand", ARTIFACTS, {}), ("s3:PutObject", f"{ARTIFACTS}/artifacts/1.zip", ours),
++            ("s3:GetObject", f"{ARTIFACTS}/gate/1/results/summary.json", ours), ("s3:ListBucket", ARTIFACTS, {})):
++        assert _deployer(action, arn, context) == "allowed", action
++    assert _deployer("ssm:SendCommand", f"{EC2}instance/i-other") == "implicitDeny"
++
++
++def _each(actions, *arns, **context):
++    return [(a, arn, context.get("when", {})) for a in actions.split() for arn in arns]
++
++
++ALARM = f"arn:aws:cloudwatch:us-east-1:{ACCOUNT}:alarm:solace-staging-CpuAlarm-abc"
++BOUND = {"iam:PermissionsBoundary": f"arn:aws:iam::{ACCOUNT}:policy/solace-staging-boundary"}
++_BUCKET = ("s3:CreateBucket s3:PutBucketTagging s3:PutEncryptionConfiguration s3:PutBucketVersioning s3:PutBucketPublicAccessBlock"
++           " s3:PutLifecycleConfiguration")
++# what CloudFormation does with the deployer's rights for each type of resource in solace-staging.yaml, at a creation and a removal
++RESOURCES = {
++    "AWS::IAM::Role": [*_each("iam:CreateRole", ROLE, when=BOUND), *_each("iam:TagRole iam:GetRole iam:DeleteRole iam:DetachRolePolicy", ROLE),
++                       *_each("iam:AttachRolePolicy", ROLE, when=BOUND | {
++                           "iam:PolicyARN": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"})],
++    "AWS::IAM::RolePolicy": [*_each("iam:PutRolePolicy", ROLE, when=BOUND), *_each("iam:GetRolePolicy iam:DeleteRolePolicy", ROLE)],
++    "AWS::IAM::InstanceProfile": [*_each("iam:CreateInstanceProfile iam:GetInstanceProfile iam:AddRoleToInstanceProfile"
++                                         " iam:RemoveRoleFromInstanceProfile iam:DeleteInstanceProfile", PROFILE),
++                                  *_each("iam:PassRole", ROLE, when={"iam:PassedToService": "ec2.amazonaws.com"})],
++    "AWS::S3::Bucket": [*_each(_BUCKET, ARTIFACTS, BACKUPS), *_each("s3:PutBucketObjectLockConfiguration", BACKUPS)],
++    "AWS::S3::BucketPolicy": _each("s3:PutBucketPolicy s3:GetBucketPolicy", ARTIFACTS, BACKUPS),
++    "AWS::KMS::Key": [*_each("kms:CreateKey kms:TagResource", "*", when=MADE),
++                      *_each("kms:EnableKeyRotation kms:DescribeKey kms:GetKeyPolicy kms:GetKeyRotationStatus kms:ListResourceTags", KEY, when=OURS)],
++    "AWS::EC2::SecurityGroup": [*_each("ec2:CreateSecurityGroup", f"{EC2}security-group/*", when=MADE), *_each("ec2:CreateSecurityGroup", f"{EC2}vpc/vpc-1"),
++                                *_each("ec2:CreateTags", f"{EC2}security-group/sg-1", when=MADE | {"ec2:CreateAction": "CreateSecurityGroup"}),
++                                *_each("ec2:AuthorizeSecurityGroupIngress ec2:RevokeSecurityGroupIngress ec2:AuthorizeSecurityGroupEgress"
++                                       " ec2:RevokeSecurityGroupEgress ec2:DeleteSecurityGroup", f"{EC2}security-group/sg-1", when=OURS)],
++    "AWS::EC2::Instance": [*_each("ec2:RunInstances", f"{EC2}instance/*", f"{EC2}volume/*", when=MADE),
++                           *_each("ec2:RunInstances", f"{EC2}subnet/s-1", f"{EC2}network-interface/*"),
++                           *_each("ec2:RunInstances", "arn:aws:ec2:us-east-1::image/ami-1", when={"ec2:Owner": "amazon"}),
++                           *_each("ec2:RunInstances", f"{EC2}security-group/sg-1", when=OURS),
++                           *_each("ec2:CreateTags", f"{EC2}instance/i-1", f"{EC2}volume/vol-1", when=MADE | {"ec2:CreateAction": "RunInstances"}),
++                           *_each("ec2:TerminateInstances ec2:StopInstances ec2:StartInstances", f"{EC2}instance/i-1", when=OURS)],
++    "AWS::EC2::EIP": [*_each("ec2:AllocateAddress", f"{EC2}elastic-ip/*", when=MADE),
++                      *_each("ec2:CreateTags", f"{EC2}elastic-ip/eipalloc-1", when=MADE | {"ec2:CreateAction": "AllocateAddress"}),
++                      *_each("ec2:ReleaseAddress", f"{EC2}elastic-ip/eipalloc-1", when=OURS)],
++    "AWS::EC2::EIPAssociation": [*_each("ec2:AssociateAddress", f"{EC2}elastic-ip/eipalloc-1", f"{EC2}instance/i-1", when=OURS),
++                                 *_each("ec2:DisassociateAddress", f"{EC2}elastic-ip/eipalloc-1", when=OURS),
++                                 *_each("ec2:DisassociateAddress", f"{EC2}network-interface/eni-1")],
++    "AWS::Route53::RecordSet": [*_each("route53:ChangeResourceRecordSets", ZONE, when={"route53:ChangeResourceRecordSetsRecordTypes": ["A"]}),
++                                *_each("route53:GetHostedZone route53:ListResourceRecordSets", ZONE),
++                                *_each("route53:GetChange", "arn:aws:route53:::change/C1")],
++    "AWS::EC2::Volume": [*_each("ec2:CreateVolume", f"{EC2}volume/*", when=MADE),
++                         *_each("ec2:CreateTags", f"{EC2}volume/vol-1", when=MADE | {"ec2:CreateAction": "CreateVolume"}),
++                         *_each("ec2:ModifyVolume ec2:CreateSnapshot ec2:DeleteVolume", f"{EC2}volume/vol-1", when=OURS),
++                         *_each("ec2:CreateSnapshot", "arn:aws:ec2:us-east-1::snapshot/*")],
++    "AWS::EC2::VolumeAttachment": _each("ec2:AttachVolume ec2:DetachVolume", f"{EC2}volume/vol-1", f"{EC2}instance/i-1", when=OURS),
++    "AWS::SNS::Topic": [*_each("sns:CreateTopic sns:TagResource sns:GetTopicAttributes sns:DeleteTopic sns:Unsubscribe", TOPIC),
++                        *_each("sns:Subscribe", TOPIC, when={"sns:Protocol": "email"})],
++    "AWS::CloudWatch::Alarm": [*(("cloudwatch:PutMetricAlarm", ALARM, {"cloudwatch:AlarmActions": [TOPIC, *more]}) for more in (
++                                   [], ["arn:aws:automate:us-east-1:ec2:recover"], ["arn:aws:automate:us-east-1:ec2:reboot"])),
++                               *_each("cloudwatch:DeleteAlarms", ALARM)],
++}
++
++
++def test_the_deployer_may_make_and_remove_every_resource_of_the_host_stack():
++    template = _template("solace-staging.yaml")
++    assert set(RESOURCES) == {r["Type"] for r in template["Resources"].values()}      # a new type needs a line above
++    assert [(kind, *w[:2]) for kind, wants in RESOURCES.items() for w in wants if _deployer(*w) != "allowed"] == []
++    # each A record of the template, and no other kind: with a CNAME the keys could hand a name to somebody else
++    assert _deployer("route53:ChangeResourceRecordSets", ZONE, {"route53:ChangeResourceRecordSetsRecordTypes": ["A", "CNAME"]}) == "implicitDeny"
++    # the same things of another project
++    others = [w for wants in RESOURCES.values() for w in wants if w[2] in (OURS, MADE)]
++    assert len(others) > 20 and [w[:2] for w in others if _deployer(w[0], w[1], {k: "other" for k in w[2]}) == "allowed"] == []
++
++
++def test_the_owner_makes_what_the_deployer_may_not():
++    """The mail stack, the grant and the watcher run with the admin profile: the keys of the deployer get no right for them."""
++    for name in ("solace-mail", "solace-grant"):
++        assert _deployer("cloudformation:CreateStack", f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/{name}/1") == "implicitDeny"
++    sender = f"arn:aws:iam::{ACCOUNT}:user/solace-staging-mail-sender"
++    for action in ("iam:CreateUser", "iam:PutUserPolicy", "iam:CreateAccessKey"):
++        assert _deployer(action, sender) == "implicitDeny"
++    # the handler of AWS::Budgets::Budget reads the tags too, and an alarm is silenced with rights that change what is watched
++    budget = f"arn:aws:budgets::{ACCOUNT}:budget/solace-staging-watch-monthly"
++    for action, arn in (("budgets:ListTagsForResource", budget), ("budgets:TagResource", budget),
++                        *((a, ALARM) for a in ("cloudwatch:DisableAlarmActions", "cloudwatch:EnableAlarmActions"))):
++        assert _deployer(action, arn) == "implicitDeny", action
++    for name in ("solace-mail", "solace-staging-watch"):
++        (made,) = (line for b in _blocks() for line in b.splitlines() if re.search(rf"create-stack .*--stack-name {name} ", line))
++        assert '--profile "$ADMIN"' in made and f"file://{name}.yaml" in made
++
++
++# --- what the host may do ---------------------------------------------------------------------------
++
++MODEL = "arn:aws:bedrock:us-east-1::foundation-model/vendor.synthetic-v1:0"
++
++
++def _resolved(value):
++    """A template value with the names that AWS would fill in."""
++    names = {"ArtifactBucket.Arn": ARTIFACTS, "BackupBucket.Arn": BACKUPS, "BackupKmsKey.Arn": KEY, "BedrockInvokeResourceArns": [MODEL],
++             "AWS::Partition": "aws", "AWS::Region": "us-east-1", "AWS::AccountId": ACCOUNT, "SenderAddress": "alerts@example.com"}
++    if isinstance(value, list):
++        return [_resolved(v) for v in value]
++    if not isinstance(value, dict):
++        return value
++    if set(value) <= {"Ref", "Fn::GetAtt"}:
++        return names[next(iter(value.values()))]
++    if set(value) == {"Fn::Sub"}:
++        return re.sub(r"\$\{([^}]+)\}", lambda m: names[m[1]], value["Fn::Sub"])
++    return {k: _resolved(v) for k, v in value.items()}
++
++
++def _host_policies():
++    return [_resolved(p["PolicyDocument"]) for p in _of_type(_template("solace-staging.yaml"), "AWS::IAM::RolePolicy").values()]
++
++
++HOST_MAY = [
++    ("s3:GetObject", f"{ARTIFACTS}/artifacts/1.zip", {"aws:ResourceAccount": ACCOUNT}),
++    ("s3:PutObject", f"{ARTIFACTS}/gate/1/results/summary.json", {"aws:ResourceAccount": ACCOUNT}),
++    ("s3:PutObject", f"{BACKUPS}/postgres/wal/1.gpg", {"aws:ResourceAccount": ACCOUNT}),
++    ("s3:GetObject", f"{BACKUPS}/postgres/wal/1.gpg", {"aws:ResourceAccount": ACCOUNT}),
++    ("s3:ListBucket", BACKUPS, {"aws:ResourceAccount": ACCOUNT}),
++    ("kms:GenerateDataKey", KEY, {"kms:ViaService": "s3.us-east-1.amazonaws.com"}),
++    ("bedrock:InvokeModel", MODEL, {}),
++    ("cloudwatch:PutMetricData", "*", {"cloudwatch:namespace": "SolaceStaging"}),   # memory, disks and the heartbeat of the watcher
++]
++
++
++@pytest.mark.parametrize("action,arn,context", HOST_MAY, ids=lambda v: v if isinstance(v, str) and ":" in v and "arn" not in v else "")
++def test_the_host_may_do_its_work_within_the_boundary(action, arn, context):
++    assert decide(_host_policies(), action, arn, context | HOST, boundary=_json(BOUNDARY)) == "allowed"
++
++
++@pytest.mark.parametrize("action,arn,context,answer", [
++    ("s3:DeleteObject", f"{BACKUPS}/postgres/wal/1.gpg", {}, "explicitDeny"),
++    ("s3:PutObject", f"{ARTIFACTS}/artifacts/1.zip", {"aws:ResourceAccount": ACCOUNT}, "implicitDeny"),    # the code that it runs
++    ("ssm:GetParameter", f"arn:aws:ssm:us-east-1:{ACCOUNT}:parameter/x", {}, "explicitDeny"),
++    ("cloudwatch:PutMetricData", "*", {"cloudwatch:namespace": "AWS/EC2"}, "implicitDeny"),
++    ("cloudwatch:DisableAlarmActions", ALARM, {}, "implicitDeny"),          # a host in the wrong hands cannot silence its watcher
++    ("ses:SendRawEmail", f"arn:aws:ses:us-east-1:{ACCOUNT}:identity/example.com", {}, "implicitDeny"),
++    ("iam:CreateAccessKey", USER, {}, "implicitDeny")])
++def test_the_host_may_not(action, arn, context, answer):
++    assert decide(_host_policies(), action, arn, context | HOST, boundary=_json(BOUNDARY)) == answer
++
++
++# --- the edge ---------------------------------------------------------------------------------------
++
++def test_every_site_of_the_edge_has_a_record_and_every_record_a_site():
++    # without its record Caddy asks for a certificate again and again, and never gets one
++    caddy = (REPO / "Caddyfile").read_text(encoding="utf-8")
++    strict = (REPO / "docker-compose.prod.yml").read_text(encoding="utf-8")
++    sites = set()
++    for site in re.findall(r"^([\w.-]*\{\$[A-Z_]+\}) \{$", caddy, re.M):
++        name = re.search(r"\{\$([A-Z_]+)\}", site)[1]
++        if name != "DOMAIN":                                                        # the strict file says what it stands for
++            site = re.search(rf"^ +{name}: (\S+?)\$\{{DOMAIN:", strict, re.M)[1] + "{$DOMAIN}"
++        sites.add(site.replace("{$DOMAIN}", "${DomainName}"))
++    records = {p["Name"].get("Fn::Sub", "${DomainName}") for p in _of_type(_template("solace-staging.yaml"), "AWS::Route53::RecordSet").values()}
++    assert len(sites) == 5 and records == sites
++    # and the owner who makes them by hand is told of each
++    by_hand = re.search(r"- \*\*DNS\.\*\*(.*?)\n- ", _section("## 2."), re.S)[1]
++    assert set(re.findall(r"`([a-z]+)`", by_hand)) == {s.split(".")[0] for s in sites if not s.startswith("$")}
++
++
++def test_only_ports_that_somebody_answers_on_are_open():
++    (group,) = _of_type(_template("solace-staging.yaml"), "AWS::EC2::SecurityGroup").values()
++    assert [(r["IpProtocol"], r["FromPort"], r["ToPort"]) for r in group["SecurityGroupIngress"]] == [("tcp", 80, 80), ("tcp", 443, 443)]
++    assert re.search(r"^ +protocols h1 h2$", (REPO / "Caddyfile").read_text(encoding="utf-8"), re.M)       # h3 would need UDP
++
++
++# --- the mail stack ---------------------------------------------------------------------------------
++
++def test_the_mail_stack_verifies_the_domain_and_makes_its_records():
++    template = _template("solace-mail.yaml")
++    (identity,) = _of_type(template, "AWS::SES::EmailIdentity").values()
++    assert identity["EmailIdentity"] == {"Ref": "DomainName"} and identity["DkimAttributes"] == {"SigningEnabled": True}
++    records = [(n, r) for n, r in template["Resources"].items() if r["Type"] == "AWS::Route53::RecordSet"]
++    assert len(records) == 3 and {r["Condition"] for _, r in records} == {"HasZone"}
++    assert template["Conditions"] == {"HasZone": {"Fn::Not": [{"Fn::Equals": [{"Ref": "HostedZoneId"}, ""]}]}}
++    for number, (_, record) in enumerate(records, 1):
++        p = record["Properties"]
++        assert (p["Type"], p["HostedZoneId"]) == ("CNAME", {"Ref": "HostedZoneId"})
++        assert p["Name"] == {"Fn::GetAtt": f"MailIdentity.DkimDNSTokenName{number}"}
++        assert p["ResourceRecords"] == [{"Fn::GetAtt": f"MailIdentity.DkimDNSTokenValue{number}"}]
++        # without a zone the owner makes them by hand
++        assert template["Outputs"][f"DkimRecord{number}"]["Value"] == {
++            "Fn::Sub": f"${{MailIdentity.DkimDNSTokenName{number}}} CNAME ${{MailIdentity.DkimDNSTokenValue{number}}}"}
++        assert "Condition" not in template["Outputs"][f"DkimRecord{number}"]
++    parameters = template["Parameters"]
++    assert "Default" not in parameters["DomainName"] and "Default" not in parameters["SenderAddress"]
++    assert parameters["HostedZoneId"]["Default"] == ""
++
++
++def test_the_mail_user_may_only_send_from_the_one_address():
++    template = _template("solace-mail.yaml")
++    assert {r["Type"] for r in template["Resources"].values()} == {"AWS::SES::EmailIdentity", "AWS::Route53::RecordSet", "AWS::IAM::User"}
++    (user,) = _of_type(template, "AWS::IAM::User").values()
++    assert user["UserName"] == "solace-staging-mail-sender" and not {"ManagedPolicyArns", "Groups", "LoginProfile"} & set(user)
++    policies = [_resolved(p["PolicyDocument"]) for p in user["Policies"]]
++    ours = {"ses:FromAddress": "alerts@example.com"}
++    identity = f"arn:aws:ses:us-east-1:{ACCOUNT}:identity/"
++    # in the sandbox SES asks for the identity of the recipient as well
++    for name in ("example.com", "oncall@example.org"):
++        assert decide(policies, "ses:SendRawEmail", identity + name, ours) == "allowed"
++        assert decide(policies, "ses:SendRawEmail", identity + name, {"ses:FromAddress": "ceo@example.com"}) == "implicitDeny"
++        assert decide(policies, "ses:SendRawEmail", identity + name) == "implicitDeny"
++    for action, arn in (("ses:SendEmail", identity + "example.com"), ("ses:DeleteEmailIdentity", identity + "example.com"),
++                        ("ses:SendRawEmail", f"arn:aws:ses:eu-west-1:{ACCOUNT}:identity/example.com"),
++                        ("iam:CreateAccessKey", f"arn:aws:iam::{ACCOUNT}:user/solace-staging-mail-sender"), ("sts:AssumeRole", ROLE)):
++        assert decide(policies, action, arn, ours) == "implicitDeny", action
++
++
++@pytest.mark.parametrize("name,parameter,good,bad", [
++    ("solace-mail.yaml", "DomainName", ["example.com", "mail.example.com"], ["", "Example.com", "https://example.com", "example.com."]),
++    ("solace-mail.yaml", "HostedZoneId", ["", "Z11111112222222333333"], ["/hostedzone/Z1", "*"]),
++    ("solace-mail.yaml", "SenderAddress", ["alerts@example.com"], ["", "*@example.com", "alerts", "a@b.org, c@d.org", "A <a@example.com>"]),
++    ("solace-staging-watch.yaml", "OnCallEmail", ["oncall@example.com"], ["", "oncall", "a@b.org, c@d.org"]),
++    ("solace-staging-watch.yaml", "HostStackName", ["solace-staging"], ["", "solace staging", "*"])])
++def test_a_wrong_parameter_of_a_side_stack_is_refused(name, parameter, good, bad):
++    pattern = _template(name)["Parameters"][parameter]["AllowedPattern"]
++    assert [v for v in good if not re.fullmatch(pattern, v)] == [] and [v for v in bad if re.fullmatch(pattern, v)] == []
++
++
++# --- the watcher outside the host --------------------------------------------------------------------
++
++def test_a_missing_or_bad_heartbeat_mails_the_person_on_call():
++    template = _template("solace-staging-watch.yaml")
++    alarms = {a["MetricName"]: a for a in _of_type(template, "AWS::CloudWatch::Alarm").values()}
++    assert set(alarms) == {"AlertPathOk", "MailRelayOk", "EdgeOk"}
++    for alarm in alarms.values():
++        assert alarm["Namespace"] == "SolaceStaging"
++        assert alarm["Dimensions"] == [{"Name": "Stack", "Value": {"Ref": "HostStackName"}}]      # a new host changes nothing
++        assert (alarm["Statistic"], alarm["ComparisonOperator"], alarm["Threshold"]) == ("Minimum", "LessThanThreshold", 1)
++        assert alarm["Period"] * alarm["EvaluationPeriods"] == 15 * 60 and "DatapointsToAlarm" not in alarm
++        assert alarm["TreatMissingData"] == "breaching" and alarm["AlarmActions"] == [{"Ref": "WatchTopic"}]
++        assert alarm.get("ActionsEnabled", True) is True
++    assert template["Parameters"]["HostStackName"]["Default"] == "solace-staging"
++    # a topic of its own: the one of the host stack goes when that stack goes, and it is no relay that the host uses
++    (topic,) = _of_type(template, "AWS::SNS::Topic").values()
++    assert topic["Subscription"] == [{"Protocol": "email", "Endpoint": {"Ref": "OnCallEmail"}}]
++    assert "Default" not in template["Parameters"]["OnCallEmail"]
++    names = [a["AlarmName"]["Fn::Sub"].replace("${AWS::StackName}", "solace-staging-watch") for a in alarms.values()]
++    assert sorted(names) == sorted(WATCH_ALARMS)
++
++
++def test_the_budget_mails_twice_and_covers_the_host():
++    template = _template("solace-staging-watch.yaml")
++    (budget,) = _of_type(template, "AWS::Budgets::Budget").values()
++    data = budget["Budget"]
++    assert (data["BudgetType"], data["TimeUnit"]) == ("COST", "MONTHLY")
++    assert data["BudgetLimit"] == {"Amount": {"Ref": "MonthlyBudgetUsd"}, "Unit": "USD"}
++    assert template["Parameters"]["MonthlyBudgetUsd"]["Default"] == 200          # the host alone is about 157 USD a month
++    assert [(n["Notification"]["NotificationType"], n["Notification"]["ComparisonOperator"], n["Notification"]["Threshold"],
++             n["Notification"]["ThresholdType"], n["Subscribers"]) for n in budget["NotificationsWithSubscribers"]] == [
++        ("ACTUAL", "GREATER_THAN", limit, "PERCENTAGE", [{"SubscriptionType": "EMAIL", "Address": {"Ref": "OnCallEmail"}}])
++        for limit in (80, 100)]
++    assert "create-budget" not in DEPLOY
++
++
++def test_the_owner_can_silence_the_watcher_and_turns_it_on_again():
++    silence = _section("### 3.1", "\n## ")
++    lines = [line for b in _blocks("powershell", silence) for line in b.splitlines()]
++    (off,), (on,) = ([line for line in lines if f"aws cloudwatch {verb}-alarm-actions" in line] for verb in ("disable", "enable"))
++    (look,) = (line for line in lines if "describe-alarms" in line)
++    for line in (off, on):
++        assert re.search(r"--alarm-names (.+?) --", line)[1].split() == WATCH_ALARMS and "<ADMIN_PROFILE>" in line
++    assert "ActionsEnabled" in look and lines.index(off) < lines.index(look) < lines.index(on)
++    flat = " ".join(silence.split())
++    # an alarm mails when it changes its state: one that is already on when the mails come back stays silent
++    assert "changes its state" in flat and "Only when all three say `OK`" in flat
++    # and every planned stop sends the owner here
++    planned = [_section("**Does the stack run already**", "\n### "), _section("- **A new host on purpose**"),
++               _section("## 8. Teardown", "aws ec2 stop-instances")]
++    planned.append((REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8").split("\n## Stop the services in order", 1)[1].split("\n## ", 1)[0])
++    assert [n for n, text in enumerate(planned) if "3.1" not in text] == []
++
++
++# --- the order for the owner ------------------------------------------------------------------------
++
++def _order():
++    first = DEPLOY.split("\n## ", 2)[1]
++    assert first.startswith("The order for the owner\n")
++    rows = [[c.strip() for c in line.strip("|").split(" | ")] for line in first.splitlines() if re.match(r"\| \d+ \|", line)]
++    return first, rows
++
++
++def test_the_first_section_is_the_order_and_every_step_says_what_it_needs():
++    first, rows = _order()
++    assert [int(r[0]) for r in rows] == list(range(1, len(rows) + 1)) and 10 <= len(rows) <= 15
++    assert all(len(r) == 3 and r[1] and r[2] for r in rows)
++    text = " ".join(first.split())
++    for item in ("X-01", "X-03", "X-05", "X-06", "X-07", "X-08"):
++        assert item in text, item
++
++    def step(words):
++        (number,) = (int(r[0]) for r in rows if words in r[1])
++        return number
++    # the budget and the watcher come with the host that costs the money; the gate needs no secret, so it does not wait for X-07
++    assert step("`stack grant`") < step("`stack mail`") < step("`stack host`") <= step("`stack watch`") < step("release_gate.ps1")
++    assert step("release_gate.ps1") < step("`secrets-shell`") < step("`ship") < step("`first-start`") < step("`drill`")
++    assert "X-07" not in rows[step("release_gate.ps1") - 1][2]
++    for path in ("docs/release/PRR.md", "docs/mvp/OPEN-ITEMS.md"):
++        assert "aws-staging/DEPLOY.md#the-order-for-the-owner)" in (REPO / path).read_text(encoding="utf-8"), path
++
++
++TOOL = {"init", "preflight", "stack", "check-grant", "models", "secrets-shell", "smtp-credentials", "ship", "session", "status", "replace-host"}
++
++
++def test_the_way_with_the_tool_uses_its_commands_only():
++    calls = re.findall(r"^.*-m deploy\.aws.*$", DEPLOY, re.M)
++    assert calls and all(re.search(r"\.venv\\Scripts\\python\.exe -m deploy\.aws ([a-z-]+)", c)[1] in TOOL for c in calls if "<command>" not in c)
++    assert {re.search(r"deploy\.aws ([a-z-]+)", c)[1] for c in calls if "<command>" not in c} == TOOL
++    for number in ("### 0.1", "### 0.2", "### 0.4", "## 2. ", "### 2.1", "## 3.", "## 4.", "## 5."):       # first the tool, then by hand
++        part = _section(number, "\n## " if number == "## 4." else "\n#")
++        assert "deploy.aws" in part and ("```bash" not in part or part.index("deploy.aws") < part.index("```bash")), number
++    host = {m for m in re.findall(r"solace-host\.sh ([a-z-]+)", DEPLOY)}
++    assert host == {"unlock", "first-start", "check", "drill"}
++
++
++def test_the_owner_hears_of_the_plugin_and_of_the_shell_that_it_needs():
++    runbook = (REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8")
++    for text in (DEPLOY, runbook):
++        before = text[:text.index("aws ssm start-session")]
++        assert "Session Manager plugin" in before and "PowerShell" in before
++    assert "install-plugin-windows.html" in DEPLOY
++
++
++def test_what_is_not_proved_is_marked():
++    # an owner who reads a guess as a fact loses a day with it
++    for text in ("the use-case form", "`aws-marketplace:Subscribe`", "`EnvironmentName`", "replaced by this guide"):
++        assert text in " ".join(DEPLOY.split()), text
++    never = " ".join(_section("### 2.1", "\n## ").split())
++    assert re.search(r"Never change `EnvironmentName`[^.]*\. .*new stack", never)
++
++
++def test_the_secrets_runbook_has_a_way_for_windows():
++    text = (REPO / "docs/runbooks/secrets.md").read_text(encoding="utf-8")
++    part = " ".join(text.split("### Create the file of an environment", 1)[1].split("\n### ", 1)[0].split())
++    assert part.index("On Windows") < part.index("docker run --rm -it")
++    assert "-m deploy.aws secrets-shell" in part and "0777" in part and "/dev/shm/" in part
++    (start,) = (b for b in _blocks("powershell", text) if "docker run" in b)
++    assert '"${PWD}:/src"' in start and "--network none" in start and "$(id" not in start
++    escrow = " ".join(text.split("### Escrow", 1)[1].split("\n### ", 1)[0].split())
++    assert "[On Windows](#on-windows)" in escrow
++
++
++def test_the_open_items_and_the_checklist_name_the_four_policies():
++    items = (REPO / "docs/mvp/OPEN-ITEMS.md").read_text(encoding="utf-8")
++    grant, = (line for line in items.splitlines() if line.startswith("| X-01 |"))
++    assert "four policy files" in grant and "check-grant" in grant and "option 2 in" not in grant
++    checklist = (REPO / "docs/release/PRR.md").read_text(encoding="utf-8")
++    gate = checklist.split("\n## Gate runs", 1)[1]
++    assert "X-01" in gate and "X-07" not in gate
++    assert "solace-staging-watch" in checklist
+diff --git a/tests/deploy/test_d25_aws_access.py b/tests/deploy/test_d25_aws_access.py
+index c797c47..630f299 100644
+--- a/tests/deploy/test_d25_aws_access.py
++++ b/tests/deploy/test_d25_aws_access.py
+@@ -17,6 +17,8 @@ TEMPLATE = AWS_DIR / "solace-staging.yaml"
+ POLICY_FILE = AWS_DIR / "solace-staging-deployer-policy.json"
+ POLICY = json.loads(POLICY_FILE.read_text(encoding="utf-8"))
+ HOST_POLICY_FILE = AWS_DIR / "solace-staging-deployer-host-policy.json"
++ROLES_POLICY_FILE = AWS_DIR / "solace-staging-roles-policy.json"
++BOUNDARY_FILE = AWS_DIR / "solace-staging-boundary.json"
+ DEPLOY = (AWS_DIR / "DEPLOY.md").read_text(encoding="utf-8")
+ ACCOUNT = "253025918446"
+ EC2 = f"arn:aws:ec2:us-east-1:{ACCOUNT}:"
+@@ -27,18 +29,18 @@ BOUNDARY = f"arn:aws:iam::{ACCOUNT}:policy/solace-staging-boundary"
+ # names and paths that would hand a container AWS credentials other than the instance role (handed over by WS-03.19)
+ CREDENTIAL_FILE_NAMES = {"AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE"}
+ 
+-def _runbook_policy(name):
+-    """The policy document that DEPLOY.md 0.1 has the owner write to ``/tmp/<name>.json``."""
+-    found = re.findall(rf"^cat >/tmp/{name}\.json <<'JSON'\n(.*?)^JSON$", DEPLOY, re.M | re.S)
+-    assert len(found) == 1, f"DEPLOY.md has {len(found)} documents named {name}"
+-    return json.loads(found[0])
++def _roles_policy():
++    return json.loads(ROLES_POLICY_FILE.read_text(encoding="utf-8"))
++
++def _boundary():
++    return json.loads(BOUNDARY_FILE.read_text(encoding="utf-8"))
+ 
+ def _host_policy():
+     return json.loads(HOST_POLICY_FILE.read_text(encoding="utf-8"))
+ 
+ def _deployer():
+-    """Every statement MedCodex-Local gets: the two JSON files and the role policy of the runbook."""
+-    return POLICY["Statement"] + _runbook_policy("solace-staging-roles")["Statement"] + _host_policy()["Statement"]
++    """Every statement MedCodex-Local gets: the three JSON files of its policies."""
++    return POLICY["Statement"] + _roles_policy()["Statement"] + _host_policy()["Statement"]
+ 
+ def _list(value):
+     return [value] if isinstance(value, str | dict) else list(value or [])
+@@ -72,7 +74,7 @@ def test_policy_is_a_managed_policy_for_the_existing_user():
+     assert set(POLICY) == {"Version", "Statement"}
+     assert re.search(r"create-policy\s.*?--policy-name SolaceStagingDeployerForMedCodexLocal\b", DEPLOY, re.S)
+     assert re.search(r"create-policy\s.*?--policy-name SolaceStagingHostForMedCodexLocal\b", DEPLOY, re.S)
+-    for doc in (POLICY, _host_policy(), _runbook_policy("solace-staging-roles"), _runbook_policy("solace-staging-boundary")):
++    for doc in (POLICY, _host_policy(), _roles_policy(), _boundary()):
+         assert set(doc) == {"Version", "Statement"} and doc["Version"] == "2012-10-17"
+         assert len(json.dumps(doc, separators=(",", ":"))) <= 6144  # IAM managed-policy size limit
+     assert "MedCodex-Local" in DEPLOY and "attach-user-policy" in DEPLOY
+@@ -140,6 +142,8 @@ SCOPES = {
+                                     "arn:aws:automate:us-east-1:ec2:recover", "arn:aws:automate:us-east-1:ec2:reboot"]}}),
+     "AlarmActionsRole": ([f"arn:aws:iam::{ACCOUNT}:role/aws-service-role/events.amazonaws.com/AWSServiceRoleForCloudWatchEvents"],
+                          _when({"iam:AWSServiceName": "events.amazonaws.com"})),
++    # it only reads, and only what this user itself may do (the preflight of the release gate, DEPLOY.md 0.2)
++    "SimulateOwnGrant": ([f"arn:aws:iam::{ACCOUNT}:user/MedCodex-Local"], None),
+     "DnsZone": (["arn:aws:route53:::hostedzone/HOSTEDZONEIDNOTSET"], None),
+     "DnsAddressRecords": (["arn:aws:route53:::hostedzone/HOSTEDZONEIDNOTSET"], {"ForAllValues:StringEquals": {
+         "route53:ChangeResourceRecordSetsRecordTypes": ["A"]}}),
+@@ -164,6 +168,7 @@ def test_deployer_iam_actions_are_exactly_the_reviewed_ones():
+         "SolaceStagingAttachSsmCoreOnly": {"iam:AttachRolePolicy"},
+         "SolaceStagingPassRoleToEc2": {"iam:PassRole"},
+         "AlarmActionsRole": {"iam:CreateServiceLinkedRole"},
++        "SimulateOwnGrant": {"iam:SimulatePrincipalPolicy"},
+         "SolaceStagingInstanceProfile": {
+             "iam:DeleteRole", "iam:GetRole", "iam:TagRole", "iam:UntagRole", "iam:DeleteRolePolicy", "iam:GetRolePolicy",
+             "iam:ListRolePolicies", "iam:ListAttachedRolePolicies", "iam:DetachRolePolicy", "iam:CreateInstanceProfile",
+@@ -189,7 +194,7 @@ SSM_CORE_ACTIONS = {
+     "ec2messages:GetMessages", "ec2messages:SendReply"}
+ 
+ def test_the_boundary_allows_only_what_the_host_may_ever_hold(cfn_template):
+-    everything = _runbook_policy("solace-staging-boundary")["Statement"]
++    everything = _boundary()["Statement"]
+     assert all(set(s) <= {"Sid", "Effect", "Action", "Resource", "Condition"} for s in everything)
+     assert {s["Sid"]: (s["Effect"], set(_acts(s)), _list(s["Resource"]), s.get("Condition")) for s in everything
+             if s["Effect"] != "Allow"} == {
+@@ -222,7 +227,7 @@ def _denied_by_the_boundary(action, arn, context):
+     return any(s["Effect"] == "Deny" and applies(s.get("Condition", {}))
+                and any(fnmatch.fnmatchcase(action, a) for a in _acts(s))
+                and any(fnmatch.fnmatchcase(arn, r) for r in _list(s["Resource"]))
+-               for s in _runbook_policy("solace-staging-boundary")["Statement"])
++               for s in _boundary()["Statement"])
+ 
+ def test_no_role_of_the_deployer_can_reach_or_remove_a_backup_from_outside():
+     # the user may create a bounded role, trust itself and assume it, so the deny on the user alone stops nothing
+diff --git a/tests/deploy/test_mvp_043_cfn_template.py b/tests/deploy/test_mvp_043_cfn_template.py
+index 5c6f952..774ae45 100644
+--- a/tests/deploy/test_mvp_043_cfn_template.py
++++ b/tests/deploy/test_mvp_043_cfn_template.py
+@@ -49,7 +49,7 @@ def _written_file(t, path):
+ def test_ingress_allows_only_http_and_https(cfn_template):
+     sg = cfn_template["Resources"]["SecurityGroup"]["Properties"]
+     ports = sorted((r["IpProtocol"], r["FromPort"], r["ToPort"]) for r in sg["SecurityGroupIngress"])
+-    assert ports == [("tcp", 80, 80), ("tcp", 443, 443), ("udp", 443, 443)]
++    assert ports == [("tcp", 80, 80), ("tcp", 443, 443)]      # Caddy serves no HTTP/3, so nothing answers on UDP
+     assert all(r["CidrIp"] == {"Ref": "AllowedHttpCidr"} for r in sg["SecurityGroupIngress"])
+     # the certificate check of the ACME server comes from anywhere, on port 80
+     assert cfn_template["Parameters"]["AllowedHttpCidr"]["Default"] == "0.0.0.0/0"
+@@ -69,7 +69,7 @@ def test_stable_address_and_optional_dns(cfn_template):
+     names = [json.dumps(r["Properties"]["Name"]) for r in records]
+     assert sorted(names) == sorted(json.dumps(n) for n in (
+         {"Ref": "DomainName"}, {"Fn::Sub": "api.${DomainName}"}, {"Fn::Sub": "auth.${DomainName}"},
+-        {"Fn::Sub": "grafana.${DomainName}"}))
++        {"Fn::Sub": "grafana.${DomainName}"}, {"Fn::Sub": "jaeger.${DomainName}"}))
+     assert all(r["Properties"]["Type"] == "A" and r["Properties"]["ResourceRecords"] == [{"Ref": "ElasticIp"}] for r in records)
+     assert [cfn_template["Parameters"][p]["Default"] for p in ("DomainName", "HostedZoneId")] == ["", ""]
+ 
