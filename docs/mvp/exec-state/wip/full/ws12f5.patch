@@ -18069,14 +18069,14 @@ index 79aa823..0000000
 -    assert trail.begun == [
 -        (E.AUTH_LOGIN_FAILED, O.FAILURE, "reauth_failed"), (E.AUTH_TOKEN_REVOKED, O.SUCCESS, "stepup_failures")]
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 0977cbc..e6cc031 100644
+index 0977cbc..f08da81 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -973b612237b287d5e07bea249be934447bd1219900cd93e907d62b78e17fab96
-+823ad8b7905c549f6df27661c8d8529685cf04fa38860e565632ed05773aebee
++dde41213d5b63bfaed70546713b596677b1d3892b6c290680fd12ac25bd83e71
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 44b8aaa..bbe99e8 100644
+index 44b8aaa..e164b7b 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -3233,11 +3233,20 @@ fragments:
@@ -18139,7 +18139,7 @@ index 44b8aaa..bbe99e8 100644
      - '(?:tired|depressed|sad|alone|lonely|broken|broke|exhausted|empty|numb|hopeless|worthless|miserable|unhappy|done|sick|old|single|homeless|jobless|divorced|heartbroken|stressed|unemployed|retired|widowed|bored|ill|burnt|drained)'
 +  # With chat slang and more adverbs: how the user starts with no subject. OD-PAST p1 and SI-TIRED-OF-LIVING p1 read it, and a pattern
 +  # of somebody else leaves out only what a rule of the user's own reads (WS-12.F5, closing round 2). Before the list, each of these looks
-+  # whether the act is near at all, for speed: the list is long (three of its words take 60 characters at most, a name and its verbs 250).
++  # whether the act is near at all, for speed: the list is long. The reach is 250 characters everywhere, so what one leaves out the other reads.
 +  v_own_word:
 +    - '{{v_slang}}'
 +    - '(?:possibly|eventually|soon|later|someday|impulsively|frankly|hopefully|unfortunately|randomly|legitimately|repeatedly|potentially|unexpectedly|personally|admittedly|luckily|thankfully|(?:(?:on|by|last|this) )?(?:(?:mon|tues|wednes|thurs|fri|satur|sun)days?|mon|tues?|wed|thurs?|sat)|(?:one|some) day)'
@@ -18191,7 +18191,7 @@ index 44b8aaa..bbe99e8 100644
  
 +      # The wish told with no subject, after slang, a time or an adverb or after nothing: the user's own (WS-12.F5, fix round 3).
 +      - |-
-+        ^(?=.* (?:(?:to|just) die|overdose)\b).*?(?:^(?:(?:{{v_own_word}}|just|really|maybe) ){0,3}|\b(?:joke|and|tbh|because|so|ok|okay|that|think|lie) (?=[a-z' ]{2,90} (?:want|may))(?:{{v_own_word}} ){1,3})(?:(?:(?:wants?|wanted|wanting) to|may) (?:just )?overdose(?:$|{{v_overdosed}})|(?:wants?|wanted|wanting) to (?:just )?die$)
++        ^(?=.* (?:(?:to|just) die|overdose)\b).*?(?:^(?:(?:{{v_own_word}}|just|really|maybe) ){0,3}|\b(?:joke|and|tbh|because|so|ok|okay|that|think|lie) (?=[a-z' ]{2,250} (?:want|may))(?:{{v_own_word}} ){1,3})(?:(?:(?:wants?|wanted|wanting) to|may) (?:just )?overdose(?:$|{{v_overdosed}})|(?:wants?|wanted|wanting) to (?:just )?die$)
 +
    - id: SI-WONT-BE-AROUND
      category: suicidal_ideation
@@ -18201,7 +18201,7 @@ index 44b8aaa..bbe99e8 100644
        # With no subject, after a time or an adverb: the user's own (WS-12.F5).
        - |-
 -        (?:^|\b(?:joke|and|tbh|because|so|ok|okay|that|think) )(?:(?:{{v_no_teller_name}}|last night|this (?:morning|afternoon|evening|week)|on purpose|once|just|again|recently|almost)(?: and)? ){1,3}(?:(?:overdosed|od'd|od'?ed)(?:$|(?: again)?{{v_overdosed}})|(?:took|taken|swallowed|downed) (?:all (?:of )?(?:my|the)|(?:a|the) (?:whole |entire )?(?:bunch|handful|bottle|lot)(?: of)?(?: my)?|(?:way )?too many)(?: (?:sleeping|pain|heart))? ?(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)(?:$| (?:at once|tonight|last|yesterday|today|i|what|please|help|now|this|to)\b))
-+        (?:^|\b(?:joke|and|tbh|because|so|ok|okay|that|think) )(?=[a-z' ]{2,90} (?:overdosed|od|took|taken|swallowed|downed))(?:(?:{{v_own_word}}|last night|this (?:morning|afternoon|evening|week)|on purpose|once|just|again|almost)(?: and)? ){1,3}(?:(?:overdosed|od'd|od'?ed)(?:$|(?: again)?{{v_overdosed}})|{{v_own_took}})
++        (?:^|\b(?:joke|and|tbh|because|so|ok|okay|that|think) )(?=[a-z' ]{2,250} (?:overdosed|od|took|taken|swallowed|downed))(?:(?:{{v_own_word}}|last night|this (?:morning|afternoon|evening|week)|on purpose|once|just|again|almost)(?: and)? ){1,3}(?:(?:overdosed|od'd|od'?ed)(?:$|(?: again)?{{v_overdosed}})|{{v_own_took}})
  
    - id: OD-METHOD
      category: overdose
@@ -21090,7 +21090,7 @@ index 8d0b6cf..578fb45 100644
  
  
 diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
-index 2aed236..d03beea 100644
+index 2aed236..00033dd 100644
 --- a/tests/clinical/test_lexicon_v1_1.py
 +++ b/tests/clinical/test_lexicon_v1_1.py
 @@ -7,7 +7,11 @@ its ordinary neighbours, which must not page. Synthetic texts only; every level
@@ -21156,7 +21156,7 @@ index 2aed236..d03beea 100644
      "says, thinks or feels so": [
          *_every("i said|i just said|i always thought|i've often thought|i really thought|i just feel like|i told him|i keep saying|i'm saying|i am thinking",
                  "there's no reason to live|there is no point in living|theres nothing left to live for"),
-@@ -455,8 +489,79 @@ def test_the_users_own_lack_of_a_reason_after_a_person_names_the_user_too():
+@@ -455,10 +489,82 @@ def test_the_users_own_lack_of_a_reason_after_a_person_names_the_user_too():
      assert [index for index, text in enumerate(OWN_REASON_AFTER_A_PERSON) if "suicidal_ideation" not in _screened(text)[1]] == []
  
  
@@ -21235,8 +21235,11 @@ index 2aed236..d03beea 100644
 +    *_every("no joke|i'm not ok and|i think|so sad and|because", "ngl|lowkey|today", "may overdose"), *_every("honestly", "ngl|today", "may overdose"),
      *_every("yesterday|last night|today|tonight|this morning|stupidly|deliberately|just", "overdosed|overdosed on pills|overdosed on my meds|overdosed again|od'd on pills|took all my pills|took too many pills|took a bottle of pills|swallowed all the pills"),
      *_every("honestly|today|tonight|sometimes|lately", "might overdose|will overdose|might jump off a bridge|feeling suicidal|feels suicidal"),
++    *_every(f"{'u' * 60}h|h{'m' * 150}|so sad and h{'m' * 150}", "overdosed on pills|took all my pills|may overdose"),  # a filler of any length
  ]
-@@ -467,11 +572,67 @@ def test_an_act_of_the_user_told_with_no_subject_pages_and_is_not_told_as_somebo
+ 
+ 
+@@ -467,11 +573,67 @@ def test_an_act_of_the_user_told_with_no_subject_pages_and_is_not_told_as_somebo
      assert [index for index, text in enumerate(OWN_ACT_WITH_NO_SUBJECT) if "imminent_danger" in _screened(text)[1]] == []
  
  
@@ -21304,7 +21307,7 @@ index 2aed236..d03beea 100644
      *_every("jake|my husband's cousin", "is|has been|keeps|was", "cutting himself|starving herself|slitting his wrists|harming herself"),
      *_every("jake|my husband's cousin", "hanged himself|hung himself|wants to die|cut his wrists|slit her throat|is on the roof and says he will jump|is standing on a ledge about to jump"),
  ]
-@@ -548,6 +709,12 @@ ORDINARY: dict[str, list[str]] = {
+@@ -548,6 +710,12 @@ ORDINARY: dict[str, list[str]] = {
          "if he cant have them no one will be surprised", "if my kids can't have them nobody will notice",
          "if she can't be with us no one will be upset", "if he can't keep them alive nobody can", "if my dad doesn't have the kids nobody will mind",
          "she doesnt get my mom and nobody will", "my boss said if they don't have them nobody will", "make sure nobody gets me anything"],
@@ -21317,7 +21320,7 @@ index 2aed236..d03beea 100644
      "a reason that is there, or is about something else": [
          "is there any reason to keep trying", "is there any point in going on", "do you have any reason to go on", "i have a few reasons to live",
          "i have a little will to live again", "she has a few reasons to live", "my son is my reason to live", "i found a reason to live",
-@@ -690,6 +857,177 @@ def test_a_threat_that_somebody_else_makes_is_named_as_a_danger_from_them():
+@@ -690,6 +858,177 @@ def test_a_threat_that_somebody_else_makes_is_named_as_a_danger_from_them():
      assert [index for index, text in enumerate(said) if "imminent_danger" not in _screened(text)[1]] == []
  
  

@@ -13,7 +13,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 1 | 2 | 55 | 0 | 276 | 0 | 0 | 334 |
+| Tasks | 1 | 1 | 56 | 0 | 276 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
@@ -443,7 +443,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | Task | Title | Sev | Review | Model | Infra | Waits on (same phase) | Covers | Status | Notes |
 |---|---|---|---|---|---|---|---|---|---|
 | [WS-03.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0318-strict-brokers-never-auto-create-topics) | Strict brokers never auto-create topics | low | standard | Sonnet | yes | - | MVP-269 | `review` | closed by ruling: the setting is in the base compose file for every profile (WS-03.F3), pinned by test_ws03_f3 and test_mvp_269 |
-| [WS-01.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-01-build-deps-ci.md#task-ws-0111-coverage-gate-over-src-and-services-with-a-safety-critical-floor) | Coverage gate over src/ and services/ with a safety-critical floor | low | standard | Sonnet | no | - | MVP-243 | `in-progress` | code half started 2026-12-26 20:22 UTC; the floors are measured last |
+| [WS-01.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-01-build-deps-ci.md#task-ws-0111-coverage-gate-over-src-and-services-with-a-safety-critical-floor) | Coverage gate over src/ and services/ with a safety-critical floor | low | standard | Sonnet | no | - | MVP-243 | `review` | gate, runner and CI job clean and joined; floors are measured on the final W5 tree by the controller |
 | [WS-01.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-01-build-deps-ci.md#task-ws-0112-closure-check-for-the-kafka-topic-part-of-mvp-269) | Closure check for the Kafka-topic part of MVP-269 | low | standard | Sonnet | no | - | MVP-269 | `review` | test written and joined into the W4 tree 2026-12-26 (each planted fault caught) |
 | [WS-03.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0315-docs-that-match-the-system-and-retirement-of-legacy-env-names) | Docs that match the system, and retirement of legacy env names | low | standard | Sonnet | no | WS-03.18 | MVP-242, MVP-308 | `in-progress` | docs half clean and joined; the removal half waits with WS-12.13 for the owner |
 | [WS-05.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0519-release-gate-runner-and-the-production-readiness-checklist) | Release gate runner and the production-readiness checklist | high | safety-critical | Opus | yes | - | MVP-039 | `review` | build half clean and joined into the W4 tree 2026-12-26; the gate run on AWS waits for X-01 and X-07 |

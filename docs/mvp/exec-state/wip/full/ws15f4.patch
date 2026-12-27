@@ -5485,7 +5485,7 @@ index 10a56d7..899c56b 100644
  19. (D-05) The bare keyword of case index 1 in `test_rev25_reconcile.py` is HIGH and no longer CRITICAL, the test id
      `rope-chair` no longer pages, and a `clinical_negative` word alone no longer pages. Is each of these right?
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 7a0adad..b55b4e0 100644
+index 7a0adad..cc0a753 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
 @@ -1,11 +1,12 @@
@@ -5530,7 +5530,7 @@ index 7a0adad..b55b4e0 100644
  
  ### 2.2 No mobile / web frontend in this repo
  
-@@ -95,16 +96,96 @@ REST + WebSocket API documented in
+@@ -95,16 +96,99 @@ REST + WebSocket API documented in
  Google OAuth ships in MVP. Apple Sign In requires an Apple Developer
  Program enrollment ($99/yr) the team chose to defer.
  
@@ -5602,10 +5602,13 @@ index 7a0adad..b55b4e0 100644
 +
 +- The names of the techniques that a person practised are encrypted
 +  (`skills_practiced`, `skills_acquired`, `skills_in_progress`), and no event
-+  carries one. The modality, phase, severity, care level, scores and risk of a
-+  plan or a session are stored in clear, behind the row rules only.
-+- The log of the orchestrator still names the technique of a therapy reply
-+  (`therapy_agent_complete`), next to a correlation id that leads to the user.
++  carries one.
++- Of a plan, a session and a questionnaire these are stored in clear, behind the
++  row rules only: the modality, phase, severity, care level, risk, the
++  response to the treatment (such as deteriorating or remission), the
++  questionnaire scores, the ratings of mood and alliance, the rating of a session,
++  the number of sessions and how often they are, the dates, and whether a plan is
++  active.
 +- A clinician or admin who loses the phone of the second factor needs an
 +  operator: a recovery code logs them in but does not move the second factor
 +  to a new phone
@@ -5632,7 +5635,7 @@ index 7a0adad..b55b4e0 100644
  
  ### 3.2 Secrets: SOPS + age files, no central secret service (D-07)
  
-@@ -119,112 +200,166 @@ What remains:
+@@ -119,112 +203,166 @@ What remains:
    empty, and no container starts until an operator supplies the key and renders
    again. The crisis path is down until then.
  - **Every container can reach the instance role.** IMDSv2 runs with hop limit 2,
@@ -5863,7 +5866,7 @@ index 7a0adad..b55b4e0 100644
  
  ---
  
-@@ -234,20 +369,20 @@ checklist.
+@@ -234,20 +372,20 @@ checklist.
  
  The seed data generator creates synthetic personas plus clinically-
  realistic vignettes derived from published case studies. No real
@@ -5893,7 +5896,7 @@ index 7a0adad..b55b4e0 100644
  
  ---
  
-@@ -258,7 +393,7 @@ contracted for the service.
+@@ -258,7 +396,7 @@ contracted for the service.
  | Hyphenated project dir name `Solace-AI/` breaks `mypy --explicit-package-bases` | repo root | rename is a multi-tooling change, scoped post-MVP |
  | Pre-existing `E701` ruff violations in `severity.py` | `services/diagnosis_service/src/domain/severity.py` | one-line `if x: return y` patterns, cosmetic only |
  | Pre-existing `B017 pytest.raises(Exception)` | `services/safety_service/tests/test_value_objects.py` | replace with specific exception in polish sprint |
@@ -5902,7 +5905,7 @@ index 7a0adad..b55b4e0 100644
  
  These are tracked in the backlog but do not block the demo.
  
-@@ -268,26 +403,18 @@ These are tracked in the backlog but do not block the demo.
+@@ -268,26 +406,18 @@ These are tracked in the backlog but do not block the demo.
  
  To prevent confusion:
  
@@ -5940,7 +5943,7 @@ index 7a0adad..b55b4e0 100644
  
  ---
  
-@@ -298,6 +425,7 @@ To prevent confusion:
+@@ -298,6 +428,7 @@ To prevent confusion:
  > `REV-` appendix in [BUG-BACKLOG.md](BUG-BACKLOG.md)) found that two
  > §8 "NOT limitations" claims above no longer hold in code. They are
  > corrected here rather than edited in place, to preserve the record.
@@ -34356,6 +34359,19 @@ index 1afa6ec..0596a06 100644
  
  
  async def test_a_level_that_is_not_the_current_one_records_nobody(h) -> None:
+diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
+index 382da9f..d25dbee 100644
+--- a/services/orchestrator_service/src/agents/therapy_agent.py
++++ b/services/orchestrator_service/src/agents/therapy_agent.py
+@@ -416,7 +416,7 @@ class TherapyAgent:
+         logger.info(
+             "therapy_agent_complete",
+             phase=result.current_phase.value,
+-            technique=technique_data.get("name") if technique_data else None,
++            technique_applied=technique_data is not None,
+             homework_assigned=len(result.homework_assigned),
+         )
+         state_update: dict[str, Any] = {
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
 index 2a2fcce..dfb9f5d 100644
 --- a/services/orchestrator_service/src/api.py
@@ -35556,6 +35572,83 @@ index 0000000..02e184f
 +    after, slower = in_virtual_time(work)
 +    assert after == before and seconds < 0.05 and slower < 0.05
 +    assert 1 <= asked < len(store.records)  # the second run has asked the store too
+diff --git a/services/orchestrator_service/tests/test_ws_15_f4_technique_log.py b/services/orchestrator_service/tests/test_ws_15_f4_technique_log.py
+new file mode 100644
+index 0000000..3711b64
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws_15_f4_technique_log.py
+@@ -0,0 +1,71 @@
++"""WS-15.F4: the log says that a therapy reply had a technique, and not which. Synthetic data only."""
++from __future__ import annotations
++
++from uuid import UUID
++
++import httpx
++import pytest
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src.agents import chat_agent, configure_agent_runtime
++from services.orchestrator_service.src.agents.therapy_agent import TherapyAgent, TherapyResponse
++from services.orchestrator_service.src.infrastructure import clients
++from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph import graph_builder
++from solace_common.request_context import acting_as_user
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++THREAD = "3c5e7a90-0000-4000-8000-000000000009"
++TURN = "4b6f1c2a-0000-4000-8000-000000000002"
++SID = "7d2b9c1e-0000-4000-8000-000000000003"
++TECHNIQUE = {"technique_id": "6f1e2d3c-0000-4000-8000-000000000005", "name": "Zebra Technique", "modality": "CBT",
++             "category": "relaxation", "description": "Zebra description"}
++HOMEWORK = {"homework_id": "6f1e2d3c-0000-4000-8000-000000000006", "title": "Practice: Zebra Technique",
++            "description": "Zebra homework", "technique_id": TECHNIQUE["technique_id"]}
++
++
++@pytest.mark.parametrize("technique", [TECHNIQUE, None], ids=["applied", "none"])
++def test_ws_15_f4_the_log_of_a_therapy_reply_does_not_name_the_technique(technique) -> None:
++    reply = TherapyResponse.from_dict({"response_text": "ok", "technique_applied": technique})
++    with capture_logs() as logs:
++        update = TherapyAgent()._build_state_update(reply, [])
++    line, = (entry for entry in logs if entry["event"] == "therapy_agent_complete")
++    assert "zebra" not in str(logs).lower() and TECHNIQUE["technique_id"] not in str(logs)
++    assert line["technique_applied"] is (technique is not None)
++    # the caller still gets the name
++    applied = update["agent_results"][0]["metadata"]["technique_applied"]
++    assert (applied and applied["name"]) == (technique and technique["name"])
++
++
++async def test_ws_15_f4_no_log_line_of_a_whole_turn_names_the_technique(monkeypatch, calm_screen) -> None:
++    async def headers(target, *, on_behalf_of=None):
++        return {"Authorization": f"Bearer {target}"}
++
++    async def therapy(request: httpx.Request) -> httpx.Response:
++        if request.url.path.endswith("/start"):
++            return httpx.Response(201, json={
++                "session_id": SID, "user_id": USER, "session_number": 1, "current_phase": "opening",
++                "initial_message": "Hello", "suggested_agenda": ["Zebra agenda"]})
++        return httpx.Response(200, json={
++            "session_id": SID, "user_id": USER, "response_text": "Let us try the Zebra Technique.",
++            "current_phase": "working", "technique_applied": TECHNIQUE, "homework_assigned": [HOMEWORK],
++            "safety_alerts": [], "next_steps": ["Practice the Zebra Technique"], "processing_time_ms": 12})
++
++    monkeypatch.setattr(clients, "service_auth_headers", headers)
++    monkeypatch.setattr(graph_builder, "get_supervisor_llm_client", lambda: None)
++    monkeypatch.setattr(chat_agent, "_llm_client", None)
++    monkeypatch.setattr(chat_agent, "_cached_chat_agent", None)
++    threads = InMemoryThreadRegistry()
++    configure_agent_runtime(clients=ServiceClientFactory(transport=httpx.MockTransport(therapy)), threads=threads)
++    builder = graph_builder.OrchestratorGraphBuilder(graph_builder.GraphBuilderSettings(enable_checkpointing=False))
++    builder.compile()
++    with acting_as_user(USER), capture_logs() as logs:
++        await threads.bind_or_verify(thread_id=THREAD, user_id=USER, session_id="s1", channel="rest")
++        result = await builder.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", turn_id=UUID(TURN),
++                                        channel="rest", message="I need coping strategies")
++    assert "Zebra Technique" in str(result)  # the person still gets it
++    line, = (entry for entry in logs if entry["event"] == "therapy_agent_complete")
++    assert line["technique_applied"] is True and line["homework_assigned"] == 1
++    assert [entry["event"] for entry in logs
++            if "zebra" in str(entry).lower() or TECHNIQUE["technique_id"] in str(entry)] == []
 diff --git a/services/personality_service/src/api.py b/services/personality_service/src/api.py
 index 005c55b..818f52d 100644
 --- a/services/personality_service/src/api.py
@@ -38510,6 +38603,54 @@ index 48d9406..b10c0e9 100644
          )
          # Before the closers below: with them the erasure consumer registers a stop of the event plane, which must run
          # after the service has written its open crisis records (closers run in reverse order).
+diff --git a/services/safety_service/src/ml/contraindication.py b/services/safety_service/src/ml/contraindication.py
+index 1082399..e7602f3 100644
+--- a/services/safety_service/src/ml/contraindication.py
++++ b/services/safety_service/src/ml/contraindication.py
+@@ -389,8 +389,7 @@ class ContraindicationChecker:
+ 
+         if user_id and not is_safe:
+             logger.warning("contraindication_detected", user_id=str(user_id),
+-                          technique=technique.value, safety_level=safety_level,
+-                          contraindication_count=len(contraindications))
++                          safety_level=safety_level, contraindication_count=len(contraindications))
+ 
+         return result
+ 
+diff --git a/services/safety_service/tests/test_contraindication.py b/services/safety_service/tests/test_contraindication.py
+index 118f317..def00c2 100644
+--- a/services/safety_service/tests/test_contraindication.py
++++ b/services/safety_service/tests/test_contraindication.py
+@@ -5,6 +5,7 @@ from decimal import Decimal
+ from uuid import uuid4
+ 
+ import pytest
++from structlog.testing import capture_logs
+ 
+ from services.safety_service.src.ml.contraindication import (
+     ContraindicationChecker,
+@@ -167,6 +168,21 @@ class TestContraindicationChecker:
+ 
+         assert result is not None
+ 
++    @pytest.mark.parametrize("technique", TherapyTechnique)
++    def test_ws_15_f4_the_log_of_a_user_does_not_name_the_technique(
++        self, checker: ContraindicationChecker, technique: TherapyTechnique
++    ) -> None:
++        """The log says how unsafe it is and how many contraindications there are; the result keeps the names."""
++        user_id = uuid4()
++        with capture_logs() as logs:
++            result = checker.check(technique, list(MentalHealthCondition), user_id=user_id)
++
++        assert result.technique is technique
++        assert [line for line in logs if line["event"] == "contraindication_detected"] == ([] if result.is_safe else [
++            {"event": "contraindication_detected", "log_level": "warning", "user_id": str(user_id),
++             "safety_level": result.safety_level, "contraindication_count": len(result.contraindications)}])
++        assert not [name.value for name in TherapyTechnique if name.value.lower() in str(logs).lower()]
++
+     def test_check_with_context(self, checker: ContraindicationChecker) -> None:
+         """Test check with additional context."""
+         context = {"session_number": 1, "severity_score": 0.8}
 diff --git a/services/safety_service/tests/test_gdpr_erasure.py b/services/safety_service/tests/test_gdpr_erasure.py
 index ea9867c..5848d34 100644
 --- a/services/safety_service/tests/test_gdpr_erasure.py
@@ -41733,7 +41874,7 @@ index 248f00b..bd2d66a 100644
              user_engagement_score=Decimal(str(event.payload.get("engagement_score", "0.5"))),
          )
 diff --git a/services/therapy_service/src/infrastructure/postgres_repository.py b/services/therapy_service/src/infrastructure/postgres_repository.py
-index a67b214..be39b78 100644
+index a67b214..6912368 100644
 --- a/services/therapy_service/src/infrastructure/postgres_repository.py
 +++ b/services/therapy_service/src/infrastructure/postgres_repository.py
 @@ -7,7 +7,8 @@ writes are refused.
@@ -41774,8 +41915,8 @@ index a67b214..be39b78 100644
 +# was deleted: from then on it is not counted.
 +_COUNTED = "counted_on_plan_at"
 +
-+# Encrypted at rest, the names of the techniques (skills_*) included. Severity, scores, phases, modalities, the care level
-+# and current_risk stay readable.
++# Encrypted at rest, the names of the techniques (skills_*) included. Severity, scores, ratings, phases, modalities, the care
++# level, response_status, current_risk, counts and dates stay readable: docs/KNOWN-LIMITATIONS.md 2.8 lists them.
  THERAPY_PHI_FIELDS: dict[str, tuple[str, ...]] = {
      "treatment_plans": (
          "primary_diagnosis", "secondary_diagnoses", "treatment_goals", "termination_reason", "contraindications",
@@ -54555,6 +54696,33 @@ index 7c92e07..1cefb6c 100644
  
      async def get_committed(self, topic: str, partition: int) -> int | None:
          """Get last committed offset for partition."""
+diff --git a/src/solace_events/payload_policy.py b/src/solace_events/payload_policy.py
+index a12a70d..a81c826 100644
+--- a/src/solace_events/payload_policy.py
++++ b/src/solace_events/payload_policy.py
+@@ -32,6 +32,8 @@ _CONTENT_TYPES = frozenset({  # memory service: what it stores itself, and its C
+     "message", "fact", "session_summary", "user_message", "assistant_message", "system_message", "user_fact",
+     "therapeutic_event", "crisis_event", "assessment_result"})
+ _SEVERITIES = frozenset(level.value for level in SeverityLevel)
++# The name of a technique says how a person is treated, and an id leads to it in the catalogue: neither is ever sent.
++_NO_TECHNIQUE = frozenset({"withheld"})  # therapy service: what it writes instead
+ 
+ 
+ def _category(value: Any) -> Any:
+@@ -91,10 +93,10 @@ _RULES: dict[str, tuple[tuple[str, _Rule], ...]] = {
+         ("instrument_code", _one_of(_INSTRUMENTS)), ("severity_category", _one_of(_SEVERITIES)),
+         ("subscale_scores", _no_entries), ("clinical_flags[*]", _redacted)),
+     "therapy.session.started": (("planned_focus[*]", _redacted),),
+-    "therapy.intervention.delivered": (("selection_rationale", _no_entries),),
++    "therapy.intervention.delivered": (("technique", _one_of(_NO_TECHNIQUE)), ("selection_rationale", _no_entries)),
+     "therapy.progress.milestone": (("milestone_description", _redacted), ("improvement_metrics", _no_entries)),
+-    "homework.assigned": (("homework_description", _redacted),),
+-    "treatment.response": (("notes", _blank),),
++    "homework.assigned": (("homework_description", _redacted), ("technique_name", _one_of(_NO_TECHNIQUE))),
++    "treatment.response": (("technique_name", _one_of(_NO_TECHNIQUE)), ("notes", _blank)),
+     "memory.stored": (("content_type", _one_of(_CONTENT_TYPES)),),  # a client of the memory service names it
+     # The memory service has its own classes for these two types.
+     "memory.retrieved": (("query_text", _redacted),),
 diff --git a/src/solace_infrastructure/runtime/bootstrap.py b/src/solace_infrastructure/runtime/bootstrap.py
 index 9876c9a..588ff32 100644
 --- a/src/solace_infrastructure/runtime/bootstrap.py
@@ -63291,10 +63459,10 @@ index 0000000..dc421de
 +        assert "RS256" in text and "AUTH_ACCEPT_LEGACY_HS256=false" in text, text
 diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
 new file mode 100644
-index 0000000..4bbbb16
+index 0000000..17e8d35
 --- /dev/null
 +++ b/tests/deploy/test_mvp_242_docs_truth.py
-@@ -0,0 +1,483 @@
+@@ -0,0 +1,508 @@
 +"""MVP-242/MVP-308: the README, design summary, bring-up and deploy runbooks and the limitations describe the delivered system.
 +
 +Legacy settings that nothing uses are marked in the env contract, not removed: by the owner's rule nothing is deleted only
@@ -63304,7 +63472,6 @@ index 0000000..4bbbb16
 +import re
 +
 +import pytest
-+import structlog
 +import yaml
 +
 +from deploy.env.env_readers import collect_env_readers
@@ -63488,21 +63655,47 @@ index 0000000..4bbbb16
 +    text = _read("docs/KNOWN-LIMITATIONS.md")
 +    claims = _section(text, "## 8.")
 +    assert "technique" not in claims and "2.8 lists what" in claims
-+    listed = _section(text, "### 2.8")
-+    for column in ("modality", "phase", "severity", "care level", "scores", "risk"):
-+        assert column in listed, column
 +
 +
-+def test_2_8_says_whether_the_orchestrator_log_names_the_technique():
-+    """When this fails because the log line lost the name, take the sentence out of 2.8."""
-+    from services.orchestrator_service.src.agents.therapy_agent import TherapyAgent, TherapyResponse
++# The words of 2.8 for every column that therapy writes in clear. None: a key or a version, nothing about the person.
++_THERAPY_IN_CLEAR = {
++    "treatment_plans": {
++        "id": None, "user_id": None, "version": None, "encryption_key_id": None,
++        "severity": "severity", "stepped_care_level": "care level", "primary_modality": "modality",
++        "adjunct_modalities": "modality", "current_phase": "phase", "phase_sessions_completed": "number of sessions",
++        "total_sessions_completed": "number of sessions", "session_frequency_per_week": "how often",
++        "response_status": "response to the treatment", "baseline_phq9": "questionnaire scores",
++        "latest_phq9": "questionnaire scores", "baseline_gad7": "questionnaire scores", "latest_gad7": "questionnaire scores",
++        "created_at": "dates", "updated_at": "dates", "target_completion": "dates", "review_date": "dates",
++        "is_active": "whether a plan is active",
++    },
++    "therapy_sessions": {
++        "id": None, "user_id": None, "treatment_plan_id": None, "version": None, "encryption_key_id": None,
++        "session_number": "number of sessions", "current_phase": "phase", "started_at": "dates", "ended_at": "dates",
++        "created_at": "dates", "updated_at": "dates", "mood_rating_start": "mood", "mood_rating_end": "mood",
++        "current_risk": "risk", "session_rating": "rating of a session", "alliance_score": "alliance",
++    },
++    "outcome_measures": {
++        "id": None, "user_id": None, "session_id": None, "encryption_key_id": None,
++        "instrument": "questionnaire scores", "raw_score": "questionnaire scores", "recorded_at": "dates",
++    },
++}
 +
-+    reply = TherapyResponse.from_dict({"response_text": "ok", "technique_applied": {"name": "Zebra Technique"}})
-+    with structlog.testing.capture_logs() as logs:
-+        TherapyAgent()._build_state_update(reply, [])
-+    assert "therapy_agent_complete" in {entry["event"] for entry in logs}
-+    disclosed = "`therapy_agent_complete`" in _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 2.8")
-+    assert disclosed == ("Zebra" in str(logs))
++
++@pytest.mark.parametrize("table", _THERAPY_IN_CLEAR)
++def test_2_8_names_everything_that_therapy_stores_in_clear(table):
++    """The columns come from the INSERT of the repository: a new one is sealed, or gets its words here and in 2.8."""
++    from services.therapy_service.src.infrastructure.postgres_repository import THERAPY_PHI_FIELDS
++
++    source = _read("services/therapy_service/src/infrastructure/postgres_repository.py")
++    repository = source.split(f'    TABLE = "{table}"\n', 1)[1].split("\nclass ", 1)[0]
++    insert, = re.findall(r"INSERT INTO \{self\._table\} \(([^)]+)\)", repository)
++    words = _THERAPY_IN_CLEAR[table]
++    assert set(re.findall(r"\w+", insert)) - set(THERAPY_PHI_FIELDS[table]) == set(words)
++    clear, = re.findall(r"- ([^`]*? stored in clear[^`]*?)(?= - |$)", _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 2.8"))
++    assert "behind the row rules only" in clear
++    missing = {column for column, word in words.items() if word and word not in clear}
++    assert not missing
 +
 +
 +@pytest.mark.parametrize("doc", DOCS)
@@ -71770,6 +71963,91 @@ index 0000000..0d7132c
 +    checked = importlib.import_module(sys.argv[1]).app
 +    own = [getattr(importlib.import_module(name.partition(":")[0]), name.partition(":")[2]) for name in sys.argv[2:]]
 +    print(_MARK + json.dumps(inspect_app(checked, own)))
+diff --git a/tests/solace_events/test_mvp_054_payload_redaction.py b/tests/solace_events/test_mvp_054_payload_redaction.py
+index 3a2b6da..47c1412 100644
+--- a/tests/solace_events/test_mvp_054_payload_redaction.py
++++ b/tests/solace_events/test_mvp_054_payload_redaction.py
+@@ -154,15 +154,17 @@ TABLE: list[tuple[BaseEvent, dict[str, Any]]] = [
+     (TherapySessionStartedEvent(**_U, session_number=1, planned_focus=[TEXT, "maria"]),
+      {"planned_focus[*]": "redacted"}),
+     (InterventionDeliveredEvent(**_U, intervention_id=uuid4(), technique="journaling", modality=TherapyModality.CBT,
+-                                selection_rationale={TEXT: Decimal("0.5")}), {"selection_rationale": {}}),
++                                selection_rationale={TEXT: Decimal("0.5")}),
++     {"technique": "redacted", "selection_rationale": {}}),
+     (ProgressMilestoneEvent(**_U, milestone_type="goal", milestone_description=TEXT, sessions_to_milestone=1,
+                             improvement_metrics={TEXT: Decimal("0.5")}),
+      {"milestone_description": "redacted", "improvement_metrics": {}}),
+     (MemoryStoredEvent(**_U, memory_id=uuid4(), memory_tier=MemoryTier.SESSION, content_type=TEXT,
+                        retention_category=RetentionCategory.SHORT_TERM), {"content_type": "redacted"}),
+     (HomeworkAssignedEvent(**_U, homework_description=TEXT, technique_name="journaling"),
+-     {"homework_description": "redacted"}),
+-    (TreatmentResponseEvent(**_U, technique_name="journaling", response_rating=3, notes=TEXT), {"notes": ""}),
++     {"homework_description": "redacted", "technique_name": "redacted"}),
++    (TreatmentResponseEvent(**_U, technique_name="journaling", response_rating=3, notes=TEXT),
++     {"technique_name": "redacted", "notes": ""}),
+     (NotificationFailedKafkaEvent(**_U, notification_id=uuid4(), channel="email", error_message=TEXT),
+      {"error_message": "redacted"}),
+ ]
+@@ -258,7 +260,9 @@ async def test_mvp_054_an_event_of_another_import_root_is_redacted_too(use_outbo
+     DiagnosisCompletedEvent(**_U, assessment_id=uuid4(), stepped_care_level=2,
+                             assessment_instruments_used=["PHQ-9", "GAD-7", "PHQ-15", "PCL-5", "C-SSRS", "AUDIT", "MDQ",
+                                                          "ASRS"]),
+-    InterventionDeliveredEvent(**_U, intervention_id=uuid4(), technique="journaling", modality=TherapyModality.CBT),
++    InterventionDeliveredEvent(**_U, intervention_id=uuid4(), technique="withheld", modality=TherapyModality.CBT),
++    HomeworkAssignedEvent(**_U, homework_description="", technique_name="withheld"),
++    TreatmentResponseEvent(**_U, technique_name="withheld", response_rating=3),
+     MemoryStoredEvent(**_U, memory_id=uuid4(), memory_tier=MemoryTier.SESSION, content_type="message",
+                       retention_category=RetentionCategory.SHORT_TERM),
+ ], ids=lambda e: e.event_type)
+@@ -372,6 +376,30 @@ def test_mvp_054_every_content_type_that_the_memory_service_names_is_kept():
+     assert kept == stored | members
+ 
+ 
++_TECHNIQUE = [("therapy.intervention.delivered", "technique"), ("homework.assigned", "technique_name"),
++              ("treatment.response", "technique_name")]
++
++
++@pytest.mark.parametrize(("event_type", "field"), _TECHNIQUE)
++@pytest.mark.parametrize("name", ["Thought Record", "grounding", "GROUNDING_TECHNIQUES", "withheld\n", "Withheld",
++                                  "withheld: grounding", "6f1e2d3c-0000-4000-8000-000000000005"])
++def test_ws_15_f4_no_name_of_a_technique_and_no_id_of_one_stays(event_type, field, name):
++    assert redact_payload(event_type, {field: name}) == ({field: "redacted"}, [field])
++
++
++async def test_ws_15_f4_what_the_therapy_service_sends_passes_as_it_is():
++    """The real event of its bridge: another word there turns this red."""
++    from services.therapy_service.src.events import InterventionCompletedEvent, to_kafka_event
++
++    event = to_kafka_event(InterventionCompletedEvent.create(uuid4(), uuid4(), uuid4(), "Zebra Technique", 0.8))
++    pub, store = await _publisher("therapy-service")
++    before = _redactions("therapy-service", event.event_type)
++    await pub.publish(event)
++    (record,) = store._records.values()
++    assert record.event_payload == event.to_dict() and record.event_payload["technique"] == "withheld"
++    assert _redactions("therapy-service", event.event_type) == before
++
++
+ def test_mvp_054_an_unknown_event_type_is_unchanged():
+     payload = {"event_type": "custom.event", "message": TEXT}
+     assert redact_payload("custom.event", payload) == (payload, [])
+@@ -494,7 +522,6 @@ CODES_ONLY: dict[str, set[str]] = {
+     "safety.assessment.completed": {"recommended_action", "risk_factors[*].factor_type"},
+     "safety.crisis.detected": {"escalation_action"},
+     "safety.trajectory.alert": {"alert_type"},
+-    "therapy.intervention.delivered": {"technique"},
+     "therapy.progress.milestone": {"milestone_type"},
+     "memory.context.assembled": {"sources_used[*]"},
+     "personality.style.generated": {"target_module"},
+@@ -507,8 +534,7 @@ CODES_ONLY: dict[str, set[str]] = {
+     "user.consent_changed": {"consent_type"},
+     "system.health": {"service_name"},
+     "system.error": {"error_code"},
+-    "homework.assigned": {"technique_name", "due_date"},
+-    "treatment.response": {"technique_name"},
++    "homework.assigned": {"due_date"},
+ }
+ 
+ 
 diff --git a/tests/solace_events/test_mvp_265_offset_tracker_pruning.py b/tests/solace_events/test_mvp_265_offset_tracker_pruning.py
 new file mode 100644
 index 0000000..1d4b2a8
