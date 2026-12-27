@@ -12,7 +12,7 @@ index 6f48554..fae6a83 100644
  # secret: yes | required in strict: as a file | format: urlsafe48 | Weaviate API key; Weaviate holds PHI-derived embeddings (P2-16).
  WEAVIATE_API_KEY=
 diff --git a/deploy/backup/solace-restore.sh b/deploy/backup/solace-restore.sh
-index 4974b2e..7c042c4 100644
+index 4974b2e..eafbc12 100644
 --- a/deploy/backup/solace-restore.sh
 +++ b/deploy/backup/solace-restore.sh
 @@ -9,7 +9,8 @@
@@ -36,7 +36,7 @@ index 4974b2e..7c042c4 100644
          sed -nE 's/.* desc: (COMMIT|ABORT)(_PREPARED [0-9]+:)? ([0-9-]{10} [0-9:.]+) .*/\3/p'
  }
  
-@@ -359,6 +360,110 @@ last_change() { # the last one in the segments that were put together
+@@ -359,6 +360,111 @@ last_change() { # the last one in the segments that were put together
      echo "the end of the base backup, $(manifest "$backup_id" completed_at)"
  }
  
@@ -101,9 +101,8 @@ index 4974b2e..7c042c4 100644
 +                    own_change "$timeline" "$position"
 +                    [ -z "$FOUND" ] || { [ -n "$back" ] && not_after "$back" "$FOUND"; } || back=$FOUND
 +                fi
-+                [ -z "$target" ] || ! not_after "$left" "$target.000000" ||
-+                    { [ -n "$back" ] && not_after "$back" "$target.000000"; } || HOLDS=
 +                if [ -n "$back" ]; then
++                    [ -z "$target" ] || ! not_after "$left" "$target.000000" || not_after "$back" "$target.000000" || HOLDS=
 +                    TIMES="$TIMES up to $(shown "$left"), and those after $(shown "$back")"
 +                    left=
 +                fi
@@ -114,7 +113,9 @@ index 4974b2e..7c042c4 100644
 +$(grep -E '^[0-9]+[[:space:]]+[0-9A-F]+/[0-9A-F]+' "$REPLAY/$(printf '%08X.history' "$1")" 2>/dev/null)
 +$1 - -
 +END
-+    [ -z "$left" ] || TIMES="$TIMES up to $(shown "$left")"
++    [ -n "$left" ] || return 0
++    [ -z "$target" ] || ! not_after "$left" "$target.000000" || HOLDS=
++    TIMES="$TIMES up to $(shown "$left")"
 +}
 +
 +# Sets ADVICE: what each timeline holds, and which one has the target time. For the messages that end a restore.
@@ -147,7 +148,7 @@ index 4974b2e..7c042c4 100644
  # The newest segment that must be there: the last file of the line, whoever holds it; the start of its newest timeline;
  # the segment in which a later timeline left the followed one, because that restore replayed it so far; and the segment
  # before a later base backup.
-@@ -427,11 +532,20 @@ collect_wal() {
+@@ -427,11 +533,20 @@ collect_wal() {
          missing | unreadable)
              [ "$STOP" = missing ] && why="the WAL file $name is missing, and the database is known to have gone further" || why="the WAL file $name cannot be decrypted"
              why="$why. Without it only the changes up to $(last_change $((number - 1))) can be restored"
@@ -169,7 +170,7 @@ index 4974b2e..7c042c4 100644
              [ -z "$target" ] ||
                  die "the target time is later than the last archived change of timeline $FOLLOW ($(last_change "$LAST")); take an earlier time, or none for everything. Nothing was changed"
              ;;
-@@ -533,8 +647,10 @@ RUN_DIR=$(mktemp -d "$RUN/XXXXXX") && chmod 0711 "$RUN_DIR" && mkdir "$RUN_DIR/g
+@@ -533,8 +648,10 @@ RUN_DIR=$(mktemp -d "$RUN/XXXXXX") && chmod 0711 "$RUN_DIR" && mkdir "$RUN_DIR/g
  find_histories
  known=$NEWEST
  find_local "$KEPT" kept && find_local "$SPOOL" && find_local "$PGDATA/pg_wal" present || die "cannot read the WAL on this host"
@@ -182,7 +183,7 @@ index 4974b2e..7c042c4 100644
  FOLLOW=${asked:-$NEWEST}
  history=$(printf '%08X.history' "$FOLLOW")
  if [ "$FOLLOW" != 1 ] && [ ! -s "$REPLAY/$history" ]; then
-@@ -550,14 +666,24 @@ while [ "$number" -le "$NEWEST" ]; do
+@@ -550,14 +667,24 @@ while [ "$number" -le "$NEWEST" ]; do
      number=$((number + 1))
  done
  follow "$FOLLOW"
@@ -1163,7 +1164,7 @@ index ac1f846..b74144c 100644
  **First checks**
  
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index 7e12a61..c3602f4 100644
+index 7e12a61..be5f8ea 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
 @@ -42,8 +42,12 @@ As root, in the repository root (`/opt/solace` on the AWS host), once in each sh
@@ -1179,20 +1180,22 @@ index 7e12a61..c3602f4 100644
  ```bash
  docker compose run --rm backup status
  docker compose run --rm backup backup-now
-@@ -57,8 +61,10 @@ docker compose run --rm pg-restore --target-time 2026-12-25T09:30:00Z --wipe
+@@ -57,8 +61,12 @@ docker compose run --rm pg-restore --target-time 2026-12-25T09:30:00Z --wipe
  - `backup-now` takes a base backup now, for example before a release. It waits for a running one.
  - `restore-latest` restores the newest base backup and all WAL after it, into an empty data volume.
  - `pg-restore` does the same with choices: `--target-time` (UTC) stops just before a mistake, `--backup-id` starts from an
 -  older base backup (the names in `base/`), and `--wipe` replaces a database that is still there. `--timeline`,
 -  `--accept-loss` and `--accept-key-mismatch` are for the cases in which it refuses; the message names them.
 +  older base backup (the names in `base/`), and `--wipe` replaces a database that is still there. `--accept-loss` and
-+  `--accept-key-mismatch` are for the cases in which it refuses; the message names them. `--timeline` is too, and you also need it
-+  when **no message asks for it**: for a time later than that of an earlier restore, but before the moment when you made it. For a
-+  time after you made it, leave the option out ([which timeline](#a-second-restore-in-the-same-incident)).
++  `--accept-key-mismatch` are for the cases in which it refuses; the message names them. `--timeline` is too. With a
++  `--target-time` the restore refuses a timeline that does not hold that time, and names the one that does. **Without a
++  `--target-time` nothing is refused:** then you have to know which one you want. You need the option for a time later than that of an
++  earlier restore, but before the moment when you made it. For a time after you made it, leave the option out
++  ([which timeline](#a-second-restore-in-the-same-incident)).
  - `backup age-metric <seconds>` is for drills of the two alerts. It only makes the stamps older. First run
    `docker compose stop pg-backup`, because the running agent stamps again within 30 s.
  
-@@ -81,11 +87,92 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -81,11 +89,97 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
  
  - **The volume or the host is lost:** restore everything.
  - **Wrong data was written or deleted:** choose a time just before it. Every change after that time is lost, new crisis
@@ -1277,34 +1280,39 @@ index 7e12a61..c3602f4 100644
 -  ```bash
 -  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT user_id, requested_at FROM erasure_requests ORDER BY requested_at DESC LIMIT 200"
 -  ```
-+The wrong timeline **can give a wrong database without an error**:
++**With a `--target-time` the restore checks it**, before it changes anything. It refuses a timeline that does not hold the time, says
++which times each timeline holds, and which one to take:
 +
-+- On the new one, a time from the second row is accepted, and you get the same too early database again.
-+- On the old one, a time from the third row is refused as `later than the last archived change`. Do not take "none" then: that gives
++- The new one does not hold a time from the second row: `timeline <n> does not hold the target time`.
++- The old one does not hold a time from the third row: it is `later than the last archived change`. Do not take "none" then: that gives
 +  the database of the moment before the first restore, with its mistakes, and without everything that was written since.
++- `Only --timeline <n> holds the target time`: repeat the command with that number, also after more than one restore.
++- `No timeline holds it`: nobody changed anything near that time, or it is later than everything. For the database just before
++  the earlier restore take the older number and no `--target-time`; for a later one take one of the times that the message names.
 +
-+So look at the last line of the restore: `recovered_to` must be close to the time that you want. If it is not, restore once more, with
-+the right timeline; nothing on the target is lost by it. That is then more than one restore, so take the number from the manifest, as
-+above the table.
++**It cannot check a restore without a `--target-time`**, or a timeline whose WAL or history is no longer there: that **can give a wrong
++database without an error**. So look at the last line of the restore: `recovered_to` must be close to the time that you want. If it is
++not, restore once more, with the right timeline; nothing on the target is lost by it. That is then more than one restore, so take the
++number from the manifest, as above the table.
  
  ### Restore on the same host
  
-@@ -125,8 +212,12 @@ full, the restore says `cannot write ... to the volume pg_wal_restore` and has c
+@@ -125,8 +219,12 @@ full, the restore says `cannot write ... to the volume pg_wal_restore` and has c
  newer base backup, which needs less WAL. Do not delete the old data volume for it: it may hold the last changes.
  
  **`--timeline <n>`** follows an older timeline. Every restore starts a new one, and by default the next restore follows the
 -newest. Take the older number when an earlier restore went back too far, and you need a change that it left behind, or when it did
 -not go back far enough. Add the other `--target-time`, or none for all of it. The restore refuses when WAL is missing that the earlier one still had.
 +newest, which has nothing of what the earlier restore left behind. Take the older number when that one went back too far: for a later
-+time that is before the moment when it was made, and for any change that it left behind. No message asks for it once `pg-backup` has
-+run after the earlier restore. For a time after it was made, leave the option out: the older timeline ended there. For a time before
-+that of the earlier restore either number will do. **First join the lists** ([above](#a-second-restore-in-the-same-incident)). Add the
++time that is before the moment when it was made, and for any change that it left behind. With a `--target-time` the message names the
++number; without one no message asks for it once `pg-backup` has run after the earlier restore. For a time after it was made, leave the
++option out: the older timeline ended there. For a time before that of the earlier restore either number will do. **First join the lists** ([above](#a-second-restore-in-the-same-incident)). Add the
 +other `--target-time`, or none for everything up to the moment of the earlier restore.
 +The restore refuses when WAL is missing that the earlier one still had.
  
  ### When the keys do not fit
  
-@@ -160,31 +251,206 @@ the audit trail would no longer verify. A signing key that differs is only repor
+@@ -160,31 +258,207 @@ the audit trail would no longer verify. A signing key that differs is only repor
  
  ### Before the services start again
  
@@ -1362,7 +1370,8 @@ index 7e12a61..c3602f4 100644
 +  - when you need the earlier time: without `--target-time`. Do point 1 on that database, write the list again as for
 +    [a second restore](#a-second-restore-in-the-same-incident), and then restore to the earlier time.
 +
-+  Without the number you get the same database again, and this line is gone all the same.
++  Without the number the first way is refused, or gives the same database again when nobody can tell; the second always gives it. This
++  line is gone all the same.
 +- The last line says since when the list is, and when it was written. Look whether that is the list of this incident.
 +- `check=consent state=granted_again`: this person had withdrawn the consent, and the restore gave it back. No command corrects it.
 +  With `consent_type=crisis_contact`, a page shows the name and the contact details of this person again: tell the people on
@@ -1525,21 +1534,22 @@ index 7e12a61..c3602f4 100644
  
  ## The drill, every month
  
-@@ -222,7 +488,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
+@@ -222,7 +496,8 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
  | `the upload of ... to S3 failed` | It is repeated. Look at the instance role, the KMS key and the bucket. |
  | `Postgres does not answer` | Look at `docker compose ps postgres`. |
  | `... only on its own volume` | The agent could not get the last WAL from Postgres when it stopped. The data volume has the only copy: do not remove it. `pg-restore --wipe` uses it. |
 -| `the target time is later than the last archived change` | Choose an earlier time, or none. |
-+| `the target time is later than the last archived change` | Choose an earlier time, or none. But when your time is after an earlier restore was made, and you gave its older `--timeline`, take neither: leave `--timeline` out ([which timeline](#a-second-restore-in-the-same-incident)); after more than one restore, a wrong one included, give the number from the manifest instead. |
++| `the target time is later than the last archived change` | Choose an earlier time, or none. But when your time is after an earlier restore was made, and you gave its older `--timeline`, take neither: the message then says `Only --timeline <n> holds the target time`. Take that number, or leave `--timeline` out ([which timeline](#a-second-restore-in-the-same-incident)); after more than one restore, a wrong one included, always give the number. |
++| `timeline ... does not hold the target time` | An earlier restore left that time behind, and this timeline would give its database again. Take the number that the message names. When it names none, see [a second restore](#a-second-restore-in-the-same-incident). |
  | `the WAL file ... is missing, and the database is known to have gone further` | The archiving was off for a time (the agent was stopped for more than an hour), or the file was lost. Start from a newer base backup, or use `--accept-loss`. |
  | `the WAL file ... cannot be decrypted` | It is damaged, or from after a key rotation. With a `--target-time` before the rotation it is not needed. Otherwise use the key of that time, or `--accept-loss`. |
  | `cannot write ... to the volume pg_wal_restore` | The disk is full. See "Disk space" above. `--accept-loss` does not help, and no backup is damaged. |
-@@ -231,7 +497,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
+@@ -231,7 +506,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
  | `cannot write to the volume pg_wal_spool` | The disk was full when `pg-backup` stopped. Nothing is lost: Postgres keeps the WAL that it cannot copy, but on the same disk. Free some space and start `pg-backup`. |
  | `the history file ... is missing or cannot be decrypted` | A later restore was made under another key. Use `--timeline` with the number of the base backup (`timeline` in its `manifest.json`). |
  | `... is not on the way to timeline ...` | A later restore went back to a time before that base backup was complete. Take another one, or `--timeline`. |
 -| `the present database is on timeline ..., which the target does not know` | It was restored and changed while no agent ran. Choose with `--timeline` whether these changes count. |
-+| `the present database is on timeline ..., which the target does not know` | It was restored and changed while no agent ran. Choose with `--timeline` whether these changes count. For a time later than that of the earlier restore, but before the moment when it was made, take the older number: the newer one [gives the same database again](#a-second-restore-in-the-same-incident). For a time after it was made take the newer number: the older one has nothing of it. |
++| `the present database is on timeline ..., which the target does not know` | It was restored and changed while no agent ran. With a `--target-time` the message names the timeline that holds it: take that one. Without one, choose with `--timeline` whether these changes count. For a time later than that of the earlier restore, but before the moment when it was made, take the older number: the newer one [gives the same database again](#a-second-restore-in-the-same-incident). For a time after it was made take the newer number: the older one has nothing of it. |
  
  - After a crash of the agent the WAL waits in `pg_wal_spool` and is shipped when it is back. After a regular stop only the next
    16 WAL files do (a little over an hour), whatever waited there before. Later ones are lost for a restore, so do not stop it for long. The next start
@@ -5213,10 +5223,10 @@ index 0000000..0bc38a6
 +    assert _World().run("--confirm")[0] == 2
 diff --git a/services/user-service/tests/test_ws08_f4_external_links.py b/services/user-service/tests/test_ws08_f4_external_links.py
 new file mode 100644
-index 0000000..f0bee8b
+index 0000000..5317ddf
 --- /dev/null
 +++ b/services/user-service/tests/test_ws08_f4_external_links.py
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,274 @@
 +"""WS-08.F4: a reset of the credentials also removes the links to Google accounts.
 +
 +Whoever had an account for a moment may have linked a Google account of their own. It signs in without the password, so it
@@ -5228,8 +5238,13 @@ index 0000000..f0bee8b
 +from uuid import uuid4
 +
 +import pytest
-+from identity_testkit import PASSWORD, client_for, enable_google_oauth, google_round_trip, login
-+from test_mvp_344_reset_mfa_cli import EMAIL, World, _no_waiting, _own_event_loop_policy  # noqa: F401 - fixtures
++from identity_testkit import PASSWORD, enable_google_oauth, google_round_trip, login
++from test_mvp_344_reset_mfa_cli import (  # noqa: F401 - fixtures
++    EMAIL,
++    World,
++    _no_waiting,
++    _own_event_loop_policy,
++)
 +from test_ws03_f7_after_a_restore import World as Restored
 +from test_ws03_f7_after_a_restore import _ids
 +
@@ -5244,7 +5259,7 @@ index 0000000..f0bee8b
 +EXCHANGE = "/api/v1/auth/oauth/google/exchange"
 +LINK = "/api/v1/auth/oauth/google/link"
 +THEIRS = "g-somebody-else"
-+NEW_PASSWORD = "Another-Horse-10"  # noqa: S105 - synthetic
++NEW_PASSWORD = "Another-Horse-10"
 +STAFF_AND_PATIENT = pytest.mark.parametrize("role", [UserRole.CLINICIAN, UserRole.USER])
 +EVERY_REASON = pytest.mark.parametrize("reason", ["lost_device", "lost_codes", "compromised"])
 +
@@ -7441,7 +7456,7 @@ index 36a98e8..a8f0acf 100644
 +                if e["name"] == "MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL")["notes"]
 +    assert "has no effect" in note
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
-index 9b4e328..b04e399 100644
+index 9b4e328..d27e7de 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
 @@ -4,6 +4,7 @@ import ast
@@ -7460,7 +7475,7 @@ index 9b4e328..b04e399 100644
      SERVICE_KEYS,
      file_secret_sources,
      load_registry,
-@@ -512,9 +514,396 @@ def test_limitations_name_what_the_backup_does_not_cover():
+@@ -512,9 +514,408 @@ def test_limitations_name_what_the_backup_does_not_cover():
          assert needle in text, needle
  
  
@@ -7616,6 +7631,18 @@ index 9b4e328..b04e399 100644
 +    """The points of the checklist, by number."""
 +    text = _raw_step(BACKUP_RUNBOOK, "Before the services start again")
 +    return {int(part.split(".", 1)[0]): part for part in re.split(r"\n\*\*(?=\d+\. )", text)[1:]}
++
++
++def test_the_runbook_knows_what_the_restore_says_about_the_times_of_a_timeline():
++    """WS-08.F4: it refuses a timeline that does not hold the asked time, and cannot when no time was asked for."""
++    script = (REPO / "deploy/backup/solace-restore.sh").read_text(encoding="utf-8")
++    second = " ".join(_raw_step(BACKUP_RUNBOOK, "Choose the point").split("#### A second restore", 1)[1].split())
++    for said, code in (("does not hold the target time", "timeline $FOLLOW does not hold the target time"),
++                       ("`Only --timeline <n> holds the target time`", 'ADVICE="Only $fits holds the target time'),
++                       ("`No timeline holds it`", 'ADVICE="No timeline holds it')):
++        assert said in second and code in script, said
++    assert "cannot check a restore without a `--target-time`" in second and "`recovered_to` must be close" in second
++    assert re.search(r"^\| `timeline \.\.\. does not hold the target time` \|", BACKUP_RUNBOOK, re.M)
 +
 +
 +def test_no_procedure_that_the_checklist_sends_to_starts_everything():
@@ -7857,7 +7884,7 @@ index 9b4e328..b04e399 100644
  def _limitation(title):
      return " ".join(re.split(r"\n#{2,3} ", LIMITATIONS.split(title, 1)[1], maxsplit=1)[0].split())
  
-@@ -585,3 +974,216 @@ def test_the_backup_runbook_keeps_the_archived_files_of_an_older_key():
+@@ -585,3 +986,216 @@ def test_the_backup_runbook_keeps_the_archived_files_of_an_older_key():
      older = row.split("older than the last key rotation", 1)[1].split("Its own key cannot open it", 1)[0]
      assert "Leave it in `wal/`" in older and "ove it out" not in older
      assert "keep it until a restore is proved" in row
@@ -8076,10 +8103,10 @@ index 9b4e328..b04e399 100644
 +    assert {states[name] for name in ("caddy", "autoheal", *APP_SERVICES)} == {"running"}
 diff --git a/tests/deploy/test_ws03_f7_second_restore.py b/tests/deploy/test_ws03_f7_second_restore.py
 new file mode 100644
-index 0000000..ecc8fb7
+index 0000000..df9de4d
 --- /dev/null
 +++ b/tests/deploy/test_ws03_f7_second_restore.py
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,111 @@
 +"""WS-03.F7: which timeline a second restore needs (backup-restore.md, "A second restore in the same incident").
 +
 +For a time that the first restore left behind it is the older one: the newer one would give the same too early database again. For a
@@ -8109,6 +8136,7 @@ index 0000000..ecc8fb7
 +def _the_way(refused, right, wrong):
 +    """The last line of a refusal names the one timeline that has the asked time, and changed nothing."""
 +    said = refused.stderr.strip().splitlines()[-1]
++    print(said)
 +    assert f"Only --timeline {right} holds the target time" in said and said.endswith("Nothing was changed"), said
 +    assert f"timeline {right} holds " in said and f"timeline {wrong} holds " in said
 +    return said
@@ -8177,7 +8205,7 @@ index 0000000..ecc8fb7
 +
 +    refused = _restore(p, "--target-time", wanted, "--timeline", printed, code=1)
 +    assert f"later than the last archived change of timeline {printed}" in refused.stderr and "none for everything" in refused.stderr
-+    assert "or none for everything" not in _the_way(refused, right=2, wrong=1)   # it ends before the first restore
++    assert ", or none for everything" not in _the_way(refused, right=2, wrong=1)   # it ends before the first restore
 +    for args in ((), ("--timeline", "2")):             # the target knows the new timeline, so nothing asked for the option
 +        _the_way(_restore(p, "--target-time", behind, *args, code=1), right=1, wrong=2)
 +    _restore(p, "--target-time", wanted)               # what the runbook says: without the option
@@ -8192,10 +8220,10 @@ index 0000000..ecc8fb7
 +    assert _found(p) == [1, 10]
 diff --git a/tests/deploy/test_ws08_f4_timelines.py b/tests/deploy/test_ws08_f4_timelines.py
 new file mode 100644
-index 0000000..e4f0614
+index 0000000..c1ab63f
 --- /dev/null
 +++ b/tests/deploy/test_ws08_f4_timelines.py
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,210 @@
 +"""WS-08.F4: a restore after an earlier one names which times each timeline holds, and refuses one that does not hold the asked time.
 +
 +The restore script itself, run on the host as in test_mvp_037_backup_scripts.py. The real containers: test_ws03_f7_second_restore.py."""
@@ -8360,6 +8388,28 @@ index 0000000..e4f0614
 +    assert "Only --timeline 2 holds" in _refused(host, _restore(host, 0.95))
 +    assert "Only --timeline 1 holds" in _refused(host, _restore(host, 2.7))
 +    assert _restore(host, 0.5).returncode == 0
++
++
++def test_a_timeline_that_never_had_a_change_is_passed_over(host):  # noqa: F811
++    """The second restore came right after the first: only timeline 3 says when both were over."""
++    _restored_once(host)
++    for n in (5, 6, 7):
++        (host.target / f"wal/{segment(n, 2)}.gpg").unlink()
++    _wal(host, "00000003.history", text=f"1\t0/5000028\tbefore {_stamp(3.0)}.25+00\n2\t0/5000100\t{EVERYTHING}\n")
++    _wal(host, segment(5, 3), segment(6, 3))
++    _commits(host, *FIRST, *LEFT, (5, 3, 1000, 1.8), (6, 3, 1, 0.5))
++    said = _refused(host, _restore(host, 2.7))
++    assert "Only --timeline 1 holds" in said
++    assert f"timeline 3 holds those up to {_t(3.0)}, and those after {_t(1.8)} up to {_t(0.5)}" in said
++    assert _restore(host, 1.0).returncode == 0
++
++
++def test_the_history_says_what_was_left_behind_when_the_old_wal_is_gone(host):  # noqa: F811
++    _restored_once(host)
++    for n in (5, 6, 7):
++        (host.target / f"wal/{segment(n)}.gpg").unlink()
++    said = _refused(host, _restore(host, 2.7))
++    assert "timeline 2 does not hold the target time" in said and "No timeline holds it" in said
 +
 +
 +def test_a_restore_that_left_nothing_behind_takes_no_time_away(host):  # noqa: F811

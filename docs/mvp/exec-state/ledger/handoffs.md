@@ -1209,7 +1209,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-15.10) WS-15.13: call ContextAssembler.clear_cache(user_id=...) in the erasure (_drop_cached_user_data). It also stops requests that are still running from filling the cache. It is not called today; expired entries (60 s) are dropped at the next assemble call.
 - [ ] (from WS-15.10) WS-03.15: retire THERAPY_CONTEXT_MEMORY_SERVICE_URL (docker-compose.yml line 616, deploy/env/env-contract.yaml line 659); therapy no longer reads it.
 - [ ] (from WS-15.10) WS-17 (memory context): offer the context without the [System] and [Current Message] sections, or with the quoted user text kept apart (first concern).
-- [ ] (from WS-15.10) WS-11.9: decide whether the memory call of therapy should get the chat's session id (second concern).
+- [x] (from WS-15.10) WS-11.9: decide whether the memory call of therapy should get the chat's session id (second concern). Closed by WS-15.F5.
 - [x] (from WS-15.10) WS-17.18: the consumer half of therapy__memory passes.
 - [x] (from WS-15.10) Can be ticked: the WS-09.6 hand-off (pinned_context; see the first concern) and the WS-15.4 hand-off (memory outage hidden by the fallback). The WS-16.7 line on session keys belongs to WS-15.9 and its closing round; nothing of it was done here.
 - [ ] (from WS-15.10) WS-17 (memory context), replaces the earlier hand-off 3 and is now optional: return the context sections as fields, so that therapy need not parse the text.

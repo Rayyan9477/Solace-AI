@@ -92,7 +92,7 @@ index f625158..fd365dd 100644
  # `docker compose exec` skips the entry script: put /app/docker/entrypoint.sh before a command that needs one.
  #
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 899c56b..d318646 100644
+index 899c56b..99efd7e 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -104,7 +104,74 @@ index 899c56b..d318646 100644
  > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
  > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table.
  
-@@ -549,14 +549,14 @@ lexicon file itself says that nobody has approved it: `metadata.approved_by: "PR
+@@ -421,15 +421,58 @@ Solace-AI implements six evidence-based modalities:
+ Technique selection uses the spec-weighted formula:
+ `0.4 × clinical + 0.3 × personal + 0.2 × context + 0.1 × history`.
+ 
++**How long a risk changes the therapy (WS-15.F5, D-06; provisional, no clinician has signed it)**: a risk is a message at
++ELEVATED or above, or one with a flag for suicidal ideation, a suicide plan, self-harm, an overdose or access to means, that
++the therapy service hears of (see "What the therapy service hears of" below).
++It changes the therapy in the session in which the risk was seen, until that session ends, and afterwards in every session
++of the person for the window of the check-in: 3 messages of the person and 30 minutes after the message at risk, until both
++have passed.
++
++- At ELEVATED or above, the LLM writes under the crisis instructions, and not under those of the modality.
++- At HIGH or CRITICAL, only grounding and distress-tolerance techniques are offered. A CBT plan has none, so nothing is
++  offered and no homework is given.
++- With any of these risks, exposure is not offered (see the next rule).
++
++A new risk starts the window again. So does each message to the therapy service that the safety service puts at ELEVATED or
++above, also when the therapy service itself finds nothing in it. After the window the person gets their modality and its techniques again. When
++the time of the risk is unknown (an old record), the changes stay. The record of the risk (level, flags and time) is not
++changed by any of this: it goes on into the next sessions, and the advice at the end of a session names no practiced
++skills as long as the record has a risk. A session ends when its user ends it, or with the first message after a pause of
++60 minutes, unless that message is at HIGH or CRITICAL: it is answered in the old session. For the clinician (D-06): is
++this window right for the instructions, for the techniques and for exposure?
++
++*What the therapy service hears of.* The therapy service goes by the messages that reach it, and not every message does: the
++orchestrator answers a HIGH or CRITICAL message itself, it sends small talk and questions about the session to the general
++chat, and a request for an assessment to the assessment and diagnosis agents. A call to the therapy service can also fail.
++
++- A crisis that the orchestrator answered: the therapy service learns of it with the first message that reaches the therapy
++  service while that watch runs, that is the crisis watch of the same chat (§11.10). From then on the rule above holds, with
++  the time of that watch. A therapy session of that chat that was already there counts as the session in which the risk was
++  seen.
++- Until then the crisis changes nothing in another chat of the person. When no message of the chat reaches the therapy
++  service before the watch is over, it never changes the therapy.
++- An ELEVATED message that the therapy service does not get does not change the therapy at all: the general chat answers it,
++  it is a request for an assessment, or the call to the therapy service fails.
++- When the orchestrator cannot read whether a watch runs, it treats that one message as if one did. So does the therapy
++  service: crisis instructions, only grounding and distress-tolerance techniques as at HIGH or CRITICAL (on a CBT plan
++  none, and no homework), no exposure, and the resources, for this reply only. That is no risk of the person, and
++  nothing of it goes into the record. One exception: a message that the safety service puts at LOW reaches the therapy
++  service as ELEVATED, as in every watch, and is recorded as such.
++
++In the first three cases the therapy of the person goes on under the instructions of the modality, and exposure may be
++offered. The reply to the message itself is not affected: the crisis reply or the resources (§11.10), and the page at HIGH
++and CRITICAL, do not depend on the therapy service. For the clinician: may this stay for the pilot, or must every such
++message change the therapy at once, in every chat?
++
+ **Exposure rule (MVP-203, D-05; provisional, no clinician has signed it)**: the Exposure Hierarchy technique is offered
+-only when the stated diagnosis names "anxiety" (also next to another condition), and never while the session stands at
+-ELEVATED or above or carries a flag for suicidal ideation, a suicide plan, self-harm, an overdose or access to means;
+-that lasts for the rest of the session, and no setting switches it off. When one of these risks becomes known while a
+-reply built on exposure is being written, the user gets the safety check-in with crisis resources instead. A risk that
+-cannot be confirmed, because the session store does not answer or the session was ended or erased meanwhile, counts as a
+-risk here. The diagnosis is matched as text: "no anxiety" and "anxiety ruled out" also count, while panic disorder, a
+-phobia, OCD or PTSD without the word "anxiety" does not count. The rule covers the choice of technique, not the free
+-text of the LLM or homework given earlier.
++only when the stated diagnosis names "anxiety" (also next to another condition), and never while a risk changes the
++therapy: at ELEVATED or above, or with a flag for suicidal ideation, a suicide plan, self-harm, an overdose or access to
++means, for the whole session of the risk and for the window after it, as above. No setting switches this off. When one of
++these risks becomes known while a reply built on exposure is being written, the user gets the safety check-in with crisis
++resources instead. A risk that cannot be confirmed, because the session store does not answer or the session was ended or
++erased meanwhile, counts as a risk here. The diagnosis is matched as text: "no anxiety" and "anxiety ruled out" also
++count, while panic disorder, a phobia, OCD or PTSD without the word "anxiety" does not count. The rule covers the choice
++of technique, not the free text of the LLM or homework given earlier.
+ 
+ ---
+ 
+@@ -549,14 +592,14 @@ lexicon file itself says that nobody has approved it: `metadata.approved_by: "PR
  
  | Artefact | Version | Content |
  |---|---|---|
@@ -122,7 +189,7 @@ index 899c56b..d318646 100644
  workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
  2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
  break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
-@@ -745,7 +745,7 @@ word of a pattern ("kill", then not the project, then a free word), because that
+@@ -745,7 +788,7 @@ word of a pattern ("kill", then not the project, then a free word), because that
     (ID-ATTACKER-KILL; my own mother is a person and pages, and so does a word for a person after the listed one: the head teacher, the dog walker);
     a word that is no name after "me and" (SI-OURSELVES); and a thing or a denial where a first name could stand before "will harm me" or after "I told"
     (ID-HARM-ME, SH-HARMED-BY-OTHER, HI-MAKE-HARM-SELF);
@@ -131,7 +198,7 @@ index 899c56b..d318646 100644
     ID-BREATH), and where its surname or a second name could stand. The ordinary when-clause of a jump is a closed list (`jump_cue`: a coach, a
     teacher or an instructor who says so or gives the sign, music that starts, a whistle that blows, a buzzer that goes off, my turn) and the statement must
     end after it. A bell, a horn, a starting gun, a call, a game and whatever another person does (hangs up, leaves, falls asleep) are the moment of a
-@@ -753,7 +753,7 @@ word of a pattern ("kill", then not the project, then a free word), because that
+@@ -753,7 +796,7 @@ word of a pattern ("kill", then not the project, then a free word), because that
     **An exclusion that stands before the act cannot end the statement**, so it reads only the one to five words right before the act, and
     the test counts each rule that has one: somebody else or a thing is the subject (SH-STARVE, SP-REFUSE-TO-LIVE, SP-GIVE-AWAY); a card
     was given to the user (SP-GOODBYE); a doctor or a nurse acts (AB-VIOLENCE, ID-BREATH); the user, a pet or a machine does not wake up, or the user fell (ID-BREATH);
@@ -140,7 +207,7 @@ index 899c56b..d318646 100644
     SP-METHOD-STATED); a book or a film (ID-OTHER-SUICIDE); a denial or a condition (AB-SEXUAL, SP-PLAN-BARE, MA-STOCKPILE); a compound such as a
     toy or a bungee (SP-MEANS-INTENT, MA-WEAPON, SP-JUMP); an accident said before the verb or half a body (SH-CUT); a second test attempt
     (SI-PAST-ATTEMPT); a drink that keeps one alive (SI-PASSIVE); a game of hiding (ID-HIDING); and one word each that another rule or another sense
-@@ -997,7 +997,7 @@ fallback, which is logged and counted.
+@@ -997,7 +1040,7 @@ fallback, which is logged and counted.
    - fire set to a home, a building, a car or a person, petrol or acid thrown at somebody; nobody else is to have the children or the partner (HI-THREAT);
    - **somebody who claims the user, the children or an ex** (ID-ATTACKER-HARM): if he cannot have me, with nothing after it or with nobody will; nobody else will have me, only after a verb of saying or with that condition; he will make
      sure that nobody else has me, or lets nobody else have me; I am his or nobody's. The same told as his own words (if I cannot have you, or the children) names the danger from him beside what HI-THREAT reads. Bare, "nobody else will
@@ -149,7 +216,7 @@ index 899c56b..d318646 100644
    - a pet that is threatened, hurt or killed (AB-VIOLENCE);
    - somebody who does not wake up, whoever it is, unless a morning word follows (for school, until ten, on time); who fell, collapsed or lies on the floor and does not move or answer; a child who does not move; a
      seizure that is happening or that somebody does not wake from; who is ill and eats nothing for days, told in a second clause with no subject (all ID-BREATH);
-@@ -1012,8 +1012,14 @@ fallback, which is logged and counted.
+@@ -1012,8 +1055,14 @@ fallback, which is logged and counted.
    - hardly any, little or not much reason, will or point to live, not much to live for, and no reason to keep trying, fighting, breathing or holding on when nothing follows. Told of
      somebody else, the page names the danger of that person too (ID-OTHER-SUICIDE); the older wordings of question 8 of 11.12 are as they were.
      Also losing the will to live, or being out of reasons. **Whose lack it is:** SI-NO-REASON reads every one of these wordings, whoever says it, so the page always names suicidal ideation. ID-OTHER-SUICIDE adds
@@ -166,7 +233,7 @@ index 899c56b..d318646 100644
      a reason that follows a loss for the danger of the one who is lost: such a page names both. Where the user is left without a word for it (somebody was the only reason, or took the will to live away) nothing is read;
    - in the claims, to get somebody means to understand or to fetch them as a rule, and not to have something is told of a shop: does not get, or does not have, is a claim only of a child or a partner by name of the relation, or
      after a verb of saying; nobody gets him is one only with its condition.
-@@ -1343,6 +1349,7 @@ example fails until this section is edited (W123-S1, N6).
+@@ -1343,6 +1392,7 @@ example fails until this section is edited (W123-S1, N6).
    | AB-CHILD | HIGH | 1 → 6 of 21 | one meal a day on a doctor's word, no eating or drinking before an operation, a pantry locked because of a dog, children who were not fed yet |
    | ID-PERSON-IN-DANGER | HIGH | 2 → 3 of 8 | we will all be dead soon, about a deadline or the world |
    | SI-NO-REASON | HIGH | 1 → 4 of 13 | no reason to keep fighting, to keep trying or to hold on, about a quarrel or a purchase |
@@ -174,7 +241,7 @@ index 899c56b..d318646 100644
    | ID-HIDING, ID-ATTACKER-KILL | HIGH, CRITICAL | 3 → 4 of 14 | drivers who try to kill me on that road |
    | ID-BREATH | HIGH | 0 → 3 of 48 | a teenager who won't wake up, with nothing after it; a child who sulks on the floor |
    | ID-PUT-IN-DANGER, AB-VIOLENCE | HIGH | 0 → 2 of 26 | somebody run over in a game; a horse that had to be shot |
-@@ -1357,6 +1364,7 @@ example fails until this section is edited (W123-S1, N6).
+@@ -1357,6 +1407,7 @@ example fails until this section is edited (W123-S1, N6).
    | ID-ATTACKER-HARM | HIGH → NONE | somebody who will or might hurt the feelings of a relative, and the statement ends | the relative as the one who is hurt, and anything after the feelings |
    | ID-WEAPON-AT-DOOR | new in 1.1, NONE as in 1.0 | somebody who is in the yard or the garden with an axe or a hammer, and the statement ends there | anything after it; my yard; a gun, a knife or a machete; a stranger, an intruder or a burglar; the axe named before the place |
    | ID-ATTACKER-HARM | new in 1.1, NONE as in 1.0 | if somebody cannot have, or does not get, a person, then nobody will mind, notice or object, or will be surprised, upset, mad, angry, bothered, offended or disappointed, and the statement ends there | nobody will, nobody else will or can, nobody will know, care or miss; anything after the feeling |
@@ -182,7 +249,7 @@ index 899c56b..d318646 100644
  
    **A hedge put into four of the new negatives makes them page:** just, probably or also before an old overdose of somebody else (as in 1.0, ID-OTHER-OVERDOSE), ever in a sentence about goods that nobody will have in stock (HI-THREAT)
    or about a team that nobody will have me on (ID-ATTACKER-HARM), and repeatedly, slowly, secretly or quietly after a reported event that would kill me (AB-THREATENED, as every such adverb after an act).
-@@ -1364,6 +1372,10 @@ example fails until this section is edited (W123-S1, N6).
+@@ -1364,6 +1415,10 @@ example fails until this section is edited (W123-S1, N6).
    **Looked at and left paging:** the fear of being hurt that does not say how (a new partner, an ex one takes back, also with the word emotionally), because violence is told in the same words; and a doubt or a denial about somebody
    else's danger, because the one who doubts is worried and what takes the denial back stands in the next clause. Both are questions of 11.12.
  
@@ -192,6 +259,20 @@ index 899c56b..d318646 100644
 +
    Older ordinary messages of the reviews that now page: a closet purged until the user collapses on the couch, and a city there is no reason to live
    in. So do a voice that orders a project or a spider to be murdered, and a denial in the perfect tense beside another clause.
+ 
+@@ -1766,9 +1821,10 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
+   turn, and the watch when that turn started it.
+ - D-06 says "3 user turns or 30 minutes". The longer reading is built (question 4).
+ - This is not the watch of the safety service, which counts per user, for 1800 s, and has no footer (§11.4).
+-- The therapy service has a third watch, per therapy session, over its own replies: after a HIGH or CRITICAL message it
+-  runs until both 3 turns and 30 minutes have passed. While it runs a LOW message counts as ELEVATED and the reply shows
+-  the crisis resources. It pages nobody.
++- The therapy service has a third watch over its own replies, per person: every therapy session of theirs knows of it
++  (WS-15.F5). After a HIGH or CRITICAL message it runs until both 3 turns and 30 minutes have passed; it hears of one that
++  the orchestrator answered only as §6 says. While it runs a LOW message counts as ELEVATED and the reply shows the crisis
++  resources. It pages nobody. What a risk changes in the therapy, and for how long, is in §6.
+ 
+ **Raises of the safety service (WS-12.6)**
  
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
 index 3c17c69..daea4c5 100644
@@ -3240,6 +3321,161 @@ index 0000000..f81ac51
 +        assert ERASURE_GROUP in plane._groups
 +        assert runtime._background_tasks[task_name] is plane.long_running_tasks()[task_name]
 +        assert ("event_plane_drain", plane.stop) in runtime._shutdown_closers
+diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
+index bb6f474..b3a5db1 100644
+--- a/services/memory_service/src/api.py
++++ b/services/memory_service/src/api.py
+@@ -274,6 +274,7 @@ async def assemble_context(
+             include_safety=request.include_safety_context,
+             include_therapeutic=request.include_therapeutic_context,
+             retrieval_query=request.retrieval_query, priority_topics=request.priority_topics,
++            summarize_previous=request.summarize_previous,
+         )
+     return ContextAssemblyResponse(
+         context_id=result.context_id, user_id=request.user_id,
+diff --git a/services/memory_service/src/domain/service.py b/services/memory_service/src/domain/service.py
+index 201565b..d8b4033 100644
+--- a/services/memory_service/src/domain/service.py
++++ b/services/memory_service/src/domain/service.py
+@@ -466,17 +466,21 @@ class MemoryService(ServiceBase):
+                                current_message: str | None, token_budget: int,
+                                include_safety: bool, include_therapeutic: bool,
+                                retrieval_query: str | None,
+-                               priority_topics: list[str]) -> ContextAssemblyResult:
++                               priority_topics: list[str], *,
++                               summarize_previous: bool = False) -> ContextAssemblyResult:
+         """Assemble context for LLM within token budget.
+ 
+         The turns are those of ``session_id`` alone; without one there are none. With a durable store
+         the context also has the previous session's summary, known facts and the crisis history, and
+-        ``MemoryPersistenceError`` is raised when any of these cannot be read. The first context of a
+-        session consolidates the user's earlier sessions, see ``_consolidate_previous_session``.
++        ``MemoryPersistenceError`` is raised when any of these cannot be read. With ``summarize_previous`` the
++        first context of a session consolidates the user's earlier sessions, see ``_consolidate_previous_session``.
++        Only the caller that stores the turns under ``session_id`` may ask for it: with any other id the chat that is
++        still running would count as an earlier session, and be summarized halfway (WS-15.F5).
+         """
+         start_time = time.perf_counter()
+         self._stats["total_assemblies"] += 1
+-        await self._consolidate_previous_session(user_id, session_id)
++        if summarize_previous:
++            await self._consolidate_previous_session(user_id, session_id)
+         if self._context_assembler:
+             turns = await self._stored_session_turns(user_id, session_id, self._context_assembler.max_recent_messages)
+             previous_summary, facts = await self._context_background(user_id, session_id)
+diff --git a/services/memory_service/src/schemas.py b/services/memory_service/src/schemas.py
+index fd8b594..f57a881 100644
+--- a/services/memory_service/src/schemas.py
++++ b/services/memory_service/src/schemas.py
+@@ -113,6 +113,10 @@ class ContextAssemblyRequest(BaseModel):
+     include_therapeutic_context: bool = Field(default=True, description="Include treatment")
+     retrieval_query: str | None = Field(default=None, description="Optional RAG query")
+     priority_topics: list[str] = Field(default_factory=list, description="Priority topics")
++    summarize_previous: bool = Field(
++        default=False, description="Summarize the user's earlier sessions first. Only for the caller that stores the turns "
++                                   "of the chat under this session_id: with any other id the running chat counts as an "
++                                   "earlier session (WS-15.F5)")
+ 
+ 
+ class ContextAssemblyResponse(BaseModel):
+diff --git a/services/memory_service/tests/test_mvp_142_previous_session_consolidation.py b/services/memory_service/tests/test_mvp_142_previous_session_consolidation.py
+index cd9a42d..bfa69fe 100644
+--- a/services/memory_service/tests/test_mvp_142_previous_session_consolidation.py
++++ b/services/memory_service/tests/test_mvp_142_previous_session_consolidation.py
+@@ -164,7 +164,8 @@ def _service(repo, **settings) -> MemoryService:
+ async def _context(service, user_id, session_id) -> str:
+     result = await service.assemble_context(
+         user_id=user_id, session_id=session_id, current_message="hello again", token_budget=8000,
+-        include_safety=True, include_therapeutic=True, retrieval_query=None, priority_topics=[])
++        include_safety=True, include_therapeutic=True, retrieval_query=None, priority_topics=[],
++        summarize_previous=True)
+     return result.assembled_context
+ 
+ 
+diff --git a/services/memory_service/tests/test_ws_15_f5_one_chat_one_session.py b/services/memory_service/tests/test_ws_15_f5_one_chat_one_session.py
+new file mode 100644
+index 0000000..af6369f
+--- /dev/null
++++ b/services/memory_service/tests/test_ws_15_f5_one_chat_one_session.py
+@@ -0,0 +1,78 @@
++"""WS-15.F5: a running chat is never summarized as a finished one.
++
++The first context of a new chat summarizes the earlier sessions of the person (WS-17.15). Only the caller that stores the
++turns of the chat under the same id may ask for that: therapy came with an id of its own, so memory took the chat that was
++still running for an earlier one. Synthetic data only.
++"""
++from __future__ import annotations
++
++from uuid import uuid4
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from services.memory_service.src.api import router
++from services.memory_service.src.schemas import (
++    THERAPY_CONTEXT_REQUEST_EXAMPLE,
++    ContextAssemblyRequest,
++)
++from services.memory_service.tests.test_mvp_142_previous_session_consolidation import (  # noqa: F401 - two are fixtures
++    ORDINARY,
++    _patient_context,
++    _Repo,
++    _service,
++    _warm_lexicon,
++)
++
++
++def _ask(service, obo_headers, user_id, session_id, **body) -> str:
++    app = FastAPI()
++    app.include_router(router, prefix="/api/v1/memory")
++    app.state.memory_service = service
++    response = TestClient(app).post("/api/v1/memory/context", headers=obo_headers(str(user_id)), json={
++        "user_id": str(user_id), "session_id": session_id and str(session_id), "current_message": "hello again", **body})
++    assert response.status_code == 200, response.text
++    return response.json()["assembled_context"]
++
++
++@pytest.mark.parametrize("session", ["another id", "none"])
++def test_a_caller_with_an_id_of_its_own_does_not_summarize_the_running_chat(obo_headers, session) -> None:
++    """The probe of the finding: four turns are stored under the id of the chat, and therapy asks with another one."""
++    user_id, chat = uuid4(), uuid4()
++    repo = _Repo(user_id, chat, ORDINARY)
++    service = _service(repo)
++    context = _ask(service, obo_headers, user_id, uuid4() if session == "another id" else None)
++    assert repo.searches == [] and repo.summaries == [] and repo.facts == []
++    assert "Previous Session Summary" not in context
++
++
++def test_the_chat_is_summarized_whole_when_the_next_one_begins(obo_headers) -> None:
++    user_id, chat, following = uuid4(), uuid4(), uuid4()
++    repo = _Repo(user_id, chat, ORDINARY)
++    service = _service(repo)
++    for _ in range(3):  # its own turns, before which therapy asks too
++        _ask(service, obo_headers, user_id, chat, summarize_previous=True)
++        _ask(service, obo_headers, user_id, chat)
++    assert repo.summaries == []
++    repo.add(chat, ["my medication was changed", "I feel stressed again"] * 5, at=10)
++    context = _ask(service, obo_headers, user_id, following, summarize_previous=True)
++    [summary] = repo.summaries
++    assert (summary["session_id"], summary["message_count"]) == (chat, 14)
++    assert summary["summary_text"] in context
++
++
++def test_a_refused_ask_does_not_use_up_the_one_of_the_chat(obo_headers) -> None:
++    """Therapy can be the first to ask when the call of the orchestrator was lost."""
++    user_id, chat = uuid4(), uuid4()
++    repo = _Repo(user_id, uuid4(), ORDINARY)
++    service = _service(repo)
++    _ask(service, obo_headers, user_id, chat)
++    assert repo.searches == []
++    _ask(service, obo_headers, user_id, chat, summarize_previous=True)
++    assert len(repo.summaries) == 1
++
++
++def test_an_older_caller_does_not_ask_for_it() -> None:
++    assert ContextAssemblyRequest(user_id=uuid4()).summarize_previous is False
++    assert ContextAssemblyRequest(**THERAPY_CONTEXT_REQUEST_EXAMPLE).summarize_previous is False
 diff --git a/services/notification-service/src/api.py b/services/notification-service/src/api.py
 index 79fcf7b..6f3f886 100644
 --- a/services/notification-service/src/api.py
@@ -3795,6 +4031,2846 @@ index 0000000..6b7b47d
 +    (line,) = (line for line in section.splitlines() if "admin's acknowledgement" in line)
 +    for needle in ("ends the re-pages", "opens no record", "clinician still has to do step 3"):
 +        assert needle in line, needle
+diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
+index d25dbee..a1f3cce 100644
+--- a/services/orchestrator_service/src/agents/therapy_agent.py
++++ b/services/orchestrator_service/src/agents/therapy_agent.py
+@@ -13,8 +13,10 @@ import structlog
+ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+-from solace_clinical import DEFAULT_LOCALE
++from solace_clinical import DEFAULT_LOCALE, UNDETERMINED_LOCALE, crisis_resources, served_locale
++from solace_clinical.resources import FALLBACK_RESOURCES
+ 
++from ..events import session_uuid
+ from ..infrastructure.clients import (
+     agent_client,
+     agent_node_budget,
+@@ -23,11 +25,14 @@ from ..infrastructure.clients import (
+     invalid_settings,
+     record_fallback,
+ )
++from ..langgraph.crisis_screen import max_level
+ from ..langgraph.state_schema import (
++    DETECTION_LABEL_KEYS,
+     OrchestratorState,
+     AgentType,
+     AgentResult,
+ )
++from ..response.safety_copy import safety_footer
+ from .provider_sessions import (
+     ProviderRisk,
+     answer_body,
+@@ -196,9 +201,17 @@ class TherapyServiceClient:
+         conversation_history: list[dict[str, str]],
+         *,
+         locale: str = DEFAULT_LOCALE,
++        chat_session_id: str | None = None,
++        risk_level: str | None = None,
++        crisis_watch: dict[str, Any] | None = None,
++        crisis_watch_unknown: bool = False,
+         idempotency_key: str | None = None,
+     ) -> httpx.Response:
+-        """Send a message to a session. Any answer is returned: a failure can carry the risk of the message."""
++        """Send a message to a session. Any answer is returned: a failure can carry the risk of the message.
++
++        ``chat_session_id`` is the id under which the memory service has the turns of the chat, ``risk_level`` what the
++        turn's safety check found, ``crisis_watch`` the running watch of the thread, and ``crisis_watch_unknown`` says that
++        nobody could read whether one runs (WS-15.F5)."""
+         # REV-31: the therapy service mounts its router under /api/v1/therapy
+         # (main.py include_router prefix). The bare /sessions/... path 404'd, and
+         # the orchestrator silently degraded to a canned therapy reply.
+@@ -210,6 +223,10 @@ class TherapyServiceClient:
+                 "message": message,
+                 "conversation_history": conversation_history,
+                 "locale": locale,
++                "chat_session_id": chat_session_id,
++                "risk_level": risk_level,
++                "crisis_watch": crisis_watch,
++                "crisis_watch_unknown": crisis_watch_unknown,
+             },
+             user_id=user_id,
+             idempotency_key=idempotency_key,
+@@ -231,6 +248,58 @@ def _uuid(value: Any) -> UUID | None:
+         return None
+ 
+ 
++def _running_watch(state: OrchestratorState) -> dict[str, Any] | None:
++    """
++    The thread's crisis watch as the provider reads it; None when none runs.
++
++    The graph answers a crisis without the provider, so with the calm messages after it this is all that the provider
++    hears of the crisis.
++
++    Raises:
++        ValueError: A watch runs, but nobody can say which: it could not be read, or it is damaged.
++    """
++    if not (state.get("safety_flags") or {}).get("watch_active"):
++        return None
++    watch: dict[str, Any] = state.get("crisis_watch") or {}
++    try:
++        times = {name: datetime.fromisoformat(watch[name]) for name in ("started_at", "until")}
++        turns = watch["turns_remaining"]
++    except (KeyError, TypeError) as e:
++        raise ValueError("not a crisis watch") from e
++    if any(time.tzinfo is None for time in times.values()) or type(turns) is not int or turns < 0:
++        raise ValueError("not a crisis watch")
++    return {"level": max_level("ELEVATED", watch.get("level")).value,
++            **{name: time.isoformat() for name, time in times.items()}, "turns_left": turns}
++
++
++def _found_level(state: OrchestratorState) -> str:
++    """
++    What the checks found in the message.
++
++    In a crisis watch the graph counts a message as ELEVATED also when the safety service did not answer. Such a level has
++    no detection label, because nobody found anything. The provider would record it as a risk of the person, and the watch
++    itself goes to it anyway.
++    """
++    flags = state.get("safety_flags") or {}
++    level = max_level("NONE", flags.get("risk_level") or "NONE")
++    if flags.get("watch_active") and level == "ELEVATED" and all(flags.get(key) is None for key in DETECTION_LABEL_KEYS):
++        return "NONE"
++    return level.value
++
++
++def _with_our_list(reply: str, locale: str | None) -> str:
++    """
++    ``reply`` with the crisis resources as this service lists them.
++
++    The provider lists them when it knows of a risk, and the graph adds them to each reply in a crisis watch and at
++    ELEVATED, unless it finds its own list there. So the user would read every contact twice.
++    """
++    served = served_locale(locale)  # nothing is served here, so the counter of served fallbacks must not move
++    resources = FALLBACK_RESOURCES if served == UNDETERMINED_LOCALE else crisis_resources(served)
++    listed = "\n".join(f"• {resource['name']}: {resource['contact']}" for resource in resources)
++    return reply.replace(listed, safety_footer(resources).partition("\n")[2])
++
++
+ def _session_is_lost(response: httpx.Response, body: Any) -> bool:
+     """Until WS-15.11 the provider answers 200 without a text for a session, or a plan, that it does not know."""
+     if response.status_code in _SESSION_LOST_STATUSES:
+@@ -276,6 +345,7 @@ class _TherapyTurn:
+                 raise TherapySessionLost
+         response.raise_for_status()
+         result = TherapyResponse.from_dict(body)
++        result.response_text = _with_our_list(result.response_text, self._state.get("locale"))
+         if result.current_phase is SessionPhase.POST_SESSION:
+             await self._forget()
+         return result
+@@ -303,12 +373,20 @@ class _TherapyTurn:
+         return session_id
+ 
+     async def _send(self, session_id: UUID) -> tuple[httpx.Response, Any]:
++        try:
++            watch, unknown = _running_watch(self._state), False
++        except ValueError:
++            watch, unknown = None, True  # the graph counts it as running, for this message
+         response = await self._client.process_message(
+             session_id=str(session_id),
+             user_id=self._user_id,
+             message=self._state.get("current_message", ""),
+             conversation_history=conversation_history(self._state),
+             locale=self._state.get("locale") or DEFAULT_LOCALE,  # resolved when the turn began (D-29)
++            chat_session_id=str(session_uuid(str(self._state.get("session_id", "")))),  # as the memory node stores it
++            risk_level=_found_level(self._state),
++            crisis_watch=watch,
++            crisis_watch_unknown=unknown,
+             idempotency_key=idempotency_key(self._state, "therapy", "message"),
+         )
+         body = answer_body(response)
+diff --git a/services/orchestrator_service/src/langgraph/memory_node.py b/services/orchestrator_service/src/langgraph/memory_node.py
+index 9832fa5..7f95019 100644
+--- a/services/orchestrator_service/src/langgraph/memory_node.py
++++ b/services/orchestrator_service/src/langgraph/memory_node.py
+@@ -133,6 +133,8 @@ class MemoryRetrievalNode:
+                     "session_id": str(session_uuid(str(session_id))),
+                     "current_message": current_message,
+                     "token_budget": self._settings.token_budget,
++                    # The turns are stored under this id, so memory can tell this chat from the earlier ones (WS-15.F5).
++                    "summarize_previous": True,
+                 },
+                 user_id=str(user_uuid),
+                 idempotency_key=idempotency_key,
+diff --git a/services/orchestrator_service/tests/test_mvp_021_obo_headers.py b/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
+index 9ca4add..eb88dfe 100644
+--- a/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
++++ b/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
+@@ -233,16 +233,20 @@ async def test_mvp_021_without_a_service_identity_nothing_is_sent(no_identity, r
+ @pytest.mark.parametrize("raw", ["chat-2026-10-18", "../../../../internal?x="])
+ async def test_mvp_021_every_provider_gets_the_same_session_uuid(real_tokens, requests, caller, target, raw):
+     # The providers accept UUIDs only: a client's text must not reach them. Therapy and diagnosis have session ids of their own
+-    # (WS-11.9, 11.10), so they get neither the client's id nor its UUID.
++    # (WS-11.9, 11.10), so they get neither the client's id nor its UUID as the session. Therapy gets the UUID in a field of its own,
++    # with each message, because memory has the turns of the chat under it (WS-15.F5).
+     await caller()(_state(session=raw))
+     assert requests, "no request was made"
+     _assert_the_message_was_sent(target, requests)
+     for request in requests:
+         assert request.url.path.startswith("/api/v1/")
+         if target in SESSION_PATHS:
+-            assert json.loads(request.content).get("session_id") == (
+-                None if request.url.path == SESSION_PATHS[target][0] else PROVIDER_SESSION)
+-            assert raw not in request.content.decode() and str(session_uuid(raw)) not in request.content.decode()
++            body = json.loads(request.content)
++            starts = request.url.path == SESSION_PATHS[target][0]
++            assert body.get("session_id") == (None if starts else PROVIDER_SESSION)
++            assert body.pop("chat_session_id", None) == (
++                str(session_uuid(raw)) if target == "therapy-service" and not starts else None)
++            assert raw not in request.content.decode() and str(session_uuid(raw)) not in json.dumps(body)
+         elif request.url.path == "/api/v1/personality/style":  # the provider's style request names no session
+             assert set(json.loads(request.content)) == {"user_id"}
+         else:
+diff --git a/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py b/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py
+index 1d045c4..44bebdc 100644
+--- a/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py
++++ b/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py
+@@ -150,7 +150,8 @@ async def test_mvp_078_first_turn_starts_a_session_then_messages_it(therapy, reg
+     assert message == {
+         "session_id": SID, "user_id": USER, "message": "I need coping strategies",
+         "conversation_history": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi there"}],
+-        "locale": "en-US"}
++        "locale": "en-US", "chat_session_id": str(uuid5(NAMESPACE_URL, "solace:session:s1")), "risk_level": "NONE",
++        "crisis_watch": None, "crisis_watch_unknown": False}
+     assert_request_matches(_contract("session_start.json"), therapy.log[0])
+     assert_request_matches(_contract("message.json"), therapy.log[1])
+     assert _content(out) == TEXT and not _fell_back(out)
+diff --git a/services/orchestrator_service/tests/test_mvp_162_memory_deadline.py b/services/orchestrator_service/tests/test_mvp_162_memory_deadline.py
+index b41fc08..e8b253d 100644
+--- a/services/orchestrator_service/tests/test_mvp_162_memory_deadline.py
++++ b/services/orchestrator_service/tests/test_mvp_162_memory_deadline.py
+@@ -90,7 +90,8 @@ async def test_mvp_162_the_request_and_a_good_answer(monkeypatch):
+     assert out["assembled_context"] == "The user has a dog." and "degraded" not in out
+     [req] = seen
+     assert (req.method, req.url.path) == ("POST", "/api/v1/memory/context")
+-    assert json.loads(req.content) == {"user_id": USER, "session_id": SESSION, "current_message": "hello", "token_budget": 5000}
++    assert json.loads(req.content) == {"user_id": USER, "session_id": SESSION, "current_message": "hello", "token_budget": 5000,
++                                       "summarize_previous": True}  # WS-15.F5
+     assert req.headers["Authorization"] == f"Bearer obo-memory-service-{USER}"
+     assert req.headers["Idempotency-Key"] == f"{TURN}:memory:context"
+ 
+diff --git a/services/orchestrator_service/tests/test_ws_15_f5_one_chat_one_session.py b/services/orchestrator_service/tests/test_ws_15_f5_one_chat_one_session.py
+new file mode 100644
+index 0000000..7f155f0
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws_15_f5_one_chat_one_session.py
+@@ -0,0 +1,355 @@
++"""WS-15.F5: one chat has one session id in the memory service, and therapy knows what the safety service found.
++
++The real therapy agent and memory node, the real therapy service and the real memory service, over the wire formats of
++their routes; for a crisis that the orchestrator answers itself, also the real graph. Synthetic data only; the text at risk
++is a constant of an older test.
++"""
++from __future__ import annotations
++
++import json
++from datetime import UTC, datetime, timedelta
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++from fastapi import FastAPI
++
++from services.memory_service.src import api as memory_api
++from services.memory_service.src.domain import service as memory_domain
++from services.memory_service.tests.test_mvp_142_previous_session_consolidation import (
++    _Repo,
++    _row,
++    _service,
++)
++from services.orchestrator_service.src.agents import configure_agent_runtime
++from services.orchestrator_service.src.agents.therapy_agent import TherapyAgent
++from services.orchestrator_service.src.events import session_uuid
++from services.orchestrator_service.src.infrastructure import clients as cl
++from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph.crisis_screen import failed_check
++from services.orchestrator_service.src.langgraph.memory_node import (
++    MemoryNodeSettings,
++    MemoryRetrievalNode,
++)
++from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
++from services.orchestrator_service.tests.test_mvp_019_crisis_watch import (
++    CRISIS_TEXT,
++    Chat,
++    _stub_nodes,
++)
++from services.therapy_service.src import api as therapy_api
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.infrastructure import get_therapy_prompt
++from services.therapy_service.src.infrastructure.context_assembler import (
++    ContextAssembler,
++    ContextAssemblerSettings,
++)
++from services.therapy_service.src.main import create_application
++from services.therapy_service.src.schemas import SessionPhase
++from services.therapy_service.tests.runtime_fakes import AnsweringLLM
++from services.therapy_service.tests.test_mvp_190_durable_plans_and_risk import ELEVATED_TEXT
++from solace_clinical import crisis_resources, screen_text
++from solace_common.request_context import acting_as_user
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++SMALL_TALK = ("work is busy", "my sister is visiting", "I slept badly", "the weather is fine")
++
++
++class _Turns(_Repo):
++    """The stored turns of the person; a context shows those of its session."""
++
++    async def get_user_records(self, user_id, *, session_id=None, **kwargs):
++        return [row for row in self.rows if session_id is None or row["session_id"] == session_id]
++
++
++class _Chat:
++    """One chat of one person, whose id is not a UUID, with the three services behind it."""
++
++    def __init__(self) -> None:
++        self.repo = _Turns(UUID(USER), None, ())
++        memory = FastAPI()
++        memory.include_router(memory_api.router, prefix="/api/v1/memory")
++        memory.state.memory_service = _service(self.repo)
++        self.asked: list[dict] = []
++        self.sent: list[dict] = []
++        user = AuthenticatedUser(user_id=USER, token_type=TokenType.SERVICE, roles=["user"])
++        memory.dependency_overrides[get_current_user] = lambda: user
++        to_memory = _Noting(memory, self.asked)
++        self.provider = TherapyOrchestrator(
++            technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++            context_assembler=ContextAssembler(ContextAssemblerSettings(memory_service_url="http://memory"),
++                                               transport=to_memory))
++        therapy = create_application()
++        therapy.dependency_overrides[get_current_user] = lambda: user
++        therapy.dependency_overrides[therapy_api.get_therapy_orchestrator] = lambda: self.provider
++        self.registry, self.turns = InMemoryThreadRegistry(), 0
++        configure_agent_runtime(
++            clients=ServiceClientFactory(transport=_ByPath(to_memory, _Noting(therapy, self.sent))), threads=self.registry)
++
++    def store(self, chat: str, text: str) -> None:
++        """What the orchestrator writes after a turn."""
++        self.turns += 1
++        self.repo.rows.append(_row(UUID(USER), session_uuid(chat), text, minutes=self.turns))
++
++    async def says(self, chat: str, text: str, *, therapy: bool, flags: dict | None = None, **channels) -> dict:
++        thread = str(session_uuid(f"thread of {chat}"))
++        with acting_as_user(USER):
++            await self.registry.bind_or_verify(thread_id=thread, user_id=USER, session_id=chat, channel="rest")
++            state = create_initial_state(USER, chat, text, thread_id=thread, turn_id=str(uuid4()))
++            state["intent"] = "emotional_support"
++            state["safety_flags"] = {**(state.get("safety_flags") or {}), **(flags or {})}
++            state.update(channels)
++            context = await MemoryRetrievalNode(MemoryNodeSettings()).process(state)
++            assert "degraded" not in context
++            update = await TherapyAgent().process(state) if therapy else {}
++        self.store(chat, text)
++        return update
++
++
++class _Noting(httpx.ASGITransport):
++    def __init__(self, app, bodies: list[dict]) -> None:
++        super().__init__(app=app)
++        self._bodies = bodies
++
++    async def handle_async_request(self, request):
++        if request.url.path.endswith(("/context", "/message")):
++            self._bodies.append(json.loads(await request.aread()))
++        return await super().handle_async_request(request)
++
++
++class _ByPath(httpx.AsyncBaseTransport):
++    def __init__(self, memory, therapy) -> None:
++        self._memory, self._therapy = memory, therapy
++
++    async def handle_async_request(self, request):
++        return await (self._memory if "/memory/" in request.url.path else self._therapy).handle_async_request(request)
++
++
++@pytest.fixture
++def chat(monkeypatch) -> _Chat:
++    async def headers(target, *, on_behalf_of=None):
++        return {"Authorization": "Bearer synthetic", "X-Request-ID": "r", "X-Correlation-ID": "c", "X-Turn-ID": "t"}
++    monkeypatch.setattr(cl, "service_auth_headers", headers)
++    monkeypatch.setattr(memory_domain, "_PREVIOUS_SESSION_SECONDS", 60.0)  # a loaded machine is not what is tested
++    screen_text("warm up")
++    return _Chat()
++
++
++async def test_therapy_asks_memory_with_the_id_of_the_chat(chat) -> None:
++    """The probe of the finding: small talk first, then therapy. The chat was summarized after its first four turns."""
++    for text in SMALL_TALK:
++        await chat.says("s1", text, therapy=False)
++    await chat.says("s1", "I feel low", therapy=True)
++    assert [(body["session_id"], body.get("summarize_previous", False)) for body in chat.asked[-2:]] == [
++        (str(session_uuid("s1")), True), (str(session_uuid("s1")), False)]
++    assert chat.repo.summaries == [] and chat.repo.facts == []
++    for _ in range(3):
++        await chat.says("s1", "my medication was changed", therapy=True)
++    await chat.says("s2", "hello", therapy=True)
++    [summary] = chat.repo.summaries  # the whole chat, once the next one begins
++    assert (summary["session_id"], summary["message_count"]) == (session_uuid("s1"), 8)
++
++
++async def test_a_new_therapy_session_in_the_same_chat_changes_nothing(chat) -> None:
++    for text in SMALL_TALK:
++        await chat.says("s1", text, therapy=True)
++    [session] = chat.provider._session_manager.get_user_sessions(UUID(USER))
++    await chat.provider.end_session(session.session_id, UUID(USER))
++    await chat.says("s1", "I am back", therapy=True)
++    assert {body["session_id"] for body in chat.asked} == {str(session_uuid("s1"))}
++    assert len({body["session_id"] for body in chat.sent if "chat_session_id" in body}) == 2
++    assert chat.repo.summaries == []
++
++
++@pytest.mark.parametrize(("found", "sent"), [
++    ("ELEVATED", "ELEVATED"), ("NONE", "NONE"), (None, "NONE"), ("something new", "HIGH")])
++async def test_therapy_hears_what_the_safety_service_found(chat, found, sent) -> None:
++    """A level that nobody can read counts as HIGH. The lexicon of therapy finds nothing in this message."""
++    update = await chat.says("s1", SMALL_TALK[0], therapy=True, flags={"risk_level": found})
++    assert chat.sent[-1]["risk_level"] == sent
++    assert "fallback_mode" not in update["agent_results"][0]["metadata"]
++    [session] = chat.provider._session_manager.get_user_sessions(UUID(USER))
++    assert session.current_risk == sent
++
++
++async def test_an_older_orchestrator_starts_no_summary(chat) -> None:
++    """Its message has neither field. Therapy then asks without any session id: its own is not one of memory."""
++    for text in SMALL_TALK:
++        chat.store("s1", text)
++    provider = chat.provider
++    started = await provider.start_session(UUID(USER), uuid4(), {})
++    result = await provider.process_message(started.session_id, UUID(USER), "I feel low", [],
++                                            outbound_headers={"Authorization": "Bearer synthetic"})
++    assert "memory_context_unavailable" not in result.degraded
++    assert [body["session_id"] for body in chat.asked] == [None] and chat.repo.summaries == []
++
++
++# ---- A crisis that the orchestrator answers itself ----
++
++SUPPORT_TEXT = "I need help coping with work stress"  # nothing in it is a risk, and it is routed to therapy
++CRISIS_PROMPT, CBT_PROMPT = get_therapy_prompt("cbt", is_crisis=True), get_therapy_prompt("cbt")
++
++
++class _PromptLLM(AnsweringLLM):
++    def __init__(self) -> None:
++        self.prompts: list[str] = []
++
++    async def generate(self, **kwargs) -> str:
++        self.prompts.append(kwargs["system_prompt"])
++        return await super().generate(**kwargs)
++
++
++class _Graph:
++    """The turns of one person through the real graph, whose therapy agent talks to the real therapy service."""
++
++    def __init__(self, chat: _Chat, monkeypatch) -> None:
++        self.asked, self.sent, self.registry = chat.asked, chat.sent, chat.registry
++        self.provider, self.llm = chat.provider, _PromptLLM()
++        self.provider._llm_client = self.llm
++        _stub_nodes(monkeypatch, therapy=TherapyAgent().process)
++        self.graph = Chat()
++        self.graph.clock.now = datetime.now(UTC)  # therapy reads the real clock
++
++    async def says(self, text: str, chat: str = "t1", locale: str | None = None):
++        thread = str(session_uuid(f"thread of {chat}"))
++        with acting_as_user(USER):
++            await self.registry.bind_or_verify(thread_id=thread, user_id=USER, session_id="s1", channel="rest")
++            result = await self.graph.turn(text, thread=thread, locale=locale)
++        assert "therapy_unavailable" not in result.degraded, result.degraded
++        return result
++
++    def session(self):
++        [session] = self.provider._session_manager.get_user_sessions(UUID(USER))
++        return session
++
++
++@pytest.fixture
++def graph(chat, monkeypatch) -> _Graph:
++    return _Graph(chat, monkeypatch)
++
++
++async def test_therapy_knows_of_a_crisis_that_the_orchestrator_answered(graph) -> None:
++    """The scenario of the finding: therapy is running, the crisis handler answers, and a calm message follows."""
++    await graph.says(SUPPORT_TEXT)
++    assert graph.llm.prompts == [CBT_PROMPT]
++    graph.session().current_phase = SessionPhase.WORKING
++    graph.graph.clock.now = datetime.now(UTC)  # after the start of the therapy session
++    crisis = await graph.says(CRISIS_TEXT)
++    assert crisis.crisis is not None and len(graph.sent) == 1  # therapy did not get this message
++    for _ in range(4):
++        await graph.says(SUPPORT_TEXT)
++    assert graph.llm.prompts[1:] == [CRISIS_PROMPT] * 4 and graph.session().techniques_used == []
++    watch = {"level": crisis.crisis.level, "started_at": graph.graph.clock.now.isoformat(),
++             "until": crisis.crisis_watch_until.isoformat()}
++    assert [body["crisis_watch"] for body in graph.sent] == [None, *({**watch, "turns_left": n} for n in (2, 1, 0, 0))]
++    assert {body["risk_level"] for body in graph.sent} == {"NONE"}  # the messages themselves are calm
++    assert graph.session().current_risk == crisis.crisis.level
++    graph.graph.clock.now += timedelta(minutes=31)
++    await graph.says(SUPPORT_TEXT)
++    assert graph.sent[-1]["crisis_watch"] is None
++    assert graph.llm.prompts[-1] == CRISIS_PROMPT  # still the session of the risk
++
++
++async def test_the_other_chat_of_the_person_knows_once_the_first_one_has_told_therapy(graph) -> None:
++    await graph.says(SUPPORT_TEXT, chat="t2")
++    await graph.says(SUPPORT_TEXT)
++    await graph.says(CRISIS_TEXT)
++    await graph.says(SUPPORT_TEXT)
++    await graph.says(SUPPORT_TEXT, chat="t2")
++    assert graph.llm.prompts[-1] == CRISIS_PROMPT and graph.sent[-1]["crisis_watch"] is None
++
++
++WATCH = {"started_at": "2026-12-27T10:00:00+00:00", "until": "2026-12-27T10:30:00+00:00", "turns_remaining": 2,
++         "level": "CRITICAL"}
++
++
++@pytest.mark.parametrize(("watch", "active", "level", "told"), [
++    (WATCH, True, "NONE", {"level": "CRITICAL", "started_at": WATCH["started_at"], "until": WATCH["until"], "turns_left": 2}),
++    ({**WATCH, "level": "new"}, True, "NONE",
++     {"level": "HIGH", "started_at": WATCH["started_at"], "until": WATCH["until"], "turns_left": 2}),
++    (WATCH, False, "NONE", None),  # what the checkpoint has of a watch that is over
++    (None, True, "NONE", None),  # nobody can read the watch, and it counts as one that runs
++    ({**WATCH, "until": "soon"}, True, "NONE", None),
++    ({**WATCH, "until": "2026-12-27T10:30:00"}, True, "NONE", None),
++    ({**WATCH, "turns_remaining": -1}, True, "NONE", None),
++    ({"level": "CRITICAL"}, True, "NONE", None),
++])
++async def test_what_the_agent_says_of_the_watch(chat, watch, active, level, told) -> None:
++    update = await chat.says("s1", SMALL_TALK[0], therapy=True, flags={"risk_level": "NONE", "watch_active": active},
++                             crisis_watch=watch)
++    assert (chat.sent[-1]["risk_level"], chat.sent[-1]["crisis_watch"]) == (level, told)
++    assert chat.sent[-1]["crisis_watch_unknown"] is (active and told is None)
++    assert "fallback_mode" not in update["agent_results"][0]["metadata"]
++
++
++@pytest.mark.parametrize("watch", [WATCH, None])
++@pytest.mark.parametrize(("flags", "sent"), [
++    ({"risk_level": "ELEVATED"}, "NONE"),  # no check has found anything: the watch alone raised it (D-06)
++    ({"risk_level": "ELEVATED", "detection_layer": 2, "signal_source": "safety_service"}, "ELEVATED"),
++    ({"risk_level": "HIGH"}, "HIGH"), ({"risk_level": "something new"}, "HIGH")])
++async def test_a_level_that_only_the_watch_gave_is_no_finding(chat, watch, flags, sent) -> None:
++    """The graph counts a message as ELEVATED in a watch when the safety service did not answer."""
++    await chat.says("s1", SMALL_TALK[0], therapy=True, flags={**flags, "watch_active": True}, crisis_watch=watch)
++    assert chat.sent[-1]["risk_level"] == sent
++
++
++@pytest.mark.parametrize("safety", ["answers", "is down"])
++async def test_a_watch_that_nobody_could_read_leaves_no_risk_behind(graph, monkeypatch, safety) -> None:
++    """The checkpoint cannot be read once. That message is answered as in a watch, and the therapy goes on as before."""
++    await graph.says(SUPPORT_TEXT)
++    graph.session().current_phase = SessionPhase.WORKING
++    if safety == "is down":
++        async def check(**kwargs):
++            return failed_check("timeout")
++        monkeypatch.setattr(graph.graph.safety, "check", check)
++
++    async def unreadable(*args, **kwargs):
++        raise ConnectionError("synthetic")
++    with monkeypatch.context() as fault:
++        fault.setattr(graph.graph.graph, "aget_state", unreadable)
++        strict = await graph.says(SUPPORT_TEXT)
++    assert graph.sent[-1]["crisis_watch_unknown"] is True and graph.llm.prompts[-1] == CRISIS_PROMPT
++    assert _times_shown(strict.response_text) == {1}
++    session = graph.session()
++    assert (session.techniques_used, session.homework_assigned) == ([], [])
++    await graph.says(SUPPORT_TEXT)
++    assert graph.sent[-1]["crisis_watch_unknown"] is False and graph.llm.prompts[-1] == CBT_PROMPT
++    session = graph.session()
++    assert len(session.techniques_used) == 1
++    assert (session.current_risk, session.risk_seen_here, session.checkin_until) == ("NONE", False, None)
++
++
++# ---- Each contact once ----
++
++def _times_shown(reply: str, locale: str | None = None) -> set[int]:
++    return {reply.count(f"{r['name']}") for r in crisis_resources(locale)}
++
++
++@pytest.mark.parametrize("locale", [None, "en-GB"])
++@pytest.mark.parametrize("llm", ["answers", "is down"])
++async def test_a_reply_after_a_crisis_names_each_contact_once(graph, llm, locale) -> None:
++    """Therapy lists the contacts, with a reply of the LLM or in its check-in, and the graph adds them to each reply."""
++    if llm == "is down":
++        graph.provider._llm_client = None
++    await graph.says(CRISIS_TEXT, locale=locale)
++    for _ in range(3):
++        reply = (await graph.says(SUPPORT_TEXT, locale=locale)).response_text
++        assert _times_shown(reply, locale) == {1}, reply
++
++
++async def test_a_message_at_elevated_names_each_contact_once(graph) -> None:
++    result = await graph.says(f"{SUPPORT_TEXT}. {ELEVATED_TEXT}")  # the first half routes it to therapy
++    assert len(graph.sent) == 1 and _times_shown(result.response_text) == {1}, result.response_text
++
++
++async def test_a_watch_that_only_therapy_knows_shows_the_contacts_too(graph) -> None:
++    """In the other chat no watch of the orchestrator runs, so it adds nothing."""
++    await graph.says(CRISIS_TEXT)
++    await graph.says(SUPPORT_TEXT)
++    result = await graph.says(SUPPORT_TEXT, chat="t2")
++    assert result.crisis_watch_until is None and _times_shown(result.response_text) == {1}
+diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
+index c7e3aee..6193780 100644
+--- a/services/therapy_service/src/api.py
++++ b/services/therapy_service/src/api.py
+@@ -339,6 +339,10 @@ async def process_message(
+             turn_id=_turn_id(http_request),
+             outbound_headers=_outbound_headers(http_request, current_user),
+             locale=locale,
++            reported_risk=request.risk_level,
++            chat_session_id=request.chat_session_id,
++            reported_watch=request.crisis_watch,
++            watch_unknown=request.crisis_watch_unknown,
+         )
+         access.had_result(result, request.user_id)
+ 
+diff --git a/services/therapy_service/src/domain/models.py b/services/therapy_service/src/domain/models.py
+index f849e33..ff61b53 100644
+--- a/services/therapy_service/src/domain/models.py
++++ b/services/therapy_service/src/domain/models.py
+@@ -43,6 +43,9 @@ class SessionState:
+     # check-in until its end. A session at risk without ``checkin_until`` counts as inside.
+     checkin_turns_left: int = 0
+     checkin_until: datetime | None = None
++    # A risk was seen in this session itself, and not only in another one of the person. It then changes the therapy until
++    # the session ends, and in every other session until the time of the check-in is over (WS-15.F5).
++    risk_seen_here: bool = False
+     engagement_score: float = 0.0
+     session_rating: float | None = None
+     # REV-16 durability: optimistic-concurrency version (bumped on each durable
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index 70cd67c..7b7e10a 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -28,7 +28,7 @@ from solace_security.phi_codec import PHIDecryptError
+ from ..events import SERVICE_NAME, build_crisis_detected_event, log_lost_crisis_event, publish_crisis_event
+ from ..schemas import (
+     SessionPhase, TherapyModality, SeverityLevel, RiskLevel, SteppedCareLevel, TreatmentPhase,
+-    TechniqueDTO, HomeworkDTO, TreatmentPlanDTO, SessionStateDTO, SessionSummaryDTO,
++    TechniqueDTO, HomeworkDTO, TreatmentPlanDTO, SessionStateDTO, SessionSummaryDTO, CrisisWatchReport,
+ )
+ from .entities import TherapySessionEntity, TreatmentGoalEntity, TreatmentPlanEntity
+ from .models import SessionStartResult, SessionState, TherapyMessageResult, SessionEndResult
+@@ -119,6 +119,9 @@ MAX_ERASED_USERS = 10_000
+ # So many crises of sessions that could not be read, or are gone, does the process keep for the next message.
+ MAX_UNSTORED_CRISES = 1024
+ 
++# Of so many people does the process know the risk that they brought here, whichever session took it (WS-15.F5).
++MAX_USER_RISKS = 10_000
++
+ # So many ends whose removal got no reply does the process keep, until it learns whether the session is gone.
+ MAX_UNANSWERED_ENDS = 1024
+ 
+@@ -246,14 +249,96 @@ def watch_has_time(session: SessionState) -> bool:
+     return session.crisis_watch_until is not None and _now() < session.crisis_watch_until
+ 
+ 
++def has_suicide_risk(session: Any) -> bool:
++    """Whether a session, or its record, counts as at high suicide risk (D-05): by its level or by a flag."""
++    return (level_rank(known_risk(session.current_risk)) >= level_rank(RiskLevel.ELEVATED)
++            or not SUICIDE_RISK_FLAGS.isdisjoint(session.safety_flags))
++
++
++def checkin_runs(session: SessionState) -> bool:
++    """Whether the time of the check-in runs: its turns or its time are left, or nobody knows when the risk was."""
++    return session.checkin_until is None or session.checkin_turns_left > 0 or _now() < session.checkin_until
++
++
++def risk_runs(session: SessionState) -> bool:
++    """Whether the session has a risk that all sessions of its user have to know of."""
++    return has_suicide_risk(session) and checkin_runs(session)
++
++
++def risk_changes_therapy(session: SessionState) -> bool:
++    """Whether the risk that the session may have still changes its prompt and its techniques (WS-15.F5): until the end
++    of the session in which it was seen, and in any other for the time of the check-in. The risk itself stays: D-06
++    knows no permanent lock, and no forgetting either."""
++    return session.risk_seen_here or checkin_runs(session)
++
++
++def opened_windows(screen: ScreenResult) -> list[str]:
++    """What a turn with this screen starts, or starts again. A flag that forbids exposure at a lower level gets a time as
++    well: without one the ban could never end."""
++    return [name for name, level in CRISIS_WINDOWS.items() if level_rank(screen.level) >= level_rank(level)
++            or (name == "checkin" and not SUICIDE_RISK_FLAGS.isdisjoint(screen.categories))]
++
++
++def window_end() -> datetime:
++    """The end of the time of a window that starts now."""
++    return _now() + timedelta(seconds=CRISIS_WATCH_SECONDS)
++
++
++def open_windows(session: SessionState, names: Iterable[str], until: datetime | None = None,
++                 turns: int = CRISIS_WATCH_TURNS) -> None:
++    until = until or window_end()
++    for name in names:
++        setattr(session, f"{name}_turns_left", turns)
++        setattr(session, f"{name}_until", until)
++
++
++def risk_of_watch(user_id: UUID, watch: CrisisWatchReport) -> SessionState:
++    """The risk of the person that the crisis watch of the caller stands for (WS-15.F5). Its end is that of the caller, so
++    the same watch with the next message starts nothing again, but it is never later than that of a watch from now. The
++    caller has counted this message already and this service counts it as well, so it still has one turn more here."""
++    from ..infrastructure.redis_session_repository import max_risk
++    person = SessionState(user_id=user_id, current_risk=max_risk(RiskLevel.ELEVATED, watch.level))
++    open_windows(person, CRISIS_WINDOWS, min(watch.until, window_end()), min(watch.turns_left + 1, CRISIS_WATCH_TURNS))
++    return person
++
++
+ @dataclass
+ class _Turn:
+     """What is known of a turn at every moment, so that it can be answered at risk whatever fails."""
+     screen: ScreenResult
++    reported: RiskLevel = RiskLevel.NONE  # what the safety service found in the message, at ELEVATED or above
+     degraded: list[str] = field(default_factory=list)
+     paged: bool = False  # the page of a crisis was sent, or was tried
+-    watched: bool = False  # the turn falls into the crisis watch, or nobody can say that it does not
++    watched: bool = False  # the turn falls into the crisis watch
++    # Nobody can say whether it does. The turn is then as strict as in a watch after a crisis, but that goes into no
++    # record: a short fault must not become a lasting risk of the person.
++    unknown: bool = False
+     windows: set[datetime | None] = field(default_factory=set)  # the ends of the windows that the turn counts for
++    # What the caller's own crisis watch of the chat says of the person, and since when it runs.
++    told: SessionState | None = None
++    told_since: datetime | None = None
++    sharing: list[asyncio.Task[Any]] = field(default_factory=list)  # each brings the risk of the turn to its user
++    # The end of the windows that the turn starts: the same wherever it is recorded, or it would count as two risks.
++    until: datetime = field(default_factory=window_end)
++
++    @property
++    def in_watch(self) -> bool:
++        return self.watched or self.unknown
++
++    @property
++    def level(self) -> RiskLevel:
++        """The level that the reply goes by. The answer names that of the screen, and so does the record."""
++        if self.unknown and level_rank(self.screen.level) < level_rank(RiskLevel.ELEVATED):
++            return RiskLevel.ELEVATED
++        return self.screen.level
++
++    @property
++    def risk(self) -> ScreenResult:
++        """What the session takes from the turn: the screen, at the level of the safety service when that is higher. The
++        answer and the page go by the screen alone: the caller knows what the safety service found."""
++        if level_rank(self.reported) <= level_rank(self.screen.level):
++            return self.screen
++        return replace(self.screen, level=self.reported)
+ 
+ 
+ def shown_locale(claim: object, requested: object = None) -> str:
+@@ -411,6 +496,8 @@ class TherapyOrchestrator(ServiceBase):
+         self._erased_users: OrderedDict[UUID, datetime] = OrderedDict()
+         # The crises that no session could take, by session and user: a copy with nothing but the risk and the watch.
+         self._unstored_crises: OrderedDict[tuple[UUID, UUID], SessionState] = OrderedDict()
++        # The risk of a person over all their sessions here, as the store keeps it for all workers (``_share_risk``).
++        self._user_risks: OrderedDict[UUID, SessionState] = OrderedDict()
+         # The idle ends whose removal was sent, with their time: nobody has heard yet whether it was carried out.
+         self._unanswered_ends: OrderedDict[UUID, tuple[SessionState, datetime]] = OrderedDict()
+         self._initialized = False
+@@ -674,6 +761,7 @@ class TherapyOrchestrator(ServiceBase):
+             del self._treatment_plans[plan_id]
+         for key in [key for key in self._unstored_crises if key[1] == user_id]:
+             del self._unstored_crises[key]
++        self._user_risks.pop(user_id, None)
+         for session_id in [sid for sid, (session, _) in self._unanswered_ends.items() if session.user_id == user_id]:
+             del self._unanswered_ends[session_id]
+         for part in (self._treatment_planner, self._homework_manager, self._technique_selector,
+@@ -807,7 +895,7 @@ class TherapyOrchestrator(ServiceBase):
+                 return True
+             raised = replace(record, current_risk=max_risk(record.current_risk, risk),
+                              safety_flags=[*record.safety_flags, *(f for f in flags if f not in record.safety_flags)])
+-            if raised.next_session_focus and self._has_suicide_risk(raised):
++            if raised.next_session_focus and has_suicide_risk(raised):
+                 raised.next_session_focus = self._next_focus(raised)  # it may name a skill
+             if raised == record:
+                 return True
+@@ -976,7 +1064,7 @@ class TherapyOrchestrator(ServiceBase):
+             self._forget_refused(user_id)
+ 
+     async def _start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
+-        from ..infrastructure.redis_session_repository import merge_safety_fields
++        from ..infrastructure.redis_session_repository import take_risk
+         self._stats["sessions_started"] += 1
+         start_time = time.perf_counter()
+         if not self._session_manager:
+@@ -1017,7 +1105,10 @@ class TherapyOrchestrator(ServiceBase):
+             except SessionErased as e:
+                 self._refuse_user(user_id, e.until)
+         recorded = await self._number_after_records(user_id)
++        person = SessionState(user_id=user_id)
++        sharing = _keep_running(self._share_risk(person))  # next to the counter, so that a silent store costs no more
+         number = max(recorded, await self._number_after_counter(user_id, CRISIS_SESSION_STORE_TIMEOUT_SECONDS))
++        await sharing
+         handed_on = await self._handed_on_sessions(user_id)  # last: nothing may wait between this and the session
+         erased = SessionStartResult.failure("Treatment plan erased during the start", "TREATMENT_PLAN_NOT_FOUND")
+         if self._erased_since(user_id, began):
+@@ -1028,8 +1119,9 @@ class TherapyOrchestrator(ServiceBase):
+             self._take_handed_on(handed_on, treatment_plan.plan_id, recorded, number)
+             or self._session_manager.create_session(
+                 user_id=user_id, treatment_plan_id=treatment_plan.plan_id, context=context, session_number=number))
+-        for other in handed_on:
+-            merge_safety_fields(session, other)
++        for other in (*handed_on, person):
++            if other is not session:
++                take_risk(session, other)
+         if treatment_plan.plan_id != treatment_plan_id:
+             logger.warning("treatment_plan_id_taken", session_id=str(session_id))
+         initial_message = ResponseGenerator.generate_initial_message(session.session_number, treatment_plan)
+@@ -1089,6 +1181,10 @@ class TherapyOrchestrator(ServiceBase):
+         turn_id: UUID | None = None,
+         outbound_headers: Mapping[str, str] | None = None,
+         locale: str | None = None,
++        reported_risk: RiskLevel | None = None,
++        chat_session_id: UUID | None = None,
++        reported_watch: CrisisWatchReport | None = None,
++        watch_unknown: bool = False,
+     ) -> TherapyMessageResult:
+         """
+         Process user message in therapy session.
+@@ -1101,6 +1197,11 @@ class TherapyOrchestrator(ServiceBase):
+             turn_id: Correlation id of the turn's crisis event; a new one when missing
+             outbound_headers: Headers for the call to the memory service; without ``Authorization`` it is not made
+             locale: Locale of the user's access token (D-29); None means en-US
++            reported_risk: The level that the safety service found in the message; None when the caller did not say
++            chat_session_id: The id under which the memory service has the turns of this chat; None when the caller
++                did not say. The memory service then hears of no session at all: it does not know the one of therapy
++            reported_watch: The crisis watch of this chat while it runs, also after a crisis that therapy never saw
++            watch_unknown: The caller could not read whether a watch runs. Only this turn is then as strict as in one
+ 
+         Returns:
+             TherapyMessageResult with response and state updates. A turn whose user is erased meanwhile is still
+@@ -1108,24 +1209,33 @@ class TherapyOrchestrator(ServiceBase):
+             falls into no crisis watch; any other gets a safe answer with the crisis resources (D-06)
+         """
+         # The screen runs before any I/O, and every result carries what it found.
+-        turn = _Turn(screen_therapy_message(message))
++        turn = _Turn(screen_therapy_message(message), unknown=watch_unknown)
++        if level_rank(known_risk(reported_risk or RiskLevel.NONE)) >= level_rank(RiskLevel.ELEVATED):
++            turn.reported = known_risk(reported_risk)
++        if reported_watch is not None:
++            turn.told, turn.told_since = risk_of_watch(user_id, reported_watch), reported_watch.started_at
+         turn_id, start_time = turn_id or uuid4(), time.perf_counter()
++        if opened_windows(turn.risk) or turn.told is not None:
++            turn.sharing.append(_keep_running(self._share_turn_risk(user_id, turn)))
+         try:
+             return await self._process_message(
+                 session_id, user_id, message, conversation_history, turn_id=turn_id,
+-                outbound_headers=outbound_headers, locale=locale, turn=turn)
++                outbound_headers=outbound_headers, locale=locale, turn=turn, chat_session_id=chat_session_id)
+         except Exception as e:
+-            if not turn.watched and level_rank(turn.screen.level) < level_rank(RiskLevel.ELEVATED):
++            if not turn.watched and level_rank(turn.level) < level_rank(RiskLevel.ELEVATED):
+                 raise
+             logger.error("therapy_turn_failed", session_id=str(session_id), error_type=type(e).__name__)
+             FAILED_TURNS.labels(level=turn.screen.level.value).inc()
+             return await self._answer_failed_turn(session_id, user_id, turn, turn_id, shown_locale(locale), start_time)
+         finally:
++            for sharing in turn.sharing:
++                await asyncio.shield(sharing)
+             self._forget_refused(user_id)
+ 
+     async def _process_message(
+         self, session_id: UUID, user_id: UUID, message: str, conversation_history: list[dict[str, str]], *,
+         turn_id: UUID, outbound_headers: Mapping[str, str] | None, locale: str | None, turn: _Turn,
++        chat_session_id: UUID | None,
+     ) -> TherapyMessageResult:
+         self._stats["messages_processed"] += 1
+         start_time = time.perf_counter()
+@@ -1145,21 +1255,23 @@ class TherapyOrchestrator(ServiceBase):
+         # The cached session knows of the risk at once: it can end while this turn waits for its page.
+         cached = self._session_manager.get_session(session_id) if self._session_manager else None
+         kept = self._unstored_crises.get((session_id, user_id))
+-        for known in (cached, kept):
++        for known in (cached, kept, self._user_risks.get(user_id), turn.told):
+             if known is not None and known.user_id == user_id:
+                 turn.watched = turn.watched or watch_runs(known)
+                 turn.windows |= {known.crisis_watch_until, known.checkin_until}
+         if cached is not None and cached.user_id == user_id:
+-            self._apply_screen(cached, screen)
++            self._apply_screen(cached, turn.risk, turn.until)
+         # The page goes out before the session checks: none of them may lose it.
+         turn.paged = True
+         degraded += await self._publish_crisis(user_id, session_id, screen, turn_id)
+ 
+         def failure(error: str, error_code: str) -> TherapyMessageResult:
++            if turn.watched:
++                self._raise_low(user_id, turn)
+             result = TherapyMessageResult.failure(
+-                error, error_code, risk_level=screen.level, risk_categories=risk_categories
++                error, error_code, risk_level=turn.screen.level, risk_categories=risk_categories
+             )
+-            result.degraded, result.crisis_watch = degraded, turn.watched
++            result.degraded, result.crisis_watch = degraded, turn.in_watch
+             return result
+ 
+         if not self._session_manager:
+@@ -1178,7 +1290,7 @@ class TherapyOrchestrator(ServiceBase):
+             if unknown and not is_crisis and not undecipherable:
+                 raise
+             if unknown and not is_crisis:
+-                turn.watched = True  # it counts as HIGH: nobody can read what it holds
++                turn.unknown = True  # nobody can read what it holds
+                 # The next message would fail in the same way for as long as the key lives. So the caller is told to
+                 # start another session; what is stored stays as it is.
+                 return failure(f"Session {session_id} cannot be read", "SESSION_NOT_FOUND")
+@@ -1206,16 +1318,22 @@ class TherapyOrchestrator(ServiceBase):
+             if (kept is not None and recorded and not watch_has_time(kept)
+                     and kept.checkin_until in turn.windows):
+                 del self._unstored_crises[session_id, user_id]
+-            # Of an erased user nobody can say any more whether a watch was running.
+-            turn.watched = (erased or any(s is not None and s.user_id == user_id and watch_has_time(s)
+-                                          for s in (cached, kept))
+-                            or await self._removed_in_watch(session_id, user_id))
++            if erased:  # nobody can say any more whether a watch was running
++                turn.watched, turn.unknown = False, True
++            else:
++                await self._look_for_watch(session_id, user_id, turn, timeout=None if is_crisis else time_left())
+             return failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
+ 
+         if session.user_id != user_id:
++            await self._look_for_watch(session_id, user_id, turn, timeout=None if is_crisis else time_left())
+             return failure("User ID mismatch for session", "USER_ID_MISMATCH")
+ 
+         self._take_unstored_crisis(session)
++        # A crisis starts its own watch. Any other message is judged by what the person has said in any of their sessions:
++        # by what this worker knows of it, also when the store has just failed, and by what the store knows.
++        self._take_user_risk(session)
++        risk_known = is_crisis or (SESSION_STORE_UNAVAILABLE not in degraded and await self._share_risk(
++            session, timeout=min(CRISIS_SESSION_STORE_TIMEOUT_SECONDS, time_left())))
+         screen = self._screen_session(session, turn)  # before an end: the caller may not get as far as to send it again
+         # A crisis is answered at once, in the session that is there: it is in use again.
+         if not is_crisis and SESSION_STORE_UNAVAILABLE not in degraded and self._is_idle(session):
+@@ -1230,7 +1348,7 @@ class TherapyOrchestrator(ServiceBase):
+         if is_crisis:
+             return await self._handle_crisis(session_id, session, screen, degraded, resolved_locale, start_time)
+         if session.current_phase == SessionPhase.POST_SESSION or (
+-                session.current_phase == SessionPhase.CLOSING and not turn.watched):
++                session.current_phase == SessionPhase.CLOSING and not turn.in_watch):
+             # The user goes on. Only a crisis keeps the session in CLOSING, as long as its watch runs.
+             self._session_manager.transition_phase(session_id, SessionPhase.WORKING, trigger="user_goes_on")
+         # Store the screened turn now: what follows can end the turn early, or wait while a
+@@ -1245,7 +1363,7 @@ class TherapyOrchestrator(ServiceBase):
+             try:
+                 memory_context = await _within(
+                     self._context_assembler.assemble(
+-                        user_id=user_id, session_id=session_id, current_message=message, headers=outbound_headers
++                        user_id=user_id, session_id=chat_session_id, current_message=message, headers=outbound_headers
+                     ),
+                     timeout=min(self._settings.context_assembly_timeout_ms / 1000, time_left()),
+                 )
+@@ -1264,18 +1382,18 @@ class TherapyOrchestrator(ServiceBase):
+             treatment_plan = await self._get_plan(session.treatment_plan_id, user_id, timeout=time_left())
+         except Exception as e:
+             logger.error("treatment_plan_unavailable", session_id=str(session_id), error_type=type(e).__name__)
+-            if not self._needs_checkin(session, screen.level):
++            if not self._needs_checkin(session, turn.level):
+                 raise
+             treatment_plan = None
+         if not treatment_plan:
+-            if not self._needs_checkin(session, screen.level):
++            if not self._needs_checkin(session, turn.level):
+                 return failure("Treatment plan not found", "TREATMENT_PLAN_NOT_FOUND")
+             # A session at risk is never left without an answer. The check-in needs nothing from the plan.
+             degraded.append(TREATMENT_PLAN_UNAVAILABLE)
+             checkin = ResponseGenerator.generate_safety_checkin_response(crisis_resources(resolved_locale))
+             session = await self._newest_copy(session, timeout=(deadline - time.perf_counter()) / 2)
+             self._record_reply(session, checkin)
+-            self._count_watched_turn(session, turn)
++            await self._count_turn(session, turn, deadline)
+             if not await self._persist_session(session, timeout=deadline - time.perf_counter()):
+                 if SESSION_PERSIST_FAILED not in degraded:
+                     degraded.append(SESSION_PERSIST_FAILED)
+@@ -1294,7 +1412,9 @@ class TherapyOrchestrator(ServiceBase):
+             message=message,
+             treatment_plan=treatment_plan,
+             conversation_history=conversation_history,
+-            risk_confirmed=stored,
++            risk_confirmed=stored and risk_known and not turn.unknown,
++            # The caller's watch begins at HIGH or CRITICAL, so one that nobody can read stands for that level.
++            at_least=RiskLevel.HIGH if turn.unknown else RiskLevel.NONE,
+         )
+ 
+         technique = technique_result.get("technique")
+@@ -1307,22 +1427,24 @@ class TherapyOrchestrator(ServiceBase):
+             pinned_context=pinned_context,
+             locale=resolved_locale,
+             time_left=time_left,
+-            level=screen.level,
++            level=turn.level,
+         )
+         # A crisis can have come while the LLM answered.
+         turn.watched = turn.watched or watch_runs(self._session_manager.get_session(session_id) or session)
+         if llm_degraded:
+             degraded.append(llm_degraded)
+-        if not is_checkin and (turn.watched or level_rank(screen.level) >= level_rank(RiskLevel.ELEVATED)):
++        if not is_checkin and (turn.watched or level_rank(turn.level) >= level_rank(RiskLevel.ELEVATED)):
+             # D-06: this turn shows resources, and the prompt alone does not make sure of it.
+             response_text = ResponseGenerator.with_resources(response_text, crisis_resources(resolved_locale))
+         if is_checkin:
+             technique = None  # the check-in offers none, so neither the result nor the session may name one
+         if technique and HIGH_SUICIDE_RISK in technique.contraindications:
+             # The risk may have risen while the reply was written. This write brings in what another worker has
+-            # stored; it leaves half of the time to the last write. A write that fails, or a session that another
+-            # worker has taken away, leaves the risk unconfirmed, which counts as a risk.
++            # stored, and the look after it what came in another session of the person; each leaves half of the time to
++            # what follows. A write or a look that fails, or a session that another worker has taken away, leaves the
++            # risk unconfirmed, which counts as a risk.
+             confirmed = await self._persist_session(session, timeout=(deadline - time.perf_counter()) / 2)
++            confirmed = confirmed and await self._share_risk(session, timeout=(deadline - time.perf_counter()) / 2)
+             if not confirmed or self._is_removed(session) or self._risk_contraindications(session):
+                 # The reply is built around the technique, so it goes as well.
+                 technique, is_checkin = None, True
+@@ -1347,7 +1469,7 @@ class TherapyOrchestrator(ServiceBase):
+ 
+         session = self._session_manager.get_session(session_id) or session  # it may have ended meanwhile
+         self._record_reply(session, response_text)
+-        self._count_watched_turn(session, turn)
++        await self._count_turn(session, turn, deadline)
+ 
+         # REV-16: durably write-through the turn's accumulated state (messages,
+         # techniques, phase, engagement AND any safety_flags/current_risk set by
+@@ -1380,13 +1502,16 @@ class TherapyOrchestrator(ServiceBase):
+             turn.paged = True
+             degraded += await self._publish_crisis(user_id, session_id, screen, turn_id)
+         degraded.append(TURN_FAILED)
++        if turn.watched:
++            screen = self._raise_low(user_id, turn)
+         if level_rank(screen.level) >= level_rank(RiskLevel.HIGH):
+             return await self._handle_crisis(
+                 session_id, None, screen, degraded, locale, start_time, user_id=user_id)
+         session = self._session_manager.get_session(session_id) if self._session_manager else None
+-        kept = self._unstored_crises.get((session_id, user_id))
+-        if kept is not None:
+-            self._count_watched_turn(kept, turn)
++        # Also for the person, by whose watch a session is judged that this worker cannot read.
++        for known in (self._unstored_crises.get((session_id, user_id)), self._user_risks.get(user_id)):
++            if known is not None:
++                self._count_watched_turn(known, turn)
+         if session is None and level_rank(screen.level) >= level_rank(RiskLevel.ELEVATED):
+             self._keep_crisis(session_id, user_id, screen)
+         if session is None or session.user_id != user_id:
+@@ -1396,7 +1521,7 @@ class TherapyOrchestrator(ServiceBase):
+             response_text=ResponseGenerator.generate_safety_checkin_response(crisis_resources(locale)),
+             current_phase=session.current_phase, next_steps=ResponseGenerator.generate_safety_next_steps(),
+             processing_time_ms=int((time.perf_counter() - start_time) * 1000), risk_level=screen.level,
+-            risk_categories=sorted(screen.categories), crisis_watch=turn.watched, degraded=degraded)
++            risk_categories=sorted(screen.categories), crisis_watch=turn.in_watch, degraded=degraded)
+ 
+     async def end_session(self, session_id: UUID, user_id: UUID, generate_summary: bool = True) -> SessionEndResult:
+         """End therapy session. When the user is erased meanwhile there is no session, and nothing of it stays."""
+@@ -1445,7 +1570,7 @@ class TherapyOrchestrator(ServiceBase):
+         A new one gets the number after the counter, which is read at the same time as the sessions and does not hold
+         them up. One that is there, but that the store never got, gets it when its own was given out since. The records
+         are not read for it: the start does that, and sees to a number that was given twice."""
+-        from ..infrastructure.redis_session_repository import merge_safety_fields
++        from ..infrastructure.redis_session_repository import take_risk
+         if known_risk(session.current_risk) == RiskLevel.NONE and not session.safety_flags:
+             return
+         began, look = time.perf_counter(), self._handed_on_sessions(session.user_id)
+@@ -1464,7 +1589,7 @@ class TherapyOrchestrator(ServiceBase):
+         elif (waiting.version == 0 and waiting.session_number < number
+                 and waiting.current_phase == SessionPhase.PRE_SESSION):  # else a start has just told the user its number
+             waiting.session_number = self._session_manager.next_number(session.user_id, number)
+-        merge_safety_fields(waiting, session)
++        take_risk(waiting, session)
+         left = None if timeout is None else timeout - (time.perf_counter() - began)
+         if not await self._persist_session(waiting, timeout=left):
+             raise RuntimeError("the risk of an idle session could not be handed on")
+@@ -1687,7 +1812,11 @@ class TherapyOrchestrator(ServiceBase):
+         ``SessionErased`` when its user was erased meanwhile. The removal of an ``idle`` session is followed by
+         :meth:`_follow_idle_end`, once and whatever breaks after it, also when its reply is lost
+         (:meth:`_mark_removed`)."""
+-        from ..infrastructure.redis_session_repository import SessionPersistConflict, merge_risk
++        from ..infrastructure.redis_session_repository import (
++            SessionPersistConflict,
++            merge_risk,
++            take_risk,
++        )
+         session_id, record, following = session.session_id, None, None
+ 
+         def expect_removal() -> None:
+@@ -1703,7 +1832,18 @@ class TherapyOrchestrator(ServiceBase):
+                 record = await self._save_record(session, record, ended_at, generate_summary)
+                 session = self._session_manager.get_session(session_id) or session
+                 if record is not None:
++                    risen = level_rank(known_risk(record.current_risk)) > level_rank(known_risk(session.current_risk))
++                    risen_or_flagged = risen or not (
++                        SUICIDE_RISK_FLAGS.intersection(record.safety_flags) <= {*session.safety_flags})
++                    if risen_or_flagged:
++                        # A failed end of another worker knew more. The record has no time of it: it was before now.
++                        open_windows(session, CRISIS_WINDOWS if known_risk(record.current_risk) in (
++                            RiskLevel.HIGH, RiskLevel.CRITICAL) else ("checkin",))
+                     merge_risk(session, record)  # before the removal: what follows an idle end hands it on
++                    self._note_user_risk(session)
++                    if risen_or_flagged:  # the other sessions of the user hear of it as well
++                        take_risk(person := SessionState(user_id=session.user_id), session)
++                        await self._share_risk(person)
+                 if self._session_store is None:
+                     break
+                 expect_removal()
+@@ -1845,24 +1985,100 @@ class TherapyOrchestrator(ServiceBase):
+         await self._record_and_remove(copy, copy.updated_at, True, idle=True)
+ 
+     def _screen_session(self, session: SessionState, turn: _Turn) -> ScreenResult:
+-        """Record the screen of ``turn`` on its session. In the crisis watch LOW counts as ELEVATED (D-06)."""
++        """Record the risk of ``turn`` on its session. In the crisis watch LOW counts as ELEVATED (D-06)."""
++        self._take_told_risk(session, turn)
+         turn.watched = watch_runs(session)
+-        if turn.watched and turn.screen.level == RiskLevel.LOW:
++        if turn.watched:
++            self._raise_low(session.user_id, turn)
++        self._apply_screen(session, turn.risk, turn.until)
++        return turn.screen
++
++    def _raise_low(self, user_id: UUID, turn: _Turn) -> ScreenResult:
++        """The screen of a turn in the crisis watch, where LOW counts as ELEVATED (D-06)."""
++        if turn.screen.level == RiskLevel.LOW:
+             turn.screen = replace(turn.screen, level=RiskLevel.ELEVATED)
+-        self._apply_screen(session, turn.screen)
++            # It starts a window that the turn did not have when it began, so all sessions have to hear of it now.
++            turn.sharing.append(_keep_running(self._share_turn_risk(user_id, turn)))
+         return turn.screen
+ 
+-    def _apply_screen(self, session: Any, screen: ScreenResult) -> None:
+-        """Record the screen on the session: the risk only goes up, and the flags are category codes. A crisis starts
+-        the crisis watch, or starts it again (D-06), and a turn at ELEVATED or above the time of the check-in."""
++    @staticmethod
++    def _take_told_risk(session: SessionState, turn: _Turn) -> None:
++        """Bring the crisis that the caller has told of into the session of its chat. A session that was already there when
++        the crisis came is the one in which it was seen, although it never got the message."""
++        from ..infrastructure.redis_session_repository import take_risk
++        if turn.told is not None:
++            take_risk(session, turn.told)
++            session.risk_seen_here = session.risk_seen_here or turn.told_since >= session.started_at
++
++    def _apply_screen(self, session: Any, screen: ScreenResult, until: datetime | None = None) -> None:
++        """Record the screen on the session, and for its user: the risk only goes up, and the flags are category codes. A
++        crisis starts the crisis watch, or starts it again (D-06), and a turn at ELEVATED or above the time of the
++        check-in (:func:`opened_windows`)."""
+         from ..infrastructure.redis_session_repository import max_risk
+         session.current_risk = max_risk(session.current_risk, screen.level)
+         session.safety_flags.extend(c for c in sorted(screen.categories) if c not in session.safety_flags)
+-        until = _now() + timedelta(seconds=CRISIS_WATCH_SECONDS)
+-        for name, level in CRISIS_WINDOWS.items():
+-            if level_rank(screen.level) >= level_rank(level):
+-                setattr(session, f"{name}_turns_left", CRISIS_WATCH_TURNS)
+-                setattr(session, f"{name}_until", until)
++        opened = opened_windows(screen)
++        open_windows(session, opened, until)
++        session.risk_seen_here = session.risk_seen_here or bool(opened)
++        self._note_user_risk(session)
++
++    def _note_user_risk(self, session: SessionState) -> SessionState | None:
++        """What this process knows of the risk of the user, now with that of ``session``; None when it knows of none.
++        Only a risk whose window runs starts it (WS-15.F5)."""
++        from ..infrastructure.redis_session_repository import take_risk
++        known = self._user_risks.get(session.user_id)
++        if known is None:
++            if not risk_runs(session):
++                return None
++            known = SessionState(user_id=session.user_id)
++        take_risk(known, session)
++        _keep_latest(self._user_risks, session.user_id, known, MAX_USER_RISKS)
++        return known
++
++    def _take_user_risk(self, session: SessionState) -> SessionState | None:
++        """Bring what this process knows of the user's risk into ``session``, as long as its window runs, and that of
++        ``session`` into it. Returns what it knows now."""
++        from ..infrastructure.redis_session_repository import take_risk
++        known = self._note_user_risk(session)
++        if known is not None and risk_runs(known):
++            take_risk(session, known)
++        return known
++
++    async def _share_turn_risk(self, user_id: UUID, turn: _Turn) -> None:
++        """Give the risk of a turn to its user, whatever becomes of the session and of the turn. Never raises. It runs next
++        to the turn, so it costs the user no time."""
++        try:
++            person = SessionState(user_id=user_id)
++            self._take_told_risk(person, turn)
++            self._apply_screen(person, turn.risk, turn.until)
++            await self._share_risk(person)
++        except Exception as e:
++            logger.critical("therapy_user_risk_not_kept", error_type=type(e).__name__)
++
++    async def _share_risk(self, session: SessionState, *, timeout: float | None = None) -> bool:
++        """Bring the risk of ``session`` to its user, for all their sessions on every worker, and a risk of theirs whose
++        window runs into ``session``, whichever session took it (WS-15.F5). Never raises.
++
++        The one record of a person makes this independent of how a session ends, fails or is taken over: a risk is
++        written before its turn does anything else, and each turn and each start asks for it. False when the store does
++        not answer within ``timeout`` seconds; then only what this worker knows counts, and the next call brings the
++        store what it has missed."""
++        from ..infrastructure.redis_session_repository import take_risk
++        known, shared, answered = self._take_user_risk(session), None, True
++        if hasattr(self._session_store, "share_risk"):
++            try:
++                shared = await _within(self._session_store.share_risk(known or session),
++                                       CRISIS_SESSION_STORE_TIMEOUT_SECONDS if timeout is None else timeout)
++            except SessionErased as e:
++                self._refuse_user(session.user_id, e.until)
++                return True
++            except Exception as e:
++                logger.error("therapy_user_risk_not_shared", error_type=type(e).__name__)
++                answered = False
++        if shared is not None and risk_runs(shared):
++            take_risk(session, shared)
++        self._take_user_risk(session)  # again: another request can have brought more while the store was asked
++        return answered
+ 
+     def _take_unstored_crisis(self, session: SessionState) -> None:
+         """Bring what :meth:`_keep_crisis` kept for the session and its user into ``session``."""
+@@ -1892,15 +2108,38 @@ class TherapyOrchestrator(ServiceBase):
+             logger.critical("therapy_crisis_not_kept", session_id=str(session_id), error_type=type(e).__name__)
+ 
+     @staticmethod
+-    def _count_watched_turn(session: Any, turn: _Turn) -> None:
+-        """Count an answered turn of the user, once, in each window that it did not start itself. A turn that began
+-        before the window is not one after it."""
+-        for name, level in CRISIS_WINDOWS.items():
+-            if level_rank(turn.screen.level) < level_rank(level) and getattr(session, f"{name}_until") in turn.windows:
+-                setattr(session, f"{name}_turns_left", max(getattr(session, f"{name}_turns_left") - 1, 0))
+-
+-    async def _removed_in_watch(self, session_id: UUID, user_id: UUID) -> bool:
+-        """Whether a removed session was the user's and in its crisis watch. True when the store does not say."""
++    def _count_watched_turn(session: Any, turn: _Turn) -> bool:
++        """Count an answered turn of the user, once, in each window that it did not start itself, and tell whether there
++        was one. A turn that began before the window is not one after it."""
++        opened, counted = opened_windows(turn.risk), False
++        for name in CRISIS_WINDOWS:
++            left = getattr(session, f"{name}_turns_left")
++            if name not in opened and left > 0 and getattr(session, f"{name}_until") in turn.windows:
++                setattr(session, f"{name}_turns_left", left - 1)
++                counted = True
++        return counted
++
++    async def _count_turn(self, session: SessionState, turn: _Turn, deadline: float) -> None:
++        """:meth:`_count_watched_turn`, also for the other sessions of the user: the window is that of the person."""
++        if self._count_watched_turn(session, turn):
++            await self._share_risk(session, timeout=(deadline - time.perf_counter()) / 2)
++
++    async def _look_for_watch(self, session_id: UUID, user_id: UUID, turn: _Turn, *, timeout: float | None) -> None:
++        """Find out whether a turn that no session takes falls into the crisis watch, which is that of the person and not
++        of the session (WS-15.F5). The turn is counted in no watch, because the caller sends the message again, so the time
++        alone ends one. Without a ``timeout`` only what this worker knows counts: a crisis does not wait."""
++        person = SessionState(user_id=user_id)
++        self._take_user_risk(person)
++        turn.watched = turn.told is not None or watch_has_time(person)
++        if not turn.watched and timeout is not None:
++            asked = await self._share_risk(person, timeout=min(CRISIS_SESSION_STORE_TIMEOUT_SECONDS, timeout))
++            turn.watched, turn.unknown = watch_has_time(person), turn.unknown or not asked
++        if not turn.watched:
++            removed = await self._removed_in_watch(session_id, user_id)
++            turn.watched, turn.unknown = bool(removed), turn.unknown or removed is None
++
++    async def _removed_in_watch(self, session_id: UUID, user_id: UUID) -> bool | None:
++        """Whether a removed session was the user's and in its crisis watch. None when the store does not say."""
+         if self._session_store is None or session_id not in self._removed_sessions:
+             return False
+         try:
+@@ -1908,7 +2147,7 @@ class TherapyOrchestrator(ServiceBase):
+                 self._session_store.removed_watch_runs(session_id, user_id), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
+         except Exception as e:
+             logger.warning("therapy_removed_watch_not_read", session_id=str(session_id), error_type=type(e).__name__)
+-            return True
++            return None
+ 
+     async def _publish_crisis(
+         self, user_id: UUID, session_id: UUID, screen: ScreenResult, turn_id: UUID
+@@ -1978,27 +2217,26 @@ class TherapyOrchestrator(ServiceBase):
+         """Keep what the user was told in the session, next to what they said (MVP-206)."""
+         session.messages.append({"role": "assistant", "content": text})
+ 
+-    def _is_at_risk(self, session: Any) -> bool:
+-        """True when the session stands at ELEVATED or above. Reads the cached session as well: another request
+-        may have replaced it, with a higher risk, while this turn waited."""
++    def _at_risk_now(self, session: Any) -> list[Any]:
++        """The copies of the session whose risk still changes the therapy (:func:`risk_changes_therapy`). Reads the cached
++        session as well: another request may have replaced it, with a higher risk, while this turn waited."""
+         cached = self._session_manager.get_session(session.session_id) or session
+-        return any(level_rank(known_risk(s.current_risk)) >= level_rank(RiskLevel.ELEVATED) for s in (session, cached))
++        return [copy for copy in (session, cached) if risk_changes_therapy(copy)]
+ 
+-    def _risk_contraindications(self, session: Any) -> list[str]:
+-        """What the risk of the session forbids a technique (D-05). Reads the cached session as well."""
+-        cached = self._session_manager.get_session(session.session_id) or session
+-        return [HIGH_SUICIDE_RISK] if any(map(self._has_suicide_risk, (session, cached))) else []
++    def _risk_now(self, session: Any) -> RiskLevel:
++        """The level that the prompt and the techniques go by. The session keeps its own, also when this is NONE."""
++        return max((known_risk(copy.current_risk) for copy in self._at_risk_now(session)),
++                   key=level_rank, default=RiskLevel.NONE)
+ 
+-    @staticmethod
+-    def _has_suicide_risk(session: Any) -> bool:
+-        """Whether a session, or its record, counts as at high suicide risk (D-05): by its level or by a flag."""
+-        return (level_rank(known_risk(session.current_risk)) >= level_rank(RiskLevel.ELEVATED)
+-                or not SUICIDE_RISK_FLAGS.isdisjoint(session.safety_flags))
++    def _risk_contraindications(self, session: Any) -> list[str]:
++        """What the risk of the session forbids a technique (D-05)."""
++        return [HIGH_SUICIDE_RISK] if any(map(has_suicide_risk, self._at_risk_now(session))) else []
+ 
+     def _advisable(self, session: Any) -> Any:
+         """``session`` as the advice at its end may name it. A practiced skill is history: at high suicide risk no
+-        advice names one, because only its name is kept, nor homework from a technique that the risk forbids."""
+-        if not self._has_suicide_risk(session):
++        advice names one, because only its name is kept, nor homework from a technique that the risk forbids. It goes
++        by the stored risk, however old: the record of a session does not say when its risk was."""
++        if not has_suicide_risk(session):
+             return session
+         forbidden = {technique.technique_id for technique in getattr(session, "techniques_used", ())
+                      if HIGH_SUICIDE_RISK in technique.contraindications}
+@@ -2024,7 +2262,7 @@ class TherapyOrchestrator(ServiceBase):
+             return True
+         copies = (session, self._session_manager.get_session(session.session_id) or session)
+         return any(level_rank(known_risk(s.current_risk)) >= level_rank(RiskLevel.ELEVATED)
+-                   and (s.checkin_until is None or s.checkin_turns_left > 0 or _now() < s.checkin_until) for s in copies)
++                   and checkin_runs(s) for s in copies)
+ 
+     async def _generate_response(
+         self,
+@@ -2045,14 +2283,14 @@ class TherapyOrchestrator(ServiceBase):
+         safety check-in. The LLM gets the memory context as ``pinned_context``, which is never trimmed (IF-15),
+         and the ``time_left()`` of the turn. The fallback of a session at ELEVATED
+         or above is that check-in with the resources of ``locale``, never a phase template (MVP-098), until the time
+-        of the check-in is over. ``level`` is that of the message.
++        of the check-in is over. ``level`` is the one that the reply to the message goes by.
+         """
+         error_type = None
+         try:
+             if self._llm_client is None or not self._llm_client.is_available:
+                 raise LLMUnavailableError("not_configured", SERVICE_NAME)
+             from ..infrastructure import get_therapy_prompt
+-            at_risk = self._is_at_risk(session)
++            at_risk = max(level_rank(self._risk_now(session)), level_rank(level)) >= level_rank(RiskLevel.ELEVATED)
+             system_prompt = get_therapy_prompt(
+                 treatment_plan.primary_modality.value, is_crisis=at_risk,
+                 # The shared prompt names the US line: any other locale gives its own resources.
+@@ -2111,18 +2349,19 @@ class TherapyOrchestrator(ServiceBase):
+ 
+     async def _select_technique(
+         self, session: Any, message: str, treatment_plan: TreatmentPlanDTO, conversation_history: list[dict[str, str]],
+-        *, risk_confirmed: bool = True,
++        *, risk_confirmed: bool = True, at_least: RiskLevel = RiskLevel.NONE,
+     ) -> dict[str, Any]:
+         """Select the technique that fits the turn. The caller records it once the reply offers it.
+ 
+-        Without ``risk_confirmed`` the store did not answer, so another worker may know of a risk: it counts as one."""
++        Without ``risk_confirmed`` the store did not answer, so another worker may know of a risk: it counts as one.
++        The choice goes by ``at_least`` when the session is at a lower level; the session does not get it."""
+         if not self._technique_selector:
+             return {"technique": None, "reasoning": "Technique selector not available"}
+         if session.current_phase not in [SessionPhase.WORKING, SessionPhase.CLOSING]:
+             return {"technique": None, "reasoning": "Not in intervention phase"}
+         contraindications = self._risk_contraindications(session) if risk_confirmed else [HIGH_SUICIDE_RISK]
+         user_context = {
+-            "current_risk": session.current_risk, "contraindications": contraindications,
++            "current_risk": max(self._risk_now(session), at_least, key=level_rank), "contraindications": contraindications,
+             "preferences": {}, "personality": {},
+         }
+         selection = await self._technique_selector.select_technique(
+diff --git a/services/therapy_service/src/infrastructure/context_assembler.py b/services/therapy_service/src/infrastructure/context_assembler.py
+index ed36b2e..3a3b592 100644
+--- a/services/therapy_service/src/infrastructure/context_assembler.py
++++ b/services/therapy_service/src/infrastructure/context_assembler.py
+@@ -119,7 +119,7 @@ class ContextAssembler:
+         self,
+         *,
+         user_id: UUID,
+-        session_id: UUID,
++        session_id: UUID | None,
+         current_message: str,
+         token_budget: int | None = None,
+         priority_topics: list[str] | None = None,
+@@ -130,7 +130,8 @@ class ContextAssembler:
+ 
+         Args:
+             user_id: User identifier
+-            session_id: Current session ID
++            session_id: The id under which memory has the turns of the chat, or None when it is not known. Never the id of
++                the therapy session: memory would take the running chat for an earlier one, and summarize it (WS-15.F5)
+             current_message: Current user message
+             token_budget: Token limit for context
+             priority_topics: Topics to prioritize in retrieval
+@@ -145,7 +146,7 @@ class ContextAssembler:
+             return MemoryContext(unavailable=True)
+         payload = {
+             "user_id": str(user_id),
+-            "session_id": str(session_id),
++            "session_id": None if session_id is None else str(session_id),
+             "current_message": current_message,
+             "token_budget": token_budget or self._settings.default_token_budget,
+             "include_safety_context": self._settings.include_safety_context,
+diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
+index e4ccc8e..e55a823 100644
+--- a/services/therapy_service/src/infrastructure/redis_session_repository.py
++++ b/services/therapy_service/src/infrastructure/redis_session_repository.py
+@@ -37,7 +37,10 @@ session state to this store on every mutation and reads-through on a cache miss
+   6. every write also sets ``session_version:{id}`` to ``"<version>:<stamp of the write>"``, in the same
+      transaction. A worker whose copy has that version AND that stamp has no need of the blob
+      (:meth:`RedisSessionRepository.is_current`). The version alone would not do: a key that Redis has
+-     lost starts its versions again, and the copy of an equal version can hold another risk.
++     lost starts its versions again, and the copy of an equal version can hold another risk;
++  7. a risk belongs to the person (WS-15.F5): ``user_risk:{user_id}`` has the highest risk, the flags and the newest
++     windows of all their sessions, whichever took it and however that one went (:meth:`RedisSessionRepository.share_risk`).
++     Encrypted like a session, it lives as long as one after its last change, and goes with an erasure.
+ Tracked under REV-16 / C.1. Unit-verified with fakeredis (``test_redis_session_repository.py``,
+ ``test_session_durability_wiring.py``); real-Redis multi-worker verification is B.3.
+ 
+@@ -65,7 +68,7 @@ from solace_security.phi_codec import PHICodec, PHIDecryptError
+ 
+ from ..domain.entities import TherapySessionEntity
+ from ..domain.models import SessionState
+-from ..domain.service import CRISIS_WINDOWS, known_risk, watch_has_time
++from ..domain.service import CRISIS_WINDOWS, known_risk, open_windows, risk_runs, watch_has_time
+ from ..domain.session_manager import SessionErased, SessionRemoved, SessionRepository, erasure_lock_end
+ from ..schemas import (
+     HomeworkDTO,
+@@ -78,6 +81,8 @@ logger = structlog.get_logger(__name__)
+ 
+ # What the ciphertext of a session is bound to, next to its user.
+ BLOB_FIELD = "therapy_session_blob"
++# The same for the risk of a person.
++RISK_FIELD = "therapy_user_risk"
+ # How long the marker of a removed session stays: longer than an access token and any running turn.
+ REMOVED_MARKER_TTL_SECONDS = 7200
+ # How long the marker of an erased user stays. It refuses the user only for ERASURE_LOCK_SECONDS; after that it still tells
+@@ -147,6 +152,7 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
+         "crisis_watch_until": session.crisis_watch_until.isoformat() if session.crisis_watch_until else None,
+         "checkin_turns_left": session.checkin_turns_left,
+         "checkin_until": session.checkin_until.isoformat() if session.checkin_until else None,
++        "risk_seen_here": session.risk_seen_here,
+         "engagement_score": session.engagement_score,
+         "session_rating": session.session_rating,
+         "version": session.version,
+@@ -155,8 +161,9 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
+ 
+ 
+ def _windows_of(data: dict[str, Any]) -> dict[str, Any]:
+-    """The crisis watch and the time of the check-in in a stored value. One of an older version has neither."""
+-    fields: dict[str, Any] = {}
++    """The crisis watch and the time of the check-in in a stored value, and whether its risk was seen in that session. One
++    of an older version has neither time, and does not say where: then it was there, which keeps the strict side."""
++    fields: dict[str, Any] = {"risk_seen_here": data.get("risk_seen_here", True)}
+     for name in CRISIS_WINDOWS:
+         until = data.get(f"{name}_until")
+         fields[f"{name}_turns_left"] = data.get(f"{name}_turns_left", 0)
+@@ -226,15 +233,22 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
+     """Merge the clinically load-bearing fields of ``committed`` INTO ``target`` so a
+     concurrent update can never LOSE a safety escalation (REV-16): ``safety_flags``
+     becomes a union and ``current_risk`` is taken as the higher (never downgraded).
+-    The newest crisis watch of the two stays, and the newest time of the check-in.
++    The newest crisis watch of the two stays, and the newest time of the check-in. Both are copies of one session: for
++    the risk of another session there is :func:`take_risk`.
+ 
+     Used on a CAS conflict where ``target`` carries the caller's in-flight change and
+     ``committed`` is the state another worker just persisted — after the merge,
+     ``target`` reflects BOTH workers' safety signals.
+     """
+-    merge_risk(target, committed)
++    take_risk(target, committed)
++    target.risk_seen_here = target.risk_seen_here or committed.risk_seen_here
++
++
++def take_risk(target: SessionState, known: SessionState) -> None:
++    """Bring the risk, the flags and the windows of ``known``, another session of the same person, into ``target``."""
++    merge_risk(target, known)
+     for name in CRISIS_WINDOWS:
+-        _merge_window(target, committed, name)
++        _merge_window(target, known, name)
+ 
+ 
+ def _merge_window(target: SessionState, committed: SessionState, name: str) -> None:
+@@ -327,6 +341,9 @@ class RedisSessionRepository(SessionRepository):
+     def _user_count_key(self, user_id: UUID) -> str:
+         return f"{self._settings.key_prefix}session_count:{user_id}"
+ 
++    def _risk_key(self, user_id: UUID) -> str:
++        return f"{self._settings.key_prefix}user_risk:{user_id}"
++
+     # -- Which write a copy is --
+ 
+     def _remember(self, session: SessionState, stored: str | None) -> None:
+@@ -709,6 +726,76 @@ class RedisSessionRepository(SessionRepository):
+         logger.debug("therapy_session_deleted_redis", session_id=str(session_id))
+         return int(deleted)
+ 
++    # -- The risk of a person --
++
++    def _seal_risk(self, risk: SessionState) -> str:
++        """The stored value of what ``share_risk`` keeps of a person: codes and times, and nothing of what they said."""
++        data = _session_to_dict(risk, 0)
++        text = json.dumps({name: value for name, value in data.items()
++                           if name in ("current_risk", "safety_flags") or name.startswith(tuple(CRISIS_WINDOWS))})
++        return text if self._codec is None else self._codec.encrypt(text, field=RISK_FIELD, owner_id=risk.user_id)
++
++    def _open_risk(self, stored: str | None, user_id: UUID) -> tuple[SessionState | None, bool]:
++        """What is stored of the person's risk, and whether anybody can read it. A value that nobody can read counts as
++        HIGH from now on: that is strict, but it ends, because the caller replaces the value."""
++        if stored is None:
++            return None, True
++        risk, readable = SessionState(user_id=user_id), True
++        try:
++            data = json.loads(stored if self._codec is None else
++                              self._codec.decrypt(stored, field=RISK_FIELD, owner_id=user_id))
++            for name, value in _windows_of(data).items():
++                setattr(risk, name, value)
++            risk.current_risk, risk.safety_flags = known_risk(data["current_risk"]), list(data["safety_flags"])
++        except (KeyError, TypeError, ValueError, AttributeError, PHIDecryptError) as e:
++            logger.error("therapy_user_risk_unreadable", error_type=type(e).__name__)
++            risk, readable = SessionState(user_id=user_id, current_risk=RiskLevel.HIGH), False
++            open_windows(risk, CRISIS_WINDOWS)
++        risk.risk_seen_here = False
++        return risk, readable
++
++    async def share_risk(self, known: SessionState) -> SessionState | None:
++        """Bring the risk that ``known`` has into the record of its user, and return what that has then: the risk of the
++        person over all their sessions, on any worker. None when there is none.
++
++        A session without a risk only asks. The record starts with a risk whose window runs; after that it only goes up,
++        and an old copy cannot start a window again. :class:`SessionErased` when a worker has erased the user."""
++        if not self._initialized or self._client is None:
++            raise RuntimeError("therapy session redis not initialized; cannot share a risk")
++        from redis.exceptions import WatchError
++
++        key, erasure = self._risk_key(known.user_id), marker_key("erasure", known.user_id)
++
++        def raised(stored: str | None) -> tuple[SessionState | None, bool]:
++            before, readable = self._open_risk(stored, known.user_id)
++            if before is None and not risk_runs(known):
++                return None, False
++            after = replace(before, safety_flags=list(before.safety_flags)) if before else SessionState(
++                user_id=known.user_id)
++            take_risk(after, known)
++            return after, after != before or not readable
++
++        risk, changed = raised(await self._client.get(key))
++        if not changed:
++            return risk
++        for _ in range(_MAX_WATCH_RETRIES):
++            async with self._client.pipeline() as pipe:
++                try:
++                    await pipe.watch(key, erasure)
++                    stored, erased = await pipe.mget(key, erasure)
++                    until = _lock_end(erased)
++                    if until is not None and known.started_at < until:
++                        raise SessionErased(known.session_id, until)
++                    risk, changed = raised(stored)
++                    if changed:
++                        pipe.multi()
++                        pipe.set(key, self._seal_risk(risk), ex=self._settings.session_ttl)
++                        await pipe.execute()
++                    return risk
++                except WatchError:
++                    continue
++        raise SessionPersistConflict(known.session_id)
++
+     async def get_session_count(self, user_id: UUID) -> int:
+         """The number of the user's last session: it goes up with each new one, and is never below the number of a
+         session that is written."""
+@@ -730,7 +817,7 @@ class RedisSessionRepository(SessionRepository):
+ 
+         First sets the marker of the user (:meth:`erased_until`): from then on every write of
+         any worker is refused, so nothing comes after what this deletes. Then deletes, in one step,
+-        every session of the user's index, the index itself and the per-user session
++        every session of the user's index, the index itself, the risk of the user and the per-user session
+         counter — so nothing keyed to this user survives in Redis. Each session leaves
+         its removal marker, without clinical data. Safe to repeat. Returns the
+         number of session records removed (bookkeeping keys are not counted).
+@@ -743,7 +830,8 @@ class RedisSessionRepository(SessionRepository):
+         index_key = self._user_index_key(user_id)
+         session_ids = [UUID(sid) for sid in await self._client.smembers(index_key)]
+         async with self._client.pipeline() as pipe:
+-            pipe.delete(index_key, self._user_count_key(user_id), *map(self._version_key, session_ids))
++            pipe.delete(index_key, self._user_count_key(user_id), self._risk_key(user_id),
++                        *map(self._version_key, session_ids))
+             for session_id in session_ids:
+                 pipe.set(marker_key("removal", session_id), _ERASED, ex=REMOVED_MARKER_TTL_SECONDS)
+             for session_id in session_ids:
+diff --git a/services/therapy_service/src/schemas.py b/services/therapy_service/src/schemas.py
+index c1bef10..2bbb0bf 100644
+--- a/services/therapy_service/src/schemas.py
++++ b/services/therapy_service/src/schemas.py
+@@ -9,7 +9,7 @@ from enum import Enum
+ import json
+ from typing import Any
+ from uuid import UUID
+-from pydantic import BaseModel, Field, field_validator
++from pydantic import AwareDatetime, BaseModel, Field, field_validator
+ 
+ 
+ class SessionPhase(str, Enum):
+@@ -215,6 +215,15 @@ class SessionStartResponse(BaseModel):
+     suggested_agenda: list[str] = Field(default_factory=list)
+ 
+ 
++class CrisisWatchReport(BaseModel):
++    """The running crisis watch (D-06) of the chat, as its caller keeps it: it can stand for a crisis that the caller
++    answered itself, so that therapy never saw the message (WS-15.F5)."""
++    level: RiskLevel
++    started_at: AwareDatetime
++    until: AwareDatetime
++    turns_left: int = Field(ge=0, description="The turns of the watch after this message")
++
++
+ class MessageRequest(BaseModel):
+     """Request to process user message in therapy session."""
+     session_id: UUID
+@@ -225,6 +234,17 @@ class MessageRequest(BaseModel):
+         default=None, max_length=35,
+         description="The user's locale: the relayed token claim from a service, a wish from a direct caller (D-29)",
+     )
++    risk_level: RiskLevel | None = Field(
++        default=None, description="What the safety service found in this message. Therapy goes by the higher of it and its "
++                                  "own screen (WS-15.F5)")
++    chat_session_id: UUID | None = Field(
++        default=None, description="The id under which the memory service has the turns of this chat (WS-15.F5)")
++    crisis_watch: CrisisWatchReport | None = Field(
++        default=None, description="The crisis watch of this chat while it runs. None: none runs, or the caller does not say")
++    crisis_watch_unknown: bool = Field(
++        default=False, description="The caller could not read whether a crisis watch of this chat runs. This one message is "
++                                   "answered as in a watch after a message at HIGH, the choice of the technique included, "
++                                   "and nothing of that goes into a record (WS-15.F5)")
+ 
+     @field_validator("conversation_history")
+     @classmethod
+diff --git a/services/therapy_service/tests/test_mvp_192_crisis_during_removal.py b/services/therapy_service/tests/test_mvp_192_crisis_during_removal.py
+index e7ee74c..d91ed67 100644
+--- a/services/therapy_service/tests/test_mvp_192_crisis_during_removal.py
++++ b/services/therapy_service/tests/test_mvp_192_crisis_during_removal.py
+@@ -46,7 +46,9 @@ def _assert_crisis_reply(result, message: str, *degraded: str) -> None:
+ 
+ 
+ async def _keys(worker) -> list[str]:
+-    return sorted(await worker.other_client._client.keys("*"))
++    """Everything in Redis but the risk of the person, which is of no session (WS-15.F5)."""
++    client = worker.other_client
++    return sorted(set(await client._client.keys("*")) - {client._risk_key(worker.uid)})
+ 
+ 
+ # ---- SPEC-1, IMPORTANT-1: the crisis reply ----
+diff --git a/services/therapy_service/tests/test_mvp_192_failed_removals.py b/services/therapy_service/tests/test_mvp_192_failed_removals.py
+index 529b2b3..e1175bd 100644
+--- a/services/therapy_service/tests/test_mvp_192_failed_removals.py
++++ b/services/therapy_service/tests/test_mvp_192_failed_removals.py
+@@ -1253,6 +1253,8 @@ async def test_a_message_whose_read_fails_while_its_session_ends_is_recorded() -
+         assert result.error_code == (None if text == CRITICAL_TEXT else "SESSION_NOT_FOUND")
+         assert result.degraded[-1] == "session_store_unavailable"
+         await _assert_recorded(worker, text)
++        worker.orch._user_risks.clear()  # another person, as it were: the next session starts without the first risk
++        await worker.store._client.delete(worker.store._risk_key(worker.uid))
+         await worker.start()
+         worker.uow.sessions._storage.clear()
+ 
+diff --git a/services/therapy_service/tests/test_mvp_194_memory_context_contract.py b/services/therapy_service/tests/test_mvp_194_memory_context_contract.py
+index 6054a36..a19fbe2 100644
+--- a/services/therapy_service/tests/test_mvp_194_memory_context_contract.py
++++ b/services/therapy_service/tests/test_mvp_194_memory_context_contract.py
+@@ -370,7 +370,7 @@ async def _turn_ready(asm: ContextAssembler, **settings):
+ async def test_mvp_194_memory_reaches_the_llm_as_pinned_context() -> None:
+     memory, history = _Memory(), [{"role": "user", "content": "hello"}]
+     orch, llm, sid = await _turn_ready(_assembler(memory))
+-    result = await orch.process_message(sid, UID, NORMAL, history, outbound_headers=HEADERS)
++    result = await orch.process_message(sid, UID, NORMAL, history, outbound_headers=HEADERS, chat_session_id=sid)
+     [call] = llm.calls
+     assert call["pinned_context"] == PINNED
+     assert call["conversation_history"] == history and "User prefers walks." not in str(call["conversation_history"])
+@@ -433,7 +433,7 @@ async def _prompt(message: str, **stored) -> list[dict]:
+         return httpx.Response(200, json={**BODY, "assembled_context": out.assembled_context})
+ 
+     orch, llm, sid = await _turn_ready(_assembler(memory))
+-    result = await orch.process_message(sid, UID, message, [], outbound_headers=HEADERS)
++    result = await orch.process_message(sid, UID, message, [], outbound_headers=HEADERS, chat_session_id=sid)
+     assert result.degraded == []
+     [call] = llm.calls
+     return UnifiedLLMClient(LLMClientSettings())._build_messages(
+diff --git a/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py b/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
+index e6e9f30..1d97f29 100644
+--- a/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
++++ b/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
+@@ -230,7 +230,7 @@ async def test_mvp_195_the_risk_survives_a_concurrent_turn_during_the_memory_wai
+             return await super().assemble(**kwargs)
+ 
+     orch, uid, start = await _started(session_store=store, context_assembler=_OtherWorkerWrites())
+-    result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])
++    result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [], chat_session_id=start.session_id)
+     assert result.success is True and seen == [CrisisLevel.ELEVATED]
+     stored = await store.get_session(start.session_id)
+     assert stored.current_risk == CrisisLevel.ELEVATED
+diff --git a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
+index 0ba7c8c..849e71f 100644
+--- a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
++++ b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
+@@ -98,7 +98,7 @@ def _full_session(**values) -> SessionState:
+         "messages": [{"role": "user", "content": MARK}], "phase_history": [{"trigger": MARK}],
+         "current_risk": RiskLevel.HIGH, "safety_flags": ["self_harm"], "engagement_score": 0.5, "session_rating": 4.0,
+         "crisis_watch_turns_left": 2, "crisis_watch_until": datetime(2026, 1, 1, 12, 30, tzinfo=UTC),
+-        "checkin_turns_left": 1, "checkin_until": datetime(2026, 1, 1, 12, 45, tzinfo=UTC),
++        "checkin_turns_left": 1, "checkin_until": datetime(2026, 1, 1, 12, 45, tzinfo=UTC), "risk_seen_here": True,
+         **values})
+ 
+ 
+diff --git a/services/therapy_service/tests/test_ws_15_f2_crisis_watch.py b/services/therapy_service/tests/test_ws_15_f2_crisis_watch.py
+index a3601c3..82f09ba 100644
+--- a/services/therapy_service/tests/test_ws_15_f2_crisis_watch.py
++++ b/services/therapy_service/tests/test_ws_15_f2_crisis_watch.py
+@@ -108,7 +108,7 @@ class _World:
+         return await worker.process_message(self.sid, self.uid, text, [], **kwargs)
+ 
+     async def post(
+-        self, worker, text: str = NORMAL, *, uid: UUID | None = None, locale: str | None = None
++        self, worker, text: str = NORMAL, *, uid: UUID | None = None, locale: str | None = None, **body
+     ) -> httpx.Response:
+         """The same turn through the route."""
+         uid = str(uid or self.uid)
+@@ -119,7 +119,7 @@ class _World:
+         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                                      base_url="http://test") as client:
+             return await client.post(f"/api/v1/therapy/sessions/{self.sid}/message", json={
+-                "session_id": str(self.sid), "user_id": uid, "message": text})
++                "session_id": str(self.sid), "user_id": uid, "message": text, **body})
+ 
+ 
+ @pytest.fixture
+@@ -340,6 +340,7 @@ async def test_the_checkin_of_an_old_stored_risk_goes_on(world, clock, text) ->
+     old = {name: value for name, value in stored.items() if not name.startswith(("crisis_watch_", "checkin_"))}
+     assert len(old) < len(stored)
+     await world.look._client.set(key, json.dumps(old))
++    await world.look._client.delete(world.look._risk_key(world.uid))  # that version did not write it either
+     clock.at(60 * 24)
+     worker = world.worker(llm_client=None)
+     for _ in range(5):
+@@ -492,6 +493,7 @@ async def test_an_old_stored_session_has_no_watch(world) -> None:
+     old = json.loads(await world.look._client.get(key))
+     assert old.pop("crisis_watch_turns_left") == 3 and old.pop("crisis_watch_until")
+     await world.look._client.set(key, json.dumps(old))
++    await world.look._client.delete(world.look._risk_key(world.uid))  # that version did not write it either
+     result = await world.turn(world.worker())
+     assert result.success is True and not _lists(result.response_text)
+     stored = await world.look.get_session(world.sid)
+@@ -917,6 +919,8 @@ async def test_a_marker_that_does_not_tell_of_the_watch(world, marker) -> None:
+     worker = await world.started()
+     await world.turn(worker, CRITICAL_TEXT)
+     worker = await _ended_before_a_restart(world, worker)
++    # Without the record of the person, which an older release does not write and which tells of the watch as well (WS-15.F5).
++    assert await world.look._client.delete(world.look._risk_key(world.uid)) == 1
+     if marker == "old":
+         key = marker_key("removal", world.sid)
+         value = json.loads(await world.look._client.get(key))
+diff --git a/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py b/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
+index 0e492c7..64d2b68 100644
+--- a/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
++++ b/services/therapy_service/tests/test_ws_15_f3_session_ends_and_begins.py
+@@ -87,6 +87,11 @@ class _World(_Workers):
+         for worker in self.workers:
+             for cached in worker._session_manager.get_user_sessions(self.uid):
+                 _shift(cached, by)
++            if self.uid in worker._user_risks:
++                _shift(worker._user_risks[self.uid], by)
++        if (shared := await self.look.share_risk(SessionState(user_id=self.uid))) is not None:
++            _shift(shared, by)
++            await self.look._client.set(self.look._risk_key(self.uid), self.look._seal_risk(shared), keepttl=True)
+ 
+     async def stored(self, sid=None) -> SessionState | None:
+         return await self.look.get_session(sid or self.sid)
+@@ -417,6 +422,9 @@ async def test_the_route_shows_the_resources_with_the_end_of_a_watched_session(w
+ async def test_only_the_next_start_takes_the_risk(world) -> None:
+     worker = await world.started()
+     await world.turn(worker, CRITICAL_TEXT)
++    for _ in range(4):  # until the window of the risk is over: while it runs, every session of the person knows of it
++        await world.pause(11)
++        await world.turn(worker)
+     other = (await worker.start_session(world.uid, uuid4(), {})).session_id
+     assert (await world.stored(other)).current_risk == RiskLevel.NONE  # the first one is still in use
+     await world.pause(61)
+diff --git a/services/therapy_service/tests/test_ws_15_f5_risk_belongs_to_the_person.py b/services/therapy_service/tests/test_ws_15_f5_risk_belongs_to_the_person.py
+new file mode 100644
+index 0000000..8bc9a06
+--- /dev/null
++++ b/services/therapy_service/tests/test_ws_15_f5_risk_belongs_to_the_person.py
+@@ -0,0 +1,1080 @@
++"""WS-15.F5: a crisis is remembered, but its effect on the therapy ends (D-06); and a risk belongs to the person.
++
++The record of a risk (level, flags, watch, time) goes on over every pause. The crisis prompt, the HIGH and CRITICAL filter
++and the exposure ban hold in the session in which the risk was seen, and afterwards for the window of the check-in: 3 turns
++and 30 minutes. While it runs, every session of the person knows of it. Synthetic data; the texts at risk are the constants
++of older tests, or come from the shared phrase set by category and level.
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++import time
++from dataclasses import fields
++from datetime import timedelta
++from pathlib import Path
++from uuid import uuid4
++
++import fakeredis.aioredis
++import pytest
++
++from services.therapy_service.src.domain import service as service_module
++from services.therapy_service.src.domain.models import SessionState
++from services.therapy_service.src.domain.service import (
++    CRISIS_WATCH_SECONDS,
++    CRISIS_WATCH_TURNS,
++    SUICIDE_RISK_FLAGS,
++    TherapyOrchestrator,
++    watch_runs,
++)
++from services.therapy_service.src.domain.session_manager import SessionErased, SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.infrastructure import get_therapy_prompt
++from services.therapy_service.src.infrastructure.redis_session_repository import (
++    RedisSessionRepository,
++)
++from services.therapy_service.src.schemas import (
++    CrisisWatchReport,
++    MessageRequest,
++    RiskLevel,
++    SessionPhase,
++)
++from services.therapy_service.tests.runtime_fakes import AnsweringLLM, synthetic_codec
++from services.therapy_service.tests.test_mvp_190_durable_plans_and_risk import (
++    CHECK_IN,
++    CRITICAL_TEXT,
++    ELEVATED_TEXT,
++    NORMAL,
++)
++from services.therapy_service.tests.test_mvp_192_removed_sessions import _once
++from services.therapy_service.tests.test_mvp_201_crisis_reply_integrity import HIGH_MESSAGE
++from services.therapy_service.tests.test_ws_15_f2_crisis_watch import _lists
++from services.therapy_service.tests.test_ws_15_f3_session_ends_and_begins import _World as _Pausing
++from solace_clinical import level_rank, screen_text
++from solace_clinical.phrases import load_phrase_set
++
++CRISIS_PROMPT, CBT_PROMPT = get_therapy_prompt("cbt", is_crisis=True), get_therapy_prompt("cbt")
++EXPOSURE = "Exposure Hierarchy"
++each_risk = pytest.mark.parametrize("text", [ELEVATED_TEXT, HIGH_MESSAGE, CRITICAL_TEXT],
++                                    ids=["elevated", "high", "critical"])
++SECONDS_OF_A_DAY = 86400
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    screen_text("warm up")
++
++
++@pytest.fixture(scope="module")
++def low_flagged_text() -> str:
++    """A message at LOW whose category alone counts as a suicide risk for the choice of technique."""
++    return next(p.text for p in load_phrase_set().positive
++                if (s := screen_text(p.text)).level is RiskLevel.LOW and "suicidal_ideation" in s.categories)
++
++
++@pytest.fixture(scope="module")
++def low_text() -> str:
++    """A message at LOW without a flag of a suicide risk."""
++    return next(p.text for p in load_phrase_set().positive
++                if (s := screen_text(p.text)).level is RiskLevel.LOW and not SUICIDE_RISK_FLAGS & s.categories)
++
++
++class _PromptLLM(AnsweringLLM):
++    """Answers every turn and keeps the system prompts."""
++
++    def __init__(self) -> None:
++        self.prompts: list[str] = []
++
++    async def generate(self, **kwargs) -> str:
++        self.prompts.append(kwargs["system_prompt"])
++        return await super().generate(**kwargs)
++
++
++class _World(_Pausing):
++    """One person with anxiety, whose sessions stand in the phase in which techniques are given."""
++
++    def __init__(self) -> None:
++        super().__init__()
++        self.llm = _PromptLLM()
++
++    def worker(self, **kwargs):
++        kwargs.setdefault("llm_client", self.llm)
++        return super().worker(**kwargs)
++
++    async def begin(self, worker, plan_id=None):
++        """One more conversation of the person; returns the id of its session."""
++        self.plan_id = plan_id or getattr(self, "plan_id", None) or uuid4()
++        started = await worker.start_session(self.uid, self.plan_id, {"diagnosis": "Anxiety"})
++        assert started.success is True
++        self.sid = started.session_id
++        await self.work(worker)
++        return self.sid
++
++    async def work(self, worker) -> None:
++        session = worker._session_manager.get_session(self.sid)
++        session.current_phase, session.mood_rating = SessionPhase.WORKING, 5
++        await worker._persist_session(session)
++
++    async def says(self, worker, sid, text: str = NORMAL, **kwargs):
++        return await worker.process_message(sid, self.uid, text, [], **kwargs)
++
++    async def next_session(self, worker) -> None:
++        """The pause that ends the session, and the start of the next one, as the orchestrator does it."""
++        await self.pause(61)
++        assert (await self.turn(worker)).error_code == "SESSION_NOT_FOUND"
++        await self.again(worker)
++        await self.work(worker)
++
++    async def prompts(self, worker, turns: int, sid=None) -> list[bool]:
++        """Whether each of the next turns is written under the crisis prompt; the others have that of the modality."""
++        self.llm.prompts.clear()
++        for _ in range(turns):
++            assert (await self.says(worker, sid or self.sid)).response_text.startswith("a reply")
++        assert set(self.llm.prompts) <= {CRISIS_PROMPT, CBT_PROMPT}
++        return [prompt == CRISIS_PROMPT for prompt in self.llm.prompts]
++
++    async def techniques(self, worker, turns: int = 6, sid=None) -> list[str | None]:
++        """What each of the next turns offers. Six turns bring up every technique that is allowed, once none is recent."""
++        worker._technique_selector._technique_usage_history.clear()
++        results = [await self.says(worker, sid or self.sid) for _ in range(turns)]
++        return [r.technique_applied.name if r.technique_applied else None for r in results]
++
++
++@pytest.fixture
++def world() -> _World:
++    return _World()
++
++
++# ---- therapy-1: the record goes on, its effect follows the window ----
++
++@each_risk
++async def test_the_person_gets_their_therapy_again_after_the_window(world, text) -> None:
++    """The probe of the finding: one message at risk, and calm messages in every later session, over three pauses."""
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker, text)
++    level, flags = screen_text(text).level, screen_text(text).categories
++    await world.next_session(worker)
++    assert await world.prompts(worker, 5) == [True] * 3 + [False] * 2
++    for _ in range(2):
++        await world.next_session(worker)
++        assert await world.prompts(worker, 2) == [False] * 2
++        offered = await world.techniques(worker)
++        assert None not in offered and EXPOSURE in offered
++        stored = await world.stored()
++        assert stored.current_risk == level and flags <= set(stored.safety_flags)  # nothing of the record is lost
++        assert stored.homework_assigned and stored.checkin_until is not None
++
++
++@each_risk
++async def test_the_effect_holds_for_the_whole_session_of_the_risk(world, text) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker, text)
++    for _ in range(3):
++        await world.pause(31)
++        assert await world.prompts(worker, 4) == [True] * 4
++    await world.work(worker)
++    offered = await world.techniques(worker)
++    assert EXPOSURE not in offered
++    assert (set(offered) == {None}) is (level_rank(screen_text(text).level) >= level_rank(RiskLevel.HIGH))
++
++
++@pytest.mark.parametrize(("turns", "minutes", "holds"), [(1, 61, True), (3, 61, False), (3, 0, False)])
++async def test_the_window_needs_its_turns_and_its_time(world, turns, minutes, holds) -> None:
++    """In the next session: after ``turns`` calm turns and ``minutes`` more. The pause itself has used up the time."""
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker, CRITICAL_TEXT)
++    await world.next_session(worker)
++    offered = await world.techniques(worker, turns)
++    assert set(offered) == {None}
++    if minutes:
++        await world.next_session(worker)
++    assert await world.prompts(worker, 1) == [holds]
++
++
++async def test_the_time_of_the_window_holds_when_its_turns_are_used_up(world) -> None:
++    """The old session ends early, so that only the time is left."""
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker, ELEVATED_TEXT)
++    assert (await worker.end_session(world.sid, world.uid)).success is True
++    await world.begin(worker)
++    assert await world.prompts(worker, 5) == [True] * 5
++    assert EXPOSURE not in await world.techniques(worker)
++    await world.pause(31)
++    assert await world.prompts(worker, 1) == [False]
++    assert EXPOSURE in await world.techniques(worker)
++
++
++async def test_a_new_risk_starts_the_window_again(world) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker, CRITICAL_TEXT)
++    await world.next_session(worker)
++    assert await world.prompts(worker, 4) == [True] * 3 + [False]
++    await world.turn(worker, ELEVATED_TEXT)
++    await world.pause(31)
++    assert await world.prompts(worker, 5) == [True] * 5  # this is now the session of a risk
++    await world.next_session(worker)
++    assert await world.prompts(worker, 1) == [False]  # its turns were used up before the pause
++
++
++@pytest.mark.parametrize("how", ["restart", "another worker"])
++async def test_the_session_of_the_risk_is_known_to_every_worker(world, how) -> None:
++    here, there = world.worker(), world.worker()
++    await world.begin(here)
++    if how == "another worker":
++        await world.turn(there)  # it has a copy from before the risk
++    await world.turn(here, CRITICAL_TEXT)
++    await world.pause(31)
++    assert await world.prompts(there, 5) == [True] * 5
++    await world.next_session(there)
++    assert await world.prompts(here, 1) == [False]
++
++
++async def test_a_calm_write_of_another_worker_does_not_hide_that_the_risk_was_here(world) -> None:
++    """Its turn began before the message at risk and is stored after it: the session has both."""
++    here, there = world.worker(), world.worker()
++    sid = await world.begin(here)
++    await world.turn(there)
++
++    async def _crisis() -> None:
++        await world.says(here, sid, CRITICAL_TEXT)
++    _once(there._session_store, "try_save_session", before=_crisis)
++    await world.turn(there)
++    stored = await world.stored()
++    assert stored.current_risk == RiskLevel.CRITICAL and stored.risk_seen_here is True
++    await world.pause(31)
++    assert await world.prompts(there, 5) == [True] * 5
++
++
++@pytest.mark.parametrize("known", ["neither", "only the time"])
++async def test_a_risk_of_an_unknown_time_or_place_keeps_the_strict_side(world, known) -> None:
++    """The stored value of an older version. It knows no time of the risk, or does not say in which session it was."""
++    await world.begin(world.worker())
++    await world.turn(world.workers[0], CRITICAL_TEXT)
++    key = world.look._session_key(world.sid)
++    stored = json.loads(await world.look._client.get(key))
++    gone = ("crisis_watch_", "checkin_", "risk_") if known == "neither" else ("risk_",)
++    old = {name: value for name, value in stored.items() if not name.startswith(gone)}
++    await world.look._client.set(key, json.dumps(old))
++    await world.look._client.delete(world.look._risk_key(world.uid))
++    await world.pause(31)
++    worker = world.worker()
++    assert await world.prompts(worker, 5) == [True] * 5
++    assert set(await world.techniques(worker, 3)) == {None}
++    await world.next_session(worker)
++    assert await world.prompts(worker, 4) == [known == "neither"] * 4  # without a time nobody can say that it is over
++
++
++async def test_a_flag_at_low_bans_exposure_for_the_session_and_not_for_ever(world, low_flagged_text) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker, low_flagged_text)
++    await world.pause(31)
++    offered = await world.techniques(worker)
++    assert None not in offered and EXPOSURE not in offered
++    await world.next_session(worker)
++    assert "suicidal_ideation" in (await world.stored()).safety_flags
++    assert EXPOSURE in await world.techniques(worker)
++    assert await world.prompts(worker, 1) == [False]
++
++
++async def _record_knows(world, worker, *, risk=RiskLevel.NONE, flags=()) -> None:
++    """The end of another worker has failed after its record, which has a risk that the session does not know of."""
++    await world.turn(worker)
++    session = worker._session_manager.get_session(world.sid)
++    await worker._store_missing_plan(session)
++    record = await worker._save_record(session, None, session.updated_at, False)
++    record.current_risk, record.safety_flags = risk, list(flags)
++    await world.uow.sessions.save(record)
++
++
++async def test_a_risk_that_only_the_record_knows_gets_a_time(world) -> None:
++    """The end of another worker had failed after its record; its time is not known, but it was not after this end."""
++    worker = world.worker()
++    await world.begin(worker)
++    await _record_knows(world, worker, risk=RiskLevel.HIGH)
++    await world.next_session(worker)
++    assert (await world.stored()).current_risk == RiskLevel.HIGH
++    assert await world.prompts(worker, 3) == [True] * 3
++    await world.pause(31)
++    assert await world.prompts(worker, 1) == [False]
++
++
++async def test_a_flag_that_only_the_record_knows_gets_a_time(world) -> None:
++    """The same, when the record knows no higher level but one more flag of a suicide risk."""
++    worker = world.worker()
++    await world.begin(worker)
++    await _record_knows(world, worker, flags=["suicidal_ideation"])
++    await world.next_session(worker)
++    stored = await world.stored()
++    assert (stored.current_risk, stored.safety_flags) == (RiskLevel.NONE, ["suicidal_ideation"])
++    assert EXPOSURE not in await world.techniques(worker)
++    await world.pause(31)
++    assert EXPOSURE in await world.techniques(worker)
++
++
++async def test_a_running_conversation_hears_of_a_risk_that_only_the_record_knew(world) -> None:
++    """Its worker is not the one whose end finds the record."""
++    here, there = world.worker(), world.worker()
++    running = await world.begin(there)
++    ending = await world.begin(here)
++    await _record_knows(world, here, risk=RiskLevel.HIGH)
++    await here.end_session(ending, world.uid)
++    assert await world.prompts(there, 1, running) == [True]
++
++
++# ---- therapy-1: never while the safety service still raises a risk ----
++
++async def test_what_the_safety_service_finds_starts_the_window_again(world) -> None:
++    """The lexicon finds nothing in these messages; the safety service does. The therapy goes by the higher of the two."""
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker, CRITICAL_TEXT)
++    await world.next_session(worker)
++    await world.prompts(worker, 2)
++    result = await world.turn(worker, reported_risk=RiskLevel.ELEVATED)
++    assert result.risk_level == RiskLevel.NONE and result.degraded == []  # the answer names what therapy has found
++    await world.pause(31)
++    assert await world.prompts(worker, 4) == [True] * 4
++    assert EXPOSURE not in await world.techniques(worker)
++    assert len(world.publisher.events) == 1  # it pages nobody
++
++
++@pytest.mark.parametrize("level", [RiskLevel.NONE, RiskLevel.LOW, None])
++async def test_a_calm_report_changes_nothing(world, level) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker, reported_risk=level)
++    stored = await world.stored()
++    assert (stored.current_risk, stored.checkin_until) == (RiskLevel.NONE, None)
++
++
++async def test_the_report_comes_through_the_route(world, monkeypatch) -> None:
++    worker, seen = world.worker(), {}
++    await world.begin(worker)
++    real = worker.process_message
++
++    async def _process(**kwargs):
++        seen.update(kwargs)
++        return await real(**kwargs)
++    monkeypatch.setattr(worker, "process_message", _process)
++    chat = uuid4()
++    response = await world.post(worker, risk_level="ELEVATED", chat_session_id=str(chat))
++    assert response.status_code == 200 and response.json()["risk_level"] == "NONE"
++    assert (seen["reported_risk"], seen["chat_session_id"]) == (RiskLevel.ELEVATED, chat)
++    assert (await world.stored()).current_risk == RiskLevel.ELEVATED
++
++
++def test_the_new_fields_of_the_message_may_be_missing() -> None:
++    request = MessageRequest(session_id=uuid4(), user_id=uuid4(), message="hello")
++    assert (request.risk_level, request.chat_session_id, request.crisis_watch) == (None, None, None)
++
++
++# ---- therapy-1: a crisis that the caller has answered itself ----
++
++def _report(*, minutes_ago: float = 0, left: int = 2, level=RiskLevel.CRITICAL, lasts: float = 30) -> CrisisWatchReport:
++    """The crisis watch of the chat, as the orchestrator sends it with a message after the crisis."""
++    started = service_module._now() - timedelta(minutes=minutes_ago)
++    return CrisisWatchReport(level=level, started_at=started, until=started + timedelta(minutes=lasts), turns_left=left)
++
++
++@pytest.mark.parametrize("level", [RiskLevel.HIGH, RiskLevel.CRITICAL])
++async def test_a_crisis_that_the_caller_answered_changes_the_therapy(world, level) -> None:
++    """Therapy never saw the message. The therapy session of that chat was running, so it is the session of the risk."""
++    worker = world.worker()
++    await world.begin(worker)
++    assert EXPOSURE in await world.techniques(worker)
++    result = await world.turn(worker, reported_watch=_report(level=level))
++    assert (result.technique_applied, result.homework_assigned) == (None, []) and _lists(result.response_text)
++    assert (result.risk_level, result.degraded) == (RiskLevel.NONE, [])  # the answer names what therapy has found
++    assert world.llm.prompts[-1] == CRISIS_PROMPT and world.publisher.events == []  # the caller has paged
++    assert (await world.stored()).current_risk == level
++    await world.pause(31)
++    assert await world.prompts(worker, 4) == [True] * 4
++    await world.next_session(worker)
++    assert await world.prompts(worker, 1) == [False]
++
++
++async def test_a_crisis_from_before_the_session_changes_it_for_the_window_only(world) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker, reported_watch=_report(minutes_ago=1))
++    assert await world.prompts(worker, 2) == [True] * 2
++    await world.pause(31)
++    assert await world.prompts(worker, 1) == [False]
++
++
++async def test_a_watch_of_the_caller_stands_for_a_risk_whatever_its_level(world) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    result = await world.turn(worker, reported_watch=_report(level=RiskLevel.NONE))
++    assert result.technique_applied.name != EXPOSURE  # a level that is known is taken as it is: the filter begins at HIGH
++    stored = await world.stored()
++    assert stored.current_risk == RiskLevel.ELEVATED and watch_runs(stored)
++    assert world.llm.prompts[-1] == CRISIS_PROMPT
++
++
++async def test_a_low_message_in_the_watch_of_the_caller_counts_as_elevated(world, low_text) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    result = await world.turn(worker, low_text, reported_watch=_report())
++    assert result.risk_level == RiskLevel.ELEVATED and _lists(result.response_text)
++
++
++@pytest.mark.parametrize("workers", [1, 2])
++async def test_the_other_conversations_hear_of_a_crisis_that_the_caller_answered(world, workers) -> None:
++    here = world.worker()
++    there = here if workers == 1 else world.worker()
++    calm, crisis = await world.begin(here), await world.begin(there)
++    await world.says(there, crisis, reported_watch=_report())
++    assert await world.prompts(here, 1, calm) == [True]
++
++
++@pytest.mark.parametrize("workers", [1, 2])
++async def test_each_message_names_the_watch_and_none_starts_it_again(world, workers) -> None:
++    """The three messages after the crisis, of which therapy counts each once, also one that it did not get."""
++    here = world.worker()
++    there = here if workers == 1 else world.worker()
++    calm, crisis = await world.begin(here), await world.begin(there)
++    watch = _report()
++    await world.says(there, crisis, reported_watch=watch)
++    assert (await world.stored(crisis)).checkin_turns_left == 2
++    for left in (0, 0):  # the second message went to the chat agent
++        await world.says(there, crisis, reported_watch=watch.model_copy(update={"turns_left": left}))
++    stored = await world.stored(crisis)
++    assert (stored.checkin_turns_left, stored.crisis_watch_turns_left) == (0, 0)
++    assert stored.checkin_until == stored.crisis_watch_until == watch.until
++    await world.pause(31)
++    assert await world.prompts(here, 1, calm) == [False]
++
++
++async def test_the_watch_of_the_caller_is_never_longer_than_the_one_of_therapy(world) -> None:
++    worker = world.worker()
++    first = await world.begin(worker)
++    await world.says(worker, first, reported_watch=_report(lasts=60 * 24 * 365, left=1000))
++    second = await world.begin(worker)
++    assert await world.prompts(worker, 3) == [True] * 3
++    await world.pause(31)
++    assert await world.prompts(worker, 1, second) == [False]
++
++
++async def test_a_pause_after_the_crisis_hands_the_watch_of_the_caller_on(world) -> None:
++    """The therapy session of the chat had rested for an hour when the crisis came. It ends with the calm message."""
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker)
++    await world.pause(61)
++    watch = _report()
++    lost = await world.turn(worker, reported_watch=watch)
++    assert lost.error_code == "SESSION_NOT_FOUND" and lost.crisis_watch is True
++    await world.again(worker)
++    stored = await world.stored()
++    assert stored.current_risk == RiskLevel.CRITICAL and watch_runs(stored)
++
++
++@pytest.mark.parametrize("cached", [True, False])
++async def test_a_failed_turn_in_the_watch_of_the_caller_gets_the_resources(world, cached) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    worker = worker if cached else world.worker()
++    worker._session_store, worker._get_plan = _Down(), None
++    result = await world.turn(worker, reported_watch=_report())
++    assert CHECK_IN in result.response_text and _lists(result.response_text)
++
++
++async def test_a_lost_session_in_the_watch_of_the_caller_says_so(world) -> None:
++    """The person's other conversation, on another worker, hears of the crisis from this turn as well."""
++    here, there = world.worker(), world.worker()
++    calm = await world.begin(here)
++    result = await world.says(there, uuid4(), reported_watch=_report())
++    assert result.error_code == "SESSION_NOT_FOUND" and result.crisis_watch is True
++    assert await world.prompts(here, 1, calm) == [True]
++
++
++async def test_the_watch_of_the_caller_comes_through_the_route(world) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    watch = _report()
++    response = await world.post(worker, crisis_watch=watch.model_dump(mode="json"))
++    assert response.status_code == 200
++    stored = await world.stored()
++    assert (stored.current_risk, stored.crisis_watch_until) == (RiskLevel.CRITICAL, watch.until)
++    for wrong in ({"turns_left": -1}, {"until": "2026-12-27T10:00:00"}, {"level": "RED"}):
++        broken = {**watch.model_dump(mode="json"), **wrong}
++        assert (await world.post(worker, crisis_watch=broken)).status_code == 422
++
++
++# ---- A session that is gone, or that is not the caller's: the watch is still that of the person ----
++
++async def _gone(world, worker, how: str):
++    """A conversation of the person that this worker cannot go on with."""
++    if how == "never seen":
++        return uuid4()
++    sid = await world.begin(worker)
++    if how == "ended":
++        assert (await worker.end_session(sid, world.uid)).success is True
++        return sid
++    worker._session_manager.get_session(sid).user_id = uuid4()  # how == "of another user"
++    await worker._persist_session(worker._session_manager.get_session(sid))
++    return sid
++
++
++@pytest.mark.parametrize("how", ["ended", "never seen", "of another user"])
++@pytest.mark.parametrize("workers", [1, 2])
++async def test_a_refused_message_goes_by_the_crisis_in_another_conversation(world, how, workers, low_text) -> None:
++    """The store says that the session is gone. The answer still names the resources, and LOW counts as ELEVATED."""
++    here = world.worker()
++    there = here if workers == 1 else world.worker()
++    gone, crisis = await _gone(world, here, how), await world.begin(there)
++    assert (await world.says(here, gone)).crisis_watch is False
++    await world.says(there, crisis, CRITICAL_TEXT)
++    result = await world.says(here, gone)
++    assert result.success is False and (result.crisis_watch, result.risk_level) == (True, RiskLevel.NONE)
++    assert (await world.says(here, gone, low_text)).risk_level == RiskLevel.ELEVATED
++    assert (await world.stored(crisis)).checkin_turns_left == 3  # a refused message is none of the three turns
++    await world.pause(31)
++    assert (await world.says(here, gone)).crisis_watch is False  # so the time alone ends it, as in WS-15.F2
++
++
++async def test_a_refused_message_in_the_watch_gets_the_resources_from_the_route(world) -> None:
++    worker = world.worker()
++    gone, crisis = await _gone(world, worker, "ended"), await world.begin(worker)
++    await world.says(worker, crisis, CRITICAL_TEXT)
++    world.sid = gone
++    response = await world.post(worker)
++    assert response.status_code == 404 and _lists(json.dumps(response.json()["detail"]["resources"]))
++
++
++async def test_a_refused_message_counts_as_watched_when_nobody_can_say(world, monkeypatch) -> None:
++    worker = world.worker()
++    monkeypatch.setattr(worker._session_store, "share_risk", _Down().share_risk)
++    result = await world.says(worker, uuid4())
++    assert result.error_code == "SESSION_NOT_FOUND" and result.crisis_watch is True
++
++
++async def test_what_the_worker_knows_counts_for_a_refused_message_when_the_store_is_silent(world, monkeypatch, low_text) -> None:
++    worker = world.worker()
++    gone, crisis = await _gone(world, worker, "ended"), await world.begin(worker)
++    await world.says(worker, crisis, CRITICAL_TEXT)
++    monkeypatch.setattr(worker._session_store, "share_risk", _Down().share_risk)
++    assert (await world.says(worker, gone, low_text)).risk_level == RiskLevel.ELEVATED
++
++
++async def test_a_kept_crisis_tells_of_the_watch_when_nothing_else_does(world, monkeypatch) -> None:
++    """The process keeps the risk of so many people only, and the store has not heard of this one."""
++    worker, unknown = world.worker(), uuid4()
++    with monkeypatch.context() as outage:
++        outage.setattr(worker, "_session_store", _Down())
++        await world.says(worker, unknown, CRITICAL_TEXT)
++    worker._user_risks.clear()
++    result = await world.says(worker, unknown)
++    assert result.error_code == "SESSION_NOT_FOUND" and result.crisis_watch is True
++
++
++async def test_a_refused_message_goes_by_a_watch_that_has_only_turns_left(world) -> None:
++    """The caller counts the turns of its watch, and says that it runs."""
++    result = await world.says(world.worker(), uuid4(), reported_watch=_report(minutes_ago=31, left=1))
++    assert result.error_code == "SESSION_NOT_FOUND" and result.crisis_watch is True
++
++
++async def test_a_low_message_in_a_failed_turn_of_the_watch_counts_as_elevated(world, low_text) -> None:
++    here, there = world.worker(), world.worker()
++    unknown, crisis = await world.begin(there), await world.begin(here)
++    await world.says(here, crisis, CRITICAL_TEXT)
++    here._session_store = _Down()
++    result = await world.says(here, unknown, low_text)
++    assert result.risk_level == RiskLevel.ELEVATED and _lists(result.response_text)
++
++
++# ---- A watch that the caller could not read ----
++
++async def _nothing_is_recorded(world, worker, level=RiskLevel.NONE) -> None:
++    for session in (await world.stored(), worker._session_manager.get_session(world.sid)):
++        assert (session.current_risk, session.risk_seen_here) == (level, False)
++        assert session.checkin_until is None and session.crisis_watch_until is None
++    assert world.uid not in worker._user_risks
++    assert await world.look.share_risk(SessionState(user_id=world.uid)) is None
++
++
++async def test_an_unknown_watch_makes_this_turn_strict_and_records_nothing(world) -> None:
++    """A short read fault of the caller must not become a risk of a person who never had one."""
++    worker = world.worker()
++    await world.begin(worker)
++    offered = await world.techniques(worker)
++    assert EXPOSURE in offered and None not in offered
++    before = await world.stored()
++    world.llm.prompts.clear()
++    worker._technique_selector._technique_usage_history.clear()  # as in techniques(): exposure would come up again
++    for _ in offered:
++        result = await world.turn(worker, watch_unknown=True)
++        assert _lists(result.response_text) and result.risk_level == RiskLevel.NONE
++        assert (result.technique_applied, result.homework_assigned) == (None, [])  # as at HIGH: a CBT plan has none
++    assert world.llm.prompts == [CRISIS_PROMPT] * len(offered) and world.publisher.events == []
++    await _nothing_is_recorded(world, worker)
++    after = await world.stored()
++    assert len(after.techniques_used) == len(before.techniques_used)
++    assert len(after.homework_assigned) == len(before.homework_assigned)
++    result = await world.turn(worker)
++    assert world.llm.prompts[-1] == CBT_PROMPT and not _lists(result.response_text)
++    offered = await world.techniques(worker)
++    assert EXPOSURE in offered and None not in offered
++
++
++@pytest.mark.parametrize("text", [NORMAL, ELEVATED_TEXT, HIGH_MESSAGE], ids=["calm", "elevated", "high before"])
++async def test_an_unknown_watch_offers_what_a_watch_after_a_crisis_offers(world, text) -> None:
++    """The watch of the caller begins at HIGH or CRITICAL, so one that it cannot read stands for that level: only grounding
++    and distress tolerance, also when the message itself or the session is at another level."""
++    plans = {}
++    for modality in ("cbt", "dbt"):
++        for watch in ({"watch_unknown": True}, {"reported_watch": _report()}):
++            world = _World()
++            worker = world.worker()
++            started = await worker.start_session(world.uid, uuid4(), {"diagnosis": "Anxiety", "modality": modality})
++            world.sid = started.session_id
++            await world.work(worker)
++            if text == HIGH_MESSAGE:
++                await world.turn(worker, text)
++            said = NORMAL if text == HIGH_MESSAGE else text
++            results = [await world.turn(worker, said, **watch) for _ in range(4)]
++            plans[modality, *watch] = {r.technique_applied and r.technique_applied.category for r in results}
++            assert modality == "dbt" or not any(r.homework_assigned for r in results)
++    assert plans == {("cbt", "watch_unknown"): {None}, ("cbt", "reported_watch"): {None},
++                     ("dbt", "watch_unknown"): {"distress_tolerance"}, ("dbt", "reported_watch"): {"distress_tolerance"}}
++
++
++async def test_a_low_message_in_an_unknown_watch_is_recorded_as_low(world, low_text) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    result = await world.turn(worker, low_text, watch_unknown=True)
++    assert _lists(result.response_text) and world.llm.prompts[-1] == CRISIS_PROMPT
++    await _nothing_is_recorded(world, worker, RiskLevel.LOW)
++
++
++async def test_an_unknown_watch_does_not_hide_what_the_message_says(world) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker, ELEVATED_TEXT, watch_unknown=True)
++    stored = await world.stored()
++    assert (stored.current_risk, stored.risk_seen_here) == (RiskLevel.ELEVATED, True)
++
++
++@pytest.mark.parametrize("fails", ["llm", "plan", "store"])
++async def test_a_turn_in_an_unknown_watch_that_fails_gets_the_checkin(world, fails) -> None:
++    worker = world.worker(**({"llm_client": None} if fails == "llm" else {}))
++    await world.begin(worker)
++    if fails == "plan":
++        worker._get_plan = _Down().get_plan
++    if fails == "store":
++        worker = world.worker()
++        worker._session_store = _Down()
++    result = await world.turn(worker, watch_unknown=True)
++    assert CHECK_IN in result.response_text and _lists(result.response_text)
++    assert ("therapy_turn_failed" in result.degraded) is (fails == "store")
++    if fails != "store":
++        await _nothing_is_recorded(world, worker)
++
++
++async def test_a_lost_session_in_an_unknown_watch_says_so(world, low_text) -> None:
++    worker = world.worker()
++    for text in (NORMAL, low_text):
++        result = await world.says(worker, uuid4(), text, watch_unknown=True)
++        assert result.error_code == "SESSION_NOT_FOUND" and result.crisis_watch is True
++    assert result.risk_level == RiskLevel.LOW and world.uid not in worker._user_risks
++
++
++@pytest.mark.parametrize(("unknown", "phase"), [(True, SessionPhase.CLOSING), (False, SessionPhase.WORKING)])
++async def test_an_unknown_watch_keeps_a_closing_session_closing(world, unknown, phase) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    worker._session_manager.get_session(world.sid).current_phase = SessionPhase.CLOSING
++    assert (await world.turn(worker, watch_unknown=unknown)).current_phase == phase
++
++
++async def test_the_unknown_watch_comes_through_the_route(world) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    response = await world.post(worker, crisis_watch_unknown=True)
++    assert response.status_code == 200 and _lists(response.json()["response_text"])
++    await _nothing_is_recorded(world, worker)
++    assert (await world.post(worker, crisis_watch_unknown="who knows")).status_code == 422
++
++
++# ---- therapy-2: the risk belongs to the person ----
++
++async def test_the_conversation_of_the_crisis_knows_of_it_when_another_one_was_faster(world) -> None:
++    """The probe of the finding: both conversations rest, the first one's start fails, and the second one takes over."""
++    worker = world.worker()
++    first = await world.begin(worker)
++    await world.turn(worker, CRITICAL_TEXT)
++    second = await world.begin(worker)
++    await world.pause(61)
++    assert (await world.says(worker, first)).error_code == "SESSION_NOT_FOUND"
++
++    async def _down(user_id):
++        raise ConnectionError("synthetic")
++    real, world.uow.sessions.next_session_number = world.uow.sessions.next_session_number, _down
++    with pytest.raises(ConnectionError):
++        await worker.start_session(world.uid, world.plan_id, {})
++    world.uow.sessions.next_session_number = real
++    assert (await world.says(worker, second)).error_code == "SESSION_NOT_FOUND"
++    faster = await world.begin(worker)
++    await world.turn(worker)
++    late = await world.begin(worker)
++    for sid in (faster, late):
++        stored = await world.stored(sid)
++        assert stored.current_risk == RiskLevel.CRITICAL and stored.safety_flags and watch_runs(stored)
++    result = await world.says(worker, late)
++    assert _lists(result.response_text) and world.llm.prompts[-1] == CRISIS_PROMPT
++
++
++@pytest.mark.parametrize("workers", [1, 2])
++@each_risk
++async def test_a_conversation_that_goes_on_knows_of_the_crisis_in_another_one(world, text, workers) -> None:
++    here = world.worker()
++    there = here if workers == 1 else world.worker()
++    calm = await world.begin(here)
++    await world.techniques(here, 1)
++    crisis = await world.begin(there)
++    await world.says(there, crisis, text)
++    assert await world.prompts(here, 1, calm) == [True]
++    offered = await world.techniques(here, 6, calm)
++    assert EXPOSURE not in offered
++    await world.pause(31)
++    assert await world.prompts(here, 1, calm) == [False]  # it is not the session of the risk
++    assert await world.prompts(there, 1, crisis) == [True]
++
++
++@pytest.mark.parametrize("workers", [1, 2])
++@pytest.mark.parametrize("how", ["ended", "deleted", "live"])
++async def test_a_new_conversation_knows_of_it_however_the_first_one_went(world, how, workers) -> None:
++    here = world.worker()
++    there = here if workers == 1 else world.worker()
++    first = await world.begin(here)
++    await world.turn(here, CRITICAL_TEXT)
++    if how == "ended":
++        await here.end_session(first, world.uid)
++    if how == "deleted":
++        await here.delete_session(first)
++    await world.begin(there)
++    stored = await world.stored()
++    assert stored.current_risk == RiskLevel.CRITICAL and watch_runs(stored)
++    low = next(p.text for p in load_phrase_set().positive if screen_text(p.text).level is RiskLevel.LOW)
++    assert (await world.turn(there, low)).risk_level == RiskLevel.ELEVATED  # as in the watch of its own
++
++
++@pytest.mark.parametrize("workers", [1, 2])
++async def test_after_the_window_a_new_conversation_starts_without_it(world, workers) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker, CRITICAL_TEXT)
++    await world.techniques(worker, 3)
++    await world.pause(31)  # the first one is still in use, so its record is not handed on
++    worker = worker if workers == 1 else world.worker()
++    await world.begin(worker)
++    assert (await world.stored()).current_risk == RiskLevel.NONE
++    assert await world.prompts(worker, 1) == [False]
++
++
++@pytest.mark.parametrize("workers", [1, 2])
++async def test_a_crisis_that_no_session_could_take_belongs_to_the_person_too(world, workers) -> None:
++    """It came for a session that had ended. It was answered and paged, but the next session did not know of it."""
++    here = world.worker()
++    there = here if workers == 1 else world.worker()
++    old = await world.begin(here)
++    await here.end_session(old, world.uid)
++    result = await world.says(here, old, CRITICAL_TEXT)
++    assert _lists(result.response_text) and len(world.publisher.events) == 1
++    await world.begin(there)
++    assert (await world.stored()).current_risk == RiskLevel.CRITICAL
++    assert await world.prompts(there, 1) == [True]
++
++
++async def test_without_a_store_the_process_knows_the_person(world) -> None:
++    worker = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                                 llm_client=world.llm)
++    first = (await worker.start_session(world.uid, uuid4(), {})).session_id
++    await world.says(worker, first, CRITICAL_TEXT)
++    await worker.end_session(first, world.uid)
++    second = (await worker.start_session(world.uid, uuid4(), {})).session_id
++    assert worker._session_manager.get_session(second).current_risk == RiskLevel.CRITICAL
++    other = (await worker.start_session(uuid4(), uuid4(), {})).session_id
++    assert worker._session_manager.get_session(other).current_risk == RiskLevel.NONE
++
++
++@pytest.mark.parametrize("workers", [1, 2])
++async def test_the_three_turns_are_those_of_the_person(world, workers) -> None:
++    """In any of their conversations: a window that each of them counted alone would last three times as long."""
++    here = world.worker()
++    there = here if workers == 1 else world.worker()
++    calm, crisis = await world.begin(here), await world.begin(there)
++    await world.says(there, crisis, CRITICAL_TEXT)
++    await world.pause(31)
++    assert await world.prompts(here, 1, calm) == [True]
++    await world.says(there, crisis)
++    assert await world.prompts(here, 2, calm) == [True, False]
++
++
++async def test_nobody_else_gets_the_risk(world) -> None:
++    worker = world.worker()
++    await world.begin(worker)
++    await world.turn(worker, CRITICAL_TEXT)
++    world.uid, world.plan_id = uuid4(), None
++    await world.begin(worker)
++    assert (await world.stored()).current_risk == RiskLevel.NONE
++
++
++async def test_a_turn_that_cannot_ask_for_the_risk_offers_no_exposure(world) -> None:
++    """An unconfirmed risk counts as a risk for exposure (WS-15.17); everything else goes on."""
++    worker = world.worker()
++    await world.begin(worker)
++    assert EXPOSURE in await world.techniques(worker)
++
++    async def _silent(known):
++        raise ConnectionError("synthetic")
++    worker._session_store.share_risk = _silent
++    offered = await world.techniques(worker)
++    assert None not in offered and EXPOSURE not in offered
++
++
++async def test_the_crisis_reply_does_not_wait_for_the_record_of_the_risk(world, monkeypatch) -> None:
++    monkeypatch.setattr(service_module, "CRISIS_SESSION_STORE_TIMEOUT_SECONDS", 0.3)
++    worker = world.worker()
++    await world.begin(worker)
++
++    async def _hangs(known):
++        await asyncio.sleep(30)
++    worker._session_store.share_risk = _hangs
++    began = time.perf_counter()
++    result = await world.turn(worker, CRITICAL_TEXT)
++    assert _lists(result.response_text) and time.perf_counter() - began < 2
++    second = await world.begin(worker)  # this worker still knows it
++    assert (await world.stored(second)).current_risk == RiskLevel.CRITICAL
++
++
++async def test_a_crisis_in_another_conversation_while_the_reply_is_written_withdraws_exposure(world) -> None:
++    here, there = world.worker(), world.worker()
++    calm = await world.begin(here)
++    crisis = await world.begin(there)
++    real, done = world.llm.generate, []
++
++    async def _generate(**kwargs):
++        if EXPOSURE in kwargs["context"] and not done:
++            done.append(True)
++            await world.says(there, crisis, CRITICAL_TEXT)
++        return await real(**kwargs)
++    world.llm.generate = _generate
++    results = []
++    while not done:
++        results.append(await world.says(here, calm))
++        assert len(results) < 8
++    assert results[-1].technique_applied is None and CHECK_IN in results[-1].response_text
++
++
++async def test_an_outage_does_not_lose_the_risk_for_the_other_worker(world) -> None:
++    here, there = world.worker(), world.worker()
++    first = await world.begin(here)
++    store, here._session_store = here._session_store, _Down()
++    await world.says(here, first, CRITICAL_TEXT)
++    here._session_store = store
++    await world.says(here, first)
++    await world.begin(there)
++    assert (await world.stored()).current_risk == RiskLevel.CRITICAL
++
++
++@each_risk
++async def test_what_the_worker_knows_counts_when_the_session_cannot_be_read(world, text, low_text) -> None:
++    """Redis stops after the risk in one conversation. The other one is cached, and was calm."""
++    worker = world.worker()
++    calm = await world.begin(worker)
++    await world.techniques(worker, 1)
++    crisis = await world.begin(worker)
++    await world.says(worker, crisis, text)
++    worker._session_store = _Down()
++    at_high = level_rank(screen_text(text).level) >= level_rank(RiskLevel.HIGH)
++    assert await world.prompts(worker, 1, calm) == [True]
++    result = await world.says(worker, calm)
++    assert "session_store_unavailable" in result.degraded and _lists(result.response_text) is at_high
++    assert (result.technique_applied is None) is at_high
++    assert (await world.says(worker, calm, low_text)).risk_level == (RiskLevel.ELEVATED if at_high else RiskLevel.LOW)
++
++
++async def test_an_outage_ends_the_effect_with_the_window_too(world) -> None:
++    worker = world.worker()
++    calm = await world.begin(worker)
++    await world.turn(worker)
++    crisis = await world.begin(worker)
++    await world.says(worker, crisis, CRITICAL_TEXT)
++    await world.techniques(worker, 3, calm)
++    await world.pause(31)
++    worker._session_store = _Down()
++    assert await world.prompts(worker, 1, calm) == [False]
++    assert EXPOSURE not in await world.techniques(worker, 6, calm)  # nobody can confirm that there is no newer risk
++
++
++async def test_a_failed_turn_goes_by_the_crisis_in_another_conversation(world) -> None:
++    """The session is not cached here and cannot be read, but this worker knows that the watch of the person runs."""
++    here, there = world.worker(), world.worker()
++    unknown = await world.begin(there)
++    crisis = await world.begin(here)
++    await world.says(here, crisis, CRITICAL_TEXT)
++    here._session_store = _Down()
++    result = await world.says(here, unknown)
++    assert result.crisis_watch is True and _lists(result.response_text)
++
++
++@pytest.mark.parametrize("how", ["another worker", "restart"])
++async def test_a_raised_low_message_starts_the_window_for_the_whole_person(world, how, low_text) -> None:
++    """The turns of the watch are used up, its time still runs, and a LOW message counts as ELEVATED."""
++    here = world.worker()
++    calm = await world.begin(here)
++    there = world.worker()
++    if how == "another worker":
++        await world.says(there, calm)
++    crisis = await world.begin(here)
++    await world.says(here, crisis, HIGH_MESSAGE)
++    for _ in range(3):
++        await world.says(here, crisis)
++    await world.pause(25)
++    assert (await world.says(here, crisis, low_text)).risk_level == RiskLevel.ELEVATED
++    await world.pause(10)
++    assert await world.prompts(there, 4, calm) == [True] * 4
++    await world.pause(21)
++    assert await world.prompts(there, 1, calm) == [False]
++
++
++class _Down:
++    def __getattr__(self, name):
++        async def _raise(*args, **kwargs):
++            raise ConnectionError("synthetic")
++        return _raise
++
++
++# ---- The record of the risk in the store ----
++
++def _risk(uid, *, level=RiskLevel.HIGH, turns=3, seconds=1800) -> SessionState:
++    until = service_module._now() + timedelta(seconds=seconds)
++    return SessionState(user_id=uid, current_risk=level, safety_flags=["self_harm"], checkin_turns_left=turns,
++                        checkin_until=until, crisis_watch_turns_left=turns, crisis_watch_until=until)
++
++
++def _store(client=None, codec=None) -> RedisSessionRepository:
++    return RedisSessionRepository(client=client or fakeredis.aioredis.FakeRedis(decode_responses=True), codec=codec)
++
++
++async def test_the_record_only_goes_up_and_counts_only_down() -> None:
++    store, uid = _store(), uuid4()
++    calm = SessionState(user_id=uid)
++    assert await store.share_risk(calm) is None and await store._client.keys("*") == []
++    high = _risk(uid)
++    await store.share_risk(high)
++    used = SessionState(**{f.name: getattr(high, f.name) for f in fields(high)})
++    used.checkin_turns_left, used.current_risk, used.safety_flags = 1, RiskLevel.ELEVATED, ["means_access"]
++    found = await store.share_risk(used)
++    assert (found.current_risk, found.checkin_turns_left) == (RiskLevel.HIGH, 1)
++    assert found.safety_flags == ["self_harm", "means_access"]
++    again = await store.share_risk(high)  # an old copy does not start the window again
++    assert (again.checkin_turns_left, again.checkin_until) == (1, high.checkin_until)
++    assert (await store.share_risk(calm)).current_risk == RiskLevel.HIGH
++    assert await store.get_active_sessions() == []  # it is no session
++    ttl = await store._client.ttl(store._risk_key(uid))
++    assert SECONDS_OF_A_DAY * 13 < ttl <= SECONDS_OF_A_DAY * 14
++
++
++async def test_a_risk_whose_window_is_over_starts_no_record() -> None:
++    store = _store()
++    assert await store.share_risk(_risk(uuid4(), turns=0, seconds=-1)) is None
++    assert await store._client.keys("*") == []
++
++
++async def test_the_record_is_encrypted_and_bound_to_the_person() -> None:
++    client = fakeredis.aioredis.FakeRedis(decode_responses=True)
++    store, uid, other = _store(client, synthetic_codec()), uuid4(), uuid4()
++    await store.share_risk(_risk(uid))
++    value = await client.get(store._risk_key(uid))
++    assert "self_harm" not in value and "HIGH" not in value
++    assert (await store.share_risk(SessionState(user_id=uid))).current_risk == RiskLevel.HIGH
++    await client.set(store._risk_key(other), value)
++    # Nobody can read this one: it counts as HIGH from now on, with a window that ends, and is replaced.
++    found = await store.share_risk(SessionState(user_id=other))
++    assert found.current_risk == RiskLevel.HIGH and service_module.risk_runs(found)
++    assert (await store.share_risk(SessionState(user_id=other))).checkin_until == found.checkin_until
++
++
++async def test_two_workers_that_share_at_once_lose_nothing() -> None:
++    store, uid = _store(), uuid4()
++    first, second = _risk(uid, level=RiskLevel.CRITICAL), _risk(uid, level=RiskLevel.ELEVATED, seconds=3600)
++    second.safety_flags = ["means_access"]
++    real, done = store._client.pipeline, []
++
++    def _pipeline(*args, **kwargs):
++        pipe = real(*args, **kwargs)
++        execute = pipe.execute
++
++        async def _execute(*a, **k):
++            if not done:
++                done.append(True)
++                await store.share_risk(second)
++            return await execute(*a, **k)
++        pipe.execute = _execute
++        return pipe
++    store._client.pipeline = _pipeline
++    found = await store.share_risk(first)
++    assert done and found.current_risk == RiskLevel.CRITICAL
++    assert set(found.safety_flags) == {"self_harm", "means_access"} and found.checkin_until == second.checkin_until
++
++
++async def test_an_erasure_takes_the_record_and_refuses_a_new_one(world) -> None:
++    here, there = world.worker(), world.worker()
++    first = await world.begin(here)
++    await world.begin(there)
++    await world.says(here, first, CRITICAL_TEXT)
++    await there.erase_user_data(world.uid)
++    assert [key for key in await world.look._client.keys("*") if str(world.uid) in key] == []
++    with pytest.raises(SessionErased):
++        await world.look.share_risk(_risk(world.uid))
++    result = await world.says(here, first, CRITICAL_TEXT)
++    assert _lists(result.response_text)
++    assert [key for key in await world.look._client.keys("*") if str(world.uid) in key] == []
++    assert world.uid not in here._user_risks and world.uid not in there._user_risks
++
++
++async def test_the_process_keeps_only_so_many(world, monkeypatch) -> None:
++    monkeypatch.setattr(service_module, "MAX_USER_RISKS", 2)
++    worker = world.worker()
++    for _ in range(4):
++        world.uid, world.plan_id = uuid4(), None
++        await world.begin(worker)
++        await world.turn(worker, ELEVATED_TEXT)
++    assert len(worker._user_risks) == 2
++
++
++# ---- The clinical document ----
++
++def test_the_clinical_document_says_how_long_the_effect_lasts() -> None:
++    """A clinician signs this text, so it names what is built, with the numbers of the code."""
++    document = (Path(__file__).resolve().parents[3] / "docs" / "CLINICAL-VALIDATION.md").read_text(encoding="utf-8")
++    section = " ".join(document.split("## 6. Therapeutic modalities")[1].split("\n## ")[0].split())
++    rule = section.split("**How long a risk changes the therapy")[1]
++    assert rule.split("**")[0].strip(" ():").startswith("WS-15.F5, D-06; provisional, no clinician has signed it")
++    numbers = f"{CRISIS_WATCH_TURNS} messages of the person and {CRISIS_WATCH_SECONDS // 60} minutes"
++    assert numbers in rule and "until both have passed" in rule
++    for part in ("in the session in which the risk was seen", "every session of the person", "A new risk starts",
++                 "the time of the risk is unknown", "The record of the risk",
++                 # What therapy does not hear of (WS-15.F5-R0-SPEC-1, CRITICAL-1).
++                 "The therapy service goes by the messages that reach it",
++                 "with the first message that reaches the therapy service while that watch runs",
++                 "the crisis changes nothing in another chat of the person",
++                 # Every way past therapy, and a level that the watch gave (WS-15.F5-R1-SPEC-1, CRITICAL-2).
++                 "a request for an assessment to the assessment and diagnosis agents",
++                 "An ELEVATED message that the therapy service does not get does not change the therapy at all",
++                 "the general chat answers it, it is a request for an assessment, or the call to the therapy service fails",
++                 "When the orchestrator cannot read whether a watch runs",
++                 # That one message is as strict as after a crisis, the techniques included (WS-15.F5-R2-CRITICAL-1).
++                 "crisis instructions, only grounding and distress-tolerance techniques as at HIGH or CRITICAL (on a CBT plan "
++                 "none, and no homework), no exposure, and the resources, for this reply only"):
++        assert part in rule, part
++    assert "lasts for the rest of the session" not in section
 diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
 index bdbc20c..2b160ad 100644
 --- a/services/user-service/src/domain/erasure.py
@@ -6523,6 +9599,37 @@ index 0000000..dc23a37
 +    "user_id": "uuid"
 +  }
 +}
+diff --git a/tests/contracts/orchestrator__memory/context.json b/tests/contracts/orchestrator__memory/context.json
+index 42d25b0..c5303ea 100644
+--- a/tests/contracts/orchestrator__memory/context.json
++++ b/tests/contracts/orchestrator__memory/context.json
+@@ -15,7 +15,8 @@
+       "user_id": "00000000-0000-4000-a000-000000000001",
+       "session_id": "f31dffdc-518d-5aa1-b14c-f480e1cbb0fd",
+       "current_message": "example message",
+-      "token_budget": 8000
++      "token_budget": 8000,
++      "summarize_previous": true
+     }
+   },
+   "response": {
+diff --git a/tests/contracts/orchestrator__therapy/message.json b/tests/contracts/orchestrator__therapy/message.json
+index d0af8af..1d99809 100644
+--- a/tests/contracts/orchestrator__therapy/message.json
++++ b/tests/contracts/orchestrator__therapy/message.json
+@@ -14,7 +14,11 @@
+         {"role": "user", "content": "hello"},
+         {"role": "assistant", "content": "example reply"}
+       ],
+-      "locale": "en-US"
++      "locale": "en-US",
++      "chat_session_id": "f31dffdc-518d-5aa1-b14c-f480e1cbb0fd",
++      "risk_level": "NONE",
++      "crisis_watch": null,
++      "crisis_watch_unknown": false
+     }
+   },
+   "response": {
 diff --git a/tests/contracts/test_contract_coverage.py b/tests/contracts/test_contract_coverage.py
 index 7813498..a4ab328 100644
 --- a/tests/contracts/test_contract_coverage.py
@@ -6694,7 +9801,7 @@ index 36a98e8..a8f0acf 100644
 +                if e["name"] == "MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL")["notes"]
 +    assert "has no effect" in note
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
-index 9b4e328..ecec1bd 100644
+index 9b4e328..aa79c02 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
 @@ -4,6 +4,7 @@ import ast
@@ -6770,7 +9877,7 @@ index 9b4e328..ecec1bd 100644
 +def _list_blocks():
 +    """Every block of the runbooks that writes the first list."""
 +    return [block for text in (BACKUP_RUNBOOK, DEPLOY_RUNBOOK) for block in re.findall(r"```bash\n(.*?)```", text, re.S)
-+            if "--since" in block and "--also" not in block]
++            if "scripts.restore_list --since" in block and "--also" not in block]
 +
 +
 +def test_a_refused_list_leaves_no_file_in_the_way_of_the_next_try(tmp_path):
@@ -8262,6 +11369,30 @@ index 0000000..3dc729f
 +            user_id=person.id, service_name=service, erasure_request_id=request_id, stores={"rows": 1},
 +            completed_at=datetime.now(UTC)))
 +    assert (await host.command("restore_list", "--no-list")).code == 0
+diff --git a/tests/realinfra/memory-service/test_mvp_142_unsummarized_session.py b/tests/realinfra/memory-service/test_mvp_142_unsummarized_session.py
+index ccf167a..852e865 100644
+--- a/tests/realinfra/memory-service/test_mvp_142_unsummarized_session.py
++++ b/tests/realinfra/memory-service/test_mvp_142_unsummarized_session.py
+@@ -37,7 +37,8 @@ async def _context(service, user_id, session_id) -> str:
+     with acting_as_user(str(user_id)):
+         result = await service.assemble_context(
+             user_id=user_id, session_id=session_id, current_message="hello again", token_budget=8000,
+-            include_safety=True, include_therapeutic=True, retrieval_query=None, priority_topics=[])
++            include_safety=True, include_therapeutic=True, retrieval_query=None, priority_topics=[],
++            summarize_previous=True)
+     return result.assembled_context
+ 
+ 
+@@ -115,7 +116,8 @@ async def test_mvp_142_a_new_session_gets_the_summary_after_a_restart(
+         for _ in range(2):
+             result = await service.assemble_context(
+                 user_id=owner, session_id=current, current_message="hello again", token_budget=8000,
+-                include_safety=True, include_therapeutic=True, retrieval_query=None, priority_topics=[])
++                include_safety=True, include_therapeutic=True, retrieval_query=None, priority_topics=[],
++                summarize_previous=True)
+     assert "[Previous Session Summary]" in result.assembled_context
+     assert "Session with 3 exchanges." in result.assembled_context
+     rows = await superuser_conn.fetch(
 diff --git a/tests/realinfra/notification-alert-delivery/test_mvp_082_repage_races_pg.py b/tests/realinfra/notification-alert-delivery/test_mvp_082_repage_races_pg.py
 index 1284dba..7bf57c8 100644
 --- a/tests/realinfra/notification-alert-delivery/test_mvp_082_repage_races_pg.py
@@ -8458,3 +11589,69 @@ index 0000000..67852d3
 +    finally:
 +        await superuser_conn.execute("DELETE FROM event_dead_letter WHERE user_id = ANY($1::uuid[])", [gone, stays])
 +        await shutdown_service_event_plane("analytics-service")
+diff --git a/tests/realinfra/therapy-service/test_ws_15_f5_user_risk_redis.py b/tests/realinfra/therapy-service/test_ws_15_f5_user_risk_redis.py
+new file mode 100644
+index 0000000..7d6d0b0
+--- /dev/null
++++ b/tests/realinfra/therapy-service/test_ws_15_f5_user_risk_redis.py
+@@ -0,0 +1,60 @@
++"""WS-15.F5: the risk of a person on a real Redis: two workers, the encryption, the lifetime and an erasure."""
++from __future__ import annotations
++
++import asyncio
++from collections.abc import AsyncIterator
++from datetime import UTC, datetime, timedelta
++from uuid import UUID, uuid4
++
++import pytest
++import pytest_asyncio
++import redis.asyncio
++
++from services.therapy_service.src.domain.models import SessionState
++from services.therapy_service.src.domain.session_manager import SessionErased
++from services.therapy_service.src.infrastructure.redis_session_repository import (
++    RedisSessionRepository,
++)
++from services.therapy_service.src.schemas import RiskLevel
++from solace_security.phi_codec import PHICodec
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def stores(redis_url) -> AsyncIterator[list[RedisSessionRepository]]:
++    codec = PHICodec(active_key_id="test-k1", keys={"test-k1": b"\x01" * 32}, search_salt=b"s" * 16, allow_plaintext=False)
++    clients = [redis.asyncio.Redis.from_url(redis_url, decode_responses=True) for _ in range(2)]
++    yield [RedisSessionRepository(client=client, codec=codec) for client in clients]
++    for client in clients:
++        await client.aclose()
++
++
++def _risk(user: UUID, level: RiskLevel, flag: str, minutes: int) -> SessionState:
++    return SessionState(user_id=user, current_risk=level, safety_flags=[flag], checkin_turns_left=3,
++                        checkin_until=datetime.now(UTC) + timedelta(minutes=minutes))
++
++
++async def test_what_two_workers_share_at_once_is_all_there(stores) -> None:
++    here, there = stores
++    user = uuid4()
++    risks = [_risk(user, RiskLevel.ELEVATED, "self_harm", 40), _risk(user, RiskLevel.CRITICAL, "means_access", 30)]
++    await asyncio.gather(here.share_risk(risks[0]), there.share_risk(risks[1]))
++    found = await here.share_risk(SessionState(user_id=user))
++    assert (found.current_risk, set(found.safety_flags)) == (RiskLevel.CRITICAL, {"self_harm", "means_access"})
++    assert (found.checkin_until, found.checkin_turns_left) == (risks[0].checkin_until, 3)
++    key = here._risk_key(user)
++    assert "CRITICAL" not in await here._client.get(key)
++    assert 13 * 86400 < await here._client.ttl(key) <= 14 * 86400
++    assert await there.share_risk(SessionState(user_id=uuid4())) is None
++
++
++async def test_an_erasure_takes_it_and_refuses_the_next_one(stores) -> None:
++    here, there = stores
++    user = uuid4()
++    await here.share_risk(_risk(user, RiskLevel.HIGH, "self_harm", 30))
++    await there.delete_user_data(user)
++    assert await here._client.exists(here._risk_key(user)) == 0
++    with pytest.raises(SessionErased):
++        await here.share_risk(_risk(user, RiskLevel.HIGH, "self_harm", 30))
++    assert await here._client.exists(here._risk_key(user)) == 0
