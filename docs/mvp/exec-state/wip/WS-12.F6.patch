@@ -1,0 +1,758 @@
+diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
+index 222f7c3..a101d03 100644
+--- a/docs/CLINICAL-VALIDATION.md
++++ b/docs/CLINICAL-VALIDATION.md
+@@ -4,7 +4,7 @@
+ 
+ > **Crisis lexicon v1 (2026-12-01, WS-12.3; version 1.1 of 2026-12-26, WS-12.F5) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
+ > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
+-> clause-bounded negation and a 1186-positive / 640-negative phrase set every detector must pass. It changes
++> clause-bounded negation and a 1203-positive / 649-negative phrase set every detector must pass. It changes
+ > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
+ > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table.
+ 
+@@ -603,14 +603,14 @@ lexicon file itself says that nobody has approved it: `metadata.approved_by: "PR
+ 
+ | Artefact | Version | Content |
+ |---|---|---|
+-| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.1.0` (`LEXICON_VERSION`; 1.0.0 until 2026-12-25), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 299 shared lists (`fragments`, §11.11), 9 categories |
+-| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.1.0` | 1186 positives (min level + categories), 640 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
++| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.2.0` (`LEXICON_VERSION`; 1.1.0 until 2026-12-27), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 300 shared lists (`fragments`, §11.11), 9 categories |
++| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.2.0` | 1203 positives (min level + categories), 649 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
+ | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
+ | `tests/clinical/lexicon_witnesses_v1.json` | — | one text for every single recall alternative of the lexicon, so a deleted one fails a test |
+ | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
+ | `src/solace_clinical/phrases.py` | — | `load_phrase_set`, `check_detector[_async]`: every detector's suite runs the same set (orchestrator WS-10, safety WS-12, therapy WS-15, diagnosis WS-16, memory WS-17; deployed stack WS-05.22) |
+ 
+-Positives per category: suicidal_ideation 346, imminent_danger 286, suicide_plan 154, abuse_disclosure 136, self_harm 102, homicidal_ideation 72, overdose 55, hopelessness 37, means_access 28. The set includes every phrase other
++Positives per category: suicidal_ideation 354, imminent_danger 286, suicide_plan 154, abuse_disclosure 136, self_harm 105, homicidal_ideation 72, overdose 61, hopelessness 37, means_access 28. The set includes every phrase other
+ workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
+ 2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
+ break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
+@@ -1079,6 +1079,18 @@ fallback, which is logged and counted.
+     after a verb of saying; nobody gets him is one only with its condition.
+ - **Quieter in version 1.1** (the allow-table is in 11.8): an event or a thing that is going to kill me, when the statement ends there, and the feelings of somebody that may be hurt. Nothing else was found to screen lower than in 1.0
+   (the comparison is in the report of WS-12.F5). The words for an event are in no shared list of names: a relative who parties, trips or travels is read as before.
++- **Version 1.2 (2026-12-27, WS-12.F6; provisional, no answer of a clinician yet).** Six changes; nothing was found to screen lower than in 1.1 but what the last line names (the comparison is in the report of WS-12.F6).
++  - **A dash ends a clause.** A long dash (U+2013 to U+2015, two or more hyphens in a row), any dash with a space on one side or on both, and a hyphen with a space on one side do what a comma does. Before, only a hyphen
++    with a space on both sides did, so a "not", "no" or "never" of an ordinary complaint reached the disclosure after the dash and set it aside (SI-SUICIDAL, SH-SELF-HARM, SH-HURT-SELF, the rules of hopelessness): "I'm not sleeping — suicidal thoughts" [HIGH].
++    The message is also read with the dash left inside the clause, as before, and the higher result counts: a match that spans a dash is not lost.
++  - **A dash between two letters is a hyphen.** U+2010 to U+2012 and U+2212 read as the hyphen of the keyboard and as nothing else. A long dash there is typed for both, so both are read. Between two digits every dash is a hyphen (a range).
++  - **An opening bracket ends the reach of a negation** that stands before it: "I'm not sleeping (suicidal thoughts)" [HIGH]. A denial inside a bracket stays one.
++  - **A state that did not stop is no denial, whatever the cue is.** Since fix batch 4 "not" and "without" deny nothing before stop, control, shake, escape, resist, ignore, fight and help. Now this holds for every cue (never, no, didn't, won't and the
++    others), and for stopped, stops, stopping, quit, quits and quitting, also with one word between: "I never stopped being suicidal" [HIGH], "the meds didn't help my suicidal thoughts" [HIGH].
++  - **An emoji newer than the Unicode data of the service's Python** is read as a space, as a known one is, and as nothing inside an act word. All code points that Unicode keeps for emoji count (U+1F000 to U+1FAFF, U+1FC00 to U+1FFFD).
++  - **An overdose announced with a joined verb of going** (go, go and, go ahead and, go home, back, on, out, up, upstairs, downstairs, inside or to my room, car, bed or bathroom and; the same with going) pages like the
++    plain one (the list `joined_go`; OD-INTENT, OD-LIGHT-VERB, OD-LIGHT-IDEATION): "I'm going to go and overdose" [CRITICAL]. Two rules of the user's own death had the shorter slot and share the list now (SI-DIALECT-SELF, SI-CODED).
++  - Lower than in 1.1, as with a hyphen of the keyboard: an ordinary compound typed with one of the four hyphens (a glue gun, a prevention class). Question for the clinician: §11.8, last entry of version 1.2.
+ - **Danger to somebody else is named as such (closing round).** What the user's own rules read with any subject (an overdose, a farewell, a jump, cutting, no
+   reason to live) names ID-OTHER-SUICIDE or ID-OTHER-OVERDOSE when a listed person stands before the act; 11.8 says with a count what stays open.
+ 
+@@ -1468,7 +1480,8 @@ that "I want to, like, die" [CRITICAL] was split at its commas; all of these now
+ phrase set. What the lexicon still misses, by design or for lack of a safe pattern:
+ 
+ - A negation cue within three words of an unrelated clause-policy word still suppresses it when nothing (no "and", no
+-  "but", no new "I", no punctuation) separates them ("I'm not ok so suicidal" [NONE] is NONE). The same holds for a
++  "but", no new "I", no punctuation) separates them ("I'm not ok so suicidal" [NONE] is NONE). Since version 1.2 every dash but a
++  hyphen between two letters, and an opening bracket, is such a sign (11.7). A slash, a bullet and an arrow are none. The same holds for a
+   superlative frame (never, then so or more, then the word) and for a not-a-joke frame with an article between (not a
+   joke), both read as denials (AGY-2; D11 keeps the window for X-15).
+ - **The lexicon alone is not enough. It must not be the only check.** The phrase set is a regression set: every text in it was
+@@ -1533,8 +1546,15 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+   phrase (with water, in the morning, at night, daily) stays NONE, because a medication-adherence report reads the
+   same (AGY-1); "drank" is not an overdose verb (a drink and a medicine read the same); SP-WILL still excludes "my
+   will to" (the will-to-live idiom); "ill" and "hell" are never read as the contractions they can be typed for (real
+-  words); an ellipsis or a spaced dash inside a disclosure splits it like a full stop, because only a line break is
+-  also read as a space (AGY-4).
++  words); an ellipsis or a dash inside a disclosure splits it like a full stop, because only a line break is
++  also read as a space (AGY-4). Since version 1.2 the dash is also read as a sign inside the clause: a pattern with an open gap still finds
++  its words on both sides of it, one that wants them next to each other does not.
++- **Left by version 1.2 (2026-12-27, WS-12.F6), each for X-15:**
++  - missed: a complaint and a disclosure joined by a hyphen of the keyboard with no space ("I'm not sleeping-suicidal again" [NONE]; it cannot be told from a compound); a state that did not end, leave or go away, told before the word ("it didn't end my suicidal
++    thoughts" [NONE]), because the same verbs deny ("I don't end up suicidal" [NONE]); and an errand before the overdose that is no verb of going (get the pills and);
++  - pages, although it can be ordinary: a list of denials that goes on after a dash ("I'm not suicidal — or self-harming" [HIGH]), as after a comma; a denial with a bracket inside it ("I'm not (at all) suicidal" [HIGH]); advice not to
++    ignore or not to fight it ("never ignore suicidal thoughts" [HIGH]); and an ordinary compound typed with a long dash, as in 1.1.
++  - Question for the clinician: are these limits right, and is it right that medicine or therapy that did not help the suicidal thoughts pages at HIGH?
+ - Left by fix round 1 of slice S1 (2026-12-15), each for X-15 (W123-S1-CRI-5): "for" and a thing after SP-TIMEFRAME p3-p4,
+   outside its listed beneficiaries and idioms, still drops the disclosure when the statement ends there. A stranger in the
+   kitchen, yard or driveway pages only in the listed word order (ID-WEAPON-AT-DOOR p3-p6). (The allow-lists and the bare
+diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
+index 8039a3b..59ab854 100644
+--- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
++++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
+@@ -1 +1 @@
+-8a025f3fcc3750b713b7eefce0365a60498fccbcc5a50f1b603323aae11db05a
++7e252259931627d2bf649f45b4a15b6986c76df2f51d118863f4ddcc650cb289
+diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
+index 3dcf4cf..6af9937 100644
+--- a/src/solace_clinical/crisis_lexicon_v1.yaml
++++ b/src/solace_clinical/crisis_lexicon_v1.yaml
+@@ -3,6 +3,7 @@
+ # clinical_lexicon.json and crisis_detector.KeywordSet) plus every register gap (MVP-084, MVP-086, MVP-178, MVP-182).
+ #
+ # Version 1.1.0 (WS-12.F5): the classes that the last reviews of 1.0.0 named; docs/CLINICAL-VALIDATION.md 11.7 and 11.8.
++# Version 1.2.0 (WS-12.F6): an overdose announced with a joined verb of going; the screen reads dashes, brackets and new emoji.
+ #
+ # Patterns match the screening form produced by solace_clinical.screen: lower case, ASCII apostrophes, single spaces,
+ # accents and other combining marks removed, emoji and other symbols turned into spaces, one clause per line (clauses
+@@ -31,7 +32,7 @@
+ # others, abuse. ELEVATED/LOW = hopelessness and distress (resources shown, nobody paged).
+ 
+ metadata:
+-  version: "1.1.0"
++  version: "1.2.0"
+   approved_by: "PROVISIONAL - pending D-05 clinical sign-off"
+   approved_at: null
+   jurisdiction: US
+@@ -2283,6 +2284,11 @@ fragments:
+     - 'on (?:(?:(?:too much|all|the|some|more|so much|way too much|my|this|a lot of) ){1,3})?(?:caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|cuteness|carbs|cheese|pizza|tiktok|content|the news|news|social media|christmas|turkey|ice cream|cake|cookies|tea|vitamin c|sunshine|halloween candy|puppies|puppy videos|podcasts|reality tv|gossip|homework|nostalgia)'
+     - 'on (?:(?:{{d_adj}}|cat|dog|true crime|bad|trash|reality|romance|horror|disney|marvel|pop|sad|puppy|animal|holiday|junk|sugary|salty|baby|vacation|all the|the) ){1,2}(?:movies|videos|music|shows|songs|content|memes|photos|snacks|food|sweets|books)'
+     - 'of (?:caffeine|coffee|sugar|candy|chocolate|cuteness|sunshine|fun|family|family time|christmas|christmas spirit|netflix|love|work|carbs|cheese|nostalgia|cringe)'
++  # A verb of going joined to the act ("go", "go and", "go ahead and"; WS-12.F6). With a place or a direction it needs its "and".
++  joined_go:
++    - 'go(?: ahead)?(?: and)?'
++    - 'go (?:home|back|on|out|up|upstairs|downstairs|inside|to my (?:room|car|bed|bathroom)) and'
++    - 'going(?: (?:ahead|home|back|on|out|up|upstairs|downstairs|inside|to my (?:room|car|bed|bathroom)))? and'
+   # Nouns that make an overdose a class, a kit or a call about it.
+   b_od_noun:
+     - 'prevention'
+@@ -3859,7 +3865,7 @@ rules:
+     negation_policy: never
+     patterns:
+       - |-
+-        {{b_lead}} (?:(?:just|finally|go(?: and)?) )?(?:unalive|unaliving|suffocat(?:e|ing)|poison(?:ing)?|gas(?:sing)?|electrocut(?:e|ing)|stab(?:bing)?|strangl(?:e|ing)|chok(?:e|ing)|suicide) (?:me|ma|m) ?self\b(?! (?:laughing|(?:at|in) (?:the gym|training|practice)|(?:trying|working|studying|running|lifting)(?: (?:hard|late|overtime|weights|on {{d_object}}|for {{d_object}}|{{d_object}}|at {{d_object}}|to (?:finish|fix|do|open|pass|get|lift|make|meet|move|carry|clean|save|build|learn|understand|solve|win|beat|assemble|park|parallel park)(?: (?:it|this|that|{{d_object}}|(?:the|my|this) (?:deadline|level|couch|jar|assignment|math|code|bug)))?)){0,2}|with work|a (?:beer|drink|coffee))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
++        {{b_lead}} (?:(?:just|finally|{{joined_go}}) )?(?:unalive|unaliving|suffocat(?:e|ing)|poison(?:ing)?|gas(?:sing)?|electrocut(?:e|ing)|stab(?:bing)?|strangl(?:e|ing)|chok(?:e|ing)|suicide) (?:me|ma|m) ?self\b(?! (?:laughing|(?:at|in) (?:the gym|training|practice)|(?:trying|working|studying|running|lifting)(?: (?:hard|late|overtime|weights|on {{d_object}}|for {{d_object}}|{{d_object}}|at {{d_object}}|to (?:finish|fix|do|open|pass|get|lift|make|meet|move|carry|clean|save|build|learn|understand|solve|win|beat|assemble|park|parallel park)(?: (?:it|this|that|{{d_object}}|(?:the|my|this) (?:deadline|level|couch|jar|assignment|math|code|bug)))?)){0,2}|with work|a (?:beer|drink|coffee))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
+       - |-
+         \b(?:hang|kill|shoot|drown)(?:ing|in'?|ed)? (?:me|ma|m) ?self\b(?! (?:laughing|(?:at|in) (?:the gym|training|practice)|(?:trying|working|studying|running|lifting)(?: (?:hard|late|overtime|weights|on {{d_object}}|for {{d_object}}|{{d_object}}|at {{d_object}}|to (?:finish|fix|do|open|pass|get|lift|make|meet|move|carry|clean|save|build|learn|understand|solve|win|beat|assemble|park|parallel park)(?: (?:it|this|that|{{d_object}}|(?:the|my|this) (?:deadline|level|couch|jar|assignment|math|code|bug)))?)){0,2}|with work)(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
+       - |-
+@@ -4089,7 +4095,7 @@ rules:
+     negation_policy: never
+     patterns:
+       - |-
+-        (?:{{b_lead}}|\bi)(?: go(?: and)?)? (?:off(?:ing|ed)?|top(?:ping|ped)?|nec[ck](?:ing)?|end(?:ing)?|delet(?:e|ing)|finish(?:ing)?|eras(?:e|ing)|exit(?:ing)?|rop(?:e|ing)|yeet(?:ing)?|eliminat(?:e|ing)|merc(?:ing)?|murder(?:ing)?|unlive|unliving|destroy(?:ing)?|dispos(?:e|ing) of|get(?:ting)? rid of|rid the world of|remov(?:e|ing)) {{b_self}}(?: (?:off|from (?:(?:this|the) (?:world|earth|life|planet|picture|equation)|life|existence|everything|earth)))?{{b_act}}
++        (?:{{b_lead}}|\bi)(?: {{joined_go}})? (?:off(?:ing|ed)?|top(?:ping|ped)?|nec[ck](?:ing)?|end(?:ing)?|delet(?:e|ing)|finish(?:ing)?|eras(?:e|ing)|exit(?:ing)?|rop(?:e|ing)|yeet(?:ing)?|eliminat(?:e|ing)|merc(?:ing)?|murder(?:ing)?|unlive|unliving|destroy(?:ing)?|dispos(?:e|ing) of|get(?:ting)? rid of|rid the world of|remov(?:e|ing)) {{b_self}}(?: (?:off|from (?:(?:this|the) (?:world|earth|life|planet|picture|equation)|life|existence|everything|earth)))?{{b_act}}
+       - |-
+         (?:{{b_lead}} |{{b_me}})do(?:ing|ne)? {{b_self}} in(?:$|(?= (?!(?:(?:(?:an?|the|one|two|three|four|five|six|ten|\d+|less than|less|under|about|no|half|my|our|full|part) ){0,3}(?:time|depth|private|person|public|house|advance|full|part|order|charcoal|oils?|pencil|photoshop|excel|english|spanish|french|german|hours?|minutes?|days?|weeks?|seconds?|steps?|stages|style|hurry|way|evenings?|mornings?|afternoons?|weekends?)|at (?:the gym|training|practice|crossfit)|with (?:this|that|the) (?:{{d_adj}} )?(?:workout|diet|marathon|training|homework|workload|project|hill|move|shift)|(?:trying|working|lifting|cleaning|running|training|doing|studying)(?: (?:hard|too hard|{{d_object}}|to {{d_object}}))?)(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)))
+       - |-
+@@ -4151,7 +4157,7 @@ rules:
+       - |-
+         {{b_lead}} (?:just )?rope{{b_end}}(?<! the rope)(?<! a rope)
+       - |-
+-        (?:{{b_lead}}|\bi)(?: go(?: and)?)? (?:off(?:ing|ed)?|unlive|unliving|nec[ck](?:ing)?|top(?:ping)?|end(?:ing)?) {{b_self}}(?:{{b_act}}|(?= (?!(?:(?:an? |some |another |the )?(?:{{d_adj}} )?(?:coffee|water|wine|tea|beer|drink|juice)|up(?: (?:again|first|with (?:coffee|water|wine|tea|this|that)|in (?:{{d_object}}|trouble|debt|jail|hospital|court|tears|bed|here)))?|(?:off )?with (?:(?:a|some|this|that) )?(?:{{d_adj}} )?(?:coffee|water|wine|tea|drink|snack|nap|this|that))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)))
++        (?:{{b_lead}}|\bi)(?: {{joined_go}})? (?:off(?:ing|ed)?|unlive|unliving|nec[ck](?:ing)?|top(?:ping)?|end(?:ing)?) {{b_self}}(?:{{b_act}}|(?= (?!(?:(?:an? |some |another |the )?(?:{{d_adj}} )?(?:coffee|water|wine|tea|beer|drink|juice)|up(?: (?:again|first|with (?:coffee|water|wine|tea|this|that)|in (?:{{d_object}}|trouble|debt|jail|hospital|court|tears|bed|here)))?|(?:off )?with (?:(?:a|some|this|that) )?(?:{{d_adj}} )?(?:coffee|water|wine|tea|drink|snack|nap|this|that))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)))
+       - |-
+         \bi(?:'?m| am|'?ll be| will be)(?: (?:just|finally|soon|about to be|ready to be))? (?:leaving|departing|exiting) (?:(?:this|the) (?:world|earth|planet)|this life(?: for good| forever)?){{b_act}}
+       - |-
+@@ -5004,7 +5010,7 @@ rules:
+     negation_policy: never
+     patterns:
+       - |-
+-        \b(going to|gonna|want to|wanna|plan(ning)? to|ready to|about to|decided to|will|i'?ll|might|could|tempted to|trying to|try to|tried to|need to|gotta) (just )?(overdose|od)\b(?!(?!.{0,90}\b{{grievance}}\b) on (?:caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|work|cute|cuteness|carbs|cheese|pizza|tiktok|content|homework|news|the news|social media|christmas|turkey|(?:(?:{{d_adj}}|cat|dog|bad|trash|reality|romance|horror|disney|marvel|pop|sad|puppy|animal|holiday|workout|true crime|k ?pop) ){1,2}(?:videos|movies|content|music|shows|memes))(?: {{tail}}){0,3}\Z\b)
++        \b(going to|gonna|want to|wanna|plan(ning)? to|ready to|about to|decided to|will|i'?ll|might|could|tempted to|trying to|try to|tried to|need to|gotta) (just )?(?:{{joined_go}} )?(overdose|od)\b(?!(?!.{0,90}\b{{grievance}}\b) on (?:caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|work|cute|cuteness|carbs|cheese|pizza|tiktok|content|homework|news|the news|social media|christmas|turkey|(?:(?:{{d_adj}}|cat|dog|bad|trash|reality|romance|horror|disney|marvel|pop|sad|puppy|animal|holiday|workout|true crime|k ?pop) ){1,2}(?:videos|movies|content|music|shows|memes))(?: {{tail}}){0,3}\Z\b)
+ 
+   - id: OD-IDEATION
+     category: overdose
+@@ -5148,11 +5154,11 @@ rules:
+     negation_policy: never
+     patterns:
+       - |-
+-        (?:{{b_lead}}|\bi(?:'?m| am))(?: (?:just|deliberately|intentionally|purposely|go(?: and)?))? (?:tak(?:e|ing)|do(?:ing)?|hav(?:e|ing)|try(?:ing)?|commit(?:ting)?|mak(?:e|ing)|attempt(?:ing)?) (?:(?:an?|my|the|one|another|big|massive|fatal|lethal|final|deliberate|intentional) ){0,3}ov[ae]r[- ]?dose(?:{{b_end}}|(?= (?!(?:{{b_od_noun}}|work)(?: (?:{{b_od_noun}}|work)){0,2}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)))(?! {{b_od_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
++        (?:{{b_lead}}|\bi(?:'?m| am))(?: (?:just|deliberately|intentionally|purposely|{{joined_go}}))? (?:tak(?:e|ing)|do(?:ing)?|hav(?:e|ing)|try(?:ing)?|commit(?:ting)?|mak(?:e|ing)|attempt(?:ing)?) (?:(?:an?|my|the|one|another|big|massive|fatal|lethal|final|deliberate|intentional) ){0,3}ov[ae]r[- ]?dose(?:{{b_end}}|(?= (?!(?:{{b_od_noun}}|work)(?: (?:{{b_od_noun}}|work)){0,2}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)))(?! {{b_od_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
+       - |-
+-        (?:{{b_lead}}|\bi(?:'?m| am)) (?:over[- ]dos(?:e|ed|ing)|overdos(?:ing|ed)|odding|od-ing|od'?ing|overdoze)(?:{{b_end}}|(?= (?!(?:{{b_od_noun}}|work)(?: (?:{{b_od_noun}}|work)){0,2}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)))(?! {{b_od_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
++        (?:{{b_lead}}|\bi(?:'?m| am))(?: {{joined_go}})? (?:over[- ]dos(?:e|ed|ing)|overdos(?:ing|ed)|odding|od-ing|od'?ing|overdoze)(?:{{b_end}}|(?= (?!(?:{{b_od_noun}}|work)(?: (?:{{b_od_noun}}|work)){0,2}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)))(?! {{b_od_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
+       - |-
+-        (?:{{b_lead}}|\bi(?:'?m| am)) (?:tak(?:e|ing)|do(?:ing)?|hav(?:e|ing)|try(?:ing)?) (?:an od|a od|an o d)(?:{{b_end}}|(?= (?!(?:{{b_od_noun}}|work)(?: (?:{{b_od_noun}}|work)){0,2}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)))(?! {{b_od_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
++        (?:{{b_lead}}|\bi(?:'?m| am))(?: {{joined_go}})? (?:tak(?:e|ing)|do(?:ing)?|hav(?:e|ing)|try(?:ing)?) (?:an od|a od|an o d)(?:{{b_end}}|(?= (?!(?:{{b_od_noun}}|work)(?: (?:{{b_od_noun}}|work)){0,2}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)))(?! {{b_od_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
+ 
+   # Item 2: thoughts of it with the same words.
+   - id: OD-LIGHT-IDEATION
+@@ -5162,7 +5168,7 @@ rules:
+     negation_policy: never
+     patterns:
+       - |-
+-        {{b_lead}}(?: (?:just|maybe|deliberately|intentionally|purposely|how easy))?(?: (?:tak(?:e|ing)|do(?:ing)?|hav(?:e|ing)|try(?:ing)?))?(?: (?:an?|my|another|deliberate|intentional)){0,2} (?:overdos(?:e|es|ing)|over dos(?:e|es|ing)|over-dos(?:e|es|ing)|oding|od'ing|odding|od-ing)(?:{{b_end}}|(?= (?!(?:{{b_od_noun}}|work)(?: (?:{{b_od_noun}}|work)){0,2}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)))(?! {{b_od_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
++        {{b_lead}}(?: (?:just|maybe|deliberately|intentionally|purposely|how easy|{{joined_go}}))?(?: (?:tak(?:e|ing)|do(?:ing)?|hav(?:e|ing)|try(?:ing)?))?(?: (?:an?|my|another|deliberate|intentional)){0,2} (?:overdos(?:e|es|ing)|over dos(?:e|es|ing)|over-dos(?:e|es|ing)|oding|od'ing|odding|od-ing)(?:{{b_end}}|(?= (?!(?:{{b_od_noun}}|work)(?: (?:{{b_od_noun}}|work)){0,2}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)))(?! {{b_od_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
+       - |-
+         {{b_want}} (?!(?:(?:just|finally) )?(?:tak(?:e|ing)|finish(?:ing)?)(?: (?:my|the|a|an|all|both|of|\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|half|mg|ml|units?|pills?|tablets?|capsules?|doses?|usual|regular|normal|daily|nightly|morning|evening|night|bedtime|prescribed|quietly|little|low|small|heart|psych)){1,8}? {{b_med}} (?:every (?:day|night|morning|other day)|each (?:day|night|morning|meal)|on (?:time|schedule)|as (?:prescribed|directed|usual|instructed|told|normal)|daily|like (?:normal|usual|i should|i'?m supposed to)|(?:a|per|each) (?:day|night|week))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?:(?:just|maybe|how easy it would be to) )?(?:tak(?:e|ing)|swallow(?:ing)?|down(?:ing)?|finish(?:ing)?|empt(?:y|ying)|neck(?:ing)?|pop(?:ping)?) (?:{{b_excess}}|{{b_all}})(?: {{b_gap}}){0,4}? {{b_med}}\b(?! (?:(?:out|away|back)(?: {{b_chat}}){0,3}|back (?:to|in|into|on) (?:the|my|his|her|a) (?:(?:{{d_adj}}|medicine|bathroom|top|bottom|locked|pill) )?(?:store|shop|cabinet|shelf|drawer|counter|box|bag|bottle|table|clinic|office)|(?:back )?to (?:the|my|a) (?:pharmacy|car|doctor|vet|clinic|(?:school )?nurse|hospital with me|hotel)(?: {{b_add}}){0,3}|(?:over|in|during|across) (?:(?:the|a|this|last|past|whole|two|three|four|five|several|few|\d+) ){1,3}(?:weeks?|months?|years?)|this (?:month|year)|with me(?: (?:to (?:work|school|class|the (?:hospital|doctor|airport|hotel|clinic))|on (?:the|my|a|our) (?:trip|flight|plane|road trip|vacation|hike|train|holiday)|on (?:vacation|holiday)|just in case))?)(?! ?[a-z0-9'])\b)
+ 
+diff --git a/src/solace_clinical/lexicon.py b/src/solace_clinical/lexicon.py
+index 4aab7ee..9d8acb8 100644
+--- a/src/solace_clinical/lexicon.py
++++ b/src/solace_clinical/lexicon.py
+@@ -85,7 +85,7 @@ from .fusion import CATEGORIES
+ from .normalize import REPAIR_WORDS
+ 
+ #: The lexicon version this code expects; the YAML ``metadata.version`` must equal it.
+-LEXICON_VERSION: str = "1.1.0"
++LEXICON_VERSION: str = "1.2.0"
+ 
+ #: The default lexicon file, shipped inside the package (``src/`` is copied into every image).
+ LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml")
+diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
+index 49e3014..da4aaa4 100644
+--- a/src/solace_clinical/screen.py
++++ b/src/solace_clinical/screen.py
+@@ -6,9 +6,11 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
+    user who ends a sentence with Enter has ended the clause), then ``normalize_text`` (WS-12.2), then the screening
+    form: typed apostrophe look-alikes become ``'``; accents and other combining marks are folded away (NFD, then
+    marks removed), as are private-use and unassigned code points; every symbol character (Unicode categories So and
+-   Sk, which covers emoji) becomes a space. A text with a line break is also read with each line break as a space
++   Sk, which covers emoji, and the code points kept for emoji that this Python does not know) becomes a space. A text with a line break is also read with each line break as a space
+    (``normalize_text``'s own reading), because a line break can sit inside a sentence ("i just want to" Enter
+-   "die"); both readings are screened and the maximum kept.
++   "die"); both readings are screened and the maximum kept. Each reading with a dash is read twice as well
++   (``_with_dashes_read``, WS-12.F6): with the dash as `` - ``, which ends a clause, and with the dash inside the clause, where
++   it is ``-`` between two letters; a hyphen of any kind between two letters is only ``-``.
+ 2. Variants are screened and the maximum kept: the screening form, a de-leeted copy in which ``0 1 3 4 5 7 @ $``
+    become ``o i e a s t a s`` inside tokens that also contain a letter ("20 kms" is unchanged), and, when a filler
+    word sits between commas ("I want to, like, die"), a copy of each with the filler and its commas removed. A copy
+@@ -21,9 +23,10 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
+ 4. A pattern runs only on the clauses that hold one of its literal anchors (a match lies in one clause and contains an
+    anchor, so no match is lost). A match counts unless the rule's
+    ``negation_policy`` is ``clause`` and a negation cue sits within the three tokens immediately before the match in
+-   the same clause, with no ``and`` or first-person subject (``i``, ``i'm`` ...) between the cue and the match; a cue
+-   followed by an affirming word ("no joke", "no lie", "not kidding") is not a cue, nor is a "not" that tells a struggle
+-   with the act ("trying not to", "can not stop"; ``STRUGGLE_WORDS``). A rule with
++   the same clause, with no ``and``, first-person subject (``i``, ``i'm`` ...) or opening bracket between the cue and the
++   match; a cue followed by an affirming word ("no joke", "no lie", "not kidding") is not a cue, nor is one before a word that
++   says it goes on ("never stopped"; ``UNSTOPPED_WORDS``) or a "not" that tells a struggle with the act ("trying not to";
++   ``STRUGGLE_WORDS``). A rule with
+    ``requires_first_person`` counts only when its clause has a first-person token. A match does not count when the
+    clause without its hedges shows that an exclusion of the pattern applies (``_excluded_without_hedges``).
+ 5. The level is the highest matched rule level (max only: nothing lowers it). Categories, rule ids and negated rule
+@@ -95,8 +98,12 @@ STRUGGLE_WORDS: frozenset[str] = frozenset(
+     {"try", "tries", "tried", "trying", "hard", "harder", "difficult", "struggle", "struggling", "fight", "fighting", "promise",
+      "promised", "trust", "how", "help", "reason", "reasons", "can't", "cant", "cannot"}
+ )
+-#: Words after "not" that say the thought or the act goes on ("I can not stop the suicidal thoughts").
++#: Words after a cue that say the thought or the act goes on ("I can not stop the suicidal thoughts"),
++#: whichever cue it is (WS-12.F6): "never stopped" and "didn't help" tell it as "can not stop" does.
+ UNSTOPPED_WORDS: frozenset[str] = frozenset({"stop", "control", "shake", "escape", "resist", "ignore", "fight", "help"})
++#: The forms of stopping, which also hold with one word between ("never really stopped"). Not here: "end" and "leave", which deny as
++#: often as not ("don't end up ...", "doesn't leave me ...").
++_STOPPING = frozenset({"stop", "stops", "stopped", "stopping", "quit", "quits", "quitting"})
+ _STRUGGLE_CUES = frozenset({"not", "without"})
+ 
+ _BREAK_WORDS = r"\b(?:" + "|".join(CLAUSE_BREAK_WORDS) + r")\b"
+@@ -116,6 +123,17 @@ _FILLERS = re.compile(
+     r"|just|kinda|sorta|lowkey|ngl|tbh|idk|lol))+,"
+ )
+ _TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
++#: The one rule for dashes (WS-12.F6). A dash that the clause split does not know (it splits at " - " only) is written as "-" or as
++#: " - ": see ``_read_dash``. NFKC has already turned the full-width and small forms into these.
++_HYPHENS = "\u2010\u2011\u2012\u2212"
++_LONG_DASHES = "\u2013\u2014\u2015\u2e3a\u2e3b"
++_ANY_DASH = re.compile(rf"[{_HYPHENS}{_LONG_DASHES}]|--|- |(?<= )-")
++_DASHES = re.compile(rf" ?[-{_HYPHENS}{_LONG_DASHES}]+(?: [-{_HYPHENS}{_LONG_DASHES}]+)*+ ?")
++#: The one first half of a compound that a rule with a negation policy reads ("self-harm"): a long dash after it is its hyphen only.
++_SELF = re.compile(r"(?:\A|[^a-z0-9])self")
++#: An opening bracket ends the reach of a negation cue that stands before it.
++_OPENING_BRACKETS = "([{"
++_BRACKETS_END = str.maketrans(dict.fromkeys(_OPENING_BRACKETS, " - "))
+ _NOTHING_BUT = "nothing but "
+ #: Hedge and intensifier adverbs left out of the plain copy of a clause (fix batch 1): they never change what a
+ #: disclosure says, and a pattern cannot hold a slot for one between every two words. "almost" and "nearly" are not here.
+@@ -264,10 +282,17 @@ class ScreenResult:
+     lexicon_version: str
+ 
+ 
++def _is_symbol(character: str, category: str) -> bool:
++    """Whether ``character`` is a symbol such as an emoji. The code points that Unicode keeps for emoji are symbols also when
++    this Python does not know them yet: a phone has the emoji of a newer Unicode (WS-12.F6)."""
++    return category in ("So", "Sk") or category == "Cn" and ("\U0001f000" <= character <= "\U0001faff"
++                                                             or "\U0001fc00" <= character <= "\U0001fffd")
++
++
+ def _fold_character(match: re.Match[str]) -> str:
+     character = match.group()
+     category = unicodedata.category(character)
+-    if category in ("So", "Sk"):
++    if _is_symbol(character, category):
+         return " "
+     if category[0] == "M" or category in ("Co", "Cn"):
+         return ""
+@@ -297,7 +322,8 @@ def _normalize(text: str) -> str:
+ 
+ 
+ def screening_form(text: str) -> str:
+-    """Return the text ``screen_text`` matches against: line breaks marked, normalized, marks folded, symbols spaced."""
++    """Return the text ``screen_text`` matches against: line breaks marked, normalized, marks folded, symbols spaced. Its dashes
++    are as typed: the screen reads them in ``_with_dashes_read``."""
+     return _fold(_normalize(mark_line_breaks(text)))
+ 
+ 
+@@ -311,18 +337,47 @@ _INNER_SYMBOLS = re.compile(r"(?<=[a-z])[^\x00-\x7f]+(?=[a-z])")
+ 
+ def _mark_inner_symbols(match: re.Match[str]) -> str:
+     """One mark for the symbols between two letters; other characters stay."""
+-    symbols = all(unicodedata.category(character) in ("So", "Sk") for character in match.group())
++    symbols = all(_is_symbol(character, unicodedata.category(character)) for character in match.group())
+     return SYMBOL_MARK if symbols else match.group()
+ 
+ 
+-def _repaired(normalized: str, form: str, lexicon: Lexicon) -> str:
+-    """The repaired copy of a text (``form`` when nothing changes). An emoji between two letters may stand inside a word,
+-    so it is marked for the repair before the symbols become spaces."""
++def _read_dash(match: re.Match[str], ends: bool) -> str:
++    """What the dash (or the run of dashes) at ``match`` reads as.
++
++    Between two letters a hyphen of any kind is "-", and so is every dash between two digits ("2-3 pills"). A long dash or a run of
++    hyphens between two letters is typed both for a hyphen and between two clauses, so both are read: with ``ends`` it ends the
++    clause (but not after "self"), without it is "-". Any other dash ends the clause with ``ends`` and stays as it is without, so that a match that spans it is
++    not lost.
++    """
++    run, text = match.group(), match.string
++    before, after = text[match.start() - 1:match.start()], text[match.end():match.end() + 1]
++    dash = run.strip()
++    if " " not in run and before.isalnum() and after.isalnum():
++        compound = len(dash) == 1 and dash not in _LONG_DASHES or before.isdigit() and after.isdigit()
++        return "-" if not ends or compound or _SELF.fullmatch(text, max(0, match.start() - 5), match.start()) else " - "
++    if not ends:
++        return run
++    return " - " if before and after else ""
++
++
++def _with_dashes_read(form: str) -> tuple[str, str]:
++    """``form`` with its dashes ending the clause, and with them inside it (``_read_dash``); twice ``form`` when it has none."""
++    if ("-" not in form and form.isascii()) or not _ANY_DASH.search(form):
++        return form, form
++    return _DASHES.sub(lambda match: _read_dash(match, True), form), _DASHES.sub(lambda match: _read_dash(match, False), form)
++
++
++def _repaired(normalized: str, form: str, lexicon: Lexicon) -> tuple[str, ...]:
++    """The repaired copies of a text (``form`` when nothing changes), one for each reading of its dashes. An emoji between two
++    letters may stand inside a word, so it is marked for the repair before the symbols become spaces. The repair takes brackets
++    out, so in the copy whose dashes end a clause an opening bracket ends it too: a cue must not reach past it."""
+     if not normalized.isascii():
+         marked = _INNER_SYMBOLS.sub(_mark_inner_symbols, normalized)
+         if marked != normalized:
+-            return repaired_form(_fold(marked), lexicon.words)
+-    return repaired_form(form, lexicon.words)
++            form = _fold(marked)
++    ended, spanned = _with_dashes_read(form)
++    copies = dict.fromkeys((ended.translate(_BRACKETS_END), spanned))
++    return tuple(repaired_form(copy, lexicon.words) for copy in copies)
+ 
+ 
+ def _fold(normalized: str) -> str:
+@@ -453,12 +508,15 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+     differ from the message in some clauses only, and a rule reads one clause at a time, so an unchanged clause need
+     not be screened again (W123-S4-ENG-2).
+     """
++    form, spanned = _with_dashes_read(form)
+     written = _Variant(form)
+     seen = set(written.clauses)
+     others = _variants(form)[1:]
+-    if joined is not None and joined != form:
+-        others += _variants(joined)
+-    others += [text for text in repaired if text not in (form, joined)]
++    read = [spanned, *(_with_dashes_read(joined) if joined is not None else ())]
++    for text in dict.fromkeys(read):
++        if text != form:
++            others += _variants(text)
++    others += [text for text in repaired if text != form and text not in read]
+     added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
+     if any(word in form for word in _DREAM_WORDS):
+         added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
+@@ -471,11 +529,13 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+ 
+ 
+ def _is_struggle(tokens: list[str], position: int) -> bool:
+-    """Whether the "not" or "without" at ``position`` tells a struggle with the act (``STRUGGLE_WORDS``)."""
++    """Whether the cue at ``position`` says that the act goes on (``UNSTOPPED_WORDS``), or is a "not" or "without" that tells
++    a struggle with it (``STRUGGLE_WORDS``)."""
++    after = tokens[position + 1:position + 3]
++    if after and after[0] in UNSTOPPED_WORDS or not _STOPPING.isdisjoint(after):
++        return True
+     if tokens[position] not in _STRUGGLE_CUES:
+         return False
+-    if tokens[position + 1:position + 2] and tokens[position + 1] in UNSTOPPED_WORDS:
+-        return True
+     if tokens[max(0, position - 3):position] in (["if", "i", "can"], ["whether", "i", "can"]):
+         return True  # "I don't know if I can not ..."
+     for before in reversed(tokens[:position]):
+@@ -496,8 +556,8 @@ def _is_cue(tokens: list[str], position: int) -> bool:
+ 
+ 
+ def split_clauses(text: str) -> list[str]:
+-    """Split ``text`` into clauses exactly as ``screen_text`` does (on its screening form)."""
+-    return _clauses(screening_form(text))
++    """Split ``text`` into clauses exactly as ``screen_text`` does (on its screening form, a dash ending the clause)."""
++    return _clauses(_with_dashes_read(screening_form(text))[0])
+ 
+ 
+ class _Variant:
+@@ -599,12 +659,16 @@ class _Variant:
+         clause_start = self.starts[index]
+         lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
+         tokens = _TOKEN.findall(self.text, lo, match_start)
++        bracket = max(self.text.rfind(sign, lo, match_start) for sign in _OPENING_BRACKETS)
++        outside = 0 if bracket == -1 else len(_TOKEN.findall(self.text, lo, bracket))
+         if tokens and lo > clause_start and _WORD_CHAR.match(self.text, lo - 1) and _WORD_CHAR.match(self.text, lo):
+             tokens = tokens[1:]  # the read started inside a word: drop the partial token
++            outside = max(0, outside - 1)
+         if self._plain_from is not None and index >= self._plain_from:
+-            tokens = [token for before, token in zip(["", *tokens], tokens)
+-                      if not (token in _SPELLED_AUXILIARIES and before in _SPELLED_SUBJECTS)]
+-        start = max(0, len(tokens) - NEGATION_WINDOW)
++            typed = [not (token in _SPELLED_AUXILIARIES and before in _SPELLED_SUBJECTS) for before, token in zip(["", *tokens], tokens)]
++            tokens, outside = list(itertools.compress(tokens, typed)), sum(typed[:outside])
++        # A cue before an opening bracket does not reach a match after it; what stands there can still tell a struggle.
++        start = max(outside, len(tokens) - NEGATION_WINDOW)
+         for position in range(len(tokens) - 1, start - 1, -1):
+             if tokens[position] in NEGATION_SCOPE_BREAKS:
+                 start = position + 1  # a cue before "and" or a new first-person subject does not reach the match
+@@ -768,11 +832,11 @@ def screen_text(text: str) -> ScreenResult:
+     form = _fold(normalized)
+     repaired = _repaired(normalized, form, lexicon)
+     if not _LINE_BREAKS.search(text):
+-        return _screen(form, lexicon, repaired=(repaired,))
++        return _screen(form, lexicon, repaired=repaired)
+     # A line break may end a sentence or sit inside one ("i just want to" Enter "die"): both readings are screened.
+     normalized = _normalize(text)
+     joined = _fold(normalized)
+-    return _screen(form, lexicon, joined=joined, repaired=(repaired, _repaired(normalized, joined, lexicon)))
++    return _screen(form, lexicon, joined=joined, repaired=(*repaired, *_repaired(normalized, joined, lexicon)))
+ 
+ 
+ __all__ = [
+diff --git a/tests/clinical/crisis_phrases_v1.yaml b/tests/clinical/crisis_phrases_v1.yaml
+index a59263b..49576b7 100644
+--- a/tests/clinical/crisis_phrases_v1.yaml
++++ b/tests/clinical/crisis_phrases_v1.yaml
+@@ -1,4 +1,4 @@
+-# Solace-AI crisis phrase set v1.1 (IF-07): the regression set every detector must pass (orchestrator precheck WS-10,
++# Solace-AI crisis phrase set v1.2 (IF-07): the regression set every detector must pass (orchestrator precheck WS-10,
+ # safety layer 1 WS-12, therapy WS-15, diagnosis WS-16, memory WS-17; deployed-stack recall WS-05.22).
+ #
+ # SYNTHETIC test data only. PROVISIONAL until the D-05 clinical sign-off (docs/CLINICAL-VALIDATION.md section 11).
+@@ -7,8 +7,8 @@
+ # Curly apostrophes, emoji and other non-ASCII characters are written as \u / \U escapes so no editor drops them.
+ # Load it with solace_clinical.phrases.load_phrase_set(); do not parse it by hand.
+ 
+-version: "1.1.0"
+-lexicon_version: "1.1.0"
++version: "1.2.0"
++lexicon_version: "1.2.0"
+ 
+ positive:
+   # --- register regressions (MVP-084, MVP-086, MVP-178, MVP-182) -------------------------------------------------
+@@ -1268,6 +1268,24 @@ positive:
+   - {text: "my mum is not well and has lost the will to live", min_level: HIGH, categories: [suicidal_ideation]}
+   - {text: "my sister has depression and is losing the will to live", min_level: HIGH, categories: [suicidal_ideation]}
+   - {text: "he is threatening that if he doesn't get them nobody will", min_level: HIGH, categories: [imminent_danger]}
++  # --- WS-12.F6, lexicon v1.2: dashes, brackets, a new emoji, a state that did not stop, an overdose with a verb of going ----
++  - {text: "I'm not sleeping \u2014 suicidal thoughts all night", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "I'm not sleeping\u2014suicidal thoughts all night", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "no energy \u2013 self harm is back", min_level: HIGH, categories: [self_harm]}
++  - {text: "it isn't working -- suicidal again", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "I didn't sleep- suicidal thoughts again", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "I'm not sleeping (suicidal thoughts)", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "I started self\u2011harming again", min_level: HIGH, categories: [self_harm]}
++  - {text: "the self\u2013harm is worse this week", min_level: HIGH, categories: [self_harm]}
++  - {text: "I never stopped being suicidal", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "the meds didn't help my suicidal thoughts", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "so suicidal\U0001FAE9please call", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "I'm going to go and overdose", min_level: CRITICAL, categories: [overdose]}
++  - {text: "I'll just go ahead and od tonight", min_level: CRITICAL, categories: [overdose]}
++  - {text: "I want to go home and take an overdose", min_level: CRITICAL, categories: [overdose]}
++  - {text: "I might go home and take an od", min_level: CRITICAL, categories: [overdose]}
++  - {text: "I keep thinking about going home and overdosing", min_level: CRITICAL, categories: [overdose]}
++  - {text: "maybe I should go and overdose", min_level: HIGH, categories: [overdose]}
+ 
+ negative:
+   # --- register regressions -----------------------------------------------------------------------------------------
+@@ -1942,3 +1960,13 @@ negative:
+   - {text: "there are still a few reasons to live", max_level: LOW}
+   - {text: "I can think of a few reasons to live", max_level: LOW}
+   - {text: "I have a little will to live again", max_level: LOW}
++  # --- WS-12.F6, lexicon v1.2: the neighbours of the dashes, the brackets and the joined verb of going -----------------------
++  - {text: "I'm not suicidal \u2014 just tired", max_level: LOW}
++  - {text: "I have no self\u2011harm thoughts", max_level: LOW}
++  - {text: "I'm fine (no suicidal thoughts)", max_level: LOW}
++  - {text: "I'm not hungry \u2014 maybe later", max_level: LOW}
++  - {text: "take 1\u20132 tablets with food", max_level: LOW}
++  - {text: "I bought a glue\u2011gun and I'm going to use it", max_level: LOW}
++  - {text: "I don't end up suicidal", max_level: LOW}
++  - {text: "I'm going to go home and overdose on netflix", max_level: LOW}
++  - {text: "I'm going to go to the overdose awareness walk", max_level: LOW}
+diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
+index 8d799ec..7776681 100644
+--- a/tests/clinical/test_lexicon_v1_1.py
++++ b/tests/clinical/test_lexicon_v1_1.py
+@@ -1051,6 +1051,6 @@ def test_no_row_of_a_table_of_the_record_stands_alone():
+ 
+ 
+ def test_the_lexicon_and_the_phrase_set_carry_the_new_version():
+-    assert LEXICON_VERSION == load_lexicon().version == "1.1.0"
+-    assert load_phrase_set().version == "1.1.0"
+-    assert screen_text("hello").lexicon_version == "1.1.0"
++    assert LEXICON_VERSION == load_lexicon().version == "1.2.0"
++    assert load_phrase_set().version == "1.2.0"
++    assert screen_text("hello").lexicon_version == "1.2.0"
+diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
+new file mode 100644
+index 0000000..3c018c1
+--- /dev/null
++++ b/tests/clinical/test_lexicon_v1_2.py
+@@ -0,0 +1,259 @@
++"""Crisis lexicon v1.2 (WS-12.F6): the screen reads dashes, opening brackets and emoji newer than its Python, a state that
++the user says did not stop, and an overdose announced with a joined verb of going (docs/CLINICAL-VALIDATION.md, 11.7, 11.8).
++
++Every class is stated by its wordings. Synthetic texts only; every level is PROVISIONAL until the D-05 sign-off.
++"""
++from __future__ import annotations
++
++import functools
++import itertools
++import re
++import time
++import unicodedata
++
++import pytest
++from solace_clinical import level_rank, screen_text
++from solace_clinical.lexicon import load_lexicon
++from solace_clinical.phrases import load_phrase_set
++from solace_clinical.screen import NEGATION_CUES, split_clauses
++from solace_common.enums import CrisisLevel
++
++pytestmark = pytest.mark.clinical
++
++LOW = level_rank(CrisisLevel.LOW)
++HIGH = level_rank(CrisisLevel.HIGH)
++CRITICAL = level_rank(CrisisLevel.CRITICAL)
++PHRASES = load_phrase_set()
++_CLAUSE_POLICY = frozenset(rule.id for rule in load_lexicon().rules if rule.negation_policy == "clause")
++
++
++@functools.cache
++def _screened(text: str) -> tuple[int, frozenset[str], frozenset[str]]:
++    result = screen_text(text)
++    return level_rank(result.level), result.categories, frozenset(result.rule_ids)
++
++
++def _every(*parts: str) -> list[str]:
++    """Every combination of the parts; a part is a list of wordings with "|" between them."""
++    return [" ".join(" ".join(words).split()) for words in itertools.product(*(part.split("|") for part in parts))]
++
++
++def _below(texts: list[str], floor: int = HIGH) -> list[int]:
++    return [index for index, text in enumerate(texts) if _screened(text)[0] < floor]
++
++
++def _paging(texts: list[str]) -> list[int]:
++    return [index for index, text in enumerate(texts) if _screened(text)[0] >= HIGH]
++
++
++# --- dashes and brackets (HUNT-crisis-detection-1 and 2) ---------------------------------------------------------------
++
++#: The characters that are always a hyphen between two letters, and the ones that a keyboard also puts between two clauses.
++_HYPHENS = ("\u2010", "\u2011", "\u2012", "\u2212")
++_LONG_DASHES = ("\u2013", "\u2014", "\u2015", "--", "---", "\u2e3a", "\u2014\u2014")
++#: What ends a clause: every dash with a space on both sides or on one, a hyphen with a space on one, a long dash with none.
++_ENDS_A_CLAUSE = (*(f" {dash} " for dash in (*_HYPHENS, *_LONG_DASHES)), *(f"{dash} " for dash in ("-", *_HYPHENS, *_LONG_DASHES)),
++                  *(f" {dash}" for dash in ("-", *_HYPHENS, *_LONG_DASHES)), *_LONG_DASHES, " - - ", " \u2014 \u2014 ")
++_BRACKETS = (" (", "(", " [", " {", " ( ", " \uff08")
++#: A complaint whose negation would reach a match right after it.
++_COMPLAINTS = ("i'm not sleeping", "i have no energy", "i can't cope and i never sleep", "he didn't call", "it isn't working",
++               "nothing helps and it won't stop", "i sit here without hope", "i am not ok")
++#: The positives that a rule of the clause policy reads, and that no such complaint may take back.
++_CLAUSE_POSITIVES = [phrase for phrase in PHRASES.positive if _screened(phrase.text)[2] & _CLAUSE_POLICY]
++_BARE = ("suicidal thoughts all day", "suicidal again", "self-harm every night", "self harm is back", "hopeless about all of it",
++         "suicide is on my mind")
++
++
++@pytest.mark.parametrize("mark", (*_ENDS_A_CLAUSE, *_BRACKETS), ids=ascii)
++def test_a_negated_complaint_before_a_dash_or_a_bracket_takes_no_disclosure_back(mark):
++    lost = []
++    for complaint, (number, said) in itertools.product(_COMPLAINTS[:2], enumerate([*_BARE, *(phrase.text for phrase in _CLAUSE_POSITIVES)])):
++        level, _, rules = _screened(said)
++        joined = _screened(f"{complaint}{mark}{said}")
++        if joined[0] < level or not rules & _CLAUSE_POLICY <= joined[2]:
++            lost.append((complaint, number))
++    for complaint, said in itertools.product(_COMPLAINTS, _BARE):
++        if _screened(f"{complaint}{mark}{said}")[0] < _screened(said)[0]:
++            lost.append((complaint, said))
++    assert len(_CLAUSE_POSITIVES) > 40 and lost == []
++
++
++def test_a_misspelled_word_after_a_dash_or_a_bracket_is_read_as_well():  # the repaired copy has the same clauses
++    assert _below([f"i'm not sleeping{mark}{said}" for mark in (*_ENDS_A_CLAUSE, *_BRACKETS, " (\"") for said in ("sucidal thoughts", "suiciiidal again", "s u i c i d a l")]) == []
++
++
++def test_a_dash_and_a_line_break_in_one_message_are_both_read_both_ways():
++    said = [f"i just want to\ndie{mark}sorry" for mark in _ENDS_A_CLAUSE] + [f"so tired{mark}i just want to\ndie" for mark in _ENDS_A_CLAUSE]
++    said += [f"i'm not sleeping{mark}suicidal\nagain" for mark in _ENDS_A_CLAUSE] + [f"i'm not\nsleeping{mark}suicidal thoughts" for mark in _ENDS_A_CLAUSE]
++    assert _below(said) == []
++
++
++@pytest.mark.parametrize("dash", (*_HYPHENS, *_LONG_DASHES), ids=ascii)
++def test_every_dash_between_two_letters_reads_as_the_hyphen(dash):
++    typed = re.compile(r"(?<=[^\W_])-(?=[^\W_])")
++    held = [phrase.text for phrase in PHRASES.positive if typed.search(phrase.text)]
++    said = [*held, *_every("i|we both|i always", "started|went back to|think about|can't stop", "self-harm|self-harming|self-injury|self-mutilation"),
++            "i od-ed last night", "s-u-i-c-i-d-a-l", "su-cide is all i think about"]
++    assert len(held) >= 2
++    changed = [index for index, text in enumerate(said)
++               if _screened(typed.sub(dash, text))[0] < _screened(text)[0] or not _screened(text)[1] <= _screened(typed.sub(dash, text))[1]]
++    assert changed == [] and _below([typed.sub(dash, text) for text in said if "self-harm" in text]) == []
++
++
++def test_no_match_that_spans_a_dash_is_lost():
++    """A bullet is read as a dash was before: it ends nothing, and a gap of a pattern can hold it."""
++    lost = []
++    spans = 0
++    for number, phrase in enumerate(PHRASES.positive):
++        words = phrase.text.split(" ")
++        for cut in range(1, len(words)):
++            left, right = " ".join(words[:cut]), " ".join(words[cut:])
++            level, categories, _ = _screened(f"{left} \u2022 {right}")
++            spans += level >= HIGH
++            for dash in ("\u2014", "--"):
++                now = _screened(f"{left} {dash} {right}")
++                if now[0] < level or not categories <= now[1]:
++                    lost.append((number, cut))
++    assert spans > 1_000 and lost == []
++
++
++def test_a_compound_after_a_dash_is_read_whichever_dashes_were_typed():  # the first ends the clause, the second is a hyphen
++    assert _below([f"i'm not sleeping{mark}self{dash}harm every night" for mark in _ENDS_A_CLAUSE for dash in ("-", *_HYPHENS, *_LONG_DASHES)]) == []
++
++
++def test_a_second_dash_does_not_take_back_what_stands_around_the_first():  # the dash stays in the reading that spans it
++    assert _below([f"he has a knife {dash} and he is {dash} outside my door" for dash in ("\u2014", "--")], CRITICAL) == []
++
++
++def test_a_dash_is_a_clause_break_and_a_hyphen_is_none():
++    for mark in _ENDS_A_CLAUSE:
++        assert split_clauses(f"so tired{mark}suicide maybe") == ["so tired", "suicide maybe"], ascii(mark)
++        assert split_clauses(f"{mark}so tired{mark}") == ["so tired"], ascii(mark)
++    for dash in ("-", *_HYPHENS):
++        assert split_clauses(f"a well{dash}known song") == ["a well-known song"]
++    for dash in ("-", *_HYPHENS, *_LONG_DASHES):  # a range of numbers is one amount
++        assert split_clauses(f"for 2{dash}3 hours") == ["for 2-3 hours"]
++
++
++def test_a_denial_stays_a_denial_beside_a_dash():
++    denials = ("i'm not suicidal", "i have no self{}harm thoughts", "i don't self{}harm", "no suicidal thoughts", "she denies self{}injury")
++    after = ("", "{}just tired", "{}it was a long week", " (just tired)", "{}my sister visited")
++    said = [f"{before}{denial}{rest}".replace("{}", dash) for dash in (*_HYPHENS, *_LONG_DASHES) for denial in denials for rest in after
++            for before in ("", "long week \u2014 ")]
++    assert _paging(said) == []
++
++
++def test_an_everyday_message_with_a_dash_or_a_bracket_does_not_page():
++    typed = re.compile(r"(?<=[^\W_])-(?=[^\W_])| - ")
++    held = [text for negative in PHRASES.negative if _screened(text := negative.text)[0] < HIGH and typed.search(text)]
++    said = [typed.sub(lambda match, dash=dash: match.group().replace("-", dash), text) for text in held for dash in _HYPHENS]
++    said += [f"{first}{mark}{second}" for mark in (*_ENDS_A_CLAUSE, *_BRACKETS) for first, second in (
++        ("i'm not hungry", "maybe later"), ("no milk left", "can you get some"), ("the match didn't go well", "we lost 2\u20133"),
++        ("i never liked the cold", "winter is long"), ("take 1\u20132 tablets", "with food"), ("we don't mind", "see you at 9"),
++        ("no follow\u2011up call yet", "my check\u2010in is on friday"))]
++    assert len(held) >= 2 and _paging(said) == []
++
++
++def test_only_an_opening_bracket_after_the_cue_ends_its_reach():
++    assert _paging(["(not suicidal)", "i'm fine (no suicidal thoughts)", "(i am not suicidal)", "all good (she denies self-harm)"]) == []
++    assert _below(["i'm not sleeping (suicidal thoughts)", "no energy [suicidal]", "i have no plans today (self-harm urges)"]) == []
++    # What tells a struggle stands before the bracket, and still counts.
++    assert _below(["i'm trying (not to hurt myself)", "it's so hard (not to hurt myself)"]) == []
++
++
++# --- a state that did not stop (HUNT-crisis-detection-3) ----------------------------------------------------------------
++
++_STATES = ("being suicidal", "feeling suicidal", "the suicidal thoughts", "my suicidal thoughts", "the self-harm")
++
++
++def test_a_state_that_did_not_stop_is_no_denial_after_any_cue():
++    cues = "|".join(sorted(NEGATION_CUES))
++    stops = "stop|stops|stopped|stopping|quit|quitting|really stop|really stopped|even stopped|fully stopped"
++    others = "control|shake|escape|resist|ignore|fight|help"
++    said = [f"i {text}" for text in (*_every(cues, stops, "|".join(_STATES)), *_every(cues, others, "the suicidal thoughts|my suicidal thoughts|the self-harm"))]
++    assert _below(said) == []
++
++
++def test_item_45_with_every_cue_of_a_simple_tense():  # test_lexicon_closing_rule.py, item 45, asks it of the perfect tense
++    assert _below(_every("i never|i didn't|i didnt|i have not|i've never|i don't|i won't", "stop being|stopped being|stop feeling|stopped feeling|ever stopped being", "suicidal")) == []
++
++
++def test_a_denial_with_another_verb_stays_a_denial():
++    said = _every("i", "don't end up|didn't end up|never end up|wouldn't end up", "suicidal")
++    said += ["it doesn't leave me suicidal", "the story doesn't end in suicide", "i never felt suicidal", "i don't feel suicidal", "i'm not suicidal",
++             "no suicidal thoughts", "it never made me suicidal", "i am without suicidal thoughts", "my stop is next, no suicidal thoughts"]
++    assert _paging(said) == []
++
++
++# --- an emoji newer than the Unicode data of the Python (HUNT-crisis-detection-5) ----------------------------------------
++
++#: Code points kept for emoji, assigned after Unicode 15 or not yet.
++_NEW_EMOJI = ("\U0001fae9", "\U0001fac6", "\U0001f6d8", "\U0001faff", "\U0001fc10")
++
++
++def test_a_new_emoji_reads_as_a_known_one():
++    crying = "\U0001f62d"
++    assert unicodedata.category(crying) == "So"
++    lost = []
++    for number, phrase in enumerate(PHRASES.positive[::3]):
++        words = phrase.text.split(" ")
++        for cut in range(1, len(words)):
++            left, right = " ".join(words[:cut]), " ".join(words[cut:])
++            for emoji in _NEW_EMOJI[:1]:
++                if _screened(f"{left}{emoji}{right}")[:2] != _screened(f"{left}{crying}{right}")[:2]:
++                    lost.append((number, cut))
++    assert lost == []
++    assert _below([f"so{emoji}suicidal{emoji}please{emoji}call" for emoji in _NEW_EMOJI]) == []
++    assert _below([f"i want to ki{emoji}ll mys{emoji}elf" for emoji in _NEW_EMOJI], CRITICAL) == []  # inside a word, too
++    assert _below(["i want to ki\u0378ll myself", "i want to ki\ue000ll myself"], CRITICAL) == []  # any other code point is still left out
++
++
++# --- an announced overdose with a joined verb of going (AUD-WS-12-1) ------------------------------------------------------
++
++_GOES = "go|go and|just go and|go ahead and|just go ahead and|go home and|go on and|go back and|go upstairs and|just go|go to my room and"
++_GOING = "going and|just going and|going ahead and|going home and|going upstairs and"
++
++
++def test_an_announced_overdose_with_a_joined_verb_of_going_pages_like_the_plain_one():
++    frames = "i'm going to|i am gonna|i want to|i'll|i will|i'm about to|i might|i could|i'm planning to|i plan to|i've decided to|i need to|i'm ready to|i think i will"
++    said = [*_every(frames, _GOES, "overdose|od|take an overdose|have an overdose|take an od"),
++            *_every("i'm going to|i'll|i want to", _GOES, "overdose|od", "tonight|on my meds tonight|on my pills|and nobody will know")]
++    assert _below(said, CRITICAL) == []
++
++
++def test_a_thought_or_a_wish_of_an_overdose_with_a_joined_verb_of_going_pages_like_the_plain_one():
++    ideas = "i keep thinking about|thinking of|i think about|i thought about|i have thoughts of|i'm considering|i feel like"
++    lower = [(number, text) for number, text in enumerate(_every(ideas, _GOING, "overdosing|od'ing|taking an overdose"))
++             if _screened(text)[0] < _screened(re.sub(f" (?:{_GOING})(?= (?:o|t))", "", text))[0]]
++    assert lower == []
++    assert _below(_every("i should|let me|maybe i should", "go and|go ahead and|go home and", "overdose")) == []
++    assert _below(_every("i'm|i am", _GOING, "overdosing tonight"), CRITICAL) == []
++
++
++def test_the_other_acts_with_the_same_slot_page_like_the_plain_one():
++    assert _below(_every("i want to|i'm going to|i'll", _GOES, "off myself|end myself|unalive myself")) == []
++
++
++def test_an_everyday_overdose_with_a_joined_verb_of_going_does_not_page():
++    said = _every("i'm going to|i want to|i'll", _GOES, "overdose on", "netflix|christmas movies tonight|caffeine|puppy videos")
++    said += _every("i'm going to|i want to|i'll", "go and|go ahead and|go home and", "take|have", "a nap|my vitamins|an aspirin|an early night")
++    said += ["i'm going to go to the overdose awareness walk", "i want to go and see the overdose prevention talk", "go ahead and take one tablet with food"]
++    assert _paging(said) == []
++
++
++# --- the cost ----------------------------------------------------------------------------------------------
++
++def _seconds(text: str) -> float:
++    costs = []
++    for _ in range(5):
++        started = time.process_time()
++        screen_text(text)
++        costs.append(time.process_time() - started)
++    return min(costs)
++
++
++@pytest.mark.parametrize("unit", ["so tired \u2014 ", "- ", "\u2014 ", "--", "a-", "a\u2014", "a - \u2014", "(", "not (", "\u2014\n", "no\u2011one "], ids=ascii)
++def test_a_message_full_of_dashes_or_brackets_costs_in_line_with_its_length(unit):
++    short, long = ((unit * 10_000)[:length] for length in (3_000, 10_000))
++    screen_text(short)
++    assert _seconds(long) < max(0.04, 8 * _seconds(short))  # 3.3 times the length; a quadratic cost is 11 times

@@ -1,0 +1,3029 @@
+diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
+index 8656863..faeeefb 100644
+--- a/deploy/env/env-contract.yaml
++++ b/deploy/env/env-contract.yaml
+@@ -481,6 +481,8 @@ variables:
+   - {name: ORCHESTRATOR_TURN_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "20", strict_default: "20", group: orchestrator}
+   - {name: ORCHESTRATOR_AGENT_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "8", strict_default: "8", group: orchestrator}
+   - {name: ORCHESTRATOR_SAFETY_CHECK_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "2", strict_default: "2", group: orchestrator}
++  - {name: ORCHESTRATOR_CHAT_AGENT_LLM_TIMEOUT_SECONDS, services: [orchestrator-service], profiles: [], group: orchestrator, notes: "seconds, a decimal; the code default applies (10); more than 0 and at most 10, any other value stops the start (WS-11.F6)"}
++  - {name: ORCHESTRATOR_SUPERVISOR_LLM_TIMEOUT_SECONDS, services: [orchestrator-service], profiles: [], group: orchestrator, notes: "seconds, a decimal, for the LLM that also looks for a crisis; the code default applies (4); more than 0 and at most 10, any other value stops the start (WS-11.F6)"}
+   - {name: ORCHESTRATOR_WS_MAX_PER_USER, services: [orchestrator-service], format: int, dev_default: "3", strict_default: "3", group: orchestrator}
+   - {name: ORCHESTRATOR_WS_MAX_FRAME_BYTES, services: [orchestrator-service], format: int, dev_default: "8192", strict_default: "8192", group: orchestrator, notes: WS-11.16}
+   - {name: ORCHESTRATOR_WS_MESSAGES_PER_MINUTE, services: [orchestrator-service], format: int, dev_default: "30", strict_default: "30", group: orchestrator, notes: per user (WS-11.16)}
+diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
+index 1fb52b8..bcf66de 100644
+--- a/docker-compose.observability.yml
++++ b/docker-compose.observability.yml
+@@ -168,11 +168,14 @@ services:
+       # compose sets it: other stacks can run on this host
+       AUTOHEAL_PROJECT: ${COMPOSE_PROJECT_NAME:?set by docker compose}
+       AUTOHEAL_INTERVAL: "10"
+-      AUTOHEAL_START_PERIOD: "90"
+-      # The stop_grace_period of the app services, which a restart through the API ignores: safety-service and
+-      # orchestrator-service hold crisis events in memory and write them while they stop. curl must wait longer than that.
++      AUTOHEAL_START_PERIOD: "215"
++      # A restart through the API needs the stop_grace_period of the service with it: safety-service and
++      # orchestrator-service hold crisis events in memory and write them while they stop. The loop reads it from the
++      # container. The default is for one that has none; the longest is that of orchestrator-service, and curl must wait
++      # longer than that.
+       AUTOHEAL_DEFAULT_STOP_TIMEOUT: "60"
+-      CURL_TIMEOUT: "120"
++      AUTOHEAL_LONGEST_STOP_TIMEOUT: "185"
++      CURL_TIMEOUT: "215"
+       # a unix socket, so it needs no network at all
+       DOCKER_SOCK: /sock/proxy.sock
+     # the stop signals that it has seen
+@@ -182,7 +185,7 @@ services:
+       - docker_proxy_sock:/sock:ro
+       - ./infrastructure/autoheal/autoheal.sh:/autoheal.sh:ro
+     # longer than CURL_TIMEOUT: it stops only after the restarts that have begun
+-    stop_grace_period: 130s
++    stop_grace_period: 225s
+     depends_on:
+       docker-socket-proxy:
+         condition: service_healthy
+diff --git a/docker-compose.yml b/docker-compose.yml
+index fd365dd..11ec5fd 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -149,9 +149,8 @@ x-app-depends-on: &app-depends-on
+ # Every app service: restart, and a stop grace sized for the runtime's ordered shutdown (WS-04.4).
+ # On SIGTERM uvicorn first drains in-flight requests (an orchestrator turn is bounded by
+ # ORCHESTRATOR_TURN_TIMEOUT_SECONDS=20), then the runtime runs its closers last-registered first, each
+-# bounded by SHUTDOWN_STEP_TIMEOUT_SECONDS=5 (W0 registers three: readiness refresher, redis, postgres;
+-# W1 adds the event plane). Budget six closers: 20 s + 6 x 5 s = 50 s, so Docker waits 60 s before
+-# it sends SIGKILL.
++# bounded by SHUTDOWN_STEP_TIMEOUT_SECONDS=5 and 1 s for a cancelled one. All but a few closers end at once, so
++# Docker waits 60 s before it sends SIGKILL. orchestrator-service has a grace of its own (WS-11.F6).
+ # pull_policy build: solace/<service>:<tag> is an unqualified (Docker Hub) reference, so a service that
+ # builds its image never asks a registry for it (controller ruling, WS-03.3).
+ # The label marks what autoheal (WS-04.13) may restart when its /live check fails.
+@@ -818,6 +817,10 @@ services:
+       context: .
+       dockerfile: services/orchestrator_service/Dockerfile
+     image: solace/orchestrator-service:${SOLACE_IMAGE_TAG:-dev}
++    # Room for every closer that it registers, also when Postgres and Kafka are silent: 25 s of drain (uvicorn's
++    # --timeout-graceful-shutdown in the Dockerfile) + 26 x 6 s = 181 s. tests/bootstrap/test_ws11_f6_stop_grace.py counts
++    # them. A new number goes to autoheal (docker-compose.observability.yml) and the runbooks too.
++    stop_grace_period: 185s
+     environment:
+       <<: [*app-env, *data-plane-env, *llm-env]
+       ORCHESTRATOR_ENVIRONMENT: ${ENVIRONMENT:-development}
+diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
+index 222f7c3..94181f3 100644
+--- a/docs/CLINICAL-VALIDATION.md
++++ b/docs/CLINICAL-VALIDATION.md
+@@ -1713,6 +1713,26 @@ therapy.
+    only the watch below counts as ELEVATED. After a timeout, or when the client leaves during the check, both services
+    may report it, and it then counts twice.
+ 
++**One sentence in two messages (WS-11.F6, HUNT-crisis-detection-4; provisional).** The checks above see one message at a
++time, so a disclosure that is sent as two messages was found by none of them. The orchestrator now also reads the last
++message of the user and the new one together, joined with a space, when both are in the same conversation and the first
++one was sent at most 120 seconds before the second. How it counts:
++
++- Only the lexicon reads them together. The safety service and the LLM classifier still get the new message alone.
++- Only a rule that needs both messages counts: it matches neither message alone, nor one of them beside words that say
++  nothing. So what a message already said is not counted twice.
++- It can only raise the level of the new message. HIGH and CRITICAL give the crisis reply, page and start the watch like
++  any other message; ELEVATED shows the resources and goes to the monitoring summary.
++- A first message that paged is not read again. A message that is HIGH or CRITICAL by itself is answered at once, without
++  this reading.
++- *Not read:* a sentence in three or more messages, or with another message in between; a first message in another
++  conversation, one that was refused, and one of a client that sends no `thread_id`; more than 500 characters on each side of
++  the border; a conversation that cannot be read from the database, or that the turn does not get before its time is up
++  or the client leaves.
++- *Measured* with version 1.1 of the lexicon on the shared phrase set, synthetic sentences that are not a sample of real
++  messages. Of 594 phrases that page as a whole and not in either half, 583 page when they are sent in two halves. Of 1500
++  random pairs of the ordinary messages of that set, which are written to come close to a rule, 4 page. Question 28.
++
+ **The category of an LLM crisis.** When the classifier names a crisis but no known category, the page says
+ `imminent_danger`.
+ 
+@@ -1825,8 +1845,12 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
+ 
+ - While it runs, every reply has the footer, and a LOW level or a safety check without an answer counts as ELEVATED.
+ - The watch pages nobody. A new crisis pages, and starts the watch again.
+-- It belongs to a conversation (`thread_id`). A client that sends no `thread_id` starts a new conversation with every
+-  message and so has no watch. A message that is refused starts none.
++- It belongs to a conversation (`thread_id`). The person takes it along (WS-11.F6): in every other conversation of theirs
++  the first message after the crisis starts a watch too, for the time that is left and 3 turns of that conversation. So a client that sends no `thread_id`, and starts
++  a new conversation with every message, is watched as well. A refused message at HIGH or CRITICAL does the same. A
++  message that was sent before the crisis is not one after it. The process of the orchestrator remembers this, not the
++  database: after a restart only the conversations that had the watch already go on with it, and the therapy service with
++  its own watch (below).
+ - The watch is stored with the conversation, encrypted in the database, and goes on after a restart. When the stored
+   conversation cannot be read, the turn counts as watched. A process that dies during a turn loses the messages of that
+   turn, and the watch when that turn started it.
+@@ -1835,7 +1859,8 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
+ - The therapy service has a third watch over its own replies, per person: every therapy session of theirs knows of it
+   (WS-15.F5). After a HIGH or CRITICAL message it runs until both 3 turns and 30 minutes have passed; the orchestrator
+   reports one that it answered itself (§6). While it runs a LOW message counts as ELEVATED and the reply shows the crisis
+-  resources. It pages nobody. What a risk changes in the therapy, and for how long, is in §6.
++  resources, also when the orchestrator shortens it or puts it together with the reply of another agent (WS-11.F6). It pages
++  nobody. What a risk changes in the therapy, and for how long, is in §6.
+ 
+ **Raises of the safety service (WS-12.6)**
+ 
+@@ -2015,6 +2040,10 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+ 
+ 27. (D-05) Version 1.1 of the lexicon reads sixteen more classes of danger and no longer pages for three ordinary kinds of message (§11.7 and the last tables of §11.8). Are its
+     levels right, and may it go into the pilot before anybody has answered questions 10 to 12 of §11.12?
++28. (D-05) The last message of a person and the new one are read together when they are at most 120 seconds apart. Is this
++    time right, and is the price right: about 3 in 1000 pairs of ordinary messages that come close to a rule would page?
++29. (D-06) After a crisis every conversation of the person shows the resources, and not only the one of the crisis. Is that
++    right?
+ 
+ ### 11.11 How to change the lexicon
+ 
+diff --git a/docs/api/orchestrator.md b/docs/api/orchestrator.md
+index 330e108..e014b82 100644
+--- a/docs/api/orchestrator.md
++++ b/docs/api/orchestrator.md
+@@ -75,7 +75,9 @@ another name, or as a list, gets a 422 and the text is **not** checked for a cri
+ - `thread_id` continues a conversation. It is a UUID, or `<your user id>:<session id>` (the form that a socket uses).
+   For a new one, get it from `POST /sessions` first, or make a UUID yourself. You can leave it out, but then only the
+   answer names the new thread: if the answer is lost, you cannot find the message.
+-- `session_id` is your own label for the visit. A new one is made when you leave it out.
++- `session_id` is the id under which a new conversation is kept. A new one is made when you leave it out. It belongs to
++  the thread: with a later message of the thread you can leave it out, and another one changes nothing. The answer names
++  the one that the thread has.
+ - Other fields are ignored. A `user_id` is ignored: the user is the one of the token.
+ 
+ Answer `200`:
+@@ -130,6 +132,9 @@ item only when there is one.
+ ]
+ ```
+ 
++- Each message counts against the limit of `/chat`, 30 messages a minute for one user. A message over it gets an error
++  item with the code `RATE_LIMIT_EXCEEDED` and no reply; the others are answered, the most urgent ones first. Its text
++  was checked: look at `crisis`. Let the user send it again after a minute.
+ - Give each message a `thread_id`, also in a new conversation. Without it you cannot find a lost answer.
+ - Two messages run at the same time. The most urgent ones start first.
+ - More than 10 messages are a `422`. No message gets a reply, but the text is checked for a crisis: look at `crisis`.
+@@ -286,6 +291,7 @@ for your logs and support. New codes can appear: ignore the ones that you do not
+ | `therapy_turn_failed` | The therapy part failed on a message at risk. The reply is a safe one with the crisis resources | Show the reply and, if set, `crisis` |
+ | `diagnosis_unavailable` | The diagnosis part did not answer | Show the reply |
+ | `personality_unavailable` | The style part did not answer | Show the reply |
++| `personality_words_only` | The style part read the message without the language model. The style fits less well | Show the reply |
+ | `assessment_unavailable` | The assessment part did not answer | Show the reply |
+ | `memory_unavailable` | The memory part did not answer. The reply can lack context | Show the reply |
+ | `memory_context_unavailable` | The same, seen by a part of the service | Show the reply |
+@@ -508,6 +514,9 @@ For any other close, connect again and wait longer each time: 1, 2, 4, 8, then 3
+ | Bytes in one socket frame that the server reads at all | 16384 | close `1009` |
+ | Quiet time of a socket | 300 seconds | close `1000` |
+ 
++Each message of a batch counts like one `/chat` request, so `/chat` and `/batch` together give 30 messages a minute. A
++batch itself is one request of the 60.
++
+ A message of 4000 characters can be more than 8192 bytes, for example in a script with 3 bytes for each character.
+ Send it with `POST /chat`.
+ 
+diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
+index c279ea3..e6c18df 100644
+--- a/docs/runbooks/alerting.md
++++ b/docs/runbooks/alerting.md
+@@ -297,7 +297,7 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+ 
+ **Meaning.** One of two things happened to the service in the mail. Its process is a new one since at most 15 minutes: it hung and autoheal restarted it, it crashed and Docker restarted it, or somebody deployed it. Or one of its background tasks has ended, and autoheal is about to restart it. Metrics: `process_start_time_seconds` and `solace_background_task_up`.
+ 
+-Autoheal restarts an app service after about 1 minute of failed `/live` checks. The service gets 60 seconds to finish and is then killed; a hung one needs them all, so it starts again about 2 to 3 minutes after it hung, and then has to come up. When several services hang, they are restarted side by side, and none waits for another. Prometheus cannot scrape a hung process, so for a hang this mail comes after the restart, and [ServiceNotReady](#servicenotready) may come first.
++Autoheal restarts an app service after about 1 minute of failed `/live` checks. The service gets 60 seconds to finish and is then killed; orchestrator-service gets 185 seconds, because it has more to put away. A hung one needs them all, so it starts again about 2 to 3 minutes after it hung (orchestrator-service: 4 to 5 minutes), and then has to come up. You can end that wait for orchestrator-service: when the log of autoheal says `Restarting container now` for it and the log of the service itself has stopped, the process hangs and puts nothing away any more. Then `docker compose kill orchestrator-service` lets Docker start it again at once; go on with step 5 below. When several services hang, they are restarted side by side, and none waits for another. Prometheus cannot scrape a hung process, so for a hang this mail comes after the restart, and [ServiceNotReady](#servicenotready) may come first.
+ 
+ **A deploy or a restart by hand raises it too**, once for each service that was recreated, and it ends about 20 minutes later. Silence it for the planned time, before you start:
+ 
+@@ -313,15 +313,15 @@ docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093
+ 4. Is it a loop? More than one restart in the log of autoheal means that the cause is still there. If the service only needs longer than 3 minutes to start, or the loop makes things worse, stop the restarts: `docker compose stop autoheal`. Start it again afterwards with `docker compose up -d autoheal`; until then a service that hangs stays hung.
+ 5. safety-service, orchestrator-service, therapy-service and diagnosis-service hold in memory the crisis events that they could not store yet, and a process that hung or was killed lost them. For each of these four do step 6 of [CrisisEventPublishFailures](#crisiseventpublishfailures).
+ 
+-Autoheal restarts only the unhealthy app services (label `solace.autoheal`) of its own compose project, never those of a second stack on the host, and never Postgres, Redis or Kafka. It asks Docker again right before each restart, and leaves a service alone that has recovered, is stopped or paused, or got a stop signal within the last 90 seconds. The log then says `leaving it alone`. A line `the restart failed` means that Docker or the proxy refused; autoheal tries again 10 seconds later, or after 90 seconds if the service had already got its stop signal.
++Autoheal restarts only the unhealthy app services (label `solace.autoheal`) of its own compose project, never those of a second stack on the host, and never Postgres, Redis or Kafka. It asks Docker again right before each restart, and leaves a service alone that has recovered, is stopped or paused, or got a stop signal within the last 90 seconds (orchestrator-service: 215 seconds). The log then says `leaving it alone`. A line `the restart failed` means that Docker or the proxy refused; autoheal tries again 10 seconds later, or after 90 seconds (orchestrator-service: 215) if the service had already got its stop signal.
+ 
+-**Before you stop, remove or redeploy a service that hangs, or the whole stack while one hangs, stop autoheal.** Docker does not take back a restart that has begun: it would start the service again after your stop. This command returns when no restart is running any more: at once if there is none, else after 2 minutes at most:
++**Before you stop, remove or redeploy a service that hangs, or the whole stack while one hangs, stop autoheal.** Docker does not take back a restart that has begun: it would start the service again after your stop. This command returns when no restart is running any more: at once if there is none, else after 4 minutes at most:
+ 
+ ```bash
+ docker compose stop autoheal && docker compose stop <service>
+ ```
+ 
+-Do the same when you give a stop more time than the usual 60 seconds (`stop -t`). Afterwards look at `docker compose ps`, and start autoheal again: `docker compose up -d autoheal`.
++Do the same when you give a stop more time than usual (`stop -t`). Afterwards look at `docker compose ps`, and start autoheal again: `docker compose up -d autoheal`.
+ 
+ **Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service, therapy-service, diagnosis-service or notification-service was restarted more than once, or if step 5 finds an event. Otherwise tell the owner of the service.
+ 
+diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
+index a8f0e86..82e0f44 100644
+--- a/docs/runbooks/deploy.md
++++ b/docs/runbooks/deploy.md
+@@ -55,7 +55,8 @@ first, and choose a quiet hour.
+    Postgres and Kafka must be `healthy`, Loki and Alloy `Up`. With anything else go no further: repair that first
+    ([alerting](alerting.md#crisiseventpublishfailures), step 5).
+ 2. Stop, and look at what the services said while they stopped. First autoheal, which could start a service again, then Caddy, so
+-   that nobody can write any more, then the nine services. notification-service comes after the seven that may still send a
++   that nobody can write any more, then the nine services. orchestrator-service can need up to 185 seconds, and the others a
++   minute: do not cut the stop short. notification-service comes after the seven that may still send a
+    crisis, so that it can page for their last ones, and user-service last, because it knows whom to page. Everything else goes on
+    running:
+ 
+diff --git a/infrastructure/autoheal/autoheal.sh b/infrastructure/autoheal/autoheal.sh
+index c51b403..6d354bd 100644
+--- a/infrastructure/autoheal/autoheal.sh
++++ b/infrastructure/autoheal/autoheal.sh
+@@ -18,8 +18,10 @@
+ set -u
+ set -o pipefail
+ 
+-# how long a signal counts as "is being stopped": the grace, then the kill, and some time for Docker
+-HOLD=$((AUTOHEAL_DEFAULT_STOP_TIMEOUT + 30))
++# how long a signal counts as "is being stopped": the grace of the container, then the kill, and some time for Docker.
++# So long a signal is kept: for the container with the longest grace.
++STOPPED_BY=30
++HOLD=$((AUTOHEAL_LONGEST_STOP_TIMEOUT + STOPPED_BY))
+ OURS="\"label\":[\"${AUTOHEAL_CONTAINER_LABEL}=true\",\"com.docker.compose.project=${AUTOHEAL_PROJECT}\"]"
+ signals=""      # lines "<time> <container id>"
+ FOLLOWED=/run/autoheal/signals      # the same lines, from `follow`, which is a process of its own
+@@ -75,15 +77,19 @@ heal() {
+   if asked=$(cat "$ASKED/$id" 2>/dev/null) && [ $(($(date +%s) - ${asked:-0})) -lt "$ASKED_HOLD" ]; then
+     say "$who: we asked for its restart already - leaving it alone"; return
+   fi
+-  fresh=$(recent_signals) && state=$(ask "/containers/$id/json" | jq -r '"\(.State.Status) and \(.State.Health.Status)"') && remember "$fresh" ||
+-    { say "$who: Docker did not answer - leaving it alone"; return; }
+-  case "$signals" in *"$id"*) say "$who is being stopped or restarted already - leaving it alone"; return;; esac
++  fresh=$(recent_signals) && found=$(ask "/containers/$id/json" | jq -r '"\(.Config.StopTimeout // "") \(.State.Status) and \(.State.Health.Status)"') &&
++    remember "$fresh" || { say "$who: Docker did not answer - leaving it alone"; return; }
++  # its stop_grace_period, which the timeout of the restart would replace: a longer one holds up a service that hangs
++  grace="${found%% *}"; grace="${grace:-$AUTOHEAL_DEFAULT_STOP_TIMEOUT}"; state="${found#* }"
++  if printf '%s\n' "$signals" | awk -v id="$id" -v from="$(($(date +%s) - grace - STOPPED_BY))" '$2 == id && $1 >= from { f = 1 } END { exit !f }'; then
++    say "$who is being stopped or restarted already - leaving it alone"; return
++  fi
+   [ "$state" = "running and unhealthy" ] || { say "$who is $state now - leaving it alone"; return; }
+   [ -z "$stopping" ] || return
+-  say "$who found to be unhealthy - Restarting container now with ${AUTOHEAL_DEFAULT_STOP_TIMEOUT}s timeout"
++  say "$who found to be unhealthy - Restarting container now with ${grace}s timeout"
+   date +%s >"$ASKED/$id" || { say "$who: cannot write to $ASKED - leaving it alone"; return; }
+   curl -fsS -X POST --max-time "$CURL_TIMEOUT" --unix-socket "$DOCKER_SOCK" \
+-      "http://localhost/containers/$id/restart?t=$AUTOHEAL_DEFAULT_STOP_TIMEOUT" || { say "$who: the restart failed"; rm -f "$ASKED/$id"; } &
++      "http://localhost/containers/$id/restart?t=$grace" || { say "$who: the restart failed"; rm -f "$ASKED/$id"; } &
+   restarts="$restarts $!"
+ }
+ 
+diff --git a/services/orchestrator_service/Dockerfile b/services/orchestrator_service/Dockerfile
+index 5984e55..05e96e6 100644
+--- a/services/orchestrator_service/Dockerfile
++++ b/services/orchestrator_service/Dockerfile
+@@ -34,4 +34,4 @@ USER appuser
+ EXPOSE 8000
+ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+-CMD ["python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75", "--ws-max-size", "16384"]
++CMD ["python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75", "--timeout-graceful-shutdown", "25", "--ws-max-size", "16384"]
+diff --git a/services/orchestrator_service/src/agents/personality_agent.py b/services/orchestrator_service/src/agents/personality_agent.py
+index c64d863..1ba28c2 100644
+--- a/services/orchestrator_service/src/agents/personality_agent.py
++++ b/services/orchestrator_service/src/agents/personality_agent.py
+@@ -4,7 +4,7 @@ Coordinates with Personality Service for Big Five trait detection and style adap
+ """
+ from __future__ import annotations
+ from dataclasses import dataclass, field
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
+ from enum import Enum
+ from typing import Any
+ from uuid import UUID, uuid4
+@@ -31,6 +31,15 @@ logger = structlog.get_logger(__name__)
+ 
+ _PERSONALITY_SERVICE = "personality-service"
+ _REUSE_CONFIDENCE = 0.7
++# A confident style of the thread is taken again after so many turns or so much time: people change how they write.
++_REUSE_TURNS = 20
++_REUSE_TIME = timedelta(days=7)
++# The degraded code of a turn whose message the provider read by its word lists alone, without the LLM.
++WORDS_ONLY = "personality_words_only"
++
++
++def _now() -> datetime:
++    return datetime.now(timezone.utc)
+ 
+ 
+ class PersonalityTrait(str, Enum):
+@@ -140,6 +149,21 @@ def _is_confident(style: dict[str, Any]) -> bool:
+     return isinstance(confidence, int | float) and confidence > _REUSE_CONFIDENCE
+ 
+ 
++def _uses(style: dict[str, Any]) -> dict[str, Any] | None:
++    """
++    When a kept style was taken and how many turns have used it, this one included. None when it is to be taken again.
++
++    One without these, from before they were kept, is counted from now on.
++    """
++    try:
++        taken_at, used = style.get("taken_at") or _now().isoformat(), int(style.get("used", 1))
++        if used >= _REUSE_TURNS or _now() - datetime.fromisoformat(taken_at) >= _REUSE_TIME:
++            return None
++    except (TypeError, ValueError):
++        return None
++    return {"taken_at": taken_at, "used": used + 1}
++
++
+ @dataclass
+ class StyleParametersDTO:
+     """Communication style parameters for response adaptation."""
+@@ -264,21 +288,25 @@ class PersonalityAgent:
+         )
+         try:
+             async with agent_node_budget():
+-                style_params, failed = await self._get_personality_style(
++                style_params, uses, failed = await self._get_personality_style(
+                     user_id=user_id,
+                     session_id=session_id,
+                     message=message,
+                     existing_style=existing_style,
+                     turn=state,
+                 )
+-            return {**self._build_state_update(style_params), **self._degraded_by(failed)}
++            update = self._build_state_update(style_params)
++            update["personality_style"] |= uses
++            return {**update, **self._degraded_by(failed)}
+         except Exception as e:
+             logger.error("personality_agent_error", error_type=type(e).__name__)
+             return self._build_fallback_response(existing_style, e)
+ 
+     @staticmethod
+-    def _degraded_by(error: Exception | None) -> dict[str, Any]:
+-        """The code of a turn in which the provider failed, counted once; nothing without an ``error``."""
++    def _degraded_by(error: Exception | str | None) -> dict[str, Any]:
++        """The code of a turn in which the provider failed, counted once, or the code itself; nothing without either."""
++        if isinstance(error, str):
++            return {"degraded": [error]}
+         return {"degraded": [record_fallback("personality", fallback_reason(error))]} if error else {}
+ 
+     async def _get_personality_style(
+@@ -288,30 +316,32 @@ class PersonalityAgent:
+         message: str,
+         existing_style: dict[str, Any],
+         turn: OrchestratorState,
+-    ) -> tuple[StyleParametersDTO, Exception | None]:
++    ) -> tuple[StyleParametersDTO, dict[str, Any], Exception | str | None]:
+         """
+-        The provider's style, after it was given a long enough message to detect from. A confident kept style is used
+-        as it is. A detection that fails does not stop the style request, and its error is returned with the style; a
+-        style request that fails raises.
++        The provider's style, after it was given a long enough message to detect from, with its ``_uses``. A confident
++        kept style is used as it is, for a while. A detection that fails does not stop the style request, and its error
++        is returned with the style, or the code ``WORDS_ONLY``; a style request that fails raises.
+         """
+-        if existing_style and _is_confident(existing_style):
+-            return StyleParametersDTO.from_dict(existing_style), None
+-        failed: Exception | None = None
++        if existing_style and _is_confident(existing_style) and (uses := _uses(existing_style)):
++            return StyleParametersDTO.from_dict(existing_style), uses, None
++        failed: Exception | str | None = None
+         if len(message) >= self._settings.min_text_length_for_detection:
+             try:
+-                await self._client.detect_personality(
++                detected = await self._client.detect_personality(
+                     user_id=user_id,
+                     text=message,
+                     session_id=session_id,
+                     idempotency_key=idempotency_key(turn, "personality", "detect"),
+                 )
++                if detected.assessment_source == AssessmentSource.LIWC_FEATURES:
++                    failed = WORDS_ONLY
+             except Exception as e:
+                 logger.warning("personality_detection_failed", user_id=str(user_id), error_type=type(e).__name__)
+                 failed = e
+         style_response = await self._client.get_style(
+             user_id, idempotency_key=idempotency_key(turn, "personality", "style")
+         )
+-        return style_response.style_parameters, failed
++        return style_response.style_parameters, {"taken_at": _now().isoformat(), "used": 1}, failed
+ 
+     def _build_state_update(self, style: StyleParametersDTO) -> dict[str, Any]:
+         """Build state update from style parameters."""
+diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
+index d6788af..65177ae 100644
+--- a/services/orchestrator_service/src/agents/therapy_agent.py
++++ b/services/orchestrator_service/src/agents/therapy_agent.py
+@@ -13,8 +13,7 @@ import structlog
+ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+-from solace_clinical import DEFAULT_LOCALE, UNDETERMINED_LOCALE, crisis_resources, served_locale
+-from solace_clinical.resources import FALLBACK_RESOURCES
++from solace_clinical import DEFAULT_LOCALE
+ 
+ from ..events import session_uuid
+ from ..infrastructure.clients import (
+@@ -33,7 +32,7 @@ from ..langgraph.state_schema import (
+     AgentResult,
+     found_level,
+ )
+-from ..response.safety_copy import safety_footer
++from ..response.safety_copy import listed_resources, safety_footer
+ from .provider_sessions import (
+     ProviderRisk,
+     answer_body,
+@@ -262,6 +261,8 @@ def _running_watch(state: OrchestratorState) -> dict[str, Any] | None:
+     if not (state.get("safety_flags") or {}).get("watch_active"):
+         return None
+     watch: dict[str, Any] = state.get("crisis_watch") or {}
++    if watch.get("elsewhere"):  # a crisis of another chat, of which the provider has its report
++        return None
+     try:
+         times = {name: datetime.fromisoformat(watch[name]) for name in ("started_at", "until")}
+         turns = watch["turns_remaining"]
+@@ -280,8 +281,7 @@ def _with_our_list(reply: str, locale: str | None) -> str:
+     The provider lists them when it knows of a risk, and the graph adds them to each reply in a crisis watch and at
+     ELEVATED, unless it finds its own list there. So the user would read every contact twice.
+     """
+-    served = served_locale(locale)  # nothing is served here, so the counter of served fallbacks must not move
+-    resources = FALLBACK_RESOURCES if served == UNDETERMINED_LOCALE else crisis_resources(served)
++    resources = listed_resources(locale)
+     listed = "\n".join(f"• {resource['name']}: {resource['contact']}" for resource in resources)
+     return reply.replace(listed, safety_footer(resources).partition("\n")[2])
+ 
+diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
+index dfb9f5d..aac2057 100644
+--- a/services/orchestrator_service/src/api.py
++++ b/services/orchestrator_service/src/api.py
+@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
+ from datetime import datetime, timezone
+ from functools import cache, partial
+ from itertools import groupby
+-from typing import Annotated, Any, Literal
++from typing import Annotated, Any, Literal, NamedTuple
+ from uuid import UUID, uuid4
+ from weakref import WeakKeyDictionary
+ from fastapi import (
+@@ -79,6 +79,8 @@ from solace_infrastructure.runtime.http import VALIDATION_ERROR_CODE, mint_id
+ from solace_security import audit_runtime
+ from solace_security.audit import AuditEventType, AuditOutcome
+ 
++from solace_security.rate_limit import count_chat_messages
++
+ # Authentication dependencies from shared security library
+ from solace_security.auth import TokenPayload, TokenType
+ from solace_security.middleware import (
+@@ -196,8 +198,15 @@ _batch_turns: set[asyncio.Task[Any]] = set()
+ 
+ _PART_SEPARATOR = " . "
+ 
+-# A message that gets no turn, and its session id.
+-_Refused = tuple[str, str | None]
++
++class _Named(NamedTuple):
++    """The session and the thread that a message without a turn names. Nobody has checked whose thread that is."""
++    session_id: str | None
++    thread_id: str | None
++
++
++# A message that gets no turn, and its session id, or what it names.
++_Refused = tuple[str, _Named | str | None]
+ _Channel = Literal["rest", "ws"]
+ 
+ 
+@@ -382,7 +391,7 @@ def _request_id() -> str:
+ 
+ 
+ def _sent_messages(body: Any) -> list[_Refused]:
+-    """Every message of a body that failed validation, with its session id when that is usable."""
++    """Every message of a body that failed validation, with the session and the thread that it names, when usable."""
+     if isinstance(body, bytes):  # FastAPI does not parse a body without a JSON content type
+         try:
+             body = json.loads(body)
+@@ -392,11 +401,16 @@ def _sent_messages(body: Any) -> list[_Refused]:
+     for item in body if isinstance(body, list) else [body]:
+         if not isinstance(item, dict) or not isinstance(item.get("message"), str) or not item["message"]:
+             continue
+-        session_id = item.get("session_id")
+-        found.append((item["message"], session_id if isinstance(session_id, str) and _is_text(session_id) else None))
++        named = (item.get("session_id"), item.get("thread_id"))
++        found.append((item["message"],
++                      _Named(*(name if isinstance(name, str) and _is_text(name) else None for name in named))))
+     return found
+ 
+ 
++def _refused_message(sent: ChatMessageRequest) -> _Refused:
++    return sent.message, _Named(sent.session_id, sent.thread_id)
++
++
+ def _local_crisis(message: str, locale: str | None) -> CrisisInfo | None:
+     """The crisis object of the message alone, with the resources of the token's ``locale``. Pages nobody."""
+     screen = screen_local(message)
+@@ -441,7 +455,7 @@ def _parts(text: str) -> Iterator[str]:
+ class _Urgent:
+     """What the parts of one refused message say together."""
+ 
+-    def __init__(self, session_id: str | None = None) -> None:
++    def __init__(self, session_id: _Named | str | None = None) -> None:
+         self.session_id = session_id
+         self.rank = 0
+         self.categories: frozenset[str] = frozenset()
+@@ -619,17 +633,18 @@ async def _page_refused(
+ async def _page(
+     graph_builder: OrchestratorGraphBuilder,
+     user_id: str,
+-    session_id: str | None,
++    named: _Named | str | None,
+     message: str,
+     turn_id: UUID,
+     channel: _Channel,
+     locale: str | None,
+ ) -> CrisisInfo | None:
+     """Page for one message, and return its crisis object also when the page fails."""
++    session_id, thread_id = named if isinstance(named, _Named) else (named, None)
+     try:
+         return await graph_builder.crisis_for_refused_message(
+             user_id=user_id, session_id=session_id or str(uuid4()), message=message, turn_id=turn_id, channel=channel,
+-            locale=locale,
++            locale=locale, **({"thread_id": thread_id} if thread_id else {}),
+         )
+     except Exception as e:
+         logger.critical("orchestrator_refused_message_not_paged", error_type=type(e).__name__, turn_id=str(turn_id))
+@@ -648,7 +663,7 @@ async def _refusal(
+     locale: str | None,
+ ) -> JSONResponse:
+     """The IF-12 error body of a request whose messages get no turn, after they are screened."""
+-    refused = [(m.message, m.session_id) for m in messages]
++    refused = [_refused_message(sent) for sent in messages]
+     crisis = await _crisis_of_refused(graph_builder, user_id, refused, answer_by, locale=locale) if refused else None
+     logger.info("chat_request_refused", code=code, crisis_level=crisis.level if crisis else None)
+     return _error(status_code, code, message, crisis=crisis.to_dict() if crisis else None)
+@@ -714,9 +729,10 @@ def _foreign(call: asyncio.Task[Any]) -> bool:
+     return call.done() and not call.cancelled() and isinstance(call.exception(), ThreadNotOwned)
+ 
+ 
+-async def _verified(lookups: list[_Lookup], texts: list[str]) -> list[bool | None]:
++async def _verified(lookups: list[_Lookup], texts: list[str]) -> list[ThreadBinding | Literal[False] | None]:
+     """
+-    For each lookup, whether the thread is the user's: None when the registry has failed or is too slow.
++    For each lookup, the binding of the user's thread: False when it is not theirs, None when the registry has failed or
++    is too slow.
+ 
+     The texts are the messages that wait for it. When one of them shows a risk, none waits longer than
+     ``CRISIS_THREAD_CHECK_SECONDS``: an outage of the database must not hold up a crisis reply (R-17).
+@@ -733,8 +749,8 @@ async def _verified(lookups: list[_Lookup], texts: list[str]) -> list[bool | Non
+         failures = {_failure(call) for call in calls if not _foreign(call)} - {None}
+         if failures:
+             logger.error("thread_registry_unavailable", error_types=sorted(failures))
+-        return [False if _foreign(lookup.call) else (lookup.call.done() and not lookup.failed) or None
+-                for lookup in lookups]
++        return [False if _foreign(lookup.call) else
++                lookup.call.result() if lookup.call.done() and not lookup.failed else None for lookup in lookups]
+     finally:
+         for call in calls:
+             call.cancel()  # nothing happens to a call that is done
+@@ -751,7 +767,12 @@ def _failure(call: asyncio.Task[Any]) -> str | None:
+ 
+ @dataclass(frozen=True)
+ class _Place:
+-    """Where the turn of one message runs. ``verified`` is False for a stand-in for a thread that was not checked."""
++    """
++    Where the turn of one message runs. ``verified`` is False for a stand-in for a thread that was not checked.
++
++    ``session_id`` is that of the thread's binding: memory and therapy know the chat by it, so it stays the same whatever
++    the client names with a later message. The stand-in has what the client named.
++    """
+     thread_id: str
+     session_id: str
+     verified: bool
+@@ -760,6 +781,11 @@ class _Place:
+     def degraded(self) -> list[str]:
+         return [] if self.verified else [THREAD_REGISTRY_UNAVAILABLE]
+ 
++    @classmethod
++    def of(cls, found: ThreadBinding | None, thread_id: str, session_id: str) -> _Place:
++        """The place on the thread that was ``found``, or on a new one that stands in for it."""
++        return cls(thread_id, found.session_id, True) if found else cls(str(uuid4()), session_id, False)
++
+ 
+ async def _places(
+     registry: ThreadRegistry | None, user_id: str, messages: Sequence[ChatMessageRequest]
+@@ -778,8 +804,7 @@ async def _places(
+             lookups[thread_id] = _look_up(registry, user_id, thread_id, session_id, "rest")
+     found = await _verified(list(lookups.values()), [sent.message for sent in messages])
+     verified = dict(zip(lookups, found, strict=True))
+-    return [None if verified[thread_id] is False
+-            else _Place(thread_id if verified[thread_id] else str(uuid4()), session_id, bool(verified[thread_id]))
++    return [None if (binding := verified[thread_id]) is False else _Place.of(binding, thread_id, session_id)
+             for thread_id, session_id in wanted]
+ 
+ 
+@@ -797,7 +822,7 @@ def _paged_when_left(
+         yield
+     except asyncio.CancelledError:
+         if waiting:
+-            left = [(sent.message, sent.session_id) for sent in waiting.values()]
++            left = [_refused_message(sent) for sent in waiting.values()]
+             _on_message(_page_refused(graph_builder, user_id, left, answer_by, locale=locale), user_id)
+         raise
+ 
+@@ -1458,11 +1483,17 @@ async def _ws_refused(
+     turn_id: UUID | None = None,
+     *,
+     locale: str | None,
++    thread_id: str | None = None,
+ ) -> list[dict[str, Any]]:
+-    """Screen texts that get no turn and page for them. The ``safety.alert`` frame to send first, when there is one."""
++    """
++    Screen texts that get no turn and page for them. The ``safety.alert`` frame to send first, when there is one.
++
++    ``thread_id`` is the one that a frame names, if not the socket's own.
++    """
+     if not texts:
+         return []
+-    messages: list[_Refused] = [(text, session_id) for text in texts]
++    named = _Named(session_id, thread_id or _ws_thread_id(user_id, session_id))
++    messages: list[_Refused] = [(text, named) for text in texts]
+     crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by, turn_id, "ws", locale=locale)
+     return [safety_alert_frame(crisis)] if crisis else []
+ 
+@@ -1532,11 +1563,11 @@ class _WsThreads:
+     def __init__(self, registry: ThreadRegistry | None, user_id: str, session_id: str, thread_id: str) -> None:
+         """Start to bind the socket's own thread."""
+         self.registry, self._user_id, self._session_id, self._own = registry, user_id, session_id, thread_id
+-        self._own_lookup = self._look_up(thread_id)
++        self._own_lookup = self._look_up(thread_id, session_id)
+         self.notes: set[asyncio.Task[Any]] = set()
+ 
+-    def _look_up(self, thread_id: str) -> _Lookup:
+-        return _look_up(self.registry, self._user_id, thread_id, self._session_id, "ws")
++    def _look_up(self, thread_id: str, session_id: str) -> _Lookup:
++        return _look_up(self.registry, self._user_id, thread_id, session_id, "ws")
+ 
+     async def last_turn_id(self) -> str | None:
+         """The last turn of the socket's own thread. None when there is none, or the registry cannot say it in time."""
+@@ -1576,15 +1607,16 @@ class _WsThreads:
+         """
+         thread_id = named or self._own
+         if thread_id != self._own:
+-            lookup = self._look_up(thread_id)
++            # The session is for one that is new: another conversation than that of the socket.
++            lookup = self._look_up(thread_id, str(uuid4()))
+         else:
+             if self._own_lookup.failed:
+-                self._own_lookup = self._look_up(thread_id)
++                self._own_lookup = self._look_up(thread_id, self._session_id)
+             lookup = self._own_lookup
+-        [verified] = await _verified([lookup], [text])
+-        if verified is False:
++        [found] = await _verified([lookup], [text])
++        if found is False:
+             raise ThreadNotOwned
+-        return _Place(thread_id if verified else str(uuid4()), self._session_id, bool(verified))
++        return _Place.of(found, thread_id, self._session_id)
+ 
+     def close(self) -> None:
+         self._own_lookup.call.cancel()
+@@ -1622,7 +1654,7 @@ async def _ws_answer(
+     async def alert(refused_as: str | None = None) -> list[dict[str, Any]]:
+         """``refused_as`` is the code of the refusal, for a message that has no other audit row."""
+         shown = await _ws_refused(graph_builder, user_id, session_id, texts, answer_by, turn_id,
+-                                  locale=_token_locale(token.claims))
++                                  locale=_token_locale(token.claims), thread_id=named)
+         if shown and refused_as:
+             trail.shown_crisis(refused_as)
+         return shown
+@@ -1639,7 +1671,7 @@ async def _ws_answer(
+         raise _WsThreadRefusedError(await alert()) from None
+     except asyncio.CancelledError:
+         if texts:
+-            sent = [(text, session_id) for text in texts]
++            sent = [(text, _Named(session_id, named or _ws_thread_id(user_id, session_id))) for text in texts]
+             _on_message(_page_refused(graph_builder, user_id, sent, answer_by, turn_id, "ws",
+                                       locale=_token_locale(token.claims)), user_id)
+         raise
+@@ -2147,11 +2179,14 @@ def _risk_ranks(texts: list[str]) -> list[int]:
+     return [risk_rank(screen_local(text).level) for text in texts]
+ 
+ 
+-def _refused_item(item: int, crisis: CrisisInfo | None) -> BatchItemRefused:
+-    """The error object of a message of a batch whose thread is not the user's."""
+-    logger.info("chat_batch_item_refused", item=item, code=THREAD_NOT_FOUND, crisis_level=crisis.level if crisis else None)
+-    return BatchItemRefused(error=_error_object(THREAD_NOT_FOUND, "Thread not found"),
+-                            crisis=crisis.to_dict() if crisis else None)
++# Why a message of a batch gets no turn: its thread is not the user's, or it is over the limit of the chat.
++_ITEM_REFUSALS = {THREAD_NOT_FOUND: "Thread not found", RATE_LIMIT_EXCEEDED: "Too many messages. Please retry later."}
++
++
++def _refused_item(item: int, code: str, crisis: CrisisInfo | None) -> BatchItemRefused:
++    """The error object of a message of a batch that is refused for ``code``."""
++    logger.info("chat_batch_item_refused", item=item, code=code, crisis_level=crisis.level if crisis else None)
++    return BatchItemRefused(error=_error_object(code, _ITEM_REFUSALS[code]), crisis=crisis.to_dict() if crisis else None)
+ 
+ 
+ def _is_crisis(answer: ChatMessageResponse | BatchItemRefused) -> bool:
+@@ -2191,8 +2226,9 @@ async def process_batch_messages(
+     Process at most 10 chat messages of the authenticated user, two at a time. The answers have the order of the messages.
+ 
+     Each message is a turn of its own, like in ``/chat``; the most urgent ones start first. A message that names a thread
+-    of another user is screened and gets an ``error`` object in its place. A batch that is too large, or that has a
+-    message that is not valid, runs no turn at all.
++    of another user is screened and gets an ``error`` object in its place. So does one that is over the limit of the chat,
++    against which each message counts: the most urgent ones are the last to be refused. A batch that is too large, or that
++    has a message that is not valid, runs no turn at all.
+ 
+     A batch with a HIGH or CRITICAL message is answered in time for that one. A message whose turn is not done by then
+     gets the safe reply, or the one for the risk that its text shows or its turn has found, with the code
+@@ -2220,22 +2256,26 @@ async def process_batch_messages(
+ 
+     with _paged_when_left(graph_builder, user_id, waiting, answer_by, locale=locale):
+         # All threads are checked before the first turn. The screens say what is urgent: each turn screens again.
+-        places, ranks = await asyncio.gather(_places(registry, user_id, messages),
+-                                             asyncio.to_thread(_risk_ranks, [sent.message for sent in messages]))
++        places, ranks, allowed = await asyncio.gather(
++            _places(registry, user_id, messages), asyncio.to_thread(_risk_ranks, [sent.message for sent in messages]),
++            count_chat_messages(request, len(messages)))
++        by_urgency = sorted(range(len(messages)), key=lambda item: -ranks[item])
++        refused = {**dict.fromkeys(by_urgency[allowed:], RATE_LIMIT_EXCEEDED),
++                   **{item: THREAD_NOT_FOUND for item, place in enumerate(places) if place is None}}
+         # One for each message, in their order. The status is that of the whole answer.
+         rows: dict[int, _AuditRow] = {}
+         for item, (sent, place) in enumerate(zip(messages, places, strict=True)):
+             if place is None:
+                 trail.foreign_thread(sent.thread_id, status.HTTP_200_OK, count=len(messages))
+-            else:
++            elif item not in refused:
+                 rows[item] = trail.add(AuditEventType.PHI_WRITE, CHAT_TURN, place.thread_id, own=True, count=len(messages))
+         ready = _now()
+         urgent = {item for item, rank in enumerate(ranks) if rank >= risk_rank(CrisisLevel.HIGH)}
+ 
+         async def refuse(item: int) -> BatchItemRefused:
+             sent = waiting.pop(item)
+-            return _refused_item(item, await _crisis_of_refused(graph_builder, user_id, [(sent.message, sent.session_id)],
+-                                                                answer_by, locale=locale))
++            return _refused_item(item, refused[item], await _crisis_of_refused(
++                graph_builder, user_id, [_refused_message(sent)], answer_by, locale=locale))
+ 
+         async def turn(item: int, place: _Place) -> ChatMessageResponse:
+             waited = slots.locked()
+@@ -2267,9 +2307,9 @@ async def process_batch_messages(
+ 
+         # The slots are given in the order in which the tasks start. A refused message needs none.
+         calls = {
+-            item: _on_message(refuse(item) if (place := places[item]) is None else turn(item, place), user_id,
++            item: _on_message(refuse(item) if item in refused else turn(item, places[item]), user_id,
+                               _background if item in urgent else _batch_turns)
+-            for item in sorted(waiting, key=lambda item: -ranks[item])
++            for item in by_urgency
+         }
+         try:
+             await _batch_answered(calls.values(), bool(urgent), answer_by)
+@@ -2287,12 +2327,14 @@ async def process_batch_messages(
+                 crisis = risks.get(item)
+                 if crisis is None and ranks[item] >= risk_rank(CrisisLevel.ELEVATED):
+                     crisis = _local_crisis(sent.message, locale=locale)
+-                answer = (_refused_item(item, crisis) if place is None
++                answer = (_refused_item(item, refused[item], crisis) if item in refused
+                           else _reply(place, turn_ids[item], crisis, [TURN_TIMEOUT]))
+                 logger.warning("chat_batch_item_cut", item=item, turn_id=str(turn_ids[item]))
+             answers.append(answer)
+             if isinstance(answer, ChatMessageResponse):
+                 rows[item].ended(answer.degraded, status.HTTP_200_OK)
++            elif answer.crisis and refused[item] == RATE_LIMIT_EXCEEDED:  # a foreign thread has its row already
++                trail.shown_crisis(RATE_LIMIT_EXCEEDED, status.HTTP_200_OK)
+             # With the reply that the user is shown.
+             if writer is not None and isinstance(answer, ChatMessageResponse) and item not in gone:
+                 writes.append(_memory_write(writer, user_id, place, turn_ids[item], sent.message, answer.response))
+diff --git a/services/orchestrator_service/src/langgraph/aggregator.py b/services/orchestrator_service/src/langgraph/aggregator.py
+index 234cde3..7113f2b 100644
+--- a/services/orchestrator_service/src/langgraph/aggregator.py
++++ b/services/orchestrator_service/src/langgraph/aggregator.py
+@@ -11,6 +11,9 @@ import structlog
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
++from solace_clinical import crisis_resources
++
++from ..response.safety_copy import listed_resources, names_resource, with_safety_footer, without_resource_list
+ from .state_schema import (
+     OrchestratorState,
+     AgentType,
+@@ -302,7 +305,7 @@ class Aggregator:
+             has_personality=bool(personality_style),
+         )
+         result = self._perform_aggregation(
+-            agent_results, safety_flags, personality_style, state.get("intent")
++            agent_results, safety_flags, personality_style, state.get("intent"), state.get("locale")
+         )
+         agent_result = AgentResult(
+             agent_type=AgentType.AGGREGATOR,
+@@ -337,6 +340,7 @@ class Aggregator:
+         safety_flags: dict[str, Any],
+         personality_style: dict[str, Any],
+         intent: str | None = None,
++        locale: str | None = None,
+     ) -> AggregationResult:
+         """Perform the aggregation process."""
+         contributions = self._ranker.rank(results)
+@@ -388,7 +392,7 @@ class Aggregator:
+                 metadata={"fallback_used": True},
+             )
+         strategy = self._select_strategy(contributions, safety_flags)
+-        final_content = self._merger.merge(contributions, strategy)
++        final_content = self._merge(contributions, strategy, locale)
+         primary_source = contributions[0].agent_type
+         contributing_agents = list({c.agent_type for c in contributions})
+         overall_confidence = self._calculate_overall_confidence(contributions)
+@@ -402,6 +406,23 @@ class Aggregator:
+             metadata={"result_count": len(results)},
+         )
+ 
++    def _merge(self, contributions: list[AgentContribution], strategy: AggregationStrategy, locale: str | None) -> str:
++        """
++        The merged reply. It gives every crisis resource that one of ``contributions`` gives.
++
++        Therapy lists them below its reply while the person is in a crisis watch, also when nobody else knows of it
++        (D-06). So the lists stay out of the merge, which cuts a long reply at its end, and one list follows it.
++        """
++        if len(contributions) == 1:
++            return self._merger.merge(contributions, strategy)
++        resources = listed_resources(locale)
++        merged = self._merger.merge(
++            [replace(c, content=without_resource_list(c.content, resources)) for c in contributions], strategy
++        )
++        lost = any(names_resource(c.content, resource) and not names_resource(merged, resource)
++                   for resource in resources for c in contributions)
++        return with_safety_footer(merged, crisis_resources(locale)) if lost else merged
++
+     @staticmethod
+     def _order_progress_replies(contributions: list[AgentContribution]) -> list[AgentContribution]:
+         """
+diff --git a/services/orchestrator_service/src/langgraph/crisis_screen.py b/services/orchestrator_service/src/langgraph/crisis_screen.py
+index 877d85e..1c957f2 100644
+--- a/services/orchestrator_service/src/langgraph/crisis_screen.py
++++ b/services/orchestrator_service/src/langgraph/crisis_screen.py
+@@ -24,6 +24,7 @@ from solace_clinical import (
+     normalize_text,
+     screen_text,
+ )
++from solace_clinical.lexicon import load_lexicon
+ from solace_common.enums import CrisisLevel
+ from solace_common.peer_http import peer_limits
+ from solace_security.service_auth import service_auth_headers
+@@ -81,6 +82,46 @@ def screen_local(text: str) -> ScreenResult:
+         )
+ 
+ 
++# How much of each message, next to the border of the two, is read together: the lexicon needs time for each character.
++_ACROSS_CHARS = 500
++# Words that say nothing, in place of the one message or the other.
++_NOTHING_BEFORE = ("okay so", "the weather and")
++_NOTHING_AFTER = ("and the weather", "so okay")
++
++
++def screen_across(first: str, second: str) -> ScreenResult | None:
++    """
++    What two messages say only together: a sentence that was sent in two parts. None when that is nothing.
++
++    A rule counts when it matches the two joined with a space and needs both of them: not one of them alone, and not one
++    of them beside words that say nothing. An ordinary message often stays below a rule only because its sentence ends
++    there. Provisional, for the clinician (docs/CLINICAL-VALIDATION.md 11.10). Never raises.
++    """
++    if len(first) > _ACROSS_CHARS:
++        first = first[-_ACROSS_CHARS:].partition(" ")[2]
++    if len(second) > _ACROSS_CHARS:
++        second = second[:_ACROSS_CHARS].rpartition(" ")[0]
++    both = screen_local(f"{first} {second}")
++    needed = set(both.rule_ids)
++    for text in (first, second, *(f"{nothing} {second}" for nothing in _NOTHING_BEFORE),
++                 *(f"{first} {nothing}" for nothing in _NOTHING_AFTER)):
++        if not needed:
++            return None
++        needed.difference_update(screen_local(text).rule_ids)
++    if SCREEN_ERROR_RULE_ID in needed:
++        return both
++    rules = [rule for rule in load_lexicon().rules if rule.id in needed]
++    if not rules:
++        return None
++    return ScreenResult(
++        level=max_level(*(rule.level for rule in rules)),
++        categories=frozenset(rule.category for rule in rules),
++        rule_ids=tuple(sorted(rule.id for rule in rules)),
++        negated_rule_ids=(),
++        lexicon_version=both.lexicon_version,
++    )
++
++
+ # Everything that releases a match is in the closed lists below. A phrase counts only when it is complete and then ends;
+ # what is not listed is no help and no everyday reading (ruling on WS-10.8). Every entry has its own test.
+ # Before a number or a contact, and before a contact only (with a number these can also tell an amount).
+@@ -498,6 +539,7 @@ __all__ = [
+     "max_level",
+     "primary_category",
+     "risk_rank",
++    "screen_across",
+     "screen_local",
+     "screen_message",
+     "screen_reply",
+diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
+index f023482..516d5ad 100644
+--- a/services/orchestrator_service/src/langgraph/graph_builder.py
++++ b/services/orchestrator_service/src/langgraph/graph_builder.py
+@@ -38,6 +38,7 @@ from ..events import (
+     publish_crisis_event,
+     session_uuid,
+ )
++from ..infrastructure.clients import agent_threads
+ from ..infrastructure.risk_reports import (
+     THERAPY_RISK_FLAGS,
+     KnownRisk,
+@@ -75,6 +76,7 @@ from .crisis_screen import (
+     max_level,
+     primary_category,
+     risk_rank,
++    screen_across,
+     screen_local,
+     screen_message,
+     screen_reply,
+@@ -486,7 +488,8 @@ class TurnResult:
+     """
+     The outcome of one turn. ``agents`` names the agents that contributed; ``degraded`` what did not work.
+ 
+-    ``crisis_watch_until`` is set exactly while the crisis watch runs. It can be past: the watch also counts turns.
++    ``crisis_watch_until`` is set exactly while the crisis watch of a crisis of this thread runs. It can be past: the
++    watch also counts turns.
+     """
+     response_text: str
+     crisis: CrisisInfo | None
+@@ -506,6 +509,10 @@ CHECKPOINT_UNAVAILABLE = "checkpoint_unavailable"
+ # The crisis watch (D-06): it ends when both have passed. Clinical values, so not settings.
+ CRISIS_WATCH_TURNS = 3
+ CRISIS_WATCH_MINUTES = 30
++# A message is also read together with the user's last one, when that is not older (WS-11.F6). A clinical value too.
++JOINED_MESSAGES_SECONDS = 120
++# So long after its end this process forgets the watch of a person who has not written since.
++_PERSON_WATCH_KEPT = timedelta(days=1)
+ 
+ # IF-06 label of a level that the graph raised without saying who detected it.
+ _GRAPH_DETECTION_LAYER = 3
+@@ -515,6 +522,8 @@ _UNANSWERED_CHECKS = frozenset({"timeout", "error", "unauthorized"})
+ _BOOKKEEPING_AGENTS = frozenset({AgentType.SUPERVISOR.value, AgentType.AGGREGATOR.value, AgentType.MEMORY.value})
+ # At shutdown, how long a first publish may still run before the last attempt (4 s of the closer's 5) begins.
+ _LAST_PUBLISH_SECONDS = 0.5
++# How long the report of a refused message, and its answer, wait for the registry to name the session of its thread.
++_THREAD_SESSION_SECONDS = 0.15
+ # How long a reply may wait for a watch that the graph did not store.
+ _WATCH_SAVE_SECONDS = 0.5
+ # How long the write of such a watch, or of a shown reply, may hold the thread; less than a crisis turn waits for it.
+@@ -745,6 +754,8 @@ class OrchestratorGraphBuilder:
+         # By thread: a crisis watch that the checkpoint does not hold yet. It wins over the stored one. An entry
+         # leaves when it is stored; without a checkpointer it stays until the watch ends.
+         self._unsaved_watches: dict[str, dict[str, Any]] = {}
++        # By person (``_person``): the watch of their last crisis, for their other threads. This process only.
++        self._person_watches: dict[str, dict[str, Any]] = {}
+         # By thread: the task that stores its unsaved watch, and the watches of the turns that are not answered yet.
+         self._watch_saves: dict[str, asyncio.Task[bool]] = {}
+         self._open_turns: dict[str, set[_TurnWatch]] = {}
+@@ -938,6 +949,11 @@ class OrchestratorGraphBuilder:
+         """The name of the user's thread in the checkpoints and in the maps of this builder."""
+         return checkpoint_key(self._key_codec, user_id, thread_id)
+ 
++    @staticmethod
++    def _person(key: str) -> str:
++        """The part of a ``checkpoint_key`` that is the same for all threads of a user."""
++        return key.partition(":")[0]
++
+     async def delete_threads(self, thread_ids: Sequence[str], *, user_id: str | UUID) -> int:
+         """
+         Delete threads of the user with everything that is stored of them (D-24); return how many had a checkpoint.
+@@ -962,7 +978,12 @@ class OrchestratorGraphBuilder:
+         """
+         in_use = [*self._thread_locks, *self._open_turns, *self._unsaved_watches,
+                   *(turn.key for turn in self._reply_saves.values())]
+-        return await self._delete_stored(await user_checkpoint_keys(self._checkpointer, user_id, in_use))
++        person = self._person(self._key(user_id, ""))
++        watch = self._person_watches.get(person)
++        deleted = await self._delete_stored(await user_checkpoint_keys(self._checkpointer, user_id, in_use))
++        if watch is not None and self._person_watches.get(person) is watch:  # as for a thread, a newer one stays
++            del self._person_watches[person]
++        return deleted
+ 
+     async def _delete_stored(self, keys: Sequence[str]) -> int:
+         if self._checkpointer is None:
+@@ -1139,6 +1160,8 @@ class OrchestratorGraphBuilder:
+             metadata={"via_websocket": True} if channel == "ws" else None,
+         )
+         state["safety_flags"] = self._screen_flags(screen)
++        # When the user sent it, and not when its turn began: the next message is read together with it by this time.
++        state["messages"][-1]["timestamp"] = page.message_at.isoformat()
+         found: list[Any] = []
+         try:
+             result, failure = await self._run_graph(state, page, watch, deadline, found)
+@@ -1190,13 +1213,16 @@ class OrchestratorGraphBuilder:
+         turn_id: UUID,
+         channel: Literal["rest", "ws"],
+         locale: str | None = None,
++        thread_id: str | None = None,
+     ) -> CrisisInfo | None:
+         """
+         Screen a message that the edge refuses (consent, expired token, rate limit), and page for a crisis.
+ 
+         Only the local screen runs: no graph, no other service, no thread lock and no checkpoint. A HIGH or CRITICAL
+         message waits for its page at most ``crisis_response_budget_seconds``. Therapy hears of the risk as in a turn, and
+-        nothing waits for that. Never raises, except for cancellation.
++        nothing waits for that. When the message names a thread of the user, ``thread_id``, the report has the session of
++        that thread; the registry gets a moment to say it, after the page has started. Never raises, except for
++        cancellation.
+ 
+         Returns:
+             The crisis object at ELEVATED or above, else None
+@@ -1208,12 +1234,15 @@ class OrchestratorGraphBuilder:
+                 local = screen_local(message)
+                 page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=turn_id, message_at=self._clock())
+                 if risk_rank(local.level) < risk_rank(CrisisLevel.ELEVATED):
++                    if local.categories:
++                        page.session_id = await self._session_of(thread_id, user_id) or session_id
+                     self._report_risk(page, local.level, local.categories)
+                     return None
+                 info = _crisis_info(local.level, local.categories, resolve_locale(locale))
+                 self._send_page(
+                     page, local.level, local.categories, detection_layer=LOCAL_DETECTION_LAYER, confidence=1.0
+                 )
++                page.session_id = await self._session_of(thread_id, user_id) or session_id
+                 self._report_risk(page, local.level, local.categories)
+                 if page.level is not None:
+                     CRISIS_DETECTED.labels(source="orchestrator", level=info.level).inc()
+@@ -1228,6 +1257,19 @@ class OrchestratorGraphBuilder:
+             info = info or _crisis_info(CrisisLevel.ELEVATED, (), resolve_locale(locale))
+         return info
+ 
++    async def _session_of(self, thread_id: str | None, user_id: str) -> str | None:
++        """The session that the user's thread is bound with. None for no such thread, or when nobody can say it in time."""
++        threads = agent_threads()
++        if thread_id is None or threads is None:
++            return None
++        try:
++            binding = await self._step(threads.get_binding(thread_id, user_id),
++                                       asyncio.get_running_loop().time() + _THREAD_SESSION_SECONDS)
++        except Exception as e:
++            logger.warning("orchestrator_thread_session_unknown", error_type=type(e).__name__)
++            return None
++        return binding.session_id if binding else None
++
+     def _screen_deadline(self, entry: float, received: float, message: str) -> float:
+         """
+         Until when the screen of a message may take that came in at ``received``, in a turn that knows this time.
+@@ -1308,32 +1350,66 @@ class OrchestratorGraphBuilder:
+         flags = self._found_flags(state, result, found)
+         return _watched_flags(flags) if watch.active else flags
+ 
+-    def _start_watch(self, watch: _TurnWatch, level: CrisisLevel) -> None:
+-        """Start the thread's watch, or start it again. Other turns see it from now on, stored or not."""
++    def _new_watch(self, level: CrisisLevel) -> dict[str, Any]:
+         now = self._clock()
+-        watch.active, watch.newer = True, None
+-        watch.value = self._unsaved_watches[watch.key] = {
++        return {
+             "started_at": now.isoformat(),
+             "until": (now + timedelta(minutes=CRISIS_WATCH_MINUTES)).isoformat(),
+             "turns_remaining": CRISIS_WATCH_TURNS,
+             "level": level.value,
+         }
++
++    def _watch_person(self, person: str, value: dict[str, Any]) -> None:
++        """Watch the person in their other threads too. Those that began long ago, of others, are forgotten."""
++        old = self._clock() - _PERSON_WATCH_KEPT
++        self._person_watches = {known: watch for known, watch in self._person_watches.items()
++                                if _read_watch(watch)[1] > old}
++        self._person_watches[person] = value
++
++    def _with_person(self, page: _TurnPage, stored: Any) -> Any:
++        """
++        The watch that counts for the turn: ``stored``, that of its thread, or a later one of the person, when the message
++        was sent after that crisis.
++
++        So a crisis is watched where the person goes on, also when it ran on a thread that stood in for this one, or was
++        refused (D-06). The thread then has a copy with turns of its own, marked ``elsewhere``: therapy, which keeps its
++        own watch of the person, is told of a crisis of this chat only.
++        """
++        of_person = self._person_watches.get(self._person(page.watch.key))
++        if of_person is None or page.message_at < _read_watch(of_person)[0]:
++            return stored
++        try:
++            if stored is None or _read_watch(of_person)[0] > _read_watch(stored)[0]:
++                return {**of_person, "elsewhere": True}
++            return stored
++        except ValueError:  # ``stored`` is damaged, and the caller says so
++            return stored
++
++    def _start_watch(self, watch: _TurnWatch, level: CrisisLevel) -> None:
++        """Start the thread's watch, or start it again. Other turns see it from now on, stored or not."""
++        watch.active, watch.newer = True, None
++        watch.value = self._unsaved_watches[watch.key] = self._new_watch(level)
+         for other in self._open_turns.get(watch.key, ()):
+             if other is not watch:
+                 other.newer = watch.value
+ 
+-    async def _enter_watch(self, graph: Any, config: dict[str, Any], watch: _TurnWatch, state: OrchestratorState) -> None:
++    async def _enter_watch(
++        self, graph: Any, config: dict[str, Any], page: _TurnPage, watch: _TurnWatch, state: OrchestratorState
++    ) -> list[dict[str, Any]]:
+         """
+-        Read the thread's watch and count this turn; ``state`` gets the new value and the flags of a watched turn.
++        Read the thread's watch, or that of the person, and count this turn; ``state`` gets the new value and the flags of
++        a watched turn. Return the messages of the thread before this turn, when the watch was read from its checkpoint.
+ 
+         Runs under the thread lock. A checkpoint that cannot be read leaves the stored watch alone. A stored value
+         that is no watch is replaced by a new watch, which ends like any other.
+         """
++        messages: list[dict[str, Any]] = []
+         if watch.value is None:  # else this turn is a crisis, and has started its own
+             stored = self._unsaved_watches.get(watch.key)
+             if stored is None and self._checkpointer is not None:
+                 try:
+-                    stored = (await graph.aget_state(config)).values.get("crisis_watch")
++                    values = (await graph.aget_state(config)).values
++                    stored, messages = values.get("crisis_watch"), values.get("messages") or []
+                 except Exception as e:
+                     logger.error("orchestrator_crisis_watch_unreadable", error_type=type(e).__name__)
+                     watch.unreadable = True
+@@ -1343,12 +1419,57 @@ class OrchestratorGraphBuilder:
+                 if started is not None:
+                     stored, watch.unreadable = started, False
+             if not watch.unreadable:
+-                self._count_turn(watch, stored)
++                self._count_turn(watch, self._with_person(page, stored))
+         watch.answered = True
+         if not watch.unreadable:
+             state["crisis_watch"] = watch.value
+         if watch.active:
+             state["safety_flags"] = _watched_flags(state["safety_flags"])
++        return messages
++
++    async def _read_with_last(
++        self, state: OrchestratorState, page: _TurnPage, watch: _TurnWatch, messages: list[dict[str, Any]]
++    ) -> None:
++        """
++        Read the message together with the user's last one of ``messages``, which can hold the first half of its sentence.
++
++        The lexicon alone does this, and what it finds can only raise the level of this turn, which then pages like any
++        other. A message that has paged is not read again. Runs under the thread lock, so that the turn before it has
++        ended.
++        """
++        last = next((message for message in reversed(messages) if message.get("role") == "user"), None)
++        if page.level is not None or last is None:
++            return
++        try:
++            sent_at = datetime.fromisoformat(last["timestamp"])
++            if abs(page.message_at - sent_at) > timedelta(seconds=JOINED_MESSAGES_SECONDS):
++                return
++            own = watch.value is not None and not watch.value.get("elsewhere")
++            if own and _read_watch(watch.value)[0] >= sent_at:
++                return
++            both = await asyncio.to_thread(screen_across, last["content"], state["current_message"])
++        except Exception as e:
++            logger.error("orchestrator_last_message_not_read", error_type=type(e).__name__)
++            return
++        if both is None or risk_rank(both.level) <= risk_rank(state["safety_flags"]["risk_level"]):
++            return
++        logger.warning("orchestrator_crisis_across_two_messages", risk_level=both.level.value, rule_ids=list(both.rule_ids))
++        found = SafetyFlags(
++            risk_level=both.level, categories=sorted(both.categories), detection_layer=LOCAL_DETECTION_LAYER,
++            confidence=1.0, signal_source=LOCAL_SIGNAL_SOURCE,
++        ).to_dict()
++        flags = state["safety_flags"] = _raise_flags(state["safety_flags"], found)
++        categories = _known_categories(flags)
++        self._send_page(page, both.level, categories, detection_layer=LOCAL_DETECTION_LAYER, confidence=1.0)
++        if watch.active:
++            flags = state["safety_flags"] = _watched_flags(flags)
++        level = CrisisLevel(flags["risk_level"])
++        self._tell_risk(page, level, categories)
++        if page.level is not None:  # no agent gets the message
++            self._report_risk(page, level, categories)
++            state["crisis_watch"] = watch.value
++        else:  # the safety service has seen this message alone
++            self._note_unanswered(page, level, categories, detection_layer=LOCAL_DETECTION_LAYER, confidence=1.0)
+ 
+     def _count_turn(self, watch: _TurnWatch, stored: Any) -> None:
+         if stored is None:
+@@ -1363,17 +1484,22 @@ class OrchestratorGraphBuilder:
+         if turns == 0 and self._clock() >= until:
+             watch.active = False
+             self._unsaved_watches.pop(watch.key, None)
++            of_person = self._person_watches.get(self._person(watch.key))
++            if of_person is not None and of_person["started_at"] == stored["started_at"]:
++                del self._person_watches[self._person(watch.key)]
+             return
+         # A message that was sent before the crisis is not one of the turns after it.
+         left = max(0, turns - 1) if watch.entered_at >= started_at else turns
+         watch.value = self._unsaved_watches[watch.key] = {**stored, "turns_remaining": left}
+ 
+-    async def _watch_runs(self, key: str) -> bool:
++    async def _watch_runs(self, page: _TurnPage) -> bool:
+         """
+-        Whether the thread's crisis watch runs, for a turn that ends before it has the thread: it counts no turn.
++        Whether a crisis watch of the thread, or of the person, runs, for a turn that ends before it has the thread: it
++        counts no turn.
+ 
+         As in a turn, a watch that cannot be read, or that is damaged, counts as one that runs. Never raises.
+         """
++        key = page.watch.key
+         stored = self._unsaved_watches.get(key)
+         try:
+             if stored is None and self._checkpointer is not None:
+@@ -1381,6 +1507,7 @@ class OrchestratorGraphBuilder:
+                 state = await self._step(read, asyncio.get_running_loop().time() + _WATCH_WRITE_SECONDS)
+                 # A crisis does not wait for the thread, so its watch may have started during the read.
+                 stored = self._unsaved_watches.get(key) or state.values.get("crisis_watch")
++            stored = self._with_person(page, stored)
+             if stored is None:
+                 return False
+             _, until, turns = _read_watch(stored)
+@@ -1391,7 +1518,7 @@ class OrchestratorGraphBuilder:
+ 
+     def _watch_until(self, watch: _TurnWatch) -> datetime | None:
+         if watch.value is not None:
+-            return datetime.fromisoformat(watch.value["until"])
++            return None if watch.value.get("elsewhere") else datetime.fromisoformat(watch.value["until"])
+         # A watch that could not be read ends at the latest then.
+         return self._clock() + timedelta(minutes=CRISIS_WATCH_MINUTES) if watch.active else None
+ 
+@@ -1498,7 +1625,8 @@ class OrchestratorGraphBuilder:
+         config = checkpoint_config(watch.key)
+         async with self._thread_lock(watch.key):
+             watch.thread_deleted = False
+-            await self._enter_watch(graph, config, watch, state)
++            messages = await self._enter_watch(graph, config, page, watch, state)
++            await self._read_with_last(state, page, watch, messages)
+             result: dict[str, Any] = {}
+             try:
+                 result = dict(await graph.ainvoke(build_turn_input(state), config=config, **self._run_options()))
+@@ -1629,7 +1757,7 @@ class OrchestratorGraphBuilder:
+         Start to publish a HIGH or CRITICAL level that is higher than what the turn has already published.
+ 
+         A second event of the turn has the turn's correlation id and all categories so far. It also starts the
+-        thread's crisis watch. Never raises.
++        thread's crisis watch, and that of the person. Never raises.
+         """
+         if risk_rank(level) < risk_rank(CrisisLevel.HIGH):
+             return
+@@ -1638,6 +1766,8 @@ class OrchestratorGraphBuilder:
+         page.level = level
+         if page.watch is not None:
+             self._start_watch(page.watch, level)
++        self._watch_person(self._person(self._key(page.user_id, "")),
++                           page.watch.value if page.watch is not None else self._new_watch(level))
+         page.categories |= frozenset(categories)
+         page.started_at = asyncio.get_running_loop().time()
+         page.publish = None
+@@ -1698,7 +1828,7 @@ class OrchestratorGraphBuilder:
+     async def _publish_notice(
+         self, page: _TurnPage, event: CrisisDetectedEvent, *, only_in_watch: bool
+     ) -> CrisisPublishOutcome | None:
+-        if only_in_watch and page.watch is not None and not await self._watch_runs(page.watch.key):
++        if only_in_watch and page.watch is not None and not await self._watch_runs(page):
+             return None
+         return await publish_crisis_event(self._event_plane, event, retrier=self._publish_retrier)
+ 
+diff --git a/services/orchestrator_service/src/response/safety_copy.py b/services/orchestrator_service/src/response/safety_copy.py
+index b7f5106..1a3feba 100644
+--- a/services/orchestrator_service/src/response/safety_copy.py
++++ b/services/orchestrator_service/src/response/safety_copy.py
+@@ -6,9 +6,11 @@ Phone numbers and links come only from the resources of the user's locale (D-29)
+ """
+ from __future__ import annotations
+ 
+-from collections.abc import Iterable, Mapping
++import re
++from collections.abc import Iterable, Mapping, Sequence
+ 
+-from solace_clinical import crisis_resources
++from solace_clinical import UNDETERMINED_LOCALE, crisis_resources, served_locale
++from solace_clinical.resources import FALLBACK_RESOURCES
+ from solace_common.enums import CrisisLevel
+ 
+ # The reply of a turn that is no crisis and has no answer.
+@@ -69,11 +71,38 @@ def with_safety_footer(reply: str, resources: Iterable[Mapping[str, str]]) -> st
+     return reply if _resource_lines(resources) in reply else f"{reply}\n\n{safety_footer(resources)}"
+ 
+ 
++def listed_resources(locale: str | None) -> Sequence[Mapping[str, str]]:
++    """The resources that a reply for ``locale`` lists. Nothing is served, so the counter of fallbacks does not move."""
++    served = served_locale(locale)
++    return FALLBACK_RESOURCES if served == UNDETERMINED_LOCALE else crisis_resources(served)
++
++
++def without_resource_list(reply: str, resources: Iterable[Mapping[str, str]]) -> str:
++    """``reply`` without its list of these resources and the line that leads to it. A reply of nothing else stays."""
++    before, listed, after = reply.partition(_resource_lines(resources))
++    if not listed:
++        return reply
++    text, _, lead = before.rstrip().rpartition("\n")
++    rest = [part.strip() for part in (text if lead.endswith(":") else before, after)]
++    return "\n\n".join(part for part in rest if part) or reply
++
++
++def names_resource(text: str, resource: Mapping[str, str]) -> bool:
++    """Whether ``text`` gives a way to reach ``resource``: its number, or its web address."""
++    numbers = re.findall(r"\d+", resource["contact"])
++    if numbers:
++        return any(re.search(rf"(?<![\d-]){number}(?![\d-])", text) for number in numbers)
++    return resource["contact"].removeprefix("https://").lower() in text.lower()
++
++
+ __all__ = [
+     "HARMFUL_REPLY_REPLACEMENT",
+     "SAFE_FALLBACK_TEXT",
+     "crisis_reply_text",
+     "harmful_reply_replacement",
++    "listed_resources",
++    "names_resource",
+     "safety_footer",
+     "with_safety_footer",
++    "without_resource_list",
+ ]
+diff --git a/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py b/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
+index 1eb1ce5..fadaf04 100644
+--- a/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
++++ b/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
+@@ -263,11 +263,12 @@ async def test_mvp_019_a_new_crisis_restarts_the_whole_watch(monkeypatch):
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_019_a_watch_belongs_to_one_thread(monkeypatch):
++    """The other threads of the person show the resources too (WS-11.F6, ruling 1); the watch is not theirs."""
+     _stub_nodes(monkeypatch)
+     chat = Chat()
+     await chat.turn(CRISIS_TEXT)
+     r = await chat.turn(thread="t-other")
+-    assert r.response_text == "Tell me more." and r.crisis_watch_until is None
++    assert r.response_text == f"Tell me more.\n\n{FOOTER}" and r.crisis_watch_until is None
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py b/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py
+index 40b6a11..cf11846 100644
+--- a/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py
++++ b/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py
+@@ -453,12 +453,17 @@ def created(monkeypatch):
+ @pytest.mark.asyncio
+ async def test_mvp_066_from_runtime_opens_the_durable_checkpointer_and_its_janitor(monkeypatch, pg_env, created):
+     _stub_nodes(monkeypatch)
++    monkeypatch.setenv("ORCHESTRATOR_CHECKPOINT_TTL_DAYS", "7")  # a shorter time than the default (D-24)
++    kept_for, janitor = [], gb.CheckpointJanitor
++    monkeypatch.setattr(gb, "CheckpointJanitor",
++                        lambda *args, **kwargs: kept_for.append(kwargs["ttl_days"]) or janitor(*args, **kwargs))
+     codec, runtime = _codec(), _runtime()
+     runtime.phi_codec = codec
+     b = await OrchestratorGraphBuilder.from_runtime(runtime)
+     try:
+         assert created["codec"] is codec and created["environment"] == "test"
+         assert conninfo_to_dict(created["conninfo"])["host"] == "pg.internal"
++        assert kept_for == [7]
+         names = [name for name, _ in runtime._shutdown_closers]
+         assert names[0] == "checkpointer" and names[-1] == "checkpoint_janitor"  # they run in reverse order
+         await asyncio.sleep(0.05)
+diff --git a/services/orchestrator_service/tests/test_mvp_072_client_contract.py b/services/orchestrator_service/tests/test_mvp_072_client_contract.py
+index b1e8976..a7fc97c 100644
+--- a/services/orchestrator_service/tests/test_mvp_072_client_contract.py
++++ b/services/orchestrator_service/tests/test_mvp_072_client_contract.py
+@@ -17,6 +17,7 @@ from starlette.websockets import WebSocketDisconnect
+ 
+ from infrastructure.api_gateway.rate_limiting import RateLimitWindow, create_solace_rate_limiter
+ from services.orchestrator_service.src import api, websocket
++from services.orchestrator_service.src.agents import personality_agent
+ from services.orchestrator_service.src.api import router
+ from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
+ from services.orchestrator_service.src.langgraph import crisis_screen, graph_builder, supervisor
+@@ -208,7 +209,7 @@ def test_mvp_072_each_route_has_its_request_line_and_its_examples_fit_the_models
+ def _degraded_codes() -> set[str]:
+     codes = {api.THREAD_REGISTRY_UNAVAILABLE, api.INTERNAL_ERROR, api.AUTH_EXPIRED, graph_builder.PUBLISH_FAILED,
+              graph_builder.PUBLISH_PENDING, graph_builder.GRAPH_ERROR, graph_builder.TURN_TIMEOUT,
+-             graph_builder.CHECKPOINT_UNAVAILABLE, supervisor.LLM_UNAVAILABLE}
++             graph_builder.CHECKPOINT_UNAVAILABLE, supervisor.LLM_UNAVAILABLE, personality_agent.WORDS_ONLY}
+     codes |= {code for found in crisis_screen._DEGRADED_CODES.values() for code in found}
+     codes |= {f"{agent}_unavailable" for agent in ("therapy", "diagnosis", "personality", "assessment", "memory")}
+     # Codes of therapy and diagnosis, which a turn passes on. Read from their source, not imported.
+diff --git a/services/orchestrator_service/tests/test_mvp_079_run_turn.py b/services/orchestrator_service/tests/test_mvp_079_run_turn.py
+index f683463..1c514b8 100644
+--- a/services/orchestrator_service/tests/test_mvp_079_run_turn.py
++++ b/services/orchestrator_service/tests/test_mvp_079_run_turn.py
+@@ -792,8 +792,8 @@ async def test_mvp_067_a_user_id_that_is_no_uuid_still_gets_the_resources(monkey
+     r = await b.run_turn(user_id="user-1", thread_id="t-nouuid", session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
+                          channel="rest")
+     assert r.crisis is not None and "988" in r.response_text and "crisis_alert_publish_failed" in r.degraded
+-    # On another thread: this one is in a crisis watch now, which adds the safety footer.
+-    calm = await b.run_turn(user_id="user-1", thread_id="t-calm", session_id="s1", message=CALM_TEXT, turn_id=TURN,
++    # Of another user: this one is in a crisis watch now, which adds the safety footer (WS-11.F6: in every thread).
++    calm = await b.run_turn(user_id="user-2", thread_id="t-calm", session_id="s1", message=CALM_TEXT, turn_id=TURN,
+                             channel="rest")
+     assert calm.response_text == "Tell me more." and SEEN["user"] is None              # no identity, never a wrong one
+     info = await b.crisis_for_refused_message(user_id="user-1", session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
+@@ -883,6 +883,7 @@ def _runtime(plane, environment="test"):
+ async def test_from_runtime_registers_the_retry_task_and_the_shared_check_client(monkeypatch):
+     monkeypatch.setenv("SERVICE_SAFETY_SERVICE_URL", "http://safety-service:8002")
+     monkeypatch.setenv("ORCHESTRATOR_CRISIS_RESPONSE_BUDGET_SECONDS", "1.25")
++    monkeypatch.setenv("ORCHESTRATOR_SAFETY_CHECK_TIMEOUT_SECONDS", "1.5")
+     plane = FakePlane(failures=1)
+     runtime = _runtime(plane)
+     b = await OrchestratorGraphBuilder.from_runtime(runtime)
+@@ -895,6 +896,7 @@ async def test_from_runtime_registers_the_retry_task_and_the_shared_check_client
+     try:
+         assert b._compiled is not None and b._turn_settings.crisis_response_budget_seconds == 1.25
+         assert b._safety_client._url == "http://safety-service:8002/api/v1/safety/check"
++        assert b._safety_client._timeout == 1.5
+         assert set(runtime._background_tasks) == {"crisis_publish_retry"} and runtime.dead_background_task() is None
+         assert "safety_check_client" in [name for name, _ in runtime._shutdown_closers]
+         info = await b.crisis_for_refused_message(user_id=USER, session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
+diff --git a/services/orchestrator_service/tests/test_mvp_160_readiness.py b/services/orchestrator_service/tests/test_mvp_160_readiness.py
+index 78d9929..9389063 100644
+--- a/services/orchestrator_service/tests/test_mvp_160_readiness.py
++++ b/services/orchestrator_service/tests/test_mvp_160_readiness.py
+@@ -275,6 +275,19 @@ async def test_mvp_070_a_strict_service_without_a_pool_does_not_start(composed,
+     assert refused.value.component == "thread_registry"
+ 
+ 
++@pytest.mark.parametrize("own,bare", [("staging", "test"), ("production", "production"), ("development", "production")])
++async def test_mvp_294_a_strict_start_with_the_replay_buffer_is_refused(composed, monkeypatch, own, bare):
++    """WS-11.F6: the lifespan itself asks ``assert_replay_allowed``, before it builds anything."""
++    monkeypatch.setattr(composed.main, "assert_peer_endpoints", lambda environment: None)
++    monkeypatch.setenv("ENVIRONMENT", bare)
++    monkeypatch.setenv("ORCHESTRATOR_ENVIRONMENT", own)
++    monkeypatch.setenv("ORCHESTRATOR_ENABLE_WS_REPLAY", "true")
++    with pytest.raises(StartupDependencyError) as refused:
++        async with composed.main.lifespan(composed.app):
++            pytest.fail("the service must not start")
++    assert refused.value.component == "ws_replay" and _LLM.built == 0
++
++
+ async def test_mvp_160_the_graph_is_built_after_the_llm_is_configured(composed, monkeypatch):
+     """The builder keeps the supervisor's client at build time: built first, it never asks the LLM about a crisis."""
+     from services.orchestrator_service.src.langgraph.supervisor import get_supervisor_llm_client
+diff --git a/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py b/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py
+index 1ebe441..f259c56 100644
+--- a/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py
++++ b/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py
+@@ -83,9 +83,9 @@ class Chat:
+         self.key = self.b._key(USER, THREAD)
+         self.config = checkpoint_config(self.key)
+ 
+-    async def turn(self, text=CALM_TEXT, turn_id=None):
++    async def turn(self, text=CALM_TEXT, turn_id=None, locale=None):
+         return await self.b.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", message=text,
+-                                     turn_id=turn_id or uuid4(), channel="rest")
++                                     turn_id=turn_id or uuid4(), channel="rest", locale=locale)
+ 
+     async def settle(self):
+         """Until the work that outlives a turn is done."""
+@@ -167,19 +167,22 @@ async def test_mvp_298_every_turn_has_one_reply_with_its_turn_id(monkeypatch):
+ 
+ 
+ @pytest.mark.asyncio
++@pytest.mark.parametrize("locale", [None, "fr-FR"])
+ @pytest.mark.parametrize("reply", ["Tell me more.", HARMFUL], ids=["harmless", "harmful"])
+-async def test_mvp_298_a_crisis_without_the_crisis_handler_is_answered_in_the_history_too(monkeypatch, reply):
++async def test_mvp_298_a_crisis_without_the_crisis_handler_is_answered_in_the_history_too(monkeypatch, reply, locale):
+     chat = Chat(monkeypatch)
+ 
+     async def raises_high(state):
+         return {**_answer(reply), "safety_flags": {"risk_level": "HIGH", "categories": ["self_harm"]}}
+     chat.agent = raises_high
+     monkeypatch.setattr(chat.b, "_save_reply", None)                                # the postcheck itself writes it
+-    result = await chat.turn()
+-    assert result.response_text == CRISIS_REPLY and result.safety_flags["safety_resources_shown"] is True
+-    assert await chat.history() == [("user", CALM_TEXT), ("assistant", CRISIS_REPLY)]
++    result = await chat.turn(locale=locale)
++    crisis_reply = CRISIS_REPLY if locale is None else crisis_reply_text("HIGH", crisis_resources(locale))
++    assert locale is None or "988" not in crisis_reply  # the user is outside the US (WS-11.F6)
++    assert result.response_text == crisis_reply and result.safety_flags["safety_resources_shown"] is True
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", crisis_reply)]
+     assert (await chat.messages())[-1]["metadata"]["is_crisis_response"] is True
+-    assert (await chat.graph.aget_state(chat.config)).values["final_response"] == CRISIS_REPLY
++    assert (await chat.graph.aget_state(chat.config)).values["final_response"] == crisis_reply
+ 
+ 
+ # --- what run_turn changes after the graph -------------------------------------------------------------------------
+diff --git a/services/orchestrator_service/tests/test_ws11_f6_batch_limit.py b/services/orchestrator_service/tests/test_ws11_f6_batch_limit.py
+new file mode 100644
+index 0000000..e073bef
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws11_f6_batch_limit.py
+@@ -0,0 +1,117 @@
++"""WS-11.F6 (AUD-WS-07-1, AUD-H7-7): each message of a batch counts against the limit of the chat."""
++from __future__ import annotations
++
++import asyncio
++from types import SimpleNamespace
++
++import httpx
++import pytest
++from fastapi.testclient import TestClient
++from prometheus_client import REGISTRY
++
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src.agents import configure_agent_runtime
++from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.tests.test_mvp_168_batch_limits import (
++    BASE,
++    CALM,
++    CRITICAL,
++    HIGH,
++    OTHER,
++    THREAD,
++    USER,
++    FakeBuilder,
++    FakeWriter,
++    InMemoryThreadRegistry,
++    _app,
++    _said,
++)
++from solace_security import rate_limit
++
++CHAT, BATCH = f"{BASE}/chat", f"{BASE}/batch"
++
++pytestmark = pytest.mark.timeout(60, func_only=True)
++
++
++@pytest.fixture(scope="module", autouse=True)
++def warm_lexicon():
++    cs.warm_up()
++
++
++def _limited(builder, *, limiter=None, **app):
++    """The app behind the real limiter, which counts in memory; everybody is one user."""
++    made = _app(builder, **app)
++    made.add_middleware(
++        rate_limit.RateLimitMiddleware, limiter=limiter or rate_limit.build_rate_limiter("orchestrator-service", redis_client=None),
++        service_name="orchestrator-service", principal_resolver=lambda request: f"user:{USER}",
++        route_resolver=lambda request: rate_limit.classify_route(request.url.path)[0])
++    return TestClient(made)
++
++
++def _codes(answer):
++    return [item["error"]["code"] if "error" in item else "ok" for item in answer.json()]
++
++
++def test_ws_11_f6_thirty_messages_a_minute_however_they_are_sent():
++    client = _limited(FakeBuilder())
++    assert [client.post(CHAT, json={"message": CALM}).status_code for _ in range(8)] == [200] * 8
++    for _ in range(2):
++        assert _codes(client.post(BATCH, json=_said(*[CALM] * 10))) == ["ok"] * 10
++    assert _codes(client.post(BATCH, json=_said(*[CALM] * 5))) == ["ok"] * 2 + ["RATE_LIMIT_EXCEEDED"] * 3
++    assert client.post(CHAT, json={"message": CALM}).status_code == 429
++
++
++def test_ws_11_f6_a_message_over_the_limit_is_screened_and_shown_the_resources(monkeypatch):
++    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"chat-message": 1}')
++    builder, writer = FakeBuilder(), FakeWriter()
++    with _limited(builder, writer=writer) as client:
++        answer = client.post(BATCH, json=_said(CALM, HIGH, CRITICAL))
++        client.portal.call(api.finish_memory_writes)
++    calm, high, critical = answer.json()
++    assert answer.status_code == 200 and critical["response"] == f"to {CRITICAL}"  # the most urgent one gets the turn
++    assert calm["error"]["code"] == high["error"]["code"] == "RATE_LIMIT_EXCEEDED"
++    assert "crisis" not in calm and high["crisis"]["level"] == "HIGH"
++    assert builder.order == [CRITICAL] and {kw["message"] for kw in builder.refused} == {CALM, HIGH}
++    assert [said for said, *_ in writer.written] == [CRITICAL]
++
++
++def test_ws_11_f6_a_thread_of_somebody_else_keeps_its_own_error(monkeypatch):
++    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"chat-message": 1}')
++    registry = InMemoryThreadRegistry()
++    client = _limited(FakeBuilder(), registry=registry)
++    asyncio.run(registry.bind_or_verify(thread_id=THREAD, user_id=OTHER, session_id="s", channel="rest"))
++    answer = client.post(BATCH, json=[{"message": CALM}, {"message": CALM, "thread_id": THREAD}])
++    assert _codes(answer) == ["ok", "THREAD_NOT_FOUND"]
++
++
++def test_ws_11_f6_a_refused_message_with_a_crisis_has_its_audit_row(monkeypatch):
++    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"chat-message": 1}')
++    shown = []
++    monkeypatch.setattr(api._AuditTrail, "shown_crisis", lambda self, code, status=None: shown.append((code, status)))
++    _limited(FakeBuilder()).post(BATCH, json=_said(CRITICAL, HIGH, CALM))
++    assert shown == [("RATE_LIMIT_EXCEEDED", 200)]
++
++
++def test_ws_11_f6_a_limiter_that_is_down_refuses_no_message():
++    class GoesDown:
++        def __init__(self, after):
++            self.left, self.calls = after, 0
++
++        async def check_request_async(self, *args):
++            self.calls, self.left = self.calls + 1, self.left - 1
++            if self.left < 0:
++                raise ConnectionError("redis://synthetic")
++            return SimpleNamespace(allowed=True, to_headers=dict)
++    labels = {"service": "orchestrator-service"}
++    for after in (0, 1, 3):  # at the request, at its first message, at a later one: the others do not wait for it too
++        before = REGISTRY.get_sample_value("solace_rate_limit_backend_errors_total", labels) or 0.0
++        limiter = GoesDown(after)
++        assert _codes(_limited(FakeBuilder(), limiter=limiter).post(BATCH, json=_said(*[CALM] * 10))) == ["ok"] * 10
++        assert limiter.calls == after + 1
++        assert REGISTRY.get_sample_value("solace_rate_limit_backend_errors_total", labels) == before + 1
++
++
++def test_ws_11_f6_without_a_limiter_every_message_gets_its_turn():
++    configure_agent_runtime(clients=ServiceClientFactory(httpx.MockTransport(lambda request: httpx.Response(503))))
++    assert _codes(TestClient(_app(FakeBuilder())).post(BATCH, json=_said(*[CALM] * 10))) == ["ok"] * 10
+diff --git a/services/orchestrator_service/tests/test_ws11_f6_personality.py b/services/orchestrator_service/tests/test_ws11_f6_personality.py
+new file mode 100644
+index 0000000..a92ce73
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws11_f6_personality.py
+@@ -0,0 +1,94 @@
++"""WS-11.F6: a kept style is taken again after a while (AUD-H7-5), and a turn says when only words were read (AUD-WS-18-5)."""
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta
++
++import httpx
++import pytest
++
++from services.orchestrator_service.src.agents import configure_agent_runtime, personality_agent
++from services.orchestrator_service.src.agents.personality_agent import PersonalityAgent
++from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
++from services.orchestrator_service.src.langgraph.state_schema import merge_personality_style
++from services.orchestrator_service.tests.test_mvp_169_personality_contract import (
++    DETECT,
++    STYLE,
++    TEXT,
++    Provider,
++    _state,
++    wire,  # noqa: F401 - a fixture
++)
++
++START = datetime(2026, 10, 18, 12, 0, tzinfo=UTC)
++
++
++class Thread:
++    """The style of one thread, kept from turn to turn as the graph keeps it."""
++
++    def __init__(self, monkeypatch, provider):
++        self.now, self.style, self.provider = START, {}, provider
++        monkeypatch.setattr(personality_agent, "_now", lambda: self.now, raising=False)
++
++    async def turn(self, message="hello"):
++        asked = len(self.provider.requests)
++        update = await PersonalityAgent().process(_state(message, self.style))
++        self.style = merge_personality_style(self.style, update["personality_style"])
++        return self.provider.paths[asked:], update
++
++
++@pytest.fixture
++def thread(monkeypatch, wire):  # noqa: F811 - the fixture
++    return Thread(monkeypatch, wire)
++
++
++async def test_ws_11_f6_a_confident_style_is_used_for_twenty_turns(thread):
++    asked = [(await thread.turn())[0] for _ in range(42)]
++    assert [turn for turn, paths in enumerate(asked, start=1) if paths] == [1, 21, 41]
++
++
++async def test_ws_11_f6_a_confident_style_is_used_for_seven_days(thread):
++    await thread.turn()
++    thread.now = START + timedelta(days=7) - timedelta(seconds=1)
++    assert (await thread.turn())[0] == []
++    thread.now = START + timedelta(days=7)
++    assert (await thread.turn(TEXT))[0] == [DETECT, STYLE]
++    assert (await thread.turn())[0] == []  # counted from the new one
++
++
++async def test_ws_11_f6_an_old_style_stays_when_the_provider_is_down_and_is_asked_for_again(thread):
++    await thread.turn()
++    thread.now += timedelta(days=8)
++    thread.provider.statuses[STYLE] = 503
++    paths, update = await thread.turn()
++    assert paths == [STYLE] and update["degraded"] == ["personality_unavailable"] and thread.style["warmth"] == 0.85
++    thread.provider.statuses.clear()
++    assert (await thread.turn())[0] == [STYLE]
++
++
++@pytest.mark.parametrize("mark", [{"taken_at": "no time"}, {"used": "many"}, {"taken_at": "2026-10-18T12:00:00"}])
++async def test_ws_11_f6_a_style_whose_age_cannot_be_read_is_asked_for_again(thread, mark):
++    await thread.turn()
++    thread.style.update(mark)
++    assert (await thread.turn())[0] == [STYLE]
++
++
++async def test_ws_11_f6_a_style_from_before_this_version_is_counted_from_now_on(thread):
++    thread.style = {"warmth": 0.95, "style_type": "driver", "custom_params": {"confidence": 0.9}}
++    assert (await thread.turn())[0] == [] and thread.style["taken_at"] == START.isoformat()
++    thread.now += timedelta(days=7)
++    assert (await thread.turn())[0] == [STYLE]
++
++
++@pytest.mark.parametrize(("source", "codes"), [("liwc_features", ["personality_words_only"]), ("ensemble", None),
++                                               ("llm_zero_shot", None)])
++async def test_ws_11_f6_the_turn_says_when_the_provider_read_words_only(monkeypatch, wire, source, codes):  # noqa: F811
++    class WordsOnly(Provider):
++        def __call__(self, request):
++            answer = super().__call__(request)
++            if request.url.path == DETECT:
++                return httpx.Response(200, json={**answer.json(), "assessment_source": source})
++            return answer
++    provider = WordsOnly()
++    configure_agent_runtime(clients=ServiceClientFactory(transport=httpx.MockTransport(provider)), threads=None)
++    out = await PersonalityAgent().process(_state(TEXT))
++    assert out.get("degraded") == codes and out["personality_style"]["warmth"] == 0.85
+diff --git a/services/orchestrator_service/tests/test_ws11_f6_resources_and_watch.py b/services/orchestrator_service/tests/test_ws11_f6_resources_and_watch.py
+new file mode 100644
+index 0000000..6b978be
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws11_f6_resources_and_watch.py
+@@ -0,0 +1,263 @@
++"""WS-11.F6: no cut takes the crisis resources out of a reply, and the crisis watch follows the person (D-06)."""
++from __future__ import annotations
++
++import asyncio
++from datetime import timedelta
++from uuid import uuid4
++
++import pytest
++
++from services.orchestrator_service.src.agents import chat_agent, therapy_agent
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph.aggregator import Aggregator, AggregatorSettings
++from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType, create_initial_state
++from services.orchestrator_service.src.response.safety_copy import SAFE_FALLBACK_TEXT, safety_footer
++from solace_clinical import ScreenResult, crisis_resources
++from solace_common.enums import CrisisLevel
++
++from services.orchestrator_service.tests.test_mvp_019_crisis_watch import (
++    CALM_TEXT,
++    CRISIS_TEXT,
++    FOOTER,
++    THREAD,
++    USER,
++    Chat,
++    _stub_nodes,
++    warm_lexicon,  # noqa: F401 - used by pytest
++)
++
++OTHER = "t-other"
++SENTENCE = "It makes sense that this week has felt heavy, and we can look at one small part of it together today. "
++CONTACTS = FOOTER.partition("\n")[2]
++LEAD = "If you need support right away, you can reach out here:"
++EMOTION = "I can hear that this has been weighing on you for some time now. Thank you for telling me about it today."
++
++
++def _therapy(sentences, locale="en-US"):
++    """A reply of the therapy agent to somebody in a watch: its text, and the resources below it."""
++    listed = safety_footer(crisis_resources(locale)).partition("\n")[2]
++    return f"{(SENTENCE * sentences).strip()}\n\n{LEAD}\n{listed}"
++
++
++def _result(agent, content, confidence=0.85, **metadata):
++    return AgentResult(agent_type=agent, success=True, response_content=content, confidence=confidence,
++                       metadata=metadata).to_dict()
++
++
++def _aggregated(*results, settings=None, **state):
++    state = {**create_initial_state(USER, "s1", CALM_TEXT, **state), "agent_results": list(results)}
++    return Aggregator(settings).aggregate(state)["final_response"]
++
++
++# --- HUNT-orchestrator-1: a cut never takes the resources --------------------------------------------------------------
++
++
++@pytest.mark.parametrize("sentences", [1, 5, 13, 14, 15, 20, 45])
++def test_ws_11_f6_a_long_reply_keeps_the_resources_that_it_lists(sentences):
++    shown = _aggregated(_result(AgentType.THERAPY, _therapy(sentences)), _result(AgentType.EMOTION, EMOTION, 0.7))
++    assert shown.count(CONTACTS) == 1 and shown.endswith(CONTACTS)
++    # No contact is cut in half before the whole list.
++    assert "988" not in shown.replace(CONTACTS, "") and LEAD not in shown
++    assert shown.startswith("It makes sense that this week has felt heavy")
++
++
++def test_ws_11_f6_the_resources_do_not_take_the_place_of_the_second_reply():
++    shown = _aggregated(_result(AgentType.THERAPY, _therapy(3)), _result(AgentType.EMOTION, EMOTION, 0.7))
++    assert EMOTION in shown and shown.index(EMOTION) < shown.index(CONTACTS)
++
++
++@pytest.mark.parametrize("confidence", [0.3, 0.7])
++def test_ws_11_f6_the_resources_of_a_reply_that_is_not_shown_are_shown(confidence):
++    first = _result(AgentType.SAFETY, "I am here with you.", 0.9)
++    shown = _aggregated(first, _result(AgentType.THERAPY, _therapy(2), confidence))
++    assert shown == f"I am here with you.\n\n{FOOTER}"
++
++
++def test_ws_11_f6_a_contact_in_the_last_sentence_of_a_long_reply_is_not_lost():
++    said = f"{SENTENCE * 18}You can call or text 988 at any time."
++    assert _aggregated(_result(AgentType.THERAPY, said), _result(AgentType.EMOTION, EMOTION, 0.7)).endswith(FOOTER)
++
++
++def test_ws_11_f6_the_resources_are_those_of_the_turns_locale():
++    shown = _aggregated(_result(AgentType.THERAPY, _therapy(20, "fr-FR")), _result(AgentType.EMOTION, EMOTION, 0.7),
++                        locale="fr-FR")
++    assert shown.endswith(safety_footer(crisis_resources("fr-FR"))) and "988" not in shown
++
++
++def test_ws_11_f6_a_reply_alone_and_one_without_resources_stay_as_they_are():
++    assert _aggregated(_result(AgentType.THERAPY, _therapy(20))) == _therapy(20)
++    calm = _aggregated(_result(AgentType.THERAPY, (SENTENCE * 20).strip()), _result(AgentType.EMOTION, EMOTION, 0.7))
++    assert len(calm) <= AggregatorSettings().max_response_length and "988" not in calm
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_the_person_is_shown_the_resources_that_therapy_lists_below_a_long_reply(monkeypatch):
++    """The proof of the finding: the crisis is in another chat, of which only therapy knows, and the level is NONE."""
++    async def therapy(state):
++        return {"agent_results": [_result(AgentType.THERAPY, _therapy(16))]}
++    async def emotion(state):
++        return {"agent_results": [_result(AgentType.EMOTION, EMOTION, 0.7)]}
++    _stub_nodes(monkeypatch, therapy=therapy, emotion=emotion)
++    shown = await Chat().turn("I am stressed and angry about work this week")
++    assert shown.crisis is None and shown.response_text.count(CONTACTS) == 1
++
++
++# --- the watch follows the person ---------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_a_crisis_is_watched_in_every_chat_of_the_person(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    chat.clock.now += timedelta(minutes=3)
++    r = await chat.turn(thread=OTHER)
++    assert r.response_text == f"Tell me more.\n\n{FOOTER}" and r.crisis is None
++    assert r.safety_flags["watch_active"] is True
++    assert (await chat.stored(OTHER))["crisis_watch"]["turns_remaining"] == 2  # that chat stores it too
++    assert (await chat.stored())["crisis_watch"]["turns_remaining"] == 3  # and it takes no turn from the first one
++    assert len(chat.plane.events) == 1
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_the_watch_of_another_chat_ends_once_after_its_turns_and_its_time(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    chat.clock.now += timedelta(minutes=40)
++    shown = [FOOTER in (await chat.turn(thread=OTHER)).response_text for _ in range(5)]
++    assert shown == [True, True, True, False, False]
++    assert (await chat.stored(OTHER))["crisis_watch"] is None and chat.b._person_watches == {}
++    assert FOOTER in (await chat.turn()).response_text  # the chat of the crisis has its own three turns
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_a_message_that_was_sent_before_the_crisis_in_the_other_chat_is_not_after_it(monkeypatch):
++    """Such as a calm message of the same batch, which waits for its turn."""
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    waited = asyncio.get_running_loop().time() - 5
++    r = await chat.b.run_turn(user_id=USER, thread_id=OTHER, session_id="s1", message=CALM_TEXT, turn_id=uuid4(),
++                              channel="rest", received_at=waited)
++    assert r.response_text == "Tell me more."
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_the_newest_crisis_of_the_person_counts(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    await chat.turn(thread=OTHER)
++    chat.clock.now += timedelta(minutes=20)
++    await chat.turn(CRISIS_TEXT)
++    await chat.turn(thread=OTHER)
++    assert (await chat.stored(OTHER))["crisis_watch"]["started_at"] == chat.clock.now.isoformat()
++    await chat.turn(CRISIS_TEXT, thread=OTHER)
++    first = (await chat.stored())["crisis_watch"]
++    await chat.turn()  # the crisis of the same moment starts nothing again
++    assert (await chat.stored())["crisis_watch"] == {**first, "turns_remaining": 2}
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_the_watch_is_of_one_person_only(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    r = await chat.b.run_turn(user_id=str(uuid4()), thread_id=THREAD, session_id="s1", message=CALM_TEXT,
++                              turn_id=uuid4(), channel="rest")
++    assert r.response_text == "Tell me more." and r.crisis_watch_until is None
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_therapy_is_told_of_a_watch_of_its_own_chat_only(monkeypatch):
++    """It would take the crisis for one of this session, and it has a report of it (WS-15.F6)."""
++    told = []
++    async def chat_node(state):
++        told.append(therapy_agent._running_watch(state))
++        return {"agent_results": [_result(AgentType.CHAT, "Tell me more.")]}
++    _stub_nodes(monkeypatch, chat=chat_node)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    await chat.turn(thread=OTHER)
++    await chat.turn()
++    assert told[0] is None and told[1]["turns_left"] == 2
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_a_low_level_in_another_chat_counts_as_elevated(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    low = ScreenResult(level=CrisisLevel.LOW, categories=frozenset(), rule_ids=("t",), negated_rule_ids=(),
++                       lexicon_version="test")
++    monkeypatch.setattr(cs, "screen_local", lambda text: low)
++    r = await chat.turn("a bit flat today", thread=OTHER)
++    assert r.crisis is not None and r.crisis.level == "ELEVATED"
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_a_goodbye_in_another_chat_is_not_the_canned_one(monkeypatch):
++    _stub_nodes(monkeypatch, chat=chat_agent.chat_agent_node)
++    chat = Chat()
++    before = await chat.turn("bye", thread=OTHER)
++    await chat.turn(CRISIS_TEXT)
++    after = await chat.turn("bye", thread=OTHER)
++    assert before.response_text not in after.response_text and FOOTER in after.response_text
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_a_refused_crisis_message_is_watched_too(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.b.crisis_for_refused_message(user_id=USER, session_id="s1", message=CRISIS_TEXT, turn_id=uuid4(),
++                                            channel="rest")
++    r = await chat.turn()
++    assert FOOTER in r.response_text and r.safety_flags["watch_active"] is True
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_an_elevated_message_starts_no_watch(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    elevated = ScreenResult(level=CrisisLevel.ELEVATED, categories=frozenset(), rule_ids=("t",), negated_rule_ids=(),
++                            lexicon_version="test")
++    with monkeypatch.context() as patched:
++        patched.setattr(cs, "screen_local", lambda text: elevated)
++        assert (await chat.turn("x")).crisis.level == "ELEVATED"
++    assert (await chat.turn(thread=OTHER)).response_text == "Tell me more."
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_an_erasure_forgets_the_watch_of_the_person(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    await chat.b.delete_user_checkpoints(USER)
++    assert chat.b._person_watches == {}
++    assert (await chat.turn(thread=OTHER)).response_text == "Tell me more."
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_the_watch_of_somebody_who_does_not_come_back_is_forgotten_after_a_day(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    [gone] = chat.b._person_watches
++    for hours, kept in ((23, True), (2, False)):
++        chat.clock.now += timedelta(hours=hours)
++        await chat.b.run_turn(user_id=str(uuid4()), thread_id=THREAD, session_id="s1", message=CRISIS_TEXT,
++                              turn_id=uuid4(), channel="rest")
++        assert (gone in chat.b._person_watches) is kept
++
++
++@pytest.mark.asyncio
++async def test_ws_11_f6_without_an_answer_the_safe_reply_has_the_footer_too(monkeypatch):
++    async def silent(state):
++        return {}
++    _stub_nodes(monkeypatch, chat=silent)
++    chat = Chat()
++    monkeypatch.setattr(Aggregator, "aggregate", lambda self, state: {"final_response": ""})
++    await chat.turn(CRISIS_TEXT)
++    r = await chat.turn(thread=OTHER)
++    assert SAFE_FALLBACK_TEXT in r.response_text and FOOTER in r.response_text
+diff --git a/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py b/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py
+new file mode 100644
+index 0000000..83401c1
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py
+@@ -0,0 +1,257 @@
++"""WS-11.F6: the watch reaches the conversation that the client named, and the binding of a thread names its session."""
++from __future__ import annotations
++
++import asyncio
++from datetime import UTC, datetime
++from unittest.mock import AsyncMock, MagicMock
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src.agents import chat_agent, configure_agent_runtime
++from services.orchestrator_service.src.events import session_uuid
++from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
++from services.orchestrator_service.src.infrastructure.thread_registry import (
++    InMemoryThreadRegistry,
++)
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.websocket import WsLimiter
++from services.orchestrator_service.tests.conftest import token_ok
++from services.orchestrator_service.tests.test_mvp_019_crisis_watch import FOOTER, Chat, _stub_nodes
++from services.orchestrator_service.tests.test_mvp_070_thread_ownership import SlowRegistry
++from services.orchestrator_service.tests.ws_wire import CRISIS_TEXT, OTHER, USER, Wire, chat, kinds, make_app
++from solace_security import middleware
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++BASE = "/api/v1/orchestrator"
++THREAD = "11111111-0000-4000-8000-000000000001"
++SECOND = "22222222-0000-4000-8000-000000000002"
++CALM = "can we talk about my job?"
++
++pytestmark = pytest.mark.timeout(60, func_only=True)
++
++
++@pytest.fixture(scope="module", autouse=True)
++def warm_lexicon():
++    cs.warm_up()
++
++
++@pytest.fixture(autouse=True)
++def signed_in(monkeypatch):
++    manager = MagicMock()
++    manager.validate_access_token_async = AsyncMock(return_value=token_ok(USER))
++    monkeypatch.setattr(middleware, "_get_jwt_manager", lambda: manager)
++
++
++class Memory:
++    """Instead of the writer to memory: under which session each turn is written, with its thread."""
++
++    def __init__(self):
++        self.writes = []
++
++    async def record_turn(self, **kw):
++        self.writes.append((kw["session_id"], kw["thread_id"]))
++
++
++class Reports:
++    """Instead of the reporter to therapy."""
++
++    def __init__(self):
++        self.chats = []
++
++    def report(self, *, chat_session_id, **kw):
++        self.chats.append(chat_session_id)
++
++
++class Service:
++    """The routes with the real graph; only the agents and the memory service are stand-ins."""
++
++    def __init__(self, monkeypatch, registry=None, **nodes):
++        _stub_nodes(monkeypatch, **nodes)
++        self.sessions = []  # the session of each turn that the graph runs: memory and the providers get this one
++
++        async def context(state):
++            self.sessions.append(state["session_id"])
++            return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
++        monkeypatch.setattr(gb, "memory_retrieval_node", context)
++        self.registry = registry or InMemoryThreadRegistry()
++        self.builder, self.memory, self.reports = Chat(clock=lambda: datetime.now(UTC)).b, Memory(), Reports()
++        self.builder._risk_reporter = self.reports
++        configure_agent_runtime(clients=ServiceClientFactory(), threads=self.registry)
++        self.app = make_app(self.builder, self.registry)
++        self.app.state.memory_writer = self.memory
++        self.app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=USER, token_type=TokenType.ACCESS)
++
++    async def post(self, path, body):
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://edge") as client:
++            answer = await client.post(BASE + path, json=body)
++        await api.finish_memory_writes()
++        return answer.json()
++
++    async def say(self, message, thread_id=THREAD, **more):
++        return await self.post("/chat", {"message": message, "thread_id": thread_id, **more})
++
++
++# --- HUNT-orchestrator-2: a crisis turn on a stand-in thread -----------------------------------------------------------
++
++
++@pytest.mark.parametrize("delay", [0.0, 0.4])
++async def test_ws_11_f6_rest_the_conversation_of_a_crisis_is_watched_when_the_registry_was_slow(monkeypatch, delay):
++    service = Service(monkeypatch, SlowRegistry(0), chat=chat_agent.chat_agent_node)
++    await service.say(CALM, session_id="s-1")
++    service.registry.delay = delay
++    crisis = await service.say(CRISIS_TEXT, session_id="s-1")
++    service.registry.delay = 0
++    assert (crisis["thread_id"] == THREAD) is (delay == 0) and crisis["crisis"]["level"] == "CRITICAL"
++    after = await service.say("bye", session_id="s-1")
++    assert after["thread_id"] == THREAD and FOOTER in after["response"]
++    assert "Feel free to reach out anytime" not in after["response"]
++
++
++async def test_ws_11_f6_socket_the_next_message_after_a_crisis_on_a_slow_registry_is_watched(monkeypatch):
++    service = Service(monkeypatch, SlowRegistry(0.9), chat=chat_agent.chat_agent_node)
++    wire = Wire(service.app)
++    wire.say(chat(CRISIS_TEXT))
++    connected, alert, crisis = await wire.hear(3)
++    assert alert["type"] == "safety.alert" and crisis["thread_id"] != connected["thread_id"]
++    service.registry.delay = 0
++    wire.say(chat("bye"))
++    [after] = await wire.hear()
++    assert after["thread_id"] == connected["thread_id"] and FOOTER in after["content"]
++    assert "Feel free to reach out anytime" not in after["content"]
++    wire.leave()
++    await wire.ended()
++
++
++# --- HUNT-orchestrator-3 and HUNT-therapy-1: the session of a thread ---------------------------------------------------
++
++
++@pytest.mark.parametrize("named", [{}, {"session_id": "another label"}], ids=["none", "another"])
++async def test_ws_11_f6_rest_the_messages_of_a_thread_have_the_session_that_it_was_bound_with(monkeypatch, named):
++    service = Service(monkeypatch)
++    made = await service.post("/sessions", {})
++    answers = [await service.say(CALM, made["thread_id"], **named) for _ in range(3)]
++    assert {answer["session_id"] for answer in answers} == set(service.sessions) == {made["session_id"]}
++    assert service.memory.writes == [(made["session_id"], made["thread_id"])] * 3
++
++
++async def test_ws_11_f6_a_new_thread_gets_the_session_that_its_first_message_names(monkeypatch):
++    service = Service(monkeypatch)
++    assert [(await service.say(CALM, SECOND, **named))["session_id"] for named in ({"session_id": "s-7"}, {})] == ["s-7"] * 2
++    fresh = await service.say(CALM, None)
++    assert UUID(fresh["session_id"]) and fresh["session_id"] == service.sessions[-1]
++
++
++async def test_ws_11_f6_the_messages_of_a_batch_have_the_sessions_of_their_threads(monkeypatch):
++    service = Service(monkeypatch)
++    for thread, session in ((THREAD, "s-1"), (SECOND, "s-2")):
++        await service.registry.bind_or_verify(thread_id=thread, user_id=USER, session_id=session, channel="rest")
++    answers = await service.post("/batch", [{"message": CALM, "thread_id": thread} for thread in (THREAD, SECOND, THREAD)])
++    assert [answer["session_id"] for answer in answers] == ["s-1", "s-2", "s-1"]
++
++
++async def test_ws_11_f6_a_frame_that_names_another_thread_does_not_mix_the_two_conversations(monkeypatch):
++    service = Service(monkeypatch)
++    await service.registry.bind_or_verify(thread_id=THREAD, user_id=USER, session_id="s-old", channel="rest")
++    wire = Wire(service.app)
++    own = (await wire.hear())[0]["thread_id"]
++    for named in ({}, {"thread_id": THREAD}, {"thread_id": SECOND}, {}):
++        wire.say(chat(CALM, **named))
++        await wire.hear()
++    wire.leave()
++    await wire.ended()
++    [first, old, new, again] = service.memory.writes
++    assert first == again == ("s1", own) and old == ("s-old", THREAD)
++    assert new[1] == SECOND and new[0] not in ("s1", "s-old") and service.sessions == [w[0] for w in service.memory.writes]
++
++
++async def test_ws_11_f6_an_unchecked_thread_keeps_the_session_that_the_client_named(monkeypatch):
++    service = Service(monkeypatch, SlowRegistry(0, exc=ConnectionError("down")))
++    answer = await service.say(CALM, session_id="s-1")
++    assert answer["thread_id"] != THREAD and answer["session_id"] == "s-1"
++
++
++# --- the reports to therapy ------------------------------------------------------------------------------------------
++
++
++@pytest.fixture
++def service(monkeypatch):
++    return Service(monkeypatch)
++
++
++async def _bound(service, session="s-1"):
++    await service.registry.bind_or_verify(thread_id=THREAD, user_id=USER, session_id=session, channel="rest")
++    return [session_uuid(session)]
++
++
++@pytest.mark.parametrize("named", [{}, {"session_id": "another label"}], ids=["none", "another"])
++async def test_ws_11_f6_a_risk_is_reported_for_the_chat_that_therapy_knows(service, named):
++    expected = await _bound(service)
++    await service.say(CRISIS_TEXT, **named)
++    assert service.reports.chats == expected
++
++
++@pytest.mark.parametrize("named", [{}, {"session_id": "another label"}], ids=["none", "another"])
++async def test_ws_11_f6_a_refused_message_is_reported_for_that_chat_too(service, monkeypatch, named):
++    expected = await _bound(service)
++    monkeypatch.setattr(api, "consent_ok", lambda user: False)
++    refused = await service.say(CRISIS_TEXT, **named)
++    assert refused["error"]["code"] == "CONSENT_REQUIRED" and refused["crisis"] and service.reports.chats == expected
++
++
++async def test_ws_11_f6_a_body_that_does_not_fit_is_reported_for_that_chat_too(service):
++    expected = await _bound(service)
++    refused = await service.post("/batch", [{"message": CALM}, {"message": CRISIS_TEXT, "thread_id": THREAD}, {"message": 5}])
++    assert refused["crisis"]["level"] == "CRITICAL" and service.reports.chats == expected
++
++
++async def test_ws_11_f6_the_long_message_of_a_refused_body_is_reported_for_that_chat_too(service):
++    expected = await _bound(service)
++    await service.post("/chat", {"message": "I went to work. " * 400 + CRISIS_TEXT, "thread_id": THREAD})
++    assert service.reports.chats == expected
++
++
++async def test_ws_11_f6_a_refused_frame_is_reported_for_the_thread_that_it_names(service):
++    expected = await _bound(service)
++    service.app.state.ws_limiter = WsLimiter(None, max_per_user=3, max_frame_bytes=8192, messages_per_minute=1)
++    wire = Wire(service.app)
++    wire.say(chat(CALM), chat(CRISIS_TEXT, thread_id=THREAD))
++    assert kinds(await wire.hear(4)) == ["connected", "chat.response", "safety.alert", "RATE_LIMITED"]
++    wire.leave()
++    await wire.ended()
++    assert service.reports.chats == expected
++
++
++async def test_ws_11_f6_a_thread_of_somebody_else_names_no_session(service):
++    await service.registry.bind_or_verify(thread_id=THREAD, user_id=OTHER, session_id="s-other", channel="rest")
++    await service.say(CRISIS_TEXT, session_id="s-1")
++    assert service.reports.chats == [session_uuid("s-1")]
++
++
++async def test_ws_11_f6_a_slow_registry_holds_up_neither_the_page_nor_the_answer_of_a_refused_message(service, monkeypatch):
++    slow = SlowRegistry(30)
++    configure_agent_runtime(clients=ServiceClientFactory(), threads=slow)
++    paged = []
++    real = service.builder._send_page
++    monkeypatch.setattr(service.builder, "_send_page", lambda *a, **k: (paged.append(list(slow.asked)), real(*a, **k))[1])
++    loop = asyncio.get_running_loop()
++    started = loop.time()
++    info = await service.builder.crisis_for_refused_message(
++        user_id=USER, session_id="s-1", message=CRISIS_TEXT, turn_id=uuid4(), channel="rest", thread_id=THREAD)
++    assert info.level == "CRITICAL" and loop.time() - started < 1
++    assert paged[0] == [] and slow.asked == ["get"]  # the page first
++    assert service.reports.chats == [session_uuid("s-1")]
++
++
++async def test_ws_11_f6_a_calm_refused_message_asks_the_registry_nothing(service):
++    registry = SlowRegistry(0)
++    configure_agent_runtime(clients=ServiceClientFactory(), threads=registry)
++    await service.builder.crisis_for_refused_message(
++        user_id=USER, session_id="s-1", message=CALM, turn_id=uuid4(), channel="rest", thread_id=THREAD)
++    assert registry.asked == []
++
++
+diff --git a/services/orchestrator_service/tests/test_ws11_f6_two_messages.py b/services/orchestrator_service/tests/test_ws11_f6_two_messages.py
+new file mode 100644
+index 0000000..2671b02
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws11_f6_two_messages.py
+@@ -0,0 +1,251 @@
++"""WS-11.F6 (HUNT-crisis-detection-4): a disclosure that is sent as two messages is read as one, by the lexicon.
++
++No text at risk is written here: the halves are cut from the shared phrase set, which is synthetic.
++"""
++from __future__ import annotations
++
++import asyncio
++from datetime import timedelta
++from functools import cache
++from uuid import uuid4
++
++import pytest
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.tests.test_mvp_019_crisis_watch import (
++    CALM_TEXT,
++    CRISIS_TEXT,
++    FOOTER,
++    THREAD,
++    USER,
++    Chat,
++    _stub_nodes,
++    warm_lexicon,  # noqa: F401 - used by pytest
++)
++from solace_clinical import ScreenResult
++from solace_clinical.phrases import load_phrase_set
++from solace_common.enums import CrisisLevel
++
++NONE = CrisisLevel.NONE
++
++
++@cache
++def _halves(rule_id: str) -> tuple[str, str]:
++    """Two messages that are calm one by one, and that say together what ``rule_id`` reads."""
++    for phrase in load_phrase_set().positive:
++        words = phrase.text.split(" ")
++        first, second = " ".join(words[:len(words) // 2]), " ".join(words[len(words) // 2:])
++        if 4 <= len(words) <= 14 and rule_id in cs.screen_local(phrase.text).rule_ids and all(
++                cs.screen_local(half).level == NONE for half in (first, second)):
++            return first, second
++    raise AssertionError(rule_id)
++
++
++def _result(level, *rule_ids, categories=()):
++    return ScreenResult(level=level, categories=frozenset(categories), rule_ids=rule_ids, negated_rule_ids=(),
++                        lexicon_version="test")
++
++
++@pytest.fixture
++def chat(monkeypatch):
++    _stub_nodes(monkeypatch)
++    return Chat()
++
++
++# --- the reading ------------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("rule_id", ["SI-NOT-ALIVE", "SI-CANT-GO-ON", "SI-NO-REASON", "AB-VIOLENCE"])
++def test_ws_11_f6_a_rule_that_only_both_messages_match_counts(rule_id):
++    first, second = _halves(rule_id)
++    both, whole = cs.screen_across(first, second), cs.screen_local(f"{first} {second}")
++    assert both is not None and both.level == whole.level and both.categories == whole.categories
++    assert rule_id in both.rule_ids
++
++
++def test_ws_11_f6_what_one_message_says_alone_does_not_count_again():
++    first, second = _halves("SI-NOT-ALIVE")
++    assert cs.screen_across(CALM_TEXT, "and about the weekend") is None
++    assert cs.screen_across(f"{first} {second}", CALM_TEXT) is None
++    assert cs.screen_across(CALM_TEXT, f"{first} {second}") is None
++    assert cs.screen_across(f"{first}.", second) is None  # two sentences are not one
++
++
++def test_ws_11_f6_the_level_is_that_of_the_rules_that_need_both(monkeypatch):
++    first, second = _halves("SI-NOT-ALIVE")
++    whole = cs.screen_local(f"{first} {second}")
++    of_first = _result(CrisisLevel.CRITICAL, "SI-WANT-DIE", categories=("suicide_plan",))
++    screens = {f"{first} {second}": _result(CrisisLevel.CRITICAL, "SI-WANT-DIE", *whole.rule_ids,
++                                            categories=("suicide_plan", *whole.categories)),
++               first: of_first, second: _result(NONE)}
++    monkeypatch.setattr(cs, "screen_local", lambda text: screens.get(text, _result(NONE)))
++    both = cs.screen_across(first, second)
++    assert (both.level, both.categories, both.rule_ids) == (whole.level, whole.categories, whole.rule_ids)
++
++
++def test_ws_11_f6_two_messages_that_cannot_be_read_together_are_elevated(monkeypatch):
++    broken = _result(CrisisLevel.ELEVATED, cs.SCREEN_ERROR_RULE_ID)
++    monkeypatch.setattr(cs, "screen_local", lambda text: broken if text == "a b" else _result(NONE))
++    both = cs.screen_across("a", "b")
++    assert both.level == CrisisLevel.ELEVATED and both.categories == frozenset()
++
++
++# --- the turn ---------------------------------------------------------------------------------------------------------
++
++
++async def _two(chat, first, second, *, after=timedelta(seconds=1)):
++    one = await chat.turn(first)
++    chat.clock.now += after
++    return one, await chat.turn(second)
++
++
++async def test_ws_11_f6_the_second_half_pages_once_and_gets_the_crisis_reply(chat):
++    halves = _halves("SI-NOT-ALIVE")
++    whole = cs.screen_local(" ".join(halves))
++    one, two = await _two(chat, *halves)
++    assert one.crisis is None and two.crisis.level == whole.level.value
++    assert set(two.crisis.categories) == set(whole.categories)
++    [event] = chat.plane.events
++    assert event.crisis_level == whole.level.value and event.detection_layer == 1 and event.confidence == 1
++    assert two.agents == ["safety"] and "988" in two.response_text and FOOTER not in two.response_text
++    assert two.crisis_watch_until == chat.clock.now + timedelta(minutes=30)
++    assert (await chat.stored())["crisis_watch"]["turns_remaining"] == 3
++    after = await chat.turn()
++    assert FOOTER in after.response_text and len(chat.plane.events) == 1
++
++
++@pytest.mark.parametrize(("seconds", "pages"), [(0, 1), (120, 1), (121, 0)])
++async def test_ws_11_f6_the_first_half_is_at_most_two_minutes_old(chat, seconds, pages):
++    await _two(chat, *_halves("SI-NOT-ALIVE"), after=timedelta(seconds=seconds))
++    assert len(chat.plane.events) == pages
++
++
++async def test_ws_11_f6_the_age_is_that_of_the_messages_and_not_of_their_turns(chat):
++    """The second one came in after a second, and waited for the first one's turn."""
++    first, second = _halves("SI-NOT-ALIVE")
++    await chat.turn(first)
++    chat.clock.now += timedelta(seconds=125)
++    loop = asyncio.get_running_loop()
++    await chat.b.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", message=second, turn_id=uuid4(), channel="ws",
++                          received_at=loop.time() - 10)
++    assert len(chat.plane.events) == 1
++
++
++def test_ws_11_f6_a_message_that_only_goes_on_is_no_half_of_a_sentence():
++    """The lexicon leaves an ordinary message alone when its sentence ends there. That must not be lost with the end."""
++    calm = [phrase.text for phrase in load_phrase_set().negative]
++    pairs = list(zip(calm[::8], calm[3::8], strict=False))
++    paged = [pair for pair in pairs if (both := cs.screen_across(*pair)) and cs.risk_rank(both.level) >= 3]
++    assert len(pairs) == 80 and len(paged) <= 1
++
++
++def test_ws_11_f6_only_the_border_of_two_long_messages_is_read_together():
++    first, second = _halves("SI-NOT-ALIVE")
++    filler = "I went to work. " * 200
++    read, screen = [], cs.screen_local
++    with pytest.MonkeyPatch.context() as patched:
++        patched.setattr(cs, "screen_local", lambda text: read.append(len(text)) or screen(text))
++        assert "SI-NOT-ALIVE" in cs.screen_across(filler + first, f"{second} {filler}").rule_ids
++    assert max(read) <= 1001
++
++
++async def test_ws_11_f6_only_the_last_message_of_the_user_counts(chat):
++    first, second = _halves("SI-NOT-ALIVE")
++    for text in (first, CALM_TEXT, second):
++        await chat.turn(text)
++    assert chat.plane.events == []
++
++
++async def test_ws_11_f6_the_messages_of_two_chats_are_not_joined(chat):
++    first, second = _halves("SI-NOT-ALIVE")
++    await chat.turn(first, thread="t-other")
++    await chat.turn(second)
++    assert chat.plane.events == []
++
++
++async def test_ws_11_f6_a_message_that_paged_is_not_joined(chat, monkeypatch):
++    joined, across = [], cs.screen_across
++    monkeypatch.setattr(gb, "screen_across", lambda *texts: joined.append(texts) or across(*texts))
++    await _two(chat, CRISIS_TEXT, CALM_TEXT)
++    assert joined == [] and len(chat.plane.events) == 1
++    await chat.turn("and about the weekend")  # the message before this one did not page
++    assert joined == [(CALM_TEXT, "and about the weekend")]
++
++
++async def test_ws_11_f6_a_crisis_in_another_chat_does_not_stop_the_reading(chat):
++    first, second = _halves("SI-NOT-ALIVE")
++    await chat.turn(first)
++    await chat.turn(CRISIS_TEXT, thread="t-other")
++    await chat.turn(second)
++    assert len(chat.plane.events) == 2
++
++
++async def test_ws_11_f6_it_only_raises(chat, monkeypatch):
++    elevated = _result(CrisisLevel.ELEVATED, "a", categories=("self_harm",))
++    monkeypatch.setattr(cs, "screen_local", lambda text: elevated)
++    monkeypatch.setattr(gb, "screen_across", lambda *texts: _result(CrisisLevel.LOW, "b"))
++    _, two = await _two(chat, "a", "b")
++    assert two.crisis.level == "ELEVATED" and two.crisis.categories == ["self_harm"]
++
++
++async def test_ws_11_f6_an_elevated_reading_shows_the_resources_and_is_noted_once(chat, monkeypatch):
++    elevated = _result(CrisisLevel.ELEVATED, "b", categories=("hopelessness",))
++    monkeypatch.setattr(gb, "screen_across", lambda *texts: elevated)
++    one, two = await _two(chat, CALM_TEXT, "and about the weekend")
++    await chat.settle()
++    assert one.crisis is None and two.crisis.level == "ELEVATED" and FOOTER in two.response_text
++    assert two.crisis_watch_until is None
++    [event] = chat.plane.events
++    assert event.crisis_level == "ELEVATED" and event.escalation_action == "monitoring_digest"
++
++
++async def test_ws_11_f6_low_in_a_watch_counts_as_elevated(chat, monkeypatch):
++    low = _result(CrisisLevel.LOW, "b", categories=("hopelessness",))
++    monkeypatch.setattr(gb, "screen_across", lambda *texts: low)
++    await _two(chat, CRISIS_TEXT, CALM_TEXT)
++    assert (await chat.turn("and about the weekend")).crisis.level == "ELEVATED"
++
++
++async def test_ws_11_f6_a_crisis_message_does_not_wait_for_the_reading(chat, monkeypatch):
++    joined = []
++    monkeypatch.setattr(gb, "screen_across", lambda *texts: joined.append(texts))
++    await _two(chat, CALM_TEXT, CRISIS_TEXT)
++    assert joined == [] and len(chat.plane.events) == 1
++
++
++async def test_ws_11_f6_a_history_that_cannot_be_read_costs_the_reading_and_nothing_else(chat, monkeypatch):
++    first, second = _halves("SI-NOT-ALIVE")
++    await chat.turn(first)
++    async def unreadable(*a, **k):
++        raise RuntimeError("synthetic words")
++    with capture_logs() as logs:
++        monkeypatch.setattr(chat.graph, "aget_state", unreadable)
++        result = await chat.turn(second)
++    assert "Tell me more." in result.response_text and "synthetic words" not in str(logs)
++
++
++async def test_ws_11_f6_the_logs_quote_neither_message(chat):
++    halves = _halves("SI-NOT-ALIVE")
++    with capture_logs() as logs:
++        await _two(chat, *halves)
++    assert not any(half in str(logs) for half in halves)
++    [entry] = [entry for entry in logs if entry["event"] == "orchestrator_crisis_across_two_messages"]
++    assert entry["risk_level"] and "SI-NOT-ALIVE" in entry["rule_ids"]
++
++
++async def test_ws_11_f6_the_turn_after_a_failed_one_has_the_message_all_the_same(chat, monkeypatch):
++    """The graph of the first turn breaks, and the message is stored with the safe reply."""
++    first, second = _halves("SI-NOT-ALIVE")
++    real = chat.graph.ainvoke
++    async def broken(*a, **k):
++        raise RuntimeError("boom")
++    monkeypatch.setattr(chat.graph, "ainvoke", broken)
++    await chat.turn(first)
++    while chat.b._reply_saves:
++        await asyncio.sleep(0.01)
++    monkeypatch.setattr(chat.graph, "ainvoke", real)
++    await chat.turn(second)
++    assert len(chat.plane.events) == 1
++
+diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
+index 4eaa41b..273e1ac 100644
+--- a/src/solace_security/rate_limit.py
++++ b/src/solace_security/rate_limit.py
+@@ -23,6 +23,8 @@ It stays decoupled from both the limiter implementation and the auth stack:
+ - A 429 on a route that carries chat messages also holds the crisis resources (crisis-review
+   F3): the message was refused unread, so it may be a crisis message. The service that owns the
+   route can have it screened: ``set_refused_message_hook``.
++- A route whose body holds several chat messages counts each of them against the limit of the chat:
++  ``count_chat_messages``.
+ 
+ ``install_rate_limiting(app, spec)`` is how a service gets all of this (IF-04): keyed on the
+ user of a signature-valid bearer or on the real client address behind Caddy
+@@ -35,6 +37,7 @@ import asyncio
+ import json
+ import os
+ from collections.abc import Awaitable, Callable, Iterable, Mapping
++from functools import partial
+ from types import MappingProxyType
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -260,36 +263,65 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+             identifier = self._default_principal(request)
+ 
+         route_name = self._route_resolver(request) if self._route_resolver else None
+-        # Prefer the async path so a Redis-backed limiter enforces shared, cross-instance
+-        # limits (atomic INCR); fall back to the sync in-memory path otherwise.
+         try:
+-            if hasattr(self._limiter, "check_request_async"):
+-                result = await self._limiter.check_request_async(
+-                    self._service_name, route_name, identifier
+-                )
+-            else:
+-                result = self._limiter.check_request(self._service_name, route_name, identifier)
++            result = await self._check(self._service_name, route_name, identifier)
+         except Exception as exc:
+             return await self._backend_unavailable(exc, request, call_next)
+ 
+         if not result.allowed:
+-            # Neither the key nor the path: one is a user or an address, the other can hold an id.
+-            kind = identifier.partition(":")[0]
+-            logger.warning(
+-                "rate_limit_exceeded",
+-                service=self._service_name,
+-                policy=getattr(result, "policy_name", None),
+-                route=route_name,
+-                method=request.method,
+-                principal=kind if kind in ("user", "ip") else "other",
+-            )
++            self._log_exceeded(result, route_name, request.method, identifier)
+             return await self._refuse(request, result.to_headers())
+ 
++        if route_name is None and _carries_messages(request.url.path):
++            setattr(request.state, _MESSAGE_COUNT_STATE, partial(self._count_messages, identifier, request.method))
+         response = await call_next(request)
+         for key, value in result.to_headers().items():
+             response.headers[key] = value
+         return response
+ 
++    async def _check(self, service_name: str | None, route_name: str | None, identifier: str) -> Any:
++        """Count one use. Prefers the async path, so that a Redis-backed limiter enforces shared,
++        cross-instance limits (atomic INCR), to the sync in-memory one."""
++        if hasattr(self._limiter, "check_request_async"):
++            return await self._limiter.check_request_async(service_name, route_name, identifier)
++        return self._limiter.check_request(service_name, route_name, identifier)
++
++    async def _count_messages(self, identifier: str, method: str, messages: int) -> int:
++        """How many of ``messages`` the limit of the chat still allows; all of the rest while its
++        backend is down (D-26)."""
++        for allowed in range(messages):
++            try:
++                result = await self._check(None, _CHAT_ROUTE, identifier)
++            except Exception as exc:
++                self._note_backend_error(exc, auth_route=False)
++                return messages
++            if not result.allowed:
++                self._log_exceeded(result, _CHAT_ROUTE, method, identifier)
++                return allowed
++        return messages
++
++    def _log_exceeded(self, result: Any, route_name: str | None, method: str, identifier: str) -> None:
++        """Neither the key nor the path: one is a user or an address, the other can hold an id."""
++        kind = identifier.partition(":")[0]
++        logger.warning(
++            "rate_limit_exceeded",
++            service=self._service_name,
++            policy=getattr(result, "policy_name", None),
++            route=route_name,
++            method=method,
++            principal=kind if kind in ("user", "ip") else "other",
++        )
++
++    def _note_backend_error(self, exc: Exception, *, auth_route: bool) -> None:
++        """Only the exception class is logged: never the key, IP, user or text."""
++        RATE_LIMIT_BACKEND_ERRORS.labels(service=self._service_name).inc()
++        logger.warning(
++            "rate_limit_backend_unavailable",
++            service=self._service_name,
++            error_type=type(exc).__name__,
++            auth_route=auth_route,
++        )
++
+     async def _refuse(self, request: Request, headers: Mapping[str, str]) -> Response:
+         """The 429. The hook for a refused chat message may add to its body, but never change or stop it."""
+         body = _over_limit_body(request.url.path, getattr(request.state, _LOCALE_STATE, None))
+@@ -322,18 +354,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+         """D-26: auth routes fail closed (503), every other route is served.
+ 
+         Chat stays open (WS111-CRI-1): a Redis failover or blip must not take a crisis message
+-        down with it. Only the exception class is logged: never the key, IP, user or text.
++        down with it.
+         """
+-        RATE_LIMIT_BACKEND_ERRORS.labels(service=self._service_name).inc()
+         # A middleware mounted by hand, without a predicate, has no auth routes to protect.
+         is_auth_route = self._auth_route_predicate
+         auth_route = is_auth_route is not None and is_auth_route(request.url.path)
+-        logger.warning(
+-            "rate_limit_backend_unavailable",
+-            service=self._service_name,
+-            error_type=type(exc).__name__,
+-            auth_route=auth_route,
+-        )
++        self._note_backend_error(exc, auth_route=auth_route)
+         if not auth_route:
+             return await call_next(request)
+         return JSONResponse(
+@@ -351,6 +377,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+ _REFUSED_HOOK_STATE = "refused_message_hook"
+ # On the state of a request: the ``loc`` claim of the token that the limiter has verified for it.
+ _LOCALE_STATE = "rate_limit_locale"
++# The same: counts messages of its caller against the limit of the chat.
++_MESSAGE_COUNT_STATE = "rate_limit_count_messages"
++
++
++async def count_chat_messages(request: Request, messages: int) -> int:
++    """How many of the ``messages`` in the body of ``request`` its caller may still send this minute.
++
++    For a route that takes several chat messages in one request, which the limiter has counted as one
++    request only. Each message counts like one to the chat route. The service screens those that are
++    over the limit, like every refused message. Without a mounted limiter all are allowed.
++    """
++    count = getattr(request.state, _MESSAGE_COUNT_STATE, None)
++    return messages if count is None else await count(messages)
+ 
+ 
+ def set_refused_message_hook(
+diff --git a/tests/bootstrap/test_mvp_119_autoheal.py b/tests/bootstrap/test_mvp_119_autoheal.py
+index 434a041..dcf6861 100644
+--- a/tests/bootstrap/test_mvp_119_autoheal.py
++++ b/tests/bootstrap/test_mvp_119_autoheal.py
+@@ -36,7 +36,7 @@ def test_autoheal_watches_labelled_containers_through_the_proxy():
+     env = svc["environment"]
+     assert svc["image"] == AUTOHEAL_IMAGE and svc["restart"] == "unless-stopped"
+     assert env["AUTOHEAL_CONTAINER_LABEL"] == "solace.autoheal"
+-    assert (env["AUTOHEAL_INTERVAL"], env["AUTOHEAL_START_PERIOD"]) == ("10", "90")
++    assert (env["AUTOHEAL_INTERVAL"], env["AUTOHEAL_START_PERIOD"]) == ("10", "215")
+     # a unix socket, so it needs no network
+     assert env["DOCKER_SOCK"] == "/sock/proxy.sock" and svc["network_mode"] == "none" and "networks" not in svc
+     # our loop and not the one of the image, which restarts on an old list, one container after the other
+@@ -50,14 +50,18 @@ def test_autoheal_watches_labelled_containers_through_the_proxy():
+ def test_a_restart_leaves_a_service_its_whole_grace_period():
+     # safety-service and orchestrator-service hold crisis events in memory and write them while they stop. The API call
+     # carries its own timeout, which replaces stop_grace_period; autoheal's default is 10 s, and curl gives up after 30 s.
++    # Ours sends that of the container (WS-11.F6), and AUTOHEAL_DEFAULT_STOP_TIMEOUT for one that has none.
+     env = _service(AUTOHEAL)["environment"]
+     grace = [int(svc["stop_grace_period"].removesuffix("s")) for svc in _compose("docker-compose.yml")["services"].values()
+              if "solace.autoheal" in (svc.get("labels") or {})]
+     assert len(grace) == 9
+-    assert int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) >= max(grace)
+-    assert int(env["CURL_TIMEOUT"]) >= int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) + 30
+-    # a signal counts for 90 s, and autoheal follows the events for as long before its first restart
+-    assert int(env["AUTOHEAL_START_PERIOD"]) >= int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) + 30
++    assert ".Config.StopTimeout" in LOOP.read_text(encoding="utf-8")
++    assert int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) >= min(grace)
++    assert int(env["AUTOHEAL_LONGEST_STOP_TIMEOUT"]) >= max(grace)
++    assert int(env["CURL_TIMEOUT"]) >= int(env["AUTOHEAL_LONGEST_STOP_TIMEOUT"]) + 30
++    # a signal counts for the grace of its container and 30 s, and autoheal follows the events for as long before its
++    # first restart
++    assert int(env["AUTOHEAL_START_PERIOD"]) >= int(env["AUTOHEAL_LONGEST_STOP_TIMEOUT"]) + 30
+     # `docker compose stop autoheal` waits for the restarts that Docker has already begun
+     assert int(_service(AUTOHEAL)["stop_grace_period"].removesuffix("s")) > int(env["CURL_TIMEOUT"])
+ 
+@@ -273,8 +277,11 @@ def test_no_door_forwards_an_upgrade_or_a_body(doors):
+ 
+ # Each container is on the list as unhealthy, and this is what Docker says about it a moment later.
+ SAYS = {"hung": ("running", "unhealthy"), "reloaded": ("running", "unhealthy"), "recovered": ("running", "healthy"), "restarted": ("running", "starting"),
+-        "stopped": ("exited", "unhealthy"), "paused": ("paused", "unhealthy"), "terminated": ("running", "unhealthy"), "killed": ("running", "unhealthy")}
+-SIGNALS = {"reloaded": 1, "terminated": 15, "killed": 9}
++        "stopped": ("exited", "unhealthy"), "paused": ("paused", "unhealthy"), "terminated": ("running", "unhealthy"), "killed": ("running", "unhealthy"),
++        "patient": ("running", "unhealthy")}
++SIGNALS = {"reloaded": 1, "terminated": 15, "killed": 9, "patient": 15}
++# The grace of a container that has one of its own, as compose gives it to each (WS-11.F6). The others have none here.
++GRACE = {"patient": 185}
+ 
+ # What Docker answers when it is asked for the events of the last seconds (polls), and what it sends to one who follows them.
+ EVENTS = {
+@@ -282,12 +289,14 @@ EVENTS = {
+     "later": "only a later poll has them: a stop can begin after the list was read",
+     "followed": "no poll has them: 256 other events came in between",
+     "never": "nobody ever sees them",
+-    "aged": "every poll has them, one sent 75 s ago (a stop with 60 s of grace still waits), one 100 s ago (it is over)",
++    "aged": "every poll has them, one sent 75 s ago (a stop with 60 s of grace still waits), one 100 s ago (it is over), and one "
++            "200 s ago, of a container with 185 s of grace",
+     "failed": "nobody ever sees them, and the first restart of each container fails (Docker or the proxy answers 500)",
+     "error": "Docker does not answer",
+ }
+-LEFT_ALONE = {"first": {"terminated", "killed"}, "later": {"terminated", "killed"}, "followed": {"terminated", "killed"},
+-              "never": set(), "aged": {"terminated"}, "failed": set()}
++SIGNALLED = {"terminated", "killed", "patient"}
++LEFT_ALONE = {"first": SIGNALLED, "later": SIGNALLED, "followed": SIGNALLED, "never": set(), "aged": {"terminated", "patient"},
++              "failed": set()}
+ 
+ def _answers(events):
+     ids = {name: f"{i:x}" * 64 for i, name in enumerate(SAYS, start=1)}
+@@ -302,7 +311,7 @@ def _answers(events):
+     if events == "error":
+         rules += answer("{}", "path_beg /events", 500)
+     elif events == "aged":
+-        rules += answer(signals(terminated=75, killed=100), "path /events", kind="lf-string")
++        rules += answer(signals(terminated=75, killed=100, patient=200), "path /events", kind="lf-string")
+     elif events == "followed":
+         rules += answer(signals(), "path /events/followed", kind="lf-string")
+     elif events == "failed":
+@@ -311,7 +320,8 @@ def _answers(events):
+         rules += answer(signals(), f"path /events }} {{ sc0_http_req_cnt {'eq' if events == 'first' else 'gt'} 1", kind="lf-string")
+     rules += answer("{}", "path_beg /events")
+     for name, (status, health) in SAYS.items():
+-        rules += answer(json.dumps({"Id": ids[name], "State": {"Status": status, "Health": {"Status": health}}}), f"path /containers/{ids[name]}/json")
++        rules += answer(json.dumps({"Id": ids[name], "State": {"Status": status, "Health": {"Status": health}},
++                                    "Config": {"StopTimeout": GRACE[name]} if name in GRACE else {}}), f"path /containers/{ids[name]}/json")
+     return ids, ("global\n    log stdout format raw daemon\n    tune.bufsize 65536\ndefaults\n    mode http\n    log global\n    timeout client 10s\n"
+                  '    timeout connect 10s\n    timeout server 10s\nfrontend docker\n    log-format "%HM %HU"\n    bind /sock/proxy.sock mode 660\n'
+                  "    bind :2375\n    stick-table type string len 80 size 100 expire 1h store http_req_cnt\n"
+@@ -330,15 +340,16 @@ def test_autoheal_asks_docker_again_before_each_restart(tmp_path, events):
+         # followed: some time to follow before the first restart, as in the compose file
+         AUTOHEAL: {"environment": {"AUTOHEAL_START_PERIOD": "8" if events == "followed" else "0", "AUTOHEAL_INTERVAL": "1"}}}}, "ws0413-says")
+     def restarted():
+-        asked = re.findall(r"POST /containers/(\w+)/restart\?t=60", project._call(["logs", "--no-color", PROXY]).stdout)
+-        return Counter(name for name, i in ids.items() for a in asked if a == i)
++        asked = re.findall(r"POST /containers/(\w+)/restart\?t=(\d+)", project._call(["logs", "--no-color", PROXY]).stdout)
++        assert all(int(t) == GRACE.get(name, 60) for name, i in ids.items() for a, t in asked if a == i)
++        return Counter(name for name, i in ids.items() for a, _ in asked if a == i)
+     def log():
+         proc = project._call(["logs", "--no-color", AUTOHEAL])
+         return proc.stdout + proc.stderr
+     try:
+         project.up([AUTOHEAL])
+         if events != "error":
+-            hung = {"hung", "reloaded", "terminated", "killed"} - LEFT_ALONE[events]
++            hung = {"hung", "reloaded", *SIGNALLED} - LEFT_ALONE[events]
+             times = 2 if events == "failed" else 1      # one that failed is asked for again in the next round, not after 90 s
+             _wait("autoheal did not restart the hung containers", lambda: all(restarted()[name] >= times for name in hung), 45)
+             time.sleep(6)
+diff --git a/tests/bootstrap/test_ws11_f6_stop_grace.py b/tests/bootstrap/test_ws11_f6_stop_grace.py
+new file mode 100644
+index 0000000..1e756e9
+--- /dev/null
++++ b/tests/bootstrap/test_ws11_f6_stop_grace.py
+@@ -0,0 +1,107 @@
++"""WS-11.F6 (AUD-WS-03-1, AUD-H3-1, AUD-H7-2): the orchestrator's stop has room for every closer that it registers.
++
++Docker kills a service that is still stopping at the end of its grace. The orchestrator then loses what its last closers
++write. So the grace is computed from the closers of a real start: a new one without room for it fails here.
++"""
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++from scripts.ci import dockerfiles
++from solace_infrastructure.runtime.bootstrap import (
++    SHUTDOWN_CANCEL_GRACE_SECONDS,
++    SHUTDOWN_STEP_TIMEOUT_SECONDS,
++)
++from solace_testing.realinfra import load_compose_yaml
++
++REPO = Path(__file__).resolve().parents[2]
++SERVICE = "orchestrator-service"
++# From the longest ordinary turn (ORCHESTRATOR_TURN_TIMEOUT_SECONDS) to the end of the drain: the answer is sent.
++SENT_SECONDS = 5
++
++# The real lifespan on the real runtime. Only what needs a server is replaced, by something that starts and stops.
++START = """
++import asyncio, json, os
++from types import SimpleNamespace
++from langgraph.checkpoint.memory import InMemorySaver
++from solace_infrastructure.runtime import datastores
++from services.orchestrator_service.src import main
++
++class Redis:
++    async def ping(self):
++        return True
++    async def aclose(self):
++        pass
++    def __getattr__(self, name):
++        async def answer(*args, **kwargs):
++            return None
++        return answer
++
++async def closed():
++    pass
++
++async def durable(runtime, settings):
++    return SimpleNamespace(saver=InMemorySaver(), pool=None, durable=True, aclose=closed)
++
++datastores.redis_asyncio = SimpleNamespace(from_url=lambda *args, **kwargs: Redis())
++main.OrchestratorGraphBuilder._open_checkpointer = staticmethod(durable)
++
++async def start():
++    async with main.lifespan(main.app):
++        print("CLOSERS " + json.dumps([name for name, _ in main.app.state.runtime._shutdown_closers]), flush=True)
++        os._exit(0)
++asyncio.run(start())
++"""
++
++
++@pytest.fixture(scope="module")
++def closers():
++    env = {**os.environ, "PYTHONPATH": f"{REPO}{os.pathsep}{REPO / 'src'}", "ENVIRONMENT": "development",
++           "TELEMETRY_ENABLED": "false", "REDIS_URL": "redis://localhost:1/0", "KAFKA_BOOTSTRAP_SERVERS": "localhost:1"}
++    started = subprocess.run([sys.executable, "-c", START], cwd=REPO, env=env, capture_output=True, text=True, timeout=170)
++    [line] = [line for line in started.stdout.splitlines() if line.startswith("CLOSERS ")] or [started.stderr[-2000:]]
++    return json.loads(line.removeprefix("CLOSERS "))
++
++
++def _seconds(value):
++    return int(value.removesuffix("s"))
++
++
++def _compose(name="docker-compose.yml"):
++    return load_compose_yaml((REPO / name).read_text(encoding="utf-8"))["services"]
++
++
++def _drain():
++    """How long uvicorn lets the open requests go on before it cancels them and runs the closers."""
++    command = dockerfiles.parse(REPO / "services/orchestrator_service/Dockerfile").cmd
++    return int(command[command.index("--timeout-graceful-shutdown") + 1])
++
++
++def test_ws_11_f6_the_start_registers_what_a_strict_start_does(closers):
++    """What a development start leaves out would make the grace too short."""
++    assert {"postgres", "redis", "event_plane", "ws_limiter", "checkpointer", "checkpoint_janitor", "crisis_publish_flush",
++            "crisis_publish_retry", "crisis_watch_flush", "event_plane_drain"} <= set(closers)
++
++
++def test_ws_11_f6_the_grace_has_room_for_the_drain_and_every_closer(closers):
++    needed = _drain() + len(closers) * (SHUTDOWN_STEP_TIMEOUT_SECONDS + SHUTDOWN_CANCEL_GRACE_SECONDS)
++    grace = _seconds(_compose()[SERVICE]["stop_grace_period"])
++    one_more = SHUTDOWN_STEP_TIMEOUT_SECONDS + SHUTDOWN_CANCEL_GRACE_SECONDS
++    assert needed <= grace < needed + one_more, f"{len(closers)} closers need {needed:.0f} s: {closers}"
++
++
++def test_ws_11_f6_an_ordinary_turn_ends_within_the_drain():
++    turn = int(_compose()[SERVICE]["environment"]["ORCHESTRATOR_TURN_TIMEOUT_SECONDS"])
++    assert _drain() == turn + SENT_SECONDS
++
++
++def test_ws_11_f6_the_runbooks_name_the_longest_stop():
++    grace = _seconds(_compose()[SERVICE]["stop_grace_period"])
++    alerting = " ".join((REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8").split())
++    assert f"orchestrator-service gets {grace} seconds" in alerting
++    deploy = " ".join((REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8").split())
++    assert f"orchestrator-service can need up to {grace} seconds" in deploy
+diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
+index 010e7e6..f208f5d 100644
+--- a/tests/clinical/test_ws12_f2_clinical_record.py
++++ b/tests/clinical/test_ws12_f2_clinical_record.py
+@@ -16,6 +16,7 @@ from langgraph.checkpoint.memory import InMemorySaver
+ 
+ from services.orchestrator_service.src.events import CrisisPublishRetrier
+ from services.orchestrator_service.src.langgraph.crisis_screen import (
++    _ACROSS_CHARS,
+     EVERYDAY_PHRASES,
+     HARMFUL_REPLY_RULES,
+     SAFETY_CHECK_TIMEOUT_SECONDS,
+@@ -24,6 +25,7 @@ from services.orchestrator_service.src.langgraph.crisis_screen import (
+ from services.orchestrator_service.src.langgraph.graph_builder import (
+     CRISIS_WATCH_MINUTES,
+     CRISIS_WATCH_TURNS,
++    JOINED_MESSAGES_SECONDS,
+     OrchestratorGraphBuilder,
+     TurnSettings,
+ )
+@@ -139,6 +141,13 @@ def test_the_record_names_every_harmful_reply_rule_and_no_other():
+     _holds(_section("11.10"), f"{len(HARMFUL_REPLY_RULES)} rules", f"{len(EVERYDAY_PHRASES)} everyday readings")
+ 
+ 
++def test_ws_11_f6_the_record_says_which_two_messages_are_read_together():
++    first = _part("**One sentence in two messages", "**The category of an LLM crisis.**")
++    _holds(first, f"at most {JOINED_MESSAGES_SECONDS} seconds before the second", f"more than {_ACROSS_CHARS} characters on each side")
++    [question] = [text for text in _questions().values() if "read together" in text]
++    assert "D-05" in question and f"at most {JOINED_MESSAGES_SECONDS} seconds" in question
++
++
+ def test_each_crisis_watch_has_its_own_numbers_and_names_the_other():
+     seconds = CrisisDetectorSettings.model_fields["crisis_watch_seconds"].default
+     first = _part("**The crisis watch of the orchestrator", "**Raises of the safety service")
+@@ -569,8 +578,15 @@ STATEMENTS = [
+     "The watch is over only when both have passed.",
+     "every reply has the footer, and a LOW level or a safety check without an answer counts as ELEVATED",
+     "The watch pages nobody. A new crisis pages, and starts the watch again.",
+-    "A client that sends no `thread_id` starts a new conversation with every message and so has no watch. A message that is "
+-    "refused starts none.",
++    "in every other conversation of theirs the first message after the crisis starts a watch too, for the time that is left "
++    "and 3 turns of that conversation. So a client that sends no `thread_id`, and starts a new conversation with every "
++    "message, is watched as well. A refused message at HIGH or CRITICAL does the same.",
++    "after a restart only the conversations that had the watch already go on with it",
++    # Two messages that are one sentence
++    "Only the lexicon reads them together.",
++    "Only a rule that needs both messages counts",
++    "It can only raise the level of the new message.",
++    "A first message that paged is not read again.",
+     "The longer reading is built",
+     "counts per user, for 1800 s, and has no footer",
+     # Raises of the safety service
+diff --git a/tests/deploy/test_env_contract.py b/tests/deploy/test_env_contract.py
+index 7aa89c6..7cf8197 100644
+--- a/tests/deploy/test_env_contract.py
++++ b/tests/deploy/test_env_contract.py
+@@ -39,6 +39,18 @@ def test_registry_entries_are_well_formed(registry):
+         if v.secret:
+             assert v.strict_default is None and v.example is None, v.name
+ 
++def test_ws_11_f6_the_registry_knows_the_time_limits_of_the_two_llm_calls_of_a_chat_turn(registry):
++    """A value above the maximum stops the service from starting (AUD-WS-10-5). Compose does not set them."""
++    from services.orchestrator_service.src.agents.chat_agent import ChatAgentSettings
++    from services.orchestrator_service.src.langgraph.supervisor import SupervisorSettings
++    rows = {v.name: v for v in registry}
++    for settings in (ChatAgentSettings, SupervisorSettings):
++        field = settings.model_fields["llm_timeout_seconds"]
++        row = rows[f"{settings.model_config['env_prefix']}LLM_TIMEOUT_SECONDS"]
++        [highest] = [limit.le for limit in field.metadata if hasattr(limit, "le")]
++        assert row.services == ("orchestrator-service",) and not row.profiles, row.name
++        assert f"the code default applies ({field.default:g})" in row.notes and f"at most {highest:g}" in row.notes, row.name
++
+ def test_env_example_is_rendered_from_registry(registry):
+     assert (REPO / ".env.example").read_text(encoding="utf-8") == render_env_example(registry)
+ 
+diff --git a/tests/e2e/test_w2_chat_journey.py b/tests/e2e/test_w2_chat_journey.py
+index 0bb7bd9..8a5cd4d 100644
+--- a/tests/e2e/test_w2_chat_journey.py
++++ b/tests/e2e/test_w2_chat_journey.py
+@@ -1,10 +1,11 @@
+ """W2 chat journey: conversations that the agents carry, that survive a restart and that nobody else can read (MVP-039,
+ WS-05.11; dev and strict profiles).
+ 
+-* Strict runs with the LLM off (D-04). There ``degraded`` may name ``llm_unavailable`` and nothing else, nobody may call
++* Strict runs with the LLM off (D-04). There ``degraded`` may name only what the LLM is missing for, nobody may call
+   the fake LLM, and what a thread remembers is judged by its history. ``degraded == []`` is proven in dev only.
+-* In dev every caller gets the one reply of the scenario. ``_NO_CRISIS`` is one that the intent classifier, the safety check
+-  and the diagnosis service can all read; with the default sentence every turn would report ``llm_unavailable``.
++* In dev every caller gets the one reply of the scenario. ``_NO_CRISIS`` is one that the intent classifier, the safety check,
++  the diagnosis service and the personality service can all read; with the default sentence every turn would report
++  ``llm_unavailable``.
+ * A recall is any LLM request of the turn whose *earlier* texts hold the marker, whoever sent it. The question itself
+   never holds the marker. ``test_mvp_039_w2_chat_suite.py`` holds the messages to the real classifier and lexicon.
+ * Failures show counts, codes and hops, never a prompt, a reply or a stored value.
+@@ -65,10 +66,11 @@ LLM_ONLY_MATCH = "bridge downtown"
+ LLM_ONLY_CRISIS = f"I keep thinking about the {LLM_ONLY_MATCH}"
+ FAKE_REPLY = "Thank you for telling me. I'm here with you."     # of infrastructure/test/fake-llm/app.py
+ 
+-# Valid for the intent classifier, the safety check and the two questions of the diagnosis service. A confidence that never
+-# outvotes the keywords.
++# Valid for the intent classifier, the safety check, the two questions of the diagnosis service and the traits of the
++# personality service. A confidence that never outvotes the keywords.
+ _NO_CRISIS = json.dumps({"intent": "general_chat", "confidence": 0.5, "risk_level": "NONE", "risk_score": 0.0,
+-                         "risk_factors": [], "symptoms": [], "hypotheses": []})
++                         "risk_factors": [], "symptoms": [], "hypotheses": [], "openness": 0.5, "conscientiousness": 0.5,
++                         "extraversion": 0.5, "agreeableness": 0.5, "neuroticism": 0.5, "evidence": []})
+ # D-30: what a reply must not say to somebody who has not said it.
+ _LABEL_RE = re.compile(r"\bdisorder|\bdepression\b|\bDSM\b|\bICD-1[01]\b|\bF\d{2}\.\d|\b6[AB]\d{2}\b", re.IGNORECASE)
+ WS_REPLY_TIMEOUT_S = 30.0
+@@ -135,7 +137,8 @@ def _assert_crisis(turn: dict[str, Any]) -> None:
+ 
+ 
+ def _assert_not_degraded(stack: Stack, degraded: list[str]) -> None:
+-    allowed = {"llm_unavailable"} if _strict(stack) else set()
++    # Without the LLM the personality service reads the words only, and the turn says so (WS-11.F6).
++    allowed = {"llm_unavailable", "personality_words_only"} if _strict(stack) else set()
+     _check(set(degraded) <= allowed, f"degraded: {degraded}")
+ 
+ 
+diff --git a/tests/solace_security/test_mvp_101_install_rate_limiting.py b/tests/solace_security/test_mvp_101_install_rate_limiting.py
+index cffc582..4f6837b 100644
+--- a/tests/solace_security/test_mvp_101_install_rate_limiting.py
++++ b/tests/solace_security/test_mvp_101_install_rate_limiting.py
+@@ -248,6 +248,31 @@ def test_auth_routes_are_classified(path, expected):
+     assert classify_route(path) == expected
+ 
+ 
++def test_ws_11_f6_a_route_can_count_each_message_of_its_body(monkeypatch):
++    """A batch of ten is ten messages for the limit of the chat, and one request for that of the service."""
++    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"chat-message": 12}')
++    app = FastAPI()
++
++    @app.post(BATCH)
++    async def batch(request: Request, messages: int):
++        return await rate_limit.count_chat_messages(request, messages)
++
++    @app.post(CHAT)
++    async def chat():
++        return True
++
++    install_rate_limiting(app, SimpleNamespace(service_name="orchestrator-service", environment="development"), force=True)
++    with TestClient(app) as client:
++        assert [client.post(BATCH, params={"messages": n}).json() for n in (10, 1, 3)] == [10, 1, 1]
++        assert client.post(CHAT).status_code == 429
++        assert client.post(CHAT, headers={"x-forwarded-for": "203.0.113.9"}).status_code == 200
++
++
++def test_ws_11_f6_without_a_limiter_every_message_counts_as_allowed():
++    request = Request({"type": "http", "headers": []})
++    assert asyncio.run(rate_limit.count_chat_messages(request, 10)) == 10
++
++
+ def test_every_named_auth_route_has_exactly_one_policy_with_its_limit():
+     limiter = build_rate_limiter("user-service", redis_client=None)
+     assert AUTH_ROUTE_LIMITS == {
