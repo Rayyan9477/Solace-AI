@@ -576,7 +576,7 @@ index 0000000..784d72f
 +]
 \ No newline at end of file
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index 7e12a61..0bc332a 100644
+index 7e12a61..bf8fcbe 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
 @@ -42,8 +42,12 @@ As root, in the repository root (`/opt/solace` on the AWS host), once in each sh
@@ -592,7 +592,7 @@ index 7e12a61..0bc332a 100644
  ```bash
  docker compose run --rm backup status
  docker compose run --rm backup backup-now
-@@ -81,11 +85,41 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -81,11 +85,42 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
  
  - **The volume or the host is lost:** restore everything.
  - **Wrong data was written or deleted:** choose a time just before it. Every change after that time is lost, new crisis
@@ -604,6 +604,7 @@ index 7e12a61..0bc332a 100644
 +reads, and needs nothing but Postgres:
 +
 +```bash
++cd /opt/solace
 +docker compose stop caddy
 +( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TARGET_TIME> > /etc/solace/restore-list.json )
 +docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
@@ -617,62 +618,66 @@ index 7e12a61..0bc332a 100644
 +- The third command reads the file back. It may name differences, but it must not say `the list cannot be read`.
 +- An existing file is never replaced, because after the restore the same command would write an almost empty one. For another
 +  restore move the old one away.
-+- The file holds ids, times and flags: the erased accounts, the accounts whose password or second factor changed, the on-call list
-+  with the care teams, and the crisis alerts and events. No name, address, text, password or secret is in it, but it says who was
-+  in a crisis. It stays in `/etc/solace`, for root only, and the last point below says when to delete it.
++- The file holds ids, times and flags: the erased accounts, the accounts whose password or second factor changed, the on-call
++  list with the care teams, and the crisis alerts and events. No name, address, text, password or secret is in it, but it says
++  who was in a crisis. It stays in `/etc/solace`, for root only, and the last point below says when to delete it.
 +- The audit trail does not see this reading. Write your name and the time into the incident record.
 +
 +**When the old database is gone** (the host or the volume is lost), there is nobody to ask before the restore. A restore of
-+everything brings back all changes up to the last archived one, so erasures, passwords and the on-call list are those of that moment,
-+`recovered_to`. Nothing older comes back, and no list is needed. What is not in it are the changes of the last moments, 15 minutes at
-+most. Nothing on the host knows them, so ask:
++everything brings back all changes up to the last archived one, so erasures, passwords and the on-call list are those of that
++moment, `recovered_to`. Nothing older comes back, and no list is needed. What is not in it are the changes of the last moments,
++15 minutes at most. Nothing on the host knows them, so ask:
 +
 +- support, which deletions were confirmed and which passwords were changed after `recovered_to`, and the operators, which second
 +  factors they reset. Give these ids to the commands below with `--user-id` in the place of `--list -`;
 +- the clinical lead, who has been on call since then, and which patients were assigned;
-+- the people on call and whoever reads the fallback mailbox, which pages came after `recovered_to`. An alert that is in a page and
-+  not in the database is a crisis that only this mail knows of.
++- the people on call and whoever reads the fallback mailbox, which pages came after `recovered_to`. An alert that is in a page
++  and not in the database is a crisis that only this mail knows of.
 +
 +To go back to an earlier time after such a loss, restore everything first, start only Postgres, write the list from it, and then
 +restore to the earlier time.
  
  ### Restore on the same host
  
-@@ -160,31 +194,135 @@ the audit trail would no longer verify. A signing key that differs is only repor
+@@ -160,31 +195,142 @@ the audit trail would no longer verify. A signing key that differs is only repor
  
  ### Before the services start again
  
 -Start only the database, then go through the four points. **Do not start the other services before that.**
-+Go through the points in this order, as root in `/opt/solace`. **Do not start anything else before its point, and Caddy last**: until
-+then no person can reach the restored accounts. The commands are safe to repeat. Without `--confirm` those that change something only
-+say what they would do, so look at that first. `ops.jane` stands for your operator name, which goes into the audit trail.
++Go through the points in this order, as root in `/opt/solace`. **Do not start anything else before its point, and Caddy last**:
++until then no person can reach the restored accounts. The commands are safe to repeat. Without `--confirm` those that change
++something only say what they would do, so look at that first. `ops.jane` stands for your operator name, which goes into the
++audit trail.
 +
-+Every `docker compose` command needs the variables of [Commands](#commands). After a rollback the tag is that of the older release.
++Every `docker compose` command needs the variables of [Commands](#commands). After a rollback the tag is that of the older
++release.
 +
 +**1. Start only the database, and see what is waiting.**
  
  ```bash
++cd /opt/solace
  docker compose up -d --wait postgres
 +docker compose exec -T postgres psql -U postgres -d solace < scripts/db/crisis_events.sql
 +docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
 +```
 +
 +The last command compares the restored database with the list. It exits 4 while something is left to do (`todo=yes`), and 0 when
-+nothing is. Its lines with `todo=no` are for a person to know. Without a list (a restore of everything) leave it out, here and below.
++nothing is. Its lines with `todo=no` are for a person to know. Without a list (a restore of everything) leave it out, here and
++below.
 +
 +**2. Old crisis events.** Go through the three tables and the lines with `check=crisis` together with the clinical lead, who
 +decides about each one:
 +
-+- *First table:* these rows of `event_outbox` and `event_dead_letter`, of every service, page clinicians at the start, also for crises that
-+  may be over. The ones that failed for good page nobody.
-+- *Second table:* these events were sent to Kafka, and no service dealt with them. Nothing sends them again. **Assume a crisis that nobody was told
-+  about:** give the user id to the clinician on call by phone.
-+- *Third table, and `state=open_again`:* these alerts are open, some of them again. Each is sent to the backups and the fallback mailbox in the first minute.
-+  Tell them before point 8, and let a clinician acknowledge those that are over.
++- *First table:* these rows of `event_outbox` and `event_dead_letter`, of every service, page clinicians at the start, also for
++  crises that may be over. The ones that failed for good page nobody.
++- *Second table:* these events were sent to Kafka, and no service dealt with them. Nothing sends them again. **Assume a crisis
++  that nobody was told about:** give the user id to the clinician on call by phone.
++- *Third table, and `state=open_again`:* these alerts are open, some of them again. Each is sent to the backups and the fallback
++  mailbox in the first minute. Tell them before point 8, and let a clinician acknowledge those that are over.
 +- `state=lost`: the database does not know this crisis any more. The clinical lead makes sure that somebody follows it up.
 +
-+**3. Database passwords.** When one was rotated after the restored time, the roles have the old one again: run
-+"Database passwords" of `secrets.md`.
++**3. Database passwords.** When one was rotated after the restored time, the roles have the old one again: run "Database
++passwords" of `secrets.md`.
 +
 +**4. Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so rotate the key that
 +signs the user tokens (`AUTH_PRIVATE_KEY_PEM`) and render again. Do it as after a compromise ("Rotate a secret" of
@@ -697,8 +702,8 @@ index 7e12a61..0bc332a 100644
 +Go on when `user-service` is `healthy`. From now on nobody is paged for a crisis until point 8, so do not stop in between.
  
 -Then start everything:
-+**6. Old passwords and second factors.** The restore brought back every password and second factor that was replaced since then, also
-+one that was replaced because somebody else had it.
++**6. Old passwords and second factors.** The restore brought back every password and second factor that was replaced since then,
++also one that was replaced because somebody else had it.
  
  ```bash
 -docker compose up -d --force-recreate
@@ -706,13 +711,14 @@ index 7e12a61..0bc332a 100644
 +docker compose run --rm --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane --confirm < /etc/solace/restore-list.json
 +```
 +
-+These accounts then open only with a new link of "Forgot password". It must end with exit code 0 before Caddy starts. That no mail can
-+go out yet is no reason to leave one out. An account that the restored database does not know shows `no_account`: it is done.
++These accounts then open only with a new link of "Forgot password". It must end with exit code 0 before Caddy starts. That no
++mail can go out yet is no reason to leave one out. An account that the restored database does not know shows `no_account`: it is
++done.
 +
-+**7. The on-call list and the care teams.** The restored ones are of the restored time: a page could go to somebody who is off duty, and
-+their mailbox would accept it. `check=roster` and `check=care_team` say what differs. Correct it with the routes of the
-+[onboarding runbook](clinician-onboarding.md#3-on-call-backup-and-patients), from inside, because Caddy is still down. Sign in as an ADMIN; paste the
-+answers when you are asked:
++**7. The on-call list and the care teams.** The restored ones are of the restored time: a page could go to somebody who is off
++duty, and their mailbox would accept it. `check=roster` and `check=care_team` say what differs. Correct it with the routes of
++the [onboarding runbook](clinician-onboarding.md#3-on-call-backup-and-patients), from inside, because Caddy is still down. Sign
++in as an ADMIN; paste the answers when you are asked:
 +
 +```bash
 +api() { docker compose exec -T user-service curl -sS -H 'Content-Type: application/json' "$@"; echo; }
@@ -732,17 +738,18 @@ index 7e12a61..0bc332a 100644
 +as_admin "$V1/users/on-call-clinicians"
 +```
 +
-+- Put the right people on call before you take anyone off. Then read the list: the right people, at least two, with the
-+  right addresses. An address that was changed since the restored time is the old one again.
++- Put the right people on call before you take anyone off. Then read the list: the right people, at least two, with the right
++  addresses. An address that was changed since the restored time is the old one again.
 +- `state=account_missing`: this clinician was provisioned after the restored time and needs a new account
-+  ([onboarding](clinician-onboarding.md#1-create-the-account)), and then the same duty and patients. Until then put somebody else on call.
-+- An ADMIN of point 6 cannot sign in. Use another one, or create one with `--role ADMIN`. The token of its link sets the password with
-+  `api -d @- "$V1/users/account-setup"`, and the first login sets up the second factor.
-+- `state=active_again` is an account that had been suspended. No command suspends one: give it to the engineering team, and do not start Caddy
-+  before it is done. `state=not_in_the_list` needs a look, and no command removes an assignment either.
++  ([onboarding](clinician-onboarding.md#1-create-the-account)), and then the same duty and patients. Until then put somebody
++  else on call.
++- An ADMIN of point 6 cannot sign in. Use another one, or create one with `--role ADMIN`. The token of its link sets the
++  password with `api -d @- "$V1/users/account-setup"`, and the first login sets up the second factor.
++- `state=active_again` is an account that had been suspended. No command suspends one: give it to the engineering team, and do
++  not start Caddy before it is done. `state=not_in_the_list` needs a look, and no command removes an assignment either.
 +
-+**8. Erased accounts.** Accounts that were erased after the restored time are back, with everything that they had. Erase each one again. The
-+other services do their part when they get the event, and that includes the one that pages. So start it now:
++**8. Erased accounts.** Accounts that were erased after the restored time are back, with everything that they had. Erase each
++one again. The other services do their part when they get the event, and that includes the one that pages. So start it now:
 +
 +```bash
 +docker compose run --rm --no-deps -T user-service python -m scripts.erase_accounts --list - --operator ops.jane < /etc/solace/restore-list.json
@@ -751,9 +758,10 @@ index 7e12a61..0bc332a 100644
 +docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
 +```
 +
-+**Repeat the last command until it exits 0.** Then every service has confirmed every erasure, and nothing is left of points 6 and 7. A line
-+`state=waiting` names the services that have not confirmed: look at their logs. An erasure that was under way at the restored
-+time is repeated by itself within about an hour. An account that the restored database does not know shows `no_account`, which is no error.
++**Repeat the last command until it exits 0.** Then every service has confirmed every erasure, and nothing is left of points 6
++and 7. A line `state=waiting` names the services that have not confirmed: look at their logs. An erasure that was under way at
++the restored time is repeated by itself within about an hour. An account that the restored database does not know shows
++`no_account`, which is no error.
 +
 +**9. One test page.** Tell the people on call by phone that it comes. It looks like a real page, and it is about nobody:
 +
@@ -773,13 +781,13 @@ index 7e12a61..0bc332a 100644
  
  The agent takes a new base backup at once, because the database is on a new timeline. `status` fails until that is done, so
 -repeat it. Do not close the incident before it exits 0: until then a second loss may not be recoverable.
-+repeat it. Do not close the incident before it exits 0: until then a second loss may not be recoverable. The nightly check of the
-+audit trail finds that its last row is gone: do what DEPLOY.md, section 6.6, says about a restore.
++repeat it. Do not close the incident before it exits 0: until then a second loss may not be recoverable. The nightly check of
++the audit trail finds that its last row is gone: do what DEPLOY.md, section 6.6, says about a restore.
 +
-+**11. Tell the people, and delete the list.** Phone the clinicians and admins of point 6: they use "Forgot password" and then set up a new second
-+factor. No mail tells the patients of point 6 by itself, and no command shows their addresses. Their old password is refused, and "Forgot password" on
-+the same page helps, so tell support what to answer. When the clinical lead has followed up the crises of point 2, delete the
-+file, a week after the restore at the latest:
++**11. Tell the people, and delete the list.** Phone the clinicians and admins of point 6: they use "Forgot password" and then
++set up a new second factor. No mail tells the patients of point 6 by itself, and no command shows their addresses. Their old
++password is refused, and "Forgot password" on the same page helps, so tell support what to answer. When the clinical lead has
++followed up the crises of point 2, delete the file, a week after the restore at the latest:
 +
 +```bash
 +shred -u /etc/solace/restore-list.json
@@ -788,23 +796,31 @@ index 7e12a61..0bc332a 100644
  ## The drill, every month
  
 diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
-index e0e0f96..1e42433 100644
+index e0e0f96..436cf3a 100644
 --- a/docs/runbooks/clinician-onboarding.md
 +++ b/docs/runbooks/clinician-onboarding.md
 @@ -138,6 +138,12 @@ attacker who has that password. So **prove who is asking**, each time, also when
  4. If any of this fails, do not reset. If you think that somebody else has the phone or the password, the reason is
     `compromised`. If they may have the mailbox as well, read "What the clinician does next", point 1, before you run anything.
  
-+**Is somebody else in play? The new password comes before the reset.** When somebody else may have the password, ask the clinician to set a new one at
-+once, with "Forgot password", also while you still make the checks above. It needs no second factor, ends every session, and leaves the
-+second factor on, so the old password opens nothing from then on. Only then, before anybody logs in, run the command with the reason `compromised`. The
-+other way round, the reset would take off the one thing that kept that person out. The command guards against it: with `compromised` it makes the password
-+unusable too, in the same step.
++**Is somebody else in play? The new password comes before the reset.** When somebody else may have the password, ask the
++clinician to set a new one at once, with "Forgot password", also while you still make the checks above. It needs no second
++factor, ends every session, and leaves the second factor on, so the old password opens nothing from then on. Only then, before
++anybody logs in, run the command with the reason `compromised`. The other way round, the reset would take off the one thing that
++kept that person out. The command guards against it: with `compromised` it makes the password unusable too, in the same step.
 +
  **The command.** Without `--confirm` it changes nothing: it shows the account and what it would do. Read `user_id`, `role`,
  `status` and `on_call`, then run it again with `--confirm`.
  
-@@ -156,7 +162,8 @@ docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.
+@@ -149,14 +155,15 @@ docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.
+ | Flag | Meaning |
+ |---|---|
+ | `--user-id UUID` or `--email` | The account. |
+-| `--reason` | `lost_device`: the phone is gone, and the codes too. `lost_codes`: only the codes are gone, and the app cannot be used either. `compromised`: somebody else may have the phone, the codes or a session. |
++| `--reason` | `lost_device`: the phone is gone, and the codes too. `lost_codes`: only the codes are gone, and the app cannot be used either. `compromised`: somebody else may have the phone, the codes, the password or a session. |
+ | `--operator` | Your operator name: letters, digits, dot, dash, underscore. No address. It goes into the audit trail. |
+ | `--confirm` | Do it. |
+ 
  It writes a first audit row, ends every session of the account on every device, uses up the open password reset links and
  the set-password link of step 1, ends every sign-in that has begun (somebody who passed the password step before the reset
  has to give it again), deletes the second factor with its recovery codes, and writes a last audit row. Without the audit
@@ -903,10 +919,10 @@ index 60114c8..9668c9d 100644
  volume.
  
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
-index 318f936..be80efb 100644
+index 318f936..9b9714c 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
 +++ b/infrastructure/aws-staging/DEPLOY.md
-@@ -721,9 +721,9 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+@@ -721,10 +721,11 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
    export COMPOSE_ENV_FILES=/etc/solace/staging.env
    export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
    docker compose up -d --wait postgres
@@ -914,13 +930,16 @@ index 318f936..be80efb 100644
 +  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT source_service, event_type, status, count(*), min(created_at), max(created_at) FROM event_outbox WHERE topic = 'solace.safety' AND status IN ('PENDING', 'PUBLISHING') GROUP BY 1, 2, 3"
    ```
 -  When rows are listed, stop. The owner and the clinical lead decide what happens to them, and somebody checks whether
-+  All services send at their first start: `orchestrator-service`, `safety-service`, `therapy-service` and `diagnosis-service`. When rows are listed, stop. The owner and the clinical lead decide what happens to them, and somebody checks whether
-   the people behind them were helped. On an empty database there is no such table.
+-  the people behind them were helped. On an empty database there is no such table.
++  Every service sends its own at its first start: `orchestrator-service`, `safety-service`, `therapy-service` and
++  `diagnosis-service`. When rows are listed, stop. The owner and the clinical lead decide what happens to them, and somebody
++  checks whether the people behind them were helped. On an empty database there is no such table.
  - **Who watches the watcher.** Nothing outside the stack notices when Prometheus, Alertmanager or the mail relay stops.
    Before real users come, the owner sets up an external check that raises an alarm when a regular signal stays away.
+ 
 diff --git a/scripts/account_batch.py b/scripts/account_batch.py
 new file mode 100644
-index 0000000..d9ea6c2
+index 0000000..1d2147c
 --- /dev/null
 +++ b/scripts/account_batch.py
 @@ -0,0 +1,137 @@
@@ -940,7 +959,7 @@ index 0000000..d9ea6c2
 +import sys
 +from collections.abc import Awaitable, Callable, Mapping, Sequence
 +from dataclasses import dataclass, field
-+from typing import Any
++from typing import Any, ClassVar
 +from uuid import UUID
 +
 +import structlog
@@ -984,7 +1003,7 @@ index 0000000..d9ea6c2
 +
 +
 +class _BatchParser(_Parser):
-+    hints = {**_HINTS, "--list": "must be a file, or - for stdin"}
++    hints: ClassVar[dict[str, str]] = {**_HINTS, "--list": "must be a file, or - for stdin"}
 +
 +
 +def build_parser(command: Command) -> argparse.ArgumentParser:
@@ -1325,7 +1344,7 @@ index 0000000..cf7bcc6
 +if __name__ == "__main__":
 +    raise SystemExit(main(configure_logging=True))
 diff --git a/scripts/reset_mfa.py b/scripts/reset_mfa.py
-index 4a7c920..a623943 100644
+index 4a7c920..499d1ac 100644
 --- a/scripts/reset_mfa.py
 +++ b/scripts/reset_mfa.py
 @@ -10,9 +10,12 @@ Without ``--confirm`` it only shows the account and what it would do. With it, i
@@ -1343,7 +1362,7 @@ index 4a7c920..a623943 100644
  
  Stdout has ``name=value`` lines: ``user_id``, ``role``, ``status``, ``on_call``, ``second_factor``, ``open_sessions`` and
  ``result`` (``dry_run``, ``reset``, ``sessions_ended``, ``nothing_to_do``, ``failed``). Everything else goes to stderr:
-@@ -29,6 +32,7 @@ import asyncio
+@@ -29,12 +32,13 @@ import asyncio
  import contextlib
  import os
  import re
@@ -1351,6 +1370,13 @@ index 4a7c920..a623943 100644
  import sys
  import time
  from collections.abc import Awaitable, Callable, Sequence
+ from dataclasses import dataclass
+ from datetime import timedelta
+-from typing import Any, NoReturn
++from typing import Any, ClassVar, NoReturn
+ from uuid import UUID
+ 
+ import redis.asyncio as redis_asyncio
 @@ -62,6 +66,7 @@ from src.config import ServiceConfig, UserServiceSettings
  from src.domain.entities import User
  from src.identity_wiring import build_session_security
@@ -1376,11 +1402,11 @@ index 4a7c920..a623943 100644
  _ENROLL_NOW = ("The password alone opens the account now: a clinician or an admin must log in and enroll a new second factor at "
                 "once")
 -_REPEAT = "run it again with --reason compromised --confirm, which ends the sessions also without a second factor"
-+_PLAN_PASSWORD = ("; and make the password unusable, so that only a new link of \"Forgot password\" opens the account. Does somebody "
-+                  "else know the password? Then the person sets a new one with \"Forgot password\" before you go on, which locks "
-+                  "that person out at once, and asks for another link afterwards")
-+_NEW_PASSWORD_NOW = ("The password is unusable: the person must ask for a new link with \"Forgot password\" now and set a new one; a "
-+                     "clinician or an admin must then log in and enroll a new second factor at once")
++_PLAN_CLOSING = ("; and make the password unusable, so that only a new link of \"Forgot password\" opens the account. Does somebody "
++                 "else know the password? Then the person sets a new one with \"Forgot password\" before you go on, which locks "
++                 "that person out at once, and asks for another link afterwards")
++_NEW_LINK_NOW = ("The password is unusable: the person must ask for a new link with \"Forgot password\" now and set a new one; a "
++                 "clinician or an admin must then log in and enroll a new second factor at once")
 +_REPEAT = ("run it again with --reason compromised --confirm, which ends the sessions also without a second factor and makes the "
 +           "password unusable")
  
@@ -1390,7 +1416,7 @@ index 4a7c920..a623943 100644
  class _Parser(argparse.ArgumentParser):
      """An argument parser whose errors never repeat what the operator typed."""
  
-+    hints = _HINTS
++    hints: ClassVar[dict[str, str]] = _HINTS
 +
      def error(self, message: str) -> NoReturn:
          option = re.match(r"argument (--[a-z-]+):", message)
@@ -1408,7 +1434,7 @@ index 4a7c920..a623943 100644
      """Do it. Never raises: the report says how far it came and what is left to do."""
      user_id, ended = account.user.user_id, 0
 +    closes_password = args.reason in _CLOSES_PASSWORD
-+    next_step = _NEW_PASSWORD_NOW if closes_password else _ENROLL_NOW
++    next_step = _NEW_LINK_NOW if closes_password else _ENROLL_NOW
  
      async def audit(outcome: AuditOutcome, **details: int) -> None:
          await tools.write_audit(
@@ -1448,32 +1474,34 @@ index 4a7c920..a623943 100644
 +                                                "unusable")
      if not args.confirm:
 -        return Report(account, "dry_run", f"nothing was changed. With --confirm this will {_PLAN}")
-+        plan = _PLAN + (_PLAN_PASSWORD if args.reason in _CLOSES_PASSWORD else "")
++        plan = _PLAN + (_PLAN_CLOSING if args.reason in _CLOSES_PASSWORD else "")
 +        return Report(account, "dry_run", f"nothing was changed. With --confirm this will {plan}")
      # A Ctrl-C must not stop it half way: it ends within the time limits of its stores.
      work = asyncio.ensure_future(_reset(args, tools, account))
      try:
 diff --git a/scripts/restore_list.py b/scripts/restore_list.py
 new file mode 100644
-index 0000000..75b165d
+index 0000000..2aaa255
 --- /dev/null
 +++ b/scripts/restore_list.py
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,542 @@
 +"""What a restore of the database would lose or bring back: write it down before, compare with it afterwards (WS-03.F7).
 +
-+    python -m scripts.restore_list --since 2026-12-25T09:30:00Z > restore-list.json       before the restore
-+    python -m scripts.restore_list --compare - < restore-list.json                         after it, as often as you like
++    python -m scripts.restore_list --since 2026-12-25T09:30:00Z [--also FILE | --first] > restore-list.json    before the restore
++    python -m scripts.restore_list --compare - [--target-time TIME] < restore-list.json    after it, as often as you like
++    python -m scripts.restore_list --no-list                                               after it, when there is no list
 +
-+An operator runs it inside the user-service container; see docs/runbooks/backup-restore.md. Both ways only read. Every query of
++An operator runs it inside the user-service container; see docs/runbooks/backup-restore.md. It only reads. Every query of
 +one run sees the same moment. It needs Postgres alone, so ``docker compose run --no-deps`` works while nothing else runs.
 +
 +``--since`` is the ``--target-time`` of the restore. The list on stdout (JSON) has
 +
 +    erased       the accounts whose erasure was asked for since then. The restore brings them back: ``erase_accounts``
-+    credentials  the accounts whose password, second factor or recovery codes changed since then. The restore brings the old
-+                 ones back: ``end_credentials``. ``credentials_without_an_account`` counts the changes whose answer was lost, for
-+                 which the audit trail names nobody
++    credentials  the accounts whose password, second factor or recovery codes changed since then, a used recovery code
++                 included. The restore brings the old ones back: ``end_credentials``. ``credentials_without_an_account`` counts
++                 the changes whose answer was lost, for which the audit trail names nobody
 +    staff        every clinician and admin, with status and on-call duty; ``care_teams`` who is assigned to whom
++    consents     the last decision about each consent that was given or withdrawn since then
 +    alerts       the crisis alerts that are open or changed since then, and ``events`` the crisis events published since then
 +
 +It takes in five minutes more than asked: a change can have begun before the target time and be committed after it. **It holds
@@ -1481,10 +1509,18 @@ index 0000000..75b165d
 +all the same: keep the file readable for root only, and delete it when the runbook says so. ``kind`` and ``format`` are checked
 +when it is read, and one that is cut off is refused.
 +
-+``--compare`` prints one line for each difference: ``todo=yes`` is work that a command or a route of the runbook does, and
-+``todo=no`` is something that a person has to know. The last line of stderr counts both.
++**A database that was restored itself does not know what that restore lost.** Only the list from before it does. So ``--since``
++refuses such a database, unless ``--also`` gives it that list, which it then joins with what it finds, or ``--first`` says that there
++was none. It tells by the timeline of Postgres, and by its statistics, which begin anew at a recovery. After a crash of a database
++that was restored at some earlier time it can ask without need.
 +
-+Exit codes: 0 written, or nothing left to do; 1 failed; 2 bad arguments or no list; 4 something is left to do.
++``--compare`` prints one line for each difference: ``todo=yes`` is work that a command or a route of the runbook does, and
++``todo=no`` is something that a person has to know. The last line of stderr counts both, and says which list it was.
++``--target-time`` is the time that the database was restored to: a list that begins later does not have everything.
++``--no-list`` tells what the database alone can tell: erasures that are not confirmed, and that nobody is on call.
++
++Exit codes: 0 written, or nothing left to do; 1 failed; 2 bad arguments, no list, or a restored database without ``--also``;
++4 something is left to do.
 +"""
 +from __future__ import annotations
 +
@@ -1498,7 +1534,7 @@ index 0000000..75b165d
 +from dataclasses import dataclass
 +from datetime import UTC, datetime, timedelta
 +from pathlib import Path
-+from typing import Any
++from typing import Any, ClassVar
 +from uuid import UUID
 +
 +import structlog
@@ -1512,6 +1548,8 @@ index 0000000..75b165d
 +    _configure_stderr_logging,
 +)
 +from scripts.reset_mfa import _COMPROMISED, RESTORED, ResetCliError, _Parser
++from solace_clinical.fusion import level_rank
++from solace_common.enums import CrisisLevel
 +from solace_events.retention import CRISIS_PAGE_EVENT_TYPES
 +from solace_infrastructure.database import ConnectionPoolManager
 +from solace_security.production_guards import ProductionGuards
@@ -1525,18 +1563,29 @@ index 0000000..75b165d
 +_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")  # as solace-restore takes it
 +# The lists, and which of their fields name an account.
 +_LISTS = {"erased": ("user_id",), "credentials": ("user_id",), "staff": ("user_id",), "care_teams": ("clinician_id", "user_id"),
-+          "alerts": ("alert_id", "user_id"), "events": ("event_id", "user_id")}
++          "consents": ("user_id",), "alerts": ("alert_id", "user_id"), "events": ("event_id", "user_id")}
++_NO_LIST: Mapping[str, Any] = {"written_at": datetime.now(UTC).isoformat(), **{name: () for name in _LISTS}}
 +
 +# What an outcome of 'error' or 'partial' says is unknown: it may have changed. 'denied' and 'failure' changed nothing.
-+# A recovery code that was used is one that works again after the restore.
 +_CREDENTIALS_SQL = """
 +    SELECT subject_user_id AS user_id, max(occurred_at) AS changed_at, count(*) AS changes FROM audit_events
 +    WHERE occurred_at >= $1 AND outcome IN ('success', 'partial', 'error')
-+      AND (event_type IN ('auth_password_reset', 'auth_password_changed', 'auth_mfa_enrolled')
-+           OR (event_type = 'admin_action' AND action = 'reset_mfa')
-+           OR (event_type = 'security_event' AND details->>'reason_code' = 'recovery_codes_replaced')
-+           OR (event_type = 'auth_login_succeeded' AND details->>'reason_code' = 'recovery_code'))
++      AND (event_type IN ('auth_password_reset', 'auth_password_changed')
++           OR (event_type = 'admin_action' AND action = 'reset_mfa'))
 +    GROUP BY 1 ORDER BY 2
++"""
++# The tables tell the rest better than the audit trail, which has no row for a recovery code that was used at a reauth. One that
++# was used since works again after the restore. FORCE row level security shows them one user at a time.
++_USERS_SQL = "SELECT id FROM users WHERE deleted_at IS NULL ORDER BY created_at, id"
++_ACT_AS_SQL = "SELECT set_config('app.current_user_id', $1, true)"
++_FACTOR_SQL = """
++    SELECT greatest((SELECT max(confirmed_at) FROM user_mfa_factors WHERE user_id = $1),
++                    (SELECT max(greatest(created_at, used_at)) FROM mfa_recovery_codes WHERE user_id = $1))
++"""
++_CONSENTS_SQL = """
++    SELECT DISTINCT ON (consent_type) user_id, consent_type, granted AND (expires_at IS NULL OR expires_at > now()) AS granted,
++           granted_at AS changed_at
++    FROM consent_records WHERE user_id = $1 ORDER BY consent_type, granted_at DESC, granted
 +"""
 +_CLOSED_SQL = """
 +    SELECT DISTINCT subject_user_id AS user_id FROM audit_events
@@ -1552,7 +1601,7 @@ index 0000000..75b165d
 +_CARE_TEAMS_SQL = ("SELECT clinician_id, patient_id AS user_id FROM clinician_patient_assignments "
 +                   "ORDER BY assigned_at, clinician_id, patient_id")
 +_ALERTS_SQL = """
-+    SELECT alert_id, user_id, max_level AS level, status, opened_at, acknowledged_at, resolved_at FROM crisis_alerts
++    SELECT alert_id, user_id, max_level AS level, status, opened_at, last_event_at, acknowledged_at, resolved_at FROM crisis_alerts
 +    WHERE status = 'open' OR greatest(opened_at, last_event_at, acknowledged_at, resolved_at) >= $1 ORDER BY opened_at
 +"""
 +_EVENTS_SQL = """
@@ -1560,6 +1609,19 @@ index 0000000..75b165d
 +           EXISTS (SELECT 1 FROM crisis_alerts a WHERE a.user_id = e.aggregate_id
 +                   AND a.correlation_ids @> ARRAY[(e.event_payload->'metadata'->>'correlation_id')::uuid]) AS paged
 +    FROM event_outbox e WHERE e.event_type = ANY($2::text[]) AND e.created_at >= $1 ORDER BY e.created_at
++"""
++# 'handled': somebody acknowledged or resolved it since the list was written.
++_ALERTS_NOW_SQL = """
++    SELECT alert_id, max_level AS level, CASE WHEN status <> 'open' AND greatest(acknowledged_at, resolved_at) >= $2
++                                              THEN 'handled' ELSE status END AS status
++    FROM crisis_alerts WHERE alert_id = ANY($1::uuid[])
++"""
++# What was decided since a list was written, in the database that was restored after it.
++_DUTIES_SQL = "SELECT DISTINCT subject_user_id AS user_id FROM audit_events WHERE occurred_at >= $1 AND event_type = 'admin_oncall_changed'"
++_NEW_PAIRS_SQL = "SELECT clinician_id, patient_id AS user_id FROM clinician_patient_assignments WHERE assigned_at >= $1"
++# A recovery ends on a timeline of its own, and the statistics begin anew with it.
++_RESTORED_SQL = """
++    SELECT timeline_id > 1 AND (SELECT stats_reset FROM pg_stat_archiver) >= $1 FROM pg_control_checkpoint()
 +"""
 +# For each user the newest request, with the services that have not reported.
 +_REQUESTS_SQL = """
@@ -1583,7 +1645,9 @@ index 0000000..75b165d
 +        listed = json.loads(sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8"))
 +        if listed["kind"] != KIND or listed["format"] != FORMAT:
 +            raise ValueError
-+        datetime.fromisoformat(listed["written_at"])
++        for name in ("since", "written_at"):
++            if datetime.fromisoformat(listed[name]).tzinfo is None:
++                raise ValueError
 +        for name, ids in _LISTS.items():
 +            for row in listed[name]:
 +                for field in ids:
@@ -1604,18 +1668,82 @@ index 0000000..75b165d
 +    start = since - MARGIN
 +    erased = _plain(await conn.fetch(_ERASED_SQL, start))
 +    gone = {row["user_id"] for row in erased}
-+    changed = _plain(await conn.fetch(_CREDENTIALS_SQL, start))
++    unnamed, changed, consents = 0, {}, []
++    for row in _plain(await conn.fetch(_CREDENTIALS_SQL, start)):
++        if row["user_id"] is None:
++            unnamed = row["changes"]
++        else:
++            changed[row["user_id"]] = row["changed_at"]
++    for user_id in [row["id"] for row in await conn.fetch(_USERS_SQL)]:
++        await conn.execute(_ACT_AS_SQL, str(user_id))
++        factor = await conn.fetchval(_FACTOR_SQL, user_id)
++        if factor is not None and factor >= start:
++            changed[str(user_id)] = max(changed.get(str(user_id), ""), factor.isoformat())
++        consents += [row for row in await conn.fetch(_CONSENTS_SQL, user_id) if row["changed_at"] >= start]
 +    return {
 +        "kind": KIND, "format": FORMAT, "since": since.isoformat(),
 +        "written_at": (await conn.fetchval("SELECT now()")).isoformat(),
 +        "erased": erased,
-+        "credentials": [{"user_id": row["user_id"], "changed_at": row["changed_at"]} for row in changed
-+                        if row["user_id"] is not None and row["user_id"] not in gone],
-+        "credentials_without_an_account": sum(row["changes"] for row in changed if row["user_id"] is None),
++        "credentials": [{"user_id": user_id, "changed_at": at} for user_id, at in changed.items() if user_id not in gone],
++        "credentials_without_an_account": unnamed,
 +        "staff": _plain(await conn.fetch(_STAFF_SQL)), "care_teams": _plain(await conn.fetch(_CARE_TEAMS_SQL)),
-+        "alerts": _plain(await conn.fetch(_ALERTS_SQL, start)),
++        "consents": _plain(consents), "alerts": _plain(await conn.fetch(_ALERTS_SQL, start)),
 +        "events": _plain(await conn.fetch(_EVENTS_SQL, start, sorted(CRISIS_PAGE_EVENT_TYPES))),
 +    }
++
++
++def _by(rows: Iterable[Mapping[str, Any]], *names: str) -> dict[tuple[str, ...], dict[str, Any]]:
++    return {tuple(row[name] for name in names): dict(row) for row in rows}
++
++
++def _last_change(alert: Mapping[str, Any]) -> datetime:
++    return max(datetime.fromisoformat(alert[name]) for name in ("opened_at", "last_event_at", "acknowledged_at", "resolved_at")
++               if alert[name])
++
++
++def merge(old: Mapping[str, Any], new: Mapping[str, Any], *, duties: Collection[str],
++          pairs: Collection[tuple[str, str]]) -> dict[str, Any]:
++    """One list out of ``old``, from before a restore, and ``new``, from the database that this restore made.
++
++    What either one knows is kept. Where both know something, ``new`` counts when it was decided after ``old`` was written, and
++    ``old`` otherwise: the restore had put it back. ``duties`` are the people whose on-call duty, and ``pairs`` the assignments of a
++    patient to a clinician, that were changed since ``old`` was written.
++    """
++    written = datetime.fromisoformat(old["written_at"])
++    erased = _by(new["erased"], "user_id")
++    erased = _by(old["erased"], "user_id") | erased
++    gone = {user_id for user_id, in erased}
++
++    def kept(rows: dict[tuple[str, ...], dict[str, Any]]) -> list[dict[str, Any]]:
++        return [row for ids, row in rows.items() if not gone & set(ids)]
++
++    staff = _by(new["staff"], "user_id") | _by(old["staff"], "user_id")
++    staff |= {ids: row for ids, row in _by(new["staff"], "user_id").items() if ids[0] in duties}
++    teams = _by(old["care_teams"], "clinician_id", "user_id")
++    teams |= {ids: row for ids, row in _by(new["care_teams"], "clinician_id", "user_id").items() if ids in pairs}
++    consents = _by(new["consents"], "user_id", "consent_type") | _by(old["consents"], "user_id", "consent_type")
++    consents |= {ids: row for ids, row in _by(new["consents"], "user_id", "consent_type").items()
++                 if datetime.fromisoformat(row["changed_at"]) >= written}
++    before = _by(old["alerts"], "alert_id")
++    alerts = _by(new["alerts"], "alert_id") | before
++    for ids, alert in _by(new["alerts"], "alert_id").items():
++        if ids in before and _last_change(alert) >= written:
++            alerts[ids] = alert | {"level": max(alert["level"], before[ids]["level"], key=_rank)}
++    paged = {event["event_id"] for one in (old, new) for event in one["events"] if event["paged"]}
++    events = _by(old["events"], "event_id") | _by(new["events"], "event_id")
++    return {
++        **new, "since": min(old["since"], new["since"], key=datetime.fromisoformat), "erased": list(erased.values()),
++        "credentials": kept(_by(old["credentials"], "user_id") | _by(new["credentials"], "user_id")),
++        "credentials_without_an_account": old["credentials_without_an_account"] + new["credentials_without_an_account"],
++        "staff": kept(staff), "care_teams": kept(teams), "consents": kept(consents), "alerts": list(alerts.values()),
++        "events": [event | {"paged": event["event_id"] in paged} for event in events.values()],
++    }
++
++
++async def _joined(conn: Any, old: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, Any]:
++    written = datetime.fromisoformat(old["written_at"])
++    return merge(old, new, duties={str(row["user_id"]) for row in await conn.fetch(_DUTIES_SQL, written)},
++                 pairs={(str(row["clinician_id"]), str(row["user_id"])) for row in await conn.fetch(_NEW_PAIRS_SQL, written)})
 +
 +
 +# --- The comparison ---
@@ -1630,7 +1758,8 @@ index 0000000..75b165d
 +    closed: Collection[str]  # whose credentials were ended since the list was written
 +    staff: Sequence[Mapping[str, str]]
 +    care_teams: Collection[tuple[str, str]]
-+    alerts: Mapping[str, str]  # alert: status
++    consents: Mapping[tuple[str, str], bool]  # user and type: whether it is given
++    alerts: Mapping[str, tuple[str, str]]  # alert: status ('handled': closed since the list was written) and level
 +    events: Collection[str]
 +
 +
@@ -1684,8 +1813,12 @@ index 0000000..75b165d
 +    for user_id, one in now.items():
 +        if user_id not in known and one["duty"] != "off":
 +            yield Finding(False, "roster", {"user_id": user_id, "state": "not_in_the_list", "has": one["duty"]})
-+    if (any(one["duty"] != "off" for one in listed["staff"])
-+            and not any(one["duty"] == "primary" and one["status"] == "active" for one in state.staff)):
++    if any(one["duty"] != "off" for one in listed["staff"]):
++        yield from _nobody_on_call(state)
++
++
++def _nobody_on_call(state: State) -> Iterable[Finding]:
++    if not any(one["duty"] == "primary" and one["status"] == "active" for one in state.staff):
 +        yield Finding(True, "roster", {"state": "no_primary_on_call"})
 +
 +
@@ -1700,31 +1833,72 @@ index 0000000..75b165d
 +        yield Finding(False, "care_team", {"clinician_id": clinician_id, "user_id": user_id, "state": "not_in_the_list"})
 +
 +
++def _rank(level: str) -> int:
++    return level_rank(CrisisLevel(level))
++
++
 +def _crises(listed: Mapping[str, Any], state: State) -> Iterable[Finding]:
 +    for alert in listed["alerts"]:
-+        there, was = state.alerts.get(alert["alert_id"]), alert["status"]
-+        if there is None or (there == "open" and was != "open"):
-+            yield Finding(False, "crisis", {"alert_id": alert["alert_id"], "user_id": alert["user_id"], "level": alert["level"],
-+                                            "state": "open_again" if there else "lost", "was": was})
++        was, level = alert["status"], alert["level"]
++        there, has_level = state.alerts.get(alert["alert_id"], (None, level))
++        lower = _rank(has_level) < _rank(level)
++        if there is None:
++            now = "lost"
++        elif there == "open" and was != "open":
++            now = "open_again"
++        elif there in ("acknowledged", "resolved") and was == "open":  # a rise had opened it again: nothing pages it now
++            now = "closed_again"
++        elif lower:
++            now = "lower_again"
++        else:
++            continue
++        yield Finding(False, "crisis", {"alert_id": alert["alert_id"], "user_id": alert["user_id"], "level": level, "state": now,
++                                        "was": was, **({"has_level": has_level} if lower else {})})
 +    for event in listed["events"]:
 +        if not event["paged"] and event["event_id"] not in state.events:
 +            yield Finding(False, "crisis", {"event_id": event["event_id"], "user_id": event["user_id"], "state": "lost",
 +                                            "was": "not_paged"})
 +
 +
++def _consents(listed: Mapping[str, Any], state: State) -> Iterable[Finding]:
++    """No command and no route records a decision for somebody else, so a person has to know."""
++    erased = {row["user_id"] for row in listed["erased"]}
++    for row in listed["consents"]:
++        user_id, kind, wants = row["user_id"], row["consent_type"], row["granted"]
++        if user_id in state.live and user_id not in erased and state.consents.get((user_id, kind), False) != wants:
++            yield Finding(False, "consent", {"user_id": user_id, "consent_type": kind, "state": "missing" if wants else "granted_again",
++                                             "wants": "granted" if wants else "withdrawn"})
++
++
++def begins_too_late(listed: Mapping[str, Any], target_time: datetime | None) -> list[Finding]:
++    """The finding when the database was restored to a time before the list begins."""
++    if target_time is None or target_time >= datetime.fromisoformat(listed["since"]):
++        return []
++    return [Finding(True, "list", {"state": "begins_too_late", "since": listed["since"], "target_time": target_time.isoformat()})]
++
++
++def unfinished(state: State) -> list[Finding]:
++    """What the restored database shows without a list."""
++    return [*_erasures(_NO_LIST, state), *_nobody_on_call(state)]
++
++
 +def compare(listed: Mapping[str, Any], state: State) -> list[Finding]:
 +    """What the restored database still has to be corrected in, in the order of the runbook."""
-+    return [finding for part in (_erasures, _credentials, _staff, _care_teams, _crises) for finding in part(listed, state)]
++    return [finding for part in (_erasures, _credentials, _staff, _care_teams, _consents, _crises) for finding in part(listed, state)]
 +
 +
 +async def read_state(conn: Any, listed: Mapping[str, Any]) -> State:
 +    """The restored database, read in the caller's transaction."""
-+    named = {row[field] for name in ("erased", "credentials", "staff", "care_teams") for row in listed[name]
++    named = {row[field] for name in ("erased", "credentials", "staff", "care_teams", "consents") for row in listed[name]
 +             for field in _LISTS[name]}
 +    accounts, written_at = [UUID(one) for one in named], datetime.fromisoformat(listed["written_at"])
 +    erased = [UUID(row["user_id"]) for row in listed["erased"]]
 +    alerts = [UUID(row["alert_id"]) for row in listed["alerts"]]
 +    events = [UUID(row["event_id"]) for row in listed["events"]]
++    consents = {}
++    for user_id in {row["user_id"] for row in listed["consents"]}:
++        await conn.execute(_ACT_AS_SQL, user_id)
++        consents |= {(user_id, row["consent_type"]): row["granted"] for row in await conn.fetch(_CONSENTS_SQL, UUID(user_id))}
 +    return State(
 +        live={str(row["id"]) for row in await conn.fetch(
 +            "SELECT id FROM users WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL", accounts)},
@@ -1732,8 +1906,9 @@ index 0000000..75b165d
 +        closed={str(row["user_id"]) for row in await conn.fetch(_CLOSED_SQL, written_at, [RESTORED, _COMPROMISED])},
 +        staff=_plain(await conn.fetch(_STAFF_SQL)),
 +        care_teams={(str(row["clinician_id"]), str(row["user_id"])) for row in await conn.fetch(_CARE_TEAMS_SQL)},
-+        alerts={str(row["alert_id"]): row["status"] for row in await conn.fetch(
-+            "SELECT alert_id, status FROM crisis_alerts WHERE alert_id = ANY($1::uuid[])", alerts)},
++        consents=consents,
++        alerts={str(row["alert_id"]): (row["status"], row["level"]) for row in await conn.fetch(
++            _ALERTS_NOW_SQL, alerts, written_at)},
 +        events={str(row["event_id"]) for row in await conn.fetch(
 +            "SELECT event_id FROM event_outbox WHERE event_id = ANY($1::uuid[])", events)})
 +
@@ -1742,7 +1917,10 @@ index 0000000..75b165d
 +
 +
 +class _ListParser(_Parser):
-+    hints = {"--since": "must be a UTC time of the past, as in 2026-12-25T09:30:00Z", "--compare": "must be a file, or - for stdin"}
++    hints: ClassVar[dict[str, str]] = {
++        **dict.fromkeys(("--since", "--target-time"), "must be a UTC time of the past, as in 2026-12-25T09:30:00Z"),
++        **dict.fromkeys(("--compare", "--also"), "must be a file, or - for stdin"),
++        **dict.fromkeys(("--first", "--no-list"), "takes no value")}
 +
 +
 +def _time(value: str) -> datetime:
@@ -1760,7 +1938,22 @@ index 0000000..75b165d
 +                         description="Write down what a restore would lose or bring back, or compare with it afterwards.")
 +    parser.add_argument("--since", type=_time, metavar="TIME", help="the target time of the restore; the list goes to stdout")
 +    parser.add_argument("--compare", metavar="FILE", help="the list, or - for stdin; says what is left to do")
++    parser.add_argument("--also", metavar="FILE", help="with --since: the list from before an earlier restore, or - for stdin")
++    parser.add_argument("--first", action="store_true", help="with --since: there was no list before the earlier restore")
++    parser.add_argument("--target-time", type=_time, metavar="TIME", help="with --compare: the time that was restored")
++    parser.add_argument("--no-list", action="store_true", help="there is no list; says which erasures are not confirmed")
 +    return parser
++
++
++def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
++    args = build_parser().parse_args(argv)
++    if sum((args.since is not None, args.compare is not None, args.no_list)) != 1:
++        raise ResetCliError(EXIT_USAGE, "give one of --since, --compare and --no-list")
++    if (args.also is not None or args.first) and args.since is None or args.also is not None and args.first:
++        raise ResetCliError(EXIT_USAGE, "give --since with either --also or --first")
++    if args.target_time is not None and args.compare is None:
++        raise ResetCliError(EXIT_USAGE, "--target-time needs --compare")
++    return args
 +
 +
 +async def _read(work: Any) -> Any:
@@ -1783,25 +1976,37 @@ index 0000000..75b165d
 +    return ", ".join(parts)
 +
 +
++async def _write(conn: Any, args: argparse.Namespace, old: Mapping[str, Any] | None) -> dict[str, Any]:
++    if old is None and not args.first and await conn.fetchval(_RESTORED_SQL, args.since):
++        raise ResetCliError(EXIT_USAGE, "this database was restored after that time, and what that restore lost is only in the list "
++                                        "that was written before it: add it with --also, or say --first when there was none")
++    listed = await write_list(conn, args.since)
++    return listed if old is None else await _joined(conn, old, listed)
++
++
 +def _run(args: argparse.Namespace) -> tuple[int, str, str]:
 +    """Exit code, stdout and the message."""
 +    if args.since is not None:
-+        listed = asyncio.run(_read(lambda conn: write_list(conn, args.since)))
++        old = None if args.also is None else load_list(args.also)
++        listed = asyncio.run(_read(lambda conn: _write(conn, args, old)))
 +        return EXIT_OK, json.dumps(listed, indent=1), f"written: {_count(listed)}"
-+    listed = load_list(args.compare)
-+    findings = compare(listed, asyncio.run(_read(lambda conn: read_state(conn, listed))))
++    listed = _NO_LIST if args.no_list else load_list(args.compare)
++    state = asyncio.run(_read(lambda conn: read_state(conn, listed)))
++    if args.no_list:
++        findings, which = unfinished(state), "without a list: only the erasures and whether somebody is on call"
++    else:
++        findings = [*begins_too_late(listed, args.target_time), *compare(listed, state)]
++        which = f"the list has what changed since {listed['since']}, and was written at {listed['written_at']}"
 +    left = sum(finding.todo for finding in findings)
-+    message = f"{left} left to do, {len(findings) - left} to know"
-+    return (EXIT_LEFT_TO_DO if left else EXIT_OK), "\n".join(finding.line() for finding in findings), message
++    return (EXIT_LEFT_TO_DO if left else EXIT_OK), "\n".join(finding.line() for finding in findings), \
++        f"{left} left to do, {len(findings) - left} to know; {which}"
 +
 +
 +def main(argv: Sequence[str] | None = None, *, configure_logging: bool = False) -> int:
 +    """Run the command and return its exit code (``--help`` exits instead)."""
 +    stdout, text = sys.stdout, ""
 +    try:
-+        args = build_parser().parse_args(argv)
-+        if (args.since is None) == (args.compare is None):
-+            raise ResetCliError(EXIT_USAGE, "give either --since or --compare")
++        args = _parse(argv)
 +        with contextlib.redirect_stdout(sys.stderr):  # nothing a library prints may join the list
 +            if configure_logging:
 +                _configure_stderr_logging()
@@ -1824,7 +2029,7 @@ index 0000000..75b165d
 +    raise SystemExit(main(configure_logging=True))
 diff --git a/scripts/send_test_page.py b/scripts/send_test_page.py
 new file mode 100644
-index 0000000..68ac158
+index 0000000..ee50554
 --- /dev/null
 +++ b/scripts/send_test_page.py
 @@ -0,0 +1,115 @@
@@ -1894,7 +2099,7 @@ index 0000000..68ac158
 +    try:
 +        event = CrisisDetectedEvent(
 +            user_id=uuid4(), crisis_level="CRITICAL", trigger_indicators=[], detection_layer=1, confidence="1",
-+            escalation_action="test_page", metadata=EventMetadata(source_service=SERVICE_NAME))
++            escalation_action="page_on_call", metadata=EventMetadata(source_service=SERVICE_NAME))
 +        await tools.write_audit(
 +            AuditEventType.ADMIN_ACTION, actor_id=operator, actor_type="system", action="send_test_page",
 +            outcome=AuditOutcome.SUCCESS, resource_type="crisis_page", resource_id=str(event.user_id))
@@ -2127,10 +2332,10 @@ index 194cb65..5e470fa 100644
  
 diff --git a/services/user-service/tests/test_ws03_f7_after_a_restore.py b/services/user-service/tests/test_ws03_f7_after_a_restore.py
 new file mode 100644
-index 0000000..dcc1e86
+index 0000000..a7b9c0d
 --- /dev/null
 +++ b/services/user-service/tests/test_ws03_f7_after_a_restore.py
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,525 @@
 +"""WS-03.F7: the commands of an operator after a restore: erase again, close old credentials, compare with the list."""
 +from __future__ import annotations
 +
@@ -2145,11 +2350,11 @@ index 0000000..dcc1e86
 +from fixtures import InMemoryErasureRequestRepository
 +from identity_testkit import (
 +    PASSWORD,
-+    build_identity_state,
-+    login,
 +    build_identity_app,
++    build_identity_state,
 +    client_for,
 +    install_audit_spy,
++    login,
 +    seed_totp,
 +    seed_user,
 +)
@@ -2261,7 +2466,7 @@ index 0000000..dcc1e86
 +def _list(**changes) -> dict:
 +    return {"kind": "solace-restore-list", "format": 1, "since": "2026-12-25T09:30:00+00:00",
 +            "written_at": "2026-12-25T15:00:00+00:00", "erased": [], "credentials": [], "credentials_without_an_account": 0,
-+            "staff": [], "care_teams": [], "alerts": [], "events": [], **changes}
++            "staff": [], "care_teams": [], "consents": [], "alerts": [], "events": [], **changes}
 +
 +
 +def _file(tmp_path, **changes) -> str:
@@ -2460,7 +2665,7 @@ index 0000000..dcc1e86
 +
 +def _state(**changes) -> restore_list.State:
 +    return restore_list.State(**{"live": frozenset(), "requests": {}, "closed": frozenset(), "staff": [], "care_teams": set(),
-+                                 "alerts": {}, "events": frozenset(), **changes})
++                                 "consents": {}, "alerts": {}, "events": frozenset(), **changes})
 +
 +
 +def _found(listed: dict, state: restore_list.State) -> list[str]:
@@ -2517,20 +2722,141 @@ index 0000000..dcc1e86
 +        f"todo=no check=care_team clinician_id={C} user_id={P} state=not_in_the_list"]
 +
 +
-+def test_the_crises_that_the_restore_lost_or_opened_again_are_named() -> None:
-+    def alert(alert_id: str, status: str) -> dict:
-+        return {"alert_id": alert_id, "user_id": P, "level": "CRITICAL", "status": status}
++def _alert(alert_id: str, status: str, level: str = "CRITICAL", *, at: str = "2026-12-25T12:00:00+00:00") -> dict:
++    return {"alert_id": alert_id, "user_id": P, "level": level, "status": status, "opened_at": at, "last_event_at": at,
++            "acknowledged_at": None, "resolved_at": None}
 +
-+    listed = _list(alerts=[alert(A, "acknowledged"), alert(B, "resolved"), alert(C, "open")],
++
++def test_the_crises_that_the_restore_lost_or_opened_again_are_named() -> None:
++    listed = _list(alerts=[_alert(A, "acknowledged"), _alert(B, "resolved"), _alert(C, "open")],
 +                   events=[{"event_id": A, "user_id": P, "paged": False}, {"event_id": B, "user_id": P, "paged": True}])
-+    assert _found(listed, _state(alerts={A: "open", C: "open"})) == [
++    assert _found(listed, _state(alerts={A: ("open", "CRITICAL"), C: ("open", "CRITICAL")})) == [
 +        f"todo=no check=crisis alert_id={A} user_id={P} level=CRITICAL state=open_again was=acknowledged",
 +        f"todo=no check=crisis alert_id={B} user_id={P} level=CRITICAL state=lost was=resolved",
 +        f"todo=no check=crisis event_id={A} user_id={P} state=lost was=not_paged"]
 +
 +
++@pytest.mark.parametrize(("there", "says"), [
++    (("acknowledged", "HIGH"), "state=closed_again was=open has_level=HIGH"),  # a rise reopened it after the restored time
++    (("resolved", "CRITICAL"), "state=closed_again was=open"),
++    (("open", "HIGH"), "state=lower_again was=open has_level=HIGH"),
++    (("handled", "HIGH"), "state=lower_again was=open has_level=HIGH"),  # they acknowledged it without knowing of the rise
++    (("handled", "CRITICAL"), None), (("open", "CRITICAL"), None)])
++def test_an_open_alert_that_the_restore_closed_or_made_smaller_is_named(there, says) -> None:
++    """Nothing pages it again, and its events count as paged, because the alert held them."""
++    listed = _list(alerts=[_alert(A, "open")], events=[{"event_id": B, "user_id": P, "paged": True}])
++    assert _found(listed, _state(alerts={A: there})) == (
++        [f"todo=no check=crisis alert_id={A} user_id={P} level=CRITICAL {says}"] if says else [])
++
++
++def test_an_acknowledged_alert_that_was_higher_is_named_too() -> None:
++    listed = _list(alerts=[_alert(A, "acknowledged"), _alert(B, "resolved", "HIGH")])
++    assert _found(listed, _state(alerts={A: ("acknowledged", "HIGH"), B: ("acknowledged", "HIGH")})) == [
++        f"todo=no check=crisis alert_id={A} user_id={P} level=CRITICAL state=lower_again was=acknowledged has_level=HIGH"]
++
++
++def _consent(user_id: str, granted: bool, *, kind: str = "crisis_contact", at: str = "2026-12-25T12:00:00+00:00") -> dict:
++    return {"user_id": user_id, "consent_type": kind, "granted": granted, "changed_at": at}
++
++
++def test_a_decision_about_a_consent_that_the_restore_took_back_is_named() -> None:
++    listed = _list(consents=[_consent(A, False), _consent(B, True), _consent(C, False), _consent(P, False)],
++                   erased=[{"user_id": C}])
++    state = _state(live=frozenset({A, B, P}), consents={(A, "crisis_contact"): True, (P, "crisis_contact"): False})
++    assert _found(listed, state) == [
++        f"todo=no check=consent user_id={A} consent_type=crisis_contact state=granted_again wants=withdrawn",
++        f"todo=no check=consent user_id={B} consent_type=crisis_contact state=missing wants=granted"]
++
++
++# --- restore_list: two restores of one incident, and none that has a list ---
++
++FIRST, LATER = "2026-12-25T15:00:00+00:00", "2026-12-25T17:00:00+00:00"  # the first list, and something after its restore
++
++
++def _merged(old: dict, new: dict, *, duties=(), pairs=()) -> dict:
++    return restore_list.merge(old, new, duties=frozenset(duties), pairs=frozenset(pairs))
++
++
++def test_a_list_of_a_restored_database_keeps_what_only_the_first_one_knows() -> None:
++    """Without the first list the person is live again, the stolen password works, and every check is green."""
++    old = _list(erased=[{"user_id": A}], credentials=[{"user_id": B, "changed_at": FIRST}, {"user_id": C, "changed_at": FIRST}],
++                staff=[_staff(P, "primary")], care_teams=[{"clinician_id": P, "user_id": B}, {"clinician_id": P, "user_id": C}],
++                consents=[_consent(B, False)], alerts=[_alert(A, "open")], events=[{"event_id": A, "user_id": P, "paged": False}],
++                credentials_without_an_account=1)
++    new = _list(since="2026-12-25T10:00:00+00:00", written_at="2026-12-25T18:00:00+00:00", erased=[{"user_id": C}],
++                staff=[_staff(P)], events=[{"event_id": B, "user_id": P, "paged": True}], credentials_without_an_account=2)
++    both = _merged(old, new)
++    assert (both["since"], both["written_at"]) == ("2026-12-25T09:30:00+00:00", new["written_at"])
++    assert [row["user_id"] for row in both["erased"]] == [A, C] and both["credentials_without_an_account"] == 3
++    assert [row["user_id"] for row in both["credentials"]] == [B]  # C is erased since
++    assert both["staff"] == old["staff"] and both["care_teams"] == [{"clinician_id": P, "user_id": B}]
++    assert both["consents"] == old["consents"] and both["alerts"] == old["alerts"]
++    assert [row["event_id"] for row in both["events"]] == [A, B]
++    assert _found(both, _state(live=frozenset({A, B})))[:2] == [
++        f"todo=yes check=erasure user_id={A} state=live", f"todo=yes check=credentials user_id={B} state=open"]
++
++
++def test_what_was_changed_after_the_first_restore_wins() -> None:
++    old = _list(staff=[_staff(A, "primary"), _staff(B)], consents=[_consent(P, False)],
++                alerts=[_alert(A, "open"), _alert(B, "acknowledged"), _alert(C, "open")])
++    new = _list(written_at="2026-12-25T18:00:00+00:00", staff=[_staff(A), _staff(B, "primary"), _staff(C, "backup")],
++                care_teams=[{"clinician_id": B, "user_id": P}, {"clinician_id": C, "user_id": P}],
++                consents=[_consent(P, True, at=LATER)],
++                alerts=[_alert(A, "open", "HIGH") | {"status": "acknowledged", "acknowledged_at": LATER}, _alert(B, "open"),
++                        _alert(C, "acknowledged", "HIGH")])
++    both = _merged(old, new, duties={B}, pairs={(B, P)})
++    assert {one["user_id"]: one["duty"] for one in both["staff"]} == {A: "primary", B: "primary", C: "backup"}
++    assert both["care_teams"] == [{"clinician_id": B, "user_id": P}]
++    assert [row["granted"] for row in both["consents"]] == [True]
++    # the level is the highest that anybody saw; the status is that of the last decision
++    assert {row["alert_id"]: (row["status"], row["level"]) for row in both["alerts"]} == {
++        A: ("acknowledged", "CRITICAL"), B: ("acknowledged", "CRITICAL"), C: ("open", "CRITICAL")}
++
++
++def test_an_event_that_was_paged_in_either_list_was_paged() -> None:
++    def event(paged: bool) -> list[dict]:
++        return [{"event_id": A, "user_id": P, "paged": paged}]
++
++    assert [_merged(_list(events=event(one)), _list(events=event(other)))["events"][0]["paged"]
++            for one, other in ((True, False), (False, True), (False, False))] == [True, True, False]
++
++
++@pytest.mark.parametrize(("target", "todo"), [("2026-12-25T09:29:59Z", True), ("2026-12-25T09:30:00Z", False), (None, False)])
++def test_a_list_that_begins_after_the_restored_time_is_not_enough(target, todo) -> None:
++    """What was changed between the two is in no list."""
++    found = restore_list.begins_too_late(_list(), target and restore_list._time(target))
++    assert [one.line() for one in found] == ([
++        "todo=yes check=list state=begins_too_late since=2026-12-25T09:30:00+00:00 target_time=2026-12-25T09:29:59+00:00"]
++        if todo else [])
++
++
++def test_without_a_list_the_erasures_and_the_on_call_list_can_still_be_checked() -> None:
++    state = _state(requests={B: (P, ("memory-service",))}, staff=[_staff(A)])
++    assert [one.line() for one in restore_list.unfinished(state)] == [
++        f"todo=yes check=erasure user_id={B} state=waiting request_id={P} services=memory-service",
++        "todo=yes check=roster state=no_primary_on_call"]
++    assert restore_list.unfinished(_state(requests={B: (P, ())}, staff=[_staff(A, "primary")])) == []
++
++
++def test_the_last_line_says_which_list_was_compared(monkeypatch, capsys, tmp_path) -> None:
++    async def nothing_to_do(work):
++        return _state()
++
++    monkeypatch.setattr(restore_list, "_read", nothing_to_do)
++    assert restore_list.main(["--compare", _file(tmp_path), "--target-time", "2026-12-25T09:30:00Z"]) == 0
++    said = capsys.readouterr().err.splitlines()[-1]
++    assert "since 2026-12-25T09:30:00+00:00" in said and "written at 2026-12-25T15:00:00+00:00" in said
++    assert restore_list.main(["--compare", _file(tmp_path), "--target-time", "2026-12-25T09:00:00Z"]) == 4
++    assert restore_list.main(["--no-list"]) == 4 and "without a list" in capsys.readouterr().err  # nobody is on call
++
++
 +@pytest.mark.parametrize("argv", [(), ("--since", "yesterday"), ("--since", "2026-12-25 09:30"), ("--since", "2999-01-01T00:00:00Z"),
-+                                  ("--since", "2026-12-25T09:30:00Z", "--compare", "-"), ("--compare", "/nowhere")])
++                                  ("--since", "2026-12-25T09:30:00Z", "--compare", "-"), ("--compare", "/nowhere"),
++                                  ("--since", "2026-12-25T09:30:00Z", "--also", "/nowhere"),
++                                  ("--since", "2026-12-25T09:30:00Z", "--also", "-", "--first"), ("--also", "-"), ("--first",),
++                                  ("--no-list", "--compare", "-"), ("--no-list", "--target-time", "2026-12-25T09:30:00Z"),
++                                  ("--since", "2026-12-25T09:30:00Z", "--target-time", "2026-12-25T09:30:00Z"),
++                                  ("--compare", "-", "--target-time", "yesterday")])
 +def test_restore_list_refuses_bad_arguments(argv, capsys) -> None:
 +    assert restore_list.main(list(argv)) == 2
 +    out, err = capsys.readouterr()
@@ -2832,12 +3158,25 @@ index 9b4e328..972ac9b 100644
  def _limitation(title):
      return " ".join(re.split(r"\n#{2,3} ", LIMITATIONS.split(title, 1)[1], maxsplit=1)[0].split())
  
+diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_344_lost_factor_real_pg.py b/tests/realinfra/identity-auth-mfa/test_mvp_344_lost_factor_real_pg.py
+index 31a637a..0425b30 100644
+--- a/tests/realinfra/identity-auth-mfa/test_mvp_344_lost_factor_real_pg.py
++++ b/tests/realinfra/identity-auth-mfa/test_mvp_344_lost_factor_real_pg.py
+@@ -352,6 +352,8 @@ async def test_mvp_344_the_command_ends_the_sign_ins_and_the_set_password_link_f
+         assert await links.complete_account_setup(
+             link, "a" * 60, roles=[UserRole.CLINICIAN], user_repository=state.user_repository) is None
+ 
++        # The command made the password unusable (WS-03.F7), so it is set again, as by a new mailed link.
++        assert await state.user_repository.reset_password(user.user_id, state.password_service.hash_password(PASSWORD))
+         fresh = bearer((await c.post(f"{BASE}/login", json=me)).json()["enrollment_token"])  # at once
+         secret = (await c.post(f"{BASE}/mfa/enroll/start", headers=fresh)).json()["secret"]
+         done = await c.post(f"{BASE}/mfa/enroll/confirm", headers=fresh, json={"code": pyotp.TOTP(secret).now()})
 diff --git a/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py b/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py
 new file mode 100644
-index 0000000..058605c
+index 0000000..7b8cad5
 --- /dev/null
 +++ b/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,594 @@
 +"""WS-03.F7: a Postgres that goes back to an earlier time, and the checklist of docs/runbooks/backup-restore.md on it.
 +
 +``pg_dump`` at the moment to go back to stands for the restore of that moment. The commands run as in the user-service image."""
@@ -2886,6 +3225,7 @@ index 0000000..058605c
 +
 +from solace_events.schemas import (
 +    CrisisDetectedEvent,
++    EscalationTriggeredEvent,
 +    EventMetadata,
 +    UserErasureCompletedKafkaEvent,
 +)
@@ -2896,6 +3236,7 @@ index 0000000..058605c
 +)
 +from solace_infrastructure.database.connection_manager import ConnectionPoolManager, init_connection
 +from solace_security import audit_runtime, middleware
++from solace_security.audit import AuditEventType, AuditOutcome
 +from solace_security.auth import AuthSettings, JWTManager
 +from solace_security.middleware import build_token_blacklist
 +from solace_security.phi_codec import get_phi_codec, reset_phi_codec
@@ -2906,7 +3247,7 @@ index 0000000..058605c
 +SQL = REPO / "scripts/db/crisis_events.sql"
 +AUTH = "/api/v1/auth"
 +AUDIT_KEY = "synthetic-audit-key-" * 2
-+NEW_PASSWORD = "Another-Horse-10"  # noqa: S105 - synthetic
++NEW_PASSWORD = "Another-Horse-10"
 +GROUP = "solace-group-notifications"
 +
 +
@@ -2933,6 +3274,7 @@ index 0000000..058605c
 +
 +    async def use(self, database: str) -> None:
 +        """Start the identity routes on this database, on the one Redis of the host."""
++        from src.infrastructure.postgres_repository import PostgresConsentRepository
 +        await self.leave()
 +        self.database = database
 +        self.pool = await asyncpg.create_pool(self._server.dsn("app", database), min_size=1, max_size=4, init=init_connection)
@@ -2949,7 +3291,8 @@ index 0000000..058605c
 +        service = UserService(
 +            user_repository=users, preferences_repository=prefs, account_token_repository=account_links,
 +            erasure_request_repository=PostgresErasureRequestRepository(), event_plane=plane, erase_events=erase_user_events,
-+            oauth_account_repository=PostgresOAuthAccountRepository(), mfa_repository=factors, password_reset_store=links)
++            oauth_account_repository=PostgresOAuthAccountRepository(), mfa_repository=factors, password_reset_store=links,
++            consent_repository=PostgresConsentRepository())
 +        self.app, self.state = build_identity_app(
 +            user_repository=users, preferences_repository=prefs, mfa_repository=factors, mfa_service=MFAService(factors),
 +            token_blacklist=blacklist, session_manager=redis_sessions(self.redis), account_token_repository=account_links,
@@ -2988,7 +3331,8 @@ index 0000000..058605c
 +            POSTGRES_HOST=parts.hostname, POSTGRES_PORT=str(parts.port), POSTGRES_USER=unquote(parts.username),
 +            POSTGRES_PASSWORD=unquote(parts.password), POSTGRES_DATABASE=self.database, POSTGRES_SSL_MODE="disable",
 +            REDIS_URL=self._redis_url, AUDIT_HMAC_KEY=AUDIT_KEY, AUDIT_HMAC_RETIRED_KEYS_JSON="[]",
-+            KAFKA_BOOTSTRAP_SERVERS="kafka.test.invalid:9092", **env)
++            KAFKA_BOOTSTRAP_SERVERS="kafka.test.invalid:9092")
++        environment.update(env)
 +        run = await asyncio.to_thread(subprocess.run, [sys.executable, "-m", f"scripts.{module}", *argv], cwd=SERVICE,
 +                                      env=environment, input=stdin, capture_output=True, text=True, timeout=180)
 +        text = run.stdout + run.stderr
@@ -2999,16 +3343,18 @@ index 0000000..058605c
 +    async def somebody(self, role: UserRole, *, enrolled: bool = False, **fields) -> SimpleNamespace:
 +        email = f"f7-{uuid4().hex[:10]}@example.com"
 +        user = await seed_user(self.state, email=email, role=role, **fields)
-+        secret = None
-+        if enrolled:
-+            secret = await self.enroll(user.user_id)
-+        return SimpleNamespace(id=user.user_id, email=email, secret=secret)
++        secret, codes = await self.enroll(user.user_id) if enrolled else (None, [])
++        # That was an hour ago: a list takes in the last minutes before its time.
++        await self.su.execute("UPDATE user_mfa_factors SET confirmed_at = confirmed_at - interval '1 hour' WHERE user_id = $1", user.user_id)
++        await self.su.execute("UPDATE mfa_recovery_codes SET created_at = created_at - interval '1 hour' WHERE user_id = $1", user.user_id)
++        return SimpleNamespace(id=user.user_id, email=email, secret=secret, codes=codes)
 +
-+    async def enroll(self, user_id: UUID) -> str:
++    async def enroll(self, user_id: UUID) -> tuple[str, list[str]]:
 +        service = MFAService(PostgresMFARepository())
 +        _uri, secret = await service.begin_enrollment(user_id, "user@example.com")
-+        assert await service.confirm_enrollment(user_id, pyotp.TOTP(secret).at(time.time() - 30)) is not None
-+        return secret
++        codes = await service.confirm_enrollment(user_id, pyotp.TOTP(secret).at(time.time() - 30))
++        assert codes
++        return secret, codes
 +
 +    async def sign_in(self, who: SimpleNamespace, password: str, secret: str | None = None) -> dict | int:
 +        """The last answer of the login, or the status of a refusal."""
@@ -3038,9 +3384,11 @@ index 0000000..058605c
 +
 +        return send
 +
-+    async def crisis(self, user_id: UUID, service: str, status: str) -> CrisisDetectedEvent:
++    async def crisis(self, user_id: UUID, service: str, status: str, *, kind: type = CrisisDetectedEvent):
 +        """A crisis event of a service, as its outbox holds it."""
-+        event = CrisisDetectedEvent(
++        event = EscalationTriggeredEvent(
++            user_id=user_id, escalation_reason="synthetic", priority="CRITICAL", notification_sent=False,
++            metadata=EventMetadata(source_service=service)) if kind is EscalationTriggeredEvent else CrisisDetectedEvent(
 +            user_id=user_id, crisis_level="CRITICAL", trigger_indicators=["SI-ACTIVE"], detection_layer=1, confidence="0.9",
 +            escalation_action="page", metadata=EventMetadata(source_service=service))
 +        await self.su.execute(
@@ -3050,12 +3398,30 @@ index 0000000..058605c
 +            uuid4(), service, event.metadata.event_id, event.event_type, event.to_dict(), user_id, status)
 +        return event
 +
-+    async def alert(self, event: CrisisDetectedEvent, status: str = "open") -> UUID:
++    async def alert(self, event: CrisisDetectedEvent, status: str = "open", *, level: str = "CRITICAL") -> UUID:
 +        alert_id = uuid4()
 +        await self.su.execute(
-+            "INSERT INTO crisis_alerts (alert_id, user_id, max_level, status, correlation_ids) VALUES ($1, $2, 'CRITICAL', $3, $4)",
-+            alert_id, event.user_id, status, [event.metadata.correlation_id])
++            "INSERT INTO crisis_alerts (alert_id, user_id, max_level, status, correlation_ids) VALUES ($1, $2, $5, $3, $4)",
++            alert_id, event.user_id, status, [event.metadata.correlation_id], level)
 +        return alert_id
++
++    async def consent(self, who: SimpleNamespace, *, granted: bool) -> None:
++        tokens = await self.sign_in(who, PASSWORD)
++        async with client_for(self.app) as c:
++            r = await c.post("/api/v1/users/me/consent", json={"consent_type": "crisis_contact", "granted": granted},
++                             headers=bearer(tokens["access_token"]))
++        assert r.status_code == 201, r.text
++
++    async def list_since(self, moment: str, *argv: str, stdin: str = "") -> dict:
++        run = await self.command("restore_list", "--since", moment, *argv, stdin=stdin)
++        assert run.code == 0, run.said
++        return json.loads(run.text)
++
++    async def post(self, path: str, body: dict, token: str = "") -> dict:
++        async with client_for(self.app) as c:
++            r = await c.post(f"/api/v1{path}", json=body, headers=bearer(token) if token else {})
++        assert r.is_success, r.text
++        return r.json() if r.content else {}
 +
 +
 +@pytest_asyncio.fixture(loop_scope="session")
@@ -3080,6 +3446,8 @@ index 0000000..058605c
 +    await host.su.execute("INSERT INTO clinician_patient_assignments (id, clinician_id, patient_id, assigned_at) "
 +                          "VALUES ($1, $2, $3, now())", uuid4(), dr_a.id, patient.id)
 +    handled = await host.alert(await host.crisis(patient.id, "safety-service", "PUBLISHED"))
++    risen = await host.alert(await host.crisis(untouched.id, "safety-service", "PUBLISHED"), "acknowledged", level="HIGH")
++    await host.consent(patient, granted=True)
 +    before = host.database
 +    await host.dump()
 +    await asyncio.sleep(1.1)
@@ -3095,7 +3463,7 @@ index 0000000..058605c
 +    await host.forgotten(phone, NEW_PASSWORD)
 +    run = await host.command("reset_mfa", "--user-id", str(phone.id), "--reason", "lost_device", "--operator", "ops.jane", "--confirm")
 +    assert run.code == 0, run.said
-+    phone.new_secret = await host.enroll(phone.id)
++    phone.new_secret, _codes = await host.enroll(phone.id)
 +    send = await host.admin(admin)
 +    await send("PUT", f"/admin/clinicians/{dr_b.id}/on-call", {"on_call": True, "backup": False})
 +    await send("PUT", f"/admin/clinicians/{dr_a.id}/on-call", {"on_call": False, "backup": False})
@@ -3103,6 +3471,10 @@ index 0000000..058605c
 +    await host.su.execute("UPDATE crisis_alerts SET status = 'acknowledged', acknowledged_at = now() WHERE alert_id = $1", handled)
 +    new_event = await host.crisis(untouched.id, "therapy-service", "PUBLISHED")
 +    lost = await host.alert(new_event)
++    rise = await host.crisis(untouched.id, "safety-service", "PUBLISHED")  # the same alert is open again, at a higher level
++    await host.su.execute("UPDATE crisis_alerts SET status = 'open', max_level = 'CRITICAL', last_event_at = now(),"
++                          " correlation_ids = correlation_ids || $2::uuid WHERE alert_id = $1", risen, rise.metadata.correlation_id)
++    await host.consent(patient, granted=False)
 +    never_paged = await host.crisis(stolen.id, "diagnosis-service", "PUBLISHED")
 +
 +    # --- before the restore: the one file
@@ -3138,6 +3510,8 @@ index 0000000..058605c
 +    assert {f"todo=no check=crisis alert_id={handled} user_id={patient.id} level=CRITICAL state=open_again was=acknowledged",
 +            f"todo=no check=crisis alert_id={lost} user_id={untouched.id} level=CRITICAL state=lost was=open",
 +            f"todo=no check=crisis event_id={never_paged.metadata.event_id} user_id={stolen.id} state=lost was=not_paged",
++            f"todo=no check=crisis alert_id={risen} user_id={untouched.id} level=CRITICAL state=closed_again was=open has_level=HIGH",
++            f"todo=no check=consent user_id={patient.id} consent_type=crisis_contact state=granted_again wants=withdrawn",
 +            } == set(run.out) - set(todo)
 +
 +    # --- the old credentials
@@ -3158,7 +3532,7 @@ index 0000000..058605c
 +
 +    # --- the erasure, which is not over before every service has confirmed it
 +    run = await host.command("erase_accounts", *who, "--confirm", stdin=the_list)
-+    assert run.code == 0 and " result=erased " in run.out[0], run.out + [run.said]
++    assert run.code == 0 and " result=erased " in run.out[0], [*run.out, run.said]
 +    request_id = UUID(run.out[0].rsplit("erasure_request_id=", 1)[1])
 +    assert await host.sign_in(erased, PASSWORD) == 401
 +    event = await host.su.fetchrow("SELECT source_service, event_payload FROM event_outbox WHERE event_type = 'user.deleted'"
@@ -3210,8 +3584,11 @@ index 0000000..058605c
 +async def test_ws03_f7_the_crisis_queries_name_the_events_of_every_service(host) -> None:
 +    services = ("orchestrator-service", "safety-service", "therapy-service", "diagnosis-service")
 +    people = [uuid4() for _ in services]
-+    waiting = [await host.crisis(one, service, "PENDING") for one, service in zip(people, services, strict=True)]
-+    unhandled = [await host.crisis(one, service, "PUBLISHED") for one, service in zip(people, services, strict=True)]
++    kinds = (CrisisDetectedEvent, EscalationTriggeredEvent)
++    waiting = [(service, await host.crisis(one, service, status, kind=kind)) for kind in kinds for status in ("PENDING", "PUBLISHING")
++               for one, service in zip(people, services, strict=True)]
++    unhandled = [(service, await host.crisis(one, service, status, kind=kind)) for kind in kinds for status in ("PUBLISHED", "FAILED")
++                 for one, service in zip(people, services, strict=True)]
 +    with_alert = await host.crisis(people[0], "safety-service", "PUBLISHED")
 +    alert_id = await host.alert(with_alert)
 +    digest = await host.crisis(people[1], "safety-service", "PUBLISHED")  # below HIGH: handled, and no alert
@@ -3221,13 +3598,22 @@ index 0000000..058605c
 +        "INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, event_type, event_id, user_id,"
 +        " error_message, error_type, is_retriable) VALUES ($1, $2, 'solace.safety', 'x', $3, $4, $5, 'x', 'X', false)",
 +        uuid4(), GROUP, dead.event_type, dead.metadata.event_id, people[2])
++    unread, over = uuid4(), await host.crisis(people[3], "safety-service", "PUBLISHED", kind=EscalationTriggeredEvent)
++    await host.su.execute(  # one that nobody could read, and one that a retry has dealt with
++        "INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, event_type, event_id, user_id,"
++        " error_message, error_type, is_retriable, resolved) VALUES ($1, $3, 'solace.safety', 'x', NULL, $1, NULL, 'x', 'X', true, false),"
++        " ($2, $3, 'solace.safety', 'x', $4, $5, $6, 'x', 'X', true, true)",
++        unread, uuid4(), GROUP, over.event_type, over.metadata.event_id, people[3])
++    await host.su.execute("INSERT INTO processed_events (event_id, consumer_group) VALUES ($1, $2)", over.metadata.event_id, GROUP)
 +    statements = [part for part in SQL.read_text(encoding="utf-8").split(";\n") if "SELECT" in part]
 +    wait, nobody, alerts = [await host.su.fetch(one) for one in statements]
-+    assert {(row["service"], row["event_id"]) for row in wait} == {
-+        *((service, event.metadata.event_id) for service, event in zip(services, waiting, strict=True)),
-+        (GROUP, dead.metadata.event_id)}
-+    assert {(row["service"], row["event_id"]) for row in nobody} == {
-+        (service, event.metadata.event_id) for service, event in zip(services, unhandled, strict=True)}
++    assert {(row["service"], row["event_type"], row["event_id"]) for row in wait} == {
++        *((service, event.event_type, event.metadata.event_id) for service, event in waiting),
++        (GROUP, dead.event_type, dead.metadata.event_id), (GROUP, None, unread)}
++    assert {(row["service"], row["event_type"], row["event_id"]) for row in nobody} == {
++        (service, event.event_type, event.metadata.event_id) for service, event in unhandled}
++    assert {row["event_id"] for row in nobody if row["crisis_event"] == "could not be sent"} == {
++        event.metadata.event_id for number, (_, event) in enumerate(unhandled) if number // 4 % 2}
 +    assert [(row["alert_id"], row["user_id"]) for row in alerts] == [(alert_id, people[0])]
 +    # they run in psql as the runbook gives them, and show no text of a person
 +    code, output = await asyncio.to_thread(host._server.container.exec, ["sh", "-c", (
@@ -3252,6 +3638,139 @@ index 0000000..058605c
 +                                 " WHERE aggregate_id = $1", user_id)
 +    assert (row["source_service"], row["topic"], row["event_type"]) == ("user-service", "solace.safety", "safety.crisis.detected")
 +    assert row["event_payload"]["crisis_level"] == "CRITICAL"
++
++
++async def test_ws03_f7_every_way_to_change_a_credential_is_in_the_list(host) -> None:
++    """Each one alone: what the list does not name, ``end_credentials`` leaves alive, and ``--compare`` says that all is done."""
++    async def challenge(who: SimpleNamespace) -> str:
++        return (await host.post("/auth/login", {"email": who.email, "password": PASSWORD}))["mfa_token"]
++
++    async def signed_in(who: SimpleNamespace) -> str:
++        return (await host.sign_in(who, PASSWORD, who.secret))["access_token"]
++
++    people = {name: await host.somebody(UserRole.CLINICIAN, enrolled=True) for name in (
++        "nobody", "signs_in", "used_at_login", "used_at_reauth", "new_codes", "reset", "half_reset", "refused", "unanswered")}
++    changed, forgot, enrolls = [await host.somebody(UserRole.USER) for _ in range(3)]
++    sets_up = await host.somebody(UserRole.CLINICIAN)
++    link = await PostgresAccountTokenRepository().issue(sets_up.id, "account_setup", timedelta(hours=1))
++    since = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
++
++    await signed_in(people["signs_in"])  # that changes nothing
++    await host.post("/users/me/password", {"current_password": PASSWORD, "new_password": NEW_PASSWORD}, await signed_in(changed))
++    await host.forgotten(forgot, NEW_PASSWORD)
++    await host.post("/users/account-setup", {"token": link, "new_password": NEW_PASSWORD})
++    one = people["used_at_login"]
++    await host.post("/auth/mfa/verify", {"mfa_token": await challenge(one), "recovery_code": one.codes[0]})
++    one = people["used_at_reauth"]  # this leaves no audit row
++    await host.post("/auth/reauth", {"code": one.codes[0], "purpose": "sensitive"}, await signed_in(one))
++    one = people["new_codes"]
++    token = await signed_in(one)
++    await host.su.execute("UPDATE user_mfa_factors SET last_used_step = NULL WHERE user_id = $1", one.id)
++    await host.post("/auth/mfa/recovery-codes", {"code": pyotp.TOTP(one.secret).now()}, token)
++    await host.enroll(enrolls.id)
++    run = await host.command("reset_mfa", "--user-id", str(people["reset"].id), "--reason", "lost_device", "--operator", "ops.jane",
++                             "--confirm")
++    assert run.code == 0, run.said
++
++    async def row(who, event: AuditEventType, outcome: AuditOutcome, action: str = "synthetic") -> None:
++        await audit_runtime.audit(event, actor_id="synthetic", actor_type="system", action=action, outcome=outcome,
++                                  resource_type="user_account", resource_id=None, details={},
++                                  subject_user_id=None if who is None else str(who.id))
++
++    # An answer that was lost: it may have changed. A refusal changed nothing.
++    await row(people["half_reset"], AuditEventType.ADMIN_ACTION, AuditOutcome.PARTIAL, "reset_mfa")
++    await row(people["unanswered"], AuditEventType.AUTH_PASSWORD_CHANGED, AuditOutcome.ERROR)
++    await row(None, AuditEventType.AUTH_PASSWORD_RESET, AuditOutcome.ERROR)
++    for outcome in (AuditOutcome.DENIED, AuditOutcome.FAILURE):
++        await row(people["refused"], AuditEventType.AUTH_PASSWORD_CHANGED, outcome)
++
++    listed = await host.list_since(since)
++    wanted = {"changed": changed.id, "forgot": forgot.id, "sets_up": sets_up.id, "enrolls": enrolls.id, **{
++        name: people[name].id for name in ("used_at_login", "used_at_reauth", "new_codes", "reset", "half_reset", "unanswered")}}
++    named = {row["user_id"] for row in listed["credentials"]}
++    assert {name for name, user_id in wanted.items() if str(user_id) not in named} == set()
++    assert len(named) == len(wanted) and listed["credentials_without_an_account"] == 1
++
++
++async def test_ws03_f7_a_second_restore_of_one_incident_keeps_what_only_the_first_list_knows(host) -> None:
++    """15:00: back to 11:00. That was too far, so back to 13:00 instead. The erasure of 14:00 is in the first list only."""
++    erased, stolen, later = [await host.somebody(UserRole.USER) for _ in range(3)]
++    dr_a = await host.somebody(UserRole.CLINICIAN, is_on_call=True)
++    dr_b, dr_c = [await host.somebody(UserRole.CLINICIAN) for _ in range(2)]
++    admin = await host.somebody(UserRole.ADMIN, enrolled=True)
++    await host.dump()
++    since = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
++    async with client_for(host.app) as c:
++        r = await c.delete("/api/v1/users/me", headers=await reauth_headers(c, await host.sign_in(erased, PASSWORD)))
++        assert r.status_code == 202, r.text
++    await host.forgotten(stolen, NEW_PASSWORD)
++    send = await host.admin(admin)
++    await send("PUT", f"/admin/clinicians/{dr_b.id}/on-call", {"on_call": True, "backup": False})
++    await send("PUT", f"/admin/clinicians/{dr_a.id}/on-call", {"on_call": False, "backup": False})
++    first = (await host.command("restore_list", "--since", since)).text
++
++    # the first restore; somebody corrects one part of the on-call list and of a care team, and then it has to be done again
++    after = f"f7_{uuid4().hex[:8]}"
++    await host.restore_into(after)
++    await host.use(after)
++    await host.forgotten(later, NEW_PASSWORD)
++    await host.su.execute("UPDATE user_mfa_factors SET last_used_step = NULL WHERE user_id = $1", admin.id)
++    send = await host.admin(admin)
++    await send("PUT", f"/admin/clinicians/{dr_c.id}/on-call", {"on_call": True, "backup": True})
++    await send("POST", "/admin/assignments", {"clinician_id": str(dr_c.id), "user_id": str(later.id)})
++    alone = await host.list_since(since)
++    assert alone["erased"] == [] and str(stolen.id) not in {row["user_id"] for row in alone["credentials"]}  # the trap
++    both = await host.list_since(since, "--also", "-", stdin=first)
++    assert [row["user_id"] for row in both["erased"]] == [str(erased.id)]
++    assert {row["user_id"] for row in both["credentials"]} == {str(stolen.id), str(later.id)}
++    assert {one["user_id"]: one["duty"] for one in both["staff"]} == {
++        str(dr_a.id): "off", str(dr_b.id): "primary", str(dr_c.id): "backup", str(admin.id): "off"}
++    assert both["care_teams"] == [{"clinician_id": str(dr_c.id), "user_id": str(later.id)}]
++    run = await host.command("restore_list", "--compare", "-", stdin=json.dumps(both))
++    assert run.code == 4 and f"todo=yes check=erasure user_id={erased.id} state=live" in run.out
++
++
++async def test_ws03_f7_a_restored_database_writes_no_list_of_its_own(host) -> None:
++    """A real recovery to a new timeline: its list would lack all that only the list from before the restore knows."""
++    moment = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
++    assert (await host.command("restore_list", "--since", moment)).code == 0  # never restored
++    copy = f"/tmp/{host.database}"
++    settings = "-p 5433 -c restore_command=false -c recovery_target_timeline=current -c shared_buffers=16MB"
++    await host._in_container(
++        f"su postgres -c 'pg_basebackup -D {copy} -X stream -c fast && touch {copy}/recovery.signal && "
++        f"pg_ctl -D {copy} -l {copy}.log -w -o \"{settings}\" start'")
++    try:
++        container = host._server.container.get_wrapped_container()
++        container.reload()
++        [network] = container.attrs["NetworkSettings"]["Networks"].values()
++        there = {"POSTGRES_HOST": network["IPAddress"], "POSTGRES_PORT": "5433"}
++        run = await host.command("restore_list", "--since", moment, **there)
++        assert run.code == 2 and run.out == [] and "--also" in run.said and "restored" in run.said
++        run = await host.command("restore_list", "--since", moment, "--first", **there)
++        assert run.code == 0, run.said
++        assert (await host.command("restore_list", "--since", moment, "--also", "-", stdin=run.text, **there)).code == 0
++        await asyncio.sleep(1.1)  # an incident of later on: that restore has nothing to do with it
++        later = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
++        assert (await host.command("restore_list", "--since", later, **there)).code == 0
++    finally:
++        await host._in_container(f"su postgres -c 'pg_ctl -D {copy} -m immediate -w stop'; rm -rf {copy} {copy}.log")
++
++
++async def test_ws03_f7_without_a_list_the_command_still_waits_for_every_erasure(host) -> None:
++    """The host was lost, and support names somebody who was erased in the last minutes."""
++    person = await host.somebody(UserRole.USER)
++    await host.somebody(UserRole.CLINICIAN, is_on_call=True)
++    assert (await host.command("restore_list", "--no-list")).code == 0
++    run = await host.command("erase_accounts", "--user-id", str(person.id), "--operator", "ops.jane", "--confirm")
++    request_id = UUID(run.out[0].rsplit("erasure_request_id=", 1)[1])
++    run = await host.command("restore_list", "--no-list")
++    [line] = run.out
++    assert run.code == 4 and f"user_id={person.id} state=waiting request_id={request_id} services=" in line
++    for service in line.rsplit("=", 1)[1].split(","):
++        await host.state.user_service.handle_erasure_completed(UserErasureCompletedKafkaEvent(
++            user_id=person.id, service_name=service, erasure_request_id=request_id, stores={"rows": 1},
++            completed_at=datetime.now(UTC)))
++    assert (await host.command("restore_list", "--no-list")).code == 0
 diff --git a/tests/scripts/test_state_lock.py b/tests/scripts/test_state_lock.py
 index adf20ac..edceb63 100644
 --- a/tests/scripts/test_state_lock.py

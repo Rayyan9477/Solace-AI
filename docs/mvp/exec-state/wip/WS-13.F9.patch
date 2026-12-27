@@ -15,6 +15,85 @@ index 693bb39..1fb52b8 100644
    user-service: &shipped
      depends_on:
        alloy:
+diff --git a/docs/mvp/exec-state/reports/WS-13.F9-report.md b/docs/mvp/exec-state/reports/WS-13.F9-report.md
+new file mode 100644
+index 0000000..90bb633
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-13.F9-report.md
+@@ -0,0 +1,73 @@
++# WS-13.F9 report: no crisis page is lost at an upgrade, and the operator always finds the person
++
++Status: DONE_WITH_CONCERNS (two files outside the declared files still show the recreate alone, see the hand-offs).
++Base tree `d905547f09ce4a34f2dc94da51d49a7c2819d3d1`; the head tree is in the return value of the lane.
++
++## What changed
++
++| Finding | Change |
++|---|---|
++| events-1 | `docs/runbooks/deploy.md`: new section "Stop the services in order" (autoheal, Caddy, the nine services, then the check for `*_lost`, `*_abandoned`, `*_retry_full` and `*_left_at_stop` lines, and what to do with each: whom to phone, where the user id is). The upgrade, `DEPLOY.md` 6.5, four places in `secrets.md` and two in `alerting.md` link to it. The comment in `docker-compose.observability.yml` is corrected. |
++| crisis-1 | `crisis_lookup.py`: `dead-letters` also shows the `outbox:<service>` groups for the two event types that page, with `consumer_group`; new view `unsent-events` for `event_outbox`; both write `PHI_READ` first. An empty answer says on stderr where the view looked. Runbook section "The event was never sent", the third `psql` query, links from DLQUnresolved and CrisisOutboxBacklog. |
++| crisis-2 | `acknowledge(clinician_id=None)` for an admin, in both repositories and the route: the re-pages stop, the audit row names the admin, `acknowledged_by` stays free for a clinician. |
++| crisis-3, events-5 | `alerting.md`: CrisisOutboxBacklog, DLQUnresolved, ContainerUnhealthy and CrisisRecordLost name all four publishers. The test takes the list from the code (`CrisisDetectedEvent(` or `EventPublishRetrier(` in `services/*/src`). |
++| events-4 | `infrastructure/grafana/loki/rules/solace.yml`: the `failing=now` part needs more than 5 lines in 10 minutes as well. |
++
++Tests: new `services/notification-service/tests/test_ws13_f9_admin_acknowledges.py`; changed `notification_repo_contract.py`,
++`test_ws13_f6_crisis_lookup.py`, `test_ws13_f6_lookup_and_lost_commit_pg.py`, `test_mvp_082_repage_races_pg.py`,
++`test_mvp_036_alert_rules.py`, `test_mvp_114_log_shipping.py`, `test_mvp_352_deploy_runbook.py`, `test_mvp_242_docs_truth.py`.
++
++## RED (before the change)
++
++- crisis-2: 5 failed, 75 passed (three of the new file, two contract checks in memory); the same two checks failed on Postgres.
++- crisis-1: 7 failed, 33 passed in `test_ws13_f6_crisis_lookup.py`; `test_ws13_f9_the_person_is_found_wherever_the_event_was_left` failed on Postgres.
++- crisis-3, events-5, events-4, fragment comment: 7 failed, 77 passed in the two bootstrap files.
++- events-4 on the real Loki and Alertmanager: five lines of one service gave an alert
++  (`{'alertname': 'ConsentClaimUnavailable', 'failing': 'now', 'service': 'personality-service'}`).
++- events-1: 4 document tests failed. On a real compose project (strict graph, 25 dummy containers, compose v5.8.1) the bare
++  `up -d --force-recreate` stopped postgres, kafka and alloy before the first of the nine services, which confirms the finding.
++  That test then failed because the section did not exist.
++
++## GREEN and regression (`SOLACE_REQUIRE_REALINFRA=1`)
++
++| Suite | Result |
++|---|---|
++| `services/notification-service/tests` | 1649 passed, 1 skipped |
++| `tests/realinfra/notification-alert-delivery` | 118 passed (first run 1 failed: `test_the_queries_of_the_runbook_run_on_the_schema` unpacked two queries of the runbook, there are three now; adapted) |
++| `tests/bootstrap/test_mvp_036_alert_rules.py` | 193 passed |
++| `tests/bootstrap/test_mvp_114_log_shipping.py` | 53 passed, with the real pipeline (five lines: no alert; more than five: one group with both parts) |
++| `test_mvp_352_deploy_runbook.py`, `test_mvp_242_docs_truth.py` | 161 passed, with the dummy project; the 2 tests that build the sops image pass after `activate.sh` (without it the build gets a TLS error of the session's proxy) |
++| `tests/deploy` without containers | 1108 passed, 114 skipped, 1 failed: `test_every_compose_block_names_its_files`, fixed (below); that file and four others that read the documents then gave 361 passed, 30 skipped |
++| `test_mvp_044`, `test_mvp_119` (no containers), `test_mvp_039_gen_e2e_env`, `_e2e_helpers`, `_w1_alerting_suite` | all passed |
++
++## Existing assertions that changed (the requirement changed them)
++
++- `test_mvp_114`: the pinned `> 0` of the twin is now the condition of ruling 5; `_alerted_events` accepts one event named twice in a rule.
++- `test_ws13_f6_crisis_lookup`: `consumer_group` is one more column at the end, and the runbook has a third query. `test_mvp_082_repage_races_pg` unpacks and runs three.
++- `test_mvp_242_docs_truth::test_the_upgrade_notes_the_time_that_a_restore_needs`: build and start are two blocks now, because a person must read
++  the check between them. It still asserts build, then time, then start, and also that the stop comes in between.
++- `test_mvp_043_cfn_template::test_every_compose_block_names_its_files` counts five blocks of DEPLOY.md, for the same reason. It was red in the
++  first regression because the new block lacked the two exports; the block has them now.
++
++## Proposed rulings
++
++1. autoheal stops before Caddy - it could start a hung service again after its stop - one more command.
++2. The time for a point-in-time rollback is taken after the services stopped - else a rollback loses the crises stored in the last seconds - none.
++3. `safety.escalation.triggered` counts as a crisis event in both views - the outbox keeps it as a page too (`CRISIS_PAGE_EVENT_TYPES`) - a few more rows.
++4. `unsent-events` also shows a FAILED row that has no dead letter - no other view would show it - none.
++5. An admin who acknowledges a reopened alert clears the earlier clinician's name, as a link does - else no other clinician could be recorded; the
++   earlier one gets the access back with one acknowledgement by id - a clinician may have to acknowledge twice.
++6. The note of an empty answer goes to stderr, only when the table is empty - stdout stays the table alone - none.
++
++## Hand-offs
++
++- `docs/STAGING-BRINGUP.md` section 3 (line 73, "also after every render") and the header of `docker-compose.prod.yml` (line 58) still give the
++  recreate alone for a running strict stack. Neither is declared here. Add the link `runbooks/deploy.md#stop-the-services-in-order`, then add
++  both files to `test_the_services_stop_before_a_running_stack_is_recreated`.
++- WS-03.F7 changes the Rollback section of `deploy.md`; this lane did not touch it (it stops with `down`, which has the right order).
++
++## Not verified
++
++- The stop order ran with dummy containers on the real dependency graph, not with the real images and not on the AWS host.
++- That the real services finish their last writes within 60 seconds is covered by their own suites, not here.
++- No mail was read for events-4: Alertmanager held no alert for five lines, and one group with both parts for more than five.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index ac1f846..abb0c4f 100644
 --- a/docs/runbooks/alerting.md
@@ -182,10 +261,10 @@ index c5969be..b1ababa 100644
  
  ## Configuration
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
-index 60114c8..db78002 100644
+index 60114c8..739d69c 100644
 --- a/docs/runbooks/deploy.md
 +++ b/docs/runbooks/deploy.md
-@@ -30,6 +30,57 @@ a second, empty project next to the live one.
+@@ -30,6 +30,58 @@ a second, empty project next to the live one.
  4. Send the test alert ([alerting](alerting.md)), provision the clinicians
     ([clinician onboarding](clinician-onboarding.md)) and do one restore drill ([backup and restore](backup-restore.md)).
  
@@ -199,7 +278,8 @@ index 60114c8..db78002 100644
 +From the first stop until every service is healthy again, nobody can write and nobody is paged. Tell the on-call clinical lead
 +first, and choose a quiet hour.
 +
-+1. The database, the broker and the log pipeline must work, because the services store and report what they still hold:
++1. Set the two exports from the top of this page, in the shell that you go on with: without them compose does not know autoheal, Loki
++   and Alloy. The database, the broker and the log pipeline must work, because the services store and report what they still hold:
 +
 +   ```bash
 +   cd /opt/solace
@@ -243,7 +323,7 @@ index 60114c8..db78002 100644
  ## Upgrade
  
  Give every release its own image tag, so that the images of the release before stay on the host. `SOLACE_IMAGE_TAG` is
-@@ -55,11 +106,18 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -55,11 +107,18 @@ read by compose only. While the services are recreated nobody is paged, so tell
     docker compose config | head -1
     ```
  
@@ -263,7 +343,7 @@ index 60114c8..db78002 100644
     date -u +%Y-%m-%dT%H:%M:%SZ      # write down the time of the first start: a rollback of the database goes back to it
     docker compose up -d --force-recreate
     docker compose ps -a
-@@ -67,7 +125,8 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -67,7 +126,8 @@ read by compose only. While the services are recreated nobody is paged, so tell
  
     The start applies the migrations. The time from before it is the one value that a rollback after a schema change needs.
     **When you repeat the start, keep the time of the first one**, also with a corrected release: from then on the migration is in the
@@ -319,10 +399,10 @@ index 34bc406..a8d6531 100644
  ```bash
  docker compose up -d --force-recreate --wait postgres
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
-index 318f936..844a654 100644
+index 318f936..9c6c9ab 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
 +++ b/infrastructure/aws-staging/DEPLOY.md
-@@ -735,13 +735,22 @@ cd /opt/solace
+@@ -735,13 +735,24 @@ cd /opt/solace
  export COMPOSE_ENV_FILES=/etc/solace/staging.env
  export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
  docker compose build
@@ -335,6 +415,8 @@ index 318f936..844a654 100644
 +
 +```bash
 +cd /opt/solace
++export COMPOSE_ENV_FILES=/etc/solace/staging.env
++export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
  docker compose up -d --force-recreate
  docker compose ps -a
  ```
@@ -955,6 +1037,19 @@ index 4d2cbd3..a001a99 100644
  
  
  @pytest.mark.integration
+diff --git a/tests/deploy/test_mvp_043_cfn_template.py b/tests/deploy/test_mvp_043_cfn_template.py
+index 66dc675..5c6f952 100644
+--- a/tests/deploy/test_mvp_043_cfn_template.py
++++ b/tests/deploy/test_mvp_043_cfn_template.py
+@@ -418,7 +418,7 @@ def test_every_compose_block_names_its_files():
+     # each block may be pasted into a new session. Without the exports compose loads only the base file, says nothing, and
+     # does not know pg-backup
+     blocks = _host_blocks()
+-    assert len(blocks) == 4
++    assert len(blocks) == 5   # the build and the start are two: the services stop in order between them (WS-13.F9)
+     for block in blocks:
+         first = re.search(r"^[^#\n]*\bdocker compose\b", block, re.M).start()
+         assert all(0 <= block.find(line + "\n") < first for line in FILES), block
 diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
 index 36a98e8..f8b7a8e 100644
 --- a/tests/deploy/test_mvp_242_docs_truth.py
@@ -1146,6 +1241,19 @@ index 9b4e328..548720d 100644
 +    assert BACKENDS <= set(after) and not {"caddy", *APP_SERVICES} & set(after), after
 +    states = dict(line.split() for line in dummies.bash("docker compose ps -a --format '{{.Service}} {{.State}}'").splitlines())
 +    assert {states[name] for name in ("caddy", "autoheal", *APP_SERVICES)} == {"running"}
+diff --git a/tests/realinfra/notification-alert-delivery/test_mvp_082_repage_races_pg.py b/tests/realinfra/notification-alert-delivery/test_mvp_082_repage_races_pg.py
+index 1284dba..7bf57c8 100644
+--- a/tests/realinfra/notification-alert-delivery/test_mvp_082_repage_races_pg.py
++++ b/tests/realinfra/notification-alert-delivery/test_mvp_082_repage_races_pg.py
+@@ -142,6 +142,7 @@ async def test_if09_the_gauge_is_the_count_of_the_database(replicas) -> None:
+ async def test_the_queries_of_the_runbook_run_on_the_schema(replicas, pg_migrated) -> None:
+     alert_id = await replicas.page_one()
+     runbook = Path(__file__).resolve().parents[3] / "docs" / "runbooks" / "crisis-escalation.md"
+-    open_alerts, dead_letters = re.findall(r'psql -U postgres -d solace -c "([^"]+)"', runbook.read_text(encoding="utf-8"))
++    open_alerts, dead_letters, unsent_events = re.findall(r'psql -U postgres -d solace -c "([^"]+)"', runbook.read_text(encoding="utf-8"))
+     assert alert_id in {row["alert_id"] for row in await pg_migrated.superuser_fetch(open_alerts)}
+     await pg_migrated.superuser_fetch(dead_letters)
++    await pg_migrated.superuser_fetch(unsent_events)
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py
 index b2e085e..0a6d33c 100644
 --- a/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py

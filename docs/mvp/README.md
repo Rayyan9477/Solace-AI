@@ -6,15 +6,16 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-27 06:50 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-27 07:50 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 to W4 are landed on the session branch `claude/sleepy-bell-1va8qc`. W4 landed as `514cabe` (06:50 UTC), with every finished W5 task. W5 is in its final checks. `main` is `1a720d3` and is untouched; no merge to `main`, no pull request, no deploy; clinical sign-off later.
-- **Tracker (set by the controller):** 330 of 334 done. Two in review (WS-01.11 coverage floors; WS-05.19 AWS gate run), one in progress (WS-03.15 removal half), one to do (WS-12.13, owner).
-- **W4 barrier:** test round in 3 parts, 0 failed on the landing tree. Final live run 61 of 61. Crisis parts on the landing tree 18 of 18. Dev and strict boot, chat, logs and privacy 134 of 134. Restart proof 15 of 15. Loss check against the branch: 418 files, none deleted, one small loss found and restored (audit row of a refused password change).
-- **The W4 patches (`pending/`, including `W4-JOIN-*`) and `wip/W4-TREE-with-fixes.patch.gz` have landed. Never apply them again.**
-- **Running:** coverage of all unit suites on `514cabe` (floors for WS-01.11); the bug-finding round over W4 and W5 (`w4-w5-bug-round`); WS-12.F5 closing round 3 (word list increment).
-- **Left:** the fixes of the bug round, the coverage floors, the word list increment, one last live pass.
-- **Waiting for the owner:** WS-12.13 with the removal half of WS-03.15; X-01 and X-07 (AWS, custodians); X-03; X-05 (named on-call clinicians; blocks go-live); X-06 (legal); X-08.
+- **Phase:** W0 to W4 are landed on the session branch (W4 as `514cabe`, 06:50 UTC). HEAD is `6d46b78`. W5 is in its final stage. `main` is `1a720d3` and is untouched; no merge to `main`, no pull request, no deploy; clinical sign-off later.
+- **Tracker (set by the controller):** 330 of 334 done; 2 in review (WS-01.11 coverage floors; WS-05.19 AWS gate run); 1 in progress (WS-03.15 removal half); 1 to do (WS-12.13, owner).
+- **Never apply again:** the W4 patches in `pending/` (including `W4-JOIN-*`) and `wip/W4-TREE-with-fixes.patch.gz`. They have landed.
+- **Bug round over W4 and W5 (done):** 24 findings, 23 real, 8 important. `data-3` and `data-4` fixed by the controller; `therapy-3` refuted.
+- **Fix lanes running** (worktrees on `02416cb`): WS-03.F7 (restore and rollback, Opus); WS-13.F9 (upgrade order, unsent crisis events, admin acknowledgement, Opus); WS-15.F5 (how long a risk changes the therapy, one session id per chat, Opus); WS-18.F2 (analytics erasure, release gate, decay, Sonnet).
+- **Also running:** WS-12.F5 closing round 3 (word list); coverage of all unit suites on `514cabe`.
+- **Left:** the joins in `w4fix`, the test groups, one live pass, the coverage floors of WS-01.11, the landing. Expected late evening Pakistan time on 27 December.
+- **Waiting for the owner:** WS-12.13 with the removal half of WS-03.15; X-01 and X-07 (AWS, custodians); X-03; X-05 (blocks go-live); X-06 (legal); X-08.
 
 ## Progress
 

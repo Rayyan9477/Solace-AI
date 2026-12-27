@@ -43,6 +43,66 @@ index 3c17c69..e63c145 100644
  - No service publishes `session.message.received`, so the analytics reports
    count no messages.
  
+diff --git a/docs/mvp/exec-state/reports/WS-18.F2-report.md b/docs/mvp/exec-state/reports/WS-18.F2-report.md
+new file mode 100644
+index 0000000..972486b
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.F2-report.md
+@@ -0,0 +1,54 @@
++# WS-18.F2 report
++
++Status: DONE_WITH_CONCERNS. Base tree `102e5449a483b2fb165ee79a695f9440d2a59ee7`; the head tree is checkpoint "WS-18.F2:head".
++
++## What changed
++- **data-1.** analytics subscribes `solace-group-erasure-analytics-service` to `user.deleted` (`analytics/src/erasure.py`, `main.py`), deletes the event rows of its groups and reports `user.erasure.completed` with `event_tables`. `erase_user_events` has `holds_crisis_pages` (default True, unchanged for everybody else); analytics passes False, so a parked dead letter of a crisis event goes too. `analytics-service` is in `EXPECTED_ERASURE_SERVICES`. Contract files `user__analytics`, `analytics__user`.
++- **data-2.** `test_list_templates`: its app had no `notification_service` (503); the fixture sets it, the marker is gone. New check in `test_release_gate.py`: every unconditional skip in a planned suite needs an `EXCUSED_SKIPS` entry. PRR.md says nothing false after the fix, so it is unchanged.
++- **clinical-2.** KNOWN-LIMITATIONS 2.5, the env-contract note and the rendered `.env.example` say that no decay runs and that the switch alone has no effect.
++
++## Old erasures
++A request stores its own `expected_services`, so one made with the seven still closes with seven reports; analytics' report on it is logged as unexpected and ignored. Repeats send `user.deleted` again, so analytics erases for those users too (and its new group reads `solace.users` from the earliest offset).
++
++## RED (before the code)
++- analytics new file: `1 failed, 3 errors` (no `wire_analytics_erasure`, no erasure group in the lifespan).
++- user-service: `3 failed, 35 passed` (expected list, new request complete without analytics, contracts set).
++- release gate: `...test_api.py::test_list_templates: Integration test - requires full app setup` unexcused.
++- docs truth, decay: `1 failed`.
++- The old-request case and `tests/contracts` passed already (guards). The realinfra file was written after the code; its RED is mutation M1.
++
++## Mutations (on a copy, removed afterwards)
++M1 handler keeps crisis pages: unit and realinfra red. M2 not wired in the lifespan: red. M3 the plane ignores the flag: red. M4 failure swallowed: red.
++
++## GREEN and regression
++analytics 680 passed; user-service 2840; notification test_api 17; contracts 141; release_gate + docs_truth + env_contract 246; solace_events 2274; bootstrap 757 passed, 185 skipped (not changed by this lane, not checked further); privacy suite + erasure consumer 276; realinfra personality-analytics 30; realinfra accounts-roster-consent-erasure 231.
++
++## Test setup that had to follow (assertions kept unless said)
++- `analytics-service` was the example of an unexpected service: now `config-service` (user-service fanout, realinfra fanout).
++- Expected values that follow the required change: the expected list (test renamed), 7 to 8 and 6 to 7 in the realinfra fanout, the erasing services of the contract tests and the E2E privacy suite.
++
++## Proposed rulings
++1. analytics writes no audit row for its erasure - it has no audit trail by design (`audited=False`, pinned by three tests); user-service records the report - cost if wrong: one erasure step without its own audit row; make analytics audited.
++2. analytics deletes unresolved dead letters of crisis events too - they are redriven to the analytics handler only, so they page nobody - cost if wrong: one dashboard count lost.
++3. No cleanup for analytics dead letters of accounts whose erasure finished before this change and whose event left the topic - pre-pilot, no real users - cost if wrong: rows of deleted users stay until someone deletes them.
++
++## Hand-offs
++- Integrator: tick handoffs.md line 573. analytics must be deployed together with user-service; without it new erasures stay `fanout`.
++- WS-12.13 (list only): `analytics/src/erasure.py` ClickHouse functions are still wired nowhere.
++
++## Not verified
++No live compose or E2E run (the eight-service erasure has not run against a real broker end to end). `tests/realinfra/event-plane` and the other service suites were not re-run (the new argument defaults to the old behaviour).
++
++## Fix round 1
++All three findings are closed. No product code changed in this round.
++
++- **SPEC-1 (watch not pinned).** The lifespan test also asserts that `consumer:solace-group-erasure-analytics-service` is a background task of the runtime, and that it is the plane's own task, and that `event_plane_drain` (`plane.stop`) is a shutdown closer. RED by mutation on a copy (`watch_late_consumer` dropped): `1 failed, 3 passed`.
++- **SPEC-2 (finder too narrow).** `_unconditional_skips` now reads fixtures, the setup and teardown functions of pytest and unittest, and `pytest_runtest_*` hooks; it resolves imported and renamed names (`from pytest import skip as no`, `import pytest as pt`, `mark`), named markers, `skipTest`, `SkipTest`, `pytest.skip.Exception`, `skipIf(True)`, `skipUnless(False)`, and a skip in a `with` block. It no longer reports a skip after an earlier `return`, inside `pytest.raises`, or with a condition written as text. The check also reads the helpers of a suite, the conftest files above it and `src/solace_testing`, not only `test_*.py`. RED: 21 of the 26 new finder cases failed (the other 5 are guards), and the case for the files read failed too. Fixtures planted on a copy in `solace_testing/fixtures.py`, `tests/conftest.py` and an analytics test: all three reported. The tree itself has none.
++  - Limit: a helper that a test always calls is not followed (it is in the docstring).
++- **CRITICAL-2 (README).** `tests/contracts/README.md` names the eight services and says what analytics holds. New test: the section names exactly `PHI_SERVICES`. RED: `1 failed, 30 passed`.
++
++`tests/contracts/README.md` was not among the declared files; the finding asks for the edit.
++
++Regression: analytics 680; user-service 2840; notification test_api 17; contracts 142; release gate + docs truth + env contract 273; realinfra personality-analytics 30; realinfra accounts-roster-consent-erasure 231. All passed. No containers or volumes left.
++
++Found, not changed (older than this task): the ingestion group `solace-group-analytics` is subscribed after the runtime starts and is not passed to `watch_late_consumer`, so `/live` does not report its consumer task when it dies. Seen in the task list of the running lifespan. Hand-off: decide whether `/live` should watch it as well.
 diff --git a/services/analytics-service/src/erasure.py b/services/analytics-service/src/erasure.py
 index 3112ccd..66dd666 100644
 --- a/services/analytics-service/src/erasure.py
@@ -193,10 +253,10 @@ index 1b772e5..37fd849 100644
  
 diff --git a/services/analytics-service/tests/test_ws18_f2_erasure.py b/services/analytics-service/tests/test_ws18_f2_erasure.py
 new file mode 100644
-index 0000000..47080d8
+index 0000000..f81ac51
 --- /dev/null
 +++ b/services/analytics-service/tests/test_ws18_f2_erasure.py
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,109 @@
 +"""WS-18.F2 (W45-data-1): analytics erases what its consumer groups hold about a deleted user, and reports it."""
 +from __future__ import annotations
 +
@@ -297,10 +357,15 @@ index 0000000..47080d8
 +    assert str(user_id) not in record.error_message and "event_tables" in record.error_message
 +
 +
-+def test_ws18_f2_the_lifespan_subscribes_the_erasure_consumer() -> None:
++def test_ws18_f2_the_lifespan_subscribes_the_erasure_consumer_and_watches_it() -> None:
++    """Without the watch, ``/live`` stays green when the consumer dies, and every new erasure stays in ``fanout``."""
++    task_name = f"consumer:{ERASURE_GROUP}"
 +    with TestClient(analytics_main.app):
 +        runtime = analytics_main.app.state.runtime
-+        assert ERASURE_GROUP in runtime.event_plane._groups
++        plane = runtime.event_plane
++        assert ERASURE_GROUP in plane._groups
++        assert runtime._background_tasks[task_name] is plane.long_running_tasks()[task_name]
++        assert ("event_plane_drain", plane.stop) in runtime._shutdown_closers
 diff --git a/services/notification-service/tests/test_api.py b/services/notification-service/tests/test_api.py
 index 3025eee..a9d4976 100644
 --- a/services/notification-service/tests/test_api.py
@@ -480,6 +545,30 @@ index 15b4c1f..ff2192e 100644
      logger.info("user_event_rows_erased", service=plane.service_name, rows=deleted)
      if kept:
          logger.warning("erasure_kept_unsent_crisis_rows", service=plane.service_name, rows=kept)
+diff --git a/tests/contracts/README.md b/tests/contracts/README.md
+index 526fcb8..a8d547b 100644
+--- a/tests/contracts/README.md
++++ b/tests/contracts/README.md
+@@ -96,13 +96,16 @@ orchestrator, safety, therapy and diagnosis services, and `safety.escalation.tri
+ 
+ ## The erasure chain (W3)
+ 
+-`events/` also pins the IF-16 erasure fan-out (D-24): `user.deleted` from user-service into each of the seven PHI
+-services (`user__<svc>/`), and each service's `user.erasure.completed` back into user-service (`<svc>__user/`).
++`events/` also pins the IF-16 erasure fan-out (D-24): `user.deleted` from user-service into each service that holds data
++of a user (`user__<svc>/`), and each service's `user.erasure.completed` back into user-service (`<svc>__user/`). They are
++`orchestrator-service`, `safety-service`, `therapy-service`, `diagnosis-service`, `memory-service`,
++`personality-service`, `notification-service` and `analytics-service`. The last one has no PHI store (D-18): it holds
++only event rows, above all dead letters that name a user (WS-18.F2), so its example has no store but `event_tables`.
+ The deletion carries the erasure request id in `metadata.correlation_id`. A completion repeats it there and in
+ `erasure_request_id`, names its service in `service_name` and `metadata.source_service`, names the deletion's
+ event id in `metadata.causation_id`, and counts per store in `stores`. `solace.users` keeps events for days and
+ the user id stays in them, so both carry ids and counts only. user-service verifies its event in its own suite,
+-and each PHI service verifies its completion; `expected_failures.yaml` lists the services that do not yet.
++and each of these services verifies its completion; `expected_failures.yaml` lists the services that do not yet.
+ 
+ No rule names the stores, so a completion test also asserts `set(report.stores) == set(contract.example["stores"])` in
+ the same file; `test_contract_coverage.py` refuses a check without it. A task that adds, renames or drops an erasure store
 diff --git a/tests/contracts/events/analytics__user/user.erasure.completed.json b/tests/contracts/events/analytics__user/user.erasure.completed.json
 new file mode 100644
 index 0000000..868ff84
@@ -574,10 +663,10 @@ index 7813498..a4ab328 100644
  THREAD, SESSION = "00000000-0000-4000-b000-000000000001", "00000000-0000-4000-c000-000000000001"
  CRISIS = {"level": "HIGH", "categories": ["self_harm"], "resources_version": "test-1",
 diff --git a/tests/contracts/test_event_contract_files.py b/tests/contracts/test_event_contract_files.py
-index dd406ab..243b488 100644
+index dd406ab..f7b9a3f 100644
 --- a/tests/contracts/test_event_contract_files.py
 +++ b/tests/contracts/test_event_contract_files.py
-@@ -3,7 +3,8 @@
+@@ -3,12 +3,14 @@
  Every file is a real ``to_dict()`` output of its ``EVENT_REGISTRY`` class whose IF-06 rules hold, and the
  crisis chain names every producer that can page notification-service. Producers verify their real events
  against these files with ``verify_event_producer``; notification verifies its handler with
@@ -587,7 +676,13 @@ index dd406ab..243b488 100644
  service's ``user.erasure.completed`` back into user-service. Synthetic data only.
  """
  from __future__ import annotations
-@@ -21,7 +22,7 @@ pytestmark = pytest.mark.contract  # the contract tier runs tests/contracts with
+ 
+ import json
++import re
+ from collections import defaultdict
+ from pathlib import Path
+ 
+@@ -21,7 +23,7 @@ pytestmark = pytest.mark.contract  # the contract tier runs tests/contracts with
  CONTRACTS = Path(__file__).resolve().parent
  CRISIS_EVENTS = {"safety.crisis.detected", "safety.escalation.triggered", "safety.assessment.completed"}
  PHI_SERVICES = {"orchestrator-service", "safety-service", "therapy-service", "diagnosis-service", "memory-service",
@@ -596,7 +691,7 @@ index dd406ab..243b488 100644
  # The stores each service reports (D-24). Every one also erases its own event rows.
  ERASURE_STORES = {
      "orchestrator-service": {"orchestrator_checkpoints", "orchestrator_threads"},
-@@ -33,6 +34,7 @@ ERASURE_STORES = {
+@@ -33,6 +35,7 @@ ERASURE_STORES = {
      "personality-service": {"personality_postgres"},
      "notification-service": {"notification_delivery_records", "notification_risk_windows",
                               "crisis_episodes_pseudonymized"},
@@ -604,7 +699,21 @@ index dd406ab..243b488 100644
  }
  
  
-@@ -103,7 +105,7 @@ def test_erasure_chain_contracts_carry_their_rules():
+@@ -90,6 +93,13 @@ def test_erasure_chain_covers_every_phi_service():
+     assert {c.producer for c in deleted} == {c.consumer for c in completed} == {"user-service"}
+ 
+ 
++def test_the_guide_names_every_service_of_the_erasure_chain():
++    """Who adds a participant follows the README: a service that it leaves out is taken for one that does not belong."""
++    guide = (CONTRACTS / "README.md").read_text(encoding="utf-8")
++    section = guide.split("## The erasure chain", 1)[1].split("\n## ", 1)[0]
++    assert set(re.findall(r"`([a-z]+-service)`", section)) == PHI_SERVICES
++
++
+ def test_erasure_chain_contracts_carry_their_rules():
+     deleted, completed = _erasure_chain()
+     assert deleted and completed
+@@ -103,7 +113,7 @@ def test_erasure_chain_contracts_carry_their_rules():
  
  
  def test_erasure_chain_examples_are_one_request():
@@ -633,10 +742,10 @@ index 36a98e8..9768d61 100644
 +                if e["name"] == "MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL")["notes"]
 +    assert "has no effect" in note
 diff --git a/tests/e2e/test_release_gate.py b/tests/e2e/test_release_gate.py
-index 2cf26f6..9d89d3d 100644
+index 2cf26f6..cdda4a7 100644
 --- a/tests/e2e/test_release_gate.py
 +++ b/tests/e2e/test_release_gate.py
-@@ -979,3 +979,87 @@ def test_release_gate_wrapper_preflights_first_and_labels_rehearsals():
+@@ -979,3 +979,177 @@ def test_release_gate_wrapper_preflights_first_and_labels_rehearsals():
          (at,) = [i for i, line in enumerate(lines) if command in line.replace("\\", "/") and line.startswith("&")]
          assert lines[at + 1] == stop
      assert "exit $LASTEXITCODE" in script and "D:\\" not in script and script.isascii()
@@ -645,48 +754,89 @@ index 2cf26f6..9d89d3d 100644
 +# --------------------------------------------------------------------------- unconditional skips (WS-18.F2)
 +
 +
-+def _skip_reason(node: ast.AST) -> str | None:
-+    """The reason of a ``skip`` marker, or of ``skipif`` with a constant true condition; None for anything else."""
-+    call = node if isinstance(node, ast.Call) else None
-+    target = call.func if call else node
-+    name = ast.unparse(target)
-+    if name in ("pytest.mark.skipif", "mark.skipif"):
-+        if not (call and call.args and isinstance(call.args[0], ast.Constant) and call.args[0].value):
-+            return None
-+    elif name not in ("pytest.mark.skip", "mark.skip", "unittest.skip", "skip"):
-+        return None
-+    values = [k.value for k in call.keywords if k.arg == "reason"] if call else []
-+    values += [a for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str)] if call else []
-+    return values[0].value if values and isinstance(values[0], ast.Constant) else ""
++#: what pytest and unittest run before or after a case, beside the fixtures
++_AROUND_A_CASE = re.compile(r"(setup|teardown)_(module|class|method|function)|(setUp|tearDown)(Class|Module)?"
++                            r"|async(SetUp|TearDown)|pytest_runtest_(setup|call|teardown)")
++_SKIP_CALLS = {"pytest.skip"}
++_SKIP_ERRORS = {"unittest.SkipTest", "unittest.case.SkipTest", "pytest.skip.Exception"}
++_SKIP_IF = {"pytest.mark.skipif": True, "unittest.skipIf": True, "unittest.skipUnless": False}
++
++
++def _text(call: ast.expr) -> str:
++    """The reason in a skip: the keyword, or else the first text argument."""
++    if not isinstance(call, ast.Call):
++        return ""
++    values = [*(k.value for k in call.keywords if k.arg in ("reason", "msg")), *call.args]
++    return next((v.value for v in values if isinstance(v, ast.Constant) and isinstance(v.value, str)), "")
++
++
++def _returns(node: ast.AST) -> bool:
++    """A ``return`` of this function itself, at any depth: what follows it does not always run."""
++    inner = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda
++    return isinstance(node, ast.Return) or (
++        not isinstance(node, inner) and any(_returns(child) for child in ast.iter_child_nodes(node)))
 +
 +
 +def _unconditional_skips(source: str) -> list[tuple[str, str]]:
-+    """``(name, reason)`` of every skip that no condition guards: a marker, or a call that always runs."""
++    """``(name, reason)`` of every skip that no condition guards: a marker, or a skip that always runs in a module, a
++    test, a fixture or a setup or teardown. A helper that a test calls is not followed."""
++    tree = ast.parse(source)
++    imported: dict[str, str] = {}   # the name in this module -> the full name
++    for node in ast.walk(tree):
++        if isinstance(node, ast.Import):
++            imported |= {a.asname: a.name for a in node.names if a.asname}
++        elif isinstance(node, ast.ImportFrom):
++            imported |= {a.asname or a.name: f"{node.module}.{a.name}" for a in node.names}
++    markers = {t.id: node.value for node in tree.body if isinstance(node, ast.Assign)
++               for t in node.targets if isinstance(t, ast.Name)}   # later = pytest.mark.skip(...)
 +    found: list[tuple[str, str]] = []
 +
-+    def _calls(body: list, name: str) -> None:
-+        for statement in body:  # direct statements only: a call under ``if`` or ``try`` has a condition
-+            value = getattr(statement, "value", None)
-+            if isinstance(value, ast.Call) and ast.unparse(value.func) in ("pytest.skip", "unittest.skip"):
-+                reasons = [a.value for a in [*value.args, *(k.value for k in value.keywords)]
-+                           if isinstance(a, ast.Constant) and isinstance(a.value, str)]
-+                found.append((name, reasons[0] if reasons else ""))
++    def _name(node: ast.expr) -> str:
++        head, dot, rest = ast.unparse(node.func if isinstance(node, ast.Call) else node).partition(".")
++        return imported.get(head, head) + dot + rest
 +
-+    tree = ast.parse(source)
-+    _calls(tree.body, "<module>")
++    def _marks(name: str, nodes: list[ast.expr]) -> None:
++        for node in nodes:
++            node = markers.get(node.id, node) if isinstance(node, ast.Name) else node
++            kind = _name(node)
++            if kind in _SKIP_IF:   # a text is a condition that pytest evaluates, so only another constant decides here
++                given = [*node.args, *(k.value for k in node.keywords if k.arg == "condition")] \
++                    if isinstance(node, ast.Call) else []
++                condition = given[0] if given else None
++                if not isinstance(condition, ast.Constant) or isinstance(condition.value, str) \
++                        or bool(condition.value) is not _SKIP_IF[kind]:
++                    continue
++            elif kind not in ("pytest.mark.skip", "unittest.skip"):
++                continue
++            found.append((name, _text(node)))
++
++    def _calls(name: str, body: list[ast.stmt]) -> None:
++        for statement in body:   # direct statements only: what is under ``if`` or ``try`` has a condition
++            value = getattr(statement, "value", None)
++            if isinstance(value, ast.Call) and (_name(value) in _SKIP_CALLS or _name(value).endswith(".skipTest")):
++                found.append((name, _text(value)))
++            elif isinstance(statement, ast.Raise) and statement.exc and _name(statement.exc) in _SKIP_ERRORS:
++                found.append((name, _text(statement.exc)))
++            elif isinstance(statement, ast.With | ast.AsyncWith) and not any(
++                    re.search(r"(?i)(raises|suppress)$", _name(item.context_expr)) for item in statement.items):
++                _calls(name, statement.body)
++            if _returns(statement):
++                return
++
++    _calls("<module>", tree.body)
 +    for node in ast.walk(tree):
 +        if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
-+            found += [(node.name, r) for r in map(_skip_reason, node.decorator_list) if r is not None]
-+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith("test_"):
-+                _calls(node.body, node.name)
++            _marks(node.name, node.decorator_list)
++            if not isinstance(node, ast.ClassDef) and (
++                    node.name.startswith("test_") or _AROUND_A_CASE.fullmatch(node.name)
++                    or any(_name(d) in ("pytest.fixture", "pytest_asyncio.fixture") for d in node.decorator_list)):
++                _calls(node.name, node.body)
 +        elif isinstance(node, ast.Assign | ast.AnnAssign) and node.value is not None:
 +            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
 +            if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets):
-+                marks = node.value.elts if isinstance(node.value, ast.List | ast.Tuple) else [node.value]
-+                found += [("<module>", r) for r in map(_skip_reason, marks) if r is not None]
++                _marks("<module>", node.value.elts if isinstance(node.value, ast.List | ast.Tuple) else [node.value])
 +        elif isinstance(node, ast.keyword) and node.arg == "marks":  # pytest.param(..., marks=...)
-+            marks = node.value.elts if isinstance(node.value, ast.List | ast.Tuple) else [node.value]
-+            found += [("<param>", r) for r in map(_skip_reason, marks) if r is not None]
++            _marks("<param>", node.value.elts if isinstance(node.value, ast.List | ast.Tuple) else [node.value])
 +    return found
 +
 +
@@ -704,20 +854,69 @@ index 2cf26f6..9d89d3d 100644
 +    ("def test_a():\n    if not docker():\n        pytest.skip('no docker')", []),
 +    ("def _need_docker():\n    pytest.skip('called under a condition')", []),
 +    ('S = "@pytest.mark.skip\\ndef test_a(): pass"', []),
++    ("@pytest.fixture\ndef db():\n    pytest.skip('later')", [("db", "later")]),
++    ("@pytest.fixture(autouse=True)\ndef db():\n    pytest.skip('later')\n    yield", [("db", "later")]),
++    ("@pytest_asyncio.fixture\nasync def db():\n    pytest.skip('later')", [("db", "later")]),
++    ("from pytest import fixture\n@fixture\ndef db():\n    pytest.skip('later')", [("db", "later")]),
++    ("class TestA:\n    def setup_method(self):\n        pytest.skip('later')", [("setup_method", "later")]),
++    ("def setup_module():\n    pytest.skip('later')", [("setup_module", "later")]),
++    ("class A(TestCase):\n    def setUp(self):\n        self.skipTest('later')", [("setUp", "later")]),
++    ("class A(TestCase):\n    async def asyncSetUp(self):\n        self.skipTest('later')", [("asyncSetUp", "later")]),
++    ("def pytest_runtest_setup(item):\n    pytest.skip('later')", [("pytest_runtest_setup", "later")]),
++    ("from pytest import skip\ndef test_a():\n    skip('later')", [("test_a", "later")]),
++    ("from pytest import skip as no\ndef test_a():\n    no('later')", [("test_a", "later")]),
++    ("import pytest as pt\n@pt.mark.skip(reason='later')\ndef test_a(): pass", [("test_a", "later")]),
++    ("from pytest import mark\n@mark.skip(reason='later')\ndef test_a(): pass", [("test_a", "later")]),
++    ("from unittest import skip\n@skip('later')\ndef test_a(): pass", [("test_a", "later")]),
++    ("later = pytest.mark.skip(reason='later')\n@later\ndef test_a(): pass", [("test_a", "later")]),
++    ("def test_a():\n    raise unittest.SkipTest('later')", [("test_a", "later")]),
++    ("from unittest import SkipTest\ndef test_a():\n    raise SkipTest", [("test_a", "")]),
++    ("def test_a():\n    raise pytest.skip.Exception('later')", [("test_a", "later")]),
++    ("@unittest.skipIf(True, 'later')\ndef test_a(): pass", [("test_a", "later")]),
++    ("@unittest.skipUnless(False, 'later')\ndef test_a(): pass", [("test_a", "later")]),
++    ("def test_a():\n    with stack():\n        pytest.skip('later')", [("test_a", "later")]),
++    ("@pytest.fixture\ndef db():\n    if docker():\n        return 1\n    pytest.skip('no docker')", []),
++    ("@pytest.fixture\ndef db():\n    def f(): return 1\n    pytest.skip('later')", [("db", "later")]),
++    ("def test_a():\n    with pytest.raises(pytest.skip.Exception):\n        pytest.skip('expected')", []),
++    ("@pytest.mark.skipif('sys.platform == \"win32\"', reason='posix')\ndef test_a(): pass", []),
++    ("def skip(text): ...\ndef test_a():\n    skip('not the one of pytest')", []),
 +], ids=["marker", "bare-marker", "class", "unittest", "skipif-true", "module-mark", "param", "module-call",
-+        "test-body", "condition", "conditional-call", "helper", "text"])
++        "test-body", "condition", "conditional-call", "helper", "text", "fixture", "fixture-options", "async-fixture",
++        "imported-fixture", "setup-method", "setup-module", "setUp-skipTest", "asyncSetUp", "runtest-hook",
++        "imported-skip", "renamed-skip", "renamed-pytest", "imported-mark", "imported-unittest-skip", "named-marker",
++        "SkipTest", "bare-SkipTest", "skip-exception", "skipIf-true", "skipUnless-false", "with", "after-a-return",
++        "after-an-inner-return", "expected-skip", "condition-as-text", "own-skip"])
 +def test_the_finder_of_unconditional_skips(source, expected):
 +    assert _unconditional_skips(source) == expected
 +
 +
++def _suite_sources() -> set[str]:
++    """The Python files where a skip of a planned suite can stand: its modules, conftest files and helpers, the conftest
++    files above it, and the shared fixtures of ``solace_testing``."""
++    roots = [s.suite for s in release_gate.plan(environment="staging", runs=1)] + ["src/solace_testing"]
++    found = set()
++    for path in REPO.rglob("*.py"):
++        parts = path.relative_to(REPO).parts
++        name = "/".join(parts)
++        if any(p.startswith(".") for p in parts):
++            continue
++        if any(name == r or name.startswith(r + "/") for r in roots) or (
++                parts[-1] == "conftest.py" and any(r.startswith("/".join((*parts[:-1], ""))) for r in roots)):
++            found.add(name)
++    return found
++
++
++def test_the_sources_of_a_planned_suite_are_its_modules_and_the_shared_fixtures():
++    found = _suite_sources()
++    assert {"tests/conftest.py", "tests/bootstrap/conftest.py", "src/solace_testing/fixtures.py",
++            "tests/e2e/crisis_phrases_e2e.py", "services/notification-service/tests/test_api.py"} <= found
++    assert _repo_test_dirs() <= found and not any(f.startswith((".", "docs/")) for f in found)
++
++
 +def test_every_unconditional_skip_of_a_planned_suite_is_excused():
 +    """The gate fails on a skip that ``EXCUSED_SKIPS`` does not name, so one that always happens blocks it for good."""
-+    suites = [s.suite for s in release_gate.plan(environment="staging", runs=1)]
 +    unexcused = []
-+    for path in sorted(_repo_test_dirs() | {f.relative_to(REPO).as_posix() for f in REPO.glob("**/conftest.py")
-+                                             if not any(p.startswith(".") for p in f.relative_to(REPO).parts)}):
-+        if not any(path == s or path.startswith(s + "/") for s in suites):
-+            continue
++    for path in sorted(_suite_sources()):
 +        module = path.removesuffix(".py").replace("/", ".")
 +        for name, reason in _unconditional_skips((REPO / path).read_text(encoding="utf-8-sig")):
 +            if not any(e.module == module and e.reason == reason and e.case in name

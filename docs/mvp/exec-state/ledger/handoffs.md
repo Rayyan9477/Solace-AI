@@ -570,7 +570,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-18.13) WS-07.11 (R-18-06): add MFA for the staff roles on ANALYTICS_READ_ROLES.
 - [ ] (from WS-18.13) Owner of analytics aggregations.py: session_event_tracked and the metric_record_dropped / metric_time_in_future lines can carry a caller's event type.
 - [x] (from WS-18.13) Owner of the shared event plane: the dead-letter row holds exception text of handler failures.
-- [ ] (from WS-18.13) WS-18.13 second commit after WS-06.11: subscribe solace-group-erasure-analytics-service to user.deleted.
+- [x] (done, WS-18.F2) (from WS-18.13) WS-18.13 second commit after WS-06.11: subscribe solace-group-erasure-analytics-service to user.deleted.
 - [ ] (from WS-18.13) The earlier aggregations.py hand-off of WS-18.13 is closed; the other hand-offs in the report stand (dead-letter exception text in the shared event plane, the second commit after WS-06.11, the A-3 tick).
 - [x] (from WS-11.6) WS-11.7: INSERT ... ON CONFLICT (thread_id) DO NOTHING RETURNING returns no row for another user's thread and also for the caller's own existing thread. Read the row back as the caller: a row means it is theirs, no row means refuse.
 - [x] (from WS-11.6) WS-11.7: thread_id is a global key and WebSocket ids are '<user id>:<session id>', so another user could bind someone's id first and lock them out of that thread. Refuse an id that starts with another user's UUID.

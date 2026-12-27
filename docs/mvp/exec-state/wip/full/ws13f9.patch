@@ -705,10 +705,10 @@ index c5969be..b1ababa 100644
  
  ## Configuration
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
-index 60114c8..db78002 100644
+index 60114c8..739d69c 100644
 --- a/docs/runbooks/deploy.md
 +++ b/docs/runbooks/deploy.md
-@@ -30,6 +30,57 @@ a second, empty project next to the live one.
+@@ -30,6 +30,58 @@ a second, empty project next to the live one.
  4. Send the test alert ([alerting](alerting.md)), provision the clinicians
     ([clinician onboarding](clinician-onboarding.md)) and do one restore drill ([backup and restore](backup-restore.md)).
  
@@ -722,7 +722,8 @@ index 60114c8..db78002 100644
 +From the first stop until every service is healthy again, nobody can write and nobody is paged. Tell the on-call clinical lead
 +first, and choose a quiet hour.
 +
-+1. The database, the broker and the log pipeline must work, because the services store and report what they still hold:
++1. Set the two exports from the top of this page, in the shell that you go on with: without them compose does not know autoheal, Loki
++   and Alloy. The database, the broker and the log pipeline must work, because the services store and report what they still hold:
 +
 +   ```bash
 +   cd /opt/solace
@@ -766,7 +767,7 @@ index 60114c8..db78002 100644
  ## Upgrade
  
  Give every release its own image tag, so that the images of the release before stay on the host. `SOLACE_IMAGE_TAG` is
-@@ -55,11 +106,18 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -55,11 +107,18 @@ read by compose only. While the services are recreated nobody is paged, so tell
     docker compose config | head -1
     ```
  
@@ -786,7 +787,7 @@ index 60114c8..db78002 100644
     date -u +%Y-%m-%dT%H:%M:%SZ      # write down the time of the first start: a rollback of the database goes back to it
     docker compose up -d --force-recreate
     docker compose ps -a
-@@ -67,7 +125,8 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -67,7 +126,8 @@ read by compose only. While the services are recreated nobody is paged, so tell
  
     The start applies the migrations. The time from before it is the one value that a rollback after a schema change needs.
     **When you repeat the start, keep the time of the first one**, also with a corrected release: from then on the migration is in the
@@ -842,10 +843,10 @@ index 34bc406..a8d6531 100644
  ```bash
  docker compose up -d --force-recreate --wait postgres
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
-index 318f936..844a654 100644
+index 318f936..9c6c9ab 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
 +++ b/infrastructure/aws-staging/DEPLOY.md
-@@ -735,13 +735,22 @@ cd /opt/solace
+@@ -735,13 +735,24 @@ cd /opt/solace
  export COMPOSE_ENV_FILES=/etc/solace/staging.env
  export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
  docker compose build
@@ -858,6 +859,8 @@ index 318f936..844a654 100644
 +
 +```bash
 +cd /opt/solace
++export COMPOSE_ENV_FILES=/etc/solace/staging.env
++export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
  docker compose up -d --force-recreate
  docker compose ps -a
  ```
@@ -1478,6 +1481,19 @@ index 4d2cbd3..a001a99 100644
  
  
  @pytest.mark.integration
+diff --git a/tests/deploy/test_mvp_043_cfn_template.py b/tests/deploy/test_mvp_043_cfn_template.py
+index 66dc675..5c6f952 100644
+--- a/tests/deploy/test_mvp_043_cfn_template.py
++++ b/tests/deploy/test_mvp_043_cfn_template.py
+@@ -418,7 +418,7 @@ def test_every_compose_block_names_its_files():
+     # each block may be pasted into a new session. Without the exports compose loads only the base file, says nothing, and
+     # does not know pg-backup
+     blocks = _host_blocks()
+-    assert len(blocks) == 4
++    assert len(blocks) == 5   # the build and the start are two: the services stop in order between them (WS-13.F9)
+     for block in blocks:
+         first = re.search(r"^[^#\n]*\bdocker compose\b", block, re.M).start()
+         assert all(0 <= block.find(line + "\n") < first for line in FILES), block
 diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
 index 36a98e8..f8b7a8e 100644
 --- a/tests/deploy/test_mvp_242_docs_truth.py
@@ -1669,6 +1685,19 @@ index 9b4e328..548720d 100644
 +    assert BACKENDS <= set(after) and not {"caddy", *APP_SERVICES} & set(after), after
 +    states = dict(line.split() for line in dummies.bash("docker compose ps -a --format '{{.Service}} {{.State}}'").splitlines())
 +    assert {states[name] for name in ("caddy", "autoheal", *APP_SERVICES)} == {"running"}
+diff --git a/tests/realinfra/notification-alert-delivery/test_mvp_082_repage_races_pg.py b/tests/realinfra/notification-alert-delivery/test_mvp_082_repage_races_pg.py
+index 1284dba..7bf57c8 100644
+--- a/tests/realinfra/notification-alert-delivery/test_mvp_082_repage_races_pg.py
++++ b/tests/realinfra/notification-alert-delivery/test_mvp_082_repage_races_pg.py
+@@ -142,6 +142,7 @@ async def test_if09_the_gauge_is_the_count_of_the_database(replicas) -> None:
+ async def test_the_queries_of_the_runbook_run_on_the_schema(replicas, pg_migrated) -> None:
+     alert_id = await replicas.page_one()
+     runbook = Path(__file__).resolve().parents[3] / "docs" / "runbooks" / "crisis-escalation.md"
+-    open_alerts, dead_letters = re.findall(r'psql -U postgres -d solace -c "([^"]+)"', runbook.read_text(encoding="utf-8"))
++    open_alerts, dead_letters, unsent_events = re.findall(r'psql -U postgres -d solace -c "([^"]+)"', runbook.read_text(encoding="utf-8"))
+     assert alert_id in {row["alert_id"] for row in await pg_migrated.superuser_fetch(open_alerts)}
+     await pg_migrated.superuser_fetch(dead_letters)
++    await pg_migrated.superuser_fetch(unsent_events)
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py
 index b2e085e..0a6d33c 100644
 --- a/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py

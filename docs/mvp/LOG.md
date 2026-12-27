@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-27 (07:50 UTC): bug round over W4 and W5 done; four fix lanes running; HEAD `6d46b78`
+- HEAD `6d46b78` (W4 landing; bug round over W4 and W5; coverage measurement). Tracker (set by the controller): 330 of 334 done; 2 in review; 1 in progress; 1 to do.
+- Bug round over W4 and W5 done: 7 finders, 7 skeptics; 24 findings, 23 real, 8 important (`reviews/w4-w5-bug-round-2026-12-27.json`). `data-3` and `data-4` fixed by the controller (test faults of the landing); `therapy-3` refuted.
+- Fix lanes running (briefs in `briefs/`; worktrees on `02416cb` plus two test files): WS-03.F7 (restore and rollback; `wf_2cac657a-c63`, Opus); WS-13.F9 (upgrade order, unsent crisis events, admin acknowledgement; `wf_e73a8a43-ca2`, Opus); WS-15.F5 (how long a risk changes the therapy, one session id per chat; `wf_a7eca562-d27`, Opus); WS-18.F2 (analytics erasure, release gate, decay; `wf_237e09d5-71c`, Sonnet).
+- Also running: WS-12.F5 closing round 3 (word list); coverage of all unit suites on `514cabe`.
+- Left after these: joins in `w4fix`, the test groups, one live pass, the coverage floors of WS-01.11, the landing. Expected late evening Pakistan time on 27 December.
+- Waiting for the owner: WS-12.13 with the removal half of WS-03.15; X-01 and X-07; X-03; X-05; X-06; X-08.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-27 (06:50 UTC): BARRIER W4 passed; W4 landed as `514cabe` with every finished W5 task
 - **Barrier W4 passed** on the session branch at 06:50 UTC: commit `514cabe`, with all 26 tasks of W4 and the 28 finished W5 tasks.
 - Tracker (set by the controller): 330 of 334 done; 2 in review (WS-01.11 coverage floors; WS-05.19 AWS gate run); 1 in progress (WS-03.15 removal half); 1 to do (WS-12.13, owner).

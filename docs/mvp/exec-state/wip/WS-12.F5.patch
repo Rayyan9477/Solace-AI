@@ -247,10 +247,10 @@ index cd4b345..d28dba1 100644
  |---|---|---|---|---|---|---|
 diff --git a/docs/mvp/exec-state/reports/WS-12.F5-report.md b/docs/mvp/exec-state/reports/WS-12.F5-report.md
 new file mode 100644
-index 0000000..2423b7e
+index 0000000..3666036
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F5-report.md
-@@ -0,0 +1,588 @@
+@@ -0,0 +1,612 @@
 +# WS-12.F5: crisis lexicon v1.1
 +
 +**Status:** DONE_WITH_CONCERNS (see Concerns; **Fix round 1** at the end corrects this report where the two differ). Base tree `9975436e0ed473e3020922ddffb293f7938321cc`; head tree: see the hand-back.
@@ -822,7 +822,17 @@ index 0000000..2423b7e
 +
 +The 377 are the events, things and hurt feelings of the allow-table, as before.
 +
-+SPEEDSECTION
++## Speed
++
++1,132 texts of 10,000 characters: the 1,096 of closing round 2 and 36 new ones (dense slang, possessives and jumps with a failing end). Both lexicons in one process, in turns, the least of 4 to 60 runs, on a machine that other lanes held (load up to 5).
++
++| | Now |
++| --- | --- |
++| Ratio to 1.0, all 1,132 texts | none above 2.0 in the full run (highest 1.99); the new texts at most 1.41 |
++| The nine texts nearest to 2.0, 60 runs | 1.74 to **2.01** ('c2 and slang, few', 2.8 to 5.6 ms); the lexicon of closing round 2 in the same way: 1.70 to **2.06** |
++| Above 40 ms | 25 texts; 24 cost more than 40 in 1.0 already. 'S0 run': 37.4 in 1.0, 40.1 now (41.4 and 43.5 in the busy run) |
++
++The edit costs nothing that can be measured. Closing round 2 reported 1.86 as the highest ratio; on this busy machine its lexicon measures the same as the new one, at the limit.
 +
 +## Rulings
 +
@@ -832,13 +842,27 @@ index 0000000..2423b7e
 +## Concerns
 +
 +- Beside ruling 33: round 2 read a small part of that class, when two or three words of slang, an adverb of the short list and one or two more words stood in this order before the overdose (32 texts of a random cross of 106,330, all with five or more words in a row). None is a text of the phrase set, of a reviewer or of a test. To read them, the guards have to count the words before the name too, in two patterns; I left that out as no small edit.
-+- The 40 ms exception of closing round 2 stands.
++- The 40 ms exception of closing round 2 stands. One text of 2.8 ms in 1.0 measures between 1.98 and 2.01 times that on a busy machine, with this lexicon and with that of closing round 2 (2.01).
 +
 +## Files of this round
 +
 +`crisis_lexicon_v1.yaml`, its lint digest, `docs/CLINICAL-VALIDATION.md` (11.7, one line in 11.8), `tests/clinical/test_lexicon_v1_1.py`; and this report.
 +
-+REGRESSIONSECTION
++## Regression of this round
++
++One pytest process at a time, on the final tree (the digests of the lexicon, the tests and the record were the same before and after):
++
++| Suite | Result |
++| --- | --- |
++| tests/clinical without `test_screen_text_properties.py` | 5,160 passed |
++| `test_screen_text_properties.py`, all of it | 6,350 passed |
++| services/safety_service/tests | 2,150 passed, 1 skipped, 1 xfailed |
++| diagnosis, `test_ws16_f2_shared_screen.py` | 1,910 passed |
++| therapy, `test_mvp_195_old_rule_parity.py` | 5 passed |
++| orchestrator, `-k 'screen or crisis'` | 1,140 passed |
++| tests/build: compiled lexicon image, lint gate | 24 passed |
++
++No Docker, no images, no real model.
 diff --git a/docs/mvp/exec-state/reviews/WS-12.F5-round3-open.json b/docs/mvp/exec-state/reviews/WS-12.F5-round3-open.json
 new file mode 100644
 index 0000000..afea4b1
