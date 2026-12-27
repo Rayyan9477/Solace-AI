@@ -43,6 +43,19 @@ index 1fb52b8..bcf66de 100644
      depends_on:
        docker-socket-proxy:
          condition: service_healthy
+diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
+index ad16a87..82b36c5 100644
+--- a/docker-compose.prod.yml
++++ b/docker-compose.prod.yml
+@@ -182,7 +182,7 @@ services:
+   orchestrator-service:
+     ports: !reset []  # Only reachable via Caddy
+     # the empty-secret check, then the CMD of the image
+-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75", "--ws-max-size", "16384"]
++    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75", "--timeout-graceful-shutdown", "25", "--ws-max-size", "16384"]
+     environment:
+       <<: [*app-strict-env, *llm-strict-env]
+       BEDROCK_ENDPOINT_URL: !reset null
 diff --git a/docker-compose.yml b/docker-compose.yml
 index fd365dd..11ec5fd 100644
 --- a/docker-compose.yml
@@ -180,6 +193,105 @@ index 330e108..e014b82 100644
  A message of 4000 characters can be more than 8192 bytes, for example in a script with 3 bytes for each character.
  Send it with `POST /chat`.
  
+diff --git a/docs/mvp/exec-state/reports/WS-11.F6-report.md b/docs/mvp/exec-state/reports/WS-11.F6-report.md
+new file mode 100644
+index 0000000..c201ce9
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.F6-report.md
+@@ -0,0 +1,93 @@
++# WS-11.F6 report: the orchestrator keeps the resources, the watch and the thread of a person together
++
++Base tree `67a950d235dc3c322411cae9e5470cf622df67f3`; the head tree is in `snapshots.log` (`WS-11.F6:head`). No git writes. Synthetic
++data only. Crisis content is cited by rule id. All points of the brief are done, none was wrong.
++
++## What changed
++
++- **HUNT-orchestrator-1.** The aggregator takes the resource list out of a contribution before it merges and cuts, and puts one
++  list below the reply. The same when a contact in the last sentence is cut, or when the reply that names it is not shown.
++- **HUNT-orchestrator-1 (ruling 1) and 2: one mechanism.** The process remembers the last crisis of a person
++  (`_person_watches`). A turn in any other thread that was sent after it takes a copy of that watch. So the original thread of a
++  crisis that ran on a stand-in (REST and socket), a new chat, a client without `thread_id` and a refused crisis are all watched.
++  The copy is marked `elsewhere`: therapy is not told that the crisis was in this chat.
++- **HUNT-orchestrator-3 and HUNT-therapy-1.** `_verified` returns the binding, and `_Place` has its session. Memory, the providers, the
++  reports and the answer use it. A frame that names another new thread gets a session of its own. The report of a refused message asks
++  the registry for the session, after the page has started and for 0.15 s at most.
++- **HUNT-crisis-detection-4.** `screen_across` (lexicon only), called under the thread lock. "Spans both" means: the rule matches
++  the joined text, neither message alone, nor one of them beside words that say nothing. Without the last part 557 of 1500 pairs of
++  near-miss ordinary phrases would have paged; with it 4 do, and 583 of 594 split disclosures are found.
++- **Batch.** `count_chat_messages` in `solace_security.rate_limit`: each message counts against `chat-message`. The most urgent ones
++  are the last to be refused. A refused one is screened, paged and has the item error `RATE_LIMIT_EXCEEDED`. Counting takes 1 s at
++  most, and a limiter that is down refuses nothing (D-26).
++- **Stop grace.** A real start registers 26 closers: 25 s of drain (new `--timeout-graceful-shutdown 25`) + 26 x 6 s = 181 s, so
++  `stop_grace_period: 185s` for the orchestrator only. autoheal reads the grace of each container (`.Config.StopTimeout`), so the other
++  eight keep 60 s. Its other times and the two runbooks follow.
++- **Personality.** A kept style is taken again after 20 turns or 7 days; code `personality_words_only`.
++- **Missing tests and rows.** AUD-WS-10-2, 10-3, 11-2 (tests), 10-5 (two rows and a test).
++
++## Files
++
++Source: `services/orchestrator_service/src/{api.py, agents/personality_agent.py, agents/therapy_agent.py, langgraph/aggregator.py,
++langgraph/crisis_screen.py, langgraph/graph_builder.py, response/safety_copy.py}`, `services/orchestrator_service/Dockerfile`,
++`src/solace_security/rate_limit.py`, `docker-compose.yml`, `docker-compose.observability.yml`, `infrastructure/autoheal/autoheal.sh`,
++`deploy/env/env-contract.yaml`. Docs: `docs/CLINICAL-VALIDATION.md` (11.10, questions 28 and 29), `docs/api/orchestrator.md`,
++`docs/runbooks/alerting.md`, `docs/runbooks/deploy.md`.
++
++New tests: `services/orchestrator_service/tests/test_ws11_f6_{resources_and_watch,thread_and_session,two_messages,batch_limit,personality}.py`,
++`tests/bootstrap/test_ws11_f6_stop_grace.py`.
++
++Existing tests where an **expectation** changed, because a ruling asks for the new behaviour (please look at these):
++- `test_mvp_019_crisis_watch.py::..._a_watch_belongs_to_one_thread`: the other thread shows the footer now (ruling 1). That the watch
++  is not reported as its own stays.
++- `test_mvp_119_autoheal.py`: start period 90 to 215, and the limits compare with the new `AUTOHEAL_LONGEST_STOP_TIMEOUT` (ruling 5).
++  The case with the fake Docker got one more container, with a grace of 185 s.
++- `test_ws12_f2_clinical_record.py`: the sentence "has no watch ... refused starts none" is replaced by the new one.
++- `tests/e2e/test_w2_chat_journey.py`: strict also allows `personality_words_only`; the fake LLM reply also holds five trait scores.
++
++Only the setup changed, or a case was added: `test_mvp_079_run_turn.py` (a second user for the calm turn), `test_mvp_066_checkpointer_unit.py`,
++`test_mvp_298_history_matches_reply.py`, `test_mvp_160_readiness.py`, `test_mvp_072_client_contract.py`, `test_env_contract.py`,
++`test_mvp_101_install_rate_limiting.py`.
++
++## RED and GREEN
++
++@@REDGREEN@@
++
++## Regression
++
++@@REGRESSION@@
++
++## Proposed rulings
++
++1. The watch of the person is kept in the memory of the process - the thread that takes it stores its copy; a table would be a
++   migration - after a restart a chat that has not taken it shows resources only through therapy.
++2. Three existing expectations are replaced (above) - rulings 1 and 5 ask for it - a reader who expects a watch per chat is surprised.
++3. "Spans both" also needs that neutral words in place of one message break the match - else 37 % of near-miss pairs page - 11 of
++   594 split disclosures are missed.
++4. A message sent before the crisis in another chat is not watched by it - the calm item of a batch is not after the crisis - one
++   reply without resources.
++5. The stand-in thread keeps the session that the client named, or that of the socket - nobody can say the right one - some turns
++   under another session during an outage.
++6. The drain is cut at 25 s - else a calm batch of 105 s can hold every closer until the kill - a calm batch that runs at a stop
++   loses its answer; what still waits is screened and paged.
++7. autoheal uses the grace of each container - one number would hold up a hung safety-service for 185 s too - none known.
++8. Of a batch over the limit the most urgent messages get the turns - they need the full checks - the order of the client is not kept.
++
++## Hand-offs
++
++- **WS-13 (safety-service):** "Return in `/api/v1/safety/check` whether the user's crisis watch runs (`in_crisis_watch: bool`), so that the
++  orchestrator can show the resources in every chat also after its own restart."
++- **WS-18 (personality-service):** "`/detect` answers `assessment_source: ensemble` also when no detector had evidence. Say so (for example
++  `text_analysis` or a flag): the orchestrator marks `personality_words_only` for `liwc_features` only, so a neutral answer after a
++  failed LLM call is still not reported."
++- **Controller:** tick hand-offs 687, 692, 696, 699, 1172, 1184, 1270 and 1349. CLINICAL-VALIDATION 11.10 got questions 28 and 29:
++  other lanes that add questions must renumber. Build the orchestrator image again: its command changed.
++- **Client teams:** `docs/api/orchestrator.md`: `session_id` in the answer is that of the thread, and a batch item can be `RATE_LIMIT_EXCEEDED`.
++
++## Not verified
++
++- No compose stack and no live run: the changed e2e journey and the new grace on a running orchestrator were not run.
++- An orchestrator that really hangs now comes back after 4 to 5 minutes instead of 2 to 3. The runbook has a way to end the wait; that
++  `docker kill` during a restart starts the container again was tried on one container.
++- A frame that is too long and names another thread is reported to therapy under the session of the socket.
++- The joined reading is not done when the turn never gets the thread (time is up, or the client leaves).
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index c279ea3..e6c18df 100644
 --- a/docs/runbooks/alerting.md
@@ -1496,14 +1608,15 @@ index 1ebe441..f259c56 100644
  # --- what run_turn changes after the graph -------------------------------------------------------------------------
 diff --git a/services/orchestrator_service/tests/test_ws11_f6_batch_limit.py b/services/orchestrator_service/tests/test_ws11_f6_batch_limit.py
 new file mode 100644
-index 0000000..e073bef
+index 0000000..9b1c71e
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f6_batch_limit.py
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,128 @@
 +"""WS-11.F6 (AUD-WS-07-1, AUD-H7-7): each message of a batch counts against the limit of the chat."""
 +from __future__ import annotations
 +
 +import asyncio
++import time
 +from types import SimpleNamespace
 +
 +import httpx
@@ -1614,6 +1727,16 @@ index 0000000..e073bef
 +        assert REGISTRY.get_sample_value("solace_rate_limit_backend_errors_total", labels) == before + 1
 +
 +
++def test_ws_11_f6_a_slow_limiter_holds_up_no_crisis_message():
++    class Slow:
++        async def check_request_async(self, service, route, identifier):
++            await asyncio.sleep(0.4 if route else 0)
++            return SimpleNamespace(allowed=True, to_headers=dict)
++    started = time.monotonic()
++    assert _codes(_limited(FakeBuilder(), limiter=Slow()).post(BATCH, json=_said(CRITICAL, *[CALM] * 9))) == ["ok"] * 10
++    assert time.monotonic() - started < 2.5
++
++
 +def test_ws_11_f6_without_a_limiter_every_message_gets_its_turn():
 +    configure_agent_runtime(clients=ServiceClientFactory(httpx.MockTransport(lambda request: httpx.Response(503))))
 +    assert _codes(TestClient(_app(FakeBuilder())).post(BATCH, json=_said(*[CALM] * 10))) == ["ok"] * 10
@@ -1719,10 +1842,10 @@ index 0000000..a92ce73
 +    assert out.get("degraded") == codes and out["personality_style"]["warmth"] == 0.85
 diff --git a/services/orchestrator_service/tests/test_ws11_f6_resources_and_watch.py b/services/orchestrator_service/tests/test_ws11_f6_resources_and_watch.py
 new file mode 100644
-index 0000000..6b978be
+index 0000000..b477583
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f6_resources_and_watch.py
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,266 @@
 +"""WS-11.F6: no cut takes the crisis resources out of a reply, and the crisis watch follows the person (D-06)."""
 +from __future__ import annotations
 +
@@ -1735,11 +1858,12 @@ index 0000000..6b978be
 +from services.orchestrator_service.src.agents import chat_agent, therapy_agent
 +from services.orchestrator_service.src.langgraph import crisis_screen as cs
 +from services.orchestrator_service.src.langgraph.aggregator import Aggregator, AggregatorSettings
-+from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType, create_initial_state
++from services.orchestrator_service.src.langgraph.state_schema import (
++    AgentResult,
++    AgentType,
++    create_initial_state,
++)
 +from services.orchestrator_service.src.response.safety_copy import SAFE_FALLBACK_TEXT, safety_footer
-+from solace_clinical import ScreenResult, crisis_resources
-+from solace_common.enums import CrisisLevel
-+
 +from services.orchestrator_service.tests.test_mvp_019_crisis_watch import (
 +    CALM_TEXT,
 +    CRISIS_TEXT,
@@ -1750,6 +1874,8 @@ index 0000000..6b978be
 +    _stub_nodes,
 +    warm_lexicon,  # noqa: F401 - used by pytest
 +)
++from solace_clinical import ScreenResult, crisis_resources
++from solace_common.enums import CrisisLevel
 +
 +OTHER = "t-other"
 +SENTENCE = "It makes sense that this week has felt heavy, and we can look at one small part of it together today. "
@@ -1988,10 +2114,10 @@ index 0000000..6b978be
 +    assert SAFE_FALLBACK_TEXT in r.response_text and FOOTER in r.response_text
 diff --git a/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py b/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py
 new file mode 100644
-index 0000000..83401c1
+index 0000000..fdb8c0c
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,265 @@
 +"""WS-11.F6: the watch reaches the conversation that the client named, and the binding of a thread names its session."""
 +from __future__ import annotations
 +
@@ -2016,7 +2142,15 @@ index 0000000..83401c1
 +from services.orchestrator_service.tests.conftest import token_ok
 +from services.orchestrator_service.tests.test_mvp_019_crisis_watch import FOOTER, Chat, _stub_nodes
 +from services.orchestrator_service.tests.test_mvp_070_thread_ownership import SlowRegistry
-+from services.orchestrator_service.tests.ws_wire import CRISIS_TEXT, OTHER, USER, Wire, chat, kinds, make_app
++from services.orchestrator_service.tests.ws_wire import (
++    CRISIS_TEXT,
++    OTHER,
++    USER,
++    Wire,
++    chat,
++    kinds,
++    make_app,
++)
 +from solace_security import middleware
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
@@ -2507,7 +2641,7 @@ index 0000000..2671b02
 +    assert len(chat.plane.events) == 1
 +
 diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
-index 4eaa41b..273e1ac 100644
+index 4eaa41b..6ef6460 100644
 --- a/src/solace_security/rate_limit.py
 +++ b/src/solace_security/rate_limit.py
 @@ -23,6 +23,8 @@ It stays decoupled from both the limiter implementation and the auth stack:
@@ -2527,7 +2661,16 @@ index 4eaa41b..273e1ac 100644
  from types import MappingProxyType
  from typing import TYPE_CHECKING, Any
  
-@@ -260,36 +263,65 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -131,6 +134,8 @@ _MESSAGE_PATHS: frozenset[str] = frozenset({_CHAT_PATH, "/api/v1/orchestrator/ba
+ # itself waits up to 5 s on a socket).
+ _REDIS_TIMEOUT_SECONDS = 0.5
+ _BACKEND_RETRY_AFTER_SECONDS = 5
++# How long the messages of one body are counted, all together: one of them may be in a crisis.
++_MESSAGE_COUNT_SECONDS = 1.0
+ 
+ # How long the body of a refused chat message is read, and how long its hook may hold the 429, the
+ # reading included.
+@@ -260,36 +265,65 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
              identifier = self._default_principal(request)
  
          route_name = self._route_resolver(request) if self._route_resolver else None
@@ -2575,15 +2718,15 @@ index 4eaa41b..273e1ac 100644
 +    async def _count_messages(self, identifier: str, method: str, messages: int) -> int:
 +        """How many of ``messages`` the limit of the chat still allows; all of the rest while its
 +        backend is down (D-26)."""
-+        for allowed in range(messages):
-+            try:
-+                result = await self._check(None, _CHAT_ROUTE, identifier)
-+            except Exception as exc:
-+                self._note_backend_error(exc, auth_route=False)
-+                return messages
-+            if not result.allowed:
-+                self._log_exceeded(result, _CHAT_ROUTE, method, identifier)
-+                return allowed
++        try:
++            async with asyncio.timeout(_MESSAGE_COUNT_SECONDS):
++                for allowed in range(messages):
++                    result = await self._check(None, _CHAT_ROUTE, identifier)
++                    if not result.allowed:
++                        self._log_exceeded(result, _CHAT_ROUTE, method, identifier)
++                        return allowed
++        except Exception as exc:
++            self._note_backend_error(exc, auth_route=False)
 +        return messages
 +
 +    def _log_exceeded(self, result: Any, route_name: str | None, method: str, identifier: str) -> None:
@@ -2611,7 +2754,7 @@ index 4eaa41b..273e1ac 100644
      async def _refuse(self, request: Request, headers: Mapping[str, str]) -> Response:
          """The 429. The hook for a refused chat message may add to its body, but never change or stop it."""
          body = _over_limit_body(request.url.path, getattr(request.state, _LOCALE_STATE, None))
-@@ -322,18 +354,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -322,18 +356,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          """D-26: auth routes fail closed (503), every other route is served.
  
          Chat stays open (WS111-CRI-1): a Redis failover or blip must not take a crisis message
@@ -2632,7 +2775,7 @@ index 4eaa41b..273e1ac 100644
          if not auth_route:
              return await call_next(request)
          return JSONResponse(
-@@ -351,6 +377,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -351,6 +379,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
  _REFUSED_HOOK_STATE = "refused_message_hook"
  # On the state of a request: the ``loc`` claim of the token that the limiter has verified for it.
  _LOCALE_STATE = "rate_limit_locale"
@@ -2761,10 +2904,10 @@ index 434a041..dcf6861 100644
              time.sleep(6)
 diff --git a/tests/bootstrap/test_ws11_f6_stop_grace.py b/tests/bootstrap/test_ws11_f6_stop_grace.py
 new file mode 100644
-index 0000000..1e756e9
+index 0000000..77f6764
 --- /dev/null
 +++ b/tests/bootstrap/test_ws11_f6_stop_grace.py
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,109 @@
 +"""WS-11.F6 (AUD-WS-03-1, AUD-H3-1, AUD-H7-2): the orchestrator's stop has room for every closer that it registers.
 +
 +Docker kills a service that is still stopping at the end of its grace. The orchestrator then loses what its last closers
@@ -2829,7 +2972,7 @@ index 0000000..1e756e9
 +def closers():
 +    env = {**os.environ, "PYTHONPATH": f"{REPO}{os.pathsep}{REPO / 'src'}", "ENVIRONMENT": "development",
 +           "TELEMETRY_ENABLED": "false", "REDIS_URL": "redis://localhost:1/0", "KAFKA_BOOTSTRAP_SERVERS": "localhost:1"}
-+    started = subprocess.run([sys.executable, "-c", START], cwd=REPO, env=env, capture_output=True, text=True, timeout=170)
++    started = subprocess.run([sys.executable, "-c", START], cwd=REPO, env=env, capture_output=True, text=True, timeout=170)  # noqa: S603 - our own program
 +    [line] = [line for line in started.stdout.splitlines() if line.startswith("CLOSERS ")] or [started.stderr[-2000:]]
 +    return json.loads(line.removeprefix("CLOSERS "))
 +
@@ -2843,9 +2986,11 @@ index 0000000..1e756e9
 +
 +
 +def _drain():
-+    """How long uvicorn lets the open requests go on before it cancels them and runs the closers."""
-+    command = dockerfiles.parse(REPO / "services/orchestrator_service/Dockerfile").cmd
-+    return int(command[command.index("--timeout-graceful-shutdown") + 1])
++    """How long uvicorn lets the open requests go on before it cancels them and runs the closers, also in strict."""
++    image = dockerfiles.parse(REPO / "services/orchestrator_service/Dockerfile").cmd
++    strict = _compose("docker-compose.prod.yml")[SERVICE]["command"]
++    [drain] = {int(command[command.index("--timeout-graceful-shutdown") + 1]) for command in (image, strict)}
++    return drain
 +
 +
 +def test_ws_11_f6_the_start_registers_what_a_strict_start_does(closers):

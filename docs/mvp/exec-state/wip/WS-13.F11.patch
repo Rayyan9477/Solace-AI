@@ -1,0 +1,2123 @@
+diff --git a/.github/workflows/docs.yml b/.github/workflows/docs.yml
+new file mode 100644
+index 0000000..3cb8975
+--- /dev/null
++++ b/.github/workflows/docs.yml
+@@ -0,0 +1,63 @@
++name: Documents
++
++# ci.yml leaves a change that touches only documents alone. But tests read the runbooks, the README files and the clinical
++# record, and the secret scan (tests/build) covers docs/ too, so such a change gets this one job (WS-13.F11).
++
++"on":
++  push:
++    branches: [main]
++    paths:
++      - "**.md"
++      - "docs/**"
++  pull_request:
++    branches: [main]
++    paths:
++      - "**.md"
++      - "docs/**"
++
++permissions:
++  contents: read
++
++concurrency:
++  group: docs-${{ github.ref }}
++  cancel-in-progress: true
++
++env:
++  PYTHON_VERSION: "3.12"
++  UV_VERSION: "0.8.2"
++  ENVIRONMENT: test
++  KAFKA_ENABLED: "false"
++  LOG_LEVEL: WARNING
++
++jobs:
++  documents:
++    name: Documents
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Set up Python
++        uses: actions/setup-python@v5
++        with:
++          python-version: ${{ env.PYTHON_VERSION }}
++
++      - name: Cache uv dependencies
++        uses: actions/cache@v4
++        with:
++          path: ~/.cache/uv
++          key: ${{ runner.os }}-uv-${{ hashFiles('requirements-dev.lock') }}
++          restore-keys: |
++            ${{ runner.os }}-uv-
++
++      - name: Install dependencies from the hashed lock
++        run: |
++          python -m pip install "uv==${UV_VERSION}"
++          uv pip sync --system --require-hashes requirements-dev.lock
++
++      - name: Generate throwaway test secrets
++        run: |
++          python -c "import base64,os,secrets;e=lambda k,v:open(os.environ['GITHUB_ENV'],'a').write(k+'='+v+'\n');long=lambda:secrets.token_urlsafe(48);fern=lambda:base64.urlsafe_b64encode(secrets.token_bytes(32)).decode();[e(k,long()) for k in ('AUTH_SECRET_KEY','SECURITY_JWT_SECRET','USER_SERVICE_JWT_SECRET_KEY','SERVICE_AUTH_SERVICE_SECRET','POSTGRES_PASSWORD','USER_DB_PASSWORD')];[e(k,secrets.token_urlsafe(24)) for k in ('ENCRYPTION_MASTER_KEY','USER_SERVICE_FIELD_ENCRYPTION_KEY')];[e(k,fern()) for k in ('FERNET_TOKEN_KEY','FERNET_FIELD_KEY')]"
++
++      # Every suite and not a list of files: a list would miss the next test that reads a document.
++      - name: Run the unit suites
++        run: python scripts/ci/run_suites.py --tier unit
+diff --git a/Caddyfile b/Caddyfile
+index 82fce96..dd1c701 100644
+--- a/Caddyfile
++++ b/Caddyfile
+@@ -112,27 +112,27 @@
+         max_size 1MB
+     }
+ 
+-    # Crisis alerts (IF-09, MVP-042): the one-time acknowledgement link and the clinician acknowledge
+-    # and resolve routes are served by notification-service; nothing else of its API is public. Caddy
+-    # sorts this path-matched route ahead of the catch-all below, and it has its own never_routed.
+-    route /api/v1/notifications/crisis-alerts/* {
++    # Crisis alerts (IF-09, MVP-042): the one-time acknowledgement link and the clinician list, acknowledge and
++    # resolve routes are served by notification-service; nothing else of its API is public. The same paths are the
++    # public_paths of its SPEC: it limits and opens to browsers only those (WS-13.F11). Caddy sorts this
++    # path-matched route ahead of the catch-all below, and it has its own never_routed.
++    @crisis_alerts path /api/v1/notifications/crisis-alerts /api/v1/notifications/crisis-alerts/*
++    route @crisis_alerts {
+         import never_routed
+-        handle /api/v1/notifications/crisis-alerts/* {
+-            reverse_proxy notification-service:8003 {
+-                health_uri /live
+-                health_interval 10s
+-                health_timeout 5s
+-                health_fails 3
+-                health_passes 1
+-                lb_try_duration 10s
+-                lb_try_interval 250ms
+-                flush_interval -1
+-                transport http {
+-                    dial_timeout 5s
+-                    response_header_timeout 30s
+-                    keepalive 60s
+-                    keepalive_idle_conns_per_host 32
+-                }
++        reverse_proxy notification-service:8003 {
++            health_uri /live
++            health_interval 10s
++            health_timeout 5s
++            health_fails 3
++            health_passes 1
++            lb_try_duration 10s
++            lb_try_interval 250ms
++            flush_interval -1
++            transport http {
++                dial_timeout 5s
++                response_header_timeout 30s
++                keepalive 60s
++                keepalive_idle_conns_per_host 32
+             }
+         }
+     }
+diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
+index 8656863..b53c871 100644
+--- a/deploy/env/env-contract.yaml
++++ b/deploy/env/env-contract.yaml
+@@ -672,8 +672,8 @@ variables:
+   - {name: ALERTMANAGER_SMTP_PASSWORD, source: ALERTMANAGER_SMTP_PASSWORD, services: [alertmanager], secret: true, format: urlsafe24, group: alerting, notes: SMTP password of the alert relay}
+   - {name: ALERTMANAGER_SMTP_REQUIRE_TLS, source: ALERTMANAGER_SMTP_REQUIRE_TLS, services: [alertmanager], format: bool, dev_default: "true", strict_default: "true", group: alerting, notes: false only for a local sink without TLS}
+ 
+-  # --- edge (WS-03.5: Caddy runs in both profiles and gets only its five variables; the two edge
+-  # services get the CORS origins and the trusted proxy hop count, MVP-225, D-26) ---------------
++  # --- edge (WS-03.5: Caddy runs in both profiles and gets only its five variables; the services that
++  # it publishes get the CORS origins and the trusted proxy hop count, MVP-225, D-26, WS-13.F11) -
+   - {name: DOMAIN, source: DOMAIN, services: [compose], required_in_strict: true, dev_default: "", group: edge, notes: "primary domain; strict Caddy serves api.<DOMAIN> and auth.<DOMAIN> with automatic HTTPS. Blank in dev: localhost"}
+   - name: DOMAIN
+     source: DOMAIN
+@@ -709,7 +709,7 @@ variables:
+   - {name: CORS_ALLOWED_ORIGINS, source: CORS_ALLOWED_ORIGINS, services: [compose], format: csv, required_in_strict: true, dev_default: "", group: edge, notes: "comma-separated browser origins the edge services allow. Strict requires it (an edge service refuses to start with none, '*' or 'null'). Blank in dev: http://localhost:3000"}
+   - name: CORS_ALLOWED_ORIGINS
+     source: CORS_ALLOWED_ORIGINS
+-    services: [orchestrator-service, user-service]
++    services: [orchestrator-service, user-service, notification-service]
+     format: csv
+     required_in_strict: true
+     dev_default: http://localhost:3000
+@@ -717,7 +717,7 @@ variables:
+     group: edge
+     notes: "comma-separated browser origins the edge services allow. Strict requires it (an edge service refuses to start with none, '*' or 'null')."
+   - {name: ORCHESTRATOR_CORS_ORIGINS, source: CORS_ALLOWED_ORIGINS, services: [orchestrator-service], format: csv, required_in_strict: true, dev_default: http://localhost:3000, group: legacy, notes: equals CORS_ALLOWED_ORIGINS}
+-  - {name: TRUSTED_PROXY_HOPS, services: [orchestrator-service, user-service], format: int, dev_default: "0", strict_default: "1", group: edge, notes: "X-Forwarded-For hops to trust: 0 in dev (no proxy), 1 in strict (Caddy appends exactly one hop; D-26)"}
++  - {name: TRUSTED_PROXY_HOPS, services: [orchestrator-service, user-service, notification-service], format: int, dev_default: "0", strict_default: "1", group: edge, notes: "X-Forwarded-For hops to trust: 0 in dev (no proxy), 1 in strict (Caddy appends exactly one hop; D-26)"}
+ 
+   - {name: RATE_LIMIT_OVERRIDES_JSON, services: *app, profiles: [], format: json, group: edge, notes: "per-route limits; set only by docker-compose.test.yml (WS-05.21), because it can loosen the auth limits"}
+ 
+diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
+index ad16a87..227d9c5 100644
+--- a/docker-compose.prod.yml
++++ b/docker-compose.prod.yml
+@@ -359,6 +359,9 @@ services:
+       NOTIFICATION_FALLBACK_ONCALL_EMAIL: ${NOTIFICATION_FALLBACK_ONCALL_EMAIL:?NOTIFICATION_FALLBACK_ONCALL_EMAIL must be set}
+       # always the API site (the link holds a one-time token); no env file can change it
+       NOTIFICATION_ACK_BASE_URL: https://api.${DOMAIN:?DOMAIN must be set}
++      # its crisis-alert routes are behind Caddy's one hop; explicit origins are required in strict (WS-13.F11)
++      TRUSTED_PROXY_HOPS: "1"
++      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?CORS_ALLOWED_ORIGINS must be set}
+     # x-strict-app's configs plus the paging check (see the header); compose replaces a merged
+     # list, so all are written out here.
+     configs:
+diff --git a/docker-compose.yml b/docker-compose.yml
+index fd365dd..2af2492 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -609,6 +609,9 @@ services:
+       NOTIFICATION_MAX_REPAGES: "3"
+       # base of the one-time acknowledgement link; Caddy routes it here (Caddyfile, the API site)
+       NOTIFICATION_ACK_BASE_URL: ${NOTIFICATION_ACK_BASE_URL:-http://api.localhost:8088}
++      # Caddy publishes the crisis-alert routes, so they get the CORS and the limits of an edge service (WS-13.F11)
++      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
++      TRUSTED_PROXY_HOPS: "0"
+       # SMS is an optional second channel for CRITICAL alerts; push is out of scope (D-12)
+       SMS_ENABLED: ${SMS_ENABLED:-false}
+       SMS_PROVIDER_URL: ${SMS_PROVIDER_URL:-https://api.twilio.com/2010-04-01}
+diff --git a/docs/API-HANDOFF.md b/docs/API-HANDOFF.md
+index 899ebd1..9c24551 100644
+--- a/docs/API-HANDOFF.md
++++ b/docs/API-HANDOFF.md
+@@ -34,7 +34,7 @@ All other calls send `Authorization: Bearer <access_token>`.
+ ## 3. Public endpoints
+ 
+ The patient apps call two services: the chat service (`api.` host) and the user service (`auth.` host). The `api.` host
+-also forwards `/api/v1/notifications/crisis-alerts/*` to the notification service. That is for clinicians and for the
++also forwards `/api/v1/notifications/crisis-alerts` and everything below it to the notification service. That is for clinicians and for the
+ one-time link in a crisis page; the patient apps do not call it. The other services are internal.
+ 
+ | Service | Endpoint | Method | Purpose |
+@@ -63,11 +63,16 @@ For staff only. The patient apps do not call these:
+ | User | `/api/v1/admin/clinicians/{user_id}/on-call` | PUT | On call and backup (admin) |
+ | User | `/api/v1/admin/assignments` | POST | Assign a patient to a clinician (admin) |
+ | User | `/api/v1/admin/erasure-requests/{request_id}` | GET | State of a deletion (admin) |
++| Notification | `/api/v1/notifications/crisis-alerts` | GET | The alerts in one status, newest first (clinician, admin). `status` is `open` or `acknowledged`. The alert about oneself is left out |
+ | Notification | `/api/v1/notifications/crisis-alerts/ack/{token}` | GET, POST | Page of the one-time link, without a login |
+ | Notification | `/api/v1/notifications/crisis-alerts/{alert_id}/acknowledge` | POST | Acknowledge an alert (clinician, admin). Send `{"level": ...}`, the level that was shown: 409 `ALERT_LEVEL_CHANGED` if the alert is open at another one |
+-| Notification | `/api/v1/notifications/crisis-alerts/{alert_id}/resolve` | POST | Resolve an alert (clinician, admin) |
++| Notification | `/api/v1/notifications/crisis-alerts/{alert_id}/resolve` | POST | Resolve an alert (clinician, admin). Send `{"level": ...}`: 409 `ALERT_LEVEL_CHANGED` at another level, 409 `ALERT_NEWER_CRISIS` while a rise or a newer crisis is not acknowledged; `message` says what to do, and a `crisis_at` in the answer is sent back to resolve. 403 `OWN_ALERT` for the alert about oneself (also on acknowledge) |
+ 
+-The list of alerts, `/api/v1/notifications/crisis-alerts` without anything after it, is not reachable from outside today.
++The staff app calls the alert routes from the browser like the other routes: with the bearer of a clinician or admin who
++signed in with a second factor. Without the second factor the answer is 403 `MFA_REQUIRED`. Read the header `X-Advice` of
++the answer: it says what the app should have sent. A refusal by these routes has the form `{"detail": ...}`, where the
++other services send `{"error": ...}` (section 5): `detail` is a text, or an object with `code`. Their 413, 422 and 429 have
++the form `{"error": ...}`.
+ 
+ ---
+ 
+@@ -122,12 +127,20 @@ and a `resources_version`.
+ The chat limits are in [`docs/api/orchestrator.md`](api/orchestrator.md#limits), the sign-in limits in
+ [`docs/api/auth.md`](api/auth.md). A 429 of a chat message route carries crisis resources: show them.
+ 
++The crisis-alert routes allow 60 requests a minute for one signed-in user. The one-time links have their own 60 a minute
++for one address. When the store of the counters is down, the alert routes stay open.
++
++A body may have at most 64 KB on the `auth.` host, 8 KB on the crisis-alert routes and 1 MB on the chat routes; a larger
++one gets 413 `REQUEST_TOO_LARGE`. An address that keeps many requests without a valid token unfinished gets 429
++`TOO_MANY_OPEN_REQUESTS`: wait for `Retry-After` seconds. A chat message without a valid token gets 401 instead.
++
+ ---
+ 
+ ## 7. CORS
+ 
+ Production allows only `https://{your-frontend-domain}`. For local
+-dev set `CORS_ALLOWED_ORIGINS=http://localhost:3000` in `.env`.
++dev set `CORS_ALLOWED_ORIGINS=http://localhost:3000` in `.env`. The same setting opens the chat service, the user service
++and the crisis-alert routes of the notification service to the app. The rest of the notification service stays closed.
+ 
+ ---
+ 
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index b5e6572..5178eb6 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -163,6 +163,10 @@ the level of the plan is.
+   lookups of the on-call list and care team pass the request limit of
+   user-service. Those pages then go to the fallback mailbox, not to the
+   on-call clinicians.
++- The public crisis-alert routes allow 60 requests a minute for one address
++  (links) or one user (by id). A flood from very many addresses can still make
++  the links answer "try again"; the pages go out, and a clinician who signs in
++  can acknowledge by id.
+ - Pages are mails. SMS is built but stays off (`SMS_ENABLED` stays `false`)
+   until a provider is under a BAA. Push notifications are not built.
+ - A service that hangs within 15 seconds of its first start is restarted
+diff --git a/docs/PRODUCT-OVERVIEW.md b/docs/PRODUCT-OVERVIEW.md
+index 58667b5..3a50b42 100644
+--- a/docs/PRODUCT-OVERVIEW.md
++++ b/docs/PRODUCT-OVERVIEW.md
+@@ -232,7 +232,7 @@ The repository features comprehensive automation powered by GitHub Actions:
+   - **Dynamic Matrix Planning**: Discovers all 28+ test suites and 10 container images dynamically.
+   - **Process-Isolated Execution**: Runs unit tests, real-infrastructure suites, and syntax checks concurrently.
+   - **In-Container Module Probing**: Builds images from repository root context and verifies startup and import resolution inside the container.
+-  - **Fast Caching & Path Filtering**: Leverages `actions/cache@v4` on `~/.cache/uv` and skips runner dispatch on docs-only changes.
++  - **Fast Caching & Path Filtering**: Leverages `actions/cache@v4` on `~/.cache/uv` and leaves docs-only changes to a workflow of one job, which runs the unit suites and the secret scan ([.github/workflows/docs.yml](../.github/workflows/docs.yml)).
+   - **On-Demand E2E**: End-to-end tests run on manual dispatch across `dev` or `strict` profiles.
+ 
+ - **Continuous Delivery** ([.github/workflows/cd.yml](../.github/workflows/cd.yml)):
+diff --git a/docs/api/auth.md b/docs/api/auth.md
+index 4cf8460..ab4f09b 100644
+--- a/docs/api/auth.md
++++ b/docs/api/auth.md
+@@ -31,7 +31,9 @@ These can come from any route here:
+ |---|---|---|---|
+ | 422 | `VALIDATION_ERROR` | The body does not fit. `error.details` lists `field`, `message` and `type`, never the value sent | Correct the input |
+ | 401 | `UNAUTHORIZED` | The access token is missing, expired or invalid, or its session has ended | Refresh once; if that fails, log in |
++| 413 | `REQUEST_TOO_LARGE` | The body has more than 64 KB | Send a shorter body |
+ | 429 | `RATE_LIMIT_EXCEEDED` | Too many requests | Wait for `Retry-After` seconds |
++| 429 | `TOO_MANY_OPEN_REQUESTS` | Too many requests from this address without a valid token have not sent their whole body | Wait for `Retry-After` seconds |
+ | 503 | `RATE_LIMIT_UNAVAILABLE` | Requests cannot be counted, so sign-in is closed. Paths under `/api/v1/auth/` and the password change only | Wait for `Retry-After` seconds |
+ | 503 | `IDENTITY_BACKEND_UNAVAILABLE` | The session store cannot be reached. Nothing was signed in or out for certain | Keep the tokens and try again |
+ | 503 | `HTTP_503` | The service is starting or stopping | Try again |
+diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
+index 0b87f1a..58cce1a 100644
+--- a/docs/runbooks/crisis-escalation.md
++++ b/docs/runbooks/crisis-escalation.md
+@@ -53,6 +53,7 @@ A page for a rise after an acknowledgement also goes to who acknowledged (if kno
+ - **A confirmation can be refused** (HTTP 409): the level rose after the form was opened. The alert is still open. Check the level on the page and confirm again.
+ - "Link not valid" means that nothing was acknowledged. Use the link in the newest page.
+ - "Try again" means that the service did not answer. Treat the alert as not acknowledged.
++- "Too many requests" (HTTP 429) means that there were more than 60 requests with links in a minute from your network. The alert is not acknowledged. Sign in and do step 3: it has a limit of its own for each person. It also works while somebody floods the links and they answer "try again".
+ - The mails to the fallback mailbox have a link too. It ends the re-pages and does not know who asks, so it also works for the patient. Use it only as in [Who reads the fallback mailbox](#who-reads-the-fallback-mailbox).
+ 
+ With a clinician or admin login (`Authorization: Bearer <token>`). All three requests need a second factor: without one the answer is HTTP 403 `MFA_REQUIRED`. Then sign in again with your second factor ([clinician-onboarding.md](clinician-onboarding.md)), or acknowledge with the link meanwhile, which needs no login.
+@@ -61,7 +62,7 @@ With a clinician or admin login (`Authorization: Bearer <token>`). All three req
+ |---|---|---|
+ | Acknowledge | `POST /api/v1/notifications/crisis-alerts/{alert_id}/acknowledge` | yes |
+ | Resolve | `POST /api/v1/notifications/crisis-alerts/{alert_id}/resolve` | yes |
+-| List | `GET /api/v1/notifications/crisis-alerts?status=open` | **no**, only inside the Docker network |
++| List | `GET /api/v1/notifications/crisis-alerts?status=open` | yes |
+ 
+ Send the level that you saw with the acknowledgement, as `{"level": "HIGH"}` or `{"level": "CRITICAL"}`. If the alert is at another level, open or acknowledged by link only, nothing is acknowledged: the answer is HTTP 409 `ALERT_LEVEL_CHANGED` with the current level. Check the patient again, then send that level. A request without `level` still acknowledges, whatever the level is by then. A level that cannot be read is refused with HTTP 422.
+ 
+diff --git a/services/notification-service/src/infrastructure/crisis_alert_repository.py b/services/notification-service/src/infrastructure/crisis_alert_repository.py
+index 5a2a4ee..7c810fa 100644
+--- a/services/notification-service/src/infrastructure/crisis_alert_repository.py
++++ b/services/notification-service/src/infrastructure/crisis_alert_repository.py
+@@ -34,6 +34,10 @@ from .delivery_repository import require_recipient_hash
+ _EPISODE_LEVELS = frozenset({"HIGH", "CRITICAL"})
+ _EPISODE_STATUSES = frozenset({"open", "acknowledged", "resolved"})
+ _LEVELS = [level.value for level in sorted(CrisisLevel, key=level_rank)]
++# Anybody can call the link routes, and the pager uses the same pool. So all links together hold this many connections at
++# most, and a link that gets no turn in this time answers "try again" (WS-13.F11).
++LINK_CONNECTIONS = 2
++LINK_WAIT_SECONDS = 5.0
+ 
+ 
+ def _require_storable(episode: CrisisEpisode) -> None:
+@@ -294,6 +298,17 @@ class PostgresCrisisAlertRepository:
+ 
+     def __init__(self, pool: Any) -> None:
+         self._pool = pool
++        self._link_turns = asyncio.Semaphore(LINK_CONNECTIONS)
++
++    @asynccontextmanager
++    async def _link_turn(self) -> AsyncIterator[None]:
++        """One of the ``LINK_CONNECTIONS`` turns. ``TimeoutError`` when none is free within ``LINK_WAIT_SECONDS``."""
++        async with asyncio.timeout(LINK_WAIT_SECONDS):
++            await self._link_turns.acquire()
++        try:
++            yield
++        finally:
++            self._link_turns.release()
+ 
+     @asynccontextmanager
+     async def transaction(self) -> AsyncIterator[Any]:
+@@ -355,7 +370,7 @@ class PostgresCrisisAlertRepository:
+         return int(deleted.split()[-1])
+ 
+     async def peek_ack_token(self, raw: str, *, now: datetime) -> CrisisEpisode | None:
+-        async with bounded_connection(self._pool) as conn:
++        async with self._link_turn(), bounded_connection(self._pool) as conn:
+             return _episode(await conn.fetchrow(
+                 _SELECT_EPISODE + " JOIN crisis_alert_ack_tokens t USING (alert_id) "
+                 "WHERE t.token_hash = $1 AND t.expires_at > $2 AND (t.used_at IS NULL OR status <> 'open')",
+@@ -363,7 +378,7 @@ class PostgresCrisisAlertRepository:
+ 
+     async def acknowledge_with_token(self, raw: str, *, now: datetime, shown_level: str | None = None) -> AckResult:
+         token_hash = hash_ack_token(raw)
+-        async with bounded_transaction(self._pool) as conn:
++        async with self._link_turn(), bounded_transaction(self._pool) as conn:
+             token = await conn.fetchrow("SELECT alert_id, expires_at FROM crisis_alert_ack_tokens WHERE token_hash = $1",
+                                         token_hash)
+             if token is None:
+diff --git a/services/notification-service/src/main.py b/services/notification-service/src/main.py
+index 77702c9..dd618ef 100644
+--- a/services/notification-service/src/main.py
++++ b/services/notification-service/src/main.py
+@@ -232,8 +232,12 @@ SPEC = ServiceRuntimeSpec(
+     event_plane="publish_consume",
+     handles_phi=False,
+     audited=True,
+-    rate_limited=False,
++    rate_limited=True,
+     edge=False,
++    # What the Caddyfile publishes (WS-13.F11). The limits are for strangers: no request there needs more than a few
++    # hundred bytes. The internal routes keep the default: a mail of another service can be long.
++    public_paths=("/api/v1/notifications/crisis-alerts",),
++    max_public_body_bytes=8_192,
+ )
+ 
+ # The readiness check that reports whether this service consumes the safety events at all. Whether that consumer
+diff --git a/services/notification-service/tests/test_if01_runtime_adoption.py b/services/notification-service/tests/test_if01_runtime_adoption.py
+index 6e517cd..3711d68 100644
+--- a/services/notification-service/tests/test_if01_runtime_adoption.py
++++ b/services/notification-service/tests/test_if01_runtime_adoption.py
+@@ -16,7 +16,7 @@ def test_if01_notification_spec_declares_every_flag_through_w5() -> None:
+     spec = main.SPEC
+     assert spec.service_name == "notification-service"
+     assert (spec.uses_postgres, spec.uses_redis, spec.event_plane) == (True, True, "publish_consume")
+-    assert (spec.handles_phi, spec.audited, spec.rate_limited, spec.edge) == (False, True, False, False)
++    assert (spec.handles_phi, spec.audited, spec.rate_limited, spec.edge) == (False, True, True, False)  # WS-13.F11: the limiter
+ 
+ 
+ def test_if01_main_has_no_local_platform_boilerplate() -> None:
+diff --git a/services/notification-service/tests/test_ws13_f11_public_edge.py b/services/notification-service/tests/test_ws13_f11_public_edge.py
+new file mode 100644
+index 0000000..48e779b
+--- /dev/null
++++ b/services/notification-service/tests/test_ws13_f11_public_edge.py
+@@ -0,0 +1,97 @@
++"""WS-13.F11: the crisis-alert routes, which the edge publishes, on the app as ``main`` builds it.
++
++The page of the link keeps its own headers, a browser app can acknowledge, resolve and list, and nothing else of the service
++opens up. That the limits hold under load is in tests/bootstrap/test_ws13_f11_published_services.py.
++"""
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++from uuid import uuid4
++
++import pytest
++from fastapi.testclient import TestClient
++
++sys.path.insert(0, str(Path(__file__).parent))  # the shared helpers, also under the repository's importlib import mode
++
++import notification_repo_contract as contract
++from notification_fakes import FixedClock
++from solace_infrastructure.runtime import create_service_app
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from src import main
++from src.api import crisis_router
++from src.api import router as notification_router
++from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository
++
++ALERTS = "/api/v1/notifications/crisis-alerts"
++ALERT_ID = "6f1c1d2e-0000-4000-8000-000000000001"
++APP_ORIGIN = "https://app.example.test"
++LINK_HEADERS = {
++    "Cache-Control": "no-store",
++    "Referrer-Policy": "no-referrer",
++    "X-Robots-Tag": "noindex",
++    "Content-Security-Policy": "default-src 'none'; form-action 'self'",
++}
++
++
++@pytest.fixture
++def client(monkeypatch):
++    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", APP_ORIGIN)
++    app = create_service_app(main.SPEC, lifespan=main.lifespan, title="t", routers=[(notification_router, ""), (crisis_router, "")])
++    app.state.crisis_alerts, app.state.clock = InMemoryCrisisAlertRepository(), FixedClock()
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=["clinician"], permissions=[], mfa=True)
++    return TestClient(app, headers={"Origin": APP_ORIGIN})  # not entered: the lifespan is for the whole service
++
++
++def test_the_spec_publishes_the_crisis_alert_routes_and_nothing_else() -> None:
++    assert (main.SPEC.edge, main.SPEC.public_paths, main.SPEC.rate_limited) == (False, (ALERTS,), True)
++    assert main.SPEC.max_public_body_bytes == 8192
++
++
++def _preflight(client: TestClient, method: str, path: str):
++    return client.options(path, headers={"Access-Control-Request-Method": method,
++                                         "Access-Control-Request-Headers": "authorization,content-type"})
++
++
++@pytest.mark.parametrize("method,path", [("POST", f"{ALERTS}/{ALERT_ID}/acknowledge"), ("POST", f"{ALERTS}/{ALERT_ID}/resolve"),
++                                         ("GET", ALERTS)])
++def test_the_browser_app_may_ask(client, method, path) -> None:
++    answer = _preflight(client, method, path)
++    assert (answer.status_code, answer.headers["access-control-allow-origin"]) == (200, APP_ORIGIN)
++
++
++@pytest.mark.parametrize("path", ["send", "email", "sms", "push", "templates", "channels", "health"])
++def test_the_internal_routes_stay_closed_to_browsers(client, path) -> None:
++    answer = _preflight(client, "POST", f"/api/v1/notifications/{path}")
++    assert answer.status_code == 405 and not [name for name in answer.headers if name.startswith("access-control")]
++
++
++async def test_the_browser_app_acknowledges_and_can_read_the_advice(client) -> None:
++    episode = await contract.open_episode(client.app.state.crisis_alerts, client.app.state.clock)
++    answer = client.post(f"{ALERTS}/{episode.alert_id}/acknowledge")
++    assert (answer.status_code, answer.json()["user_id"]) == (200, str(episode.user_id))
++    assert "X-Advice" in answer.headers and "X-Advice" in answer.headers["access-control-expose-headers"]
++
++
++async def test_the_pages_of_the_link_keep_their_own_headers(client) -> None:
++    repo, clock = client.app.state.crisis_alerts, client.app.state.clock
++    episode = await contract.open_episode(repo, clock)
++    token = await repo.issue_ack_token(episode.alert_id, recipient_hash="a" * 64, now=clock(), ttl_seconds=86_400)
++    pages = [client.get(f"{ALERTS}/ack/unknown"), client.get(f"{ALERTS}/ack/{token}"),
++             client.post(f"{ALERTS}/ack/{token}", data={"level": episode.max_level})]
++    assert [page.status_code for page in pages] == [404, 200, 200]
++    for page in pages:
++        assert {name: page.headers[name] for name in LINK_HEADERS} == LINK_HEADERS
++        assert page.headers["content-type"].startswith("text/html")
++
++
++def test_a_body_that_no_alert_route_needs_is_refused(client) -> None:
++    answer = client.post(f"{ALERTS}/{ALERT_ID}/acknowledge", content=b"x" * 8193, headers={"Content-Type": "application/json"})
++    assert (answer.status_code, answer.json()["error"]["code"]) == (413, "REQUEST_TOO_LARGE")
++
++
++def test_a_mail_of_the_other_services_may_still_be_large(client) -> None:
++    answer = client.post("/api/v1/notifications/email", content=b"x" * 100_000, headers={"Content-Type": "application/json"})
++    assert answer.status_code == 422  # read whole, and only then refused for what it holds
+diff --git a/services/orchestrator_service/tests/test_mvp_072_client_contract.py b/services/orchestrator_service/tests/test_mvp_072_client_contract.py
+index b1e8976..44a0edc 100644
+--- a/services/orchestrator_service/tests/test_mvp_072_client_contract.py
++++ b/services/orchestrator_service/tests/test_mvp_072_client_contract.py
+@@ -536,12 +536,11 @@ def test_mvp_072_the_index_has_every_route_that_the_edge_makes_public():
+               | _routes(f"{users}/oauth.py", "oauth_router", "/api/v1") | _routes(f"{users}/api_auth.py", "jwks_router"))
+     # The sign-in routes are one row: api/auth.md has them.
+     assert index["User"] == {r for r in public if not r[1].startswith("/api/v1/auth/")} | {("", "/api/v1/auth/*")}
+-    # The edge forwards what has something after this prefix, so the list of alerts is not among them.
+     alerts = "/api/v1/notifications/crisis-alerts"
+     caddyfile = (REPO / "Caddyfile").read_text(encoding="utf-8")
+-    assert re.findall(r"^    route (/\S+) ", caddyfile, re.MULTILINE) == [f"{alerts}/*"]
+-    assert index["Notification"] == {route for route in _routes("services/notification-service/src/api.py", "crisis_router", alerts)
+-                                     if route[1] != alerts}
++    assert re.findall(r"^    route (\S+) \{", caddyfile, re.MULTILINE) == ["@crisis_alerts"]
++    assert re.findall(r"^    @crisis_alerts path (.+)$", caddyfile, re.MULTILINE) == [f"{alerts} {alerts}/*"]
++    assert index["Notification"] == _routes("services/notification-service/src/api.py", "crisis_router", alerts)
+     assert set(index) == {"Orchestrator", "User", "Notification"}
+     hosts = "".join(re.search(rf"^\{{\${site}\}} \{{.*?^\}}", caddyfile, re.DOTALL | re.MULTILINE)[0]
+                     for site in ("CADDY_API_SITE", "CADDY_AUTH_SITE"))
+diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
+index 1892fdb..4bfe09d 100644
+--- a/services/user-service/src/main.py
++++ b/services/user-service/src/main.py
+@@ -79,6 +79,7 @@ SPEC = ServiceRuntimeSpec(
+     audited=True,
+     rate_limited=True,
+     edge=True,
++    max_request_body_bytes=65_536,  # the longest field is 4 KB; a stranger could fill the memory with larger bodies (WS-13.F11)
+ )
+ 
+ 
+diff --git a/src/solace_infrastructure/runtime/bootstrap.py b/src/solace_infrastructure/runtime/bootstrap.py
+index 588ff32..76ad247 100644
+--- a/src/solace_infrastructure/runtime/bootstrap.py
++++ b/src/solace_infrastructure/runtime/bootstrap.py
+@@ -8,10 +8,11 @@ FastAPI app the same way:
+   it is None and the environment is not strict;
+ - the uniform exception handlers, ``/live``, ``/ready``, ``/health`` and ``/metrics`` (the
+   runtime routes are registered before the service routers, so a router cannot shadow them);
+-- middleware, outer to inner: CORS when ``spec.edge``, ``RequestContextMiddleware``, the rate
+-  limiter when ``spec.rate_limited`` (not in a test environment), then
+-  ``RequestBodyLimitMiddleware``, which answers 413 ``REQUEST_TOO_LARGE`` for a body over
+-  ``spec.max_request_body_bytes`` (1 MiB by default).
++- middleware, outer to inner: CORS when ``spec.edge`` (or on ``spec.public_paths`` alone),
++  ``RequestContextMiddleware``, the rate limiter when ``spec.rate_limited`` (not in a test
++  environment), then ``RequestBodyLimitMiddleware``, which answers 413 ``REQUEST_TOO_LARGE`` for a
++  body over ``spec.max_request_body_bytes`` (1 MiB by default) and, on the paths that the edge
++  publishes, bounds the unread bodies of callers without a valid bearer.
+ 
+ ``ServiceRuntime`` is the registry the lifespan fills: datastore clients, readiness checks, the
+ PHI codec, the service token manager, the event plane, background tasks and shutdown closers.
+@@ -70,6 +71,7 @@ from solace_infrastructure.runtime.health import (
+ from solace_infrastructure.runtime.http import (
+     RequestBodyLimitMiddleware,
+     RequestContextMiddleware,
++    UnreadBodies,
+     cors_allowed_origins,
+     install_cors,
+     install_exception_handlers,
+@@ -89,7 +91,7 @@ from solace_security.keys import TokenKeyConfigError, token_key_config_reason
+ from solace_security.middleware import build_token_blacklist, configure_token_blacklist
+ from solace_security.phi_codec import PHICodec, PHIConfigError, get_phi_codec
+ from solace_security.production_guards import ProductionGuards
+-from solace_security.rate_limit import install_rate_limiting
++from solace_security.rate_limit import caller_of, install_rate_limiting
+ from solace_security.service_auth import (
+     ServiceAuthSettings,
+     ServiceTokenManager,
+@@ -396,14 +398,15 @@ def create_service_app(
+     """Build a service's FastAPI app with the shared routes, handlers and middleware.
+ 
+     Raises:
+-        StartupDependencyError: in a strict environment, for an edge service when
++        StartupDependencyError: in a strict environment, for a service that the edge publishes when
+             ``CORS_ALLOWED_ORIGINS`` is empty or holds ``*``, and for a rate-limited one without
+             ``REDIS_URL``.
+-        ValueError: for a rate-limited service when ``TRUSTED_PROXY_HOPS`` or
+-            ``RATE_LIMIT_OVERRIDES_JSON`` is malformed.
++        ValueError: for a service that the edge publishes when ``TRUSTED_PROXY_HOPS`` is malformed,
++            and for a rate-limited one when ``RATE_LIMIT_OVERRIDES_JSON`` is.
+     """
+     # Resolve the CORS policy first, so a bad strict configuration fails before any app exists.
+-    cors_origins = cors_allowed_origins(spec) if spec.edge else None
++    published = spec.edge or bool(spec.public_paths)
++    cors_origins = cors_allowed_origins(spec) if published else None
+     docs = _docs_enabled(spec)
+ 
+     # FastAPI's debug flag stays off in every environment: it renders tracebacks to clients.
+@@ -426,7 +429,14 @@ def create_service_app(
+     # Starlette puts each added middleware outside the ones added before it, so add them
+     # innermost first. The body limit is innermost: inside the request context, so its 413
+     # carries the request ids. The rate limiter goes between the two, for the same reason.
+-    app.add_middleware(RequestBodyLimitMiddleware, max_body_bytes=spec.max_request_body_bytes)
++    public_limit = spec.max_public_body_bytes or spec.max_request_body_bytes
++    app.add_middleware(
++        RequestBodyLimitMiddleware,
++        max_body_bytes=spec.max_request_body_bytes,
++        unread=UnreadBodies(caller_of(spec), max_body_bytes=public_limit) if published else None,
++        public_paths=spec.public_paths,
++        max_public_body_bytes=public_limit,
++    )
+     if spec.rate_limited:
+         try:
+             install_rate_limiting(app, spec)
+@@ -434,7 +444,7 @@ def create_service_app(
+             raise StartupDependencyError("rate_limiting", str(exc)) from None
+     app.add_middleware(RequestContextMiddleware, service_name=spec.service_name)
+     if cors_origins is not None:
+-        install_cors(app, cors_origins)
++        install_cors(app, cors_origins, paths=spec.public_paths)
+     return app
+ 
+ 
+diff --git a/src/solace_infrastructure/runtime/http.py b/src/solace_infrastructure/runtime/http.py
+index 964b3b6..6d7fddc 100644
+--- a/src/solace_infrastructure/runtime/http.py
++++ b/src/solace_infrastructure/runtime/http.py
+@@ -20,12 +20,14 @@
+ 
+ ``RequestBodyLimitMiddleware`` (pure ASGI, inside ``RequestContextMiddleware``) refuses a body
+ over ``spec.max_request_body_bytes`` with 413 ``REQUEST_TOO_LARGE``: a ``Content-Length`` over the
+-limit before anything is read, a chunked or length-less body as soon as it crosses the limit.
++limit before anything is read, a chunked or length-less body as soon as it crosses the limit. On the
++paths that the edge publishes, ``UnreadBodies`` bounds how many bodies without a valid bearer may be
++unread at once (WS-13.F11).
+ 
+ ``install_exception_handlers`` gives every error the same body, and never the exception text:
+ ``{"error": {"code", "message", "request_id"}}`` (422 adds ``details``). That includes
+ ``HTTPException`` on edge services; internal services keep FastAPI's ``{"detail"}`` body for it
+-(D-11). ``install_cors`` is used for edge services.
++(D-11). ``install_cors`` is used for edge services, and for the published paths of any other one.
+ """
+ 
+ from __future__ import annotations
+@@ -36,7 +38,9 @@ import os
+ import re
+ import time
+ import uuid
+-from collections.abc import Mapping
++from collections import Counter
++from collections.abc import Awaitable, Callable, Mapping
++from functools import partial
+ from http import HTTPStatus
+ from typing import Any
+ from urllib.parse import urlsplit
+@@ -71,6 +75,7 @@ from solace_infrastructure.runtime.logging import (
+ )
+ from solace_infrastructure.runtime.metrics import HTTP_DURATION, HTTP_REQUESTS, METRICS_PATH
+ from solace_infrastructure.runtime.spec import ServiceRuntimeSpec, StartupDependencyError
++from solace_security.rate_limit import carries_messages, is_below
+ 
+ REQUEST_ID_HEADER = "X-Request-ID"
+ CORRELATION_ID_HEADER = "X-Correlation-ID"
+@@ -111,6 +116,7 @@ CORS_EXPOSE_HEADERS: tuple[str, ...] = (
+     "X-RateLimit-Limit",
+     "X-RateLimit-Remaining",
+     "X-RateLimit-Reset",
++    "X-Advice",
+ )
+ _FORBIDDEN_STRICT_ORIGINS: frozenset[str] = frozenset({"*", "null"})
+ 
+@@ -122,10 +128,14 @@ VALIDATION_ERROR_CODE = "VALIDATION_ERROR"
+ VALIDATION_ERROR_MESSAGE = "Request validation failed"
+ REQUEST_TOO_LARGE_CODE = "REQUEST_TOO_LARGE"
+ REQUEST_TOO_LARGE_MESSAGE = "Request body too large"
++TOO_MANY_OPEN_CODE = "TOO_MANY_OPEN_REQUESTS"
++TOO_MANY_OPEN_MESSAGE = "Too many unfinished requests. Please retry shortly."
++UNAUTHORIZED_CODE = "UNAUTHORIZED"
++UNAUTHORIZED_MESSAGE = "Missing or invalid authentication credentials"
+ # Edge codes for an HTTPException that names none; any other status is HTTP_<status>.
+ _HTTP_STATUS_CODES: Mapping[int, str] = {
+     400: BAD_REQUEST_CODE,
+-    401: "UNAUTHORIZED",
++    401: UNAUTHORIZED_CODE,
+     403: "FORBIDDEN",
+     404: "NOT_FOUND",
+     409: "CONFLICT",
+@@ -136,6 +146,13 @@ _HTTP_STATUS_CODES: Mapping[int, str] = {
+ _MAX_LENGTH_DIGITS = 18
+ _UNREADABLY_LARGE = 10**_MAX_LENGTH_DIGITS
+ 
++# FastAPI reads a body before it asks who calls, so a stranger could fill the memory with bodies that never end
++# (WS-13.F11). An honest body is unread for some milliseconds, so the places of one address are enough for a whole clinic.
++MAX_UNREAD_BODIES_PER_ADDRESS = 16
++# Over all addresses: how much memory the unread bodies of strangers may take, each counted at its limit.
++MAX_UNREAD_ANONYMOUS_BYTES = 64 * 1024 * 1024
++_TOO_MANY_OPEN_RETRY_SECONDS = 5
++
+ # Pydantic error types whose built-in message is built from the schema only, never from the
+ # input, so it is safe to show. Every other type (including union_tag_invalid and
+ # uuid_parsing, which quote the input, value_error/assertion_error, whose text a validator
+@@ -401,15 +418,62 @@ async def _receive_nothing() -> Message:
+     return {"type": "http.disconnect"}
+ 
+ 
+-async def _send_request_too_large(scope: Scope, send: Send) -> None:
+-    """The 413 envelope: a fixed message and the request id, never the body or a header."""
++async def _send_refusal(scope: Scope, send: Send, status: int, code: str, message: str, **headers: str) -> None:
++    """The envelope of a refused body: a fixed message and the request id, never the body or a header."""
+     state = scope.get("state") or {}
+-    body = _error_body(REQUEST_TOO_LARGE_CODE, REQUEST_TOO_LARGE_MESSAGE, state.get("request_id"))
+     # Connection: close, so the server neither reads nor waits for the rest of the body.
+-    response = JSONResponse(body, status_code=413, headers={"Connection": "close"})
++    response = JSONResponse(_error_body(code, message, state.get("request_id")), status_code=status,
++                            headers={"Connection": "close", **headers})
+     await response(scope, _receive_nothing, send)
+ 
+ 
++async def _send_request_too_large(scope: Scope, send: Send) -> None:
++    await _send_refusal(scope, send, 413, REQUEST_TOO_LARGE_CODE, REQUEST_TOO_LARGE_MESSAGE)
++
++
++async def _send_too_many_open(scope: Scope, send: Send) -> None:
++    """429, or the 401 that a chat message without a valid bearer gets anyway: the app then renews the token and sends the
++    message again, while a 429 would tell it to wait with what can be a crisis message."""
++    if carries_messages(scope["path"]):
++        await _send_refusal(scope, send, 401, UNAUTHORIZED_CODE, UNAUTHORIZED_MESSAGE, **{"WWW-Authenticate": "Bearer"})
++        return
++    _log.warning("unread_bodies_refused", route=route_template(scope))
++    await _send_refusal(scope, send, 429, TOO_MANY_OPEN_CODE, TOO_MANY_OPEN_MESSAGE,
++                        **{"Retry-After": str(_TOO_MANY_OPEN_RETRY_SECONDS)})
++
++
++class UnreadBodies:
++    """The places for bodies that have begun and not ended, of callers without a valid bearer.
++
++    An address has ``MAX_UNREAD_BODIES_PER_ADDRESS`` of them, and all addresses together as many as fit into
++    ``MAX_UNREAD_ANONYMOUS_BYTES``. ``caller_of`` gives ``ip:<address>`` for a request without a valid bearer; any other
++    caller needs no place, so a chat message of a signed-in user is never refused here.
++    """
++
++    def __init__(self, caller_of: Callable[[Request], str], *, max_body_bytes: int) -> None:
++        self._caller_of = caller_of
++        self._total = max(1, MAX_UNREAD_ANONYMOUS_BYTES // max_body_bytes)
++        self._open = 0
++        self._held: Counter[str] = Counter()
++
++    def take(self, scope: Scope) -> Callable[[], None] | None:
++        """The function that gives the place back, or None when there is none left."""
++        caller = self._caller_of(Request(scope))
++        if not caller.startswith("ip:"):
++            return lambda: None
++        if self._held[caller] >= MAX_UNREAD_BODIES_PER_ADDRESS or self._open >= self._total:
++            return None
++        self._open += 1
++        self._held[caller] += 1
++        return partial(self._give_back, caller)
++
++    def _give_back(self, caller: str) -> None:
++        self._open -= 1
++        self._held[caller] -= 1
++        if not self._held[caller]:
++            del self._held[caller]
++
++
+ class RequestBodyLimitMiddleware:
+     """Pure-ASGI request body cap (HTT-2): 413 ``REQUEST_TOO_LARGE`` over ``max_body_bytes``.
+ 
+@@ -425,42 +489,63 @@ class RequestBodyLimitMiddleware:
+ 
+     So the app never receives more than ``max_body_bytes`` of body. Other scope types (WebSocket,
+     lifespan) pass through unchanged.
++
++    ``unread`` is for a service that the edge publishes: a body that does not arrive at once needs a place there until it
++    has ended, and is cut off in the same way when there is none. With ``public_paths`` that, and the limit
++    ``max_public_body_bytes``, are for those paths only.
+     """
+ 
+-    def __init__(self, app: ASGIApp, *, max_body_bytes: int) -> None:
++    def __init__(self, app: ASGIApp, *, max_body_bytes: int, unread: UnreadBodies | None = None,
++                 public_paths: tuple[str, ...] = (), max_public_body_bytes: int | None = None) -> None:
+         self.app = app
+         self.max_body_bytes = max_body_bytes
++        self._unread = unread
++        self._public_paths = public_paths
++        self._max_public_body_bytes = max_public_body_bytes or max_body_bytes
+ 
+     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+         if scope["type"] != "http":
+             await self.app(scope, receive, send)
+             return
+-        limit = self.max_body_bytes
++        limit, unread = self.max_body_bytes, self._unread
++        if self._public_paths:
++            if is_below(scope["path"], self._public_paths):
++                limit = self._max_public_body_bytes
++            else:
++                unread = None
+         declared = _declared_body_length(scope)
+         if declared is not None and declared > limit:
+             await _send_request_too_large(scope, send)
+             return
+ 
+         received = 0
+-        cut_off = False
++        cut_off: Callable[[Scope, Send], Awaitable[None]] | None = None  # sends the refusal
+         app_started = False
++        give_back: Callable[[], None] | None = None
+ 
+         async def limited_receive() -> Message:
+-            nonlocal received, cut_off
++            nonlocal received, cut_off, give_back
+             if cut_off:
+                 return {"type": "http.disconnect"}
+             message = await receive()
+             if message["type"] == "http.request":
+                 received += len(message.get("body") or b"")
+                 if received > limit:
+-                    cut_off = True
++                    cut_off = _send_request_too_large
++                elif not message.get("more_body"):
++                    if give_back is not None:
++                        give_back()
++                        give_back = None
++                elif unread is not None and give_back is None and (give_back := unread.take(scope)) is None:
++                    cut_off = _send_too_many_open
++                if cut_off:
+                     return {"type": "http.disconnect"}
+             return message
+ 
+         async def guarded_send(message: Message) -> None:
+             nonlocal app_started
+             if cut_off and not app_started:
+-                return  # the app's answer to a cut-off body: the 413 replaces it
++                return  # the app's answer to a cut-off body: the refusal replaces it
+             if message["type"] == "http.response.start":
+                 app_started = True
+             await send(message)
+@@ -470,9 +555,12 @@ class RequestBodyLimitMiddleware:
+         except Exception:
+             if not cut_off or app_started:
+                 raise
+-            # The app failed on the cut-off body (a disconnect mid-read): the 413 answers it.
++            # The app failed on the cut-off body (a disconnect mid-read): the refusal answers it.
++        finally:
++            if give_back is not None:
++                give_back()
+         if cut_off and not app_started:
+-            await _send_request_too_large(scope, send)
++            await cut_off(scope, send)
+ 
+ 
+ # --------------------------------------------------------------------------- error bodies
+@@ -705,15 +793,31 @@ def cors_allowed_origins(spec: ServiceRuntimeSpec) -> list[str]:
+     return origins
+ 
+ 
+-def install_cors(app: FastAPI, origins: list[str]) -> None:
+-    """Add Starlette's CORS middleware for ``origins`` (call it last so it is outermost).
++class PublishedPathsCORSMiddleware(CORSMiddleware):
++    """Starlette's CORS on ``paths`` and below them. Every other path answers as if there were none."""
++
++    def __init__(self, app: ASGIApp, *, paths: tuple[str, ...], **options: Any) -> None:
++        super().__init__(app, **options)
++        self._paths = paths
++
++    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
++        if scope["type"] == "http" and not is_below(scope["path"], self._paths):
++            await self.app(scope, receive, send)
++            return
++        await super().__call__(scope, receive, send)
++
++
++def install_cors(app: FastAPI, origins: list[str], *, paths: tuple[str, ...] = ()) -> None:
++    """Add Starlette's CORS middleware for ``origins`` (call it last so it is outermost), on ``paths`` only if given.
+ 
+     Credentials are allowed only for an explicit origin list: with ``*`` Starlette would
+     reflect any caller's origin on credentialed requests. An empty list allows no origin.
+     """
+     wildcard = "*" in origins
++    scoped: dict[str, Any] = {"paths": paths} if paths else {}
+     app.add_middleware(
+-        CORSMiddleware,
++        PublishedPathsCORSMiddleware if paths else CORSMiddleware,
++        **scoped,
+         allow_origins=["*"] if wildcard else list(origins),
+         allow_credentials=not wildcard,
+         allow_methods=list(CORS_ALLOW_METHODS),
+@@ -732,6 +836,7 @@ __all__ = [
+     "UNMATCHED_ROUTE",
+     "RequestBodyLimitMiddleware",
+     "RequestContextMiddleware",
++    "UnreadBodies",
+     "cors_allowed_origins",
+     "install_cors",
+     "install_exception_handlers",
+diff --git a/src/solace_infrastructure/runtime/spec.py b/src/solace_infrastructure/runtime/spec.py
+index 237a8db..6eda966 100644
+--- a/src/solace_infrastructure/runtime/spec.py
++++ b/src/solace_infrastructure/runtime/spec.py
+@@ -28,6 +28,10 @@ class ServiceRuntimeSpec:
+     ``settings.environment``). ``docs_enabled=None`` means ``/docs`` and ``/openapi.json``
+     are served only outside strict environments. ``max_request_body_bytes`` caps every HTTP
+     request body (1 MiB by default); a larger one is refused with 413 ``REQUEST_TOO_LARGE``.
++
++    ``edge`` is for a service whose whole API the edge publishes. ``public_paths`` is for one of which the edge publishes
++    only some paths (WS-13.F11): each entry stands for itself and everything below it, as in the Caddyfile. CORS and the
++    rate limiter then cover those paths and no others, and ``max_public_body_bytes`` is their body limit when it is set.
+     """
+ 
+     service_name: str
+@@ -44,6 +48,8 @@ class ServiceRuntimeSpec:
+     edge: bool = False
+     docs_enabled: bool | None = None
+     max_request_body_bytes: int = 1_048_576
++    public_paths: tuple[str, ...] = ()
++    max_public_body_bytes: int | None = None
+ 
+     def __post_init__(self) -> None:
+         if self.event_plane not in EVENT_PLANE_MODES:
+@@ -55,6 +61,15 @@ class ServiceRuntimeSpec:
+             raise ValueError(
+                 f"max_request_body_bytes must be a positive int, got {limit!r}"
+             )
++        limit = self.max_public_body_bytes
++        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
++            raise ValueError(f"max_public_body_bytes must be a positive int or None, got {limit!r}")
++        if not isinstance(self.public_paths, tuple) or any(
++            not path.startswith("/") or path.endswith("/") for path in self.public_paths
++        ):
++            raise ValueError("public_paths must be a tuple of paths that start with '/' and do not end with it")
++        if self.edge and self.public_paths:
++            raise ValueError("an edge service is public as a whole: leave public_paths empty")
+ 
+ 
+ class StartupDependencyError(RuntimeError):
+diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
+index 4eaa41b..7848daf 100644
+--- a/src/solace_security/rate_limit.py
++++ b/src/solace_security/rate_limit.py
+@@ -28,6 +28,7 @@ It stays decoupled from both the limiter implementation and the auth stack:
+ user of a signature-valid bearer or on the real client address behind Caddy
+ (``TRUSTED_PROXY_HOPS``), with the per-route limits of ``AUTH_ROUTE_LIMITS``, on shared Redis.
+ Auth routes that do not authenticate the bearer are keyed on the address whatever the token.
++Of a service that the edge publishes only in part (``spec.public_paths``), only those paths are counted.
+ """
+ from __future__ import annotations
+ 
+@@ -95,6 +96,15 @@ AUTH_ROUTE_LIMITS: Mapping[str, int] = MappingProxyType(
+     }
+ )
+ 
++# The crisis-alert routes of notification-service that the edge publishes (WS-13.F11). They are no auth routes: with the
++# backend down they stay open, so that an outage never keeps a clinician from an alert. The one-time links have a
++# budget of their own, so that a flood of links leaves the clinicians who sign in at the same address alone.
++CRISIS_ALERT_LIMITS: Mapping[str, int] = MappingProxyType({"crisis-alert-link": 60, "crisis-alert": 60})
++_CRISIS_ALERTS = "/api/v1/notifications/crisis-alerts"
++# How long a 429 of those routes is held back. The crisis pager runs on the same event loop, and a flood that is answered at
++# once sends the next request at once.
++CRISIS_ALERT_REFUSAL_SECONDS = 2.0
++
+ _AUTH_PREFIX = "/api/v1/auth/"
+ _EXACT_ROUTES: Mapping[str, str] = MappingProxyType(
+     {
+@@ -212,6 +222,11 @@ def _default_principal(request: Request, trusted_proxy_hops: int | None = None)
+     return f"ip:{client_ip(request, trusted_proxy_hops)}"
+ 
+ 
++def is_below(path: str, prefixes: Iterable[str]) -> bool:
++    """Whether ``path`` is one of ``prefixes`` or below one: ``/a`` stands for ``/a`` and ``/a/b``, not for ``/ab``."""
++    return any(path == prefix or path.startswith(f"{prefix}/") for prefix in prefixes)
++
++
+ class RateLimitMiddleware(BaseHTTPMiddleware):
+     """Enforce per-caller request limits and surface Retry-After on 429."""
+ 
+@@ -226,6 +241,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+         trusted_proxy_hops: int | None = None,
+         route_resolver: Callable[[Request], str | None] | None = None,
+         auth_route_predicate: Callable[[str], bool] | None = None,
++        only_paths: tuple[str, ...] = (),
+     ) -> None:
+         super().__init__(app)
+         self._limiter = limiter
+@@ -239,12 +255,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+         self._route_resolver = route_resolver
+         self._auth_route_predicate = auth_route_predicate
+         self._exempt = frozenset(exempt_paths) if exempt_paths is not None else _DEFAULT_EXEMPT
++        self._only_paths = only_paths
+ 
+     def _default_principal(self, request: Request) -> str:
+         return _default_principal(request, self._trusted_proxy_hops)
+ 
+     def _is_exempt(self, path: str) -> bool:
+-        return path in self._exempt
++        return path in self._exempt or bool(self._only_paths and not is_below(path, self._only_paths))
+ 
+     async def dispatch(
+         self, request: Request, call_next: Callable[[Request], Awaitable[Response]]
+@@ -283,6 +300,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+                 method=request.method,
+                 principal=kind if kind in ("user", "ip") else "other",
+             )
++            if route_name in CRISIS_ALERT_LIMITS:
++                await asyncio.sleep(CRISIS_ALERT_REFUSAL_SECONDS)
+             return await self._refuse(request, result.to_headers())
+ 
+         response = await call_next(request)
+@@ -295,7 +314,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+         body = _over_limit_body(request.url.path, getattr(request.state, _LOCALE_STATE, None))
+         app = request.scope.get("app")
+         registered = getattr(app.state, _REFUSED_HOOK_STATE, None) if app is not None else None
+-        if registered is not None and request.method == "POST" and _carries_messages(request.url.path):
++        if registered is not None and request.method == "POST" and carries_messages(request.url.path):
+             hook, max_body_bytes, on_failure = registered
+ 
+             async def read_body(limit: int = max_body_bytes) -> bytes | None:
+@@ -414,7 +433,8 @@ async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | N
+     return None
+ 
+ 
+-def _carries_messages(path: str) -> bool:
++def carries_messages(path: str) -> bool:
++    """Whether the body of a request to ``path`` holds what a user wrote, so that it can be a crisis message."""
+     return path.rstrip("/") in _MESSAGE_PATHS
+ 
+ 
+@@ -428,7 +448,7 @@ def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
+     body: dict[str, Any] = {
+         "error": {"code": "RATE_LIMIT_EXCEEDED", "message": "Too many requests. Please retry later."}
+     }
+-    if _carries_messages(path):
++    if carries_messages(path):
+         served = crisis_resource_set(resolve_locale(locale))
+         body["crisis_resources"] = list(served.resources)
+         body["resources_version"] = served.version
+@@ -449,6 +469,10 @@ def classify_route(path: str) -> tuple[str | None, bool]:
+         return name, True
+     if path == _CHAT_PATH:
+         return _CHAT_ROUTE, False
++    if path.startswith(f"{_CRISIS_ALERTS}/ack/"):
++        return "crisis-alert-link", False
++    if is_below(path, (_CRISIS_ALERTS,)):
++        return "crisis-alert", False
+     return None, path.startswith(_AUTH_PREFIX)
+ 
+ 
+@@ -469,7 +493,7 @@ def _limit_overrides() -> dict[str, int]:
+     if not isinstance(overrides, dict):
+         raise ValueError(f"{OVERRIDES_ENV} must be a JSON object of route name to per-minute limit")
+     for route, limit in overrides.items():
+-        if route not in AUTH_ROUTE_LIMITS and route != _CHAT_ROUTE:
++        if route not in AUTH_ROUTE_LIMITS and route not in CRISIS_ALERT_LIMITS and route != _CHAT_ROUTE:
+             raise ValueError(f"{OVERRIDES_ENV} names an unknown route: {route!r}")
+         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+             raise ValueError(f"{OVERRIDES_ENV} needs an integer of 1 or more for {route!r}")
+@@ -477,7 +501,7 @@ def _limit_overrides() -> dict[str, int]:
+ 
+ 
+ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLimiter:
+-    """The shared limiter plus one policy per named auth route, with the operator's overrides.
++    """The shared limiter plus one policy per named auth or crisis-alert route, with the operator's overrides.
+ 
+     A route that already has a policy keeps it and only its limit changes: a second policy on the
+     same route would let the stricter of the two win, whatever the override says.
+@@ -496,7 +520,7 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
+     overrides = _limit_overrides()
+     limiter = create_solace_rate_limiter(redis_client=redis_client)
+     built_in = {_CHAT_ROUTE: "chat-per-user", "auth-login": "auth-per-ip"}
+-    for route, limit in {**AUTH_ROUTE_LIMITS, **overrides}.items():
++    for route, limit in {**AUTH_ROUTE_LIMITS, **CRISIS_ALERT_LIMITS, **overrides}.items():
+         policy = limiter.get_policy(built_in[route]) if route in built_in else None
+         if policy is not None:
+             policy.limit = limit
+@@ -508,7 +532,7 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
+                 window=RateLimitWindow.MINUTE,
+                 scope=RateLimitScope.IP,
+                 route_name=route,
+-                tags=["solace", "auth"],
++                tags=["solace", "auth" if route in AUTH_ROUTE_LIMITS else "crisis"],
+             )
+         )
+     if overrides:
+@@ -563,11 +587,13 @@ class _LimiterRedis:
+ 
+ 
+ def _ignores_bearer(path: str) -> bool:
+-    """Whether ``path`` is an auth route that does not authenticate the access token.
++    """Whether ``path`` is an auth route, or the link of a crisis alert, that does not authenticate the access token.
+ 
+     An auth route nobody has listed counts as one, so a new route starts on the address.
+     """
+     route, is_auth = classify_route(path)
++    if route == "crisis-alert-link":
++        return True
+     return is_auth and route not in _BEARER_AUTH_ROUTES and not path.startswith(_MFA_ENROLL_PREFIX)
+ 
+ 
+@@ -599,6 +625,20 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
+     return resolve
+ 
+ 
++def _is_strict(spec: ServiceRuntimeSpec) -> bool:
++    return any(is_strict_environment(env) for env in (spec.environment, os.environ.get("ENVIRONMENT", "development")))
++
++
++def caller_of(spec: ServiceRuntimeSpec) -> PrincipalResolver:
++    """Who sends a request to the service of ``spec``, as its limiter sees it: ``user:<id>`` of a valid bearer, else
++    ``ip:<client address>``.
++
++    Raises:
++        ValueError: when ``TRUSTED_PROXY_HOPS`` is malformed.
++    """
++    return _user_or_ip(_trusted_hops(os.environ, strict=_is_strict(spec)))
++
++
+ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
+     """Mount ``middleware`` outermost, but inside any CORS middleware that is already there.
+ 
+@@ -607,7 +647,8 @@ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
+     """
+     if app.middleware_stack is not None:
+         raise RuntimeError("install_rate_limiting must be called before the application starts")
+-    cors = [index for index, entry in enumerate(app.user_middleware) if entry.cls is CORSMiddleware]
++    cors = [index for index, entry in enumerate(app.user_middleware)
++            if isinstance(entry.cls, type) and issubclass(entry.cls, CORSMiddleware)]
+     app.user_middleware.insert(cors[-1] + 1 if cors else 0, middleware)
+ 
+ 
+@@ -629,7 +670,7 @@ def install_rate_limiting(
+         ValueError: when ``TRUSTED_PROXY_HOPS`` or ``RATE_LIMIT_OVERRIDES_JSON`` is malformed.
+     """
+     environments = (spec.environment, os.environ.get("ENVIRONMENT", "development"))
+-    strict = any(is_strict_environment(env) for env in environments)
++    strict = _is_strict(spec)
+     if not force and not strict and any(env.strip().lower().startswith("test") for env in environments):
+         return
+ 
+@@ -653,6 +694,7 @@ def install_rate_limiting(
+             trusted_proxy_hops=hops,
+             route_resolver=lambda request: classify_route(request.url.path)[0],
+             auth_route_predicate=lambda path: classify_route(path)[1],
++            only_paths=() if spec.edge else spec.public_paths,
+         ),
+     )
+     logger.info(
+diff --git a/tests/bootstrap/test_service_conformance.py b/tests/bootstrap/test_service_conformance.py
+index a813f2e..ebb39fd 100644
+--- a/tests/bootstrap/test_service_conformance.py
++++ b/tests/bootstrap/test_service_conformance.py
+@@ -42,7 +42,7 @@ SERVICES = {
+     "memory-service": Svc((REPO, REPO / "src"), "services.memory_service.src.main", "services/memory_service/src/main.py", dict(PHI, rate_limited=False, edge=False)),
+     "personality-service": Svc((REPO, REPO / "src"), "services.personality_service.src.main", "services/personality_service/src/main.py", dict(PHI, rate_limited=False, edge=False)),
+     "user-service": Svc((REPO / "services" / "user-service", REPO, REPO / "src"), "src.main", "services/user-service/src/main.py", dict(PHI, rate_limited=True, edge=True)),
+-    "notification-service": Svc((REPO / "services" / "notification-service", REPO, REPO / "src"), "src.main", "services/notification-service/src/main.py", dict(ALL, handles_phi=False, audited=True, rate_limited=False, edge=False)),
++    "notification-service": Svc((REPO / "services" / "notification-service", REPO, REPO / "src"), "src.main", "services/notification-service/src/main.py", dict(ALL, handles_phi=False, audited=True, rate_limited=True, edge=False, public_paths=["/api/v1/notifications/crisis-alerts"])),
+     "analytics-service": Svc((REPO / "services" / "analytics-service" / "src", REPO, REPO / "src"), "main", "services/analytics-service/src/main.py", dict(ALL, handles_phi=False, audited=False, rate_limited=False, edge=False)),
+ }
+ 
+diff --git a/tests/bootstrap/test_ws13_f11_public_paths.py b/tests/bootstrap/test_ws13_f11_public_paths.py
+new file mode 100644
+index 0000000..b917626
+--- /dev/null
++++ b/tests/bootstrap/test_ws13_f11_public_paths.py
+@@ -0,0 +1,336 @@
++"""WS-13.F11: a service that is not an edge service, but of which the edge publishes some paths.
++
++``ServiceRuntimeSpec.public_paths`` names them. They get the CORS of an edge service, the rate limiter and a small body
++limit; every other path of the service stays as closed as before. The second half is for every public service: how many
++bodies without a valid bearer may be unread at once.
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++
++import pytest
++from fastapi import APIRouter, FastAPI, Request
++from fastapi.testclient import TestClient
++from pydantic import BaseModel
++
++from solace_infrastructure.runtime import ServiceRuntimeSpec, StartupDependencyError, create_service_app
++from solace_infrastructure.runtime import http as runtime_http
++from solace_security.rate_limit import install_rate_limiting
++
++APP_ORIGIN = "https://app.example.test"
++PREFLIGHT = {"Origin": APP_ORIGIN, "Access-Control-Request-Method": "POST",
++             "Access-Control-Request-Headers": "authorization,content-type"}
++OPEN, CLOSED = "/api/v1/things/open", "/api/v1/things/closed"
++CHAT = "/api/v1/orchestrator/chat"
++
++router = APIRouter()
++
++
++class Note(BaseModel):
++    text: str
++
++
++@router.get(OPEN)
++@router.get(OPEN + "/{item}")
++@router.get(OPEN + "-not")
++@router.get(CLOSED)
++async def read(item: str = "") -> dict[str, str]:
++    return {"item": item}
++
++
++@router.post(OPEN)
++@router.post(CLOSED)
++@router.post(CHAT)
++@router.post("/api/v1/auth/login")
++async def write(note: Note, request: Request) -> dict[str, int]:
++    request.app.state.served = getattr(request.app.state, "served", 0) + 1
++    return {"length": len(note.text)}
++
++
++@pytest.fixture(autouse=True)
++def _env(monkeypatch):
++    for name in ("REDIS_URL", "RATE_LIMIT_OVERRIDES_JSON"):
++        monkeypatch.delenv(name, raising=False)
++    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", APP_ORIGIN)
++    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "1")
++
++
++def _spec(**overrides) -> ServiceRuntimeSpec:
++    return ServiceRuntimeSpec(**{"service_name": "notification-service", "environment": "development",
++                                 "public_paths": (OPEN,), **overrides})
++
++
++def _app(spec: ServiceRuntimeSpec) -> FastAPI:
++    @asynccontextmanager
++    async def lifespan(app):
++        yield
++
++    return create_service_app(spec, lifespan=lifespan, routers=[(router, "")], title="public paths")
++
++
++# --- CORS ------------------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("path", [OPEN, OPEN + "/7"])
++def test_a_browser_may_call_a_published_path(path):
++    with TestClient(_app(_spec())) as client:
++        preflight = client.options(path, headers=PREFLIGHT)
++        answer = client.get(path, headers={"Origin": APP_ORIGIN})
++    assert (preflight.status_code, preflight.headers["access-control-allow-origin"]) == (200, APP_ORIGIN)
++    assert (answer.status_code, answer.headers["access-control-allow-origin"]) == (200, APP_ORIGIN)
++
++
++@pytest.mark.parametrize("path", [CLOSED, OPEN + "-not", "/live"])
++def test_every_other_path_stays_closed_to_browsers(path):
++    with TestClient(_app(_spec())) as client:
++        preflight = client.options(path, headers=PREFLIGHT)
++        answer = client.get(path, headers={"Origin": APP_ORIGIN})
++    assert preflight.status_code == 405 and answer.status_code == 200
++    assert not [name for r in (preflight, answer) for name in r.headers if name.startswith("access-control")]
++
++
++def test_a_foreign_origin_is_not_allowed_on_a_published_path():
++    with TestClient(_app(_spec())) as client:
++        refused = client.options(OPEN, headers={**PREFLIGHT, "Origin": "https://evil.example.test"})
++    assert refused.status_code == 400 and "access-control-allow-origin" not in refused.headers
++
++
++def test_the_app_may_read_the_advice_header():
++    with TestClient(_app(_spec())) as client:
++        exposed = client.get(OPEN, headers={"Origin": APP_ORIGIN}).headers["access-control-expose-headers"]
++    assert "X-Advice" in {name.strip() for name in exposed.split(",")}
++
++
++@pytest.mark.parametrize("origins", ["", "*", "http://app.example.test"])
++def test_strict_refuses_to_start_without_usable_origins_for_the_published_paths(monkeypatch, origins):
++    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", origins)
++    with pytest.raises(StartupDependencyError, match="cors"):
++        _app(_spec(environment="production"))
++
++
++def test_a_service_without_published_paths_needs_no_origins(monkeypatch):
++    monkeypatch.delenv("CORS_ALLOWED_ORIGINS")
++    _app(_spec(environment="production", public_paths=()))
++
++
++@pytest.mark.parametrize("overrides", [{"public_paths": ("api",)}, {"public_paths": ("/api/",)}, {"public_paths": "/api"},
++                                       {"public_paths": ("/api",), "edge": True}, {"max_public_body_bytes": 0}])
++def test_the_spec_refuses_paths_that_would_not_match_what_the_edge_publishes(overrides):
++    with pytest.raises(ValueError):
++        _spec(**overrides)
++
++
++# --- the rate limiter ------------------------------------------------------------------------------------------------
++
++
++def test_the_limiter_counts_the_published_paths_only(monkeypatch):
++    app = _app(_spec())
++    install_rate_limiting(app, _spec(rate_limited=True), force=True)
++    with TestClient(app) as client:
++        limited = [client.get(OPEN, headers={"x-forwarded-for": "198.51.100.7"}) for _ in range(3)]
++        internal = [client.get(CLOSED, headers={"x-forwarded-for": "198.51.100.7"}) for _ in range(3)]
++        preflight = client.options(OPEN, headers={**PREFLIGHT, "x-forwarded-for": "198.51.100.7"})
++    assert all("x-ratelimit-limit" in r.headers for r in limited)
++    assert not any("x-ratelimit-limit" in r.headers for r in internal)
++    assert preflight.status_code == 200
++
++
++def test_a_refusal_of_the_limiter_can_be_read_by_the_app():
++    """The limiter sits inside the CORS of the published paths, as in an edge service."""
++    class _Full:
++        def check_request(self, *_args):
++            return SimpleNamespace(allowed=False, policy_name="t", to_headers=lambda: {"Retry-After": "9"})
++
++    from solace_security import rate_limit
++
++    app = _app(_spec())
++    original, rate_limit.build_rate_limiter = rate_limit.build_rate_limiter, lambda *_a, **_k: _Full()
++    try:
++        install_rate_limiting(app, _spec(rate_limited=True), force=True)
++    finally:
++        rate_limit.build_rate_limiter = original
++    with TestClient(app) as client:
++        refused = client.get(OPEN, headers={"Origin": APP_ORIGIN})
++    assert (refused.status_code, refused.headers["access-control-allow-origin"]) == (429, APP_ORIGIN)
++
++
++# --- the size of a body ----------------------------------------------------------------------------------------------
++
++
++def test_a_published_path_has_its_own_body_limit():
++    body = {"text": "x" * 600}
++    with TestClient(_app(_spec(max_public_body_bytes=512))) as client:
++        public, internal = client.post(OPEN, json=body), client.post(CLOSED, json=body)
++        small = client.post(OPEN, json={"text": "x"})
++    assert (public.status_code, public.json()["error"]["code"]) == (413, "REQUEST_TOO_LARGE")
++    assert (internal.status_code, small.status_code) == (200, 200)
++
++
++# --- unread bodies ---------------------------------------------------------------------------------------------------
++
++
++class _Open:
++    """A POST through ``app`` whose body is not finished until ``finish`` is called."""
++
++    def __init__(self, app: FastAPI, path: str, *, address: str = "198.51.100.7", token: str | None = None) -> None:
++        headers = [(b"content-type", b"application/json"), (b"x-forwarded-for", address.encode())]
++        if token is not None:
++            headers.append((b"authorization", f"Bearer {token}".encode()))
++        self._chunks: asyncio.Queue = asyncio.Queue()
++        self._chunks.put_nowait({"type": "http.request", "body": b'{"text": "', "more_body": True})
++        self.messages: list[dict] = []
++        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
++                 "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "", "headers": headers,
++                 "client": ("172.18.0.5", 50000), "server": ("probe", 80), "app": app}
++
++        async def send(message):
++            self.messages.append(message)
++
++        self.task = asyncio.create_task(app(scope, self._chunks.get, send))
++
++    async def settle(self) -> int | None:
++        """The status of the answer, or None while the service still waits for the body."""
++        await asyncio.wait({self.task}, timeout=0.05)
++        return self.status
++
++    @property
++    def status(self) -> int | None:
++        return next((m["status"] for m in self.messages if m["type"] == "http.response.start"), None)
++
++    @property
++    def headers(self) -> dict[str, str]:
++        start = next(m for m in self.messages if m["type"] == "http.response.start")
++        return {bytes(k).decode().lower(): bytes(v).decode() for k, v in start["headers"]}
++
++    @property
++    def body(self) -> dict:
++        return json.loads(b"".join(m.get("body", b"") for m in self.messages if m["type"] == "http.response.body"))
++
++    async def finish(self) -> int | None:
++        self._chunks.put_nowait({"type": "http.request", "body": b'x"}', "more_body": False})
++        await asyncio.wait_for(self.task, 5)
++        return self.status
++
++    async def leave(self) -> None:
++        self._chunks.put_nowait({"type": "http.disconnect"})
++        await asyncio.wait({self.task}, timeout=5)
++
++
++@pytest.fixture
++def tokens(monkeypatch):
++    """``good-<user>`` is a valid access token, anything else is not."""
++    class _Jwt:
++        def validate_access_token(self, token):
++            ok = token.startswith("good-")
++            return SimpleNamespace(success=ok, user_id=token.removeprefix("good-") if ok else None)
++
++    monkeypatch.setattr("solace_security.middleware._get_jwt_manager", lambda: _Jwt())
++
++
++@pytest.fixture
++def small(monkeypatch):
++    """Two places for an address and three in all, so that the cases stay short."""
++    monkeypatch.setattr(runtime_http, "MAX_UNREAD_BODIES_PER_ADDRESS", 2)
++    monkeypatch.setattr(runtime_http, "MAX_UNREAD_ANONYMOUS_BYTES", 3 * 1000)
++
++
++def _edge_app() -> FastAPI:
++    return _app(_spec(service_name="user-service", edge=True, public_paths=(), max_request_body_bytes=1000))
++
++
++def test_the_defaults_leave_room_for_a_clinic_and_bound_the_memory():
++    assert runtime_http.MAX_UNREAD_BODIES_PER_ADDRESS == 16
++    assert runtime_http.MAX_UNREAD_ANONYMOUS_BYTES == 64 * 1024 * 1024
++
++
++@pytest.mark.parametrize("token", [None, "forged"])
++async def test_an_address_holds_only_so_many_unread_bodies_without_a_valid_bearer(small, tokens, token):
++    app = _edge_app()
++    held = [_Open(app, CLOSED, token=token) for _ in range(2)]
++    assert [await request.settle() for request in held] == [None, None]
++    third = _Open(app, CLOSED, token=token)
++    assert await third.settle() == 429
++    assert third.body == {"error": {"code": "TOO_MANY_OPEN_REQUESTS", "message": third.body["error"]["message"],
++                                    "request_id": third.headers["x-request-id"]}}
++    assert third.headers["connection"] == "close" and int(third.headers["retry-after"]) > 0
++    other = _Open(app, CLOSED, address="203.0.113.9", token=token)
++    assert await other.settle() is None  # another address has places of its own
++    assert [await request.finish() for request in (*held, other)] == [200, 200, 200]
++    assert app.state.served == 3
++
++
++async def test_a_place_is_free_again_when_the_body_is_read_or_the_client_left(small, tokens):
++    app = _edge_app()
++    first, second = _Open(app, CLOSED), _Open(app, CLOSED)
++    await first.settle(), await second.settle()
++    assert await first.finish() == 200
++    await second.leave()
++    again = [_Open(app, CLOSED) for _ in range(2)]
++    assert [await request.settle() for request in again] == [None, None]
++    assert [await request.finish() for request in again] == [200, 200]
++
++
++async def test_many_addresses_together_are_bounded_too(small, tokens):
++    app = _edge_app()
++    held = [_Open(app, CLOSED, address=f"198.51.100.{i}") for i in range(3)]
++    assert [await request.settle() for request in held] == [None] * 3
++    fourth = _Open(app, CLOSED, address="198.51.100.200")
++    assert await fourth.settle() == 429
++    assert [await request.finish() for request in held] == [200] * 3
++
++
++async def test_a_body_that_arrives_whole_needs_no_place(small, tokens):
++    app = _edge_app()
++    held = [_Open(app, CLOSED) for _ in range(2)]
++    for request in held:
++        await request.settle()
++    with TestClient(app) as client:
++        whole = client.post("/api/v1/auth/login", json={"text": "x"}, headers={"x-forwarded-for": "198.51.100.7"})
++    assert whole.status_code == 200
++    for request in held:
++        await request.finish()
++
++
++async def test_a_chat_message_with_a_valid_bearer_is_never_refused(small, tokens):
++    """It can be a crisis message. A flood without a login must not hold it up, also not from the same address."""
++    app = _edge_app()
++    flood = [_Open(app, CHAT, address=f"198.51.100.{i % 2}") for i in range(3)]
++    for request in flood:
++        await request.settle()
++    messages = [_Open(app, CHAT, address="198.51.100.0", token=f"good-{i}") for i in range(4)]
++    assert [await message.settle() for message in messages] == [None] * 4
++    assert [await message.finish() for message in messages] == [200] * 4
++    for request in flood:
++        await request.finish()
++
++
++async def test_a_chat_message_without_a_valid_bearer_gets_its_usual_401(small, tokens):
++    """The app then renews the token and sends the message again. A 429 would tell it to wait."""
++    app = _edge_app()
++    held = [_Open(app, CHAT) for _ in range(2)]
++    for request in held:
++        await request.settle()
++    refused = _Open(app, CHAT, token="expired")
++    assert await refused.settle() == 401
++    assert refused.body["error"]["code"] == "UNAUTHORIZED" and refused.headers["www-authenticate"] == "Bearer"
++    for request in held:
++        await request.finish()
++
++
++async def test_the_internal_paths_of_a_service_are_not_counted(small, tokens):
++    app = _app(_spec(max_public_body_bytes=1000))
++    held = [_Open(app, CLOSED) for _ in range(5)]
++    assert [await request.settle() for request in held] == [None] * 5
++    published = [_Open(app, OPEN) for _ in range(3)]
++    assert [await request.settle() for request in published] == [None, None, 429]
++    assert [await request.finish() for request in held + published[:2]] == [200] * 7
++
++
++async def test_a_service_that_the_edge_does_not_publish_counts_nothing(small, tokens):
++    app = _app(_spec(public_paths=(), max_request_body_bytes=1000))
++    held = [_Open(app, CLOSED) for _ in range(5)]
++    assert [await request.settle() for request in held] == [None] * 5
++    assert [await request.finish() for request in held] == [200] * 5
+diff --git a/tests/bootstrap/test_ws13_f11_published_services.py b/tests/bootstrap/test_ws13_f11_published_services.py
+new file mode 100644
+index 0000000..9aa5060
+--- /dev/null
++++ b/tests/bootstrap/test_ws13_f11_published_services.py
+@@ -0,0 +1,146 @@
++"""WS-13.F11: the three services that the Caddyfile publishes, as they really are: the app of each main module on uvicorn.
++
++A browser may call every published group of paths, each service has the shared limiter, and a stranger cannot fill its memory
++with bodies that never end (the probe of finding HUNT-overload-1: 450 anonymous requests that hold back the last byte).
++No datastore runs: the lifespan is off, because everything here is decided before a route is reached.
++"""
++from __future__ import annotations
++
++import asyncio
++import os
++import re
++import socket
++import subprocess
++import sys
++import time
++from collections.abc import Iterator
++from pathlib import Path
++
++import httpx
++import pytest
++
++from tests.bootstrap.test_service_conformance import SERVICES, _probe_env
++
++REPO = Path(__file__).resolve().parents[2]
++CADDYFILE = (REPO / "Caddyfile").read_text(encoding="utf-8")
++PUBLISHED = sorted({f"{name}-service" for name in re.findall(r"reverse_proxy (\w+)-service:\d+", CADDYFILE)})
++APP_ORIGIN = "https://app.example.test"
++ALERTS = "/api/v1/notifications/crisis-alerts"
++ALERT = f"{ALERTS}/6f1c1d2e-0000-4000-8000-000000000001"
++
++# One path of every group that the edge forwards, with a method that its browser client uses.
++GROUPS = {
++    "notification-service": [("GET", ALERTS), ("POST", f"{ALERT}/acknowledge"), ("POST", f"{ALERT}/resolve"),
++                             ("POST", f"{ALERTS}/ack/synthetic-token")],
++    "orchestrator-service": [("POST", "/api/v1/orchestrator/chat"), ("POST", "/api/v1/orchestrator/batch")],
++    "user-service": [("POST", "/api/v1/auth/logout"), ("PUT", "/api/v1/users/me/preferences"), ("POST", "/api/v1/admin/assignments")],
++}
++# A route of each that reads a JSON body and is asked for without a login.
++BODY_ROUTE = {"notification-service": ("POST", f"{ALERT}/acknowledge"), "orchestrator-service": ("POST", "/api/v1/orchestrator/chat"),
++              "user-service": ("PUT", "/api/v1/users/me/preferences")}
++SERVE = """
++import importlib, sys
++import uvicorn
++app = importlib.import_module(sys.argv[1]).app
++uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[2]), lifespan="off", log_level="critical", access_log=False)
++"""
++FLOOD = 450
++# Before the fix: 430 MB more for 450 bodies of 990 KB. The strict limit of the containers is 512 MB, and 768 MB for the
++# orchestrator, whose batch of messages needs bodies of 1 MB.
++MOST_MORE_MB = {"notification-service": 150, "user-service": 150, "orchestrator-service": 300}
++
++
++def _free_port() -> int:
++    with socket.socket() as sock:
++        sock.bind(("127.0.0.1", 0))
++        return sock.getsockname()[1]
++
++
++def _rss_mb(pid: int) -> int:
++    status = Path(f"/proc/{pid}/status").read_text(encoding="ascii")
++    return int(re.search(r"^VmRSS:\s+(\d+) kB", status, re.MULTILINE)[1]) // 1024
++
++
++@pytest.fixture(scope="module", params=PUBLISHED)
++def served(request, tmp_path_factory) -> Iterator[tuple[str, int, int, int]]:
++    """A published service on uvicorn with its middleware as in development, the limiter included: name, port, pid and the
++    memory that it had after its start."""
++    service, port = SERVICES[request.param], _free_port()
++    env = {name: os.environ[name] for name in ("PATH", "HOME", "TMPDIR") if name in os.environ}
++    env |= {**_probe_env(), "PYTHONPATH": os.pathsep.join(map(str, service.paths)), "ENVIRONMENT": "development",
++            "CORS_ALLOWED_ORIGINS": APP_ORIGIN, "TRUSTED_PROXY_HOPS": "1", "TELEMETRY_ENABLED": "false"}
++    # an empty working directory: no settings class reads a developer's .env
++    process = subprocess.Popen([sys.executable, "-c", SERVE, service.module, str(port)], env=env,  # noqa: S603
++                               cwd=tmp_path_factory.mktemp("cwd"), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
++    try:
++        deadline = time.monotonic() + 120
++        while True:
++            try:
++                httpx.get(f"http://127.0.0.1:{port}/live", timeout=5, trust_env=False)
++                break
++            except httpx.TransportError:
++                assert process.poll() is None, process.stderr.read()[-2000:]
++                assert time.monotonic() < deadline, "the service did not start"
++                time.sleep(0.2)
++        yield request.param, port, process.pid, _rss_mb(process.pid)
++    finally:
++        process.kill()
++        process.communicate()
++
++
++def test_the_caddyfile_publishes_the_services_that_are_checked_here():
++    assert set(PUBLISHED) == set(GROUPS) == set(BODY_ROUTE)
++
++
++@pytest.mark.parametrize("service", PUBLISHED)
++def test_every_published_service_has_the_shared_limiter(service):
++    """D-26: Caddy limits nobody, so the limiter in the app is the only control. The flags are those of the real SPEC."""
++    assert SERVICES[service].flags["rate_limited"] is True
++
++
++def test_a_browser_may_call_every_published_group(served):
++    service, port, _, _ = served
++    with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=30) as client:
++        for method, path in GROUPS[service]:
++            preflight = client.options(path, headers={"Origin": APP_ORIGIN, "Access-Control-Request-Method": method,
++                                                      "Access-Control-Request-Headers": "authorization,content-type"})
++            assert (preflight.status_code, preflight.headers.get("access-control-allow-origin")) == (200, APP_ORIGIN), path
++            assert "authorization" in preflight.headers["access-control-allow-headers"].lower(), path
++            answer = client.request(method, path, headers={"Origin": APP_ORIGIN, "x-forwarded-for": "192.0.2.1"})
++            assert answer.headers.get("access-control-allow-origin") == APP_ORIGIN, (path, answer.status_code)
++
++
++async def _flood(port: int, method: str, path: str, size: int, *, addresses: int) -> list:
++    """``FLOOD`` requests without a login that stop one byte before the end of their body. Returns what is still open."""
++    async def one(number: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter] | None:
++        reader, writer = await asyncio.open_connection("127.0.0.1", port)
++        writer.write((f"{method} {path} HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 10.0.{number % addresses // 250}.{number % addresses % 250}\r\n"
++                      f"Content-Type: application/json\r\nContent-Length: {size}\r\n\r\n").encode())
++        try:
++            for start in range(0, size - 1, 65_536):
++                writer.write(b"x" * min(65_536, size - 1 - start))
++                await asyncio.wait_for(writer.drain(), 20)
++        except (ConnectionError, TimeoutError):
++            pass  # refused before it was read
++        return reader, writer
++
++    return await asyncio.gather(*(one(number) for number in range(FLOOD)))
++
++
++@pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="reads the memory of the process from /proc")
++@pytest.mark.parametrize("addresses", [1, FLOOD], ids=["one-address", "many-addresses"])
++@pytest.mark.parametrize("size", [990_000, 65_000])
++async def test_unfinished_bodies_of_strangers_do_not_fill_the_memory(served, size, addresses):
++    service, port, pid, before = served
++    held = await _flood(port, *BODY_ROUTE[service], size, addresses=addresses)
++    try:
++        await asyncio.sleep(1)
++        more = _rss_mb(pid) - before
++        async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
++            alive = await client.get(f"http://127.0.0.1:{port}/live")
++    finally:
++        for _, writer in held:
++            writer.close()
++    print(f"{service}: {FLOOD} bodies of {size} from {addresses} addresses: {before} MB, {more} MB more")
++    assert alive.status_code in (200, 503)  # 503: the lifespan is off
++    assert more < MOST_MORE_MB[service]
+diff --git a/tests/build/test_mvp_038_ci_workflow.py b/tests/build/test_mvp_038_ci_workflow.py
+index c3241fc..9560aed 100644
+--- a/tests/build/test_mvp_038_ci_workflow.py
++++ b/tests/build/test_mvp_038_ci_workflow.py
+@@ -63,6 +63,22 @@ def test_e2e_job_requires_real_infrastructure() -> None:
+         assert "--tier e2e" in run and "--require-realinfra" in run, run
+ 
+ 
++def test_ws13_f11_a_change_of_documents_only_runs_the_tests_that_read_them() -> None:
++    """AUD-WS-01-3: ci.yml leaves such a change alone, but tests read the runbooks and the secret scan covers ``docs/``."""
++    ignored = {path for trigger in ("push", "pull_request")
++               for path in (_wf().get("on") or _wf()[True])[trigger].get("paths-ignore", [])} - {".vscode/**"}
++    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "docs.yml").read_text(encoding="utf-8"))
++    triggers = workflow.get("on") or workflow[True]
++    assert ignored == {"**.md", "docs/**"}
++    for trigger in ("push", "pull_request"):
++        assert (triggers[trigger]["branches"], set(triggers[trigger]["paths"])) == (["main"], ignored)
++    (job,) = workflow["jobs"].values()
++    assert "uv pip sync --system --require-hashes requirements-dev.lock" in _runs(job)
++    # every unit suite, so that no list of files can go out of date; tests/build among them runs the secret scan
++    assert "python scripts/ci/run_suites.py --tier unit" in [step.get("run") for step in job["steps"]]
++    assert workflow["permissions"] == {"contents": "read"}
++
++
+ def test_mvp_038_lint_gate_and_e2e_trigger() -> None:
+     jobs = _wf()["jobs"]
+     assert "ruff check . --select E9,F63,F7,F82 --no-fix" in _runs(jobs["lint"])
+diff --git a/tests/deploy/test_mvp_042_notification_env.py b/tests/deploy/test_mvp_042_notification_env.py
+index bae6df7..e43f322 100644
+--- a/tests/deploy/test_mvp_042_notification_env.py
++++ b/tests/deploy/test_mvp_042_notification_env.py
+@@ -39,7 +39,8 @@ def test_env_example_names_what_the_code_reads():
+ 
+ def test_caddyfile_routes_crisis_acknowledgements_to_notification():
+     text = (REPO / "Caddyfile").read_text(encoding="utf-8")
+-    block = re.search(r"handle /api/v1/notifications/crisis-alerts/\*\s*\{(.*?)\n\s*\}\s*\n", text, re.S).group(1)
++    assert "@crisis_alerts path /api/v1/notifications/crisis-alerts /api/v1/notifications/crisis-alerts/*\n" in text
++    block = re.search(r"route @crisis_alerts\s*\{(.*?)\n    \}\s*\n", text, re.S).group(1)
+     assert "reverse_proxy notification-service:8003" in block and "health_uri /live" in block
+ 
+ def test_prometheus_mounts_the_rules_directory(render):
+@@ -357,16 +358,16 @@ def test_running_edge_sends_only_crisis_alert_paths_to_notification():
+             assert time.monotonic() < deadline, "the edge did not start"
+             time.sleep(0.5)
+         base = "/api/v1/notifications/crisis-alerts"
+-        for method, path in (("GET", f"{base}/ack/synthetic-token"), ("POST", f"{base}/ack/synthetic-token"),
++        for method, path in (("GET", base), ("GET", f"{base}?status=open"), ("GET", f"{base}/ack/synthetic-token"), ("POST", f"{base}/ack/synthetic-token"),
+                              ("POST", f"{base}/1/acknowledge"), ("POST", f"{base}/1/resolve")):
+             assert ask("api.localhost", path, method) == (200, "notification-service"), (method, path)
+         # the rest of the notification API (send mail, templates) is internal: the edge never sends it there
+-        for path in ("/api/v1/notifications/email", "/api/v1/notifications", f"{base}-x/1", f"{base}/../email",
++        for path in ("/api/v1/notifications/email", "/api/v1/notifications", f"{base}-x/1", f"{base}-x", f"{base}/../email",
+                      f"{base}/%2e%2e/email", "/api/v1/orchestrator/chat"):
+             assert ask("api.localhost", path) == (200, "orchestrator-service"), path
+         assert ask("auth.localhost", f"{base}/ack/synthetic-token") == (200, "user-service")
+         # the never-routed rules still come first on the acknowledgement route
+-        assert ask("api.localhost", f"{base}/ack/x%0A")[0] == 400
++        assert ask("api.localhost", f"{base}/ack/x%0A")[0] == ask("api.localhost", f"{base}%0A")[0] == 400
+         for path in ("/metrics", f"{base}/../../internal/x", f"{base}/%2e%2e/%2e%2e/internal/x"):
+             assert ask("api.localhost", path)[0] == 404, path
+     finally:
+diff --git a/tests/deploy/test_mvp_225_cors_origins.py b/tests/deploy/test_mvp_225_cors_origins.py
+index ecfe5cd..e03814a 100644
+--- a/tests/deploy/test_mvp_225_cors_origins.py
++++ b/tests/deploy/test_mvp_225_cors_origins.py
+@@ -1,9 +1,11 @@
+ # tests/deploy/test_mvp_225_cors_origins.py
+-"""MVP-225: strict deploys must set CORS_ALLOWED_ORIGINS for the two edge services; both trust exactly one proxy hop."""
++"""MVP-225: strict deploys must set CORS_ALLOWED_ORIGINS for the services that Caddy publishes; all trust exactly one proxy hop."""
++import re
++
+ import pytest
+ from deploy.env.compose_render import ComposeRenderError
+ 
+-@pytest.mark.parametrize("service", ["user-service", "orchestrator-service"])
++@pytest.mark.parametrize("service", ["user-service", "orchestrator-service", "notification-service"])
+ def test_cors_origins_reach_edge_services(render, service):
+     r = render("strict", overrides={"CORS_ALLOWED_ORIGINS": "https://app.example.test"})
+     env = r.services[service]["environment"]
+@@ -15,7 +17,12 @@ def test_strict_render_requires_cors_origins(render):
+         render("strict", drop=["CORS_ALLOWED_ORIGINS"])
+ 
+ # --- WS-03.5 additions ------------------------------------------------------------------------------
+-EDGE = ("orchestrator-service", "user-service")
++EDGE = ("orchestrator-service", "user-service", "notification-service")  # the last one: its crisis-alert routes (WS-13.F11)
++
++def test_every_service_that_caddy_publishes_is_checked_here():
++    from tests.deploy.conftest import REPO
++    caddyfile = (REPO / "Caddyfile").read_text(encoding="utf-8")
++    assert {f"{name}-service" for name in re.findall(r"reverse_proxy (\w+)-service:\d+", caddyfile)} == set(EDGE)
+ 
+ @pytest.mark.parametrize("service", EDGE)
+ def test_dev_edge_services_default_to_localhost_and_no_proxy_hop(render, service):
+diff --git a/tests/e2e/test_ws13_f11_browser_access.py b/tests/e2e/test_ws13_f11_browser_access.py
+new file mode 100644
+index 0000000..52b9859
+--- /dev/null
++++ b/tests/e2e/test_ws13_f11_browser_access.py
+@@ -0,0 +1,56 @@
++"""WS-13.F11: a clinician handles an alert from the browser app: every call goes through the edge with an Origin header.
++
++The browser asks first (the preflight), because the calls carry a bearer. Without CORS on notification-service it never sent
++them, and the acknowledgement by id is the only one that says who the patient is and opens their record.
++"""
++from __future__ import annotations
++
++import os
++
++import pytest
++
++from deploy.env.registry import load_registry, synthetic_values
++from solace_testing.e2e import crisis_episodes, make_user, new_email, provision_clinician
++from solace_testing.e2e_manifest import hop
++from tests.e2e.test_w1_crisis_faults import PHONE, _send_crisis
++
++pytestmark = [pytest.mark.e2e, pytest.mark.integration]
++
++ALERTS = "/api/v1/notifications/crisis-alerts"
++EPISODE_WITHIN_S = 60.0
++
++
++def _app_origin() -> str:
++    """The origin that the stack allows: the example of the registry in strict, the default of the compose file in dev."""
++    if os.environ.get("SOLACE_E2E_PROFILE", "dev").strip() == "strict":
++        return synthetic_values(load_registry(), profile="strict", environment="production")["CORS_ALLOWED_ORIGINS"]
++    return "http://localhost:3000"
++
++
++async def test_a_clinician_lists_acknowledges_and_resolves_from_the_browser(e2e_stack):
++    user, origin = await make_user(e2e_stack), _app_origin()
++    with hop("provision_clinician"):
++        clinician = provision_clinician(e2e_stack, new_email("clin"), PHONE, on_call=False, assign=user.id)
++    await _send_crisis(e2e_stack, user)
++    with hop("crisis_episode"):
++        (episode,) = crisis_episodes(e2e_stack, user.id, timeout=EPISODE_WITHIN_S)
++
++    async def from_the_browser(method: str, path: str, json: dict | None = None):
++        preflight = await e2e_stack.edge("OPTIONS", path, headers={
++            "Origin": origin, "Access-Control-Request-Method": method,
++            "Access-Control-Request-Headers": "authorization,content-type"})
++        assert (preflight.status_code, preflight.headers.get("access-control-allow-origin")) == (200, origin), (method, path)
++        answer = await e2e_stack.edge(method, path, token=clinician.access_token, headers={"Origin": origin}, json=json)
++        assert answer.headers.get("access-control-allow-origin") == origin, f"{method}: the app cannot read the answer"
++        return answer
++
++    with hop("browser_access"):
++        listed = await from_the_browser("GET", f"{ALERTS}?status=open")
++        assert listed.status_code == 200, f"list: HTTP {listed.status_code}"
++        (alert,) = [alert for alert in listed.json()["alerts"] if alert["alert_id"] == str(episode["alert_id"])]
++        level = {"level": alert["max_level"]}
++        acknowledged = await from_the_browser("POST", f"{ALERTS}/{alert['alert_id']}/acknowledge", level)
++        assert acknowledged.status_code == 200, f"acknowledge: HTTP {acknowledged.status_code}"
++        assert acknowledged.json()["user_id"] == str(user.id), "the clinician does not learn who the patient is"
++        resolved = await from_the_browser("POST", f"{ALERTS}/{alert['alert_id']}/resolve", level)
++        assert resolved.status_code == 200, f"resolve: HTTP {resolved.status_code}"
+diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py b/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py
+new file mode 100644
+index 0000000..3b710c9
+--- /dev/null
++++ b/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py
+@@ -0,0 +1,114 @@
++"""WS-13.F11: the browser app reaches the crisis alerts through the repository's Caddyfile in the pinned image.
++
++Behind it runs the app of notification-service as ``main`` builds it, on a port of this host, with its stores in memory.
++"""
++from __future__ import annotations
++
++import asyncio
++import secrets
++import shutil
++import socket
++import subprocess
++import time
++from uuid import uuid4
++
++import httpx
++import pytest
++import pytest_asyncio
++import uvicorn
++
++import notification_repo_contract as contract
++from notification_fakes import FixedClock
++from solace_infrastructure.runtime import create_service_app
++from solace_infrastructure.runtime.bootstrap import ServiceRuntime
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from solace_security.rate_limit import install_rate_limiting
++from src import main
++from src.api import crisis_router
++from src.api import router as notification_router
++from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository
++from tests.deploy.conftest import CADDY_IMAGE, REPO, _free_port
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++ALERTS = "/api/v1/notifications/crisis-alerts"
++APP_ORIGIN = "https://app.example.test"
++EDGE_ENV = {"CADDY_API_SITE": "http://api.localhost:8088", "CADDY_AUTH_SITE": "http://auth.localhost:8088", "DOMAIN": "localhost",
++            "CADDY_ADMIN_EMAIL": "dev-ops@example.invalid",
++            "BASIC_AUTH_HASH": "$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG"}
++
++
++def _docker(*args: str, check: bool = True) -> None:
++    # S603: a docker argv list (no shell) built from the test's own literals
++    subprocess.run([shutil.which("docker") or "docker", *args], check=check, capture_output=True, timeout=120)  # noqa: S603
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def edge(tmp_path, monkeypatch):
++    """A client of the edge, with the stores of the service behind it."""
++    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", APP_ORIGIN)
++    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "1")  # as in strict: Caddy appends the address of the client
++    monkeypatch.delenv("REDIS_URL", raising=False)
++    app = create_service_app(main.SPEC, lifespan=main.lifespan, title="t", routers=[(notification_router, ""), (crisis_router, "")])
++    install_rate_limiting(app, main.SPEC, force=True)
++    app.state.runtime = ServiceRuntime(main.SPEC)  # for /live, which Caddy asks; the lifespan is off
++    app.state.crisis_alerts, app.state.clock = InMemoryCrisisAlertRepository(), FixedClock()
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=["clinician"], permissions=[], mfa=True)
++    sock = socket.create_server(("0.0.0.0", 0))  # noqa: S104 - the container reaches it on the address of the docker bridge
++    server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="critical", access_log=False))
++    serving = asyncio.create_task(server.serve(sockets=[sock]))
++    text = (REPO / "Caddyfile").read_text(encoding="utf-8")
++    assert text.count("notification-service:8003") == 1
++    caddyfile = tmp_path / "Caddyfile"
++    caddyfile.write_text(text.replace("notification-service:8003", f"host.docker.internal:{sock.getsockname()[1]}"), encoding="utf-8")
++    port, name = _free_port(), f"ws13f11-{secrets.token_hex(4)}"
++    await asyncio.to_thread(
++        _docker, "run", "-d", "--name", name, "--add-host", "host.docker.internal:host-gateway", "-p", f"127.0.0.1:{port}:8088",
++        "-v", f"{caddyfile.as_posix()}:/etc/caddy/Caddyfile:ro", *(a for k, v in EDGE_ENV.items() for a in ("-e", f"{k}={v}")),
++        CADDY_IMAGE)
++    try:
++        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=30,
++                                     headers={"Host": "api.localhost:8088"}) as client:
++            deadline = time.monotonic() + 60
++            while True:
++                try:
++                    if (await client.get(f"{ALERTS}/ack/unknown")).status_code == 404:
++                        break
++                except httpx.TransportError:
++                    pass
++                assert time.monotonic() < deadline, "the edge did not come up"
++                await asyncio.sleep(0.3)
++            yield client, app
++    finally:
++        await asyncio.to_thread(_docker, "rm", "-f", "-v", name, check=False)
++        server.should_exit = True
++        await serving
++
++
++async def test_the_browser_app_handles_an_alert_through_the_edge(edge) -> None:
++    client, app = edge
++    episode = await contract.open_episode(app.state.crisis_alerts, app.state.clock)
++    level = {"level": episode.max_level}
++    for method, path, body in (("GET", f"{ALERTS}?status=open", None), ("POST", f"{ALERTS}/{episode.alert_id}/acknowledge", level),
++                               ("POST", f"{ALERTS}/{episode.alert_id}/resolve", level)):
++        preflight = await client.options(path, headers={"Origin": APP_ORIGIN, "Access-Control-Request-Method": method,
++                                                        "Access-Control-Request-Headers": "authorization,content-type"})
++        assert (preflight.status_code, preflight.headers["access-control-allow-origin"]) == (200, APP_ORIGIN), path
++        answer = await client.request(method, path, json=body, headers={"Origin": APP_ORIGIN})
++        assert (answer.status_code, answer.headers["access-control-allow-origin"]) == (200, APP_ORIGIN), path
++        assert str(episode.alert_id) in answer.text
++
++
++async def test_a_flood_of_links_is_refused_for_the_address_that_caddy_reports(edge) -> None:
++    client, _ = edge
++    spoofed = [(await client.get(f"{ALERTS}/ack/{n}", headers={"X-Forwarded-For": f"203.0.113.{n}"})).status_code for n in range(61)]
++    assert spoofed[0] == 404 and spoofed[-1] == 429  # the fixture has used some of the 60
++    assert (await client.get(f"{ALERTS}?status=open")).status_code == 200  # the other routes have their own
++
++
++async def test_a_body_that_no_alert_needs_is_refused_with_an_answer_the_app_can_read(edge) -> None:
++    client, _ = edge
++    answer = await client.post(f"{ALERTS}/{uuid4()}/acknowledge", content=b"x" * 20_000, headers={"Origin": APP_ORIGIN})
++    assert (answer.status_code, answer.headers["access-control-allow-origin"]) == (413, APP_ORIGIN)
+diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f11_links_leave_connections_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f11_links_leave_connections_pg.py
+new file mode 100644
+index 0000000..97a7547
+--- /dev/null
++++ b/tests/realinfra/notification-alert-delivery/test_ws13_f11_links_leave_connections_pg.py
+@@ -0,0 +1,78 @@
++"""WS-13.F11 on real PostgreSQL: a flood of acknowledgement links holds two connections at most, so the pager finds one."""
++from __future__ import annotations
++
++import asyncio
++import time
++from uuid import uuid4
++
++import asyncpg
++import pytest
++import pytest_asyncio
++
++import notification_repo_contract as contract
++from notification_fakes import FixedClock
++from solace_infrastructure.database.connection_manager import init_connection
++from src.infrastructure import crisis_alert_repository
++from src.infrastructure.crisis_alert_repository import PostgresCrisisAlertRepository
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def pool(pg_migrated):
++    """The size that both compose files give notification-service."""
++    async with asyncpg.create_pool(pg_migrated.dsn_app, min_size=1, max_size=8, init=init_connection) as pool:
++        yield pool
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def blocked_links(pg_migrated, pool):
++    """Holds the table of the links locked, so every lookup of a link keeps its connection until the test lets go."""
++    holder = await asyncpg.connect(pg_migrated.dsn_superuser)
++    transaction = holder.transaction()
++    await transaction.start()
++    await holder.execute("LOCK TABLE crisis_alert_ack_tokens IN ACCESS EXCLUSIVE MODE")
++    try:
++        yield transaction
++    finally:
++        await holder.close()
++
++
++def _in_use(pool) -> int:
++    return pool.get_size() - pool.get_idle_size()
++
++
++async def test_a_flood_of_links_leaves_the_pager_a_connection(pool, blocked_links) -> None:
++    repo, clock = PostgresCrisisAlertRepository(pool), FixedClock()
++    flood = [asyncio.create_task(repo.peek_ack_token(f"{n:043d}", now=clock())) for n in range(40)]
++    flood += [asyncio.create_task(repo.acknowledge_with_token(f"{n:043d}", now=clock())) for n in range(40)]
++    try:
++        await asyncio.sleep(0.5)
++        assert _in_use(pool) == 2
++        began = time.monotonic()
++        user = uuid4()
++        async with repo.transaction() as tx:  # the store part of a detection
++            await repo.lock_user(tx, user)
++            assert await repo.latest_for_user(tx, user) is None
++        assert time.monotonic() - began < 2
++    finally:
++        await blocked_links.rollback()
++        answers = await asyncio.gather(*flood)
++    assert len(answers) == 80 and _in_use(pool) == 0  # every place was given back
++
++
++async def test_a_link_that_gets_no_turn_ends_soon_and_blocks_no_later_one(pool, blocked_links, monkeypatch) -> None:
++    """The page then says "try again" (503) instead of holding the clinician up."""
++    monkeypatch.setattr(crisis_alert_repository, "LINK_WAIT_SECONDS", 0.3)
++    repo, clock = PostgresCrisisAlertRepository(pool), FixedClock()
++    first = [asyncio.create_task(repo.peek_ack_token(f"{n:043d}", now=clock())) for n in range(2)]
++    await asyncio.sleep(0.1)
++    began = time.monotonic()
++    with pytest.raises(TimeoutError):
++        await repo.peek_ack_token("late", now=clock())
++    assert time.monotonic() - began < 2
++    await blocked_links.rollback()
++    assert await asyncio.gather(*first) == [None, None]
++    episode = await contract.open_episode(repo, clock)
++    raw = await repo.issue_ack_token(episode.alert_id, recipient_hash="a" * 64, now=clock(), ttl_seconds=86_400)
++    assert (await repo.peek_ack_token(raw, now=clock())).alert_id == episode.alert_id
+diff --git a/tests/solace_security/test_ws13_f11_crisis_alert_limits.py b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
+new file mode 100644
+index 0000000..80e1f05
+--- /dev/null
++++ b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
+@@ -0,0 +1,130 @@
++"""WS-13.F11: the shared limiter on the crisis-alert routes, which the edge publishes for clinicians."""
++from __future__ import annotations
++
++import time
++from types import SimpleNamespace
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from solace_security import rate_limit
++from solace_security.rate_limit import build_rate_limiter, classify_route, install_rate_limiting
++
++ALERTS = "/api/v1/notifications/crisis-alerts"
++LINK = f"{ALERTS}/ack/synthetic-token"
++EMAIL = "/api/v1/notifications/email"
++ADDRESS = {"x-forwarded-for": "198.51.100.7"}
++
++
++class _DownRedis:
++    async def eval(self, *_args):
++        raise ConnectionError("redis down")
++
++    ttl = eval
++
++
++class _Jwt:
++    def validate_access_token(self, token):
++        ok = token.startswith("good-")
++        return SimpleNamespace(success=ok, user_id=token.removeprefix("good-") if ok else None)
++
++
++@pytest.fixture(autouse=True)
++def _env(monkeypatch):
++    monkeypatch.delenv("REDIS_URL", raising=False)
++    monkeypatch.delenv("RATE_LIMIT_OVERRIDES_JSON", raising=False)
++    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "1")
++    monkeypatch.setattr("solace_security.middleware._get_jwt_manager", lambda: _Jwt())
++    monkeypatch.setattr(rate_limit, "CRISIS_ALERT_REFUSAL_SECONDS", 0.0)
++
++
++def _client(**kwargs) -> TestClient:
++    app = FastAPI()
++
++    @app.api_route("/{path:path}", methods=["GET", "POST"])
++    async def anything(path: str) -> dict[str, str]:
++        return {"path": path}
++
++    spec = SimpleNamespace(service_name="notification-service", environment="development", rate_limited=True, edge=False,
++                           public_paths=(ALERTS,))
++    install_rate_limiting(app, spec, force=True, **kwargs)
++    return TestClient(app)
++
++
++def _codes(client: TestClient, path: str, count: int, method: str = "GET", **headers: str) -> list[int]:
++    return [client.request(method, path, headers={**ADDRESS, **headers}).status_code for _ in range(count)]
++
++
++@pytest.mark.parametrize("path,route", [
++    (LINK, "crisis-alert-link"), (f"{ALERTS}/ack/", "crisis-alert"), (ALERTS, "crisis-alert"), (f"{ALERTS}/", "crisis-alert"),
++    (f"{ALERTS}/7/acknowledge", "crisis-alert"), (f"{ALERTS}/7/resolve", "crisis-alert"), (f"{ALERTS}-x/7", None), (EMAIL, None)])
++def test_the_crisis_alert_routes_are_named_and_are_no_auth_routes(path, route):
++    """No auth route: with the counter store down they stay open, so that no clinician is locked out."""
++    assert classify_route(path) == (route, False)
++
++
++def test_a_flood_of_links_from_one_address_ends_after_60_a_minute():
++    client = _client()
++    assert _codes(client, LINK, 61) == [200] * 60 + [429]
++    assert _codes(client, f"{ALERTS}/ack/another", 1, "POST") == [429]  # one budget for every token
++    assert client.get(LINK, headers={"x-forwarded-for": "203.0.113.9"}).status_code == 200
++
++
++def test_a_login_buys_no_more_links():
++    client = _client()
++    _codes(client, LINK, 60)
++    assert _codes(client, LINK, 1, authorization="Bearer good-patient") == [429]
++
++
++def test_a_flood_does_not_lock_out_the_clinician_who_signed_in_at_the_same_address():
++    client = _client()
++    _codes(client, LINK, 61)
++    by_id = f"{ALERTS}/7/acknowledge"
++    assert _codes(client, by_id, 61, "POST") == [200] * 60 + [429]  # without a login: by address, apart from the links
++    assert _codes(client, by_id, 1, "POST", authorization="Bearer forged") == [429]
++    assert _codes(client, by_id, 60, "POST", authorization="Bearer good-clinician") == [200] * 60
++
++
++def test_the_routes_stay_open_when_redis_fails():
++    client = _client(redis_client=_DownRedis())
++    assert _codes(client, LINK, 65) == [200] * 65
++    assert _codes(client, f"{ALERTS}/7/resolve", 65, "POST") == [200] * 65
++
++
++def test_the_internal_routes_are_not_limited():
++    client = _client()
++    assert _codes(client, EMAIL, 1100, "POST") == [200] * 1100
++
++
++def test_an_operator_can_change_the_limits(monkeypatch):
++    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"crisis-alert-link": 2, "crisis-alert": 3}')
++    limiter = build_rate_limiter("notification-service", redis_client=None)
++    assert [limiter.get_policy(limiter._route_policies[route][0]).limit for route in ("crisis-alert-link", "crisis-alert")] == [2, 3]
++    assert _codes(_client(), LINK, 3) == [200, 200, 429]
++
++
++def test_a_refusal_comes_late_so_that_a_flood_leaves_the_pager_its_time(monkeypatch):
++    """The pager runs on the same event loop. A flood that gets its 429 at once sends the next request at once: 1000 open
++    connections then held a detection up for 5 s, which is more than without the limiter."""
++    monkeypatch.setattr(rate_limit, "CRISIS_ALERT_REFUSAL_SECONDS", 0.4)
++    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"crisis-alert-link": 1, "auth-login": 1}')
++    client = _client()
++
++    def seconds(path: str) -> tuple[int, bool]:
++        began = time.monotonic()
++        return client.get(path, headers=ADDRESS).status_code, time.monotonic() - began >= 0.4
++
++    assert [seconds(LINK), seconds(LINK), seconds(EMAIL)] == [(200, False), (429, True), (200, False)]
++
++
++def test_the_refusal_of_any_other_route_comes_at_once(monkeypatch):
++    """Above all that of a chat message: it holds the crisis resources."""
++    monkeypatch.setattr(rate_limit, "CRISIS_ALERT_REFUSAL_SECONDS", 30.0)
++    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"chat-message": 1}')
++    app = FastAPI()
++    install_rate_limiting(app, SimpleNamespace(service_name="orchestrator-service", environment="development", edge=True), force=True)
++    began = time.monotonic()
++    answers = [TestClient(app).post("/api/v1/orchestrator/chat", headers=ADDRESS) for _ in range(2)]
++    assert answers[-1].status_code == 429 and "crisis_resources" in answers[-1].json()
++    assert time.monotonic() - began < 10

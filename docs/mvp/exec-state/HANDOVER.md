@@ -2,21 +2,18 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-## 1. Where things stand (18:02 UTC, 2026-12-27)
+## 1. Where things stand (20:35 UTC, 2026-12-27)
 
-- **Nothing to restore. Start with "Left, all for the owner" below.**
-- **Branch:** `claude/sleepy-bell-1va8qc`. W0 to W5 are on the branch; the commit "W5 landed" (2026-12-27, 18:09 UTC) has all of it. `main` is `1a720d3` and is untouched. The owner merges the PR at the end. [git log; controller]
-- **Evidence on the final tree (controller):** all 28 unit suites: 52,021 passed. The one red, `test_mvp_008 [.venv/x]`, comes from the linked `.venv` of a worktree, not from the code. Coverage 88.6; every floor holds. Container groups: 3,899 passed. `solace_testing`: 1,349 passed. `tests/build`: 471 passed. Live: 166 of 166. No file and no test lost. [controller]
-- **No lane is running; none is unfinished.** Every patch in `exec-state/wip/` and `exec-state/pending/` has landed. Never apply one again. [controller]
+- **Owner's words (18:59 UTC):** no pull request for now; prove that W1 to W5 are complete; hunt for critical bugs; prepare the scripts for AWS. No AWS run and no clinical sign-off for now. [ledger 18:59]
+- **Branch:** `claude/sleepy-bell-1va8qc`; HEAD is `46701e5` ("Final round after W5 under way"). W0 to W5 are on the branch. `main` is `1a720d3` and is untouched. No pull request. [git log]
 - **Tracker (set by the controller):** 331 of 334 done; 1 in review; 1 in progress; 1 to do. [tracker]
-- **Left, all for the owner:**
-  - WS-05.19: the release gate on AWS (X-01, X-07).
-  - WS-12.13 and the removal half of WS-03.15: delete unused files and settings.
-- **Before the launch, from the owner:** X-05 (on-call clinicians); X-01 and X-07 (AWS); X-06 (legal); the SMS provider under a BAA; the pilot user list. The mobile app is connected then.
-- **After the launch:** X-15 and X-04, the clinician sign-off.
-- **To rehearse on the staging host:** the restore checklist and the rollback of WS-03.F7.
-- **Deployment order:** therapy-service before or together with the orchestrator; memory-service together with the orchestrator; analytics together with user-service.
-- **App team:** `POST /users/me/password` can answer `200` with `google_link_removed` as well as `204` (sentence in `docs/api/auth.md`).
+- **Completeness audit:** 398 tasks checked; 360 with proof; 31 with a gap; 4 superseded; 3 for the owner. 97 real gaps, 8 important. Of 768 unticked hand-offs, about 50 were open. [`reviews/final-round/completeness-audit.json`]
+- **Bug hunt:** 14 important and 21 minor findings so far. The area "tests" and a second round are still running (`wf_854c8fab-e99`). [`reviews/final-round/bug-hunt.json`]
+- **Running:** WS-03.F8 and WS-03.F9 (AWS); WS-12.F6; WS-13.F10; WS-14.F7; WS-11.F6.
+- **Waiting, in this order:** WS-13.F11; WS-08.F6; WS-06.F10; WS-04.F6; WS-17.F3; WS-15.F7; WS-01.F6 (image scan); WS-05.F5 (AWS host side, after WS-03.F8); WS-12.F7 (documents); WS-11.F7 (session events); WS-09.F6 (missing tests); WS-13.F12 (page for clinicians, after WS-13.F10 and WS-13.F11). Briefs are in `exec-state/briefs/`; those not yet written are made from the findings.
+- **First real image scan:** 182 findings, 84 with a fix (`reviews/final-round/scan/`). [controller]
+- **Resume:** `exec-state/wip/README.md` names each running lane, its base and its patch. [controller]
+- **After the lanes:** join; full test round; live run; a rehearsal of the release gate on local Docker; landing. No pull request. [controller]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
 
 ## 2. How to resume in a new session
@@ -47,11 +44,11 @@ The live list is `docs/mvp/exec-state/tools/cloud/controller/lanes.txt`. Lanes s
 
 ## 5. Next steps
 
-1. Left, all for the owner: WS-05.19 (AWS release gate; X-01, X-07); WS-12.13 and the removal half of WS-03.15.
-2. Before the launch (owner): X-05; X-01 and X-07; X-06; the SMS provider under a BAA; the pilot user list. The mobile app is connected then.
-3. Rehearse on the staging host: the restore checklist and the rollback.
-4. Before staging: the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md`; X-07 names the two custodians for the key escrow drill.
-5. After the launch: X-15 and X-04 (clinician sign-off). The launch checklist is `docs/release/PRR.md`.
+1. Finish the running lanes (see section 1); each lane's base and patch are in `exec-state/wip/README.md`.
+2. Work the waiting lanes in the order listed in section 1, and write any missing brief from its findings.
+3. Join all lanes; the full test round; a live run; a rehearsal of the release gate on local Docker.
+4. Land on the session branch in one commit (the controller's). No pull request.
+5. Owner only: WS-05.19 (AWS gate; X-01, X-07); WS-12.13 and the removal half of WS-03.15; X-05; X-06; the SMS provider under a BAA; the pilot user list. After the launch: X-15 and X-04.
 
 ## 6. Waiting for the owner (other work continues)
 

@@ -1,0 +1,1976 @@
+diff --git a/deploy/host/heartbeat.py b/deploy/host/heartbeat.py
+new file mode 100644
+index 0000000..d70d274
+--- /dev/null
++++ b/deploy/host/heartbeat.py
+@@ -0,0 +1,248 @@
++#!/usr/bin/python3
++"""Tell the watcher outside the host whether alerts, mails and the edge work (WS-05.F5; DEPLOY.md section 3).
++
++    python3 /opt/solace/deploy/host/heartbeat.py [--dry-run]
++
++``solace-heartbeat.timer`` runs it every five minutes as root. It sends three metrics to CloudWatch, each 1 or 0 and never a
++text; the alarms of the stack ``solace-staging-watch`` read them, and take a missing one for a 0:
++
++    AlertPathOk   Prometheus evaluated all its rules in the last 2 minutes, and reaches Alertmanager
++    MailRelayOk   both mail relays take the login (no mail is sent), and Alertmanager did not fail to send since the last time
++    EdgeOk        the API and the login answer under their public names
++
++What cannot be asked counts as broken. The settings and the files with the logins are those of the running stack, read from
++``docker compose config``. The output names a check and the kind of an error, never a value, because it goes to the journal.
++
++It runs with the Python 3.9 of the host: standard library only. ``--dry-run`` shows the result, and sends and keeps nothing; its
++exit code is 1 when something is broken. Otherwise 1 means that CloudWatch did not get the heartbeat.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import re
++import signal
++import smtplib
++import ssl
++import subprocess
++import sys
++import time
++import urllib.request
++from calendar import timegm
++from contextlib import contextmanager
++from pathlib import Path
++
++ROOT = Path("/opt/solace")
++SETTINGS = Path("/etc/solace")
++#: how many mails Alertmanager had failed to send at the last heartbeat
++COUNT = Path("/var/lib/solace-heartbeat/failed-mails")
++FILES = "docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml"
++REGION, NAMESPACE = "us-east-1", "SolaceStaging"
++#: the stack of the host. Its name is fixed (DEPLOY.md section 2), and the alarms go by it
++STACK = "solace-staging"
++
++RULES_AGE_SECONDS = 120
++ANSWER_SECONDS = 15     # one answer of a relay or a site
++# together less than TimeoutStartSec of the unit
++CHECK_SECONDS = 60      # one of the three checks
++DOCKER_SECONDS = 30     # the settings of the stack
++SEND_SECONDS = 40
++
++
++class Broken(Exception):
++    """What is wrong, in fixed words: no value, no address and no answer of a server."""
++
++
++class TooLate(Exception):
++    """The time of a whole check is over; a relay or a site that is silent has its own limit."""
++
++
++@contextmanager
++def at_most(seconds):
++    def late(*_):
++        raise TooLate
++
++    signal.signal(signal.SIGALRM, late)
++    signal.alarm(seconds)
++    try:
++        yield
++    finally:
++        signal.alarm(0)
++
++
++def compose(*arguments):
++    """The output of a docker compose command about the running stack."""
++    found = [f for f in (SETTINGS / "staging.env", SETTINGS / "production.env") if f.is_file()]
++    if len(found) != 1:
++        raise Broken("there is not exactly one settings file in /etc/solace")
++    env = {**os.environ, "COMPOSE_ENV_FILES": str(found[0]), "COMPOSE_FILE": FILES, "COMPOSE_PROJECT_NAME": "solace"}
++    done = subprocess.run(["docker", "compose", *arguments], cwd=str(ROOT), env=env, stdin=subprocess.DEVNULL,
++                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
++    if done.returncode:
++        raise Broken("docker compose %s failed" % arguments[0])
++    return done.stdout.decode("utf-8", "replace")
++
++
++def from_prometheus(url):
++    """What Prometheus gets from ``url``. No monitoring port is open on the host, and this is also the way of an alert."""
++    return compose("exec", "-T", "prometheus", "wget", "-q", "-T", str(ANSWER_SECONDS), "-O", "-", url)
++
++
++# --- the three checks ---------------------------------------------------------------------------------------------
++
++
++def alert_path(_stack):
++    groups = json.loads(from_prometheus("http://localhost:9090/api/v1/rules"))["data"]["groups"]
++    if not groups:
++        raise Broken("Prometheus has no rules")
++    for group in groups:
++        # in UTC, with nanoseconds that Python cannot read. A group that was never evaluated has the year 1
++        at = timegm(time.strptime(re.sub(r"(\.\d+)?Z$", "Z", group["lastEvaluation"]), "%Y-%m-%dT%H:%M:%SZ"))
++        if time.time() - at > RULES_AGE_SECONDS:
++            raise Broken("Prometheus did not evaluate its rules in the last 2 minutes")
++        if any(rule.get("health") == "err" for rule in group["rules"]):
++            raise Broken("Prometheus cannot evaluate a rule")
++    from_prometheus("http://alertmanager:9093/-/ready")
++
++
++def login(host, port, user, password, mode):
++    """Log in to a relay as the stack does, over verified TLS, and leave. ``mode``: tls from the start, or starttls."""
++    context = ssl.create_default_context()
++    if mode == "tls":
++        relay = smtplib.SMTP_SSL(host, port, timeout=ANSWER_SECONDS, context=context)
++    else:
++        relay = smtplib.SMTP(host, port, timeout=ANSWER_SECONDS)
++    with relay:
++        if mode != "tls":
++            relay.starttls(context=context)     # an error when the relay does not offer it
++        relay.ehlo()
++        if user:
++            relay.login(user, password)
++
++
++def secret(stack, name):
++    """A secret from the file that the stack mounts; it may be empty."""
++    text = Path(stack["configs"][name]["file"]).read_text(encoding="utf-8")
++    return text[:-1] if text.endswith("\n") else text
++
++
++def crisis_relay(stack):
++    settings = stack["services"]["notification-service"]["environment"]
++    mode, user = settings["EMAIL_SMTP_TLS_MODE"], secret(stack, "EMAIL_SMTP_USERNAME")
++    if mode not in ("tls", "starttls") or not user:
++        raise Broken("no TLS or no login is set")
++    login(settings["EMAIL_SMTP_HOST"], int(settings["EMAIL_SMTP_PORT"]), user, secret(stack, "EMAIL_SMTP_PASSWORD"), mode)
++
++
++def alert_relay(stack):
++    settings = stack["services"]["alertmanager"]["environment"]
++    host, _, port = settings["ALERTMANAGER_SMTP_SMARTHOST"].rpartition(":")
++    if settings["ALERTMANAGER_SMTP_REQUIRE_TLS"] != "true":
++        raise Broken("no TLS is set")
++    # Alertmanager speaks TLS from the start on 465 and on no other port. Without a user name it does not log in
++    login(host.strip("[]"), int(port), settings["ALERTMANAGER_SMTP_USERNAME"], secret(stack, "ALERTMANAGER_SMTP_PASSWORD"),
++          "tls" if port == "465" else "starttls")
++
++
++def failed_mails(keep):
++    """The count begins at 0 when Alertmanager starts again. The first heartbeat has nothing to compare with."""
++    lines = from_prometheus("http://alertmanager:9093/metrics").splitlines()
++    counts = [float(line.rsplit(" ", 1)[1]) for line in lines
++              if line.startswith("alertmanager_notifications_failed_total{") and 'integration="email"' in line]
++    if not counts:
++        raise Broken("Alertmanager does not say how many mails failed")
++    now = int(sum(counts))
++    try:
++        before = int(COUNT.read_text(encoding="ascii"))
++    except (OSError, ValueError):
++        before = now
++    if keep:
++        COUNT.write_text("%d\n" % now, encoding="ascii")
++    if now > (before if now >= before else 0):
++        raise Broken("Alertmanager failed to send a mail")
++
++
++def mail_relays(stack, keep):
++    wrong = []
++    for name, check in (("the relay of the crisis mails", lambda: crisis_relay(stack)),
++                        ("the relay of the alert mails", lambda: alert_relay(stack)),
++                        ("the alert mails", lambda: failed_mails(keep))):
++        try:
++            check()
++        except TooLate:
++            raise
++        except Exception as error:
++            wrong.append("%s: %s" % (name, what(error)))
++    if wrong:
++        raise Broken("; ".join(wrong))
++
++
++class _Stay(urllib.request.HTTPRedirectHandler):
++    def redirect_request(self, *_):
++        return None     # then a redirect is an error
++
++
++def edge(stack):
++    settings = stack["services"]["caddy"]["environment"]
++    # no proxy: the way of a user, with the name, the certificate and Caddy
++    ask = urllib.request.build_opener(urllib.request.ProxyHandler({}), _Stay)
++    for name in ("CADDY_API_SITE", "CADDY_AUTH_SITE"):
++        with ask.open("https://%s/live" % settings[name], timeout=ANSWER_SECONDS) as answer:
++            if answer.status != 200:
++                raise Broken("a site does not answer with 200")
++
++
++# --- the heartbeat ------------------------------------------------------------------------------------------------
++
++
++def what(error):
++    """The kind of an error. Its text can repeat a name, an address or what a relay said."""
++    return str(error) if isinstance(error, Broken) else type(error).__name__
++
++
++def measure(keep):
++    try:
++        with at_most(DOCKER_SECONDS):
++            stack, unknown = json.loads(compose("config", "--format", "json")), None
++    except Exception as error:
++        stack, unknown = None, "the settings of the stack: %s" % what(error)
++    values = {}
++    for name, check in (("AlertPathOk", alert_path), ("MailRelayOk", lambda s: mail_relays(s, keep)), ("EdgeOk", edge)):
++        try:
++            if unknown:
++                raise Broken(unknown)
++            with at_most(CHECK_SECONDS):
++                check(stack)
++            values[name] = 1
++            print("%s=1" % name)
++        except Exception as error:
++            values[name] = 0
++            print("%s=0: %s" % (name, what(error)))
++    return values
++
++
++def send(values):
++    data = [{"MetricName": name, "Dimensions": [{"Name": "Stack", "Value": STACK}], "Value": value} for name, value in values.items()]
++    command = ["aws", "cloudwatch", "put-metric-data", "--region", REGION, "--namespace", NAMESPACE, "--metric-data", json.dumps(data)]
++    try:
++        with at_most(SEND_SECONDS):
++            code = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
++                                  check=False).returncode
++    except (OSError, TooLate) as error:
++        code = type(error).__name__
++    if code != 0:
++        print("CloudWatch did not take the heartbeat: aws ended with %s" % code)
++    return code == 0
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
++    parser.add_argument("--dry-run", action="store_true", help="show the result only")
++    dry = parser.parse_args().dry_run
++    values = measure(keep=not dry)
++    return 0 if (all(values.values()) if dry else send(values)) else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/deploy/host/solace-heartbeat.service b/deploy/host/solace-heartbeat.service
+new file mode 100644
+index 0000000..ab991ef
+--- /dev/null
++++ b/deploy/host/solace-heartbeat.service
+@@ -0,0 +1,13 @@
++# Installed by `solace-host.sh first-start`. See heartbeat.py.
++[Unit]
++Description=Solace heartbeat for the watcher outside the host
++After=docker.service network-online.target
++Wants=network-online.target
++
++[Service]
++Type=oneshot
++ExecStart=/usr/bin/python3 /opt/solace/deploy/host/heartbeat.py
++StateDirectory=solace-heartbeat
++StateDirectoryMode=0700
++# done before the next one: a heartbeat that hangs is no heartbeat, and the alarms see that
++TimeoutStartSec=270
+diff --git a/deploy/host/solace-heartbeat.timer b/deploy/host/solace-heartbeat.timer
+new file mode 100644
+index 0000000..dd1c3cd
+--- /dev/null
++++ b/deploy/host/solace-heartbeat.timer
+@@ -0,0 +1,10 @@
++# Installed by `solace-host.sh first-start`. The alarms of solace-staging-watch count periods of five minutes, so each gets one.
++[Unit]
++Description=Solace heartbeat for the watcher outside the host
++
++[Timer]
++OnCalendar=*:0/5
++AccuracySec=1s
++
++[Install]
++WantedBy=timers.target
+diff --git a/deploy/host/solace-host.sh b/deploy/host/solace-host.sh
+new file mode 100644
+index 0000000..8a590e5
+--- /dev/null
++++ b/deploy/host/solace-host.sh
+@@ -0,0 +1,437 @@
++#!/bin/bash
++# solace-host: what the owner does on the AWS host, as root (WS-05.F5; infrastructure/aws-staging/DEPLOY.md section 6).
++#
++#   bash /opt/solace/deploy/host/solace-host.sh unlock        paste the age key; renders the secrets and destroys the key (6.2, 6.3)
++#   bash /opt/solace/deploy/host/solace-host.sh first-start   starts a stack that does not run: the first time, and after a reboot
++#                                                             (6.4 to 6.6). --events-decided: also when old crisis events wait
++#   bash /opt/solace/deploy/host/solace-host.sh check         does everything work? It changes nothing
++#   bash /opt/solace/deploy/host/solace-host.sh drill         restores the backup from the bucket beside the running stack
++#                                                             (docs/runbooks/backup-restore.md) and prints a report as JSON
++#
++# The documents are the source: tests/deploy/test_host_scripts.py holds this file to them.
++# Exit codes: 0 done; 1 it failed, or something is broken; 2 drill only: refused before it made anything; 64 a wrong command.
++# It prints no secret, no row and no id of a person.
++set -u -o pipefail
++export LC_ALL=C
++umask 022
++
++ROOT=/opt/solace
++PROJECT=solace
++REGION=us-east-1
++# in the order in which they are stopped (docs/runbooks/deploy.md)
++APPS="orchestrator-service therapy-service diagnosis-service safety-service memory-service personality-service analytics-service notification-service user-service"
++NAME= # staging or production
++
++say() { printf 'solace-host: %s\n' "$1" >&2; }
++die() { say "STOP: $1"; exit "${2:-1}"; }
++usage() { echo "usage: solace-host.sh unlock|first-start|check|drill   (first-start may have --events-decided)" >&2; exit 64; }
++
++# --- every command ------------------------------------------------------------------------------------------------
++
++prepare() {
++    local name found=
++    [ "$(id -u)" = 0 ] || die "run this as root (sudo -i)"
++    [ -f /opt/solace-staging-ready ] || die "/opt/solace-staging-ready is missing: the host was not set up to the end (DEPLOY.md section 4)"
++    mountpoint -q /var/lib/docker || die "/var/lib/docker is not the data volume. Find out why the volume is missing (DEPLOY.md section 4)"
++    for name in staging production; do
++        [ ! -e "/etc/solace/$name.env" ] || found="$found $name"
++    done
++    case $found in " staging" | " production") NAME=${found# } ;; *) die "/etc/solace must hold exactly one settings file, staging.env or production.env (DEPLOY.md 6.1)" ;; esac
++    grep -q "COMPOSE_ENV_FILES=/etc/solace/$NAME.env$" /etc/systemd/system/solace-audit-verify.service ||
++        die "this host was made for another environment than $NAME, and its nightly audit check would read another settings file. A pilot needs a new host (DEPLOY.md 2.1)"
++    cd "$ROOT" || die "$ROOT is missing (DEPLOY.md section 5)"
++    unset COMPOSE_PROFILES
++    export COMPOSE_PROJECT_NAME=$PROJECT COMPOSE_ENV_FILES=/etc/solace/$NAME.env
++    export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
++}
++
++setting() { docker compose config --environment | sed -n "s/^$1=//p"; } # as compose reads it
++
++# --- unlock: DEPLOY.md 6.2 and 6.3 ---------------------------------------------------------------------------------
++
++destroy_key() {
++    [ -e /run/solace-age ] || return 0
++    {
++        # >>> DEPLOY.md 6.3, the end
++        shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
++        # <<<
++    } 2>/dev/null # there may be a directory without a key
++    [ ! -e /run/solace-age ] || say "THE KEY IS STILL IN /run/solace-age. Remove it by hand"
++}
++
++ask_for_key() {
++    # >>> DEPLOY.md 6.2
++    unset HISTFILE     # from here on this shell saves no history
++    (
++      umask 077
++      trap 'stty echo' EXIT
++      stty -echo || exit 1
++      echo 'Paste the key, then press Enter and Ctrl-D:'
++      key=$(cat)       # read it first: when the file cannot be written, the paste does not land at the prompt
++      [ -n "$key" ] && rm -rf /run/solace-age && install -d -m 0700 /run/solace-age \
++        && printf '%s\n' "$key" > /run/solace-age/key.txt && chmod 0400 /run/solace-age/key.txt \
++        && echo 'The key is in place.' || echo 'The key was NOT stored. Find out why before you paste it again.'
++    )
++    # <<<
++}
++
++render_secrets() {
++    # >>> DEPLOY.md 6.3
++    cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --user 0 \
++      -v /opt/solace:/src:ro --mount type=bind,src=/run/secrets,dst=/run/secrets \
++      --mount type=bind,src=/run/solace-age/key.txt,dst=/run/age/key.txt,readonly -e SOPS_AGE_KEY_FILE=/run/age/key.txt \
++      solace/sops-tools sh -euc '
++        python -m deploy.render_secrets --env '"$NAME"' --sops-file deploy/secrets/'"$NAME"'.sops.yaml --out /run/secrets/'"$NAME"'
++        [ -e /run/secrets/'"$NAME"'/server.key ] || python -m scripts.db.gen_certs --out /run/secrets/'"$NAME"' --san postgres
++        chmod 0400 /run/secrets/'"$NAME"'/server.key
++      '
++    # <<<
++}
++
++unlock() {
++    prepare
++    mountpoint -q /run/secrets || die "/run/secrets is not in memory (DEPLOY.md section 4): no secret may be written there"
++    [ -f "deploy/secrets/$NAME.sops.yaml" ] || die "deploy/secrets/$NAME.sops.yaml is not in this release (DEPLOY.md section 5)"
++    docker build -f deploy/sops/Dockerfile -t solace/sops-tools . || die "the image of the tools was not built"
++    docker run --rm --network none -v /opt/solace:/src:ro -v /etc/solace:/etc/solace:ro solace/sops-tools \
++        python -m deploy.env.scan_env_file "/etc/solace/$NAME.env" || die "the settings file is not ready (DEPLOY.md 6.1)"
++    trap destroy_key EXIT
++    trap 'exit 1' INT TERM HUP
++    destroy_key # one that was left would be taken for the new one
++    say "nobody may record this session: \`deploy.aws session\` has looked, or do it now (DEPLOY.md 6.2)"
++    ask_for_key
++    [ -s /run/solace-age/key.txt ] || die "there is no key, so nothing was rendered"
++    render_secrets || die "the secrets were not rendered, and those of the last render are unchanged. The message above names the problem"
++    destroy_key
++    say "the secrets are in /run/secrets/$NAME, and the key is destroyed"
++    say "next: first-start. When the stack runs, stop the services in order instead, and start them again (docs/runbooks/deploy.md)"
++}
++
++# --- first-start: DEPLOY.md 6.4 to 6.6 -----------------------------------------------------------------------------
++
++old_events() { # <what the operator said>
++    local table rows
++    table=$(docker compose exec -T postgres psql -X -A -t -U postgres -d solace -c "SELECT to_regclass('event_outbox')") ||
++        die "the database does not answer, so nobody knows whether crisis events wait"
++    [ -n "$table" ] || return 0 # an empty database
++    rows=$(docker compose exec -T postgres psql -X -A -t -U postgres -d solace -c "SELECT source_service, event_type, status, count(*), min(created_at), max(created_at) FROM event_outbox WHERE topic = 'solace.safety' AND status IN ('PENDING', 'PUBLISHING') GROUP BY 1, 2, 3") ||
++        die "the database does not answer, so nobody knows whether crisis events wait"
++    [ -n "$rows" ] || return 0
++    say "crisis events wait to be sent (service, event, state, count, from, to):"
++    printf '%s\n' "$rows" >&2
++    [ "$1" = --events-decided ] || die "a start sends them, and they can page clinicians for crises of the past. Only Postgres runs now.
++The owner and the clinical lead decide about them NOW, and somebody checks whether the people behind them were helped (DEPLOY.md 6.4).
++When they may be sent, repeat this command with --events-decided"
++}
++
++not_ready() { # prints every service that does not work, and nothing when all do
++    local want have service states state
++    want=$(docker compose config --services) && have=$(docker compose ps -a --format '{{.Service}}|{{.State}}|{{.Health}}|{{.ExitCode}}') ||
++        { echo "docker does not answer"; return; }
++    for service in $want; do
++        states=$(printf '%s\n' "$have" | sed -n "s/^$service|//p")
++        [ -n "$states" ] || states="no container"
++        printf '%s\n' "$states" | while read -r state; do
++            case $service:$state in
++                migrate:exited\|*\|0) ;; # it applies the migrations and ends
++                migrate:*) echo "$service: $state" ;;
++                *:running\|healthy\|* | *:running\|\|*) ;; # without a health check it only has to run
++                *) echo "$service: $state" ;;
++            esac
++        done
++    done
++}
++
++wait_until_ready() {
++    local left tries=0
++    while left=$(not_ready) && [ -n "$left" ]; do
++        [ "$tries" -lt 90 ] || return 1 # 15 minutes
++        tries=$((tries + 1))
++        sleep 10
++    done
++}
++
++audit_age() { # how old the result of the last audit check is, in seconds
++    local at
++    at=$(docker compose exec -T user-service stat -c %Y /textfile/solace_audit.prom) || return 1
++    case $at in '' | *[!0-9]*) return 1 ;; esac
++    echo $(($(date +%s) - at))
++}
++
++first_start() { # [--events-decided]
++    local running target began age failed=
++    prepare
++    [ -s "/run/secrets/$NAME/key-ids.json" ] && [ -s "/run/secrets/$NAME/server.key" ] || die "the secrets are not rendered: run unlock first"
++    [ "$(setting ENVIRONMENT)" = "$NAME" ] || die "ENVIRONMENT in /etc/solace/$NAME.env is not $NAME"
++    # not the others: after a reboot some of them run already
++    # shellcheck disable=SC2086
++    running=$(docker compose ps -a -q --status running --status restarting --status paused $APPS caddy) ||
++        die "docker does not answer, so nobody knows whether the stack runs"
++    [ -z "$running" ] || die "the stack runs. This start would stop its database before the services, and a crisis of that moment would be lost.
++Do \"Stop the services in order\" of docs/runbooks/deploy.md, and read what they say. Then repeat this command"
++    target=$(setting BACKUP_TARGET_DIR)
++    if [ "$target" = /mnt/solace-backup/postgres ]; then
++        install -d -m 0700 /mnt/solace-backup/postgres || die "the directory of the backups cannot be made"
++    else
++        [ -d "$target" ] || die "BACKUP_TARGET_DIR does not exist. Is its volume mounted?"
++    fi
++    say "the images have the tag ${SOLACE_IMAGE_TAG:-dev}; after an upgrade SOLACE_IMAGE_TAG must name the present one"
++    docker compose up -d --wait postgres || die "Postgres does not start: docker compose logs postgres"
++    old_events "${1:-}"
++    docker compose build || die "the images were not built. Only Postgres runs"
++    say "starting, and waiting until every service works, 15 minutes at most"
++    docker compose up -d --force-recreate && wait_until_ready || {
++        not_ready >&2
++        die "these services do not work: read \`docker compose logs <service>\`. Others run, so stop the services in order before you start again (docs/runbooks/deploy.md)"
++    }
++    say "every service works. Now the audit check, which also runs every night"
++    began=$(date +%s)
++    systemctl start solace-audit-verify && age=$(audit_age) && [ "$age" -le $(($(date +%s) - began + 1)) ] || failed=1
++    # also after a failed audit check: the stack runs, so somebody outside has to watch it
++    install -m 0644 deploy/host/solace-heartbeat.service deploy/host/solace-heartbeat.timer /etc/systemd/system/ &&
++        systemctl daemon-reload && systemctl enable --now solace-heartbeat.timer ||
++        die "the stack runs, but the heartbeat does not: nobody outside hears when the alerts die"
++    [ -z "$failed" ] || die "the stack and the heartbeat run, but the audit check failed or wrote no result: journalctl -u solace-audit-verify -n 5, and docs/runbooks/alerting.md (AuditChainVerifyFailed)"
++    say "the stack and its heartbeat run. In a few minutes run check. When the three alarms of solace-staging-watch say OK,"
++    say "make sure that their mails are switched on (DEPLOY.md 3.1), and send the test alert (docs/runbooks/alerting.md)"
++}
++
++# --- check --------------------------------------------------------------------------------------------------------
++
++BAD=
++point() { # <what works> <command ...>
++    local text=$1 out
++    shift
++    if out=$("$@" 2>&1); then
++        echo "ok      $text"
++    else
++        BAD=1
++        echo "NOT OK  $text"
++        [ -z "$out" ] || printf '%s\n' "$out" | tail -n 20 | sed 's/^/        /'
++    fi
++}
++
++services_work() { local left; left=$(not_ready); [ -z "$left" ] || { printf '%s\n' "$left"; return 1; }; }
++backups_work() {
++    local out code
++    out=$(docker compose run --rm backup status 2>&1)
++    code=$?
++    printf '%s\n' "$out"
++    [ "$code" = 0 ] && printf '%s\n' "$out" | grep -q 'backup_target=s3'
++}
++audit_is_fresh() { local age; age=$(audit_age) && [ "$age" -le 93600 ] || { echo "no result of the last 26 hours: docs/runbooks/alerting.md (AuditVerifyTextfileStale)"; return 1; }; }
++
++check() {
++    prepare
++    point "every service of the stack works" services_work
++    point "the backups are fresh, and also in the bucket" backups_work
++    point "the audit check of last night wrote its result" audit_is_fresh
++    point "the timer of the audit check runs" systemctl is-active --quiet solace-audit-verify.timer
++    point "the timer of the heartbeat runs" systemctl is-active --quiet solace-heartbeat.timer
++    point "the alerts, the mail relays and the edge work" python3 deploy/host/heartbeat.py --dry-run
++    point "no age key is on this host (/run/solace-age)" test ! -e /run/solace-age
++    echo "It cannot see the alarms: those of solace-staging-watch must say OK, with their mails switched on (DEPLOY.md 3.1 and 4)."
++    [ -z "$BAD" ]
++}
++
++# --- drill -------------------------------------------------------------------------------------------------------
++
++# It reads the running stack (two SELECTs, the size of the data) and the bucket (list and get), and writes only into things of
++# its own: the project solace-drill with its volumes and its network, an image tag, and one directory. They hold a copy of the
++# real data, so they go at the end, also when the drill is broken off.
++DRILL=solace-drill
++SPARE_KB=2097152 # 2 GB of disk that stay free, and as much memory: the running database is on the same disk
++RPO_LIMIT=900    # D-09
++RTO_LIMIT=14400
++# what is counted, with the time of a row
++TABLES="
++users:created_at
++consent_records:granted_at
++memory_records:created_at
++crisis_alerts:opened_at
++audit_events:occurred_at
++"
++COPY=
++CHILD=
++STEP=
++CHANGED= RECOVERED= RPO= RTO= RESTORE_SECONDS= BACKUP_ID= TIP_MATCHES=false COUNTS= COUNTED=
++PASSED=
++
++ours() { # everything with the name of the drill, one per line
++    local label="label=com.docker.compose.project=$DRILL" dir
++    docker ps -a --filter "$label" --format '{{.Names}}' | sed 's/^/container /' &&
++        docker volume ls --filter "$label" --format '{{.Name}}' | sed 's/^/volume /' &&
++        docker network ls --filter "$label" --format '{{.Name}}' | sed 's/^/network /' &&
++        docker image ls --format '{{.Repository}}:{{.Tag}}' "solace/pg-backup:$DRILL" | sed 's/^/image /' ||
++        echo "unknown: docker does not answer"
++    for dir in /var/tmp/solace-drill.*; do [ ! -e "$dir" ] || echo "directory $dir"; done
++}
++
++how_to_remove() {
++    sed -n -e 's/^container /docker rm -f /p' -e 's/^volume /docker volume rm /p' -e 's/^network /docker network rm /p' \
++        -e 's/^image /docker rmi /p' -e 's/^directory /rm -rf /p'
++}
++
++remove_ours() {
++    local kind name
++    ours | while read -r kind name; do
++        case $kind in
++            container) docker rm -f -v "$name" ;;
++            volume) docker volume rm "$name" ;;
++            network) docker network rm "$name" ;;
++            image) docker rmi "$name" ;;
++        esac
++    done >/dev/null
++    rm -rf "${COPY:?}"
++}
++
++live() { docker compose exec -T -e PGOPTIONS='-c default_transaction_read_only=on' postgres psql -X -A -t -F ' ' -v ON_ERROR_STOP=1 -U postgres -d solace -c "$1"; }
++# with `env`, so that a signal reaches docker and not a shell around it
++restored() { env "BACKUP_TARGET_DIR=$COPY" "SOLACE_IMAGE_TAG=$DRILL" docker compose -p "$DRILL" exec -T postgres psql -X -A -t -F ' ' -v ON_ERROR_STOP=1 -U postgres -d solace -c "$1"; }
++free_kb() { df -Pk "$1" | awk 'NR == 2 { print $4 }'; }
++iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
++fail() { say "the drill failed: $1"; exit 1; }
++is_number() { case $1 in '' | *[!0-9]*) return 1 ;; esac; }
++
++long() { # a command that a signal can end at once
++    "$@" &
++    CHILD=$!
++    wait "$CHILD"
++    set -- $?
++    CHILD=
++    return "$1"
++}
++
++finish_drill() {
++    local left
++    trap '' INT TERM HUP
++    [ -z "$CHILD" ] || { kill "$CHILD" 2>/dev/null; wait "$CHILD"; }
++    say "removing the copy of the data"
++    remove_ours
++    left=$(ours)
++    if [ -n "$left" ]; then
++        PASSED=
++        say "THESE ARE LEFT, and they hold a copy of the real data. Remove them:"
++        printf '%s\n' "$left" | how_to_remove >&2
++    fi
++    drill_report "$left"
++    [ -n "$PASSED" ] || exit 1
++    exit 0
++}
++
++text() { if [ -n "$1" ]; then printf '"%s"' "$1"; else printf null; fi; }
++
++drill_report() { # <what is left>
++    local left
++    left=$([ -z "$1" ] || printf '%s\n' "$1" | sed 's/.*/"&"/' | paste -s -d , -)
++    cat <<END
++{
++  "passed": $([ -n "$PASSED" ] && echo true || echo false),
++  "failed_step": $(text "$STEP"),
++  "target": "s3",
++  "backup_id": $(text "$BACKUP_ID"),
++  "last_change": $(text "$CHANGED"),
++  "recovered_to": $(text "$RECOVERED"),
++  "rpo_seconds": ${RPO:-null},
++  "rpo_limit_seconds": $RPO_LIMIT,
++  "rto_seconds": ${RTO:-null},
++  "rto_limit_seconds": $RTO_LIMIT,
++  "restore_seconds": ${RESTORE_SECONDS:-null},
++  "audit_tip_matches": $TIP_MATCHES,
++  "counted_until": $(text "$COUNTED"),
++  "counts": {${COUNTS}},
++  "left_behind": [$left]
++}
++END
++}
++
++drill() {
++    local uri left bytes changed data_kb began line newest from files epoch until sql now then tip lost=
++    prepare
++    # a second drill, and what a killed one is still doing, hold it
++    exec 9>/run/solace-drill.lock && flock -n 9 || die "another drill is running, and nothing was touched" 2
++    uri=$(setting BACKUP_S3_URI)
++    uri=${uri%/}
++    case $uri in s3://?*) ;; *) die "BACKUP_S3_URI is not set: the only backup is on this host, and there is nothing to prove (DEPLOY.md 6.1)" 2 ;; esac
++    left=$(ours)
++    [ -z "$left" ] || die "an earlier drill, or one by hand, left this, with a copy of the real data. Look at it, and remove it when nobody needs it:
++$(printf '%s\n' "$left" | how_to_remove)
++$(printf '%s\n' "$left" | grep '^unknown')" 2
++    sql=
++    for line in $TABLES; do sql="$sql${sql:+, }(SELECT max(${line#*:}) FROM ${line%:*})"; done
++    changed=$(live "SELECT floor(extract(epoch FROM greatest($sql)))::bigint") && is_number "$changed" ||
++        die "the running database does not answer or is empty, and there is nothing to compare with" 2
++    data_kb=$(docker compose exec -T postgres du -sk /var/lib/postgresql/data | awk '{ print $1 }') && is_number "$data_kb" ||
++        die "the size of the running database is not known" 2
++    bytes=$(aws s3 ls "$uri/" --recursive --summarize --region $REGION | awk '/Total Size:/ { print $3 }') && is_number "$bytes" ||
++        die "the bucket of the backups cannot be listed, or is empty" 2
++    [ "$(free_kb /var/tmp)" -gt $((bytes / 1024 + SPARE_KB)) ] && [ "$(free_kb /var/lib/docker)" -gt $((data_kb + SPARE_KB)) ] ||
++        die "there is not enough room on the disks for a copy" 2
++    [ "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" -gt $SPARE_KB ] || die "there is not enough free memory for a second Postgres" 2
++
++    trap 'exit 1' INT TERM HUP
++    COPY=$(mktemp -d /var/tmp/solace-drill.XXXXXXXX) || die "no directory for the copy" 2
++    trap finish_drill EXIT
++    CHANGED=$(iso "$changed")
++    began=$(date +%s)
++
++    STEP=copy
++    say "copying the backups from the bucket"
++    long aws s3 sync "$uri" "$COPY" --only-show-errors --region $REGION || fail "the copy from the bucket"
++
++    STEP=room # the restore unpacks all WAL since the newest base backup, 16 MB a file
++    newest=$(ls -d "$COPY"/base/*/manifest.json 2>/dev/null | tail -n 1)
++    [ -n "$newest" ] || fail "the bucket holds no complete base backup"
++    from=$(sed -n 's/^ *"start_wal_segment": *"[0-9A-F]\{8\}\([0-9A-F]\{16\}\)".*/\1/p' "$newest")
++    files=$(ls "$COPY/wal" 2>/dev/null | awk -v from="$from" 'length($0) == 28 && substr($0, 9, 16) >= from "" { n++ } END { print n + 0 }')
++    [ "$(free_kb /var/lib/docker)" -gt $((data_kb + files * 16384 + SPARE_KB)) ] || fail "there is not enough room for $files WAL files beside the running database"
++
++    STEP=restore
++    say "restoring as the project $DRILL"
++    long env "BACKUP_TARGET_DIR=$COPY" "SOLACE_IMAGE_TAG=$DRILL" docker compose -p "$DRILL" run --rm -T pg-restore >"$COPY/result" ||
++        fail "the restore; its message is above, and docs/runbooks/backup-restore.md explains it"
++    line=$(tail -n 1 "$COPY/result")
++    [[ $line =~ ^restore_seconds=([0-9]+)\ backup_id=([0-9TZ]+)\ recovered_to=([0-9-]+T[0-9:]+Z)$ ]] || fail "the restore printed no result"
++    RESTORE_SECONDS=${BASH_REMATCH[1]} BACKUP_ID=${BASH_REMATCH[2]} RECOVERED=${BASH_REMATCH[3]}
++    epoch=$(date -u -d "$RECOVERED" +%s) || fail "the restore printed no time"
++    RPO=$((changed > epoch ? changed - epoch : 0))
++
++    STEP=start
++    long env "BACKUP_TARGET_DIR=$COPY" "SOLACE_IMAGE_TAG=$DRILL" docker compose -p "$DRILL" up -d --wait postgres >&2 || fail "the restored database does not start"
++
++    STEP=compare
++    tip=$(restored "SELECT chain_seq, event_hash FROM audit_events ORDER BY chain_seq DESC LIMIT 1") || fail "the restored database does not answer"
++    RTO=$(($(date +%s) - began))
++    [[ $tip =~ ^([0-9]+)\ ([0-9a-f]{64})$ ]] || fail "the restored database has no audit row"
++    [ "$(live "SELECT count(*) FROM audit_events WHERE chain_seq = ${BASH_REMATCH[1]} AND event_hash = '${BASH_REMATCH[2]}'")" = 1 ] && TIP_MATCHES=true ||
++        say "the newest audit row of the backup is not in the running database"
++    # Rows from before the last minute of the backup. The running database can have fewer, never more: what is erased stays in a backup
++    COUNTED=$(iso $((epoch - 60)))
++    until="'$COUNTED'::timestamptz" sql=
++    for line in $TABLES; do
++        sql="$sql${sql:+ UNION ALL }SELECT '${line%:*}', count(*) FROM ${line%:*} WHERE ${line#*:} <= $until"
++    done
++    now=$(live "$sql") && then=$(restored "$sql") || fail "the rows cannot be counted"
++    for line in $TABLES; do
++        line=${line%:*}
++        set -- "$(printf '%s\n' "$now" | sed -n "s/^$line //p")" "$(printf '%s\n' "$then" | sed -n "s/^$line //p")"
++        is_number "$1" && is_number "$2" || fail "the rows cannot be counted"
++        COUNTS="$COUNTS${COUNTS:+, }\"$line\": {\"live\": $1, \"restored\": $2}"
++        [ "$2" -ge "$1" ] || { lost=1; say "$line: rows are missing in the backup"; }
++    done
++    [ "$RPO" -le "$RPO_LIMIT" ] || { lost=1; say "the backup is older than 15 minutes"; }
++    [ "$RTO" -le "$RTO_LIMIT" ] || { lost=1; say "it took longer than 4 hours"; }
++    [ -z "$lost" ] && [ $TIP_MATCHES = true ] || exit 1
++    STEP= PASSED=1
++    exit 0 # finish_drill cleans up and prints the report
++}
++
++command=${1:-}
++[ $# -le 1 ] || [ "$*" = "first-start --events-decided" ] || usage
++case $command in
++    unlock) unlock ;;
++    first-start) first_start "${2:-}" ;;
++    check) check ;;
++    drill) drill ;;
++    *) usage ;;
++esac
+diff --git a/tests/deploy/test_host_scripts.py b/tests/deploy/test_host_scripts.py
+new file mode 100644
+index 0000000..bf1b1b3
+--- /dev/null
++++ b/tests/deploy/test_host_scripts.py
+@@ -0,0 +1,1172 @@
++"""WS-05.F5: the scripts of the AWS host. ``solace-host.sh`` does DEPLOY.md 6.2 to 6.6 and the drill from the bucket;
++``heartbeat.py`` tells the watcher outside the host whether alerts, mails and the edge work.
++
++The scripts run as they are, on a folder that stands for the root of the host, with recorders in place of docker, aws and
++the commands of the system. The drill also runs against a real Postgres, and everything once in Amazon Linux 2023."""
++import base64
++import contextlib
++import datetime
++import http.server
++import json
++import os
++import re
++import secrets
++import shlex
++import shutil
++import signal
++import socket
++import ssl
++import stat
++import subprocess
++import sys
++import textwrap
++import threading
++import time
++import uuid
++from pathlib import Path
++
++import pytest
++from botocore.loaders import Loader
++from botocore.model import ServiceModel
++from botocore.validate import ParamValidator
++
++from deploy.env.registry import APP_SERVICES
++from scripts.db.gen_certs import main as gen_certs
++from tests.deploy.conftest import PROFILES, REPO, ComposeProject, _scrubbed_env, strict_env_file
++from tests.deploy.test_mvp_352_deploy_runbook import (  # noqa: F401 - the fixture terminal
++    ASKS_FOR_THE_KEY,
++    BACKUP_RUNBOOK,
++    DEPLOY,
++    KEY,
++    STRICT_FILES,
++    _section,
++    needs_terminal,
++    terminal,
++)
++
++HOST = REPO / "deploy/host"
++SCRIPT = HOST / "solace-host.sh"
++HEARTBEAT = HOST / "heartbeat.py"
++ALERTING = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
++#: the official image of Docker Hub
++AMAZON_LINUX = "amazonlinux:2023@sha256:e07470f44106801bb05869f234fb902712e1aaf5dc6c55d57bfe0c098caab92c"
++STACK_FILES = STRICT_FILES.split(":")
++
++# One recorder under every name. It writes down what it was called with, and answers with the first rule whose pattern is in
++# the call: [pattern, output, exit code, seconds]. A list of outputs is used up one by one; the last one stays.
++RECORDER = r'''#!/usr/bin/env python3
++import json, os, re, sys, time
++here = os.path.dirname(os.path.realpath(__file__))
++call = " ".join([os.path.basename(sys.argv[0])] + sys.argv[1:])
++seen = {name: os.environ.get(name) for name in ("BACKUP_TARGET_DIR", "SOLACE_IMAGE_TAG", "COMPOSE_PROJECT_NAME", "COMPOSE_ENV_FILES",
++                                                "COMPOSE_FILE", "PGOPTIONS")}
++key = os.path.join(json.load(open(here + "/root.json")), "run/solace-age/key.txt")
++seen["key"] = oct(os.stat(key).st_mode & 0o777) if os.path.isfile(key) else None
++with open(here + "/calls", "a") as calls:
++    calls.write(json.dumps([call, seen]) + "\n")
++for number, (pattern, output, code, seconds) in enumerate(json.load(open(here + "/answers.json"))):
++    if re.search(pattern, call):
++        if isinstance(output, list):
++            used = here + "/used%d" % number
++            at = os.path.getsize(used) if os.path.exists(used) else 0
++            open(used, "a").write("x")
++            output = output[min(at, len(output) - 1)]
++        time.sleep(seconds)
++        sys.stdout.write(output)
++        sys.exit(code)
++'''
++FAKES = ("docker", "aws", "systemctl", "mountpoint", "id", "sleep", "df")
++PLENTY = "Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 99999999 1 99999998 1% /\n"
++#: every service of the stack as `docker compose ps -a` shows a good start
++SERVICES = ("postgres", "migrate", "redis", "kafka", "pg-backup", "alertmanager", "prometheus", "caddy", *APP_SERVICES)
++NO_HEALTHCHECK = {"prometheus", "caddy"}
++PLACES = re.compile(r"(?<![\w$}])/(?:opt|etc|run|mnt|proc|var/lib/docker|var/lib/solace-heartbeat|var/tmp)\b")
++
++
++def _ps(**states):
++    states = dict.fromkeys(SERVICES, "running|healthy|0") | dict.fromkeys(NO_HEALTHCHECK, "running||0") | {
++        "migrate": "exited||0"} | {name.replace("_", "-"): state for name, state in states.items()}
++    return "".join(f"{name}|{state}\n" for name, state in states.items())
++
++
++class Host:
++    """A folder that stands for the root of the host, and the scripts with their places moved into it."""
++
++    def __init__(self, base: Path, *, environment="staging"):
++        self.base, self.root, self.bin = base, base / "root", base / "bin"
++        self.bin.mkdir(parents=True)
++        shutil.copytree(HOST, self.root / "opt/solace/deploy/host") if HOST.is_dir() else None
++        self.script = self.root / "opt/solace/deploy/host/solace-host.sh"
++        self.heartbeat = self.root / "opt/solace/deploy/host/heartbeat.py"
++        for file in (self.script, self.heartbeat):
++            file.write_text(self.moved(file.read_text(encoding="utf-8")), encoding="utf-8")
++        self.put("opt/solace-staging-ready")
++        self.put(f"opt/solace/deploy/secrets/{environment}.sops.yaml", "synthetic: true\n")
++        self.put(f"etc/solace/{environment}.env", f"ENVIRONMENT={environment}\n")
++        self.put("etc/systemd/system/solace-audit-verify.service",
++                 f"[Service]\nEnvironment=COMPOSE_ENV_FILES=/etc/solace/{environment}.env\n".replace("/etc", f"{self.root}/etc"))
++        self.put("proc/meminfo", "MemTotal: 16000000 kB\nMemAvailable: 8000000 kB\n")
++        for place in ("run/secrets", "mnt", "var/tmp", "var/lib/docker", "var/lib/solace-heartbeat"):
++            (self.root / place).mkdir(parents=True)
++        self.environment = environment
++        (self.bin / "recorder").write_text(RECORDER, encoding="utf-8")
++        (self.bin / "recorder").chmod(0o755)
++        (self.bin / "root.json").write_text(json.dumps(str(self.root)), encoding="utf-8")
++        for name in FAKES:
++            (self.bin / name).symlink_to("recorder")
++        self.settings = {"ENVIRONMENT": environment, "BACKUP_TARGET_DIR": f"{self.root}/mnt/solace-backup/postgres"}
++        self.rules = []
++
++    def moved(self, text):
++        return PLACES.sub(lambda m: f"{self.root}{m[0]}", text)
++
++    def put(self, name, text=""):
++        path = self.root / name
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text(text, encoding="utf-8")
++        return path
++
++    def rendered(self):
++        for name in ("key-ids.json", "server.key"):
++            self.put(f"run/secrets/{self.environment}/{name}", "synthetic")
++        return self
++
++    def answer(self, pattern, output="", code=0, seconds=0):
++        """The rules that a test adds come before the usual ones."""
++        self.rules.append([pattern, output, code, seconds])
++        return self
++
++    def env(self, **more):
++        usual = [
++            [r"^id -u", "0\n", 0, 0], [r"^df ", PLENTY, 0, 0],
++            [r"^docker compose config --environment", "".join(f"{k}={v}\n" for k, v in self.settings.items()), 0, 0],
++            [r"^docker compose config --services", "".join(f"{s}\n" for s in SERVICES), 0, 0],
++            [r"^docker compose ps -a -q ", "", 0, 0], [r"^docker compose ps -a --format", _ps(), 0, 0],
++            [r"to_regclass", "event_outbox\n", 0, 0],
++            [r"user-service stat -c %Y", f"{int(time.time()) + 100}\n", 0, 0],
++            [r"backup status", "backup_target=s3\n", 0, 0]]
++        (self.bin / "answers.json").write_text(json.dumps(self.rules + usual), encoding="utf-8")
++        return _scrubbed_env() | {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.base)} | more
++
++    def run(self, *args, timeout=60, **more):
++        return subprocess.run(["bash", str(self.script), *args], env=self.env(**more), cwd=self.base, stdin=subprocess.DEVNULL,  # noqa: S603, S607
++                              capture_output=True, text=True, timeout=timeout, check=False)
++
++    def start(self, *args):
++        return subprocess.Popen(["bash", str(self.script), *args], env=self.env(), cwd=self.base, stdin=subprocess.DEVNULL,  # noqa: S603, S607
++                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
++
++    def seen(self):
++        """[call, what it saw], with the places of the real host."""
++        calls = self.bin / "calls"
++        return [json.loads(line.replace(str(self.root), "")) for line in calls.read_text().splitlines()] if calls.exists() else []
++
++    def calls(self, *starts):
++        return [call for call, _ in self.seen() if not starts or call.startswith(starts)]
++
++
++@pytest.fixture
++def host(tmp_path):
++    return Host(tmp_path / "host")
++
++
++def _in_order(calls, *wanted):
++    """Each text is in a call, one after the other."""
++    left = iter(calls)
++    missing = [text for text in wanted if not any(text in call for call in left)]
++    assert missing == [], calls
++
++
++# --- the documents and the script say the same --------------------------------------------------------------------
++
++
++def _part(number):
++    return re.split(r"\n### ", _section(DEPLOY, "6.").split(f"\n### {number} ", 1)[1], maxsplit=1)[0]
++
++
++def _blocks(text):
++    return [textwrap.dedent(b) for b in re.findall(r"^ *```bash\n(.*?)^ *```$", text, re.M | re.S)]
++
++
++def _marked(section):
++    """What stands in the script between ``# >>> DEPLOY.md 6.2`` and ``# <<<``, with the name of the environment put in."""
++    found, = re.findall(rf"^ *# >>> DEPLOY\.md {re.escape(section)}\n(.*?)^ *# <<<$", SCRIPT.read_text(encoding="utf-8"), re.M | re.S)
++    return textwrap.dedent(found).replace("'\"$NAME\"'", "staging")
++
++
++def test_the_key_and_the_render_are_the_blocks_of_the_guide():
++    key, = (b for b in _blocks(_part("6.2")) if "stty -echo" in b)
++    render, = (b for b in _blocks(_part("6.3")) if "deploy.render_secrets" in b)
++    destroy, = (b for b in _blocks(_part("6.3")) if "shred" in b)
++    assert _marked("6.2") == key
++    assert _marked("6.3") == render
++    assert _marked("6.3, the end") == destroy
++
++
++def test_the_first_start_gives_the_commands_of_the_guide(host):
++    documented = [line for b in _blocks(_part("6.4") + _part("6.5")) for line in b.splitlines() if line.startswith(("docker ", "install "))]
++    assert len(documented) >= 6
++    target = documented.pop(0)
++    assert target == "install -d -m 0700 /mnt/solace-backup/postgres" and target in SCRIPT.read_text(encoding="utf-8")
++    assert host.rendered().run("first-start").returncode == 0
++    given = [re.sub(r" -(?:X|A|t|v ON_ERROR_STOP=1)(?= )", "", call) for call in host.calls("docker")]
++    _in_order(given, *(" ".join(shlex.split(line)) for line in documented[:-1]))
++    compose = {(seen["COMPOSE_ENV_FILES"], seen["COMPOSE_FILE"], seen["COMPOSE_PROJECT_NAME"])
++               for call, seen in host.seen() if call.startswith("docker compose")}
++    assert compose == {("/etc/solace/staging.env", STRICT_FILES, "solace")}
++
++
++def test_the_guide_and_the_runbook_name_only_commands_that_exist(host):
++    named = set(re.findall(r"solace-host\.sh ([a-z-]+)", DEPLOY + BACKUP_RUNBOOK + ALERTING))
++    usage = host.run()
++    assert usage.returncode == 64 and named == set(re.search(r"usage: \S+ ([a-z|-]+)", usage.stderr)[1].split("|"))
++    assert named == {"unlock", "first-start", "check", "drill"} and host.run("other").returncode == 64
++    assert host.run("check", "more").returncode == 64 and host.calls() == []
++
++
++# --- before anything ----------------------------------------------------------------------------------------------
++
++COMMANDS = ("unlock", "first-start", "check", "drill")
++
++
++@pytest.mark.parametrize("command", COMMANDS)
++@pytest.mark.parametrize("trouble,said", [
++    ("not-root", "as root"), ("not-ready", "solace-staging-ready"), ("no-volume", "/var/lib/docker"),
++    ("no-settings", "exactly one settings file"), ("two-settings", "exactly one settings file"),
++    ("another-host", "made for another environment")])
++def test_a_host_that_is_not_as_it_should_be_is_left_alone(host, command, trouble, said):
++    host.rendered()
++    if trouble == "not-root":
++        host.answer("^id -u", "1000\n")
++    elif trouble == "not-ready":
++        (host.root / "opt/solace-staging-ready").unlink()
++    elif trouble == "no-volume":
++        host.answer("^mountpoint .*var/lib/docker", code=1)
++    elif trouble == "no-settings":
++        (host.root / "etc/solace/staging.env").unlink()
++    elif trouble == "two-settings":
++        host.put("etc/solace/production.env")
++    else:                                            # DEPLOY.md 2.1: the nightly check reads the file that UserData wrote down
++        host.put("etc/systemd/system/solace-audit-verify.service", "Environment=COMPOSE_ENV_FILES=/etc/solace/production.env\n")
++    done = host.run(command)
++    assert done.returncode != 0 and said in done.stderr, done.stderr
++    assert host.calls("docker", "aws", "systemctl") == []
++
++
++# --- unlock -------------------------------------------------------------------------------------------------------
++
++
++def _unlock(host, terminal, *, paste=f"{KEY}\n\x04"):  # noqa: F811
++    env = host.env()
++    terminal.type(f"export PATH={shlex.quote(env['PATH'])}\nbash {host.script} unlock; echo \"left with $((100 + $?))\"\n")
++    asked = terminal.read_until(ASKS_FOR_THE_KEY, timeout=15)
++    if asked and paste:
++        terminal.type(paste)
++        time.sleep(0.3)
++    return asked
++
++
++def _left(terminal):  # noqa: F811
++    assert terminal.read_until(r"left with 1\d\d", timeout=20), terminal.shown[-2000:]
++    return int(re.findall(r"left with 1(\d\d)", terminal.shown)[-1])
++
++
++def _key_is_gone(host):
++    return not (host.root / "run/solace-age").exists()
++
++
++@needs_terminal
++@pytest.mark.parametrize("environment", ["staging", "production"])
++def test_unlock_renders_with_the_pasted_key_and_destroys_it(tmp_path, terminal, environment):  # noqa: F811
++    host = Host(tmp_path / "host", environment=environment)
++    host.rendered()                                  # what the render would make; the recorder makes nothing
++    assert _unlock(host, terminal)
++    assert _left(terminal) == 0, terminal.shown
++    assert KEY not in terminal.shown and "The key is in place" in terminal.shown and _key_is_gone(host)
++    build, scan, render = host.seen()[-3:] if len(host.calls("docker")) == 3 else pytest.fail(str(host.calls("docker")))
++    assert build[0] == "docker build -f deploy/sops/Dockerfile -t solace/sops-tools ."
++    assert f"-m deploy.env.scan_env_file /etc/solace/{environment}.env" in scan[0]
++    # the settings are checked, and the image is there, before anybody pastes a key
++    assert (build[1]["key"], scan[1]["key"], render[1]["key"]) == (None, None, "0o400")
++    assert f"deploy.render_secrets --env {environment} --sops-file deploy/secrets/{environment}.sops.yaml --out /run/secrets/{environment}" in render[0]
++    assert KEY not in json.dumps(host.seen())        # in no argument
++
++
++@needs_terminal
++def test_unlock_destroys_the_key_when_the_render_fails(host, terminal):  # noqa: F811
++    host.answer("render_secrets", code=1)
++    assert _unlock(host, terminal) and _left(terminal) != 0
++    assert _key_is_gone(host) and "the secrets were not rendered" in terminal.shown
++
++
++@needs_terminal
++@pytest.mark.parametrize("moment", ["while it waits for the key", "while it renders"])
++def test_unlock_destroys_the_key_when_it_is_broken_off(host, terminal, moment):  # noqa: F811
++    host.put("run/solace-age/key.txt", "an older key")
++    host.answer("render_secrets", seconds=20)
++    waits = moment == "while it waits for the key"
++    assert _unlock(host, terminal, paste=None if waits else f"{KEY}\n\x04")
++    if not waits:
++        end = time.monotonic() + 10
++        while not any("render_secrets" in call for call in host.calls()):
++            assert time.monotonic() < end
++            time.sleep(0.1)
++    terminal.type("\x03")
++    terminal.type("echo \"left with $((100 + 1))\"\n")
++    _left(terminal)
++    assert _key_is_gone(host)
++    terminal.type("echo visible-$((40 + 2))\n")
++    assert terminal.read_until("visible-42") and "echo visible-$((40 + 2))" in terminal.shown, "the terminal stays blind"
++
++
++@needs_terminal
++def test_an_empty_paste_renders_nothing(host, terminal):  # noqa: F811
++    host.put("run/solace-age/key.txt", "an older key")
++    assert _unlock(host, terminal, paste="\x04") and _left(terminal) != 0
++    assert not any("render_secrets" in call for call in host.calls()) and _key_is_gone(host)
++
++
++@needs_terminal
++@pytest.mark.parametrize("trouble,said", [
++    ("tmpfs", "/run/secrets"), ("sops-file", "staging.sops.yaml"), ("image", "tools"), ("scan", "settings")])
++def test_unlock_asks_for_no_key_that_it_cannot_use(host, terminal, trouble, said):  # noqa: F811
++    if trouble == "tmpfs":
++        host.answer("^mountpoint .*run/secrets", code=1)
++    elif trouble == "sops-file":
++        (host.root / "opt/solace/deploy/secrets/staging.sops.yaml").unlink()
++    else:
++        host.answer("^docker build" if trouble == "image" else "scan_env_file", code=1)
++    env = host.env()
++    terminal.type(f"export PATH={shlex.quote(env['PATH'])}\nbash {host.script} unlock; echo \"left with $((100 + $?))\"\n")
++    assert _left(terminal) != 0
++    assert "Paste the key" not in terminal.shown and said in terminal.shown.split("STOP", 1)[1]
++
++
++def test_unlock_without_a_terminal_reads_no_key(host):
++    done = host.run("unlock")                        # through `ssm send-command` the key would stay in the history of AWS
++    assert done.returncode != 0 and "render_secrets" not in " ".join(host.calls())
++
++
++# --- first-start --------------------------------------------------------------------------------------------------
++
++WAITING = "safety-service|crisis.detected|PENDING|2|2026-12-01 10:00:00+00|2026-12-01 11:00:00+00\n"
++EVENTS = r"FROM event_outbox WHERE"
++
++
++def test_a_first_start_ends_with_the_audit_check_and_the_heartbeat(host):
++    done = host.rendered().run("first-start")
++    assert done.returncode == 0, done.stderr
++    _in_order(host.calls(), "docker compose ps -a -q", "docker compose up -d --wait postgres", "to_regclass", EVENTS, "docker compose build",
++              "docker compose up -d --force-recreate", "docker compose ps -a --format", "systemctl start solace-audit-verify",
++              "user-service stat -c %Y /textfile/solace_audit.prom", "systemctl daemon-reload",
++              "systemctl enable --now solace-heartbeat.timer")
++    for unit in ("solace-heartbeat.service", "solace-heartbeat.timer"):
++        installed = host.root / "etc/systemd/system" / unit
++        assert installed.read_text(encoding="utf-8") == (HOST / unit).read_text(encoding="utf-8")
++        assert stat.S_IMODE(installed.stat().st_mode) == 0o644
++    target = host.root / "mnt/solace-backup/postgres"
++    assert stat.S_IMODE(target.stat().st_mode) == 0o700
++
++
++@pytest.mark.parametrize("answer", ["0123456789ab\n", None], ids=["runs", "nobody-knows"])
++def test_a_first_start_never_touches_a_stack_that_runs(host, answer):
++    """`up --force-recreate` stops the database first: a crisis that a service finds in that moment is lost."""
++    host.answer("^docker compose ps -a -q", answer or "", 0 if answer else 1)
++    done = host.rendered().run("first-start")
++    assert done.returncode != 0 and not any(" up " in c or " build" in c for c in host.calls("docker"))
++    if answer:
++        assert "Stop the services in order" in done.stderr and "docs/runbooks/deploy.md" in done.stderr
++    asked, = host.calls("docker compose ps -a -q")
++    assert set(APP_SERVICES) | {"caddy"} <= set(asked.split()) and "postgres" not in asked.split()     # it may run already
++    for state in ("running", "restarting", "paused"):
++        assert f"--status {state}" in asked
++
++
++def test_a_first_start_stops_when_crisis_events_wait(host):
++    host.answer(EVENTS, WAITING)
++    done = host.rendered().run("first-start")
++    assert done.returncode != 0 and WAITING.strip() in done.stdout + done.stderr and "clinical lead" in done.stderr
++    assert host.calls("docker compose up") == ["docker compose up -d --wait postgres"] and host.calls("docker compose build", "systemctl") == []
++    # when they have decided that these may page, the same command goes on, and still shows them
++    (host.bin / "calls").unlink()
++    done = host.run("first-start", "--events-decided")
++    assert done.returncode == 0 and WAITING.strip() in done.stdout + done.stderr
++
++
++@pytest.mark.parametrize("fails", ["to_regclass", EVENTS, "up -d --wait postgres"])
++def test_a_first_start_stops_when_nobody_knows_whether_events_wait(host, fails):
++    host.answer(fails, code=1)
++    assert host.rendered().run("first-start").returncode != 0 and host.calls("docker compose build", "systemctl") == []
++
++
++def test_an_empty_database_has_no_events(host):
++    host.answer("to_regclass", "\n")
++    assert host.rendered().run("first-start").returncode == 0
++    assert not any(EVENTS in call for call in host.calls())
++
++
++@pytest.mark.parametrize("state,said", [
++    ({"safety_service": "running|unhealthy|0"}, "safety-service"), ({"migrate": "exited||1"}, "migrate"),
++    ({"pg_backup": "restarting||1"}, "pg-backup"), ({"kafka": "exited||0"}, "kafka")])
++def test_a_first_start_fails_when_a_service_does_not_become_ready(host, state, said):
++    host.answer("^docker compose ps -a --format", _ps(**state))
++    done = host.rendered().run("first-start")
++    assert done.returncode != 0 and said in done.stderr and host.calls("systemctl") == []
++
++
++def test_a_first_start_misses_a_service_without_a_container(host):
++    host.answer("^docker compose ps -a --format", _ps().replace("safety-service|running|healthy|0\n", ""))
++    done = host.rendered().run("first-start")
++    assert done.returncode != 0 and "safety-service" in done.stderr
++
++
++def test_a_first_start_waits_for_the_services(host):
++    host.answer("^docker compose ps -a --format", [_ps(user_service="running|starting|0")] * 3 + [_ps()])
++    assert host.rendered().run("first-start").returncode == 0 and len(host.calls("sleep")) == 3
++
++
++@pytest.mark.parametrize("trouble", ["chain", "old-file"])
++def test_a_failed_audit_check_is_an_error_and_the_heartbeat_runs_all_the_same(host, trouble):
++    host.answer("systemctl start solace-audit-verify", code=1) if trouble == "chain" else host.answer("user-service stat", "1000\n")
++    done = host.rendered().run("first-start")
++    assert done.returncode != 0 and "solace-audit-verify" in done.stderr
++    assert "systemctl enable --now solace-heartbeat.timer" in host.calls()
++
++
++def test_a_backup_volume_that_is_not_mounted_is_not_replaced_by_a_directory(host):
++    host.settings["BACKUP_TARGET_DIR"] = f"{host.root}/mnt/external/postgres"
++    done = host.rendered().run("first-start")
++    assert done.returncode != 0 and "BACKUP_TARGET_DIR" in done.stderr
++    assert not (host.root / "mnt/external").exists() and host.calls("docker compose up") == []
++
++
++@pytest.mark.parametrize("trouble,said", [("no-secrets", "unlock"), ("other-settings", "ENVIRONMENT")])
++def test_a_first_start_needs_the_secrets_and_the_settings_of_this_environment(host, trouble, said):
++    if trouble == "other-settings":
++        host.rendered().settings["ENVIRONMENT"] = "production"
++    done = host.run("first-start")
++    assert done.returncode != 0 and said in done.stderr and host.calls("docker compose up") == []
++
++
++# --- check --------------------------------------------------------------------------------------------------------
++
++
++def _whole(host):
++    host.heartbeat.write_text("print('AlertPathOk=1')\n", encoding="utf-8")
++    return host.rendered().answer("user-service stat", f"{int(time.time()) - 3600}\n")
++
++
++def test_check_says_that_everything_works_and_changes_nothing(host):
++    done = _whole(host).run("check")
++    assert done.returncode == 0 and "NOT OK" not in done.stdout and done.stdout.count("ok ") >= 5, done.stdout + done.stderr
++    assert not any(re.search(r" (up|stop|restart|down|rm|build|start|enable) ", f"{c} ") for c in host.calls("docker", "systemctl"))
++    assert "solace-staging-watch" in done.stdout                   # what it cannot see
++
++
++@pytest.mark.parametrize("pattern,output,code,said", [
++    ("^docker compose ps -a --format", _ps(orchestrator_service="running|unhealthy|0"), 0, "orchestrator-service"),
++    ("backup status", "backup_target=s3\nnot backed up: too old\n", 1, "not backed up"),
++    ("backup status", "backup_target=local\n", 0, "backup_target=local"),
++    ("user-service stat", "1000\n", 0, "audit"), ("user-service stat", "", 1, "audit"),
++    ("is-active .*solace-heartbeat.timer", "", 3, "heartbeat"), ("is-active .*solace-audit-verify.timer", "", 3, "audit")])
++def test_check_names_what_is_broken(host, pattern, output, code, said):
++    done = _whole(host.answer(pattern, output, code)).run("check")
++    assert done.returncode == 1 and said in done.stdout.split("NOT OK", 1)[1], done.stdout
++
++
++def test_check_shows_a_bad_heartbeat_and_a_key_that_was_left(host):
++    _whole(host).heartbeat.write_text("import sys\nassert sys.argv[1:] == ['--dry-run']\nprint('EdgeOk=0: HTTPError')\nsys.exit(1)\n")
++    host.put("run/solace-age/key.txt", "synthetic")
++    done = host.run("check")
++    assert done.returncode == 1 and "EdgeOk=0" in done.stdout and "age key" in done.stdout.split("NOT OK", 1)[1]
++
++
++# --- drill --------------------------------------------------------------------------------------------------------
++
++URI = "s3://solace-staging-backupbucket-check/postgres"
++MADE = "20261227T100000Z"
++MANIFEST = f'{{\n  "backup_id": "{MADE}",\n  "start_wal_segment": "000000010000000000000003",\n}}\n'
++CHANGED = int(datetime.datetime(2026, 12, 27, 11, 0, tzinfo=datetime.UTC).timestamp())
++COUNTS = "users 3\nconsent_records 6\nmemory_records 9\ncrisis_alerts 1\naudit_events 12\n"
++
++
++def _drill(host, *, lost=(), recovered="2026-12-27T10:58:00Z"):
++    """A host on which every step of the drill works; ``aws s3 sync`` makes the copy."""
++    host.settings["BACKUP_S3_URI"] = URI
++    (host.bin / "aws").unlink()
++    (host.bin / "aws").write_text(f"""#!/bin/sh
++"{host.bin}/recorder-aws" "$@" || exit $?
++[ "$2" = sync ] || exit 0
++mkdir -p "$4/base/{MADE}" "$4/wal"
++printf '%s' '{MANIFEST}' >"$4/base/{MADE}/manifest.json"
++: >"$4/wal/000000010000000000000003.gpg"
++""", encoding="utf-8")
++    (host.bin / "aws").chmod(0o755)
++    (host.bin / "recorder-aws").symlink_to("recorder")
++    host.answer(r"s3 ls .*--summarize", "Total Objects: 5\n   Total Size: 4096\n")
++    host.answer(r"du -sk", "50000\t/var/lib/postgresql/data\n")
++    host.answer(r"greatest", f"{CHANGED}\n")
++    host.answer(r"-p solace-drill run .*pg-restore", f"restore_seconds=7 backup_id={MADE} recovered_to={recovered}\n")
++    host.answer(r"-p solace-drill exec .*ORDER BY chain_seq DESC", f"12 {'a' * 64}\n")
++    host.answer(r"exec .*event_hash = ", "0\n" if "tip" in lost else "1\n")
++    restored = COUNTS.replace("crisis_alerts 1", "crisis_alerts 0") if "row" in lost else COUNTS
++    host.answer(r"-p solace-drill exec .*count\(\*\)", restored)
++    host.answer(r"exec .*count\(\*\)", COUNTS)
++    return host.rendered()
++
++
++def _report(done):
++    return json.loads(done.stdout)
++
++
++def test_a_drill_reports_the_target_the_loss_and_the_time(host):
++    done = _drill(host).run("drill")
++    assert done.returncode == 0, done.stderr
++    report = _report(done)
++    assert report["passed"] is True and report["target"] == "s3" and report["backup_id"] == MADE
++    assert report["rpo_seconds"] == 120 and report["last_change"] == "2026-12-27T11:00:00Z" and report["recovered_to"] == "2026-12-27T10:58:00Z"
++    assert 0 <= report["rto_seconds"] < 60 and report["restore_seconds"] == 7 and report["audit_tip_matches"] is True
++    assert report["counts"]["crisis_alerts"] == {"live": 1, "restored": 1} and len(report["counts"]) == 5
++    assert report["left_behind"] == [] and report["failed_step"] is None
++    assert list((host.root / "var/tmp").iterdir()) == []
++
++
++def test_a_drill_only_reads_the_bucket_and_the_running_stack(host):
++    """What it changes is in its own project, whose volumes, networks and image have names of their own."""
++    assert _drill(host).run("drill").returncode == 0
++    listing, sync = host.calls("recorder-aws")
++    assert listing.startswith(f"recorder-aws s3 ls {URI}/ ")
++    assert re.fullmatch(rf"recorder-aws s3 sync {URI} /var/tmp/solace-drill\.\w+ .*", sync) and "--delete" not in sync
++    for call, seen in host.seen():
++        if call.startswith("docker compose -p solace-drill "):
++            assert re.match(r"/var/tmp/solace-drill\.", seen["BACKUP_TARGET_DIR"]) and seen["SOLACE_IMAGE_TAG"] == "solace-drill", call
++        elif call.startswith("docker compose "):
++            assert re.match(r"docker compose (config --environment$|exec -T (-e PGOPTIONS=-c default_transaction_read_only=on )?postgres (psql|du) )",
++                            call), call
++            assert "psql" not in call or "default_transaction_read_only=on" in call
++        elif call.startswith("docker "):
++            assert "solace-drill" in call, call
++    assert host.calls("systemctl") == []
++
++
++@pytest.mark.parametrize("lost,recovered,wrong", [
++    (("tip",), "2026-12-27T10:58:00Z", lambda r: r["audit_tip_matches"] is False),
++    (("row",), "2026-12-27T10:58:00Z", lambda r: r["counts"]["crisis_alerts"] == {"live": 1, "restored": 0}),
++    ((), "2026-12-27T10:44:59Z", lambda r: r["rpo_seconds"] == 901)], ids=["other-audit-row", "row-missing", "too-old"])
++def test_a_drill_that_loses_something_fails(host, lost, recovered, wrong):
++    done = _drill(host, lost=lost, recovered=recovered).run("drill")
++    assert done.returncode == 1 and _report(done)["passed"] is False and wrong(_report(done))
++
++
++@pytest.mark.parametrize("step,pattern", [
++    ("copy", r"s3 sync"), ("restore", r"run .*pg-restore"), ("start", r"-p solace-drill up"), ("compare", r"-p solace-drill exec .*count")])
++def test_a_drill_that_fails_cleans_up_and_names_the_step(host, step, pattern):
++    host.answer(pattern, code=1)
++    done = _drill(host).run("drill")
++    report = _report(done)
++    assert done.returncode == 1 and report["passed"] is False and report["failed_step"] == step
++    assert list((host.root / "var/tmp").iterdir()) == [] and report["left_behind"] == []
++
++
++@pytest.mark.parametrize("trouble,said", [
++    ("local-only", "BACKUP_S3_URI"), ("bucket", "bucket"), ("disk", "room"), ("memory", "memory"), ("stack", "database"), ("no-rows", "database")])
++def test_a_drill_is_refused_before_it_makes_anything(host, trouble, said):
++    if trouble == "bucket":
++        host.answer("s3 ls", code=1)
++    elif trouble == "disk":
++        host.answer("^df ", PLENTY.replace("99999998", "1000000"))
++    elif trouble == "stack":
++        host.answer("greatest", code=1)
++    elif trouble == "no-rows":
++        host.answer("greatest", "\n")
++    elif trouble == "memory":
++        host.put("proc/meminfo", "MemTotal: 16000000 kB\nMemAvailable: 1000000 kB\n")
++    _drill(host)
++    if trouble == "local-only":
++        host.settings["BACKUP_S3_URI"] = ""
++    done = host.run("drill")
++    assert done.returncode == 2 and said in done.stderr and done.stdout == ""
++    assert not any("sync" in c or "-p solace-drill" in c or " rm " in c for c in host.calls())
++
++
++def test_a_restore_that_would_fill_the_disk_of_the_database_is_not_begun(host):
++    """The drill's volumes are on the disk of the running database, which stops when that is full."""
++    host.answer(r"^df .*var/lib/docker", PLENTY.replace("99999998", "2100000"))
++    done = _drill(host).run("drill")
++    assert done.returncode == 1 and "room" in done.stderr and _report(done)["failed_step"] == "room"
++    assert not any("pg-restore" in call for call in host.calls()) and list((host.root / "var/tmp").iterdir()) == []
++
++
++def _wait(until, timeout=15):
++    end = time.monotonic() + timeout
++    while not until():
++        assert time.monotonic() < end
++        time.sleep(0.05)
++
++
++@pytest.mark.parametrize("how", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])     # SIGHUP: the session of AWS ended
++def test_a_drill_that_is_broken_off_removes_what_it_made(host, how):
++    host.answer("pg-restore", seconds=60)
++    running = _drill(host).start("drill")
++    _wait(lambda: any("pg-restore" in call for call in host.calls()))
++    began = time.monotonic()
++    running.send_signal(how)
++    out, err = running.communicate(timeout=30)
++    assert time.monotonic() - began < 15 and running.returncode == 1, err
++    assert json.loads(out)["failed_step"] == "restore" and json.loads(out)["left_behind"] == []
++    assert list((host.root / "var/tmp").iterdir()) == []
++    assert any(call.startswith("docker ps -a") for call in host.calls())
++
++
++def test_a_second_drill_beside_the_first_touches_nothing(host):
++    host.answer("pg-restore", seconds=60)
++    first = _drill(host).start("drill")
++    _wait(lambda: any("pg-restore" in call for call in host.calls()))
++    before, copies = len(host.calls("docker", "recorder-aws")), list((host.root / "var/tmp").iterdir())
++    second = host.run("drill")
++    assert second.returncode == 2 and "another drill" in second.stderr
++    assert not [c for c in host.calls("docker", "recorder-aws")[before:] if "config" not in c]
++    assert list((host.root / "var/tmp").iterdir()) == copies and first.poll() is None
++    first.terminate()
++    first.communicate(timeout=30)
++
++
++def test_a_drill_names_what_an_earlier_one_left_and_does_not_remove_it(host):
++    """It was killed without a chance to clean up, or somebody does the drill by hand: a person decides."""
++    host.answer(r"^docker volume ls ", "solace-drill_postgres_data\n")
++    copy = host.root / "var/tmp/solace-drill.Ab12"
++    copy.mkdir()
++    done = _drill(host).run("drill")
++    assert done.returncode == 2 and copy.is_dir() and not any(" rm" in call for call in host.calls("docker"))
++    assert "docker volume rm solace-drill_postgres_data" in done.stderr and f"rm -rf {copy}" in done.stderr
++
++
++def test_a_drill_says_what_it_could_not_remove(host):
++    host.answer(r"^docker volume ls ", ["", "solace-drill_postgres_data\n"])
++    host.answer(r"^docker volume rm", code=1)
++    done = _drill(host).run("drill")
++    assert done.returncode == 1 and _report(done)["left_behind"] == ["volume solace-drill_postgres_data"] and _report(done)["passed"] is False
++    assert "docker volume rm solace-drill_postgres_data" in done.stderr
++
++
++# the drill against a real Postgres, with a directory in place of the bucket ---------------------------------------
++
++BACKUP_FILE = "docker-compose.backup.yml"
++SCHEMA = """
++CREATE TABLE users (id int, created_at timestamptz); CREATE TABLE consent_records (id int, granted_at timestamptz);
++CREATE TABLE memory_records (id int, created_at timestamptz); CREATE TABLE crisis_alerts (id int, opened_at timestamptz);
++CREATE TABLE audit_events (chain_seq bigint, event_hash char(64), occurred_at timestamptz);
++INSERT INTO users SELECT g, now() - interval '1 day' FROM generate_series(1, 5) g;
++INSERT INTO consent_records SELECT g, now() - interval '1 day' FROM generate_series(1, 7) g;
++INSERT INTO memory_records SELECT g, now() - interval '2 hours' FROM generate_series(1, 100) g;
++INSERT INTO crisis_alerts VALUES (1, now() - interval '3 hours');
++INSERT INTO audit_events SELECT g, repeat(md5(g::text), 2), now() - interval '1 hour' FROM generate_series(1, 20) g"""
++
++
++def test_the_tables_of_the_drill_are_those_of_the_product():
++    named = dict(re.findall(r"^ *([a-z_]+):([a-z_]+)$", re.search(r"^TABLES=\"(.*?)\"", SCRIPT.read_text(encoding="utf-8"), re.S | re.M)[1], re.M))
++    made = dict(re.findall(r"CREATE TABLE (\w+) \((?:[^;]*, )?(\w+) timestamptz\)", SCHEMA))
++    assert named == made and {"audit_events", "crisis_alerts", "users"} <= set(named)
++    migrations = "\n".join(p.read_text(encoding="utf-8") for p in (REPO / "migrations/versions").glob("*.py"))
++    for table, column in named.items():
++        body = re.search(rf"(?:CREATE TABLE |create_table\(\s*\"){table}\b(.*?)\n    \)", migrations, re.S)[1]
++        assert re.search(rf"\b{column}\b|_model_columns\(\)|_base_columns\(\)|_timestamp_columns\(\)", body), table
++
++
++@pytest.fixture
++def live(tmp_path):
++    """Postgres and the backup agent of the strict stack, under a name of their own, and the script moved to them."""
++    host = Host(tmp_path / "host")
++    settings = host.root / "etc/solace/staging.env"
++    strict_env_file(settings)
++    secret_files = settings.parent / "secrets"
++    assert gen_certs(["--out", str(secret_files), "--san", "postgres"]) == 0
++    bucket = tmp_path / "bucket"
++    bucket.mkdir()
++    name = f"solace-deploytest-{secrets.token_hex(4)}"
++    gid = str((secret_files / "key-ids.json").stat().st_gid)
++    # the agent gets the "bucket" as its directory, and the script an address of which `aws` knows the directory
++    with settings.open("a", encoding="utf-8") as handle:
++        handle.write(f"\nENVIRONMENT=staging\nSOLACE_SECRETS_GID={gid}\nBACKUP_TARGET_DIR={bucket}\n"
++                     f"SOLACE_IMAGE_TAG={os.environ.get('SOLACE_IMAGE_TAG') or 'dev'}\n")
++    project = ComposeProject(name, settings, files=[*PROFILES["strict"], "docker-compose.observability.yml", BACKUP_FILE])
++    text = (HOST / "solace-host.sh").read_text(encoding="utf-8")
++    text = re.sub(r"^PROJECT=solace$", f"PROJECT={name}", text, flags=re.M)
++    text = re.sub(r"^DRILL=solace-drill$", f"DRILL={name}-drill", text, flags=re.M)
++    text = text.replace("/opt/solace-staging-ready", f"{host.root}/opt/solace-staging-ready").replace("/opt/solace", str(REPO))
++    text = re.sub(r"(?<![\w$}])/(?:etc|run|var/tmp)\b(?!/secrets)", lambda m: f"{host.root}{m[0]}", text)
++    host.script.write_text(text, encoding="utf-8")
++    for fake in ("docker", "df", "sleep"):
++        (host.bin / fake).unlink()
++    (host.bin / "aws").unlink()
++    (host.bin / "aws").write_text(f"""#!/bin/sh
++case "$1 $2 $3" in
++    "s3 ls {URI}/") echo "Total Size: $(du -sb {bucket} | cut -f1)" ;;
++    "s3 sync {URI}") cp -r {bucket}/. "$4" ;;
++    *) exit 9 ;;
++esac
++""", encoding="utf-8")
++    (host.bin / "aws").chmod(0o755)
++    host.drill = f"{name}-drill"
++    try:
++        yield host, project, bucket
++    finally:
++        project.down()
++        ComposeProject(host.drill, settings, files=project.files).down()
++
++
++def _things(project):
++    """Every container, volume and network of a project."""
++    found = []
++    for kind in (["ps", "-a", "--no-trunc"], ["volume", "ls"], ["network", "ls", "--no-trunc"]):
++        found += subprocess.run(["docker", *kind, "-q", "--filter", f"label=com.docker.compose.project={project}"],  # noqa: S603, S607
++                                capture_output=True, text=True, timeout=60, check=True).stdout.split()
++    return sorted(found)
++
++
++@pytest.mark.integration
++@pytest.mark.e2e
++def test_a_real_drill_restores_beside_the_running_database(live):
++    host, project, bucket = live
++    project.up(["postgres", "pg-backup"])
++    project.execute(SCHEMA)
++    segment = project.psql("SELECT pg_walfile_name(pg_switch_wal()) AS f")[0][0]
++    _wait((bucket / "wal" / f"{segment}.gpg").exists, timeout=120)
++    # a change that is not in the bucket: the drill has to say how much would be lost
++    project.execute("INSERT INTO audit_events VALUES (21, repeat('b', 64), now())")
++    before, files = _things(project.name), sorted(str(p) for p in bucket.rglob("*") if p.is_file())
++    count = project.psql("SELECT count(*) AS c, pg_current_wal_lsn()::text AS l FROM users")
++
++    env = host.env(BACKUP_S3_URI=URI, SSL_CERT_FILE="")
++    done = subprocess.run(["bash", str(host.script), "drill"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,  # noqa: S603, S607
++                          timeout=900, check=False)
++    print(done.stdout, done.stderr[-1500:])
++    assert done.returncode == 0, done.stderr[-3000:]
++    report = json.loads(done.stdout)
++    assert report["passed"] is True and report["audit_tip_matches"] is True and report["left_behind"] == []
++    assert 0 < report["rpo_seconds"] <= 900 and report["rto_seconds"] >= report["restore_seconds"] > 0
++    assert report["counts"]["memory_records"] == {"live": 100, "restored": 100} and report["counts"]["users"]["restored"] == 5
++    # the running stack, its data and the "bucket" are what they were
++    assert _things(project.name) == before and _things(host.drill) == []
++    assert project.psql("SELECT count(*) AS c, pg_current_wal_lsn()::text AS l FROM users")[0][0] == count[0][0]
++    assert set(files) <= {str(p) for p in bucket.rglob("*") if p.is_file()}
++
++    # broken off while Postgres replays: nothing of it stays, and nothing of the stack goes
++    running = subprocess.Popen(["bash", str(host.script), "drill"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,  # noqa: S603, S607
++                               stderr=subprocess.PIPE, text=True, start_new_session=True)
++    _wait(lambda: _things(host.drill), timeout=120)
++    running.terminate()
++    out, err = running.communicate(timeout=120)
++    assert running.returncode == 1 and json.loads(out)["left_behind"] == [], err[-2000:]
++    assert _things(host.drill) == [] and _things(project.name) == before
++    assert list((host.root / "var/tmp").iterdir()) == []
++
++
++# --- the heartbeat ------------------------------------------------------------------------------------------------
++
++LOGIN = ("synthetic-user", "synthetic-relay-password")
++
++
++@pytest.fixture(scope="module")
++def certificate(tmp_path_factory):
++    out = tmp_path_factory.mktemp("tls")
++    assert gen_certs(["--out", str(out), "--san", "localhost"]) == 0
++    return out
++
++
++class Relay:
++    """A small SMTP relay: STARTTLS or TLS from the start, and one login. It counts the logins and the mails."""
++
++    def __init__(self, certificate, *, implicit=False, offers_tls=True, accepts=True):
++        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
++        self.context.load_cert_chain(certificate / "server.crt", certificate / "server.key")
++        self.implicit, self.offers_tls, self.accepts = implicit, offers_tls, accepts
++        self.logins, self.mails, self.clear = 0, 0, 0
++        self._listen = socket.create_server(("127.0.0.1", 0))
++        self.port = self._listen.getsockname()[1]
++        threading.Thread(target=self._serve, daemon=True).start()
++
++    def _serve(self):
++        while True:
++            try:
++                client, _ = self._listen.accept()
++            except OSError:
++                return
++            with contextlib.suppress(OSError):
++                self._talk(client)
++            client.close()
++
++    def _talk(self, client):
++        client.settimeout(10)
++        safe = self.implicit
++        if safe:
++            client = self.context.wrap_socket(client, server_side=True)
++        lines = client.makefile("rb")
++
++        def say(text):
++            client.sendall(text.encode() + b"\r\n")
++
++        say("220 relay")
++        while line := lines.readline().decode().strip():
++            word = line.split()[0].upper()
++            if word == "EHLO":
++                say("250-relay\r\n250-AUTH PLAIN\r\n250 STARTTLS" if self.offers_tls and not safe else "250-relay\r\n250 AUTH PLAIN")
++            elif word == "STARTTLS":
++                say("220 go")
++                client, safe = self.context.wrap_socket(client, server_side=True), True
++                lines = client.makefile("rb")
++            elif word == "AUTH":
++                self.clear += not safe
++                good = base64.b64decode(line.split()[2]).decode().split("\0")[1:] == list(LOGIN) and self.accepts
++                self.logins += good
++                say("235 ok" if good else f"535 refused for {LOGIN[0]}")
++            elif word in ("MAIL", "RCPT", "DATA"):
++                self.mails += 1
++                say("550 no")
++            elif word == "QUIT":
++                say("221 bye")
++                return
++            else:
++                say("250 ok")
++
++    def close(self):
++        self._listen.close()
++
++
++class Site:
++    """https://localhost:<port>, which answers /live."""
++
++    def __init__(self, certificate):
++        site = self
++        self.status, self.asked = 200, []
++
++        class Handler(http.server.BaseHTTPRequestHandler):
++            def do_GET(self):  # noqa: N802
++                site.asked.append(self.path)
++                self.send_response(site.status)
++                self.send_header("Location", "/elsewhere")
++                self.send_header("Content-Length", "2")
++                self.end_headers()
++                self.wfile.write(b"{}")
++
++            def log_message(self, *_):
++                pass
++
++        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
++        context.load_cert_chain(certificate / "server.crt", certificate / "server.key")
++        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
++        self.name = f"localhost:{self.server.server_address[1]}"
++        threading.Thread(target=self.server.serve_forever, daemon=True).start()
++
++    def close(self):
++        self.server.shutdown()
++        self.server.server_close()
++
++
++def _rules(age=5, health="ok"):
++    at = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=age)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
++    return json.dumps({"status": "success", "data": {"groups": [{"name": "g", "lastEvaluation": at, "rules": [{"health": health}]}]}})
++
++
++def _metrics(failed):
++    return (f'# TYPE alertmanager_notifications_failed_total counter\nalertmanager_notifications_failed_total{{integration="email",reason="other"}} {failed}\n'
++            'alertmanager_notifications_failed_total{integration="email",reason="serverError"} 0\n'
++            'alertmanager_notifications_failed_total{integration="slack",reason="other"} 7\n')
++
++
++class Beat:
++    """The heartbeat on a host whose relays and sites are small servers of this process."""
++
++    def __init__(self, host, certificate):
++        self.host, self.certificate = host, certificate
++        self.crisis, self.alerts = Relay(certificate), Relay(certificate, implicit=True)
++        self.api, self.auth = Site(certificate), Site(certificate)
++        self.rules, self.ready, self.metrics = _rules(), 0, _metrics(0)
++        self.user = dict.fromkeys(("EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD", "ALERTMANAGER_SMTP_PASSWORD"), LOGIN[1]) | {
++            "EMAIL_SMTP_USERNAME": LOGIN[0]}
++        self.mode, self.alert_user, self.model_code = "starttls", LOGIN[0], 0
++        self.sent_code = 0
++
++    def close(self):
++        for server in (self.crisis, self.alerts, self.api, self.auth):
++            server.close()
++
++    def model(self):
++        files = {name: str(self.host.put(f"run/secrets/staging/{name}", f"{value}\n")) for name, value in self.user.items()}
++        return {"services": {
++            "notification-service": {"environment": {"EMAIL_SMTP_HOST": "localhost", "EMAIL_SMTP_PORT": str(self.crisis.port),
++                                                     "EMAIL_SMTP_TLS_MODE": self.mode}},
++            "alertmanager": {"environment": {"ALERTMANAGER_SMTP_SMARTHOST": f"localhost:{self.alerts.port}",
++                                             "ALERTMANAGER_SMTP_USERNAME": self.alert_user, "ALERTMANAGER_SMTP_REQUIRE_TLS": "true"}},
++            "caddy": {"environment": {"CADDY_API_SITE": self.api.name, "CADDY_AUTH_SITE": self.auth.name}}},
++            "configs": {name: {"file": path} for name, path in files.items()}}
++
++    def run(self, *args):
++        self.host.rules = [[r"config --format json", json.dumps(self.model()), self.model_code, 0],
++                           [r"exec -T prometheus wget .*localhost:9090/api/v1/rules", self.rules, 0 if self.rules else 1, 0],
++                           [r"exec -T prometheus wget .*alertmanager:9093/-/ready", "OK", self.ready, 0],
++                           [r"exec -T prometheus wget .*alertmanager:9093/metrics", self.metrics, 0 if self.metrics else 1, 0],
++                           [r"^aws ", "", self.sent_code, 0]]
++        # 465 means TLS from the start, and the small relay cannot have that port
++        text = self.host.moved(HEARTBEAT.read_text(encoding="utf-8")).replace('"465"', f'"{self.alerts.port}"')
++        self.host.heartbeat.write_text(text, encoding="utf-8")
++        (self.host.bin / "calls").unlink(missing_ok=True)
++        done = subprocess.run([sys.executable, str(self.host.heartbeat), *args], capture_output=True, text=True, timeout=120, check=False,  # noqa: S603
++                              env=self.host.env(SSL_CERT_FILE=str(self.certificate / "postgres-ca.crt")))
++        print(done.stdout, done.stderr)
++        assert "Traceback" not in done.stderr
++        return done
++
++    def sent(self):
++        """The metrics that went out, after a look that AWS would take the call."""
++        call, = self.host.calls("aws")
++        found = re.fullmatch(r"aws cloudwatch put-metric-data --region us-east-1 --namespace SolaceStaging --metric-data (\[.*\])", call)
++        data = json.loads(found[1])
++        shape = ServiceModel(Loader().load_service_model("cloudwatch", "service-2")).operation_model("PutMetricData").input_shape
++        assert not ParamValidator().validate({"Namespace": "SolaceStaging", "MetricData": data}, shape).has_errors()
++        assert all(d["Dimensions"] == [{"Name": "Stack", "Value": "solace-staging"}] for d in data)
++        return {d["MetricName"]: d["Value"] for d in data}
++
++
++GOOD = {"AlertPathOk": 1, "MailRelayOk": 1, "EdgeOk": 1}
++
++
++@pytest.fixture
++def beat(host, certificate):
++    beat = Beat(host, certificate)
++    yield beat
++    beat.close()
++
++
++def test_a_good_heartbeat_sends_three_ones(beat):
++    done = beat.run()
++    assert done.returncode == 0 and beat.sent() == GOOD
++    # both relays were asked, no mail was sent, and no login went over an open line
++    assert (beat.crisis.logins, beat.alerts.logins) == (1, 1) and beat.crisis.mails == beat.alerts.mails == 0
++    assert beat.crisis.clear == 0 and beat.api.asked == ["/live"] and beat.auth.asked == ["/live"]
++
++
++@pytest.mark.parametrize("trouble", ["rules-old", "rules-never", "no-rules", "rule-broken", "prometheus-down", "alertmanager-down"])
++def test_the_alert_path_is_broken(beat, trouble):
++    if trouble == "alertmanager-down":
++        beat.ready = 1
++    else:
++        beat.rules = {"rules-old": _rules(130), "rules-never": re.sub(r"\d{4}-[^\"]*Z", "0001-01-01T00:00:00Z", _rules()),
++                      "no-rules": '{"data": {"groups": []}}', "rule-broken": _rules(health="err"), "prometheus-down": ""}[trouble]
++    assert beat.run().returncode == 0 and beat.sent() == GOOD | {"AlertPathOk": 0}
++
++
++@pytest.mark.parametrize("trouble", ["crisis-down", "alerts-down", "crisis-refuses", "alerts-refuses", "no-starttls", "no-login",
++                                     "other-certificate", "mode"])
++def test_a_mail_relay_is_broken(beat, trouble, tmp_path):
++    if trouble.endswith("-down"):
++        (beat.crisis if trouble == "crisis-down" else beat.alerts).close()
++    elif trouble.endswith("-refuses"):
++        (beat.crisis if trouble == "crisis-refuses" else beat.alerts).accepts = False
++    elif trouble == "no-starttls":
++        beat.crisis.offers_tls = False
++    elif trouble == "no-login":
++        beat.user["EMAIL_SMTP_USERNAME"] = ""
++    elif trouble == "mode":
++        beat.mode = "none"
++    else:
++        assert gen_certs(["--out", str(tmp_path / "other"), "--san", "localhost"]) == 0
++        beat.crisis = Relay(tmp_path / "other")
++    assert beat.run().returncode == 0 and beat.sent() == GOOD | {"MailRelayOk": 0}
++    assert beat.crisis.clear == 0
++
++
++def test_an_alert_relay_without_a_login_is_only_greeted(beat):
++    beat.alert_user, beat.user["ALERTMANAGER_SMTP_PASSWORD"] = "", ""
++    beat.run()
++    assert beat.sent() == GOOD and beat.alerts.logins == 0
++
++
++def test_the_count_of_failed_alert_mails_must_not_rise(beat):
++    seen = []
++    # the first look has nothing to compare with; 2 after 5: Alertmanager was started again, and failed twice since
++    for failed in (3, 3, 5, 5, 2, 2, 0):
++        beat.metrics = _metrics(failed)
++        beat.run()
++        seen.append(beat.sent()["MailRelayOk"])
++    assert seen == [1, 1, 0, 1, 0, 1, 1]
++    for unknown in ("", "nothing about mails\n"):
++        beat.metrics = unknown
++        beat.run()
++        assert beat.sent() == GOOD | {"MailRelayOk": 0}
++
++
++@pytest.mark.parametrize("site", ["api", "auth"])
++@pytest.mark.parametrize("trouble", ["down", 502, 302])
++def test_the_edge_is_broken(beat, site, trouble):
++    if trouble == "down":
++        getattr(beat, site).close()
++        setattr(beat, site, Site(beat.certificate))
++        getattr(beat, site).name = "localhost:1"
++    else:
++        getattr(beat, site).status = trouble
++    beat.run()
++    assert beat.sent() == GOOD | {"EdgeOk": 0}
++
++
++@pytest.mark.parametrize("trouble", ["compose", "settings"])
++def test_a_heartbeat_that_can_ask_nothing_says_so(beat, trouble):
++    beat.model_code = 1 if trouble == "compose" else 0
++    if trouble == "settings":
++        beat.host.put("etc/solace/production.env")
++    beat.run()
++    sent = beat.sent()
++    assert sent["MailRelayOk"] == sent["EdgeOk"] == 0
++
++
++def test_a_heartbeat_that_did_not_go_out_is_a_failed_unit(beat):
++    beat.sent_code = 255
++    done = beat.run()
++    assert done.returncode == 1 and "CloudWatch" in done.stdout + done.stderr
++
++
++def test_the_heartbeat_shows_and_sends_no_secret_and_no_text(beat):
++    """The relay repeats the user name in its refusal, and a journal is read by more people than the secrets."""
++    beat.crisis.accepts = beat.alerts.accepts = False
++    done = beat.run()
++    said = done.stdout + done.stderr + json.dumps(beat.host.seen())
++    assert beat.sent()["MailRelayOk"] == 0 and "MailRelayOk=0" in done.stdout and "SMTPAuthenticationError" in done.stdout
++    assert [value for value in LOGIN if value in said] == [] and "refused for" not in said
++
++
++def test_a_dry_run_sends_nothing_and_keeps_no_count(beat):
++    beat.metrics = _metrics(4)
++    done = beat.run("--dry-run")
++    assert done.returncode == 0 and beat.host.calls("aws") == [] and "EdgeOk=1" in done.stdout
++    assert list((beat.host.root / "var/lib/solace-heartbeat").iterdir()) == []
++    beat.api.status = 500
++    assert beat.run("--dry-run").returncode == 1
++
++
++def test_the_heartbeat_reads_what_the_strict_stack_really_uses(render):
++    """The names of the model that the small servers stand in for."""
++    stack = render("strict", fragments=["docker-compose.observability.yml"])
++    text = HEARTBEAT.read_text(encoding="utf-8")
++    for service in ("notification-service", "alertmanager", "caddy"):
++        names = {n for n in re.findall(r'"([A-Z][A-Z_]{6,})"', text) if n in stack.container_env(service)}
++        assert names, service
++    for name in ("EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD", "ALERTMANAGER_SMTP_PASSWORD"):
++        assert f'"{name}"' in text and "file" in stack.config["configs"][name]
++    assert "9090" in text and stack.services["prometheus"]["image"].startswith("prom/prometheus")
++
++
++# --- the units ----------------------------------------------------------------------------------------------------
++
++
++def _unit(name):
++    return (HOST / name).read_text(encoding="utf-8")
++
++
++def test_the_heartbeat_comes_every_five_minutes_and_never_hangs():
++    timer, service = _unit("solace-heartbeat.timer"), _unit("solace-heartbeat.service")
++    # each period of the alarms gets one: on the full five minutes, and done before the next one begins
++    assert "OnCalendar=*:0/5\n" in timer and "AccuracySec=1s\n" in timer and "WantedBy=timers.target\n" in timer
++    limit = int(re.search(r"^TimeoutStartSec=(\d+)$", service, re.M)[1])
++    assert limit < 300 and "Type=oneshot\n" in service
++    assert "ExecStart=/usr/bin/python3 /opt/solace/deploy/host/heartbeat.py\n" in service
++    assert "StateDirectory=solace-heartbeat\nStateDirectoryMode=0700\n" in service
++    text = HEARTBEAT.read_text(encoding="utf-8")
++    check, docker, aws = (int(re.search(rf"^{name} = (\d+)", text, re.M)[1]) for name in ("CHECK_SECONDS", "DOCKER_SECONDS", "SEND_SECONDS"))
++    assert 3 * check + docker + aws <= limit
++    watch = (REPO / "infrastructure/aws-staging/solace-staging-watch.yaml").read_text(encoding="utf-8")
++    assert set(re.findall(r"MetricName: (\w+)", watch)) == set(GOOD) and watch.count("Period: 300\n") >= 3
++
++
++@pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="needs systemd-analyze")
++def test_systemd_understands_the_units(tmp_path):
++    for name in ("solace-heartbeat.timer", "solace-heartbeat.service"):
++        (tmp_path / name).write_text(_unit(name).replace("/opt/solace/deploy/host/heartbeat.py", str(HEARTBEAT)), encoding="utf-8")
++    done = subprocess.run(["systemd-analyze", "verify", str(tmp_path / "solace-heartbeat.timer"), str(tmp_path / "solace-heartbeat.service")],  # noqa: S603, S607
++                          capture_output=True, text=True, timeout=60, check=False)
++    assert "solace-heartbeat" not in done.stdout + done.stderr, done.stderr
++
++
++def test_the_heartbeat_needs_nothing_but_the_python_of_the_host():
++    imports = set(re.findall(r"^(?:import|from) (\w+)", HEARTBEAT.read_text(encoding="utf-8"), re.M))
++    assert imports - set(sys.stdlib_module_names) - {"__future__"} == set()
++
++
++# --- the documents ------------------------------------------------------------------------------------------------
++
++
++def test_the_alarm_mails_lead_to_a_section():
++    for alarm in ("alert-path", "mail-relay", "edge"):
++        part = _section(ALERTING, f"solace-staging-watch-{alarm}")
++        assert "solace-host.sh check" in part and "journalctl -u solace-heartbeat" in part, alarm
++    assert "phone" in _section(ALERTING, "solace-staging-watch-mail-relay")
++    blind = _section(ALERTING, "What alerting cannot see")
++    assert "Nothing reports that Prometheus, Alertmanager or the mail relay is down" not in blind and "solace-staging-watch" in blind
++
++
++def test_the_backup_runbook_has_the_drill_from_the_bucket():
++    part = _section(BACKUP_RUNBOOK, "The drill, every month")
++    assert "bash /opt/solace/deploy/host/solace-host.sh drill" in part
++    for name in ("rpo_seconds", "rto_seconds", "left_behind", "audit_tip_matches"):
++        assert f"`{name}`" in part, name
++    limits = (REPO / "docs/KNOWN-LIMITATIONS.md").read_text(encoding="utf-8")
++    assert "until it is deployed and its mail is confirmed, nobody is told" in " ".join(limits.split())
++
++
++# --- the host's own system ----------------------------------------------------------------------------------------
++
++
++@pytest.mark.integration
++@pytest.mark.e2e
++def test_the_scripts_run_on_amazon_linux(tmp_path, certificate):
++    """Unmoved, in the places of the host, with its bash, its tools and its Python 3.9. The image has no systemd and no
++    util-linux, so their commands are recorders too."""
++    host = Host(tmp_path / "host")
++    (host.bin / "root.json").write_text('"/"', encoding="utf-8")
++    for name in ("flock",):
++        (host.bin / name).symlink_to("recorder")
++    beat = Beat(host, certificate)
++    try:
++        model = json.loads(json.dumps(beat.model()).replace(str(host.root), ""))
++        host.settings["BACKUP_TARGET_DIR"] = "/mnt/solace-backup/postgres"
++        _drill(host)
++        aws = (host.bin / "aws").read_text(encoding="utf-8").replace(str(host.bin), "/recorders")
++        (host.bin / "aws").write_text(aws, encoding="utf-8")
++        host.answer("config --format json", json.dumps(model)).answer("api/v1/rules", _rules(-3600)).answer("9093/metrics", _metrics(0))
++        host.env()
++        secrets_dir = host.root / "run/secrets/staging"
++        steps = f"""
++set -eu
++mkdir -p /etc/solace /etc/systemd/system /run/secrets /mnt /var/lib/docker /var/lib/solace-heartbeat
++cp -r /given/staging /run/secrets/
++echo ENVIRONMENT=staging >/etc/solace/staging.env
++echo Environment=COMPOSE_ENV_FILES=/etc/solace/staging.env >/etc/systemd/system/solace-audit-verify.service
++touch /opt/solace-staging-ready
++sh=/opt/solace/deploy/host/solace-host.sh
++python3 --version
++bash -n $sh
++bash $sh first-start
++cmp /opt/solace/deploy/host/solace-heartbeat.timer /etc/systemd/system/solace-heartbeat.timer
++bash $sh drill >/tmp/report
++python3 -m json.tool /tmp/report
++test -z "$(ls -A /var/tmp)"
++sed 's/"465"/"{beat.alerts.port}"/' /opt/solace/deploy/host/heartbeat.py >/tmp/heartbeat.py
++SSL_CERT_FILE=/ca.crt python3 /tmp/heartbeat.py
++mkdir -p /run/solace-age && echo {KEY} >/run/solace-age/key.txt
++if bash $sh unlock </dev/null; then exit 1; fi
++test ! -e /run/solace-age
++"""
++        done = subprocess.run(["docker", "run", "--rm", "-i", "--network", "host", "-v", f"{HOST}:/opt/solace/deploy/host:ro",  # noqa: S603, S607
++                               "-v", f"{host.root}/opt/solace/deploy/secrets:/opt/solace/deploy/secrets:ro", "-v", f"{secrets_dir}:/given/staging:ro",
++                               "-v", f"{host.bin}:/recorders", "-v", f"{certificate}/postgres-ca.crt:/ca.crt:ro",
++                               "-e", "PATH=/recorders:/usr/local/bin:/usr/bin:/bin", "--name", f"ws05f5-{uuid.uuid4().hex[:8]}",
++                               AMAZON_LINUX, "bash", "-c", steps], capture_output=True, text=True, timeout=600, check=False,
++                              stdin=subprocess.DEVNULL)
++        print(done.stdout, done.stderr)
++        assert done.returncode == 0, done.stderr[-3000:]
++        assert "Python 3.9." in done.stdout and '"passed": true' in done.stdout
++        for name in GOOD:
++            assert f"{name}=1" in done.stdout, name
++        assert KEY not in done.stdout + done.stderr
++    finally:
++        beat.close()
+diff --git a/tests/e2e/test_release_gate.py b/tests/e2e/test_release_gate.py
+index cdda4a7..c382301 100644
+--- a/tests/e2e/test_release_gate.py
++++ b/tests/e2e/test_release_gate.py
+@@ -7,6 +7,7 @@ from __future__ import annotations
+ 
+ import ast
+ import hashlib
++import inspect
+ import io
+ import json
+ import os
+@@ -195,6 +196,31 @@ def test_the_host_stops_at_the_first_failure_and_checks_before_it_unpacks():
+     assert "|| true" not in "\n".join(lines)
+ 
+ 
++def test_the_gate_tests_the_images_that_it_builds_and_moves_no_other_tag():
++    """Without the variable the end-to-end suites build and run solace/*:dev, which is also the tag of the stack of the host."""
++    lines = release_gate.host_commands(REV, BUCKET, sha256=SHA, attempt=ATTEMPT)
++    tag, = (line for line in lines if "SOLACE_IMAGE_TAG" in line)
++    build, = (line for line in lines if "build_images.py" in line)
++    assert tag == "export SOLACE_IMAGE_TAG=gate-0123456" and "--tag gate-0123456 " in build
++    assert lines.index(tag) < lines.index(build) < len(lines) - 1
++
++
++@pytest.mark.parametrize("docker,code,said", [
++    ("echo 0123456789ab", 3, "STOP: the stack runs"), (":", 0, ""), ("exit 1", 1, "")], ids=["runs", "nothing-runs", "nobody-knows"])
++def test_the_gate_does_not_start_beside_the_stack(tmp_path, docker, code, said):
++    """Two strict stacks do not fit into the memory of the host, and the one with the users would lose."""
++    lines = release_gate.host_commands(REV, BUCKET, sha256=SHA, attempt=ATTEMPT)
++    first = next(i for i, line in enumerate(lines) if "aws s3 cp" in line)
++    check = [line for line in lines[:first] if "docker" in line or "STACK" in line]
++    assert check and "--filter label=com.docker.compose.project=solace" in check[0]
++    fake = tmp_path / "docker"
++    fake.write_text(f"#!/bin/sh\n{docker}\n", encoding="utf-8")
++    fake.chmod(0o755)
++    run = subprocess.run(["sh", "-c", "\n".join(["set -eu", *check])], capture_output=True, text=True, timeout=30, check=False,
++                         env={"PATH": f"{tmp_path}:{os.environ['PATH']}"})
++    assert run.returncode == code and said in run.stderr
++
++
+ @pytest.mark.parametrize("change", [
+     {"rev": "main"}, {"rev": REV[:7]}, {"rev": f"{REV}; id"}, {"bucket": "b;id"}, {"bucket": "other bucket"},
+     {"sha256": "x"}, {"sha256": ""}, {"attempt": ""}, {"attempt": "a;id"}, {"environment": "test"}, {"environment": "production; id"}])
+@@ -981,6 +1007,21 @@ def test_release_gate_wrapper_preflights_first_and_labels_rehearsals():
+     assert "exit $LASTEXITCODE" in script and "D:\\" not in script and script.isascii()
+ 
+ 
++def test_two_full_runs_fit_into_the_time_of_the_command(tmp_path, monkeypatch):
++    """A run that AWS ends early counts as failed, after a day's work. The wrapper can ask for more, up to 48 hours."""
++    asked = {}
++    monkeypatch.setattr(release_gate.GateClients, "from_profile", classmethod(lambda cls, *_: None))
++    monkeypatch.setattr(release_gate, "remote", lambda _, **kwargs: asked.update(kwargs) or 0)
++    assert release_gate.main(["remote", "--rev", REV]) == 0 and asked["timeout_hours"] == 24
++    assert release_gate.main(["remote", "--rev", REV, "--timeout-hours", "48"]) == 0 and asked["timeout_hours"] == 48
++    for function in (release_gate.remote, release_gate.send_command_request):
++        assert inspect.signature(function).parameters["timeout_hours"].default == 24
++    script = (REPO / "scripts" / "test" / "release_gate.ps1").read_text(encoding="utf-8")
++    assert re.search(r"\[ValidateRange\(1, 48\)\]\s+\[int\]\$TimeoutHours = 24,", script)
++    remote, = (line for line in script.splitlines() if "release_gate.py remote" in line)
++    assert "--timeout-hours $TimeoutHours" in remote
++
++
+ # --------------------------------------------------------------------------- unconditional skips (WS-18.F2)
+ 
+ 

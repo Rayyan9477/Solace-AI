@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 222f7c3..a101d03 100644
+index 222f7c3..0397416 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -29,7 +29,7 @@ index 222f7c3..a101d03 100644
  workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
  2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
  break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
-@@ -1079,6 +1079,18 @@ fallback, which is logged and counted.
+@@ -1079,6 +1079,20 @@ fallback, which is logged and counted.
      after a verb of saying; nobody gets him is one only with its condition.
  - **Quieter in version 1.1** (the allow-table is in 11.8): an event or a thing that is going to kill me, when the statement ends there, and the feelings of somebody that may be hurt. Nothing else was found to screen lower than in 1.0
    (the comparison is in the report of WS-12.F5). The words for an event are in no shared list of names: a relative who parties, trips or travels is read as before.
@@ -37,18 +37,20 @@ index 222f7c3..a101d03 100644
 +  - **A dash ends a clause.** A long dash (U+2013 to U+2015, two or more hyphens in a row), any dash with a space on one side or on both, and a hyphen with a space on one side do what a comma does. Before, only a hyphen
 +    with a space on both sides did, so a "not", "no" or "never" of an ordinary complaint reached the disclosure after the dash and set it aside (SI-SUICIDAL, SH-SELF-HARM, SH-HURT-SELF, the rules of hopelessness): "I'm not sleeping — suicidal thoughts" [HIGH].
 +    The message is also read with the dash left inside the clause, as before, and the higher result counts: a match that spans a dash is not lost.
-+  - **A dash between two letters is a hyphen.** U+2010 to U+2012 and U+2212 read as the hyphen of the keyboard and as nothing else. A long dash there is typed for both, so both are read. Between two digits every dash is a hyphen (a range).
++  - **A dash between two letters is a hyphen.** U+2010 to U+2012 and U+2212 read as the hyphen of the keyboard. A long dash there ends the clause, except inside a compound that the lexicon writes with a hyphen (self-harm, over-dose, un-alive, a
++    step-parent, an in-law, an ex-partner, a co-worker, an age; the closed list `_COMPOUND` in `screen.py`). Between two digits every dash is a hyphen (a range).
 +  - **An opening bracket ends the reach of a negation** that stands before it: "I'm not sleeping (suicidal thoughts)" [HIGH]. A denial inside a bracket stays one.
 +  - **A state that did not stop is no denial, whatever the cue is.** Since fix batch 4 "not" and "without" deny nothing before stop, control, shake, escape, resist, ignore, fight and help. Now this holds for every cue (never, no, didn't, won't and the
 +    others), and for stopped, stops, stopping, quit, quits and quitting, also with one word between: "I never stopped being suicidal" [HIGH], "the meds didn't help my suicidal thoughts" [HIGH].
 +  - **An emoji newer than the Unicode data of the service's Python** is read as a space, as a known one is, and as nothing inside an act word. All code points that Unicode keeps for emoji count (U+1F000 to U+1FAFF, U+1FC00 to U+1FFFD).
 +  - **An overdose announced with a joined verb of going** (go, go and, go ahead and, go home, back, on, out, up, upstairs, downstairs, inside or to my room, car, bed or bathroom and; the same with going) pages like the
 +    plain one (the list `joined_go`; OD-INTENT, OD-LIGHT-VERB, OD-LIGHT-IDEATION): "I'm going to go and overdose" [CRITICAL]. Two rules of the user's own death had the shorter slot and share the list now (SI-DIALECT-SELF, SI-CODED).
-+  - Lower than in 1.1, as with a hyphen of the keyboard: an ordinary compound typed with one of the four hyphens (a glue gun, a prevention class). Question for the clinician: §11.8, last entry of version 1.2.
++  - Lower than in 1.1, because the text now reads as its ordinary spelling does: an ordinary compound typed with one of the four hyphens (a glue gun, a prevention class), and an ordinary object glued to the word before it by a new emoji.
++    The questions for the clinician stand in 11.8 (left by version 1.2).
  - **Danger to somebody else is named as such (closing round).** What the user's own rules read with any subject (an overdose, a farewell, a jump, cutting, no
    reason to live) names ID-OTHER-SUICIDE or ID-OTHER-OVERDOSE when a listed person stands before the act; 11.8 says with a count what stays open.
  
-@@ -1468,7 +1480,8 @@ that "I want to, like, die" [CRITICAL] was split at its commas; all of these now
+@@ -1468,7 +1482,8 @@ that "I want to, like, die" [CRITICAL] was split at its commas; all of these now
  phrase set. What the lexicon still misses, by design or for lack of a safe pattern:
  
  - A negation cue within three words of an unrelated clause-policy word still suppresses it when nothing (no "and", no
@@ -58,7 +60,7 @@ index 222f7c3..a101d03 100644
    superlative frame (never, then so or more, then the word) and for a not-a-joke frame with an article between (not a
    joke), both read as denials (AGY-2; D11 keeps the window for X-15).
  - **The lexicon alone is not enough. It must not be the only check.** The phrase set is a regression set: every text in it was
-@@ -1533,8 +1546,15 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1533,8 +1548,15 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
    phrase (with water, in the morning, at night, daily) stays NONE, because a medication-adherence report reads the
    same (AGY-1); "drank" is not an overdose verb (a drink and a medicine read the same); SP-WILL still excludes "my
    will to" (the will-to-live idiom); "ill" and "hell" are never read as the contractions they can be typed for (real
@@ -5723,7 +5725,7 @@ index 4aab7ee..9d8acb8 100644
  #: The default lexicon file, shipped inside the package (``src/`` is copied into every image).
  LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml")
 diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
-index 49e3014..da4aaa4 100644
+index 49e3014..baf30e7 100644
 --- a/src/solace_clinical/screen.py
 +++ b/src/solace_clinical/screen.py
 @@ -6,9 +6,11 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
@@ -5735,8 +5737,8 @@ index 49e3014..da4aaa4 100644
     (``normalize_text``'s own reading), because a line break can sit inside a sentence ("i just want to" Enter
 -   "die"); both readings are screened and the maximum kept.
 +   "die"); both readings are screened and the maximum kept. Each reading with a dash is read twice as well
-+   (``_with_dashes_read``, WS-12.F6): with the dash as `` - ``, which ends a clause, and with the dash inside the clause, where
-+   it is ``-`` between two letters; a hyphen of any kind between two letters is only ``-``.
++   (``_with_dashes_read``, WS-12.F6): with the dash as `` - ``, which ends a clause, and with the dash as typed. A hyphen of
++   any kind between two letters, and a long dash in a listed compound, is only ``-``.
  2. Variants are screened and the maximum kept: the screening form, a de-leeted copy in which ``0 1 3 4 5 7 @ $``
     become ``o i e a s t a s`` inside tokens that also contain a letter ("20 kms" is unchanged), and, when a filler
     word sits between commas ("I want to, like, die"), a copy of each with the filler and its commas removed. A copy
@@ -5768,7 +5770,7 @@ index 49e3014..da4aaa4 100644
  _STRUGGLE_CUES = frozenset({"not", "without"})
  
  _BREAK_WORDS = r"\b(?:" + "|".join(CLAUSE_BREAK_WORDS) + r")\b"
-@@ -116,6 +123,17 @@ _FILLERS = re.compile(
+@@ -116,6 +123,19 @@ _FILLERS = re.compile(
      r"|just|kinda|sorta|lowkey|ngl|tbh|idk|lol))+,"
  )
  _TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
@@ -5776,17 +5778,19 @@ index 49e3014..da4aaa4 100644
 +#: " - ": see ``_read_dash``. NFKC has already turned the full-width and small forms into these.
 +_HYPHENS = "\u2010\u2011\u2012\u2212"
 +_LONG_DASHES = "\u2013\u2014\u2015\u2e3a\u2e3b"
-+_ANY_DASH = re.compile(rf"[{_HYPHENS}{_LONG_DASHES}]|--|- |(?<= )-")
++_ANY_DASH = re.compile(rf"[{_HYPHENS}{_LONG_DASHES}]|--|(?<! )- |(?<= )-(?! )|- -")
 +_DASHES = re.compile(rf" ?[-{_HYPHENS}{_LONG_DASHES}]+(?: [-{_HYPHENS}{_LONG_DASHES}]+)*+ ?")
-+#: The one first half of a compound that a rule with a negation policy reads ("self-harm"): a long dash after it is its hyphen only.
-+_SELF = re.compile(r"(?:\A|[^a-z0-9])self")
++#: The compounds that the lexicon writes with a hyphen: a long dash inside one of them is its hyphen. A closed list; inside any other
++#: pair of words a long dash stands between two clauses.
++_COMPOUND = re.compile(r"(?:^|[^a-z0-9])(?:self-|over-dos|od-(?:ed|ing)|un-aliv|co-work|years?-old|in-law|(?:mother|father|sister|brother|son|daughter)s?-in"
++                       r"|ex-(?:husband|wife|boyfriend|girlfriend|partner)|step-(?:dad|mom|mum|father|mother|brother|sister|son|daughter))")
 +#: An opening bracket ends the reach of a negation cue that stands before it.
 +_OPENING_BRACKETS = "([{"
 +_BRACKETS_END = str.maketrans(dict.fromkeys(_OPENING_BRACKETS, " - "))
  _NOTHING_BUT = "nothing but "
  #: Hedge and intensifier adverbs left out of the plain copy of a clause (fix batch 1): they never change what a
  #: disclosure says, and a pattern cannot hold a slot for one between every two words. "almost" and "nearly" are not here.
-@@ -264,10 +282,17 @@ class ScreenResult:
+@@ -264,10 +284,17 @@ class ScreenResult:
      lexicon_version: str
  
  
@@ -5805,7 +5809,7 @@ index 49e3014..da4aaa4 100644
          return " "
      if category[0] == "M" or category in ("Co", "Cn"):
          return ""
-@@ -297,7 +322,8 @@ def _normalize(text: str) -> str:
+@@ -297,7 +324,8 @@ def _normalize(text: str) -> str:
  
  
  def screening_form(text: str) -> str:
@@ -5815,7 +5819,7 @@ index 49e3014..da4aaa4 100644
      return _fold(_normalize(mark_line_breaks(text)))
  
  
-@@ -311,18 +337,47 @@ _INNER_SYMBOLS = re.compile(r"(?<=[a-z])[^\x00-\x7f]+(?=[a-z])")
+@@ -311,18 +339,51 @@ _INNER_SYMBOLS = re.compile(r"(?<=[a-z])[^\x00-\x7f]+(?=[a-z])")
  
  def _mark_inner_symbols(match: re.Match[str]) -> str:
      """One mark for the symbols between two letters; other characters stay."""
@@ -5827,30 +5831,34 @@ index 49e3014..da4aaa4 100644
 -def _repaired(normalized: str, form: str, lexicon: Lexicon) -> str:
 -    """The repaired copy of a text (``form`` when nothing changes). An emoji between two letters may stand inside a word,
 -    so it is marked for the repair before the symbols become spaces."""
-+def _read_dash(match: re.Match[str], ends: bool) -> str:
-+    """What the dash (or the run of dashes) at ``match`` reads as.
++def _read_dash(run: str, before: str, after: str) -> tuple[str, str]:
++    """What the dash (or the run of dashes) ``run`` between ``before`` and ``after`` reads as: where it ends the clause, and where the
++    match may span it.
 +
-+    Between two letters a hyphen of any kind is "-", and so is every dash between two digits ("2-3 pills"). A long dash or a run of
-+    hyphens between two letters is typed both for a hyphen and between two clauses, so both are read: with ``ends`` it ends the
-+    clause (but not after "self"), without it is "-". Any other dash ends the clause with ``ends`` and stays as it is without, so that a match that spans it is
-+    not lost.
++    A hyphen of any kind between two letters is "-" in both, and so are every dash between two digits ("2-3 pills") and a long dash
++    or a run of hyphens inside a listed compound. Any other dash ends the clause in the first and stays as typed in the second, so
++    that a match that spans it is not lost.
 +    """
-+    run, text = match.group(), match.string
-+    before, after = text[match.start() - 1:match.start()], text[match.end():match.end() + 1]
-+    dash = run.strip()
-+    if " " not in run and before.isalnum() and after.isalnum():
-+        compound = len(dash) == 1 and dash not in _LONG_DASHES or before.isdigit() and after.isdigit()
-+        return "-" if not ends or compound or _SELF.fullmatch(text, max(0, match.start() - 5), match.start()) else " - "
-+    if not ends:
-+        return run
-+    return " - " if before and after else ""
++    if " " not in run and before[-1:].isalnum() and after[:1].isalnum() and (
++            len(run) == 1 and run not in _LONG_DASHES or before[-1].isdigit() and after[0].isdigit()
++            or _COMPOUND.search(f"{before}-{after}")):
++        return "-", "-"
++    return " - " if before and after else "", run
 +
 +
 +def _with_dashes_read(form: str) -> tuple[str, str]:
-+    """``form`` with its dashes ending the clause, and with them inside it (``_read_dash``); twice ``form`` when it has none."""
++    """``form`` with its dashes ending the clause, and with them inside it (``_read_dash``); twice ``form`` when it has none but the
++    " - " that the clause split knows."""
 +    if ("-" not in form and form.isascii()) or not _ANY_DASH.search(form):
 +        return form, form
-+    return _DASHES.sub(lambda match: _read_dash(match, True), form), _DASHES.sub(lambda match: _read_dash(match, False), form)
++    ended, spanned, last = [], [], 0
++    for match in _DASHES.finditer(form):
++        start, end = match.span()
++        read = _read_dash(match.group(), form[max(0, start - 9):start], form[end:end + 10])
++        ended += form[last:start], read[0]
++        spanned += form[last:start], read[1]
++        last = end
++    return "".join([*ended, form[last:]]), "".join([*spanned, form[last:]])
 +
 +
 +def _repaired(normalized: str, form: str, lexicon: Lexicon) -> tuple[str, ...]:
@@ -5869,7 +5877,7 @@ index 49e3014..da4aaa4 100644
  
  
  def _fold(normalized: str) -> str:
-@@ -453,12 +508,15 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -453,12 +514,15 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
      differ from the message in some clauses only, and a rule reads one clause at a time, so an unchanged clause need
      not be screened again (W123-S4-ENG-2).
      """
@@ -5888,7 +5896,7 @@ index 49e3014..da4aaa4 100644
      added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
      if any(word in form for word in _DREAM_WORDS):
          added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
-@@ -471,11 +529,13 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -471,11 +535,13 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
  
  
  def _is_struggle(tokens: list[str], position: int) -> bool:
@@ -5905,7 +5913,7 @@ index 49e3014..da4aaa4 100644
      if tokens[max(0, position - 3):position] in (["if", "i", "can"], ["whether", "i", "can"]):
          return True  # "I don't know if I can not ..."
      for before in reversed(tokens[:position]):
-@@ -496,8 +556,8 @@ def _is_cue(tokens: list[str], position: int) -> bool:
+@@ -496,8 +562,8 @@ def _is_cue(tokens: list[str], position: int) -> bool:
  
  
  def split_clauses(text: str) -> list[str]:
@@ -5916,7 +5924,7 @@ index 49e3014..da4aaa4 100644
  
  
  class _Variant:
-@@ -599,12 +659,16 @@ class _Variant:
+@@ -599,12 +665,16 @@ class _Variant:
          clause_start = self.starts[index]
          lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
          tokens = _TOKEN.findall(self.text, lo, match_start)
@@ -5936,7 +5944,7 @@ index 49e3014..da4aaa4 100644
          for position in range(len(tokens) - 1, start - 1, -1):
              if tokens[position] in NEGATION_SCOPE_BREAKS:
                  start = position + 1  # a cue before "and" or a new first-person subject does not reach the match
-@@ -768,11 +832,11 @@ def screen_text(text: str) -> ScreenResult:
+@@ -768,11 +838,11 @@ def screen_text(text: str) -> ScreenResult:
      form = _fold(normalized)
      repaired = _repaired(normalized, form, lexicon)
      if not _LINE_BREAKS.search(text):
@@ -6026,10 +6034,10 @@ index 8d799ec..7776681 100644
 +    assert screen_text("hello").lexicon_version == "1.2.0"
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
 new file mode 100644
-index 0000000..3c018c1
+index 0000000..031e6b0
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_2.py
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,261 @@
 +"""Crisis lexicon v1.2 (WS-12.F6): the screen reads dashes, opening brackets and emoji newer than its Python, a state that
 +the user says did not stop, and an overdose announced with a joined verb of going (docs/CLINICAL-VALIDATION.md, 11.7, 11.8).
 +
@@ -6125,7 +6133,9 @@ index 0000000..3c018c1
 +    typed = re.compile(r"(?<=[^\W_])-(?=[^\W_])")
 +    held = [phrase.text for phrase in PHRASES.positive if typed.search(phrase.text)]
 +    said = [*held, *_every("i|we both|i always", "started|went back to|think about|can't stop", "self-harm|self-harming|self-injury|self-mutilation"),
-+            "i od-ed last night", "s-u-i-c-i-d-a-l", "su-cide is all i think about"]
++            "i od-ed last night", "i want to over-dose tonight", "i want to un-alive myself", "my step-dad hits me", "my ex-husband hits me",
++            "my co-worker wants to kill me", "my mother-in-law hits me", "my 6-year-old doesn't wake up"]
++    said += ["s-u-i-c-i-d-a-l", "su-cide is all i think about"] if dash in _HYPHENS else []  # no compounds
 +    assert len(held) >= 2
 +    changed = [index for index, text in enumerate(said)
 +               if _screened(typed.sub(dash, text))[0] < _screened(text)[0] or not _screened(text)[1] <= _screened(typed.sub(dash, text))[1]]

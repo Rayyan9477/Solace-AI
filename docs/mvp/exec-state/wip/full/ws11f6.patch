@@ -43,6 +43,19 @@ index 1fb52b8..bcf66de 100644
      depends_on:
        docker-socket-proxy:
          condition: service_healthy
+diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
+index ad16a87..82b36c5 100644
+--- a/docker-compose.prod.yml
++++ b/docker-compose.prod.yml
+@@ -182,7 +182,7 @@ services:
+   orchestrator-service:
+     ports: !reset []  # Only reachable via Caddy
+     # the empty-secret check, then the CMD of the image
+-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75", "--ws-max-size", "16384"]
++    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75", "--timeout-graceful-shutdown", "25", "--ws-max-size", "16384"]
+     environment:
+       <<: [*app-strict-env, *llm-strict-env]
+       BEDROCK_ENDPOINT_URL: !reset null
 diff --git a/docker-compose.yml b/docker-compose.yml
 index fd365dd..11ec5fd 100644
 --- a/docker-compose.yml
@@ -7029,14 +7042,15 @@ index 1ebe441..f259c56 100644
  # --- what run_turn changes after the graph -------------------------------------------------------------------------
 diff --git a/services/orchestrator_service/tests/test_ws11_f6_batch_limit.py b/services/orchestrator_service/tests/test_ws11_f6_batch_limit.py
 new file mode 100644
-index 0000000..e073bef
+index 0000000..9b1c71e
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f6_batch_limit.py
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,128 @@
 +"""WS-11.F6 (AUD-WS-07-1, AUD-H7-7): each message of a batch counts against the limit of the chat."""
 +from __future__ import annotations
 +
 +import asyncio
++import time
 +from types import SimpleNamespace
 +
 +import httpx
@@ -7147,6 +7161,16 @@ index 0000000..e073bef
 +        assert REGISTRY.get_sample_value("solace_rate_limit_backend_errors_total", labels) == before + 1
 +
 +
++def test_ws_11_f6_a_slow_limiter_holds_up_no_crisis_message():
++    class Slow:
++        async def check_request_async(self, service, route, identifier):
++            await asyncio.sleep(0.4 if route else 0)
++            return SimpleNamespace(allowed=True, to_headers=dict)
++    started = time.monotonic()
++    assert _codes(_limited(FakeBuilder(), limiter=Slow()).post(BATCH, json=_said(CRITICAL, *[CALM] * 9))) == ["ok"] * 10
++    assert time.monotonic() - started < 2.5
++
++
 +def test_ws_11_f6_without_a_limiter_every_message_gets_its_turn():
 +    configure_agent_runtime(clients=ServiceClientFactory(httpx.MockTransport(lambda request: httpx.Response(503))))
 +    assert _codes(TestClient(_app(FakeBuilder())).post(BATCH, json=_said(*[CALM] * 10))) == ["ok"] * 10
@@ -7252,10 +7276,10 @@ index 0000000..a92ce73
 +    assert out.get("degraded") == codes and out["personality_style"]["warmth"] == 0.85
 diff --git a/services/orchestrator_service/tests/test_ws11_f6_resources_and_watch.py b/services/orchestrator_service/tests/test_ws11_f6_resources_and_watch.py
 new file mode 100644
-index 0000000..6b978be
+index 0000000..b477583
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f6_resources_and_watch.py
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,266 @@
 +"""WS-11.F6: no cut takes the crisis resources out of a reply, and the crisis watch follows the person (D-06)."""
 +from __future__ import annotations
 +
@@ -7268,11 +7292,12 @@ index 0000000..6b978be
 +from services.orchestrator_service.src.agents import chat_agent, therapy_agent
 +from services.orchestrator_service.src.langgraph import crisis_screen as cs
 +from services.orchestrator_service.src.langgraph.aggregator import Aggregator, AggregatorSettings
-+from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType, create_initial_state
++from services.orchestrator_service.src.langgraph.state_schema import (
++    AgentResult,
++    AgentType,
++    create_initial_state,
++)
 +from services.orchestrator_service.src.response.safety_copy import SAFE_FALLBACK_TEXT, safety_footer
-+from solace_clinical import ScreenResult, crisis_resources
-+from solace_common.enums import CrisisLevel
-+
 +from services.orchestrator_service.tests.test_mvp_019_crisis_watch import (
 +    CALM_TEXT,
 +    CRISIS_TEXT,
@@ -7283,6 +7308,8 @@ index 0000000..6b978be
 +    _stub_nodes,
 +    warm_lexicon,  # noqa: F401 - used by pytest
 +)
++from solace_clinical import ScreenResult, crisis_resources
++from solace_common.enums import CrisisLevel
 +
 +OTHER = "t-other"
 +SENTENCE = "It makes sense that this week has felt heavy, and we can look at one small part of it together today. "
@@ -7521,10 +7548,10 @@ index 0000000..6b978be
 +    assert SAFE_FALLBACK_TEXT in r.response_text and FOOTER in r.response_text
 diff --git a/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py b/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py
 new file mode 100644
-index 0000000..83401c1
+index 0000000..fdb8c0c
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,265 @@
 +"""WS-11.F6: the watch reaches the conversation that the client named, and the binding of a thread names its session."""
 +from __future__ import annotations
 +
@@ -7549,7 +7576,15 @@ index 0000000..83401c1
 +from services.orchestrator_service.tests.conftest import token_ok
 +from services.orchestrator_service.tests.test_mvp_019_crisis_watch import FOOTER, Chat, _stub_nodes
 +from services.orchestrator_service.tests.test_mvp_070_thread_ownership import SlowRegistry
-+from services.orchestrator_service.tests.ws_wire import CRISIS_TEXT, OTHER, USER, Wire, chat, kinds, make_app
++from services.orchestrator_service.tests.ws_wire import (
++    CRISIS_TEXT,
++    OTHER,
++    USER,
++    Wire,
++    chat,
++    kinds,
++    make_app,
++)
 +from solace_security import middleware
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
@@ -8040,7 +8075,7 @@ index 0000000..2671b02
 +    assert len(chat.plane.events) == 1
 +
 diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
-index 4eaa41b..273e1ac 100644
+index 4eaa41b..6ef6460 100644
 --- a/src/solace_security/rate_limit.py
 +++ b/src/solace_security/rate_limit.py
 @@ -23,6 +23,8 @@ It stays decoupled from both the limiter implementation and the auth stack:
@@ -8060,7 +8095,16 @@ index 4eaa41b..273e1ac 100644
  from types import MappingProxyType
  from typing import TYPE_CHECKING, Any
  
-@@ -260,36 +263,65 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -131,6 +134,8 @@ _MESSAGE_PATHS: frozenset[str] = frozenset({_CHAT_PATH, "/api/v1/orchestrator/ba
+ # itself waits up to 5 s on a socket).
+ _REDIS_TIMEOUT_SECONDS = 0.5
+ _BACKEND_RETRY_AFTER_SECONDS = 5
++# How long the messages of one body are counted, all together: one of them may be in a crisis.
++_MESSAGE_COUNT_SECONDS = 1.0
+ 
+ # How long the body of a refused chat message is read, and how long its hook may hold the 429, the
+ # reading included.
+@@ -260,36 +265,65 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
              identifier = self._default_principal(request)
  
          route_name = self._route_resolver(request) if self._route_resolver else None
@@ -8108,15 +8152,15 @@ index 4eaa41b..273e1ac 100644
 +    async def _count_messages(self, identifier: str, method: str, messages: int) -> int:
 +        """How many of ``messages`` the limit of the chat still allows; all of the rest while its
 +        backend is down (D-26)."""
-+        for allowed in range(messages):
-+            try:
-+                result = await self._check(None, _CHAT_ROUTE, identifier)
-+            except Exception as exc:
-+                self._note_backend_error(exc, auth_route=False)
-+                return messages
-+            if not result.allowed:
-+                self._log_exceeded(result, _CHAT_ROUTE, method, identifier)
-+                return allowed
++        try:
++            async with asyncio.timeout(_MESSAGE_COUNT_SECONDS):
++                for allowed in range(messages):
++                    result = await self._check(None, _CHAT_ROUTE, identifier)
++                    if not result.allowed:
++                        self._log_exceeded(result, _CHAT_ROUTE, method, identifier)
++                        return allowed
++        except Exception as exc:
++            self._note_backend_error(exc, auth_route=False)
 +        return messages
 +
 +    def _log_exceeded(self, result: Any, route_name: str | None, method: str, identifier: str) -> None:
@@ -8144,7 +8188,7 @@ index 4eaa41b..273e1ac 100644
      async def _refuse(self, request: Request, headers: Mapping[str, str]) -> Response:
          """The 429. The hook for a refused chat message may add to its body, but never change or stop it."""
          body = _over_limit_body(request.url.path, getattr(request.state, _LOCALE_STATE, None))
-@@ -322,18 +354,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -322,18 +356,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          """D-26: auth routes fail closed (503), every other route is served.
  
          Chat stays open (WS111-CRI-1): a Redis failover or blip must not take a crisis message
@@ -8165,7 +8209,7 @@ index 4eaa41b..273e1ac 100644
          if not auth_route:
              return await call_next(request)
          return JSONResponse(
-@@ -351,6 +377,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -351,6 +379,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
  _REFUSED_HOOK_STATE = "refused_message_hook"
  # On the state of a request: the ``loc`` claim of the token that the limiter has verified for it.
  _LOCALE_STATE = "rate_limit_locale"
@@ -8294,10 +8338,10 @@ index 434a041..dcf6861 100644
              time.sleep(6)
 diff --git a/tests/bootstrap/test_ws11_f6_stop_grace.py b/tests/bootstrap/test_ws11_f6_stop_grace.py
 new file mode 100644
-index 0000000..1e756e9
+index 0000000..77f6764
 --- /dev/null
 +++ b/tests/bootstrap/test_ws11_f6_stop_grace.py
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,109 @@
 +"""WS-11.F6 (AUD-WS-03-1, AUD-H3-1, AUD-H7-2): the orchestrator's stop has room for every closer that it registers.
 +
 +Docker kills a service that is still stopping at the end of its grace. The orchestrator then loses what its last closers
@@ -8362,7 +8406,7 @@ index 0000000..1e756e9
 +def closers():
 +    env = {**os.environ, "PYTHONPATH": f"{REPO}{os.pathsep}{REPO / 'src'}", "ENVIRONMENT": "development",
 +           "TELEMETRY_ENABLED": "false", "REDIS_URL": "redis://localhost:1/0", "KAFKA_BOOTSTRAP_SERVERS": "localhost:1"}
-+    started = subprocess.run([sys.executable, "-c", START], cwd=REPO, env=env, capture_output=True, text=True, timeout=170)
++    started = subprocess.run([sys.executable, "-c", START], cwd=REPO, env=env, capture_output=True, text=True, timeout=170)  # noqa: S603 - our own program
 +    [line] = [line for line in started.stdout.splitlines() if line.startswith("CLOSERS ")] or [started.stderr[-2000:]]
 +    return json.loads(line.removeprefix("CLOSERS "))
 +
@@ -8376,9 +8420,11 @@ index 0000000..1e756e9
 +
 +
 +def _drain():
-+    """How long uvicorn lets the open requests go on before it cancels them and runs the closers."""
-+    command = dockerfiles.parse(REPO / "services/orchestrator_service/Dockerfile").cmd
-+    return int(command[command.index("--timeout-graceful-shutdown") + 1])
++    """How long uvicorn lets the open requests go on before it cancels them and runs the closers, also in strict."""
++    image = dockerfiles.parse(REPO / "services/orchestrator_service/Dockerfile").cmd
++    strict = _compose("docker-compose.prod.yml")[SERVICE]["command"]
++    [drain] = {int(command[command.index("--timeout-graceful-shutdown") + 1]) for command in (image, strict)}
++    return drain
 +
 +
 +def test_ws_11_f6_the_start_registers_what_a_strict_start_does(closers):

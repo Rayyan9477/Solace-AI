@@ -1416,10 +1416,10 @@ index 0000000..be67277
 +    return 0
 diff --git a/deploy/aws/sops_shell.py b/deploy/aws/sops_shell.py
 new file mode 100644
-index 0000000..24b5f75
+index 0000000..24677a6
 --- /dev/null
 +++ b/deploy/aws/sops_shell.py
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,206 @@
 +"""The shell for the encrypted file, and the mail login of Amazon SES (WS-03.F9; D-07, D-12).
 +
 +Both use the tools image of deploy/sops/Dockerfile, without a network. Docker Desktop shows every file of Windows as readable for
@@ -1575,7 +1575,7 @@ index 0000000..24b5f75
 +    app.say(f"The mail login is in {SECRETS}/{target.name}, encrypted. Nobody has seen it.")
 +    for row in present:
 +        if row["Status"] == "Active":
-+            app.say(f"The key {row['AccessKeyId']} of before still works. When the host sends mail with the new one, switch it off: "
++            app.say(f"The key {row['AccessKeyId']} of before still works. When the host sends mail with the new one, or there is no host yet, switch it off: "
 +                    + aws_command(app, "admin", f"iam update-access-key --user-name {MAIL_USER} --access-key-id {row['AccessKeyId']} --status Inactive"))
 +    app.say(f"Next: commit the file, then: {command('preflight --for ship')}")
 +    return 0
@@ -1587,16 +1587,21 @@ index 0000000..24b5f75
 +    said = f"the user {MAIL_USER} has two keys, and AWS allows no third: {ids}. Nothing was changed.\n"
 +    change = f"--user-name {MAIL_USER} --access-key-id"
 +    if off := [row["AccessKeyId"] for row in present if row["Status"] != "Active"]:
-+        return (f"{said}{off[0]} is switched off, so the host cannot send with it. When the mails of the host arrive, delete it and repeat the command:\n  "
-+                + aws_command(app, "admin", f"iam delete-access-key {change} {off[0]}"))
-+    return (f"{said}Never guess: without its key the host sends no crisis mail.\n"
++        delete = aws_command(app, "admin", f"iam delete-access-key {change} {off[0]}")
++        if len(off) == len(present):
++            return (f"{said}Both are switched off, so nothing can send with them. Delete one now and repeat the command:\n  {delete}\n"
++                    f"A host that is already running sends no crisis mail until it has the new login: commit the file, then {command('ship')}")
++        return (f"{said}{off[0]} is switched off, so nothing can send with it. When a host is already running, first see that its mails arrive. "
++                f"When there is no host yet, there is nothing to wait for. Then delete it and repeat the command:\n  {delete}")
++    return (f"{said}Never guess: without its key the host sends no crisis mail. When there is no host yet, neither key is in use: go to step 3 with "
++            "one of them.\n"
 +            f"1. Which one is in use? It is the user name in the encrypted file. Type in {command('secrets-shell')}:\n"
 +            f"  sops decrypt --extract '[\"EMAIL_SMTP_USERNAME\"]' /src/{SECRETS}/{environment}.sops.yaml\n"
 +            "  When the file has changed since the last `ship`, the host still uses the other one. The AWS console can help too: IAM, Users, "
 +            f"{MAIL_USER}, Security credentials, \"Last used\" of each key.\n"
 +            "2. Switch the other one off. With --status Active you take that back:\n  "
 +            + aws_command(app, "admin", f"iam update-access-key {change} ID --status Inactive") + "\n"
-+            "3. Only when a test mail of the host still arrives, delete it and repeat this command:\n  "
++            "3. Only when a test mail of the host still arrives, or when there is no host yet, delete it and repeat this command:\n  "
 +            + aws_command(app, "admin", f"iam delete-access-key {change} ID"))
 +
 +
@@ -2495,10 +2500,10 @@ index 0000000..2de148a
 +monthly_budget_usd: 200
 diff --git a/tests/scripts/test_aws_preflight.py b/tests/scripts/test_aws_preflight.py
 new file mode 100644
-index 0000000..262a757
+index 0000000..714a283
 --- /dev/null
 +++ b/tests/scripts/test_aws_preflight.py
-@@ -0,0 +1,436 @@
+@@ -0,0 +1,445 @@
 +"""``python -m deploy.aws preflight | status | session`` and what it says about missing programs (WS-03.F9).
 +
 +The stubs and the synthetic settings are those of test_aws_setup.py. ``preflight`` only reads: it ticks no box, and a point
@@ -2922,6 +2927,15 @@ index 0000000..262a757
 +    assert "ssm:GetDocument" in world.text and world.ran == []
 +
 +
++def test_a_session_opens_on_an_instance_only(world):
++    """The AWS CLI gets the id as an argument, and its own call is not guarded by the clients of the tool."""
++    world.cloud.signed_in("deployer")
++    expect_host(world, outputs={**setup.OUTPUTS, "InstanceId": "--endpoint-url=x"})
++    _preferences(world)
++    assert world.tool("session") == 3
++    assert world.ran == []
++
++
 +def test_ctrl_c_in_a_session_belongs_to_the_host(world):
 +    """The key that stops a command on the host must not end the tool."""
 +    import signal
@@ -2937,10 +2951,10 @@ index 0000000..262a757
 +    assert callable(seen[0]) and seen[0] not in (before, signal.SIG_IGN) and signal.getsignal(signal.SIGINT) is before
 diff --git a/tests/scripts/test_aws_setup.py b/tests/scripts/test_aws_setup.py
 new file mode 100644
-index 0000000..d14e292
+index 0000000..08f5c9c
 --- /dev/null
 +++ b/tests/scripts/test_aws_setup.py
-@@ -0,0 +1,2143 @@
+@@ -0,0 +1,2331 @@
 +"""The owner's AWS tool, ``python -m deploy.aws`` (WS-03.F9): settings, the list of calls, stacks, secrets and shipping.
 +
 +No AWS endpoint, no container and no profile is used: every client is stubbed with botocore's own models, and ``docker``,
@@ -3060,6 +3074,7 @@ index 0000000..d14e292
 +        self.stubs: dict[tuple[str, str], Stubber] = {}
 +        self.profiles: list[tuple[str, str]] = []
 +        self.asked: list[str] = []      # what reached a client, as its operation in the API
++        self.losses: list[tuple[str, BaseException, list[BaseException]]] = []
 +
 +    def on(self, who: str, name: str) -> Stubber:
 +        from deploy.aws import calls
@@ -3081,9 +3096,24 @@ index 0000000..d14e292
 +        self.profiles.append((who, profile))
 +        return lambda name: self.on(who, name).client
 +
++    def lost(self, who: str, name: str, operation: str, error: BaseException) -> None:
++        """The answer to this call gets lost on the way: ``error`` itself comes out of it, and ``all_used`` checks that it did."""
++        raised: list[BaseException] = []
++
++        def lose(**_):
++            raised.append(error)
++            raise error
++
++        client = self.on(who, name).client
++        assert callable(getattr(client, operation))
++        setattr(client, operation, lose)        # an event handler would run after the Stubber's own, which raises another error
++        self.losses.append((operation, error, raised))
++
 +    def all_used(self) -> None:
 +        for stub in self.stubs.values():
 +            stub.assert_no_pending_responses()
++        for operation, error, raised in self.losses:
++            assert raised == [error], f"{operation} did not raise {error!r}"
 +
 +
 +class World:
@@ -3359,6 +3389,39 @@ index 0000000..d14e292
 +    assert _calls_in_the_source() == listed - {("cli", "start_session")}
 +
 +
++def _commands_in_the_texts() -> list[tuple[str, str]]:
++    """Every ``command("...")`` of deploy/aws, with a stand-in for each value and one row for each stack of ``_command_of``."""
++    from deploy.aws import stacks
++
++    found = []
++    for path in sorted((REPO / "deploy" / "aws").glob("*.py")):
++        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
++            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "command"):
++                continue
++            where, (text,) = f"{path.name}:{node.lineno}", node.args
++            assert isinstance(text, (ast.Constant, ast.JoinedStr)), f"{where}: the command must stand in the code"
++            for key in stacks.STACKS:
++                parts = [text] if isinstance(text, ast.Constant) else [
++                    part if isinstance(part, ast.Constant) else ast.Constant(
++                        stacks._command_of(key) if ast.unparse(part.value) == "_command_of(key)" else "VALUE") for part in text.values]
++                found.append((where, "".join(part.value for part in parts)))
++    return sorted(set(found))
++
++
++def test_every_command_that_a_text_names_can_be_typed_as_it_stands():
++    """An owner copies the command from the screen, so it must hold every argument that it needs."""
++    from deploy.aws import __main__ as tool
++
++    commands, refused = _commands_in_the_texts(), []
++    for where, text in commands:
++        try:
++            tool._parser().parse_args(text.split())
++        except SystemExit:
++            refused.append(f"{where}: {text}")
++    assert refused == []
++    assert {text.split()[0] for _, text in commands} >= {"ship", "smtp-credentials", "preflight", "stack", "replace-host", "models"}
++
++
 +def test_boto3_is_used_in_one_place_only():
 +    for path in (REPO / "deploy" / "aws").glob("*.py"):
 +        text = path.read_text(encoding="utf-8")
@@ -3569,6 +3632,9 @@ index 0000000..d14e292
 +    assert f'notepad "{world.settings_file}"' in world.text
 +    world.app().say(f"{world.root}: first.last@corp.example.com")
 +    assert world.lines[-1] == f"{world.root}: f***@corp.example.com"
++    world.root = world.home / "second.last@corp.example.com"                        # a repository inside of the home folder
++    world.app().say(f"{world.home} and {world.root}")
++    assert world.lines[-1] == f"{world.home} and {world.root}"
 +
 +
 +def test_the_plan_of_a_mailbox_shows_a_masked_address(world):
@@ -3787,6 +3853,17 @@ index 0000000..d14e292
 +    world.cloud.all_used()
 +
 +
++def test_policies_that_cannot_be_looked_for_stop_the_grant(world):
++    """Only "there is none" is an answer that lets it go on."""
++    world.cloud.signed_in("admin")
++    expect_no_stack(world, "admin", "solace-grant")
++    expect_grant_checks(world, policies=None)
++    world.cloud.on("admin", "iam").add_client_error("get_policy", "AccessDenied", "no")
++    assert world.tool("stack", "grant", "--plan") == 3
++    assert "iam:GetPolicy" in world.text
++    world.cloud.all_used()
++
++
 +def test_a_quota_that_is_too_small_is_said(world):
 +    world.cloud.signed_in("admin")
 +    expect_no_stack(world, "admin", "solace-grant")
@@ -3915,6 +3992,20 @@ index 0000000..d14e292
 +    assert world.tool("stack", "host", "--plan") == 3
 +    assert "NewThing" in world.text
 +    world.cloud.all_used()
++
++
++def test_a_setting_that_the_template_does_not_take_stops_before_aws(world):
++    path = world.root / AWS / "solace-mail.yaml"
++    path.write_text("Parameters:\n  DomainName: {Type: String}\n  HostedZoneId: {Type: String}\nResources: {}\n", encoding="utf-8")
++    assert world.tool("stack", "mail") == 3
++    assert "does not take FromAddress" in world.text
++
++
++def test_a_template_that_is_too_long_stops_before_aws(world):
++    with (world.root / AWS / "solace-mail.yaml").open("a", encoding="utf-8") as handle:
++        handle.write("# " + "x" * 51200 + "\n")
++    assert world.tool("stack", "mail") == 3
++    assert "51200" in world.text
 +
 +
 +@pytest.mark.parametrize("name", ["host", "mail", "watch"])
@@ -4245,28 +4336,22 @@ index 0000000..d14e292
 +        {"StackName": "solace-staging", "ChangeSetName": CHANGE_SET})
 +
 +
-+def _lost(stub, method, error):
-+    """The answer to one call gets lost on the way: botocore raises before the Stubber could answer."""
-+    def lose(**_):
-+        raise error
-+    stub.client.meta.events.register_first(f"before-parameter-build.*.{method}", lose)
-+
-+
 +TIMEOUT = ReadTimeoutError(endpoint_url="https://cloudformation.us-east-1.amazonaws.com")
 +ATTACH, START = "ec2 attach-volume", "ec2 start-instances"
 +
 +
 +@pytest.mark.parametrize("error", [TIMEOUT, KeyboardInterrupt()], ids=["timeout", "ctrl-c"])
-+@pytest.mark.parametrize("state", [("AVAILABLE", "UPDATE_IN_PROGRESS"), ("OBSOLETE", "UPDATE_COMPLETE"), None], ids=str)
++@pytest.mark.parametrize("state", [("AVAILABLE", "UPDATE_IN_PROGRESS"), ("OBSOLETE", "UPDATE_COMPLETE"), ("EXECUTE_FAILED", "CREATE_COMPLETE"),
++                                   None], ids=str)
 +def test_a_start_with_an_unknown_end_never_says_to_attach_the_volume(world, error, state):
 +    """AWS may have begun: two hosts would then want the one volume."""
 +    _replacement(world, "stopped")
 +    _expect_volume(world, _volume("available"))
 +    cfn = world.cloud.on("deployer", "cfn")
-+    _lost(cfn, "ExecuteChangeSet", error)
++    world.cloud.lost("deployer", "cfn", "execute_change_set", error)
 +    if isinstance(error, TIMEOUT.__class__):
 +        if state:
-+            _expect_state(world, *state, updated=WHEN)
++            _expect_state(world, *state, updated=None if state[1] == "CREATE_COMPLETE" else WHEN)     # as before the run, or not
 +        else:
 +            cfn.add_client_error("describe_stacks", "Throttling", "slow down")
 +    assert world.tool("replace-host", "--execute", CHANGE_SET) == 3
@@ -4279,7 +4364,7 @@ index 0000000..d14e292
 +def test_a_run_whose_first_answer_was_lost_is_followed_to_its_end(world, execution):
 +    _replacement(world, "stopped")
 +    _expect_volume(world, _volume("available"))
-+    _lost(world.cloud.on("deployer", "cfn"), "ExecuteChangeSet", TIMEOUT)
++    world.cloud.lost("deployer", "cfn", "execute_change_set", TIMEOUT)
 +    _expect_state(world, execution, "UPDATE_IN_PROGRESS", updated=WHEN)
 +    expect_host(world, "UPDATE_COMPLETE", updated=WHEN)
 +    assert world.tool("replace-host", "--execute", CHANGE_SET) == 0
@@ -4290,12 +4375,57 @@ index 0000000..d14e292
 +def test_a_start_that_never_reached_aws_leaves_the_way_back(world):
 +    _replacement(world, "stopped")
 +    _expect_volume(world, _volume("available"))
-+    _lost(world.cloud.on("deployer", "cfn"), "ExecuteChangeSet", TIMEOUT)
++    world.cloud.lost("deployer", "cfn", "execute_change_set", TIMEOUT)
 +    _expect_state(world, "AVAILABLE")
 +    assert world.tool("replace-host", "--execute", CHANGE_SET) == 3
 +    world.cloud.all_used()
 +    assert ATTACH in world.text and START in world.text
 +    assert world.naps                                                               # AWS gets a moment to begin before it is asked
++    assert "cannot be reached" in world.text                                         # the cause is the lost answer, and it is said
++
++
++@pytest.mark.parametrize("during", ["the pause", "the look at the stack", "the look at the plan"])
++def test_ctrl_c_while_a_lost_start_is_looked_at_never_says_to_attach_the_volume(world, during):
++    from deploy.aws import __main__ as tool
++
++    _replacement(world, "stopped")
++    _expect_volume(world, _volume("available"))
++    app, client, stopped = world.app(), world.cloud.on("deployer", "cfn").client, []
++
++    def stop(*_, **__):
++        stopped.append(during)
++        raise KeyboardInterrupt
++
++    def lose(**_):
++        if during == "the pause":
++            app.sleep = stop
++        else:
++            setattr(client, {"the look at the stack": "describe_stacks", "the look at the plan": "describe_change_set"}[during], stop)
++        raise TIMEOUT
++
++    client.execute_change_set = lose
++    if during == "the look at the plan":
++        expect_host(world, PinnedAmiId=IMAGE)
++    world.lines.clear()
++    assert tool.main(["replace-host", "--execute", CHANGE_SET], app=app) == 3
++    world.cloud.all_used()
++    assert stopped == [during]
++    assert ATTACH not in world.text and START not in world.text
++    assert "may have begun" in world.text and "Attach no volume" in world.text
++
++
++def test_ctrl_c_while_the_run_is_followed_never_says_to_attach_the_volume(world):
++    from deploy.aws import __main__ as tool
++
++    _replacement(world, "stopped")
++    _expect_volume(world, _volume("available"))
++    world.cloud.on("deployer", "cfn").add_response("execute_change_set", {})
++    app = world.app()
++    app.sleep = lambda _seconds: (_ for _ in ()).throw(KeyboardInterrupt)
++    world.lines.clear()
++    assert tool.main(["replace-host", "--execute", CHANGE_SET], app=app) == 3
++    world.cloud.all_used()
++    assert "at work" in world.text and "status" in world.text and ATTACH not in world.text and START not in world.text
 +
 +
 +def test_a_run_that_ends_in_an_unknown_state_never_says_to_attach_the_volume(world):
@@ -4381,6 +4511,17 @@ index 0000000..d14e292
 +        with pytest.raises(calls.Stop, match="no connection"):
 +            app.aws("deployer")
 +    assert asked == ["deployer"]
++
++
++def test_a_machine_that_had_the_volume_before_does_not_hold_it(world):
++    _replacement(world, "stopped")
++    volume = _volume("available", "i-0fffffffffffffff0")
++    volume["Volumes"][0]["Attachments"][0]["State"] = "detached"
++    _expect_volume(world, volume)
++    world.cloud.on("deployer", "cfn").add_response("execute_change_set", {})
++    expect_host(world, "UPDATE_COMPLETE", updated=WHEN)
++    assert world.tool("replace-host", "--execute", CHANGE_SET) == 0
++    world.cloud.all_used()
 +
 +
 +def test_a_volume_of_another_host_is_not_touched(world):
@@ -4525,6 +4666,13 @@ index 0000000..d14e292
 +    assert "other.model-v1:0" in world.text and world.text.rstrip().endswith("-m deploy.aws models")
 +
 +
++def test_a_profile_that_may_not_be_read_is_not_called_unknown(world):
++    world.cloud.signed_in("deployer")
++    _expect_foundation_models(world).add_client_error("get_inference_profile", "AccessDeniedException", "no")
++    assert world.tool("models", "--profile-id", "us.anthropic.synthetic-model-v1:0") == 3
++    assert "check-grant" in world.text and "offers no" not in world.text
++
++
 +def test_one_try_of_a_model_uses_the_admin_profile_and_no_real_text(world):
 +    name = "us.anthropic.synthetic-model-v1:0"
 +    world.cloud.signed_in("admin")
@@ -4606,6 +4754,7 @@ index 0000000..d14e292
 +    assert mounts == [f"type=bind,src={world.root / 'deploy/secrets'},dst=/secrets",
 +                      f"type=bind,src={world.home / 'solace-keys/staging.agekey'},dst=/keys/env.agekey,readonly"]
 +    assert "AKIAEXAMPLEEXAMPLE00" in world.text and "--status Inactive" in world.text      # the old key is still good
++    assert "no host yet" in world.text
 +
 +
 +def test_the_file_is_opened_before_a_key_is_made(mail_world):
@@ -4706,6 +4855,59 @@ index 0000000..d14e292
 +    assert world.tool("smtp-credentials", "--apply") == 3
 +    assert "STILL ACTIVE" in world.text and KEY_ID in world.text and "update-access-key" in world.text
 +    _nothing_leaked(world)
++
++
++def test_ctrl_c_twice_still_puts_the_file_back_and_switches_the_key_off(mail_world):
++    world, target, pressed = mail_world, mail_world.root / "deploy/secrets/staging.sops.yaml", []
++
++    def answer(argv, options):
++        if options.get("input"):
++            target.write_bytes(b"encrypted: half of the new lo")
++        if options.get("input") or argv[1] == "rm":
++            pressed.append(argv[1])
++            raise KeyboardInterrupt
++        return done()
++
++    world.answers.append((lambda argv: argv[1] in ("run", "rm"), answer))
++    _expect_keys(world)
++    _expect_new_key(world)
++    world.cloud.on("admin", "iam").add_response("update_access_key", {})
++    assert world.tool("smtp-credentials", "--apply") == 3
++    world.cloud.all_used()
++    assert pressed == ["run", "rm"] and target.read_bytes() == b"encrypted: yes\n" and "switched off" in world.text
++
++
++def test_ctrl_c_while_the_key_is_switched_off_says_that_it_is_still_good(mail_world):
++    world = mail_world
++    world.answers.append((lambda argv: "run" in argv, lambda argv, options: done(1 if options.get("input") else 0)))
++    _expect_keys(world)
++    _expect_new_key(world)
++    world.cloud.lost("admin", "iam", "update_access_key", KeyboardInterrupt())
++    assert world.tool("smtp-credentials", "--apply") == 3
++    world.cloud.all_used()
++    assert "STILL ACTIVE" in world.text and KEY_ID in world.text and "update-access-key" in world.text
++
++
++@pytest.mark.parametrize("statuses", [("Active", "Active"), ("Active", "Inactive"), ("Inactive", "Active"), ("Inactive", "Inactive")], ids="-".join)
++def test_two_keys_never_wait_for_a_mail_that_cannot_come(mail_world, statuses):
++    """Before the first host no mail arrives, and with two keys that are off none can: the way on must not depend on one."""
++    world = mail_world
++    world.cloud.on("admin", "iam").add_response("list_access_keys", {"AccessKeyMetadata": [
++        {"UserName": "solace-staging-mail-sender", "AccessKeyId": f"AKIAEXAMPLEEXAMPLE0{n}", "Status": status}
++        for n, status in enumerate(statuses)], "IsTruncated": False})
++    assert world.tool("smtp-credentials", "--apply") == 3
++    world.cloud.all_used()
++    assert "delete-access-key" in world.text
++    if "Active" in statuses:
++        assert "no host yet" in world.text and "arrive" in world.text       # both cases, each with its own way on
++        if "Inactive" not in statuses:      # said before the steps, and again at the step that would wait
++            assert "go to step 3 with one of them" in world.text and world.text.count("no host yet") == 2
++    else:
++        assert "arrive" not in world.text and "now" in world.text
++        assert "--access-key-id AKIAEXAMPLEEXAMPLE00 --profile" in world.text and "sends no crisis mail" in world.text
++        # and what ends that: the whole command, and what to put into it
++        assert "commit the file" in world.text and "-m deploy.aws ship --rev COMMIT --apply" in world.text
++        assert "git log -1" in world.text and "base backup" in world.text
 +
 +
 +def test_two_keys_leave_no_room_for_a_third(mail_world):

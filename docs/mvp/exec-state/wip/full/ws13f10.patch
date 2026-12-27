@@ -5577,7 +5577,7 @@ index 0000000..9e86734
 +}
 \ No newline at end of file
 diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
-index 46996ad..22a5964 100644
+index 46996ad..0b87f1a 100644
 --- a/docs/runbooks/crisis-escalation.md
 +++ b/docs/runbooks/crisis-escalation.md
 @@ -16,7 +16,7 @@ All detections about one user are one episode, as long as each comes within `NOT
@@ -5589,7 +5589,7 @@ index 46996ad..22a5964 100644
  | `resolved` | Finished. | A new episode with its own page. The same event again sends nothing. |
  
  After the window, a new detection starts a new episode, also when the old one is still open.
-@@ -27,6 +27,11 @@ Who gets a page:
+@@ -27,9 +27,14 @@ Who gets a page:
  2. When none of those mails is accepted: the primary clinicians on call who were not tried yet, and the fallback mailbox.
  3. The backups at once, together with the fallback mailbox, when there is no primary clinician left to try. When the care team and the primaries on call were tried and all failed, the backups are added about 15 seconds later.
  
@@ -5600,7 +5600,11 @@ index 46996ad..22a5964 100644
 +
  A page for a rise after an acknowledgement also goes to who acknowledged (if known) and, for CRITICAL, to the primaries on call.
  
- **The primary on call is not paged when a care-team mailbox accepted the first page.** If that clinician is off duty, the person on call does not know. Re-pages go to the backups and the fallback mailbox, not to the primary. This is an open point of decision D-06. Until it is decided, whoever watches the fallback mailbox phones the primary on call at the first re-page.
+-**The primary on call is not paged when a care-team mailbox accepted the first page.** If that clinician is off duty, the person on call does not know. Re-pages go to the backups and the fallback mailbox, not to the primary. This is an open point of decision D-06. Until it is decided, whoever watches the fallback mailbox phones the primary on call at the first re-page.
++**The primary on call is not paged when a care-team mailbox accepted the first page.** If that clinician is off duty, the person on call does not know. Re-pages go to the backups and the fallback mailbox, not to the primary. This is an open point of decision D-06. Until it is decided, whoever watches the fallback mailbox phones the primary on call at the first re-page, after [the check that they are not the patient](#who-reads-the-fallback-mailbox).
+ 
+ ## Acknowledging a crisis alert
+ 
 @@ -39,17 +44,18 @@ A page for a rise after an acknowledgement also goes to who acknowledged (if kno
  4. Open the patient record and act.
  
@@ -5609,14 +5613,16 @@ index 46996ad..22a5964 100644
 +- Step 3 records your name on the alert: the first clinician who does it gets the access, for 72 hours from the first acknowledgement (by link, by an admin or by id). It sends no page. If there was an update after the link was used, you now get it too. Do it before anybody resolves the alert.
  - **After a rise, do step 3 again, with the new level, also when you did it before.** The alert is open again and needs a new acknowledgement. When that comes by link or by an admin, the alert names nobody any more: your access to the record ends, and the updates no longer go to you, until you do step 3 again. When another clinician does step 3 before you, the access is theirs.
  - If the record is closed to you, first do step 3 again. If that is accepted and the record stays closed, another clinician was first: ask them, or have the patient assigned to you.
- - An admin's acknowledgement ends the re-pages and is in the audit trail with the admin's id, but it opens no record and puts no name on the alert: a clinician still has to do step 3. An admin acknowledges only when a clinician has confirmed that they take over. After a link it changes nothing. After a rise it takes off the name of the clinician who had the alert before: tell that clinician to do step 3 again.
+-- An admin's acknowledgement ends the re-pages and is in the audit trail with the admin's id, but it opens no record and puts no name on the alert: a clinician still has to do step 3. An admin acknowledges only when a clinician has confirmed that they take over. After a link it changes nothing. After a rise it takes off the name of the clinician who had the alert before: tell that clinician to do step 3 again.
 -- A link works for **24 hours** and can acknowledge once. Every recipient has their own link, but the alert does not show who used it. Do not forward it.
++- An admin's acknowledgement ends the re-pages and is in the audit trail with the admin's id, but it opens no record and puts no name on the alert: a clinician still has to do step 3. An admin acknowledges only when a clinician who cannot do step 3 has confirmed that they take over, and a second clinician knows of the alert: the service cannot see here that the patient is that clinician ([Who reads the fallback mailbox](#who-reads-the-fallback-mailbox)). After a link it changes nothing. After a rise it takes off the name of the clinician who had the alert before: tell that clinician to do step 3 again.
 +- A link works for **24 hours** and can acknowledge once. Every recipient has their own link, but the alert does not show who used it. Do not forward it. The service deletes a link 7 days after it was used or expired. The audit trail keeps the acknowledgement.
-+- **An alert about yourself is for somebody else.** You get no page and no link about it, the list does not show it, and to acknowledge or resolve it by id is refused with HTTP 403 `OWN_ALERT`, also for an admin. If such a page reaches you all the same, do not use its link: phone a colleague.
++- **An alert about yourself is for somebody else.** You get no page and no link about it, the list does not show it, and to acknowledge or resolve it by id is refused with HTTP 403 `OWN_ALERT`, also for an admin. If such a page reaches you all the same, do not use its link: phone a colleague. If somebody phones you to hand it over, say that it is about you.
  - **A confirmation can be refused** (HTTP 409): the level rose after the form was opened. The alert is still open. Check the level on the page and confirm again.
  - "Link not valid" means that nothing was acknowledged. Use the link in the newest page.
  - "Try again" means that the service did not answer. Treat the alert as not acknowledged.
- - The mails to the fallback mailbox have a link too. Use it only when a clinician has confirmed that they take over: it ends the re-pages.
+-- The mails to the fallback mailbox have a link too. Use it only when a clinician has confirmed that they take over: it ends the re-pages.
++- The mails to the fallback mailbox have a link too. It ends the re-pages and does not know who asks, so it also works for the patient. Use it only as in [Who reads the fallback mailbox](#who-reads-the-fallback-mailbox).
  
 -With a clinician or admin login (`Authorization: Bearer <token>`):
 +With a clinician or admin login (`Authorization: Bearer <token>`). All three requests need a second factor: without one the answer is HTTP 403 `MFA_REQUIRED`. Then sign in again with your second factor ([clinician-onboarding.md](clinician-onboarding.md)), or acknowledge with the link meanwhile, which needs no login.
@@ -5652,6 +5658,31 @@ index 46996ad..22a5964 100644
 +The reference in a page is the first 8 characters of `alert_id`. A page about a patient without crisis-contact consent names nobody, so a clinician who has only used the link may need the `user_id` from here to find the record: give it by phone. Who acknowledges by id gets it in the answer. `page_count` 0 means that no clinician has had any page yet.
  
  ## Re-paging and the fallback mailbox
+ 
+@@ -80,17 +100,20 @@ The reference in a page is the first 8 characters of `alert_id`. A page about a
+ - Once a clinician who had the page acknowledges, a waiting re-page is not sent any more.
+ - **After the last re-page the service is silent** until a new detection comes. The alert stays open, and [CrisisAlertsUnacknowledged](alerting.md#crisisalertsunacknowledged) keeps firing.
+ 
++### Who reads the fallback mailbox
++
+ **A person must read the fallback mailbox at all hours.** For every mail in it:
+ 
+-1. Phone the primary on call, then the backup, then the clinical lead, until one of them takes the alert over.
+-2. Ask them to acknowledge it with their own link, or use the link in the mailbox for them.
+-3. `(re-page 3)` is the last mail about this alert. Do not leave it before a clinician has confirmed.
++1. Check whom you are about to phone. The primary on call can be the patient: the service then leaves them out and sends the page to this mailbox at once, and the page does not say so. When the page names a clinician as the patient, never hand the alert to them: phone the backup or the clinical lead, and say whom the alert is about.
++2. Phone the primary on call, then the backup, then the clinical lead, without the person from step 1, until one of them takes the alert over.
++3. Ask them to acknowledge the alert by its id, with their own login, while you are on the phone. The service then refuses the person it is about. If the answer is `OWN_ALERT`, that person is the patient, and the alert is still open: phone the backup or the clinical lead. Who cannot sign in uses the link in a page that they got themselves; the patient gets none. Use the link in the mailbox only when a clinician cannot sign in and has no such page, and a second clinician has confirmed that they know of the alert too.
++4. `(re-page 3)` is the last mail about this alert. Do not leave it before a clinician has confirmed.
+ 
+ An accepted mail is not a read mail: a mailbox can bounce it later. Only an acknowledgement ends the re-pages.
+ 
+ ## When delivery fails (DLQ and re-drive)
+ 
+-**The mail fails.** The page stays pending. The service tries again every 15 seconds for the first 5 minutes and then about every 3 minutes, without an end, until a clinician has it or the alert is resolved. A re-page waits for a backup or the fallback mailbox instead, and stops at the acknowledgement (see [Re-paging](#re-paging-and-the-fallback-mailbox)). Nothing has to be sent by hand. Check the relay as described under [CrisisAlertDeliveryFailed](alerting.md#crisisalertdeliveryfailed), and phone a clinician meanwhile.
++**The mail fails.** The page stays pending. The service tries again every 15 seconds for the first 5 minutes and then about every 3 minutes, without an end, until a clinician has it or the alert is resolved. A re-page waits for a backup or the fallback mailbox instead, and stops at the acknowledgement (see [Re-paging](#re-paging-and-the-fallback-mailbox)). Nothing has to be sent by hand. Check the relay as described under [CrisisAlertDeliveryFailed](alerting.md#crisisalertdeliveryfailed), and phone a clinician meanwhile, but not the patient: see [Who reads the fallback mailbox](#who-reads-the-fallback-mailbox).
+ 
+ **The event cannot be handled**, for example because of a database error. The consumer tries it 5 times and then stores it in `event_dead_letter`. notification-service handles it again by itself (the re-drive), first within about a minute and then with growing pauses of up to an hour. The page goes out as soon as it works. After 10 failed re-drives, or at once for an event that it cannot read, the row is parked: it is not tried again. [DLQUnresolved](alerting.md#dlqunresolved) fires while a row is unresolved, parked or not.
  
 diff --git a/services/notification-service/src/api.py b/services/notification-service/src/api.py
 index 6f3f886..faf4802 100644
@@ -5877,7 +5908,7 @@ index 216b29e..2b76a45 100644
          return DeliveryResult(
              channel_type=self.channel_type,
 diff --git a/services/notification-service/src/domain/crisis_paging.py b/services/notification-service/src/domain/crisis_paging.py
-index 11aed36..a4ce120 100644
+index 11aed36..543d0e1 100644
 --- a/services/notification-service/src/domain/crisis_paging.py
 +++ b/services/notification-service/src/domain/crisis_paging.py
 @@ -7,8 +7,9 @@ page that reached no clinician stays pending in the store and is retried by ``re
@@ -5907,7 +5938,15 @@ index 11aed36..a4ce120 100644
  
  _CHANNEL = ChannelType.EMAIL
  _UPDATE = 0  # stands for the update mail among the page numbers, which start at 1
-@@ -256,6 +263,7 @@ class CrisisPager:
+@@ -250,12 +257,14 @@ class CrisisPager:
+         self._in_flight: set[tuple[UUID, int]] = set()
+         self._last_tried: dict[tuple[UUID, int], float] = {}  # monotonic: a set clock must not hold up a page (WS-13.F8)
+         self._fast_until: dict[tuple[UUID, int], float] = {}  # monotonic, from the first try of this process
+-        self._updated: dict[UUID, dict[str, datetime]] = {}  # per episode, when each recipient hash got an update
++        # Per episode, when each recipient hash got an update, and the time of the acknowledgement that it was sent for
++        self._updated: dict[UUID, dict[tuple[str, datetime | None], datetime]] = {}
+         # Both per episode, page and recipient hash
+         self._texts: dict[tuple[UUID, int, str], asyncio.Task[None]] = {}
          self._maybe_texted: dict[tuple[UUID, int, str], list[float]] = {}  # monotonic, as _last_tried
          self._audit_window_start = float("-inf")  # monotonic
          self._audit_waited = 0.0  # seconds in this window, by every sweep and detection together
@@ -5915,7 +5954,7 @@ index 11aed36..a4ce120 100644
  
      @property
      def settings(self) -> AlertSettings:
-@@ -338,7 +346,8 @@ class CrisisPager:
+@@ -338,7 +347,8 @@ class CrisisPager:
          """Page the backups and the fallback mailbox about every episode that is still not acknowledged.
  
          Return how many re-pages reached somebody. One that did not stays pending for ``retry_pending_pages``.
@@ -5925,7 +5964,7 @@ index 11aed36..a4ce120 100644
          """
          due: list[CrisisEpisode] = []
          try:
-@@ -349,8 +358,24 @@ class CrisisPager:
+@@ -349,8 +359,24 @@ class CrisisPager:
          slots = asyncio.Semaphore(MAX_CONCURRENT_RETRIES)
          sent = await asyncio.gather(*(self._repage(e.alert_id, e.ref, slots, stopping) for e in due))
          await self.count_unacknowledged()
@@ -5950,7 +5989,7 @@ index 11aed36..a4ce120 100644
      async def end_texts(self) -> None:
          """For the shutdown, after the last pass: wait ``SMS_STOP_SECONDS`` for the SMS in hand, then cancel the rest."""
          texts = list(self._texts.values())
-@@ -431,9 +456,13 @@ class CrisisPager:
+@@ -431,9 +457,13 @@ class CrisisPager:
                  and not self._covered(episode, episode.last_update_sent_at))
  
      def _covered(self, episode: CrisisEpisode, sent_at: datetime | None) -> bool:
@@ -5966,7 +6005,27 @@ index 11aed36..a4ce120 100644
  
      def _retry_due(self, key: tuple[UUID, int], episode: CrisisEpisode, now: datetime) -> bool:
          requested_at = episode.last_event_at if key[1] == _UPDATE else episode.last_paged_at or episode.opened_at
-@@ -587,14 +616,15 @@ class CrisisPager:
+@@ -571,6 +601,7 @@ class CrisisPager:
+ 
+         Who acknowledged comes first, or the primary tier when that is unknown; when none of them gets it, everybody
+         else. An update that reached no clinician is not marked as sent, so the sweep and the next detection try again.
++        The same holds when somebody else acknowledged while it was on its way; who has it already does not get it twice.
+         """
+         self._note_try((episode.alert_id, _UPDATE), retry=retry)
+         people = await self._look_up(episode.user_id)
+@@ -581,20 +612,24 @@ class CrisisPager:
+         if not result.clinicians:
+             logger.error("crisis_update_undelivered", alert_ref=episode.ref, fallback_delivered=result.fallback)
+             return result
+-        await self._episodes.mark_update_sent(episode.alert_id, now=self._clock())
+-        self._last_tried.pop((episode.alert_id, _UPDATE), None)
+-        self._updated.pop(episode.alert_id, None)
++        marked = await self._episodes.mark_update_sent(
++            episode.alert_id, now=self._clock(), acknowledged_at=episode.acknowledged_at,
++            acknowledged_by=episode.acknowledged_by)
++        self._last_tried.pop((episode.alert_id, _UPDATE), None)  # when it is still owed, the next sweep sends it
++        if marked:
++            self._updated.pop(episode.alert_id, None)
          return result
  
      async def _look_up(self, user_id: UUID) -> _People:
@@ -5984,7 +6043,26 @@ index 11aed36..a4ce120 100644
              on_call=_recipients((c for c in on_call if not c.is_backup), "on_call"),
              backups=_recipients((c for c in on_call if c.is_backup), "backup"),
              errors=errors)
-@@ -779,6 +809,11 @@ def _count_failed(channel: ChannelType = _CHANNEL) -> None:
+@@ -671,7 +706,8 @@ class CrisisPager:
+         episode, is_page = mail.episode, mail.page_seq is not None
+         kind = "crisis_page" if is_page else "crisis_update"
+         template = TemplateType.CRISIS_ALERT if is_page else TemplateType.CRISIS_UPDATE
+-        if not is_page and self._covered(episode, self._updated.get(episode.alert_id, {}).get(recipient.hash)):
++        told = (recipient.hash, episode.acknowledged_at)
++        if not is_page and self._covered(episode, self._updated.get(episode.alert_id, {}).get(told)):
+             return True
+         attempted, delivered, may_wait = True, False, True
+         try:
+@@ -708,7 +744,7 @@ class CrisisPager:
+                 if not delivered and len(times) == MAX_POSSIBLE_TEXTS:
+                     logger.warning("crisis_sms_not_repeated", alert_ref=episode.ref, page_seq=mail.page_seq)
+             if delivered and not is_page:
+-                self._updated.setdefault(episode.alert_id, {})[recipient.hash] = self._clock()
++                self._updated.setdefault(episode.alert_id, {})[told] = self._clock()
+             await self._deliveries.record_attempt(
+                 claim, delivered=delivered, error_code=result.error_message, duration_ms=duration_ms,
+                 now=self._clock(), external_message_id=result.message_id)
+@@ -779,6 +815,11 @@ def _count_failed(channel: ChannelType = _CHANNEL) -> None:
      CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome="failed", channel=channel.value).inc()
  
  
@@ -5996,7 +6074,7 @@ index 11aed36..a4ce120 100644
  def _recipients(clinicians: Iterable[Clinician], role: Any) -> list[AlertRecipient]:
      """The clinicians that have an address; the others cannot be paged and do not make a tier."""
      return [AlertRecipient(address=c.email, role=role, user_id=c.user_id, phone_e164=c.phone_e164)
-@@ -817,6 +852,8 @@ def _patient_line(team: CareTeam | None) -> str:
+@@ -817,6 +858,8 @@ def _patient_line(team: CareTeam | None) -> str:
      """The patient's identity, only with crisis-contact consent (D-12)."""
      if team is None:
          return "Patient identity unavailable (lookup failed)"
@@ -6155,7 +6233,7 @@ index 0de4c91..9c9a2ed 100644
  
      async def send_email(
 diff --git a/services/notification-service/src/infrastructure/crisis_alert_repository.py b/services/notification-service/src/infrastructure/crisis_alert_repository.py
-index e67b351..0c7b90d 100644
+index e67b351..5a2a4ee 100644
 --- a/services/notification-service/src/infrastructure/crisis_alert_repository.py
 +++ b/services/notification-service/src/infrastructure/crisis_alert_repository.py
 @@ -20,7 +20,15 @@ from solace_clinical.fusion import level_rank
@@ -6284,7 +6362,23 @@ index e67b351..0c7b90d 100644
          """
          ...
  
-@@ -294,6 +340,13 @@ class PostgresCrisisAlertRepository:
+@@ -168,7 +214,14 @@ class CrisisAlertRepository(Protocol):
+         """Request one re-page. ``None`` when the episode is no longer open or another sweep was first."""
+         ...
+ 
+-    async def mark_update_sent(self, alert_id: UUID, *, now: datetime) -> None: ...
++    async def mark_update_sent(self, alert_id: UUID, *, now: datetime, acknowledged_at: datetime | None,
++                               acknowledged_by: UUID | None) -> bool:
++        """Record an update that was addressed by the acknowledgement ``acknowledged_at`` and ``acknowledged_by``.
++
++        False, and nothing changes, when another one came while the mail was on its way: the update stays owed to the
++        new name. Its time would cover the new acknowledgement, although the mail went to who had the alert before.
++        """
++        ...
+ 
+     async def count_open(self) -> int: ...
+ 
+@@ -294,6 +347,13 @@ class PostgresCrisisAlertRepository:
                                 hash_ack_token(raw), alert_id, recipient_hash, now, now + timedelta(seconds=ttl_seconds))
          return raw
  
@@ -6298,7 +6392,7 @@ index e67b351..0c7b90d 100644
      async def peek_ack_token(self, raw: str, *, now: datetime) -> CrisisEpisode | None:
          async with bounded_connection(self._pool) as conn:
              return _episode(await conn.fetchrow(
-@@ -325,28 +378,33 @@ class PostgresCrisisAlertRepository:
+@@ -325,28 +385,33 @@ class PostgresCrisisAlertRepository:
              return await self._acknowledge(conn, episode.alert_id, clinician_id=None, token_hash=token_hash, now=now)
  
      async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID | None, now: datetime,
@@ -6337,7 +6431,7 @@ index e67b351..0c7b90d 100644
              await conn.execute("UPDATE crisis_alerts SET status = 'resolved', resolved_by = $2, resolved_at = $3 "
                                 "WHERE alert_id = $1", alert_id, clinician_id, now)
              return AckResult(AckOutcome.RESOLVED, alert_id, now)
-@@ -372,7 +430,8 @@ class PostgresCrisisAlertRepository:
+@@ -372,7 +437,8 @@ class PostgresCrisisAlertRepository:
  
      async def owed_updates(self, *, window_seconds: int, limit: int = 100) -> list[CrisisEpisode]:
          return await self._episodes(" WHERE status = 'acknowledged' AND last_event_at > COALESCE(acknowledged_at, '-infinity') "
@@ -6347,7 +6441,23 @@ index e67b351..0c7b90d 100644
                                      "ORDER BY last_event_at, alert_id LIMIT $2", timedelta(seconds=window_seconds), limit)
  
      async def due_for_repage(self, *, now: datetime, after_seconds: int, max_repages: int) -> list[CrisisEpisode]:
-@@ -573,6 +632,14 @@ class InMemoryCrisisAlertRepository:
+@@ -391,9 +457,13 @@ class PostgresCrisisAlertRepository:
+                 "last_paged_at = $3 WHERE alert_id = $1 AND status = 'open' AND repage_count = $2" + _RETURNING_EPISODE,
+                 alert_id, expected_repage_count, now))
+ 
+-    async def mark_update_sent(self, alert_id: UUID, *, now: datetime) -> None:
++    async def mark_update_sent(self, alert_id: UUID, *, now: datetime, acknowledged_at: datetime | None,
++                               acknowledged_by: UUID | None) -> bool:
+         async with bounded_connection(self._pool) as conn:
+-            await conn.execute("UPDATE crisis_alerts SET last_update_sent_at = $2 WHERE alert_id = $1", alert_id, now)
++            return bool(await conn.fetchval(
++                "UPDATE crisis_alerts SET last_update_sent_at = $2 WHERE alert_id = $1 "
++                "AND acknowledged_at IS NOT DISTINCT FROM $3 AND acknowledged_by IS NOT DISTINCT FROM $4 RETURNING true",
++                alert_id, now, acknowledged_at, acknowledged_by))
+ 
+     async def count_open(self) -> int:
+         async with bounded_connection(self._pool) as conn:
+@@ -573,6 +643,14 @@ class InMemoryCrisisAlertRepository:
              self._tokens[hash_ack_token(raw)] = _Token(alert_id, now + timedelta(seconds=ttl_seconds))
          return raw
  
@@ -6362,7 +6472,7 @@ index e67b351..0c7b90d 100644
      async def peek_ack_token(self, raw: str, *, now: datetime) -> CrisisEpisode | None:
          token = self._tokens.get(hash_ack_token(raw))
          if token is None or token.expires_at <= now:
-@@ -596,16 +663,20 @@ class InMemoryCrisisAlertRepository:
+@@ -596,16 +674,20 @@ class InMemoryCrisisAlertRepository:
              return self._acknowledge(episode, clinician_id=None, now=now)
  
      async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID | None, now: datetime,
@@ -6384,7 +6494,7 @@ index e67b351..0c7b90d 100644
              return self._acknowledge(episode, clinician_id=clinician_id, now=episode.acknowledged_at if nameless else now)
  
      def _acknowledge(self, episode: CrisisEpisode, *, clinician_id: UUID | None, now: datetime) -> AckResult:
-@@ -613,13 +684,15 @@ class InMemoryCrisisAlertRepository:
+@@ -613,13 +695,15 @@ class InMemoryCrisisAlertRepository:
                                                     acknowledged_at=now)
          return AckResult(AckOutcome.ACKNOWLEDGED, episode.alert_id, now)
  
@@ -6403,7 +6513,7 @@ index e67b351..0c7b90d 100644
              self._episodes[alert_id] = replace(episode, status="resolved", resolved_by=clinician_id, resolved_at=now)
              return AckResult(AckOutcome.RESOLVED, alert_id, now)
  
-@@ -635,7 +708,8 @@ class InMemoryCrisisAlertRepository:
+@@ -635,7 +719,8 @@ class InMemoryCrisisAlertRepository:
          window = timedelta(seconds=window_seconds)
          found = [e for e in self._episodes.values()
                   if e.status == "acknowledged" and (e.acknowledged_at is None or e.last_event_at > e.acknowledged_at)
@@ -6413,11 +6523,51 @@ index e67b351..0c7b90d 100644
          return [_copy(e) for e in sorted(found, key=lambda e: e.last_event_at)[:limit]]
  
      async def due_for_repage(self, *, now: datetime, after_seconds: int, max_repages: int) -> list[CrisisEpisode]:
+@@ -653,8 +738,14 @@ class InMemoryCrisisAlertRepository:
+                                                pages_requested=stored.pages_requested + 1, last_paged_at=now)
+             return _copy(self._episodes[alert_id])
+ 
+-    async def mark_update_sent(self, alert_id: UUID, *, now: datetime) -> None:
+-        await self._change(alert_id, lambda e: {"last_update_sent_at": now})
++    async def mark_update_sent(self, alert_id: UUID, *, now: datetime, acknowledged_at: datetime | None,
++                               acknowledged_by: UUID | None) -> bool:
++        async with self._lock:
++            stored = self._episodes.get(alert_id)
++            if stored is None or (stored.acknowledged_at, stored.acknowledged_by) != (acknowledged_at, acknowledged_by):
++                return False
++            self._episodes[alert_id] = replace(stored, last_update_sent_at=now)
++            return True
+ 
+     async def count_open(self) -> int:
+         return sum(e.status == "open" for e in self._episodes.values())
 diff --git a/services/notification-service/tests/notification_repo_contract.py b/services/notification-service/tests/notification_repo_contract.py
-index 67c49df..44e3fe6 100644
+index 67c49df..8030474 100644
 --- a/services/notification-service/tests/notification_repo_contract.py
 +++ b/services/notification-service/tests/notification_repo_contract.py
-@@ -576,10 +576,10 @@ async def check_owed_updates_are_listed_until_one_is_sent(episodes, deliveries,
+@@ -24,6 +24,13 @@ async def open_episode(episodes, clock, *, user=None, level="CRITICAL", turn=Non
+     return ep
+ 
+ 
++async def update_sent(episodes, alert_id, at) -> bool:
++    """An update that was sent for the acknowledgement that the episode has now."""
++    ep = await episodes.get(alert_id)
++    return await episodes.mark_update_sent(alert_id, now=at, acknowledged_at=ep.acknowledged_at,
++                                           acknowledged_by=ep.acknowledged_by)
++
++
+ async def check_claim_is_idempotent_per_recipient_and_page(episodes, deliveries, clock) -> None:
+     ep = await open_episode(episodes, clock)
+     key = dict(KEY, alert_id=ep.alert_id, page_seq=1, subject_user_id=ep.user_id)
+@@ -235,7 +242,7 @@ async def check_save_writes_only_the_decision(episodes, deliveries, clock) -> No
+     await episodes.claim_repage(ep.alert_id, expected_repage_count=0, now=clock())
+     clinician, acked_at = uuid4(), clock()
+     await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=acked_at)
+-    await episodes.mark_update_sent(ep.alert_id, now=acked_at)
++    await update_sent(episodes, ep.alert_id, acked_at)
+     clock.advance(60)
+     stale = replace(ep, first_detected_at=clock(), opened_at=clock(), last_event_at=clock(), pages_requested=2,
+                     correlation_ids=[*ep.correlation_ids, turn], sources=["safety-service", "orchestrator-service"],
+@@ -576,14 +583,14 @@ async def check_owed_updates_are_listed_until_one_is_sent(episodes, deliveries,
      for episode in (late, early, quiet, resolved):
          await acknowledged(episodes, clock, episode)
      assert await owed() == []                                                     # no detection since the acknowledgement
@@ -6429,7 +6579,12 @@ index 67c49df..44e3fe6 100644
      assert await owed() == [early.alert_id, late.alert_id]                         # the longest waiting first
      assert len(await episodes.owed_updates(window_seconds=window, limit=1)) == 1
      sent_at = clock()
-@@ -820,7 +820,148 @@ async def check_after_a_rise_the_earlier_clinician_is_recorded_again(episodes, d
+-    await episodes.mark_update_sent(early.alert_id, now=sent_at)
++    await update_sent(episodes, early.alert_id, sent_at)
+     assert await owed() == [late.alert_id]
+     clock.advance(window)
+     await detected(early, sent_at + timedelta(seconds=window))
+@@ -820,7 +827,181 @@ async def check_after_a_rise_the_earlier_clinician_is_recorded_again(episodes, d
              assert await episodes.get(ep.alert_id) == replace(stored, acknowledged_by=now_there)
  
  
@@ -6485,7 +6640,7 @@ index 67c49df..44e3fe6 100644
 +    first = clock()
 +    await _not_resolved(episodes, clock, ep, AckOutcome.NEWER_CRISIS, shown_level="HIGH")
 +    clock.advance(1)
-+    await episodes.mark_update_sent(ep.alert_id, now=clock())  # a mail that was accepted was not read yet
++    await update_sent(episodes, ep.alert_id, clock())  # a mail that was accepted was not read yet
 +    await newer_crisis(episodes, clock, ep)
 +    for seen in (None, first, clock() + timedelta(days=1)):
 +        await _not_resolved(episodes, clock, ep, AckOutcome.NEWER_CRISIS, shown_level="HIGH", crisis_at=seen)
@@ -6529,7 +6684,7 @@ index 67c49df..44e3fe6 100644
 +        await newer_crisis(episodes, clock, ep)
 +        assert await owed(ep)
 +        clock.advance(1)
-+        await episodes.mark_update_sent(ep.alert_id, now=clock())
++        await update_sent(episodes, ep.alert_id, clock())
 +        assert not await owed(ep)
 +    clock.advance(60)
 +    await raise_level(episodes, clock, risen)
@@ -6542,9 +6697,41 @@ index 67c49df..44e3fe6 100644
 +    # Who signs in after a link was told nothing yet, not even what the update before said. Only once.
 +    await episodes.acknowledge(by_link.alert_id, clinician_id=uuid4(), now=clock())
 +    assert await owed(by_link)
-+    await episodes.mark_update_sent(by_link.alert_id, now=clock())
++    await update_sent(episodes, by_link.alert_id, clock())
 +    await episodes.acknowledge(by_link.alert_id, clinician_id=uuid4(), now=clock())
 +    assert not await owed(by_link)
++
++
++async def check_an_update_is_recorded_only_for_the_acknowledgement_it_was_sent_for(episodes, deliveries, clock) -> None:
++    """WS-13.F10: somebody signs in, or acknowledges a rise, between the send and its record."""
++    by_link, risen = await open_episode(episodes, clock), await open_episode(episodes, clock, level="HIGH")
++    async def mark(sent_for: CrisisEpisode) -> bool:
++        clock.advance(1)
++        return await episodes.mark_update_sent(sent_for.alert_id, now=clock(), acknowledged_at=sent_for.acknowledged_at,
++                                               acknowledged_by=sent_for.acknowledged_by)
++    async def owed(ep: CrisisEpisode) -> bool:
++        return ep.alert_id in {e.alert_id for e in await episodes.owed_updates(window_seconds=900, limit=EVERYTHING)}
++    await acknowledged(episodes, clock, by_link)
++    await episodes.acknowledge(risen.alert_id, clinician_id=(first := uuid4()), now=clock())
++    for ep in (by_link, risen):
++        clock.advance(60)
++        await newer_crisis(episodes, clock, ep)
++    for_link, for_first = await episodes.get(by_link.alert_id), await episodes.get(risen.alert_id)
++    await episodes.acknowledge(by_link.alert_id, clinician_id=uuid4(), now=clock())  # the time stays, the name is new
++    await raise_level(episodes, clock, risen)
++    clock.advance(1)
++    await episodes.acknowledge(risen.alert_id, clinician_id=first, now=clock())       # the name stays, the time is new
++    for ep, sent_for in ((by_link, for_link), (risen, for_first)):
++        before = await episodes.get(ep.alert_id)
++        assert await mark(sent_for) is False and await episodes.get(ep.alert_id) == before
++    assert await owed(by_link)
++    clock.advance(60)
++    await newer_crisis(episodes, clock, risen)
++    assert await owed(risen)
++    for ep in (by_link, risen):
++        assert await mark(await episodes.get(ep.alert_id)) is True and not await owed(ep)
++        assert (await episodes.get(ep.alert_id)).last_update_sent_at == clock()
++    assert await mark(replace(by_link, alert_id=uuid4())) is False
 +
 +
 +async def check_ended_links_are_deleted_in_steps_and_valid_ones_stay(episodes, deliveries, clock) -> None:
@@ -6574,6 +6761,7 @@ index 67c49df..44e3fe6 100644
 +          check_a_newer_crisis_at_the_same_level_is_resolved_only_by_its_time,
 +          check_nobody_closes_the_alert_about_themselves,
 +          check_an_update_from_before_the_acknowledgement_covers_nothing_after_it,
++          check_an_update_is_recorded_only_for_the_acknowledgement_it_was_sent_for,
 +          check_ended_links_are_deleted_in_steps_and_valid_ones_stay,
 +          check_after_a_rise_the_earlier_clinician_is_recorded_again, check_an_admin_who_acknowledges_leaves_the_place_for_a_clinician,
            check_an_admin_after_a_link_changes_nothing, check_an_admin_must_have_seen_the_level_too,
@@ -6663,10 +6851,10 @@ index 0267253..dc047c7 100644
      "When a care-team mailbox accepted page 1, the primary on call is not paged",
 diff --git a/services/notification-service/tests/test_ws13_f10_who_is_paged.py b/services/notification-service/tests/test_ws13_f10_who_is_paged.py
 new file mode 100644
-index 0000000..98b552c
+index 0000000..8ef4968
 --- /dev/null
 +++ b/services/notification-service/tests/test_ws13_f10_who_is_paged.py
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,605 @@
 +"""WS-13.F10: who is paged, who may close an alert, and what the page says.
 +
 +Nobody is paged about themselves or closes the alert about themselves, a resolution closes only what was seen, and an
@@ -6706,6 +6894,7 @@ index 0000000..98b552c
 +from src.domain.service import NotificationService
 +from src.domain.templates import TemplateRegistry
 +from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository
++from src.infrastructure.delivery_repository import InMemoryDeliveryRepository
 +
 +ALERTS = "/api/v1/notifications/crisis-alerts"
 +FALLBACK = "fallback-oncall@test.invalid"
@@ -7000,6 +7189,75 @@ index 0000000..98b552c
 +    assert await env.pager.retry_pending_pages() == 0
 +
 +
++def _while_the_update_is_sent(env, change) -> None:
++    """Run ``change`` once, while the relay has the next update in hand."""
++    send, pending = env.notifier.deliver_one, [change]
++    async def slow(channel, target, rendered, **kw):
++        if pending and rendered.subject.startswith("[Solace CRISIS UPDATE") and target not in env.notifier.reject:
++            env.clock.advance(3)
++            await pending.pop()()
++            env.clock.advance(3)
++        return await send(channel, target, rendered, **kw)
++    env.notifier.deliver_one = slow
++
++
++@pytest.mark.parametrize("in_an_outage", [False, True], ids=["first try", "slow retry"])
++@pytest.mark.parametrize("told", [False, True], ids=["not a recipient", "a recipient"])
++async def test_who_signs_in_while_the_update_is_sent_is_told_of_it_once(in_an_outage, told) -> None:
++    """The update went to the clinicians of the first page, because the link did not say who used it."""
++    late = clinician("clin-late@test.invalid", backup=True)
++    env, user = _setup(OTHER, late), uuid4()
++    alert_id = (await env.pager.handle_detection(crisis_signal(user))).alert_id
++    token = re.search(r"/ack/([\w-]+)", env.notifier.sent[0].body).group(1)
++    await env.episodes.acknowledge_with_token(token, now=env.clock())
++    env.clock.advance(60)
++    who = OTHER if told else late
++    _while_the_update_is_sent(env, lambda: env.episodes.acknowledge(alert_id, clinician_id=who.user_id, now=env.clock()))
++    env.notifier.attempts.clear()
++    if in_an_outage:
++        env.notifier.reject = {OTHER.email, late.email, FALLBACK}
++    await env.pager.handle_detection(crisis_signal(user))
++    if in_an_outage:
++        for _ in range(40):  # after ten minutes there is a try every three minutes only
++            env.clock.advance(15)
++            await env.pager.retry_pending_pages()
++        env.notifier.reject = {late.email, FALLBACK}
++        env.notifier.attempts.clear()
++        env.clock.advance(180)
++        await env.pager.retry_pending_pages()
++        env.notifier.reject = set()
++    assert OTHER.email in env.notifier.attempts and (await env.episodes.get(alert_id)).acknowledged_by == who.user_id
++    env.notifier.attempts.clear()
++    for _ in range(4):
++        env.clock.advance(15)
++        await env.pager.retry_pending_pages()
++    assert env.notifier.attempts == ([] if told else [late.email])
++    assert await env.episodes.owed_updates(window_seconds=900) == []
++
++
++@pytest.mark.parametrize("same", [False, True], ids=["another clinician", "the same clinician"])
++async def test_an_update_of_the_time_before_a_rise_covers_nothing_when_it_ends_after_the_new_acknowledgement(same) -> None:
++    a, b = OTHER, clinician("clin-b@test.invalid")
++    env, user, new = _setup(a, b), uuid4(), a if same else b
++    alert_id = (await env.pager.handle_detection(crisis_signal(user, "HIGH"))).alert_id
++    await env.episodes.acknowledge(alert_id, clinician_id=a.user_id, now=env.clock())
++    env.clock.advance(60)
++    async def rise_and_take_over():
++        await env.pager.handle_detection(crisis_signal(user, "CRITICAL"))
++        env.clock.advance(3)
++        done = await env.episodes.acknowledge(alert_id, clinician_id=new.user_id, now=env.clock(), shown_level="CRITICAL")
++        assert done.outcome.value == "acknowledged"
++    _while_the_update_is_sent(env, rise_and_take_over)
++    await env.pager.handle_detection(crisis_signal(user, "HIGH"))
++    env.notifier.attempts.clear()
++    env.clock.advance(60)
++    await env.pager.handle_detection(crisis_signal(user, "CRITICAL"))
++    assert env.notifier.attempts == [new.email]
++    env.clock.advance(60)
++    await env.pager.handle_detection(crisis_signal(user, "CRITICAL"))
++    assert env.notifier.attempts == [new.email]  # one per window, as before
++
++
 +# ---------------------------------------------------------------- a closed account
 +
 +
@@ -7081,13 +7339,17 @@ index 0000000..98b552c
 +    assert service_module.SEND_DEADLINE_SECONDS > 1 + 2 + 3  # a relay that refuses at once still gets every attempt
 +
 +
-+def _mail_app(monkeypatch, deliver, pause: float):
++MAIL = {"to_email": "user-x@example.com", "template_type": "email_verification",
++        "variables": {"display_name": "X", "verification_link": "https://app.test/v?token=t", "expiry_hours": 24}}
++
++
++def _mail_app(monkeypatch, deliver, pause: float, deliveries=None):
 +    registry = ChannelRegistry()
 +    registry.register_channel(EmailChannel(EmailConfig(retry_delay_seconds=pause)))
 +    monkeypatch.setattr(EmailChannel, "_deliver", deliver)
 +    app = FastAPI()
 +    app.include_router(api.router)
-+    app.state.notification_service = NotificationService(TemplateRegistry(), registry)
++    app.state.notification_service = NotificationService(TemplateRegistry(), registry, deliveries=deliveries)
 +    app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
 +        service_name="user-service", permissions=["service:write:notification"])
 +    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
@@ -7108,14 +7370,35 @@ index 0000000..98b552c
 +            ended.append(1)
 +    client = _mail_app(monkeypatch, deliver, pause)
 +    async with asyncio.timeout(10):
-+        answer = await client.post("/api/v1/notifications/email", json={
-+            "to_email": "user-x@example.com", "template_type": "email_verification",
-+            "variables": {"display_name": "X", "verification_link": "https://app.test/v?token=t", "expiry_hours": 24}})
++        answer = await client.post("/api/v1/notifications/email", json=MAIL)
 +    assert (answer.status_code, answer.json()["error"]["code"]) == (502, "DELIVERY_FAILED")
 +    tries = len(begun)
 +    assert tries == attempts and len(ended) == tries  # with a pause of 0.1, 0.2 and 0.3 s the fourth is too late
 +    await asyncio.sleep(0.5)
 +    assert len(begun) == tries
++
++
++@pytest.mark.parametrize("claim_seconds", [0.2, 30], ids=["a slow first record", "a first record that hangs"])
++async def test_the_time_of_the_first_record_counts_against_the_deadline(monkeypatch, claim_seconds) -> None:
++    """With both records at their limit, a full deadline after the first one would end after the caller gave up."""
++    monkeypatch.setattr(service_module, "SEND_DEADLINE_SECONDS", 0.5)
++    monkeypatch.setattr(service_module, "RECORD_TIMEOUT_SECONDS", 0.2 if claim_seconds > 1 else 5)
++    left, original = [], EmailChannel.send
++    async def send(self, **kw):
++        left.append(kw["total_timeout_seconds"])
++        return await original(self, **kw)
++    async def hangs(self, *_args):
++        await asyncio.sleep(30)
++    class SlowClaim(InMemoryDeliveryRepository):
++        async def claim(self, **kw):
++            await asyncio.sleep(claim_seconds)
++            return await super().claim(**kw)
++    monkeypatch.setattr(EmailChannel, "send", send)
++    client = _mail_app(monkeypatch, hangs, 0.1, SlowClaim())
++    async with asyncio.timeout(10):
++        answer = await client.post("/api/v1/notifications/email", json=MAIL)
++    assert answer.status_code == 502
++    assert len(left) == 1 and left[0] <= 0.31  # 0.5 without the 0.2 of the record; a loaded machine leaves less
 +
 +
 +# ---------------------------------------------------------------- the runbook
@@ -7140,6 +7423,35 @@ index 0000000..98b552c
 +        assert limit in section, limit
 +
 +
++def _mailbox_steps() -> list[str]:
++    after = _flat("Re-paging and the fallback mailbox").split("A person must read the fallback mailbox at all hours.", 1)[1]
++    return re.split(r" (?=[1-9]\. )", after.split("An accepted mail is not a read mail", 1)[0])[1:]
++
++
++def test_who_reads_the_fallback_mailbox_does_not_hand_the_alert_to_the_patient() -> None:
++    """The page came there at once because the only primary on call is the patient; the link does not know who asks."""
++    before, phone, acknowledge, last = _mailbox_steps()
++    for needle in ("can be the patient", "names", "phone the backup or the clinical lead"):
++        assert needle in before, needle
++    assert "Phone the primary on call" in phone and "step 1" in phone
++    for needle in ("by its id", "their own login", "`OWN_ALERT`", "cannot sign in", "a second clinician"):
++        assert needle in acknowledge, needle
++    assert acknowledge.index("by its id") < acknowledge.index("link in the mailbox")
++    assert "for them" not in acknowledge and "(re-page 3)" in last
++
++
++@pytest.mark.parametrize("heading,start", [
++    ("Episode lifecycle", "The primary on call is not paged when"),
++    ("Acknowledging a crisis alert", "The mails to the fallback mailbox have a link too"),
++    ("Acknowledging a crisis alert", "An admin's acknowledgement ends the re-pages"),
++    ("When delivery fails (DLQ and re-drive)", "The mail fails.")])
++def test_every_place_that_hands_an_alert_over_points_to_the_patient_check(heading, start) -> None:
++    text = RUNBOOK.read_text(encoding="utf-8").split(f"## {heading}\n", 1)[1].split("\n## ", 1)[0]
++    [line] = [found for found in text.splitlines() if found.replace("**", "").lstrip("- ").startswith(start)]
++    assert "(#who-reads-the-fallback-mailbox)" in line and "patient" in line
++    assert "\n### Who reads the fallback mailbox\n" in RUNBOOK.read_text(encoding="utf-8")
++
++
 +def test_the_runbook_says_when_links_are_deleted() -> None:
 +    assert f"{crisis_paging.ACK_LINK_KEPT.days} days after" in _flat("Acknowledging a crisis alert")
 +
@@ -7149,7 +7461,7 @@ index 0000000..98b552c
 +    assert crisis_paging.ACCOUNT_CLOSED in record
 +    assert "28. (D-06" in record
 diff --git a/services/notification-service/tests/test_ws13_f7_silent_connection.py b/services/notification-service/tests/test_ws13_f7_silent_connection.py
-index d594d9f..a9ee187 100644
+index d594d9f..ee54778 100644
 --- a/services/notification-service/tests/test_ws13_f7_silent_connection.py
 +++ b/services/notification-service/tests/test_ws13_f7_silent_connection.py
 @@ -133,6 +133,7 @@ EPISODES = {
@@ -7160,8 +7472,17 @@ index d594d9f..a9ee187 100644
      "peek_ack_token": lambda r: r.peek_ack_token("x", now=NOW),
      "acknowledge_with_token": lambda r: r.acknowledge_with_token("x", now=NOW),
      "acknowledge": lambda r: r.acknowledge(ID, clinician_id=ID, now=NOW),
+@@ -142,7 +143,7 @@ EPISODES = {
+     "owed_updates": lambda r: r.owed_updates(window_seconds=900),
+     "due_for_repage": lambda r: r.due_for_repage(now=NOW, after_seconds=900, max_repages=3),
+     "claim_repage": lambda r: r.claim_repage(ID, expected_repage_count=0, now=NOW),
+-    "mark_update_sent": lambda r: r.mark_update_sent(ID, now=NOW),
++    "mark_update_sent": lambda r: r.mark_update_sent(ID, now=NOW, acknowledged_at=NOW, acknowledged_by=ID),
+     "count_open": lambda r: r.count_open(),
+     "record_risk": lambda r: r.record_risk(user_id=ID, level="ELEVATED", categories=[], now=NOW),
+     "due_risk_windows": lambda r: r.due_risk_windows(now=NOW, window_seconds=900),
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py
-index 881f63d..5a96a70 100644
+index 881f63d..0ffde66 100644
 --- a/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py
 +++ b/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py
 @@ -30,6 +30,7 @@ async def two(pg_migrated) -> AsyncIterator[tuple]:
@@ -7172,7 +7493,7 @@ index 881f63d..5a96a70 100644
      await raising.resolve(ep.alert_id, clinician_id=uuid4(), now=clock())
  
  
-@@ -73,3 +74,22 @@ async def test_a_rise_that_waits_for_an_acknowledgement_opens_the_alert_again(tw
+@@ -73,3 +74,52 @@ async def test_a_rise_that_waits_for_an_acknowledgement_opens_the_alert_again(tw
      stored = await raising.get(ep.alert_id)
      assert (stored.status, stored.max_level, stored.pages_requested, stored.acknowledged_by) == (
          "open", "CRITICAL", 2, clinician)
@@ -7195,3 +7516,33 @@ index 881f63d..5a96a70 100644
 +        refused = await asyncio.wait_for(done, 10)
 +        assert refused.outcome is (AckOutcome.EXPIRED if shown else AckOutcome.NEWER_CRISIS)
 +        assert (await raising.get(ep.alert_id)).status == "open"
++
++
++async def test_the_record_of_an_update_that_waits_for_an_acknowledgement_is_not_written(two, monkeypatch) -> None:
++    """WS-13.F10: the mail went to who had the alert before the rise, and somebody else is just taking it over."""
++    raising, acking, clock, ep = two
++    await acking.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock(), shown_level="HIGH")
++    clock.advance(60)
++    await contract.newer_crisis(raising, clock, ep)
++    sent_for = await raising.get(ep.alert_id)
++    await contract.raise_level(raising, clock, ep)
++    checked, release, write = asyncio.Event(), asyncio.Event(), acking._acknowledge
++
++    async def held(*args, **kwargs):
++        checked.set()
++        await release.wait()
++        return await write(*args, **kwargs)
++
++    monkeypatch.setattr(acking, "_acknowledge", held)
++    clock.advance(1)
++    ack = asyncio.create_task(acking.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock(), shown_level="CRITICAL"))
++    await asyncio.wait_for(checked.wait(), 10)
++    clock.advance(1)
++    mark = asyncio.create_task(raising.mark_update_sent(
++        ep.alert_id, now=clock(), acknowledged_at=sent_for.acknowledged_at, acknowledged_by=sent_for.acknowledged_by))
++    await asyncio.sleep(0.3)
++    assert not mark.done()  # it waits for the row and compares again afterwards
++    release.set()
++    assert (await asyncio.wait_for(ack, 10)).outcome == AckOutcome.ACKNOWLEDGED
++    assert await asyncio.wait_for(mark, 10) is False
++    assert (await raising.get(ep.alert_id)).last_update_sent_at is None

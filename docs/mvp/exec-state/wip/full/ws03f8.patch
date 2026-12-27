@@ -92,7 +92,7 @@ index a8f0e86..26a5b2f 100644
  From the operator's workstation:
  
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index 0aa58de..f90398c 100644
+index 0aa58de..f364262 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
 @@ -118,7 +118,8 @@ What the renderer (`python -m deploy.render_secrets`) does:
@@ -105,7 +105,7 @@ index 0aa58de..f90398c 100644
  
  ```bash
  docker build -f deploy/sops/Dockerfile -t solace/sops-tools .
-@@ -184,6 +185,37 @@ To look at the file or change it by hand, use an editor on the workstation with
+@@ -184,6 +185,40 @@ To look at the file or change it by hand, use an editor on the workstation with
  (`deploy/sops/tools.json`): `sops --config deploy/secrets/.sops.yaml edit deploy/secrets/staging.sops.yaml`. While the
  editor is open, the plaintext is in a temporary file on that workstation, so its disk must be encrypted.
  
@@ -135,15 +135,18 @@ index 0aa58de..f90398c 100644
 +export SOPS_AGE_KEY_FILE=/dev/shm/staging.agekey
 +```
 +
-+Do that right after the key pair was made, and at every later start of the shell. The same goes for every other private key: copy `staging-2.agekey` of a re-key and
-+`escrow.agekey` and `escrow.pem` of a custodian to `/dev/shm/` in the same way, and wherever a block says `/keys/` for one of them, in `SOPS_AGE_KEY_FILE` or after
-+`--identity`, write `/dev/shm/`. The folder on Windows is only as safe as the workstation: encrypt its disk, and keep the folder out of OneDrive and of
++**Type a block that makes a key as it stands**, with `/keys/`: those are the blocks with `age-keygen -o` or `deploy.key_escrow keygen`. What is in `/dev/shm/` is gone
++when you leave the shell, so a key that was written only there is lost.
++
++Make the copy right after such a block, and at every later start of the shell. The same goes for every other private key: copy `staging-2.agekey` of a re-key and
++`escrow.agekey` and `escrow.pem` of a custodian from `/keys/` to `/dev/shm/` in the same way. Then, in every other block that says `/keys/` for one of them, in
++`SOPS_AGE_KEY_FILE` or after `--identity`, write `/dev/shm/`. The folder on Windows is only as safe as the workstation: encrypt its disk, and keep the folder out of OneDrive and of
 +every other copy.
 +
  ### Escrow
  
  Whoever loses the last copy of a key loses the data for good: no stored record and no backup can be read without
-@@ -199,7 +231,7 @@ everything back, so choose them with that in mind.
+@@ -199,7 +234,7 @@ everything back, so choose them with that in mind.
  The owner names the custodians (X-07). Until `deploy/secrets/escrow-recipients.txt` holds their public age keys, `--check`
  fails and no file can be shipped.
  
@@ -152,7 +155,7 @@ index 0aa58de..f90398c 100644
  
  ```bash
  age-keygen -o /keys/escrow.agekey 2>/dev/null && chmod 0400 /keys/escrow.agekey && age-keygen -y /keys/escrow.agekey
-@@ -266,7 +298,8 @@ section, from its second point on.
+@@ -266,7 +301,8 @@ section, from its second point on.
  **When the SOPS file is lost as well,** the bundle gives the key material back. Take the public age keys again from
  `escrow-recipients.txt`, make a new key for the environment and a new `.sops.yaml`, as for a new file. When `.sops.yaml` is still
  there, it names the lost key: run only the first block of [Re-key after a compromise](#re-key-after-a-compromise) instead, which makes
@@ -163,7 +166,7 @@ index 0aa58de..f90398c 100644
  ```bash
  docker run --rm -it --network none --user "$(id -u):$(id -g)" \
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
-index f8c1178..d0fb7ca 100644
+index f8c1178..1f41df3 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
 +++ b/infrastructure/aws-staging/DEPLOY.md
 @@ -5,18 +5,71 @@ with CloudFormation, then runs the documented bring-up on it over SSM. Ephemeral
@@ -700,7 +703,7 @@ index f8c1178..d0fb7ca 100644
  **Never update it without `PinnedAmiId`.** CloudFormation looks up the newest Amazon image at every update, also with
  `UsePreviousValue=true`. A newer image replaces the host: the new one starts empty, and the update fails because the old
  one still holds the data volume. So give the image of the running host, and look at the plan before it runs. `INSTANCE`
-@@ -526,27 +473,82 @@ aws cloudformation execute-change-set --stack-name solace-staging --change-set-n
+@@ -526,27 +473,83 @@ aws cloudformation execute-change-set --stack-name solace-staging --change-set-n
  ```
  - A larger `DataVolumeSizeGb` also needs `sudo xfs_growfs /var/lib/docker` on the host. AWS allows one change of a volume in some hours.
  - UserData runs once, when the host is made. A change of it in the template does not reach a running host, but the update stops
@@ -715,7 +718,8 @@ index f8c1178..d0fb7ca 100644
 -  alarms now watch another instance. Nobody has tried this on AWS yet, so practise it before real users come.
 +  `Conditional`. The new host gets the same address and mounts the volume as it is, but the code, the settings
 +  and the secrets were on the old root disk and in memory. So do sections 5 and 6 again (steps 10 and 11 of the order), and when all three alarms of the watcher
-+  say `OK`, switch the watcher on again (section 3.1). Repeat the alarm check of section 4, because the alarms now watch another instance. Nobody has tried this on AWS yet, so practise it before real users come.
++  say `OK`, switch the watcher on again (section 3.1). Repeat the alarm check of section 4, because the alarms now watch another instance.
++  Nobody has tried this on AWS yet, so practise it before real users come.
 +
 +## 3. The watcher outside the host, and the budget
 +
@@ -794,7 +798,7 @@ index f8c1178..d0fb7ca 100644
  ```bash
  INSTANCE=$(aws cloudformation describe-stacks --stack-name solace-staging \
    --profile "$PROFILE" --region us-east-1 \
-@@ -569,17 +571,23 @@ replacement of the host:
+@@ -569,17 +572,23 @@ replacement of the host:
  aws cloudwatch describe-alarms --alarm-name-prefix solace-staging- --profile "$PROFILE" --region us-east-1 \
    --query "MetricAlarms[].[AlarmName,StateValue]" --output text
  ```
@@ -822,7 +826,7 @@ index f8c1178..d0fb7ca 100644
  `deploy/secrets/staging.sops.yaml` ([secrets runbook](../../docs/runbooks/secrets.md)). The check also wants it encrypted to
  the deploy key of `deploy/secrets/.sops.yaml`, to every custodian of `deploy/secrets/escrow-recipients.txt` and to nobody else; **while the owner has not filled that list, it fails and nothing can be
  shipped** ("Escrow" in the same runbook).
-@@ -621,6 +629,17 @@ another name would start an empty database. `/opt/solace.old` is the release bef
+@@ -621,6 +630,17 @@ another name would start an empty database. `/opt/solace.old` is the release bef
  
  ## 6. Bring up the stack
  
@@ -840,7 +844,7 @@ index f8c1178..d0fb7ca 100644
  ### 6.1 Settings
  
  `/etc/solace/staging.env` holds the settings that are no secret (`/etc/solace/production.env` on a production host).
-@@ -726,8 +745,9 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+@@ -726,8 +746,9 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
    Every service sends its own at its first start: `orchestrator-service`, `safety-service`, `therapy-service` and
    `diagnosis-service`. When rows are listed, stop. The owner and the clinical lead decide what happens to them, and somebody
    checks whether the people behind them were helped. On an empty database there is no such table.
@@ -852,7 +856,7 @@ index f8c1178..d0fb7ca 100644
  
  ### 6.5 Start
  
-@@ -739,6 +759,7 @@ docker compose build
+@@ -739,6 +760,7 @@ docker compose build
  ```
  
  **Does the stack run already** (a new release, a changed secret or setting)? Then first
@@ -860,7 +864,7 @@ index f8c1178..d0fb7ca 100644
  [stop the services in order](../../docs/runbooks/deploy.md#stop-the-services-in-order), after the build: the next command stops the
  database before the services, and a crisis of that moment would be lost without a trace. On the first start and after a reboot nothing
  runs, so go on:
-@@ -751,9 +772,11 @@ docker compose up -d --force-recreate
+@@ -751,9 +773,11 @@ docker compose up -d --force-recreate
  docker compose ps -a
  ```
  Every service must become `healthy` (`pg-backup` too), and `migrate` must show `Exited (0)`: it applies the migrations on every start.
@@ -873,7 +877,7 @@ index f8c1178..d0fb7ca 100644
  
  **After a reboot, or when AWS recovers the instance, `/run/secrets` is empty.** The containers do not start without
  their files, which is on purpose. Repeat 6.2, 6.3 and 6.5. The host alarms for a failed status check mean the same: AWS
-@@ -790,7 +813,8 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
+@@ -790,7 +814,8 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
  
  ## 8. Teardown (when verification is done)
  
@@ -883,7 +887,7 @@ index f8c1178..d0fb7ca 100644
  Without the two exports compose does not know the backup agent and leaves it running, without an error:
  ```bash
  cd /opt/solace
-@@ -810,9 +834,11 @@ aws cloudformation describe-stack-resource --stack-name solace-staging --logical
+@@ -810,9 +835,11 @@ aws cloudformation describe-stack-resource --stack-name solace-staging --logical
    --profile "$PROFILE" --region us-east-1 --query StackResourceDetail.PhysicalResourceId --output text
  aws cloudformation delete-stack --stack-name solace-staging --profile "$PROFILE" --region us-east-1
  aws cloudformation wait stack-delete-complete --stack-name solace-staging --profile "$PROFILE" --region us-east-1
@@ -897,7 +901,7 @@ index f8c1178..d0fb7ca 100644
  Deleting the stack terminates the instance with its root disk (and the local copy of the backups on it), and removes the
  `solace-staging-role` / instance profile / security group, the address, the DNS records and the alarms. These stay:
  
-@@ -920,7 +946,7 @@ BUCKET=solace-staging-unexpected
+@@ -920,7 +947,7 @@ BUCKET=solace-staging-unexpected
  aws s3api delete-bucket-policy --bucket "$BUCKET" --profile "$ADMIN"
  ```
  
@@ -906,7 +910,7 @@ index f8c1178..d0fb7ca 100644
  ```bash
  aws ec2 describe-snapshots --owner-ids self --profile "$ADMIN" --region us-east-1 --output table \
    --query "Snapshots[].[SnapshotId,VolumeId,StartTime]"
-@@ -930,17 +956,27 @@ for key in $(aws kms list-keys --profile "$ADMIN" --region us-east-1 --query "Ke
+@@ -930,17 +957,27 @@ for key in $(aws kms list-keys --profile "$ADMIN" --region us-east-1 --query "Ke
    aws kms get-key-policy --key-id "$key" --policy-name default --profile "$ADMIN" --region us-east-1 --output text
  done
  aws cloudwatch describe-alarms --profile "$ADMIN" --region us-east-1 --output table \
@@ -1798,10 +1802,10 @@ index 0000000..14d6d0a
 +        decide([_policy(_allow("*"))], action, resource)
 diff --git a/tests/deploy/test_aws_side_templates.py b/tests/deploy/test_aws_side_templates.py
 new file mode 100644
-index 0000000..f063a42
+index 0000000..be9473e
 --- /dev/null
 +++ b/tests/deploy/test_aws_side_templates.py
-@@ -0,0 +1,643 @@
+@@ -0,0 +1,666 @@
 +"""WS-03.F8: every AWS object of the owner's way is in a file, and the grants fit what DEPLOY.md tells the owner to do.
 +
 +The policies are checked with the offline evaluator: the table of DEPLOY.md 0.2, every command that uses the deployer's
@@ -2113,7 +2117,8 @@ index 0000000..f063a42
 +        assert not may or [line for line in looks if command in line and '--profile "$ADMIN"' in line], command
 +    expected = " ".join(leak.split("aws budgets describe-budgets", 1)[1].split())
 +    # the relay still accepts the login, so the watcher stays green
-+    assert "the watcher does not notice" in grant and "`True` and `SUCCESS`" in expected and "`solace-staging-watch-monthly`" in expected
++    assert ("the watcher does not notice" in grant) == (_deployer("ses:DeleteEmailIdentity", identity) == "allowed")
++    assert "`True` and `SUCCESS`" in expected and "`solace-staging-watch-monthly`" in expected
 +
 +
 +# --- what the host may do ---------------------------------------------------------------------------
@@ -2435,6 +2440,28 @@ index 0000000..f063a42
 +    assert keys == {"staging.agekey", "staging-2.agekey", "escrow.agekey", "escrow.pem"}
 +    assert [k for k in sorted(keys) if f"`{k}`" not in windows and f"/keys/{k} " not in windows] == []
 +    assert "`caddy hash-password`" in windows              # that line has no path, so it works as it is
++
++
++def test_a_key_that_is_made_on_windows_is_not_written_to_memory():
++    # /dev/shm is gone with the shell: a new key that is written there is lost, and with it whatever is encrypted for it
++    text = (REPO / "docs/runbooks/secrets.md").read_text(encoding="utf-8")
++    makes = r"age-keygen -o|key_escrow keygen --identity"
++    making = [b for b in _blocks(text=text) if re.search(makes, b)]
++    made = {k for b in making for k in re.findall(rf"(?:{makes}|SOPS_AGE_KEY_FILE=)\s*(/\S+)", b)}
++    assert made == {f"/keys/{k}" for k in ("staging.agekey", "staging-2.agekey", "escrow.agekey", "escrow.pem")}
++    windows = " ".join(text.split("#### On Windows", 1)[1].split("\n### ", 1)[0].split())
++    # the rule that puts /dev/shm/ into a block is for a block that reads a key, and the exception stands before it
++    rule = re.search(r"in every other block that says `/keys/` for one of them, in `SOPS_AGE_KEY_FILE` or after `--identity`, write `/dev/shm/`", windows)
++    assert rule, "the rule does not leave out the blocks that make a key"
++    before = windows[:rule.start()]
++    exception = re.search(r"\*\*Type a block that makes a key as it stands\*\*, with `/keys/`(.*?)\. ", before)
++    assert exception, "nothing says that a new key goes to /keys/"
++    named = re.findall(r"`([^`]+)`", exception[1])
++    assert named == ["age-keygen -o", "deploy.key_escrow keygen"]
++    assert [b for b in making if not any(command in b for command in named)] == []
++    assert "/dev/shm/` is gone when you leave the shell" in before      # noqa: S108  the text of a document
++    # so such a block may not also hand a key to a command that refuses what the folder shows as readable by all
++    assert [b for b in making if re.search(r"render_secrets|key_escrow (?!keygen)|(?:^|[|&] )sops ", b, re.M)] == []
 +
 +
 +def test_the_open_items_and_the_checklist_name_the_four_policies():

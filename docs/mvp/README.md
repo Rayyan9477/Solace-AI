@@ -6,16 +6,18 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-27 18:02 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-27 20:35 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 to W5 are on the branch `claude/sleepy-bell-1va8qc`. The commit "W5 landed" (2026-12-27, 18:09 UTC) has all of it. `main` is `1a720d3` and is untouched. The owner merges the PR at the end.
-- **Evidence on the final tree:** all 28 unit suites 52,021 passed (the one red, `test_mvp_008 [.venv/x]`, comes from a worktree's linked `.venv`); coverage 88.6, every floor holds; container groups 3,899 passed; `solace_testing` 1,349; `tests/build` 471; live 166 of 166. No file and no test lost.
-- **No lane is running; none is unfinished.** Every patch in `exec-state/wip/` and `exec-state/pending/` has landed. Never apply one again.
-- **Tracker (set by the controller):** 331 of 334 done.
-- **Left, all for the owner:** WS-05.19 (AWS release gate; X-01, X-07); WS-12.13 and the removal half of WS-03.15 (delete unused files and settings).
-- **Before the launch (owner):** X-05; X-01 and X-07; X-06; the SMS provider under a BAA; the pilot user list. The mobile app is connected then. **After the launch:** X-15 and X-04.
-- **To rehearse on the staging host:** the restore checklist and the rollback.
-- **Resume:** nothing to restore; start with "Left, all for the owner" in `exec-state/HANDOVER.md`.
+- **Owner's words (18:59 UTC):** no pull request for now; prove that W1 to W5 are complete; hunt for critical bugs; prepare the scripts for AWS. No AWS run and no clinical sign-off for now.
+- **Phase:** W0 to W5 are on the branch `claude/sleepy-bell-1va8qc`. HEAD is `46701e5`. `main` is `1a720d3` and is untouched.
+- **Tracker (set by the controller):** 331 of 334 done; 1 in review; 1 in progress; 1 to do.
+- **Completeness audit:** 398 tasks checked; 360 with proof; 31 with a gap; 4 superseded; 3 for the owner. 97 real gaps, 8 important. About 50 of 768 unticked hand-offs were open.
+- **Bug hunt:** 14 important and 21 minor findings so far; a second round is still running.
+- **Running:** WS-03.F8 and WS-03.F9 (AWS); WS-12.F6; WS-13.F10; WS-14.F7; WS-11.F6.
+- **Waiting:** WS-13.F11, WS-08.F6, WS-06.F10, WS-04.F6, WS-17.F3, WS-15.F7, WS-01.F6 (image scan), WS-05.F5, WS-12.F7, WS-11.F7, WS-09.F6, WS-13.F12.
+- **First real image scan:** 182 findings, 84 with a fix.
+- **After the lanes:** join, full test round, live run, a release-gate rehearsal on local Docker, landing. No pull request.
+- **Owner only:** WS-05.19 (AWS; X-01, X-07); WS-12.13 and the removal half of WS-03.15; X-05; X-06; X-15 and X-04 after the launch.
 
 ## Progress
 

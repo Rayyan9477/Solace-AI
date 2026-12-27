@@ -6,11 +6,13 @@ Status values: `open`, `in progress`, `done`, `n/a`.
 
 ## Owner actions
 
+The AWS steps in their order, with what each one needs: the [first section of DEPLOY.md](../../infrastructure/aws-staging/DEPLOY.md#the-order-for-the-owner).
+
 | ID | Action | Decision | Needed by | Status | Updated | Notes |
 |---|---|---|---|---|---|---|
-| X-01 | Attach `infrastructure/aws-staging/solace-staging-deployer-policy.json` to the existing IAM user `MedCodex-Local` (option 2 in AWS-STAGING-IAM-SETUP.pdf). | D-25, D-09, D-12, D-04 | W4 (off-host backup target), W5 (release gate), go-live | `open` | 2026-11-02 | Owner: use the existing profile for now (2026-11-02). IAM simulation on 2026-10-19: only `bedrock:InvokeModel` and `bedrock:ListFoundationModels` allowed; CloudFormation, EC2, SSM, IAM role creation, S3, KMS and SES denied. |
+| X-01 | Grant the AWS access with the four policy files in `infrastructure/aws-staging/`: create the boundary, and attach the deployer, roles and host policies to the existing IAM user `MedCodex-Local`. `python -m deploy.aws stack grant` does it, then `check-grant` (DEPLOY.md 0.1 and 0.2). AWS-STAGING-IAM-SETUP.pdf is replaced: do not follow it. | D-25, D-09, D-12, D-04 | W4 (off-host backup target), W5 (release gate), go-live | `open` | 2026-12-27 | Owner: use the existing profile for now (2026-11-02). IAM simulation on 2026-10-19: only `bedrock:InvokeModel` and `bedrock:ListFoundationModels` allowed; CloudFormation, EC2, SSM, IAM role creation, S3, KMS and SES denied. |
 | X-02 | Accept the AWS BAA in AWS Artifact and record the date here. | D-04, D-12 | go-live (any real-user PHI to Bedrock or in SES alerts) | `done` | 2026-11-02 | Owner confirmed on 2026-11-02 that the BAA is in place. |
-| X-03 | Set up the SES sending identity: verify the domain with DKIM, request production access (leave the SES sandbox), and create the SES SMTP credentials, which go into the SOPS secrets. | D-12 | W5 staging, go-live | `open` | 2026-10-19 | Needs X-01. |
+| X-03 | Set up the SES sending identity: verify the domain with DKIM, request production access (leave the SES sandbox), and create the SES SMTP credentials, which go into the SOPS secrets. | D-12 | W5 staging, go-live | `open` | 2026-12-27 | Needs the owner's admin profile and the DNS of the domain: `stack mail`, later `smtp-credentials` (DEPLOY.md 0.3). Ask for production access early. |
 | X-04 | Name the clinical approver and complete the sign-off of D-05, D-06, D-21, D-22, D-28, D-29 (en-US resources) and D-30. | clinical set | go-live (W1 builds on the defaults) | `open` | 2026-11-24 | Still open at the W0 close. X-15 is the W1 entry slice of this. Owner, 2026-12-23: sign-off after a controlled launch instead of before go-live. |
 | X-05 | Name at least two on-call clinicians (primary and backup, with E.164 phone numbers) and the fallback mailbox. | D-13 | go-live | `open` | 2026-11-24 | Still open at the W0 close. The release-gate rehearsal uses synthetic clinicians. |
 | X-06 | Legal review of D-23 (consents), D-24 (erasure and retention), D-31 (go-live gate) and the BAA scope for D-04 and D-12. | legal set | go-live | `open` | 2026-10-19 |  |

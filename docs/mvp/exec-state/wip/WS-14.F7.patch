@@ -171,6 +171,94 @@ index 4cf8460..a78c165 100644
  | `error` = `oauth_failed` | The user cancelled, Google or this service did not answer as expected, or no account could be created from the Google identity | Start again once; if it ends the same way, do not retry, and offer registration with another address or support |
  
  Without a valid sign-in there is no address to go back to, so these two are JSON and no redirect:
+diff --git a/docs/mvp/exec-state/reports/WS-14.F7-report.md b/docs/mvp/exec-state/reports/WS-14.F7-report.md
+new file mode 100644
+index 0000000..b529204
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.F7-report.md
+@@ -0,0 +1,82 @@
++# WS-14.F7 report: admission, age, care team, phone, on call
++
++Base tree `1a3262cb3019beac20588af45ef01347614df977`; the head tree is in the lane result and `snapshots.log`. All five points and all six
++rulings of the brief are built. Nothing of the brief is left out. The live run (strict and dev) is the controller's.
++
++## What changed
++
++| Ruling | Change |
++|---|---|
++| 1 admission | `REGISTRATION_ADMISSION` (`open`, `list`); strict refuses to start without `list`. `UserService.create_user`, which password and Google share, stores the account with `INSERT ... SELECT ... WHERE EXISTS (admission)`. A refusal therefore makes the same trips to the database and the same encryption as a known address, and stores nothing, not even a dead row. The register answer is the same 202 without a mail; Google gets `account_unavailable`. Audit reason `address_not_admitted` |
++| 1 table | `022_registration_admission`: `number`, `email_hash`, `admitted_by`, `admitted_at`. FORCE row level security: a registration sees the one address that it names, an erasure the one of its own account, and only a transaction that names its operator, and acts for no user, sees or adds rows. `UPDATE` is revoked |
++| 1 command | `scripts/admissions.py` with `admit`, `withdraw`, `list`. Addresses from a file or stdin only; no output names one. The audit row is written inside the transaction, so without it nothing changes. A withdrawal says `account=exists` and that the account stays open. An erased account takes its admission with it |
++| 2 age | `ConsentType.AGE_18_OR_OLDER` (`age_18_or_older`) in `REQUIRED_CONSENTS`; no birth date |
++| 3 phone | `phone_e164` in `PUT` and `GET /users/me`; `""` removes it. In the encrypted column that was there; `GET /users/{id}` for clinicians does not show it. An erasure removes it as before. There is no other export than `GET /users/me` |
++| 4 care team | `DELETE` and `GET /api/v1/admin/assignments` (query parameters; `limit` 1 to 100, `offset`), admin with second factor, audit rows for change, read and refusal |
++| 5 on call | `DELETE /users/me` answers 409 `ON_CALL`; the answer of an on-call change that took the last primary off is 200 with `warning.code` `NO_PRIMARY_ON_CALL` instead of 204. Gauge `solace_on_call_primaries`, alert `NoPrimaryOnCall`, and the gauge is in `CrisisMetricMissing` |
++
++Brother of the same fault, fixed: `scripts.restore_list --also` joined two lists by adding up the assignments, so one that an admin ended between
++two restores would have come back as "missing". It now reads the ended ones from the audit trail.
++
++## Files
++
++- Source: `services/user-service/src/{api,api_auth,oauth,config,main}.py`, `src/domain/{service,entities,value_objects,on_call_cover}.py`,
++  `src/infrastructure/{repository,postgres_repository,admission_repository}.py`; `scripts/{admissions,provision_clinician,restore_list}.py`;
++  `migrations/versions/{021_personality_analytics (docstring),022_registration_admission}.py`; `src/solace_infrastructure/database/schema_check.py`;
++  `src/solace_testing/e2e.py`; `docker-compose.yml`, `docker-compose.prod.yml`, `deploy/env/env-contract.yaml`; `infrastructure/prometheus/`
++- Documents: `docs/api/auth.md`, `docs/API-HANDOFF.md`, `docs/KNOWN-LIMITATIONS.md`, `docs/release/PRR.md`,
++  `docs/runbooks/{alerting,backup-restore,clinician-onboarding}.md`, `services/user-service/README.md`
++- New tests: `services/user-service/tests/test_ws14_f7_{admission,care_team_and_on_call,on_call_cover,phone}.py`;
++  `tests/realinfra/accounts-roster-consent-erasure/test_ws14_f7_{admission,phone_and_assignments}_pg.py`
++- Existing tests, setup or the list that the change extends: user-service `fixtures`, `runtime_fakes`, `test_mvp_100_consent_gate`,
++  `test_mvp_103_admin_mfa`, `test_mvp_217_registration_contract`, `test_ws03_f7_after_a_restore`, `test_ws13_f5_access_and_account_audit`;
++  `tests/migrations/test_mvp_001_*`, `test_mvp_041_slot_chain`; `tests/bootstrap/test_mvp_036_alert_rules`; `tests/solace_testing/*`;
++  `test_ws03_f7_restore_checklist_real_pg`. `test_mvp_105_audit_events` lists the background tasks of the service: the new one is added
++- End-to-end, for the live run: `tests/e2e/test_w3_consent_oauth.py`, `tests/e2e/test_w3_privacy.py`, and every test that uses `make_user`
++
++## RED
++
++- Admission, unit: 15 failed, 3 passed (`['sam.stranger...', 'pat.admitted...'] == ['pat.admitted...']`; an `account_exists` mail; a Google code
++  instead of `account_unavailable`; strict started past the setting). Postgres: 25 failed (no table, no command)
++- Consents: 3 failed in user-service, 2 in the harness. The harness admits first: 2 failed
++- Care team and on call: 26 failed, 2 passed (405 for `DELETE` and `GET`; `delete_user` of a person on call answered success; 204 without a warning)
++- Phone: 15 failed, 1 passed (the field was dropped, the answer 200); Postgres 3 failed, 3 passed
++- Gauge: no module; rules: 3 failed (`KeyError: 'NoPrimaryOnCall'`)
++- Join of two restore lists: 1 failed in user-service and 1 on Postgres (the ended assignment came back)
++
++## GREEN and regression
++
++@@REGRESSION@@
++
++## Rulings (proposed)
++
++- The phone number of a clinician or admin cannot be changed through `PUT /users/me` (403 `PHONE_SET_BY_OPERATOR`) - crisis pages go to it, and
++  the runbook calls back on it before it resets a second factor, so a stolen session must not move it - a clinician with a new number needs an
++  operator, as today: no command changes a number yet.
++- A withdrawal deletes the row, and the audit trail keeps who and when - the list must hold no more of a person than it needs - the list alone does
++  not show past admissions.
++- The erasure of an account removes the admission - the blind index would keep the erased address linkable - a person who comes back has to be
++  admitted again.
++- Google answers `account_unavailable` to an address that is not admitted - the person proved the address, so nothing leaks, and `oauth_failed` would
++  invite a retry - the person is not told why and asks support.
++- The warning is for the change that takes the last primary off, not for every change while nobody is on call - the alert says the rest - an admin who
++  only puts a backup on call hears it from the alert.
++- An operator's erasure (`scripts.erase_accounts`) of a person on call is not refused - after a restore it repeats an erasure that was asked for - the
++  alert tells when it took the last primary.
++- `REGISTRATION_ADMISSION` is a literal in both compose files (`open`, `list`) - no env file can open a strict stack - a dev stack with a list needs an
++  override file.
++
++## Hand-offs
++
++- Controller, live run in strict and dev: all of `tests/e2e`, because `make_user` admits each address with `docker compose exec` in strict (a few
++  seconds for each user). The first alert of a stack without a clinician on call is now `NoPrimaryOnCall`, after 2 minutes.
++- WS-08.F6 works in `api_auth.py`, `oauth.py` and `docs/api/auth.md` too: join by hand; a migration of that lane is 023 on 022.
++- Release: run the migration first, then `scripts.admissions admit` before Caddy starts. Every account that exists has to give `age_18_or_older` before
++  it can chat again, so the clients must ask for it. Release user-service with the rules of Prometheus, or `CrisisMetricMissing` fires.
++- PRR, "Who is admitted": the line now says that the control exists; who is on the list is still the owner's.
++
++## Not verified
++
++- The end-to-end tests did not run here, nor a strict stack with the new setting.
++- The timing of a refusal is shown by equal database trips and equal hashing, not by a measurement.
++- Nobody reviewed the wording of the age statement or of the signup page (X-06).
 diff --git a/docs/release/PRR.md b/docs/release/PRR.md
 index 479b1e2..d8f6858 100644
 --- a/docs/release/PRR.md
@@ -1193,7 +1281,7 @@ index 9c49d0a..b448d0b 100644
      "/admin/erasure-requests/{request_id}",
      response_model=ErasureStatusResponse,
 diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
-index f4e9192..4c440be 100644
+index f4e9192..889c2e4 100644
 --- a/services/user-service/src/api_auth.py
 +++ b/services/user-service/src/api_auth.py
 @@ -31,7 +31,7 @@ from solace_security import audit_runtime
@@ -1201,7 +1289,7 @@ index f4e9192..4c440be 100644
  
  from .domain.entities import User, normalize_email, normalize_locale
 -from .domain.service import UserService
-+from .domain.service import STILL_ON_CALL, UserService
++from .domain.service import NOT_ADMITTED, STILL_ON_CALL, UserService
  from .domain.value_objects import clean_display_name
  from .infrastructure.jwt_service import (
      REAUTH_TOKEN_TTL_SECONDS,
@@ -1219,7 +1307,7 @@ index f4e9192..4c440be 100644
          background_tasks.add_task(_notify_account_exists, user_service, request_data.email)
          return RegisterResponse()
  
-+    if result.error_code == "NOT_ADMITTED":
++    if result.error_code == NOT_ADMITTED:
 +        request.state.account_row = {
 +            "outcome": AuditOutcome.DENIED, "action": _REGISTER, "reason_code": "address_not_admitted"}
 +        background_tasks.add_task(_write_account_row, request)
@@ -1367,7 +1455,7 @@ index 0000000..58258fe
 +            logger.warning("on_call_cover_unknown", error_type=type(exc).__name__)
 +        await asyncio.sleep(interval_seconds)
 diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
-index b9426fc..0a3b476 100644
+index b9426fc..a0b9fdc 100644
 --- a/services/user-service/src/domain/service.py
 +++ b/services/user-service/src/domain/service.py
 @@ -53,7 +53,7 @@ from .erasure import (
@@ -1379,7 +1467,14 @@ index b9426fc..0a3b476 100644
  
  if TYPE_CHECKING:
      from solace_events.service_plane import ServiceEventPlane
-@@ -90,6 +90,8 @@ CONSENT_RECORD_FAILED = "Consent could not be recorded"
+@@ -84,12 +84,15 @@ PASSWORD_CHANGE_FAILED = "Password change failed"  # noqa: S105 - a message, not
+ EMAIL_VERIFICATION_FAILED = "Email verification failed"
+ VERIFICATION_EMAIL_FAILED = "Verification email could not be sent"
+ PROVISIONING_FAILED = "The account could not be created"
++NOT_ADMITTED = "NOT_ADMITTED"  # the code of a registration that no operator admitted; no answer has it
+ ACCOUNT_SETUP_FAILED = "Account setup failed"
+ PREFERENCES_UPDATE_FAILED = "Preferences update failed"
+ CONSENT_RECORD_FAILED = "Consent could not be recorded"
  CONSENT_VERSION_MISMATCH = "This is not the current version of the document"
  ON_CALL_UPDATE_FAILED = "On-call update failed"
  CLINICIAN_NOT_ACTIVE = "The clinician's account is not active"
@@ -1388,7 +1483,7 @@ index b9426fc..0a3b476 100644
  
  # The roles only an operator can create (D-13), and how long their one-time set-password link works.
  PRIVILEGED_ROLES = frozenset({UserRole.CLINICIAN, UserRole.ADMIN})
-@@ -317,6 +319,7 @@ class UserService:
+@@ -317,6 +320,7 @@ class UserService:
          password_reset_store: PasswordResetTokenStore | None = None,
          strict: bool = False,
          consent_policy: ConsentPolicySettings | None = None,
@@ -1396,7 +1491,7 @@ index b9426fc..0a3b476 100644
      ) -> None:
          """
          Initialize user service.
-@@ -343,6 +346,7 @@ class UserService:
+@@ -343,6 +347,7 @@ class UserService:
              password_reset_store: The password reset links, which are erased with the account
              strict: Refuse an erasure that the other services would not hear of
              consent_policy: The document version that the required consents must have
@@ -1404,7 +1499,7 @@ index b9426fc..0a3b476 100644
          """
          self._user_repo = user_repository
          self._prefs_repo = preferences_repository
-@@ -363,6 +367,7 @@ class UserService:
+@@ -363,6 +368,7 @@ class UserService:
          self._password_resets = password_reset_store
          self._strict = strict
          self._consent_policy = consent_policy or ConsentPolicySettings()
@@ -1412,7 +1507,7 @@ index b9426fc..0a3b476 100644
  
          # GDPR right-to-erasure orchestrator (REV-17), built lazily on first use.
          self._user_data_erasure: UserDataErasure | None = None
-@@ -398,6 +403,8 @@ class UserService:
+@@ -398,6 +404,8 @@ class UserService:
            stored row, gives a known address the same result as a new one (MVP-217)
          - The user, the default preferences and the link to an external identity are saved together or not at all
            (MVP-106, WS-14.F4)
@@ -1421,7 +1516,7 @@ index b9426fc..0a3b476 100644
          - Password must already be hashed by caller
          - Initial status is PENDING_VERIFICATION
          - A one-time verification token is issued and emailed once the account is saved
-@@ -419,7 +426,7 @@ class UserService:
+@@ -419,7 +427,7 @@ class UserService:
          """
          # Imported here: infrastructure.repository imports this package.
          from ..infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
@@ -1430,7 +1525,7 @@ index b9426fc..0a3b476 100644
  
          new_id: UUID | None = None
          try:
-@@ -439,15 +446,17 @@ class UserService:
+@@ -439,15 +447,17 @@ class UserService:
              # Persist the user with default preferences and the link, in one transaction. Registration has
              # no authenticated request, and user_preferences is under per-user RLS, so the rows are
              # written as the new user (MVP-034, MVP-106).
@@ -1450,7 +1545,7 @@ index b9426fc..0a3b476 100644
                  )
  
              # Update statistics
-@@ -472,6 +481,12 @@ class UserService:
+@@ -472,6 +482,12 @@ class UserService:
  
              return CreateUserResult(success=True, user=saved_user)
  
@@ -1458,12 +1553,12 @@ index b9426fc..0a3b476 100644
 +            logger.info("registration_not_admitted")
 +            return CreateUserResult(
 +                error=REGISTRATION_FAILED,
-+                error_code="NOT_ADMITTED",
++                error_code=NOT_ADMITTED,
 +            )
          except DuplicateEntityError:
              # The unique index refused the address: it is known, or a signup at the same moment took it.
              return CreateUserResult(
-@@ -661,6 +676,8 @@ class UserService:
+@@ -661,6 +677,8 @@ class UserService:
          - Only allowed fields can be updated
          - Immutable fields (user_id, email, created_at) rejected
          - Status changes must follow state machine rules
@@ -1472,7 +1567,7 @@ index b9426fc..0a3b476 100644
  
          Args:
              user_id: User identifier
-@@ -681,7 +698,7 @@ class UserService:
+@@ -681,7 +699,7 @@ class UserService:
                  )
  
              # Filter to allowed fields
@@ -1481,7 +1576,7 @@ index b9426fc..0a3b476 100644
              filtered_updates = {
                  k: v for k, v in updates.items()
                  if k in allowed_fields and v is not None
-@@ -690,9 +707,13 @@ class UserService:
+@@ -690,9 +708,13 @@ class UserService:
              if not filtered_updates:
                  return UpdateUserResult(success=True, user=user)
  
@@ -1497,7 +1592,7 @@ index b9426fc..0a3b476 100644
  
              # Persist only these fields
              updated_user = await self._user_repo.update_profile(user_id, **filtered_updates)
-@@ -751,6 +772,14 @@ class UserService:
+@@ -751,6 +773,14 @@ class UserService:
              logger.warning("account_unreadable", user_id=str(user_id))
              return True
  
@@ -1512,7 +1607,7 @@ index b9426fc..0a3b476 100644
      async def delete_user(
          self,
          user_id: UUID,
-@@ -773,6 +802,8 @@ class UserService:
+@@ -773,6 +803,8 @@ class UserService:
            other services to erase, commit together or not at all (MVP-029).
          - Without a request repository or an event plane no other service would hear
            of it: refused in strict, before anything is erased; local only elsewhere.
@@ -1521,7 +1616,7 @@ index b9426fc..0a3b476 100644
          - An account whose PII cannot be decrypted is erased like any other.
          - All sessions should be revoked by caller.
          - An erasure that began and did not finish leaves an audit row too, never one of success (WS-13.F5). That goes
-@@ -798,6 +829,10 @@ class UserService:
+@@ -798,6 +830,10 @@ class UserService:
                      error_code="USER_NOT_FOUND",
                  )
  
@@ -1532,7 +1627,7 @@ index b9426fc..0a3b476 100644
              fanout = self._erasure_requests is not None and self._event_plane is not None
              if not fanout and self._strict:
                  logger.error("erasure_fanout_unavailable", user_id=str(user_id))
-@@ -1677,6 +1712,10 @@ class UserService:
+@@ -1677,6 +1713,10 @@ class UserService:
          """
          return await self._user_repo.list_on_call_roster()
  
@@ -1543,7 +1638,7 @@ index b9426fc..0a3b476 100644
      async def get_care_team(self, user_id: UUID) -> CareTeam | None:
          """
          A patient's assigned, ACTIVE clinicians for the crisis pager (IF-08).
-@@ -1826,11 +1865,18 @@ class UserService:
+@@ -1826,11 +1866,18 @@ class UserService:
  
          success = await self._user_repo.unassign_patient_from_clinician(clinician_id, patient_id)
          if not success:
@@ -1993,10 +2088,18 @@ index 1892fdb..ddf2a87 100644
          # (outside strict, already a failed readiness check) it would report a broken chain.
          if audit_runtime._runtime is not None:
 diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
-index 0dc8dbf..65c0f61 100644
+index 0dc8dbf..0a9f9b2 100644
 --- a/services/user-service/src/oauth.py
 +++ b/services/user-service/src/oauth.py
-@@ -978,7 +978,7 @@ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResol
+@@ -69,6 +69,7 @@ from .auth import (
+     open_session,
+ )
+ from .domain.entities import normalize_email
++from .domain.service import NOT_ADMITTED
+ from .domain.value_objects import DISPLAY_NAME_MAX_LENGTH, AccountStatus, clean_display_name
+ from .infrastructure.jwt_service import identity_backend, password_mark
+ from .infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
+@@ -978,7 +979,7 @@ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResol
          "link_required", user_id=existing.user_id, password_mark=password_mark(existing.password_hash))
  
  
@@ -2005,7 +2108,7 @@ index 0dc8dbf..65c0f61 100644
      """The row of an account that Google made or of an address that it confirmed, with the codes of a registration and of
      verify-email (WS-13.F6). Waits for it a second at most: the browser is in the middle of a sign-in."""
      await bounded(audit_auth_event(
-@@ -1030,6 +1030,9 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
+@@ -1030,6 +1031,9 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
  
      The audit row of the account is written at once: a later step can fail, and nobody need come for the code. It says
      that the address is verified too, which has no row of its own here.
@@ -2015,18 +2118,18 @@ index 0dc8dbf..65c0f61 100644
      """
      password_hash = await svc.password_service.hash_password_async(secrets.token_urlsafe(32))
      result = await svc.user_service.create_user(
-@@ -1042,6 +1045,9 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
+@@ -1042,6 +1046,9 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
      if result.success:
          await _audit_account(AuditOutcome.SUCCESS, "account_created", action=_CALLBACK, user_id=result.user.user_id)
          return await _mark_email_verified(svc, result.user)
-+    if result.error_code == "NOT_ADMITTED":
++    if result.error_code == NOT_ADMITTED:
 +        await _audit_account(AuditOutcome.DENIED, "address_not_admitted", action=_CALLBACK, user_id=None)
 +        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This address may not register")
      if result.user_id is not None:  # the insert was begun, and its answer may be all that was lost
          await _audit_unconfirmed_account(svc, identity, result.user_id)
      return None
 diff --git a/services/user-service/tests/fixtures.py b/services/user-service/tests/fixtures.py
-index 9a37248..702ebe4 100644
+index 9a37248..6c9c3bd 100644
 --- a/services/user-service/tests/fixtures.py
 +++ b/services/user-service/tests/fixtures.py
 @@ -23,12 +23,14 @@ from src.domain.erasure import ErasureRepeat, ErasureStatus, ServiceCompletion
@@ -2086,7 +2189,15 @@ index 9a37248..702ebe4 100644
              user.updated_at = _now()
              return user.model_copy()
  
-@@ -344,6 +352,14 @@ class InMemoryUserRepository(UserRepository):
+@@ -236,6 +244,7 @@ class InMemoryUserRepository(UserRepository):
+                 return False
+             times = (user.deleted_at, user.updated_at)
+             self._users_by_email.pop(user.email.lower(), None)
++            self.admitted.discard(user.email.lower())
+             user.soft_delete()
+             if times[0] is not None:
+                 user.deleted_at, user.updated_at = times
+@@ -344,6 +353,14 @@ class InMemoryUserRepository(UserRepository):
              self._assignments[clinician_id].add(patient_id)
              return True
  
@@ -2155,6 +2266,38 @@ index ab146c0..a1804d4 100644
  
  
  def _token(mfa: object, role: str = "admin") -> dict[str, str]:
+diff --git a/services/user-service/tests/test_mvp_105_audit_events.py b/services/user-service/tests/test_mvp_105_audit_events.py
+index 3091930..f578994 100644
+--- a/services/user-service/tests/test_mvp_105_audit_events.py
++++ b/services/user-service/tests/test_mvp_105_audit_events.py
+@@ -659,7 +659,7 @@ async def test_mvp_105_the_service_checks_the_audit_chain_until_it_stops(monkeyp
+     _lifespan_on(monkeypatch, runtime)
+     async with main.lifespan(FastAPI()):
+         await asyncio.wait_for(started.wait(), 2)
+-        assert list(runtime._background_tasks) == ["audit_chain_verifier"]
++        assert list(runtime._background_tasks) == ["on_call_cover", "audit_chain_verifier"]
+         assert runtime.dead_background_task() is None
+         task = runtime._background_tasks["audit_chain_verifier"]
+     assert task.done() and events == ["stopped by its event", "pool closed"]
+@@ -669,4 +669,4 @@ async def test_mvp_105_without_an_audit_configuration_no_verifier_reports_a_brok
+     runtime = fake_runtime(redis=None, environment="development")
+     _lifespan_on(monkeypatch, runtime)
+     async with main.lifespan(FastAPI()):
+-        assert runtime.background_tasks == {}
++        assert set(runtime.background_tasks) == {"on_call_cover"}  # which reads the roster (WS-14.F7)
+diff --git a/services/user-service/tests/test_mvp_217_registration_contract.py b/services/user-service/tests/test_mvp_217_registration_contract.py
+index dafb696..a44bc38 100644
+--- a/services/user-service/tests/test_mvp_217_registration_contract.py
++++ b/services/user-service/tests/test_mvp_217_registration_contract.py
+@@ -610,6 +610,8 @@ async def test_mvp_221_a_profile_update_stores_the_normalized_locale():
+ class _HarnessStack:
+     """The auth site of an E2E stack, answered by the identity app in this process."""
+ 
++    config = SimpleNamespace(profile="dev")
++
+     def __init__(self, client: TestClient) -> None:
+         self._client = client
+ 
 diff --git a/services/user-service/tests/test_ws03_f7_after_a_restore.py b/services/user-service/tests/test_ws03_f7_after_a_restore.py
 index 965d830..7bb7f89 100644
 --- a/services/user-service/tests/test_ws03_f7_after_a_restore.py
@@ -2805,10 +2948,10 @@ index 0000000..46026d1
 +        await asyncio.gather(task, return_exceptions=True)
 diff --git a/services/user-service/tests/test_ws14_f7_phone.py b/services/user-service/tests/test_ws14_f7_phone.py
 new file mode 100644
-index 0000000..6bd33d0
+index 0000000..105cb80
 --- /dev/null
 +++ b/services/user-service/tests/test_ws14_f7_phone.py
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,130 @@
 +"""WS-14.F7: a person gives, reads and removes their own phone number, and a crisis page has it only with their consent."""
 +from __future__ import annotations
 +
@@ -2818,7 +2961,14 @@ index 0000000..6bd33d0
 +
 +import jwt
 +import pytest
-+from identity_testkit import SECRET, bearer, build_identity_app, client_for, install_audit_spy, seed_user
++from identity_testkit import (
++    SECRET,
++    bearer,
++    build_identity_app,
++    client_for,
++    install_audit_spy,
++    seed_user,
++)
 +from structlog.testing import capture_logs
 +
 +from solace_security import middleware as mw
@@ -3632,6 +3782,18 @@ index 3dc729f..0446c13 100644
      alone = await host.list_since(since)
      assert alone["erased"] == [] and str(stolen.id) not in {row["user_id"] for row in alone["credentials"]}  # the trap
      both = await host.list_since(since, "--also", "-", stdin=first)
+diff --git a/tests/solace_security/test_mvp_055_codec_adoption.py b/tests/solace_security/test_mvp_055_codec_adoption.py
+index 110732a..fb9f12e 100644
+--- a/tests/solace_security/test_mvp_055_codec_adoption.py
++++ b/tests/solace_security/test_mvp_055_codec_adoption.py
+@@ -61,6 +61,7 @@ CLEAR_STORES = {
+     "services/notification-service/src/infrastructure/crisis_alert_repository.py": "ids, codes, hashes and times",
+     "services/notification-service/src/infrastructure/delivery_repository.py": "ids, codes and hashes; no caller gives a title",
+     "services/orchestrator_service/src/infrastructure/thread_registry.py": "ids and the channel",
++    "services/user-service/src/infrastructure/admission_repository.py": "the blind index of an address, who admitted it and when",
+     "services/user-service/src/infrastructure/oauth_account_repository.py": "ids; the email column is always NULL",
+     "services/user-service/src/password_reset.py": "the user's id, the hash of a one-time token, and times",
+ }
 diff --git a/tests/solace_testing/test_mvp_039_crisis_helpers.py b/tests/solace_testing/test_mvp_039_crisis_helpers.py
 index c9132d0..90bef16 100644
 --- a/tests/solace_testing/test_mvp_039_crisis_helpers.py

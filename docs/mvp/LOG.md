@@ -11,6 +11,18 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-27 (20:35 UTC): final round after W5 under way; completeness audit and bug hunt done in part; lanes for W1 to W5 gaps running
+- Owner's words (18:59 UTC): no pull request for now; prove that W1 to W5 are complete; hunt for critical bugs; prepare the scripts for AWS. No AWS run and no clinical sign-off for now.
+- HEAD `46701e5` ("Final round after W5 under way"). Tracker (set by the controller): 331 of 334 done; 1 in review; 1 in progress; 1 to do.
+- Completeness audit (`reviews/final-round/completeness-audit.json`): 398 tasks checked; 360 with proof; 31 with a gap; 4 superseded; 3 for the owner. 97 real gaps, 8 important. Of 768 unticked hand-offs, about 50 were open.
+- Bug hunt (`reviews/final-round/bug-hunt.json`): 14 important and 21 minor findings so far. The area "tests" and a second round are still running (`wf_854c8fab-e99`).
+- Running: WS-03.F8 and WS-03.F9 (AWS); WS-12.F6; WS-13.F10; WS-14.F7; WS-11.F6.
+- Waiting, in this order: WS-13.F11; WS-08.F6; WS-06.F10; WS-04.F6; WS-17.F3; WS-15.F7; WS-01.F6 (image scan); WS-05.F5 (after WS-03.F8); WS-12.F7; WS-11.F7; WS-09.F6; WS-13.F12 (after WS-13.F10 and WS-13.F11). Briefs in `exec-state/briefs/`.
+- First real image scan (`reviews/final-round/scan/`): 182 findings, 84 with a fix.
+- Resume: `exec-state/wip/README.md` names each running lane, its base and its patch.
+- After the lanes: join; full test round; live run; a release-gate rehearsal on local Docker; landing. No pull request.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-27 (18:02 UTC): W0 to W5 on the branch; no lane running; 331 of 334 done; left only for the owner
 - HEAD `689f344` (18:02 UTC, the last progress save). The W5 landing commit follows at about 18:09 UTC. `main` is `1a720d3` and is untouched; the owner merges the PR at the end.
 - Evidence on the final tree (controller): all 28 unit suites 52,021 passed; the one red, `test_mvp_008 [.venv/x]`, comes from the linked `.venv` of a worktree. Coverage 88.6; every floor holds. Container groups 3,899 passed; `solace_testing` 1,349; `tests/build` 471; live 166 of 166. No file and no test lost.
