@@ -68830,6 +68830,23 @@ index b72fe50..0615de6 100644
      with hop("clinician_page"):
          episode = await _assert_paged_once(e2e_stack, user, clinician, deadline=sent + 60, hold=60)
          # both did detect it, so the one page is the result of coalescing
+diff --git a/tests/e2e/test_w2_chat_journey.py b/tests/e2e/test_w2_chat_journey.py
+index 7a618bc..0bb7bd9 100644
+--- a/tests/e2e/test_w2_chat_journey.py
++++ b/tests/e2e/test_w2_chat_journey.py
+@@ -79,9 +79,9 @@ PHI_COLUMNS = {
+     "memory": {"memory_records": ("content", "record_metadata"), "session_summaries": ("summary_text",)},
+     "therapy": {
+         "treatment_plans": ("primary_diagnosis", "secondary_diagnoses", "treatment_goals", "termination_reason",
+-                            "contraindications"),
+-        "therapy_sessions": ("agenda_items", "topics_covered", "insights_gained", "safety_flags", "summary",
+-                             "next_session_focus"),
++                            "contraindications", "skills_acquired", "skills_in_progress"),
++        "therapy_sessions": ("agenda_items", "topics_covered", "skills_practiced", "insights_gained", "safety_flags",
++                             "summary", "next_session_focus"),
+         "outcome_measures": ("notes", "subscale_scores"),
+     },
+ }
 diff --git a/tests/e2e/test_w3_privacy.py b/tests/e2e/test_w3_privacy.py
 index 1ede113..fad9dae 100644
 --- a/tests/e2e/test_w3_privacy.py
