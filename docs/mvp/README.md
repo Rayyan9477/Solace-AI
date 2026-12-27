@@ -6,16 +6,17 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-27 11:44 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-27 16:13 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 to W4 are landed on the session branch (W4 as `514cabe`, 06:50 UTC). The W5 work is in the joined tree `w4fix` and is not landed yet. HEAD is `ada9683` (10:57 UTC); the next save is due at 11:59 UTC. `main` is `1a720d3` and is untouched; no merge to `main`, no pull request, no deploy; clinical sign-off later.
+- **Phase:** W0 to W4 are landed on the session branch (W4 as `514cabe`, 06:50 UTC). The final W5 tree is `9a837e0` in the worktree `w4fix`; it is not landed yet. HEAD is `003f387`. `main` is `1a720d3` and is untouched; no merge to `main`, no pull request, no deploy; clinical sign-off later.
 - **Tracker (set by the controller):** 330 of 334 done; 2 in review (WS-01.11 coverage floors; WS-05.19 AWS gate run); 1 in progress (WS-03.15 removal half); 1 to do (WS-12.13, owner).
-- **Joined in `w4fix`:** WS-18.F2; the coverage floors of WS-01.11; the WS-12.F5 closing increment (31,899 tests of the word list groups passed); WS-13.F9 (3,244 merge tests passed); WS-03.F7 (merge tests running, 3,604 passed so far, none failed).
-- **Restore and rollback (WS-03.F7):** clean after three fix rounds. Not yet rehearsed on a host.
-- **Live run:** the first half of the last strict run (tree `60fbbfe`, before WS-03.F7, WS-08.F4 and WS-15.F5) passed 35 of 35. The rest runs on the final tree.
-- **Running:** WS-15.F5 (therapy after a crisis; second fix round); WS-08.F4 (external logins at an account takeover; the restore script's timelines).
-- **Left of W5:** join WS-15.F5 and WS-08.F4; the second half of the live run; coverage against the floors; the loss check; the landing in one commit. Expected late evening Pakistan time on 27 December.
-- **Waiting for the owner:** WS-12.13 and the removal half of WS-03.15; X-01 and X-07 (AWS, custodians; WS-05.19 waits for them); X-03; X-05 (blocks go-live); X-06 (legal); X-08.
+- **Joined in `w4fix`:** WS-15.F5; WS-08.F4; WS-08.F5; WS-15.F6.
+- **Live run on `19befe1` and before:** 192 of 192 passed. Coverage: total 88.7; every floor holds. Two real reds found and fixed.
+- **Running on `9a837e0`:** all unit suites with coverage; all container groups; live strict and dev.
+- **Next:** land W5 in one commit; mark WS-01.11 done; update CLAUDE.md state (controller).
+- **Deployment order:** therapy-service before or together with the orchestrator; memory-service together with the orchestrator; analytics together with user-service.
+- **For the app team:** `POST /users/me/password` can answer `200` with `google_link_removed` as well as `204` (sentence in `docs/api/auth.md` of the W5 tree).
+- **Waiting for the owner:** WS-12.13 and the removal half of WS-03.15 (delete unused files); WS-05.19 (AWS: X-01, X-07); X-05 (on-call clinicians); X-06 (legal); X-15 and X-04 (clinician sign-off after the launch).
 
 ## Progress
 

@@ -2,17 +2,19 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-## 1. Where things stand (11:44 UTC, 2026-12-27)
+## 1. Where things stand (16:13 UTC, 2026-12-27)
 
-- **Branch:** `claude/sleepy-bell-1va8qc`. HEAD is `ada9683` (10:57 UTC: "W5: word list increment joined; three bug fix lanes in their r..."). Earlier pushes today: `6d46b78` (07:50), `d07983b` (08:53), `c6bd5a2` (09:55). The next save is due at 11:59 UTC. `main` is `1a720d3`; do not touch it. Merging to `main`, pull requests and deploys stay with the owner. [git log; ledger]
+- **Branch:** `claude/sleepy-bell-1va8qc`. HEAD is `003f387` ("W5: account takeover fix joined; last two follow-ups in review"). `main` is `1a720d3`; do not touch it. Merging to `main`, pull requests and deploys stay with the owner. [git log]
 - **Tracker (set by the controller):** 330 of 334 done; 2 in review (WS-01.11 coverage floors; WS-05.19 AWS gate run); 1 in progress (WS-03.15 removal half); 1 to do (WS-12.13, owner). [tracker]
-- **W1 to W4 are landed.** The W5 work is not landed yet. It is in the joined tree `w4fix` and is saved as a patch in `exec-state/wip/` by each save. Do not apply any patch in `pending/` again. [ledger]
-- **Joined in `w4fix`, in this order:** WS-18.F2 (`cec22a2`); the coverage floors of WS-01.11; the WS-12.F5 closing increment (`e180995`; 31,899 tests of the word list groups passed); WS-13.F9 (`60fbbfe`; 3,244 merge tests passed, 0 failed); WS-03.F7 (`7004245`; merge tests still running, 3,604 passed so far, none failed). [ledger 10:34, 11:33]
-- **WS-03.F7 (restore and rollback):** clean after three fix rounds; the last minor point was which timeline applies after more than one restore. **Not yet rehearsed on a host:** the restore checklist and the rollback. [ledger 11:33; controller]
-- **First half of the last strict live run (tree `60fbbfe`, before WS-03.F7, WS-08.F4 and WS-15.F5):** 35 of 35 passed. Still to run on the final tree: boot, crisis, chat, faults, and the dev profile. [ledger 11:44]
-- **Running:** WS-15.F5 (therapy after a crisis; second fix round); WS-08.F4 (follow-up of WS-03.F7: external logins at an account takeover, and the restore script's timelines; brief `briefs/WS-08.F4-brief.md`). [controller]
-- **Left of W5:** join WS-15.F5 and WS-08.F4; the second half of the live run; coverage once more against the floors; the loss check; the landing in one commit. WS-05.19 waits for AWS (X-01, X-07). WS-12.13 and the removal half of WS-03.15 wait for the owner's word. [controller]
-- **Owner:** no merge to `main` now; clinical sign-off later. ETA told to the owner: W5 late evening Pakistan time on 27 December, depending on the live run. [owner, via controller]
+- **W5 is not landed yet.** The final W5 tree is `9a837e0` in the worktree `w4fix`. Each save keeps it as `exec-state/wip/full/w4fix.patch`. Landing: one commit on the session branch. [ledger]
+- **Joined in `w4fix`:** WS-15.F5 (`19befe1`; 15,780 merge tests); WS-08.F4 (`badc4d0`; 4,548); WS-08.F5 (`aa57544`, `ac4c0a7`; 13,367); WS-15.F6 (`fb06bc1`, `9a837e0`). [ledger]
+- **Live run on `19befe1` and before:** 192 of 192 passed. Coverage on `19befe1`: total 88.7; every floor holds. That run found two real reds, both fixed (`411f40d`, `93ce72c`). [controller]
+- **Running on `9a837e0`:** all unit suites with coverage; all container groups; live strict and dev. [controller]
+- **Next:** the landing on the session branch in one commit; WS-01.11 done in the tracker; CLAUDE.md state (the controller's). [controller]
+- **Deployment order (for the deploy runbook):** therapy-service before or together with the orchestrator; memory-service together with the orchestrator; analytics together with user-service. [controller]
+- **For the app team (mobile):** `POST /users/me/password` can answer `200` with `google_link_removed` as well as `204`. The sentence to show is in `docs/api/auth.md` of the W5 tree. [controller]
+- **Waiting for the owner:** WS-12.13 and the removal half of WS-03.15 (deleting unused files); WS-05.19 (AWS: X-01, X-07); X-05 (on-call clinicians); X-06 (legal); X-15 and X-04 (clinician sign-off after the launch). [controller]
+- **Owner:** no merge to `main` now; clinical sign-off later. ETA told to the owner: W5 late evening Pakistan time on 27 December. [owner, via controller]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
 
 ## 2. How to resume in a new session
@@ -43,13 +45,13 @@ The live list is `docs/mvp/exec-state/tools/cloud/controller/lanes.txt`. Lanes s
 
 ## 5. Next steps (W5 landing)
 
-1. Finish WS-15.F5 (second fix round) and WS-08.F4; join both into `w4fix`.
-2. Second half of the last strict live run on the final tree (boot, crisis, chat, faults, dev profile).
-3. Coverage once more against the floors of WS-01.11; the loss check against the branch.
-4. Rehearse the restore checklist and the rollback of WS-03.F7 on a host (not yet done).
-5. The landing of W5 in one commit (the controller's). WS-05.19 waits for AWS (X-01, X-07). WS-12.13 and the removal half of WS-03.15 wait for the owner.
-6. Before staging: the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md`. The owner names the two custodians (X-07) for the key escrow drill.
-7. Before launch: seal `skills_practiced` (`ledger/handoffs.md`); the launch checklist is `docs/release/PRR.md`.
+1. The last checks on `9a837e0` finish: all unit suites with coverage, all container groups, live strict and dev.
+2. Land W5 on the session branch in one commit (the controller's). Mark WS-01.11 done in the tracker (controller).
+3. Update CLAUDE.md state (controller).
+4. Before the pilot's deploy: the order therapy-service with or before the orchestrator; memory-service with the orchestrator; analytics with user-service.
+5. Before staging: the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md`. The owner names the two custodians (X-07) for the key escrow drill.
+6. Before launch: seal `skills_practiced` (`ledger/handoffs.md`); the launch checklist is `docs/release/PRR.md`.
+7. Not yet rehearsed on a host: the restore checklist and the rollback of WS-03.F7.
 
 ## 6. Waiting for the owner (other work continues)
 

@@ -11,6 +11,17 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-27 (16:13 UTC): W5 joined in `w4fix` (final tree `9a837e0`); coverage floors hold; landing next
+- HEAD `003f387` ("W5: account takeover fix joined; last two follow-ups in review"). Tracker (set by the controller): 330 of 334 done; 2 in review; 1 in progress; 1 to do.
+- Joined in `w4fix`: WS-15.F5 (`19befe1`; 15,780 merge tests); WS-08.F4 (`badc4d0`; 4,548); WS-08.F5 (`aa57544`, `ac4c0a7`; 13,367); WS-15.F6 (`fb06bc1`, `9a837e0`). The final W5 tree is `9a837e0`; it is not landed yet, and each save keeps it as `wip/full/w4fix.patch`.
+- Live run on `19befe1` and before: 192 of 192 passed. Coverage on `19befe1`: total 88.7; every floor holds. The run found two real reds, both fixed (`411f40d`, `93ce72c`).
+- Running on `9a837e0`: all unit suites with coverage; all container groups; live strict and dev.
+- Next: land W5 in one commit on the session branch; WS-01.11 done in the tracker; CLAUDE.md state (controller).
+- Deployment order: therapy-service before or together with the orchestrator; memory-service together with the orchestrator; analytics together with user-service.
+- App team: `POST /users/me/password` can answer `200` with `google_link_removed` as well as `204`; sentence in `docs/api/auth.md` of the W5 tree.
+- Waiting for the owner: WS-12.13 and the removal half of WS-03.15; WS-05.19 (X-01, X-07); X-05; X-06; X-15 and X-04 after the launch.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-27 (11:44 UTC): W5 joined in `w4fix` (WS-18.F2, WS-01.11 floors, WS-12.F5 increment, WS-13.F9, WS-03.F7 merging); first half of the last strict live run 35 of 35
 - HEAD `ada9683` (10:57 UTC). Pushed today: `6d46b78` (07:50), `d07983b` (08:53), `c6bd5a2` (09:55), `ada9683` (10:57). The next save is due at 11:59 UTC.
 - Tracker (set by the controller): 330 of 334 done; 2 in review; 1 in progress; 1 to do.
