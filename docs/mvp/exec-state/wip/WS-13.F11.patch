@@ -290,10 +290,10 @@ index 4cf8460..ab4f09b 100644
  | 503 | `HTTP_503` | The service is starting or stopping | Try again |
 diff --git a/docs/mvp/exec-state/reports/WS-13.F11-report.md b/docs/mvp/exec-state/reports/WS-13.F11-report.md
 new file mode 100644
-index 0000000..fc5c8b2
+index 0000000..32d2169
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-13.F11-report.md
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,121 @@
 +# WS-13.F11: the public edge of notification-service
 +
 +Base tree `bb6db7260b796bdec8f23dee7af2f86fc0ff9af4`.
@@ -373,13 +373,15 @@ index 0000000..fc5c8b2
 +## Fix round 1
 +
 +All four findings are closed. The RED runs used a copy of the reviewed tree `725efaf3` with the new tests.
++The work was paused after the fixes; on 2026-12-28, after a restart of the machine, RED and GREEN were run again: 14 of 32 cases of
++`test_ws13_f11_crisis_alert_limits.py` and 15 of 22 real-infrastructure cases fail on the copy, all pass here.
 +
 +- **CRITICAL-1, requests that the limiter did not count.** The Caddyfile now answers 404 itself to every spelling of the path other than the exact one, compared as it was sent. Only a real preflight (`Origin` and `Access-Control-Request-Method`) skips the limiter; any other `OPTIONS` counts, in every service. One more way was found: a WebSocket upgrade got an instant 403 and was never counted, so the edge now takes the `Upgrade` header away on this route.
 +  - RED: 10 of 12 ways through Caddy were never refused. GREEN: 12 of 12.
 +- **CRITICAL-2, load that looked like an outage.** The process counts the auth and crisis-alert routes itself (60 s windows, at most 100000 callers) and refuses a caller over the limit without asking Redis. With Redis down, the crisis-alert routes keep this limit. Chat messages are never counted there. The auth routes had the same fault: with 2500 logins open, 11972 answers of a flood were 503.
-+  - RED on a real Redis, 2500 connections: 5359 links let through. GREEN: 60.
++  - RED on a real Redis, 2500 connections: 5359 links let through (2500 in the second run). GREEN: 60 (both runs).
 +- **CRITICAL-3, memory of refusals that are held.** They share 160 MB: 32 KB each and up to 128 KB for the body. Without room the 429 goes out at once with `Connection: close`. There is no limit for each address: when one address takes all the room, a refused caller at another one only gets the answer sooner. The edge answers 413 to a declared length of 30000 bytes or more, so it never reaches the service.
-+  - RED through Caddy, 3000 bodies of 990 KB: 247 MB more. GREEN: 0 MB more.
++  - RED through Caddy, 3000 bodies of 990 KB: 247 MB more (174 MB in the second run). GREEN: 0 MB more (both runs).
 +  - Directly on uvicorn 3000 such bodies take 400 MB also without the delay, because the server reads them before the app runs. So the edge has to stop them, and the test goes through Caddy.
 +- **SPEC-1, the audit row of a change that was never tried.** Closed in the store, because ruling 5 leaves the handlers alone. The lookups queue apart, and only the first of them waits for a turn. An acknowledgement, which comes with a link that was just found, waits behind at most that one and does not give up. The two connections stay the limit for all.
 +  - RED: 503 and a row `change_unconfirmed`. GREEN: 200 and the row of the acknowledgement.
@@ -397,7 +399,7 @@ index 0000000..fc5c8b2
 +| POST, chunked, 512 KB, 2000 connections | 429 | 6407 / 6407 |
 +| Preflight | 400 | 1748 / 1819 |
 +
-+The probe of CRITICAL-2 on a real Redis with 4000 connections: at most 60 passed, and the link of a clinician at another address took 10 ms in the median (1.2 s at most), 22 of 22 answered.
++This table and the probe with 4000 connections are of the first run and were not repeated. The probe of CRITICAL-2 on a real Redis with 4000 connections: at most 60 passed, and the link of a clinician at another address took 10 ms in the median (1.2 s at most), 22 of 22 answered.
 +
 +### Left open, in KNOWN-LIMITATIONS 2.7
 +

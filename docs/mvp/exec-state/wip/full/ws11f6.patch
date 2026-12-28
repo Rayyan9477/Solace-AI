@@ -84,7 +84,7 @@ index fd365dd..11ec5fd 100644
        <<: [*app-env, *data-plane-env, *llm-env]
        ORCHESTRATOR_ENVIRONMENT: ${ENVIRONMENT:-development}
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 222f7c3..7788133 100644
+index 222f7c3..b0ad68d 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -1713,6 +1713,28 @@ therapy.
@@ -129,7 +129,7 @@ index 222f7c3..7788133 100644
 +  conversations that have the watch already go on with it until their own end. So a client that sends no `thread_id`, and starts
 +  a new conversation with every message, is watched as well, for 3 messages and 30 minutes. A refused message at HIGH or CRITICAL does the same. A
 +  message that came in before the crisis is not one after it. In a batch, the messages that waited for their turn while
-+  the crisis was answered are after it; the one that began beside the crisis is not, so in another conversation its reply
++  the crisis was answered are after it; one that began beside the crisis is not, so in another conversation its reply
 +  does not have the resources. The crisis reply in the same answer has them. A conversation that had a crisis of its own
 +  keeps that one too, and the therapy service is still told of it. The process of the orchestrator remembers this, not the
 +  database: after a restart only the conversations that had the watch already go on with it, and the therapy service with
@@ -7907,10 +7907,10 @@ index 0000000..5d93b47
 +    assert all(FOOTER in turn.response_text for turn in turns) and turns[-1].crisis_watch_until is None
 diff --git a/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py b/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py
 new file mode 100644
-index 0000000..22d4ade
+index 0000000..87f11a3
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f6_thread_and_session.py
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,359 @@
 +"""WS-11.F6: the watch reaches the conversation that the client named, and the binding of a thread names its session."""
 +from __future__ import annotations
 +
@@ -8223,7 +8223,6 @@ index 0000000..22d4ade
 +
 +async def test_ws_11_f6_a_batch_reads_two_halves_that_run_in_their_order(batch):
 +    assert await batch(at_once=1) == ([False, True], 1)
-+
 +
 +
 +# --- a batch that holds a crisis: the messages that waited for their turn behind it are after it ----------------------
@@ -9003,7 +9002,7 @@ index 0000000..77f6764
 +    deploy = " ".join((REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8").split())
 +    assert f"orchestrator-service can need up to {grace} seconds" in deploy
 diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
-index 010e7e6..59f1cfa 100644
+index 010e7e6..0bc2678 100644
 --- a/tests/clinical/test_ws12_f2_clinical_record.py
 +++ b/tests/clinical/test_ws12_f2_clinical_record.py
 @@ -16,6 +16,7 @@ from langgraph.checkpoint.memory import InMemorySaver
@@ -9048,7 +9047,7 @@ index 010e7e6..59f1cfa 100644
 +    "conversations, and the 30 minutes have passed; and at the latest 24 hours after these 30 minutes",
 +    "So a client that sends no `thread_id`, and starts a new conversation with every message, is watched as well, for 3 "
 +    "messages and 30 minutes. A refused message at HIGH or CRITICAL does the same.",
-+    "In a batch, the messages that waited for their turn while the crisis was answered are after it; the one that began "
++    "In a batch, the messages that waited for their turn while the crisis was answered are after it; one that began "
 +    "beside the crisis is not",
 +    "after a restart only the conversations that had the watch already go on with it",
 +    # Two messages that are one sentence

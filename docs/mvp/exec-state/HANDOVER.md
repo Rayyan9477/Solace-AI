@@ -2,7 +2,7 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-> **PAUSED on the owner's word (2026-12-28, 01:06 UTC). This block is newer than the sections below.** The branch holds the landed W0 to W5 (`05d9c47`); the
+> **Final round: paused 2026-12-28 01:06 UTC, RESUMED 18:17 UTC on the owner's word (the machine had been restarted; nothing was lost). This block is newer than the sections below.** The branch holds the landed W0 to W5 (`05d9c47`); the
 > fixes of the final round are not landed, they are saved as patches.
 >
 > - **Joined, not landed:** worktree `w4fix` (`wip/full/w4fix.patch`): WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7. First on resume: the 8 merge test

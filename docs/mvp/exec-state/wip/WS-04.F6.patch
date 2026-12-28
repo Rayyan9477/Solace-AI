@@ -1,3 +1,132 @@
+diff --git a/.github/workflows/cd.yml b/.github/workflows/cd.yml
+index 92eb031..3fe84d9 100644
+--- a/.github/workflows/cd.yml
++++ b/.github/workflows/cd.yml
+@@ -1,7 +1,7 @@
+ name: CD
+ 
+ # Continuous Delivery: builds and publishes container images to GitHub Container
+-# Registry (ghcr.io) on release tags or manual dispatch, and prepares deployment artifacts.
++# Registry (ghcr.io) on release tags or manual dispatch, after the unit suites and the supply-chain gate have passed.
+ 
+ "on":
+   push:
+@@ -66,10 +66,96 @@ jobs:
+         run: |
+           echo "images=$(python scripts/ci/build_images.py --list-json --all | python -c "import json,sys;print(json.dumps([i['name'] for i in json.load(sys.stdin)]))")" >> "$GITHUB_OUTPUT"
+ 
++  # Nothing is pushed before these two have passed for the same commit, as the jobs "Unit" and "Supply chain" of ci.yml do it.
++  # The tests that need containers and the end-to-end run stay with CI and the release gate (docs/release/PRR.md).
++  tests:
++    name: Unit tests
++    runs-on: ubuntu-latest
++    if: github.event_name == 'push' || github.event.inputs.publish_images == 'true'
++    env:
++      ENVIRONMENT: test
++      KAFKA_ENABLED: "false"
++      LOG_LEVEL: WARNING
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Set up Python
++        uses: actions/setup-python@v5
++        with:
++          python-version: ${{ env.PYTHON_VERSION }}
++
++      - name: Cache uv dependencies
++        uses: actions/cache@v4
++        with:
++          path: ~/.cache/uv
++          key: ${{ runner.os }}-uv-${{ hashFiles('requirements-dev.lock') }}
++          restore-keys: |
++            ${{ runner.os }}-uv-
++
++      - name: Install dependencies from the hashed lock
++        run: |
++          python -m pip install "uv==${UV_VERSION}"
++          uv pip sync --system --require-hashes requirements-dev.lock
++
++      - name: Generate throwaway test secrets
++        run: |
++          python -c "import base64,os,secrets;e=lambda k,v:open(os.environ['GITHUB_ENV'],'a').write(k+'='+v+'\n');long=lambda:secrets.token_urlsafe(48);fern=lambda:base64.urlsafe_b64encode(secrets.token_bytes(32)).decode();[e(k,long()) for k in ('AUTH_SECRET_KEY','SECURITY_JWT_SECRET','USER_SERVICE_JWT_SECRET_KEY','SERVICE_AUTH_SERVICE_SECRET','POSTGRES_PASSWORD','USER_DB_PASSWORD')];[e(k,secrets.token_urlsafe(24)) for k in ('ENCRYPTION_MASTER_KEY','USER_SERVICE_FIELD_ENCRYPTION_KEY')];[e(k,fern()) for k in ('FERNET_TOKEN_KEY','FERNET_FIELD_KEY')]"
++
++      - name: Run every unit suite
++        run: python scripts/ci/run_suites.py --tier unit
++
++  supply-chain:
++    name: Supply chain
++    runs-on: ubuntu-latest
++    if: github.event_name == 'push' || github.event.inputs.publish_images == 'true'
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Set up Python
++        uses: actions/setup-python@v5
++        with:
++          python-version: ${{ env.PYTHON_VERSION }}
++
++      - name: Cache uv dependencies
++        uses: actions/cache@v4
++        with:
++          path: ~/.cache/uv
++          key: ${{ runner.os }}-uv-${{ hashFiles('requirements-dev.lock') }}
++          restore-keys: |
++            ${{ runner.os }}-uv-
++
++      - name: Install dependencies from the hashed lock
++        run: |
++          python -m pip install "uv==${UV_VERSION}"
++          uv pip sync --system --require-hashes requirements-dev.lock
++
++      - name: Audit both locks
++        run: python scripts/ci/supply_chain.py audit
++
++      - name: Build the images
++        run: python scripts/ci/build_images.py --all --tag ci
++
++      - name: Scan the images
++        run: python scripts/ci/supply_chain.py scan --tag ci
++
++      - name: Write the SBOMs
++        run: python scripts/ci/supply_chain.py sbom --out build/supply-chain/sbom --tag ci
++
++      - name: Gate on the findings
++        run: python scripts/ci/supply_chain.py gate
++
++      - name: Keep the reports and SBOMs
++        if: always()
++        uses: actions/upload-artifact@v4
++        with:
++          name: supply-chain
++          path: build/supply-chain/
++          if-no-files-found: warn
++
+   publish:
+     name: Build & Push (${{ matrix.image }})
+     runs-on: ubuntu-latest
+-    needs: [plan]
++    needs: [plan, tests, supply-chain]
+     if: github.event_name == 'push' || github.event.inputs.publish_images == 'true'
+     strategy:
+       fail-fast: false
+@@ -128,11 +214,11 @@ jobs:
+             docker push "$GHCR_REPO:latest"
+           fi
+ 
++  # only after every image was pushed: it says that they are there
+   deployment-manifest:
+     name: Prepare Deployment Manifest
+     runs-on: ubuntu-latest
+     needs: [plan, publish]
+-    if: always() && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+     steps:
+       - uses: actions/checkout@v4
+ 
+@@ -142,4 +228,3 @@ jobs:
+           echo "- **Release Tag**: \`${{ needs.plan.outputs.tag }}\`" >> $GITHUB_STEP_SUMMARY
+           echo "- **Commit**: \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+           echo "- **Images Built & Tagged**: Available in GHCR under \`${{ env.REGISTRY }}/${{ github.repository_owner }}/solace-*\`" >> $GITHUB_STEP_SUMMARY
+-          echo "- **Strict Overlay**: Verified against \`docker-compose.prod.yml\`" >> $GITHUB_STEP_SUMMARY
 diff --git a/deploy/aws/stacks.py b/deploy/aws/stacks.py
 index a5d2c74..0ff68bd 100644
 --- a/deploy/aws/stacks.py
@@ -152,7 +281,7 @@ index eb92f5b..02525a1 100644
  #
  #   docker build -f deploy/sops/Dockerfile -t solace/sops-tools .        (from the repository root)
 diff --git a/docker-compose.yml b/docker-compose.yml
-index d420032..62e0ce3 100644
+index d420032..8bd1240 100644
 --- a/docker-compose.yml
 +++ b/docker-compose.yml
 @@ -27,7 +27,8 @@
@@ -174,6 +303,14 @@ index d420032..62e0ce3 100644
  # The label marks what autoheal (WS-04.13) may restart when its /live check fails.
  x-app-service: &app-service
    <<: *hardening
+@@ -388,6 +389,7 @@ services:
+       DEFAULT_VECTORIZER_MODULE: "none"
+       ENABLE_MODULES: ""
+       CLUSTER_HOSTNAME: "node1"
++      DISABLE_TELEMETRY: "true"   # it reports to its maker by default (WS-04.F6)
+       GRPC_PORT: "50051"
+     configs: [*s-weaviate]
+     group_add: *secrets-group
 diff --git a/docker/migrate.Dockerfile b/docker/migrate.Dockerfile
 index 124f33c..8eba671 100644
 --- a/docker/migrate.Dockerfile
@@ -183,6 +320,95 @@ index 124f33c..8eba671 100644
  # Build context: repository root.  docker build -f docker/migrate.Dockerfile -t solace/migrate:<tag> .
  # One-shot schema job: `python -m scripts.db.migrate upgrade head` as the migrator role (IF-03). It only packages
  # alembic.ini, migrations/, scripts/db/ and src/; it carries no service code and runs no HTTP server.
+diff --git a/docs/API-HANDOFF.md b/docs/API-HANDOFF.md
+index da8c599..4216f90 100644
+--- a/docs/API-HANDOFF.md
++++ b/docs/API-HANDOFF.md
+@@ -58,7 +58,7 @@ For staff only. The patient apps do not call these:
+ | Service | Endpoint | Method | Purpose |
+ |---------|----------|--------|---------|
+ | User | `/api/v1/users/account-setup` | POST | First password of an account that an operator made, see [auth.md](api/auth.md) |
+-| User | `/api/v1/users/on-call-clinicians` | GET | Clinicians on call (admin) |
++| User | `/api/v1/users/on-call-clinicians` | GET | Clinicians on call (admin), primaries first; `backup` says who is paged after them |
+ | User | `/api/v1/users/{user_id}/on-call` | PUT | Put a clinician on call (admin) |
+ | User | `/api/v1/admin/clinicians/{user_id}/on-call` | PUT | On call and backup (admin) |
+ | User | `/api/v1/admin/assignments` | GET, POST, DELETE | List, make or end the assignments of patients to clinicians (admin) |
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index 95afb01..64e1e6c 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -286,14 +286,26 @@ production still ask for a value, but sign and accept nothing with it.
+ ### 3.5 Row-level security has named exceptions
+ 
+ The services connect as `solace_app`, which cannot bypass row level security,
+-and it is forced on the tables that have a user id, with these exceptions
+-(`RLS_DEFERRED` in `tests/migrations/test_chain_real_pg.py`, which fails when
+-a table is added without row rules): `escalations`, `erasure_requests`,
+-`notifications`, `oauth_accounts`, `crisis_alerts`, `risk_alert_windows`,
+-`account_tokens`, `password_reset_tokens` and `event_dead_letter`. Their
+-writers have no user context (consumers, sweeps, sign-in by token). There, the
+-application code alone decides who sees what. The checkpoint tables of the
+-orchestrator graph have no `user_id` column and no row rules either.
++and it is forced on the tables that have a user id, with the exceptions below
++(the list RLS_DEFERRED in tests/migrations/test_chain_real_pg.py). That test
++fails when a table is added that names a person and has no row rules. It knows
++such a table by a foreign key to the users, or by the name of a column (user,
++patient, clinician, subject, actor and the like, ending in _id). A table that names
++somebody in another way it does not see, so a review of a migration still has to ask.
++
++- Written without a user context (consumers, sweeps, sign-in by token):
++  `escalations`, `erasure_requests`, `notifications`, `oauth_accounts`,
++  `crisis_alerts`, `risk_alert_windows`, `account_tokens`,
++  `password_reset_tokens`, `event_dead_letter` and `event_outbox`, whose
++  payload is encrypted.
++- `audit_events`: written for everybody. The services can add rows and read
++  them, but not change or delete one. `audit_logs` is its unused forerunner: no
++  service writes to it.
++- `clinician_patient_assignments`, which patient is in the care of which
++  clinician: the access check reads it before it knows whose record is asked for.
++
++There, the application code alone decides who sees what. The checkpoint tables
++of the orchestrator graph name no person in a column, and have no row rules either.
+ 
+ ### 3.6 In-memory token blacklist fallback
+ 
+@@ -389,6 +401,23 @@ the host stays away or says that the alert path, a mail relay or the edge is
+ broken; until it is deployed and its mail is confirmed, nobody is told
+ ([release/PRR.md](release/PRR.md)).
+ 
++### 4.4 No dashboards
++
++Dashboards are not provisioned: Grafana has the data sources and nothing else, and
++at each start it may write an error line about the missing folder `dashboards` (and
++those for alerting, notifiers and plugins), which means nothing.
++
++### 4.5 Nothing warns before Redis is full
++
++Redis has 512 MB in staging and production. There is no alert on its memory, because
++no exporter is in the stack, and no limit on how many therapy sessions of one person it
++keeps (14 days each). It also holds the kept risk of a person and the revoked tokens.
++When it is full it is killed, and perhaps again each time that it reads its file. Those errors
++are mailed (`RateLimitBackendErrors`, `TokenRevocationCheckErrors`), the way there is not.
++For a small pilot there is room enough. **To do before the service grows beyond the
++pilot:** an exporter with an alert on the memory, and a limit for each person. Until
++then look once a month: `docker stats --no-stream`, the line of redis.
++
+ ---
+ 
+ ## 5. Test coverage gaps
+diff --git a/docs/PRODUCT-OVERVIEW.md b/docs/PRODUCT-OVERVIEW.md
+index 58667b5..a46be87 100644
+--- a/docs/PRODUCT-OVERVIEW.md
++++ b/docs/PRODUCT-OVERVIEW.md
+@@ -237,7 +237,7 @@ The repository features comprehensive automation powered by GitHub Actions:
+ 
+ - **Continuous Delivery** ([.github/workflows/cd.yml](../.github/workflows/cd.yml)):
+   - Triggers on release tags (`v*.*.*`) or manual deployment workflow dispatch.
+-  - Builds and publishes container images to **GitHub Container Registry (`ghcr.io`)** tagged with semantic release versions, commit SHAs, and `latest`.
++  - Builds and publishes container images to **GitHub Container Registry (`ghcr.io`)** tagged with semantic release versions, commit SHAs, and `latest`, after the unit suites and the supply-chain gate have passed for that commit. It deploys nothing.
+ 
+ ---
+ 
 diff --git a/docs/STAGING-BRINGUP.md b/docs/STAGING-BRINGUP.md
 index 6613cd2..c06e4d0 100644
 --- a/docs/STAGING-BRINGUP.md
@@ -214,8 +440,39 @@ index 6613cd2..c06e4d0 100644
  - Clinicians and the on-call list: [clinician onboarding](runbooks/clinician-onboarding.md). Without them a crisis page goes to
    the fallback mailbox only.
  - Who may register: admit the addresses of the pilot ([clinician onboarding, step 5](runbooks/clinician-onboarding.md#5-admit-the-people-of-the-pilot)).
+diff --git a/docs/mvp/exec-state/reports/WS-04.F6-report.md b/docs/mvp/exec-state/reports/WS-04.F6-report.md
+new file mode 100644
+index 0000000..736693b
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-04.F6-report.md
+@@ -0,0 +1,25 @@
++# WS-04.F6 report: operations, the restore list, the certificate, the alerts nobody gets
++
++Status: DONE_WITH_CONCERNS. All 25 points are done. Base tree `a3de5ba8dbdacee2da634e7f9afa1e187f75bccd`; the head tree is `WS-04.F6:head` in
++`snapshots.log`. The work was paused half way; the second run kept the first one's edits, finished them and showed their RED again on a copy of the base tree.
++
++## What changed, by point
++
++| Point | Change |
++|---|---|
++| HUNT-operations-1 | `--quiet-build` in every documented `docker compose run` (runbooks, DEPLOY.md, STAGING-BRINGUP.md, `solace-host.sh`, `deploy/aws/stacks.py`). The two blocks of deploy.md read the list back before the database is replaced. A file with a whole list after some log lines is kept and repaired, not removed. |
++| HUNT-runbook-commands-1 | `# syntax=` is gone from all 14 Dockerfiles. A start of a built release has `--no-build`; the runbook says when to use `--pull never`. |
++| HUNT-operations-2, release-skew-3 | Rollback, the restore, a new host on purpose and the teardown first go through "Stop the services in order" and read the last lines. Checklist point 3 has a Loki search for a crisis that no table shows. The exception for Rollback in the test is gone. |
++| HUNT-operations-3 | The backup agent writes `solace_certificate_expiry_timestamp_seconds` for the CA and for the certificate that the server really uses (0: unreadable). Alert `PostgresCertificateExpires` at 30 days, linked to the renewal. |
++| WS-04-1, H7-1 | `solace_ws_limiter_errors_total` is in `RateLimitBackendErrors` (one cause, one mail). New alert `MemoryWritesFailing`. |
++| H7-1, WS-14-2, H6-1 | user-service logs `erasure_not_confirmed` (request id only) at each pass for a request open for more than 24 h. Loki alerts `ErasureNotConfirmed` and `ErasureRepeatFailing` (3 failures in an hour), with runbook sections. |
++| HUNT-data-plane-1 | The row-rule audit finds a table by any column that names a person or by a foreign key to `users`. It found one more than the brief: `audit_logs`, the unused table of migration 001. KNOWN-LIMITATIONS 3.5 lists all, and a test keeps the two equal. |
++| WS-02-2 | A strict migrate job refuses a host that is this machine and an empty password, like the services. Docstring corrected. |
++| WS-02-3, WS-02-5, WS-04-2 | Tests only (the code was right): the `_FILE` forms of `01-roles.sh`, Alembic without `DATABASE_URL`, a real uvicorn against the exception filter. |
++| WS-04-3, H5-4, WS-09-6 | secrets.md: what strict refuses, 32 random characters for a secret made by hand, and that a forgotten audit key does page. |
++| H8-5, WS-04-5 | KNOWN-LIMITATIONS 4.5 (Redis memory, before growth) and 4.4 (no dashboards). |
++| WS-05-5, H8-4 | fake-llm pinned by digest, with a check of every Dockerfile. `DISABLE_TELEMETRY` for Weaviate. |
++| WS-01-4 | cd.yml pushes only after the unit suites and the supply-chain gate; the summary runs only after a push and claims no verification. |
++| commands-2 | clinician-onboarding.md: Ctrl-C stops nothing with `exec -T`, and what to do then. |
++| commands-3 | crisis_events.sql counts only dead letters of notification-service and of an outbox. |
++| commands-4 | The admin's on-call list has `backup` and comes from the roster that pages, primaries first. Both runbooks ask for one of each. |
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index 021f4f4..4760fab 100644
+index 021f4f4..c301cdc 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -417,7 +417,7 @@ Do the same when you give a stop more time than the usual 60 seconds (`stop -t`)
@@ -341,8 +598,17 @@ index 021f4f4..4760fab 100644
  ## AuditWriteFailures
  
  **Meaning.** Within about the last hour, the service in the mail could not write at least one row of the audit trail. What the user did was carried out, so the trail (D-10) now has a gap that nothing fills later. Metric: `solace_audit_write_failures_total`. The service name `unconfigured` means that a service writes no rows at all, because its audit trail was not set up at the start.
+@@ -830,7 +885,7 @@ On the first start of a new environment the alert can fire until the first backu
+    ```
+ 
+    Exit code 0 and `"ok": true` mean that the rows that are there fit together. The last line on stderr has the reason and `tip_seq`.
+-3. `unknown_key`, or every row bad: was `AUDIT_HMAC_KEY` changed without keeping the old key as a retired one? See the [secrets runbook](secrets.md).
++3. `unknown_key`, or every row bad: was `AUDIT_HMAC_KEY` changed without keeping the old key as a retired one? See the [secrets runbook](secrets.md#rotate-the-audit-key).
+ 4. If only a text file says 0 (`solace_audit_chain_verify_ok{job="node"}`), the nightly job found it or could not run: read the log of that job.
+ 
+ **Escalate** to the security owner at once if anything says broken. Treat it as tampering until it is explained. Change and delete nothing in `audit_events`, and keep the backups of the last days: they show what was there.
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index b85a0ed..4c1cc06 100644
+index b85a0ed..8ad4d55 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
 @@ -46,13 +46,18 @@ export SOLACE_IMAGE_TAG=<PRESENT_TAG>     # the tag of the release that runs; "d
@@ -492,6 +758,17 @@ index b85a0ed..4c1cc06 100644
  ```
  
  These accounts then open only with a new link of "Forgot password". The command also removes their links to Google accounts, one that
+@@ -387,8 +413,8 @@ as_admin -d '{"clinician_id": "<CLINICIAN_ID>", "user_id": "<USER_ID>"}' "$V1/ad
+ as_admin "$V1/users/on-call-clinicians"
+ ```
+ 
+-- Put the right people on call before you take anyone off. Then read the list: the right people, at least two, with the right
+-  addresses. An address that was changed since the restored time is the old one again, and so is a phone number, which gets the SMS of a
++- Put the right people on call before you take anyone off. Then read the list: the right people, at least one with `"backup": false`
++  and one with `"backup": true`, with the right addresses. An address that was changed since the restored time is the old one again, and so is a phone number, which gets the SMS of a
+   page: compare it with the clinic's records and [change it](clinician-onboarding.md#a-clinician-with-a-new-phone-number).
+ - `state=account_missing`: this clinician was provisioned after the restored time and needs a new account
+   ([onboarding](clinician-onboarding.md#1-create-the-account)), and then the same duty and patients. Until then put somebody
 @@ -425,10 +451,10 @@ read -rsp 'access_token, without the quotes: ' TOKEN; echo
  one again. The other services do their part when they get the event, and that includes the one that pages. So start it now:
  
@@ -535,6 +812,55 @@ index b85a0ed..4c1cc06 100644
  docker compose -p solace-drill up -d --wait postgres
  docker compose -p solace-drill exec -T postgres psql -U postgres -d solace -c "SELECT count(*), max(created_at) FROM users"
  docker compose -p solace-drill rm -sf postgres
+diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
+index d0a8111..ec985a0 100644
+--- a/docs/runbooks/clinician-onboarding.md
++++ b/docs/runbooks/clinician-onboarding.md
+@@ -42,15 +42,17 @@ set_password_url=<frontend>/set-password?token=<token>
+ 
+ ### An interrupted run
+ 
+-Ctrl-C removes the unfinished account and exits 1. Press it once and wait for the last line. A second Ctrl-C abandons
+-the removal and can leave the account behind.
++**Ctrl-C does not stop this command.** It ends only `docker compose exec` on the host: the command goes on in the container, to its
++end, and what it prints is lost, the link too. So read the address before you press Enter, and wait for the last line. After Ctrl-C there
++is no last line: do what the third point says.
+ 
+ - "no account was created": rerun the command.
+ - It names an account that may have been left behind, or says an account may exist: rerun the command. If the rerun
+   exits 3, the account is there, but its link is lost. Follow "A lost or expired link", and check the on-call list in
+   step 3, because that account can already be on it.
+-- No last line, for example because the terminal closed: the command may still be running in the container. Wait a
+-  minute, then do the same.
++- No last line, because of Ctrl-C or because the terminal closed: wait a minute, because the command is still running in the
++  container, and then rerun it as above. **Was the address or the name wrong?** Then do not only correct it: the account with the wrong
++  address exists by now, and with `--on-call` crisis pages go there. Look for it in the on-call list and take it off (step 3).
+ 
+ If the two result lines were printed, the account is complete.
+ 
+@@ -109,7 +111,8 @@ authenticator app. If the admin cannot do that, crisis pages still go out to the
+ 
+ Only an ACTIVE clinician can go on call or be assigned a patient. A patient's assigned clinicians are paged; without
+ any, the on-call roster is, and without a roster, the fallback mailbox. After every change, read the on-call list and
+-check that it still names at least two people. Put the replacement on call before you take anyone off.
++check that it still names at least one with `"backup": false` and one with `"backup": true`: the first is paged at once, the second when
++nobody answers. Without a backup the later pages go to the fallback mailbox alone. Put the replacement on call before you take anyone off.
+ 
+ - **An answer with a `warning` instead of a plain 204** means that the change is made and that it took the last primary off call
+   (`NO_PRIMARY_ON_CALL`), or that the list could not be read (`ON_CALL_COVER_UNKNOWN`). Put a primary on call at once. The alert
+@@ -251,7 +254,11 @@ The audit rows count the links (`stores: oauth_accounts=<n>`):
+ | 2 | Bad arguments. | Correct them and rerun. |
+ | 3 | No such account. | Check the address with the clinician. |
+ 
+-Press Ctrl-C once at most: a reset that has begun then still finishes and says so.
++**Do all the checks before `--confirm`: a reset cannot be called back.** Ctrl-C does not stop it. It ends only `docker compose exec` on
++the host, the reset goes on in the container to its end, and what it prints is lost. If you pressed it, or the terminal closed, wait a
++minute and run the command again without `--confirm`: `second_factor` says `no` when the reset is done. Then stay on the call and go on
++below, also when the reset was a mistake: until a new second factor is set up, the password alone opens the account. If somebody else may
++have the password, run it with `--reason compromised --confirm`. With `yes` it was not done, so begin again with the checks.
+ 
+ **What the clinician does next,** while you are still on that call:
+ 
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
 index ba6d79d..48dd6fe 100644
 --- a/docs/runbooks/deploy.md
@@ -651,10 +977,22 @@ index ba6d79d..48dd6fe 100644
  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT user_id, requested_at FROM erasure_requests ORDER BY requested_at DESC LIMIT 200"
  ```
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index f364262..2c69280 100644
+index f364262..484d671 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
-@@ -42,7 +42,7 @@ keeps the old value, also one that you revoked. Recreate the whole stack. **In s
+@@ -25,7 +25,10 @@ are not used; `docker-compose.prod.yml` lists them. An `ALERTMANAGER_SMTP_USERNA
+ `ALERTMANAGER_SMTP_PASSWORD`: strict ignores that line, like every secret, in the env file.
+ 
+ The dev-only defaults protect nothing: anyone can read them in the repository. Use synthetic data only. Strict never
+-reads them, and the start-up guards refuse the ones every service needs.
++reads them. A strict service looks for these public values in every secret file that it reads, and refuses to start with one. It also refuses a
++required secret that is weak, or that came as a plain variable and not from a file. The log names the variable and the reason, never the value. The
++commands of this page make values that pass. One that you make by hand needs 32 random characters or more: `python -c 'import secrets; print(secrets.token_urlsafe(32))'`.
++A word, a date or a repeated pattern is refused.
+ 
+ `docker compose exec` skips the entry script. Put it before a command that needs a secret:
+ 
+@@ -42,7 +45,7 @@ keeps the old value, also one that you revoked. Recreate the whole stack. **In s
  a crisis of that moment would be lost.
  
  ```bash
@@ -663,7 +1001,7 @@ index f364262..2c69280 100644
  ```
  
  - `docker compose restart` is not enough: a value from `.env` never arrives that way.
-@@ -343,12 +343,16 @@ logged, put the key into a root-only 0400 file on a tmpfs, render with `SOPS_AGE
+@@ -343,12 +346,16 @@ logged, put the key into a root-only 0400 file on a tmpfs, render with `SOPS_AGE
  
  - **After a reboot or a recovery of the host, `/run/secrets` is empty and the containers do not start.** That is on
    purpose. Repeat the key, the render and the start.
@@ -682,7 +1020,7 @@ index f364262..2c69280 100644
  
  ```bash
  cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --user 0 \
-@@ -360,7 +364,8 @@ cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --us
+@@ -360,7 +367,8 @@ cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --us
    '
  ```
  
@@ -692,7 +1030,7 @@ index f364262..2c69280 100644
  
  ### Rotate a secret
  
-@@ -450,10 +455,10 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
+@@ -450,10 +458,10 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
  Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
  
  Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render, [the stop in order](deploy.md#stop-the-services-in-order) and `docker compose up -d --force-recreate`
@@ -705,7 +1043,17 @@ index f364262..2c69280 100644
  
  ### Rotate the audit key
  
-@@ -527,7 +532,7 @@ ALTER ROLE solace_app PASSWORD :'app';
+@@ -490,7 +498,8 @@ Add `--expect-tip SEQ:HASH` with the values that you noted before: it fails when
+ 
+ **If the retired list is forgotten**, nothing refuses to start and nothing is lost, but the trail no longer verifies: the
+ command answers `"ok": false` with the reason `unknown_key` at the first older row, checks no row after it, and
+-`user-service` logs `audit_chain_verify_failed`. There is no alert for it, so run the command after every rotation. Put the
++`user-service` logs `audit_chain_verify_failed`. The alert [AuditChainVerifyFailed](alerting.md#auditchainverifyfailed) mails about
++30 minutes after user-service has started, and asks you to treat it as tampering. So run the command after every rotation: it tells at once. Put the
+ old key back from the history copy that you made before the change, then finish as above once more, with a new escrow
+ bundle: the last one lacks the old key.
+ 
+@@ -527,7 +536,7 @@ ALTER ROLE solace_app PASSWORD :'app';
  ALTER ROLE solace_migrator PASSWORD :'migrator';
  ALTER ROLE postgres PASSWORD :'superuser';
  SQL
@@ -978,6 +1326,16 @@ index f391a89..a1239e8 100644
    - name: RateLimitBackendErrors, an old total stays silent once its first hour is over, and only a new failure fires again
      interval: 15s
      input_series:
+diff --git a/infrastructure/test/fake-llm/Dockerfile b/infrastructure/test/fake-llm/Dockerfile
+index faed975..0729d95 100644
+--- a/infrastructure/test/fake-llm/Dockerfile
++++ b/infrastructure/test/fake-llm/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.12-slim
++FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30
+ COPY app.py /app/app.py
+ EXPOSE 8080
+ CMD ["python", "/app/app.py"]
 diff --git a/infrastructure/test/stub-oidc/Dockerfile b/infrastructure/test/stub-oidc/Dockerfile
 index 8b620d2..d9750d2 100644
 --- a/infrastructure/test/stub-oidc/Dockerfile
@@ -987,6 +1345,105 @@ index 8b620d2..d9750d2 100644
  # TEST ONLY (MVP-039): the stub OpenID Connect provider of the E2E stack; never deployed.
  # Build context: repository root.  docker build -f infrastructure/test/stub-oidc/Dockerfile .
  FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
+diff --git a/scripts/db/crisis_events.sql b/scripts/db/crisis_events.sql
+index 7859653..3828d71 100644
+--- a/scripts/db/crisis_events.sql
++++ b/scripts/db/crisis_events.sql
+@@ -4,7 +4,8 @@
+ --
+ -- It only reads, and shows ids, times and codes, never a text. See "Before the services start again" in
+ -- docs/runbooks/backup-restore.md. The clinical lead decides about every row. The two event types are those that page a clinician
+--- (CRISIS_PAGE_EVENT_TYPES of solace_events.retention).
++-- (CRISIS_PAGE_EVENT_TYPES of solace_events.retention). A dead letter counts only when it is one of notification-service or of an
++-- outbox, as in crisis_lookup: analytics-service reads the same events in a group of its own, and pages nobody.
+ 
+ -- 1. Events that go out at the first start, of every service.
+ SELECT 'waits for the start' AS crisis_event, source_service AS service, event_type, event_id, aggregate_id AS user_id, created_at
+@@ -14,7 +15,8 @@ UNION ALL
+ SELECT CASE WHEN is_retriable THEN 'failed, waits for the start' ELSE 'failed for good, nobody was paged' END,
+        consumer_group, event_type, event_id, user_id, dlq_entry_at
+ FROM event_dead_letter
+-WHERE NOT resolved AND (event_type IN ('safety.crisis.detected', 'safety.escalation.triggered')
++WHERE NOT resolved AND (consumer_group = 'solace-group-notifications' OR consumer_group LIKE 'outbox:%')
++                   AND (event_type IN ('safety.crisis.detected', 'safety.escalation.triggered')
+                         OR (event_type IS NULL AND original_topic = 'solace.safety'))
+ ORDER BY created_at;
+ 
+@@ -28,7 +30,8 @@ WHERE event_type IN ('safety.crisis.detected', 'safety.escalation.triggered') AN
+                   WHERE p.event_id = e.event_id AND p.consumer_group = 'solace-group-notifications')
+   AND NOT EXISTS (SELECT 1 FROM crisis_alerts AS a WHERE a.user_id = e.aggregate_id
+                   AND a.correlation_ids @> ARRAY[(e.event_payload->'metadata'->>'correlation_id')::uuid])
+-  AND NOT EXISTS (SELECT 1 FROM event_dead_letter AS d WHERE d.event_id = e.event_id AND NOT d.resolved)
++  AND NOT EXISTS (SELECT 1 FROM event_dead_letter AS d WHERE d.event_id = e.event_id AND NOT d.resolved
++                  AND d.consumer_group IN ('solace-group-notifications', 'outbox:' || e.source_service))
+ ORDER BY created_at;
+ 
+ -- 3. Alerts that are open, which notification-service sends again in its first minute.
+diff --git a/scripts/db/migrate.py b/scripts/db/migrate.py
+index f4c7044..af8e839 100644
+--- a/scripts/db/migrate.py
++++ b/scripts/db/migrate.py
+@@ -15,7 +15,8 @@ Every step fails closed:
+    TLS therefore comes only from POSTGRES_SSL_MODE and POSTGRES_SSL_ROOT_CERT: every connection, here and
+    Alembic's in migrations/env.py, uses ``solace_infrastructure.postgres.build_ssl_context`` with them (MVP-010,
+    MVP-271). In staging and production that is verify-full against the CA file POSTGRES_SSL_ROOT_CERT, and an
+-   unset or unreadable root certificate is a usage error before any login attempt.
++   unset or unreadable root certificate is a usage error before any login attempt, and so are a host that names this
++   machine and an empty password, which the services refuse too.
+ 2. Wait at most ``--wait-timeout`` seconds for the server to accept a login. A refused login, a missing database
+    or a TLS failure (a certificate that does not verify, a server without TLS) ends the wait at once, because
+    waiting cannot fix it.
+@@ -61,7 +62,7 @@ from contextlib import contextmanager
+ from dataclasses import dataclass, field
+ from pathlib import Path
+ from typing import Any, Final
+-from urllib.parse import parse_qsl, quote, unquote, urlsplit
++from urllib.parse import SplitResult, parse_qsl, quote, unquote, urlsplit
+ 
+ import asyncpg
+ from alembic import command as alembic_command
+@@ -192,6 +193,23 @@ class _Database:
+         return _scrub(f"{type(exc).__name__}: {text}" if text else type(exc).__name__, self.secrets)
+ 
+ 
++def _refuse_what_the_services_refuse(parts: SplitResult) -> None:
++    """In staging and production: no URL without a password or with a host that is this machine (PostgresSettings)."""
++    if str(SRC_DIR) not in sys.path:  # as in _client_ssl_context
++        sys.path.append(str(SRC_DIR))
++    from pydantic import SecretStr
++
++    from solace_infrastructure.postgres import DatabaseConfigError, PostgresSettings
++
++    host = parts.netloc.rpartition("@")[2]  # as it stands: with its brackets, and percent-encoding, which is refused
++    host = host.partition("]")[0] + "]" if host.startswith("[") else host.partition(":")[0]
++    try:
++        # model_construct: the two values as they are, and no other POSTGRES_* variable, which this URL does not use
++        PostgresSettings.model_construct(host=host, password=SecretStr(unquote(parts.password or ""))).validate_for_environment()
++    except DatabaseConfigError as exc:
++        raise MigrateUsageError(f"the database URL (DATABASE_URL, or POSTGRES_*) is refused: {exc}") from None
++
++
+ def _database(url: str) -> _Database:
+     scheme, sep, rest = url.partition("://")
+     if not sep or scheme.lower() not in _SCHEMES:
+@@ -216,6 +234,7 @@ def _database(url: str) -> _Database:
+                                 "WS-02.5's ssl context; percent-encode '?' and '#' in a password)")
+     if not parts.hostname:
+         raise MigrateUsageError("the database URL (DATABASE_URL) names no host")
++    _refuse_what_the_services_refuse(parts)
+     return _Database(dsn=dsn, shown=redact(dsn),
+                      secrets=frozenset(_password_forms(url) | _password_forms(dsn) | {url, dsn}))
+ 
+@@ -225,8 +244,7 @@ def resolve_database_url(environ: Mapping[str, str]) -> str | None:
+ 
+     DATABASE_URL when it is set and not empty; else, when POSTGRES_PASSWORD is set, a URL built from
+     ``PostgresSettings`` (POSTGRES_HOST, POSTGRES_PORT, POSTGRES_DATABASE and POSTGRES_USER, or their defaults) with
+-    user, password and database percent-encoded (the shape of ``PostgresSettings.get_dsn()``, which does not encode
+-    yet: MVP-273); else None. Raises :class:`MigrateUsageError`, naming the variables only, when the POSTGRES_*
++    user, password and database percent-encoded (the shape of ``PostgresSettings.get_dsn()``); else None. Raises :class:`MigrateUsageError`, naming the variables only, when the POSTGRES_*
+     values do not validate.
+     """
+     url = (environ.get("DATABASE_URL") or "").strip()
 diff --git a/services/analytics-service/Dockerfile b/services/analytics-service/Dockerfile
 index 3f6ae15..82aa32b 100644
 --- a/services/analytics-service/Dockerfile
@@ -1077,6 +1534,47 @@ index 0b9b8f8..16e927d 100644
  # Build context: repository root.  docker build -f services/user-service/Dockerfile .
  # The service's own src/ is merged over the shared src/ (REV-31 dual import root) and runs as src.main:app.
  FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
+diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
+index b448d0b..016a03e 100644
+--- a/services/user-service/src/api.py
++++ b/services/user-service/src/api.py
+@@ -650,6 +650,7 @@ class OnCallClinicianResponse(BaseModel):
+     display_name: str
+     email: str
+     phone_number: str | None = None
++    backup: bool = Field(..., description="Paged after the primaries")
+ 
+ 
+ class OnCallListResponse(BaseModel):
+@@ -744,19 +745,21 @@ async def get_on_call_clinicians(
+     user_service: UserService = Depends(get_user_service),
+ ) -> OnCallListResponse:
+     """
+-    Get the clinicians currently on call, with their contact details (admin with MFA only, MVP-103).
++    Get the clinicians currently on call, with their contact details, primaries before backups (admin with MFA only, MVP-103).
+ 
+-    Services read the roster from ``/api/v1/internal/clinicians/on-call`` (IF-08).
++    It is the list that pages: services read the same one from ``/api/v1/internal/clinicians/on-call`` (IF-08). A failed
++    read raises, because an empty list must only ever mean that nobody is on call.
+     """
+-    clinicians = await user_service.get_on_call_clinicians()
++    clinicians = await user_service.get_on_call_roster()
+ 
+     return OnCallListResponse(
+         clinicians=[
+             OnCallClinicianResponse(
+-                user_id=UUID(c["user_id"]),
+-                display_name=c["display_name"],
+-                email=c["email"],
+-                phone_number=c.get("phone_number"),
++                user_id=c.user_id,
++                display_name=c.display_name,
++                email=c.email,
++                phone_number=c.phone_e164,
++                backup=c.is_backup,
+             )
+             for c in clinicians
+         ],
 diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
 index 2b160ad..13757b0 100644
 --- a/services/user-service/src/domain/erasure.py
@@ -1173,6 +1671,36 @@ index 6c9c3bd..7db589a 100644
      async def record_repeat(
          self, repeat: ErasureRepeat, *, gap: timedelta, publish: Callable[[Any], Awaitable[None]],
      ) -> bool:
+diff --git a/services/user-service/tests/test_mvp_103_roster_api.py b/services/user-service/tests/test_mvp_103_roster_api.py
+index 286f22b..c15bd80 100644
+--- a/services/user-service/tests/test_mvp_103_roster_api.py
++++ b/services/user-service/tests/test_mvp_103_roster_api.py
+@@ -131,6 +131,25 @@ async def test_mvp_105_admin_sets_on_call_backup_and_assignments(world) -> None:
+                              "user_id": str(patient.user_id)}, headers=user).status_code == 403
+ 
+ 
++async def test_ws04_f6_the_list_of_the_admin_says_who_is_backup(world, monkeypatch) -> None:
++    """Both runbooks have the operator read this list after a change, and the minimum is a primary and a backup."""
++    backup, primary = await _clinician(world.users), await _clinician(world.users)
++    admin = {"Authorization": f"Bearer {_user_token(['admin'])}"}
++    assert world.client.put(f"/api/v1/admin/clinicians/{backup.user_id}/on-call", json={"on_call": True, "backup": True},
++                            headers=admin).status_code == 204
++    answer = world.client.get("/api/v1/users/on-call-clinicians", headers=admin).json()
++    assert answer == {"count": 2, "clinicians": [
++        {"user_id": str(who.user_id), "display_name": "Dr On", "email": who.email, "phone_number": "+15555550100", "backup": is_backup}
++        for who, is_backup in ((primary, False), (backup, True))]}
++
++    async def _down() -> list:
++        raise RuntimeError("synthetic: the database is gone")
++
++    monkeypatch.setattr(world.users, "list_on_call_roster", _down)      # an empty list would mean that nobody is on call
++    failed = TestClient(world.app, raise_server_exceptions=False).get("/api/v1/users/on-call-clinicians", headers=admin)
++    assert failed.status_code == 500 and "clinicians" not in failed.text
++
++
+ # --- Beyond the brief's block: W1 readiness addenda (an outage never reads as "nobody is on call") ---
+ 
+ 
 diff --git a/services/user-service/tests/test_ws14_f3_repeated_erasure.py b/services/user-service/tests/test_ws14_f3_repeated_erasure.py
 index 9f9e380..01d2de5 100644
 --- a/services/user-service/tests/test_ws14_f3_repeated_erasure.py
@@ -1463,6 +1991,90 @@ index 0000000..7fc2c10
 +def test_the_module_names_this_test_and_no_file_of_somebodys_machine():
 +    source = (REPO / "src/solace_infrastructure/runtime/logging.py").read_text(encoding="utf-8")
 +    assert "D:\\" not in source and Path(__file__).name in source
+diff --git a/tests/build/test_mvp_032_dockerfiles.py b/tests/build/test_mvp_032_dockerfiles.py
+index f3152be..536a769 100644
+--- a/tests/build/test_mvp_032_dockerfiles.py
++++ b/tests/build/test_mvp_032_dockerfiles.py
+@@ -122,3 +122,23 @@ def test_ws_01_5_gitattributes_pins_shell_scripts_to_lf() -> None:
+                          cwd=ROOT, capture_output=True, text=True, check=True).stdout
+     assert out.strip().endswith("eol: lf"), out
+     assert "*.sh text eol=lf" in (ROOT / ".gitattributes").read_text(encoding="utf-8").splitlines()
++
++
++def test_ws04_f6_every_dockerfile_of_the_repository_pins_its_base() -> None:
++    """The images outside the registry too: a test double that changes by itself changes what the suites prove."""
++    tracked = subprocess.run(["git", "ls-files", ":!docs"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
++    files = [p for p in tracked if re.search(r"(^|[./])dockerfile$", p, re.I)]
++    assert len(files) > 14 and "infrastructure/test/fake-llm/Dockerfile" in files
++    bases: dict[str, set[str]] = {}
++    for name in files:
++        if name == "services/config_service/Dockerfile":
++            continue        # frozen and not deployed (D-19)
++        text = (ROOT / name).read_text(encoding="utf-8")
++        for arg, value in re.findall(r"^ARG (\w+)=(\S+)", text, re.M):
++            text = text.replace("${" + arg + "}", value)
++        stages = set(re.findall(r"^FROM .* AS (\S+)", text, re.M | re.I))
++        for ref in re.findall(r"^FROM (?:--\S+ )*(\S+)", text, re.M | re.I):
++            if ref not in stages:
++                bases.setdefault(ref, set()).add(name)
++    assert {ref: names for ref, names in bases.items() if not re.search(r"@sha256:[0-9a-f]{64}$", ref)} == {}
++    assert len([ref for ref in bases if PY_BASE.match(ref)]) == 1       # one Python for all of them
+diff --git a/tests/build/test_mvp_038_ci_workflow.py b/tests/build/test_mvp_038_ci_workflow.py
+index c3241fc..f6678cc 100644
+--- a/tests/build/test_mvp_038_ci_workflow.py
++++ b/tests/build/test_mvp_038_ci_workflow.py
+@@ -70,3 +70,37 @@ def test_mvp_038_lint_gate_and_e2e_trigger() -> None:
+     triggers = _wf().get("on", _wf().get(True))
+     assert {"push", "pull_request", "workflow_dispatch"} <= set(triggers)
+     assert "ci-test-secret" not in CI.read_text(encoding="utf-8")
++
++
++# --- cd.yml (WS-04.F6): no image leaves for the registry before the tests and the supply-chain gate have passed ----
++
++
++def _cd() -> dict:
++    return yaml.safe_load((ROOT / ".github" / "workflows" / "cd.yml").read_text(encoding="utf-8"))["jobs"]
++
++
++def _before(jobs: dict, name: str) -> set[str]:
++    needs = jobs[name].get("needs", [])
++    needs = needs if isinstance(needs, list) else [needs]
++    return set(needs).union(*(_before(jobs, n) for n in needs))
++
++
++def test_ws04_f6_cd_publishes_only_what_passed_the_tests_and_the_gate() -> None:
++    jobs = _cd()
++    pushing = [name for name, job in jobs.items() if "docker push" in _runs(job)]
++    assert pushing == ["publish"]
++    before = _before(jobs, "publish")
++    runs = {name: _runs(jobs[name]) for name in before}
++    assert any("run_suites.py --tier unit" in run for run in runs.values())
++    gate, = (run for run in runs.values() if "supply_chain.py gate" in run)
++    order = ["supply_chain.py audit", "build_images.py --all --tag ci", "supply_chain.py scan --tag ci", "supply_chain.py gate"]
++    assert [gate.index(step) for step in order] == sorted(gate.index(step) for step in order) and "--locks-only" not in gate
++    for name in before | {"publish"}:       # `always()` or a step that may fail would let a red commit through
++        assert "always()" not in str(jobs[name].get("if", "")) and "continue-on-error" not in str(jobs[name]), name
++
++
++def test_ws04_f6_cd_says_only_what_it_has_done() -> None:
++    jobs = _cd()
++    summary, = (job for job in jobs.values() if "GITHUB_STEP_SUMMARY" in _runs(job))
++    assert "publish" in summary["needs"] and "if" not in summary       # it says that images are there: only after they were pushed
++    assert "docker-compose.prod.yml" not in _runs(summary) and "erified" not in _runs(summary)
+diff --git a/tests/deploy/test_mvp_002_weaviate_health.py b/tests/deploy/test_mvp_002_weaviate_health.py
+index c7529b8..b8e7962 100644
+--- a/tests/deploy/test_mvp_002_weaviate_health.py
++++ b/tests/deploy/test_mvp_002_weaviate_health.py
+@@ -39,3 +39,9 @@ def test_weaviate_stays_opt_in_in_strict(render):
+ def test_weaviate_healthcheck_waits_for_a_slow_start(render):
+     hc = render("dev", profiles=["vector"]).services["weaviate"]["healthcheck"]
+     assert (hc["start_period"], hc["retries"]) == ("1m0s", 10)
++
++@pytest.mark.parametrize("profile", ["dev", "strict"])
++def test_ws04_f6_weaviate_sends_no_telemetry(render, profile):
++    # by default it reports to its maker; no third party hears of a host with health data
++    environment = render(profile, profiles=["vector"]).services["weaviate"]["environment"]
++    assert environment.get("DISABLE_TELEMETRY") == "true"
 diff --git a/tests/deploy/test_mvp_037_backup_restore.py b/tests/deploy/test_mvp_037_backup_restore.py
 index 79a8737..af2cfaa 100644
 --- a/tests/deploy/test_mvp_037_backup_restore.py
@@ -1606,10 +2218,32 @@ index 774ae45..52a67a9 100644
  def test_the_teardown_unmounts_first_and_names_what_stays():
      # a mounted volume cannot be detached, and the snapshot holds everything the database held (D-24)
 diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
-index 73a202d..dd45069 100644
+index 73a202d..81820df 100644
 --- a/tests/deploy/test_mvp_242_docs_truth.py
 +++ b/tests/deploy/test_mvp_242_docs_truth.py
-@@ -424,9 +424,9 @@ def test_every_compose_block_goes_to_the_directory_of_the_release_that_runs():
+@@ -185,6 +185,21 @@ def test_limitations_name_every_user_table_without_row_rules():
+         assert f"`{table}`" in text, table
+ 
+ 
++def test_limitations_say_what_has_to_be_done_before_the_service_grows():
++    """WS-04.F6: nothing warns before Redis is full, and what it holds is sessions, the risk of a person and revoked tokens."""
++    prod = _read("docker-compose.prod.yml").split("\n  redis:\n", 1)[1].split("\n\n", 1)[0]
++    assert "memory: 512M" in prod and "maxmemory" not in "".join(p.read_text(encoding="utf-8") for p in REPO.glob("docker-compose*.yml"))
++    text = _flat(_section(_read("docs/KNOWN-LIMITATIONS.md"), "### 4.5"))
++    for needle in ("Redis", "512 MB", "no alert", "no limit", "therapy sessions", "revoked", "before the service grows beyond the pilot"):
++        assert needle in text, needle
++
++
++def test_limitations_say_that_no_dashboard_is_provisioned():
++    assert sorted(p.name for p in (REPO / "infrastructure/grafana/provisioning").iterdir()) == ["datasources"]
++    text = _flat(_section(_read("docs/KNOWN-LIMITATIONS.md"), "### 4.4"))
++    assert "Dashboards are not provisioned" in text and "dashboards" in text and "error line" in text
++
++
+ def test_limitations_drop_the_claims_that_no_longer_hold():
+     text = _read("docs/KNOWN-LIMITATIONS.md")
+     assert "Loki integration planned" not in text and "Hetzner" not in text
+@@ -424,9 +439,9 @@ def test_every_compose_block_goes_to_the_directory_of_the_release_that_runs():
  
  
  def test_the_upgrade_notes_the_time_that_a_restore_needs():
@@ -1621,7 +2255,7 @@ index 73a202d..dd45069 100644
      text = _part("Upgrade")
      # the services write their last lines while they stop (WS-13.F9): the time comes after that too
      assert text.index("docker compose build") < text.index("(#stop-the-services-in-order)") < text.index("date -u +")
-@@ -474,7 +474,7 @@ def test_the_rollback_asks_the_database_which_schema_it_has():
+@@ -474,7 +489,7 @@ def test_the_rollback_asks_the_database_which_schema_it_has():
  def test_the_rollback_restores_to_the_time_before_the_migration():
      text = _part("Rollback")
      restore, = (b for b in _blocks(text) if any("pg-restore" in line for line in b))
@@ -1630,7 +2264,7 @@ index 73a202d..dd45069 100644
      assert restore.index("docker compose stop") < run
      flat = _flat(text)
      assert re.search(r"[Ww]ithout `--target-time`[^.]*`--backup-id`[^.]*migration again", flat)
-@@ -571,7 +571,7 @@ def test_the_rollback_goes_on_when_the_new_release_keeps_postgres_from_starting(
+@@ -571,7 +586,7 @@ def test_the_rollback_goes_on_when_the_new_release_keeps_postgres_from_starting(
      block = [line for lines in _blocks(way) for line in lines]
      order = ["cd /opt/solace", "export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>", "docker compose up -d --wait postgres",
               "SELECT version_num FROM alembic_version", 'grep "^SCHEMA_HEAD" /opt/solace/src/',
@@ -1679,10 +2313,10 @@ index dbbe176..d211868 100644
          assert found and "docs/runbooks/" + STOP_LINK in head, name
 diff --git a/tests/deploy/test_ws04_f6_documented_commands.py b/tests/deploy/test_ws04_f6_documented_commands.py
 new file mode 100644
-index 0000000..6b97605
+index 0000000..0ee672d
 --- /dev/null
 +++ b/tests/deploy/test_ws04_f6_documented_commands.py
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,317 @@
 +"""WS-04.F6: what the documented compose commands really do, with the compose files and the compose of this repository."""
 +from __future__ import annotations
 +
@@ -1690,10 +2324,13 @@ index 0000000..6b97605
 +import os
 +import re
 +import secrets
++import signal
 +import subprocess
 +import sys
++import time
 +
 +import pytest
++import yaml
 +
 +from tests.deploy.conftest import PROFILES, REPO, ComposeProject, _scrubbed_env, strict_env_file
 +from tests.deploy.test_mvp_352_deploy_runbook import DUMMY_IMAGE
@@ -1911,8 +2548,94 @@ index 0000000..6b97605
 +        run = run.replace("docker compose run", "docker compose run --no-deps", 1)      # the database is not here
 +        done = host.bash(run)
 +        assert (done.returncode, done.stdout) == (0, SAYS), (run, done.stderr[-1500:], done.stdout[:200])
++
++
++# --- Ctrl-C and `exec -T` (HUNT-runbook-commands-as-typed-2) ----------------------------------------------------------
++
++
++ONBOARDING = "docs/runbooks/clinician-onboarding.md"
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_ctrl_c_ends_only_the_client_of_an_exec(tmp_path):
++    """The reason for what the runbook says: the command in the container goes on, and what it prints is lost."""
++    name = f"ws04f6-{secrets.token_hex(4)}"
++    (tmp_path / "compose.yml").write_text(json.dumps({"services": {"a": {
++        "image": DUMMY_IMAGE, "network_mode": "none", "stop_grace_period": "1s", "entrypoint": ["sleep", "600"]}}}), encoding="utf-8")
++    compose = ["docker", "compose", "-p", name, "-f", str(tmp_path / "compose.yml")]
++
++    def run(*command):
++        return subprocess.run([*compose, *command], env=_scrubbed_env(), capture_output=True, text=True, timeout=120, check=False)  # noqa: S603
++
++    try:
++        started = run("up", "-d", "--wait")
++        assert started.returncode == 0, started.stderr[-1500:]
++        script = "trap 'echo interrupted > /tmp/end; exit 1' INT; touch /tmp/began; sleep 4; echo finished > /tmp/end; echo result=done"
++        client = subprocess.Popen([*compose, "exec", "-T", "a", "sh", "-c", script], env=_scrubbed_env(), text=True,  # noqa: S603
++                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
++        for _ in range(60):
++            if run("exec", "-T", "a", "test", "-e", "/tmp/began").returncode == 0:
++                break
++        os.killpg(client.pid, signal.SIGINT)      # what the terminal sends for Ctrl-C
++        out, _ = client.communicate(timeout=60)
++        assert client.returncode != 0 and "result=" not in out
++        for _ in range(60):
++            if (end := run("exec", "-T", "a", "cat", "/tmp/end")).returncode == 0:
++                break
++            time.sleep(0.5)
++        assert end.stdout == "finished\n"
++    finally:
++        run("down", "-v", "--remove-orphans")
++
++
++def test_the_onboarding_runbook_does_not_promise_that_ctrl_c_stops_anything():
++    text = _read(ONBOARDING)
++    commands = re.findall(r"docker compose exec [^\n]*(?:\\\n[^\n]*)*", text)
++    assert len(commands) > 6 and all(" -T " in command for command in commands)
++    flat = " ".join(text.split())
++    assert "Ctrl-C removes" not in flat and "still finishes and says so" not in flat
++    interrupted = " ".join(_part(ONBOARDING, "### An interrupted run").split())
++    assert "Ctrl-C does not stop" in interrupted and "goes on in the container" in interrupted and "on-call list" in interrupted
++    reset = " ".join(_part(ONBOARDING, "### A lost second factor").split())
++    after = reset.split("Ctrl-C does not stop", 1)[1]
++    # it cannot be called back, so the look comes before --confirm, and a dry run shows afterwards how far it came
++    assert "cannot be called back" in reset and "without `--confirm`" in after and "`second_factor`" in after
++
++
++# --- who is a primary and who is a backup (HUNT-runbook-commands-as-typed-4) -------------------------------------------
++
++
++def test_both_runbooks_have_the_operator_look_for_a_primary_and_a_backup():
++    onboarding = " ".join(_part(ONBOARDING, "## 3. On-call, backup and patients").split())
++    restore = " ".join(_part("docs/runbooks/backup-restore.md", "### Before the services start again")
++                       .split("\n**7. ", 1)[1].split("\n**8. ", 1)[0].split())
++    for text in (onboarding, restore):
++        assert re.search(r"at least one with `\"backup\": false` and one with `\"backup\": true`", text)
++
++
++# --- what the secrets runbook says of the guards and of the audit key (AUD-WS-04-3, AUD-H5-4, AUD-WS-09-6) --------------
++
++
++def test_the_secrets_runbook_says_what_strict_refuses_and_how_long_a_secret_made_by_hand_is():
++    from solace_security.production_guards import MIN_SECRET_BITS, MIN_SECRET_ENTROPY_BITS_PER_CHAR
++
++    assert (MIN_SECRET_BITS, MIN_SECRET_ENTROPY_BITS_PER_CHAR) == (112, 3.0)      # other floors need another length in the text
++    head = " ".join(_read("docs/runbooks/secrets.md").split("\n## Change a secret on a running stack", 1)[0].split())
++    for needle in ("in every secret file", "weak", "not from a file", "32 random characters", "python -c 'import secrets; print(secrets.token_urlsafe(32))'"):
++        assert needle in head, needle
++
++
++def test_a_forgotten_audit_key_is_said_to_page():
++    part = " ".join(_part("docs/runbooks/secrets.md", "### Rotate the audit key").split())
++    said = part.split("**If the retired list is forgotten**", 1)[1].split("**When an old key", 1)[0]
++    assert "no alert" not in said and "(alerting.md#auditchainverifyfailed)" in said and "30 minutes" in said
++    assert "after every rotation" in said       # the command is faster than the alert
++    rule, = (r for g in yaml.safe_load(_read("infrastructure/prometheus/rules/solace.yml"))["groups"] for r in g["rules"]
++             if r.get("alert") == "AuditChainVerifyFailed")
++    assert rule["for"] == "30m"
 diff --git a/tests/migrations/test_chain_real_pg.py b/tests/migrations/test_chain_real_pg.py
-index de809bc..6f2a57c 100644
+index de809bc..0537b38 100644
 --- a/tests/migrations/test_chain_real_pg.py
 +++ b/tests/migrations/test_chain_real_pg.py
 @@ -229,9 +229,9 @@ async def test_mvp_041_schema_head_check_passes_as_app_role(pg_server, fresh_dat
@@ -1928,13 +2651,14 @@ index de809bc..6f2a57c 100644
  RLS_DEFERRED: frozenset[str] = frozenset({
      "escalations",              # non-RLS by design (IF-03); WS-12.4 keeps it so in slot 014, WS-12.12 pseudonymizes on erasure
      "erasure_requests",         # slot 012 (WS-14.14): written after the user is gone and read by an admin; ids, service names and counts only
-@@ -242,19 +242,28 @@ RLS_DEFERRED: frozenset[str] = frozenset({
+@@ -242,19 +242,29 @@ RLS_DEFERRED: frozenset[str] = frozenset({
      "account_tokens",           # slot 012 (WS-14.4): looked up by token hash before authentication, so no user context
      "password_reset_tokens",    # slot 013 (WS-08.15): looked up by token hash before authentication, so no user context
      "event_dead_letter",        # non-RLS by design (IF-03): slot 010 (WS-06.1); written by consumers and reapers outside any user context
 +    # WS-04.F6: they name the person in another column than user_id
 +    "event_outbox",             # non-RLS by design (IF-03): aggregate_id; the pollers send the events of everybody, and the payload is encrypted
 +    "audit_events",             # non-RLS by design (IF-03): actor_id, subject_user_id; written for everybody, and solace_app can only add rows and read
++    "audit_logs",               # migration 001, actor_id: nothing writes it since audit_events, so it is empty
 +    "clinician_patient_assignments",  # non-RLS by design (WS-07): clinician_id, patient_id; the access check reads it before there is an owner context
  })
  # SECURITY DEFINER functions in public, by regprocedure signature, each with why it cannot leak rows. Empty today.
@@ -1960,7 +2684,7 @@ index de809bc..6f2a57c 100644
  """
  _POLICY_WITHOUT_RLS_SQL = """
  SELECT DISTINCT c.relname FROM pg_policy p
-@@ -308,6 +317,16 @@ async def test_mvp_041_user_scoped_data_is_rls_protected_at_head(pg_server, fres
+@@ -308,6 +318,16 @@ async def test_mvp_041_user_scoped_data_is_rls_protected_at_head(pg_server, fres
      assert await _rls_audit(pg_server.superuser_dsn(fresh_database)) == {}
  
  
@@ -1977,7 +2701,7 @@ index de809bc..6f2a57c 100644
  _PROBE_NULLIF = "user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid"
  
  
-@@ -333,6 +352,10 @@ async def test_mvp_041_rls_audit_names_every_cross_user_bypass(pg_server, fresh_
+@@ -333,6 +353,10 @@ async def test_mvp_041_rls_audit_names_every_cross_user_bypass(pg_server, fresh_
                      "CREATE TABLE rls_probe_inert (user_id uuid NOT NULL)",
                      f"CREATE POLICY rls_probe_inert_by_user ON rls_probe_inert USING ({_PROBE_NULLIF}) "
                      f"WITH CHECK ({_PROBE_NULLIF})",
@@ -1988,7 +2712,7 @@ index de809bc..6f2a57c 100644
                      "CREATE VIEW rls_probe_view AS SELECT user_id FROM user_preferences",
                      "CREATE VIEW rls_probe_invoker_view WITH (security_invoker = true) AS "
                      "SELECT user_id FROM user_preferences",
-@@ -342,6 +365,8 @@ async def test_mvp_041_rls_audit_names_every_cross_user_bypass(pg_server, fresh_
+@@ -342,6 +366,8 @@ async def test_mvp_041_rls_audit_names_every_cross_user_bypass(pg_server, fresh_
              await mig.execute(sql)
          await mig.execute("INSERT INTO rls_probe_later (user_id) VALUES ($1)", a)
          await mig.execute("INSERT INTO rls_probe_inert (user_id) VALUES ($1)", a)
@@ -1997,7 +2721,7 @@ index de809bc..6f2a57c 100644
      finally:
          await mig.close()
      app = await asyncpg.connect(pg_server.app_dsn(fresh_database))
-@@ -350,13 +375,14 @@ async def test_mvp_041_rls_audit_names_every_cross_user_bypass(pg_server, fresh_
+@@ -350,13 +376,14 @@ async def test_mvp_041_rls_audit_names_every_cross_user_bypass(pg_server, fresh_
          assert await app.fetchval("SELECT count(*) FROM user_preferences") == 0  # the policy itself holds
          assert await app.fetchval("SELECT count(*) FROM rls_probe_invoker_view") == 0
          for leak in ("SELECT count(*) FROM rls_probe_later", "SELECT count(*) FROM rls_probe_inert",
@@ -2121,10 +2845,10 @@ index 8dd8c90..0b0d53a 100644
      assert r.returncode == 2, output[-3000:]
      assert "POSTGRES_SSL_ROOT_CERT" in output and password not in output
 diff --git a/tests/migrations/test_mvp_249_init_roles.py b/tests/migrations/test_mvp_249_init_roles.py
-index 7e192e2..8a09273 100644
+index 7e192e2..2a73e82 100644
 --- a/tests/migrations/test_mvp_249_init_roles.py
 +++ b/tests/migrations/test_mvp_249_init_roles.py
-@@ -71,6 +71,55 @@ def test_mvp_249_init_fails_closed_without_role_passwords(docker_client) -> None
+@@ -71,6 +71,56 @@ def test_mvp_249_init_fails_closed_without_role_passwords(docker_client) -> None
      assert "SOLACE_APP_PASSWORD" in logs
  
  
@@ -2133,6 +2857,7 @@ index 7e192e2..8a09273 100644
 +    for name, value in files.items():
 +        (tmp_path / name).write_text(value, encoding="utf-8")
 +        (tmp_path / name).chmod(0o644)
++    tmp_path.chmod(0o755)     # the script runs as the postgres user of the container
 +    return docker_client.containers.run(
 +        POSTGRES_IMAGE, detach=True,
 +        environment={"POSTGRES_PASSWORD": secrets.token_urlsafe(16), "POSTGRES_DB": "solace", **environment},
@@ -2180,6 +2905,27 @@ index 7e192e2..8a09273 100644
  def test_mvp_249_init_script_is_lf_posix_sh() -> None:
      raw = ROLES_SCRIPT.read_bytes()
      assert raw.startswith(b"#!/bin/sh\n")  # also rules out a UTF-8 BOM
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f3_repeated_erasure_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f3_repeated_erasure_pg.py
+index f28ec26..7e31979 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f3_repeated_erasure_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f3_repeated_erasure_pg.py
+@@ -135,6 +135,16 @@ async def test_ws14_f3_no_repeat_is_used_up_while_the_broker_is_down(svc, cpm_de
+     assert counts == [0, 0, 1, 0, 1] and len(await _published(superuser_conn, uid)) == 3
+ 
+ 
++async def test_ws04_f6_only_open_requests_of_more_than_24_hours_are_not_confirmed(svc, superuser_conn) -> None:
++    """By the clock of the database, the oldest first; a request that is complete is not among them."""
++    await superuser_conn.execute("UPDATE erasure_requests SET status = 'complete', completed_at = now() WHERE status = 'fanout'")
++    (_, older), (_, late), (_, young), (_, done) = [await _erased(svc) for _ in range(4)]
++    for request_id, hours in ((older, 72), (late, 24.01), (young, 23.99), (done, 72)):
++        await _requested(superuser_conn, request_id, hours=hours)
++    await superuser_conn.execute("UPDATE erasure_requests SET status = 'complete', completed_at = now() WHERE id = $1", done)
++    assert await svc._erasure_requests.unconfirmed(timedelta(hours=24)) == [older, late]
++
++
+ async def _set_event(conn, uid, state: str) -> None:
+     """Put the user's sent user.deleted into another state. Its next try is later, so no poller or reaper changes it,
+     except one "without a time", which is due at once."""
 diff --git a/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py b/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py
 index 0446c13..664e550 100644
 --- a/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py

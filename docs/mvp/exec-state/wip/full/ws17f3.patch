@@ -3611,7 +3611,7 @@ index 479b1e2..1675e0e 100644
 -- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and X-07 (D-25, D-31) - it has never run - the release is unproven on the real host.
 +- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and the stack of the host (D-25, D-31); it needs no secret, so no age key either - it has never run - the release is unproven on the real host.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index c279ea3..103dff1 100644
+index c279ea3..bc391c2 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -82,7 +82,7 @@ To see when it failed, ask for the same expression over time: `docker compose ex
@@ -3710,7 +3710,7 @@ index c279ea3..103dff1 100644
  3. In the orchestrator, therapy and diagnosis the turn goes on as a crisis; check that a page went out. In the memory service the record is left out of the crisis history until it is screened again.
 -4. Records that could not be screened have to be screened again once the fault is fixed.
 +4. Records that the memory service could not screen are screened again by the service itself, once at each of its starts. Fix the fault, then restart it: `docker compose restart memory-service`.
-+5. See what the pass did: `{service="memory-service"} |~ "crisis_rescreen_finished|crisis_rescreen_stopped|crisis_rescreen_user_failed"`. `crisis_rescreen_finished` ends a pass and holds its counts: `users` looked at, `unscreened` records found, of them `marked` as crisis content, `cleared`, and `left` as they were, plus `unreadable` records and `failed_users`. It is done when `left`, `unreadable` and `failed_users` are 0. A record stays `left` when the screen still fails on it (`crisis_screen_failed` names it), or when it is a fact whose message is gone, so that nothing can clear it. `crisis_rescreen_stopped` means that the pass broke off; restart the service again.
++5. See what the pass did: `{service="memory-service"} |~ "crisis_rescreen_finished|crisis_rescreen_stopped|crisis_rescreen_user_failed|crisis_rescreen_record_failed"`. `crisis_rescreen_finished` ends a pass and holds its counts: `users` looked at, `unscreened` records found, of them `marked` as crisis content, `cleared`, and `left` as they were, plus `unreadable` records, `failed_records` and `failed_users`. It is done when `left`, `unreadable`, `failed_records` and `failed_users` are 0. A record stays `left` when the screen still fails on it (`crisis_screen_failed` names it), or when it is a fact whose message is gone, so that nothing can clear it. `crisis_rescreen_record_failed` names a record that could not be read again or written, and the pass goes on with the next one. For a fact this happens when any record of its session cannot be read: `memory_row_unreadable` just before it names that record (`row_id`). A restart helps only when the cause is gone, such as a database that was away or an encryption key that was missing. When the stored value itself is damaged, the fact stays as it is, and `failed_records` does not go back to 0; everything else is screened all the same. `crisis_rescreen_stopped` means that the pass broke off; restart the service again.
 +6. Only the stored records are screened again. A session summary that was made during the fault keeps its crisis sentence.
  
  **Escalate** to the on-call clinical lead, and to the platform owner if more lines follow.
@@ -5573,7 +5573,7 @@ index 56a12e3..9292c19 100644
      gate.add_argument("--runs", type=int, choices=range(1, 11), default=GATE_RUNS, metavar="N")
      gate.add_argument("--out", type=Path, required=True)
 diff --git a/services/memory_service/src/domain/service.py b/services/memory_service/src/domain/service.py
-index d8b4033..771966f 100644
+index d8b4033..ba56340 100644
 --- a/services/memory_service/src/domain/service.py
 +++ b/services/memory_service/src/domain/service.py
 @@ -129,6 +129,20 @@ def _durable_read(source: str) -> Iterator[None]:
@@ -5615,7 +5615,7 @@ index d8b4033..771966f 100644
          if self._background_consolidations:
              await asyncio.wait(self._background_consolidations, timeout=_STOP_SECONDS)
          for session in list(self._active_sessions.values()):
-@@ -321,6 +339,93 @@ class MemoryService(ServiceBase):
+@@ -321,6 +339,98 @@ class MemoryService(ServiceBase):
              logger.info(event, **log_ids, lexicon_version=lexicon_version)
          return is_crisis
  
@@ -5632,10 +5632,10 @@ index d8b4033..771966f 100644
 +        """The sweep itself. It never raises, except when it is cancelled.
 +
 +        It lists the users and acts as each of them, so row level security bounds every read and write. A user
-+        whose records cannot be read or written holds up no other one.
++        whose records cannot be read holds up no other one, and a record that fails holds up no later one.
 +        """
-+        counts = {name: 0 for name in
-+                  ("users", "unscreened", "marked", "cleared", "left", "unreadable", "failed_users")}
++        counts = {name: 0 for name in ("users", "unscreened", "marked", "cleared", "left", "unreadable",
++                                       "failed_records", "failed_users")}
 +        after: UUID | None = None
 +        try:
 +            while users := await self._postgres_repo.get_user_ids(after=after, limit=_RESCREEN_USERS):
@@ -5665,15 +5665,20 @@ index d8b4033..771966f 100644
 +                    if row["record_metadata"].get("crisis_source") != "screen_error":
 +                        continue
 +                    counts["unscreened"] += 1
-+                    async with self._writing(user_id) as current:
-+                        if not current:  # erased meanwhile
-+                            return
-+                        record = self._row_to_memory_record(row)
-+                        is_crisis = await self._screen_again(record)
-+                        if is_crisis is None:
-+                            counts["left"] += 1
-+                        elif await self._postgres_repo.rewrite_crisis_mark(record):
-+                            counts["marked" if is_crisis else "cleared"] += 1
++                    try:
++                        async with self._writing(user_id) as current:
++                            if not current:  # erased meanwhile
++                                return
++                            record = self._row_to_memory_record(row)
++                            is_crisis = await self._screen_again(record)
++                            if is_crisis is None:
++                                counts["left"] += 1
++                            elif await self._postgres_repo.rewrite_crisis_mark(record):
++                                counts["marked" if is_crisis else "cleared"] += 1
++                    except Exception as exc:  # every start takes the records in the same order: go on with the next
++                        counts["failed_records"] += 1
++                        logger.warning("crisis_rescreen_record_failed", user_id=str(user_id),
++                                       record_id=str(row["id"]), error_type=type(exc).__name__)
 +                    await asyncio.sleep(0)
 +                if after is None:
 +                    return
@@ -5709,7 +5714,7 @@ index d8b4033..771966f 100644
      async def store_memory(self, user_id: UUID, session_id: UUID | None, content: str,
                             content_type: str, tier: str, retention_category: str,
                             importance_score: Decimal, metadata: dict[str, Any]) -> StoreMemoryResult:
-@@ -613,7 +718,7 @@ class MemoryService(ServiceBase):
+@@ -613,7 +723,7 @@ class MemoryService(ServiceBase):
          with _durable_read("context_facts"):
              rows = await self._postgres_repo.get_user_facts(
                  user_id, limit=_CONTEXT_FACTS, exclude_safety_critical=True)
@@ -5718,7 +5723,7 @@ index d8b4033..771966f 100644
  
      async def _crisis_history(self, user_id: UUID) -> str | None:
          """What the context says about earlier crises: category codes and a date, never crisis text."""
-@@ -986,6 +1091,9 @@ class MemoryService(ServiceBase):
+@@ -986,6 +1096,9 @@ class MemoryService(ServiceBase):
                      dates = [s["session_date"] for s in summaries if s.get("session_date")]
                      first_date = min(dates) if dates else None
                      last_date = max(dates) if dates else None
@@ -5728,7 +5733,7 @@ index d8b4033..771966f 100644
                  if include_session_history:
                      for s in summaries:
                          recent_sessions.append({
-@@ -995,7 +1103,7 @@ class MemoryService(ServiceBase):
+@@ -995,7 +1108,7 @@ class MemoryService(ServiceBase):
                          })
                  if include_knowledge_graph:
                      facts = await self._postgres_repo.get_user_facts(user_id)
@@ -12632,10 +12637,10 @@ index fba32f4..0113018 100644
  @pytest.mark.parametrize("table", ["memory_records", "session_summaries"])
 diff --git a/tests/realinfra/memory-service/test_ws17_f3_one_session_one_person.py b/tests/realinfra/memory-service/test_ws17_f3_one_session_one_person.py
 new file mode 100644
-index 0000000..4a4783f
+index 0000000..deb8ed2
 --- /dev/null
 +++ b/tests/realinfra/memory-service/test_ws17_f3_one_session_one_person.py
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,302 @@
 +"""WS-17.F3 on the migrated schema as solace_app under RLS: a session id belongs to one person only, and records that
 +could not be screened are screened again."""
 +from __future__ import annotations
@@ -12643,7 +12648,7 @@ index 0000000..4a4783f
 +import json
 +from datetime import UTC, datetime, timedelta
 +from types import SimpleNamespace
-+from uuid import uuid4
++from uuid import UUID, uuid4
 +
 +import pytest
 +from structlog.testing import capture_logs
@@ -12706,6 +12711,26 @@ index 0000000..4a4783f
 +
 +def _raise(_text: str):
 +    raise RuntimeError("synthetic screen fault")
++
++
++async def _fact(service, user_id, piece: str, source, *, record_id=None):
++    """Store a fact that was taken from a message of session ``source`` while the screen failed."""
++    record = service_module.MemoryRecord(
++        record_id=record_id or uuid4(), user_id=user_id, tier="tier_5_semantic", content=piece, content_type="fact",
++        retention_category="permanent", is_safety_critical=True,
++        metadata={"crisis_source": "screen_error", "crisis_categories": [], "source_session_id": str(source)})
++    with acting_as_user(user_id):
++        await service._postgres_repo.store_memory_record(record)
++    return record.record_id
++
++
++async def _sweep(service) -> tuple[dict, list[dict]]:
++    """Run one pass to its end: its closing line and every line."""
++    with capture_logs() as logs:
++        service.start_crisis_rescreen()
++        await service._rescreen
++    [finished] = [entry for entry in logs if entry["event"] == "crisis_rescreen_finished"]
++    return finished, logs
 +
 +
 +async def _stored(superuser_conn, phi_codec, record_id, user_id) -> SimpleNamespace:
@@ -12785,16 +12810,8 @@ index 0000000..4a4783f
 +    text = f"{piece}. {_crisis()}"
 +    await _unscreened(service, monkeypatch, user_id, text, session_id=session_id)
 +
-+    async def _fact(source):
-+        record = service_module.MemoryRecord(
-+            user_id=user_id, tier="tier_5_semantic", content=piece, content_type="fact",
-+            retention_category="permanent", is_safety_critical=True,
-+            metadata={"crisis_source": "screen_error", "crisis_categories": [], "source_session_id": str(source)})
-+        with acting_as_user(user_id):
-+            await service._postgres_repo.store_memory_record(record)
-+        return record.record_id
-+
-+    quoted, orphan, odd = await _fact(session_id), await _fact(uuid4()), await _fact("not-an-id")
++    quoted, orphan, odd = [await _fact(service, user_id, piece, source)
++                           for source in (session_id, uuid4(), "not-an-id")]
 +    with capture_logs() as logs:
 +        service.start_crisis_rescreen()
 +        await service._rescreen
@@ -12807,6 +12824,95 @@ index 0000000..4a4783f
 +    for record_id in (orphan, odd):
 +        kept = await _stored(superuser_conn, phi_codec, record_id, user_id)
 +        assert kept.safety is True and kept.meta["crisis_source"] == "screen_error"
++
++
++async def test_ws17_f3_a_fact_is_cleared_by_the_words_of_its_user_only(
++        cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    """A user message that screens clean clears its fact; a turn of the assistant or the system never does."""
++    (user_id,) = await seed_users(1)
++    service = _service(phi_codec)
++    piece = "i work as a synthetic gardener"
++    facts = {}
++    for role in ("user", "assistant", "system"):
++        session_id = uuid4()
++        with acting_as_user(user_id):
++            await service.add_message(user_id=user_id, session_id=session_id, role=role, content=f"{piece}.",
++                                      emotion_detected=None, importance_override=None, metadata={})
++        facts[role] = await _fact(service, user_id, piece, session_id)
++
++    finished, _ = await _sweep(service)
++    assert (finished["marked"], finished["cleared"], finished["left"]) == (0, 1, 2)
++    cleared = await _stored(superuser_conn, phi_codec, facts["user"], user_id)
++    assert cleared.safety is False and "crisis_source" not in cleared.meta
++    for role in ("assistant", "system"):
++        kept = await _stored(superuser_conn, phi_codec, facts[role], user_id)
++        assert kept.safety is True and kept.meta["crisis_source"] == "screen_error"
++
++
++@pytest.mark.parametrize("fault", ["its session cannot be read", "it cannot be written"])
++async def test_ws17_f3_a_record_that_fails_holds_up_no_later_record_of_its_user(
++        cpm_default, seed_users, phi_codec, superuser_conn, monkeypatch, fault) -> None:
++    (user_id,) = await seed_users(1)
++    service = _service(phi_codec)
++    session_id, piece = uuid4(), "i work as a synthetic gardener"
++    with acting_as_user(user_id):
++        await service.add_message(user_id=user_id, session_id=session_id, role="user", content=piece,
++                                  emotion_detected=None, importance_override=None, metadata={})
++        other = await service.add_message(user_id=user_id, session_id=session_id, role="user",
++                                          content="synthetic other turn", emotion_detected=None,
++                                          importance_override=None, metadata={})
++    # The records are taken in id order: this one comes first
++    failing = await _fact(service, user_id, piece, session_id, record_id=UUID(int=uuid4().int >> 16))
++    later = await _unscreened(service, monkeypatch, user_id, _crisis())
++    assert failing < later
++    if fault == "it cannot be written":
++        rewrite = service._postgres_repo.rewrite_crisis_mark
++
++        async def _refused(record):
++            if record.record_id == failing:
++                raise RuntimeError(piece)
++            return await rewrite(record)
++
++        monkeypatch.setattr(service._postgres_repo, "rewrite_crisis_mark", _refused)
++    else:
++        await superuser_conn.execute("UPDATE memory_records SET content = 'enc:v1:broken' WHERE id = $1",
++                                     other.message_id)
++    before = await superuser_conn.fetchrow("SELECT * FROM memory_records WHERE id = $1", failing)
++
++    finished, logs = await _sweep(service)
++
++    stored = await _stored(superuser_conn, phi_codec, later, user_id)
++    assert stored.meta["crisis_source"] == "lexicon" and stored.meta["crisis_categories"] == [CATEGORY]
++    with acting_as_user(user_id):
++        assert CATEGORY in await service._crisis_history(user_id)
++    assert await superuser_conn.fetchrow("SELECT * FROM memory_records WHERE id = $1", failing) == before
++    assert (finished["marked"], finished["failed_records"], finished["failed_users"]) == (1, 1, 0)
++    [failed] = [entry for entry in logs if entry["event"] == "crisis_rescreen_record_failed"]
++    assert (failed["user_id"], failed["record_id"]) == (str(user_id), str(failing))
++    assert failed["error_type"] in ("MemoryPersistenceError", "RuntimeError")
++    assert piece not in repr(logs)
++
++
++async def test_ws17_f3_a_user_whose_records_cannot_be_read_holds_up_no_other(
++        cpm_default, seed_users, phi_codec, superuser_conn, monkeypatch) -> None:
++    broken, sound = sorted(await seed_users(2))  # the users are taken in id order
++    service = _service(phi_codec)
++    unread, screened = [await _unscreened(service, monkeypatch, user_id, _crisis()) for user_id in (broken, sound)]
++    read = service._postgres_repo.get_safety_critical_records
++
++    async def _cut(user_id, **page):
++        if user_id == broken:
++            raise ConnectionError("synthetic cut")
++        return await read(user_id, **page)
++
++    monkeypatch.setattr(service._postgres_repo, "get_safety_critical_records", _cut)
++    finished, logs = await _sweep(service)
++
++    assert (finished["marked"], finished["failed_users"]) == (1, 1)
++    assert (await _stored(superuser_conn, phi_codec, screened, sound)).meta["crisis_source"] == "lexicon"
++    assert (await _stored(superuser_conn, phi_codec, unread, broken)).meta["crisis_source"] == "screen_error"
++    [failed] = [entry for entry in logs if entry["event"] == "crisis_rescreen_user_failed"]
++    assert (failed["user_id"], failed["error_type"]) == (str(broken), "ConnectionError")
 +
 +
 +async def test_ws17_f3_shutdown_stops_a_running_sweep(cpm_default, seed_users, phi_codec, monkeypatch) -> None:

@@ -9,7 +9,7 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 *Edit this section by hand when the phase changes. Last updated 2026-12-27 20:35 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
 - **Owner's words (18:59 UTC):** no pull request for now; prove that W1 to W5 are complete; hunt for critical bugs; prepare the scripts for AWS. No AWS run and no clinical sign-off for now.
-- **PAUSED (2026-12-28, 01:06 UTC, owner's word).** W0 to W5 are landed. Final round: 6 fix lanes joined, 6 stopped in the middle, 9 not started; see the first block of [HANDOVER.md](exec-state/HANDOVER.md).
+- **Final round resumed (2026-12-28, 18:17 UTC).** W0 to W5 are landed. Final round: 6 fix lanes joined, 6 stopped in the middle, 9 not started; see the first block of [HANDOVER.md](exec-state/HANDOVER.md).
 - **Phase:** W0 to W5 are on the branch `claude/sleepy-bell-1va8qc`. HEAD is `46701e5`. `main` is `1a720d3` and is untouched.
 - **Tracker (set by the controller):** 331 of 334 done; 1 in review; 1 in progress; 1 to do.
 - **Completeness audit:** 398 tasks checked; 360 with proof; 31 with a gap; 4 superseded; 3 for the owner. 97 real gaps, 8 important. About 50 of 768 unticked hand-offs were open.
