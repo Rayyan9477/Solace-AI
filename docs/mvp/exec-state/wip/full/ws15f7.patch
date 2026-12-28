@@ -6906,18 +6906,19 @@ index d0ebf2c..8bc7e75 100644
          result.reasoning_chain = reasoning_chain
          result.next_question = step4_result["next_question"]
 diff --git a/services/diagnosis_service/src/domain/severity.py b/services/diagnosis_service/src/domain/severity.py
-index 62a151c..8eb1f51 100644
+index 62a151c..aacbdd8 100644
 --- a/services/diagnosis_service/src/domain/severity.py
 +++ b/services/diagnosis_service/src/domain/severity.py
-@@ -35,6 +35,7 @@ from uuid import UUID, uuid4
- import structlog
+@@ -36,6 +36,8 @@ import structlog
  from pydantic import Field
  from pydantic_settings import BaseSettings, SettingsConfigDict
-+from solace_clinical import score_band
  
++from solace_clinical import score_band
++
  from ..schemas import SeverityLevel, SymptomDTO
  
-@@ -434,25 +435,11 @@ class SeverityAssessor:
+ logger = structlog.get_logger(__name__)
+@@ -434,25 +436,11 @@ class SeverityAssessor:
  
      def _interpret_phq9(self, score: int) -> SeverityLevel:
          """Interpret PHQ-9 score to severity level."""
@@ -7008,9 +7009,50 @@ index 6b0b329..03ec051 100644
          if settings.events_enabled:
              from .infrastructure.event_bridge import initialize_event_bridge
              bridge = await initialize_event_bridge(postgres_pool=runtime.pg_pool)
+diff --git a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
+index 7b05c4e..97145e8 100644
+--- a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
++++ b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
+@@ -275,7 +275,9 @@ async def test_mvp_047_timeout_keeps_the_screen_and_reports_degraded() -> None:
+     svc._active_sessions[start.session_id].phase = DiagnosisPhase.ASSESSMENT  # the phase of the request is ignored
+     result = await asyncio.wait_for(_assess(svc, uid, start.session_id, ELEVATED, existing_symptoms=[known]),
+                                     timeout=2.0)
+-    assert result.phase is DiagnosisPhase.ASSESSMENT and result.extracted_symptoms == [known]
++    assert result.phase is DiagnosisPhase.ASSESSMENT
++    # What step 1 has found in the message, as after a whole turn, and not the list of the client (WS-15.F7).
++    assert [s.name for s in result.extracted_symptoms] == ["depressed_mood"] and not result.symptoms_from_client
+     screen = screen_diagnosis_message(ELEVATED)
+     assert result.degraded == ["reasoning_timeout"] and "reasoning_timeout" not in result.safety_flags
+     assert result.risk_level == screen.level is CrisisLevel.ELEVATED
+diff --git a/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
+index 5d013d2..c60b9c0 100644
+--- a/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
++++ b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
+@@ -472,7 +472,8 @@ async def test_mvp_124_a_set_that_yields_nothing_is_judged_once() -> None:
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_124_a_listed_symptom_of_a_turn_that_timed_out_counts_once_the_user_names_it() -> None:
+-    """Such a turn takes nothing from the client's list (WS-16.F3), which may come from another session."""
++    """Such a turn takes nothing from the client's list (WS-16.F3), which may come from another session. What the message
++    itself says is kept (WS-15.F7)."""
+     generator = _Generator()
+     svc, uid, sid = await _svc_and_session(
+         generator=generator, settings=DiagnosisServiceSettings(max_reasoning_time_ms=300))
+@@ -481,9 +482,9 @@ async def test_mvp_124_a_listed_symptom_of_a_turn_that_timed_out_counts_once_the
+     late = await _turn(svc, uid, sid, "I can't sleep", existing=[_symptom("fatigue")])
+     assert late.degraded == ["reasoning_timeout"]
+     generator.release = None
+-    assert [s.name for s in svc._active_sessions[sid].symptoms] == ["depressed_mood"]
++    assert [s.name for s in svc._active_sessions[sid].symptoms] == ["depressed_mood", "sleep_disturbance"]
+     await _turn(svc, uid, sid, "I am so tired", existing=[_symptom("fatigue")])
+-    assert [s.name for s in generator.calls[-1]] == ["depressed_mood", "fatigue"]
++    assert [s.name for s in generator.calls[-1]] == ["depressed_mood", "sleep_disturbance", "fatigue"]
+ 
+ 
+ # --- 2. no symptom, no diagnosis ----------------------------------------------------------------------------
 diff --git a/services/diagnosis_service/tests/test_ws15_f7_step_one_and_memory.py b/services/diagnosis_service/tests/test_ws15_f7_step_one_and_memory.py
 new file mode 100644
-index 0000000..4de72ef
+index 0000000..7fdc9ac
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_ws15_f7_step_one_and_memory.py
 @@ -0,0 +1,199 @@
@@ -7041,10 +7083,10 @@ index 0000000..4de72ef
 +from services.diagnosis_service.src.schemas import DiagnosisPhase
 +from services.diagnosis_service.tests.runtime_fakes import fake_runtime
 +from services.diagnosis_service.tests.test_mvp_049_symptom_and_llm_risk import (
++    _LLM,
 +    _extractor,
 +    _HangingDifferential,
 +    _item,
-+    _LLM,
 +)
 +from services.diagnosis_service.tests.test_mvp_251_session_lifecycle import (
 +    CALM,
@@ -9737,15 +9779,15 @@ index fe37ce6..9e2d743 100644
              user_id=user_id, session_id=session_id, instrument=instrument,
              measure_type=config.get("measure_type", MeasureType.SYMPTOM_SEVERITY),
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index c648063..2c13b36 100644
+index c648063..afce584 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -131,6 +131,20 @@ MAX_UNANSWERED_ENDS = 1024
  # then, but it still becomes the record of the session if there is none (``_unrecorded_copy``).
  MAX_UNCONFIRMED_COPY_SECONDS = 6600
  
-+# A session that no request has used for ``session_timeout_minutes`` and so much longer leaves the memory of the worker, where
-+# its words are in clear, if Redis has all of it (WS-15.F7). With the pause between two sweeps that is before
++# A session that no request has used for ``session_timeout_minutes`` and so much longer leaves the memory of the worker,
++# where its words are in clear, if Redis has all of it (WS-15.F7). With the pause between two sweeps that is before
 +# MAX_UNCONFIRMED_COPY_SECONDS: after that nobody can tell whether another worker has removed the session.
 +MEMORY_MARGIN_SECONDS = 1800
 +MEMORY_SWEEP_SECONDS = 300
@@ -9754,8 +9796,8 @@ index c648063..2c13b36 100644
 +MAX_CACHED_SESSIONS = 1024
 +IN_USE_SECONDS = 60
 +
-+# So long does the session store keep a session after its last write (its ``session_ttl``). What it does not have any more, or
-+# never got, is not kept in clear for longer.
++# So long does the session store keep a session after its last write (its ``session_ttl``). What it does not have any
++# more, or never got, is not kept in clear for longer.
 +MAX_UNSTORED_COPY_SECONDS = 14 * 86400
 +
  # So often does an end record the session again because another turn was stored before it could be removed.
@@ -10385,7 +10427,7 @@ index 45b169c..3a092ab 100644
      def test_score_clamping(self) -> None:
 diff --git a/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py b/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py
 new file mode 100644
-index 0000000..e0f5a03
+index 0000000..ac9968a
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py
 @@ -0,0 +1,339 @@
@@ -10466,7 +10508,7 @@ index 0000000..e0f5a03
 +    before = await world.stored()
 +    assert await worker.drop_unused_sessions() == 1
 +    assert _words(worker) == [] and worker._session_manager._last_used == {}
-+    assert await world.stored() == before and [m["content"] for m in before.messages][0] == text
++    assert await world.stored() == before and before.messages[0]["content"] == text
 +    # Its user comes back: it is ended after the pause, and the next one has its risk and a higher number.
 +    result = await world.returns(worker)
 +    fresh = await world.stored()

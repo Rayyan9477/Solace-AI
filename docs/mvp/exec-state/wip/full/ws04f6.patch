@@ -15337,10 +15337,10 @@ index c797c47..630f299 100644
      # the user may create a bounded role, trust itself and assume it, so the deny on the user alone stops nothing
 diff --git a/tests/deploy/test_host_scripts.py b/tests/deploy/test_host_scripts.py
 new file mode 100644
-index 0000000..6ae4678
+index 0000000..a22b071
 --- /dev/null
 +++ b/tests/deploy/test_host_scripts.py
-@@ -0,0 +1,1491 @@
+@@ -0,0 +1,1502 @@
 +"""WS-05.F5: the scripts of the AWS host. ``solace-host.sh`` does DEPLOY.md 6.2 to 6.6 and the drill from the bucket;
 +``heartbeat.py`` tells the watcher outside the host whether alerts, mails and the edge work.
 +
@@ -15733,12 +15733,15 @@ index 0000000..6ae4678
 +EVENTS = r"FROM event_outbox WHERE"
 +
 +
++START = "docker compose up -d --force-recreate --no-build"      # built just before: the start asks no registry (WS-04.F6)
++
++
 +def test_a_first_start_ends_with_the_audit_check_and_the_heartbeat(host):
 +    done = host.rendered().run("first-start")
 +    assert done.returncode == 0, done.stderr
 +    _in_order(host.calls(), "docker compose ps -a -q", "docker compose up -d --wait postgres", "to_regclass", EVENTS, "docker compose build",
 +              "systemctl daemon-reload", "systemctl enable --now solace-heartbeat.timer", "docker compose ps -a -q",
-+              "docker compose up -d --force-recreate", "docker compose ps -a --format", "systemctl start solace-audit-verify",
++              START, "docker compose ps -a --format", "systemctl start solace-audit-verify",
 +              "user-service stat -c %Y /textfile/solace_audit.prom")
 +    for unit in ("solace-heartbeat.service", "solace-heartbeat.timer"):
 +        installed = host.root / "etc/systemd/system" / unit
@@ -15783,8 +15786,16 @@ index 0000000..6ae4678
 +        _docker_dies_in_the_build(host)
 +    done = host.rendered().run("first-start")
 +    assert done.returncode != 0 and "docker compose build" in host.calls()
-+    assert "docker compose up -d --force-recreate" not in host.calls() and host.calls("systemctl start") == []
++    assert START not in host.calls() and host.calls("systemctl start") == []
 +    assert ("Stop the services in order" if answer else "nobody knows whether the stack runs") in done.stderr
++
++
++def test_a_first_start_whose_build_fails_says_that_the_images_can_be_here_already(host):
++    """WS-04.F6: after a reboot they are, and a registry that does not answer must not keep the crisis path down."""
++    host.answer("^docker compose build", "", 1)
++    done = host.rendered().run("first-start")
++    assert done.returncode != 0 and not any(" up " in c and "postgres" not in c for c in host.calls("docker"))
++    assert "with the tag" in done.stderr and "DEPLOY.md 6.5, without the build" in done.stderr
 +
 +
 +def test_a_second_first_start_beside_the_first_touches_nothing(host):
@@ -15797,7 +15808,7 @@ index 0000000..6ae4678
 +    assert second.returncode != 0 and "another first-start" in second.stderr
 +    assert len(host.calls("docker", "systemctl")) == before and first.poll() is None
 +    _, err = first.communicate(timeout=30)
-+    assert first.returncode == 0 and host.calls().count("docker compose up -d --force-recreate") == 1, err
++    assert first.returncode == 0 and host.calls().count(START) == 1, err
 +
 +
 +STARTING = _ps(user_service="running|starting|0")
@@ -15815,7 +15826,7 @@ index 0000000..6ae4678
 +    _, err = running.communicate(timeout=30)
 +    assert running.returncode == 1 and "broken off" in err and said in err.split("broken off", 1)[1], err
 +    # the stack goes on, so somebody outside has to watch it already
-+    begun = "docker compose up -d --force-recreate" in host.calls()
++    begun = START in host.calls()
 +    assert begun == (moment == "the wait") and begun == ("systemctl enable --now solace-heartbeat.timer" in host.calls())
 +    if begun:
 +        assert "solace-audit-verify" in err and "run check" in err
@@ -15842,7 +15853,7 @@ index 0000000..6ae4678
 +def test_a_heartbeat_that_cannot_be_installed_does_not_keep_the_stack_down(host):
 +    host.answer("systemctl enable --now solace-heartbeat.timer", code=1)
 +    done = host.rendered().run("first-start")
-+    assert done.returncode != 0 and "heartbeat does not" in done.stderr and "docker compose up -d --force-recreate" in host.calls()
++    assert done.returncode != 0 and "heartbeat does not" in done.stderr and START in host.calls()
 +
 +
 +@pytest.mark.parametrize("end", ["broken off in the wait", "broken off in the audit check", "a service does not work", "docker is gone",
@@ -15902,7 +15913,7 @@ index 0000000..6ae4678
 +
 +def test_an_empty_database_has_no_events(host):
 +    host.answer("to_regclass", "\n")
-+    assert host.rendered().run("first-start").returncode == 0 and "docker compose up -d --force-recreate" in host.calls()
++    assert host.rendered().run("first-start").returncode == 0 and START in host.calls()
 +    assert not any(EVENTS in call for call in host.calls())
 +
 +

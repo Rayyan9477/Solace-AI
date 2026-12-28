@@ -442,14 +442,15 @@ index 6613cd2..c06e4d0 100644
  - Who may register: admit the addresses of the pilot ([clinician onboarding, step 5](runbooks/clinician-onboarding.md#5-admit-the-people-of-the-pilot)).
 diff --git a/docs/mvp/exec-state/reports/WS-04.F6-report.md b/docs/mvp/exec-state/reports/WS-04.F6-report.md
 new file mode 100644
-index 0000000..736693b
+index 0000000..5dcba7f
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-04.F6-report.md
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,67 @@
 +# WS-04.F6 report: operations, the restore list, the certificate, the alerts nobody gets
 +
-+Status: DONE_WITH_CONCERNS. All 25 points are done. Base tree `a3de5ba8dbdacee2da634e7f9afa1e187f75bccd`; the head tree is `WS-04.F6:head` in
-+`snapshots.log`. The work was paused half way; the second run kept the first one's edits, finished them and showed their RED again on a copy of the base tree.
++Status: @@STATUS@@. All 25 points are done. Base tree `a3de5ba8dbdacee2da634e7f9afa1e187f75bccd`; the head tree is `WS-04.F6:head` in
++`snapshots.log`. The work was paused half way. The second run read every edit of the first one again, corrected a misplaced comment and two
++docstrings, and showed RED again on a copy whose product files were put back to the base commit.
 +
 +## What changed, by point
 +
@@ -471,6 +472,47 @@ index 0000000..736693b
 +| commands-2 | clinician-onboarding.md: Ctrl-C stops nothing with `exec -T`, and what to do then. |
 +| commands-3 | crisis_events.sql counts only dead letters of notification-service and of an outbox. |
 +| commands-4 | The admin's on-call list has `backup` and comes from the roster that pages, primaries first. Both runbooks ask for one of each. |
++
++## RED (new tests on the copy with the base files)
++
++| Tests | Result on the base |
++|---|---|
++| `test_ws04_f6_documented_commands.py`, without containers, and `test_ws04_f6_uvicorn_wording.py` | 27 failed, 8 passed (the wording of uvicorn: a test gap, the code was right) |
++| the same file with the real compose files (compose v5.8.1) | 2 failed: all output begins `#1 [internal] load local bake definitions`, and the real `load_list` refuses the file. 2 passed: `--pull never` / `--no-build`, and Ctrl-C with `exec -T`; both are facts about compose that the texts now rely on |
++| alert rules, log rules, Dockerfiles, cd.yml | 10 failed; promtool also fails on all three new cases (`got:[]`) |
++| Weaviate, limitations, runbooks, certificate of the backup agent | 18 failed |
++| migrate CLI, limitations against `RLS_DEFERRED` | 16 failed |
++| row-rule audit with the old query | 2 failed: `rls_probe_owner` and `rls_probe_patient` are not seen |
++| user-service (`backup`, `erasure_not_confirmed`) | 3 failed |
++| crisis queries and `unconfirmed` on a real Postgres | 2 failed: the row of `solace-group-analytics` is in table 1; the method is missing |
++
++The tests of AUD-WS-02-3, AUD-WS-02-5 and AUD-WS-04-2 pass on the base: these points are test gaps only.
++
++## GREEN and regression
++
++@@REG@@
++
++## Rulings (proposed)
++
++1. The `# syntax=` line is removed, not pinned - nothing in the 14 files needs a newer frontend (`docker build --check` is clean for each), and a pin would still ask the registry - a later file that needs a new feature must take another way.
++2. The certificate metric shows the certificate that the running server uses, not the file - a renewed file reaches Postgres only at its next start, and an alert that ends before that would be false comfort - the alert stays up to an hour and a half after the start.
++3. A certificate that cannot be read counts as ended (0) - a missing line would alert nobody - one false mail when a file is broken.
++4. The WebSocket limiter is in `RateLimitBackendErrors`, not in a rule of its own - one cause, one mail - the mail does not say which of the two counters rose; the runbook names both.
++5. `ErasureRepeatFailing` needs 3 lines in an hour, `MemoryWritesFailing` more than 5 failures in 15 minutes - one passing fault mails nobody - with very few users a memory-service that refuses writes is mailed later, or only by ServiceNotReady.
++6. The admin's on-call list reads the roster that pages, and a failed read is an error, not an empty list - an empty answer must only mean that nobody is on call - the route answers 500 while the database is away.
++7. Redis memory is a known limit and not an alert - it needs an exporter, and the brief accepts the entry - a full Redis is noticed only when it fails.
++8. cd.yml repeats the test and supply-chain steps of ci.yml - a tag starts no CI run that it could wait for - two places to change.
++
++## Hand-offs
++
++- Ledger: the open lines for the secrets runbook (WS-04.11), the erasure alerts (WS-14.F3) and `solace_ws_limiter_errors_total` (WS-11.16) can be ticked; so can the WS-02.6 line about migrate.py, which was ticked before without the change.
++- `docs/mvp/exec-state/tools/cloud/images/build-local.sh`: the step that fetches `docker/dockerfile:1.7` is no longer needed by any Dockerfile. Left alone, it does no harm.
++- `UserService.get_on_call_clinicians` has no caller in the product any more. Left for WS-12.13.
++
++## Not verified
++
++- cd.yml has not run on GitHub (only its structure is tested).
++- No real AWS host, no real Docker Hub outage (an address that refuses stands in for it), and no Postgres with an expired certificate.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index 021f4f4..c301cdc 100644
 --- a/docs/runbooks/alerting.md
@@ -2064,6 +2106,83 @@ index c3241fc..f6678cc 100644
 +    summary, = (job for job in jobs.values() if "GITHUB_STEP_SUMMARY" in _runs(job))
 +    assert "publish" in summary["needs"] and "if" not in summary       # it says that images are there: only after they were pushed
 +    assert "docker-compose.prod.yml" not in _runs(summary) and "erified" not in _runs(summary)
+diff --git a/tests/deploy/test_host_scripts.py b/tests/deploy/test_host_scripts.py
+index 6ae4678..a22b071 100644
+--- a/tests/deploy/test_host_scripts.py
++++ b/tests/deploy/test_host_scripts.py
+@@ -390,12 +390,15 @@ WAITING = "safety-service|crisis.detected|PENDING|2|2026-12-01 10:00:00+00|2026-
+ EVENTS = r"FROM event_outbox WHERE"
+ 
+ 
++START = "docker compose up -d --force-recreate --no-build"      # built just before: the start asks no registry (WS-04.F6)
++
++
+ def test_a_first_start_ends_with_the_audit_check_and_the_heartbeat(host):
+     done = host.rendered().run("first-start")
+     assert done.returncode == 0, done.stderr
+     _in_order(host.calls(), "docker compose ps -a -q", "docker compose up -d --wait postgres", "to_regclass", EVENTS, "docker compose build",
+               "systemctl daemon-reload", "systemctl enable --now solace-heartbeat.timer", "docker compose ps -a -q",
+-              "docker compose up -d --force-recreate", "docker compose ps -a --format", "systemctl start solace-audit-verify",
++              START, "docker compose ps -a --format", "systemctl start solace-audit-verify",
+               "user-service stat -c %Y /textfile/solace_audit.prom")
+     for unit in ("solace-heartbeat.service", "solace-heartbeat.timer"):
+         installed = host.root / "etc/systemd/system" / unit
+@@ -440,10 +443,18 @@ def test_a_first_start_asks_again_after_the_build(host, answer):
+         _docker_dies_in_the_build(host)
+     done = host.rendered().run("first-start")
+     assert done.returncode != 0 and "docker compose build" in host.calls()
+-    assert "docker compose up -d --force-recreate" not in host.calls() and host.calls("systemctl start") == []
++    assert START not in host.calls() and host.calls("systemctl start") == []
+     assert ("Stop the services in order" if answer else "nobody knows whether the stack runs") in done.stderr
+ 
+ 
++def test_a_first_start_whose_build_fails_says_that_the_images_can_be_here_already(host):
++    """WS-04.F6: after a reboot they are, and a registry that does not answer must not keep the crisis path down."""
++    host.answer("^docker compose build", "", 1)
++    done = host.rendered().run("first-start")
++    assert done.returncode != 0 and not any(" up " in c and "postgres" not in c for c in host.calls("docker"))
++    assert "with the tag" in done.stderr and "DEPLOY.md 6.5, without the build" in done.stderr
++
++
+ def test_a_second_first_start_beside_the_first_touches_nothing(host):
+     """The window of the first one froze, and the script in it goes on."""
+     host.answer("^docker compose build", seconds=3)
+@@ -454,7 +465,7 @@ def test_a_second_first_start_beside_the_first_touches_nothing(host):
+     assert second.returncode != 0 and "another first-start" in second.stderr
+     assert len(host.calls("docker", "systemctl")) == before and first.poll() is None
+     _, err = first.communicate(timeout=30)
+-    assert first.returncode == 0 and host.calls().count("docker compose up -d --force-recreate") == 1, err
++    assert first.returncode == 0 and host.calls().count(START) == 1, err
+ 
+ 
+ STARTING = _ps(user_service="running|starting|0")
+@@ -472,7 +483,7 @@ def test_a_first_start_that_is_broken_off_says_what_runs(host, how, moment, step
+     _, err = running.communicate(timeout=30)
+     assert running.returncode == 1 and "broken off" in err and said in err.split("broken off", 1)[1], err
+     # the stack goes on, so somebody outside has to watch it already
+-    begun = "docker compose up -d --force-recreate" in host.calls()
++    begun = START in host.calls()
+     assert begun == (moment == "the wait") and begun == ("systemctl enable --now solace-heartbeat.timer" in host.calls())
+     if begun:
+         assert "solace-audit-verify" in err and "run check" in err
+@@ -499,7 +510,7 @@ def test_a_first_start_of_a_running_stack_gives_it_the_heartbeat_all_the_same(ho
+ def test_a_heartbeat_that_cannot_be_installed_does_not_keep_the_stack_down(host):
+     host.answer("systemctl enable --now solace-heartbeat.timer", code=1)
+     done = host.rendered().run("first-start")
+-    assert done.returncode != 0 and "heartbeat does not" in done.stderr and "docker compose up -d --force-recreate" in host.calls()
++    assert done.returncode != 0 and "heartbeat does not" in done.stderr and START in host.calls()
+ 
+ 
+ @pytest.mark.parametrize("end", ["broken off in the wait", "broken off in the audit check", "a service does not work", "docker is gone",
+@@ -559,7 +570,7 @@ def test_a_first_start_stops_when_nobody_knows_whether_events_wait(host, fails):
+ 
+ def test_an_empty_database_has_no_events(host):
+     host.answer("to_regclass", "\n")
+-    assert host.rendered().run("first-start").returncode == 0 and "docker compose up -d --force-recreate" in host.calls()
++    assert host.rendered().run("first-start").returncode == 0 and START in host.calls()
+     assert not any(EVENTS in call for call in host.calls())
+ 
+ 
 diff --git a/tests/deploy/test_mvp_002_weaviate_health.py b/tests/deploy/test_mvp_002_weaviate_health.py
 index c7529b8..b8e7962 100644
 --- a/tests/deploy/test_mvp_002_weaviate_health.py

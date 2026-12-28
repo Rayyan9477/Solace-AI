@@ -38,13 +38,13 @@ index 77d1497..0087780 100644
  
 diff --git a/docs/mvp/exec-state/reports/WS-06.F10-report.md b/docs/mvp/exec-state/reports/WS-06.F10-report.md
 new file mode 100644
-index 0000000..cb2e9a0
+index 0000000..bd181b5
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-06.F10-report.md
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,85 @@
 +# WS-06.F10 report
 +
-+Base tree `58ef83429a38a42815115a29c0bbbfcf0da1afa6`. Every point of the brief was reproduced and is fixed; none turned out to be wrong.
++Base tree `58ef83429a38a42815115a29c0bbbfcf0da1afa6` (the work was paused; the resumed run began at `cd4c83b249b69a88c535e1a5e6b25f298eb49dfa`, with the first run's edits in it). Every point of the brief was reproduced and is fixed; none turned out to be wrong.
 +
 +## What changed
 +
@@ -70,6 +70,10 @@ index 0000000..cb2e9a0
 +
 +## RED
 +
++Shown again on 2026-12-28 on a copy of the worktree with the code and the documents of the base: events 20 failed, 1 passed; safety 17 failed (13 of the notice, 2 of the bridge, 2 of the pinned warning); dead letters: import error; runbooks 9 failed; real Kafka 1 failed (retention), 1 passed.
++
++That pass was a fault of the test: on a busy machine the poll at the start was still in hand and took the events. The test now waits until that poll is done. Then 4 of 4 runs on the old code fail with `['PENDING', 'PENDING', 'PENDING']`, and all 3 on the new code pass.
++
 +- topic retention: 10 failed. Registry at 90 days, no `segment.ms`, nothing altered.
 +- last flush: 9 failed, 1 passed (the case without a connection holds both ways). Real Kafka and Postgres: `['PENDING', 'PENDING', 'PENDING'] == ['PUBLISHED', ...]`.
 +- ELEVATED notice: 13 failed (`no attribute 'pending_notices'`; `[] == ['safety.check.completed']` after a stop).
@@ -80,7 +84,49 @@ index 0000000..cb2e9a0
 +
 +## GREEN and regression
 +
-+@@REG@@
++One pytest process at a time, on a loaded machine (load 9 to 17 all the time).
++
++| Suite | Result |
++|---|---|
++| tests/solace_events | 2300 passed |
++| services/safety_service/tests | 2314 passed, 1 skipped |
++| services/notification-service/tests | 1784 passed (second run) |
++| tests/solace_infrastructure | 1054 passed |
++| tests/bootstrap | 770 passed, 185 skipped |
++| tests/deploy | 1306 passed, 117 skipped, **1 failed** (see 1) |
++| tests/realinfra/event-plane (real) | 159 passed (second run, see 2) |
++| tests/realinfra/notification-alert-delivery/test_ws06_f10_dead_letters_pg.py (real) | 4 passed |
++
++After these runs only the wait in the real last-flush test and two list expressions in test files changed; the three files were run again: 2, 45 and 4 passed.
++
++Reds of these runs:
++
++1. `tests/deploy/test_mvp_348_secrets_store.py::test_no_age_private_key_or_secret_store_call_in_the_tree` fails every time, also alone. `deploy/aws/settings.py` (in the base, from the WS-03.F9 lane) holds the prefix of an age key in the pattern of its own secret scan, and the test allows that text nowhere under `deploy/`. No key is there. Not touched: neither file belongs to this task.
++2. `test_ws06_f9_consumer_restarts.py` failed once in the first full run of event-plane, and passed in the second and in 11 runs alone. My filter had dropped the error text, so the cause is **not proven**. The log times leave no room for one of its waits of 60 s or more, and it ended before the restart: probably its own precondition (that a consumer meets the booting broker in the short moment without a broker in its answer) did not come true. This task does not change the consumer.
++3. `test_mvp_091_alert_audit.py::test_the_waits_for_the_audit_do_not_add_up_over_a_queue_of_pages[_sweep_pending_pages-slow]` failed once in the first full run, and passed in the second and alone (44 passed). It has a wall-clock limit of 2.5 s; its error text was lost in the same way, so that load was the cause is likely and not proven.
++4. The first run of tests/deploy was cut off by my own limit of 25 minutes; the one in the table is complete.
++
++## Proposed rulings
++
++1. The segments of these topics are 6 hours long, so the most is 7 days and 6 hours - Kafka deletes whole segments, and with its default an event could live about 14 days - cost if wrong: some more small files on the broker.
++2. A retention that cannot be shortened is an error line, and the service still becomes ready; it is tried again at the next start of any service with an event plane - crisis topics matter more than an old event that lives longer - cost if wrong: events outlive an erasure until somebody reads the line.
++3. An erasure drops the waiting ELEVATED notices of the user, and never a waiting page - the summary would name an erased person - cost if wrong: one entry of a monitoring summary is missing.
++4. "A page went out" means that a clinician got a page of that level or above for the same episode; when in doubt the answer is no, so the event is sent again - a second page is better than none - cost if wrong: one page too many.
++5. A crisis without a page, an unreadable event and the two events of an erasure close with `by-hand` only - so that nobody closes them by group without a look - cost if wrong: one more argument for the operator.
++6. The list of bridged event types stays although nothing registers by it - a test reads it, and WS-12.13 decides about unused code - cost if wrong: one unused constant.
++
++## Hand-offs
++
++- Owner of `deploy/aws/settings.py` (WS-03.F9) or of `test_mvp_348_secrets_store.py`: build the pattern so that the file does not contain the literal prefix of an age key (for example `"AGE-SECRET-" "KEY-"`), or let the test except that one pattern. tests/deploy is red until then.
++- Owner of WS-06.F9: `test_ws06_f9_consumer_restarts.py` failed once under load; look at its precondition if it does so again.
++- X-06 (legal review of D-24): the erasure lag in Kafka is 7 days and up to 6 hours.
++
++## Not verified
++
++- No full stack: the stop of deploy.md step 2 ran against a stand-in for `docker`, and the command `dead_letters` as a module against real Postgres, not inside the image.
++- The 185 and 117 skipped cases of tests/bootstrap and tests/deploy are in the main the ones that start containers (tests/deploy: `SOLACE_RUN_DOCKER_TESTS=1`); that switch was not set, so they did not run.
++- That Kafka deletes an event after 7 days and 6 hours was not waited for; the settings of the topics were read back from a real broker.
++- Strict (TLS, ACL) Kafka: a broker that refuses `alter_configs` was only simulated.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index c279ea3..1df6297 100644
 --- a/docs/runbooks/alerting.md
@@ -540,7 +586,7 @@ index 0000000..8849c39
 +    raise SystemExit(main(configure_logging=True))
 diff --git a/services/notification-service/tests/test_ws06_f10_dead_letters_command.py b/services/notification-service/tests/test_ws06_f10_dead_letters_command.py
 new file mode 100644
-index 0000000..7b4debe
+index 0000000..7d7f1f1
 --- /dev/null
 +++ b/services/notification-service/tests/test_ws06_f10_dead_letters_command.py
 @@ -0,0 +1,277 @@
@@ -638,7 +684,7 @@ index 0000000..7b4debe
 +
 +
 +def _cells(out: str) -> list[dict[str, str]]:
-+    head, _, *lines, _ = [[cell.strip() for cell in line.split("|")] for line in out.splitlines()]
++    head, _, *lines, _ = ([cell.strip() for cell in line.split("|")] for line in out.splitlines())
 +    return [dict(zip(head, line, strict=True)) for line in lines]
 +
 +
@@ -1747,17 +1793,16 @@ index 0000000..4d1f116
 +    assert "`kafka_topic_retention_not_shortened`" in topics and "No service alters a topic that exists" not in topics
 diff --git a/tests/realinfra/event-plane/test_ws06_f10_retention_and_last_flush_pg.py b/tests/realinfra/event-plane/test_ws06_f10_retention_and_last_flush_pg.py
 new file mode 100644
-index 0000000..e470c66
+index 0000000..572b93d
 --- /dev/null
 +++ b/tests/realinfra/event-plane/test_ws06_f10_retention_and_last_flush_pg.py
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,107 @@
 +"""WS-06.F10 on real Kafka and PostgreSQL: an old topic gets the 7 days, and a stop sends what was stored last."""
 +from __future__ import annotations
 +
 +import asyncio
 +import time
 +from decimal import Decimal
-+from functools import partial
 +from uuid import uuid4
 +
 +import pytest
@@ -1822,9 +1867,23 @@ index 0000000..e470c66
 +    assert logs == []
 +
 +
++class _PollsOnce(OutboxPoller):
++    """Polls at its start and then not again, so only the stop can send what is stored after that poll."""
++
++    def __init__(self, publisher, **kwargs) -> None:
++        super().__init__(publisher, poll_interval_ms=60_000, **kwargs)
++        self.polled = asyncio.Event()
++
++    async def _flush(self) -> int:
++        try:
++            return await super()._flush()
++        finally:
++            self.polled.set()
++
++
 +async def test_a_stop_right_after_the_last_publish_sends_the_event(kafka_bootstrap, pg_migrated, monkeypatch):
 +    """The shutdown closers of a service write their last pages just before the plane stops."""
-+    monkeypatch.setattr(service_plane, "OutboxPoller", partial(OutboxPoller, poll_interval_ms=60_000))  # the stop is faster
++    monkeypatch.setattr(service_plane, "OutboxPoller", _PollsOnce)
 +    service = f"svc-f10-{uuid4().hex[:6]}"
 +    plane = ServiceEventPlane(service, pool=pg_migrated.app_pool, strict=False, watch_lag=(),
 +                              kafka_settings=KafkaSettings(bootstrap_servers=kafka_bootstrap.bootstrap))
@@ -1833,7 +1892,7 @@ index 0000000..e470c66
 +        async with asyncio.timeout(30):
 +            while plane.readiness() != (True, "ok"):
 +                await asyncio.sleep(0.05)
-+        await asyncio.sleep(0.2)
++            await plane._poller.polled.wait()  # on a busy machine that poll could still be in hand, and take the events
 +        for _ in range(3):
 +            await plane.publish(CrisisDetectedEvent(
 +                user_id=uuid4(), crisis_level=CrisisLevel.CRITICAL, trigger_indicators=["suicidal_ideation"],
@@ -1847,7 +1906,7 @@ index 0000000..e470c66
 +    assert [row["status"] for row in rows] == ["PUBLISHED"] * 3
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws06_f10_dead_letters_pg.py b/tests/realinfra/notification-alert-delivery/test_ws06_f10_dead_letters_pg.py
 new file mode 100644
-index 0000000..0308603
+index 0000000..c4cbfbe
 --- /dev/null
 +++ b/tests/realinfra/notification-alert-delivery/test_ws06_f10_dead_letters_pg.py
 @@ -0,0 +1,200 @@
@@ -1912,7 +1971,7 @@ index 0000000..0308603
 +
 +def _cells(run) -> dict[UUID, dict[str, str]]:
 +    assert run.returncode == 0, run.stderr[-800:]
-+    head, _, *lines, _ = [[cell.strip() for cell in line.split("|")] for line in run.stdout.splitlines()]
++    head, _, *lines, _ = ([cell.strip() for cell in line.split("|")] for line in run.stdout.splitlines())
 +    rows = [dict(zip(head, line, strict=True)) for line in lines]
 +    return {UUID(row["id"]): row for row in rows}
 +

@@ -6073,7 +6073,7 @@ index cc8fc0a..e54a814 100644
      monkeypatch.setattr(episodes, "owed_updates", stale)
 diff --git a/services/notification-service/tests/test_ws06_f10_dead_letters_command.py b/services/notification-service/tests/test_ws06_f10_dead_letters_command.py
 new file mode 100644
-index 0000000..7b4debe
+index 0000000..7d7f1f1
 --- /dev/null
 +++ b/services/notification-service/tests/test_ws06_f10_dead_letters_command.py
 @@ -0,0 +1,277 @@
@@ -6171,7 +6171,7 @@ index 0000000..7b4debe
 +
 +
 +def _cells(out: str) -> list[dict[str, str]]:
-+    head, _, *lines, _ = [[cell.strip() for cell in line.split("|")] for line in out.splitlines()]
++    head, _, *lines, _ = ([cell.strip() for cell in line.split("|")] for line in out.splitlines())
 +    return [dict(zip(head, line, strict=True)) for line in lines]
 +
 +
@@ -10476,17 +10476,16 @@ index 0000000..4d1f116
 +    assert "`kafka_topic_retention_not_shortened`" in topics and "No service alters a topic that exists" not in topics
 diff --git a/tests/realinfra/event-plane/test_ws06_f10_retention_and_last_flush_pg.py b/tests/realinfra/event-plane/test_ws06_f10_retention_and_last_flush_pg.py
 new file mode 100644
-index 0000000..e470c66
+index 0000000..572b93d
 --- /dev/null
 +++ b/tests/realinfra/event-plane/test_ws06_f10_retention_and_last_flush_pg.py
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,107 @@
 +"""WS-06.F10 on real Kafka and PostgreSQL: an old topic gets the 7 days, and a stop sends what was stored last."""
 +from __future__ import annotations
 +
 +import asyncio
 +import time
 +from decimal import Decimal
-+from functools import partial
 +from uuid import uuid4
 +
 +import pytest
@@ -10551,9 +10550,23 @@ index 0000000..e470c66
 +    assert logs == []
 +
 +
++class _PollsOnce(OutboxPoller):
++    """Polls at its start and then not again, so only the stop can send what is stored after that poll."""
++
++    def __init__(self, publisher, **kwargs) -> None:
++        super().__init__(publisher, poll_interval_ms=60_000, **kwargs)
++        self.polled = asyncio.Event()
++
++    async def _flush(self) -> int:
++        try:
++            return await super()._flush()
++        finally:
++            self.polled.set()
++
++
 +async def test_a_stop_right_after_the_last_publish_sends_the_event(kafka_bootstrap, pg_migrated, monkeypatch):
 +    """The shutdown closers of a service write their last pages just before the plane stops."""
-+    monkeypatch.setattr(service_plane, "OutboxPoller", partial(OutboxPoller, poll_interval_ms=60_000))  # the stop is faster
++    monkeypatch.setattr(service_plane, "OutboxPoller", _PollsOnce)
 +    service = f"svc-f10-{uuid4().hex[:6]}"
 +    plane = ServiceEventPlane(service, pool=pg_migrated.app_pool, strict=False, watch_lag=(),
 +                              kafka_settings=KafkaSettings(bootstrap_servers=kafka_bootstrap.bootstrap))
@@ -10562,7 +10575,7 @@ index 0000000..e470c66
 +        async with asyncio.timeout(30):
 +            while plane.readiness() != (True, "ok"):
 +                await asyncio.sleep(0.05)
-+        await asyncio.sleep(0.2)
++            await plane._poller.polled.wait()  # on a busy machine that poll could still be in hand, and take the events
 +        for _ in range(3):
 +            await plane.publish(CrisisDetectedEvent(
 +                user_id=uuid4(), crisis_level=CrisisLevel.CRITICAL, trigger_indicators=["suicidal_ideation"],
@@ -10937,7 +10950,7 @@ index 0000000..9b18f63
 +    assert (await login(world.client, email=user.email, password=NEW))["access_token"]
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws06_f10_dead_letters_pg.py b/tests/realinfra/notification-alert-delivery/test_ws06_f10_dead_letters_pg.py
 new file mode 100644
-index 0000000..0308603
+index 0000000..c4cbfbe
 --- /dev/null
 +++ b/tests/realinfra/notification-alert-delivery/test_ws06_f10_dead_letters_pg.py
 @@ -0,0 +1,200 @@
@@ -11002,7 +11015,7 @@ index 0000000..0308603
 +
 +def _cells(run) -> dict[UUID, dict[str, str]]:
 +    assert run.returncode == 0, run.stderr[-800:]
-+    head, _, *lines, _ = [[cell.strip() for cell in line.split("|")] for line in run.stdout.splitlines()]
++    head, _, *lines, _ = ([cell.strip() for cell in line.split("|")] for line in run.stdout.splitlines())
 +    rows = [dict(zip(head, line, strict=True)) for line in lines]
 +    return {UUID(row["id"]): row for row in rows}
 +
