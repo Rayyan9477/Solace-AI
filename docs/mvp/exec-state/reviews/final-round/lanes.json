@@ -1,0 +1,438 @@
+{
+ "WS-12.F6": {
+  "title": "the shared crisis screen reads dashes, brackets, new emoji and an announced overdose",
+  "ids": [
+   "HUNT-crisis-detection-1",
+   "HUNT-crisis-detection-2",
+   "HUNT-crisis-detection-3",
+   "HUNT-crisis-detection-5",
+   "AUD-WS-12-1"
+  ],
+  "rulings": [
+   "This is word list 1.2 or a change of the screen, whichever a point needs. Nothing may screen lower than at the base, on the phrase sets, the property tests and the random crosses that WS-12.F5 used (its report names the tools): show the comparison. A new false page on the negative phrase set is a defect.",
+   "All dash characters (U+2010 to U+2015, U+2212, runs of two or more hyphens) are covered by one rule in one place: between two letters of a compound they read as a hyphen, else they end a clause. An opening bracket ends the reach of a cue. No match that spans a dash today may be lost.",
+   "AUD-WS-12-1: the announced overdose with a joined verb of going pages like the plain one.",
+   "The limits of cost hold: the ratio of 2.0 and 40 ms with the exceptions on record; measure alone, not beside other suites.",
+   "Section 11.7 and 11.8 of docs/CLINICAL-VALIDATION.md say what changed; only these sections (WS-12.F7 has the rest of the file)."
+  ],
+  "suites": [
+   "tests/clinical (without the long property file while you work, all of it once at the end)",
+   "services/safety_service/tests",
+   "services/diagnosis_service/tests -k screen",
+   "services/orchestrator_service/tests -k \"screen or crisis\"",
+   "services/therapy_service/tests -k \"lexicon or screen\"",
+   "tests/build -k \"lexicon or lint\""
+  ]
+ },
+ "WS-13.F10": {
+  "title": "who is paged, who may close an alert, and what the page says",
+  "ids": [
+   "HUNT-crisis-path-1",
+   "HUNT-authorization-1",
+   "HUNT-crisis-path-2",
+   "HUNT-privacy-lifecycle-2",
+   "AUD-WS-13-2",
+   "AUD-WS-13-4",
+   "AUD-H1-3",
+   "AUD-H4-3",
+   "AUD-WS-13-5",
+   "AUD-H8-2"
+  ],
+  "rulings": [
+   "HUNT-authorization-1: nobody is paged about themselves, on no tier, by no re-page and no update; when that leaves a tier empty, the next one is paged at once. The person cannot acknowledge, resolve or open the alert about themselves, by id or by link, also not as an admin: 403 and a DENIED audit row. The fallback mailbox stays, also when the person can read it (it has no owner in the system): say so in the runbook.",
+   "HUNT-crisis-path-1: resolve takes the shown level like acknowledge does, optional for older clients, and is refused with 409 while a rise or a newer crisis of the episode is not acknowledged. The refusal says what to do.",
+   "Used and expired links are deleted 7 days after they ended, by the sweep that exists, in small steps; an open alert keeps its valid link.",
+   "WS-13.F11 changes the edge of the same service (CORS, limiter, body limits, SPEC in main.py, Caddyfile, compose) at the same time: leave these alone."
+  ],
+  "suites": [
+   "services/notification-service/tests",
+   "tests/realinfra/notification-alert-delivery (SOLACE_REQUIRE_REALINFRA=1)",
+   "tests/contracts",
+   "tests/deploy/test_mvp_242_docs_truth.py tests/deploy/test_mvp_352_deploy_runbook.py",
+   "tests/bootstrap/test_mvp_036_alert_rules.py tests/bootstrap/test_mvp_114_log_shipping.py"
+  ]
+ },
+ "WS-13.F11": {
+  "title": "the public edge of notification-service: browser access, limits, body sizes",
+  "ids": [
+   "HUNT-identity-1",
+   "HUNT-authorization-3",
+   "HUNT-overload-1",
+   "HUNT-overload-2",
+   "AUD-WS-13-3",
+   "AUD-WS-01-3"
+  ],
+  "rulings": [
+   "notification-service gets the CORS of the two other public services for its public routes only, with the same setting CORS_ALLOWED_ORIGINS, and X-Advice is exposed. Its internal routes stay closed to browsers.",
+   "The shared limiter guards the public crisis-alert routes for each address, and it opens when Redis fails, so that an outage never locks a clinician out. The link routes hold at most two database connections, so that the pager always finds one. The internal routes are not limited.",
+   "Bodies: small limits for each public service that needs no large ones, and a request without a valid bearer is refused before its body is read, or the number of unread bodies is bounded: prove the memory with the probe of the finder. A crisis message in the chat is never refused by this.",
+   "The bare path GET /crisis-alerts?status=open goes through the edge to notification-service.",
+   "WS-13.F10 changes paging, acknowledge and resolve in the same service at the same time: leave the domain and the handlers alone."
+  ],
+  "suites": [
+   "services/notification-service/tests",
+   "tests/deploy",
+   "tests/bootstrap",
+   "tests/security",
+   "tests/solace_infrastructure",
+   "services/user-service/tests -k \"cors or body or limit or bootstrap\""
+  ]
+ },
+ "WS-14.F7": {
+  "title": "the accounts of the pilot: admission, age, phone, care team, on-call",
+  "ids": [
+   "HUNT-privacy-lifecycle-4",
+   "HUNT-privacy-lifecycle-1",
+   "HUNT-privacy-lifecycle-3",
+   "AUD-WS-14-1",
+   "HUNT-privacy-lifecycle-5"
+  ],
+  "rulings": [
+   "Admission: a setting REGISTRATION_ADMISSION with the values list and open. Strict environments refuse to start with open. With list, only an address that an operator admitted can get an account, by password or by Google; every other address gets the same answer and the same timing as today, no account, no stored address, and no mail. The list holds blind indexes only, with who and when, in a new table with row level security and the usual grants. A command in scripts/ admits, withdraws and lists by number, reads addresses from a file or stdin and never from an argument, and audits. Withdrawing does not close an account that exists; it says so. Dev and test boot with open.",
+   "Age: one more consent type, that the person is 18 or older, required before the first chat like the four that chat needs, versioned and shown in docs/api/auth.md as part of the signup. No birth date is asked or stored. Keep the change to the shared constant and its users; the end-to-end helpers follow it.",
+   "Phone: optional, E.164, encrypted like the other personal data, set, read and removed by its owner through PUT and GET /users/me, exported and erased. It reaches a page only with the crisis_contact consent, as the design says. docs/api/auth.md names the crisis_contact consent and the phone as part of the signup.",
+   "Care team: an admin can end an assignment and list the assignments of a clinician or of a patient, with second factor, audit and a limit for each page. The end counts at once.",
+   "On call: a person who is on call cannot delete their own account; the answer says to ask an admin first. An admin who takes the last primary off call is warned in the answer, not stopped. A gauge says how many active primaries are on call, with an alert at zero (rule, runbook text and test).",
+   "The migration is 022_... on 021. WS-08.F6 (password reset, second factor) works in the same service at the same time: leave password_reset.py and mfa.py alone."
+  ],
+  "suites": [
+   "services/user-service/tests",
+   "tests/realinfra/identity-auth-mfa and tests/realinfra/accounts-roster-consent-erasure (SOLACE_REQUIRE_REALINFRA=1)",
+   "tests/migrations (SOLACE_REQUIRE_REALINFRA=1)",
+   "tests/contracts",
+   "tests/security",
+   "tests/deploy",
+   "tests/bootstrap",
+   "tests/solace_security",
+   "services/orchestrator_service/tests -k consent"
+  ]
+ },
+ "WS-08.F6": {
+  "title": "the way back into an account belongs to its owner",
+  "ids": [
+   "HUNT-identity-2",
+   "HUNT-identity-3",
+   "AUD-WS-08-2"
+  ],
+  "rulings": [
+   "HUNT-identity-2: a stranger can no longer use up the way back. Count the reset mails for each address together with the client address, with a higher total for the address that still bounds a flood of mails to one person. No answer tells whether an account exists.",
+   "HUNT-identity-3: a second factor that was set up before the mailbox was ever proved by its owner ends with the reset through that mailbox, for the role user only. A clinician or an admin never loses a factor by a mail alone. Say in the audit row and in the answer that it happened.",
+   "AUD-WS-08-2: nothing is deleted. A test holds that no route and no app state offers the old sign-in path to a request, and the module says that it waits for WS-12.13.",
+   "WS-14.F7 works in the same service at the same time (registration, profile, admin routes): leave these alone."
+  ],
+  "suites": [
+   "services/user-service/tests",
+   "tests/realinfra/identity-auth-mfa (SOLACE_REQUIRE_REALINFRA=1)",
+   "tests/contracts",
+   "tests/deploy/test_mvp_242_docs_truth.py"
+  ]
+ },
+ "WS-11.F6": {
+  "title": "the orchestrator keeps the resources, the watch and the thread of a person together",
+  "ids": [
+   "HUNT-orchestrator-1",
+   "HUNT-orchestrator-2",
+   "HUNT-orchestrator-3",
+   "HUNT-therapy-1",
+   "HUNT-crisis-detection-4",
+   "AUD-WS-10-2",
+   "AUD-WS-10-3",
+   "AUD-WS-11-2",
+   "AUD-WS-10-5",
+   "AUD-H7-5",
+   "AUD-WS-18-5",
+   "AUD-WS-07-1",
+   "AUD-H7-7",
+   "AUD-WS-03-1",
+   "AUD-H3-1",
+   "AUD-H7-2"
+  ],
+  "rulings": [
+   "HUNT-orchestrator-1: whatever is cut, the crisis resources of a contribution are never cut, and a turn of a person who is in a watch anywhere shows them. Take the way that needs the fewest places.",
+   "HUNT-orchestrator-3 and HUNT-therapy-1 have one cause: the binding of the thread names its session, and the session id that goes to memory, therapy and the reports comes from there when the client names none or another one.",
+   "HUNT-crisis-detection-4: the last user message of the thread, when it is at most two minutes old, is also read joined to the present one with a space, by the lexicon only. Only a match that spans both counts, it only raises, and it pages like any other. The two messages are not joined when the earlier one already paged. It is provisional: a question to the clinician and a row in docs/CLINICAL-VALIDATION.md 11.10.",
+   "The batch counts each of its messages against the limit of the chat; a refused message is still screened, as everywhere.",
+   "The stop grace is computed from the closers that are really registered; a test fails when a closer is added without room for it. Autoheal, the runbook and the start order follow the new number.",
+   "A personality style that the thread keeps is taken again after 20 turns or 7 days. When personality-service answers from words only, the turn says so in degraded."
+  ],
+  "suites": [
+   "services/orchestrator_service/tests",
+   "tests/realinfra/orchestrator-graph-crisis and tests/realinfra/orchestrator-edge-contracts (SOLACE_REQUIRE_REALINFRA=1)",
+   "tests/contracts",
+   "tests/integration",
+   "tests/deploy",
+   "tests/bootstrap",
+   "tests/solace_security -k rate",
+   "services/personality_service/tests",
+   "tests/clinical/test_ws12_f2_clinical_record.py"
+  ]
+ },
+ "WS-17.F3": {
+  "title": "memory: one session for one person, records screened again, and tidy caches",
+  "ids": [
+   "HUNT-phi-1",
+   "HUNT-authorization-2",
+   "AUD-WS-17-1",
+   "AUD-H3-3",
+   "AUD-WS-17-2",
+   "AUD-WS-17-3",
+   "AUD-WS-17-4",
+   "AUD-WS-17-5",
+   "AUD-H4-1",
+   "AUD-H7-6"
+  ],
+  "rulings": [
+   "The summary of a session is unique for the person and the session, by a new migration (023_... on 021 in your worktree; the controller chains it at the join) that keeps every row, and the upsert follows it. Two people with the same label never see, block or overwrite each other, and nothing tells that the other exists.",
+   "Records that could not be screened are screened again by a small background sweep of the service, in small steps, as the role that may do it, encrypted before and after, with a count and an end; the runbook says how to see it.",
+   "AUD-H7-6 is in personality-service: a read that is sent by POST is audited as a read."
+  ],
+  "suites": [
+   "services/memory_service/tests",
+   "tests/realinfra/memory-service (SOLACE_REQUIRE_REALINFRA=1)",
+   "tests/migrations (SOLACE_REQUIRE_REALINFRA=1)",
+   "services/personality_service/tests",
+   "tests/contracts"
+  ]
+ },
+ "WS-15.F7": {
+  "title": "therapy and diagnosis: score bands, the watch over all chats, old sessions in memory",
+  "ids": [
+   "HUNT-diagnosis-memory-1",
+   "HUNT-therapy-2",
+   "HUNT-therapy-4",
+   "AUD-WS-15-3",
+   "AUD-H7-4",
+   "AUD-WS-06-2",
+   "HUNT-release-skew-stored-state-1"
+  ],
+  "rulings": [
+   "The bands of PHQ-9, GAD-7 and PCL-5 are the published ones, in one table for the whole program if the imports allow it, else held equal by a test; a fraction is refused.",
+   "A clear-text session leaves the memory of the worker after its idle time plus a margin when Redis has its last write, and the number of cached sessions has a limit. A crisis that is not stored yet is never dropped.",
+   "THERAPY_KAFKA_ENABLED: stop reading the alias; a strict start says plainly when it is still set."
+  ],
+  "suites": [
+   "services/therapy_service/tests",
+   "services/diagnosis_service/tests",
+   "tests/realinfra/therapy-service (SOLACE_REQUIRE_REALINFRA=1)",
+   "tests/contracts",
+   "tests/deploy"
+  ]
+ },
+ "WS-06.F10": {
+  "title": "events: seven days, a last flush, no lost notice, and a way out of the dead letters",
+  "ids": [
+   "HUNT-phi-2",
+   "HUNT-events-1",
+   "HUNT-events-2",
+   "AUD-WS-06-1",
+   "AUD-WS-12-5"
+  ],
+  "rulings": [
+   "Every topic that carries a user keeps its events at most 7 days, also a topic that exists already: the start changes a longer retention of such a topic and logs it, and never makes a shorter one longer. KNOWN-LIMITATIONS and the erasure text name the 7 days.",
+   "An operator command lists, sends again and closes parked dead letters: by id or by group, dry run by default, never shows a payload, audits, and works as the role that may do it. A crisis event is sent again only when no page for its episode went out, or when the operator says so. The runbooks name it.",
+   "An ELEVATED assessment that could not be stored goes to a retrier below the crises; a stop flushes it within the limit."
+  ],
+  "suites": [
+   "tests/solace_events",
+   "tests/realinfra/event-plane (SOLACE_REQUIRE_REALINFRA=1)",
+   "services/safety_service/tests",
+   "tests/deploy",
+   "tests/bootstrap",
+   "tests/solace_infrastructure"
+  ]
+ },
+ "WS-04.F6": {
+  "title": "operations: the restore list, the certificate, the alerts nobody gets",
+  "ids": [
+   "HUNT-operations-1",
+   "HUNT-operations-2",
+   "HUNT-operations-3",
+   "HUNT-data-plane-1",
+   "AUD-WS-02-2",
+   "AUD-WS-02-3",
+   "AUD-WS-02-5",
+   "AUD-WS-04-1",
+   "AUD-H7-1",
+   "AUD-WS-14-2",
+   "AUD-H6-1",
+   "AUD-H8-5",
+   "AUD-WS-04-2",
+   "AUD-WS-04-3",
+   "AUD-H5-4",
+   "AUD-WS-09-6",
+   "AUD-WS-04-5",
+   "AUD-WS-05-5",
+   "AUD-H8-4",
+   "AUD-WS-01-4",
+   "HUNT-runbook-commands-as-typed-1",
+   "HUNT-runbook-commands-as-typed-2",
+   "HUNT-runbook-commands-as-typed-3",
+   "HUNT-runbook-commands-as-typed-4",
+   "HUNT-release-skew-stored-state-3"
+  ],
+  "rulings": [
+   "HUNT-operations-1: the fix is proved with the real compose files and the pinned versions, for every documented command whose output is read or redirected.",
+   "The certificate: an alert 30 days before the end of the certificate or of its CA, with the runbook section that renews it.",
+   "New alerts keep the mails few: one group for each cause, and a test that each rule fires on the real metric or line.",
+   "AUD-WS-04-5: the empty provisioning folders are not made; one sentence in docs/KNOWN-LIMITATIONS.md says that dashboards are not provisioned."
+  ],
+  "suites": [
+   "tests/deploy",
+   "tests/bootstrap",
+   "tests/migrations (SOLACE_REQUIRE_REALINFRA=1)",
+   "tests/build",
+   "tests/solace_infrastructure",
+   "services/user-service/tests -k erasure"
+  ]
+ },
+ "WS-12.F7": {
+  "title": "the documents say what the code does",
+  "ids": [
+   "AUD-WS-15-1",
+   "AUD-WS-16-1",
+   "AUD-WS-16-2",
+   "AUD-WS-12-3",
+   "AUD-H5-1",
+   "AUD-WS-12-4",
+   "AUD-H5-2",
+   "AUD-H5-3",
+   "AUD-WS-15-2",
+   "AUD-WS-16-3",
+   "AUD-WS-18-3",
+   "AUD-WS-10-4",
+   "AUD-WS-10-7",
+   "AUD-H7-8",
+   "AUD-WS-09-5",
+   "AUD-H1-4",
+   "AUD-H1-2",
+   "AUD-H1-1",
+   "AUD-WS-08-1",
+   "AUD-H7-9",
+   "AUD-WS-12-2",
+   "AUD-H4-2",
+   "AUD-WS-14-3",
+   "AUD-WS-11-4",
+   "AUD-WS-10-8",
+   "AUD-WS-04-4",
+   "AUD-WS-10-6",
+   "AUD-WS-01-2",
+   "AUD-WS-18-6"
+  ],
+  "rulings": [
+   "AUD-WS-16-1: the code stands (diagnosis pages for its own self-harm rule, the careful side); the clinical record says so and asks the clinician.",
+   "A document is corrected to what the code does, never the other way round; when the code looks wrong, write a hand-off.",
+   "Every new or changed clinical statement goes into the list of questions in 11.12, short, one question for one decision.",
+   "AUD-WS-10-6 and AUD-WS-01-2: add them to the list that WS-12.13 will delete (docs/mvp/OPEN-ITEMS.md or its plan section); delete nothing. AUD-WS-10-8 and AUD-WS-04-4: render the register again and add the rows, with the tool.",
+   "WS-12.F6 changes 11.7 and 11.8 for the word list at the same time, WS-03.F8 changes PRR.md and the X items: touch only what your points name."
+  ],
+  "suites": [
+   "tests/clinical/test_ws12_f2_clinical_record.py",
+   "tests/deploy/test_mvp_242_docs_truth.py",
+   "tests/alignment",
+   "docs tools: .venv/bin/python docs/mvp/tools/mvp_docs.py check"
+  ]
+ },
+ "WS-11.F7": {
+  "title": "the session events that analytics waits for, and its own numbers",
+  "ids": [
+   "AUD-WS-11-1",
+   "AUD-WS-18-1",
+   "AUD-H6-2",
+   "AUD-H7-3",
+   "AUD-WS-18-2",
+   "AUD-WS-18-4"
+  ],
+  "rulings": [
+   "This is WS-11.F1, which was put off to W5 and never made. The orchestrator publishes that a session began and ended (with its real length) and that a reply was made, and therapy that an intervention was delivered: through the outbox, ids, times, counts and codes only, no text. A crisis turn never waits for one, and a full outbox or a stopped Kafka never costs a reply.",
+   "A session ends for analytics when its thread is closed or idle by the rule that memory uses; one rule, not two.",
+   "The figure that is no adherence gets its right name or is counted right; small groups stay hidden as today."
+  ],
+  "suites": [
+   "services/orchestrator_service/tests",
+   "services/therapy_service/tests -k event",
+   "services/analytics-service/tests",
+   "tests/solace_events",
+   "tests/contracts",
+   "tests/realinfra/personality-analytics (SOLACE_REQUIRE_REALINFRA=1)"
+  ]
+ },
+ "WS-09.F6": {
+  "title": "tests that were missing: LLM client, masking, limiter, contracts",
+  "ids": [
+   "AUD-WS-09-1",
+   "AUD-WS-09-2",
+   "AUD-WS-09-3",
+   "AUD-WS-09-4",
+   "AUD-WS-07-2",
+   "AUD-WS-05-4",
+   "HUNT-tests-1",
+   "HUNT-tests-2",
+   "HUNT-tests-3",
+   "HUNT-tests-5",
+   "HUNT-tests-6"
+  ],
+  "rulings": [
+   "A test that shows a real fault leads to its fix here.",
+   "AUD-WS-09-4: a masked address never shows a whole local part, however short."
+  ],
+  "suites": [
+   "tests/solace_security",
+   "services/orchestrator_service/tests -k \"llm or client\"",
+   "tests/contracts",
+   "tests/solace_testing"
+  ]
+ },
+ "WS-09.F7": {
+  "title": "the LLM on Bedrock: present models, cut replies, and stored text that is only data",
+  "ids": [
+   "HUNT-llm-reply-cut-or-stopped-1",
+   "HUNT-llm-reply-cut-or-stopped-2",
+   "HUNT-chat-llm-authority-of-stored-text-1",
+   "HUNT-chat-llm-authority-of-stored-text-2",
+   "HUNT-chat-llm-authority-of-stored-text-3",
+   "HUNT-llm-reply-cut-or-stopped-3",
+   "HUNT-llm-reply-cut-or-stopped-4"
+  ],
+  "rulings": [
+   "Look up the present Bedrock Converse reference and the notes of the Anthropic models (Context7, then the web) before you write a line: which models take which inference settings, every stopReason, how a refusal looks. Cite the pages. No model id in code or tests beyond synthetic ones (X-08 is the owner's choice).",
+   "Sampling settings are sent only when the configuration says that the model takes them; the default works with every present model. A 400 for a setting is told apart from other errors, once, in plain words for the operator.",
+   "Every stopReason is read. A reply that was cut, filtered, refused or ran out of context is never shown or stored as a whole answer: a plain reply is either repeated once with room, or replaced by the safe fallback with a degraded code; the crisis resources never depend on it. Structured answers that were cut count as no answer.",
+   "The safety check that loses its LLM layer counts it and says so in its answer; the level of the other layers stands.",
+   "Stored text and the words of the person are data: they go into the messages or into a marked block that the instructions name as data, never into our own rules; every turn goes out once, within the limit of history. Therapy, diagnosis and safety are checked for the same fault.",
+   "The chat model is told when a watch runs or the level is ELEVATED, with the crisis instructions that therapy uses (provisional: a line and a question in docs/CLINICAL-VALIDATION.md).",
+   "The fake LLM can cut, filter and refuse, and it refuses unknown settings like the real one, so that the stack tests can fail."
+  ],
+  "suites": [
+   "services/orchestrator_service/tests",
+   "services/safety_service/tests",
+   "services/therapy_service/tests -k \"llm or response or prompt\"",
+   "services/diagnosis_service/tests -k llm",
+   "services/personality_service/tests -k llm",
+   "services/memory_service/tests -k context",
+   "tests/solace_testing",
+   "tests/contracts",
+   "tests/integration",
+   "tests/deploy -k \"llm or bedrock or env\"",
+   "tests/clinical/test_ws12_f2_clinical_record.py"
+  ]
+ },
+ "WS-03.F11": {
+  "title": "a full disk on the one host",
+  "ids": [
+   "HUNT-disk-full-one-volume-1",
+   "HUNT-disk-full-one-volume-2"
+  ],
+  "rulings": [
+   "Prevent first: every store beside Postgres has a cap on its size (Prometheus, Loki, Kafka, container logs, image layers of old releases), and their sum with a margin fits the data volume of the host template; a test computes it from the files.",
+   "Then keep room to act: a reserve file that the host script makes and the runbook deletes first.",
+   "Then tell: an alarm from outside the stack (the disk alarm of the host template exists: check that it mails again, at 90 and 95 percent, and is not blind) and the sentence that a RESOLVED on a full disk is worth nothing.",
+   "The way back is one block in the runbook that finds what is really running and starts the rest in order, proved on a small volume of its own that is filled on purpose (a loop file or tmpfs, never the disk of the machine).",
+   "WS-05.F5 and WS-03.F10 own deploy/host and the AWS tool: hand them exact text if you need something there."
+  ],
+  "suites": [
+   "tests/deploy",
+   "tests/bootstrap",
+   "tests/build/test_mvp_043_iac_lint_stage.py"
+  ]
+ }
+}

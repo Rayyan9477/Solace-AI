@@ -2,6 +2,21 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
+> **PAUSED on the owner's word (2026-12-28, 01:06 UTC). This block is newer than the sections below.** The branch holds the landed W0 to W5 (`05d9c47`); the
+> fixes of the final round are not landed, they are saved as patches.
+>
+> - **Joined, not landed:** worktree `w4fix` (`wip/full/w4fix.patch`): WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7. First on resume: the 8 merge test
+>   groups of WS-14.F7 that did not run (solace_testing, solace_infrastructure, contracts and security; solace_security; solace_events; the alert rules with containers;
+>   both halves of tests/deploy; orchestrator `-k consent`; three small realinfra folders).
+> - **Stopped in the middle, edits saved** (`wip/README.md`, `wip/full/`): WS-12.F6 (fix round 1), WS-13.F11 (fix round 1), WS-11.F6 (fix round 2), WS-06.F10, WS-17.F3,
+>   WS-04.F6 (implementation). In the same session: `Workflow` with `resumeFromRunId` (run ids in `wip/README.md`). In a new one: apply the patch in a worktree on its base and
+>   start the lane again with `task-lane-w3.js`; tell the implementer that its edits are there.
+> - **Not started, in this order:** WS-09.F7 (LLM on Bedrock, after WS-11.F6), WS-03.F10 (the three AWS parts as one), WS-15.F7, WS-01.F6 (image scan), WS-12.F7 (documents),
+>   WS-09.F6 (tests), WS-03.F11 (full disk), WS-11.F7 (session events), WS-13.F12 (page for clinicians, after WS-13.F11). Points and rulings of each lane:
+>   `reviews/final-round/lanes.json`; `mkfinal.py` there makes the briefs from `hunt-confirmed.json` and `audit-confirmed.json`.
+> - **Then:** join, full test round, live run in strict and dev (all of `tests/e2e`: registration now needs an admission in strict), landing in one commit, a rehearsal of the release gate.
+> - 16 cases of `tests/scripts/test_aws_setup.py` are red in `w4fix` on purpose until WS-03.F10.
+
 ## 1. Where things stand (20:35 UTC, 2026-12-27)
 
 - **Owner's words (18:59 UTC):** no pull request for now; prove that W1 to W5 are complete; hunt for critical bugs; prepare the scripts for AWS. No AWS run and no clinical sign-off for now. [ledger 18:59]

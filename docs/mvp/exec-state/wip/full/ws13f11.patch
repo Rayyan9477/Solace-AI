@@ -3044,7 +3044,7 @@ index 237a8db..6eda966 100644
  
  class StartupDependencyError(RuntimeError):
 diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
-index 4eaa41b..a1dd59c 100644
+index 4eaa41b..4c7adf9 100644
 --- a/src/solace_security/rate_limit.py
 +++ b/src/solace_security/rate_limit.py
 @@ -20,6 +20,8 @@ It stays decoupled from both the limiter implementation and the auth stack:
@@ -3052,11 +3052,11 @@ index 4eaa41b..a1dd59c 100644
    served. ``solace_rate_limit_backend_errors_total{service}`` counts each failure and one log
    line names the exception class only. A limiter that answers "not allowed" is still a 429.
 +- A flood must not look like such a failure. So a process also counts the callers of the auth and crisis-alert routes
-+  itself, and refuses the ones over their limit without asking Redis (``_CountedHereFirst``, WS-13.F11).
++  itself, and refuses the ones over their limit without asking Redis (``_CountedHere``, WS-13.F11).
  - A 429 on a route that carries chat messages also holds the crisis resources (crisis-review
    F3): the message was refused unread, so it may be a crisis message. The service that owns the
    route can have it screened: ``set_refused_message_hook``.
-@@ -28,13 +30,18 @@ It stays decoupled from both the limiter implementation and the auth stack:
+@@ -28,13 +30,19 @@ It stays decoupled from both the limiter implementation and the auth stack:
  user of a signature-valid bearer or on the real client address behind Caddy
  (``TRUSTED_PROXY_HOPS``), with the per-route limits of ``AUTH_ROUTE_LIMITS``, on shared Redis.
  Auth routes that do not authenticate the bearer are keyed on the address whatever the token.
@@ -3066,6 +3066,7 @@ index 4eaa41b..a1dd59c 100644
  
  import asyncio
  import json
++import math
  import os
 +import time
 +from collections import OrderedDict
@@ -3075,7 +3076,7 @@ index 4eaa41b..a1dd59c 100644
  from types import MappingProxyType
  from typing import TYPE_CHECKING, Any
  
-@@ -95,6 +102,20 @@ AUTH_ROUTE_LIMITS: Mapping[str, int] = MappingProxyType(
+@@ -95,6 +103,20 @@ AUTH_ROUTE_LIMITS: Mapping[str, int] = MappingProxyType(
      }
  )
  
@@ -3096,7 +3097,7 @@ index 4eaa41b..a1dd59c 100644
  _AUTH_PREFIX = "/api/v1/auth/"
  _EXACT_ROUTES: Mapping[str, str] = MappingProxyType(
      {
-@@ -212,6 +233,17 @@ def _default_principal(request: Request, trusted_proxy_hops: int | None = None)
+@@ -212,6 +234,68 @@ def _default_principal(request: Request, trusted_proxy_hops: int | None = None)
      return f"ip:{client_ip(request, trusted_proxy_hops)}"
  
  
@@ -3111,22 +3112,75 @@ index 4eaa41b..a1dd59c 100644
 +    return request.method == "OPTIONS" and "origin" in headers and "access-control-request-method" in headers
 +
 +
++class _CountedHere:
++    """What this process has counted itself, for the routes in ``limits``.
++
++    One address with some thousand open requests keeps the event loop so busy that Redis seems not to answer in time.
++    The limiter then failed as in an outage: it let the flood on to the crisis alerts, and answered sign-ins with 503.
++    So a caller who has used up the limit in this process is refused before Redis is asked. With Redis down, the
++    crisis-alert routes, which stay open, keep this limit; an auth route is closed then, and what it refuses does not count.
++
++    Chat messages are never counted here: with Redis down they are all served, because one can be a crisis message.
++    """
++
++    MAX_CALLERS = 100_000
++
++    def __init__(self, limits: Mapping[str, int]) -> None:
++        self._limits = limits
++        # (route, caller) to the end of its minute, which is that of Redis once it has answered, and its count
++        self._minutes: OrderedDict[tuple[str | None, str], tuple[float, int]] = OrderedDict()
++
++    def refusal(self, route: str | None, identifier: str) -> Any | None:
++        """Count one request. None within the limit."""
++        limit = self._limits.get(route) if route is not None else None
++        if limit is None:
++            return None
++        now, key = time.monotonic(), (route, identifier)
++        while self._minutes and (next(iter(self._minutes.values()))[0] <= now or len(self._minutes) > self.MAX_CALLERS):
++            self._minutes.popitem(last=False)
++        ends, count = self._minutes.get(key, (0.0, 0))
++        if ends <= now:
++            ends, count = now + 60.0, 0
++        if count < limit:
++            self._minutes[key] = ends, count + 1
++            return None
++        from infrastructure.api_gateway.rate_limiting import RateLimitResult
++
++        return RateLimitResult(allowed=False, remaining=0, limit=limit, retry_after=math.ceil(ends - now),
++                               reset_at=datetime.now(UTC) + timedelta(seconds=ends - now), policy_name=_policy_name(str(route)))
++
++    def answered(self, route: str | None, identifier: str, result: Any) -> None:
++        """Take over the minute of Redis, and its refusal: other processes count there too."""
++        minute = self._minutes.get((route, identifier))
++        if minute is not None:
++            left = (result.reset_at - datetime.now(UTC)).total_seconds()
++            count = minute[1] if result.allowed else self._limits[str(route)]
++            self._minutes[route, identifier] = time.monotonic() + left, count
++
++    def not_answered(self, route: str | None, identifier: str) -> None:
++        minute = self._minutes.get((route, identifier))
++        if minute is not None and route in AUTH_ROUTE_LIMITS:
++            self._minutes[route, identifier] = minute[0], max(0, minute[1] - 1)
++
++
  class RateLimitMiddleware(BaseHTTPMiddleware):
      """Enforce per-caller request limits and surface Retry-After on 429."""
  
-@@ -226,6 +258,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -226,6 +310,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          trusted_proxy_hops: int | None = None,
          route_resolver: Callable[[Request], str | None] | None = None,
          auth_route_predicate: Callable[[str], bool] | None = None,
 +        only_paths: tuple[str, ...] = (),
++        limits_here: Mapping[str, int] = MappingProxyType({}),
      ) -> None:
          super().__init__(app)
          self._limiter = limiter
-@@ -239,18 +272,20 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -239,18 +325,21 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          self._route_resolver = route_resolver
          self._auth_route_predicate = auth_route_predicate
          self._exempt = frozenset(exempt_paths) if exempt_paths is not None else _DEFAULT_EXEMPT
 +        self._only_paths = only_paths
++        self._here = _CountedHere(limits_here)
 +        self._held_bytes = 0
  
      def _default_principal(self, request: Request) -> str:
@@ -3146,7 +3200,31 @@ index 4eaa41b..a1dd59c 100644
              return await call_next(request)
  
          try:
-@@ -283,19 +318,37 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -263,13 +352,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+         # Prefer the async path so a Redis-backed limiter enforces shared, cross-instance
+         # limits (atomic INCR); fall back to the sync in-memory path otherwise.
+         try:
+-            if hasattr(self._limiter, "check_request_async"):
+-                result = await self._limiter.check_request_async(
+-                    self._service_name, route_name, identifier
+-                )
+-            else:
+-                result = self._limiter.check_request(self._service_name, route_name, identifier)
++            result = self._here.refusal(route_name, identifier)
++            if result is None:
++                if hasattr(self._limiter, "check_request_async"):
++                    result = await self._limiter.check_request_async(
++                        self._service_name, route_name, identifier
++                    )
++                else:
++                    result = self._limiter.check_request(self._service_name, route_name, identifier)
++                self._here.answered(route_name, identifier, result)
+         except Exception as exc:
++            self._here.not_answered(route_name, identifier)
+             return await self._backend_unavailable(exc, request, call_next)
+ 
+         if not result.allowed:
+@@ -283,19 +376,37 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                  method=request.method,
                  principal=kind if kind in ("user", "ip") else "other",
              )
@@ -3186,7 +3264,7 @@ index 4eaa41b..a1dd59c 100644
              hook, max_body_bytes, on_failure = registered
  
              async def read_body(limit: int = max_body_bytes) -> bytes | None:
-@@ -385,13 +438,17 @@ def _tell(on_failure: RefusedMessageFailure | None, request: Request) -> None:
+@@ -385,13 +496,17 @@ def _tell(on_failure: RefusedMessageFailure | None, request: Request) -> None:
          logger.error("rate_limit_refused_message_not_noted", error_type=type(exc).__name__)
  
  
@@ -3206,7 +3284,7 @@ index 4eaa41b..a1dd59c 100644
      chunks: list[bytes] = []
      size = 0
      reason = "too_large" if declared_size > max_body_bytes else None
-@@ -414,7 +471,8 @@ async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | N
+@@ -414,7 +529,8 @@ async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | N
      return None
  
  
@@ -3216,7 +3294,7 @@ index 4eaa41b..a1dd59c 100644
      return path.rstrip("/") in _MESSAGE_PATHS
  
  
-@@ -428,7 +486,7 @@ def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
+@@ -428,7 +544,7 @@ def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
      body: dict[str, Any] = {
          "error": {"code": "RATE_LIMIT_EXCEEDED", "message": "Too many requests. Please retry later."}
      }
@@ -3225,7 +3303,7 @@ index 4eaa41b..a1dd59c 100644
          served = crisis_resource_set(resolve_locale(locale))
          body["crisis_resources"] = list(served.resources)
          body["resources_version"] = served.version
-@@ -449,6 +507,10 @@ def classify_route(path: str) -> tuple[str | None, bool]:
+@@ -449,6 +565,10 @@ def classify_route(path: str) -> tuple[str | None, bool]:
          return name, True
      if path == _CHAT_PATH:
          return _CHAT_ROUTE, False
@@ -3236,7 +3314,7 @@ index 4eaa41b..a1dd59c 100644
      return None, path.startswith(_AUTH_PREFIX)
  
  
-@@ -469,15 +531,19 @@ def _limit_overrides() -> dict[str, int]:
+@@ -469,15 +589,19 @@ def _limit_overrides() -> dict[str, int]:
      if not isinstance(overrides, dict):
          raise ValueError(f"{OVERRIDES_ENV} must be a JSON object of route name to per-minute limit")
      for route, limit in overrides.items():
@@ -3258,7 +3336,7 @@ index 4eaa41b..a1dd59c 100644
  
      A route that already has a policy keeps it and only its limit changes: a second policy on the
      same route would let the stricter of the two win, whatever the override says.
-@@ -495,20 +561,19 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
+@@ -495,20 +619,19 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
  
      overrides = _limit_overrides()
      limiter = create_solace_rate_limiter(redis_client=redis_client)
@@ -3283,63 +3361,7 @@ index 4eaa41b..a1dd59c 100644
              )
          )
      if overrides:
-@@ -516,6 +581,55 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
-     return limiter
- 
- 
-+class _CountedHereFirst:
-+    """The limiter, behind a count of this process for the routes in ``limits``.
-+
-+    One address with some thousand open requests keeps the event loop so busy that Redis seems not to answer in time.
-+    The limiter then failed as in an outage: it let the flood on to the crisis alerts, and answered sign-ins with 503.
-+    So a caller who has used up the limit in this process is refused before Redis is asked. With Redis down, the
-+    crisis-alert routes, which stay open, keep this limit; an auth route is closed then, and what it refuses does not count.
-+
-+    Chat messages are never counted here: with Redis down they are all served, because one can be a crisis message.
-+    """
-+
-+    MAX_CALLERS = 100_000
-+
-+    def __init__(self, limiter: RateLimiter, limits: Mapping[str, int]) -> None:
-+        self._limiter = limiter
-+        self._limits = limits
-+        # (route, caller) to the end of its minute and its count, the oldest first
-+        self._minutes: OrderedDict[tuple[str, str], tuple[float, int]] = OrderedDict()
-+
-+    async def check_request_async(self, service_name: str, route_name: str | None, identifier: str) -> Any:
-+        if route_name in self._limits:
-+            left = self._seconds_to_wait(route_name, identifier)
-+            if left is not None:
-+                return self._refusal(route_name, left)
-+        try:
-+            return await self._limiter.check_request_async(service_name, route_name, identifier)
-+        except Exception:
-+            if route_name in AUTH_ROUTE_LIMITS and (minute := self._minutes.get((route_name, identifier))) is not None:
-+                self._minutes[route_name, identifier] = minute[0], max(0, minute[1] - 1)
-+            raise
-+
-+    def _seconds_to_wait(self, route: str, identifier: str) -> float | None:
-+        """Count one request. None within the limit, else the rest of the minute."""
-+        now, key = time.monotonic(), (route, identifier)
-+        while self._minutes and (next(iter(self._minutes.values()))[0] <= now or len(self._minutes) > self.MAX_CALLERS):
-+            self._minutes.popitem(last=False)
-+        ends, count = self._minutes.get(key, (now + 60.0, 0))
-+        if count >= self._limits[route]:
-+            return ends - now
-+        self._minutes[key] = ends, count + 1
-+        return None
-+
-+    def _refusal(self, route: str, left: float) -> Any:
-+        from infrastructure.api_gateway.rate_limiting import RateLimitResult
-+
-+        return RateLimitResult(allowed=False, remaining=0, limit=self._limits[route], retry_after=int(left) + 1,
-+                               reset_at=datetime.now(UTC) + timedelta(seconds=left), policy_name=_policy_name(route))
-+
-+
- class _LimiterRedis:
-     """The two commands the limiter needs, on the Redis client that is right at request time.
- 
-@@ -563,14 +677,36 @@ class _LimiterRedis:
+@@ -563,14 +686,36 @@ class _LimiterRedis:
  
  
  def _ignores_bearer(path: str) -> bool:
@@ -3377,7 +3399,7 @@ index 4eaa41b..a1dd59c 100644
  def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
      """``user:<sub>`` for a signature-valid access token, else ``ip:<client address>``.
  
-@@ -583,22 +719,28 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
+@@ -583,22 +728,28 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
      def resolve(request: Request) -> str:
          if _ignores_bearer(request.url.path):
              return _default_principal(request, trusted_proxy_hops)
@@ -3418,7 +3440,7 @@ index 4eaa41b..a1dd59c 100644
  def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
      """Mount ``middleware`` outermost, but inside any CORS middleware that is already there.
  
-@@ -607,7 +749,8 @@ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
+@@ -607,7 +758,8 @@ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
      """
      if app.middleware_stack is not None:
          raise RuntimeError("install_rate_limiting must be called before the application starts")
@@ -3428,7 +3450,7 @@ index 4eaa41b..a1dd59c 100644
      app.user_middleware.insert(cors[-1] + 1 if cors else 0, middleware)
  
  
-@@ -629,7 +772,7 @@ def install_rate_limiting(
+@@ -629,7 +781,7 @@ def install_rate_limiting(
          ValueError: when ``TRUSTED_PROXY_HOPS`` or ``RATE_LIMIT_OVERRIDES_JSON`` is malformed.
      """
      environments = (spec.environment, os.environ.get("ENVIRONMENT", "development"))
@@ -3437,26 +3459,21 @@ index 4eaa41b..a1dd59c 100644
      if not force and not strict and any(env.strip().lower().startswith("test") for env in environments):
          return
  
-@@ -643,16 +786,21 @@ def install_rate_limiting(
+@@ -643,6 +795,8 @@ def install_rate_limiting(
          logger.warning("rate_limit_in_memory_store", service=spec.service_name)
  
      hops = _trusted_hops(os.environ, strict=strict)
-+    limiter: Any = build_rate_limiter(spec.service_name, redis_client=backend)
-+    if backend is not None:
-+        limits = {**AUTH_ROUTE_LIMITS, **CRISIS_ALERT_LIMITS, **_limit_overrides()}
-+        limiter = _CountedHereFirst(limiter, {route: n for route, n in limits.items() if route != _CHAT_ROUTE})
++    limits = {**AUTH_ROUTE_LIMITS, **CRISIS_ALERT_LIMITS, **_limit_overrides()} if backend is not None else {}
++    limits.pop(_CHAT_ROUTE, None)
      _insert_inside_cors(
          app,
          Middleware(
-             RateLimitMiddleware,
--            limiter=build_rate_limiter(spec.service_name, redis_client=backend),
-+            limiter=limiter,
-             service_name=spec.service_name,
-             principal_resolver=_user_or_ip(hops),
+@@ -653,6 +807,8 @@ def install_rate_limiting(
              trusted_proxy_hops=hops,
              route_resolver=lambda request: classify_route(request.url.path)[0],
              auth_route_predicate=lambda path: classify_route(path)[1],
 +            only_paths=getattr(spec, "public_paths", ()),  # empty for an edge service: all of it counts
++            limits_here=limits,
          ),
      )
      logger.info(
@@ -4662,10 +4679,10 @@ index 881f63d..0ffde66 100644
 +    assert (await raising.get(ep.alert_id)).last_update_sent_at is None
 diff --git a/tests/solace_security/test_ws13_f11_crisis_alert_limits.py b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
 new file mode 100644
-index 0000000..fd76c0e
+index 0000000..526f542
 --- /dev/null
 +++ b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,227 @@
 +"""WS-13.F11: the shared limiter on the crisis-alert routes, which the edge publishes for clinicians."""
 +from __future__ import annotations
 +
@@ -4696,18 +4713,18 @@ index 0000000..fd76c0e
 +
 +
 +class _CountingRedis:
-+    """A Redis that works. ``asked`` is how many requests came to it."""
++    """A Redis that works. ``asked`` is how many requests came to it, ``counted`` how many it had from other processes."""
 +
-+    def __init__(self) -> None:
-+        self.asked, self._counts = 0, Counter()
++    def __init__(self, counted: int = 0) -> None:
++        self.asked, self._counts, self._counted = 0, Counter(), counted
 +
 +    async def eval(self, _script, _keys, key, _window):
 +        self.asked += 1
 +        self._counts[key] += 1
-+        return self._counts[key]
++        return self._counts[key] + self._counted
 +
 +    async def ttl(self, _key):
-+        return 60
++        return 42
 +
 +
 +class _Jwt:
@@ -4795,9 +4812,18 @@ index 0000000..fd76c0e
 +    redis = _CountingRedis()
 +    client = _client(redis_client=redis, public_paths=())
 +    refused = [client.post(path, headers=ADDRESS) for _ in range(limit + 40)][limit:]
-+    assert {r.status_code for r in refused} == {429} and 0 < int(refused[0].headers["retry-after"]) <= 60
++    assert {r.status_code for r in refused} == {429} and 0 < int(refused[0].headers["retry-after"]) <= 42
 +    assert refused[0].headers["x-ratelimit-limit"] == str(limit)
 +    assert redis.asked == 2 * limit  # the limit of the route and the general one
++
++
++def test_a_refusal_of_redis_holds_until_its_minute_ends_without_another_call(monkeypatch):
++    """The other processes have used up the limit."""
++    redis, now = _CountingRedis(counted=60), time.monotonic()
++    client = _client(redis_client=redis)
++    assert _codes(client, LINK, 5) == [429] * 5 and redis.asked == 2
++    monkeypatch.setattr(rate_limit, "time", SimpleNamespace(monotonic=lambda: now + 50))  # its minute had 42 s left
++    assert _codes(client, LINK, 5) == [429] * 5 and redis.asked == 4
 +
 +
 +def test_an_outage_closes_the_sign_in_and_uses_up_nobody_s_limit():

@@ -1,3 +1,85 @@
+diff --git a/docs/mvp/exec-state/reports/WS-17.F3-report.md b/docs/mvp/exec-state/reports/WS-17.F3-report.md
+new file mode 100644
+index 0000000..f9f436c
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-17.F3-report.md
+@@ -0,0 +1,76 @@
++# WS-17.F3 report
++
++Base tree `d265367fe906d48d8a47a0c2bd3ea365e293ee57`, head tree `7f0d8981a1578bb5abf813aaa32cdab6bac7dee4`.
++
++## Done (every point of the brief)
++
++- HUNT-phi-1 / HUNT-authorization-2: migration `023_memory_session_summaries` (unique on user and session; plain index on
++  session_id stays), upsert on both columns, `SCHEMA_HEAD` moved.
++- AUD-WS-17-1 / AUD-H3-3: one background pass at each start of memory-service screens `screen_error` records again;
++  runbook `CrisisScreenFailed` steps 4 to 6.
++- AUD-WS-17-2: a staff fact reads "Staff note: ..." in the context and the profile.
++- AUD-WS-17-3: count and first date from an aggregate query when the summaries read reach the limit.
++- AUD-WS-17-4: lifespan test for the Redis cache start.
++- AUD-WS-17-5 / AUD-H4-1: the Redis deleter deletes each uid pattern as found and reads session entries in batches of 100.
++- AUD-H7-6: personality `/style` and `/adapt` audited as `PHI_READ`.
++
++## RED (before the code)
++
++- Real Postgres: two people with one label, `assert 0 == 1` with `InsufficientPrivilegeError`; sweep tests,
++  `no attribute 'start_crisis_rescreen'`; profile, `assert 2 == 4`; migration test, revision missing.
++- Unit: cut-off erasure `DID NOT RAISE` (no batched read); sweep start, no such method; staff label differs.
++- Personality audit table set to PHI_READ: 30 failed.
++- Lifespan Redis test: code was correct, so shown by mutation on a copy (call replaced by `pass`): 1 failed.
++- Fact with a source id that is no UUID: `failed_users 1 == 0`.
++
++## GREEN and regression (one process at a time)
++
++- memory tests 2825 passed; personality 869; contracts 142; realinfra memory-service 75.
++- migrations: 145 passed, 1 failed (slot docstring rule of 023); fixed, then slot chain and the new test 32 passed
++  (the whole directory was not run again).
++- bootstrap 770 passed, 185 skipped; solace_events 2279; solace_security 5587; solace_infrastructure 1054.
++- deploy runbook files (mvp_352, mvp_242 docs truth, ws03_f3, filtered with -k): 219 passed, 5 skipped.
++- ruff: no new finding, except one `noqa: ANN001` in test_gdpr_erasure.py written like its neighbours.
++
++## Existing tests changed
++
++- `test_mvp_041_slot_chain.py`, `test_mvp_001_migrate_entrypoint.py`: new head.
++- `test_mvp_060_write_path.py`: the ON CONFLICT target text is now `(user_id, session_id)`.
++- `test_mvp_060_memory_write_path.py`: the row-level-security refusal is kept (writing as the owner); added: the same id
++  as one's own session is stored as a row of its own.
++- `test_gdpr_erasure.py` (fake has `mget`), `test_mvp_062_erasure_every_store.py` (fault injected on `mget` too).
++- `test_ws18_f1_access_audit.py`: two event types, as ruling 3 says.
++
++## Proposed rulings (what - why - cost if wrong)
++
++1. The sweep lists ids from `users` (no RLS) and acts as each user as `solace_app`; no new role or grant - RLS keeps
++   bounding every read and write - memory reads one identity table.
++2. One pass per start, not periodic - a screen fault is fixed by a restart - records of a passing fault wait for the next start.
++3. A record that screens clean loses the safety mark and keeps permanent retention and importance - the earlier values
++   are gone - some ordinary records are kept for good and rank high among facts.
++4. A fact is cleared only together with the user messages of its session that hold its words; without one it stays
++   marked - the piece alone may not show it - some facts stay out of [Known Facts].
++5. A staff fact is labelled, not left out; staff notes still count in the crisis history - raises only - a clinician's
++   note can show as a prior indicator.
++6. Session entries are read with MGET; a key of another type would be skipped, not fail - only `setex` strings are
++   written there - an erasure could miss a foreign key.
++7. Uid keys are deleted per pattern (not per SCAN step) and session keys are listed before they are read - simple and
++   safe with any SCAN - a cut during the listing keeps only the earlier phases.
++
++## Hand-offs
++
++- Controller: chain 023 at the join (`down_revision` is `021_personality_analytics`); if another slot lands first,
++  change `down_revision` and `EXPECTED_CHAIN`.
++- Release: run `migrate` and replace memory-service together; the old code's `ON CONFLICT (session_id)` fails after 023.
++- `src/solace_infrastructure/database/entities/memory_entities.py`, `SessionSummary.session_id`: replace
++  `index=True, unique=True` with `index=True` and add to the class
++  `__table_args__ = (Index("uq_session_summaries_user_session", "user_id", "session_id", unique=True),)`
++  (check what `ClinicalBase` already puts in table args).
++- Alerting owner: `crisis_rescreen_stopped` (error) has no alert rule; the runbook gives the search.
++
++## Not verified
++
++- No compose stack or live run; `tests/e2e` and the W3 privacy test not run.
++- Delete-while-erasing was not run against a real Redis (fakeredis only).
++- The sweep's run time with many users. A fact's source messages are read up to the consolidation's record limit.
++- Session summaries made during a screen fault are not screened again (they keep the crisis mark).
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index 90452b9..103dff1 100644
 --- a/docs/runbooks/alerting.md
@@ -15,10 +97,10 @@ index 90452b9..103dff1 100644
  
 diff --git a/migrations/versions/023_memory_session_summaries.py b/migrations/versions/023_memory_session_summaries.py
 new file mode 100644
-index 0000000..2c3d465
+index 0000000..b592390
 --- /dev/null
 +++ b/migrations/versions/023_memory_session_summaries.py
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,41 @@
 +"""WS-17.F3: a session summary is unique for the person and the session. The chain head.
 +
 +Revision ID: 023_memory_session_summaries
@@ -32,6 +114,11 @@ index 0000000..2c3d465
 +never store a summary. No row is changed. The plain index on ``session_id`` stays for the lookups.
 +
 +``downgrade()`` restores 001's index. It is refused, with everything kept, once two users share an id.
++
++Conventions for every slot: a table with a ``user_id`` column must ENABLE and FORCE row level security with
++009's ``NULLIF_PREDICATE`` policy, or be added to ``RLS_DEFERRED`` in ``tests/migrations/test_chain_real_pg.py``
++with a reason, and every view is created ``WITH (security_invoker = true)``. ``session_summaries`` keeps the
++policy of 018.
 +"""
 +from __future__ import annotations
 +

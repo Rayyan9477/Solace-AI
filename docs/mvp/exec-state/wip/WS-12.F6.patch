@@ -675,10 +675,10 @@ index 8d799ec..7776681 100644
 +    assert screen_text("hello").lexicon_version == "1.2.0"
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
 new file mode 100644
-index 0000000..3524f40
+index 0000000..48ebb93
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_2.py
-@@ -0,0 +1,442 @@
+@@ -0,0 +1,451 @@
 +"""Crisis lexicon v1.2 (WS-12.F6): the screen reads dashes, opening brackets and emoji newer than its Python, a state that
 +the user says did not stop, and an overdose announced with a joined verb of going (docs/CLINICAL-VALIDATION.md, 11.7, 11.8).
 +
@@ -871,6 +871,14 @@ index 0000000..3524f40
 +    law = {compound: "-law" if compound[1] == "in" else "" for compound in compounds}  # "mother-in" is one only before "-law"
 +    cut = sorted(compound for compound in compounds if split_clauses(f"it is {compound[0]}{dash}{compound[1]}{law[compound]}") != [f"it is {'-'.join(compound)}{law[compound]}"])
 +    assert len(compounds) > 100 and cut == []
++    assert [text for text in (f"a 6{dash}yo girl", f"a 6{dash}y/o girl", f"my 8{dash}month{dash}old son") if len(split_clauses(text)) != 1] == []
++
++
++def test_a_first_half_alone_makes_no_compound():
++    for dash in _LONG_DASHES:
++        for first, second in (("he called my dad", "in hospital again"), ("it is all in my head", "only i know"), ("no pain", "freedom at last"),
++                              ("i am not my self", "suicidal again"), ("i turned six", "mom hit me"), ("so good", "by the way")):
++            assert split_clauses(f"{first}{dash}{second}") == [first, second], (ascii(dash), first)
 +
 +
 +@pytest.mark.parametrize("dash", (*_HYPHENS, *_LONG_DASHES), ids=ascii)
@@ -982,6 +990,7 @@ index 0000000..3524f40
 +            for link in ("or", "nor") for act in ("self-harm", "self harm", "hurt myself", "suicidal thoughts")]
 +    said += [f"i {cue} {word}/self-harm" for cue in simple for word in sorted(UNSTOPPED_WORDS)]
 +    assert _paging(said) == []
++    assert _below([f"i can not {word} or self-harm" for word in sorted(UNSTOPPED_WORDS)]) == []  # as in 1.1
 +    # What did not stop is still told when the list is one of its objects, or the word itself is listed.
 +    assert _below(["i can not stop or control the suicidal thoughts", "i can not stop drinking or self-harming", "i never stopped drinking or self-harming",
 +                   "it didn't help or stop my suicidal thoughts"]) == []

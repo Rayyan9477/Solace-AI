@@ -5392,10 +5392,10 @@ index 62579c4..7bc39ba 100644
    DataVolume:
 diff --git a/migrations/versions/023_memory_session_summaries.py b/migrations/versions/023_memory_session_summaries.py
 new file mode 100644
-index 0000000..2c3d465
+index 0000000..b592390
 --- /dev/null
 +++ b/migrations/versions/023_memory_session_summaries.py
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,41 @@
 +"""WS-17.F3: a session summary is unique for the person and the session. The chain head.
 +
 +Revision ID: 023_memory_session_summaries
@@ -5409,6 +5409,11 @@ index 0000000..2c3d465
 +never store a summary. No row is changed. The plain index on ``session_id`` stays for the lookups.
 +
 +``downgrade()`` restores 001's index. It is refused, with everything kept, once two users share an id.
++
++Conventions for every slot: a table with a ``user_id`` column must ENABLE and FORCE row level security with
++009's ``NULLIF_PREDICATE`` policy, or be added to ``RLS_DEFERRED`` in ``tests/migrations/test_chain_real_pg.py``
++with a reason, and every view is created ``WITH (security_invoker = true)``. ``session_summaries`` keeps the
++policy of 018.
 +"""
 +from __future__ import annotations
 +

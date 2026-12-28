@@ -20,6 +20,86 @@ index 16496d5..26a29c3 100644
  # solace/pg-backup: the backup agent, the restore and the backup commands (MVP-037, WS-03.9, WS-03.16).
  #
  #   docker build -f deploy/backup/Dockerfile -t solace/pg-backup:dev .        (from the repository root)
+diff --git a/deploy/backup/solace-backup.sh b/deploy/backup/solace-backup.sh
+index eb6f221..1e79800 100644
+--- a/deploy/backup/solace-backup.sh
++++ b/deploy/backup/solace-backup.sh
+@@ -21,6 +21,8 @@
+ # Metric:  /textfile/solace_backup.prom, solace_backup_last_success_timestamp_seconds. postgres_base: the end of the
+ #          newest base backup. postgres_wal: at this moment Postgres answered, archived without an error, and nothing was
+ #          waiting in the spool, so an idle database is fresh too. With S3 both count only after the upload.
++#          /textfile/solace_certificates.prom, solace_certificate_expiry_timestamp_seconds: when the certificate that
++#          Postgres uses and the CA that every client trusts end; 0 when that cannot be read. Written every hour.
+ #
+ # Exit codes: 0 done; 1 refused or failed; 64 bad command. No key, password or row is ever printed.
+ set -u
+@@ -43,6 +45,8 @@ KEY_IDS=/run/solace/key-ids.json
+ LOCK=$TARGET/.base.lock
+ LOCK_MAX_AGE=21600
+ METRIC=solace_backup_last_success_timestamp_seconds
++CERT_METRIC=solace_certificate_expiry_timestamp_seconds
++CERT_SECONDS=3600
+ S3=${BACKUP_S3_URI:-}
+ S3=${S3%/}
+ 
+@@ -246,6 +250,39 @@ publish_base() { # upload what the target holds, then count its newest base back
+     [ -n "$newest" ] && upload base && stamp postgres_base "$(manifest "$newest" completed_epoch)"
+ }
+ 
++# When the first certificate of a PEM text ends, in seconds since 1970. The image has no openssl, so this reads the two times
++# of the validity: 17 0d is a time with two digits for the year, 18 0f one with four (from 2050 on). Exit 1: no such text.
++certificate_end() {
++    local utc=170d'(..){13}' long=180f'(..){15}' end
++    end=$(sed -n '/^-----BEGIN CERTIFICATE-----/,/^-----END CERTIFICATE-----/{/^-----END/q;/^-----/!p;}' | base64 -d 2>/dev/null |
++        od -A n -v -t x1 | tr -d ' \n' | sed -nE "s/^.*30(1e$utc|20$utc|22$long)(17|18)0[df]((3[0-9])+)5a.*\$/\6/p" | sed 's/3\(.\)/\1/g')
++    case ${#end} in
++        12) case $end in [5-9]*) end=19$end ;; *) end=20$end ;; esac ;;
++        14) ;;
++        *) return 1 ;;
++    esac
++    date -u -d "$(echo "$end" | sed -E 's/^(....)(..)(..)(..)(..)(..)$/\1-\2-\3 \4:\5:\6/')" +%s
++}
++
++certificate_line() { # <name>; stdin: the certificate
++    local end
++    end=$(certificate_end) || { log "error: a certificate cannot be read: $1"; end=0; }
++    printf '%s{file="%s"} %s\n' "$CERT_METRIC" "$1" "$end"
++}
++
++# Nothing works without them (D-15): PostgresCertificateExpires fires 30 days before. The server is asked for its own: a file
++# that was renewed reaches it only with its next start. Without TLS (dev) it has none.
++stamp_certificates() (
++    umask 022
++    file=$TEXTFILE/solace_certificates.prom
++    answered=0
++    used=$(query "SELECT pg_read_file(current_setting('ssl_cert_file'), true)" 2>/dev/null) || answered=1 used=unknown
++    {
++        certificate_line postgres-ca.crt <"$RUN_DIR/ca.crt"
++        [ -z "$used" ] || printf '%s\n' "$used" | certificate_line server.crt
++    } >"$file.tmp" && chmod 0644 "$file.tmp" && mv "$file.tmp" "$file" && exit $answered # 1: asked again at the next look
++)
++
+ # --- base backups -----------------------------------------------------------------------------------------------
+ 
+ empty_work() { find "${WORK:?}" -mindepth 1 -delete; }
+@@ -455,6 +492,7 @@ BROKEN=      # why the newest base backup cannot take the WAL of now: nothing bu
+ UNPUBLISHED= # the base backup that repaired it is not on S3 yet, so the bucket still has the gap
+ HISTORY_DONE=
+ WAL_TO_UPLOAD=1
++CERTS_AT=0   # when the ends of the certificates were written last
+ SAID=
+ 
+ # What is left of a gap in the WAL: `base`, it needs a new base backup; `upload`, that one is not on S3 yet.
+@@ -532,6 +570,9 @@ cycle() {
+             fi
+         fi
+     fi
++    if [ -n "$answers" ] && [ $((began - CERTS_AT)) -ge "$CERT_SECONDS" ]; then
++        stamp_certificates && CERTS_AT=$began
++    fi
+     push_wal && shipped=1
+     if [ -n "$S3" ] && [ -n "$WAL_TO_UPLOAD" ]; then
+         if upload wal; then WAL_TO_UPLOAD=; else shipped=; fi
 diff --git a/deploy/host/solace-host.sh b/deploy/host/solace-host.sh
 index 12b3960..1859168 100644
 --- a/deploy/host/solace-host.sh
@@ -135,10 +215,83 @@ index 6613cd2..c06e4d0 100644
    the fallback mailbox only.
  - Who may register: admit the addresses of the pilot ([clinician onboarding, step 5](runbooks/clinician-onboarding.md#5-admit-the-people-of-the-pilot)).
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index 021f4f4..ada0ac1 100644
+index 021f4f4..4760fab 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
-@@ -767,7 +767,7 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+@@ -417,7 +417,7 @@ Do the same when you give a stop more time than the usual 60 seconds (`stop -t`)
+ 
+ ## RateLimitBackendErrors
+ 
+-**Meaning.** Within about the last hour, the service in the mail could not reach Redis to count requests. It may work again by now. While Redis is away, login and the other auth routes answer 503, and all other routes, chat included, run without a limit (D-26). Metric: `solace_rate_limit_backend_errors_total`.
++**Meaning.** Within about the last hour, the service in the mail could not reach Redis to count requests. It may work again by now. While Redis is away, login and the other auth routes answer 503, and all other routes, chat included, run without a limit (D-26). Metrics: `solace_rate_limit_backend_errors_total`, and `solace_ws_limiter_errors_total` for the messages over a WebSocket.
+ 
+ **First checks**
+ 
+@@ -440,6 +440,18 @@ Do the same when you give a stop more time than the usual 60 seconds (`stop -t`)
+ 
+ **Escalate** to the security owner at once if step 3 finds a session, also when the failures have stopped. Otherwise tell the platform owner if step 1 still names a service 10 minutes after the first mail.
+ 
++## MemoryWritesFailing
++
++**Meaning.** The service in the mail could not write more than 5 messages of chats to memory-service within 15 minutes. People get their answers, and crisis pages are not affected, but these messages are missing in every later chat and in the summaries. Nothing writes them again. The mail stays `FIRING` for an hour after the last such quarter of an hour. Metric: `solace_orchestrator_memory_write_failures_total`.
++
++**First checks**
++
++1. The log of orchestrator-service: `memory_write_failed` has the `error_type`, an HTTP status or the kind of the error, and no user.
++2. `docker compose ps memory-service`, and its log at the same time. Is [ServiceNotReady](#servicenotready) firing for it? Then work on that first.
++3. `HTTP 401` or `HTTP 403`: the two services do not know each other's keys, for example because only one of them was recreated after a rotation ([secrets runbook](secrets.md#change-a-secret-on-a-running-stack)). After an upgrade: were memory-service and orchestrator-service started together ([Upgrade](deploy.md#upgrade))?
++
++**Escalate** to the owner of memory-service the same day.
++
+ ## CrisisResourcesLocaleFallback
+ 
+ **Meaning.** Within about the last hour, the service in the mail showed somebody on the crisis path the generic crisis resources (the local emergency number and an international directory), because their locale has no resources that a clinician verified. Only `en-US` has them today (D-29). It is a warning: the person was answered, and clinicians are paged as usual. The locale itself is not in the metric or the mail. Metric: `solace_crisis_resources_fallback_total`.
+@@ -529,7 +541,7 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
+ 
+ 1. `docker compose ps -a alloy loki docker-socket-proxy` (without `-a` a container that has stopped is left out), then `docker compose logs --tail 50 alloy loki`.
+ 2. Is the disk full ([HostDiskUsage](#hostdiskusage))? Loki then still takes every line, but holds them in memory only. **Free the disk before you restart Loki or the host:** then Loki keeps what it took. After a restart with a full disk the lines since then are gone, and Alloy does not send them again. Docker writes the logs of the containers to the same disk, so lines from the time when it was full can be missing everywhere: go through step 4 in any case.
+-3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|refused_message|crisis_event_not_published|crisis_event_build_failed|publish_retry_error|therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported|user_pii_unreadable|care_team_patient_unreadable|erased_account_sessions_not_revoked|consent_claim_unavailable"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes. **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. A line that you find may send no mail any more: do what the section of its alert says.
++3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|refused_message|crisis_event_not_published|crisis_event_build_failed|publish_retry_error|therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported|user_pii_unreadable|care_team_patient_unreadable|erased_account_sessions_not_revoked|consent_claim_unavailable|erasure_not_confirmed|erasure_repeat_"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes. **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. A line that you find may send no mail any more: do what the section of its alert says.
+ 4. Which lines are gone from the containers as well? This prints the time (UTC) of the oldest line that Docker still has of each service, also of one that has stopped, and nothing of the line:
+ 
+    ```bash
+@@ -742,6 +754,35 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+ 
+ **Escalate** to the platform owner at once: people in need cannot chat.
+ 
++## ErasureNotConfirmed
++
++**Meaning.** A user has deleted their account more than 24 hours ago, and at least one service has not reported that it erased their data (`erasure_not_confirmed`). D-24 promises these 24 hours. User-service writes the line every 5 minutes for each such request, so the mail stays `FIRING` until it is confirmed, and for an hour after that.
++
++**First checks**
++
++1. Find the requests: `{service="user-service"} |= "erasure_not_confirmed"` ([Finding logs](#finding-logs)). The line holds `request_id`, the id of the erasure, and no user on purpose. Nothing leads from it to a person, and nobody has to be phoned.
++2. Which service has not reported? With the login of an admin: `GET https://auth.<DOMAIN>/api/v1/admin/erasure-requests/<request_id>`. A service with `null` is one that has not. All open ones, on the host:
++
++   ```bash
++   docker compose exec -T postgres psql -U postgres -d solace -c "SELECT r.id, r.requested_at, ARRAY(SELECT unnest(r.expected_services) EXCEPT SELECT service_name FROM erasure_service_completions WHERE request_id = r.id) AS missing FROM erasure_requests r WHERE r.status = 'fanout' ORDER BY r.requested_at"
++   ```
++3. The log of that service since the time of the request: did it get `user.deleted`, and did a store fail? Is [DLQUnresolved](#dlqunresolved) firing for its group? Then repair the cause, and have the message replayed as described there.
++4. After the second repeat, 23 hours after the deletion, user-service sends nothing more by itself. When the service has no dead letter to replay, give the request id and the name of the service to the engineering team: the data has to be erased there, and only the report of the service closes the request.
++
++**Escalate** to the privacy owner the same day: the promised time is over.
++
++## ErasureRepeatFailing
++
++**Meaning.** User-service repeats every erasure 1 hour and 23 hours after the deletion, for what was stored about the user in between. It has failed at least 3 times within an hour (`erasure_repeat_failed` for one request, `erasure_repeat_pass_failed` for a whole pass). The first erasure is done, but newer rows about that user stay. It tries again every 5 minutes, and one or two failures send no mail.
++
++**First checks**
++
++1. Find the lines: `{service="user-service"} |~ "erasure_repeat_(failed|pass_failed)"` ([Finding logs](#finding-logs)). The line holds `error_type`, and for one request its `request_id`. It names no user, on purpose. Nothing leads from it to a person, and nobody has to be phoned.
++2. Is the database up, and Kafka? `docker compose ps postgres kafka`. The repeats go on by themselves when both are back.
++3. The same request at every pass, while others work: the store that fails is in the log of user-service just before the line.
++
++**Escalate** to the privacy owner if it lasts longer than a day: then [ErasureNotConfirmed](#erasurenotconfirmed) can follow.
++
+ ## HostDiskUsage
+ 
+ **Meaning.** For 10 minutes a file system of the host has been more than 80% full. The mail names its mount point, as the host sees it. When the disk of the database is full, Postgres stops, and no crisis can be recorded. Metrics: `node_filesystem_avail_bytes` and `node_filesystem_size_bytes`.
+@@ -767,7 +808,7 @@ The reason `not_screened_no_message` in the same table is another case, for whic
  
  1. `docker compose ps node-exporter` and its log.
  2. `docker compose up -d node-exporter`. If it does not start, the error names the cause.
@@ -147,7 +300,7 @@ index 021f4f4..ada0ac1 100644
  
  **Escalate** to the platform owner if it is not back within an hour.
  
-@@ -780,10 +780,10 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+@@ -780,10 +821,10 @@ The reason `not_screened_no_message` in the same table is another case, for whic
  **First checks**
  
  1. Is [NodeExporterDown](#nodeexporterdown) firing? Then the age is unknown, and the backup may be fine. Work on that first.
@@ -160,7 +313,7 @@ index 021f4f4..ada0ac1 100644
  
  On the first start of a new environment the alert can fire until the first backup is finished.
  
-@@ -795,7 +795,7 @@ On the first start of a new environment the alert can fire until the first backu
+@@ -795,12 +836,26 @@ On the first start of a new environment the alert can fire until the first backu
  
  **First checks**
  
@@ -169,6 +322,25 @@ index 021f4f4..ada0ac1 100644
  2. Is Postgres up and archiving? The log of `pg-backup` names an archive error.
  3. Watch the disk: after a crash of the agent, or with a full target, all WAL waits in `pg_wal_spool`, and it is the only copy. Bring the agent back with `docker compose up -d pg-backup`; do not remove the volume.
  
+ **Escalate** to the platform owner at once if step 1 does not explain it within 15 minutes.
+ 
++## PostgresCertificateExpires
++
++**Meaning.** The certificate of Postgres or the CA that signed it ends within 30 days. Both are made together, for 365 days, and no render renews them. Every client checks them (D-15): from that day on no service, migration or backup can open a new connection to the database, no crisis is stored and nobody is paged. Metric: `solace_certificate_expiry_timestamp_seconds`, which the backup agent writes every hour.
++
++**First checks**
++
++1. Which one, and when: `docker compose exec -T pg-backup cat /textfile/solace_certificates.prom`. The number is in seconds since 1970; `date -u -d @<number>` shows it as a date. `server.crt` is the one that the running Postgres uses.
++2. A `0` means that the agent could not read that certificate, not that it has ended: its log names the file. Is the file in `SOLACE_SECRETS_DIR` whole?
++3. Choose a quiet hour within the next days and [renew the certificate](secrets.md#renew-the-postgres-certificate). The stack starts again for it, so tell the on-call clinical lead first.
++
++**It is over** within about an hour and a half after the start, when the agent has written the new dates.
++
++**Escalate** to the platform owner at once if less than 3 days are left.
++
+ ## AuditWriteFailures
+ 
+ **Meaning.** Within about the last hour, the service in the mail could not write at least one row of the audit trail. What the user did was carried out, so the trail (D-10) now has a gap that nothing fills later. Metric: `solace_audit_write_failures_total`. The service name `unconfigured` means that a service writes no rows at all, because its audit trail was not set up at the start.
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
 index b85a0ed..4c1cc06 100644
 --- a/docs/runbooks/backup-restore.md
@@ -479,7 +651,7 @@ index ba6d79d..48dd6fe 100644
  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT user_id, requested_at FROM erasure_requests ORDER BY requested_at DESC LIMIT 200"
  ```
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index f364262..9816611 100644
+index f364262..2c69280 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
 @@ -42,7 +42,7 @@ keeps the old value, also one that you revoked. Recreate the whole stack. **In s
@@ -491,7 +663,36 @@ index f364262..9816611 100644
  ```
  
  - `docker compose restart` is not enough: a value from `.env` never arrives that way.
-@@ -450,10 +450,10 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
+@@ -343,12 +343,16 @@ logged, put the key into a root-only 0400 file on a tmpfs, render with `SOPS_AGE
+ 
+ - **After a reboot or a recovery of the host, `/run/secrets` is empty and the containers do not start.** That is on
+   purpose. Repeat the key, the render and the start.
+-- The Postgres certificate is valid for 365 days: [Renew the Postgres certificate](#renew-the-postgres-certificate).
++- The Postgres certificate and its CA are valid for 365 days, and a later render keeps them:
++  [Renew the Postgres certificate](#renew-the-postgres-certificate). The alert
++  [PostgresCertificateExpires](alerting.md#postgrescertificateexpires) comes 30 days before the end.
+ 
+ ### Renew the Postgres certificate
+ 
+ On the host, as root, with the tools image of DEPLOY.md, section 6.1. This needs no age key, so do not put one on the host.
+-A render after a reboot makes a new certificate anyway.
++A render after a reboot makes a new certificate anyway. Do it when [PostgresCertificateExpires](alerting.md#postgrescertificateexpires)
++fires. To see the dates at any other time: `docker compose exec -T pg-backup cat /textfile/solace_certificates.prom` (seconds since 1970;
++`date -u -d @<number>` shows the date).
+ 
+ ```bash
+ cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --user 0 \
+@@ -360,7 +364,8 @@ cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --us
+   '
+ ```
+ 
+-It makes a new CA too, so recreate the whole stack afterwards (DEPLOY.md, section 6.5).
++It makes a new CA too, so recreate the whole stack afterwards: [stop the services in order](deploy.md#stop-the-services-in-order), and then
++start it (DEPLOY.md, section 6.5, without the build). The running containers keep the old files until then. Look at the dates again when it runs.
+ 
+ ### Rotate a secret
+ 
+@@ -450,10 +455,10 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
  Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
  
  Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render, [the stop in order](deploy.md#stop-the-services-in-order) and `docker compose up -d --force-recreate`
@@ -504,7 +705,7 @@ index f364262..9816611 100644
  
  ### Rotate the audit key
  
-@@ -527,7 +527,7 @@ ALTER ROLE solace_app PASSWORD :'app';
+@@ -527,7 +532,7 @@ ALTER ROLE solace_app PASSWORD :'app';
  ALTER ROLE solace_migrator PASSWORD :'migrator';
  ALTER ROLE postgres PASSWORD :'superuser';
  SQL
@@ -565,6 +766,140 @@ index 1f41df3..8b11c6d 100644
  files, and a volume that is still mounted cannot be detached.
  Without the two exports compose does not know the backup agent and leaves it running, without an error:
  ```bash
+diff --git a/infrastructure/grafana/loki/rules/solace.yml b/infrastructure/grafana/loki/rules/solace.yml
+index b60d6cb..ffea79b 100644
+--- a/infrastructure/grafana/loki/rules/solace.yml
++++ b/infrastructure/grafana/loki/rules/solace.yml
+@@ -6,7 +6,7 @@
+ #
+ # Each alert has two parts, as the counter rules of Prometheus have (infrastructure/prometheus/rules/solace.yml): the
+ # first holds for an hour after the last line, which also covers a line that was shipped late and a restart of Loki; the
+-# second, failing="now", ends 5 minutes after the last line and mails again for a new one.
++# second, failing="now", ends 5 minutes after the last line (15 for the two about erasures) and mails again for a new one.
+ #
+ # They see JSON lines only, which staging and production always write. A dev service with DEBUG on writes plain text.
+ groups:
+@@ -293,3 +293,40 @@ groups:
+         annotations:
+           summary: "{{ $labels.service }} cannot read consent: chat is closed for everybody who signs in or refreshes, seen in the last 5 minutes"
+           runbook_url: docs/runbooks/alerting.md#consentclaimunavailable
++
++      # WS-04.F6, D-24. user-service writes the line at every pass, every 5 minutes, while a request is open. So the second
++      # part looks back 15 minutes: with 5 it would come and go, and mail each time.
++      - alert: ErasureNotConfirmed
++        expr: sum by (service) (count_over_time({service=~".+"} |~ "erasure_not_confirmed" | json | event="erasure_not_confirmed" [1h])) > 0
++        labels:
++          severity: page
++        annotations:
++          summary: "{{ $labels.service }} waits for more than 24 hours for a service that has not erased a deleted user"
++          runbook_url: docs/runbooks/alerting.md#erasurenotconfirmed
++
++      - alert: ErasureNotConfirmed
++        expr: sum by (service) (count_over_time({service=~".+"} |~ "erasure_not_confirmed" | json | event="erasure_not_confirmed" [15m])) > 0
++        labels:
++          severity: page
++          failing: now
++        annotations:
++          summary: "{{ $labels.service }} waits for more than 24 hours for a service that has not erased a deleted user, seen in the last 15 minutes"
++          runbook_url: docs/runbooks/alerting.md#erasurenotconfirmed
++
++      # a pass every 5 minutes tries again, so one or two lines are a passing fault
++      - alert: ErasureRepeatFailing
++        expr: sum by (service) (count_over_time({service=~".+"} |~ "erasure_repeat_(failed|pass_failed)" | json | event=~"erasure_repeat_(failed|pass_failed)" [1h])) > 2
++        labels:
++          severity: page
++        annotations:
++          summary: "{{ $labels.service }} cannot repeat the erasure of deleted users: what was stored about them since stays"
++          runbook_url: docs/runbooks/alerting.md#erasurerepeatfailing
++
++      - alert: ErasureRepeatFailing
++        expr: sum by (service) (count_over_time({service=~".+"} |~ "erasure_repeat_(failed|pass_failed)" | json | event=~"erasure_repeat_(failed|pass_failed)" [1h])) > 2 and sum by (service) (count_over_time({service=~".+"} |~ "erasure_repeat_(failed|pass_failed)" | json | event=~"erasure_repeat_(failed|pass_failed)" [15m])) > 0
++        labels:
++          severity: page
++          failing: now
++        annotations:
++          summary: "{{ $labels.service }} cannot repeat the erasure of deleted users: what was stored about them since stays, seen in the last 15 minutes"
++          runbook_url: docs/runbooks/alerting.md#erasurerepeatfailing
+diff --git a/infrastructure/prometheus/rules/solace.yml b/infrastructure/prometheus/rules/solace.yml
+index 7817ebb..2a26be2 100644
+--- a/infrastructure/prometheus/rules/solace.yml
++++ b/infrastructure/prometheus/rules/solace.yml
+@@ -275,7 +275,8 @@ groups:
+           summary: "{{ $labels.service }} was restarted within the last 15 minutes, or one of its background tasks is dead"
+           runbook_url: docs/runbooks/alerting.md#containerunhealthy
+ 
+-      # D-26: while Redis is away auth routes answer 503 and the other routes are not limited
++      # D-26: while Redis is away auth routes answer 503 and the other routes are not limited. The limiter of the WebSocket
++      # has a counter of its own for the same Redis, so it is in the same rule: one cause, one mail (WS-04.F6).
+       - alert: RateLimitBackendErrors
+         expr: |
+           sum by (service) (increase(solace_rate_limit_backend_errors_total[5m])) > 0
+@@ -285,6 +286,14 @@ groups:
+             unless
+             solace_rate_limit_backend_errors_total offset 5m
+           ) > 0
++          or
++          sum by (service) (increase(solace_ws_limiter_errors_total[5m])) > 0
++          or
++          sum by (service) (
++            solace_ws_limiter_errors_total
++            unless
++            solace_ws_limiter_errors_total offset 5m
++          ) > 0
+         keep_firing_for: 1h
+         labels:
+           severity: page
+@@ -301,6 +310,14 @@ groups:
+             unless
+             solace_rate_limit_backend_errors_total offset 5m
+           ) > 0
++          or
++          sum by (service) (increase(solace_ws_limiter_errors_total[5m])) > 0
++          or
++          sum by (service) (
++            solace_ws_limiter_errors_total
++            unless
++            solace_ws_limiter_errors_total offset 5m
++          ) > 0
+         labels:
+           severity: page
+           failing: now
+@@ -375,6 +392,17 @@ groups:
+           summary: "{{ $labels.service }} showed the generic crisis resources to somebody in the last 5 minutes ({{ $labels.reason }})"
+           runbook_url: docs/runbooks/alerting.md#crisisresourceslocalefallback
+ 
++      # WS-04.F6: a turn whose messages do not reach memory is answered all the same, so nothing else shows it. A turn writes
++      # two messages; more than 5 in 15 minutes is no passing fault.
++      - alert: MemoryWritesFailing
++        expr: sum by (service) (increase(solace_orchestrator_memory_write_failures_total[15m])) > 5
++        keep_firing_for: 1h
++        labels:
++          severity: page
++        annotations:
++          summary: "{{ $labels.service }} cannot write what people say to the memory service"
++          runbook_url: docs/runbooks/alerting.md#memorywritesfailing
++
+       # D-06: an ELEVATED assessment pages nobody, so the summary is the only notice a clinician gets. The service
+       # tries an owed one at least once an hour, which is within the hour of keep_firing_for and the 5 minutes before it.
+       - alert: MonitoringAlertDeliveryFailed
+@@ -545,6 +573,17 @@ groups:
+           summary: "The audit chain is broken, or no check has confirmed it for 26 hours"
+           runbook_url: docs/runbooks/alerting.md#auditchainverifyfailed
+ 
++      # WS-04.F6. The backup agent writes when the CA and the certificate of the server end, 0 for one that it cannot read.
++      # gen_certs gives both the same day. min(): one alert, whichever ends first. No agent: BackupStale fires.
++      - alert: PostgresCertificateExpires
++        expr: min(last_over_time(solace_certificate_expiry_timestamp_seconds[30m])) - time() < 30 * 86400
++        for: 5m
++        labels:
++          severity: page
++        annotations:
++          summary: "The Postgres certificate or its CA ends within 30 days: then no service reaches the database"
++          runbook_url: docs/runbooks/alerting.md#postgrescertificateexpires
++
+       # Silent until the nightly job has written its file once. A file that was deleted, or that node-exporter cannot read
+       # any more, grows old like one that stays: its last time counts for 14 days, read once an hour after the first 2 days.
+       # Prometheus keeps 15 days (its default), so a longer look back needs a longer retention.
 diff --git a/infrastructure/prometheus/tests/solace_rules_test.yml b/infrastructure/prometheus/tests/solace_rules_test.yml
 index f391a89..a1239e8 100644
 --- a/infrastructure/prometheus/tests/solace_rules_test.yml
@@ -742,6 +1077,102 @@ index 0b9b8f8..16e927d 100644
  # Build context: repository root.  docker build -f services/user-service/Dockerfile .
  # The service's own src/ is merged over the shared src/ (REV-31 dual import root) and runs as src.main:app.
  FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
+diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
+index 2b160ad..13757b0 100644
+--- a/services/user-service/src/domain/erasure.py
++++ b/services/user-service/src/domain/erasure.py
+@@ -115,6 +115,8 @@ FIRST_PASS_SECONDS = 30.0  # after the start of the service
+ # For one repeat, of which this service's own stores get the second: a server that hangs must not hold up the others.
+ REPEAT_LIMIT_SECONDS = 30.0
+ REPEAT_ERASE_SECONDS = 20.0
++# D-24: every service has erased the user within this time of the request. The last repeat comes an hour before.
++CONFIRMED_WITHIN = timedelta(hours=24)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -254,13 +256,13 @@ async def repeat_due_erasures(
+ 
+     ``delays`` count from the request, and a repeat also waits until the last event was sent the first delay ago: after
+     an outage of the broker or of this service the events do not go out together. A repeat that fails or hangs is logged
+-    and stays due. Two processes can call this at the same time: both erase, one publishes. The reports of the other services do not change a request that is complete.
++    and stays due. A request that some service has not confirmed in time is logged too. Two processes can call this at the same time: both erase, one publishes. The reports of the other services do not change a request that is complete.
+ 
+     Returns:
+         Number of repeats published
+ 
+     Raises:
+-        Exception: the due requests could not be read
++        Exception: the due requests, or those that are not confirmed, could not be read
+     """
+     due = await run_within(requests.due_repeats(delays, finished_since=REPEATS_EXIST_SINCE), REPEAT_LIMIT_SECONDS)
+     published = 0
+@@ -273,6 +275,9 @@ async def repeat_due_erasures(
+                 raise asyncio.CancelledError from exc
+             # Type only: a database error can quote a row.
+             logger.warning("erasure_repeat_failed", request_id=str(repeat.request_id), error_type=type(exc).__name__)
++    # At every pass, so that the alert on the line lasts as long as the request is open (WS-04.F6).
++    for request_id in await run_within(requests.unconfirmed(CONFIRMED_WITHIN), REPEAT_LIMIT_SECONDS):
++        logger.error("erasure_not_confirmed", request_id=str(request_id))
+     return published
+ 
+ 
+diff --git a/services/user-service/src/infrastructure/postgres_repository.py b/services/user-service/src/infrastructure/postgres_repository.py
+index 04b3cdb..7cea916 100644
+--- a/services/user-service/src/infrastructure/postgres_repository.py
++++ b/services/user-service/src/infrastructure/postgres_repository.py
+@@ -1254,6 +1254,15 @@ class PostgresErasureRequestRepository(ErasureRequestRepository):
+             rows = await conn.fetch(query, delays[0], list(delays), finished_since)
+         return [ErasureRepeat(row["id"], row["user_id"], row["reason"], row["repeat_count"]) for row in rows]
+ 
++    async def unconfirmed(self, age: timedelta) -> list[UUID]:
++        """The open requests older than ``age``, by the clock of the database."""
++        query = """
++            SELECT id FROM public.erasure_requests
++            WHERE status = 'fanout' AND requested_at <= now() - $1::interval ORDER BY requested_at
++        """
++        async with self._transaction() as conn:
++            return [row["id"] for row in await conn.fetch(query, age)]
++
+     async def record_repeat(
+         self, repeat: ErasureRepeat, *, gap: timedelta, publish: Callable[[Any], Awaitable[None]],
+     ) -> bool:
+diff --git a/services/user-service/src/infrastructure/repository.py b/services/user-service/src/infrastructure/repository.py
+index d2064d8..aa501e3 100644
+--- a/services/user-service/src/infrastructure/repository.py
++++ b/services/user-service/src/infrastructure/repository.py
+@@ -888,6 +888,16 @@ class ErasureRequestRepository(ABC):
+         """
+         pass
+ 
++    @abstractmethod
++    async def unconfirmed(self, age: timedelta) -> list[UUID]:
++        """
++        The requests older than ``age`` that some service has not confirmed, oldest first (WS-04.F6).
++
++        Raises:
++            RepositoryError: The database refused a statement. The text quotes nothing.
++        """
++        pass
++
+     @abstractmethod
+     async def record_repeat(
+         self, repeat: ErasureRepeat, *, gap: timedelta, publish: Callable[[Any], Awaitable[None]],
+diff --git a/services/user-service/tests/fixtures.py b/services/user-service/tests/fixtures.py
+index 6c9c3bd..7db589a 100644
+--- a/services/user-service/tests/fixtures.py
++++ b/services/user-service/tests/fixtures.py
+@@ -804,6 +804,11 @@ class InMemoryErasureRequestRepository(ErasureRequestRepository):
+                 due.append(ErasureRepeat(request_id, request.user_id, self.reasons[request_id], count))
+         return due
+ 
++    async def unconfirmed(self, age: timedelta) -> list[UUID]:
++        """The open requests older than ``age``."""
++        return [request_id for request_id, request in self._requests.items()
++                if request.status == "fanout" and self.now() - request.requested_at >= age]
++
+     async def record_repeat(
+         self, repeat: ErasureRepeat, *, gap: timedelta, publish: Callable[[Any], Awaitable[None]],
+     ) -> bool:
 diff --git a/services/user-service/tests/test_ws14_f3_repeated_erasure.py b/services/user-service/tests/test_ws14_f3_repeated_erasure.py
 index 9f9e380..01d2de5 100644
 --- a/services/user-service/tests/test_ws14_f3_repeated_erasure.py
@@ -795,6 +1226,21 @@ index 9f9e380..01d2de5 100644
  # --- The background task ---
  
  
+diff --git a/src/solace_infrastructure/runtime/logging.py b/src/solace_infrastructure/runtime/logging.py
+index 25c85bb..376477e 100644
+--- a/src/solace_infrastructure/runtime/logging.py
++++ b/src/solace_infrastructure/runtime/logging.py
+@@ -99,8 +99,8 @@ SILENCED_STDLIB_LOGGERS: tuple[str, ...] = ("uvicorn.access",)
+ # error types and field names only. Any other lifespan failure keeps its traceback for
+ # diagnosis; credential redaction and the PHI sanitizer still run on it.
+ ASGI_EXCEPTION_LOGGERS: tuple[str, ...] = ("uvicorn", "uvicorn.error")
+-# These prefixes are uvicorn's and Starlette's own wording. A uvicorn upgrade must re-run
+-# WS-04.3's probe (D:\tmp\mvp-exec\ws04\ws043_uvicorn_probe.py) to confirm they still match.
++# These prefixes are uvicorn's and Starlette's own wording.
++# tests/bootstrap/test_ws04_f6_uvicorn_wording.py runs a real uvicorn, so an upgrade that rewords them fails there.
+ _ASGI_EXCEPTION_PREFIX = "Exception in ASGI application"
+ _LIFESPAN_EXCEPTION_PREFIX = "Exception in 'lifespan' protocol"
+ _LIFESPAN_FAILURE_TEXT_PREFIX = "Traceback (most recent call last):"
 diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
 index e96b8ca..bd32abc 100644
 --- a/tests/bootstrap/test_mvp_036_alert_rules.py
@@ -899,8 +1345,150 @@ index 451477f..45bcf2e 100644
      # an event name anywhere but in the event field pages nobody
      pipeline.emit("analytics-service", _say({"event": "request_completed", "request_id": "safety_crisis_record_lost"}) + "; sleep 600")
  
+diff --git a/tests/bootstrap/test_ws04_f6_uvicorn_wording.py b/tests/bootstrap/test_ws04_f6_uvicorn_wording.py
+new file mode 100644
+index 0000000..7fc2c10
+--- /dev/null
++++ b/tests/bootstrap/test_ws04_f6_uvicorn_wording.py
+@@ -0,0 +1,112 @@
++"""WS-04.F6 (AUD-WS-04-2): the filter on uvicorn's own exception records knows them by their wording, so a real uvicorn says it here."""
++from __future__ import annotations
++
++import contextlib
++import json
++import os
++import socket
++import subprocess
++import sys
++import time
++import urllib.error
++import urllib.request
++from pathlib import Path
++
++import pytest
++
++REPO = Path(__file__).resolve().parents[2]
++MARKER = "SYNTHETIC-MARKER-7731"
++APP = f'''
++import contextlib
++from fastapi import FastAPI, WebSocket
++from pydantic import BaseModel
++from solace_infrastructure.runtime import ServiceRuntimeSpec
++from solace_infrastructure.runtime.logging import configure_service_logging
++
++class Note(BaseModel):
++    age: int
++
++@contextlib.asynccontextmanager
++async def lifespan(app):
++    configure_service_logging(ServiceRuntimeSpec(service_name="safety-service", environment="production"))
++    if FAIL_AT_START:
++        Note(age="{MARKER}")
++    print("STARTED", flush=True)
++    yield
++
++app = FastAPI(lifespan=lifespan)
++
++@app.get("/fails")
++async def fails():
++    Note(age="{MARKER}")
++
++@app.websocket("/ws")
++async def ws(socket: WebSocket):
++    await socket.accept()
++    Note(age="{MARKER}")
++'''
++
++
++def _uvicorn(tmp_path, *options, fail_at_start=False):
++    (tmp_path / "wording_app.py").write_text(f"FAIL_AT_START = {fail_at_start}\n{APP}", encoding="utf-8")
++    env = {k: v for k, v in os.environ.items() if not k.startswith("UVICORN_")} | {
++        "PYTHONPATH": os.pathsep.join([str(tmp_path), str(REPO), str(REPO / "src")]), "PYTHONUNBUFFERED": "1"}
++    return subprocess.Popen([sys.executable, "-m", "uvicorn", "wording_app:app", "--host", "127.0.0.1", *options],  # noqa: S603
++                            cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
++
++
++def _free_port():
++    with socket.socket() as probe:
++        probe.bind(("127.0.0.1", 0))
++        return probe.getsockname()[1]
++
++
++def _records(text):
++    assert MARKER not in text, "the input of a validation error is in the log"
++    return [json.loads(line) for line in text.splitlines() if line.startswith("{")]
++
++
++@pytest.mark.parametrize("http", ["h11", "httptools"])
++@pytest.mark.parametrize("path", ["/fails", "/ws"])
++def test_an_exception_that_escapes_the_app_is_one_fixed_event(tmp_path, http, path):
++    port = _free_port()
++    process = _uvicorn(tmp_path, "--http", http, "--port", str(port))
++    try:
++        for line in process.stdout:
++            if "STARTED" in line:
++                break
++        _wait_until_it_listens(port)
++        if path == "/ws":
++            from websockets.exceptions import WebSocketException
++            from websockets.sync.client import connect
++            with pytest.raises(WebSocketException), connect(f"ws://127.0.0.1:{port}/ws", proxy=None) as client:
++                client.recv(timeout=20)
++        else:
++            with pytest.raises(urllib.error.HTTPError, match="500"):
++                urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://127.0.0.1:{port}{path}", timeout=20)
++    finally:
++        process.terminate()
++        text, _ = process.communicate(timeout=30)
++    failed = [r for r in _records(text) if r["level"] == "error"]
++    assert [(r["event"], r["error_type"]) for r in failed] == [("asgi_unhandled_exception", "ValidationError")], text[-2000:]
++
++
++def test_a_start_that_fails_on_a_validation_error_is_one_fixed_event(tmp_path):
++    process = _uvicorn(tmp_path, "--port", str(_free_port()), fail_at_start=True)
++    text, _ = process.communicate(timeout=60)
++    assert process.returncode != 0
++    failed = [r for r in _records(text) if r["event"] == "lifespan_startup_failed"]
++    assert [(r["error_type"], [e["type"] for e in r["validation_errors"]]) for r in failed] == [("ValidationError", ["int_parsing"])], text[-2000:]
++
++
++def _wait_until_it_listens(port):
++    for _ in range(100):
++        with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), timeout=5):
++            return
++        time.sleep(0.1)
++    raise AssertionError("uvicorn does not listen")
++
++
++def test_the_module_names_this_test_and_no_file_of_somebodys_machine():
++    source = (REPO / "src/solace_infrastructure/runtime/logging.py").read_text(encoding="utf-8")
++    assert "D:\\" not in source and Path(__file__).name in source
+diff --git a/tests/deploy/test_mvp_037_backup_restore.py b/tests/deploy/test_mvp_037_backup_restore.py
+index 79a8737..af2cfaa 100644
+--- a/tests/deploy/test_mvp_037_backup_restore.py
++++ b/tests/deploy/test_mvp_037_backup_restore.py
+@@ -9,6 +9,7 @@ from string import Template
+ 
+ import pytest
+ import yaml
++from cryptography import x509
+ 
+ from deploy.env.compose_render import ComposeRenderError
+ from scripts.db.images import POSTGRES_IMAGE
+@@ -449,6 +450,11 @@ def test_strict_replicates_over_verified_tls_only(tmp_path):
+         p.execute("CREATE TABLE backup_drill(id int primary key, body text); INSERT INTO backup_drill VALUES (1, 'strict')")
+         p.call("pg-backup", "solace-backup", "base-now")
+         _wait_for_wal(p, target)
++        # WS-04.F6: when the CA and the certificate that the server really uses end, read with the tools of the image
++        shown = p.textfile("solace_certificates.prom")
++        for file in ("postgres-ca.crt", "server.crt"):
++            end = x509.load_pem_x509_certificate((secrets_dir / file).read_bytes()).not_valid_after_utc
++            assert f'solace_certificate_expiry_timestamp_seconds{{file="{file}"}} {int(end.timestamp())}\n' in shown, shown
+         # the server refuses a plaintext replication login, and the client a server whose certificate it cannot verify
+         login = ("umask 077; printf 'postgres:5432:*:postgres:%s\\n' \"$(cat /run/secrets/POSTGRES_SUPERUSER_PASSWORD)\" > /tmp/p; "
+                  "PGPASSFILE=/tmp/p psql -X -w -h {} 'sslmode={} replication=true dbname=postgres user=postgres' -c IDENTIFY_SYSTEM; rm /tmp/p")
 diff --git a/tests/deploy/test_mvp_037_backup_scripts.py b/tests/deploy/test_mvp_037_backup_scripts.py
-index 8b234e2..0802941 100644
+index 8b234e2..2c71ff0 100644
 --- a/tests/deploy/test_mvp_037_backup_scripts.py
 +++ b/tests/deploy/test_mvp_037_backup_scripts.py
 @@ -11,11 +11,17 @@ import stat
@@ -926,11 +1514,11 @@ index 8b234e2..0802941 100644
      # server = "<system id>|<timeline>|<archiver ok: t or f>"; no file: Postgres does not answer
      "psql": ('echo "$* PGSSLMODE=$PGSSLMODE" >> "$STATE/psql.log"\n'
 -             'case "$*" in *pg_read_file*) cat "$STATE/history"; exit ;; *pg_is_in_recovery*) echo "f|2026-12-25T03:00:00Z"; exit ;; esac\n'
-+             'case "$*" in *ssl_cert_file*) cat "$STATE/server.crt" 2>/dev/null; exit ;; *pg_read_file*) cat "$STATE/history"; exit ;; *pg_is_in_recovery*) echo "f|2026-12-25T03:00:00Z"; exit ;; esac\n'
++             'case "$*" in *ssl_cert_file*) [ ! -e "$STATE/no-file-right" ] || exit 3; cat "$STATE/server.crt" 2>/dev/null; exit 0 ;; *pg_read_file*) cat "$STATE/history"; exit ;; *pg_is_in_recovery*) echo "f|2026-12-25T03:00:00Z"; exit ;; esac\n'
               '[ -e "$STATE/server" ] || { echo "psql: error: synthetic reason" >&2; exit 2; }\n'
               # pg_switch_wal: Postgres ends the open segment and archives it, as its archive_command does
               'case "$*" in *pg_switch_wal*) cat "$STATE/open-name"; [ ! -e "$STATE/open" ] || [ -e "$STATE/archiver-hangs" ] ||\n'
-@@ -275,6 +281,62 @@ def test_the_agent_makes_a_base_and_ships_the_wal_encrypted(host):
+@@ -275,6 +281,73 @@ def test_the_agent_makes_a_base_and_ships_the_wal_encrypted(host):
          assert value not in host.log + (host.state / "base.log").read_text() + (host.state / "psql.log").read_text()
  
  
@@ -981,6 +1569,17 @@ index 8b234e2..0802941 100644
 +    host.until(lambda: len(_expiries(host)) == 2, "no dates")
 +    assert _expiries(host) == {"postgres-ca.crt": 0, "server.crt": 0}
 +    assert "a certificate cannot be read" in host.log
++
++
++def test_a_server_that_does_not_show_its_certificate_is_no_reason_for_silence(host):
++    (host.secrets / "postgres-ca.crt").write_bytes(_own_certificate(datetime(2030, 1, 1, tzinfo=UTC)))
++    (host.state / "server.crt").write_bytes(_own_certificate(datetime(2029, 1, 1, tzinfo=UTC)))
++    (host.state / "no-file-right").touch()
++    host.agent()
++    host.until(lambda: len(_expiries(host)) == 2, "no dates")
++    assert _expiries(host) == {"postgres-ca.crt": int(datetime(2030, 1, 1, tzinfo=UTC).timestamp()), "server.crt": 0}
++    (host.state / "no-file-right").unlink()      # and it is asked again at once, not an hour later
++    host.until(lambda: _expiries(host)["server.crt"] == int(datetime(2029, 1, 1, tzinfo=UTC).timestamp()), "not asked again")
 +
 +
 +def test_a_server_without_tls_has_no_certificate_to_report(host):
@@ -1312,3 +1911,305 @@ index 0000000..6b97605
 +        run = run.replace("docker compose run", "docker compose run --no-deps", 1)      # the database is not here
 +        done = host.bash(run)
 +        assert (done.returncode, done.stdout) == (0, SAYS), (run, done.stderr[-1500:], done.stdout[:200])
+diff --git a/tests/migrations/test_chain_real_pg.py b/tests/migrations/test_chain_real_pg.py
+index de809bc..6f2a57c 100644
+--- a/tests/migrations/test_chain_real_pg.py
++++ b/tests/migrations/test_chain_real_pg.py
+@@ -229,9 +229,9 @@ async def test_mvp_041_schema_head_check_passes_as_app_role(pg_server, fresh_dat
+ 
+ 
+ # MVP-041 (WS-02.3 fix 1): user-scoped rows are actually unreachable across users, not only covered by policy text.
+-# The tables with a user_id column that are NOT under RLS at head, each with the task that covers it. The task that
+-# puts one under RLS removes it here; a new user_id table either enables and forces RLS with a NULLIF policy or is
+-# added here with a reason. This file is WS-02's, so both changes are WS-02 requests.
++# The tables with a column that names a person (_PERSON_COLUMNS, or a foreign key to users) that are NOT under RLS at head,
++# each with the task that covers it. The task that puts one under RLS removes it here; a new table that names a person
++# either enables and forces RLS with a NULLIF policy or is added here with a reason, and in docs/KNOWN-LIMITATIONS.md, 3.5. This file is WS-02's, so both changes are WS-02 requests.
+ RLS_DEFERRED: frozenset[str] = frozenset({
+     "escalations",              # non-RLS by design (IF-03); WS-12.4 keeps it so in slot 014, WS-12.12 pseudonymizes on erasure
+     "erasure_requests",         # slot 012 (WS-14.14): written after the user is gone and read by an admin; ids, service names and counts only
+@@ -242,19 +242,28 @@ RLS_DEFERRED: frozenset[str] = frozenset({
+     "account_tokens",           # slot 012 (WS-14.4): looked up by token hash before authentication, so no user context
+     "password_reset_tokens",    # slot 013 (WS-08.15): looked up by token hash before authentication, so no user context
+     "event_dead_letter",        # non-RLS by design (IF-03): slot 010 (WS-06.1); written by consumers and reapers outside any user context
++    # WS-04.F6: they name the person in another column than user_id
++    "event_outbox",             # non-RLS by design (IF-03): aggregate_id; the pollers send the events of everybody, and the payload is encrypted
++    "audit_events",             # non-RLS by design (IF-03): actor_id, subject_user_id; written for everybody, and solace_app can only add rows and read
++    "clinician_patient_assignments",  # non-RLS by design (WS-07): clinician_id, patient_id; the access check reads it before there is an owner context
+ })
+ # SECURITY DEFINER functions in public, by regprocedure signature, each with why it cannot leak rows. Empty today.
+ SECURITY_DEFINER_ALLOWLIST: frozenset[str] = frozenset()
+ 
+ 
+-_USER_TABLES_SQL = """
++# A column that says whose row it is: user_id, patient_id, subject_user_id, aggregate_id of the outbox, and what a later table
++# may call it. Any foreign key to users counts too, whatever its name.
++_PERSON_COLUMNS = "(^|_)(user|patient|client|clinician|therapist|person|subject|member|recipient|actor|owner|aggregate)(_user)?_id$"
++_USER_TABLES_SQL = f"""
+ SELECT c.relname,
+        c.relrowsecurity AND c.relforcerowsecurity
+            AND EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid) AS protected
+ FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+-  AND EXISTS (SELECT 1 FROM pg_attribute a
+-              WHERE a.attrelid = c.oid AND a.attname = 'user_id' AND a.attnum > 0 AND NOT a.attisdropped)
++  AND (EXISTS (SELECT 1 FROM pg_attribute a
++               WHERE a.attrelid = c.oid AND a.attname ~ '{_PERSON_COLUMNS}' AND a.attnum > 0 AND NOT a.attisdropped)
++       OR EXISTS (SELECT 1 FROM pg_constraint k
++                  WHERE k.conrelid = c.oid AND k.contype = 'f' AND k.confrelid = to_regclass('public.users')))
+ """
+ _POLICY_WITHOUT_RLS_SQL = """
+ SELECT DISTINCT c.relname FROM pg_policy p
+@@ -308,6 +317,16 @@ async def test_mvp_041_user_scoped_data_is_rls_protected_at_head(pg_server, fres
+     assert await _rls_audit(pg_server.superuser_dsn(fresh_database)) == {}
+ 
+ 
++def test_the_limitations_name_every_table_without_row_rules() -> None:
++    """WS-04.F6: a security reviewer relies on this list (3.5)."""
++    import re
++    from pathlib import Path
++    text = (Path(__file__).resolve().parents[2] / "docs/KNOWN-LIMITATIONS.md").read_text(encoding="utf-8")
++    section = text.split("\n### 3.5 ", 1)[1].split("\n### ", 1)[0]
++    assert set(re.findall(r"`([a-z_]+)`", section)) - {"solace_app", "user_id"} == RLS_DEFERRED
++    assert "names a person" in " ".join(section.split())
++
++
+ _PROBE_NULLIF = "user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid"
+ 
+ 
+@@ -333,6 +352,10 @@ async def test_mvp_041_rls_audit_names_every_cross_user_bypass(pg_server, fresh_
+                     "CREATE TABLE rls_probe_inert (user_id uuid NOT NULL)",
+                     f"CREATE POLICY rls_probe_inert_by_user ON rls_probe_inert USING ({_PROBE_NULLIF}) "
+                     f"WITH CHECK ({_PROBE_NULLIF})",
++                    # WS-04.F6: a table can name the person in another way
++                    "CREATE TABLE rls_probe_patient (patient_id uuid NOT NULL)",
++                    "CREATE TABLE rls_probe_owner (belongs_to uuid NOT NULL REFERENCES users (id))",
++                    "CREATE TABLE rls_probe_nobody (id uuid NOT NULL, template_id uuid)",
+                     "CREATE VIEW rls_probe_view AS SELECT user_id FROM user_preferences",
+                     "CREATE VIEW rls_probe_invoker_view WITH (security_invoker = true) AS "
+                     "SELECT user_id FROM user_preferences",
+@@ -342,6 +365,8 @@ async def test_mvp_041_rls_audit_names_every_cross_user_bypass(pg_server, fresh_
+             await mig.execute(sql)
+         await mig.execute("INSERT INTO rls_probe_later (user_id) VALUES ($1)", a)
+         await mig.execute("INSERT INTO rls_probe_inert (user_id) VALUES ($1)", a)
++        await mig.execute("INSERT INTO rls_probe_patient (patient_id) VALUES ($1)", a)
++        await mig.execute("INSERT INTO rls_probe_owner (belongs_to) VALUES ($1)", a)
+     finally:
+         await mig.close()
+     app = await asyncpg.connect(pg_server.app_dsn(fresh_database))
+@@ -350,13 +375,14 @@ async def test_mvp_041_rls_audit_names_every_cross_user_bypass(pg_server, fresh_
+         assert await app.fetchval("SELECT count(*) FROM user_preferences") == 0  # the policy itself holds
+         assert await app.fetchval("SELECT count(*) FROM rls_probe_invoker_view") == 0
+         for leak in ("SELECT count(*) FROM rls_probe_later", "SELECT count(*) FROM rls_probe_inert",
++                     "SELECT count(*) FROM rls_probe_patient", "SELECT count(*) FROM rls_probe_owner",
+                      "SELECT count(*) FROM rls_probe_view", "SELECT count(*) FROM rls_probe_matview",
+                      "SELECT rls_probe_definer()"):
+             assert await app.fetchval(leak) == 1, leak  # user B reads user A's row
+     finally:
+         await app.close()
+     assert await _rls_audit(pg_server.superuser_dsn(fresh_database)) == {
+-        "unprotected_user_tables_not_deferred": ["rls_probe_inert", "rls_probe_later"],
++        "unprotected_user_tables_not_deferred": ["rls_probe_inert", "rls_probe_later", "rls_probe_owner", "rls_probe_patient"],
+         "policy_on_table_without_rls": ["rls_probe_inert"],
+         "views_without_security_invoker": ["rls_probe_view"],
+         "materialized_views": ["rls_probe_matview"],
+diff --git a/tests/migrations/test_mvp_001_migrate_entrypoint.py b/tests/migrations/test_mvp_001_migrate_entrypoint.py
+index 8545835..6bc9c8b 100644
+--- a/tests/migrations/test_mvp_001_migrate_entrypoint.py
++++ b/tests/migrations/test_mvp_001_migrate_entrypoint.py
+@@ -80,6 +80,44 @@ def test_mvp_001_cli_requires_a_database_url() -> None:
+     assert r.returncode == 2 and "DATABASE_URL" in r.stderr
+ 
+ 
++@pytest.mark.parametrize("environment", ["staging", "production"])
++@pytest.mark.parametrize(("url", "named"), [
++    ("postgresql://solace_migrator:SYNTHETIC-PW-1@127.0.0.1:1/solace", "POSTGRES_HOST"),
++    ("postgresql://solace_migrator:SYNTHETIC-PW-1@localhost:1/solace", "POSTGRES_HOST"),
++    ("postgresql://solace_migrator:SYNTHETIC-PW-1@[::1]:1/solace", "POSTGRES_HOST"),
++    ("postgresql://solace_migrator:SYNTHETIC-PW-1@%6Cocalhost:1/solace", "POSTGRES_HOST"),
++    ("postgresql+asyncpg://solace_migrator@postgres:1/solace", "POSTGRES_PASSWORD"),
++    ("postgresql://solace_migrator:@postgres:1/solace", "POSTGRES_PASSWORD"),
++    ("postgresql://solace_migrator:%20@postgres:1/solace", "POSTGRES_PASSWORD"),
++])
++def test_ws04_f6_a_strict_job_refuses_what_the_services_refuse(environment, url, named) -> None:
++    """Before any login: a URL that names this machine, or that has no password (AUD-WS-02-2)."""
++    r = _migrate(_env(DATABASE_URL=url, ENVIRONMENT=environment, POSTGRES_SSL_ROOT_CERT="/nowhere/ca.crt"), "current",
++                 "--wait-timeout", "1", timeout=120)
++    assert r.returncode == 2 and named in r.stderr and "DATABASE_URL" in r.stderr, r.stderr[-2000:]
++    assert "SYNTHETIC-PW-1" not in r.stdout + r.stderr
++
++
++def test_ws04_f6_a_strict_job_takes_a_remote_host_with_a_password() -> None:
++    for host in ("postgres", "10.0.0.5", "[2001:db8::1]"):      # it gets as far as the root certificate
++        r = _migrate(_env(DATABASE_URL=f"postgresql://solace_migrator:SYNTHETIC%2FPW-1@{host}:1/solace", ENVIRONMENT="production"),
++                     "current", "--wait-timeout", "1", timeout=120)
++        assert r.returncode == 2 and "POSTGRES_SSL_ROOT_CERT" in r.stderr and "POSTGRES_HOST" not in r.stderr, (host, r.stderr[-2000:])
++
++
++def test_ws04_f6_the_docstring_says_that_get_dsn_encodes() -> None:
++    from scripts.db.migrate import resolve_database_url
++
++    assert "yet" not in resolve_database_url.__doc__
++
++
++def test_ws04_f6_alembic_alone_refuses_to_run_without_a_database_url() -> None:
++    """migrations/env.py, without the migrate entrypoint in front of it (AUD-WS-02-5)."""
++    r = subprocess.run([sys.executable, "-m", "alembic", "-c", str(ROOT / "alembic.ini"), "current"], cwd=ROOT, env=_env(),  # noqa: S603
++                       capture_output=True, text=True, timeout=120, check=False)
++    assert r.returncode != 0 and "DATABASE_URL is required to run migrations" in r.stderr, r.stderr[-2000:]
++
++
+ @pytest.mark.realinfra
+ def test_run_migrations_api_returns_the_reached_revision(pg_server, fresh_database) -> None:
+     from scripts.db.migrate import run_migrations
+diff --git a/tests/migrations/test_mvp_010_tls_real_pg.py b/tests/migrations/test_mvp_010_tls_real_pg.py
+index 8dd8c90..0b0d53a 100644
+--- a/tests/migrations/test_mvp_010_tls_real_pg.py
++++ b/tests/migrations/test_mvp_010_tls_real_pg.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ 
+ import os
+ import secrets
++import socket
+ import ssl
+ import subprocess
+ import sys
+@@ -26,13 +27,16 @@ def tls_pg(tmp_path_factory):
+     from conftest import start_postgres  # tests/migrations/conftest.py helper (prepend import mode)
+ 
+     certs = tmp_path_factory.mktemp("tls")
+-    assert gen_certs.main(["--out", str(certs), "--san", "localhost", "--ip", "127.0.0.1"]) == 0
++    # The strict migrate job refuses a loopback host, as the services do (WS-04.F6), so its tests use the name of this machine:
++    # Docker publishes the port on every address.
++    name = socket.gethostname()
++    assert gen_certs.main(["--out", str(certs), "--san", "localhost", "--san", name, "--ip", "127.0.0.1"]) == 0
+     pw = {"POSTGRES_PASSWORD": secrets.token_urlsafe(18), "SOLACE_APP_PASSWORD": secrets.token_urlsafe(18),
+           "SOLACE_MIGRATOR_PASSWORD": secrets.token_urlsafe(18)}
+     container = start_postgres(env=pw, tls_dir=certs, tls_mode="required")
+     try:
+         yield {"host": container.get_container_host_ip(), "port": int(container.get_exposed_port(5432)),
+-               "ca": certs / "postgres-ca.crt", **pw}
++               "ca": certs / "postgres-ca.crt", "name": name, **pw}
+     finally:
+         container.stop()
+ 
+@@ -88,7 +92,7 @@ def test_mvp_010_required_server_without_certificates_fails_closed(tmp_path: Pat
+ 
+ 
+ def test_mvp_010_migrate_job_runs_over_verify_full(tls_pg) -> None:
+-    url = (f"postgresql://solace_migrator:{tls_pg['SOLACE_MIGRATOR_PASSWORD']}@{tls_pg['host']}:{tls_pg['port']}/solace")
++    url = (f"postgresql://solace_migrator:{tls_pg['SOLACE_MIGRATOR_PASSWORD']}@{tls_pg['name']}:{tls_pg['port']}/solace")
+     env = {k: v for k, v in os.environ.items() if not k.startswith("POSTGRES_")}
+     env.update({"PYTHONPATH": f"{ROOT}{os.pathsep}{ROOT / 'src'}", "ENVIRONMENT": "production", "DATABASE_URL": url,
+                 "POSTGRES_SSL_MODE": "verify-full", "POSTGRES_SSL_ROOT_CERT": str(tls_pg["ca"])})
+@@ -108,7 +112,7 @@ ENTRYPOINT_IN_CONTAINER = "/usr/local/bin/solace-pg-entrypoint.sh"
+ 
+ 
+ def _migrator_url(tls_pg) -> str:
+-    return f"postgresql://solace_migrator:{tls_pg['SOLACE_MIGRATOR_PASSWORD']}@{tls_pg['host']}:{tls_pg['port']}/solace"
++    return f"postgresql://solace_migrator:{tls_pg['SOLACE_MIGRATOR_PASSWORD']}@{tls_pg['name']}:{tls_pg['port']}/solace"
+ 
+ 
+ def _strict_env(url: str, ca: Path | None) -> dict[str, str]:
+@@ -166,7 +170,7 @@ def test_mvp_010_strict_migrate_without_a_root_cert_is_a_usage_error() -> None:
+     """No server needed: the TLS context is built before the first login attempt."""
+     password = secrets.token_urlsafe(12)
+     r = _run(["-m", "scripts.db.migrate", "current", "--wait-timeout", "1"],
+-             _strict_env(f"postgresql://solace_migrator:{password}@127.0.0.1:1/solace", None))
++             _strict_env(f"postgresql://solace_migrator:{password}@postgres:1/solace", None))
+     output = r.stdout + r.stderr
+     assert r.returncode == 2, output[-3000:]
+     assert "POSTGRES_SSL_ROOT_CERT" in output and password not in output
+diff --git a/tests/migrations/test_mvp_249_init_roles.py b/tests/migrations/test_mvp_249_init_roles.py
+index 7e192e2..8a09273 100644
+--- a/tests/migrations/test_mvp_249_init_roles.py
++++ b/tests/migrations/test_mvp_249_init_roles.py
+@@ -71,6 +71,55 @@ def test_mvp_249_init_fails_closed_without_role_passwords(docker_client) -> None
+     assert "SOLACE_APP_PASSWORD" in logs
+ 
+ 
++def _plain_image(docker_client, tmp_path: Path, files: dict[str, str], **environment: str):
++    """The image without the TLS wrapper of the stack, which loads the files before this script could see them."""
++    for name, value in files.items():
++        (tmp_path / name).write_text(value, encoding="utf-8")
++        (tmp_path / name).chmod(0o644)
++    return docker_client.containers.run(
++        POSTGRES_IMAGE, detach=True,
++        environment={"POSTGRES_PASSWORD": secrets.token_urlsafe(16), "POSTGRES_DB": "solace", **environment},
++        volumes={str(ROOT / "infrastructure" / "init-db"): {"bind": "/docker-entrypoint-initdb.d", "mode": "ro"},
++                 str(tmp_path): {"bind": "/pw", "mode": "ro"}})
++
++
++BY_FILE = {"SOLACE_APP_PASSWORD_FILE": "/pw/app", "SOLACE_MIGRATOR_PASSWORD_FILE": "/pw/migrator"}
++
++
++@pytest.mark.realinfra
++def test_ws04_f6_init_takes_the_role_passwords_from_files(docker_client, tmp_path: Path) -> None:
++    """AUD-WS-02-3: either form works."""
++    passwords = {"solace_app": "app'\\" + secrets.token_urlsafe(16), "solace_migrator": "m/@#:%" + secrets.token_urlsafe(12)}
++    container = _plain_image(docker_client, tmp_path, {"app": passwords["solace_app"] + "\n", "migrator": passwords["solace_migrator"]}, **BY_FILE)
++    try:
++        state = _wait_until_serving(container)
++        logins = {user: container.exec_run(["psql", "-h", "127.0.0.1", "-U", user, "-d", "solace", "-tAXc", "SELECT current_user"],
++                                           environment={"PGPASSWORD": pw}).output.decode().strip() for user, pw in passwords.items()}
++        logs = container.logs().decode("utf-8", "replace")
++    finally:
++        container.remove(force=True, v=True)
++    assert state == "ready" and logins == {name: name for name in passwords}
++    assert [user for user, pw in passwords.items() if pw in logs] == []
++
++
++@pytest.mark.realinfra
++@pytest.mark.parametrize(("files", "environment", "said"), [
++    ({"app": "a", "migrator": "m"}, BY_FILE | {"SOLACE_APP_PASSWORD": "also"}, "both SOLACE_APP_PASSWORD and SOLACE_APP_PASSWORD_FILE are set"),
++    ({"app": "a", "migrator": "m"}, BY_FILE | {"SOLACE_MIGRATOR_PASSWORD": "also"},
++     "both SOLACE_MIGRATOR_PASSWORD and SOLACE_MIGRATOR_PASSWORD_FILE are set"),
++    ({"app": "a"}, BY_FILE, "SOLACE_MIGRATOR_PASSWORD_FILE does not name a readable file"),
++    ({"app": "", "migrator": "m"}, BY_FILE, "SOLACE_APP_PASSWORD_FILE names an empty file"),
++], ids=["both-app", "both-migrator", "no-file", "empty-file"])
++def test_ws04_f6_init_fails_closed_on_an_unclear_role_password(docker_client, tmp_path: Path, files, environment, said) -> None:
++    container = _plain_image(docker_client, tmp_path, files, **environment)
++    try:
++        status = container.wait(timeout=120)["StatusCode"]
++        logs = container.logs().decode("utf-8", "replace")
++    finally:
++        container.remove(force=True, v=True)
++    assert status != 0 and said in logs, logs[-1500:]
++
++
+ def test_mvp_249_init_script_is_lf_posix_sh() -> None:
+     raw = ROLES_SCRIPT.read_bytes()
+     assert raw.startswith(b"#!/bin/sh\n")  # also rules out a UTF-8 BOM
+diff --git a/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py b/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py
+index 0446c13..664e550 100644
+--- a/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py
++++ b/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py
+@@ -430,15 +430,26 @@ async def test_ws03_f7_the_crisis_queries_name_the_events_of_every_service(host)
+         " ($2, $3, 'solace.safety', 'x', $4, $5, $6, 'x', 'X', true, true)",
+         unread, uuid4(), GROUP, over.event_type, over.metadata.event_id, people[3])
+     await host.su.execute("INSERT INTO processed_events (event_id, consumer_group) VALUES ($1, $2)", over.metadata.event_id, GROUP)
++    # WS-04.F6: analytics-service reads the same events in a group of its own. Its dead letter pages nobody, and says nothing about
++    # what notification-service did; the group of an outbox is the event itself.
++    counted = await host.crisis(people[0], "orchestrator-service", "PUBLISHED")
++    unhandled.append(("orchestrator-service", counted))
++    unsent = await host.crisis(people[1], "therapy-service", "FAILED")
++    for group, event, person in (("solace-group-analytics", counted, people[0]), ("outbox:therapy-service", unsent, people[1])):
++        await host.su.execute(
++            "INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, event_type, event_id, user_id,"
++            " error_message, error_type, is_retriable) VALUES ($1, $2, 'solace.safety', 'x', $3, $4, $5, 'x', 'X', true)",
++            uuid4(), group, event.event_type, event.metadata.event_id, person)
+     statements = [part for part in SQL.read_text(encoding="utf-8").split(";\n") if "SELECT" in part]
+     wait, nobody, alerts = [await host.su.fetch(one) for one in statements]
+     assert {(row["service"], row["event_type"], row["event_id"]) for row in wait} == {
+         *((service, event.event_type, event.metadata.event_id) for service, event in waiting),
+-        (GROUP, dead.event_type, dead.metadata.event_id), (GROUP, None, unread)}
++        (GROUP, dead.event_type, dead.metadata.event_id), (GROUP, None, unread),
++        ("outbox:therapy-service", unsent.event_type, unsent.metadata.event_id)}
+     assert {(row["service"], row["event_type"], row["event_id"]) for row in nobody} == {
+         (service, event.event_type, event.metadata.event_id) for service, event in unhandled}
+     assert {row["event_id"] for row in nobody if row["crisis_event"] == "could not be sent"} == {
+-        event.metadata.event_id for number, (_, event) in enumerate(unhandled) if number // 4 % 2}
++        event.metadata.event_id for number, (_, event) in enumerate(unhandled[:-1]) if number // 4 % 2}
+     assert [(row["alert_id"], row["user_id"]) for row in alerts] == [(alert_id, people[0])]
+     # they run in psql as the runbook gives them, and show no text of a person
+     code, output = await asyncio.to_thread(host._server.container.exec, ["sh", "-c", (
