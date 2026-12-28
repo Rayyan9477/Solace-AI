@@ -69,17 +69,17 @@ index 899ebd1..da8c599 100644
  ---
  
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index b5e6572..8f0c0a7 100644
+index b5e6572..d21221e 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
 @@ -184,6 +184,11 @@ the level of the plan is.
    operator: a recovery code logs them in but does not move the second factor
    to a new phone
    ([clinician onboarding](runbooks/clinician-onboarding.md#a-lost-second-factor)).
-+- The phone number of a clinician or admin is set when the account is made. They
-+  cannot change it in the app, on purpose, and no command changes it yet: pages
-+  are emails and still arrive, the extra SMS goes to the old number. The clinic's
-+  own records take the new number, after a proof of who is asking
++- A clinician or admin cannot change their phone number in the app, on purpose: a
++  stolen session must not move the SMS of a page. An operator changes it, after a
++  proof of who is asking; until then the pages, which are emails, still arrive,
++  and the extra SMS goes to the old number
 +  ([clinician onboarding](runbooks/clinician-onboarding.md#a-clinician-with-a-new-phone-number)).
  - Linking a Google account asks for the password only, and the link stays when the
    second factor is not given; a sign-in with it still asks for that factor. A person
@@ -100,8 +100,21 @@ index b5e6572..8f0c0a7 100644
  - **A consent that was withdrawn after the restored time is granted again.** The runbook
    names the people, and no command records the withdrawal for them: they have to repeat
    it in the app. Until then a crisis page can show the contact details of somebody who had
+diff --git a/docs/STAGING-BRINGUP.md b/docs/STAGING-BRINGUP.md
+index 4384739..6613cd2 100644
+--- a/docs/STAGING-BRINGUP.md
++++ b/docs/STAGING-BRINGUP.md
+@@ -131,6 +131,8 @@ An external uptime monitor asks `/live` at `https://api.<DOMAIN>` and `https://a
+ - Backups: `docker compose run --rm backup status`, then a restore drill ([backup runbook](runbooks/backup-restore.md)).
+ - Clinicians and the on-call list: [clinician onboarding](runbooks/clinician-onboarding.md). Without them a crisis page goes to
+   the fallback mailbox only.
++- Who may register: admit the addresses of the pilot ([clinician onboarding, step 5](runbooks/clinician-onboarding.md#5-admit-the-people-of-the-pilot)).
++  Without that nobody gets an account.
+ - Upgrade, rollback, teardown and the release gate: [deploy runbook](runbooks/deploy.md).
+ - Before real users: [readiness review](release/PRR.md).
+ 
 diff --git a/docs/api/auth.md b/docs/api/auth.md
-index 4cf8460..a78c165 100644
+index 4cf8460..7cc0187 100644
 --- a/docs/api/auth.md
 +++ b/docs/api/auth.md
 @@ -89,6 +89,20 @@ A token pair is always this body:
@@ -155,7 +168,7 @@ index 4cf8460..a78c165 100644
 +
 +| Status | Code | Meaning |
 +|---|---|---|
-+| 403 | `PHONE_SET_BY_OPERATOR` | The phone number of a clinician or admin is set by an operator. Nothing was changed |
++| 403 | `PHONE_SET_BY_OPERATOR` | The phone number of a clinician or admin is set by an operator. Nothing was changed. Show `message`: they ask an operator, who has a command for it |
 +| 422 | `VALIDATION_ERROR` | A field has a wrong form. Nothing was changed |
  
  ### `POST /api/v1/users/me/consent`
@@ -5773,10 +5786,20 @@ index c279ea3..c4c8e98 100644
  **First checks**
  
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index c6251a5..3798fd5 100644
+index c6251a5..b1f02a2 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
-@@ -396,7 +396,12 @@ as_admin "$V1/users/on-call-clinicians"
+@@ -388,7 +388,8 @@ as_admin "$V1/users/on-call-clinicians"
+ ```
+ 
+ - Put the right people on call before you take anyone off. Then read the list: the right people, at least two, with the right
+-  addresses. An address that was changed since the restored time is the old one again.
++  addresses. An address that was changed since the restored time is the old one again, and so is a phone number, which gets the SMS of a
++  page: compare it with the clinic's records and [change it](clinician-onboarding.md#a-clinician-with-a-new-phone-number).
+ - `state=account_missing`: this clinician was provisioned after the restored time and needs a new account
+   ([onboarding](clinician-onboarding.md#1-create-the-account)), and then the same duty and patients. Until then put somebody
+   else on call.
+@@ -396,7 +397,12 @@ as_admin "$V1/users/on-call-clinicians"
    ([onboarding](clinician-onboarding.md#1-create-the-account)). It gets in with the second block below.
  - `state=no_primary_on_call`: nobody would be paged first. Put somebody on call as a primary.
  - `state=active_again` is an account that had been suspended. No command suspends one: give it to the engineering team, and do
@@ -5791,7 +5814,7 @@ index c6251a5..3798fd5 100644
  For a new ADMIN, after the first three lines of the block above, which define `api`, `as_admin` and `V1`. The password is set with the
  token of the link, and the answer of the login has an `enrollment_token`. The answer of `enroll/start` has the `secret` for the
 diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
-index e139d6e..6a3030e 100644
+index e139d6e..265606f 100644
 --- a/docs/runbooks/clinician-onboarding.md
 +++ b/docs/runbooks/clinician-onboarding.md
 @@ -1,4 +1,4 @@
@@ -5816,7 +5839,7 @@ index e139d6e..6a3030e 100644
  
  ## 3. On-call, backup and patients
  
-@@ -96,12 +97,48 @@ authenticator app. If the admin cannot do that, crisis pages still go out to the
+@@ -96,12 +97,63 @@ authenticator app. If the admin cannot do that, crisis pages still go out to the
  | Put on call as a backup | the same with `{"on_call": true, "backup": true}` |
  | Take off call | the same with `{"on_call": false, "backup": false}` |
  | Assign a patient | `POST /api/v1/admin/assignments` `{"clinician_id": "...", "user_id": "..."}` |
@@ -5849,9 +5872,9 @@ index e139d6e..6a3030e 100644
 +
 +### A clinician with a new phone number
 +
-+The app refuses the change with 403 and `PHONE_SET_BY_OPERATOR`: whoever got into a session could otherwise move the number. No command
-+changes it yet either. Pages still arrive, because they are emails. The extra SMS (only with `SMS_ENABLED=true`) goes to the old
-+number, so tell the engineering team the same day.
++The app refuses the change with 403 and `PHONE_SET_BY_OPERATOR`: whoever got into a session could otherwise move the number. An
++operator changes it with the command below. Until then pages still arrive, because they are emails, but the extra SMS (only with
++`SMS_ENABLED=true`) goes to the old number, so do it the same day.
 +
 +The clinic's own records need the new number too, because you call back on it before you reset
 +[a lost second factor](#a-lost-second-factor). That makes this request worth as much as a reset to somebody who has the password:
@@ -5860,12 +5883,27 @@ index e139d6e..6a3030e 100644
 +   If the old number is not theirs any more, see them in person. In both cases a **second person** confirms it, as in point 3 of the reset.
 +2. Only then write the new number into the records, with the date and who confirmed it, and strike the old one. From then on neither the old
 +   number nor the number of the onboarding is good for a call back.
-+3. If any of this fails, write nothing down and keep the old number. Somebody may have the password: ask the clinician, in person, to set a new one.
++3. Change it in the account. Take `USER_ID` from `GET /api/v1/users/on-call-clinicians`, which lists name, id and number, or from the
++   record of the onboarding, and compare the name there: the command prints no name. Without `--confirm` it changes nothing and shows
++   `role` and `on_call`: read them, then run it again with `--confirm`.
++
++   ```bash
++   docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.provision_clinician set-phone \
++     --user-id "<USER_ID>" --phone "+15555550100" --operator "<your operator name>"
++   ```
++
++   `result=changed` means that the next page uses the new number. Exit 1 says on the last line of stderr whether the number may be changed: run
++   it again, which does no harm. Exit 2 means a bad argument, or an id that is no clinician or admin: a patient sets their own number in
++   the app. The audit trail holds your operator name and the account, never the number.
++4. If the proof in point 1 fails, write nothing down, do not run the command and keep the old number. Somebody may have the password: ask
++   the clinician, in person, to set a new one.
++
++After a restore the account has the number of the restored time: run the command again for each number that the clinic's records show as newer.
 +
  ## 4. Second factor
  
  Clinicians and admins set up a second factor (MFA) at their first login. The login gives them no access before that: the app
-@@ -129,8 +166,9 @@ A reset leaves the account with its password alone until the new second factor i
+@@ -129,8 +181,9 @@ A reset leaves the account with its password alone until the new second factor i
  attacker who has that password. So **prove who is asking**, each time, also when you know the voice or are in a hurry:
  
  1. Hang up, or do not answer the message. Call back on a phone number that was **already on file** before the request: the
@@ -5877,7 +5915,7 @@ index e139d6e..6a3030e 100644
  2. On that call, ask them to confirm the request, what was lost, and when.
  3. A **second person**, who is not the one asking and not you, confirms it: a supervisor of the clinician, or another operator
     who makes the same call. Write down who it was, and when, in the access record of your organisation. The audit trail holds
-@@ -206,5 +244,47 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
+@@ -206,5 +259,47 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
  3. Keep the ten new recovery codes, not on the phone, and throw the old ones away.
  4. Confirm that they can see their patients, and put them on call again if you took them off.
  
@@ -5926,6 +5964,20 @@ index e139d6e..6a3030e 100644
 +
 +**A person says that no mail came.** They got the same answer as everybody. Compare the address with your file, letter by letter, and
 +admit the right one; then they register again.
+diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
+index a8f0e86..d34c835 100644
+--- a/docs/runbooks/deploy.md
++++ b/docs/runbooks/deploy.md
+@@ -33,6 +33,9 @@ a second, empty project next to the live one.
+ 3. Start. The `migrate` job applies the migrations; every service must become `healthy`.
+ 4. Send the test alert ([alerting](alerting.md)), provision the clinicians
+    ([clinician onboarding](clinician-onboarding.md)) and do one restore drill ([backup and restore](backup-restore.md)).
++5. Admit the addresses of the pilot with `scripts.admissions` ([clinician onboarding, step 5](clinician-onboarding.md#5-admit-the-people-of-the-pilot)).
++   Until then nobody can register: everybody gets the usual answer, but no account and no mail. The same at the first upgrade to a
++   release with `REGISTRATION_ADMISSION=list`: after the migration, and before people are told to register.
+ 
+ ## Stop the services in order
+ 
 diff --git a/infrastructure/prometheus/rules/solace.yml b/infrastructure/prometheus/rules/solace.yml
 index edba6dd..7817ebb 100644
 --- a/infrastructure/prometheus/rules/solace.yml
@@ -6368,19 +6420,65 @@ index 0000000..c778573
 +if __name__ == "__main__":
 +    raise SystemExit(main(configure_logging=True))
 diff --git a/scripts/provision_clinician.py b/scripts/provision_clinician.py
-index ddd2407..3cdfc41 100644
+index ddd2407..11b743d 100644
 --- a/scripts/provision_clinician.py
 +++ b/scripts/provision_clinician.py
-@@ -41,7 +41,7 @@ from solace_security.production_guards import (
+@@ -1,7 +1,9 @@
+-"""Create a CLINICIAN or ADMIN account and print its one-time set-password link (IF-08, MVP-105, D-13).
++"""Create a CLINICIAN or ADMIN account and print its one-time set-password link (IF-08, MVP-105, D-13), or change the
++phone number of one that exists (WS-14.F7).
+ 
+     python -m scripts.provision_clinician --email E --display-name N --phone +1XXXXXXXXXX
+         [--on-call] [--backup] [--role CLINICIAN|ADMIN] [--assign USER_ID]
++    python -m scripts.provision_clinician set-phone --user-id UUID --phone +1XXXXXXXXXX --operator NAME [--confirm]
+ 
+ An operator runs it inside the user-service container; no public route creates privileged accounts. Stdout is
+ exactly two lines, ``user_id=<uuid>`` and ``set_password_url=<frontend>/set-password?token=<token>``. Everything
+@@ -10,6 +12,13 @@ repeats the email, name or phone number.
+ 
+ Exit codes: 0 created; 1 failed or interrupted; 2 bad arguments; 3 the email already has an account. After 1 the two lines are
+ printed only when the account was created and just the ``--assign`` step failed or was interrupted.
++
++``set-phone``: the app refuses a clinician or admin who changes their own number, because the SMS of a page goes to it and a
++stolen session must not move it. Prove who is asking first (see the runbook). Without ``--confirm`` it only shows whose
++number it is. With it, an audit row comes first, without which nothing is changed, then the change, then a last row; both
++have the operator and the account, and no number. Stdout has ``name=value`` lines: ``user_id``, ``role``, ``status``,
++``on_call`` and ``result`` (``dry_run``, ``changed``, ``failed``). Exit codes: 0 done or a dry run; 1 failed, or changed but
++the last audit row is missing; 2 bad arguments, or no such clinician or admin.
+ See docs/runbooks/clinician-onboarding.md.
+ """
+ from __future__ import annotations
+@@ -20,7 +29,7 @@ import contextlib
+ import re
+ import sys
+ from collections.abc import Awaitable, Callable, Coroutine, Sequence
+-from typing import Any, NoReturn
++from typing import Any, NoReturn, TypeVar
+ from urllib.parse import urlencode
+ from uuid import UUID
+ 
+@@ -39,9 +48,9 @@ from solace_security.production_guards import (
+     is_strict_environment,
+ )
  from src.config import ServiceConfig
- from src.domain.entities import EMAIL_REGEX
+-from src.domain.entities import EMAIL_REGEX
++from src.domain.entities import EMAIL_REGEX, User
  from src.domain.service import PRIVILEGED_ROLES, ProvisioningCancelled, ServiceIntegrationSettings, UserService
 -from src.domain.value_objects import UserRole
 +from src.domain.value_objects import E164_NUMBER, UserRole
  from src.infrastructure.password_service import PasswordConfig, PasswordService
  from src.infrastructure.postgres_repository import (
      PostgresAccountTokenRepository,
-@@ -58,7 +58,6 @@ EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_EXISTS = 0, 1, 2, 3
+@@ -54,11 +63,15 @@ logger = structlog.get_logger(__name__)
+ 
+ ServiceFactory = Callable[[], Awaitable[tuple[UserService, Callable[[], Awaitable[None]]]]]
+ 
++T = TypeVar("T")
++
+ EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_EXISTS = 0, 1, 2, 3
++SET_PHONE = "set-phone"
++_AUDIT_TIMEOUT_SECONDS = 5.0
++_OPERATOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # as scripts.reset_mfa, which imports this module
  SERVICE_NAME = "user-service"
  # Every secret this command reads. The guard compares only the names it is given with the public development values.
  _REQUIRED_SECRETS = ("POSTGRES_PASSWORD", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT", "AUDIT_HMAC_KEY")
@@ -6388,7 +6486,17 @@ index ddd2407..3cdfc41 100644
  
  # What each flag accepts. argparse's own messages quote the rejected value, so they are never printed.
  _HINTS = {
-@@ -114,7 +113,7 @@ def _display_name(value: str) -> str:
+@@ -69,6 +82,9 @@ _HINTS = {
+     "--backup": "takes no value",
+     "--role": "must be CLINICIAN or ADMIN",
+     "--assign": "must be a user ID (UUID)",
++    "--user-id": "must be a user ID (UUID)",
++    "--operator": "must be your operator name: letters, digits, dot, dash and underscore, 64 at most, no address",
++    "--confirm": "takes no value",
+ }
+ 
+ # Errors whose text names settings only, never their values.
+@@ -114,7 +130,7 @@ def _display_name(value: str) -> str:
  
  
  def _phone(value: str) -> str:
@@ -6397,6 +6505,167 @@ index ddd2407..3cdfc41 100644
          raise ValueError
      return value
  
+@@ -126,10 +142,17 @@ def _role(value: str) -> UserRole:
+     return role
+ 
+ 
++def _operator(value: str) -> str:
++    if not _OPERATOR.fullmatch(value):
++        raise ValueError
++    return value
++
++
+ def build_parser() -> argparse.ArgumentParser:
+     """The command line of IF-08."""
+     parser = _Parser(prog="provision_clinician", allow_abbrev=False,
+-                     description="Create a CLINICIAN or ADMIN account and print its one-time set-password link.")
++                     description="Create a CLINICIAN or ADMIN account and print its one-time set-password link.",
++                     epilog=f"To change the phone number of an account that exists: provision_clinician {SET_PHONE} --help")
+     parser.add_argument("--email", required=True, type=_email, help="work email; crisis pages go to it")
+     parser.add_argument("--display-name", required=True, type=_display_name)
+     parser.add_argument("--phone", required=True, type=_phone, help="E.164, for example +15555550100")
+@@ -141,6 +164,17 @@ def build_parser() -> argparse.ArgumentParser:
+     return parser
+ 
+ 
++def build_set_phone_parser() -> argparse.ArgumentParser:
++    """The command line of ``set-phone``."""
++    parser = _Parser(prog=f"provision_clinician {SET_PHONE}", allow_abbrev=False,
++                     description="Change the phone number of a clinician or admin.")
++    parser.add_argument("--user-id", required=True, type=UUID, metavar="UUID", help="the clinician or admin")
++    parser.add_argument("--phone", required=True, type=_phone, help="E.164, for example +15555550100")
++    parser.add_argument("--operator", required=True, type=_operator, help="who runs this; it goes into the audit trail")
++    parser.add_argument("--confirm", action="store_true", help="do it; without this nothing is changed")
++    return parser
++
++
+ def _check_flags(args: argparse.Namespace) -> None:
+     """Refuse flag combinations that would look like crisis cover but page nobody."""
+     if args.role is not UserRole.CLINICIAN and (args.on_call or args.backup or args.assign is not None):
+@@ -231,6 +265,60 @@ async def provision(args: argparse.Namespace, service: UserService, *, frontend_
+     return created
+ 
+ 
++async def _change_phone(
++    args: argparse.Namespace, service: UserService, user: User, writer: audit_runtime.AuditWriter,
++) -> tuple[str, int, str]:
++    """Do it; the result, the exit code and the last line. Never raises."""
++
++    async def audit(outcome: AuditOutcome) -> None:
++        # Not ``audit_runtime.audit``: that never raises, and without the first row nothing may change.
++        await asyncio.wait_for(writer.write(
++            AuditEventType.ADMIN_ACTION, actor_id=args.operator, actor_type="system", action="set_staff_phone",
++            outcome=outcome, resource_type="user_account", resource_id=str(user.user_id),
++            subject_user_id=str(user.user_id), details={"role": user.role.value}), _AUDIT_TIMEOUT_SECONDS)
++
++    try:
++        await audit(AuditOutcome.PARTIAL)
++    except Exception as exc:
++        return "failed", EXIT_ERROR, f"the audit row could not be written ({type(exc).__name__}); nothing was changed"
++    try:
++        if not (await service.set_staff_phone(user.user_id, args.phone)).success:
++            raise LookupError  # the account was deleted since the look-up
++    except Exception as exc:
++        logger.error("staff_phone_change_failed", user_id=str(user.user_id), error_type=type(exc).__name__)
++        with contextlib.suppress(Exception):  # the first row names the operator and the account already
++            await audit(AuditOutcome.ERROR)
++        return "failed", EXIT_ERROR, f"the change has no answer ({type(exc).__name__}): the number may be changed; run it again"
++    try:
++        await audit(AuditOutcome.SUCCESS)
++    except Exception as exc:
++        return "changed", EXIT_ERROR, (f"the number is changed, but the last audit row could not be written "
++                                       f"({type(exc).__name__}): the first one has the outcome 'partial'. Report that")
++    return "changed", EXIT_OK, "the number is changed: the next page uses it"
++
++
++async def set_phone(args: argparse.Namespace, service: UserService) -> tuple[User, str, int, str]:
++    """Look the account up and, with ``--confirm``, change its number: the account, the result, the exit code, the last line.
++
++    Raises:
++        ProvisionCliError: There is no such clinician or admin, or no audit trail; nothing was changed
++    """
++    user = await service.get_user(args.user_id)
++    if user is None or user.role not in PRIVILEGED_ROLES:
++        raise ProvisionCliError(EXIT_USAGE, "--user-id does not name a clinician or admin; nothing was changed")
++    if not args.confirm:
++        return user, "dry_run", EXIT_OK, "nothing was changed. With --confirm this will change the phone number of this account"
++    if audit_runtime._runtime is None:
++        raise ProvisionCliError(EXIT_ERROR, "the audit trail is not configured; nothing was changed")
++    # A Ctrl-C must not stop it half way: it ends within the time limits of the audit trail and the pool.
++    work = asyncio.ensure_future(_change_phone(args, service, user, audit_runtime._runtime.writer))
++    try:
++        return user, *await asyncio.shield(work)
++    except asyncio.CancelledError:
++        await asyncio.wait({work})
++        return user, *work.result()
++
++
+ async def default_service_factory() -> tuple[UserService, Callable[[], Awaitable[None]]]:
+     """The user service on the ``POSTGRES_*`` pool, and the closer of every pool."""
+     # As service start-up does: a strict environment refuses unsafe or contradictory settings.
+@@ -265,13 +353,18 @@ async def _run(args: argparse.Namespace, service_factory: ServiceFactory) -> tup
+         integration.validate_for_environment(environment)
+     except ValueError as exc:
+         raise ProvisionCliError(EXIT_ERROR, str(exc)) from None  # names the variable, never its value
++    return await _with_service(
++        lambda service: provision(args, service, frontend_url=integration.frontend_url), service_factory)
++
++
++async def _with_service(work: Callable[[UserService], Awaitable[T]], service_factory: ServiceFactory) -> T:
+     service, close = await service_factory()
+     try:
+-        return await provision(args, service, frontend_url=integration.frontend_url)
++        return await work(service)
+     finally:
+         try:
+             await close()
+-        except (Exception, asyncio.CancelledError) as exc:  # the account exists: its only link must be printed
++        except (Exception, asyncio.CancelledError) as exc:  # what was done must be printed, an only link above all
+             logger.warning("provision_pool_close_failed", error_type=type(exc).__name__)
+ 
+ 
+@@ -298,9 +391,41 @@ def _run_to_the_end(work: Coroutine[Any, Any, tuple[UUID, str]]) -> tuple[UUID,
+         return runner.run(work)
+ 
+ 
++def _set_phone_main(argv: Sequence[str], service_factory: ServiceFactory, configure_logging: bool) -> int:
++    """Run ``set-phone`` and return its exit code."""
++    stdout, facts = sys.stdout, {}
++    try:
++        args = build_set_phone_parser().parse_args(argv)
++        with contextlib.redirect_stdout(sys.stderr):  # nothing a library prints may join the facts
++            if configure_logging:
++                _configure_stderr_logging()
++            user, result, code, message = asyncio.run(
++                _with_service(lambda service: set_phone(args, service), service_factory))
++        facts = {"user_id": user.user_id, "role": user.role.value, "status": user.status.value,
++                 "on_call": "yes" if user.is_on_call else "no", "result": result}
++    except ProvisionCliError as exc:
++        code, message = exc.exit_code, str(exc)
++    except _SAFE_ERRORS as exc:
++        code, message = EXIT_ERROR, " ".join(str(exc).split())
++    except (KeyboardInterrupt, asyncio.CancelledError):  # before the look-up ended, or a second Ctrl-C
++        code, message = EXIT_ERROR, "interrupted; with --confirm the number may be changed: run it again"
++    except Exception as exc:  # the text can quote the input or a connection string: class name only
++        code, message = EXIT_ERROR, f"failed ({type(exc).__name__}); nothing was changed"
++    if facts:  # outside the try: a stdout that is closed or full must not turn a change into "nothing was changed"
++        try:
++            print("\n".join(f"{name}={value}" for name, value in facts.items()), file=stdout, flush=True)
++        except (OSError, ValueError):
++            code, message = EXIT_ERROR, f"{message} (result={facts['result']}; the other lines could not be written)"
++    print(f"provision_clinician: {message}", file=sys.stderr)
++    return code
++
++
+ def main(argv: Sequence[str] | None = None, *, service_factory: ServiceFactory | None = None,
+          configure_logging: bool = False) -> int:
+     """Run the command and return its exit code (``--help`` exits instead)."""
++    argv = list(sys.argv[1:] if argv is None else argv)
++    if argv[:1] == [SET_PHONE]:
++        return _set_phone_main(argv[1:], service_factory or default_service_factory, configure_logging)
+     stdout = sys.stdout
+     code, created, message = EXIT_OK, None, None
+     try:
 diff --git a/scripts/restore_list.py b/scripts/restore_list.py
 index a5b254b..f5015bf 100644
 --- a/scripts/restore_list.py
@@ -6961,7 +7230,7 @@ index 0000000..58258fe
 +            logger.warning("on_call_cover_unknown", error_type=type(exc).__name__)
 +        await asyncio.sleep(interval_seconds)
 diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
-index b9426fc..a0b9fdc 100644
+index b9426fc..12fb088 100644
 --- a/services/user-service/src/domain/service.py
 +++ b/services/user-service/src/domain/service.py
 @@ -53,7 +53,7 @@ from .erasure import (
@@ -7098,7 +7367,41 @@ index b9426fc..a0b9fdc 100644
  
              # Persist only these fields
              updated_user = await self._user_repo.update_profile(user_id, **filtered_updates)
-@@ -751,6 +773,14 @@ class UserService:
+@@ -722,6 +744,33 @@ class UserService:
+                 error_code="UPDATE_FAILED",
+             )
+ 
++    async def set_staff_phone(self, user_id: UUID, phone_e164: str) -> UpdateUserResult:
++        """
++        Change the phone number of a clinician or admin.
++
++        Only the operator CLI calls this (``scripts.provision_clinician set-phone``); no route may, for the reason that
++        :meth:`update_user` gives (WS-14.F7). The number of anybody else is theirs to set.
++
++        Args:
++            user_id: The clinician or admin
++            phone_e164: Phone number, already validated as E.164
++
++        Returns:
++            UpdateUserResult with the updated user, or USER_NOT_FOUND or INVALID_ROLE
++
++        Raises:
++            Exception: The store failed or did not answer; the number may be changed
++        """
++        user = await self._user_repo.get_by_id(user_id)
++        if user is None:
++            return UpdateUserResult(error="User not found", error_code="USER_NOT_FOUND")
++        if user.role not in PRIVILEGED_ROLES:
++            return UpdateUserResult(error="This is no clinician or admin", error_code="INVALID_ROLE")
++        updated_user = await self._user_repo.update_profile(user_id, phone_number=phone_e164)
++        self._stats["users_updated"] += 1
++        logger.info("staff_phone_changed", user_id=str(user_id))
++        return UpdateUserResult(success=True, user=updated_user)
++
+     def _get_user_data_erasure(self) -> "UserDataErasure":
+         """Lazily build the service's GDPR right-to-erasure orchestrator (REV-17).
+ 
+@@ -751,6 +800,14 @@ class UserService:
              logger.warning("account_unreadable", user_id=str(user_id))
              return True
  
@@ -7113,7 +7416,7 @@ index b9426fc..a0b9fdc 100644
      async def delete_user(
          self,
          user_id: UUID,
-@@ -773,6 +803,8 @@ class UserService:
+@@ -773,6 +830,8 @@ class UserService:
            other services to erase, commit together or not at all (MVP-029).
          - Without a request repository or an event plane no other service would hear
            of it: refused in strict, before anything is erased; local only elsewhere.
@@ -7122,7 +7425,7 @@ index b9426fc..a0b9fdc 100644
          - An account whose PII cannot be decrypted is erased like any other.
          - All sessions should be revoked by caller.
          - An erasure that began and did not finish leaves an audit row too, never one of success (WS-13.F5). That goes
-@@ -798,6 +830,10 @@ class UserService:
+@@ -798,6 +857,10 @@ class UserService:
                      error_code="USER_NOT_FOUND",
                  )
  
@@ -7133,7 +7436,7 @@ index b9426fc..a0b9fdc 100644
              fanout = self._erasure_requests is not None and self._event_plane is not None
              if not fanout and self._strict:
                  logger.error("erasure_fanout_unavailable", user_id=str(user_id))
-@@ -1677,6 +1713,10 @@ class UserService:
+@@ -1677,6 +1740,10 @@ class UserService:
          """
          return await self._user_repo.list_on_call_roster()
  
@@ -7144,7 +7447,7 @@ index b9426fc..a0b9fdc 100644
      async def get_care_team(self, user_id: UUID) -> CareTeam | None:
          """
          A patient's assigned, ACTIVE clinicians for the crisis pager (IF-08).
-@@ -1826,11 +1866,18 @@ class UserService:
+@@ -1826,11 +1893,18 @@ class UserService:
  
          success = await self._user_repo.unassign_patient_from_clinician(clinician_id, patient_id)
          if not success:
@@ -8638,6 +8941,217 @@ index 0000000..2b1661e
 +    """A new account for another mailbox gets the pages and the patients of the old one."""
 +    section = _runbook("A lost or expired link")
 +    assert section.index("Prove who is asking") < section.index("create a new account")
+diff --git a/services/user-service/tests/test_ws14_f7_staff_phone.py b/services/user-service/tests/test_ws14_f7_staff_phone.py
+new file mode 100644
+index 0000000..c3efc0d
+--- /dev/null
++++ b/services/user-service/tests/test_ws14_f7_staff_phone.py
+@@ -0,0 +1,205 @@
++"""WS-14.F7: an operator changes the phone number of a clinician or admin, who cannot change it in the app."""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import io
++import re
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import pytest
++from fixtures import InMemoryAccountTokenRepository, InMemoryUserPreferencesRepository, InMemoryUserRepository
++
++from scripts import provision_clinician as cli
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.audit_runtime import sanitize_details
++from src.domain.entities import User
++from src.domain.service import UserService
++from src.domain.value_objects import AccountStatus, UserRole
++from src.infrastructure.password_service import PasswordConfig, PasswordService
++
++OLD, NEW = "+15555550100", "+15555550177"
++
++
++@pytest.fixture(autouse=True)
++def _own_event_loop_policy():
++    """``asyncio.run`` (here and in the CLI) leaves the policy without a loop; other suites' tests still need theirs."""
++    policy = asyncio.get_event_loop_policy()
++    asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
++    yield
++    asyncio.set_event_loop_policy(policy)
++
++
++class _Trail:
++    """The audit writer: each row, and the stored number at that moment. The rows at ``fails`` are refused."""
++
++    def __init__(self, users) -> None:
++        self.users, self.rows, self.numbers, self.fails, self.cancels = users, [], [], (), None
++
++    async def write(self, event_type, **fields) -> int:
++        turn = len(self.rows)
++        self.rows.append((event_type, fields))
++        self.numbers.append((await self.users.get_by_id(fields["subject_user_id"])).phone_number)
++        if turn in self.fails:
++            raise OSError("connection to 10.0.0.1 as solace_app")
++        if turn == self.cancels:
++            asyncio.get_running_loop().call_soon(self.task.cancel)
++            await asyncio.sleep(0.01)
++        return turn
++
++
++class _Users(InMemoryUserRepository):
++    async def get_by_id(self, user_id):
++        return await super().get_by_id(UUID(str(user_id)))
++
++
++@pytest.fixture
++def env(monkeypatch):
++    users = _Users()
++    svc = UserService(user_repository=users, preferences_repository=InMemoryUserPreferencesRepository(),
++                      account_token_repository=InMemoryAccountTokenRepository(),
++                      password_service=PasswordService(PasswordConfig()))
++    trail, closed = _Trail(users), []
++    monkeypatch.setattr(audit_runtime, "_runtime", SimpleNamespace(writer=trail))
++
++    async def factory():
++        trail.task = asyncio.current_task()
++
++        async def close() -> None:
++            closed.append(True)
++        return svc, close
++
++    def account(role: UserRole = UserRole.CLINICIAN, *, on_call: bool = False):
++        user = User(email=f"{uuid4().hex[:8]}@test.invalid", password_hash="h", display_name="Dr One", role=role,
++                    status=AccountStatus.ACTIVE, email_verified=True, phone_number=OLD, is_on_call=on_call)
++        asyncio.run(users.save(user))
++        return user.user_id
++
++    def number(user_id):
++        return asyncio.run(users.get_by_id(user_id)).phone_number
++
++    def run(*argv: str):
++        out, err = io.StringIO(), io.StringIO()
++        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
++            code = cli.main(["set-phone", *argv], service_factory=factory)
++        assert OLD not in out.getvalue() + err.getvalue() and NEW not in out.getvalue() + err.getvalue()
++        facts = dict(line.split("=", 1) for line in out.getvalue().splitlines())
++        return code, facts, err.getvalue().splitlines()[-1]
++
++    return SimpleNamespace(users=users, svc=svc, trail=trail, closed=closed, account=account, number=number, run=run,
++                           factory=factory)
++
++
++def _args(user_id, *more: str) -> tuple[str, ...]:
++    return ("--user-id", str(user_id), "--phone", NEW, "--operator", "op.one", *more)
++
++
++@pytest.mark.parametrize("role", [UserRole.CLINICIAN, UserRole.ADMIN])
++def test_ws14_f7_an_operator_changes_the_number_of_staff(env, role) -> None:
++    user_id = env.account(role)
++    code, facts, last = env.run(*_args(user_id, "--confirm"))
++    assert (code, env.number(user_id), env.closed) == (0, NEW, [True])
++    assert facts == {"user_id": str(user_id), "role": role.value, "status": "active", "on_call": "no", "result": "changed"}
++    assert last.startswith("provision_clinician: ")
++    assert env.trail.numbers == [OLD, NEW]  # the first row is there before the change
++    for (event_type, row), outcome in zip(env.trail.rows, (AuditOutcome.PARTIAL, AuditOutcome.SUCCESS), strict=True):
++        assert (event_type, row["outcome"], row["action"]) == (AuditEventType.ADMIN_ACTION, outcome, "set_staff_phone")
++        assert (row["actor_id"], row["resource_id"], row["subject_user_id"]) == ("op.one", str(user_id), str(user_id))
++        assert sanitize_details(row["details"]) == row["details"] == {"role": role.value} and "5555550" not in repr(row)
++
++
++def test_ws14_f7_without_confirm_it_only_shows_whose_number_it_is(env) -> None:
++    user_id = env.account()
++    code, facts, last = env.run(*_args(user_id))
++    assert (code, facts["result"], env.number(user_id), env.trail.rows) == (0, "dry_run", OLD, [])
++    assert "nothing was changed" in last and "--confirm" in last
++
++
++def test_ws14_f7_the_run_without_confirm_says_that_somebody_is_on_call(env) -> None:
++    assert env.run(*_args(env.account(on_call=True)))[1]["on_call"] == "yes"
++
++
++def test_ws14_f7_facts_that_cannot_be_written_do_not_hide_the_change(env, monkeypatch) -> None:
++    """The operator trusts the last line after exit 1: it must not say that nothing was changed."""
++    class Closed(io.StringIO):
++        def write(self, _text):
++            raise BrokenPipeError
++
++    user_id, err = env.account(), io.StringIO()
++    monkeypatch.setattr(cli.sys, "stdout", Closed())
++    with contextlib.redirect_stderr(err):
++        code = cli.main(["set-phone", *_args(user_id, "--confirm")], service_factory=env.factory)
++    last = err.getvalue().splitlines()[-1]
++    assert (code, env.number(user_id)) == (1, NEW)
++    assert "nothing was changed" not in last and "result=changed" in last
++
++
++def test_ws14_f7_a_patient_and_an_unknown_id_are_refused(env) -> None:
++    """A patient's number is theirs (``PUT /users/me``); an operator must not put one into their crisis page."""
++    patient = env.account(UserRole.USER)
++    for user_id in (patient, uuid4()):
++        code, facts, last = env.run(*_args(user_id, "--confirm"))
++        assert (code, facts) == (2, {}) and "nothing was changed" in last
++    assert env.number(patient) == OLD and env.trail.rows == []
++
++
++def test_ws14_f7_the_service_itself_refuses_a_patient(env) -> None:
++    patient = env.account(UserRole.USER)
++    assert asyncio.run(env.svc.set_staff_phone(patient, NEW)).error_code == "INVALID_ROLE"
++    assert asyncio.run(env.svc.set_staff_phone(uuid4(), NEW)).error_code == "USER_NOT_FOUND"
++    assert env.number(patient) == OLD
++
++
++def test_ws14_f7_without_the_first_audit_row_nothing_changes(env, monkeypatch) -> None:
++    user_id, env.trail.fails = env.account(), (0,)
++    code, facts, last = env.run(*_args(user_id, "--confirm"))
++    assert (code, facts["result"], env.number(user_id)) == (1, "failed", OLD)
++    assert "nothing was changed" in last and "10.0.0.1" not in last
++    monkeypatch.setattr(audit_runtime, "_runtime", None)  # dev without a key: no trail at all
++    code, facts, last = env.run(*_args(user_id, "--confirm"))
++    assert (code, facts, env.number(user_id)) == (1, {}, OLD)
++    assert "the audit trail is not configured; nothing was changed" in last
++
++
++def test_ws14_f7_a_missing_last_row_is_reported(env) -> None:
++    user_id, env.trail.fails = env.account(), (1,)
++    code, facts, last = env.run(*_args(user_id, "--confirm"))
++    assert (code, facts["result"], env.number(user_id)) == (1, "changed", NEW) and "audit row" in last
++
++
++def test_ws14_f7_a_change_without_an_answer_says_so(env, monkeypatch) -> None:
++    async def broken(*_, **__):
++        raise OSError("connection to 10.0.0.1")
++
++    user_id = env.account()
++    monkeypatch.setattr(env.users, "update_profile", broken)
++    code, facts, last = env.run(*_args(user_id, "--confirm"))
++    assert (code, facts["result"]) == (1, "failed") and "may be changed" in last and "10.0.0.1" not in last
++    assert [row["outcome"] for _, row in env.trail.rows] == [AuditOutcome.PARTIAL, AuditOutcome.ERROR]
++
++
++def test_ws14_f7_a_ctrl_c_does_not_stop_it_half_way(env) -> None:
++    user_id, env.trail.cancels = env.account(), 0
++    code, facts, _ = env.run(*_args(user_id, "--confirm"))
++    assert (code, facts["result"], env.number(user_id), len(env.trail.rows)) == (0, "changed", NEW, 2)
++
++
++@pytest.mark.parametrize("bad", [("--phone", "5555550177"), ("--phone", ""), ("--operator", "op@example.com"),
++                                 ("--user-id", "secret"), ("--email", "secret@example.com")])
++def test_ws14_f7_bad_arguments_are_not_repeated(env, bad) -> None:
++    code, facts, last = env.run(*_args(env.account()), *bad)
++    assert (code, facts) == (2, {}) and "secret" not in last and "op@" not in last and "5555550177" not in last
++
++
++def test_ws14_f7_the_runbook_runs_the_command_after_the_proof() -> None:
++    text = (Path(__file__).resolve().parents[3] / "docs/runbooks/clinician-onboarding.md").read_text(encoding="utf-8")
++    section = re.search(r"^### A clinician with a new phone number$(.*?)(?=^#)", text, re.M | re.S)[1]
++    assert section.index("Prove who is asking") < section.index("scripts.provision_clinician set-phone")
++    assert "No command" not in section
++    # the run without --confirm shows an id and a duty, no name: the operator compares the person before
++    assert section.index("on-call-clinicians") < section.index("scripts.provision_clinician set-phone") and "shows whose number" not in section
++    restore = (Path(__file__).resolve().parents[3] / "docs/runbooks/backup-restore.md").read_text(encoding="utf-8")
++    assert "clinician-onboarding.md#a-clinician-with-a-new-phone-number" in restore  # it brings the old number back
 diff --git a/src/solace_infrastructure/database/schema_check.py b/src/solace_infrastructure/database/schema_check.py
 index c8037a7..43c4f3e 100644
 --- a/src/solace_infrastructure/database/schema_check.py
@@ -9298,13 +9812,18 @@ index 0000000..e6c7bc0
 +    assert allowed.returncode == 0, allowed.stderr[-500:]
 diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f7_phone_and_assignments_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f7_phone_and_assignments_pg.py
 new file mode 100644
-index 0000000..55704ce
+index 0000000..5f849cc
 --- /dev/null
 +++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f7_phone_and_assignments_pg.py
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,135 @@
 +"""WS-14.F7 on the migrated schema: the phone number is ciphertext and goes with the account; an assignment can be ended."""
 +from __future__ import annotations
 +
++import os
++import subprocess
++import sys
++from pathlib import Path
++from urllib.parse import unquote, urlsplit
 +from uuid import uuid4
 +
 +import pytest
@@ -9315,6 +9834,9 @@ index 0000000..55704ce
 +
 +pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
 +PHONE = "+15555550142"
++REPO = Path(__file__).resolve().parents[3]
++SERVICE = REPO / "services" / "user-service"  # see test_mvp_105_provision_cli_pg.py
++ENCRYPTION = ("ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT", "ENCRYPTION_KEY_ID")
 +
 +
 +def _service(us):
@@ -9392,6 +9914,43 @@ index 0000000..55704ce
 +    assert [one.patient_id for page in pages for one in page] == patients
 +    assert [(one.clinician_id, one.patient_id) for one in await svc.list_assignments(patient_id=patients[1], limit=10)] == [
 +        (clinician, patients[1])]
++
++
++async def test_ws14_f7_an_operator_changes_the_number_of_a_clinician(us, pg_migrated, cpm_default, superuser_conn,
++                                                                     seed_user) -> None:
++    """The command as it runs in the image: the next page has the new number, and the trail has who and whose, not which."""
++    svc = _service(us)
++    clinician, patient = await _account(seed_user, role="clinician", phone_number=PHONE), await _account(seed_user)
++    assert (await svc.assign_patient(clinician, patient, uuid4(), "admin")).success
++    before = await superuser_conn.fetchval("SELECT coalesce(max(chain_seq), 0) FROM audit_events")
++
++    def run(user_id, *more: str):
++        parts = urlsplit(pg_migrated.dsn_app)
++        env = {k: os.environ[k] for k in ("SYSTEMROOT", "PATH", "TEMP", "TMP") if k in os.environ}
++        env.update(PYTHONPATH=os.pathsep.join([str(SERVICE), str(REPO), str(REPO / "src")]), ENVIRONMENT="test",
++                   POSTGRES_HOST=parts.hostname, POSTGRES_PORT=str(parts.port), POSTGRES_USER=unquote(parts.username),
++                   POSTGRES_PASSWORD=unquote(parts.password), POSTGRES_DATABASE=parts.path.lstrip("/"),
++                   POSTGRES_SSL_MODE="disable", AUDIT_HMAC_KEY="k" * 40, **{name: os.environ[name] for name in ENCRYPTION})
++        return subprocess.run([sys.executable, "-m", "scripts.provision_clinician", "set-phone", "--user-id", str(user_id),
++                               "--phone", "+15555550177", "--operator", "op.one", *more],
++                              cwd=SERVICE, env=env, capture_output=True, text=True, timeout=120)
++
++    async def paged():
++        return [one.phone_e164 for one in (await svc.get_care_team(patient)).clinicians]
++
++    shown = run(clinician)
++    assert (shown.returncode, await paged()) == (0, [PHONE]), shown.stderr[-800:]
++    refused = run(patient, "--confirm")
++    assert (refused.returncode, refused.stdout) == (2, "")
++    done = run(clinician, "--confirm")
++    assert done.returncode == 0 and "result=changed" in done.stdout.splitlines(), done.stderr[-800:]
++    assert "55555501" not in done.stdout + done.stderr
++    assert await paged() == ["+15555550177"]
++    assert (await superuser_conn.fetchval("SELECT phone_number FROM users WHERE id = $1", clinician)).startswith("enc:")
++    rows = await superuser_conn.fetch(
++        "SELECT actor_id, action, outcome, subject_user_id FROM audit_events WHERE chain_seq > $1 ORDER BY chain_seq", before)
++    assert [tuple(row) for row in rows if row["action"] == "set_staff_phone"] == [
++        ("op.one", "set_staff_phone", outcome, clinician) for outcome in ("partial", "success")]
 diff --git a/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py b/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py
 index 3dc729f..0446c13 100644
 --- a/tests/realinfra/identity-auth-mfa/test_ws03_f7_restore_checklist_real_pg.py
