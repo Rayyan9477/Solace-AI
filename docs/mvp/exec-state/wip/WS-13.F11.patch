@@ -290,10 +290,10 @@ index 4cf8460..ab4f09b 100644
  | 503 | `HTTP_503` | The service is starting or stopping | Try again |
 diff --git a/docs/mvp/exec-state/reports/WS-13.F11-report.md b/docs/mvp/exec-state/reports/WS-13.F11-report.md
 new file mode 100644
-index 0000000..32d2169
+index 0000000..abf669c
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-13.F11-report.md
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,136 @@
 +# WS-13.F11: the public edge of notification-service
 +
 +Base tree `bb6db7260b796bdec8f23dee7af2f86fc0ff9af4`.
@@ -414,7 +414,22 @@ index 0000000..32d2169
 +
 +### Regression
 +
-+REGRESSION_TABLE
++Run on 2026-12-28 on the final code, one process at a time (load 10 to 15):
++
++| Suite | Result |
++|---|---|
++| services/notification-service/tests | 1754 passed |
++| services/user-service/tests -k "cors or body or limit or bootstrap" | 132 passed |
++| tests/bootstrap | 818 passed, 185 skipped |
++| tests/security, tests/solace_infrastructure, tests/solace_security | 105, 1054, 5619 passed |
++| tests/deploy | 1193 passed, 117 skipped (they need real infrastructure) |
++| services/orchestrator_service/tests -k "rate or limit or cors or body or client_contract or bootstrap" | 471 passed |
++| tests/build/test_mvp_038_ci_workflow.py | 8 passed |
++| Real infrastructure: notification-alert-delivery | 151 passed |
++| Real infrastructure: test_mvp_042 and test_mvp_225 of tests/deploy | 119 passed |
++
++Files of this round: `Caddyfile`, `rate_limit.py`, `crisis_alert_repository.py`, `API-HANDOFF.md`, `KNOWN-LIMITATIONS.md`, `test_mvp_042_notification_env.py`,
++`test_ws13_f11_crisis_alert_limits.py`, `test_ws13_f11_browser_through_the_edge.py`, `test_ws13_f11_links_leave_connections_pg.py`, and the new `test_ws13_f11_limiter_under_load.py`.
 diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
 index 0b87f1a..58cce1a 100644
 --- a/docs/runbooks/crisis-escalation.md
